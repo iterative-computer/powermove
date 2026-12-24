@@ -1,6 +1,6 @@
 //! The person's own Library on all their Macs, and which of its extensions
 //! they keep together with a team's: `wire/library.ts`.
-use super::{ExtensionCloudId, ExtensionId, Sha1, Time, Uuid, name, sync::{BlockedVersion, LineMove, Reader}};
+use super::{ExtensionCloudId, ExtensionId, Sha1, Time, Uuid, name, sync::{BlockedVersion, ExtensionTree, LineMove, Reader}};
 use serde::{Deserialize, Serialize};
 
 /// The Mac that moved something. `asks`: it was let in by email with no
@@ -103,8 +103,7 @@ pub struct Library {
     pub macs: Vec<LibraryMac>,
     pub extensions: Vec<LibraryLine>,
     pub blocked: Vec<BlockedVersion>,
-    #[serde(default)]
-    pub cleared: Vec<BlockedVersion>,
+    pub cleared: Vec<ExtensionTree>,
     pub store: StoreList,
     /// Projects of the person's own workspace whose guests read something in
     /// the Library.

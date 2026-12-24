@@ -70,7 +70,7 @@ struct Saved {
     kept_together: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
     /// What each workspace said of its extensions' versions, by cloud id.
     #[serde(default)]
-    judged: BTreeMap<String, BTreeMap<String, Judged>>,
+    blocked_in: BTreeMap<String, BTreeMap<String, Blocks>>,
     /// What a newer app wrote here.
     #[serde(flatten)]
     rest: Map<String, Value>,
@@ -79,8 +79,10 @@ struct Saved {
 /// with those made from one, and the ones made from one that they let run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Judged {
-    pub blocked: BTreeSet<String>,
+pub struct Blocks {
+    /// Those that must not load.
+    pub versions: BTreeSet<String>,
+    /// Those an owner let go of, though one before them is or was blocked.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub cleared: BTreeSet<String>,
 }
@@ -136,7 +138,7 @@ impl Default for Saved {
             shelves: BTreeMap::new(),
             projects: BTreeMap::new(),
             kept_together: BTreeMap::new(),
-            judged: BTreeMap::new(),
+            blocked_in: BTreeMap::new(),
             rest: Map::new(),
         }
     }
@@ -556,25 +558,25 @@ impl Registry {
     /// What `workspace` said of the versions of the extensions its answer
     /// covers, by cloud id; what is known of others, and of any other
     /// workspace's, stays. True when that is news.
-    pub fn judge(&mut self, workspace: &str, said: BTreeMap<String, Judged>) -> bool {
-        let before = self.saved.judged.clone();
-        let all = self.saved.judged.entry(workspace.into()).or_default();
-        for (cloud_id, judged) in said {
-            if judged == Judged::default() {
+    pub fn note_blocked(&mut self, workspace: &str, blocked: BTreeMap<String, Blocks>) -> bool {
+        let before = self.saved.blocked_in.clone();
+        let all = self.saved.blocked_in.entry(workspace.into()).or_default();
+        for (cloud_id, now) in blocked {
+            if now == Blocks::default() {
                 all.remove(&cloud_id);
             } else {
-                all.insert(cloud_id, judged);
+                all.insert(cloud_id, now);
             }
         }
         if all.is_empty() {
-            self.saved.judged.remove(workspace);
+            self.saved.blocked_in.remove(workspace);
         }
-        self.saved.judged != before
+        self.saved.blocked_in != before
     }
     /// What was said of the versions of the extension in `folder`, by each
     /// workspace whose it is. A tree one of them blocked is blocked under any
     /// id there, as the cloud has it.
-    pub(crate) fn judged(&self, found: &Found) -> Vec<(String, Judged)> {
+    pub(crate) fn blocks(&self, found: &Found) -> Vec<(String, Blocks)> {
         let mut names = vec![];
         match &found.place {
             Place::Library => {
@@ -590,12 +592,12 @@ impl Registry {
         }
         (names.into_iter())
             .filter_map(|(workspace, cloud_id)| {
-                let all = self.saved.judged.get(workspace)?;
+                let all = self.saved.blocked_in.get(workspace)?;
                 let cleared = all.get(cloud_id).map(|own| own.cleared.clone()).unwrap_or_default();
-                let blocked = all.values().flat_map(|judged| judged.blocked.clone()).collect();
-                Some((workspace.to_owned(), Judged { blocked, cleared }))
+                let versions = all.values().flat_map(|blocks| blocks.versions.clone()).collect();
+                Some((workspace.to_owned(), Blocks { versions, cleared }))
             })
-            .filter(|(_, judged)| !judged.blocked.is_empty())
+            .filter(|(_, blocks)| !blocks.versions.is_empty())
             .collect()
     }
     /// The Library folder `folder` is `cloud_id` from now on: the person
@@ -788,7 +790,12 @@ pub fn outside_folders(profile: &Path) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Author, History};
+    use crate::{Author, History, LineChange};
+
+    fn blocks(versions: &[&str], cleared: &[&str]) -> Blocks {
+        let all = |trees: &[&str]| trees.iter().map(|&tree| tree.to_owned()).collect();
+        Blocks { versions: all(versions), cleared: all(cleared) }
+    }
 
     fn write(folder: &Path, body: &str) {
         fs::create_dir_all(folder.join("lib")).unwrap();
@@ -799,11 +806,6 @@ mod tests {
     fn change<T>(profile: &Path, f: impl FnOnce(&mut Registry) -> Result<T>) -> T {
         let held = History::new(profile).lock().unwrap();
         Registry::change(profile, &held, f).unwrap()
-    }
-
-    fn blocks(id: &str, tree: &str) -> BTreeMap<String, Judged> {
-        let judged = Judged { blocked: [tree.into()].into(), ..Judged::default() };
-        [(id.into(), judged)].into()
     }
 
     #[test]
@@ -891,7 +893,7 @@ mod tests {
         assert_eq!(registry.together("other").count(), 0);
         // Blocked by the team, it is blocked in the Library too.
         let tree = tree_of(&read_folder(&glow).unwrap()).unwrap().to_string();
-        change(profile, |r| Ok(assert!(r.judge("studio", blocks(TEAMS, &tree)))));
+        change(profile, |r| Ok(assert!(r.note_blocked("studio", [(TEAMS.into(), blocks(&[&tree], &[]))].into()))));
         assert!(Registry::read(profile).unwrap().is_blocked(&glow));
         // Another account on this Mac never chose it.
         change(profile, |r| Ok(r.sign_in("ada")));
@@ -1060,11 +1062,65 @@ mod tests {
         write(&copy, "accepted");
         change(profile, |r| {
             r.set_workspace("p1", "studio")?;
-            Ok(r.judge("studio", blocks(&id, &tree.to_string())))
+            Ok(r.note_blocked("studio", [(id.clone(), blocks(&[&tree.to_string()], &[]))].into()))
         });
         assert!(Registry::read(profile).unwrap().is_blocked(&copy));
         write(&copy, "fixed");
         assert!(!Registry::read(profile).unwrap().is_blocked(&copy));
+    }
+
+    #[test]
+    fn an_edit_of_a_blocked_version_is_blocked_until_an_owner_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let glow = profile.join("extensions/glow");
+        write(&glow, "good");
+        let id = change(profile, |r| {
+            r.set_own_workspace("studio");
+            r.record(&glow)
+        });
+        let id = id.unwrap();
+        let history = History::new(profile);
+        let tree = || tree_of(&read_folder(&glow).unwrap()).unwrap();
+        let send = || {
+            let held = history.lock().unwrap();
+            let tree = history.record_folder("local~glow", &glow).unwrap();
+            let change = LineChange { tree, merged: None };
+            let made = history.line_commits(&held, "local~glow", "studio", &glow, &[change]).unwrap();
+            history.line_accepted(&held, "local~glow", "studio", *made.last().unwrap()).unwrap();
+        };
+        let say = |versions: &[&str], cleared: &[&str]| {
+            change(profile, |r| Ok(r.note_blocked("studio", [(id.clone(), blocks(versions, cleared))].into())))
+        };
+        let blocked = || Registry::read(profile).unwrap().is_blocked(&glow);
+        send();
+        write(&glow, "bad");
+        let bad = tree().to_string();
+        send();
+        assert!(say(&[&bad], &[]));
+        assert!(blocked());
+        // Changed since, saved to the history or not yet.
+        write(&glow, "bad, edited");
+        assert!(blocked());
+        history.record_folder("local~glow", &glow).unwrap();
+        assert!(blocked());
+        let edited = tree().to_string();
+        write(&glow, "bad, edited more");
+        assert!(blocked());
+        // Cleared before it was sent, with what is made from it.
+        assert!(say(&[&bad], &[&edited]));
+        assert!(!blocked());
+        history.record_folder("local~glow", &glow).unwrap();
+        assert!(!blocked());
+        // The one from before it may come back, and it may not.
+        assert!(say(&[&bad], &[]));
+        assert!(blocked());
+        write(&glow, "good");
+        assert!(!blocked());
+        write(&glow, "bad");
+        assert!(blocked());
+        assert!(say(&[], &[&bad]));
+        assert!(!blocked());
     }
 
     #[test]
@@ -1134,8 +1190,8 @@ mod tests {
         assert_eq!(registry.needs("own"), ["glow".to_owned()].into());
         // What one says of its versions says nothing of another's.
         let tree = |folder: &Path| tree_of(&read_folder(folder).unwrap()).unwrap().to_string();
-        change(profile, |r| Ok(r.judge("studio", blocks(&id, &tree(&shelves[0])))));
-        change(profile, |r| Ok(r.judge("other", [(id.clone(), Judged::default())].into())));
+        change(profile, |r| Ok(r.note_blocked("studio", [(id.clone(), blocks(&[&tree(&shelves[0])], &[]))].into())));
+        change(profile, |r| Ok(r.note_blocked("other", [(id.clone(), Blocks::default())].into())));
         let registry = Registry::read(profile).unwrap();
         assert!(registry.is_blocked(&shelves[0]));
         write(&shelves[1], "studio");

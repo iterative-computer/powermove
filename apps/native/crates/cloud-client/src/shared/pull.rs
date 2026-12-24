@@ -297,30 +297,16 @@ impl Shared<'_> {
                 continue;
             }
             held.insert(version.id.clone());
-            let mine = version.guest.as_ref().is_some_and(|by| {
-                by.user.as_ref().is_some_and(|who| who.id == self.account.id)
-            });
             let write = Write {
                 cloud_id: version.id.clone(),
                 id: version.extension_id.clone(),
                 place: Where::Copy { held: version.base },
                 line: HELD.into(),
                 tree: version.tree,
-                trust: version.guest.is_none() || mine,
+                trust: version.guests.trusted_by(&self.account.id),
                 by: author(&version.by).name,
             };
-            // What this account brought is in its own Library.
-            let loaded = uses.loaded.iter().find(|x| x.cloud_id == version.id.as_str());
-            let at = match loaded {
-                Some(loaded) if guest && self.is_library(loaded)? => {
-                    let mut write = write;
-                    write.place = Where::Library;
-                    self.fetch_held(link, &loaded.key, HELD, version)?;
-                    plans.push((write, loaded.clone(), version.by.clone()));
-                    continue;
-                }
-                _ => self.own_copy(&version.id, &version.extension_id)?,
-            };
+            let at = self.own_copy(&version.id, &version.extension_id)?;
             self.fetch_held(link, &at.key, HELD, version)?;
             plans.push((write, at, version.by.clone()));
         }

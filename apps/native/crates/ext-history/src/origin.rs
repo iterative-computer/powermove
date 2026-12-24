@@ -5,7 +5,7 @@
 //! this person's.
 use crate::{
     History, ObjectId, Result, ancestors, head_id, key, read_folder, ref_id,
-    registry::{self, Judged, Place, Registry, tree_of},
+    registry::{self, Blocks, Place, Registry, tree_of},
     version,
 };
 use std::{
@@ -72,7 +72,7 @@ enum Known {
     Own,
     Shared {
         key: String,
-        judged: Vec<(String, Judged)>,
+        blocks: Vec<(String, Blocks)>,
         copy: Option<registry::Copy>,
     },
     Unreadable,
@@ -128,25 +128,25 @@ impl Origin {
         match &self.now.known {
             Known::Own => {}
             Known::Unreadable => return Err(Refused::Unknown),
-            Known::Shared { key, judged, copy } => {
+            Known::Shared { key, blocks, copy } => {
                 let doubted = copy.as_ref().filter(|copy| !copy.unaccepted.is_empty());
-                if !judged.is_empty() || (doubted.is_some() && runs == Runs::Freely) {
+                if !blocks.is_empty() || (doubted.is_some() && runs == Runs::Freely) {
                     let tree = self.tree(about_to_run)?;
                     let history = History::new(self.profile().ok_or(Refused::Unknown)?);
-                    let from = |judged: &Judged, workspace: Option<&str>| {
-                        history.made_from(key, tree, judged, workspace).map_err(|_| Refused::Unknown)
+                    let from = |blocks: &Blocks, workspace: Option<&str>| {
+                        history.made_from(key, tree, blocks, workspace).map_err(|_| Refused::Unknown)
                     };
-                    for (workspace, judged) in judged {
-                        if from(judged, Some(workspace))? {
+                    for (workspace, blocks) in blocks {
+                        if from(blocks, Some(workspace))? {
                             return Err(Refused::Blocked);
                         }
                     }
                     if let Some(copy) = doubted.filter(|_| runs == Runs::Freely) {
-                        let judged = Judged {
-                            blocked: copy.unaccepted.clone(),
+                        let blocks = Blocks {
+                            versions: copy.unaccepted.clone(),
                             cleared: copy.accepted.clone(),
                         };
-                        if from(&judged, None)? {
+                        if from(&blocks, None)? {
                             runs = Runs::Unaccepted;
                         }
                     }
@@ -215,7 +215,7 @@ impl Known {
         };
         match found {
             Some(found) => Self::Shared {
-                judged: registry.judged(&found),
+                blocks: registry.blocks(&found),
                 key: found.key,
                 copy,
             },
@@ -235,7 +235,7 @@ fn profile_of(folder: &Path) -> Option<&Path> {
 }
 
 impl History {
-    /// Whether `tree` is one of `judged`'s blocked versions or was made from
+    /// Whether `tree` is one of `blocks`'s blocked versions or was made from
     /// one: back through this Mac's versions from those with these files,
     /// the first that was cleared, or that the cloud has and nobody blocked
     /// (it judged that one), lets it run. Files no version holds yet were
@@ -245,12 +245,12 @@ impl History {
         &self,
         key: &str,
         tree: ObjectId,
-        judged: &Judged,
+        blocks: &Blocks,
         workspace: Option<&str>,
     ) -> Result<bool> {
         let is = |of: &BTreeSet<String>, tree: ObjectId| of.contains(&tree.to_string());
-        if is(&judged.cleared, tree) || is(&judged.blocked, tree) {
-            return Ok(!is(&judged.cleared, tree));
+        if is(&blocks.cleared, tree) || is(&blocks.versions, tree) {
+            return Ok(!is(&blocks.cleared, tree));
         }
         let Some(repo) = self.open(key)? else {
             return Ok(false);
@@ -280,10 +280,10 @@ impl History {
             let (mut next, mut seen, mut blocked) = (vec![*start], HashSet::new(), false);
             while let Some(id) = next.pop().filter(|_| !blocked) {
                 let at = trees[&id];
-                if !seen.insert(id) || is(&judged.cleared, at) {
+                if !seen.insert(id) || is(&blocks.cleared, at) {
                     continue;
                 }
-                if is(&judged.blocked, at) {
+                if is(&blocks.versions, at) {
                     blocked = true;
                 } else if !clouds.contains(&at) {
                     next.extend(crate::parents(&repo, id)?);
@@ -302,7 +302,7 @@ impl History {
             Ok(Some(repo)) => repo
                 .references()
                 .ok()
-                .and_then(|all| Some(all.prefixed("refs/remotes/ws/").ok()?.next().is_none()))
+                .and_then(|all| Some(all.prefixed(crate::lines::LINES).ok()?.next().is_none()))
                 .unwrap_or(false),
             Err(_) => false,
         }

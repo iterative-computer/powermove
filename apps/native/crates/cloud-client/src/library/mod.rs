@@ -23,7 +23,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Uuid,
         library::{Library, LibraryReaders, StoreItem, shown},
-        sync::{Exposure, judged},
+        sync::{Exposure, blocks},
     },
 };
 use known::Known;
@@ -380,8 +380,8 @@ impl Syncing<'_> {
     /// a blocked version stops at once, and a link ended on another Mac ends
     /// here.
     fn heed(&self, library: &Library) -> Result<()> {
-        let covered = library.extensions.iter().map(|line| &line.id);
-        let said = judged(covered, &library.blocked, &library.cleared);
+        let lines = library.extensions.iter().map(|line| &line.id);
+        let blocked = blocks(lines, &library.blocked, &library.cleared);
         let changed = self.change_registry(|registry| {
             registry.sign_in(&self.account.id);
             registry.set_own_workspace(library.workspace_id.as_str());
@@ -396,7 +396,7 @@ impl Syncing<'_> {
             for (workspace, team) in &ended {
                 registry.keep_separate(workspace, team);
             }
-            Ok(registry.judge(library.workspace_id.as_str(), said) || !ended.is_empty())
+            Ok(registry.note_blocked(library.workspace_id.as_str(), blocked) || !ended.is_empty())
         })?;
         if changed {
             self.folders.changed();

@@ -12,10 +12,11 @@ import { closureOf, everything, locksOf, mediaIn, type CommitNode } from '../obj
 import type { LockEntry } from '../objects/links';
 import { record } from '../people';
 import { syncError, V2Error } from '../v2-error';
+import { recordOrigins, type Origin } from './blocks';
 import { ungrant } from './guests';
 import { Lines, pushLock, type LineMove } from './lines';
 import { movingMac } from './macs';
-import { key, type Mark } from './marks';
+import { key, together, type Mark } from './marks';
 import { assetsIn, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
 import { libraryOf, projectRef, refState, type Line, type RefState } from './refs';
 
@@ -92,7 +93,8 @@ export class Move extends Lines {
     const locks = await this.locks(commits, ref?.commit ?? null, library);
     const entries = commits.flatMap(({ sha }) => locks.get(sha)!);
     if (this.guest) await this.guestEntries(entries, fresh);
-    const shows = this.guest ? [] : await this.starts(library, entries);
+    const shows = await this.starts(library, entries);
+    await recordOrigins(tx, workspaceId, await this.lineOrigins(), await this.heldOrigins(commits, locks));
     await this.manifests(entries);
     await this.versions(commits, locks, fresh);
     if (this.restart) await this.retire(moves);
@@ -152,6 +154,16 @@ export class Move extends Lines {
     if (only) await refuseUnproxied(tx, projectId, assets, driveMedia);
   }
 
+  /** What the versions named here were made from: what was held here before, and the line version they are held from, unless
+      that one was held from it too. A line says itself what its own come from. */
+  private async heldOrigins(commits: CommitNode[], locks: Map<string, LockEntry[]>): Promise<Origin[]> {
+    const said = commits.flatMap(({ sha, parents }) => locks.get(sha)!.map((entry) => ({ ...entry, before: [...parents, ...this.replaced()].flatMap((parent) => locks.get(parent) ?? []).filter(({ id, held }) => held && id === entry.id) })));
+    const bases = await this.treesOf(said.flatMap(({ held }) => held?.base ?? []));
+    return said.map(({ id, tree, held, before }) => ({ id, tree, from: [...before.map((one) => one.tree), ...(held?.base && !before.some((one) => one.held!.base === held.base) ? [bases.get(held.base)!] : [])] }));
+  }
+  /** A history that starts again still comes from the one it replaces. */
+  private replaced(): string[] { return this.restart && this.asked.from ? [this.asked.from] : []; }
+
   /** A guest names what this project already gave its guests, or holds what they changed. */
   private async guestEntries(entries: LockEntry[], fresh: Set<string>): Promise<void> {
     const { tx, access: { projectId, workspaceId } } = this;
@@ -162,41 +174,35 @@ export class Move extends Lines {
     if (refused.length) throw syncError({ code: 'guest_extension', extensions: [...new Set(refused.map(({ id }) => id))] });
   }
 
-  /** Records each version the new commits name, and whether it carries a guest's change that no member accepted. That
-      stays with the content, whoever pushes, merges or restores it after them: a version has it if it was made from one
-      that did, or holds a file a guest brought. */
+  /** Records each version the new commits name, and every guest whose change it carries that no member accepted. That
+      stays with the content, whoever pushes, merges or restores it after them: a version has them if it was made from one
+      that did, or holds a file they brought. */
   private async versions(commits: CommitNode[], locks: Map<string, LockEntry[]>, fresh: Set<string>): Promise<void> {
     const { tx, access: { projectId, workspaceId, as }, moves } = this;
-    const before = new Map(rowsOf<{ id: string; tree: string; marked: boolean; guest: string | null; at: string }>(await tx.execute(sql`select id, tree, guest_mark and accepted_at is null as marked, guest, guest_at::text as at from project_versions where project_id = ${projectId}::uuid`)).map((row) => [key(row), row]));
+    const before = new Map(rowsOf<{ id: string; tree: string; marks: Mark[] }>(await tx.execute(sql`select v.id, v.tree, coalesce((select jsonb_agg(jsonb_build_object('guest', g.guest, 'at', g.at) order by g.at) from version_guests g
+      where g.project_id = v.project_id and g.id = v.id and g.tree = v.tree and v.accepted_at is null), '[]') as marks from project_versions v where v.project_id = ${projectId}::uuid`)).map((row) => [key(row), row]));
     const known = await this.marks();
-    const marks = new Map<string, Mark | null>([...before].map(([name, row]) => [name, row.marked ? row : null]));
-    const now = new Date().toISOString(), made: (LockEntry & { mark: Mark | null })[] = [], brought = new Map<string, Mark & { sha: string; extension: string }>();
-    const mark = async (entry: LockEntry, parents: LockEntry[][]): Promise<Mark | null> => {
+    const marks = new Map<string, Mark[]>([...before].map(([name, row]) => [name, row.marks]));
+    const now = new Date().toISOString(), made: (LockEntry & { marks: Mark[] })[] = [], brought = new Map<string, Mark & { sha: string; extension: string; fresh: boolean }>();
+    const mark = async (entry: LockEntry, parents: LockEntry[][]): Promise<Mark[]> => {
       const name = key(entry);
       if (marks.has(name)) return marks.get(name)!;
-      let found: Mark | null = null;
-      if (!known.onLine(entry)) {
-        if (this.guest) found = { guest: this.userId, at: now };
-        else for (const lock of parents) for (const parent of lock) if (!found && parent.id === entry.id) found = marks.get(key(parent)) ?? null;
-        found ??= await known.of(entry);
-      }
-      if (found) {
+      const found = known.onLine(entry) ? [] : together(parents.flat().filter(({ id }) => id === entry.id).flatMap((parent) => marks.get(key(parent)) ?? []), await known.of(entry), this.guest ? [{ guest: this.userId, at: now }] : []);
+      if (found.length) {
         const inside = everything(await closureOf(tx, null, [entry.tree]));
         // Theirs too when they sent it earlier, as another kind of file.
         const sent = new Set(rowsOf<{ sha: string }>(await tx.execute(sql`select sha from workspace_objects where workspace_id = ${workspaceId}::uuid and by_guest and sha in ${list(inside)}`)).map(({ sha }) => sha));
-        for (const sha of inside) if ((fresh.has(sha) || sent.has(sha)) && !EMPTY.includes(sha)) brought.set(`${sha} ${entry.extensionId}`, { ...found, sha, extension: entry.extensionId });
+        for (const sha of inside) if ((fresh.has(sha) || sent.has(sha)) && !EMPTY.includes(sha)) for (const one of found) brought.set(`${sha} ${entry.extensionId} ${one.guest}`, { ...one, sha, extension: entry.extensionId, fresh: fresh.has(sha) });
       }
       marks.set(name, found);
       return found;
     };
-    // A history that starts again still comes from the one it replaces.
-    const came = this.restart && this.asked.from ? [this.asked.from] : [];
     const unheld: LockEntry[] = [];
     for (const { sha, parents } of commits) {
       for (const entry of locks.get(sha)!) {
-        const found = await mark(entry, [...parents, ...came].map((parent) => locks.get(parent) ?? []));
-        if (found && !entry.held) unheld.push(entry);
-        made.push({ ...entry, mark: found });
+        const found = await mark(entry, [...parents, ...this.replaced()].map((parent) => locks.get(parent) ?? []));
+        if (found.length && !entry.held) unheld.push(entry);
+        made.push({ ...entry, marks: found });
       }
     }
     const head = locks.get(this.asked.to) ?? (await locksOf(tx, null, [this.asked.to])).get(this.asked.to) ?? [];
@@ -204,16 +210,21 @@ export class Move extends Lines {
     for (const { id } of moves) {
       // While a guest's version is held here, this project isn't where the line moves on from.
       const held = head.find((entry) => entry.id === id && entry.held);
-      if (held && marks.get(key(held))) carried.push(held);
+      if (held && marks.get(key(held))?.length) carried.push(held);
     }
     const refused = [...new Map([...unheld, ...carried].map(({ id, tree }) => [`${id} ${tree}`, { id, tree }])).values()];
     if (refused.length) throw syncError({ code: 'guest_change', extensions: refused });
 
-    const last = [...new Map(made.map((entry) => [key(entry), entry])).values()].map(({ id, tree, held, mark: found }) => ({ id, tree, held: held !== null, base: held?.base ?? null, marked: found !== null, guest: found?.guest ?? null, guest_at: found?.at ?? null }));
-    await tx.execute(sql`insert into project_versions (project_id, id, tree, held, base, by, role, guest_mark, guest, guest_at) select ${projectId}::uuid, r.id, r.tree, r.held, r.base, ${this.userId}, ${as}, r.marked, (select u.id from "user" u where u.id = r.guest), r.guest_at
-      from ${rows(last, 'id text, tree text, held boolean, base text, marked boolean, guest text, guest_at timestamptz')} on conflict (project_id, id, tree) do update set held = excluded.held, base = excluded.base`);
-    await tx.execute(sql`insert into guest_content (workspace_id, sha, extension_id, guest, at) select ${workspaceId}::uuid, r.sha, r.extension, (select u.id from "user" u where u.id = r.guest), r.at
-      from ${rows([...brought.values()], 'sha text, extension text, guest text, at timestamptz')} on conflict do nothing`);
+    const last = [...new Map(made.map((entry) => [key(entry), entry])).values()].map(({ held, ...entry }) => ({ ...entry, held: held !== null, base: held?.base ?? null, marked: entry.marks.length > 0 }));
+    await tx.execute(sql`insert into project_versions (project_id, id, tree, held, base, by, role, guest_mark) select ${projectId}::uuid, r.id, r.tree, r.held, r.base, ${this.userId}, ${as}, r.marked
+      from ${rows(last.map(({ marks: _, ...entry }) => entry), 'id text, tree text, held boolean, base text, marked boolean')} on conflict (project_id, id, tree) do update set held = excluded.held, base = excluded.base`);
+    const named = last.filter((entry) => !before.has(key(entry))).flatMap(({ id, tree, marks: all }) => all.map((one) => ({ id, tree, ...one })));
+    if (named.length) await tx.execute(sql`insert into version_guests (project_id, id, tree, guest, at) select ${projectId}::uuid, r.id, r.tree, (select u.id from "user" u where u.id = r.guest), r.at
+      from ${rows(named, 'id text, tree text, guest text, at timestamptz')}`);
+    // Whose a file is that was here already was settled when it came.
+    if (brought.size) await tx.execute(sql`insert into guest_content (workspace_id, sha, extension_id, guest, at) select ${workspaceId}::uuid, r.sha, r.extension, (select u.id from "user" u where u.id = r.guest), r.at
+      from ${rows([...brought.values()], 'sha text, extension text, guest text, at timestamptz, fresh boolean')} where not exists (select 1 from guest_content c
+        where c.workspace_id = ${workspaceId}::uuid and c.sha = r.sha and c.extension_id = r.extension and (not r.fresh or c.accepted_at is not null or c.guest is not distinct from r.guest))`);
   }
 
   /** Ends the histories that start again. What they were stays on record, so nothing made from them comes back. */

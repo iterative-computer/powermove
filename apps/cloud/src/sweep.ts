@@ -70,7 +70,7 @@ async function purgeDeleted(data: Data, bucket: R2Bucket): Promise<void> {
     });
   }
   const empty = sql`(select id from workspaces w where w.deleted_at < now() - ${held} and w.suspended_at is null and not exists (select 1 from projects p where p.workspace_id = w.id))`;
-  for (const table of ['workspace_extensions', 'extension_commits', 'extension_blocks', 'guest_content', 'libraries', 'workspace_members', 'workspace_invites', 'workspace_activity']) await db.execute(sql`delete from ${sql.raw(table)} where workspace_id in ${empty}`);
+  for (const table of ['workspace_extensions', 'extension_commits', 'extension_blocks', 'extension_origins', 'guest_content', 'libraries', 'workspace_members', 'workspace_invites', 'workspace_activity']) await db.execute(sql`delete from ${sql.raw(table)} where workspace_id in ${empty}`);
   await db.execute(sql`update workspace_objects set dropped_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${empty} and dropped_at is null`);
   await db.execute(sql`update workspace_media set removed_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${empty} and removed_at is null`);
 }

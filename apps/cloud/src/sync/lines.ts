@@ -9,6 +9,7 @@ import { list, rows, rowsOf } from '../db/list';
 import { ancestry, closureOf, everything, manifestsOf, missingFrom, parentsFirst, type Closure, type CommitNode } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
 import { syncError, V2Error } from '../v2-error';
+import { blockedTrees, type Origin } from './blocks';
 import { settle } from './guests';
 import { key, Marks } from './marks';
 import { libraryOf, type Line } from './refs';
@@ -20,11 +21,15 @@ export type LineMove = z.infer<typeof Wire>;
 export const pushLock = (tx: Db, workspaceId: string) => tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`push:${workspaceId}`}))`);
 
 interface Start { id: string; extensionId: string }
-/** Refuses an extension that starts under the id of a copy that whoever pushes has in another library, or a line of their own
-    beside the copy they keep together with a team's. Each library's copy has one id, and no id is two of them. */
+/** Refuses an extension that starts under an id that isn't the workspace's own to give: another workspace has it, on a line
+    or held in a project, or it is someone's own copy that they keep together with a team's. Nor does a line of a person's own
+    start beside that copy, under another id. */
 async function refuseTaken(tx: Db, workspaceId: string, userId: string, starts: Start[], lines: Start[]): Promise<void> {
-  const ids = list(starts.map(({ id }) => id)), taken = rowsOf<{ id: string }>(await tx.execute(sql`select e.id from workspace_extensions e join workspace_members m on m.workspace_id = e.workspace_id and m.user_id = ${userId} where e.id in ${ids} and e.workspace_id <> ${workspaceId}::uuid
-    union select l.id from library_links l join workspaces w on w.id = ${workspaceId}::uuid and w.personal_of is null where l.user_id = ${userId} and l.id in ${ids}
+  // Two workspaces that start one at once wait for each other here.
+  for (const id of new Set(starts.map((start) => start.id).sort())) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`extension:${id}`}))`);
+  const ids = list(starts.map(({ id }) => id)), taken = rowsOf<{ id: string }>(await tx.execute(sql`select id from workspace_extensions where id in ${ids} and workspace_id <> ${workspaceId}::uuid
+    union select v.id from project_versions v join projects p on p.id = v.project_id where v.id in ${ids} and p.workspace_id <> ${workspaceId}::uuid
+    union select l.id from library_links l join workspaces w on w.id = ${workspaceId}::uuid and w.personal_of is distinct from l.user_id where l.id in ${ids}
     union select r.id from ${rows(lines, 'id text, "extensionId" text')} join library_links l on l.user_id = ${userId} and l.extension_id = r."extensionId" and l.id <> r.id join workspaces w on w.id = ${workspaceId}::uuid and w.personal_of = ${userId}`)).map(({ id }) => id);
   if (taken.length) throw syncError({ code: 'bad_extension', extensions: taken });
 }
@@ -104,14 +109,25 @@ export abstract class Lines {
     if (objects.size || media.size) throw syncError({ code: 'objects_missing', objects: [...objects].slice(0, 1000), media: [...media].slice(0, 1000) });
   }
 
-  /** An extension is what its own manifest says it is, and a line never moves to a version the workspace blocked. */
+  /** An extension is what its own manifest says it is, and a line never moves to a version the workspace won't load. */
   protected async manifests(entries: LockEntry[] = []): Promise<void> {
     const { moves, lines } = this;
     const named = [...entries.map(({ id, extensionId, tree }) => ({ id, extensionId, tree })), ...moves.flatMap(({ id, extensionId }) => lines.get(id)!.map(({ tree }) => ({ id, extensionId, tree: tree! })))];
     const says = await manifestsOf(this.tx, named.map(({ tree }) => tree)), heads = moves.flatMap(({ id }) => lines.get(id)!.slice(-1).map(({ tree }) => ({ id, tree: tree! })));
-    const blocked = new Set(rowsOf<{ tree: string }>(await this.tx.execute(sql`select tree from extension_blocks where workspace_id = ${this.access.workspaceId}::uuid and tree in ${list(heads.map(({ tree }) => tree))}`)).map(({ tree }) => tree));
+    const blocked = heads.length ? await blockedTrees(this.tx, this.access.workspaceId) : new Set();
     const bad = [...named.filter(({ extensionId, tree }) => (says.get(tree)?.id ?? extensionId) !== extensionId), ...heads.filter(({ tree }) => blocked.has(tree))];
     if (bad.length) throw syncError({ code: 'bad_extension', extensions: [...new Set(bad.map(({ id }) => id))] });
+  }
+
+  /** What the versions these moves add were made from. */
+  protected async lineOrigins(): Promise<Origin[]> {
+    // One that starts again has no parent, and still comes from what it replaces.
+    const added = this.moves.flatMap(({ id, from }) => this.lines.get(id)!.map(({ tree, parents }) => ({ id, tree: tree!, after: parents.length || !from ? parents : [from] })));
+    const trees = await this.treesOf(added.flatMap(({ after }) => after));
+    return added.map(({ after, ...version }) => ({ ...version, from: after.map((sha) => trees.get(sha)!) }));
+  }
+  protected async treesOf(commits: string[]): Promise<Map<string, string>> {
+    return new Map(commits.length ? rowsOf<{ sha: string; tree: string }>(await this.tx.execute(sql`select sha, tree from object_links where sha in ${list(commits)}`)).map(({ sha, tree }) => [sha, tree]) : []);
   }
 
   /** What this push is the first to bring to the workspace, on a line or held in a project: checked, and for a team's
@@ -124,14 +140,14 @@ export abstract class Lines {
     if (!lines.length && !held.size) return [];
     await refuseTaken(tx, workspaceId, this.userId, [...lines, ...held.values()], lines);
     const [workspace] = rowsOf<{ team: boolean }>(await tx.execute(sql`select personal_of is null as team from workspaces where id = ${workspaceId}::uuid`));
-    return workspace!.team ? [...lines.map(({ id, to }) => `${id} ${to}`), ...[...held.values()].map(key)] : [];
+    return workspace!.team && !this.guest ? [...lines.map(({ id, to }) => `${id} ${to}`), ...[...held.values()].map(key)] : [];
   }
 
   protected marks(): Promise<Marks> { return Marks.read(this.tx, this.access.workspaceId, this.userId); }
   /** The versions these moves would put on a line that carry a guest's change. */
   protected async carried(marks: Marks): Promise<{ id: string; tree: string }[]> {
     const found: { id: string; tree: string }[] = [];
-    for (const { id, extensionId } of this.moves) for (const { tree } of this.lines.get(id)!) if (await marks.of({ id, extensionId, tree: tree! })) found.push({ id, tree: tree! });
+    for (const { id, extensionId } of this.moves) for (const { tree } of this.lines.get(id)!) if ((await marks.of({ id, extensionId, tree: tree! })).length) found.push({ id, tree: tree! });
     return found;
   }
 

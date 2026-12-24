@@ -2,6 +2,7 @@
 //! team. An invite needs the person's own yes, so nothing else can let
 //! anyone in.
 use super::{
+    ask_sheet::{self, Pick, Said, Words},
     form::Form,
     notices::verified,
     person::{At, agreed},
@@ -158,6 +159,37 @@ fn invite(
 }
 
 // ── A project ───────────────────────────────────────────────────────────────
+
+/// Share… on a project only this Mac has: which workspace it goes to.
+/// `workspaces`: those that can take it, the likeliest first.
+pub fn first(
+    project: &str,
+    workspaces: &[Workspace],
+    at: &At,
+    cx: &mut App,
+    go: impl FnOnce(Uuid, &mut App) + 'static,
+) {
+    let mut words = Words::new(
+        format!("Share “{project}”"),
+        "It goes to the cloud with its files, fonts and extensions, and its history from now on. Undo steps, notes and earlier versions stay on this Mac.",
+    );
+    words.options = (workspaces.iter())
+        .map(|w| Pick {
+            answer: w.id.clone(),
+            title: w.name.clone(),
+            note: match w.personal {
+                true => "Only you have it, until you invite someone.".into(),
+                false => format!("Everyone in {} can open it and work on it.", w.name),
+            },
+        })
+        .collect();
+    words.yes = Some(("Share", None));
+    ask_sheet::open(words, at, cx, move |said, cx| {
+        if let Said::Answer(workspace) = said {
+            go(workspace, cx);
+        }
+    });
+}
 
 /// Share… on a project in the cloud.
 pub fn open(project: &Uuid, at: At, cx: &mut App) {

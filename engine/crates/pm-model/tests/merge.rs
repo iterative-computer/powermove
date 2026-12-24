@@ -389,6 +389,101 @@ fn one_item_moved_to_two_places_is_a_conflict() {
 }
 
 #[test]
+fn an_item_at_one_position_beside_different_items_is_a_conflict_either_side_can_win() {
+    let (case, merged) = run(
+        |p| order(p, LAYERS, "x e a b c"),
+        |p| order(p, LAYERS, "a e b c"),
+    );
+    let [conflict] = merged.conflicts.as_slice() else {
+        panic!("{:?}", merged.conflicts)
+    };
+    assert_eq!(
+        (conflict.kind, conflict.path.clone()),
+        (ConflictKind::Moved, path("layers/e"))
+    );
+    assert_eq!(ids(&project(&merged), LAYERS), "x e a b c");
+    assert_eq!(ids(&case.all(Choice::Ours), LAYERS), "x e a b c");
+    assert_eq!(ids(&case.all(Choice::Theirs), LAYERS), "x a e b c");
+    assert_eq!(
+        [&conflict.base, &conflict.ours, &conflict.theirs],
+        [
+            &Some(Value::from("c")),
+            &Some(Value::Null),
+            &Some(Value::from("a"))
+        ]
+    );
+}
+
+/// Every order of four layers against every other, with one added or deleted
+/// on some: what was asked about stands as it does on the side that was taken.
+#[test]
+fn a_place_is_the_one_of_the_side_that_was_taken() {
+    let mut orders: Vec<Vec<&str>> = vec![Vec::new()];
+    for id in ["a", "b", "c", "e"] {
+        let longer = orders.iter().flat_map(|order| {
+            (0..=order.len()).map(move |i| {
+                let mut order = order.clone();
+                order.insert(i, id);
+                order
+            })
+        });
+        orders = longer.collect();
+    }
+    let vary = |order: &[&str], how: usize, new: &'static str| {
+        let mut order = order.to_vec();
+        match how {
+            0 => {}
+            1 => order.insert(0, new),
+            2 => order.insert(2, new),
+            how => order.retain(|id| *id != ["a", "c"][how - 3]),
+        }
+        order.join(" ")
+    };
+    let mut asked = 0;
+    let pairs = orders
+        .iter()
+        .flat_map(|o| orders.iter().map(move |t| (o, t)));
+    for (n, (o, t)) in pairs.enumerate() {
+        let (o, t) = (vary(o, n % 5, "x"), vary(t, n / 5 % 4, "y"));
+        // Changed, so whether `c` stays is a question where it was deleted.
+        let (case, merged) = run(
+            |p| order(p, LAYERS, &o),
+            |p| {
+                order(p, LAYERS, &t);
+                put(p, "comps/main/layers/c/name", r#""Changed""#);
+            },
+        );
+        let moved = merged
+            .conflicts
+            .iter()
+            .filter(|c| c.kind == ConflictKind::Moved);
+        let mut named: Vec<String> = Vec::new();
+        for conflict in moved {
+            asked += 1;
+            named.push(conflict.path[1].property_key().as_str().unwrap().to_owned());
+            let beside = [&conflict.ours, &conflict.theirs].into_iter().flatten();
+            named.extend(beside.filter_map(|v| v.as_str().map(str::to_owned)));
+        }
+        for (side, out) in [
+            (&o, case.all(Choice::Ours)),
+            (&t, case.all(Choice::Theirs)),
+            (&o, project(&merged)),
+        ] {
+            let out = ids(&out, LAYERS);
+            let both = |list: &str| -> Vec<String> {
+                let on = |list: &str, id: &str| list.split(' ').any(|i| i == id);
+                list.split(' ')
+                    .filter(|id| on(&out, id) && on(side, id) && named.iter().any(|n| n == id))
+                    .map(str::to_owned)
+                    .collect()
+            };
+            assert_eq!(both(&out), both(side), "{o} | {t} -> {out}");
+        }
+    }
+    assert!(asked > 100, "{asked} asked");
+}
+
+#[test]
 fn keyframes_merge_by_id_in_time_order() {
     let kf = format!("{A}/p/opacity/kf");
     let out = clean(

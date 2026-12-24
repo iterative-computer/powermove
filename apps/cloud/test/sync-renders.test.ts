@@ -41,7 +41,7 @@ async function scene(data: Parameters<typeof studio>[0]) {
 test('a render is asked for, said yes to by its person, and comes back as a file of the project', () => withData(async (data) => {
   const { s, v1, film, mine, theirs, ask, accept, act, read, at } = await scene(data), id = crypto.randomUUID();
   const asked = (await ask(s.guest, s.owner.id, { id })).body as RenderRequest;
-  expect(asked).toMatchObject({ id, commit: film.commit, comp: 'main', settings, state: 'asked', from: { id: s.guest.id }, to: { id: s.owner.id }, video: null, drive: [], extensions: [{ id: glow, tree: v1.tree, guest: null, blocked: false }] });
+  expect(asked).toMatchObject({ id, commit: film.commit, comp: 'main', settings, state: 'asked', from: { id: s.guest.id }, to: { id: s.owner.id }, video: null, drive: [], extensions: [{ id: glow, tree: v1.tree, guests: [], blocked: false }] });
   // The answer got lost: the same request, once.
   expect((await ask(s.guest, s.owner.id, { id })).body).toEqual(asked);
   expect(await notices(s.owner)).toEqual(['render_asked']);
@@ -112,9 +112,9 @@ test('a guest’s change is asked for as theirs, and stays so after a yes to it'
   const held = await commitOf({ a: '3', ...asset('mine', mine), ...asset('theirs', theirs), ...lock({ [glow]: { id: 'glow', tree: own.tree, held: { base: v1.commit } } }) }, [film.commit]);
   expect((await pushed(s.guest, s.film, film.commit, held, { also: own.objects })).status).toBe(200);
   const { body } = await ask(s.guest, s.owner.id, { commit: held.commit, extensions: [running(glow, 'glow', own.tree)] });
-  expect(body.extensions).toMatchObject([{ tree: own.tree, guest: { as: 'guest', user: { id: s.guest.id } } }]);
+  expect(body.extensions).toMatchObject([{ tree: own.tree, guests: [{ as: 'guest', user: { id: s.guest.id } }] }]);
   expect((await s.member.signed('accept_guest_change', { projectId: s.film, id: glow, tree: own.tree, guests: [s.guest.id] }, 'POST', `/v2/projects/${s.film}/accept`, { id: glow, tree: own.tree, guests: [s.guest.id] })).status).toBe(200);
-  expect((await accept(s.owner, body.id, [], [], held.commit)).body.extensions).toMatchObject([{ guest: { user: { id: s.guest.id } } }]);
+  expect((await accept(s.owner, body.id, [], [], held.commit)).body.extensions).toMatchObject([{ guests: [{ user: { id: s.guest.id } }] }]);
 }));
 
 test('a yes is to a request that still stands', () => withData(async (data) => {

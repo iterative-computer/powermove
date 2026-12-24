@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Author, registry::Judged};
+use crate::{Author, registry::Blocks};
 
 const GLOW: &str = "ext_00000000-0000-4000-8000-000000000001";
 
@@ -134,8 +134,8 @@ fn what_was_made_from_a_blocked_version_waits_until_it_is_cleared() {
     };
     let judge = |blocked: &[ObjectId], cleared: &[ObjectId]| {
         let names = |of: &[ObjectId]| of.iter().map(ToString::to_string).collect();
-        let judged = Judged { blocked: names(blocked), cleared: names(cleared) };
-        change(profile, |r| Ok(r.judge("studio", [(GLOW.into(), judged)].into())));
+        let blocks = Blocks { versions: names(blocked), cleared: names(cleared) };
+        change(profile, |r| Ok(r.note_blocked("studio", [(GLOW.into(), blocks)].into())));
     };
     keep("one");
     let bad = keep("bad");
@@ -168,8 +168,8 @@ fn a_version_the_cloud_has_is_as_the_cloud_judged_it() {
     write(&shelf, "bad");
     history.record(&key, &shelf, &Author::app(), "x").unwrap();
     let bad = tree(&shelf);
-    let judged = Judged { blocked: [bad.to_string()].into(), ..Judged::default() };
-    change(profile, |r| Ok(r.judge("studio", [(GLOW.into(), judged)].into())));
+    let blocks = Blocks { versions: [bad.to_string()].into(), ..Blocks::default() };
+    change(profile, |r| Ok(r.note_blocked("studio", [(GLOW.into(), blocks)].into())));
     write(&shelf, "theirs");
     history.record(&key, &shelf, &Author::app(), "x").unwrap();
     assert_eq!(runs(&shelf), Err(Refused::Blocked));

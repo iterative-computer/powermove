@@ -1,0 +1,206 @@
+//! What two people changed at once: by layer and property, with both values,
+//! kept as mine or theirs, or handed to the agent. What didn't clash is
+//! merged already.
+use super::{form::Form, person::At};
+use crate::dialogs::sheet_layout::native::Sheet;
+use gpui::App;
+use objc2::MainThreadMarker;
+use std::{collections::BTreeMap, rc::Rc};
+
+/// Which answer a clash's choice becomes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Key {
+    /// A value, layer, keyframe or order in the project, by its id.
+    Project(String),
+    /// A file of an extension's.
+    Extension(String),
+    Font(String),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Mine,
+    Theirs,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clash {
+    pub key: Key,
+    /// The layer and its composition, or the extension.
+    pub place: String,
+    pub what: String,
+    pub mine: String,
+    pub theirs: String,
+}
+pub type Choices = BTreeMap<Key, Side>;
+#[derive(Clone, Debug, PartialEq)]
+pub enum Settled {
+    Choices(Choices),
+    AskTheAgent,
+    /// Later: the pull waits, and the titlebar says so.
+    NotNow,
+}
+
+/// A value as a person reads it: `48`, `On`, `#FF8800`, `3 keyframes`.
+pub fn said(value: &serde_json::Value) -> String {
+    use serde_json::Value as V;
+    match value {
+        V::Null => "Deleted".into(),
+        V::Bool(on) => if *on { "On" } else { "Off" }.into(),
+        V::Number(n) => match n.as_f64() {
+            Some(n) => {
+                let n = (n * 100.).round() / 100.;
+                // Never `-0`.
+                format!("{}", if n == 0. { 0. } else { n })
+            }
+            None => n.to_string(),
+        },
+        V::String(s) if s.trim().is_empty() => "Empty".into(),
+        V::String(s) => one_line(s),
+        V::Array(items) if items.is_empty() => "Nothing".into(),
+        V::Array(items) if items.len() <= 4 && items.iter().all(V::is_number) => {
+            items.iter().map(said).collect::<Vec<_>>().join(", ")
+        }
+        V::Array(items) => counted(items.len(), "item"),
+        V::Object(of) => {
+            let keys = of.get("kf").and_then(V::as_array).map_or(0, Vec::len);
+            if of.get("expr").and_then(V::as_str).is_some_and(|e| !e.is_empty()) {
+                "An expression".into()
+            } else if keys > 0 {
+                counted(keys, "keyframe")
+            } else if let Some(v) = of.get("v") {
+                said(v)
+            } else if let Some(V::String(name)) = of.get("name") {
+                one_line(name)
+            } else {
+                "Changed".into()
+            }
+        }
+    }
+}
+fn counted(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+/// The start of a text, on one line.
+fn one_line(text: &str) -> String {
+    const LONGEST: usize = 60;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
+    }
+}
+
+const ALL: &str = "all";
+/// From this many on, one choice for all of them stands on top.
+const MANY: usize = 4;
+fn row(index: usize) -> String {
+    format!("clash:{index}")
+}
+fn sheet(clashes: &[Clash], who: &str, tokens: &pm_design::Tokens) -> Sheet {
+    let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
+    let c = &tokens.colors;
+    let title = counted(clashes.len(), "Conflict");
+    let mut sheet = Sheet::new(&title, tokens, true, mtm);
+    let both = match who {
+        "" => "You and someone else changed the same things.".to_owned(),
+        who => format!("You and {who} changed the same things."),
+    };
+    let text = format!("{both} Choose what to keep. Everything else is merged.");
+    sheet.line(&text, tokens.typography.body.into(), c.secondary);
+    const SIDES: [&str; 2] = ["Keep Mine", "Keep Theirs"];
+    if clashes.len() >= MANY {
+        sheet.choice(ALL, "All of Them", &SIDES);
+    }
+    sheet.scroll_from_here();
+    // "Chike’s", but never "Sam and Ada’s".
+    let theirs = match who {
+        who if who.is_empty() || who.contains(" and ") => "Theirs".to_owned(),
+        who => format!("{who}’s"),
+    };
+    let mut place = "";
+    for (index, clash) in clashes.iter().enumerate() {
+        if index == 0 || clash.place != place {
+            place = &clash.place;
+            sheet.heading(place);
+        }
+        sheet.choice(&row(index), &clash.what, &SIDES);
+        let note = format!("Mine: {}", clash.mine);
+        sheet.note(&note, &note, c.muted);
+        let note = format!("{theirs}: {}", clash.theirs);
+        sheet.note(&note, &note, c.muted);
+    }
+    sheet.button("agent", "Ask the Agent", true, false, false);
+    sheet.button("cancel", "Not Now", true, false, true);
+    sheet.button("apply", "Finish Pull", false, true, false);
+    sheet.footer(&["cancel", "apply"], Some("agent"));
+    sheet
+}
+/// Asks about `clashes`, which `who` made the other side of.
+pub fn open(
+    mut clashes: Vec<Clash>,
+    who: &str,
+    at: &At,
+    cx: &mut App,
+    settled: impl FnOnce(Settled, &mut App) + 'static,
+) {
+    // One layer's under one heading.
+    clashes.sort_by(|a, b| a.place.cmp(&b.place));
+    let mut settled = Some(settled);
+    let parts = (sheet(&clashes, who, &at.tokens), Default::default());
+    Form::present(parts, &at.window, None, &at.tokens, cx, move |form: &Rc<Form>, action, cx| {
+        let open = &form.open;
+        let answer = match action {
+            ALL => {
+                if let Some(side) = open.chosen(ALL) {
+                    (0..clashes.len()).for_each(|i| open.choose(&row(i), side));
+                    open.enable("apply", true);
+                }
+                return;
+            }
+            "agent" => Settled::AskTheAgent,
+            "cancel" => Settled::NotNow,
+            "apply" => {
+                let side = |index| match open.chosen(&row(index)) {
+                    Some(1) => Side::Theirs,
+                    _ => Side::Mine,
+                };
+                let keys = clashes.iter().map(|c| c.key.clone());
+                Settled::Choices(keys.enumerate().map(|(i, key)| (key, side(i))).collect())
+            }
+            _ => {
+                let every = (0..clashes.len()).all(|i| open.chosen(&row(i)).is_some());
+                return open.enable("apply", every);
+            }
+        };
+        form.close();
+        if let Some(settled) = settled.take() {
+            settled(answer, cx);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn a_value_reads_as_the_app_shows_it() {
+        for (value, text) in [
+            (json!(48.0), "48"),
+            (json!(-0.001), "0"),
+            (json!(960.717), "960.72"),
+            (json!({"v": 50, "kf": [], "expr": null}), "50"),
+            (json!({"v": 50, "kf": [{"t": 0}, {"t": 1}], "expr": null}), "2 keyframes"),
+            (json!({"v": 50, "kf": [], "expr": "time * 2"}), "An expression"),
+            (json!("#FF8800"), "#FF8800"),
+            (json!("Two\n lines"), "Two lines"),
+            (json!(""), "Empty"),
+            (json!([1920, 1080]), "1920, 1080"),
+            (json!(["a", "b"]), "2 items"),
+            (json!(true), "On"),
+            (json!(null), "Deleted"),
+        ] {
+            assert_eq!(said(&value), text, "{value}");
+        }
+        assert!(said(&json!("word ".repeat(40))).ends_with('…'));
+    }
+}

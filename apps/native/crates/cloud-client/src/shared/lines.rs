@@ -12,7 +12,7 @@ use crate::{
     transfer::{Transfer, fetch_objects},
     wire::{
         ExtensionCloudId, ExtensionId, Sha1, Uuid,
-        sync::{HeldExtension, LineMove, Refs, Stamp, judged},
+        sync::{HeldExtension, LineMove, Refs, Stamp, blocks},
     },
 };
 use pm_ext_history::{
@@ -43,10 +43,12 @@ pub(super) fn author(by: &Stamp) -> Author {
 impl Shared<'_> {
     /// Remembers what the workspace blocked and cleared, for whatever loads
     /// extensions.
-    pub(super) fn note_judged(&self, link: &Link, refs: &Refs) -> Result<()> {
-        let covered = refs.extensions.iter().map(|x| &x.id).chain(refs.held.iter().map(|x| &x.id));
-        let said = judged(covered, &refs.blocked, &refs.cleared);
-        if self.change_registry(|registry| Ok(registry.judge(link.workspace.as_str(), said)))? {
+    pub(super) fn note_blocked(&self, link: &Link, refs: &Refs) -> Result<()> {
+        let covers =
+            (refs.extensions.iter().map(|x| &x.id)).chain(refs.held.iter().map(|x| &x.id));
+        let blocked = blocks(covers, &refs.blocked, &refs.cleared);
+        let workspace = link.workspace.as_str();
+        if self.change_registry(|registry| Ok(registry.note_blocked(workspace, blocked)))? {
             // A version blocked just now stops, one let go of starts.
             self.mac.extensions_changed();
         }

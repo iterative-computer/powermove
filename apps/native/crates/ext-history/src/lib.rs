@@ -37,6 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod diff;
 mod lines;
 mod merge;
 pub mod origin;

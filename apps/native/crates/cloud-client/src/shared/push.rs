@@ -514,8 +514,7 @@ impl Shared<'_> {
                 Some(Newcomer { extension, loaded, elsewhere: false })
             })
             .collect();
-        // What a guest brings is held under the id it has.
-        if new.is_empty() || refs.role.is_guest() {
+        if new.is_empty() {
             return Ok(new);
         }
         let (own, registry) = (self.is_own(link)?, self.registry()?);
@@ -542,8 +541,8 @@ impl Shared<'_> {
     }
     /// Extensions this library hasn't: each goes there as a copy of its own,
     /// for its members to read from then on, so in a team that waits for a
-    /// yes. In the person's own workspace, one of a team's stays the
-    /// project's alone. True when anything did.
+    /// yes. One a guest brings stays the project's alone, as one of a team's
+    /// does in the person's own workspace. True when anything did.
     fn joins(&self, link: &Link, refs: &Refs, uses: &Uses, push: Push<'_>) -> Step<bool> {
         if uses.joining.is_empty() {
             self.use_instead(link, &[])?;
@@ -560,8 +559,8 @@ impl Shared<'_> {
             })
         };
         new.retain(|new| !new.elsewhere || !there(new.loaded));
-        let own = self.is_own(link)?;
-        if !own && !new.is_empty() {
+        let held = refs.role.is_guest() || self.is_own(link)?;
+        if !held && !new.is_empty() {
             let all = new.iter().map(|new| new.extension.clone()).collect();
             push.answers.reply(self.joining(link, all)?)?;
         }
@@ -569,10 +568,9 @@ impl Shared<'_> {
         for Newcomer { extension, loaded, .. } in new.into_iter().filter(|new| new.elsewhere) {
             // Under an id of its own it would pass for another version.
             if registry.is_blocked(&loaded.folder) {
-                let why = format!("“{}” is a version its owner blocked. Update it first.", loaded.id);
-                return Err(Error::Here(why).into());
+                return Err(blocked(&loaded.id).into());
             }
-            instead.push(if own || registry.copy(self.id(), &loaded.cloud_id).is_some() {
+            instead.push(if held || registry.copy(self.id(), &loaded.cloud_id).is_some() {
                 self.hold_here(loaded)?
             } else {
                 let together = push.answers.together.contains(&extension.id);
@@ -720,6 +718,15 @@ impl Shared<'_> {
                     let first = extensions.first().ok_or(Error::Unexpected)?;
                     return Err(self.guest_change(link, refs, first)?.into());
                 }
+                Some(SyncRefusal::BadExtension { extensions }) => {
+                    let registry = self.registry()?;
+                    let theirs = uses.loaded.iter().find(|loaded| {
+                        extensions.iter().any(|id| id.as_str() == loaded.cloud_id)
+                            && registry.is_blocked(&loaded.folder)
+                    });
+                    let why = theirs.map(|loaded| blocked(&loaded.id));
+                    return Err(why.unwrap_or(Error::Refused(refused)).into());
+                }
                 // Everything else about it is right by now.
                 Some(SyncRefusal::PersonRequired { extensions }) => {
                     let new = extensions.iter().map(|new| going.new_to_team(new));
@@ -858,7 +865,7 @@ impl Shared<'_> {
         drop(held);
         self.history.pending_media().release_sent()?;
         self.note_uses(uses)?;
-        self.note_judged(link, refs)?;
+        self.note_blocked(link, refs)?;
         Ok(())
     }
     /// A shared project loads what it uses by what it is, not by name.
@@ -891,11 +898,17 @@ impl Shared<'_> {
                 id: id.ok_or(Error::Unexpected)?,
                 tree: change.tree,
             },
-            by: held.and_then(|held| held.guest.clone()),
+            by: held.map(|held| held.guests.clone()).unwrap_or_default(),
             guests: readers,
         }
         .ask())
     }
+}
+/// Why extension `id` isn't pushed.
+fn blocked(id: &str) -> Error {
+    Error::Here(format!(
+        "An owner blocked “{id}”, or the version yours was made from. It can be pushed once an owner lets it run."
+    ))
 }
 /// What the team in `workspace` calls the person's own extension `own`, where
 /// the two are kept together.

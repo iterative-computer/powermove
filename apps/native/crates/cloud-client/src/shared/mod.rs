@@ -257,7 +257,7 @@ impl<'a> Shared<'a> {
                 Ok(())
             })?;
         }
-        self.note_judged(link, &refs)?;
+        self.note_blocked(link, &refs)?;
         Ok(refs)
     }
     fn lock_of(&self, version: Option<ObjectId>) -> Result<Lock> {

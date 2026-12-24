@@ -1,6 +1,6 @@
 use super::*;
 use crate::host::{ExtensionHost, HostConfig};
-use pm_ext_history::{History, registry::{Judged, tree_of}};
+use pm_ext_history::{History, registry::{Blocks, tree_of}};
 use pm_kernel::{KernelActor, KernelConfig, OpenSource};
 use std::{
     fs,
@@ -281,8 +281,8 @@ fn a_blocked_version_never_runs_wherever_it_is() {
     let tree = tree_of(&pm_ext_history::read_folder(&app.library("glow")).unwrap()).unwrap();
     app.change(|r| {
         r.set_own_workspace("mine");
-        let judged = Judged { blocked: [tree.to_string()].into(), ..Judged::default() };
-        Ok(r.judge("mine", [(cloud_id, judged)].into()))
+        let blocked = Blocks { versions: [tree.to_string()].into(), ..Blocks::default() };
+        Ok(r.note_blocked("mine", [(cloud_id, blocked)].into()))
     });
     until("it stops", || draws(&host).is_none());
     let health = record(&host, "glow")["health"].clone();

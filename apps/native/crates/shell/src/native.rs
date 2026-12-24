@@ -3424,8 +3424,9 @@ define_class!(
 /// trail. Home is the strip's first cell, not an item of its own. A space
 /// keeps the pill its own capsule (side by side, the system joins two
 /// items' glass into one); while the pill is hidden the flexible space
-/// before it takes that room, so nothing else moves.
-const TOOLBAR_ORDER: [&str; 13] = [
+/// before it takes that room, so nothing else moves. The space after push and
+/// pull goes with them ([`sync_gap`]).
+const TOOLBAR_ORDER: [&str; 14] = [
     "title",
     FLEXIBLE,
     "tools",
@@ -3434,6 +3435,7 @@ const TOOLBAR_ORDER: [&str; 13] = [
     "tasks",
     SPACE,
     "sync",
+    SPACE,
     "agent",
     "export",
     SPACE,
@@ -6973,7 +6975,9 @@ impl Host {
             task_title.as_deref().unwrap_or(&base.label).to_string()
         })
         .map(|caption| NSString::from_str(&caption));
-        item.setLabel(title.as_deref().unwrap_or(&base.label));
+        // Push and pull are read out as they stand.
+        let stands = sync.and(task_title.as_deref());
+        item.setLabel(title.as_deref().or(stands).unwrap_or(&base.label));
         item.setTitle(
             title.as_deref().or(task_title.as_deref()).unwrap_or(&base.title)
         );
@@ -7125,6 +7129,9 @@ impl Host {
                 .hidden
         };
         hide_toolbar_item(&item, hidden || style_hidden || toolbar_hidden(&mods, &target));
+        if target == "sync" {
+            sync_gap(&self._toolbar);
+        }
     }
 
     fn order_extension_toolbar(&self) {
@@ -7198,6 +7205,18 @@ fn hide_toolbar_item(item: &NSToolbarItem, hidden: bool) {
         view.setHidden(hidden);
     }
 }
+/// The space after push and pull shows only with them, so the task pill never
+/// stands two spaces from Export.
+fn sync_gap(toolbar: &NSToolbar) {
+    let items = toolbar.items().to_vec();
+    let Some(at) = items.iter().position(|item| item.itemIdentifier().to_string() == "sync") else {
+        return;
+    };
+    let space = unsafe { NSToolbarSpaceItemIdentifier };
+    if let Some(gap) = items.get(at + 1).filter(|item| &*item.itemIdentifier() == space) {
+        gap.setHidden(items[at].isHidden());
+    }
+}
 fn reconcile_toolbar_order(toolbar: &NSToolbar, order: Vec<String>) {
     let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string();
     let space = unsafe { NSToolbarSpaceItemIdentifier }.to_string();
@@ -7240,6 +7259,7 @@ fn reconcile_toolbar_order(toolbar: &NSToolbar, order: Vec<String>) {
         let last = toolbar.items().len() - 1;
         toolbar.removeItemAtIndex(last as isize);
     }
+    sync_gap(toolbar);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -10712,6 +10732,7 @@ impl Host {
                 hide_toolbar_item(&item, hidden);
             }
         }
+        sync_gap(&self._toolbar);
         self.sync_panel_library();
         self.sync_agent_button();
     }

@@ -1,13 +1,13 @@
 //! Who is ahead, for the title bar: asked when the window gets the focus and
 //! now and then. It fetches nothing and changes nothing but the list of
 //! blocked versions.
-use super::{Link, Shared, lock::Lock};
+use super::{Link, Shared, ask::Extension, lock::Lock};
 use crate::{
     Result,
     wire::{
         ExtensionCloudId, ExtensionId, Sha1,
         people::Role,
-        sync::Stamp,
+        sync::Guests,
     },
 };
 use pm_ext_history::ObjectId;
@@ -24,10 +24,11 @@ pub struct State {
     /// Newer versions exist that a member has to let guests read first.
     pub waiting: bool,
     /// Extensions held in this project that carry a guest's change no member
-    /// has added or undone.
-    pub guests_changes: Vec<(ExtensionCloudId, ExtensionId, Sha1, Option<Stamp>)>,
-    /// Extensions here whose version an owner blocked: they aren't loaded.
-    pub blocked: Vec<ExtensionId>,
+    /// has added or undone, and whose.
+    pub guests_changes: Vec<(ExtensionCloudId, ExtensionId, Sha1, Guests)>,
+    /// Extensions here whose version an owner blocked, or that was made from
+    /// such a one: they aren't loaded until an owner clears that version.
+    pub blocked: Vec<Extension>,
 }
 /// What a pull would bring.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -96,13 +97,13 @@ impl Shared<'_> {
             behind,
             waiting: refs.project.as_ref().is_some_and(|project| project.waiting),
             guests_changes: (refs.held.iter())
-                .filter(|held| held.guest.is_some())
-                .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guest.clone()))
+                .filter(|held| !held.guests.accepted())
+                .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guests.clone()))
                 .collect(),
             blocked: self.blocked(&link, &lock)?,
         }))
     }
-    fn blocked(&self, link: &Link, lock: &Lock) -> Result<Vec<ExtensionId>> {
+    fn blocked(&self, link: &Link, lock: &Lock) -> Result<Vec<Extension>> {
         let registry = self.registry()?;
         let mut out = vec![];
         for (id, entry) in &lock.entries {
@@ -111,7 +112,8 @@ impl Shared<'_> {
                 None => self.library(Some(&link.workspace), id, &entry.id)?,
             };
             if registry.is_blocked(&at.folder) {
-                out.push(entry.id.clone());
+                let (cloud_id, id) = (id.clone(), entry.id.clone());
+                out.push(Extension { cloud_id, id, tree: Sha1(at.tree) });
             }
         }
         Ok(out)

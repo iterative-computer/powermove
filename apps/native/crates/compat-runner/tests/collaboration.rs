@@ -678,6 +678,58 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     assert!(!p.one.confined("glow"));
 }
 
+/// What a guest brings from their own Library is the project's copy of it,
+/// whatever else they do with theirs.
+#[test]
+fn an_extension_a_guest_brings_is_the_projects_and_waits_for_a_member() {
+    let p = pair("brought", &[layer("a", None)], |_| {});
+    p.ada.extension("rig", &[("index.js", "// Ada's")]);
+    p.two.edit(|project| layers(project)[0] = layer("a", Some("rig.look")));
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.extension("rig", "index.js"), "// Ada's");
+    assert!(p.one.confined("rig") && !p.two.confined("rig"));
+    let held = p.sam.cloud().refs(&p.one.link()).unwrap().held;
+    let registry = Registry::read(&p.ada.profile()).unwrap();
+    let own = registry.find(&p.ada.profile().join("extensions/rig")).unwrap().cloud_id;
+    assert!(matches!(&held[..], [rig] if rig.guests.named().len() == 1 && rig.id.as_str() != own), "{held:?}");
+    // Changed there, it goes on from the project's.
+    p.two.change_extension("rig", "index.js", "// Ada's, better");
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.extension("rig", "index.js"), "// Ada's, better");
+    assert!(p.one.confined("rig"));
+    assert_eq!(fs::read_to_string(p.ada.profile().join("extensions/rig/index.js")).unwrap(), "// Ada's");
+}
+
+/// Kit's version has Ada's change in it: Kit's own Macs trust Kit, not Ada.
+#[test]
+fn a_version_with_another_guests_change_in_it_is_confined_on_its_authors_macs_too() {
+    let p = pair("both", &[layer("a", Some("glow.look"))], |mac| {
+        mac.extension("glow", &[("index.js", "// one\n\n\n\n// two\n")]);
+    });
+    let who = p.world.person("Kit", None);
+    let kit = MacAt::new(&p.world, &who);
+    p.one.share_with(&p.sam, &kit);
+    p.two.change_extension("glow", "index.js", "// one, Ada's\n\n\n\n// two\n");
+    p.two.push();
+    let three = kit.join("both");
+    assert!(three.confined("glow"));
+    three.change_extension("glow", "index.js", "// one, Ada's\n\n\n\n// two, Kit's\n");
+    three.push();
+    assert!(three.confined("glow"));
+
+    let refs = kit.cloud().refs(&three.link()).unwrap();
+    let mut names: Vec<_> = refs.held[0].guests.named().iter()
+        .map(|by| by.user.as_ref().unwrap().name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Ada", "Kit"]);
+    let desk = MacAt::new(&p.world, &who).join("both");
+    assert_eq!(desk.extension("glow", "index.js"), "// one, Ada's\n\n\n\n// two, Kit's\n");
+    assert!(desk.confined("glow"));
+}
+
 #[test]
 fn what_an_extension_needs_comes_with_it_and_nothing_else_can_be_reached() {
     let needs = json!({
@@ -941,7 +993,7 @@ fn a_render_asked_for_is_drawn_from_what_was_asked() {
     let profile = p.sam.profile();
     let renderer = Renderer { cloud: &cloud, profile: &profile, transfer: &transfer, project: &project };
     let shown = renderer.read(&id(1)).unwrap();
-    assert!(matches!(&shown.request.extensions[..], [Running::Version { guest: Some(_), .. }]), "{shown:?}");
+    assert!(matches!(&shown.request.extensions[..], [Running::Version { guests, .. }] if !guests.named().is_empty()), "{shown:?}");
     let folder = p.sam.0.path().join("render");
     assert!(renderer.set_out(&shown.request, &folder).is_err(), "nobody said yes");
     let accepted = renderer.accept(&p.sam.person(&cloud), &shown).unwrap();

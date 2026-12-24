@@ -22,15 +22,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod ask_sheet;
+mod asking;
+pub mod conflict_sheet;
+pub mod extensions;
 #[cfg(debug_assertions)]
 pub mod fake;
+#[cfg(debug_assertions)]
+pub mod fake_project;
 mod form;
+mod held;
+mod history;
+pub mod history_sheet;
 pub mod invite_sheet;
 pub mod notices;
 pub mod person;
 pub mod report_sheet;
 pub mod settings;
 pub mod share_sheet;
+pub mod sync;
 pub mod team_sheet;
 
 /// In the profile.
@@ -369,6 +379,13 @@ pub fn review(sheet: &str, cx: &mut App) {
         return;
     };
     let at = editor.read(cx).at();
+    if let Some(state) = sheet.strip_prefix("project/") {
+        fake_project::show(state);
+        return editor.update(cx, |v, cx| {
+            v.sync = Default::default();
+            crate::sharing::look_afresh(v, cx)
+        });
+    }
     match sheet {
         "team" => team_sheet::open(&at.window, &at.tokens, cx, |_, _| {}),
         "invite" => {

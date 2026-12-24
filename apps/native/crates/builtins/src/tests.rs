@@ -6029,6 +6029,15 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
     };
     assert_eq!(history("com.example.glow")[0]["summary"], "Edited on this Mac");
     assert_eq!(history("builtin.panel"), Value::Null);
+    // A team's extension says whose it is, and can't be deleted: that goes
+    // by name, and would take the person's own.
+    std::sync::Arc::make_mut(&mut backend.native.facts)["workspaces"] =
+        json!({"rows": [], "from": {"com.example.glow": "Studio"}});
+    backend.sync().unwrap();
+    let publication = backend.settings_snapshot().unwrap();
+    let extensions = publication["extensions"].as_array().unwrap();
+    let glow = extensions.iter().find(|e| e["id"] == "com.example.glow").unwrap();
+    assert_eq!((&glow["source"], &glow["canArchive"]), (&json!("From Studio"), &json!(false)));
 }
 
 /// The Color panel, mounted as the app mounts it: it lists the layer's grade
@@ -9429,7 +9438,7 @@ fn toolbar_source_declares_native_defaults_and_a_replacement_can_reorder_remove_
     let (rev, list) = panels.toolbar_declaration_since(u64::MAX).unwrap();
     let defaults = list[0]["items"].as_array().unwrap();
     assert_eq!(defaults.iter().map(|i| i["kind"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["builtin:title", "flexibleSpace", "builtin:tools", "builtin:add", "flexibleSpace", "builtin:tasks", "space", "builtin:sync", "builtin:agent", "builtin:export", "space", "builtin:panelLibrary", "builtin:settings"]);
+        ["builtin:title", "flexibleSpace", "builtin:tools", "builtin:add", "flexibleSpace", "builtin:tasks", "space", "builtin:sync", "space", "builtin:agent", "builtin:export", "space", "builtin:panelLibrary", "builtin:settings"]);
     let graph = graph_of(r#"
         export async function mount(env) {
             env.native("toolbar.declare", [
