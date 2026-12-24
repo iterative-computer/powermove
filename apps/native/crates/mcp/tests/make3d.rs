@@ -57,6 +57,29 @@ fn a_model_is_made_with_a_camera_and_light_and_edited_in_place() {
 }
 
 #[test]
+fn a_model_is_made_and_edited_in_a_composition_that_is_not_open() {
+    let (_dir, mut s) = session();
+    let got = run(&mut s, r##"
+        const other = await pm.compositions.add({ name: "Other", duration: 4 });
+        const names = async (p) => (await p.layers.list()).map((l) => l.name);
+        const before = await names(pm);
+        const there = await pm.compositions.with(other, async (p) => {
+            const made = await p.make3d("Pet", "sphere(1)");
+            const again = await p.make3d("Pet", [["sphere(1)", "box(1,1,1)"]], { cam: [40, 20] });
+            const word = await p.text.add("Hi", { name: "Word", start: 0, duration: 2 });
+            await p.scene3d.extrude(word, { lights: false });
+            return { same: made.id === again.id, code: await p.read3d("Pet"), names: await names(p) };
+        });
+        return { there, untouched: JSON.stringify(before) === JSON.stringify(await names(pm)) };
+    "##);
+    assert_eq!(got["untouched"], true, "the open composition stays as it was: {got}");
+    assert_eq!(got["there"]["same"], true, "{got}");
+    assert_eq!(got["there"]["code"].as_str().unwrap().trim(), "box(1,1,1)", "{got}");
+    let names = got["there"]["names"].to_string();
+    assert!(names.contains("Pet") && names.contains("Camera"), "{got}");
+}
+
+#[test]
 fn a_layer_made_another_way_takes_a_new_shape_in_its_place() {
     let (_dir, mut s) = session();
     run(&mut s, r##"await pm.scene3d.edit({ operation: "add_object", id: "ball", name: "Ball", object: { source: { primitive: "sphere" }, p: { x: 2 } } })"##);
