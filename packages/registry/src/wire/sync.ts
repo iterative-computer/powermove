@@ -163,10 +163,11 @@ export const Sync = {
    * original, or that names one the project didn't know without a stored, smaller proxy. The original goes in `driveMedia`;
    * `noProxy` says the person was told this one gets none and stays where it is.
    *
-   * A line that starts in a team's library (`from` null) shows its source to the team: the push then needs
-   * `share_extension` for all that start with it. Without one it is checked first and refused (`person_required`) only if
-   * it would go through, so ask the person then and send it again. Each library's copy has an id of its own: `bad_extension`
-   * for one that another library of the caller's has. A line of the caller's own Library needs the Mac's signature while Library sync is on (library.ts).
+   * An extension a member is the first to bring to a team's workspace, on a line (`from` null) or held in the project, shows
+   * its source to the team: the push then needs `share_extension` for all of them. Without one it is checked first and
+   * refused (`person_required`) only if it would go through, with the `extensions` to name in the subject, so ask the person
+   * then and send it again. Each library's copy has an id of its own: `bad_extension` for one that another library of the
+   * caller's has. A line of the caller's own Library needs the Mac's signature while Library sync is on (library.ts).
    */
   Push: {
     Req: Req(Project, z.object({
@@ -223,9 +224,25 @@ export const Sync = {
 } as const;
 
 /** What a workspace holds, under `/v2/workspaces/:workspaceId`. */
+/** Storage past the plan, on Aero: paid ahead for 30 days by the cardholder's card, within the limit they set. Bytes, and cents
+    before tax. */
+export const ExtraStorage = z.object({
+  limit: Size, /** What the limit costs a month when it is full. */ limitCents: Size, /** The most it can be set to now; more is for support. */ most: Size,
+  stored: Size, storedCents: Size, balanceCents: Size, /** How long the balance lasts for what is stored now. */ paidUntil: IsoDate.nullable(),
+  /** Null: not sold here. */ centsPerGb: z.number().nullable(), disputed: z.boolean(),
+  /** One that didn't go through: the bank wants its person's confirmation, or the card was declined. `url`, the cardholder's
+      only, is where to make it. */
+  payment: z.object({ trouble: z.enum(['bank', 'card']), cents: Size, url: z.string().nullable() }).nullable(),
+});
+export type ExtraStorage = z.infer<typeof ExtraStorage>;
+export const BillingStorage = {
+  /** POST /v2/billing/storage, the cardholder's, on Aero. Raising it needs `raise_storage_limit`. `limit_too_high` says the
+      `most`; also `plan_required`, `not_cardholder`, `payment_disputed`. */
+  Limit: { Req: Req(Empty, z.object({ limitBytes: Size })), Res: ExtraStorage },
+} as const;
 export const Storage = {
   /** GET /storage. Every byte stored, once: old versions, unfinished uploads and what is held for deletion included. */
-  Get: { Req: Req(Workspace), Res: z.object({ used: Size, limit: Size, held: Size, uploading: Size }) },
+  Get: { Req: Req(Workspace), Res: z.object({ used: Size, limit: Size, held: Size, uploading: Size, /** An owner's to see. */ extra: ExtraStorage.nullable() }) },
   /** GET /storage/old. An owner's list of files only old versions use, and finished videos, biggest first. */
   Old: { Req: Req(Workspace), Res: z.object({ media: z.array(z.object({ sha256: Sha256, size: Size, kind: MediaKind, projects: z.array(z.object({ id: Uuid, name: z.string() })) })) }) },
   /** POST /storage/remove. Takes such files out of the cloud: old versions show them missing at once. They are held for
@@ -261,8 +278,9 @@ export const SyncError = z.discriminatedUnion('code', [
   /** 422. A lock names an extension the library has no line for, a line commit isn't one (`LINE_IDENTITY`), or a line would
       start under an id that isn't this library's own. */
   z.object({ code: z.literal('bad_extension'), extensions: z.array(ExtensionCloudId) }),
-  /** 402 (`plan_required`: the workspace's plan includes no storage) or 413 (`storage_full`, `guest_storage_full`). */
-  z.object({ code: z.enum(['plan_required', 'storage_full', 'guest_storage_full']), used: Size, limit: Size, needed: Size }),
+  /** 402 (`plan_required`: the workspace's plan includes no storage; `payment_needed`: the card didn't pay for it past the
+      plan, or a payment is disputed) or 413 (`storage_full`, `guest_storage_full`). */
+  z.object({ code: z.enum(['plan_required', 'payment_needed', 'storage_full', 'guest_storage_full']), used: Size, limit: Size, needed: Size }),
   /** 409. Some parts of the upload haven't arrived. */
   z.object({ code: z.literal('parts_missing'), parts: z.array(z.number().int().positive()) }),
   z.object({ code: z.literal('in_use'), media: z.array(Sha256) }),

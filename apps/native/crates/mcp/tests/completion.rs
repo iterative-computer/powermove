@@ -1,4 +1,6 @@
 //! Synthetic fixtures only: no provider, window or user's profile.
+mod writer;
+
 use pm_mcp::{Automation, McpSession};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -233,6 +235,19 @@ impl pm_mcp::extensions::ExtensionHost for Extensions {
         Ok(())
     }
     fn reload(&self, _: &[String]) {}
+    fn versions(&self) -> pm_ext_history::History {
+        pm_ext_history::History::new(&self.0)
+    }
+    fn hold(&self) -> pm_mcp::Result<pm_ext_history::Lock> {
+        writer::hold(&self.0)
+    }
+    fn replace(
+        &self,
+        held: &pm_ext_history::Lock,
+        change: pm_mcp::extensions::Change<'_>,
+    ) -> pm_mcp::Result<()> {
+        writer::replace(&self.0, held, change)
+    }
     fn api_pack(&self) -> Vec<(String, String)> {
         vec![]
     }
@@ -576,6 +591,19 @@ impl pm_mcp::extensions::ExtensionHost for RenewalFailure {
     fn reload(&self, _: &[String]) {
         self.failed
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn versions(&self) -> pm_ext_history::History {
+        pm_ext_history::History::new(&self.inner.0)
+    }
+    fn hold(&self) -> pm_mcp::Result<pm_ext_history::Lock> {
+        writer::hold(&self.inner.0)
+    }
+    fn replace(
+        &self,
+        held: &pm_ext_history::Lock,
+        change: pm_mcp::extensions::Change<'_>,
+    ) -> pm_mcp::Result<()> {
+        writer::replace(&self.inner.0, held, change)
     }
     fn api_pack(&self) -> Vec<(String, String)> {
         vec![]

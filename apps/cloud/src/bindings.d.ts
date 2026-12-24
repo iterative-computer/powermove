@@ -27,6 +27,7 @@ interface CloudflareBindings {
   STRIPE_PRICE_AERO?: string;
   /** The extra usage pack's exact price id (src/billing/packs.ts); without one, extra usage isn't sold. */
   STRIPE_PRICE_EXTRA_USAGE?: string;
+  STRIPE_PRICE_STORAGE?: string;
   /** Development only: the local fake Stripe (loopback hosts only). */
   STRIPE_API_BASE?: string;
   /* Aero inference. Secrets: OPENAI_API_KEY, ANTHROPIC_API_KEY. Base URLs point at the local simulator. */

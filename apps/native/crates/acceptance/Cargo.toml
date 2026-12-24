@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 pm-compat-runner = { path = "../compat-runner" }
+pm-ext-history = { path = "../ext-history" }
 pm-kernel = { path = "../kernel" }
 pm-mcp = { path = "../mcp" }
 pm-model = { path = "../../../../engine/crates/pm-model" }

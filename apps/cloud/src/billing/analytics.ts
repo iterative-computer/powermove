@@ -1,14 +1,14 @@
 /* Aero and billing analytics for the admin panel, from the ledger tables. Money is the ledger's: a request's cost is
    its spend (exact when the provider reported usage, the whole hold when it was estimated), or its whole hold
    while it is unsettled past its expiry; live holds are not spend yet. */
-import { and, desc, eq, gte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, sql, type SQL } from 'drizzle-orm';
 import type { AeroOverview } from '@powermove/registry/wire';
 import type { Db } from '../db/client';
 import { user } from '../db/auth-schema';
 import { aeroBlocks, billingReversals, creditLedger, subscriptions } from '../db/schema';
 import { creditUnit } from '../aero/pricing';
 import { displayCredits, isAi, periodBalance, spendingPeriod } from './ledger';
-import { planById } from './plans';
+import { PLANS, type PlanId } from './plans';
 
 const DAY = 86_400_000;
 const usd = (nano: number) => nano / 1e9;
@@ -63,6 +63,7 @@ export async function aeroOverview(db: Db, env: CloudflareBindings, now = new Da
     new30: sql<number>`(count(*) filter (where ${subscriptions.createdAt} >= ${since.toISOString()}::timestamptz and ${subscriptions.status} not in ('incomplete', 'incomplete_expired')))::int`,
     cancelling: sql<number>`(count(*) filter (where ${subscriptions.status} in ('active', 'trialing') and ${subscriptions.cancelAtPeriodEnd}))::int`,
     pastDue: sql<number>`(count(*) filter (where ${subscriptions.status} in ('past_due', 'unpaid')))::int`,
+    ...Object.fromEntries(PLANS.map(({ id }) => [id, sql<number>`(count(*) filter (where ${subscriptions.status} in ('active', 'trialing') and ${subscriptions.plan} = ${id}))::int`])) as Record<PlanId, SQL<number>>,
   }).from(subscriptions);
 
   const top = await db.select({ id: creditLedger.userId, workspaceId: creditLedger.workspaceId, email: user.email, nano: usageColumns.nano, calls: usageColumns.calls }).from(creditLedger)
@@ -92,7 +93,7 @@ export async function aeroOverview(db: Db, env: CloudflareBindings, now = new Da
     today: usage(todayRow as UsageRow, unit), last30: usage(last30Row as UsageRow, unit),
     models: models.map(row => ({ model: row.model ?? 'unknown', ...usage(row as UsageRow, unit) })),
     daily,
-    subscriptions: { active: subs?.active ?? 0, mrrCents: (subs?.active ?? 0) * planById('aerolite').priceCents, new30: subs?.new30 ?? 0, cancelling: subs?.cancelling ?? 0, pastDue: subs?.pastDue ?? 0 },
+    subscriptions: { active: subs?.active ?? 0, mrrCents: PLANS.reduce((sum, { id, priceCents }) => sum + (subs?.[id] ?? 0) * priceCents, 0), new30: subs?.new30 ?? 0, cancelling: subs?.cancelling ?? 0, pastDue: subs?.pastDue ?? 0 },
     topAccounts,
     estimated: estimated.map(row => ({ user: who(row), model: row.model, costUsd: usd(Number(row.nano)), source: row.source, createdAt: row.createdAt.toISOString() })),
     blocked: blocked.map(row => ({ user: { id: row.id, email: row.email }, reason: row.reason, createdAt: row.createdAt.toISOString() })),

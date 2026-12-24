@@ -194,3 +194,21 @@ test('only so many requests of one person’s are open at once', () => withData(
   await act(s.member, ids[0]!, 'cancel');
   expect((await ask(s.member, s.owner.id)).status).toBe(200);
 }));
+
+test('a finished request tells a guest of no extension, and no version, they weren’t given', () => withData(async (data) => {
+  const { s, at, v1, film, ask, accept, act } = await scene(data), secret = await lineOf(source('rig', 'private')), v2 = await lineOf(source('glow', 'two', ['rig']), [v1.commit]), video = bytesOf('video');
+  const next = await commitOf({ a: '3', ...lock({ [glow]: { id: 'glow', tree: v2.tree }, [rig]: { id: 'rig', tree: secret.tree } }) }, [film.commit]);
+  expect((await pushed(s.member, s.film, film.commit, next, { also: [...secret.objects, ...v2.objects], extensions: [line(rig, 'rig', null, secret.commit), line(glow, 'glow', v1.commit, v2.commit)], withhold: true })).status).toBe(200);
+  await s.owner.ask('POST', `/v2/projects/${s.film}/media`, await mediaForm([video]));
+  // One with the version they are on, and one with what still waits for a yes.
+  for (const glowing of [v1.tree, v2.tree]) {
+    const id = crypto.randomUUID();
+    expect((await ask(s.member, s.owner.id, { id, extensions: [running(glow, 'glow', glowing), running(rig, 'rig', secret.tree)] })).status).toBeLessThan(300);
+    expect((await accept(s.owner, id)).status).toBe(200);
+    expect((await act(s.owner, id, 'finish', { sha256: await sha256Hex(video) })).status).toBe(200);
+  }
+  const seen = async (who: Who) => (await who.ask('GET', at)).body.items.map((one: RenderRequest) => one.extensions.map((each) => 'tree' in each && each.tree)).sort((a: string[], b: string[]) => a.length - b.length);
+  expect(await seen(s.guest)).toEqual([[], [v1.tree]]);
+  expect((await seen(s.member)).flat().sort()).toEqual([v1.tree, v2.tree, secret.tree, secret.tree].sort());
+  for (const tree of [v2.tree, secret.tree]) expect((await s.guest.request('POST', `/v2/projects/${s.film}/objects/fetch`, { objects: [tree] })).status).not.toBe(200);
+}));

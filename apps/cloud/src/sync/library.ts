@@ -124,7 +124,7 @@ export async function pushLibrary(data: Data, caller: Caller, asked: Body<'Push'
 }
 /** Whether all of it is there already: the answer to this push got lost. */
 async function landed(tx: Db, { workspaceId }: Place, { extensions, removed, store }: Body<'Push'>): Promise<boolean> {
-  const [there] = rowsOf<{ all: boolean }>(await tx.execute(sql`select not exists (select 1 from jsonb_to_recordset(${JSON.stringify(extensions)}::jsonb) as r(id text, "to" text) where not exists (select 1 from extension_commits x where x.workspace_id = ${workspaceId}::uuid and x.id = r.id and x.sha = r."to" and x.retired_at is null))
+  const [there] = rowsOf<{ all: boolean }>(await tx.execute(sql`select not exists (select 1 from jsonb_to_recordset(${JSON.stringify(extensions)}::jsonb) as r(id text, "to" text) where not exists (select 1 from extension_commits x join workspace_extensions e on e.workspace_id = x.workspace_id and e.id = x.id and e.removed_at is null where x.workspace_id = ${workspaceId}::uuid and x.id = r.id and x.sha = r."to" and x.retired_at is null))
     and not exists (select 1 from jsonb_to_recordset(${JSON.stringify(removed)}::jsonb) as r(id text, "from" text) where not exists (select 1 from workspace_extensions e where e.workspace_id = ${workspaceId}::uuid and e.id = r.id and e.commit = r."from" and e.removed_at is not null))
     and ${store ? sql`exists (select 1 from libraries where workspace_id = ${workspaceId}::uuid and store_revision = ${store.from + 1} and store = ${JSON.stringify(store.items)}::jsonb)` : sql`true`} as all`));
   return there!.all;
@@ -147,6 +147,7 @@ class LibraryMove extends Lines {
     const added = [...this.lines.values()].flat();
     await this.keep(added.map(({ sha }) => sha), await closureOf(tx, access, added.map(({ tree }) => tree!)));
     this.refuseMissing();
+    await this.starts(library);
     await this.manifests();
     const carried = await this.carried(await this.marks());
     if (carried.length) throw syncError({ code: 'guest_change', extensions: carried });
@@ -182,7 +183,9 @@ async function pairOf(tx: Db, caller: Caller, { id, workspaceId, teamId }: Pair,
   if (!theirs) throw notFound();
   const [wrong] = rowsOf(await tx.execute(sql`select 1 from workspace_extensions e where e.id = ${id} and (
     e.workspace_id = ${own.workspaceId}::uuid and e.extension_id <> ${theirs.extension_id} or e.workspace_id <> ${own.workspaceId}::uuid and exists (select 1 from workspace_members m where m.workspace_id = e.workspace_id and m.user_id = ${caller.userId}))`));
-  if (wrong || id === teamId) throw syncError({ code: 'bad_extension', extensions: [id] });
+  // Their Library's own copy, when it has one.
+  const [other] = rowsOf(await tx.execute(sql`select 1 from workspace_extensions where workspace_id = ${own.workspaceId}::uuid and extension_id = ${theirs.extension_id} and id <> ${id}`));
+  if (wrong || other || id === teamId) throw syncError({ code: 'bad_extension', extensions: [id] });
   return { own, extensionId: theirs.extension_id };
 }
 /** Whose guests a link would reach, on both sides. */
