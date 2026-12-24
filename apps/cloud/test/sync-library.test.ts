@@ -266,6 +266,8 @@ test('Keep Together is one person’s, between their own copy and one team’s',
   expect((await link(s.member)).status).toBe(200);
   expect(code(await link(s.member, glow, { workspaceId: second!.id, teamId: otherGlow }, []))).toEqual([409, 'linked']);
   expect(code(await link(s.member, extensionId(9)))).toEqual([409, 'linked']);
+  // Nor with a second team through another id, which would join the two teams by way of this person.
+  expect(code(await link(s.member, extensionId(9), { workspaceId: second!.id, teamId: otherGlow }, []))).toEqual([409, 'linked']);
   // It is theirs alone, and their own copy's id never becomes a team's.
   expect((await s.owner.ask('GET', '/v2/library')).body.links).toEqual([]);
   const [blank] = await db.insert(projects).values({ documentId: 'blank', name: 'blank', workspaceId: second!.id, createdBy: s.member.id }).returning(), v0 = await lineOf(source('rig', '1'));
@@ -331,4 +333,79 @@ test('kept separate, nothing passes between two workspaces, whatever they have i
   expect(code(await s.owner.ask('POST', '/v2/library/uploads', { kind: 'media', sha: 'a'.repeat(64), size: 10 }))).toEqual([400, 'bad_request']);
   expect(code(await s.owner.ask('POST', '/v2/library/media', { }))).toEqual([404, 'not_found']);
   expect((await s.member.ask('GET', '/v2/library')).body.extensions).toEqual([]);
+}));
+
+test('a link and the Library have one id for an extension', () => withData(async (data) => {
+  const s = await studio(data), me = await own(data, s.member), v1 = await lineOf(source('glow', '1')), pair = { workspaceId: s.workspace, teamId: teamGlow }, readers = [`${s.film} ${s.guest.id}`];
+  await pushed(s.owner, s.film, null, await commitOf(lock({ [teamGlow]: { id: 'glow', tree: v1.tree } })), { also: v1.objects, extensions: [move(teamGlow, 'glow', null, v1)], withhold: true });
+  await data.db.update(projectExtensions).set({ guests: true }).where(eq(projectExtensions.projectId, s.film));
+  const link = (id: string) => s.member.signed('keep_together', { id, ...pair, readers }, 'PUT', `/v2/library/links/${id}`, { ...pair, readers });
+  const desk = await me.joined();
+  await me.send(v1.objects);
+  expect((await link(glow)).status).toBe(200);
+  expect((await desk.push({ extensions: [move(extensionId(9), 'glow', null, v1)] })).body.error).toEqual({ code: 'bad_extension', extensions: [extensionId(9)] });
+  expect((await desk.push({ extensions: [move(glow, 'glow', null, v1)] })).status).toBe(200);
+  await s.member.signed('keep_separate', { id: glow, ...pair }, 'DELETE', `/v2/library/links/${glow}`);
+  expect(code(await link(extensionId(9)))).toEqual([422, 'bad_extension']);
+  expect((await link(glow)).status).toBe(200);
+}));
+
+test('a Mac let in by one that came back by email is asked about like that one', () => withData(async (data) => {
+  const s = await studio(data), me = await own(data, s.owner), v1 = await lineOf(source('glow', '1')), back = await me.another('Back by email'), key = await mac();
+  await data.db.update(personKeys).set({ recovered: true }).where(eq(personKeys.id, back.id));
+  const [fresh] = await data.db.insert(personKeys).values({ userId: s.owner.id, name: 'New', publicKey: key.publicKey }).returning();
+  const { body: { id: challenge, message } } = await s.owner.ask('POST', '/v2/person/challenges', { action: 'approve_mac', subject: { keyId: fresh!.id, fingerprint: await fingerprint(key.publicKey) } });
+  expect((await s.owner.ask('POST', `/v2/person/keys/${fresh!.id}/approve`, undefined, { [PERSON_HEADER]: `${back.id}.${challenge}.${await back.sign(message)}` })).status).toBe(200);
+  const joined = await me.joined([], { id: fresh!.id, sign: key.sign });
+  await me.send(v1.objects);
+  expect((await joined.push({ extensions: [move(glow, 'glow', null, v1)] })).body.extensions).toMatchObject([{ mac: { asks: true } }]);
+}));
+
+test('an extension only held in a team’s project needs the same yes as one on a line', () => withData(async (data) => {
+  const s = await studio(data), me = await own(data, s.member), v1 = await lineOf(source('glow', 'my own')), desk = await me.joined(), path = `/v2/projects/${s.other}/push`;
+  await me.send(v1.objects);
+  await desk.push({ extensions: [move(glow, 'glow', null, v1)] });
+  const holding = (id: string) => commitOf(lock({ [id]: { id: 'glow', tree: v1.tree, held: { base: null } } })), mine = await holding(glow), fresh = await holding(rig);
+  await s.member.send(s.other, [...v1.objects, ...mine.objects, ...fresh.objects]);
+  // Never under the id their own Library has it by, whoever says yes.
+  expect((await s.member.ask('POST', path, { from: null, to: mine.commit, withhold: true })).body.error).toEqual({ code: 'bad_extension', extensions: [glow] });
+  const body = { from: null, to: fresh.commit, withhold: true }, extensions = [`${rig} ${v1.tree}`];
+  expect((await s.member.ask('POST', path, body)).body.error).toEqual({ code: 'person_required', reason: 'missing', extensions });
+  expect(code(await s.member.signed('share_extension', { workspaceId: s.workspace, extensions: [`${rig} ${v1.commit}`] }, 'POST', path, body))).toEqual([403, 'person_required']);
+  expect((await s.owner.ask('GET', `/v2/projects/${s.other}/refs`)).body).toMatchObject({ project: null, held: [] });
+  expect((await s.member.signed('share_extension', { workspaceId: s.workspace, extensions }, 'POST', path, body)).status).toBe(200);
+  // The team has it now, so a later version asks nobody.
+  const edited = await commitOf(source('glow', 'edited')), next = await commitOf(lock({ [rig]: { id: 'glow', tree: edited.tree, held: { base: null } } }), [fresh.commit]);
+  await s.owner.send(s.other, [...edited.objects, ...next.objects]);
+  expect((await s.owner.ask('POST', path, { from: fresh.commit, to: next.commit })).status).toBe(200);
+}));
+
+test('a guest’s change in a team’s project is still theirs in a member’s own workspace', () => withData(async (data) => {
+  const s = await studio(data), me = await own(data, s.member), v1 = await lineOf(source('glow', '1')), theirs = await lineOf({ ...source('glow', '1'), 'more.js': 'theirs' }, [v1.commit]);
+  const first = await commitOf(lock({ [teamGlow]: { id: 'glow', tree: v1.tree } })), seen = { guests: [s.guest.id], extensions: [{ id: teamGlow, tree: v1.tree }] };
+  await pushed(s.owner, s.film, null, first, { also: v1.objects, extensions: [move(teamGlow, 'glow', null, v1)], withhold: true });
+  await s.owner.signed('widen_guest_reading', { projectId: s.film, guests: seen.guests, extensions: [`${teamGlow} ${v1.tree}`] }, 'POST', `/v2/projects/${s.film}/exposure`, seen);
+  const held = await commitOf(lock({ [teamGlow]: { id: 'glow', tree: theirs.tree, held: { base: v1.commit } } }), [first.commit]);
+  expect((await pushed(s.guest, s.film, first.commit, held, { also: theirs.objects.filter(({ sha }) => sha !== theirs.commit) })).status).toBe(200);
+
+  const desk = await me.joined(), part = await lineOf({ ...source('glow', '2'), 'more.js': 'theirs' }, [v1.commit]);
+  await me.send([...v1.objects, ...theirs.objects, ...part.objects]);
+  await desk.push({ extensions: [move(glow, 'glow', null, v1)] });
+  for (const made of [theirs, part]) expect((await desk.push({ extensions: [move(glow, 'glow', v1, made)] })).body.error).toEqual({ code: 'guest_change', extensions: [{ id: glow, tree: made.tree }] });
+  // Held in a project of their own it is a guest's, and whose isn't told. Their yes there is enough for their Library.
+  const home = await commitOf(lock({ [glow]: { id: 'glow', tree: part.tree, held: { base: v1.commit } } }));
+  expect((await pushed(s.member, me.home, null, home, { also: part.objects })).body.held).toMatchObject([{ id: glow, guest: { user: null } }]);
+  const yes = { id: glow, tree: part.tree, guests: [] };
+  expect((await s.member.signed('accept_guest_change', { projectId: me.home, ...yes }, 'POST', `/v2/projects/${me.home}/accept`, yes)).status).toBe(200);
+  expect((await desk.push({ extensions: [move(glow, 'glow', v1, part)] })).status).toBe(200);
+  // It settled nothing for the team.
+  expect((await s.owner.ask('GET', `/v2/projects/${s.film}/refs`)).body.held).toMatchObject([{ guest: { user: { id: s.guest.id } } }]);
+}));
+
+test('an extension taken out of the Library comes back at the version it had', () => withData(async (data) => {
+  const s = await studio(data), me = await own(data, s.owner), v1 = await lineOf(source('glow', '1')), desk = await me.joined(), same = { extensions: [move(glow, 'glow', v1, v1)] };
+  await me.send(v1.objects);
+  await desk.push({ extensions: [move(glow, 'glow', null, v1)] });
+  expect((await desk.push({ removed: [{ id: glow, from: v1.commit }] })).body.extensions).toMatchObject([{ removed: true }]);
+  for (let i = 0; i < 2; i++) expect((await desk.push(same)).body.extensions).toMatchObject([{ commit: v1.commit, removed: false }]);
 }));

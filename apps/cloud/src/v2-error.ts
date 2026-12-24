@@ -14,7 +14,7 @@ export function syncError(error: SyncError | LibraryError): V2Error {
 }
 const SYNC_STATUS: Record<(SyncError | LibraryError)['code'], V2Error['status']> = {
   moved: 409, not_forward: 409, objects_missing: 422, needs_yes: 409, guest_extension: 403, guest_change: 409, extension_exists: 409, bad_extension: 422,
-  plan_required: 402, storage_full: 413, guest_storage_full: 413, parts_missing: 409, in_use: 409, proxies_only: 422, render_refused: 409, library_moved: 409, new_readers: 409,
+  plan_required: 402, payment_needed: 402, storage_full: 413, guest_storage_full: 413, parts_missing: 409, in_use: 409, proxies_only: 422, render_refused: 409, library_moved: 409, new_readers: 409,
 };
 
 /** A v2 error's response body. */

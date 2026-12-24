@@ -4,17 +4,22 @@ import type { Data } from '../../db/client';
 import { account as accounts, session } from '../../db/auth-schema';
 import { aeroBlocks, publishers } from '../../db/schema';
 import { createAuth } from '../../auth';
-import { billingState, extraAdjustments, extraPauses } from '../../billing/ledger';
+import { type BillingState, billingState, extraAdjustments, extraPauses } from '../../billing/ledger';
 import { creditUnit } from '../../aero/pricing';
-import { UNKNOWN, accountOf } from '../visitor';
+import { UNKNOWN, accountOf, teamsOf } from '../visitor';
 
 /* The Powermove Account: who is signed in, their plan and credits, and their sign-ins. */
 
 export function accountTools(data: Data, env: CloudflareBindings) {
+  const extraUsage = async (workspaceId: string, state: BillingState) => ({
+    ...state.extra,
+    pausedFor: (await extraPauses(data.db, workspaceId)).map(p => ({ payment: p.payment, event: p.event, reason: p.reason, at: p.at.toISOString() })),
+    adjustments: (await extraAdjustments(data.db, workspaceId)).map(a => ({ payment: a.cause, credits: a.credits, at: a.at.toISOString() })),
+  });
   return defineConfig({
     tools: {
       accountStatus: {
-        description: 'The signed-in customer’s Powermove Account: email, handle, how they sign in, how many devices are signed in, their plan (Free or Aerolite) and its status (active, past_due, canceled), whether it cancels at period end, the period end date, this period’s plan credits (included, used, remaining), extra usage (left; usable now; paused by a refunded or disputed payment, and which), whether Aero is paused on the account for review. Call it first for any account, plan, credits or billing question.',
+        description: 'The signed-in customer’s Powermove Account. Call it first for any account, plan, credits or billing question. Email, handle, sign-in methods and devices; plan, status, whether it cancels at period end; this period’s plan credits; extra usage (left, usable now, and which refunded or disputed payments paused it); whether Aero is paused for review. teams: the team workspaces they are in, with the same for those they own. When they ask about a team, give its id to the other tools as workspace.',
         risk: 'low',
         input: {},
         async execute(_input, context) {
@@ -37,13 +42,13 @@ export function accountTools(data: Data, env: CloudflareBindings) {
             periodStart: state.period?.start ?? null,
             periodEnd: state.period?.end ?? null,
             credits: state.credits,
-            extraUsage: {
-              ...state.extra,
-              pausedFor: (await extraPauses(data.db, found.workspaceId)).map(p => ({ payment: p.payment, event: p.event, reason: p.reason, at: p.at.toISOString() })),
-              adjustments: (await extraAdjustments(data.db, found.workspaceId)).map(a => ({ payment: a.cause, credits: a.credits, at: a.at.toISOString() })),
-            },
+            extraUsage: await extraUsage(found.workspaceId, state),
             aeroPausedForReview: Boolean(blocked),
             plansForSale: state.plans,
+            teams: await Promise.all((await teamsOf(data.db, found.id)).map(async (team) => {
+              const its = await billingState(data.db, team.id, creditUnit(env));
+              return { ...team, plan: its.plan?.name ?? 'Free', status: its.status, ...(team.role === 'owner' && { cancelAtPeriodEnd: its.cancelAtPeriodEnd, periodEnd: its.period?.end ?? null, credits: its.credits, extraUsage: await extraUsage(team.id, its) }) };
+            })),
           };
         },
       },

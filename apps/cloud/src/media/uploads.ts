@@ -51,11 +51,11 @@ export async function startUpload(data: Data, { MEDIA }: Buckets, access: Place,
     if (before.expiresAt > new Date() && before.size === asked.size) return describe(data.db, before);
     await dropUpload(data, MEDIA, before);
   }
-  await data.tx((tx) => admit(tx, access, userId, asked.size));
+  await data.tx((tx) => admit(tx, access, userId, { bytes: asked.size, back: 0 }));
   const key = `media/${crypto.randomUUID()}`, multipart = await MEDIA.createMultipartUpload(key);
   try {
     const made = await data.tx(async (tx) => {
-      await admit(tx, access, userId, asked.size);
+      await admit(tx, access, userId, { bytes: asked.size, back: 0 });
       const [row] = await tx.insert(uploads).values({ projectId: access.projectId, workspaceId: access.workspaceId, userId, byGuest: access.as === 'guest', ...asked, partBytes: partBytesFor(asked.size), key, multipartId: multipart.uploadId, expiresAt: ends() }).onConflictDoNothing().returning();
       return row;
     });
@@ -110,7 +110,7 @@ export async function finishUpload(data: Data, buckets: Buckets, access: Place, 
     return { state: 'checking' as const, checked, size: upload.size };
   }
   if (hash.digest() !== upload.sha) { await dropUpload(data, MEDIA, upload); throw new V2Error(422, 'hash_mismatch'); }
-  await data.tx(async (tx) => {
+  const finish = data.tx(async (tx) => {
     // Locked against `dropUpload`: once it was cancelled its bytes are gone, or about to be.
     if (!rowsOf(await tx.execute(sql`select 1 from uploads where id = ${id}::uuid for update`)).length) throw new V2Error(409, 'try_again');
     // A row whose bytes never came, or are being deleted, takes this file's; one that has its bytes keeps them.
@@ -119,6 +119,11 @@ export async function finishUpload(data: Data, buckets: Buckets, access: Place, 
     // The bytes were let in when the upload began. They count as the file from here on, no longer as the upload.
     await giveMedia(tx, atProject(access), userId, [upload.sha]);
     await tx.update(uploads).set({ size: 0, expiresAt: new Date(0) }).where(eq(uploads.id, id));
+  });
+  await finish.catch(async (error: unknown) => {
+    // It will never be let in, so it doesn't go on counting.
+    if (error instanceof V2Error && error.code === 'proxies_only') await dropUpload(data, MEDIA, upload);
+    throw error;
   });
   await dropUpload(data, MEDIA, upload);
   return { state: 'stored' as const };
