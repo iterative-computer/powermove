@@ -1,7 +1,7 @@
 //! Media workers publish only against the exact document and asset inputs they
 //! consumed. Tree/table clones are cheap; no project hashing runs on the UI.
 use crate::session::Controller;
-use gpui::Context;
+use gpui::{App, Context};
 use pm_kernel::{Published, project_io::MediaTable};
 use pm_model::{Node, NodeKind};
 use std::{collections::BTreeSet, sync::Arc};
@@ -218,7 +218,7 @@ fn retire_catalog(
 }
 
 impl Controller {
-    fn publish_media_catalog(&mut self) {
+    pub(crate) fn publish_media_catalog(&mut self) {
         if let Some(viewer) = &self.viewer
             && let Err(error) = viewer.media(self.media.clone())
         {
@@ -333,7 +333,7 @@ impl Controller {
         if !imported.is_empty() {
             self.proxies_on_import(&imported);
         }
-        self.transcribe_imported();
+        self.transcribe_imported(cx);
         self.answer_cataloged_imports(false);
     }
     /// Extension imports are answered with their asset once the catalog is
@@ -360,7 +360,7 @@ impl Controller {
     }
     /// Transcribe Speech on Import: the project's clips as resolved now; the
     /// service queues those that are new since it last looked.
-    fn transcribe_imported(&self) {
+    fn transcribe_imported(&self, cx: &App) {
         let (Some(service), Some(session)) = (crate::transcripts::get(), self.session.as_ref())
         else {
             return;
@@ -382,7 +382,7 @@ impl Controller {
                 (id.clone(), kind.to_owned(), path.clone())
             })
             .collect();
-        service.observe(&session.project, media);
+        service.observe(&session.project, media, |asset| self.brought(asset, cx));
     }
     /// The catalog the viewer reads: the resolver's, with the open
     /// project's proxies, optimized media and Always Play Original.

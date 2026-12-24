@@ -975,12 +975,29 @@ export function harnessSignedOut(s: Snapshot, n: NativeFacts): boolean {
 export function aeroNeedsPlan(s: Snapshot, n: NativeFacts): boolean {
   return s.settings.provider === "aero" && n.connection === "unavailable" && !n.signedOut && !!n.aero?.needsPlan;
 }
+/** What Aero needs before it can run in this project: a plan of whoever pays
+ * there. */
+export function needsPlanCopy(aero: NativeFacts["aero"]): string {
+  const team = aero?.team;
+  if (team) return team.owner ? `${team.name} has no plan.` : `${team.name} has no plan. Ask an owner to choose one.`;
+  return aero?.couldShareIn
+    ? `Subscribe to Aerolite, or share this project in ${aero.couldShareIn} to use its credits.`
+    : "Subscribe to Aerolite.";
+}
+/** The button for it, when there is something the person can do. */
+export function needsPlanAction(aero: NativeFacts["aero"]): string | null {
+  return aero?.team ? (aero.team.owner ? "Choose a Plan" : null) : "Subscribe";
+}
 /** Quiet credit notice copy for Aero once 80% or 95% of monthly credits are used. */
 export function aeroLowCreditsCopy(
   low: NonNullable<NonNullable<NativeFacts["aero"]>["lowCredits"]>,
+  team?: string,
 ): string {
   const fmt = (v: number) => v.toLocaleString("en-US");
-  const head = low.level === "critical" ? "Almost out of credits" : "Low on credits";
+  const almost = low.level === "critical";
+  const head = team
+    ? `${team} is ${almost ? "almost out of" : "low on"} credits`
+    : almost ? "Almost out of credits" : "Low on credits";
   const reset = low.resets ? ` · resets ${low.resets}` : "";
   return `${head}: ${fmt(low.remaining)} of ${fmt(low.included)} left${reset}`;
 }
@@ -1480,18 +1497,27 @@ function Welcome({
           </text>
         )}
         {aeroNeedsPlan(s, n) && (
-          <div id="agent-welcome-plan" style={{ ...row, gap: t("metrics.gap") }}>
-            <text style={quiet}>Subscribe to Aerolite.</text>
-            <button
-              id="agent-welcome-subscribe"
-              role="button"
-              tabIndex={0}
-              label="Subscribe"
-              onClick={() => send({ type: "subscribe" })}
-              style={{ ...target, color: t("colors.accent_text") }}
-            >
-              <text style={{ ...strong, color: t("colors.accent_text") }}>Subscribe…</text>
-            </button>
+          <div
+            id="agent-welcome-plan"
+            style={{
+              // More than the few words that fit beside the button go above it.
+              ...(n.aero?.team || n.aero?.couldShareIn ? { alignItems: "flex-start" as const } : row),
+              gap: t("metrics.gap"),
+            }}
+          >
+            <text style={quiet}>{needsPlanCopy(n.aero)}</text>
+            {needsPlanAction(n.aero) && (
+              <button
+                id="agent-welcome-subscribe"
+                role="button"
+                tabIndex={0}
+                label={needsPlanAction(n.aero)!}
+                onClick={() => send({ type: "subscribe" })}
+                style={{ ...target, color: t("colors.accent_text") }}
+              >
+                <text style={{ ...strong, color: t("colors.accent_text") }}>{`${needsPlanAction(n.aero)}…`}</text>
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -4563,8 +4589,9 @@ function Composer({
     // Aero on Free: one quiet line and Subscribe…, which opens Settings ›
     // Account on its plans.
     if (aeroNeedsPlan(s, n) && s.runId === null) {
-      options.push({ kind: "status", label: "Subscribe to Aerolite.", value: "" });
-      options.push({ kind: "action", label: "Subscribe…", value: "subscribe:" });
+      const action = needsPlanAction(n.aero);
+      options.push({ kind: "status", label: needsPlanCopy(n.aero), value: "" });
+      if (action) options.push({ kind: "action", label: `${action}…`, value: "subscribe:" });
       return { options };
     }
     const fault = !harnessSignedOut(s, n) && n.connection === "unavailable" && s.runId === null;
@@ -4617,14 +4644,20 @@ function Composer({
       options.push({ kind: "heading", label: heading, value: "", icon: headingIcon(heading) }, ...groups.get(heading)!);
     // Out of credits: until when, extra usage and the bigger plan (Settings › Account).
     const spent = harness === "aero" ? n.aero?.outOfCredits : null;
+    const team = n.aero?.team;
     if (spent) {
       options.push({
         kind: "status",
-        label: spent.resets ? `Out of credits until ${spent.resets}.` : "Out of credits this month.",
+        label: team
+          ? `${team.name} is out of credits${spent.resets ? ` until ${spent.resets}` : " this month"}.`
+          : spent.resets ? `Out of credits until ${spent.resets}.` : "Out of credits this month.",
         value: "",
       });
-      if (spent.extraUsage) options.push({ kind: "action", label: "Add Extra Usage…", value: "account:" });
-      if (spent.upgrade) options.push({ kind: "action", label: `Upgrade to ${spent.upgrade}…`, value: "account:" });
+      // A team's are its owners' to add to, on its own page (Subscribe leads there).
+      const page = team ? "subscribe:" : "account:";
+      const can = !team || team.owner;
+      if (can && spent.extraUsage) options.push({ kind: "action", label: "Add Extra Usage…", value: page });
+      if (can && spent.upgrade) options.push({ kind: "action", label: `Upgrade to ${spent.upgrade}…`, value: page });
     }
     options.push({ kind: "add", label: "Providers…", value: "providers:" });
     // Aero's usage monitor (credits, plan, reset day) once the backend has
@@ -5274,15 +5307,15 @@ function Composer({
             symbolSize: t("metrics.composer_symbol"),
           }}
         />
-        {aeroNeedsPlan(s, n) && (
+        {aeroNeedsPlan(s, n) && needsPlanAction(n.aero) && (
           // Aero on Free: Checkout straight from the composer, a compact
           // accent pill beside the model's (the plan the backend offers).
           <button
             id="agent-subscribe"
             role="button"
             tabIndex={0}
-            label="Subscribe"
-            title="Subscribe to Aerolite in your browser"
+            label={needsPlanAction(n.aero)!}
+            title={n.aero?.team ? `Choose a plan for ${n.aero.team.name}` : "Subscribe to Aerolite in your browser"}
             onClick={() => send({ type: "subscribe" })}
             style={{
               ...target,
@@ -5296,7 +5329,7 @@ function Composer({
               color: t("colors.floating"),
             }}
           >
-            <text style={{ ...strong, color: t("colors.floating") }}>Subscribe</text>
+            <text style={{ ...strong, color: t("colors.floating") }}>{needsPlanAction(n.aero)}</text>
           </button>
         )}
         <div style={{ flexGrow: 1, minWidth: t("space.xs") }} />
@@ -5829,7 +5862,7 @@ export function AgentView({
           <div
             id="agent-low-credits"
             role="status"
-            label={aeroLowCreditsCopy(n.aero.lowCredits)}
+            label={aeroLowCreditsCopy(n.aero.lowCredits, n.aero.team?.name)}
             style={{
               ...row,
               flexShrink: 0,
@@ -5854,7 +5887,7 @@ export function AgentView({
                 color: t(n.aero.lowCredits.level === "critical" ? "colors.danger" : "colors.warning"),
               }}
             >
-              {aeroLowCreditsCopy(n.aero.lowCredits)}
+              {aeroLowCreditsCopy(n.aero.lowCredits, n.aero.team?.name)}
             </text>
           </div>
         )}

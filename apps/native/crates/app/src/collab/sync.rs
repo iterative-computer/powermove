@@ -192,9 +192,20 @@ impl Controller {
     pub(crate) fn sharing_changed(&mut self, cx: &mut Context<Self>) {
         self.show_sync(cx);
         self.show_footage(cx);
+        self.tell_payer(cx);
         if self.sharing_status(cx).is_none_or(|s| s.running.is_none()) {
             self.read_used(cx);
         }
+    }
+    /// Whether `asset` came with a pull: one that runs now, or the cloud's
+    /// newest version here has it.
+    pub(crate) fn brought(&self, asset: &str, cx: &App) -> bool {
+        let running = self.sharing_status(cx).and_then(|status| status.running.as_ref());
+        if matches!(running, Some((Ask::Pull(_) | Ask::Receive(..) | Ask::Finish, _))) {
+            return true;
+        }
+        let history = self.published.as_ref().and_then(|p| super::history::of(&self.profile, p));
+        history.is_some_and(|history| history.cloud_has_asset(asset).unwrap_or(false))
     }
     /// Has the window say of footage that isn't here whether it is coming.
     pub(crate) fn show_footage(&mut self, cx: &mut Context<Self>) {
@@ -432,7 +443,13 @@ impl Controller {
         cx.notify();
     }
     fn pull_first(&mut self, cx: &mut Context<Self>) {
-        let by = self.sharing_status(cx).and_then(|s| s.state.as_ref()).map(|s| from(&s.behind.by));
+        let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
+        if state.is_some_and(|state| state.ahead == 0) && !self.edited() {
+            // Nothing of theirs waits: the button says there is something to
+            // pull now, and pulling it is another press.
+            return;
+        }
+        let by = state.map(|s| from(&s.behind.by));
         let mut words = Words::new(
             "Pull First",
             format!("There are newer changes{}. Pull them, then push yours.", by.unwrap_or_default()),
@@ -579,7 +596,7 @@ impl Controller {
     }
 }
 fn pushed(sent: &Sent) -> String {
-    let mut text = match sent.versions {
+    let mut text = match sent.changes {
         0 => "Pushed.".to_owned(),
         n => format!("Pushed {}.", counted(n, "change")),
     };

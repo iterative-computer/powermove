@@ -36,6 +36,7 @@ mod history;
 pub mod history_sheet;
 pub mod invite_sheet;
 pub mod notices;
+pub mod payer;
 mod paying;
 pub mod person;
 pub mod report_sheet;
@@ -288,7 +289,10 @@ fn changed(cx: &mut App) {
             if let Some(library) = library {
                 library.update(cx, |library, cx| library.workspaces_changed(cx));
             }
-            editor.update(cx, |editor, cx| editor.update_builtins(cx));
+            editor.update(cx, |editor, cx| {
+                editor.tell_payer(cx);
+                editor.update_builtins(cx);
+            });
         }
     });
 }

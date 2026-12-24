@@ -4,6 +4,7 @@ import type { ComponentChild } from "preact";
 import { createRoot, type Commit } from "../../src";
 import { replay } from "../../eval/native-wire";
 import {
+  aeroLowCreditsCopy,
   AgentPanel,
   AgentView,
   composerKey,
@@ -2741,6 +2742,42 @@ test("Aero on Free says it needs a plan, quietly, with Subscribe… to Settings 
     expect(asked[0]!.options.filter((o) => o.kind !== "harness").map((o) => [o.kind, o.label])).toEqual(rows);
     root.dispose();
   }
+});
+test("In a team's project the team pays: its name is said, and only its owners are offered anything", async () => {
+  const shown = async (aero: Partial<NonNullable<ReturnType<typeof fixture>["native"]["aero"]>>, connection = "unavailable") => {
+    const { root } = mount();
+    const p = fixture();
+    p.snapshot.catalog = harnessCatalog([]);
+    p.snapshot.settings.provider = "aero";
+    p.native.connection = connection as typeof p.native.connection;
+    p.native.aero = { usage: [], ...aero };
+    const asked: Parameters<Menu>[0][] = [];
+    await root.render(<AgentView publication={p} menu={async (r) => (asked.push(r), null)} send={() => {}} />);
+    await root.drive(byId(root, "agent-model").id, "click");
+    const rows = asked[0]!.options.filter((o) => o.kind === "status" || o.kind === "action").map((o) => [o.label, o.value]);
+    const button = root.inspect().nodes.some((node) => node.props.id === "agent-subscribe");
+    root.dispose();
+    return { rows, button };
+  };
+  const team = (owner: boolean) => ({ team: { name: "Harbour Films", owner } });
+  expect(await shown({ needsPlan: true, ...team(true) })).toEqual({
+    rows: [["Harbour Films has no plan.", ""], ["Choose a Plan…", "subscribe:"]],
+    button: true,
+  });
+  expect(await shown({ needsPlan: true, ...team(false) })).toEqual({
+    rows: [["Harbour Films has no plan. Ask an owner to choose one.", ""]],
+    button: false,
+  });
+  expect((await shown({ needsPlan: true, couldShareIn: "Harbour Films" })).rows).toEqual([
+    ["Subscribe to Aerolite, or share this project in Harbour Films to use its credits.", ""],
+    ["Subscribe…", "subscribe:"],
+  ]);
+  const outOfCredits = { resets: "Dec 25", upgrade: null, extraUsage: true };
+  const out = ["Harbour Films is out of credits until Dec 25.", ""];
+  expect((await shown({ outOfCredits, ...team(true) }, "connected")).rows).toEqual([out, ["Add Extra Usage…", "subscribe:"]]);
+  expect((await shown({ outOfCredits, ...team(false) }, "connected")).rows).toEqual([out]);
+  const low = { remaining: 180, included: 2000, percentUsed: 91, level: "warning" as const, resets: null };
+  expect(aeroLowCreditsCopy(low, "Harbour Films")).toBe("Harbour Films is low on credits: 180 of 2,000 left");
 });
 test("Aero on Free offers Subscribe beside the model pill and in the empty panel, straight to Checkout", async () => {
   const { root } = mount();

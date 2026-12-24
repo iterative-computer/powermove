@@ -1173,6 +1173,7 @@ pub struct AeroAccount {
     origin: &'static str,
     worker: ServiceWorker<Http>,
     snapshot: SessionSnapshot,
+    payers: crate::collab::payer::Payers,
 }
 impl AeroAccount {
     fn start(
@@ -1186,6 +1187,7 @@ impl AeroAccount {
             origin,
             worker,
             snapshot,
+            payers: Default::default(),
         })
     }
 }
@@ -1211,6 +1213,9 @@ impl pm_agents::inference::PowermoveAccount for AeroAccount {
     }
     fn session(&self) -> Option<pm_agents::inference::Session> {
         self.snapshot.session(self.origin)
+    }
+    fn payer(&self, project: Option<&str>) -> Result<pm_agents::inference::Payer, String> {
+        self.payers.of(project)
     }
 }
 
@@ -1298,6 +1303,10 @@ pub fn aero_account(
 ) -> Option<std::sync::Arc<dyn pm_agents::inference::PowermoveAccount>> {
     let cloud = cx.try_global::<Cloud>()?;
     Some(std::sync::Arc::new(cloud.aero.clone()))
+}
+/// Who pays for what is done in each project.
+pub fn payers(cx: &App) -> Option<crate::collab::payer::Payers> {
+    Some(cx.try_global::<Cloud>()?.aero.payers.clone())
 }
 /// Shared projects' calls over the same session, for a worker to make.
 /// `None` until the account service has started.

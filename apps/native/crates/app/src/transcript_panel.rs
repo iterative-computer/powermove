@@ -176,6 +176,7 @@ impl Controller {
                 word_timestamps: true,
                 // A person opened the panel: ahead of the import queue.
                 background: None,
+                project: Some(p.project.clone()),
             };
             let work = cx.background_spawn(async move {
                 let cancel = Arc::new(AtomicBool::new(false));

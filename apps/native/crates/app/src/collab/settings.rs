@@ -1048,6 +1048,11 @@ pub(crate) fn look_for_plan(cx: &mut App) -> bool {
     }
     waiting
 }
+/// Settings › Workspaces at workspace `id`.
+pub(super) fn show(id: String, cx: &mut App) {
+    choose(Some(id), cx);
+    crate::settings_window::show_page("workspaces", cx);
+}
 /// Another payment page was opened: the next return isn't this page's.
 pub(crate) fn stop_waiting(cx: &mut App) {
     if cx.has_global::<super::Collab>() {

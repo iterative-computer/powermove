@@ -4861,7 +4861,7 @@ impl Controller {
                 }
                 // Aero on Free: Checkout for the plan the backend offers.
                 "agent.subscribe" => {
-                    crate::cloud::subscribe_offered(cx);
+                    self.show_payer(cx);
                     Ok(Value::Null)
                 }
                 "agent.settings" => {

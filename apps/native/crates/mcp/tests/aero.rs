@@ -349,6 +349,7 @@ fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
             "model_metadata":{"m":{"supports_tool_use":true}}}});
         let live = aero::Live {
             provider: "custom".into(),
+            team: None,
             configured: configured.to_string(),
             model: "m".into(),
             net: Arc::new(Idle {
@@ -444,7 +445,7 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
             ..Default::default()
         };
         let model = "pm/anthropic/claude-opus-5-5";
-        let live = pm_agents::inference::live(&env, model, "high").unwrap();
+        let live = pm_agents::inference::live(&env, model, "high", None).unwrap();
         let scope = fixture.profile.path().join("aero/sessions/leak");
         let (turn, notes) = fixture.start_choice(
             "leak",
@@ -3141,6 +3142,7 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
         "model_metadata":{"m":{"supports_tool_use":true,"supports_vision":true}}}});
     let live = aero::Live {
         provider: "custom".into(),
+        team: None,
         configured: configured.to_string(),
         model: "m".into(),
         net: wire.clone(),
@@ -3475,6 +3477,7 @@ fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
         "model_metadata":{"m":{"supports_tool_use":true,"supports_vision":true}}}});
     let live = aero::Live {
         provider: "custom".into(),
+        team: None,
         configured: configured.to_string(),
         model: "m".into(),
         net: wire.clone(),

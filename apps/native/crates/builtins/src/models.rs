@@ -1016,7 +1016,11 @@ impl Backend {
         // Aero's usage monitor (credits, plan, reset day); on Free, that Aero
         // needs a plan; low credits (80%+ / 95%+); out of credits, the reset
         // day and the bigger plan.
-        let (usage, billing) = self.native.agent_link.aero_usage();
+        let (mut usage, billing) = self.native.agent_link.aero_usage();
+        let payer = self.native.agent_link.aero_payer();
+        if let Some(team) = payer.team.as_ref().filter(|_| !usage.is_empty()) {
+            usage.insert(0, ("Workspace".to_owned(), team.name.clone()));
+        }
         // Out only when extra usage is gone too.
         let out = billing.as_ref().filter(|b| b.out_of_credits());
         let low = billing.as_ref().and_then(|b| {
@@ -1034,6 +1038,8 @@ impl Backend {
         });
         let aero = json!({"usage": usage.into_iter().map(|(l, v)| json!([l, v])).collect::<Vec<_>>(),
             "needsPlan": self.native.agent_link.aero_needs_plan(),
+            "team": payer.team.map(|team| json!({ "name": team.name, "owner": team.owner })),
+            "couldShareIn": payer.could_share_in,
             "lowCredits": low,
             "outOfCredits": out.map(|b| json!({
                 "resets": b.resets().map(pm_agents::inference::short_day),

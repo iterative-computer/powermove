@@ -177,6 +177,7 @@ fn organize(job: Job) -> Option<()> {
     let link = job.link.upgrade()?;
     let env = link.environment()?;
     let accounts = link.accounts()?;
+    let project = accounts.aero_project();
     let until = Instant::now() + Duration::from_secs(35);
     let waiting = |p| {
         matches!(
@@ -228,7 +229,7 @@ fn organize(job: Job) -> Option<()> {
         return None;
     }
     let temp = tempfile::Builder::new().prefix("parts-").tempdir().ok()?;
-    let reply = pm_agents::part_labels::complete(&env, provider, model, prompt, temp.path());
+    let reply = pm_agents::part_labels::complete(&env, provider, model, prompt, temp.path(), project.as_deref());
     if provider == Provider::Aero {
         link.refresh_aero()
     }
@@ -819,7 +820,7 @@ else:
             env.vars.insert(var.into(), binary.display().to_string());
             let work = tempfile::tempdir().unwrap();
             assert_eq!(
-                pm_agents::part_labels::complete(&env, provider, model, "test".into(), work.path())
+                pm_agents::part_labels::complete(&env, provider, model, "test".into(), work.path(), None)
                     .as_deref(),
                 Some(expected)
             );

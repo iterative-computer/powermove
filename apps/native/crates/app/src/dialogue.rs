@@ -245,6 +245,7 @@ pub fn reading(
                 language: language.clone(),
                 word_timestamps: true,
                 background: background.clone(),
+                project: None,
             };
             // A second opinion from this Mac's model, never the cloud (no
             // credits for a re-read); none without a local model.
