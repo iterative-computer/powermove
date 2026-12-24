@@ -14,7 +14,8 @@
 //! (`refs/remotes/store/main`, `refs/tags/<version>`), and edits made here
 //! merge with a new release ([`History::merge_base`], [`History::merge`]).
 //! A release arrives without its past, so a parent that isn't here ends every
-//! walk through history.
+//! walk through history. A workspace that shares an extension keeps a line of
+//! its own the same way (`lines.rs`).
 //!
 //! Only objects, trees, commits and refs are used (no index, no checkout, no
 //! network). People never see these words: the app says "history", "version"
@@ -36,9 +37,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod lines;
 mod merge;
 mod pack;
 pub mod repo;
+
+pub use lines::{Incoming, LINE_MOVED, LINE_SAVED, LineChange};
 
 /// The profile folder that holds every extension's history.
 pub const FOLDER: &str = "extension-history";
@@ -110,7 +114,7 @@ pub fn case_clashes<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String>
     }
     out.into_iter().collect()
 }
-pub use merge::files as merge_files;
+pub use merge::{Choice, Choices, Clash, Sides, files as merge_files};
 
 #[derive(Debug)]
 pub struct Error(pub String);
@@ -132,7 +136,7 @@ fn fail(error: impl std::fmt::Display) -> Error {
     Error("The extension's history couldn't be read or saved. Nothing was changed.".into())
 }
 fn damaged() -> Error {
-    Error("The Store's download was damaged. Nothing was changed.".into())
+    Error("The download was damaged. Nothing was changed.".into())
 }
 fn too_large() -> Error {
     Error("This extension is too large to keep a history of.".into())
@@ -641,7 +645,7 @@ pub struct Merge {
     /// The merged files' tree, stored in the history, when nothing clashed.
     pub tree: Option<ObjectId>,
     /// Paths both sides changed in ways that can't be combined.
-    pub conflicts: Vec<String>,
+    pub clashes: Vec<Clash>,
 }
 
 /// The Store as origin: fetched releases, the names they're kept under, and
@@ -682,21 +686,9 @@ impl History {
             Some(repo) => repo,
             None => self.repo(key, None)?,
         };
-        use gix::objs::Write as _;
         // Files and folders before the commit: a commit is never here
         // without its tree.
-        // An object already here is used only if it is what its id says:
-        // anything else at its place (a damaged or planted file) is replaced
-        // by the checked bytes that arrived.
-        for id in keep.into_iter().chain([commit]) {
-            let (kind, body) = &objects[&id];
-            if !sound(&repo, id) {
-                remove_loose(&repo, id)?;
-                repo.objects
-                    .write_buf_with_known_id(*kind, body, id)
-                    .map_err(fail)?;
-            }
-        }
+        write_objects(&repo, objects, keep.into_iter().chain([commit]))?;
         Ok(release)
     }
     /// Names `commit` the Store's newest release this Mac has seen, only
@@ -704,17 +696,7 @@ impl History {
     /// older release fetched late), the name stays. True when `commit` is
     /// the name's release afterwards.
     pub fn set_remote_head(&self, key: &str, commit: ObjectId) -> Result<bool> {
-        use gix::refs::{Target, transaction::PreviousValue};
-        let repo = self.existing(key)?;
-        repo.find_commit(commit).map_err(fail)?;
-        let expected = match ref_id(&repo, REMOTE)? {
-            Some(named) if named == commit => return Ok(true),
-            Some(named) if !ancestors(&repo, [commit])?.contains(&named) => return Ok(false),
-            Some(named) => PreviousValue::MustExistAndMatch(Target::Object(named)),
-            None => PreviousValue::MustNotExist,
-        };
-        set_ref(&repo, REMOTE, commit, expected)?;
-        Ok(true)
+        forward(&self.existing(key)?, REMOTE, commit)
     }
     /// Whether `ancestor` is `of` or in its past.
     pub fn contains(&self, key: &str, of: ObjectId, ancestor: ObjectId) -> Result<bool> {
@@ -889,14 +871,17 @@ impl History {
     /// version they share (`None`: nothing in common). Text files merge line
     /// by line. Lines both sides changed differently, a binary file both
     /// changed, a file one side deleted and the other changed, and a file
-    /// both added differently clash. A clean merge's tree is stored, not yet
-    /// recorded ([`History::commit_with_parents`] records it).
+    /// both added differently clash, until `choices` settles each. A merge
+    /// with nothing left to settle has its tree stored, not yet recorded
+    /// ([`History::commit_with_parents`] records it).
     pub fn merge(
         &self,
         key: &str,
         base: Option<ObjectId>,
         ours: ObjectId,
         theirs: ObjectId,
+        sides: Sides,
+        choices: &Choices,
     ) -> Result<Merge> {
         let repo = self.existing(key)?;
         let files = |id: ObjectId| -> Result<Files> {
@@ -905,14 +890,15 @@ impl History {
             Ok(out)
         };
         let base = base.map(files).transpose()?.unwrap_or_default();
-        Ok(match merge::files(&base, &files(ours)?, &files(theirs)?) {
+        let merged = merge::files(&base, &files(ours)?, &files(theirs)?, sides, choices);
+        Ok(match merged {
             Ok(merged) => Merge {
                 tree: Some(put_tree(&repo, &merged)?),
-                conflicts: vec![],
+                clashes: vec![],
             },
-            Err(conflicts) => Merge {
+            Err(clashes) => Merge {
                 tree: None,
-                conflicts,
+                clashes,
             },
         })
     }
@@ -1123,6 +1109,26 @@ fn loose_path(repo: &gix::Repository, id: ObjectId) -> PathBuf {
     let objects = repo.git_dir().join("objects");
     objects.join(&hex[..2]).join(&hex[2..])
 }
+/// Stores checked `objects`, in the order of `ids`. One already here is used
+/// only if it is what its id says: anything else at its place (a damaged or
+/// planted file) is replaced by the checked bytes that arrived.
+fn write_objects(
+    repo: &gix::Repository,
+    objects: &Objects,
+    ids: impl IntoIterator<Item = ObjectId>,
+) -> Result<()> {
+    use gix::objs::Write as _;
+    for id in ids {
+        let (kind, body) = &objects[&id];
+        if !sound(repo, id) {
+            remove_loose(repo, id)?;
+            repo.objects
+                .write_buf_with_known_id(*kind, body, id)
+                .map_err(fail)?;
+        }
+    }
+    Ok(())
+}
 /// Removes the loose file kept as `id`, if any.
 fn remove_loose(repo: &gix::Repository, id: ObjectId) -> Result<()> {
     match fs::remove_file(loose_path(repo, id)) {
@@ -1162,7 +1168,20 @@ fn ref_id(repo: &gix::Repository, name: &str) -> Result<Option<ObjectId>> {
         .map_err(fail)?
         .and_then(|r| r.target().try_id().map(ToOwned::to_owned)))
 }
-/// Points `name` at `id` if it still holds what was `expected`.
+/// Moves `name` on to `commit`, only ever forward: when what it names now
+/// isn't in `commit`'s past, it stays. True when it names `commit` afterwards.
+fn forward(repo: &gix::Repository, name: &str, commit: ObjectId) -> Result<bool> {
+    use gix::refs::{Target, transaction::PreviousValue};
+    repo.find_commit(commit).map_err(fail)?;
+    let expected = match ref_id(repo, name)? {
+        Some(named) if named == commit => return Ok(true),
+        Some(named) if !ancestors(repo, [commit])?.contains(&named) => return Ok(false),
+        Some(named) => PreviousValue::MustExistAndMatch(Target::Object(named)),
+        None => PreviousValue::MustNotExist,
+    };
+    set_ref(repo, name, commit, expected)?;
+    Ok(true)
+}
 /// Removes the lock a crash left beside the reference `name`, which would
 /// refuse every later version. Whoever moves a reference holds this app's own
 /// [`Lock`], and that ends with its process, so no one can be using it.
@@ -1172,6 +1191,7 @@ fn clear_lock(repo: &gix::Repository, name: &str) -> Result<()> {
         _ => Ok(()),
     }
 }
+/// Points `name` at `id` if it still holds what was `expected`.
 fn set_ref(
     repo: &gix::Repository,
     name: &str,
@@ -1525,5 +1545,7 @@ pub fn sync(
     report
 }
 
+#[cfg(test)]
+mod lines_tests;
 #[cfg(test)]
 mod tests;
