@@ -1,6 +1,7 @@
-import { and, desc, eq, gte, inArray, isNull, lt, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, like, lt, notInArray, sql } from 'drizzle-orm';
 import { memberOf } from '../access';
 import type { Db } from '../db/client';
+import { outer } from '../db/list';
 import { billingReversals, creditLedger, extraUsagePauses, subscriptions } from '../db/schema';
 import { PLANS, isPlanId, planById } from './plans';
 
@@ -33,7 +34,7 @@ export interface Balance { includedNano: number; usedNano: number; heldNano: num
 /** What AI used: Aero's requests and transcriptions. */
 export const isAi = inArray(creditLedger.usage, ['inference', 'transcription']);
 /** The period's requests: the holds and spends admitted in it, wherever they settle. */
-const inPeriod = (period: Period) => sql`${creditLedger.kind} in ('spend', 'hold') and ${creditLedger.periodStart} = ${period.start.toISOString()}::timestamptz`;
+const inPeriod = (period: Period) => sql`${creditLedger.pool} <> 'storage' and ${creditLedger.kind} in ('spend', 'hold') and ${creditLedger.periodStart} = ${period.start.toISOString()}::timestamptz`;
 /** A request's share of the balance. A spend is its cost. A hold counts in full until it settles: a live one as
     reserved, one older than its expiry (its call never settled) as spent, the safe side. */
 const live = sql`${creditLedger.kind} = 'hold' and ${creditLedger.holdExpiresAt} > now()`;
@@ -295,6 +296,12 @@ export async function reverseInvoice(db: Db, { periodStart, ...reversal }: { inv
       .where(and(eq(creditLedger.workspaceId, reversal.workspaceId), isPlanGrant, eq(creditLedger.periodStart, grant.periodStart), isNull(creditLedger.revokedAt)));
   }
   return recorded.length === 1;
+}
+
+/** Undoes `reverseInvoice`, for a dispute the bank decided for us: the period is paid again, with the credits it brought. */
+export async function restoreInvoice(db: Db, invoiceId: string): Promise<void> {
+  await db.delete(billingReversals).where(and(eq(billingReversals.invoiceId, invoiceId), like(billingReversals.reason, 'charge.dispute.%')));
+  await db.update(creditLedger).set({ revokedAt: null }).where(and(eq(creditLedger.idempotencyKey, `invoice:${invoiceId}`), sql`not exists (select 1 from billing_reversals r where r.workspace_id = ${outer(creditLedger.workspaceId)} and r.period_start = ${outer(creditLedger.periodStart)})`));
 }
 
 /** Credits already granted for the period that starts at `start`, revoked ones included (a reversed period gets no

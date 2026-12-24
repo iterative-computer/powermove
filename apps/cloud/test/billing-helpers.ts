@@ -39,7 +39,7 @@ export async function stack(data: Data, email = 'jude@example.com', options: { c
     STRIPE_SECRET_KEY: FAKE_SECRET_KEY, STRIPE_WEBHOOK_SECRET: FAKE_WEBHOOK_SECRET, STRIPE_API_BASE: stripe.url,
     // The exact price ids, as production configures them (the Worker never resolves a plan by lookup key).
     STRIPE_PRICE_AEROLITE: priceId(stripe, 'powermove_aerolite_monthly'), STRIPE_PRICE_AERO: priceId(stripe, 'powermove_aero_monthly'),
-    STRIPE_PRICE_EXTRA_USAGE: priceId(stripe, 'powermove_extra_usage_1000'),
+    STRIPE_PRICE_EXTRA_USAGE: priceId(stripe, 'powermove_extra_usage_1000'), STRIPE_PRICE_STORAGE: priceId(stripe, 'powermove_storage_500'),
     OPENAI_API_KEY: 'simulator', ANTHROPIC_API_KEY: 'simulator',
     AERO_OPENAI_BASE_URL: `${ai.url}/openai/v1`, AERO_ANTHROPIC_BASE_URL: `${ai.url}/anthropic/v1`,
     ELEVENLABS_API_KEY: 'simulator-elevenlabs', ELEVENLABS_BASE_URL: `${ai.url}/elevenlabs`,

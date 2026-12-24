@@ -3,7 +3,8 @@ import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Data, Db } from '../db/client';
 import { user } from '../db/auth-schema';
 import { checkoutSessions, extraUsageOffers, stripeCustomers, stripeEvents, subscriptions, workspaces } from '../db/schema';
-import { everPaused, grantExtra, grantedFor, lockBalance, packKey, paidSince, pauseExtra, recordGrant, reverseInvoice } from './ledger';
+import { everPaused, grantExtra, grantedFor, lockBalance, packKey, paidSince, pauseExtra, recordGrant, restoreInvoice, reverseInvoice } from './ledger';
+import { recordPaid, recordUnpaid, takeBack } from './storage';
 import { planForPrice, type Plan } from './plans';
 import { idOf, invoiceSubscriptionId, stripeClient, subscriptionPeriod } from './stripe';
 import type { Emit } from '../telemetry';
@@ -15,8 +16,8 @@ import type { Emit } from '../telemetry';
 export const HANDLED = new Set([
   'checkout.session.completed', 'checkout.session.expired', 'checkout.session.async_payment_succeeded',
   'customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted',
-  'invoice.paid', 'invoice.payment_failed', 'invoice.voided', 'invoice.marked_uncollectible',
-  'charge.refunded', 'charge.dispute.created',
+  'invoice.paid', 'invoice.payment_failed', 'invoice.payment_action_required', 'invoice.voided', 'invoice.marked_uncollectible',
+  'charge.refunded', 'charge.dispute.created', 'charge.dispute.closed',
 ]);
 const LIVE = ['active', 'trialing', 'past_due', 'unpaid', 'paused'];
 
@@ -110,6 +111,7 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
       const invoice = event.data.object;
       const subscriptionId = invoiceSubscriptionId(invoice);
       const reason = invoice.billing_reason;
+      if (!subscriptionId && invoice.id && invoice.metadata?.storage_payment) return storagePaid(env, db, invoice);
       if (!subscriptionId || !invoice.id || (reason !== 'subscription_create' && reason !== 'subscription_cycle' && reason !== 'subscription_update')) return null;
       const sub = await stripeClient(env).subscriptions.retrieve(subscriptionId);
       if (idOf(sub.customer) !== idOf(invoice.customer)) return null;
@@ -142,9 +144,15 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
         return workspaceId;
       };
     }
+    // Of a plan, `invoice.payment_failed` comes with it.
+    case 'invoice.payment_action_required': {
+      const invoice = event.data.object;
+      return invoiceSubscriptionId(invoice) ? null : async (tx) => { await recordUnpaid(tx, invoice.id!, 'bank'); };
+    }
     case 'invoice.payment_failed': {
       const invoice = event.data.object;
       const subscriptionId = invoiceSubscriptionId(invoice), customerId = idOf(invoice.customer);
+      if (!subscriptionId && invoice.id) return async (tx) => { await recordUnpaid(tx, invoice.id!, 'card'); };
       if (!subscriptionId || !invoice.id || !customerId) return null;
       const invoiceId = invoice.id;
       const failedFrom = Math.min(...(invoice.lines?.data ?? []).map(line => line.period?.start ?? Infinity));
@@ -171,10 +179,11 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
       const invoice = event.data.object;
       // A move to another plan that was never paid: nothing had changed, and the plan it was on is still paid.
       if (!invoice.id || invoice.billing_reason === 'subscription_update' && !(invoice.amount_paid > 0)) return null;
-      return async (tx) => reverse(tx, env, invoice, event, pending);
+      return async (tx) => await recordUnpaid(tx, invoice.id!, 'void') ? null : reverse(tx, env, invoice, event, pending);
     }
     case 'charge.refunded':
-    case 'charge.dispute.created': {
+    case 'charge.dispute.created':
+    case 'charge.dispute.closed': {
       let charge: Stripe.Charge;
       if (event.type === 'charge.refunded') charge = event.data.object;
       else {
@@ -186,8 +195,18 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
       if (found) {
         const invoice = await stripeClient(env).invoices.retrieve(found);
         if (idOf(invoice.customer) !== idOf(charge.customer)) return null;
-        return async (tx) => reverse(tx, env, invoice, event, pending);
+        // As it stands now: word of its end can come before word of its start.
+        const status = event.type === 'charge.refunded' ? null : (await stripeClient(env).disputes.retrieve(event.data.object.id)).status;
+        const dispute = status && (status === 'lost' ? 'lost' : ['won', 'warning_closed', 'prevented'].includes(status) ? 'won' : 'open');
+        return async (tx) => {
+          if (await takeBack(tx, found, dispute ? { dispute } : { refundedCents: charge.amount_refunded })) return null;
+          // The bank left us the payment: the period is paid after all.
+          if (dispute === 'won') return charge.amount_refunded ? null : unreverse(tx, invoice);
+          return reverse(tx, env, invoice, event, pending);
+        };
       }
+      // One of extra usage that ends stays with whoever looks into it.
+      if (event.type === 'charge.dispute.closed') return null;
       // No invoice: a one-time payment. Only one of an extra usage Checkout the Worker recorded (its session's offer)
       // counts: any refund (partial or full) or dispute of it pauses the workspace's extra usage until a teammate
       // resolves it; nothing is taken back automatically. Any other payment is none of extra usage's business.
@@ -201,6 +220,21 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
     default:
       return null;
   }
+}
+
+/** A payment for storage past the plan. One whose workspace went meanwhile is given back. */
+async function storagePaid(env: CloudflareBindings, db: Db, invoice: Stripe.Invoice): Promise<Apply | null> {
+  const customerId = idOf(invoice.customer), owner = await ownerOf(db, customerId);
+  if (owner?.gone ?? await ofClosedAccount(env, db, customerId)) { await refundInvoice(stripeClient(env), invoice.id!); return owner && (async (tx) => { await recordPaid(tx, invoice); }); }
+  return async (tx) => { if (!await recordPaid(tx, invoice)) throw new Error('a payment for storage we did not ask for'); };
+}
+
+async function unreverse(tx: Db, invoice: Stripe.Invoice) {
+  const owner = await ownerOf(tx, idOf(invoice.customer));
+  if (!owner) return null;
+  await lockBalance(tx, owner.workspaceId);
+  await restoreInvoice(tx, invoice.id!);
+  return owner.workspaceId;
 }
 
 async function reverse(tx: Db, env: CloudflareBindings, invoice: Stripe.Invoice, event: Stripe.Event, pending: Pending) {
@@ -298,11 +332,15 @@ export async function reconcileAll(data: Data, env: CloudflareBindings): Promise
 async function endAndRefund(stripe: Stripe, subscriptionId: string): Promise<void> {
   for (const invoice of await stripe.invoices.list({ subscription: subscriptionId, status: 'paid', limit: 100 }).autoPagingToArray({ limit: 1000 })) {
     if (!invoice.id || invoiceSubscriptionId(invoice) !== subscriptionId || !(invoice.amount_paid > 0)) continue;
-    const intents = (await stripe.invoicePayments.list({ invoice: invoice.id, status: 'paid', limit: 100 })).data.flatMap(({ payment }) => idOf(payment?.payment_intent) ?? []);
-    if (!intents.length) throw new Error(`no payment found for ${invoice.id}`);
-    for (const intent of intents) await giveBack(stripe, intent);
+    await refundInvoice(stripe, invoice.id);
   }
   if ((await stripe.subscriptions.retrieve(subscriptionId)).status !== 'canceled') await stripe.subscriptions.cancel(subscriptionId);
+}
+
+async function refundInvoice(stripe: Stripe, invoice: string): Promise<void> {
+  const intents = (await stripe.invoicePayments.list({ invoice, status: 'paid', limit: 100 })).data.flatMap(({ payment }) => idOf(payment?.payment_intent) ?? []);
+  if (!intents.length) throw new Error(`no payment found for ${invoice}`);
+  for (const intent of intents) await giveBack(stripe, intent);
 }
 
 /** Refunds a payment; nothing is left to give back of one that was refunded, or that the bank took back. */

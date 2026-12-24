@@ -6,6 +6,7 @@ import { dataFor } from './db/client';
 import { outer } from './db/list';
 import { releaseCards } from './billing/cardholder';
 import { sweepHolds } from './billing/ledger';
+import { renewStorage } from './billing/storage';
 import { sweepStorage } from './sweep';
 import { reconcileAll } from './billing/webhook';
 import { productionProblems } from './production';
@@ -71,6 +72,8 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
   await sweepHolds(data.db);
   await releaseCards(data, env);
   await reconcileAll(data, env);
+  // Before anything stored goes: until now it was kept, and that is paid for.
+  await renewStorage(data, env);
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
   await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - interval '2 days'`);

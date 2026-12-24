@@ -162,7 +162,9 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   const inBackground = (work: Promise<unknown>) => { const done = work.then(() => {}, () => {}).finally(() => sending.delete(done)); sending.add(done); };
   /** What someone does: over once everything it sets off is delivered. */
   const action = <A extends unknown[], T>(act: (...args: A) => Promise<T>) => async (...args: A): Promise<T> => { const work = act(...args); inBackground(work); const result = await work; await settled(); return result; };
+  const disputes = new Map<string, Obj>();
   async function emit(type: string, object: Obj) {
+    if (object.object === 'dispute') disputes.set(object.id, object);
     const event = { id: id('evt'), object: 'event', api_version: API_VERSION, created: now(), type, livemode: false, pending_webhooks: 1, request: { id: null, idempotency_key: null }, data: { object: structuredClone(object) } };
     state.events.push(event);
     await send(event);
@@ -202,8 +204,9 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
 
   const cardDoes = new Map<string, 'pays' | 'declines' | 'asks'>();
   /** Charges the saved card for an open invoice; what Stripe answers when it doesn't go through. */
-  function charge(invoice: Obj): { code: string; message: string } | null {
-    const does = [...state.paymentMethods.values()].some(card => card.customer === invoice.customer) ? cardDoes.get(invoice.customer) ?? 'pays' : 'none';
+  function charge(invoice: Obj, method?: string): { code: string; message: string } | null {
+    const card = state.paymentMethods.get(method ?? '');
+    const does = card && card.customer === invoice.customer ? cardDoes.get(invoice.customer) ?? 'pays' : 'none';
     if (does === 'pays') { charged(invoice); return null; }
     return does === 'asks' ? { code: 'invoice_payment_intent_requires_action', message: 'This payment needs its bank.' } : does === 'none' ? { code: 'invoice_no_payment_method_types', message: 'No way to pay.' } : { code: 'card_declined', message: 'Your card was declined.' };
   }
@@ -229,7 +232,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   };
   /** `items[0].price` with `billing_cycle_anchor=now`, `always_invoice` and `pending_if_incomplete`. */
   function changeNow(sub: Obj, form: Obj): Obj {
-    const priceId = form.items[0].price, at = Number(form.proration_date), invoice = changing(sub, priceId, at), failed = charge(invoice);
+    const priceId = form.items[0].price, at = Number(form.proration_date), invoice = changing(sub, priceId, at), failed = charge(invoice, sub.default_payment_method);
     sub.latest_invoice = invoice.id;
     if (failed) {
       sub.pending_update = { billing_cycle_anchor: at, expires_at: now() + 23 * 3600, subscription_items: [{ price: priceId }] };
@@ -272,12 +275,14 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     const start = now() - Math.round(backdateDays * 86_400), end = addMonth(start);
     const sub = {
       id: id('sub'), object: 'subscription', customer: session.customer, status: 'active', cancel_at_period_end: false, cancel_at: null, canceled_at: null,
-      created: start, livemode: false, metadata: session.subscription_data?.metadata ?? {}, automatic_tax: { enabled: true },
+      created: start, livemode: false, metadata: session.subscription_data?.metadata ?? {}, automatic_tax: { enabled: true }, default_payment_method: null as string | null,
       items: { object: 'list', has_more: false, data: [{ id: id('si'), object: 'subscription_item', price, quantity: 1, current_period_start: start, current_period_end: end }] },
     };
     state.subscriptions.set(sub.id, sub);
     const card = { id: id('pm'), object: 'payment_method', type: 'card', customer: session.customer };
     state.paymentMethods.set(card.id, card);
+    // Checkout saves it on the subscription: the customer has no default, so an invoice of its own needs to be told.
+    sub.default_payment_method = card.id;
     Object.assign(session, { status: 'complete', payment_status: 'paid', subscription: sub.id });
     const invoice = invoiceFor(sub, 'subscription_create', { start, end }, price.unit_amount, 'paid');
     // Stripe doesn't order these; the Worker must not depend on it.
@@ -354,8 +359,9 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   }
   async function dispute(invoiceId: string) { await disputeCharge(chargeOf(invoiceId)); }
   async function closeDispute(invoiceId: string, status: 'won' | 'lost') {
-    const charge = chargeOf(invoiceId);
-    await emit('charge.dispute.closed', { id: id('dp'), object: 'dispute', amount: charge.amount, charge: charge.id, payment_intent: charge.payment_intent, status, livemode: false, created: now() });
+    const charge = chargeOf(invoiceId), made = [...disputes.values()].find(entry => entry.charge === charge.id);
+    if (!made) throw new Error('no dispute of that payment');
+    await emit('charge.dispute.closed', Object.assign(made, { status }));
   }
   const paymentOf = (sessionId: string) => {
     const intent = state.sessions.get(sessionId)?.payment_intent;
@@ -551,13 +557,17 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
           return Response.json(invoice);
         }
         if (invoice.status !== 'open') return error(400, `Invoice is ${invoice.status}`, invoice.status === 'paid' ? 'invoice_already_paid' : 'invoice_not_open');
-        if (match[2] === 'void') { inBackground(closeInvoice(invoice.id, 'void')); return Response.json({ ...invoice, status: 'void' }); }
-        const failed = charge(invoice);
+        if (match[2] === 'void') { inBackground(closeInvoice(invoice.id, 'void')); return Response.json(invoice); }
+        const failed = charge(invoice, form.payment_method);
         if (failed) { inBackground(emit(failedEvent(failed), invoice)); return Response.json({ error: { type: 'card_error', ...failed } }, { status: 402 }); }
         inBackground(emit('invoice.paid', invoice));
         return Response.json(invoice);
       }
       if (path === '/v1/charges' && method === 'GET') return Response.json(list([...state.charges.values()].filter(charge => charge.payment_intent === url.searchParams.get('payment_intent')), path));
+      if ((match = path.match(/^\/v1\/disputes\/(dp_\w+)$/)) && method === 'GET') {
+        const dispute = disputes.get(match[1]!);
+        return dispute ? Response.json(dispute) : error(404, 'no such dispute');
+      }
       if ((match = path.match(/^\/v1\/charges\/(ch_\w+)$/)) && method === 'GET') {
         const charge = state.charges.get(match[1]!);
         return charge ? Response.json(charge) : error(404, 'no such charge');

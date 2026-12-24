@@ -5,6 +5,9 @@ import { atPeriodEnd, moveUp, planQuote, quoted } from '../billing/change';
 import { isForSale, isPlanId, type PlanId } from '../billing/plans';
 import { checkoutUrl, extraUsageCheckoutUrl, portalUrl } from '../billing/checkout';
 import { packForSale } from '../billing/packs';
+import { extraStorage, monthlyCents, setStorageLimit } from '../billing/storage';
+import { usage } from '../storage';
+import { BillingStorage } from '@powermove/registry/wire';
 import { creditUnit } from '../aero/pricing';
 import { consume } from '../abuse';
 import { icons, page } from '../page';
@@ -74,6 +77,14 @@ export const billing = new Hono<Env>()
     const quote = await quoted(c.env, paying, plan, body.quote);
     await requirePerson(c, 'change_plan', { workspaceId: paying.workspaceId, plan, cents: String(quote.cents) });
     return c.json(await moveUp(c.var.data, c.env, paying, quote));
+  })
+  // How much the workspace may store past its plan: `{ limitBytes }`. More than now takes a person's signature on it, and on
+  // what it costs a month when it is full.
+  .post('/storage', async (c) => {
+    const { limitBytes: bytes } = BillingStorage.Limit.Req.shape.body.parse(await c.req.json().catch(() => null)), paying = await payer(c), { workspaceId } = paying;
+    await setStorageLimit(c.var.data, c.env, paying, bytes, () => requirePerson(c, 'raise_storage_limit', { workspaceId, bytes: String(bytes), cents: String(monthlyCents(bytes)) }));
+    const { db } = c.var.data;
+    return c.json(await extraStorage(db, c.env, workspaceId, paying.userId, (await usage(db, workspaceId)).used));
   })
   .post('/extra-usage/checkout', async (c) => {
     return c.json({ url: await extraUsageCheckoutUrl(c.var.data, c.env, await payer(c), new URL(c.req.url).origin) });

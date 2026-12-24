@@ -63,5 +63,9 @@ export async function closeCheckouts(stripe: Stripe, customer: string): Promise<
   for (const { id } of await stripe.checkout.sessions.list({ customer, status: 'open', limit: 100 }).autoPagingToArray({ limit: 1000 })) paid = await closeCheckout(stripe, id) || paid;
   return paid;
 }
+/** Nobody pays for more storage with a card that is going: what is open of it is voided. */
+export async function voidStorageInvoices(stripe: Stripe, customer: string): Promise<void> {
+  for (const invoice of await stripe.invoices.list({ customer, status: 'open', limit: 100 }).autoPagingToArray({ limit: 1000 })) if (invoice.metadata?.storage_payment) await stripe.invoices.voidInvoice(invoice.id!);
+}
 export const liveSubscriptions = async (stripe: Stripe, customer: string) =>
   (await stripe.subscriptions.list({ customer, status: 'all', limit: 100 }).autoPagingToArray({ limit: 1000 })).filter(sub => !ENDED.includes(sub.status));

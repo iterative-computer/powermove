@@ -35,6 +35,7 @@ export const PersonAction = z.enum([
   'unblock_extension',
   /** { workspaceId, extensions }: each extension that joins a team's library as "<id> <its line's newest commit>" */
   'share_extension',
+  /** { workspaceId, bytes, cents }: storing up to so much past the plan, for up to so much a month before tax */
   'raise_storage_limit',
   /** { workspaceId, plan, cents }: moving up to a plan now, for exactly this much, tax included */
   'change_plan',

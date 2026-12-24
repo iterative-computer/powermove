@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { defineConfig, p } from '@mediansh/agent-tools';
 import type { Data } from '../../db/client';
 import { aeroBlocks, creditLedger } from '../../db/schema';
@@ -30,7 +30,7 @@ export function creditTools(data: Data, env: CloudflareBindings) {
             at: creditLedger.createdAt, model: creditLedger.model, kind: creditLedger.kind, cost: creditLedger.costNanoUsd, hold: creditLedger.holdNanoUsd, extra: creditLedger.extraNanoUsd,
             estimated: creditLedger.estimated, source: creditLedger.usageSource,
           }).from(creditLedger)
-            .where(and(eq(creditLedger.workspaceId, account.workspaceId), inArray(creditLedger.kind, ['spend', 'hold']), sql`${creditLedger.periodStart} = ${state.period.start}::timestamptz`))
+            .where(and(eq(creditLedger.workspaceId, account.workspaceId), inArray(creditLedger.kind, ['spend', 'hold']), ne(creditLedger.pool, 'storage'), sql`${creditLedger.periodStart} = ${state.period.start}::timestamptz`))
             .orderBy(desc(creditLedger.createdAt)).limit(Math.min(20, Math.max(1, Math.round(recent ?? 10))));
           return {
             known: true,
