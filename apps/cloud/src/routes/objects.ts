@@ -1,18 +1,18 @@
 import { Hono } from 'hono';
 import { and, eq, sql } from 'drizzle-orm';
 import { ApiError, Objects } from '@powermove/registry/wire';
-import { decodeLoose, encodeLoose, GitCodecError, hashObject, isSha1Hex, parseCommit, parseTree, sha256Hex, type InflateMeter } from '@powermove/registry/git';
+import { decodeLoose, encodeLoose, GitCodecError, isSha1Hex, parseCommit, parseTree, sha256Hex, type InflateMeter } from '@powermove/registry/git';
+import { Sha1 } from '@powermove/registry/sha1';
 import { REGISTRY_LIMITS, STORED_OBJECT_BYTES, UPLOAD_ENVELOPE } from '@powermove/registry/limits';
 import type { Env } from '../env';
 import { objectLeases, objects } from '../db/schema';
-import { hasReleaseReference } from '../objects/references';
+import { hasReference } from '../objects/references';
+import { CANONICAL, whole } from '../objects/ingest';
 import { parseMultipart } from '../objects/multipart';
 import { presentShas } from '../objects/presence';
 import { requireSession } from './session';
 import { enforce, rateLimited } from '../abuse';
 
-/** R2 metadata of an object stored as this server's re-deflate; `scripts/release-closure.ts` finds (and with `--apply` rewrites) those without it. */
-export const CANONICAL = 'canonical-v1';
 const leaseExpiry = () => new Date(Date.now() + UPLOAD_ENVELOPE.leaseHours * 3_600_000);
 const envelope = () => new ApiError({ error: 'too_large', limit: 'envelope' });
 type Rejection = 'hash_mismatch' | 'bad_object' | 'too_large' | 'object_conflict';
@@ -43,7 +43,7 @@ export const objectRoutes = new Hono<Env>()
       await tx.execute(sql`select id from "user" where id = ${userId} for update`);
       const [existing] = await tx.select().from(objectLeases).where(and(eq(objectLeases.userId,userId),eq(objectLeases.sha,sha),sql`${objectLeases.expiresAt} > now()`)).limit(1);
       const [{used}] = await tx.select({used:sql<number>`coalesce(sum(${objects.size}),0)`}).from(objectLeases).innerJoin(objects,eq(objectLeases.sha,objects.sha))
-        .where(and(eq(objectLeases.userId,userId),sql`${objectLeases.expiresAt} > now()`,sql`not ${hasReleaseReference(sql`${objects.sha}`)}`));
+        .where(and(eq(objectLeases.userId,userId),sql`${objectLeases.expiresAt} > now()`,sql`not ${hasReference(sql`${objects.sha}`)}`));
       if (!existing && Number(used) + size > UPLOAD_ENVELOPE.orphanQuotaBytes) throw new ApiError({error:'quota_exceeded'});
       await tx.insert(objectLeases).values({userId,sha,expiresAt:leaseExpiry()})
         .onConflictDoUpdate({target:[objectLeases.userId,objectLeases.sha],set:{expiresAt:leaseExpiry()}});
@@ -68,14 +68,12 @@ export const objectRoutes = new Hono<Env>()
         continue;
       }
       if (meter.bytes > UPLOAD_ENVELOPE.inflatedBytesPerRequest) throw envelope();
-      if (await hashObject(decoded.type, decoded.body) !== sha) { rejected.push({sha,code:'hash_mismatch'}); continue; }
+      const canonical = whole(decoded.type, decoded.body), hash = new Sha1().update(canonical);
+      if (hash.digest() !== sha) { rejected.push({sha,code:'hash_mismatch'}); continue; }
+      if (hash.collision) { console.warn('object_conflict', {sha,collision:true}); rejected.push({sha,code:'object_conflict'}); continue; }
       // What is stored, and what `/objects` serves, is this server's re-deflate: never the bytes the client chose.
       const canonicalBytes = await encodeLoose(decoded.type, decoded.body);
       if (canonicalBytes.length > STORED_OBJECT_BYTES) { rejected.push({sha,code:'too_large'}); continue; }
-      const header = new TextEncoder().encode(`${decoded.type} ${decoded.body.length}\0`);
-      const canonical = new Uint8Array(header.length + decoded.body.length);
-      canonical.set(header);
-      canonical.set(decoded.body,header.length);
       const sha256 = await sha256Hex(canonical), size = decoded.body.length;
       const alreadyPresent = (await presentShas(c.var.data.db,userId,[sha],{},c.env.OBJECTS)).has(sha);
       const [inserted] = await c.var.data.db.insert(objects).values({sha,type:decoded.type,size,sha256,gcState:'live',lastSeenAt:new Date()})
@@ -95,12 +93,13 @@ export const objectRoutes = new Hono<Env>()
           if (!rescued.length) { rejected.push({sha,code:'bad_object'}); continue; }
         }
       }
+      const cleanupRow = async () => { if (inserted) await c.var.data.db.delete(objects).where(and(eq(objects.sha,sha),sql`not ${hasReference(sql`${objects.sha}`)}`)); };
       let newLease: boolean;
       try { newLease = await lease(sha,size); }
-      catch (error) { if (inserted) await c.var.data.db.delete(objects).where(eq(objects.sha,sha)); throw error; }
+      catch (error) { await cleanupRow(); throw error; }
       const cleanup = async () => {
         if (newLease) await c.var.data.db.delete(objectLeases).where(and(eq(objectLeases.userId,userId),eq(objectLeases.sha,sha)));
-        if (inserted) await c.var.data.db.delete(objects).where(eq(objects.sha,sha));
+        await cleanupRow();
       };
       const key = `objects/${sha}`;
       const current = inserted || existingState === 'claimed' ? null : await c.env.OBJECTS.head(key);

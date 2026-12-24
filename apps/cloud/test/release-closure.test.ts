@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { and, eq } from 'drizzle-orm';
 import { decodeLoose, encodeLoose } from '@powermove/registry/git';
-import { CANONICAL } from '../src/routes/objects';
+import { CANONICAL } from '../src/objects/ingest';
 import { createApp } from '../src/app';
 import { objectLeases, objects, releaseObjects } from '../src/db/schema';
 import { releaseClosure, type Finding } from '../scripts/lib/release-closure';

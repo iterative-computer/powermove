@@ -99,6 +99,13 @@
       "when": 1798113249276,
       "tag": "0013_people",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1798114065676,
+      "tag": "0014_sync",
+      "breakpoints": true
     }
   ]
 }

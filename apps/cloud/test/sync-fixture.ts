@@ -1,0 +1,73 @@
+import { encodeCommit, encodeLoose, encodeTree, hashObject, sha256Hex, type GitObjectType, type TreeEntry } from '@powermove/registry/git';
+import { LINE_IDENTITY } from '@powermove/registry/wire';
+import { createApp } from '../src/app';
+import type { Data } from '../src/db/client';
+import { projectGuests, projects, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { makeEnv } from './env';
+import { seedSession } from './helpers';
+
+export const bytesOf = (text: string) => new TextEncoder().encode(text);
+export interface Obj { sha: string; type: GitObjectType; body: Uint8Array }
+export async function object(type: GitObjectType, body: Uint8Array): Promise<Obj> { return { sha: await hashObject(type, body), type, body }; }
+
+export type Files = Record<string, string | Uint8Array>;
+/** The folder these paths make: its tree, and every object under it. */
+export async function folder(files: Files): Promise<{ tree: string; objects: Obj[] }> {
+  const objects: Obj[] = [], entries: TreeEntry[] = [], inside = new Map<string, Files>();
+  for (const [path, content] of Object.entries(files)) {
+    const slash = path.indexOf('/');
+    if (slash > 0) { const name = path.slice(0, slash); inside.set(name, { ...inside.get(name), [path.slice(slash + 1)]: content }); continue; }
+    const blob = await object('blob', typeof content === 'string' ? bytesOf(content) : content);
+    objects.push(blob); entries.push({ mode: '100644', name: path, sha: blob.sha });
+  }
+  for (const [name, under] of inside) { const made = await folder(under); objects.push(...made.objects); entries.push({ mode: '40000', name, sha: made.tree }); }
+  const tree = await object('tree', encodeTree(entries));
+  return { tree: tree.sha, objects: [...objects, tree] };
+}
+export interface Made { commit: string; tree: string; objects: Obj[] }
+const saved = { name: 'Someone', email: 'someone@example.com', time: 1, tz: '+0000' };
+export async function commitOf(files: Files, parents: string[] = [], who: typeof saved = saved, message = 'Saved'): Promise<Made> {
+  const { tree, objects } = await folder(files), commit = await object('commit', encodeCommit({ tree, parents, author: who, committer: who, message }));
+  return { commit: commit.sha, tree, objects: [...objects, commit] };
+}
+/** A version on an extension's line. */
+export const lineOf = (files: Files, parents: string[] = []) => commitOf(files, parents, LINE_IDENTITY, 'Version');
+export const extensionId = (n: number) => `ext_${n.toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`;
+
+export async function objectForm(objects: Obj[]): Promise<FormData> {
+  const form = new FormData();
+  for (const { sha, type, body } of objects) form.append(sha, new Blob([new Uint8Array(await encodeLoose(type, body))], { type: 'application/x-git-loose-object' }), 'object');
+  return form;
+}
+export async function mediaForm(files: Uint8Array[]): Promise<FormData> {
+  const form = new FormData();
+  for (const bytes of files) form.append(await sha256Hex(bytes), new Blob([new Uint8Array(bytes)]), 'file');
+  return form;
+}
+
+/** A team on Aero, `owner` and `member`, with two projects; `guest` in the first, `stranger` in nothing. */
+export async function studio(data: Data) {
+  const env = makeEnv(data), app = createApp({ data: () => data }), { db } = data;
+  const person = async (name: string) => {
+    const { id, headers } = await seedSession(data, env, `${name}@example.com`);
+    const request = (method: string, path: string, body?: unknown, more: Record<string, string> = {}) => app.request(path, {
+      method, headers: { ...headers, ...(body !== undefined && !(body instanceof FormData) && !(body instanceof Uint8Array) && { 'content-type': 'application/json' }), ...more },
+      body: body === undefined ? undefined : body instanceof FormData ? body : body instanceof Uint8Array ? new Blob([new Uint8Array(body)]) : JSON.stringify(body),
+    }, env);
+    /** The answer's status and JSON. */
+    const ask = async (method: string, path: string, body?: unknown, more?: Record<string, string>) => {
+      const response = await request(method, path, body, more), text = await response.text();
+      return { status: response.status, body: (text ? JSON.parse(text) : null) as any };
+    };
+    return { id, headers, request, ask, send: async (project: string, objects: Obj[]) => ask('POST', `/v2/projects/${project}/objects`, await objectForm(objects)) };
+  };
+  const owner = await person('owner'), member = await person('member'), guest = await person('guest'), stranger = await person('stranger');
+  const [workspace] = await db.insert(workspaces).values({ name: 'Studio' }).returning();
+  await db.insert(workspaceMembers).values([{ workspaceId: workspace!.id, userId: owner.id, role: 'owner' }, { workspaceId: workspace!.id, userId: member.id, role: 'member' }]);
+  const day = 86_400_000, now = Date.now();
+  await db.insert(subscriptions).values({ id: 'sub', userId: owner.id, stripeCustomerId: 'cus', stripePriceId: 'price', plan: 'aero', status: 'active', currentPeriodStart: new Date(now - day), currentPeriodEnd: new Date(now + day), stripeUpdatedAt: new Date() });
+  const [film, other] = await db.insert(projects).values(['film', 'other'].map((name) => ({ documentId: name, name, workspaceId: workspace!.id, createdBy: owner.id }))).returning();
+  await db.insert(projectGuests).values({ projectId: film!.id, userId: guest.id });
+  return { env, app, owner, member, guest, stranger, workspace: workspace!.id, film: film!.id, other: other!.id, person };
+}
+export type Studio = Awaited<ReturnType<typeof studio>>;

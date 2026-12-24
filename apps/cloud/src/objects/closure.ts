@@ -1,0 +1,74 @@
+/* What commits and folders reach, from what their objects name (`object_links`). A walk stops at what the asker says and
+   never reads the bucket, so its cost is a query however large the project is. */
+import { sql, type SQL } from 'drizzle-orm';
+import type { ProjectAccess } from '../access';
+import type { Db } from '../db/client';
+import { list, rowsOf } from '../db/list';
+import type { ObjectFacts } from './links';
+
+/** Whether the caller may read the object `sha`: a member what the workspace holds, a guest what their project gives. */
+export const readable = (access: ProjectAccess, sha: SQL): SQL => access.as === 'guest'
+  ? sql`exists (select 1 from project_objects po where po.project_id = ${access.projectId}::uuid and po.sha = ${sha})`
+  : sql`exists (select 1 from workspace_objects wo where wo.workspace_id = ${access.workspaceId}::uuid and wo.sha = ${sha} and wo.dropped_at is null)`;
+
+export interface Closure { folders: string[]; files: string[] }
+export const everything = ({ folders, files }: Closure): string[] => [...new Set([...folders, ...files])];
+
+/** Every folder and file under `trees`, themselves included, each once. One that isn't stored is still named. */
+export async function closureOf(db: Db, trees: Iterable<string>): Promise<Closure> {
+  const [row] = rowsOf<Closure>(await db.execute(sql`with recursive walk(sha) as (
+      select jsonb_array_elements_text(${JSON.stringify([...trees])}::jsonb)
+      union select f.sha from walk w join object_links l on l.sha = w.sha cross join lateral unnest(l.folders) f(sha)
+    )
+    select coalesce((select jsonb_agg(sha) from walk), '[]') as folders,
+      coalesce((select jsonb_agg(distinct f.sha) from walk w join object_links l on l.sha = w.sha cross join lateral unnest(l.files) f(sha)), '[]') as files`));
+  return row!;
+}
+
+/** Of a closure, what the caller may not read, or what is not the kind of object it is named as. */
+export async function missingFrom(db: Db, access: ProjectAccess, { folders, files }: Closure): Promise<string[]> {
+  return rowsOf<{ sha: string }>(await db.execute(sql`select n.sha from (
+      select value as sha, 'tree' as type from jsonb_array_elements_text(${JSON.stringify(folders)}::jsonb)
+      union all select value, 'blob' from jsonb_array_elements_text(${JSON.stringify(files)}::jsonb)
+    ) n left join objects o on o.sha = n.sha and o.type = n.type
+    where o.sha is null or not ${readable(access, sql`n.sha`)}`)).map((row) => row.sha);
+}
+
+/** The media that project files name. */
+export async function mediaIn(db: Db, files: string[]): Promise<string[]> {
+  return rowsOf<{ sha256: string }>(await db.execute(sql`select distinct m.sha256 from object_links l cross join lateral unnest(l.media) m(sha256) where l.sha in ${list(files)}`)).map((row) => row.sha256);
+}
+
+export interface CommitNode { sha: string; tree: string | null; parents: string[]; line: boolean; readable: boolean }
+/** `from` and its ancestors, down to those `stop` holds for, which are left out with everything before them. At most
+    `limit` + 1. A commit that isn't stored has no tree. */
+export async function ancestry(db: Db, access: ProjectAccess, from: Iterable<string>, stop: (sha: SQL) => SQL, limit: number): Promise<CommitNode[]> {
+  return rowsOf<CommitNode>(await db.execute(sql`with recursive walk(sha) as (
+      select value from jsonb_array_elements_text(${JSON.stringify([...from])}::jsonb) where not ${stop(sql`value`)}
+      union select p.sha from walk w join object_links l on l.sha = w.sha cross join lateral unnest(l.parents) p(sha) where not ${stop(sql`p.sha`)}
+    )
+    select w.sha, l.tree, coalesce(to_jsonb(l.parents), '[]') as parents, coalesce((l.facts->>'line')::boolean, false) as line, ${readable(access, sql`w.sha`)} as readable
+    from walk w left join object_links l on l.sha = w.sha and l.tree is not null limit ${limit + 1}`));
+}
+
+/** The commits with every parent before its children. */
+export function parentsFirst<T extends { sha: string; parents: string[] }>(commits: T[]): T[] {
+  const bySha = new Map(commits.map((commit) => [commit.sha, commit])), done = new Set<string>(), out: T[] = [];
+  for (const commit of commits) {
+    const stack = [commit];
+    while (stack.length) {
+      const next = stack[stack.length - 1]!;
+      const waiting = done.has(next.sha) ? undefined : next.parents.map((sha) => bySha.get(sha)).find((parent) => parent && !done.has(parent.sha));
+      if (waiting) { stack.push(waiting); continue; }
+      stack.pop();
+      if (!done.has(next.sha)) { done.add(next.sha); out.push(next); }
+    }
+  }
+  return out;
+}
+
+/** What the root folders of `trees` say of themselves, and what the files named there say. */
+export async function rootFacts(db: Db, trees: Iterable<string>, file: 'lock' | 'manifest'): Promise<Map<string, { named: boolean; facts: ObjectFacts | null }>> {
+  return new Map(rowsOf<{ tree: string; named: string | null; facts: ObjectFacts | null }>(await db.execute(sql`select t.sha as tree, t.facts->>${file} as named, f.facts
+    from object_links t left join object_links f on f.sha = t.facts->>${file} where t.sha in ${list(trees)}`)).map(({ tree, named, facts }) => [tree, { named: named !== null, facts }]));
+}

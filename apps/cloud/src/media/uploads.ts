@@ -1,0 +1,149 @@
+/* Large files, in parts that can stop and go on (R2 multipart). When every part is there the server reads the file back
+   and hashes it a stretch at a time, across requests, before anything may name it. */
+import { and, asc, eq, sql } from 'drizzle-orm';
+import { Sha256 } from '@powermove/registry/sha256';
+import { SYNC_LIMITS } from '@powermove/registry/wire';
+import type { ProjectAccess } from '../access';
+import type { Data, Db } from '../db/client';
+import { mediaBlobs, uploadParts, uploads } from '../db/schema';
+import { chunksOf, missingObjects, readLarge, storeObjects } from '../objects/ingest';
+import { admit } from '../storage';
+import { syncError, V2Error } from '../v2-error';
+import { giveMedia, missingMedia } from './store';
+
+/** Where the parts go (`MEDIA`), and where a large git object ends up. */
+export type Buckets = Pick<CloudflareBindings, 'MEDIA' | 'OBJECTS'>;
+type Upload = typeof uploads.$inferSelect;
+/** The smallest part, doubled until a file fits in the 10,000 R2 takes. */
+const PART_BYTES = 16 * 1024 * 1024;
+/** What one request hashes: a few seconds of work, and a multiple of 64 for the hash to go on from. */
+const STRETCH_BYTES = 512 * 1024 * 1024;
+/** Days an upload that stopped may be taken up again. R2 gives up on its parts after seven. */
+const UPLOAD_DAYS = 3;
+const ends = () => new Date(Date.now() + UPLOAD_DAYS * 86_400_000);
+
+export function partBytesFor(size: number): number {
+  let bytes = PART_BYTES;
+  while (Math.ceil(size / bytes) > 10_000) bytes *= 2;
+  return bytes;
+}
+const partCount = (upload: Pick<Upload, 'size' | 'partBytes'>) => Math.ceil(upload.size / upload.partBytes);
+const partLength = (upload: Upload, part: number) => part < partCount(upload) ? upload.partBytes : upload.size - upload.partBytes * (partCount(upload) - 1);
+
+const mine = (access: ProjectAccess, userId: string) => and(eq(uploads.projectId, access.projectId), eq(uploads.userId, userId));
+/** The caller's own upload, or a 404: nobody continues someone else's. */
+async function uploadOf(db: Db, access: ProjectAccess, userId: string, id: string): Promise<Upload> {
+  const [row] = await db.select().from(uploads).where(and(mine(access, userId), eq(uploads.id, id), sql`${uploads.expiresAt} > now()`)).limit(1);
+  if (!row) throw new V2Error(404, 'not_found');
+  return row;
+}
+
+export async function startUpload(data: Data, { MEDIA }: Buckets, access: ProjectAccess, userId: string, asked: { kind: 'media' | 'object'; sha: string; size: number }) {
+  if (asked.kind === 'object' && asked.size > SYNC_LIMITS.largeObjectBytes + 1024 * 1024) throw new V2Error(413, 'too_large');
+  const missing = asked.kind === 'media' ? await missingMedia(data.db, access, [asked.sha]) : await missingObjects(data.db, access, [asked.sha]);
+  if (!missing.length) return { state: 'stored' as const };
+  const same = and(mine(access, userId), eq(uploads.kind, asked.kind), eq(uploads.sha, asked.sha));
+  const [before] = await data.db.select().from(uploads).where(same).limit(1);
+  if (before) {
+    if (before.expiresAt > new Date() && before.size === asked.size) return describe(data.db, before);
+    await dropUpload(data.db, MEDIA, before);
+  }
+  await data.tx((tx) => admit(tx, access, userId, asked.size));
+  const key = `media/${crypto.randomUUID()}`, multipart = await MEDIA.createMultipartUpload(key);
+  try {
+    const made = await data.tx(async (tx) => {
+      await admit(tx, access, userId, asked.size);
+      const [row] = await tx.insert(uploads).values({ projectId: access.projectId, workspaceId: access.workspaceId, userId, byGuest: access.as === 'guest', ...asked, partBytes: partBytesFor(asked.size), key, multipartId: multipart.uploadId, expiresAt: ends() }).onConflictDoNothing().returning();
+      return row;
+    });
+    if (made) return await describe(data.db, made);
+  } catch (error) { await multipart.abort().catch(() => undefined); throw error; }
+  // Started twice at once: both go on with the first.
+  await multipart.abort().catch(() => undefined);
+  const [first] = await data.db.select().from(uploads).where(same).limit(1);
+  if (!first) throw new V2Error(409, 'try_again');
+  return describe(data.db, first);
+}
+
+async function describe(db: Db, upload: Upload) {
+  if (upload.whole) return { state: 'checking' as const, id: upload.id, checked: upload.checked, size: upload.size };
+  const parts = await db.select({ part: uploadParts.part }).from(uploadParts).where(eq(uploadParts.uploadId, upload.id)).orderBy(asc(uploadParts.part));
+  return { state: 'open' as const, id: upload.id, partBytes: upload.partBytes, partCount: partCount(upload), parts: parts.map(({ part }) => part), expiresAt: upload.expiresAt.toISOString() };
+}
+
+export async function putPart(data: Data, { MEDIA }: Buckets, access: ProjectAccess, userId: string, id: string, part: number, length: number, body: ReadableStream): Promise<void> {
+  const upload = await uploadOf(data.db, access, userId, id);
+  if (upload.whole || part > partCount(upload) || length !== partLength(upload, part)) throw new V2Error(400, 'bad_request');
+  const { etag } = await MEDIA.resumeMultipartUpload(upload.key, upload.multipartId).uploadPart(part, body);
+  await data.db.insert(uploadParts).values({ uploadId: id, part, etag }).onConflictDoUpdate({ target: [uploadParts.uploadId, uploadParts.part], set: { etag } });
+  await data.db.update(uploads).set({ expiresAt: ends() }).where(eq(uploads.id, id));
+}
+
+export async function finishUpload(data: Data, buckets: Buckets, access: ProjectAccess, userId: string, id: string) {
+  const { MEDIA } = buckets, upload = await uploadOf(data.db, access, userId, id);
+  if (!upload.whole) {
+    const parts = await data.db.select({ partNumber: uploadParts.part, etag: uploadParts.etag }).from(uploadParts).where(eq(uploadParts.uploadId, id)).orderBy(asc(uploadParts.part));
+    if (parts.length < partCount(upload)) {
+      const sent = new Set(parts.map((part) => part.partNumber));
+      throw syncError({ code: 'parts_missing', parts: Array.from({ length: partCount(upload) }, (_, i) => i + 1).filter((part) => !sent.has(part)) });
+    }
+    // Completed before, by a request that never got to say so, is complete.
+    if (!await MEDIA.head(upload.key)) await MEDIA.resumeMultipartUpload(upload.key, upload.multipartId).complete(parts);
+    await data.db.update(uploads).set({ whole: true, expiresAt: ends() }).where(eq(uploads.id, id));
+  }
+  if (upload.kind === 'object') return finishObject(data, buckets, access, userId, upload);
+
+  const length = Math.min(STRETCH_BYTES, upload.size - upload.checked), hash = new Sha256(upload.hash ?? undefined, upload.checked);
+  const stretch = await MEDIA.get(upload.key, { range: { offset: upload.checked, length } });
+  // Gone only when another request for the same upload has just finished it.
+  if (!stretch) throw new V2Error(409, 'try_again');
+  let read = 0;
+  for await (const chunk of chunksOf(stretch.body)) { hash.update(chunk); read += chunk.length; }
+  if (read !== length) throw new V2Error(409, 'try_again');
+  const checked = upload.checked + length;
+  if (checked < upload.size) {
+    // Two requests at once hash the same stretch; the first to finish it counts.
+    await data.db.update(uploads).set({ checked, hash: hash.state(), expiresAt: ends() }).where(and(eq(uploads.id, id), eq(uploads.checked, upload.checked)));
+    return { state: 'checking' as const, checked, size: upload.size };
+  }
+  if (hash.digest() !== upload.sha) { await dropUpload(data.db, MEDIA, upload); throw new V2Error(422, 'hash_mismatch'); }
+  await data.tx(async (tx) => {
+    await tx.execute(sql`select 1 from uploads where id = ${id}::uuid for update`);
+    // A row whose bytes never came, or are being deleted, takes this file's; one that has its bytes keeps them.
+    await tx.insert(mediaBlobs).values({ sha256: upload.sha, key: upload.key, size: upload.size, ready: true })
+      .onConflictDoUpdate({ target: mediaBlobs.sha256, set: { key: sql`excluded.key`, ready: true, lastSeenAt: new Date() }, setWhere: sql`not ${mediaBlobs.ready}` });
+    // The bytes were let in when the upload began. They count as the file from here on, no longer as the upload.
+    await giveMedia(tx, access, userId, [upload.sha]);
+    await tx.update(uploads).set({ size: 0, expiresAt: new Date(0) }).where(eq(uploads.id, id));
+  });
+  await dropUpload(data.db, MEDIA, upload);
+  return { state: 'stored' as const };
+}
+
+async function finishObject(data: Data, { MEDIA, OBJECTS }: Buckets, access: ProjectAccess, userId: string, upload: Upload) {
+  const sent = await MEDIA.get(upload.key);
+  if (!sent) throw new V2Error(409, 'try_again');
+  const read = await readLarge(upload.sha, sent.body);
+  if (typeof read === 'string') { await dropUpload(data.db, MEDIA, upload); throw new V2Error(read === 'too_large' ? 413 : 422, read); }
+  await data.db.update(uploads).set({ size: 0 }).where(eq(uploads.id, upload.id));
+  const { rejected: [rejected] } = await storeObjects(data, OBJECTS, access, userId, [read]);
+  if (rejected?.code === 'try_again') throw new V2Error(409, 'try_again');
+  await dropUpload(data.db, MEDIA, upload);
+  if (rejected) throw new V2Error(422, rejected.code);
+  return { state: 'stored' as const };
+}
+
+export async function abortUpload(data: Data, { MEDIA }: Buckets, access: ProjectAccess, userId: string, id: string): Promise<void> {
+  await dropUpload(data.db, MEDIA, await uploadOf(data.db, access, userId, id));
+}
+
+/** Forgets an upload, and deletes its bytes unless they became a file's. */
+export async function dropUpload(db: Db, bucket: R2Bucket, upload: Pick<Upload, 'id' | 'key' | 'multipartId'>): Promise<void> {
+  const [used] = await db.select({ key: mediaBlobs.key }).from(mediaBlobs).where(eq(mediaBlobs.key, upload.key)).limit(1);
+  if (!used) {
+    // Refused once the parts became a file, or R2 gave up on them itself.
+    await bucket.resumeMultipartUpload(upload.key, upload.multipartId).abort().catch(() => undefined);
+    await bucket.delete(upload.key);
+  }
+  await db.delete(uploads).where(eq(uploads.id, upload.id));
+}
