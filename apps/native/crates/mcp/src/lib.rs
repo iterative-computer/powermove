@@ -142,7 +142,7 @@ pub(crate) fn assets_in_order(project: &Value) -> Vec<&Value> {
     let Some(assets) = project["assets"].as_object() else {
         return Vec::new();
     };
-    let keys = assets.keys().map(|id| id.as_str().into()).collect();
+    let keys: Vec<pm_model::JsString> = assets.keys().map(|id| id.as_str().into()).collect();
     arrange(keys, &|id| {
         project[FIELD].get(id.as_str()?).and_then(Value::as_f64)
     })
