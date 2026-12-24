@@ -734,6 +734,19 @@ fn a_layer_moved_to_another_composition_keeps_edits_made_meanwhile() {
     assert_eq!(text(&out, "comps/side/layers/c/name"), r#""See""#);
 }
 
+/// Ours renamed the clip; theirs did as given, and has no small copy of it.
+fn case_with_proxy(theirs: impl Fn(&mut Value)) -> Case {
+    let mut case = case(|p| put(p, "assets/clip/name", r#""Take 2""#), theirs);
+    for files in [&mut case.base, &mut case.ours] {
+        let file = files.get_mut("assets/clip.json").unwrap();
+        let mut value = pm_model::json::parse_bytes(file).unwrap();
+        let proxy = json(r#"{"length":1,"sha256":"0"}"#);
+        put_at(&mut value, &path("proxy"), Some(proxy));
+        *file = pm_model::merge::write(&value);
+    }
+    case
+}
+
 #[test]
 fn an_asset_relinked_on_one_side_keeps_what_the_other_said_of_it() {
     let relink = |print: &'static str, w: &'static str| {
@@ -753,6 +766,15 @@ fn an_asset_relinked_on_one_side_keeps_what_the_other_said_of_it() {
     let (case, merged) = run(relink(r#""y""#, "640"), relink(r#""z""#, "720"));
     assert_eq!(merged.conflicts.len(), 1);
     assert_eq!(text(&case.all(Choice::Theirs), "assets/clip/w"), "720");
+    // A Mac that hasn't made the small copy doesn't take it from the others.
+    let small = |p: &mut Value| put(p, "assets/clip/poster", r#""s""#);
+    let mut case = case_with_proxy(small);
+    for _ in 0..2 {
+        let merged = case.with(&BTreeMap::new());
+        let clip = String::from_utf8_lossy(&merged.files["assets/clip.json"]).into_owned();
+        assert!(clip.contains("proxy") && clip.contains("Take 2"), "{clip}");
+        std::mem::swap(&mut case.ours, &mut case.theirs);
+    }
     // Facts each Mac found for itself about one file aren't a question.
     let out = clean(
         |p| put(p, "assets/clip/poster", r#""b""#),

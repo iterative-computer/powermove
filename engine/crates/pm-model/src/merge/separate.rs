@@ -45,6 +45,21 @@ impl Renames {
     fn of(&self, kind: Object, id: &str) -> Option<&String> {
         self.objects.get(&(kind, id.to_owned()))
     }
+
+    /// Whether a file may name something that has a new id: most don't, and
+    /// a project's largest needn't be read to know.
+    fn named_in(&self, file: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(file) else {
+            return true;
+        };
+        let objects = self.objects.keys().map(|(_, id)| id);
+        objects
+            .chain(self.inner.keys().map(|(layer, _)| layer))
+            .any(|id| {
+                let plain = |c: char| c.is_ascii_graphic() && c != '"' && c != '\\';
+                !id.chars().all(plain) || text.contains(id.as_str())
+            })
+    }
 }
 
 /// `theirs` with an id of its own for every object whose id both sides made
@@ -132,11 +147,14 @@ pub fn separate<'t>(
             &mut found,
         );
         if file == File::Project {
-            for (old, new) in folders_made_twice([&b, &o], &mut t) {
+            let folders = folders_made_twice([&b, &o], &mut t);
+            if found.is_empty() && folders.is_empty() {
+                continue;
+            }
+            for (old, new) in folders {
                 renames.objects.insert((Object::Folder, old), new);
             }
-        }
-        if found.is_empty() && file != File::Project {
+        } else if found.is_empty() {
             continue;
         }
         if file == File::Layer
@@ -166,17 +184,22 @@ pub fn separate<'t>(
             out.insert(path.clone(), bytes.clone());
             continue;
         }
-        let was = read(theirs, path)?.expect("the file is there");
-        let mut value = edited.remove(path).unwrap_or_else(|| was.clone());
         let new = files.get(path);
-        if let (Some(new), Some(m)) = (new, value.as_object_mut()) {
+        let mut value = match edited.remove(path) {
+            Some(value) => Some(value),
+            None if new.is_some() || renames.named_in(bytes) => read(theirs, path)?,
+            None => None,
+        };
+        if let (Some(new), Some(m)) = (new, value.as_mut().and_then(Value::as_object_mut)) {
             m.insert("id", Value::from(new.as_str()));
             let record = m.get_mut("value").and_then(Value::as_object_mut);
             if let Some(record) = record.filter(|r| r.contains_key("id")) {
                 record.insert("id", Value::from(new.as_str()));
             }
         }
-        follow(file, &mut value, &renames);
+        if let Some(value) = &mut value {
+            follow(file, value, &renames);
+        }
         let comp = comp_of(path).map(|comp| {
             files
                 .get(&comp_file(comp))
@@ -193,12 +216,10 @@ pub fn separate<'t>(
             }
             (None, _, None) => path.clone(),
         };
-        let bytes = if value.identical(&was) {
-            bytes.clone()
-        } else {
-            write(&value)
-        };
-        out.insert(to, bytes);
+        out.insert(
+            to,
+            value.map_or_else(|| bytes.clone(), |value| write(&value)),
+        );
     }
     Ok(Cow::Owned(out))
 }

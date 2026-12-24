@@ -75,6 +75,7 @@ fn base() -> DocumentStore {
         add("inner", "in", "solid", "{}"),
         add("other", "out", "solid", "{}"),
         glow("a", "fx1", None),
+        set("b", "position.x", 40., 0.),
     ];
     for edit in edits {
         apply(&mut store, edit);
@@ -501,6 +502,18 @@ fn parents_that_would_lead_back_are_one_conflict() {
 }
 
 #[test]
+fn a_link_that_is_not_taken_leaves_the_layer_where_it_was() {
+    let case = Case::new(vec![delete("b")], vec![parent("a", Some("b"))]);
+    let (merged, out) = case.check();
+    let place = |project: &Value| at(project, "a").unwrap().get("p").cloned();
+    let sides = [&case.ours, &case.theirs].map(|side| place(&join(side, &Value::Null).unwrap()));
+    assert_ne!(sides[0], sides[1], "the kernel moved it");
+    assert_eq!(one(&merged).property.as_deref(), Some("Parent"));
+    assert_eq!(place(&out), sides[0]);
+    assert_eq!(place(&joined(&case.all(Choice::Theirs))), sides[1]);
+}
+
+#[test]
 fn groups_inside_each_other_are_one_conflict() {
     let case = Case::new(
         vec![into_group("g1", Some("g2"))],
@@ -734,8 +747,7 @@ impl Dice {
 }
 
 /// One command a person could have made next; the kernel may refuse it.
-fn edit(store: &DocumentStore, dice: &mut Dice) -> Command {
-    let project = value(store);
+fn edit(project: &Value, dice: &mut Dice) -> Command {
     let comps: Vec<String> = project
         .get("comps")
         .and_then(Value::as_object)
@@ -914,17 +926,21 @@ fn edit(store: &DocumentStore, dice: &mut Dice) -> Command {
 
 /// Makes up to `count` edits the kernel takes.
 fn edits(store: &mut DocumentStore, dice: &mut Dice, count: usize) {
+    let mut project = value(store);
     let mut made = 0;
     for _ in 0..count * 6 {
-        let command = edit(store, dice);
-        made += usize::from(
-            store
-                .transact("Edit", Origin::Interface, &[command])
-                .is_ok(),
-        );
+        let command = edit(&project, dice);
+        if store
+            .transact("Edit", Origin::Interface, &[command])
+            .is_err()
+        {
+            continue;
+        }
+        made += 1;
         if made == count {
             return;
         }
+        project = value(store);
     }
 }
 

@@ -17,6 +17,7 @@
 //! rules are asked of the merge held as ours and held as theirs, so both
 //! people are asked the same questions.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pm_model::merge::{self, File, Loses, Object, REFERENCES};
@@ -94,8 +95,8 @@ enum Side {
 
 /// A tree, and where its layers are.
 #[derive(Clone)]
-struct Tree {
-    files: Files,
+struct Tree<'a> {
+    files: Cow<'a, Files>,
     at: HashMap<String, String>,
 }
 
@@ -172,10 +173,10 @@ impl Group {
     }
 }
 
-struct Check {
-    base: Tree,
-    ours: Tree,
-    theirs: Tree,
+struct Check<'a> {
+    base: Tree<'a>,
+    ours: Tree<'a>,
+    theirs: Tree<'a>,
     choices: BTreeMap<String, Choice>,
     /// Layers whose id is in more than one composition of one tree.
     repeated: HashSet<String>,
@@ -189,7 +190,7 @@ struct Check {
 #[derive(Clone)]
 struct Held {
     side: Side,
-    out: Tree,
+    out: Tree<'static>,
     /// Its layers, by path.
     layers: BTreeMap<String, Layer>,
     /// Files whose list of others may be out of date.
@@ -232,6 +233,29 @@ fn parts(path: &[String]) -> Vec<PathPart> {
         .collect()
 }
 
+/// `parent` or `group`, where the path is that link of a layer's.
+fn hangs_by(path: &[String]) -> Option<&str> {
+    match path {
+        [value, link] if value == "value" => Some(link.as_str()),
+        _ => None,
+    }
+    .filter(|link| matches!(*link, "parent" | "group"))
+}
+
+/// Whether a path is a channel that says where a layer is.
+fn is_pose(path: &[String]) -> bool {
+    let [value, p, channel] = path else {
+        return false;
+    };
+    let kind = channel.split('.').next().unwrap_or_default();
+    value == "value"
+        && p == "p"
+        && matches!(
+            kind,
+            "position" | "rotation" | "orientation" | "scale" | "skew"
+        )
+}
+
 /// `None` where an item of the path has no id to say which it is.
 fn keys(path: &[PathPart]) -> Option<Vec<String>> {
     path.iter()
@@ -242,8 +266,8 @@ fn keys(path: &[PathPart]) -> Option<Vec<String>> {
         .collect()
 }
 
-impl Tree {
-    fn new(files: Files, repeated: &HashSet<String>) -> Tree {
+impl<'a> Tree<'a> {
+    fn new(files: Cow<'a, Files>, repeated: &HashSet<String>) -> Tree<'a> {
         let layers = files.keys().filter(|path| layer_at(path).is_some());
         let at = layers
             .map(|path| (layer_name(path, repeated), path.clone()))
@@ -372,10 +396,10 @@ fn layer(path: &str, bytes: &[u8]) -> Result<Layer, MergeError> {
     })
 }
 
-impl Check {
-    fn new([base, ours, theirs]: [&Files; 3]) -> Check {
+impl<'a> Check<'a> {
+    fn new([base, ours, theirs]: [&'a Files; 3]) -> Check<'a> {
         let repeated = repeated([base, ours, theirs]);
-        let tree = |files: &Files| Tree::new(files.clone(), &repeated);
+        let tree = |files: &'a Files| Tree::new(Cow::Borrowed(files), &repeated);
         Check {
             base: tree(base),
             ours: tree(ours),
@@ -389,12 +413,13 @@ impl Check {
     }
 
     /// Merges with these answers until every rule holds. Gives the field
-    /// merge; the merge that holds is in `held`, unless one side is it.
+    /// merge; where it isn't one side as it is, its files are in `held`.
     fn run(&mut self, choices: &BTreeMap<String, Choice>) -> Result<Merged, MergeError> {
-        let [base, ours, theirs] = [&self.base, &self.ours, &self.theirs].map(|tree| &tree.files);
-        let merged = merge::merge(base, ours, theirs, choices)?;
-        let mut all = vec![(Side::Ours, merged.files.clone())];
-        if !merged.conflicts.is_empty() {
+        let [base, ours, theirs] = [&self.base, &self.ours, &self.theirs].map(|tree| &*tree.files);
+        let mut merged = merge::merge(base, ours, theirs, choices)?;
+        let swapped = if merged.conflicts.is_empty() {
+            None
+        } else {
             let swapped = choices.iter().map(|(id, choice)| {
                 let choice = match choice {
                     Choice::Ours => Choice::Theirs,
@@ -403,18 +428,19 @@ impl Check {
                 };
                 (id.clone(), choice)
             });
-            let theirs = merge::merge(base, theirs, ours, &swapped.collect())?;
-            all.push((Side::Theirs, theirs.files));
-        }
-        self.held.clear();
-        if all
-            .iter()
-            .all(|(_, files)| files == ours || files == theirs)
-        {
+            Some(merge::merge(base, theirs, ours, &swapped.collect())?.files)
+        };
+        let one_side = |files: &Files| files == ours || files == theirs;
+        let known = std::mem::take(&mut self.held);
+        if one_side(&merged.files) && swapped.as_ref().is_none_or(one_side) {
             return Ok(merged);
         }
-        for (side, files) in all {
-            self.held.push(Held::new(side, files, &self.repeated)?);
+        let files = std::mem::take(&mut merged.files);
+        let held = Held::new(Side::Ours, files, &self.repeated, known.first())?;
+        self.held.push(held);
+        if let Some(files) = swapped {
+            let held = Held::new(Side::Theirs, files, &self.repeated, self.held.first())?;
+            self.held.push(held);
         }
         self.choices = choices.clone();
         self.seed(&merged.conflicts);
@@ -436,7 +462,7 @@ impl Check {
             let thing = match File::of(&conflict.file) {
                 Some(File::Layer) => {
                     let (_, name) = layer_at(&conflict.file).expect("a layer's file");
-                    let alone = |tree: &&Tree| tree.at.contains_key(name);
+                    let alone = |tree: &&Tree<'_>| tree.at.contains_key(name);
                     let alone = [&self.base, &self.ours, &self.theirs].iter().any(alone);
                     Thing::Layer(if alone { name } else { &conflict.file }.to_owned())
                 }
@@ -556,11 +582,52 @@ impl Check {
                 }
             }
             if !like_ours && !like_theirs {
-                broken.facts = apart;
+                broken.facts = &apart | &self.poses(&apart)?;
                 met.push(broken);
             }
         }
         Ok(met)
+    }
+
+    /// What was written with the links among `facts`: the app rewrites a
+    /// layer's pose when it changes what the layer hangs from, so that it
+    /// stays where it is on screen.
+    fn poses(&self, facts: &BTreeSet<Fact>) -> Result<BTreeSet<Fact>, MergeError> {
+        let mut out = BTreeSet::new();
+        for fact in facts {
+            let Fact::Field(thing, path) = fact else {
+                continue;
+            };
+            let Some(link) = hangs_by(path) else { continue };
+            let sides = [self.ours.read(thing)?, self.theirs.read(thing)?];
+            let [Some(ours), Some(theirs)] = &sides else {
+                continue;
+            };
+            let channels = [ours, theirs].into_iter().filter_map(|file| {
+                let channels = file.get("value")?.get("p")?.as_object()?;
+                Some(channels.keys().filter_map(JsString::as_str))
+            });
+            let mut written: BTreeSet<Vec<String>> = channels
+                .flatten()
+                .map(|channel| ["value", "p", channel].map(str::to_owned).to_vec())
+                .filter(|path| is_pose(path))
+                .collect();
+            written.insert(vec!["value".to_owned(), format!("{link}Space")]);
+            for path in written {
+                let field = Fact::Field(thing.clone(), path);
+                let [ours, theirs] = [self.ours.state(&field)?, self.theirs.state(&field)?];
+                // Only by a side that changed the link.
+                let base = self.base.state(&field)?;
+                let was = self.base.state(fact)?;
+                let by = |side: &Tree<'_>, now: &String| {
+                    Ok::<_, MergeError>(*now != base && side.state(fact)? != was)
+                };
+                if ours != theirs && (by(&self.ours, &ours)? || by(&self.theirs, &theirs)?) {
+                    out.insert(field);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// What a layer refers to is there, and can be what it is used as.
@@ -984,7 +1051,15 @@ impl Check {
 
     /// Shown at its first fact: a field when there is one.
     fn conflict(&self, group: &Group) -> Result<Conflict, MergeError> {
-        let fact = group.facts.first().expect("what broke");
+        // The link, not the pose that was written with it.
+        let shown = |fact: &&Fact| match fact {
+            Fact::Field(thing, path) if is_pose(path) => !["parent", "group"].iter().any(|link| {
+                let link = ["value", link].map(str::to_owned).to_vec();
+                group.facts.contains(&Fact::Field(thing.clone(), link))
+            }),
+            _ => true,
+        };
+        let fact = group.facts.iter().find(shown).expect("what broke");
         let trees = [&self.base, &self.ours, &self.theirs];
         let at = trees.map(|tree| tree.path(fact.thing()));
         let [base, ours, theirs] = &at;
@@ -1030,14 +1105,14 @@ impl Check {
         let mut held = self.held.swap_remove(0);
         let trees = [&self.ours, &self.theirs, &self.base];
         held.follow(trees)?;
-        let sides = trees.map(|tree| &tree.files);
+        let sides = trees.map(|tree| &*tree.files);
         for path in held.relist.iter().filter(|path| *path != PROJECT) {
             if held.out.files.contains_key(path) {
-                merge::list_kept(sides, &mut held.out.files, path)?;
+                merge::list_kept(sides, held.out.files.to_mut(), path)?;
             }
         }
-        merge::list_kept(sides, &mut held.out.files, PROJECT)?;
-        merge::versions(sides, &mut held.out.files)?;
+        merge::list_kept(sides, held.out.files.to_mut(), PROJECT)?;
+        merge::versions(sides, held.out.files.to_mut())?;
         let open: HashSet<&String> = self
             .groups
             .iter()
@@ -1048,7 +1123,7 @@ impl Check {
             .retain(|conflict| open.contains(&conflict.id));
         self.conflicts
             .sort_by(|a, b| (&a.file, &a.id).cmp(&(&b.file, &b.id)));
-        merged.files = held.out.files;
+        merged.files = held.out.files.into_owned();
         merged.conflicts.append(&mut self.conflicts);
         Ok(merged)
     }
@@ -1067,17 +1142,30 @@ fn ask(conflict: &Conflict, here: bool) -> Ask {
 }
 
 impl Held {
-    fn new(side: Side, files: Files, repeated: &HashSet<String>) -> Result<Held, MergeError> {
-        let out = Tree::new(files, repeated);
-        let paths: Vec<&String> = out.files.keys().filter(|p| layer_at(p).is_some()).collect();
-        let read = parallel::map(paths.len(), |i| layer(paths[i], &out.files[paths[i]]));
+    /// Reads the layers, but for those `known` has with the same bytes.
+    fn new(
+        side: Side,
+        files: Files,
+        repeated: &HashSet<String>,
+        known: Option<&Held>,
+    ) -> Result<Held, MergeError> {
+        let paths: Vec<&String> = files.keys().filter(|p| layer_at(p).is_some()).collect();
+        let read = parallel::map(paths.len(), |i| {
+            let (path, bytes) = (paths[i], &files[paths[i]]);
+            match known {
+                Some(known) if known.out.files.get(path) == Some(bytes) => {
+                    Ok(known.layers[path].clone())
+                }
+                _ => layer(path, bytes),
+            }
+        });
         let mut layers = BTreeMap::new();
         for (path, layer) in paths.into_iter().zip(read) {
             layers.insert(path.clone(), layer?);
         }
         Ok(Held {
             side,
-            out,
+            out: Tree::new(Cow::Owned(files), repeated),
             layers,
             relist: BTreeSet::new(),
         })
@@ -1090,13 +1178,13 @@ impl Held {
     }
 
     /// Whether the merge has something of both sides under `dir`.
-    fn mixed(&self, [ours, theirs, _]: [&Tree; 3], dir: &str) -> bool {
+    fn mixed(&self, [ours, theirs, _]: [&Tree<'_>; 3], dir: &str) -> bool {
         [ours, theirs]
             .iter()
             .all(|side| !under(&side.files, dir).eq(under(&self.out.files, dir)))
     }
 
-    fn set(&mut self, fact: &Fact, from: &Tree) -> Result<(), MergeError> {
+    fn set(&mut self, fact: &Fact, from: &Tree<'_>) -> Result<(), MergeError> {
         if self.out.state(fact)? == from.state(fact)? {
             return Ok(());
         }
@@ -1132,12 +1220,12 @@ impl Held {
         if layer_at(&path).is_some() {
             self.layers.insert(path.clone(), layer(&path, &bytes)?);
         }
-        self.out.files.insert(path, bytes);
+        self.out.files.to_mut().insert(path, bytes);
         Ok(())
     }
 
     /// Puts an object where one side has it, or nowhere.
-    fn place(&mut self, thing: &Thing, from: &Tree) -> Result<(), MergeError> {
+    fn place(&mut self, thing: &Thing, from: &Tree<'_>) -> Result<(), MergeError> {
         let (now, then) = (self.out.path(thing), from.path(thing));
         if let Thing::Comp(name) = thing {
             if then.is_some() {
@@ -1172,7 +1260,7 @@ impl Held {
         thing: &Thing,
         was: Option<Vec<u8>>,
         path: String,
-        from: &Tree,
+        from: &Tree<'_>,
     ) -> Result<(), MergeError> {
         if let Some((comp, _)) = layer_at(&path) {
             self.place_comp(comp, from)?;
@@ -1194,7 +1282,7 @@ impl Held {
 
     /// A composition that isn't there, as one side has it: with its layers,
     /// but for those that are elsewhere now.
-    fn place_comp(&mut self, comp: &str, from: &Tree) -> Result<(), MergeError> {
+    fn place_comp(&mut self, comp: &str, from: &Tree<'_>) -> Result<(), MergeError> {
         if self.out.files.contains_key(&comp_file(comp)) {
             return Ok(());
         }
@@ -1221,13 +1309,13 @@ impl Held {
     fn drop_file(&mut self, path: &str) -> Option<Vec<u8>> {
         self.layers.remove(path);
         self.out.at.retain(|_, at| at != path);
-        self.out.files.remove(path)
+        self.out.files.to_mut().remove(path)
     }
 
     /// What the app keeps true after every edit, where both sides edited:
     /// groups stand above their members, a group publishes only its own
     /// members' controls, and automatic eases follow their neighbours.
-    fn follow(&mut self, sides: [&Tree; 3]) -> Result<(), MergeError> {
+    fn follow(&mut self, sides: [&Tree<'_>; 3]) -> Result<(), MergeError> {
         let comps: BTreeSet<String> = self
             .layers
             .values()
@@ -1240,7 +1328,11 @@ impl Held {
             }
             let path = comp_file(&comp);
             if self.relist.remove(&path) {
-                merge::list_kept(sides.map(|side| &side.files), &mut self.out.files, &path)?;
+                merge::list_kept(
+                    sides.map(|side| &*side.files),
+                    self.out.files.to_mut(),
+                    &path,
+                )?;
             }
             self.stack(&comp, &path)?;
             self.controls(&comp)?;
@@ -1284,7 +1376,10 @@ impl Held {
             .collect();
         if next != *order {
             merge::put_at(&mut file, &at, Some(Value::Array(next)));
-            self.out.files.insert(path.to_owned(), merge::write(&file));
+            self.out
+                .files
+                .to_mut()
+                .insert(path.to_owned(), merge::write(&file));
         }
         Ok(())
     }
@@ -1323,7 +1418,7 @@ impl Held {
             .try_for_each(|(path, bytes)| self.write(path, bytes))
     }
 
-    fn eases(&mut self, sides: [&Tree; 3], path: &str) -> Result<(), MergeError> {
+    fn eases(&mut self, sides: [&Tree<'_>; 3], path: &str) -> Result<(), MergeError> {
         let Some(mut file) = merge::read(&self.out.files, path)? else {
             return Ok(());
         };

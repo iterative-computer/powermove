@@ -275,6 +275,19 @@ impl<'a> Values<'a> {
             None => self.value(shape, sides),
         }?;
         self.settled = false;
+        // A Mac that hasn't read the file, or made its small copy, says
+        // nothing about them.
+        if relinked.is_none() {
+            for key in ["media", "proxy"] {
+                let known = [o, t].into_iter().flatten().find_map(|side| side.get(key));
+                if let Some(known) = known
+                    && let Some(file) = out.as_object_mut()
+                    && !file.contains_key(key)
+                {
+                    file.insert(key, known.clone());
+                }
+            }
+        }
         let value = out
             .as_object_mut()
             .and_then(|m| m.get_mut("value")?.as_object_mut())?;
