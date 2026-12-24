@@ -181,9 +181,15 @@ pub fn run<T: Send + 'static>(
     let Some(cloud) = cloud(cx) else {
         return done(Err(Error::SignedOut), cx);
     };
-    let answer = crate::sharing::aside(move || call(&cloud));
+    let (tx, rx) = async_channel::bounded(1);
+    let spawned = std::thread::Builder::new().name("pm-shared".into()).spawn(move || {
+        let _ = tx.send_blocking(call(&cloud));
+    });
+    if let Err(e) = spawned {
+        return done(Err(Error::Here(e.to_string())), cx);
+    }
     cx.spawn(async move |cx| {
-        let answer = answer.await.and_then(|answer| answer);
+        let answer = rx.recv().await.unwrap_or(Err(Error::Unexpected));
         cx.update(|cx| done(answer, cx));
     })
     .detach();

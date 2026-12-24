@@ -20,7 +20,7 @@ use pm_cloud_client::{
         sync::Exposure,
     },
 };
-use pm_compat_runner::shared_mac::{By, Here, OpenProject, Window};
+use pm_compat_runner::shared_mac::{By, Here, OpenProject, Window, roomy};
 use pm_kernel::Snapshot;
 use pm_model::Document;
 use pm_project_history::ProjectHistory;
@@ -362,13 +362,13 @@ impl Controller {
         self.show_sync(cx);
         self.show_footage(cx);
         cx.notify();
-        let asked = ask.clone();
-        let work = aside(move || {
+        let work = cx.background_spawn(async move {
             let _one = downloads.lock();
-            work(&asked)
+            let (done, state) = work(&ask);
+            (ask, done, state)
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let (done, state) = work.await.unwrap_or_else(|error| (Err(error.clone()), Err(error)));
+            let (ask, done, state) = work.await;
             let known = cx.update(|cx| {
                 // Gone when the account signed out meanwhile.
                 let status = cx.global_mut::<Sharing>().projects.get_mut(&name)?;
@@ -410,12 +410,12 @@ impl Controller {
         shown.rest = Some(here.transfer.clone());
         shown.failed = false;
         let downloads = shown.downloads.clone();
-        let work = aside(move || {
+        let work = cx.background_spawn(async move {
             let _one = downloads.lock();
             here.shared(By::Person, |shared| shared.fetch_rest())
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let done = work.await.and_then(|done| done);
+            let done = work.await;
             // An ask that cut it short may have ended before it did.
             let again = matches!(done, Err(Error::Stopped));
             cx.update(|cx| {
@@ -488,10 +488,12 @@ impl Controller {
     /// Mac has of it, or a new one in `folder`, which then fills.
     pub fn open_shared(&mut self, project: Project, folder: PathBuf, cx: &mut Context<Self>) {
         let profile = self.profile.clone();
-        let shared = project.clone();
-        let work = aside(move || pm_cloud_client::shared::receive(&profile, &shared, &folder));
+        let work = cx.background_spawn(async move {
+            let file = pm_cloud_client::shared::receive(&profile, &project, &folder);
+            (project, file)
+        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let file = work.await.and_then(|file| file);
+            let (project, file) = work.await;
             let _ = this.update(cx, |this, cx| {
                 match file {
                     Ok(file) => {
@@ -564,9 +566,9 @@ impl Controller {
             return;
         };
         cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default().looking = true;
-        let work = aside(look);
+        let work = cx.background_spawn(async move { look() });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let state = work.await.and_then(|state| state);
+            let state = work.await;
             cx.update(|cx| {
                 if let Some(status) = cx.global_mut::<Sharing>().projects.get_mut(&name) {
                     (status.looking, status.looked) = (false, Some(Instant::now()));
@@ -593,21 +595,6 @@ pub fn look_afresh(editor: &mut Controller, cx: &mut Context<Controller>) {
         cx.global_mut::<Sharing>().projects.remove(&name);
     }
     editor.look_at_sharing(cx);
-}
-/// `work` on a thread of its own, and its answer. Moving a project takes as
-/// long as its footage does, and making a video's small copy takes more stack
-/// than the 512 KB the system's shared workers have.
-pub(crate) fn aside<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> impl Future<Output = Result<T, Error>> {
-    let (tx, rx) = async_channel::bounded(1);
-    let started = std::thread::Builder::new().name("pm-shared".into()).stack_size(8 << 20).spawn(move || {
-        let _ = tx.send_blocking(work());
-    });
-    async move {
-        started.map_err(|error| Error::Here(error.to_string()))?;
-        rx.recv().await.map_err(|_| Error::Unexpected)
-    }
 }
 type Work = dyn FnOnce(&Ask) -> (Result<Done, Error>, Result<Option<State>, Error>) + Send;
 type Look = dyn FnOnce() -> Result<Option<State>, Error> + Send;
@@ -696,7 +683,7 @@ pub fn render(profile: PathBuf, project: Project, shown: RenderDetail, cx: &mut 
         ended: None,
     };
     sharing.renders.insert(id.clone(), render);
-    let work = aside(move || {
+    let render = move || {
         let renderer = Renderer {
             cloud: &cloud,
             profile: &profile,
@@ -716,9 +703,12 @@ pub fn render(profile: PathBuf, project: Project, shown: RenderDetail, cx: &mut 
             drawn.store((share * 1000.) as u32, Ordering::Relaxed);
             !transfer.cancelled()
         })
+    };
+    let work = cx.background_spawn(async move {
+        roomy(render).unwrap_or_else(|e| Err(Error::Here(e.to_string())))
     });
     cx.spawn(async move |cx| {
-        let ended = work.await.and_then(|ended| ended);
+        let ended = work.await;
         cx.update(|cx| {
             if let Some(render) = cx.global_mut::<Sharing>().renders.get_mut(&id) {
                 render.ended = Some(ended);

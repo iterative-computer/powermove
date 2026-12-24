@@ -8,7 +8,7 @@ pub mod fake;
 use gpui::{App, AppContext as _, Global};
 use pm_cloud_client::{
     Error,
-    library::{Answers, Asked, Standing, Synced, ThisMac, Turned},
+    library::{Answers, Asked, Standing, Synced, Syncing, ThisMac, Turned},
     person::Key,
     transfer::Transfer,
     wire::{ExtensionCloudId, ExtensionId, Uuid, sync::ExtensionTree},
@@ -234,13 +234,12 @@ fn start(ask: Ask, then: Option<Then>, cx: &mut App) {
     };
     let account = here.account.id.clone();
     began(here.transfer.clone(), then.is_some(), cx);
-    let asking = ask.clone();
-    let work = crate::sharing::aside(move || {
+    let work = cx.background_spawn(async move {
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let folders = folders(&here.profile);
         let mac = here.mac.clone();
         let done = here.with(By::Person, |library| -> Result<Done, Error> {
-            Ok(match &asking {
+            Ok(match &ask {
                 Ask::TurnOn(answers) => match library.turn_on(answers)? {
                     Turned::Ask(question) => Done::Question(question),
                     Turned::On => Done::Synced(Box::new(library.sync(&Answers::default())?)),
@@ -265,13 +264,10 @@ fn start(ask: Ask, then: Option<Then>, cx: &mut App) {
                 }
             })
         });
-        (done, Seen { folders, joined: mac.joined() })
+        (ask, done, Seen { folders, joined: mac.joined() })
     });
     cx.spawn(async move |cx| {
-        let (done, seen) = match work.await {
-            Ok((done, seen)) => (done, Some(seen)),
-            Err(error) => (Err(error), None),
-        };
+        let (ask, done, seen) = work.await;
         cx.update(|cx| {
             // Someone else signed in meanwhile.
             if crate::cloud::shared_account(cx).is_none_or(|now| now.id != account) {
@@ -281,7 +277,7 @@ fn start(ask: Ask, then: Option<Then>, cx: &mut App) {
                 }
                 return look(cx);
             }
-            ended(ask, then, done, seen, cx);
+            ended(ask, then, done, Some(seen), cx);
         });
     })
     .detach();
@@ -455,5 +451,6 @@ pub(crate) fn for_agent(
     args: &serde_json::Value,
 ) -> pm_mcp::Result<serde_json::Value> {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    here.with(By::Agent, |library| pm_compat_runner::shared_tools::library(library, args))
+    let call = |library: &Syncing<'_>| Ok(pm_compat_runner::shared_tools::library(library, args));
+    here.with(By::Agent, call).map_err(|e| pm_mcp::Error::invalid(e.to_string()))?
 }

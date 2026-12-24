@@ -264,6 +264,19 @@ pub enum By {
     Person,
     Agent,
 }
+/// Does `work` on a thread with as much stack as the main one, and waits for
+/// it. Sharing goes deep, into histories, merges and encoders, and may be
+/// asked for on a dispatch worker, which has half a megabyte.
+pub fn roomy<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().name("pm-sharing".into()).stack_size(8 << 20);
+        let done = thread.spawn_scoped(scope, work)?.join();
+        Ok(done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+pub(crate) fn no_thread(error: std::io::Error) -> pm_cloud_client::Error {
+    pm_cloud_client::Error::Here(error.to_string())
+}
 /// An open project, and the account it is shared with.
 pub struct Here {
     pub cloud: Cloud,
@@ -273,25 +286,29 @@ pub struct Here {
     pub transfer: Transfer,
 }
 impl Here {
-    /// Blocks as long as `work` does: never on the main thread.
-    pub fn shared<T>(
+    /// Blocks as long as `work` does, on a thread of its own: never on the
+    /// main thread.
+    pub fn shared<T: Send>(
         &self,
         by: By,
-        work: impl FnOnce(&Shared<'_>) -> pm_cloud_client::Result<T>,
+        work: impl FnOnce(&Shared<'_>) -> pm_cloud_client::Result<T> + Send,
     ) -> pm_cloud_client::Result<T> {
-        let person = Person {
-            cloud: &self.cloud,
-            account: &self.account.id,
-            key: &*self.key,
-        };
-        work(&Shared {
-            cloud: &self.cloud,
-            profile: &self.mac.profile,
-            account: &self.account,
-            person: (by == By::Person).then_some(person),
-            history: ProjectHistory::open(&self.mac.profile, &self.mac.project)?,
-            mac: &self.mac,
-            transfer: &self.transfer,
+        roomy(|| {
+            let person = Person {
+                cloud: &self.cloud,
+                account: &self.account.id,
+                key: &*self.key,
+            };
+            work(&Shared {
+                cloud: &self.cloud,
+                profile: &self.mac.profile,
+                account: &self.account,
+                person: (by == By::Person).then_some(person),
+                history: ProjectHistory::open(&self.mac.profile, &self.mac.project)?,
+                mac: &self.mac,
+                transfer: &self.transfer,
+            })
         })
+        .map_err(no_thread)?
     }
 }
