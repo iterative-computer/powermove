@@ -87,6 +87,41 @@ fn versions_come_back_exactly_and_the_same_files_make_no_version() {
 }
 
 #[test]
+fn a_large_first_version_is_one_file_and_later_ones_only_what_changed() {
+    let s = setup();
+    let mut files = project("large");
+    for n in 0..300 {
+        files.insert(
+            format!("comps/a/layers/{n}.json"),
+            format!("{{\"n\":{n}}}").into_bytes(),
+        );
+    }
+    let commit = |files: &Files| s.history.commit(files.clone(), &me(), SAVED, None);
+    let first = commit(&files).unwrap().id();
+    let objects = s.history.dir().join("history/objects");
+    let count = |folder: &Path| {
+        let mut n = 0;
+        for entry in fs::read_dir(folder).unwrap().flatten() {
+            if entry.file_name().len() == 2 {
+                n += fs::read_dir(entry.path()).unwrap().count();
+            }
+        }
+        n
+    };
+    assert_eq!(count(&objects), 1, "the version itself");
+    // The pack and its index.
+    assert_eq!(fs::read_dir(objects.join("pack")).unwrap().count(), 2);
+
+    let before = files.clone();
+    files.insert("comps/a/layers/7.json".into(), b"{}".to_vec());
+    let second = commit(&files).unwrap().id();
+    // The layer, the four folders above it and the version.
+    assert_eq!(count(&objects), 1 + 6);
+    assert_eq!(s.history.files(first).unwrap(), before);
+    assert_eq!(s.history.files(second).unwrap(), files);
+}
+
+#[test]
 fn paths_of_media_an_earlier_version_used_are_remembered() {
     let s = setup();
     let parse = |text: &str| pm_model::json::parse(text).unwrap();

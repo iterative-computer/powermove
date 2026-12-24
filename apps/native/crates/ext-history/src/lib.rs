@@ -26,6 +26,7 @@ use gix::{
     objs::tree::{Entry, EntryKind},
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::Write as _,
@@ -36,6 +37,7 @@ use std::{
 };
 
 mod merge;
+mod pack;
 pub mod repo;
 
 /// The profile folder that holds every extension's history.
@@ -1265,17 +1267,18 @@ fn version(repo: &gix::Repository, id: ObjectId) -> Result<Version> {
         message: decoded.message.to_str_lossy().into_owned(),
     })
 }
-/// Stores a blob unless the history already has it (a repeated pass hashes
-/// but never compresses or writes again).
-fn put(repo: &gix::Repository, data: &[u8]) -> Result<ObjectId> {
-    let id =
-        gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Blob, data).map_err(fail)?;
-    if !repo.has_object(id) {
-        repo.write_blob(data).map_err(fail)?;
-    }
-    Ok(id)
-}
+/// Stores `files` as a tree. What the history already has is hashed but
+/// never compressed or written again.
 fn put_tree(repo: &gix::Repository, files: &Files) -> Result<ObjectId> {
+    let (tree, new) = tree_objects(repo, files)?;
+    pack::loose(repo, &new)?;
+    Ok(tree)
+}
+/// The tree `files` make, with the objects the history doesn't have yet.
+fn tree_objects<'a>(
+    repo: &'a gix::Repository,
+    files: &'a Files,
+) -> Result<(ObjectId, Vec<pack::New<'a>>)> {
     #[derive(Default)]
     struct Dir<'a> {
         files: BTreeMap<&'a str, &'a File>,
@@ -1291,40 +1294,56 @@ fn put_tree(repo: &gix::Repository, files: &Files) -> Result<ObjectId> {
         }
         dir.files.insert(name, file);
     }
-    fn write(repo: &gix::Repository, dir: &Dir<'_>) -> Result<ObjectId> {
-        let mut tree = gix::objs::Tree::empty();
-        for (name, file) in &dir.files {
-            let oid = put(repo, &file.data)?;
-            let kind = if file.executable {
-                EntryKind::BlobExecutable
-            } else {
-                EntryKind::Blob
-            };
-            tree.entries.push(Entry {
-                mode: kind.into(),
-                filename: BString::from(*name),
-                oid,
-            });
-        }
-        for (name, sub) in &dir.dirs {
-            let oid = write(repo, sub)?;
-            tree.entries.push(Entry {
-                mode: EntryKind::Tree.into(),
-                filename: BString::from(*name),
-                oid,
-            });
-        }
-        tree.entries.sort();
-        let mut buf = Vec::new();
-        gix::objs::WriteTo::write_to(&tree, &mut buf)?;
-        let id = gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Tree, &buf)
-            .map_err(fail)?;
-        if !repo.has_object(id) {
-            repo.write_object(&tree).map_err(fail)?;
-        }
-        Ok(id)
+    struct Objects<'a> {
+        repo: &'a gix::Repository,
+        seen: HashSet<ObjectId>,
+        new: Vec<pack::New<'a>>,
     }
-    write(repo, &top)
+    impl<'a> Objects<'a> {
+        fn add(&mut self, kind: gix::object::Kind, data: Cow<'a, [u8]>) -> Result<ObjectId> {
+            let id =
+                gix::objs::compute_hash(self.repo.object_hash(), kind, &data).map_err(fail)?;
+            if self.seen.insert(id) && !self.repo.has_object(id) {
+                self.new.push(pack::New { id, kind, data });
+            }
+            Ok(id)
+        }
+        fn dir(&mut self, dir: &Dir<'a>) -> Result<ObjectId> {
+            let mut tree = gix::objs::Tree::empty();
+            for (name, file) in &dir.files {
+                let oid = self.add(gix::object::Kind::Blob, Cow::Borrowed(&file.data))?;
+                let kind = if file.executable {
+                    EntryKind::BlobExecutable
+                } else {
+                    EntryKind::Blob
+                };
+                tree.entries.push(Entry {
+                    mode: kind.into(),
+                    filename: BString::from(*name),
+                    oid,
+                });
+            }
+            for (name, sub) in &dir.dirs {
+                let oid = self.dir(sub)?;
+                tree.entries.push(Entry {
+                    mode: EntryKind::Tree.into(),
+                    filename: BString::from(*name),
+                    oid,
+                });
+            }
+            tree.entries.sort();
+            let mut buf = Vec::new();
+            gix::objs::WriteTo::write_to(&tree, &mut buf)?;
+            self.add(gix::object::Kind::Tree, Cow::Owned(buf))
+        }
+    }
+    let mut objects = Objects {
+        repo,
+        seen: HashSet::new(),
+        new: vec![],
+    };
+    let tree = objects.dir(&top)?;
+    Ok((tree, objects.new))
 }
 /// The files of a tree. The Store marker older versions hold is left out.
 /// Every object read is hashed again: a file that isn't what its id says
