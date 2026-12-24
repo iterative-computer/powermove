@@ -1850,3 +1850,17 @@ fn inline_meshes_resolve_once_and_keep_the_vertex_budget() {
     let error = pm_scene3d::service::SharedMesh::identify(&broken).unwrap_err();
     assert!(error.0.contains("xyz triples"), "{error}");
 }
+
+#[test]
+fn a_group_centers_a_code_model_at_the_size_its_controls_give_it() {
+    let mut s = store();
+    let code = "size=1\nbox([size,1,1],{at:[size/2,0,0]})";
+    apply(&mut s, json!({"operation":"add_object","id":"a","object":{"source":{"code":code},"code":{"p":{"size":8}}}}));
+    apply(&mut s, json!({"operation":"add_object","id":"b","object":{
+        "source":{"primitive":"box","parameters":{"width":2,"height":2,"depth":2}},"p":{"x":-1}
+    }}));
+    group(&mut s, &["a", "b"]);
+    // The box runs from -2 to 0 and the model from 0 to 8.
+    let x = in_scene(&layer(&s, "group"), "position")[0];
+    assert!((x - 3.).abs() < 1e-6, "{x}");
+}

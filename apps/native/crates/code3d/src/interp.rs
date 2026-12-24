@@ -129,6 +129,8 @@ struct Run<'a> {
     points: usize,
     depth: usize,
     uses_time: bool,
+    /// Whether the code reads how long its layer lasts.
+    uses_length: bool,
     /// Items the shape being built has, for `on`.
     count: usize,
     /// Inside a stepped function: the buffer of moving values, their names.
@@ -155,6 +157,8 @@ const BUILT: &[&str] = &[
 ];
 /// Triangles all the copies of a round shape share before it is simplified.
 const EASY: usize = 1_500_000;
+/// Items one list can hold.
+const LONGEST: usize = 1_000_000;
 /// Texels around the horizon.
 const SKY: usize = 1536;
 const LIBRARY: &str = include_str!("library.js");
@@ -301,6 +305,7 @@ impl<'a> Run<'a> {
             points: 0,
             depth: 0,
             uses_time: false,
+            uses_length: false,
             count: 0,
             stepping: None,
             in_library: 0,
@@ -324,7 +329,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
     fn finish(mut self) -> Result<Scene> {
-        let mut scene = Scene { moves: self.uses_time, knobs: self.knobs, wants: self.wants, log: self.log, sky: self.sky, ..Scene::default() };
+        let mut scene = Scene { moves: self.uses_time, lasts: self.uses_length, knobs: self.knobs, wants: self.wants, log: self.log, sky: self.sky, ..Scene::default() };
         for s in std::mem::take(&mut self.shapes) {
             if !s.drawn {
                 continue;
@@ -369,6 +374,16 @@ impl<'a> Run<'a> {
             return self.err(at, "Too much work outside shapes; give the loop to lines, copies or surf");
         }
         Ok(())
+    }
+
+    /// Pays for a list of `len` items made from others, which a loop could
+    /// otherwise grow until the memory is gone.
+    fn grow(&mut self, len: usize, at: u32) -> Result<()> {
+        if len > LONGEST {
+            return self.err(at, format!("A list holds at most {LONGEST} items"));
+        }
+        self.fuel = self.fuel.saturating_sub(len / 256);
+        self.burn(at)
     }
 
     // Numbers.
@@ -773,6 +788,9 @@ impl<'a> Run<'a> {
                     V::Vec(v) => {
                         let mut v = v.to_vec();
                         let parts = self.nums(&value, target.at)?;
+                        if parts.is_empty() {
+                            return self.err(target.at, "Nothing to set it to: this list is empty");
+                        }
                         for (i, ch) in field.chars().enumerate() {
                             let k = "xyzw".find(ch).or_else(|| "rgba".find(ch)).filter(|k| *k < v.len());
                             let Some(k) = k else { return self.err(target.at, format!("No {field} here")) };
@@ -879,6 +897,14 @@ impl<'a> Run<'a> {
                 let mut out = Vec::with_capacity(items.len());
                 for (spread, item) in items {
                     let v = self.eval(item, env)?;
+                    let more = match (spread, &v) {
+                        (true, V::List(l)) => l.len(),
+                        (true, V::Vec(l)) => l.len(),
+                        _ => 0,
+                    };
+                    if more > 0 {
+                        self.grow(out.len() + more, item.at)?;
+                    }
                     match (spread, v) {
                         (true, V::List(l)) => out.extend(l.iter().cloned()),
                         (true, V::Vec(l)) => out.extend(l.iter().map(|v| V::N(*v))),
@@ -949,6 +975,12 @@ impl<'a> Run<'a> {
             _ => vec![],
         };
         let args = args.iter().map(|a| self.eval(a, env)).collect::<Result<Vec<_>>>()?;
+        let more = match name {
+            "push" => args.len(),
+            "concat" => args.iter().map(|a| match a { V::List(l) => l.len(), V::Vec(l) => l.len(), _ => 1 }).sum(),
+            _ => 0,
+        };
+        self.grow(items.len() + more, at)?;
         let listed = |out: Vec<V>| {
             if !out.is_empty() && out.iter().all(|v| matches!(v, V::N(_))) {
                 V::Vec(out.iter().map(|v| match v { V::N(a) => *a, _ => c(0.) }).collect::<Vec<_>>().into())
@@ -1010,7 +1042,10 @@ impl<'a> Run<'a> {
                     V::N(self.time)
                 }
             }
-            "dur" | "duration" => n(self.inputs.duration),
+            "dur" | "duration" => {
+                self.uses_length = true;
+                n(self.inputs.duration)
+            }
             "PI" | "pi" => n(std::f64::consts::PI),
             "TAU" | "tau" => n(std::f64::consts::TAU),
             "E" => n(std::f64::consts::E),
@@ -1078,7 +1113,9 @@ impl<'a> Run<'a> {
             V::List(a) => a.iter().map(|v| self.nums(v, at)).collect::<Result<_>>()?,
             _ => vec![],
         };
-        let width = rows[0].len();
+        let Some(width) = rows.first().map(Vec::len) else {
+            return self.err(at, "Nothing to pick from: this list is empty");
+        };
         if rows.iter().any(|r| r.len() != width) {
             return self.err(at, "Items picked per point must have the same size");
         }
@@ -1314,10 +1351,16 @@ impl<'a> Run<'a> {
                 if matches!(arg(1), V::Fn(_)) {
                     return self.sum(&args, reduce, at);
                 }
+                if args.is_empty() {
+                    return self.err(at, format!("{name} needs numbers to choose from"));
+                }
                 if args.len() == 1 {
                     let all = self.nums(&arg(0), at)?;
-                    let mut out = all[0];
-                    for v in &all[1..] {
+                    let Some((first, rest)) = all.split_first() else {
+                        return self.err(at, format!("{name} of an empty list"));
+                    };
+                    let mut out = *first;
+                    for v in rest {
                         out = self.bin(op, out, *v, at)?;
                     }
                     return Ok(V::N(out));
@@ -1632,7 +1675,8 @@ impl<'a> Run<'a> {
     /// Which triangles the samples sit on, decided once at time 0.
     fn settle(&mut self) -> Result<Vec<Arc<Vec<(u32, f32, f32)>>>> {
         if self.settled.is_none() {
-            let found = kept(&SETTLED, self.key);
+            let key = hash_bytes(self.key, &self.inputs.duration.to_bits().to_le_bytes());
+            let found = kept(&SETTLED, key);
             self.settled = Some(match found {
                 Some(s) => s,
                 None => {
@@ -1650,7 +1694,7 @@ impl<'a> Run<'a> {
                     let result = ast::parse(self.src).and_then(|code| run.program(&code));
                     let spreads = std::mem::take(&mut run.spreads);
                     result?;
-                    keep(&SETTLED, self.key, spreads.clone());
+                    keep(&SETTLED, key, spreads.clone());
                     spreads
                 }
             });
@@ -1734,15 +1778,6 @@ impl<'a> Run<'a> {
             let begin = self.launch(&first, [count, 1, 1], at)?;
             let width = begin.len() / count;
             let sim = Rc::new(Sim { form: form.clone(), width, count, buffer: state });
-            let wanted = (self.inputs.time.max(0.) / dt + 1e-6).floor() as usize;
-            let key = hash_bytes(self.key, &self.sims.to_le_bytes());
-            let mut steps: Steps = kept(&STEPS, key).unwrap_or_default();
-            let (mut k, mut now) = steps
-                .iter()
-                .filter(|(k, _)| *k <= wanted)
-                .max_by_key(|(k, _)| *k)
-                .map_or((0, Arc::new(begin)), |(k, v)| (*k, v.clone()));
-            self.buffers[state as usize] = now.clone();
             let program = self.trace(at, &mut |s, [i, ..]| {
                 let me = s.sim_item(&sim, i, at)?;
                 let v = s.call(&step, vec![me, V::N(i), V::Sim(sim.clone()), n(dt / sub as f64)], at)?;
@@ -1753,6 +1788,16 @@ impl<'a> Run<'a> {
                 }
                 Ok(out)
             })?;
+            let wanted = (self.inputs.time.max(0.) / dt + 1e-6).floor() as usize;
+            // The code can choose another sim at another time or length, so
+            // what is kept belongs to exactly what this one works out.
+            let key = hash_bytes(self.key, format!("{} {at} {count} {width} {dt} {sub} {first:?} {program:?}", self.sims).as_bytes());
+            let mut steps: Steps = kept(&STEPS, key).unwrap_or_default();
+            let (mut k, mut now) = steps
+                .iter()
+                .filter(|(k, _)| *k <= wanted)
+                .max_by_key(|(k, _)| *k)
+                .map_or((0, Arc::new(begin)), |(k, v)| (*k, v.clone()));
             // Keep places to restart from, so the playhead can jump back.
             let apart = (wanted / 24).max((0.5 / dt) as usize).max(1);
             while k < wanted {
