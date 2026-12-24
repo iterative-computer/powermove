@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { IsoDate, Sha1, Uuid } from './common';
 import { Empty, NoContent, Req } from './req';
-import { BlockedVersion, ExtensionCloudId, Exposure, LineMove, SYNC_LIMITS } from './sync';
+import { BlockedVersion, ClearedVersion, ExtensionCloudId, Exposure, LineMove, SYNC_LIMITS } from './sync';
 
 /* Your Library on all your Macs, under `/v2/library`: the lines of the caller's own workspace, which its projects draw
    from too, and the list of Store extensions installed. It is always the caller's own; no request names a workspace.
@@ -48,7 +48,7 @@ export const LibraryState = z.object({
   /** Sync was turned on and not stopped. */
   on: z.boolean(), /** The plan includes it. */ included: z.boolean(),
   macs: z.array(z.object({ id: Uuid, name: z.string(), fingerprint: z.string(), joinedAt: IsoDate })),
-  extensions: z.array(LibraryLine), blocked: z.array(BlockedVersion),
+  extensions: z.array(LibraryLine), blocked: z.array(BlockedVersion), cleared: z.array(ClearedVersion),
   store: z.object({ revision: z.number().int().nonnegative(), items: z.array(StoreItem), at: IsoDate.nullable(), mac: Mover }),
   /** Projects of the person's own workspace whose guests read something in the Library. */
   readers: z.array(LibraryReaders),
