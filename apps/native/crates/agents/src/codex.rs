@@ -719,8 +719,8 @@ impl Client {
         }
     }
     /// A live turn that hears nothing is noticed, then interrupted and
-    /// continued once; a second stall ends the run. Waiting on the person, a
-    /// tool or a turn id is not silence.
+    /// continued once; a second stall with no work in between ends the run.
+    /// Waiting on the person, a tool or a turn id is not silence.
     fn watch(&mut self, now: u64, e: &mut Effects) {
         let watchdog = self.watchdog;
         let mut stalled = Vec::new();
@@ -1143,8 +1143,12 @@ impl Client {
             || (method_is(m, "turn/completed") && p["turn"]["status"] == "completed")
             || (m.contains("Delta") || m.ends_with("/delta"))
                 && p["delta"].as_str().is_some_and(|s| !s.is_empty());
-        if resumed && std::mem::take(&mut t.stall_shown) {
-            e.trace(&id, stall_trace(false, 0));
+        if resumed {
+            // It works again, so a stall hours later gets its own restart.
+            t.stalled = t.restarting;
+            if std::mem::take(&mut t.stall_shown) {
+                e.trace(&id, stall_trace(false, 0));
+            }
         }
         if t.reconnecting && resumed {
             t.reconnecting = false;
@@ -2543,6 +2547,28 @@ mod stall_tests {
         let _ = c.tick(LIVE + STALL_RESTART_MS);
         let e = c.tick(LIVE + 2 * STALL_RESTART_MS);
         assert!(matches!(result(&e), Some(RunResult::Failure { error, .. }) if error == STALLED));
+    }
+
+    #[test]
+    fn a_stall_after_the_run_worked_again_gets_its_own_restart() {
+        let mut c = live(None);
+        let start = restart(&mut c, LIVE + STALL_RESTART_MS);
+        let at = LIVE + STALL_RESTART_MS + 10;
+        let _ = c.receive(
+            json!({"id": start["id"], "result": {"turn": {"id": "u2"}}}),
+            at,
+        );
+        let _ = c.receive(
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":"u2","itemId":"m","delta":"Cutting the intro."}}),
+            at + 1,
+        );
+        let e = c.tick(at + 1 + STALL_RESTART_MS);
+        assert!(result(&e).is_none(), "the run goes on");
+        assert_eq!(progress(&e), [STALL_RESTARTING]);
+        assert_eq!(
+            sent(&e, "turn/interrupt").unwrap()["params"],
+            json!({"threadId":"t1","turnId":"u2"})
+        );
     }
 
     #[test]

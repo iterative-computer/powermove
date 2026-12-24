@@ -1016,7 +1016,7 @@ fn transcribe_in_cloud(
                 }
                 Err(Refusal::SignedOut) => {
                     if let Some(account) = &account {
-                        account.ended();
+                        account.ended_for(&session);
                     }
                     return Err(CloudFailure::Fallback(Refusal::SignedOut.to_string()));
                 }

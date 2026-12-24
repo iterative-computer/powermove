@@ -145,6 +145,8 @@ pub struct Scene {
     pub sky: Option<Arc<Sky>>,
     /// Whether another time can give another picture.
     pub moves: bool,
+    /// Whether another length of its layer can.
+    pub lasts: bool,
     /// Controls in the order the code names them, with its own values.
     pub knobs: Vec<(String, Knob)>,
     /// The layers the code asked for.
@@ -223,9 +225,11 @@ pub fn layers(code: &str) -> Vec<String> {
 pub fn check(code: &str) -> Result<()> {
     ast::parse(code).map(|_| ())
 }
-/// Build the scene at `inputs.time`.
+/// Build the scene at `inputs.time`. Code can be anything a person or a model
+/// wrote, so a mistake in here ends this build and not the app.
 pub fn build(code: &str, inputs: &Inputs) -> Result<Scene> {
-    interp::build(code, inputs)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| interp::build(code, inputs)))
+        .unwrap_or_else(|_| Err(Error::plain("This code cannot be drawn; please report it")))
 }
 /// One ready-made function's source, or every name.
 pub fn library(name: &str) -> Option<String> {

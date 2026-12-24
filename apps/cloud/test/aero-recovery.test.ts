@@ -94,8 +94,8 @@ test('an unavailable session store is not a revoked account', async () =>
     const s = await stack(data);
     try {
       const app = createApp({ data: () => ({ ...data, authDb: () => { throw new Error('offline'); } }) });
-      for (const route of [path, '/v2/aero/models', '/v2/billing', '/v1/me']) {
-        const response = await app.request(route, { headers: s.user.headers }, s.env);
+      for (const [route, method] of [[path], ['/v2/aero/models'], ['/v2/billing'], ['/v1/me'], ['/v2/transcribe', 'POST'], ['/v1/installs', 'POST']] as const) {
+        const response = await app.request(route, { method: method ?? 'GET', headers: s.user.headers }, s.env);
         expect(response.status).toBe(503);
         expect(await response.json() as unknown).toEqual({ error: { code: 'session_unavailable' } });
       }

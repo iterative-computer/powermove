@@ -2382,9 +2382,9 @@ impl Builtins {
                 self.pool
                     .confined_realm(id, &store_helper_executable(), confinement)
             }
-            None => self
-                .pool
-                .shared_builtin_panel_realm(id, self.broker.wake.clone()),
+            // Its own isolate: a script that loops or fills its memory stops
+            // this extension, not the app's own panels.
+            None => self.pool.realm(RealmKind::V4Extension(id.into())),
         }
         .inspect_err(|_| {
             self.broker.extensions.shared().remove(id);
