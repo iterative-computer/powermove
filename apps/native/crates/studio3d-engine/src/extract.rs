@@ -29,6 +29,9 @@ pub trait SceneSource: Send + Sync {
     /// False across a cut to another camera: neither the picture of the frame
     /// before nor the blur of this one reaches over it.
     fn same_shot(&self, _one: &SceneRequest, _other: &SceneRequest) -> bool { true }
+    /// False while a viewer looks around the scene on its own (Viewport),
+    /// rather than through the composition's camera.
+    fn through_shot(&self, _request: &SceneRequest) -> bool { true }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String>;
     /// Optional layer transforms before rounding for the GPU. They only hint
     /// which layers to guard when capturing light paths for moving objects.

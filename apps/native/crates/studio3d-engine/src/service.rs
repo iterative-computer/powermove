@@ -425,6 +425,8 @@ pub struct StudioService {
     previous: Option<(SceneRequest, Vec<u8>)>,
     previous_tier: Option<Tier>,
     last_preview_camera: Option<ShotCamera>,
+    /// Whether the last picture looked through the composition's camera.
+    last_through_shot: Option<bool>,
     last_trace_size: Option<(u32, u32)>,
     held_frame: Option<HeldFrame>,
     /// Playing frames since the last still or gesture, for [`SPARE_FRAMES`].
@@ -1454,6 +1456,7 @@ impl StudioService {
         r.preserve_highlights = tier != Tier::QualityPlayback;
         r.export_filter = export.is_some() && !interactive_preview;
         r.resolve_emissive_maps = !live;
+        r.other_lens_ahead = tier == Tier::QualityPlayback;
         r.resampled_gi = live
             && features.cache_indirect(Path::Temporal, true);
         let mut reuse = false;
@@ -1814,7 +1817,16 @@ impl StudioService {
                         && prev.ticks.abs_diff(request.ticks)
                             <= (pm_protocol::common::TICKS_PER_SECOND / 8) as u64
                 });
-            let (instant_spp, warmup_passes) = if resized {
+            // So does the first frame after Camera / Viewport is switched in
+            // play. A cut inside the composition does not: playback would
+            // stall there every time.
+            let through_shot = source.through_shot(&request);
+            let switched = self.last_through_shot.replace(through_shot).is_some_and(|last| last != through_shot)
+                && !consecutive
+                && tier == Tier::QualityPlayback
+                && matches!(self.previous_tier, Some(Tier::QualityLive | Tier::QualityPlayback))
+                && self.previous.as_ref().is_some_and(|(prev, _)| prev.composition == request.composition);
+            let (instant_spp, warmup_passes) = if resized || switched {
                 (features.temporal_samples(q.fast_denoise), 4u32)
             } else if consecutive || live {
                 (features.temporal_samples(q.fast_denoise), 1u32)

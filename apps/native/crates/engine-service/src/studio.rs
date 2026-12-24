@@ -428,6 +428,10 @@ impl SceneSource for ViewerSource {
             .unwrap_or(false)
     }
 
+    fn through_shot(&self, request: &SceneRequest) -> bool {
+        self.read(|s| Ok(s.through_shot(request))).unwrap_or(true)
+    }
+
     fn is_interactive_preview(&self) -> bool {
         self.read(|s| Ok(s.is_interactive_preview())).unwrap_or(false)
     }
