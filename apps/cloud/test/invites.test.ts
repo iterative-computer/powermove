@@ -46,7 +46,7 @@ test('an invite is for one account, once, until it is cancelled or expires', () 
 test('only owners invite, with a plan that hosts, and never into their own workspace', () => withData(async (data) => {
   const { someone } = await cloud(data);
   const jude = await someone('jude', { plan: 'aero' }), max = await someone('max'), gil = await someone('gil');
-  const [, team] = await jude.call('POST', '/v2/workspaces', { name: 'Studio' }), film = await jude.project('film', team.id);
+  const team = await jude.team(), film = await jude.project('film', team.id);
   await join(jude, max, { workspaceId: team.id, role: 'member' });
   await join(jude, gil, { projectId: film });
   for (const who of [max, gil]) expect(code(await who.invite({ projectId: film }, 'x@example.com'))).toEqual([403, 'owners_only']);
@@ -68,7 +68,7 @@ test('only owners invite, with a plan that hosts, and never into their own works
 test('an invite dies with the owner who sent it, and with the place it leads to', () => withData(async (data) => {
   const { someone } = await cloud(data);
   const jude = await someone('jude', { plan: 'aero' }), max = await someone('max'), alex = await someone('alex');
-  const [, team] = await jude.call('POST', '/v2/workspaces', { name: 'Studio' }), film = await jude.project('film', team.id);
+  const team = await jude.team(), film = await jude.project('film', team.id);
   await join(jude, max, { workspaceId: team.id, role: 'owner' });
   const [, a] = await max.invite({ projectId: film }, 'alex@example.com'), [, b] = await max.invite({ workspaceId: team.id, role: 'owner' }, 'alex@example.com');
   expect((await jude.call('PATCH', `/v2/workspaces/${team.id}/members/${max.id}`, { role: 'member' }))[0]).toBe(204);

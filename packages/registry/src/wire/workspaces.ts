@@ -21,13 +21,13 @@ const MemberId = Id.extend({ userId: z.string().min(1).max(200) });
 export const Workspaces = {
   /** GET /v2/workspaces: the caller's own first, then teams by name. */
   List: { Req: Req(), Res: z.object({ items: z.array(WorkspaceDto) }) },
-  /** POST /v2/workspaces: a team. */
+  /** POST /v2/workspaces: a team. It takes no push and invites nobody until it has a plan of its own (`hosts`). */
   Create: { Req: Req(Empty, Empty, z.object({ name: Name })), Res: WorkspaceDto },
   /** GET /v2/workspaces/:workspaceId. `invites` (open ones, projects' included) are for owners; others get none. */
   Get: { Req: Req(Id), Res: z.object({ workspace: WorkspaceDto, people: z.array(WorkspaceMember), invites: z.array(SentInvite) }) },
   /** PATCH /v2/workspaces/:workspaceId, owners. */
   Rename: { Req: Req(Id, Empty, z.object({ name: Name })), Res: WorkspaceDto },
-  /** DELETE /v2/workspaces/:workspaceId, owners: gone for everyone at once, restorable for 30 days. */
+  /** DELETE /v2/workspaces/:workspaceId, owners: gone for everyone at once, restorable for 30 days. Its plan ends now. */
   Delete: { Req: Req(Id), Res: NoContent },
   /** POST /v2/workspaces/:workspaceId/restore, owners. */
   Restore: { Req: Req(Id), Res: WorkspaceDto },

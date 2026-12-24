@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import { and, asc, desc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { type WorkspaceDto, Workspaces } from '@powermove/registry/wire';
 import { callerOf, hosts, lockWorkspace, memberOf, notFound, ownerOf, type Caller } from '../access';
-import { canTeam, workspacePlan } from '../billing/workspace-plan';
+import { cancelSubscriptionsNow } from '../billing/checkout';
+import { workspacePlan } from '../billing/workspace-plan';
 import type { Db } from '../db/client';
 import { user } from '../db/auth-schema';
 import { publishers, workspaceActivity, workspaceMembers, workspaces } from '../db/schema';
@@ -65,8 +66,6 @@ export const workspaceRoutes = new Hono<Env>()
     await limited(c, 'team_create_user', caller.userId);
     const id = await c.var.data.tx(async (tx) => {
       await tx.execute(sql`select 1 from "user" where id = ${caller.userId} for update`);
-      const [mine] = await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.personalOf, caller.userId)).limit(1);
-      if (!mine || !canTeam(await workspacePlan(tx, mine.id))) throw new V2Error(402, 'plan_required');
       const [owned] = await tx.select({ count: sql<number>`count(*)::int` }).from(workspaceMembers).innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
         .where(and(eq(workspaceMembers.userId, caller.userId), eq(workspaceMembers.role, 'owner'), isNull(workspaces.personalOf), isNull(workspaces.deletedAt)));
       within('teams', owned!.count);
@@ -99,8 +98,11 @@ export const workspaceRoutes = new Hono<Env>()
   })
   .delete('/:workspaceId', async (c) => {
     const caller = callerOf(c), id = idOf(c);
+    if ((await ownerOf(c.var.data.db, caller, id)).personal) throw own();
+    // Its plan ends with it: a Stripe failure refuses the delete (503 billing_unavailable). Restored, it needs a new one.
+    await cancelSubscriptionsNow(c.var.data, c.env, id);
     await c.var.data.tx(async (tx) => {
-      if ((await ownerOf(tx, caller, id, { hold: 'change' })).personal) throw own();
+      await ownerOf(tx, caller, id, { hold: 'change' });
       const workspace = await about(tx, id);
       await tell(tx, [...await membersOf(tx, id), ...await guestsIn(tx, id)], 'workspace_deleted', { workspace, person: await named(tx, caller.userId) }, caller.userId);
       await tx.update(workspaces).set({ deletedAt: new Date() }).where(eq(workspaces.id, id));

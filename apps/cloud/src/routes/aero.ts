@@ -9,6 +9,7 @@ import { endpointFor } from '../aero/providers';
 import { priced, pricingOf } from '../aero/pricing';
 import { ChatRequest, UnsupportedRequest, invalidRequest, prepare } from '../aero/translate';
 import { V2Error } from '../v2-error';
+import { ownWorkspace } from '../access';
 
 async function sha256(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -56,8 +57,9 @@ export const aero = new Hono<Env>()
     const userId = c.var.session!.userId;
     const rate = await consume(c.var.data.db, 'aero_user', userId);
     if (!rate.ok) throw new V2Error(429, 'rate_limited', rate.retryAfterSeconds);
-    const { remainingNano, subscriptionId, period, refusal: empty } = await spendable(c.var.data.db, userId, pricingOf(c.env).creditNanoUsd);
-    if (!subscriptionId || !period) throw new V2Error(402, await refusal(c.var.data.db, userId));
+    const workspaceId = await ownWorkspace(c.var.data.db, userId);
+    const { remainingNano, subscriptionId, period, refusal: empty } = await spendable(c.var.data.db, workspaceId, pricingOf(c.env).creditNanoUsd);
+    if (!subscriptionId || !period) throw new V2Error(402, await refusal(c.var.data.db, workspaceId));
     if (remainingNano <= 0) throw new V2Error(402, empty);
     const parsed = ChatRequest.safeParse(await readJsonLimited(c, AERO_BODY_BYTES));
     if (!parsed.success) throw invalidRequest(parsed.error);
@@ -84,7 +86,7 @@ export const aero = new Hono<Env>()
     const calls = c.env.AERO_CALLS;
     if (!calls) throw new V2Error(503, 'inference_unavailable');
     endpointFor(c.env, model.provider);
-    const start: CallStart = { request, userId, requestId, key, cacheKey: thread, recover };
+    const start: CallStart = { request, workspaceId, userId, requestId, key, cacheKey: thread, recover };
     const response = await calls.get(calls.idFromName(key)).fetch('https://aero-call/start', {
       method: 'POST', headers: { 'content-type': 'application/json', ...(start.recover && { 'X-Powermove-Stream': 'resume-v1' }) },
       body: JSON.stringify(start), signal: c.req.raw.signal,

@@ -1,4 +1,4 @@
-import { PERSON_HEADER, type PersonAction, type PersonSubject } from '@powermove/registry/wire';
+import { PERSON_HEADER, type PersonAction, type PersonSubject, type WorkspaceDto } from '@powermove/registry/wire';
 import { createApp } from '../src/app';
 import { base64url } from '../src/base64url';
 import type { Data } from '../src/db/client';
@@ -49,12 +49,18 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
         : signed('invite', { projectId: at.projectId, to }, 'POST', `/v2/projects/${at.projectId}/invites`, { to }),
       accept: (inviteId: string) => signed('accept_invite', { inviteId }, 'POST', `/v2/invites/${inviteId}/accept`),
       project: async (name: string, workspaceId = own!.id): Promise<string> => (await call('POST', '/v2/projects', { workspaceId, documentId: `doc-${name}`, name }))[1].id,
+      /** A team of theirs, on a plan of its own. */
+      team: async (name = 'Studio') => {
+        const made = await call('POST', '/v2/workspaces', { name });
+        await subscribe(session.id, 'aero', made[1].id);
+        return made[1] as WorkspaceDto;
+      },
       notices: async (): Promise<string[]> => (await call('GET', '/v2/notices'))[1].items.map((notice: { kind: string }) => notice.kind),
     };
     return me;
   }
-  const subscribe = (userId: string, plan: 'aerolite' | 'aero', status = 'active') => data.db.insert(subscriptions).values({
-    id: `sub_${userId}`, userId, stripeCustomerId: `cus_${userId}`, stripePriceId: 'price', plan, status,
+  const subscribe = (userId: string, plan: 'aerolite' | 'aero', workspaceId?: string) => data.db.insert(subscriptions).values({
+    id: `sub_${workspaceId ?? userId}`, userId, workspaceId, stripeCustomerId: `cus_${workspaceId ?? userId}`, stripePriceId: 'price', plan, status: 'active',
     currentPeriodStart: new Date(Date.now() - 86400000), currentPeriodEnd: new Date(Date.now() + 86400000), stripeUpdatedAt: new Date(),
   });
   return { env, outbox, request, someone };

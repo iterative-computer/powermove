@@ -13,7 +13,7 @@ const statuses = (answers: [number, unknown][]) => answers.map(([status]) => sta
 
 race('two owners going at once never leave a team without one', () => withData(async (data) => {
   const { someone } = await cloud(data, () => localData(url!)), a = await someone('ann', { plan: 'aero' });
-  const [, team] = await a.call('POST', '/v2/workspaces', { name: 'Studio' }), at = `/v2/workspaces/${team.id}`;
+  const team = await a.team(), at = `/v2/workspaces/${team.id}`;
   const owners = async () => (await data.db.select().from(workspaceMembers).where(and(eq(workspaceMembers.workspaceId, team.id), eq(workspaceMembers.role, 'owner')))).length;
   for (let round = 0; round < ROUNDS; round++) {
     const b = await someone(`bob${round}`);
