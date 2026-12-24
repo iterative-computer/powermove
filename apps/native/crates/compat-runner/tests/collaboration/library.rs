@@ -228,7 +228,7 @@ fn what_two_macs_change_while_offline_merges_or_is_asked_about() {
     assert!(desk.synced().arrived.is_empty());
     // An agent may choose.
     let args = json!({ "extensions": { &clashed[0].1[0].id: "ours" } });
-    let agent = |args: &Value| laptop.own().with(By::Agent, |library| pm_compat_runner::shared_tools::library(library, args)).unwrap();
+    let agent = |args: &Value| laptop.own().with(By::Agent, |library| Ok(pm_compat_runner::shared_tools::library(library, args))).unwrap().unwrap();
     assert_eq!(agent(&json!({}))["status"], "conflicts");
     assert_eq!(agent(&args)["status"], "synced");
     desk.synced();

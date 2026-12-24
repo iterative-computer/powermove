@@ -172,7 +172,6 @@ fn verify_frame(frame: &SequenceFrame, control: &GenerationControl<'_>) -> Resul
 fn hash_frame(path: &Path, control: &GenerationControl<'_>) -> Result<String> {
     crate::store::hash_file(
         path,
-        &mut [0; 1 << 20],
         "sequence frame changed while hashing",
         || wait_for_idle(control),
     )

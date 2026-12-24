@@ -8,6 +8,14 @@ use pm_proxy::{ProxyRecipe, ProxyStore};
 
 use tempfile::{NamedTempFile, tempdir};
 
+/// A dispatch worker has no more stack than this.
+fn on_a_little_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let little = std::thread::Builder::new().stack_size(512 << 10);
+        little.spawn_scoped(scope, work).unwrap().join().unwrap()
+    })
+}
+
 #[test]
 fn recipe_key_and_store_survive_relink_and_reopen() {
     let temp = tempdir().unwrap();
@@ -24,9 +32,9 @@ fn recipe_key_and_store_survive_relink_and_reopen() {
     let hash = blake3::hash(b"source bytes").to_hex().to_string();
     let mut movie = NamedTempFile::new_in(temp.path()).unwrap();
     movie.write_all(b"validated movie bytes").unwrap();
-    let saved = store.commit(&hash, &recipe, movie).unwrap();
+    let saved = on_a_little_stack(|| store.commit(&hash, &recipe, movie)).unwrap();
     assert_eq!(
-        store.lookup(&hash, &recipe).unwrap().unwrap().path,
+        on_a_little_stack(|| store.lookup(&hash, &recipe)).unwrap().unwrap().path,
         saved.path
     );
     assert_eq!(
@@ -203,10 +211,10 @@ fn synthetic_video_with_pcm_audio_generates_validated_prores_proxy() {
                 on_progress: &record,
             },
         };
-        let result = generate_with_disk_probe(request(), &TEST_QUOTA).unwrap();
+        let result = on_a_little_stack(|| generate_with_disk_probe(request(), &TEST_QUOTA)).unwrap();
         assert!(!result.reused);
         assert!(result.stored.byte_size > 0);
-        let again = generate_with_disk_probe(request(), &TEST_QUOTA).unwrap();
+        let again = on_a_little_stack(|| generate_with_disk_probe(request(), &TEST_QUOTA)).unwrap();
         assert!(again.reused);
         assert_eq!(again.stored.path, result.stored.path);
         if size == ProxySize::Full {
