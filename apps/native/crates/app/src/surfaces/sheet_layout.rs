@@ -74,7 +74,7 @@ pub mod native {
         runtime::{AnyObject, Sel},
     };
     use objc2_app_kit::*;
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
     use std::{
         cell::{Cell, OnceCell, RefCell},
         collections::BTreeMap,
@@ -112,8 +112,8 @@ pub mod native {
     }
     enum Item {
         /// Text on the text column outside the cards: the title, a section
-        /// heading, a line of introduction or warning.
-        Line(Note),
+        /// heading, a line of introduction or warning. `true`: a heading.
+        Line(Note, bool),
         Row(Row),
         /// A multi-line editor that is a card of its own, this high.
         Editor(Retained<NSScrollView>, f64),
@@ -223,7 +223,7 @@ pub mod native {
             self.items.push(Item::Line(Note {
                 label: label.clone(),
                 reserve: reserve.into(),
-            }));
+            }, false));
             label
         }
         /// A quiet heading over the card of rows that follows it.
@@ -236,6 +236,9 @@ pub mod native {
             label.setFont(Some(&NSFont::systemFontOfSize_weight(size, unsafe {
                 NSFontWeightMedium
             })));
+            if let Some(Item::Line(_, heading)) = self.items.last_mut() {
+                *heading = true;
+            }
         }
         /// A note under the last row's title: its description, or what is
         /// wrong with its value. Its height is kept for `reserve` too.
@@ -355,6 +358,21 @@ pub mod native {
         /// The card is the well: its text starts on the sheet's text column.
         pub fn editor(&mut self, id: &str, label: &str, value: &str, lines: usize) {
             self.text_view(id, label, value, lines, true);
+        }
+        /// Code to read and copy, `lines` tall, each line in its colour.
+        pub fn reader(&mut self, id: &str, label: &str, text: &[(String, u32)], lines: usize) {
+            let whole: Vec<&str> = text.iter().map(|(line, _)| line.as_str()).collect();
+            self.text_view(id, label, &whole.join("\n"), lines.min(text.len()), true);
+            let Some(view) = self.editors.remove(id) else { return };
+            view.setEditable(false);
+            let Some(storage) = (unsafe { view.textStorage() }) else { return };
+            let mut at = 0;
+            for (line, rgb) in text {
+                let length = line.encode_utf16().count();
+                let range = NSRange::new(at, length);
+                unsafe { storage.addAttribute_value_range(NSForegroundColorAttributeName, &colour(*rgb), range) };
+                at += length + 1;
+            }
         }
         /// Several lines of prose under its title, on the sheet's width:
         /// the system face, with spelling checked as any text field's is.
@@ -621,7 +639,7 @@ pub mod native {
                         row.unit.as_ref().map(|u| fitting(u).width)
                     }
                     Item::Row(_) => None,
-                    Item::Line(_) | Item::Editor(..) => None,
+                    Item::Line(..) | Item::Editor(..) => None,
                 })
                 .fold(0., f64::max);
             let measure = |note: &Note, width: f64| {
@@ -670,7 +688,7 @@ pub mod native {
                         y += height + l.gap;
                         after_line = false;
                     }
-                    Item::Line(note) => {
+                    Item::Line(note, heading) => {
                         if let Some(top) = card.take() {
                             cards.push((top, y));
                             y += l.pad;
@@ -678,7 +696,8 @@ pub mod native {
                             // Under the sheet's title.
                             y += space.1;
                         } else if after_line {
-                            y += space.0;
+                            // A heading belongs to what follows it.
+                            y += if *heading { l.pad } else { space.0 };
                         }
                         let width = l.width - 2. * l.label_x();
                         let height = measure(note, width);

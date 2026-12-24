@@ -288,7 +288,7 @@ impl Controller {
             project: session.project.clone(),
         };
         Some(Here {
-            cloud: crate::cloud::shared_projects(cx)?,
+            cloud: crate::collab::cloud(cx)?,
             key: key(&self.profile, &account.id, cx),
             account,
             mac: OpenProject {
@@ -305,6 +305,23 @@ impl Controller {
     fn sharing_name(&self) -> Option<String> {
         Some(self.session.as_ref()?.project.clone())
     }
+    /// What does an [`Ask`] on a worker and looks again after, and the
+    /// transfer to follow it by.
+    fn sharing_work(&self, cx: &mut App) -> Option<(Transfer, Box<Work>)> {
+        #[cfg(debug_assertions)]
+        if let Some(made) = crate::collab::fake_project::project() {
+            let transfer = Transfer::default();
+            let follow = transfer.clone();
+            return Some((transfer, Box::new(move |ask| (made.run(ask, &follow), made.check()))));
+        }
+        let here = self.sharing(cx)?;
+        let transfer = here.transfer.clone();
+        let work = move |ask: &Ask| {
+            let done = here.shared(By::Person, |shared| run(shared, ask));
+            (done, here.shared(By::Person, |shared| shared.check()))
+        };
+        Some((transfer, Box::new(work)))
+    }
     /// Starts `ask` for the open project; [`status`] says how it goes. False
     /// when it can't be now: signed out, no file yet, or something runs.
     pub fn share(&mut self, ask: Ask, cx: &mut Context<Self>) -> bool {
@@ -314,22 +331,22 @@ impl Controller {
         if status(&name, cx).is_some_and(|status| status.running.is_some()) {
             return false;
         }
-        let Some(here) = self.sharing(cx) else {
+        let Some((transfer, work)) = self.sharing_work(cx) else {
             return false;
         };
         let shown = cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default();
-        shown.running = Some((ask.clone(), here.transfer.clone()));
+        shown.running = Some((ask.clone(), transfer));
         // It goes on after this.
         if let Some(rest) = &shown.rest {
             rest.cancel();
         }
         shown.rested = false;
         let downloads = shown.downloads.clone();
+        self.show_sync(cx);
         cx.notify();
         let work = cx.background_spawn(async move {
             let _one = downloads.lock();
-            let done = here.shared(By::Person, |shared| run(shared, &ask));
-            let state = here.shared(By::Person, |shared| shared.check());
+            let (done, state) = work(&ask);
             (ask, done, state)
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -357,6 +374,10 @@ impl Controller {
     }
     /// Brings the whole files the open project so far plays small copies of.
     fn bring_rest(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if crate::collab::fake_project::project().is_some() {
+            return;
+        }
         let Some(name) = self.sharing_name() else {
             return;
         };
@@ -419,6 +440,7 @@ impl Controller {
                         })
                         || this.playing();
                     cx.global::<Sharing>().busy.store(busy, Ordering::Relaxed);
+                    this.show_sync(cx);
                     cx.notify();
                     self::status(&name, cx)
                         .is_some_and(|status| status.running.is_some() || status.rest.is_some())
@@ -460,10 +482,9 @@ impl Controller {
         })
         .detach();
     }
-    /// `ask` ended, and this window still shows its project.
-    fn shared_done(&mut self, _ask: Ask, _done: Result<Done, Error>, _cx: &mut Context<Self>) {}
     /// A project was opened: what a quit left undone goes first.
     pub(crate) fn sharing_opened(&mut self, cx: &mut Context<Self>) {
+        self.sharing_changed(cx);
         let project = self.published.as_ref().and_then(|p| p.file_project.clone());
         let receiving = (project.as_ref())
             .and_then(|project| cx.global_mut::<Sharing>().receiving.remove(project));
@@ -484,12 +505,21 @@ impl Controller {
                 let why = pull.failure().unwrap_or("The pull didn’t finish.").to_owned();
                 let status = cx.global_mut::<Sharing>().projects.entry(name).or_default();
                 status.last = Some((Ask::Finish, Err(Error::Here(why))));
+                self.show_sync(cx);
                 cx.notify();
             }
             (Some(_), _) if self.share(Ask::Finish, cx) => {}
             (None, _) if receive.is_some_and(|ask| self.share(ask, cx)) => {}
             _ => self.look_at_sharing(cx),
         }
+    }
+    fn sharing_look(&self, cx: &mut App) -> Option<Box<Look>> {
+        #[cfg(debug_assertions)]
+        if let Some(made) = crate::collab::fake_project::project() {
+            return Some(Box::new(move || made.check()));
+        }
+        let here = self.sharing(cx)?;
+        Some(Box::new(move || here.shared(By::Person, |shared| shared.check())))
     }
     /// Asks the cloud who is ahead, unless that was just asked.
     pub(crate) fn look_at_sharing(&mut self, cx: &mut Context<Self>) {
@@ -501,11 +531,11 @@ impl Controller {
                 || status.running.is_some()
                 || status.looked.is_some_and(|at| at.elapsed() < SOON)
         });
-        let Some(here) = (!soon).then(|| self.sharing(cx)).flatten() else {
+        let Some(look) = (!soon).then(|| self.sharing_look(cx)).flatten() else {
             return;
         };
         cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default().looking = true;
-        let work = cx.background_spawn(async move { here.shared(By::Person, |shared| shared.check()) });
+        let work = cx.background_spawn(async move { look() });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let state = work.await;
             cx.update(|cx| {
@@ -517,6 +547,7 @@ impl Controller {
                 }
             });
             let _ = this.update(cx, |this, cx| {
+                this.sharing_changed(cx);
                 if this.sharing_name().as_deref() == Some(&*name) {
                     this.bring_rest(cx);
                 }
@@ -526,6 +557,16 @@ impl Controller {
         .detach();
     }
 }
+/// Looks again whatever was seen a moment ago (review launches).
+#[cfg(debug_assertions)]
+pub fn look_afresh(editor: &mut Controller, cx: &mut Context<Controller>) {
+    if let Some(name) = editor.sharing_name() {
+        cx.global_mut::<Sharing>().projects.remove(&name);
+    }
+    editor.look_at_sharing(cx);
+}
+type Work = dyn FnOnce(&Ask) -> (Result<Done, Error>, Result<Option<State>, Error>) + Send;
+type Look = dyn FnOnce() -> Result<Option<State>, Error> + Send;
 fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
     let settled = |settled| match settled {
         Settled::Done => Done::Settled,

@@ -316,6 +316,7 @@ pub fn probe_toolbar_source(mtm: MainThreadMarker, capture_dir: Option<&Path>) {
         {"id":"tasks","kind":"builtin:tasks"},
         {"id":"task-spacing","kind":"space"},
         {"id":"sync","kind":"builtin:sync"},
+        {"id":"sync-spacing","kind":"space"},
         {"id":"agent","kind":"builtin:agent"},
         {"id":"export","kind":"builtin:export"},
         {"id":"panel-spacing","kind":"space"},

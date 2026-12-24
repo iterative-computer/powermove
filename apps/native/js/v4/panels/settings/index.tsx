@@ -787,6 +787,13 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             />
           </div>
         </Group>
+        {detail.project && detail.project.length > 0 && (
+          <Group title="In This Project">
+            {detail.project.map((row) => (
+              <SettingRow key={row.id} row={row} model={model} />
+            ))}
+          </Group>
+        )}
         <Group title="Details">
           {detail.about && (
             <div role="group" label="About" metadata={{ settingsLayout: "row" }}>

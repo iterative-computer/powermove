@@ -111,6 +111,20 @@ impl Transfer {
     pub fn resume(&self) {
         self.change(|s| s.progress.paused = false);
     }
+    /// Has `file` seem to move for `time`, for screens and their tests.
+    #[cfg(debug_assertions)]
+    pub fn rehearse(&self, name: &str, size: u64, time: Duration) -> Result<()> {
+        const STEPS: u64 = 30;
+        self.phase(Phase::Fetching);
+        let sha256 = Sha256::new("0".repeat(64)).ok_or(Error::Unexpected)?;
+        self.show(vec![FileProgress { sha256, name: name.into(), size, done: 0 }]);
+        for step in 1..=STEPS {
+            self.go()?;
+            self.rest(time / STEPS as u32)?;
+            self.set_done(0, size * step / STEPS);
+        }
+        Ok(())
+    }
     /// Stops it for good. What was moved so far is found again next time.
     pub fn cancel(&self) {
         self.change(|s| s.cancelled = true);
