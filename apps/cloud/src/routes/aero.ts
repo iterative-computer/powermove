@@ -57,7 +57,7 @@ export const aero = new Hono<Env>()
     const userId = c.var.session!.userId;
     const rate = await consume(c.var.data.db, 'aero_user', userId);
     if (!rate.ok) throw new V2Error(429, 'rate_limited', rate.retryAfterSeconds);
-    const workspaceId = await ownWorkspace(c.var.data.db, userId);
+    const workspaceId = await ownWorkspace(c.var.data.db, userId, c.req.header('X-Powermove-Workspace'));
     const { remainingNano, subscriptionId, period, refusal: empty } = await spendable(c.var.data.db, workspaceId, pricingOf(c.env).creditNanoUsd);
     if (!subscriptionId || !period) throw new V2Error(402, await refusal(c.var.data.db, workspaceId));
     if (remainingNano <= 0) throw new V2Error(402, empty);

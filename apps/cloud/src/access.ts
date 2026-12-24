@@ -36,10 +36,12 @@ export function callerOf(c: Context<Env>): Caller {
 export const holdWorkspace = (tx: Db, workspaceId: string, how: 'share' | 'update') =>
   tx.execute(how === 'share' ? sql`select 1 from workspaces where id = ${workspaceId}::uuid for share` : sql`select 1 from workspaces where id = ${workspaceId}::uuid for update`);
 
-/** The person's own workspace: what a request that names no workspace is about. */
-export async function ownWorkspace(db: Db, userId: string): Promise<string> {
+/** The person's own workspace, the only one this Worker's billing knows. A request that names another (`X-Powermove-Workspace`,
+    from an app that has met a newer Worker) is refused, never paid for with the person's own. */
+export async function ownWorkspace(db: Db, userId: string, named?: string): Promise<string> {
   const [row] = await db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.personalOf, userId)).limit(1);
   if (!row) throw new V2Error(401, 'unauthorized');
+  if (named && named.toLowerCase() !== row.id) throw new V2Error(404, 'not_found');
   return row.id;
 }
 
