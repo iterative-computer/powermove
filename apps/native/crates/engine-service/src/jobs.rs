@@ -76,7 +76,8 @@ pub struct ExportRequest {
     pub studio_render_scale:Option<f32>,
     /// Optional explicit list of tick timestamps to render as a PNG sequence
     /// in a single warm child process (used by multi-frame agent `render_frames`
-    /// on 3D compositions to avoid cold shader/BLAS rebuilds per frame).
+    /// on 3D compositions to avoid cold shader/BLAS rebuilds per frame). A
+    /// [`Self::preview`] without it draws its range's frames.
     #[serde(default)]
     pub still_times: Option<Vec<i64>>,
     /// The fonts the asking process resolves from. The job draws with
@@ -690,6 +691,17 @@ fn status(
         notes: vec![],
     }
 }
+/// A job's renderer. What it draws stands for the project (a delivery, a
+/// stored frame, an agent's look): a program that runs away or whose
+/// compiler dies stops the job by name and is never left out of a frame.
+fn job_renderer() -> std::result::Result<pm_render::Renderer, pm_render::RenderError> {
+    let mut renderer = pm_render::Renderer::headless()?;
+    renderer
+        .effects_mut()
+        .watchdog
+        .set_policy(pm_render::effects::watchdog::Policy::Job);
+    Ok(renderer)
+}
 /// A file missing from an image sequence read in place stops the export
 /// in the person's words, naming the file: it is the media's state, not
 /// something the engine cannot draw.
@@ -1250,7 +1262,7 @@ pub fn run_child() -> Result<()> {
     type Draw = Box<dyn FnOnce(pm_render::Renderer) -> Drawn + Send>;
     let (draw, drawing) = std::sync::mpsc::channel::<Draw>();
     let worker = std::thread::spawn(move || -> Drawn {
-        let mut renderer = pm_render::Renderer::headless();
+        let mut renderer = job_renderer();
         if ready && let Ok(renderer) = &mut renderer {
             // It draws the same without, later.
             let _ = warm(renderer);
@@ -1534,10 +1546,21 @@ pub fn run_child() -> Result<()> {
             "shader_cache": shaders.is_some(),
             "definitions": request.resources.definitions.len(),
         }));
+        // What a look at the project leaves out, said with it.
+        let mut undrawn = Vec::new();
         // Only what this export draws: enabled effects in its composition.
         let uninstalled = renderer.missing_effects_in(&doc, composition.as_str());
         if request.bypass_missing_effects {
             renderer.set_bypass_missing_effects(true);
+            undrawn.extend(uninstalled.iter().map(|missing| {
+                let why = match &missing.revision {
+                    Some(revision) => {
+                        format!("version {revision} was saved by a newer Powermove")
+                    }
+                    None => "it isn't installed".to_owned(),
+                };
+                format!("the effect {}: {why}", missing.effect)
+            }));
         } else if let Some(missing) = uninstalled.first() {
             let uses = match missing.layers {
                 1 => "1 layer uses it".to_owned(),
@@ -1636,7 +1659,7 @@ pub fn run_child() -> Result<()> {
             )
             .map(|path| (path, vec![]));
         }
-        if let Some(still_times) = still_times {
+        if still_times.is_some() || request.preview {
             let job = pm_export::render::ExportJob {
                 document: Arc::new(doc),
                 composition: composition.as_str().to_owned(),
@@ -1653,6 +1676,9 @@ pub fn run_child() -> Result<()> {
             };
             let plan = pm_export::render::plan_export_for(&job, &renderer)?;
             let pass = pm_export::render::pass_key(2, job.settings.size);
+            let still_times = still_times.unwrap_or_else(|| {
+                (0..plan.spec.frames).map(|n| plan.timeline.tick(n).get()).collect()
+            });
             let total = still_times.len().max(1);
             // Drawn first and written after, so a job told to finish early
             // writes the frames it drew as a shorter sequence.
@@ -1677,6 +1703,16 @@ pub fn run_child() -> Result<()> {
                     &cancel,
                 )
                 .map_err(missing_frame)?;
+                for failure in &read.failures {
+                    let what = format!(
+                        "layer {} in {}: {}",
+                        failure.layer, failure.composition, failure.message
+                    );
+                    ensure!(request.preview, "{what}");
+                    if !undrawn.contains(&what) {
+                        undrawn.push(what);
+                    }
+                }
                 drawn.push(read);
                 job_diagnostic(serde_json::json!({
                     "still": idx,
@@ -1713,6 +1749,7 @@ pub fn run_child() -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let notes = left_out
                 .into_iter()
+                .chain(undrawn)
                 .chain(delivered.report.notes)
                 .collect();
             return Ok((delivered.path, notes));
@@ -1774,6 +1811,7 @@ pub fn run_child() -> Result<()> {
         let report = delivered.report;
         let notes = left_out
             .into_iter()
+            .chain(undrawn)
             .chain(report.mix.and_then(|mix| mix.warning()))
             .chain(report.notes)
             .collect();
@@ -3102,6 +3140,14 @@ mod tests {
     /// matches the face first. Without it the app was asked about a face it
     /// "never resolved", and an export of a project whose text first meets
     /// a symbol late failed.
+    #[test]
+    fn a_jobs_renderer_stops_on_a_runaway_program_and_never_leaves_it_out() {
+        let renderer = job_renderer().unwrap();
+        assert_eq!(
+            renderer.effects().watchdog.policy(),
+            pm_render::effects::watchdog::Policy::Job
+        );
+    }
     #[test]
     fn a_comparison_carries_the_answers_that_resolved_the_faces_it_asks_about() {
         let agreed = vec![

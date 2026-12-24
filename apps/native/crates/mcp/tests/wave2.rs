@@ -1035,6 +1035,7 @@ impl EngineHook for PartialSheet {
         Ok(vec![pm_mcp::media_tools::SheetOutput {
             image: image("image/jpeg"),
             completed: 2,
+            left_out: vec![],
         }])
     }
 }
