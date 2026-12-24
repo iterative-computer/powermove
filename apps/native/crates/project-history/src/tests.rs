@@ -526,11 +526,7 @@ fn a_crash_at_any_step_after_ready_finishes_the_pull() {
             p.finished();
         }
     }
-    for at in [
-        Fault::BeforeRefs,
-        Fault::BetweenRefs,
-        Fault::BeforeCleared,
-    ] {
+    for at in [Fault::BeforeRefs, Fault::BetweenRefs, Fault::BeforeCleared] {
         let p = pulling();
         p.ready().unwrap();
         let mut client = p.client.clone();

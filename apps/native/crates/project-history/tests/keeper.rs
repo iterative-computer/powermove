@@ -105,7 +105,12 @@ fn agent() -> Caller {
     Caller::realm(7, 1, Origin::Agent)
 }
 fn project(k: &Kernel, s: &SessionHandle) -> Value {
-    k.project(&s.project).unwrap().store().root().unwrap().to_value()
+    k.project(&s.project)
+        .unwrap()
+        .store()
+        .root()
+        .unwrap()
+        .to_value()
 }
 fn text<'v>(project: &'v Value, key: &str) -> Option<&'v str> {
     project.get(key).and_then(Value::as_str)
@@ -120,7 +125,11 @@ fn every_save_is_a_version_and_an_earlier_one_comes_back_as_an_edit() {
     let mut app = App::start(dir.path());
     let (one, two) = (dir.path().join("one.pmv"), dir.path().join("two.pmv"));
 
-    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    let s = open(
+        app.kernel(),
+        "p",
+        SessionSource::New(parse(PROJECT).unwrap()),
+    );
     save_as(app.kernel(), &s, &one);
     app.log("p");
     rename(app.kernel(), &s, "By an agent", agent());
@@ -162,9 +171,19 @@ fn every_save_is_a_version_and_an_earlier_one_comes_back_as_an_edit() {
     assert_ne!(name(&now), name(&back));
     assert_eq!(text(&back, "id"), Some("p"));
     assert_eq!(text(&back, "notes"), Some("mine"), "notes stay on this Mac");
-    call(app.kernel(), &s, Caller::native(), Call::History(HistoryCall::Undo));
+    call(
+        app.kernel(),
+        &s,
+        Caller::native(),
+        Call::History(HistoryCall::Undo),
+    );
     assert_eq!(name(&project(app.kernel(), &s)), "By an agent");
-    call(app.kernel(), &s, Caller::native(), Call::History(HistoryCall::Redo));
+    call(
+        app.kernel(),
+        &s,
+        Caller::native(),
+        Call::History(HistoryCall::Redo),
+    );
     save(app.kernel(), &s);
     assert_eq!(app.said("p"), [you(&label), agent, you(SAVED)]);
     let log = app.log("p");
@@ -180,7 +199,11 @@ fn a_file_saved_without_history_is_committed_when_it_is_opened() {
     let file = dir.path().join("one.pmv");
     {
         let mut app = App::start(dir.path());
-        let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+        let s = open(
+            app.kernel(),
+            "p",
+            SessionSource::New(parse(PROJECT).unwrap()),
+        );
         save_as(app.kernel(), &s, &file);
         app.kernel().shell(ShellCall::Close(s)).unwrap();
     }
@@ -210,7 +233,11 @@ fn a_copy_in_finder_and_a_save_as_have_histories_of_their_own() {
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     let mut app = App::start(dir.path());
-    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    let s = open(
+        app.kernel(),
+        "p",
+        SessionSource::New(parse(PROJECT).unwrap()),
+    );
     save_as(app.kernel(), &s, &at("one.pmv"));
     let first = app.log("p")[0].id;
     app.kernel().shell(ShellCall::Close(s)).unwrap();
@@ -274,8 +301,12 @@ fn a_restore_says_what_it_cannot_bring_back() {
     assert_eq!(
         inexact,
         [
-            Inexact::MediaMissing { name: name("gone.mov") },
-            Inexact::MediaChanged { name: name("changed.mov") }
+            Inexact::MediaMissing {
+                name: name("gone.mov")
+            },
+            Inexact::MediaChanged {
+                name: name("changed.mov")
+            }
         ]
         .into_iter()
         .rev()
@@ -290,7 +321,11 @@ fn a_restore_says_what_it_cannot_bring_back() {
 fn a_save_keeps_the_lists_of_extensions_and_fonts() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = App::start(dir.path());
-    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    let s = open(
+        app.kernel(),
+        "p",
+        SessionSource::New(parse(PROJECT).unwrap()),
+    );
     save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
     let first = app.log("p")[0].id;
     let history = history(dir.path(), "p");
@@ -303,8 +338,44 @@ fn a_save_keeps_the_lists_of_extensions_and_fonts() {
     save(app.kernel(), &s);
     let log = app.log("p");
     assert_eq!(log.len(), 3);
-    assert_eq!(history.file(log[0].id, "extensions.lock").unwrap(), Some(list));
+    assert_eq!(
+        history.file(log[0].id, "extensions.lock").unwrap(),
+        Some(list)
+    );
     assert_eq!(history.file(log[0].id, "fonts.lock").unwrap(), None);
+}
+
+#[test]
+fn a_save_keeps_what_a_pull_said_about_media_that_is_not_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let with = PROJECT.replace(
+        r#""assets":{}"#,
+        r#""assets":{"a":{"id":"a","name":"clip","kind":"video","size":6}}"#,
+    );
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(&with).unwrap()));
+    save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
+    app.log("p");
+    // A version that says what the clip is made of, as a pull leaves it.
+    let media = shared_tree::Media::Bytes {
+        sha256: "1".repeat(64),
+        length: 6,
+    };
+    let mut facts = shared_tree::Facts::default();
+    facts.assets.insert("a".into(), media);
+    facts.proxies.insert("a".into(), ("2".repeat(64), 3));
+    let now = project(app.kernel(), &s);
+    let pulled = shared_tree::split_with(&now, &facts).unwrap().files;
+    let history = history(dir.path(), "p");
+    let you = pm_project_history::Author::person(None);
+    history.commit(pulled.clone(), &you, SAVED, None).unwrap();
+
+    rename(app.kernel(), &s, "Next", Caller::native());
+    save(app.kernel(), &s);
+    let newest = app.log("p")[0].id;
+    let files = history.files(newest).unwrap();
+    assert_ne!(files["project.json"], pulled["project.json"]);
+    assert_eq!(files["assets/a.json"], pulled["assets/a.json"]);
 }
 
 #[test]
@@ -352,7 +423,11 @@ fn saving_child() {
     let s = if file.exists() {
         open(app.kernel(), "p", SessionSource::File(file))
     } else {
-        let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+        let s = open(
+            app.kernel(),
+            "p",
+            SessionSource::New(parse(PROJECT).unwrap()),
+        );
         save_as(app.kernel(), &s, &file);
         s
     };

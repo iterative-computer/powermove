@@ -13,8 +13,8 @@
 //! are made leaves the last of them. What a person reads is grouped further
 //! ([`ProjectHistory::sessions`]).
 use crate::{
-    Author, Committed, Error, Files, Placed, ProjectHistory, Result, SAVED, SAVED_OUTSIDE,
-    SavedFile, new_project_id, place, storage, usable_id,
+    Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
+    SAVED_OUTSIDE, SavedFile, new_project_id, place, storage, usable_id,
 };
 use pm_kernel::Origin;
 use pm_kernel::project_files::{ProjectFileSeen, ProjectFiles, Seen};
@@ -138,7 +138,10 @@ fn run(profile: &Path, queue: &Queue) {
             if waiting.closed {
                 return;
             }
-            waiting = queue.changed.wait(waiting).unwrap_or_else(|e| e.into_inner());
+            waiting = queue
+                .changed
+                .wait(waiting)
+                .unwrap_or_else(|e| e.into_inner());
         };
         waiting.busy = true;
         drop(waiting);
@@ -185,7 +188,7 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen) -> Result<Committed
     {
         return Ok(Committed::Already(head));
     }
-    let (mut files, local) = read(&history, seen)?;
+    let (mut files, local) = read(&history, seen, head)?;
     // Who writes the lists of extensions and fonts replaces them; a save by
     // itself keeps what the newest version, or a pull, said.
     for lock in shared_tree::LOCKS {
@@ -218,7 +221,11 @@ fn author(by: Origin) -> Author {
 
 /// The shared files of the project `seen` holds, and what stays on this Mac.
 /// Originals a shared project links to are kept until the cloud has them.
-fn read(history: &ProjectHistory, seen: &ProjectFileSeen) -> Result<(Files, Value)> {
+fn read(
+    history: &ProjectHistory,
+    seen: &ProjectFileSeen,
+    head: Option<ObjectId>,
+) -> Result<(Files, Value)> {
     let file = match seen.version.reader() {
         Some(file) => file?,
         // Not held: the file must still be the one that was seen.
@@ -266,12 +273,56 @@ fn read(history: &ProjectHistory, seen: &ProjectFileSeen) -> Result<(Files, Valu
     if shared {
         keep_linked(history, project, &seen.version.path, &mut facts);
     }
-    let split = shared_tree::split_with(project, &facts).map_err(storage)?;
+    let mut split = shared_tree::split_with(project, &facts).map_err(storage)?;
+    if let Some(head) = head
+        && known_before(history, head, &split.files, &mut facts)?
+    {
+        split = shared_tree::split_with(project, &facts).map_err(storage)?;
+    }
     if shared {
         let embedded = read.media.iter().filter_map(|m| m.sha256.as_deref());
         keep_left_out(history, &embedded.collect())?;
     }
     Ok((split.files, split.local))
+}
+/// Adds what `head` says about the bytes of assets that are still what they
+/// were and `files` doesn't: an original that isn't on this Mac, and the small
+/// copy the cloud made. Whether there was any.
+fn known_before(
+    history: &ProjectHistory,
+    head: ObjectId,
+    files: &Files,
+    facts: &mut Facts,
+) -> Result<bool> {
+    let asset = |bytes: &[u8]| {
+        let file = pm_model::json::parse_bytes(bytes).ok()?;
+        file.get("value").map(shared_tree::descriptor)
+    };
+    let mut before = Files::new();
+    for (path, now) in files.iter().filter(|(path, _)| path.starts_with("assets/")) {
+        if let Some(was) = history.file(head, path)?
+            && was != *now
+            && let (Some(a), Some(b)) = (asset(&was), asset(now))
+            && a.identical(&b)
+        {
+            before.insert(path.clone(), was);
+        }
+    }
+    let now = shared_tree::media(files).map_err(storage)?;
+    let mut proxies = shared_tree::proxies(&before).map_err(storage)?;
+    let mut found = false;
+    for (id, was) in shared_tree::media(&before).map_err(storage)? {
+        if now.get(&id).is_some_and(|now| *now != was) {
+            continue;
+        }
+        if let Some(proxy) = proxies.remove(&id) {
+            facts.proxies.insert(id.clone(), proxy);
+            found = true;
+        }
+        found |= !now.contains_key(&id);
+        facts.assets.entry(id).or_insert(was);
+    }
+    Ok(found)
 }
 fn is_sequence(project: &Value, asset: &str) -> bool {
     let asset = project.get("assets").and_then(|a| a.get(asset));

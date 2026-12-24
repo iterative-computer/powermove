@@ -71,7 +71,10 @@ fn packed(repo: &gix::Repository, new: &[New<'_>]) -> Result<()> {
         },
     )
     .map_err(fail)?;
-    for file in [written.data_path, written.index_path].into_iter().flatten() {
+    for file in [written.data_path, written.index_path]
+        .into_iter()
+        .flatten()
+    {
         fs::File::open(file)?.sync_all()?;
     }
     fs::File::open(&folder)?.sync_all()?;

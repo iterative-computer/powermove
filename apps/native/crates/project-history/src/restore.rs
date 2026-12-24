@@ -131,9 +131,16 @@ fn inexact(
 }
 /// Whether an asset is made of a file at all.
 fn has_media(asset: &Value) -> bool {
-    ["sourcePath", "path", "originalVersion", "fingerprint", "size", "storageKey"]
-        .iter()
-        .any(|key| asset.get(key).is_some())
+    [
+        "sourcePath",
+        "path",
+        "originalVersion",
+        "fingerprint",
+        "size",
+        "storageKey",
+    ]
+    .iter()
+    .any(|key| asset.get(key).is_some())
 }
 /// Whether the file an asset links to is still the one it was made from, by
 /// its size and samples of it.
