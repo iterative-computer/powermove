@@ -459,13 +459,12 @@ fn store_id(marker: &Value) -> Option<String> {
     let repo = marker["repoId"].as_str().filter(|repo| !repo.is_empty())?;
     Some(format!("{STORE}{repo}"))
 }
-/// The key of a folder without the Store's marker.
-pub(crate) fn local_key(folder: &Path, id: &str) -> String {
-    match outside(folder) {
-        Some((None, cloud_id)) => format!("{cloud_id}~{id}"),
-        Some((Some(project), cloud_id)) => format!("{project}.{cloud_id}~{id}"),
-        None => format!("local~{id}"),
-    }
+/// The key of a folder outside the Library, whatever its files say.
+pub(crate) fn outside_key(folder: &Path, id: &str) -> Option<String> {
+    Some(match outside(folder)? {
+        (None, cloud_id) => format!("{cloud_id}~{id}"),
+        (Some(project), cloud_id) => format!("{project}.{cloud_id}~{id}"),
+    })
 }
 /// `(project, cloud id)` of a folder that is outside the Library, by where
 /// it is.
@@ -561,6 +560,17 @@ pub fn tree_of(files: &Files) -> Result<ObjectId> {
     hash(Kind::Tree, &bytes)
 }
 
+/// The roots `project` loads from after the Library's, later ones winning,
+/// each holding one extension ([`Registry::outside`]).
+pub fn project_roots(profile: &Path, project: &str) -> Vec<PathBuf> {
+    Registry::read(profile)
+        .map(|registry| registry.outside(project))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|found| Some(found.folder.parent()?.to_owned()))
+        .collect()
+}
+
 /// Every extension folder outside the Library, with its id: teams' shelves
 /// and projects' own copies.
 pub fn outside_folders(profile: &Path) -> Vec<(String, PathBuf)> {
@@ -628,6 +638,46 @@ mod tests {
         assert_eq!(registry.find(&halo).unwrap().cloud_id, id);
         assert_eq!(registry.library_folder(&id), Some(halo));
         assert_eq!(registry.state(&id, "halo"), "halo");
+    }
+
+    /// Killed at any moment while ids are given, the file is whole and an id
+    /// given stays given.
+    #[test]
+    fn a_crash_while_ids_are_given_loses_none() {
+        const PROFILE: &str = "PM_REGISTRY_CRASH_PROFILE";
+        const IDS: usize = 200;
+        let folder = |profile: &Path, n: usize| profile.join(format!("extensions/glow-{n}"));
+        if let Some(profile) = std::env::var_os(PROFILE) {
+            let profile = Path::new(&profile);
+            for n in (0..IDS).cycle() {
+                change(profile, |r| r.record(&folder(profile, n)));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        for n in 0..IDS {
+            write(&folder(profile, n), "one");
+        }
+        let mut given = BTreeMap::new();
+        for round in 0..12 {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "registry::tests::a_crash_while_ids_are_given_loses_none"])
+                .env(PROFILE, profile)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(60 + round * 7));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let registry = Registry::read(profile).unwrap();
+            for (n, id) in &given {
+                assert_eq!(&registry.find(&folder(profile, *n)).unwrap().cloud_id, id);
+            }
+            given.extend((0..IDS).filter_map(|n| {
+                Some((n, registry.find(&folder(profile, n))?.cloud_id))
+            }));
+        }
+        assert!(!given.is_empty());
     }
 
     #[test]

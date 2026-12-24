@@ -179,9 +179,71 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+/// Which extension provides each definition used. Provider ids from the
+/// active extension host beat the namespaced convention, and built-ins are
+/// left out before matching possible providers.
+pub(crate) fn providers(
+    items: BTreeSet<Usage>,
+    installed: &BTreeMap<String, Installed>,
+    owners: &BTreeMap<(String, String), String>,
+    builtins: &BTreeSet<(String, String)>,
+) -> BTreeMap<String, BTreeSet<Usage>> {
+    let mut needed = BTreeMap::<String, BTreeSet<Usage>>::new();
+    for item in items {
+        let key = (item.kind.clone(), item.definition.clone());
+        if builtins.contains(&key) {
+            continue;
+        }
+        let name = item.definition.split_once('.').map(|(left, _)| left);
+        let owner = owners
+            .get(&key)
+            .map(String::as_str)
+            .or_else(|| {
+                installed
+                    .contains_key(&item.definition)
+                    .then_some(item.definition.as_str())
+            })
+            .or(name)
+            .or(Some(item.definition.as_str()));
+        if let Some(owner) = owner.filter(|owner| extension_id(owner)) {
+            needed.entry(owner.to_owned()).or_default().insert(item);
+        }
+    }
+    needed
+}
+/// `needed` and everything it depends on, through every level.
+pub(crate) fn dependencies(
+    mut needed: BTreeMap<String, BTreeSet<Usage>>,
+    installed: &BTreeMap<String, Installed>,
+    builtins: &BTreeSet<(String, String)>,
+) -> BTreeMap<String, BTreeSet<Usage>> {
+    let mut pending: Vec<_> = needed
+        .iter()
+        .flat_map(|(id, items)| items.iter().map(|item| (id.clone(), item.clone())))
+        .collect();
+    while let Some((id, item)) = pending.pop() {
+        let dependencies = installed
+            .get(&id)
+            .and_then(|entry| entry.manifest.as_ref())
+            .and_then(|manifest| manifest["dependsOn"].as_array());
+        for dependency in dependencies.into_iter().flatten().filter_map(Value::as_str) {
+            // Built-ins arrive from the receiver's own app, even when a
+            // provider uses them through the compatibility loader.
+            if !extension_id(dependency) || builtin_dependency(dependency, builtins) {
+                continue;
+            }
+            let users = needed.entry(dependency.to_owned()).or_default();
+            if users.insert(item.clone()) {
+                pending.push((dependency.to_owned(), item.clone()));
+            }
+        }
+    }
+    needed
+}
+
 impl Bundle {
-    /// Provider ids from the active extension host beat the namespaced
-    /// convention. Built-ins are excluded before matching possible providers.
+    /// The extensions `items` need ([`providers`], [`dependencies`]), packed
+    /// where they can be.
     pub fn collect(
         items: BTreeSet<Usage>,
         installed: &BTreeMap<String, Installed>,
@@ -190,48 +252,11 @@ impl Bundle {
         unavailable: &BTreeSet<String>,
         include: bool,
     ) -> Self {
-        let mut needed = BTreeMap::<String, BTreeSet<Usage>>::new();
-        for item in items {
-            let key = (item.kind.clone(), item.definition.clone());
-            if builtins.contains(&key) {
-                continue;
-            }
-            let name = item.definition.split_once('.').map(|(left, _)| left);
-            let owner = owners
-                .get(&key)
-                .map(String::as_str)
-                .or_else(|| {
-                    installed
-                        .contains_key(&item.definition)
-                        .then_some(item.definition.as_str())
-                })
-                .or(name)
-                .or(Some(item.definition.as_str()));
-            if let Some(owner) = owner.filter(|owner| extension_id(owner)) {
-                needed.entry(owner.to_owned()).or_default().insert(item);
-            }
-        }
-        let mut pending: Vec<_> = needed
-            .iter()
-            .flat_map(|(id, items)| items.iter().map(|item| (id.clone(), item.clone())))
-            .collect();
-        while let Some((id, item)) = pending.pop() {
-            let dependencies = installed
-                .get(&id)
-                .and_then(|entry| entry.manifest.as_ref())
-                .and_then(|manifest| manifest["dependsOn"].as_array());
-            for dependency in dependencies.into_iter().flatten().filter_map(Value::as_str) {
-                // Built-ins arrive from the receiver's own app, even when a
-                // provider uses them through the compatibility loader.
-                if !extension_id(dependency) || builtin_dependency(dependency, builtins) {
-                    continue;
-                }
-                let users = needed.entry(dependency.to_owned()).or_default();
-                if users.insert(item.clone()) {
-                    pending.push((dependency.to_owned(), item.clone()));
-                }
-            }
-        }
+        let needed = dependencies(
+            providers(items, installed, owners, builtins),
+            installed,
+            builtins,
+        );
         let mut bundle = Self::default();
         let mut total = 0;
         for (id, items) in needed {
@@ -513,16 +538,50 @@ pub fn catalog(
     (owners, unavailable)
 }
 
-pub fn collect_from_library(
+/// What `root` uses and where the hosts say it comes from.
+pub struct Found {
+    pub refs: BTreeSet<Usage>,
+    pub library: BTreeMap<String, Installed>,
+    pub owners: BTreeMap<(String, String), String>,
+    pub builtins: BTreeSet<(String, String)>,
+    pub unavailable: BTreeSet<String>,
+}
+impl Found {
+    pub fn bundle(self, include: bool) -> Bundle {
+        let Self { refs, library, owners, builtins, unavailable } = self;
+        Bundle::collect(refs, &library, &owners, &builtins, &unavailable, include)
+    }
+    /// The project's `extensions.lock` ([`crate::extension_lock::lock`]).
+    pub fn lock(
+        self,
+        profile: &Path,
+        project: &str,
+        before: &Value,
+    ) -> pm_ext_history::Result<crate::extension_lock::ExtensionLock> {
+        let used = crate::extension_lock::Used {
+            items: self.refs,
+            installed: &self.library,
+            owners: &self.owners,
+            builtins: &self.builtins,
+        };
+        crate::extension_lock::lock(profile, project, used, before)
+    }
+}
+
+pub fn find(
     root: &Node,
     state: &pm_kernel::state::StateSnapshot,
     profile: &Path,
+    project: &str,
     scope: &crate::app_host::ProjectExtensions,
-) -> Bundle {
+) -> Found {
     let (mut owners, mut unavailable) = catalog(state);
     unavailable.extend(scope.excluded.iter().cloned());
     let mut roots = library_roots(profile);
     roots.extend(scope.root.iter().cloned());
+    let own = pm_ext_history::registry::project_roots(profile, project);
+    unavailable.retain(|id| !own.iter().any(|root| root.join(id).is_dir()));
+    roots.extend(own);
     let library = installed(&roots);
     for (kind, registry) in [
         ("effect", "effects"),
@@ -561,7 +620,7 @@ pub fn collect_from_library(
         })
         .map(|item| (item.kind.clone(), item.definition.clone()))
         .collect();
-    Bundle::collect(refs, &library, &owners, &builtins, &unavailable, true)
+    Found { refs, library, owners, builtins, unavailable }
 }
 
 pub fn open_report(extra: &pm_model::json::Map, profile: &Path) -> (Value, BTreeSet<String>) {

@@ -1643,12 +1643,14 @@ impl Automation {
         let bundle = plan
             .root()
             .map(|root| {
-                crate::project_extensions::collect_from_library(
+                crate::project_extensions::find(
                     root,
                     &self.state().for_project(id),
                     &self.profile,
+                    id,
                     &scope,
                 )
+                .bundle(true)
             })
             .unwrap_or_default();
         bundle.add_to(&mut plan).map_err(Error::invalid)?;

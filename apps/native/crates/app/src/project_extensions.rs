@@ -369,8 +369,10 @@ pub fn sheet(
     Some(rx)
 }
 
-pub fn roots(profile: &Path, scope: &ProjectScope) -> Vec<PathBuf> {
-    scope.roots(&crate::extensions::roots(profile))
+fn roots(profile: &Path, project: &str, scope: &ProjectScope) -> Vec<PathBuf> {
+    let mut roots = scope.roots(&crate::extensions::roots(profile));
+    roots.extend(pm_ext_history::registry::project_roots(profile, project));
+    roots
 }
 
 /// Captures the provider attribution from this window. Only the disk read
@@ -380,6 +382,8 @@ pub struct Inventory {
     owners: std::collections::BTreeMap<(String, String), String>,
     unavailable: std::collections::BTreeSet<String>,
     roots: Vec<PathBuf>,
+    project: String,
+    profile: PathBuf,
     _scope: ProjectScope,
 }
 impl Inventory {
@@ -427,12 +431,33 @@ impl Inventory {
                 ..Default::default()
             });
         unavailable.extend(scope.excluded.iter().cloned());
+        let project = (controller.session.as_ref())
+            .map(|session| session.project.clone())
+            .unwrap_or_default();
         Self {
             owners,
             unavailable,
-            roots: roots(&controller.profile, &scope),
+            roots: roots(&controller.profile, &project, &scope),
+            project,
+            profile: controller.profile.clone(),
             _scope: scope,
         }
+    }
+    /// The project's `extensions.lock` ([`pm_mcp::extension_lock`]), given
+    /// the one of its newest commit. Blocking.
+    pub fn lock(
+        &self,
+        snapshot: &pm_kernel::Snapshot,
+        before: &serde_json::Value,
+    ) -> pm_ext_history::Result<pm_mcp::extension_lock::ExtensionLock> {
+        let items = snapshot.root().map(pm_mcp::project_extensions::references);
+        let used = pm_mcp::extension_lock::Used {
+            items: items.unwrap_or_default(),
+            installed: &installed(&self.roots),
+            owners: &self.owners,
+            builtins: builtin_definitions(),
+        };
+        pm_mcp::extension_lock::lock(&self.profile, &self.project, used, before)
     }
 
     pub fn collect(&self, snapshot: &pm_kernel::Snapshot, include: bool) -> Bundle {

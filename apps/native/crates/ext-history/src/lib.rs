@@ -348,9 +348,9 @@ pub(crate) fn store_marker(folder: &Path) -> Option<serde_json::Value> {
 /// belongs to its Store listing, anything else to where it is
 /// ([`registry`]): this Mac's Library, a team's shelf or one project.
 pub fn key(folder: &Path, id: &str) -> String {
-    store_marker(folder)
-        .and_then(|v| v["repoId"].as_str().map(|repo| store_key(repo, id)))
-        .unwrap_or_else(|| registry::local_key(folder, id))
+    registry::outside_key(folder, id)
+        .or_else(|| Some(store_key(store_marker(folder)?["repoId"].as_str()?, id)))
+        .unwrap_or_else(|| format!("local~{id}"))
 }
 /// The key a Store install of `id` from listing `repo` is kept under, before
 /// its folder (and marker) exist.
@@ -590,6 +590,17 @@ impl History {
         let files = read_folder(folder)?;
         let tree = self.store(key, folder, &files)?;
         self.commit(key, folder, tree, author, message, false)
+    }
+    /// Records `folder` as it is now, as the first version of an extension
+    /// without history or an edit made on this Mac. Returns its files' tree.
+    pub fn record_folder(&self, key: &str, folder: &Path) -> Result<ObjectId> {
+        let tree = self.store(key, folder, &read_folder(folder)?)?;
+        let (author, message) = match self.head(key)? {
+            None => (Author::app(), "History started"),
+            Some(_) => (Author::person(None), "Edited on this Mac"),
+        };
+        self.commit(key, folder, tree, &author, message, false)?;
+        Ok(tree)
     }
 }
 
