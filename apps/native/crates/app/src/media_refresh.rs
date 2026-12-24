@@ -389,8 +389,13 @@ impl Controller {
     pub(crate) fn decorate_media(&mut self, cx: &mut Context<Self>) {
         let mut media = self.media_base.clone();
         if let Some(project) = self.session.as_ref().map(|s| s.project.clone()) {
-            self.pro_media
-                .decorate(&project, &mut media, &self.project_assets());
+            let assets = self.project_assets();
+            self.pro_media.decorate(&project, &mut media, &assets);
+            // A shared project's footage on its way here isn't offline.
+            if matches!(self.sync.footage, crate::collab::sync::Footage::Coming(_)) {
+                let coming = assets.into_iter().filter(|id| !media.originals.contains_key(id));
+                media.resolving.extend(coming);
+            }
         }
         self.media = media;
         self.publish_offline_media(cx);
@@ -404,7 +409,7 @@ impl Controller {
         let readable = self.media.viewer_paths(self.media_mode);
         self.project_assets()
             .into_iter()
-            .filter(|id| !readable.contains_key(id))
+            .filter(|id| !readable.contains_key(id) && !self.media.resolving.contains(id))
             .collect()
     }
     pub(crate) fn publish_offline_media(&self, cx: &mut Context<Self>) {

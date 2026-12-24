@@ -186,7 +186,7 @@ impl Controller {
         self.say(format!("This project uses {} {}, not yours.", super::whose(&whose), super::share_sheet::listed(&names)), cx);
     }
     /// The name of the workspace the open project is shared in, if it is.
-    fn shared_workspace(&self, cx: &App) -> Option<String> {
+    pub(super) fn shared_workspace(&self, cx: &App) -> Option<String> {
         #[cfg(debug_assertions)]
         if super::fake_project::used().is_some() {
             return Some("Studio".into());

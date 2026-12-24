@@ -125,6 +125,8 @@ pub struct Status {
     pub not_here: Vec<NotHere>,
     /// All that can be had is here, until the next push or pull.
     rested: bool,
+    /// The last try to bring the rest came to nothing.
+    failed: bool,
     /// One thing at a time reads and writes the project's downloads.
     downloads: Arc<Mutex<()>>,
     followed: bool,
@@ -134,6 +136,15 @@ pub struct Status {
 impl Status {
     pub fn progress(&self) -> Option<Progress> {
         self.running.as_ref().map(|(_, transfer)| transfer.progress())
+    }
+    /// Whether footage may be on its way here.
+    pub(crate) fn coming(&self) -> bool {
+        let pulls = |ask: &Ask| matches!(ask, Ask::Pull(_) | Ask::Receive(..) | Ask::Finish);
+        self.rest.is_some() || self.running.as_ref().is_some_and(|(ask, _)| pulls(ask))
+    }
+    /// Whether some stayed in the cloud because it couldn't be reached.
+    pub(crate) fn left(&self) -> bool {
+        !self.rested && (self.offline || self.failed)
     }
     /// What a look came back with. One that failed leaves what was known.
     fn saw(&mut self, state: Result<Option<State>, Error>) {
@@ -354,6 +365,7 @@ impl Controller {
         shown.rested = false;
         let downloads = shown.downloads.clone();
         self.show_sync(cx);
+        self.show_footage(cx);
         cx.notify();
         let asked = ask.clone();
         let work = aside(move || {
@@ -373,6 +385,7 @@ impl Controller {
             let _ = this.update(cx, |this, cx| {
                 // Not once the window went on to another project.
                 if known.is_some() && this.sharing_name().as_deref() == Some(&*name) {
+                    this.sync.arriving = false;
                     this.shared_done(ask, done, cx);
                     this.bring_rest(cx);
                 }
@@ -384,7 +397,7 @@ impl Controller {
         true
     }
     /// Brings the whole files the open project so far plays small copies of.
-    fn bring_rest(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn bring_rest(&mut self, cx: &mut Context<Self>) {
         #[cfg(debug_assertions)]
         if crate::collab::fake_project::project().is_some() {
             return;
@@ -400,6 +413,7 @@ impl Controller {
         };
         let shown = cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default();
         shown.rest = Some(here.transfer.clone());
+        shown.failed = false;
         let downloads = shown.downloads.clone();
         let work = aside(move || {
             let _one = downloads.lock();
@@ -416,13 +430,19 @@ impl Controller {
                     match done {
                         Ok(not_here) => (status.not_here, status.rested) = (not_here, true),
                         Err(Error::Stopped) => {}
-                        Err(error) => eprintln!("[cloud] footage isn't here yet: {error}"),
+                        Err(error) => {
+                            status.failed = true;
+                            eprintln!("[cloud] footage isn't here yet: {error}");
+                        }
                     }
                 }
             });
             let _ = this.update(cx, |this, cx| {
-                if again && this.sharing_name().as_deref() == Some(&*name) {
-                    this.bring_rest(cx);
+                if this.sharing_name().as_deref() == Some(&*name) {
+                    if again {
+                        this.bring_rest(cx);
+                    }
+                    this.show_footage(cx);
                 }
                 cx.notify();
             });
@@ -452,6 +472,7 @@ impl Controller {
                         || this.playing();
                     cx.global::<Sharing>().busy.store(busy, Ordering::Relaxed);
                     this.show_sync(cx);
+                    this.show_footage(cx);
                     cx.notify();
                     self::status(&name, cx)
                         .is_some_and(|status| status.running.is_some() || status.rest.is_some())
@@ -508,6 +529,7 @@ impl Controller {
             Some(project) => Some(Ask::Receive(project, answers)),
             None => arriving.then_some(Ask::Pull(answers)),
         };
+        let arriving = receive.is_some();
         match (pull, self.sharing_name()) {
             // It failed before: the person says whether to try again.
             (Some(pull), Some(name)) if pull.stuck() => {
@@ -521,6 +543,9 @@ impl Controller {
             (None, _) if receive.is_some_and(|ask| self.share(ask, cx)) => {}
             _ => self.look_at_sharing(cx),
         }
+        let name = self.sharing_name().filter(|_| arriving);
+        self.sync.arriving =
+            name.and_then(|name| status(&name, cx)).is_some_and(|status| status.running.is_some());
     }
     fn sharing_look(&self, cx: &mut App) -> Option<Box<Look>> {
         #[cfg(debug_assertions)]

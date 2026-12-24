@@ -41,6 +41,21 @@ pub struct Sync {
     pub(crate) used: Vec<super::extensions::Used>,
     /// Which of those the window said stand in for the person's.
     pub(super) told: super::extensions::Told,
+    pub(crate) footage: Footage,
+    /// The project itself is on its way: its file is empty until it is here,
+    /// and the panels stay as they are while a project opens.
+    pub(crate) arriving: bool,
+}
+/// What of a shared project's footage this Mac doesn't have yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Footage {
+    /// All that can be had is here, or the project isn't shared.
+    #[default]
+    Here,
+    /// The workspace has the rest, and it is on its way.
+    Coming(String),
+    /// The workspace has the rest; it couldn't be fetched so far.
+    There(String),
 }
 
 /// " from Kit", " from Sam and Ada", " from 3 people"; nothing for nobody.
@@ -176,9 +191,40 @@ impl Controller {
     /// The project's sharing was looked at, or something was done to it.
     pub(crate) fn sharing_changed(&mut self, cx: &mut Context<Self>) {
         self.show_sync(cx);
+        self.show_footage(cx);
         if self.sharing_status(cx).is_none_or(|s| s.running.is_none()) {
             self.read_used(cx);
         }
+    }
+    /// Has the window say of footage that isn't here whether it is coming.
+    pub(crate) fn show_footage(&mut self, cx: &mut Context<Self>) {
+        let status = self.sharing_status(cx);
+        let (coming, left) = status.map_or((false, false), |status| (status.coming(), status.left()));
+        let same = match &self.sync.footage {
+            Footage::Here => !coming && !left,
+            Footage::Coming(_) => coming,
+            Footage::There(_) => left && !coming,
+        };
+        if same {
+            return;
+        }
+        let whose = || self.shared_workspace(cx).unwrap_or_else(|| "the workspace".into());
+        self.sync.footage = match coming {
+            true => Footage::Coming(whose()),
+            false if left => Footage::There(whose()),
+            false => Footage::Here,
+        };
+        if self.project_assets().iter().all(|id| self.media_base.originals.contains_key(id)) {
+            return;
+        }
+        self.builtins.media_observed += 1;
+        // Looked up again, or what just came is offline for a moment.
+        if self.media_resolved {
+            self.resolve_media_again(cx);
+        }
+        self.decorate_media(cx);
+        self.publish_media_catalog();
+        self.update_builtins(cx);
     }
     /// File ▸ Share…: who has the project, or which workspace it goes to.
     pub(crate) fn share_project(&mut self, cx: &mut Context<Self>) {
