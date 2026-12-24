@@ -10,7 +10,12 @@ import {
   type ToolState,
 } from "../../../src/builtin";
 import { useToolState } from "../../../src/hooks";
-import { HostClient, createRoot, type Json, type Transport } from "../../../src";
+import {
+  HostClient,
+  createRoot,
+  type Json,
+  type Transport,
+} from "../../../src";
 
 function compositionSnapshot() {
   const s = snapshot();
@@ -60,7 +65,10 @@ function toolFixture(initial: ToolState) {
         tool: keyof ToolState["defaults"];
         patch: Record<string, unknown>;
       };
-      commands.push({ command: request.operation.command, args: request.operation.args });
+      commands.push({
+        command: request.operation.command,
+        args: request.operation.args,
+      });
       current = {
         ...current,
         ...(args.tool === "shape" && typeof args.patch.variant === "string"
@@ -110,11 +118,8 @@ test.each<[ToolState["tool"], "text" | "shape" | "pen", string[], Press[]]>([
       '"SF Pro Display"',
       'ComboBox "Weight" = "Semi Bold": Thin | Extra Light | Light | Regular | Medium | Semi Bold | Bold | Extra Bold | Black',
       'NumberInput "Size" = "128 pixels"',
-      '"Line Height"',
-      '"Letter Spacing"',
       'NumberInput "Leading" = "1.1"',
       'NumberInput "Tracking" = "-2 pixels"',
-      '"Alignment"',
       'RadioGroup "Alignment"',
       'RadioButton "Align Left" on',
       'RadioButton "Align Center" off',
@@ -140,8 +145,6 @@ test.each<[ToolState["tool"], "text" | "shape" | "pen", string[], Press[]]>([
     [
       'DisclosureTriangle "Shape Tool" open',
       'ComboBox "Variant" = "Rectangle": Rectangle | Rounded Rectangle | Ellipse | Polygon | Star',
-      '"Corner Radius"',
-      '"Sides"',
       'NumberInput "Corner Radius" = "12 pixels"',
       'NumberInput "Sides" = "5"',
       'DisclosureTriangle "Fill" open',
@@ -152,7 +155,6 @@ test.each<[ToolState["tool"], "text" | "shape" | "pen", string[], Press[]]>([
       'ColorWell "Stroke" = "#FFFFFF"',
       'TextInput "Stroke Hex" = "#FFFFFF"',
       'NumberInput "Stroke Opacity" = "100 percent"',
-      '"Weight"',
       'NumberInput "Stroke Width" = "0 pixels"',
     ],
     [
@@ -177,7 +179,6 @@ test.each<[ToolState["tool"], "text" | "shape" | "pen", string[], Press[]]>([
       'ColorWell "Stroke" = "#F2F2F2"',
       'TextInput "Stroke Hex" = "#F2F2F2"',
       'NumberInput "Stroke Opacity" = "100 percent"',
-      '"Weight"',
       'NumberInput "Stroke Width" = "4 pixels"',
     ],
     [
@@ -380,7 +381,10 @@ test("v4 SDK tools.getState, tools.setDefaults, slots.inspectorSection, and useT
   const sdk = createToolClient(host);
   const initial = await sdk.getState();
   expect(initial.tool).toBe("select");
-  const updated = await sdk.setDefaults("pen", { strokeWidth: 10, closed: true });
+  const updated = await sdk.setDefaults("pen", {
+    strokeWidth: 10,
+    closed: true,
+  });
   expect(updated.defaults.pen.strokeWidth).toBe(10);
   expect(updated.defaults.pen.closed).toBe(true);
 

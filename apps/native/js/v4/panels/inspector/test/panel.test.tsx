@@ -67,7 +67,6 @@ test("one text layer: who it is, how to align it, then its values", () => {
     'DisclosureTriangle "Position" open',
     ...aligns("composition"),
     'DisclosureTriangle "Appearance" open',
-    '"Opacity"',
     'NumberInput "Opacity" = "100 percent"',
     'Button "Keyframe, Opacity" = "not animated"',
   ]);
@@ -122,11 +121,8 @@ test("with no layer selected it shows the composition", async () => {
   expect(composition.lines).toEqual([
     'Group "Properties"',
     'DisclosureTriangle "Composition" open',
-    '"Dimensions"',
     'NumberInput "Width" = "100 percent"',
     'Button "Keyframe, Width" = "not animated"',
-    '"Duration"',
-    '"Frame Rate"',
     'NumberInput "Duration" = "100 percent"',
     'Button "Keyframe, Duration" = "not animated"',
     'NumberInput "Frame Rate" = "100 percent"',
@@ -155,7 +151,6 @@ test("several layers say how many, align to each other and can be spread out", a
       `+ "${count} Layers" (Headline)`,
       '+ "· Mixed"',
       ...changed(align("selection")),
-      '+ "Distribute"',
       '+ Group "Distribute"',
       ...distribute().map((line) => `+ ${line}`),
     ]);
@@ -195,7 +190,6 @@ test("an audio layer has nothing to align and takes no effects", async () => {
     '"Headline"',
     '"· Audio"',
     'DisclosureTriangle "Appearance" open',
-    '"Opacity"',
     'NumberInput "Opacity" = "100 percent"',
     'Button "Keyframe, Opacity" = "not animated"',
   ]);
@@ -1067,12 +1061,11 @@ test("a mask is headed as an effect is: its switch, its name, its removal", asyn
       },
     ];
   });
-  expect(lines.slice(-9)).toEqual([
+  expect(lines.slice(-8)).toEqual([
     'Group "Mask 1"',
     'Button "Keyframe, Enabled" = "not animated"',
     'Button "Hide Mask 1" = "on"',
     'Button "Remove Mask 1" (Remove Mask)',
-    '"Size"',
     'NumberInput "Width" = "100 percent"',
     'Button "Keyframe, Width" = "not animated"',
     'NumberInput "Height" = "100 percent"',

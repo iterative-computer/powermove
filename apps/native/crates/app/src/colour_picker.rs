@@ -6,8 +6,6 @@ const NOTATION_STOP: usize = 20;
 const VALUE_STOP: usize = 18;
 const VALUE_COPY_STOP: usize = 19;
 const STOP_COUNT: usize = 21;
-/// The most colours of the project offered: one line of the picker.
-const PALETTE_MOST: usize = 22;
 thread_local! {static PREFERENCES: std::cell::Cell<(bool, &'static str, u8)> = const { std::cell::Cell::new((false,"Hex",0)) };}
 use gpui::{prelude::*, *};
 use pm_shell::{
@@ -55,43 +53,6 @@ fn screen_sampler() -> Option<async_channel::Receiver<Result<[f32; 4], String>>>
 #[cfg(not(target_os = "macos"))]
 fn screen_sampler() -> Option<async_channel::Receiver<Result<[f32; 4], String>>> {
     None
-}
-
-/// The colours a project is made of, the most used first: what its layers and
-/// effects are drawn with, not the labels its layers are told apart by.
-pub fn project_colours(published: &pm_kernel::Published) -> Vec<Color> {
-    fn walk(node: &pm_model::Node, found: &mut Vec<(String, usize)>) {
-        match node.kind() {
-            pm_model::NodeKind::String(text) => {
-                let text = text.to_string_lossy();
-                let Some(color) = (text.starts_with('#')).then(|| Color::parse(&text)).flatten()
-                else {
-                    return;
-                };
-                let hex = Color([color.0[0], color.0[1], color.0[2], 1.]).hex();
-                match found.iter_mut().find(|(seen, _)| *seen == hex) {
-                    Some((_, times)) => *times += 1,
-                    None => found.push((hex, 1)),
-                }
-            }
-            pm_model::NodeKind::Array(items) => items.iter().for_each(|item| walk(item, found)),
-            pm_model::NodeKind::Object(map) => {
-                let layer = node.get("dur").is_some();
-                for (key, value) in map.iter() {
-                    if !(layer && key.to_string_lossy() == "color") {
-                        walk(value, found);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut found = Vec::new();
-    if let Some(root) = published.snapshot.root() {
-        walk(root, &mut found);
-    }
-    found.sort_by_key(|(_, times)| std::cmp::Reverse(*times));
-    found.iter().filter_map(|(hex, _)| Color::parse(hex)).take(PALETTE_MOST).collect()
 }
 
 /// What stands behind a colour that lets something through: two quiet greys,
@@ -177,8 +138,6 @@ pub struct Picker {
     /// The system sampler owns the pointer: clicks don't sample the viewer.
     screen_sampling: bool,
     sample_source: Option<SampleSource>,
-    /// The project's own colours, along the foot.
-    palette: Vec<Color>,
     generation: u64,
     status: String,
     stops: Vec<FocusHandle>,
@@ -223,7 +182,6 @@ impl Picker {
             sampling: false,
             screen_sampling: false,
             sample_source,
-            palette: vec![],
             generation: 0,
             status: String::new(),
             stops: (0..STOP_COUNT)
@@ -371,20 +329,10 @@ impl Picker {
         }
         p
     }
-    /// The colours offered along the picker's foot.
-    pub fn with_palette(mut self, palette: Vec<Color>) -> Self {
-        self.palette = palette;
-        self
-    }
     /// How tall the picker stands, for its host to place it.
     pub fn height(&self) -> f32 {
         let (t, m) = (&self.tokens, &self.tokens.metrics);
-        let foot = if self.palette.is_empty() {
-            0.
-        } else {
-            2. * t.space.lg + m.color_picker_colour
-        };
-        Self::header_height(t) + 2. * t.space.lg + m.color_picker_plane_height + foot
+        Self::header_height(t) + 2. * t.space.lg + m.color_picker_plane_height
     }
     fn header_height(t: &pm_design::Tokens) -> f32 {
         t.metrics.field + 2. * t.space.sm
@@ -1495,35 +1443,6 @@ impl Render for Picker {
                     .focus_visible_style(ring)
                     .on_click(cx.listener(|p, _, _, cx| p.finish(true, cx))),
             );
-        let palette = (!self.palette.is_empty()).then(|| {
-            let radius = t.radius.xs;
-            div()
-                .id("project-colours")
-                .role(Role::Group)
-                .aria_label("Colors in this project")
-                .p(px(t.space.lg))
-                .flex()
-                .gap(px(t.space.sm))
-                .children(self.palette.iter().enumerate().map(|(i, &c)| {
-                    let hex = c.hex();
-                    div()
-                        .id(("project-colour", i))
-                        .relative()
-                        .flex_none()
-                        .size(px(t.metrics.color_picker_colour))
-                        .rounded(px(radius))
-                        .bg(Rgba::new(c.0[0], c.0[1], c.0[2], 1.))
-                        .child(rim(&t, radius))
-                        .role(Role::Button)
-                        .aria_label(hex.clone())
-                        .tooltip(kit.tooltip(hex))
-                        .on_click(cx.listener(move |p, _, _, cx| {
-                            p.blur_fields(cx);
-                            // The colour, not how much shows through it.
-                            p.set(Color([c.0[0], c.0[1], c.0[2], p.color.0[3]]), cx);
-                        }))
-                }))
-        });
         div()
             .id("colour-picker")
             .role(Role::Dialog)
@@ -1604,7 +1523,6 @@ impl Render for Picker {
                     )
                     .child(details),
             )
-            .when_some(palette, |d, palette| d.child(kit.separator()).child(palette))
             .child(tracking)
     }
 }
@@ -1698,43 +1616,6 @@ mod tests {
                 assert_eq!(p.color.hex(), "#64320080");
             })
         });
-    }
-    #[test]
-    fn a_project_s_colours_come_most_used_first_and_leave_labels_out() {
-        use pm_kernel::{
-            KernelActor,
-            session::{SessionSource, ShellCall},
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let actor = KernelActor::spawn(pm_kernel::KernelConfig {
-            journal_root: Some(dir.path().join("journals")),
-            ..Default::default()
-        });
-        let kernel = actor.handle();
-        crate::mcp::attach(&kernel, dir.path()).unwrap();
-        let layer = |id: &str, fill: &str| {
-            serde_json::json!({"id":id,"name":id,"type":"solid","from":0,"dur":1,"on":true,
-                "color":"#123456","p":{},"fx":[],"masks":[],"d":{"w":10,"h":10,"color":fill}})
-        };
-        let project = serde_json::json!({"id":"colours","name":"T","compId":"c","w":16,"h":16,
-            "fps":30,"dur":1,"bg":"#101010","comps":{},"assets":{},"layers":[
-                layer("a", "#ff0000"), layer("b", "#00FF0080"), layer("c", "#00ff00")]});
-        kernel
-            .shell(ShellCall::Open {
-                id: "colours".into(),
-                source: SessionSource::New(pm_model::json::parse(&project.to_string()).unwrap()),
-                electron_profile: None,
-            })
-            .wait()
-            .unwrap()
-            .unwrap();
-        let found: Vec<String> = project_colours(&kernel.published("colours").unwrap())
-            .into_iter()
-            .map(Color::hex)
-            .collect();
-        assert_eq!(found[0], "#00FF00", "{found:?}");
-        assert!(found.contains(&"#FF0000".into()) && found.contains(&"#101010".into()));
-        assert!(!found.contains(&"#123456".into()), "a label is no colour of the picture");
     }
     #[gpui::test]
     fn colour_focus_and_pending_sample_are_scoped_to_picker(cx: &mut TestAppContext) {
@@ -1924,10 +1805,6 @@ mod tests {
                             );
                             p.previous = Color::parse("#0A84FFCC").unwrap();
                             p.sampling = sampling;
-                            p.palette = ["#FF6B1A", "#FFFFFF", "#000000", "#171412", "#0A84FF", "#E8E2CF"]
-                                .iter()
-                                .filter_map(|hex| Color::parse(hex))
-                                .collect();
                             p
                         });
                         cx.new(|_| CaptureRoot { picker, tokens })

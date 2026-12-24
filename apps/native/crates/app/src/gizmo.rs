@@ -234,10 +234,6 @@ pub struct ViewFrame {
 /// Reads one frame (`Host::still`). Blocking: off the main thread.
 pub type Still = Arc<dyn Fn() -> Option<image::RgbaImage> + Send + Sync>;
 pub trait Host: 'static {
-    /// The project's own colours, for a colour picker's foot.
-    fn palette(&self, _: &App) -> Vec<crate::colour_model::Color> {
-        vec![]
-    }
     fn sample_color(&self, _: &App) -> Option<crate::colour_picker::SampleSource> {
         None
     }

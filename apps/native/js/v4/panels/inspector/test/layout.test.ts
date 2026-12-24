@@ -17,9 +17,8 @@ const toggle = (id: string, label: string, value = false): Row => ({
   label,
   control: { kind: "toggle", value, binding: binding(id) },
 });
-/** What stands where: "position.1", "|link" at the end of
- * its names, "=name" beside its
- * label. */
+/** What stands where: "position.1", "|link" beside its name, "=name" beside
+ * its label. */
 const read = (lines: Line[]) =>
   lines.map((line) =>
     "labelled" in line
@@ -36,7 +35,9 @@ const read = (lines: Line[]) =>
         ],
   );
 const names = (lines: Line[]) =>
-  lines.map((line) => ("names" in line ? line.names?.join(" · ") : undefined));
+  lines.flatMap((line) => ("name" in line && line.name ? [line.name] : []));
+const tools = (part: Part) =>
+  (part.tools ?? []).flatMap((tool) => Object.keys(tool));
 const find = (parts: Part[], title: string) =>
   parts.find((part) => part.title === title)!;
 const section = (id: string, title: string, rows: Row[]): Section => ({
@@ -54,39 +55,41 @@ const transform = section("transform", "Transform", [
   axes("anchor", "X", "Y"),
 ]);
 
-test("a layer's place and its size each stand under their names", () => {
-  const parts = compose([transform], "text", 1);
-  const [place, size] = parts;
+test("a layer's place and its size say what they are by their marks", () => {
+  const [place, size] = compose([transform], "text", 1);
   expect(place.title).toBe("Position");
   expect(read(place.lines)).toEqual([
     ["align.x", "align.y"],
-    ["position", "position.1"],
-    ["rotation", "flips"],
-    ["anchor", "anchor.1"],
-  ]);
-  expect(names(place.lines)).toEqual([
-    // The heading has said it.
-    undefined,
-    undefined,
-    "Rotation",
-    "Anchor Point",
+    ["position", "position.1", "rotation"],
+    ["anchor", "anchor.1", "flips"],
   ]);
   expect(size.title).toBe("Layout");
-  expect(read(size.lines)).toEqual([["scale", "scale.1", "|link"], ["skew"]]);
-  expect(names(size.lines)).toEqual(["Scale", "Skew"]);
+  expect(read(size.lines)).toEqual([["scale", "scale.1", "skew"]]);
+  expect(tools(size)).toEqual(["link"]);
+  expect(names([...place.lines, ...size.lines])).toEqual([]);
 });
 
 test("three layers can be spread out, and what is in no frame lines up with nothing", () => {
   const first = (count: number) =>
-    read(compose([transform], "text", count)[0].lines).slice(0, 2);
-  expect(first(3)).toEqual([["align.x", "align.y"], ["distribute"]]);
-  expect(first(0)).toEqual([
-    ["position", "position.1"],
-    ["rotation", "flips"],
-  ]);
+    read(compose([transform], "text", count)[0].lines)[0];
+  expect(first(3)).toEqual(["align.x", "align.y", "distribute"]);
+  expect(first(0)).toEqual(["position", "position.1", "rotation"]);
 });
 
-test("a line holds two values, or one's three axes, and none is lost or drawn twice", () => {
+test("a value whose marks another has too keeps its name", () => {
+  const lines = compose([
+    section("transform", "Transform", [
+      axes("position", "X", "Y", "Z"),
+      axes("target", "X", "Y", "Z"),
+      axes("rotation3d", "X", "Y", "Z"),
+      axes("orientation", "X", "Y", "Z"),
+    ]),
+  ]).flatMap(({ lines }) => lines);
+  expect(names(lines)).toEqual(["target", "orientation"]);
+  expect(names(arrange(transform.rows))).toEqual(["Scale"]);
+});
+
+test("a line holds three values at most, and none is lost or drawn twice", () => {
   const given = [
     axes("position", "X", "Y", "Z"),
     axes("scale", "X", "Y", "Z"),
@@ -104,12 +107,7 @@ test("a line holds two values, or one's three axes, and none is lost or drawn tw
     ),
   ]) {
     for (const line of lines)
-      if ("slots" in line) {
-        const values = new Set(
-          line.slots.map((slot) => ("row" in slot ? slot.row.id : "")),
-        );
-        expect(line.slots.length).toBeLessThanOrEqual(values.size > 1 ? 2 : 3);
-      }
+      if ("slots" in line) expect(line.slots.length).toBeLessThanOrEqual(3);
     const drawn = lines.flatMap((line) =>
       "labelled" in line
         ? [line.labelled.id]
@@ -137,9 +135,8 @@ test("every mask is laid out alike, whatever its id", () => {
       ),
     );
   expect(mask("a.b")).toEqual([
-    ["m.a.b.x", "m.a.b.y"],
-    ["m.a.b.w", "m.a.b.h"],
-    ["m.a.b.rotation", "m.a.b.feather"],
+    ["m.a.b.x", "m.a.b.y", "m.a.b.rotation"],
+    ["m.a.b.w", "m.a.b.h", "m.a.b.feather"],
   ]);
   expect(mask("c").flat()).toEqual(
     mask("a.b")
@@ -152,12 +149,12 @@ test("each axis says what it is by its mark", () => {
   const scale = axes("scale", "X", "Y");
   const anchor = axes("anchor", "X", "Y");
   expect([0, 1].map((i) => prefixOf(scale, i))).toEqual([
-    { text: "W" },
-    { text: "H" },
+    { symbol: "scale.horizontal" },
+    { symbol: "scale.vertical" },
   ]);
   expect([0, 1].map((i) => prefixOf(anchor, i))).toEqual([
-    { text: "X" },
-    { text: "Y" },
+    { symbol: "scope" },
+    { symbol: "scope" },
   ]);
   expect(prefixOf(rows("trim")[0], 0)).toBeUndefined();
 });

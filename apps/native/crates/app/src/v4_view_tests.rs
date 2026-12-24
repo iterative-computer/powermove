@@ -2499,6 +2499,43 @@ fn a_shown_tooltip_follows_its_nodes_title(cx: &mut TestAppContext) {
     let shown = vcx.update(|_, cx| tip.update(cx, |t, cx| t.current_title(cx)));
     assert_eq!(shown.as_ref(), "Collapse Layer");
 }
+/// A value known by its mark alone says its name under the pointer, over the
+/// mark and over the value.
+#[gpui::test]
+fn a_marked_value_says_its_name_under_the_pointer(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":200,"height":200}}), &[]);
+    ops.extend(node_ops(
+        2,
+        1,
+        "div",
+        json!({"id":"place","title":"Anchor Point X","data-pm-slot":"column","style":{"width":90}}),
+        &[],
+    ));
+    ops.extend(node_ops(
+        3,
+        2,
+        "input",
+        json!({"data-pm-component":"number-field","control":"number","value":12,
+            "label":"Anchor Point X","metadata":{"prefix":{"symbol":"scope"}}}),
+        &["change"],
+    ));
+    let (_view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    let place = bounds(&mut vcx, "place");
+    for x in [px(8.), px(60.)] {
+        vcx.simulate_mouse_move(point(px(190.), px(190.)), None, Modifiers::none());
+        vcx.run_until_parked();
+        let at = point(place.origin.x + x, place.center().y);
+        vcx.simulate_mouse_move(at, None, Modifiers::none());
+        vcx.executor().advance_clock(std::time::Duration::from_millis(600));
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("v4-tooltip").is_some(), "at {x:?}");
+    }
+}
 /// A section heading pressed closes its group in the next frame, before the
 /// panel's script has answered; the publication that agrees takes over, and
 /// expanding shows the open chevron at once while the content follows.

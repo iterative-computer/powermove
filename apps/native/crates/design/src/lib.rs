@@ -435,8 +435,6 @@ pub struct Metrics {
     pub color_picker_plane_width: f32,
     pub color_picker_plane_height: f32,
     pub color_picker_track: f32,
-    /// One of the project's own colours, in the picker's foot.
-    pub color_picker_colour: f32,
     /// Corner of floating popovers drawn by Powermove (the agent popover).
     pub popover_radius: f32,
     pub sheet_width: f32,
@@ -1174,7 +1172,6 @@ impl Tokens {
                 color_picker_plane_width: 224.,
                 color_picker_plane_height: 208.,
                 color_picker_track: 14.,
-                color_picker_colour: 16.,
                 popover_radius: radius.xl,
                 sheet_width: 480.,
                 // The original app's popover: room for a reply beside a

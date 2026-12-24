@@ -753,13 +753,14 @@ function ActionWell(props: SurfaceProps & { label: string }) {
     />
   );
 }
-/** What acts on a whole line, at the end of its names. */
-function NamesAction({
-  action,
+/** What acts on several values at once. */
+function ToolAction({
+  tool: action,
   session,
 }: {
-  action: LineAction;
+  tool: LineAction;
   session: InspectorSession;
+  key?: string;
 }) {
   if ("link" in action) {
     const row = action.link;
@@ -1013,34 +1014,26 @@ function SlotView({
     </Column>
   );
 }
-/** What stands under it is called, over each place or once for the line, and
- * what acts on all of it. */
-function Names({
-  names,
+/** What the values under it are called, and what acts on all of them. */
+function Name({
+  name,
   children,
 }: {
-  names: string[];
+  name: string;
   children?: ComponentChildren;
 }) {
   return (
     <Columns>
-      {names.map((name, index) => (
-        <Column
-          key={String(index)}
-          style={{ paddingBottom: token("space.hair") }}
-        >
-          <text style={{ ...nameStyle, flexGrow: 1 }}>{name}</text>
-          {children && index === names.length - 1 ? (
-            <div data-pm-slot="names-action">{children}</div>
-          ) : null}
-        </Column>
-      ))}
+      <Column style={{ paddingBottom: token("space.hair") }}>
+        <text style={{ ...nameStyle, flexGrow: 1 }}>{name}</text>
+        {children ? <div data-pm-slot="names-action">{children}</div> : null}
+      </Column>
     </Columns>
   );
 }
-/** One line of the panel's grid, under its names. */
+/** One line of the panel's grid. */
 function GridLine({
-  line: { names, slots, action },
+  line: { name, slots, action },
   session,
   partTransform,
 }: {
@@ -1054,10 +1047,10 @@ function GridLine({
   );
   return (
     <>
-      {names ? (
-        <Names names={names}>
-          {action ? <NamesAction action={action} session={session} /> : null}
-        </Names>
+      {name ? (
+        <Name name={name}>
+          {action ? <ToolAction tool={action} session={session} /> : null}
+        </Name>
       ) : null}
       <Columns>
         {slots.map((slot, index) => (
@@ -1124,7 +1117,7 @@ function Property({
     return (
       <GridLine
         line={{
-          names: [row.label],
+          name: row.label,
           slots: axes.map((_, axis) => ({ row, axis })),
         }}
         session={session}
@@ -2962,12 +2955,6 @@ function ToolDefaultsSection({
         ...FONT_WEIGHT_OPTIONS,
         { v: text.weight, label: String(text.weight) },
       ].sort((a, b) => a.v - b.v);
-  const named = (names: string[], field: ComponentChildren) => (
-    <>
-      <Names names={names} />
-      <Columns>{field}</Columns>
-    </>
-  );
   const settings =
     kind === "text" ? (
       <>
@@ -3005,51 +2992,42 @@ function ToolDefaultsSection({
             { min: 1, step: 1, precision: 1, unit: "px" },
           )}
         </Columns>
-        {named(
-          ["Line Height", "Letter Spacing"],
-          <>
-            {number(
-              "text.leading",
-              "Leading",
-              text.leading,
-              { symbol: "text.leading" },
-              (leading) => commit("text", { leading }),
-              { min: 0.1, step: 0.05, precision: 2 },
-            )}
-            {number(
-              "text.tracking",
-              "Tracking",
-              text.tracking,
-              { symbol: "text.tracking" },
-              (tracking) => commit("text", { tracking }),
-              { step: 0.5, precision: 2, unit: "px" },
-            )}
-          </>,
-        )}
-        {named(
-          ["Alignment"],
-          <>
-            <ToolCell id="tool.text.align" label="Alignment" plain>
-              <SegmentedControl
-                id="value:tool.text.align"
-                label="Alignment"
-                value={text.align}
-                options={TEXT_ALIGN_OPTIONS}
-                onChange={(align) => {
-                  if (
-                    align === "left" ||
-                    align === "center" ||
-                    align === "right"
-                  )
-                    commit("text", { align });
-                }}
-              />
-            </ToolCell>
-            {toggle("text.italic", "Italic", text.italic, (italic) =>
-              commit("text", { italic }),
-            )}
-          </>,
-        )}
+        <Columns>
+          {number(
+            "text.leading",
+            "Leading",
+            text.leading,
+            { symbol: "text.leading" },
+            (leading) => commit("text", { leading }),
+            { min: 0.1, step: 0.05, precision: 2 },
+          )}
+          {number(
+            "text.tracking",
+            "Tracking",
+            text.tracking,
+            { symbol: "text.tracking" },
+            (tracking) => commit("text", { tracking }),
+            { step: 0.5, precision: 2, unit: "px" },
+          )}
+          <ToolCell id="tool.text.align" label="Alignment" plain>
+            <SegmentedControl
+              id="value:tool.text.align"
+              label="Alignment"
+              value={text.align}
+              options={TEXT_ALIGN_OPTIONS}
+              onChange={(align) => {
+                if (align === "left" || align === "center" || align === "right")
+                  commit("text", { align });
+              }}
+            />
+          </ToolCell>
+        </Columns>
+        <Columns>
+          {toggle("text.italic", "Italic", text.italic, (italic) =>
+            commit("text", { italic }),
+          )}
+          <Column />
+        </Columns>
       </>
     ) : kind === "shape" ? (
       <>
@@ -3068,27 +3046,24 @@ function ToolDefaultsSection({
           )}
           <Column />
         </Columns>
-        {named(
-          ["Corner Radius", "Sides"],
-          <>
-            {number(
-              "shape.cornerRadius",
-              "Corner Radius",
-              shape.cornerRadius,
-              { symbol: "corner.top.left" },
-              (cornerRadius) => commit("shape", { cornerRadius }),
-              { min: 0, step: 1, precision: 1, unit: "px" },
-            )}
-            {number(
-              "shape.sides",
-              "Sides",
-              shape.sides,
-              { symbol: "hexagon" },
-              (sides) => commit("shape", { sides }),
-              { min: 3, max: 1000, step: 1, precision: 0 },
-            )}
-          </>,
-        )}
+        <Columns>
+          {number(
+            "shape.cornerRadius",
+            "Corner Radius",
+            shape.cornerRadius,
+            { symbol: "corner.top.left" },
+            (cornerRadius) => commit("shape", { cornerRadius }),
+            { min: 0, step: 1, precision: 1, unit: "px" },
+          )}
+          {number(
+            "shape.sides",
+            "Sides",
+            shape.sides,
+            { symbol: "hexagon" },
+            (sides) => commit("shape", { sides }),
+            { min: 3, max: 1000, step: 1, precision: 0 },
+          )}
+        </Columns>
       </>
     ) : (
       <Columns>
@@ -3133,20 +3108,17 @@ function ToolDefaultsSection({
             commit(tool, { stroke }),
           )}
         </Columns>
-        {named(
-          ["Weight"],
-          <>
-            {number(
-              `${tool}.strokeWidth`,
-              "Stroke Width",
-              strokeWidth,
-              { symbol: "stroke.width" },
-              (strokeWidth) => commit(tool, { strokeWidth }),
-              { min: 0, step: 0.5, precision: 2, unit: "px" },
-            )}
-            <Column />
-          </>,
-        )}
+        <Columns>
+          {number(
+            `${tool}.strokeWidth`,
+            "Stroke Width",
+            strokeWidth,
+            { symbol: "stroke.width" },
+            (strokeWidth) => commit(tool, { strokeWidth }),
+            { min: 0, step: 0.5, precision: 2, unit: "px" },
+          )}
+          <Column />
+        </Columns>
       </>,
     );
   return (
@@ -3755,8 +3727,21 @@ export function InspectorPanel({
                       name={part.title}
                       session={session}
                     />
-                  ) : part.eye ? (
-                    <Eye row={part.eye} name="Layer" session={session} />
+                  ) : part.eye || part.tools?.length ? (
+                    <div
+                      style={{ ...horizontal, gap: token("metrics.border") }}
+                    >
+                      {part.tools?.map((tool, index) => (
+                        <ToolAction
+                          key={String(index)}
+                          tool={tool}
+                          session={session}
+                        />
+                      ))}
+                      {part.eye ? (
+                        <Eye row={part.eye} name="Layer" session={session} />
+                      ) : null}
+                    </div>
                   ) : part.actions.length ? (
                     <div
                       style={{ ...horizontal, gap: token("metrics.border") }}

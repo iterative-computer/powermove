@@ -55,14 +55,6 @@ impl Natives {
             let _ = wake.try_send(());
         }
     }
-    /// The open project's own colours, for a colour picker's foot.
-    pub fn palette(&self) -> Vec<crate::colour_model::Color> {
-        self.published
-            .borrow()
-            .as_deref()
-            .map(crate::colour_picker::project_colours)
-            .unwrap_or_default()
-    }
     fn send_gain_preview(&self, message: GainPreview, cx: &App) {
         if let Some(controller) = self
             .gain_preview
@@ -3699,9 +3691,7 @@ impl SurfaceView {
             .unwrap_or(Color([0.5, 0.5, 0.5, 1.]));
         let tokens = self.table.tokens.clone();
         let source = self.natives.sample_color.borrow().clone();
-        let palette = self.natives.palette();
-        let picker =
-            cx.new(|cx| Picker::new(color, tokens, window, source, cx).with_palette(palette));
+        let picker = cx.new(|cx| Picker::new(color, tokens, window, source, cx));
         let bound_edit = Cell::new(false);
         let subscription = cx.subscribe(&picker, move |v, _, edit, cx| match edit {
             Edit::Begin if binding.is_some() => {
@@ -5330,7 +5320,7 @@ impl SurfaceView {
             |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
             move |_, hitbox, window, cx| {
                 painted.borrow_mut().insert(id, hitbox.id);
-                if hitbox.is_hovered(window) != rendered {
+                if Self::hovers(hitbox.id, window, cx) != rendered {
                     let view = view.clone();
                     cx.defer(move |cx| {
                         let _ = view.update(cx, |v, cx| v.cross_group(waits, cx));
@@ -5341,6 +5331,11 @@ impl SurfaceView {
         .absolute()
         .inset_0()
         .into_any_element()
+    }
+    /// Whether the pointer hovers `group`, by the rule `on_hover` tells it: a
+    /// drag hovers nothing, or its group would never hear it left.
+    fn hovers(group: gpui::HitboxId, window: &Window, cx: &App) -> bool {
+        !cx.has_active_drag() && !window.pointer_hover_suppressed() && group.is_hovered(window)
     }
     /// The pointer crossed a hover group: the next draw finds the groups
     /// under it. Properties' wells, many to a scroll step, wait for it to
@@ -8268,7 +8263,7 @@ impl Render for SurfaceView {
                 if scrolling && self.hover_waits(*id) {
                     before.contains(id)
                 } else {
-                    hitbox.is_hovered(window)
+                    Self::hovers(*hitbox, window, cx)
                 }
             })
             .map(|(id, _)| id)
@@ -8531,6 +8526,7 @@ impl Render for Tooltip {
             .and_then(|cs| cs.muted_text_color.or(cs.text_color))
             .unwrap_or(t.colors.secondary);
         let mut bubble = div()
+            .debug_selector(|| "v4-tooltip".into())
             .flex()
             .flex_col()
             .px(px(t.metrics.gap))

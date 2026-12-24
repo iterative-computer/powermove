@@ -120,7 +120,6 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.chooser_mark` | Agent chooser mark size (rail, rows) | 16 | 16 | 16 | 16 |
 | `metrics.chooser_rail` | Agent chooser harness rail width | 36 | 36 | 36 | 36 |
 | `metrics.clip_radius` | Timeline clip bar corner radius | 6 | 6 | 6 | 6 |
-| `metrics.color_picker_colour` | One of the project's colours in the colour picker | 16 | 16 | 16 | 16 |
 | `metrics.color_picker_plane_height` | Height of the colour saturation plane and vertical tracks | 208 | 208 | 208 | 208 |
 | `metrics.color_picker_plane_width` | Width of the colour saturation and brightness plane | 224 | 224 | 224 | 224 |
 | `metrics.color_picker_track` | Width of the colour hue and opacity tracks | 14 | 14 | 14 | 14 |

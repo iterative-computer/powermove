@@ -6643,9 +6643,6 @@ impl crate::gizmo::Host for ControllerDelegate {
             timeline.update(cx, |t, cx| t.scroll_to_layer(layer, cx));
         }
     }
-    fn palette(&self, cx: &App) -> Vec<crate::colour_model::Color> {
-        self.0.upgrade().map(|c| c.read(cx).builtins.natives.palette()).unwrap_or_default()
-    }
     fn sample_color(&self, cx: &App) -> Option<crate::colour_picker::SampleSource> {
         self.0.upgrade()?.read(cx).builtins.natives.sample_color.borrow().clone()
     }

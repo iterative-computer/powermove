@@ -62,6 +62,7 @@ bars, knockouts by mask, no thinner strokes or outlines.
 - `flip.svg`, `stroke-width.svg`, `corners-all.svg`, `corners-each.svg`, `fade.svg`, `speed.svg`,
   `feather.svg`: Properties' other values and small actions in the same grammar; flip vertical and
   fade out are the same drawings turned and mirrored.
+- `scale-across.svg` (turned for height), `scale-deep.svg`: scale by axis, in the same line.
 - `eyedropper.svg`: the colour picker's eyedropper, in the 1.5 px line of `IconPencil`.
 - `stop.svg`: the composer's Stop inside its circle, a 10 px square with 1.5 px corners.
 - `powermove.svg`: the Powermove harness's mark in the Agent model menu, the brand mark
