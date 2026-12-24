@@ -1103,6 +1103,21 @@ impl Automation {
             ),
         )
     }
+    /// Takes back what `mark`'s writer changed since it, around the edits
+    /// others made meanwhile.
+    pub fn undo_since(&mut self, id: &str, mark: &ActorHistoryMark, label: &str) -> Result<Ack> {
+        let writer = mark.writer();
+        self.call(
+            id,
+            Request::new(
+                Caller::realm(writer.realm, writer.generation, Origin::Mcp),
+                pm_kernel::HistoryCall::UndoSince {
+                    mark: mark.clone(),
+                    label: label.into(),
+                },
+            ),
+        )
+    }
     pub fn capture_frames(&self, request: &CaptureRequest) -> Result<Value> {
         if self.revision(&request.project_id)? != request.revision {
             return Err(Error::conflict("Capture revision is stale"));

@@ -1224,15 +1224,20 @@ impl History {
         }
     }
 
+    /// How many records are below `mark`, while it is still in the stack.
+    pub(crate) fn position(&self, mark: &HistoryMark) -> Option<usize> {
+        match mark.top_id {
+            None => Some(0),
+            Some(id) => Some(self.entries.iter().position(|r| r.id == id)? + 1),
+        }
+    }
+
     /// `squash(mark, label)`: combines every record pushed since `mark` into
     /// one. `None` unless the mark is still in the stack and nothing is
     /// undone. Returns the new record id (or the single record's id when
     /// there was only one).
     pub(crate) fn squash_since(&mut self, mark: &HistoryMark, label: &str) -> Option<u64> {
-        let base = match mark.top_id {
-            None => 0,
-            Some(id) => self.entries.iter().position(|r| r.id == id)? + 1,
-        };
+        let base = self.position(mark)?;
         if base > self.cursor || self.cursor != self.entries.len() || base == self.entries.len() {
             return None;
         }
@@ -1284,10 +1289,7 @@ impl History {
         owned: &std::collections::HashSet<u64>,
         label: &str,
     ) -> Option<Vec<u64>> {
-        let base = match mark.top_id {
-            None => 0,
-            Some(id) => self.entries.iter().position(|r| r.id == id)? + 1,
-        };
+        let base = self.position(mark)?;
         if self.cursor != self.entries.len() || base > self.cursor {
             return None;
         }

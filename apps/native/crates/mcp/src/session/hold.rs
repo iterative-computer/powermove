@@ -104,13 +104,7 @@ impl McpSession {
         // contract. Co-edit admission belongs to an explicitly bound run.
         if self.agent_token.is_none()
             || self.bypass_hold
-            || ![
-                "apply_commands",
-                "edit_layer_strips",
-                "edit_video",
-                "edit_3d",
-            ]
-            .contains(&name)
+            || !super::EDITS.contains(&name)
         {
             return Ok(None);
         }
@@ -207,6 +201,7 @@ impl McpSession {
             rolled_back: false,
             script_deadline: None,
             script_halt: None,
+            script_live: None,
             connection_lost: Arc::default(),
             defer_reads: false,
             deferred: None,
