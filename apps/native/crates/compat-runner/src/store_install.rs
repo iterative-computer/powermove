@@ -3454,7 +3454,8 @@ mod tests {
                 .join("extension-history")
                 .join(pm_ext_history::store_key(git::REPO, ID))
                 .join("refs/heads/main.lock");
-            fs::write(&stuck, "").unwrap();
+            // A folder there isn't a lock a crash left, which is cleared.
+            fs::create_dir(&stuck).unwrap();
             let error = install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap_err();
             assert!(
                 error.to_string().contains("couldn't be saved to History"),
@@ -3462,7 +3463,7 @@ mod tests {
             );
             assert_eq!(fingerprint(&folder(&profile)), before);
             assert_eq!(kernel_version(&kernel), "1.0.0");
-            fs::remove_file(stuck).unwrap();
+            fs::remove_dir(stuck).unwrap();
             install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
             assert_eq!(
                 fs::read_to_string(folder(&profile).join("lib/util.ts")).unwrap(),
