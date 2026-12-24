@@ -155,7 +155,7 @@ impl Made {
 /// rows need folders of these names in the profile's Library.
 pub fn used() -> Option<Vec<Used>> {
     project().filter(|made| matches!(made.state.as_str(), "extensions" | "guest-change"))?;
-    let used = |n, id: &str, team, shadows| Used {
+    let used = |n, id: &str, team: bool, shadows| Used {
         cloud_id: extension(n, id).cloud_id.to_string(),
         id: id.into(),
         own_copy: !team,
