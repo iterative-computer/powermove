@@ -15,11 +15,12 @@ use pm_mcp::{
 use pm_media::interpret::Interpretation;
 use pm_protocol::snapshot::SourceFit;
 use pm_protocol::common::{Size, Ticks};
+use pm_transcribe::priority::{Class, Job};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, mpsc},
-    time::{Duration, Instant},
+    sync::{Arc, Condvar, Mutex, OnceLock, mpsc},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Bump when the reading changes: earlier files are read again.
@@ -30,7 +31,7 @@ const SMALL: (u32, u32) = (64, 36);
 pub type Rgba = (Vec<u8>, u32, u32);
 
 /// A source file and how it is read.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Footage {
     pub path: PathBuf,
     pub interpretation: Option<Interpretation>,
@@ -104,13 +105,100 @@ impl Frames {
     }
 }
 
+/// Readers open at once, and how long an unused one is kept: a reel looks at
+/// some thirty moments of one clip, and each reader brings a renderer up and
+/// opens the file before it reads.
+const READERS: usize = 3;
+const READER_REST: Duration = Duration::from_secs(10);
+/// The file as it was when a reader opened it: one written again is opened
+/// again.
+type Written = (u64, Option<SystemTime>);
+struct Readers {
+    /// Open, resting ones included.
+    open: usize,
+    resting: Vec<(Frames, Written, Instant)>,
+    /// [`rest`] is running.
+    closing: bool,
+}
+static READING: (Mutex<Readers>, Condvar) = (Mutex::new(Readers { open: 0, resting: vec![], closing: false }), Condvar::new());
+fn readers() -> std::sync::MutexGuard<'static, Readers> {
+    READING.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// [`Frames::read`] with a reader that is kept a little while for the next
+/// call on the same footage.
+pub fn read_frames(footage: Footage, times: &[f64], size: (u32, u32), go: &dyn Fn() -> bool) -> Result<Vec<Rgba>, String> {
+    /// A place among the readers, given back whatever happens.
+    struct Place(Option<(Frames, Written)>);
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let mut readers = readers();
+            match self.0.take() {
+                Some((frames, written)) => {
+                    if !readers.closing {
+                        readers.closing = std::thread::Builder::new().name("pm-readers".into()).spawn(rest).is_ok();
+                    }
+                    readers.resting.push((frames, written, Instant::now()));
+                }
+                None => readers.open -= 1,
+            }
+            READING.1.notify_all();
+        }
+    }
+    let written = std::fs::metadata(&footage.path).map_or((0, None), |m| (m.len(), m.modified().ok()));
+    let mut place = {
+        let mut readers = readers();
+        loop {
+            if let Some(i) = readers.resting.iter().position(|(f, w, _)| f.footage == footage && *w == written) {
+                let (frames, written, _) = readers.resting.swap_remove(i);
+                break Place(Some((frames, written)));
+            }
+            if readers.open < READERS {
+                readers.open += 1;
+                break Place(None);
+            }
+            if !readers.resting.is_empty() {
+                let other = readers.resting.remove(0);
+                drop(readers);
+                drop(other);
+                break Place(None);
+            }
+            readers = READING.1.wait(readers).unwrap_or_else(|e| e.into_inner());
+        }
+    };
+    let mut frames = match place.0.take() {
+        Some((frames, _)) => frames,
+        None => Frames::open(footage)?,
+    };
+    let out = frames.read(times, size, go)?;
+    place.0 = Some((frames, written));
+    Ok(out)
+}
+/// Closes readers as they have rested long enough, until none rests.
+fn rest() {
+    loop {
+        std::thread::sleep(READER_REST / 4);
+        let mut readers = readers();
+        let (keep, done): (Vec<_>, Vec<_>) = std::mem::take(&mut readers.resting).into_iter().partition(|r| r.2.elapsed() < READER_REST);
+        readers.open -= done.len();
+        readers.resting = keep;
+        readers.closing = !readers.resting.is_empty();
+        let over = !readers.closing;
+        drop(readers);
+        READING.1.notify_all();
+        drop(done);
+        if over {
+            return;
+        }
+    }
+}
+
 /// The shots of `footage` over source seconds `start`–`end`.
 pub fn read(profile: &Path, footage: &Footage, start: f64, end: f64) -> Result<Structure, String> {
     let duration = whole(footage);
     let key = content(profile, footage);
     if let (Some(duration), Some(key)) = (duration, &key) {
         let all = start < 0.05 && end > duration - 0.05;
-        let kept = if all { Some(once(profile, footage, key, duration, &|| {})?) } else { load(profile, key) };
+        let kept = if all { Some(once(profile, footage, key, duration, None)?) } else { load(profile, key) };
         if let Some(kept) = kept
             && kept.step <= step(end - start) * 1.5
         {
@@ -156,8 +244,9 @@ fn store(profile: &Path, key: &str, shots: &Structure) {
     }
 }
 
-/// Clips being read now: a second call for one waits for the first.
-type Jobs = Mutex<HashMap<String, Arc<Mutex<()>>>>;
+/// Clips being read now: a second call for one waits for the first, and a
+/// background read rises while one does.
+type Jobs = Mutex<HashMap<String, Arc<(Mutex<()>, Arc<Job>)>>>;
 fn jobs() -> &'static Jobs {
     static JOBS: OnceLock<Jobs> = OnceLock::new();
     JOBS.get_or_init(Jobs::default)
@@ -166,15 +255,20 @@ fn jobs() -> &'static Jobs {
 fn wanted(key: &str) -> bool {
     jobs().lock().is_ok_and(|j| j.get(key).is_some_and(|j| Arc::strong_count(j) > 2))
 }
-/// The whole clip's shots: kept, or read now and kept.
-fn once(profile: &Path, footage: &Footage, key: &str, duration: f64, pause: &dyn Fn()) -> Result<Structure, String> {
-    let job = jobs().lock().map_err(|e| e.to_string())?.entry(key.to_owned()).or_default().clone();
-    let turn = job.lock().unwrap_or_else(|e| e.into_inner());
+/// The whole clip's shots: kept, or read now and kept. `pause` holds a
+/// background read.
+fn once(profile: &Path, footage: &Footage, key: &str, duration: f64, pause: Option<&dyn Fn()>) -> Result<Structure, String> {
+    let job = jobs().lock().map_err(|e| e.to_string())?.entry(key.to_owned()).or_insert_with(|| Arc::new((Mutex::new(()), Job::new(Class::Utility)))).clone();
+    if pause.is_none() {
+        job.1.set(Class::Waited);
+    }
+    let turn = job.0.lock().unwrap_or_else(|e| e.into_inner());
+    let rising = pause.map(|_| job.1.enter());
     let out = match load(profile, key) {
         Some(kept) => Ok(kept),
-        None => scan(footage, 0., duration, pause).inspect(|shots| store(profile, key, shots)),
+        None => scan(footage, 0., duration, pause.unwrap_or(&|| {})).inspect(|shots| store(profile, key, shots)),
     };
-    drop(turn);
+    drop((rising, turn));
     if let Ok(mut jobs) = jobs().lock()
         && Arc::strong_count(&job) == 2
     {
@@ -201,7 +295,7 @@ pub fn prepare(profile: &Path, clips: Vec<Footage>) {
                             std::thread::sleep(Duration::from_millis(100));
                         }
                     };
-                    let _ = once(&profile, &footage, &key, duration, &pause);
+                    let _ = once(&profile, &footage, &key, duration, Some(&pause));
                 }
             }
         });

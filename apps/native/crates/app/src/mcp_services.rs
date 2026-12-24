@@ -4516,8 +4516,7 @@ impl EngineJobs {
         size: (u32, u32),
         stop: &Stop,
     ) -> Result<Vec<Rgba>> {
-        let mut frames = crate::shots::Frames::open(self.footage(request)?).map_err(failed)?;
-        let out = frames.read(times, size, &|| !stop.now()).map_err(failed)?;
+        let out = crate::shots::read_frames(self.footage(request)?, times, size, &|| !stop.now()).map_err(failed)?;
         if out.is_empty() && stop.now() {
             return Err(Error::invalid(CAPTURE_STOPPED));
         }
