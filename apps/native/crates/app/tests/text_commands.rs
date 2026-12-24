@@ -181,7 +181,7 @@ fn run(fonts: RenderFonts) {
     // The compat page measures with the engine's own faces for the families
     // it has; a family this Mac lacks is left to the page's standard font, as
     // today's DOM resolved it.
-    let faces = text_host::page_faces(&[
+    let faces = text_host::page_faces(None, &[
         ("Helvetica".into(), 400, false),
         ("No Such Family Q".into(), 400, false),
         ("system-ui".into(), 400, false),

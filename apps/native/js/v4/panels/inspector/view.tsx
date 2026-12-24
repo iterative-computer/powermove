@@ -134,6 +134,7 @@ const sectionActions: Partial<Record<SectionAction, string>> = {
   animator: "Add Text Animator",
   "release-precomp": "Release Pre-comp",
   "refresh-fonts": "Refresh Fonts",
+  "use-this-font": "Use This Mac’s Version",
   "time-remap": "Time Remap",
   "freeze-frame": "Freeze Frame",
   reverse: "Reverse",
@@ -159,6 +160,7 @@ const sectionSymbols: Partial<Record<SectionAction, string>> = {
 /** What a heading action says; one with a glyph shows only that. */
 const sectionShort: Partial<Record<SectionAction, string>> = {
   "release-precomp": "Release",
+  "use-this-font": "Use This",
   "time-remap": "Remap",
   "freeze-frame": "Freeze",
   reverse: "Reverse",

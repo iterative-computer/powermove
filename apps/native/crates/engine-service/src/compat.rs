@@ -30,6 +30,8 @@ use pm_render::compat::{CompatRaster, CompatRasters};
 /// One base raster request: the layer by id, or the layer object an
 /// override passed (`content`, `{ ...L, d: { ...L.d, text } }`).
 pub struct BaseRequest {
+    /// The open project it paints for: its own fonts.
+    pub doc_id: u64,
     pub document: Arc<Document>,
     pub composition: String,
     pub layer: String,
@@ -72,7 +74,9 @@ pub struct LayerRasters {
 const RASTER_IDLE: Duration = Duration::from_secs(30);
 
 impl LayerRasters {
-    pub fn start(fonts: Option<pm_render::text::host::RenderFonts>) -> anyhow::Result<Arc<Self>> {
+    pub fn start(
+        mut fonts: Option<pm_render::text::host::RenderFonts>,
+    ) -> anyhow::Result<Arc<Self>> {
         let (tx, rx) = channel::<Job>();
         std::thread::Builder::new()
             .name("pm-layer-rasters".into())
@@ -120,7 +124,8 @@ impl LayerRasters {
                             }
                         }
                         let (renderer, generation) = worker.as_mut().expect("raster renderer");
-                        if let Some(fonts) = &fonts {
+                        if let Some(fonts) = &mut fonts {
+                            fonts.use_project(request.doc_id);
                             fonts.sync(renderer, generation);
                         }
                         let _ = reply.send(paint(renderer, request));

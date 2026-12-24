@@ -269,6 +269,8 @@ struct Source {
     /// The fonts its frames' keys were taken from (`None` until they are
     /// fingerprinted): a fill draws with exactly these.
     fonts: Option<Arc<pm_text::system_fonts::Inventory>>,
+    /// The fonts the project carried when the state was observed.
+    project_fonts: Option<Arc<pm_text::project_fonts::FontSet>>,
 }
 
 /// The open composition's frames.
@@ -1001,6 +1003,8 @@ impl DiskFrames {
             definitions: definitions.to_vec(),
             doc_id,
             fonts: None,
+            project_fonts: crate::jobs::font_broker()
+                .and_then(|broker| broker.for_project(doc_id).project_fonts()),
         };
         state.generation += 1;
         let generation = state.generation;
@@ -2107,6 +2111,9 @@ fn fill_request(
         .to_value()
         .ok_or_else(|| anyhow::anyhow!("missing document"))?;
     let dir = fill.dir.clone();
+    let project_fonts = (source.project_fonts.clone())
+        .map(crate::project_fonts::JobFontSet::of)
+        .transpose()?;
     Ok(crate::jobs::ExportRequest {
         job: pm_kernel_free_id(),
         spec: JobSpec::Export {
@@ -2122,7 +2129,8 @@ fn fill_request(
         destination: dir,
         replace: false,
         shader_cache: crate::jobs::shader_cache(),
-        faces_of: crate::jobs::font_broker().map(|broker| broker.generation()),
+        faces_of: crate::jobs::font_broker_with(project_fonts.as_ref()).map(|b| b.generation()),
+        project_fonts,
         saving_app_version: None,
         resources: crate::resources::ResourceSnapshot {
             definitions: source.definitions.clone(),
@@ -3264,7 +3272,14 @@ impl MediaIds {
 /// font is installed or removed; the font generation observes again when
 /// it changes, and a fill draws with the very list its keys were taken
 /// from (`Source::fonts`).
-fn fonts_identity(fonts: &pm_text::system_fonts::Inventory, hash: &mut blake3::Hasher) {
+fn fonts_identity(
+    fonts: &pm_text::system_fonts::Inventory,
+    carried: Option<&pm_text::project_fonts::FontSet>,
+    hash: &mut blake3::Hasher,
+) {
+    if let Some(carried) = carried {
+        hash.update(carried.identity().as_bytes());
+    }
     for (path, version) in &fonts.0 {
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
@@ -3454,7 +3469,7 @@ fn fingerprint_parts(
                 }
             }),
         ),
-        ("fonts", part(&|hash| fonts_identity(fonts, hash))),
+        ("fonts", part(&|hash| fonts_identity(fonts, source.project_fonts.as_deref(), hash))),
         (
             "tone",
             part(&|hash| {
@@ -5219,6 +5234,7 @@ void main() {
             definitions: vec![],
             doc_id: 1,
             fonts: None,
+            project_fonts: None,
         };
         let mut request = fill_request(&source, Rate::FPS_30, frames, 0).unwrap();
         request.cache = None;

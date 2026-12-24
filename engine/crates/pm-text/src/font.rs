@@ -203,6 +203,15 @@ pub fn tag(s: &str) -> u32 {
     u32::from_be_bytes(b)
 }
 
+/// `typeface->unicharToGlyph(ch) != 0`.
+pub fn has_glyph(info: &FaceInfo, ch: u32) -> bool {
+    FontRef::from_index(info.data.as_slice(), info.index)
+        .ok()
+        .and_then(|f| f.cmap().ok())
+        .and_then(|c| c.map_codepoint(ch))
+        .is_some_and(|g| g.to_u32() != 0)
+}
+
 pub const WGHT: u32 = u32::from_be_bytes(*b"wght");
 pub const WDTH: u32 = u32::from_be_bytes(*b"wdth");
 pub const SLNT: u32 = u32::from_be_bytes(*b"slnt");

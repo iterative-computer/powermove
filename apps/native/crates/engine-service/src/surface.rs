@@ -151,7 +151,7 @@ pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
         engine.studio_preview(preview);
         // Picks see what the viewer shows, including its Free View.
         engine.studio_camera(view);
-        engine.use_compat_document(p.stamp.doc_id);
+        engine.use_document(p.stamp.doc_id);
         engine
             .pick_surface(&scene, &request, p.point)
             .map_err(|e| e.to_string())

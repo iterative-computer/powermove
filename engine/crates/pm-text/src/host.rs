@@ -17,11 +17,18 @@
 //! cannot be created) makes the render fail visibly ([`FontHealth`]), never
 //! draw text with missing fonts.
 //!
-//! Project fonts and variable sources change the registry's generation; the
-//! broker carries it, and a renderer whose fonts are of an older generation
-//! installs fresh ones.
+//! A project that carries its own fonts is drawn with them
+//! ([`FontBroker::for_project`]): each question names the [`FontSet`] it is
+//! asked with, so two open projects each get their own file of one family.
+//! A set lives as long as something can still ask with it: the registry
+//! forgets it, with every face and byte of it, once its project is closed
+//! ([`FontBroker::set_project_fonts`]) and no layout holds it.
+//!
+//! Installed fonts and a project's set change the generation the broker
+//! reports, and a renderer whose fonts are of an older generation installs
+//! fresh ones.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -29,6 +36,7 @@ use std::time::Duration;
 
 use crate::answers::{Answers, Query, ReplayResolver};
 use crate::font::{FaceId, FaceInfo, FontBytes, FontDesc, FontResolver};
+use crate::project_fonts::FontSet;
 
 /// How long a question may wait for the service's thread to take it up. Once
 /// taken it is waited for while it is being answered (a loaded machine makes
@@ -43,6 +51,8 @@ pub struct FontAsk {
     pub queries: Vec<Query>,
     /// Faces (blob, index) whose full bytes are wanted.
     pub blobs: Vec<(String, u32)>,
+    /// The project's own fonts the questions are asked with.
+    pub project: Option<Arc<FontSet>>,
     reply: SyncSender<Result<FontReply, String>>,
 }
 
@@ -53,6 +63,17 @@ pub struct FontReply {
     pub generation: u64,
     pub answers: Answers,
     pub fonts: Vec<(String, u32, FontBytes)>,
+    /// Where each of those fonts came from, by blob.
+    pub origins: HashMap<String, FontOrigin>,
+}
+
+/// Where a face's bytes came from.
+#[derive(Clone, Default)]
+pub struct FontOrigin {
+    /// A file in one of macOS's own folders.
+    pub system: bool,
+    /// The font file, when the face reads a sanitized copy of it.
+    pub file: Option<FontBytes>,
 }
 
 impl std::fmt::Debug for FontReply {
@@ -78,17 +99,27 @@ struct Shared {
     failed: AtomicU64,
     /// The service's turns: each takes every question queued before it.
     turns: AtomicU64,
+    /// The open projects' own fonts, by [`FontBroker::for_project`]'s id.
+    projects: Mutex<HashMap<u64, Arc<FontSet>>>,
 }
 
-/// The rendezvous between rendering threads and the font service.
+/// The rendezvous between rendering threads and the font service. A handle
+/// made by [`Self::for_project`] asks as that project, with the fonts it
+/// carries; any other asks with the installed fonts alone.
 #[derive(Clone)]
-pub struct FontBroker(Arc<Shared>);
+pub struct FontBroker {
+    shared: Arc<Shared>,
+    project: Option<u64>,
+    /// Asks with these whatever its project has now ([`Self::holding`]).
+    held: Option<Arc<FontSet>>,
+}
 
 impl std::fmt::Debug for FontBroker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FontBroker")
             .field("generation", &self.generation())
-            .field("closed", &self.0.closed.load(Ordering::Relaxed))
+            .field("project", &self.project)
+            .field("closed", &self.shared.closed.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -99,9 +130,22 @@ impl Default for FontBroker {
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `generation` of the installed fonts with a project's own fonts beside
+/// them.
+fn with_project(generation: u64, fonts: Option<&FontSet>) -> u64 {
+    generation.wrapping_add(fonts.map_or(0, |f| f.version() << 32))
+}
+
 impl FontBroker {
     pub fn new() -> Self {
-        FontBroker(Arc::new(Shared {
+        FontBroker {
+            project: None,
+            held: None,
+            shared: Arc::new(Shared {
             asks: Mutex::new(VecDeque::new()),
             wake: Mutex::new(None),
             generation: AtomicU64::new(0),
@@ -110,67 +154,181 @@ impl FontBroker {
             answered: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             turns: AtomicU64::new(0),
-        }))
+            projects: Mutex::new(HashMap::new()),
+        })}
     }
 
     /// What wakes the font service's thread (the host's sink: it calls
     /// `pump`, which answers the queued asks).
     pub fn set_wake(&self, wake: Wake) {
-        *self.0.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+        *self.shared.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+    }
+
+    /// This broker, asking as `project`: the id the open document has in this
+    /// process (the kernel's `doc_id`). The id saved in a project is not
+    /// one: two copies of a file have the same.
+    pub fn for_project(&self, project: u64) -> Self {
+        FontBroker {
+            shared: self.shared.clone(),
+            project: Some(project),
+            held: None,
+        }
+    }
+
+    /// This broker, asking for no project.
+    pub fn for_none(&self) -> Self {
+        FontBroker {
+            shared: self.shared.clone(),
+            project: None,
+            held: None,
+        }
+    }
+
+    /// This broker, asking with `fonts` until it is dropped, whether or not
+    /// the project they are of is still open.
+    pub fn holding(&self, fonts: Arc<FontSet>) -> Self {
+        FontBroker {
+            held: Some(fonts),
+            ..self.for_none()
+        }
+    }
+
+    /// The project this handle asks as.
+    pub fn project(&self) -> Option<u64> {
+        self.project
+    }
+
+    /// Gives `project` its own fonts, or none: when it closes, or carries
+    /// none. True when what the project draws with changed. Takes effect in
+    /// every handle of the project at once, and in no other project.
+    pub fn set_project_fonts(&self, project: u64, fonts: Option<Arc<FontSet>>) -> bool {
+        let old = {
+            let mut projects = lock(&self.shared.projects);
+            let digest = |set: Option<&Arc<FontSet>>| set.map(|s| s.digest().to_owned());
+            if digest(projects.get(&project)) == digest(fonts.as_ref()) {
+                return false;
+            }
+            match fonts {
+                Some(fonts) => projects.insert(project, fonts),
+                None => projects.remove(&project),
+            }
+        };
+        if old.is_some() {
+            drop(old);
+            self.sweep();
+        }
+        true
+    }
+
+    /// The fonts this handle's project carries.
+    pub fn project_fonts(&self) -> Option<Arc<FontSet>> {
+        if self.held.is_some() {
+            return self.held.clone();
+        }
+        lock(&self.shared.projects)
+            .get(&self.project?)
+            .cloned()
+    }
+
+    /// Has the service drop the sets nothing holds any more
+    /// ([`FontSource::use_fonts`]), by a question that asks nothing.
+    fn sweep(&self) {
+        let (reply, _) = sync_channel(1);
+        lock(&self.shared.asks).push_back(FontAsk {
+            queries: Vec::new(),
+            blobs: Vec::new(),
+            project: None,
+            reply,
+        });
+        let wake = lock(&self.shared.wake).clone();
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
     /// The registry generation the service last reported, moved on by every
     /// change of the installed fonts since ([`crate::system_fonts`]): a
     /// renderer's fonts are then of an older generation whether or not the
-    /// service has answered anything since.
+    /// service has answered anything since. With a project's own fonts it is
+    /// one no other project and no earlier fonts of this one ever have.
     pub fn generation(&self) -> u64 {
-        self.0
-            .generation
-            .load(Ordering::Acquire)
-            .wrapping_add(crate::system_fonts::epoch())
+        self.generation_with(self.project_fonts().as_deref())
+    }
+
+    /// Whether `generation` is what some open project, or none, draws with
+    /// now.
+    pub fn is_current(&self, generation: u64) -> bool {
+        generation == self.generation_with(None)
+            || lock(&self.shared.projects)
+                .values()
+                .any(|set| generation == self.generation_with(Some(set)))
+    }
+
+    fn generation_with(&self, fonts: Option<&FontSet>) -> u64 {
+        with_project(
+            self.shared
+                .generation
+                .load(Ordering::Acquire)
+                .wrapping_add(crate::system_fonts::epoch()),
+            fonts,
+        )
     }
 
     pub fn set_generation(&self, generation: u64) {
-        self.0.generation.store(generation, Ordering::Release);
+        self.shared.generation.store(generation, Ordering::Release);
     }
 
     /// `(asked, answered, failed)` asks, for status and tests.
     pub fn counts(&self) -> (u64, u64, u64) {
         (
-            self.0.asked.load(Ordering::Relaxed),
-            self.0.answered.load(Ordering::Relaxed),
-            self.0.failed.load(Ordering::Relaxed),
+            self.shared.asked.load(Ordering::Relaxed),
+            self.shared.answered.load(Ordering::Relaxed),
+            self.shared.failed.load(Ordering::Relaxed),
         )
     }
 
-    /// Asks the registry and waits for its answer: at most `timeout` for the
-    /// service to take the question up, then while it answers it. Called
-    /// on a rendering thread, never on the service's own thread.
+    /// Asks the registry, with the project's fonts, and waits for its answer:
+    /// at most `timeout` for the service to take the question up, then while
+    /// it answers it. Called on a rendering thread, never on the service's
+    /// own thread.
     pub fn ask(
         &self,
         queries: Vec<Query>,
         blobs: Vec<(String, u32)>,
         timeout: Duration,
     ) -> Result<FontReply, String> {
-        if self.0.closed.load(Ordering::Acquire) {
+        self.ask_with(self.project_fonts(), queries, blobs, timeout)
+    }
+
+    /// [`Self::ask`] with `project` rather than the fonts the project has
+    /// now: face ids mean something only beside the set they were given with.
+    fn ask_with(
+        &self,
+        project: Option<Arc<FontSet>>,
+        queries: Vec<Query>,
+        blobs: Vec<(String, u32)>,
+        timeout: Duration,
+    ) -> Result<FontReply, String> {
+        if self.shared.closed.load(Ordering::Acquire) {
             return Err("the engine's font service has stopped".into());
         }
         let (reply, rx) = sync_channel(1);
         // Any turn after this one has taken the question (each takes all
         // queued); read before queuing, so a turn is never missed.
-        let queued_at = self.0.turns.load(Ordering::Acquire);
-        self.0.asked.fetch_add(1, Ordering::Relaxed);
-        self.0
+        let queued_at = self.shared.turns.load(Ordering::Acquire);
+        self.shared.asked.fetch_add(1, Ordering::Relaxed);
+        self.shared
             .asks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(FontAsk {
                 queries,
                 blobs,
+                project,
                 reply,
             });
         let wake = self
-            .0
+            .shared
             .wake
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -178,7 +336,7 @@ impl FontBroker {
         match wake {
             Some(wake) => wake(),
             None => {
-                self.0.failed.fetch_add(1, Ordering::Relaxed);
+                self.shared.failed.fetch_add(1, Ordering::Relaxed);
                 return Err("the engine has no font service".into());
             }
         }
@@ -191,7 +349,7 @@ impl FontBroker {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            let taken = self.0.turns.load(Ordering::Acquire) != queued_at;
+            let taken = self.shared.turns.load(Ordering::Acquire) != queued_at;
             if !taken && asked.elapsed() >= timeout {
                 break Err(format!(
                     "the engine's font service did not take the question within {} s \
@@ -208,11 +366,11 @@ impl FontBroker {
         };
         match outcome {
             Ok(reply) => {
-                self.0.answered.fetch_add(1, Ordering::Relaxed);
+                self.shared.answered.fetch_add(1, Ordering::Relaxed);
                 Ok(reply)
             }
             Err(error) => {
-                self.0.failed.fetch_add(1, Ordering::Relaxed);
+                self.shared.failed.fetch_add(1, Ordering::Relaxed);
                 Err(error)
             }
         }
@@ -221,14 +379,14 @@ impl FontBroker {
     /// The queued asks (the service's thread answers them).
     pub fn take_asks(&self) -> Vec<FontAsk> {
         let asks: Vec<FontAsk> = self
-            .0
+            .shared
             .asks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)
             .collect();
         if !asks.is_empty() {
-            self.0.turns.fetch_add(1, Ordering::AcqRel);
+            self.shared.turns.fetch_add(1, Ordering::AcqRel);
         }
         asks
     }
@@ -236,7 +394,7 @@ impl FontBroker {
     /// Stops the broker: queued and later asks fail at once (a closing
     /// engine never leaves a rendering thread waiting).
     pub fn close(&self) {
-        self.0.closed.store(true, Ordering::Release);
+        self.shared.closed.store(true, Ordering::Release);
         for ask in self.take_asks() {
             let _ = ask
                 .reply
@@ -255,15 +413,25 @@ impl FontAsk {
 /// What a source of registry answers must do (the font service; tests use a
 /// registry directly).
 pub trait FontSource {
+    /// The generation of the installed fonts.
     fn generation(&self) -> u64;
+    /// Answers what follows with a project's own fonts beside the installed
+    /// ones, or with the installed ones alone, and forgets every set nothing
+    /// else holds.
+    fn use_fonts(&mut self, project: Option<&Arc<FontSet>>);
     fn answer(&mut self, queries: &[Query]) -> Result<Answers, String>;
     /// The full bytes of a blob.
     fn blob(&self, key: &str) -> Option<FontBytes>;
+    /// Where a blob came from.
+    fn origin(&self, _key: &str) -> FontOrigin {
+        FontOrigin::default()
+    }
 }
 
 /// Answers every queued ask from `source` (on the service's thread).
 pub fn serve(source: &mut dyn FontSource, asks: Vec<FontAsk>) {
     for ask in asks {
+        source.use_fonts(ask.project.as_ref());
         let result = (|| {
             let answers = if ask.queries.is_empty() {
                 Answers::default()
@@ -279,16 +447,19 @@ pub fn serve(source: &mut dyn FontSource, asks: Vec<FontAsk>) {
             wanted.sort();
             wanted.dedup();
             let mut fonts = Vec::with_capacity(wanted.len());
+            let mut origins = HashMap::new();
             for (blob, index) in wanted {
                 let bytes = source
                     .blob(&blob)
                     .ok_or_else(|| format!("the registry has no font {blob}"))?;
+                origins.insert(blob.clone(), source.origin(&blob));
                 fonts.push((blob, index, bytes));
             }
             Ok(FontReply {
-                generation: source.generation(),
+                generation: with_project(source.generation(), ask.project.as_deref()),
                 answers,
                 fonts,
+                origins,
             })
         })();
         ask.answer(result);
@@ -326,6 +497,9 @@ impl FontHealth {
 pub struct BrokerResolver {
     inner: ReplayResolver,
     broker: FontBroker,
+    /// The project's fonts when this was made: a replay is of one set.
+    project: Option<Arc<FontSet>>,
+    origins: HashMap<String, FontOrigin>,
     health: FontHealth,
     timeout: Duration,
 }
@@ -334,6 +508,8 @@ impl BrokerResolver {
     pub fn new(broker: FontBroker, health: FontHealth) -> Self {
         BrokerResolver {
             inner: ReplayResolver::new(&Answers::default()),
+            project: broker.project_fonts(),
+            origins: HashMap::new(),
             broker,
             health,
             timeout: ASK_TIMEOUT,
@@ -343,6 +519,16 @@ impl BrokerResolver {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// The broker's generation this replay is of.
+    pub fn generation(&self) -> u64 {
+        self.broker.generation_with(self.project.as_deref())
+    }
+
+    /// Where the bytes of a face it gave came from.
+    pub fn origin(&self, blob: &str) -> FontOrigin {
+        self.origins.get(blob).cloned().unwrap_or_default()
     }
 
     /// Asks for the misses and missing bytes of the last lookup; true when
@@ -358,9 +544,11 @@ impl BrokerResolver {
         if self.health.failed() {
             return false;
         }
-        match self.broker.ask(queries, blobs, self.timeout) {
+        let project = self.project.clone();
+        match self.broker.ask_with(project, queries, blobs, self.timeout) {
             Ok(reply) => {
                 self.inner.add_answers(&reply.answers);
+                self.origins.extend(reply.origins);
                 for (blob, index, bytes) in reply.fonts {
                     // Full fonts: read face `index` of the file.
                     self.inner.add_font(&blob, index, bytes, index);
@@ -494,8 +682,16 @@ impl FontSource for FontService {
         self.registry().answer(queries).map_err(|e| e.to_string())
     }
 
+    fn use_fonts(&mut self, project: Option<&Arc<FontSet>>) {
+        self.registry().use_fonts(project);
+    }
+
     fn blob(&self, key: &str) -> Option<FontBytes> {
         self.layout.resolver().blob(key)
+    }
+
+    fn origin(&self, key: &str) -> FontOrigin {
+        self.layout.resolver().origin(key)
     }
 }
 
@@ -521,6 +717,8 @@ impl FontSource for FontService {
         0
     }
 
+    fn use_fonts(&mut self, _project: Option<&Arc<FontSet>>) {}
+
     fn answer(&mut self, _queries: &[Query]) -> Result<Answers, String> {
         Err("the native font registry is macOS only".into())
     }
@@ -535,11 +733,7 @@ mod tests {
     use super::*;
 
     fn reply() -> FontReply {
-        FontReply {
-            generation: 0,
-            answers: Answers::default(),
-            fonts: Vec::new(),
-        }
+        FontReply::default()
     }
 
     /// A question the service has taken up is waited for while it is being
