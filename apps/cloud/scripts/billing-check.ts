@@ -4,8 +4,9 @@
    DATABASE_URL=… bun scripts/billing-check.ts --save before.json      every billing row, before a step
    DATABASE_URL=… bun scripts/billing-check.ts --against before.json   the checks, and what became of those rows since
 
-   Exits 1 when a row has no workspace or another person's, when a total differs, or when a saved row is gone or says
-   something else. What Stripe or a running request changed meanwhile is listed, not failed. The file holds account ids:
+   Exits 1 when a row has no workspace or another person's, when a total differs, when a saved row is gone or says
+   something else, or when a row is new that shouldn't be: dated before the file, or a month's credits given twice. What
+   Stripe, a running request or a deleted account changed meanwhile, and what money came in, is listed, not failed. The file holds account ids:
    keep it off the repository and delete it when the move is done. */
 import { readFile, writeFile } from 'node:fs/promises';
 import { Pool } from 'pg';
@@ -52,7 +53,7 @@ try {
   // Whose a row is: the person whose own workspace it is in, else the team; before the move, the person it names.
   for (const table of Object.keys(TABLES)) {
     now[table] = await rows(moved
-      ? `select to_jsonb(b) || jsonb_build_object('whose', coalesce(w.personal_of, 'workspace ' || w.id)) as row from ${table} b left join workspaces w on w.id = b.workspace_id`
+      ? `select to_jsonb(b) || jsonb_build_object('whose', coalesce(w.personal_of, 'workspace ' || w.id), 'closed', w.deleted_at is not null) as row from ${table} b left join workspaces w on w.id = b.workspace_id`
       : `select to_jsonb(b) || jsonb_build_object('whose', b.user_id) as row from ${table} b`).then(found => found.map(({ row }) => row));
   }
   const count = Object.values(now).reduce((sum, list) => sum + list.length, 0);
@@ -69,9 +70,9 @@ try {
     for (const who of new Set([...byUser!.keys(), ...byWorkspace!.keys()])) if (who && byUser!.get(who) !== byWorkspace!.get(who)) problems.push(`account ${who}: its plans or money differ by account and by workspace`);
     console.log(`${byWorkspace!.size} account(s) with billing, the same by account and by workspace: ${problems.length === 0 ? 'yes' : 'NO'}`);
   }
-  if (mode === '--save') await writeFile(file!, JSON.stringify(now), { mode: 0o600 });
+  if (mode === '--save') await writeFile(file!, JSON.stringify({ at: (await rows('select now() as at'))[0]!.at, saved: now }), { mode: 0o600 });
   if (mode === '--against') {
-    const before = JSON.parse(await readFile(file!, 'utf8')) as Record<string, Row[]>;
+    const { at, saved: before } = JSON.parse(await readFile(file!, 'utf8')) as { at: string; saved: Record<string, Row[]> };
     const accounts = new Set((await rows(`select id from "user"`)).map(row => row.id));
     for (const [table, { key, fixed }] of Object.entries(TABLES)) {
       const found = new Map(now[table]!.map(row => [row[key], row]));
@@ -83,13 +84,28 @@ try {
           else problems.push(`${name}: GONE`);
           continue;
         }
-        for (const field of ['whose', ...fixed]) if (JSON.stringify(row[field]) !== JSON.stringify(old[field])) problems.push(`${name}: ${field} was ${old[field]}, is ${row[field]}`);
+        // An account that was deleted: its rows stay, in its own workspace, which is closed and nobody's.
+        const deleted = !accounts.has(old.whose) && !old.whose.startsWith('workspace ') && row.closed && row.user_id === null && (!old.workspace_id || old.workspace_id === row.workspace_id);
+        if (deleted) since.push(`${name}: its account was deleted`);
+        for (const field of deleted ? fixed : ['whose', ...fixed]) if (JSON.stringify(row[field]) !== JSON.stringify(old[field])) problems.push(`${name}: ${field} was ${old[field]}, is ${row[field]}`);
         // A settled request keeps its cost; a hold settles once, never for more than it held.
         if (table === 'credit_ledger' && old.kind !== 'hold' && (row.kind !== old.kind || row.cost_nano_usd !== old.cost_nano_usd)) problems.push(`${name}: settled again`);
         if (table === 'credit_ledger' && row.kind === 'spend' && old.kind === 'hold' && row.cost_nano_usd > old.hold_nano_usd) problems.push(`${name}: settled past its hold`);
         const changed = (CHANGES[table] ?? []).filter(field => JSON.stringify(row[field]) !== JSON.stringify(old[field]));
         if (changed.length) since.push(`${name}: ${changed.map(field => `${field} ${old[field]} -> ${row[field]}`).join(', ')}`);
       }
+      const known = new Set(before[table]!.map(old => old[key])), added = now[table]!.filter(row => !known.has(row[key]));
+      for (const row of added) {
+        const name = `${table} ${row[key]}`;
+        // Written by a transaction that was open when the file was saved, at the earliest.
+        if (row.created_at && Date.parse(row.created_at) < Date.parse(at) - 60_000) problems.push(`${name}: new, but dated ${row.created_at}, before the file`);
+        if (table === 'credit_ledger' && row.kind !== 'grant') continue;
+        since.push(`${name}: new, ${row.whose}${row.credits ? `, ${row.credits} ${row.pool} credits` : ''}`);
+        const month = (one: Row) => one.kind === 'grant' && String(one.idempotency_key).startsWith('invoice:') && one.workspace_id === row.workspace_id && one.period_start === row.period_start && one.revoked_at === null;
+        if (table === 'credit_ledger' && moved && month(row) && now[table]!.filter(month).length > 1) problems.push(`${name}: that month's credits were given twice`);
+      }
+      const requests = added.filter(row => table === 'credit_ledger' && row.kind !== 'grant').length;
+      if (requests) since.push(`${requests} new request(s)`);
     }
   }
   for (const line of since) console.log(`changed  ${line}`);
