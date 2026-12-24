@@ -4,11 +4,12 @@ import type { FoundProject, ProjectDto } from '@powermove/registry/wire';
 import type { Caller, Member, Role } from './access';
 import type { Db } from './db/client';
 import { projectGuests, projects, workspaceMembers, workspaces } from './db/schema';
+import { outer } from './db/list';
 import { goneAt, ownersOf, stillHeld } from './people';
 
 const columns = {
   project: projects, workspace: { id: workspaces.id, name: workspaces.name, personalOf: workspaces.personalOf, suspendedAt: workspaces.suspendedAt },
-  guests: sql<number>`(select count(*)::int from ${projectGuests} g where g.project_id = ${projects.id})`,
+  guests: sql<number>`(select count(*)::int from project_guests g where g.project_id = ${outer(projects.id)})`,
 };
 type Row = { project: typeof projects.$inferSelect; workspace: { id: string; name: string; personalOf: string | null; suspendedAt: Date | null }; guests: number };
 const toProject = ({ project, workspace, guests }: Row, as: Role | 'guest'): ProjectDto => ({

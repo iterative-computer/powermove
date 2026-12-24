@@ -29,6 +29,21 @@ impl ExtensionHost for Sources {
         Ok(())
     }
     fn reload(&self, _: &[String]) {}
+    fn versions(&self) -> pm_ext_history::History {
+        pm_ext_history::History::new(&self.profile)
+    }
+    fn hold(&self) -> pm_mcp::Result<pm_ext_history::Lock> {
+        pm_compat_runner::ext_write::hold(&self.versions())
+            .map_err(|error| pm_mcp::Error::invalid(error.0))
+    }
+    fn replace(
+        &self,
+        held: &pm_ext_history::Lock,
+        change: pm_mcp::extensions::Change<'_>,
+    ) -> pm_mcp::Result<()> {
+        let root = self.profile.join("extensions");
+        pm_compat_runner::ext_write::publish(&self.versions(), held, &root, change)
+    }
     fn api_pack(&self) -> Vec<(String, String)> {
         vec![]
     }

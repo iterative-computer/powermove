@@ -37,3 +37,25 @@ test('an app that names no extension API is one from before apiVersion 4', () =>
   expect(W.Store.Extensions.Req.shape.query.safeParse({ api: '0x4' }).success).toBe(false);
   expect(W.Store.Extensions.Req.shape.query.parse({ api: '4', sort: 'new' })).toEqual({ api: 4, sort: 'new' });
 });
+
+const settings = {
+  format: { kind: 'proRes', profile: 'p4444' }, alpha: 'straight', quality: 'high', size: { width: 3840, height: 2160 }, frameRate: { num: 24000, den: 1001 }, range: { start: 0, end: 705_600_000 },
+  audio: true, motionBlur: false, color: { kind: 'rec709QuickTime', candidate: 'cicp1_13_1' }, precision: 'float32', dither: true, draftFromProxies: false,
+  delivery: { audioCoding: 'pcm24', timecode: { start: '01:00:00;00', dropFrame: true, reel: 'A001' }, hideCaptions: true },
+};
+test('a render’s settings are the app’s for one video, and hold no path and nothing to do afterwards', () => {
+  expect(W.RenderSettings.parse(settings)).toMatchObject({ size: { width: 3840 }, delivery: { hideCaptions: true, withoutDolbyVision: false } });
+  const { delivery: _delivery, ...plain } = settings;
+  expect(W.RenderSettings.parse(plain).delivery).toEqual({ hideCaptions: false, withoutDolbyVision: false });
+  const refused: object[] = [
+    { ...settings, destination: '/Users/someone/Movies' }, { ...settings, then: 'open' }, { ...settings, delivery: { ...settings.delivery, sequenceName: 'x' } },
+    { ...settings, format: { kind: 'pngSequence', sixteenBit: false } }, { ...settings, format: { ...settings.format, path: '~' } }, { ...settings, range: { start: 5, end: 5 } }, { ...settings, size: { width: 0, height: 1 } },
+    ...['../../x', 'a\\b', 'Macintosh:x', 'a\nb'].map((reel) => ({ ...settings, delivery: { timecode: { ...settings.delivery.timecode, reel } } })),
+  ];
+  for (const one of refused) expect(W.RenderSettings.safeParse(one).success).toBe(false);
+});
+test('changing a workspace asks for something to change', () => {
+  const { body } = W.Workspaces.Change.Req.shape;
+  expect(body.parse({ proxiesOnly: true })).toEqual({ proxiesOnly: true });
+  expect(body.safeParse({}).success).toBe(false);
+});

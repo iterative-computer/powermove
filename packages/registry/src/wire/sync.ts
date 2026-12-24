@@ -83,6 +83,8 @@ export type Exposure = z.infer<typeof Exposure>;
 
 const RefState = z.object({
   as: Role,
+  /** The workspace takes proxies in place of originals (`Push`). */
+  proxiesOnly: z.boolean(),
   /** Null until the first push. For a guest, the newest version they may read; `waiting` as in `ExtensionLine`. */
   project: z.object({ commit: Sha1, by: Stamp, waiting: z.boolean() }).nullable(),
   extensions: z.array(ExtensionLine),
@@ -90,8 +92,12 @@ const RefState = z.object({
   blocked: z.array(BlockedVersion),
 });
 
+/** `render`: a finished video (renders.ts). `other`: fonts, comments' files. */
+export const MediaKind = z.enum(['original', 'proxy', 'render', 'other']);
+export type MediaKind = z.infer<typeof MediaKind>;
+
 /** Moves one extension's line in the project's library. `from` is what this Mac last saw: null starts the line. */
-const LineMove = z.object({ id: ExtensionCloudId, extensionId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/), from: Sha1.nullable(), to: Sha1 });
+export const LineMove = z.object({ id: ExtensionCloudId, extensionId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/), from: Sha1.nullable(), to: Sha1 });
 
 export const Sync = {
   /** GET /refs. The routine check, on focus and on a slow timer. */
@@ -150,12 +156,24 @@ export const Sync = {
    * `giveMedia`: files the project knows only as kept on a drive, which a member gives it from what the workspace has.
    * Nothing else turns one into a stored file but sending its bytes to this project. Works with no new commit too.
    * `withhold`: send now and let guests wait for what would be new to them (`needs_yes` lists it).
+   *
+   * A file's small proxy is a file of its own, sent like any other and named in the asset's record beside the original:
+   * `"proxy": { "length", "sha256" }` next to `"media"`. Nothing finds one by the original's hash.
+   * In a workspace that takes only proxies (`proxiesOnly`), `proxies_only` refuses a push that would give the project an
+   * original, or that names one the project didn't know without a stored, smaller proxy. The original goes in `driveMedia`;
+   * `noProxy` says the person was told this one gets none and stays where it is.
+   *
+   * An extension a member is the first to bring to a team's workspace, on a line (`from` null) or held in the project, shows
+   * its source to the team: the push then needs `share_extension` for all of them. Without one it is checked first and
+   * refused (`person_required`) only if it would go through, with the `extensions` to name in the subject, so ask the person
+   * then and send it again. Each library's copy has an id of its own: `bad_extension` for one that another library of the
+   * caller's has. A line of the caller's own Library needs the Mac's signature while Library sync is on (library.ts).
    */
   Push: {
     Req: Req(Project, z.object({
       from: Sha1.nullable(), to: Sha1,
       extensions: z.array(LineMove).max(SYNC_LIMITS.lines).default([]),
-      driveMedia: z.array(z.object({ sha256: Sha256, size: Size })).max(SYNC_LIMITS.missing).default([]),
+      driveMedia: z.array(z.object({ sha256: Sha256, size: Size, noProxy: z.boolean().optional() })).max(SYNC_LIMITS.missing).default([]),
       giveMedia: z.array(Sha256).max(SYNC_LIMITS.missing).default([]),
       withhold: z.boolean().default(false),
     })),
@@ -176,14 +194,15 @@ export const Sync = {
    * POST /downloads. Where to get each file, for a few minutes: `url` is a path on this server that takes Range and
    * needs no sign-in, and stops working the moment the person asking may no longer open the project. Every file named
    * is answered: `drive` was kept on someone's drive, `removed` was taken out of the cloud, `unknown` was never given to
-   * this project, whatever else this Mac may hold under that hash.
+   * this project, whatever else this Mac may hold under that hash. `kind` is what the project's versions call it: a file
+   * that is one asset's proxy and another's original is an original.
    */
   Downloads: {
     Req: Req(Project, z.object({ media: z.array(Sha256).min(1).max(SYNC_LIMITS.downloads) })),
     Res: z.object({ media: z.array(z.discriminatedUnion('state', [
-      z.object({ sha256: Sha256, state: z.literal('stored'), size: Size, url: z.string(), expiresAt: IsoDate }),
-      z.object({ sha256: Sha256, state: z.literal('drive'), size: Size, by: Stamp }),
-      z.object({ sha256: Sha256, state: z.literal('removed'), size: Size }),
+      z.object({ sha256: Sha256, state: z.literal('stored'), kind: MediaKind, size: Size, url: z.string(), expiresAt: IsoDate }),
+      z.object({ sha256: Sha256, state: z.literal('drive'), kind: MediaKind, size: Size, by: Stamp }),
+      z.object({ sha256: Sha256, state: z.literal('removed'), kind: MediaKind, size: Size }),
       z.object({ sha256: Sha256, state: z.literal('unknown') }),
     ])) }),
   },
@@ -199,7 +218,8 @@ export const Sync = {
       is no longer the version the project holds. */
   Accept: { Req: Req(Project, z.object({ id: ExtensionCloudId, tree: Sha1, guests: z.array(z.string()) })), Res: RefState },
   /** POST /restart. An owner's signed "start the history again": the project and each line named get a new first commit
-      with no parent. Everything before can't be read from then on, and is deleted after 30 days. */
+      with no parent. Everything before can't be read from then on, videos rendered from it included, and is deleted
+      after 30 days. */
   Restart: { Req: Req(Project, z.object({ from: Sha1, to: Sha1, extensions: z.array(LineMove.extend({ from: Sha1 })).max(SYNC_LIMITS.lines).default([]) })), Res: RefState },
 } as const;
 
@@ -207,8 +227,8 @@ export const Sync = {
 export const Storage = {
   /** GET /storage. Every byte stored, once: old versions, unfinished uploads and what is held for deletion included. */
   Get: { Req: Req(Workspace), Res: z.object({ used: Size, limit: Size, held: Size, uploading: Size }) },
-  /** GET /storage/old. An owner's list of files only old versions use, biggest first. */
-  Old: { Req: Req(Workspace), Res: z.object({ media: z.array(z.object({ sha256: Sha256, size: Size, projects: z.array(z.object({ id: Uuid, name: z.string() })) })) }) },
+  /** GET /storage/old. An owner's list of files only old versions use, and finished videos, biggest first. */
+  Old: { Req: Req(Workspace), Res: z.object({ media: z.array(z.object({ sha256: Sha256, size: Size, kind: MediaKind, projects: z.array(z.object({ id: Uuid, name: z.string() })) })) }) },
   /** POST /storage/remove. Takes such files out of the cloud: old versions show them missing at once. They are held for
       30 days, and count until then. `in_use` if a project's newest version uses one. */
   Remove: { Req: Req(Workspace, z.object({ media: z.array(Sha256).min(1).max(SYNC_LIMITS.missing) })), Res: z.object({ removed: z.array(Sha256), bytes: Size, freedAt: IsoDate }) },
@@ -239,12 +259,20 @@ export const SyncError = z.discriminatedUnion('code', [
   z.object({ code: z.literal('guest_change'), extensions: z.array(z.object({ id: ExtensionCloudId, tree: Sha1 })) }),
   /** 409. The library already has another extension with this id: use it (`existing`) or merge into it. */
   z.object({ code: z.literal('extension_exists'), extensionId: z.string(), existing: ExtensionCloudId }),
-  /** 422. A lock names an extension the library has no line for, or a line commit isn't one (`LINE_IDENTITY`). */
+  /** 422. A lock names an extension the library has no line for, a line commit isn't one (`LINE_IDENTITY`), or a line would
+      start under an id that isn't this library's own. */
   z.object({ code: z.literal('bad_extension'), extensions: z.array(ExtensionCloudId) }),
   /** 402 (`plan_required`: the workspace's plan includes no storage) or 413 (`storage_full`, `guest_storage_full`). */
   z.object({ code: z.enum(['plan_required', 'storage_full', 'guest_storage_full']), used: Size, limit: Size, needed: Size }),
   /** 409. Some parts of the upload haven't arrived. */
   z.object({ code: z.literal('parts_missing'), parts: z.array(z.number().int().positive()) }),
   z.object({ code: z.literal('in_use'), media: z.array(Sha256) }),
+  /** 422. This workspace takes only proxies. `original`: this file would be stored; `no_proxy`: it has none here. At most
+      1,000; there may be more. An upload refused for this names the one file. */
+  z.object({ code: z.literal('proxies_only'), files: z.array(z.object({ sha256: Sha256, name: z.string(), why: z.enum(['original', 'no_proxy']) })) }),
+  /** 409. A render can't be asked for (renders.ts). `unknown`: not a version this project or its library holds, or not one
+      the caller may read; `blocked`: by an owner; `not_theirs`: the person asked can't read it. `version`: they can't read
+      the project's version itself. */
+  z.object({ code: z.literal('render_refused'), version: z.boolean(), extensions: z.array(z.object({ id: z.string(), why: z.enum(['unknown', 'blocked', 'not_theirs']) })) }),
 ]);
 export type SyncError = z.infer<typeof SyncError>;

@@ -7,12 +7,11 @@ use gpui::App;
 use objc2::{AnyThread, runtime::AnyObject};
 use objc2_app_kit::{NSBezelStyle, NSButton, NSColor, NSForegroundColorAttributeName, NSWindow};
 use objc2_foundation::{NSAttributedString, NSDictionary};
-use pm_compat_runner::manifest;
+use pm_compat_runner::{ext_write, manifest};
 use pm_design::Tokens;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
@@ -58,10 +57,6 @@ pub(crate) fn create(profile: &Path, name: &str, kind: Kind) -> Result<String, S
     value["author"] = json!("user");
     value["entry"] = json!(entry);
 
-    let root = profile.join("extensions");
-    let failed =
-        |error: std::io::Error| format!("Couldn’t save the extension in this profile. {error}");
-    fs::create_dir_all(&root).map_err(failed)?;
     let stem = folder_stem(name);
     for number in 1.. {
         let id = if number == 1 {
@@ -69,41 +64,25 @@ pub(crate) fn create(profile: &Path, name: &str, kind: Kind) -> Result<String, S
         } else {
             format!("{stem}-{number}")
         };
-        let folder = root.join(&id);
-        match fs::create_dir(&folder) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(failed(error)),
-        }
         value["id"] = json!(id);
+        manifest::parse(&value)?;
+        let bytes = serde_json::to_vec_pretty(&value).expect("serializable manifest");
         let source = match kind {
             Kind::Panel => source.to_owned(),
             Kind::Effect => source
                 .replace("'gradient-tint.effect'", &format!("'{id}.effect'"))
                 .replace("'Gradient Tint'", &json!(name).to_string()),
         };
-        let result = write_template(&folder, &value, entry, &source);
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&folder);
+        let added = ext_write::add(profile, &id, &|staged| {
+            fs::write(staged.join(entry), &source)?;
+            fs::write(staged.join("manifest.json"), &bytes)
+        })
+        .map_err(|error| format!("Couldn’t save the extension in this profile. {error}"))?;
+        if added {
+            return Ok(id);
         }
-        result?;
-        return Ok(id);
     }
     unreachable!()
-}
-
-fn write_template(folder: &Path, value: &Value, entry: &str, source: &str) -> Result<(), String> {
-    manifest::parse(value)?;
-    let bytes = serde_json::to_vec_pretty(value).expect("serializable manifest");
-    // Publish manifest last. Discovery can only see complete starter folders.
-    let result = (|| {
-        fs::write(folder.join(entry), source)?;
-        let mut file = tempfile::NamedTempFile::new_in(folder)?;
-        file.write_all(&bytes)?;
-        file.persist_noclobber(folder.join("manifest.json"))?;
-        Ok::<_, std::io::Error>(())
-    })();
-    result.map_err(|error| format!("Couldn’t write the starter files. {error}"))
 }
 
 pub(crate) fn surface() -> Surface {

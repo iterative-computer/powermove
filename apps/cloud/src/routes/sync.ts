@@ -3,11 +3,11 @@
 import { and, eq } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import type { ZodType } from 'zod';
-import { Storage, Sync, SYNC_LIMITS } from '@powermove/registry/wire';
+import { PERSON_HEADER, Storage, Sync, SYNC_LIMITS } from '@powermove/registry/wire';
 import { isSha1Hex, isSha256Hex, type InflateMeter } from '@powermove/registry/git';
-import { callerOf, memberOf, ownerOf, projectAccess } from '../access';
+import { atProject, callerOf, memberOf, ownerOf, projectAccess, type Caller, type Place } from '../access';
 import { storageLimit } from '../billing/workspace-plan';
-import { readJsonLimited } from '../body';
+import { jsonOf, readJsonLimited, readLimited } from '../body';
 import type { Env } from '../env';
 import { missingMedia, storeMedia, type MediaFile } from '../media/store';
 import { abortUpload, finishUpload, putPart, startUpload } from '../media/uploads';
@@ -22,6 +22,7 @@ import { accept, expose, restart } from '../sync/decide';
 import { downloads, listObjects, mediaKey, objectsFor, readLink } from '../sync/fetch';
 import { oldMedia, removeMedia, restoreMedia } from '../sync/footage';
 import { exposureOf } from '../sync/guests';
+import { signingMac } from '../sync/macs';
 import { push } from '../sync/push';
 import { extensionHistory, libraryOf, projectHistory, refState } from '../sync/refs';
 import { V2Error } from '../v2-error';
@@ -30,13 +31,24 @@ import { V2Error } from '../v2-error';
 const JSON_BYTES = 2 * 1024 * 1024;
 const bad = () => new V2Error(400, 'bad_request');
 
-/** The signed-in person and what they are to the project, or a refusal. */
-export async function enter(c: Context<Env>) {
+/** The signed-in person, unless they ask too often. */
+export async function syncing(c: Context<Env>): Promise<Caller> {
   const caller = callerOf(c);
   if (!(await c.env.RL_SYNC.limit({ key: caller.userId })).success) throw new V2Error(429, 'rate_limited', 60);
+  return caller;
+}
+/** The signed-in person and what they are to the project, or a refusal. */
+export async function enter(c: Context<Env>) {
+  const caller = await syncing(c);
   return { caller, userId: caller.userId, access: await projectAccess(c.var.data.db, caller, c.req.param('projectId')!) };
 }
 const body = async <T>(c: Context<Env>, schema: { shape: { body: ZodType<T> } }): Promise<T> => schema.shape.body.parse(await readJsonLimited(c, JSON_BYTES));
+
+/** As `body`, with the caller's Mac that signed it for their Library, if one did. */
+export async function signedBody<T>(c: Context<Env>, schema: { shape: { body: ZodType<T> } }): Promise<{ asked: T; mac: string | null }> {
+  const text = await readLimited(c, JSON_BYTES);
+  return { asked: schema.shape.body.parse(jsonOf(text)), mac: await signingMac(c, text) };
+}
 
 /** The parts of a form, each named by its hash. */
 async function* parts(c: Context<Env>, named: (name: string) => boolean) {
@@ -47,12 +59,13 @@ async function* parts(c: Context<Env>, named: (name: string) => boolean) {
   }
 }
 
-export const syncRoutes = new Hono<Env>()
-  .post('/:projectId/missing', async (c) => {
+/** Objects up and down, the same for a project and for a Library: `enter` says which, and who asks. */
+export const objectRoutes = (enter: (c: Context<Env>) => Promise<{ userId: string; access: Place }>) => new Hono<Env>()
+  .post('/missing', async (c) => {
     const { access } = await enter(c), { objects, media } = await body(c, Sync.Missing.Req), { db } = c.var.data;
-    return c.json({ objects: await missingObjects(db, access, objects), media: await missingMedia(db, access, media) });
+    return c.json({ objects: await missingObjects(db, access, objects), media: media.length ? await missingMedia(db, atProject(access), media) : [] });
   })
-  .post('/:projectId/objects', async (c) => {
+  .post('/objects', async (c) => {
     const { access, userId } = await enter(c), meter: InflateMeter = { bytes: 0 };
     const read: ReadObject[] = [], rejected: { sha: string; code: Rejection }[] = [];
     for await (const { name: sha, bytes } of parts(c, isSha1Hex)) {
@@ -64,6 +77,36 @@ export const syncRoutes = new Hono<Env>()
     const done = await storeObjects(c.var.data, c.env.OBJECTS, access, userId, read);
     return c.json({ stored: done.stored, rejected: [...rejected, ...done.rejected] });
   })
+  .post('/uploads', async (c) => {
+    const { access, userId } = await enter(c);
+    return c.json(await startUpload(c.var.data, c.env, access, userId, await body(c, Sync.UploadStart.Req)));
+  })
+  .put('/uploads/:uploadId/parts/:part', async (c) => {
+    const { access, userId } = await enter(c), { uploadId, part } = Sync.UploadPart.Req.shape.params.omit({ projectId: true }).parse(c.req.param());
+    const length = Number(c.req.header('content-length'));
+    if (!c.req.raw.body || !Number.isSafeInteger(length)) throw bad();
+    await putPart(c.var.data, c.env, access, userId, uploadId, part, length, c.req.raw.body);
+    return c.body(null, 204);
+  })
+  .post('/uploads/:uploadId/finish', async (c) => {
+    const { access, userId } = await enter(c), { uploadId } = Sync.UploadFinish.Req.shape.params.omit({ projectId: true }).parse(c.req.param());
+    return c.json(await finishUpload(c.var.data, c.env, access, userId, uploadId));
+  })
+  .delete('/uploads/:uploadId', async (c) => {
+    const { access, userId } = await enter(c), { uploadId } = Sync.UploadAbort.Req.shape.params.omit({ projectId: true }).parse(c.req.param());
+    await abortUpload(c.var.data, c.env, access, userId, uploadId);
+    return c.body(null, 204);
+  })
+  .post('/objects/list', async (c) => {
+    const { access } = await enter(c), { want, have } = await body(c, Sync.ObjectList.Req);
+    return c.json({ objects: await listObjects(c.var.data.db, access, want, have) });
+  })
+  .post('/objects/fetch', async (c) => {
+    const { access } = await enter(c), { objects } = await body(c, Sync.ObjectFrames.Req);
+    return c.body(objectFrames(c.env.OBJECTS, await objectsFor(c.var.data.db, access, objects)), 200, { 'Content-Type': 'application/x-powermove-objects', 'Cache-Control': 'no-store' });
+  });
+
+export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(enter))
   .post('/:projectId/media', async (c) => {
     const { access, userId } = await enter(c), files: MediaFile[] = [], large: string[] = [];
     for await (const { name: sha256, bytes } of parts(c, isSha256Hex)) {
@@ -73,26 +116,6 @@ export const syncRoutes = new Hono<Env>()
     const { stored, rejected } = await storeMedia(c.var.data, c.env.MEDIA, access, userId, files);
     return c.json({ stored, rejected: [...large.map((sha256) => ({ sha256, code: 'too_large' as const })), ...rejected] });
   })
-  .post('/:projectId/uploads', async (c) => {
-    const { access, userId } = await enter(c);
-    return c.json(await startUpload(c.var.data, c.env, access, userId, await body(c, Sync.UploadStart.Req)));
-  })
-  .put('/:projectId/uploads/:uploadId/parts/:part', async (c) => {
-    const { access, userId } = await enter(c), { uploadId, part } = Sync.UploadPart.Req.shape.params.parse(c.req.param());
-    const length = Number(c.req.header('content-length'));
-    if (!c.req.raw.body || !Number.isSafeInteger(length)) throw bad();
-    await putPart(c.var.data, c.env, access, userId, uploadId, part, length, c.req.raw.body);
-    return c.body(null, 204);
-  })
-  .post('/:projectId/uploads/:uploadId/finish', async (c) => {
-    const { access, userId } = await enter(c), { uploadId } = Sync.UploadFinish.Req.shape.params.parse(c.req.param());
-    return c.json(await finishUpload(c.var.data, c.env, access, userId, uploadId));
-  })
-  .delete('/:projectId/uploads/:uploadId', async (c) => {
-    const { access, userId } = await enter(c), { uploadId } = Sync.UploadAbort.Req.shape.params.parse(c.req.param());
-    await abortUpload(c.var.data, c.env, access, userId, uploadId);
-    return c.body(null, 204);
-  })
   .get('/:projectId/refs', async (c) => c.json(await refState(c.var.data.db, (await enter(c)).access)))
   .get('/:projectId/history', async (c) => c.json(await projectHistory(c.var.data.db, (await enter(c)).access, Sync.History.Req.shape.query.parse(c.req.query()).before)))
   .get('/:projectId/extensions/:id/history', async (c) => {
@@ -100,16 +123,15 @@ export const syncRoutes = new Hono<Env>()
     return c.json(await extensionHistory(c.var.data.db, access, id, Sync.ExtensionHistory.Req.shape.query.parse(c.req.query()).before));
   })
   .post('/:projectId/push', async (c) => {
-    const { caller, access } = await enter(c);
-    return c.json(await push(c.var.data, caller, access.projectId, await body(c, Sync.Push.Req)));
-  })
-  .post('/:projectId/objects/list', async (c) => {
-    const { access } = await enter(c), { want, have } = await body(c, Sync.ObjectList.Req);
-    return c.json({ objects: await listObjects(c.var.data.db, access, want, have) });
-  })
-  .post('/:projectId/objects/fetch', async (c) => {
-    const { access } = await enter(c), { objects } = await body(c, Sync.ObjectFrames.Req);
-    return c.body(objectFrames(c.env.OBJECTS, await objectsFor(c.var.data.db, access, objects)), 200, { 'Content-Type': 'application/x-powermove-objects', 'Cache-Control': 'no-store' });
+    const { caller, access: { projectId, workspaceId } } = await enter(c), { asked, mac } = await signedBody(c, Sync.Push.Req);
+    const go = (shared: string[]) => push(c.var.data, caller, projectId, asked, { mac, shared });
+    // The push itself says what a team would newly read; the yes that came must be to just that.
+    try { return c.json(await go([])); } catch (error) {
+      if (!(error instanceof V2Error) || error.code !== 'person_required' || c.req.header(PERSON_HEADER) === undefined) throw error;
+      const extensions = error.more!.extensions as string[];
+      await requirePerson(c, 'share_extension', { workspaceId, extensions });
+      return c.json(await go(extensions));
+    }
   })
   .post('/:projectId/downloads', async (c) => {
     const { access, userId } = await enter(c), { media } = await body(c, Sync.Downloads.Req);
@@ -130,10 +152,10 @@ export const syncRoutes = new Hono<Env>()
     return c.json(await accept(c.var.data, caller, projectId, asked));
   })
   .post('/:projectId/restart', async (c) => {
-    const { access: { projectId, as }, caller } = await member(c), asked = await body(c, Sync.Restart.Req);
+    const { access: { projectId, as }, caller } = await member(c), { asked, mac } = await signedBody(c, Sync.Restart.Req);
     if (as !== 'owner') throw new V2Error(403, 'owners_only');
     await requirePerson(c, 'start_history_again', { projectId, from: asked.from, to: asked.to, extensions: asked.extensions.map(({ id, from, to }) => `${id} ${from} ${to}`) });
-    return c.json(await restart(c.var.data, caller, projectId, asked));
+    return c.json(await restart(c.var.data, caller, projectId, asked, mac));
   });
 
 async function member(c: Context<Env>) {

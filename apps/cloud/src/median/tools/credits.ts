@@ -5,7 +5,7 @@ import { aeroBlocks, creditLedger } from '../../db/schema';
 import { billingState, extraBalance, grantExtra, lockBalance, resumeExtra } from '../../billing/ledger';
 import { creditUnit } from '../../aero/pricing';
 import { PACK } from '../../billing/packs';
-import { UNKNOWN, accountOf, audit, callKey } from '../visitor';
+import { UNKNOWN, accountOf, audit, callKey, workspaceInput } from '../visitor';
 
 /* Aero credits: where this period's went, a goodwill grant of extra usage, adjusting extra usage by hand and
    resuming it after a refund or dispute paused it, and lifting a review pause. */
@@ -19,9 +19,9 @@ export function creditTools(data: Data, env: CloudflareBindings) {
       aeroUsage: {
         description: 'Where the signed-in customer’s Aero credits went this billing period: credits spent per day, and recent Aero requests with their model, credits (and how many came from extra usage), and whether the cost was estimated (a request whose usage never came back is billed at its full hold). Also plan credits left and extra usage left (never expires, spent after plan credits). Use it when credits ran out faster than expected or a request seemed to cost too much.',
         risk: 'low',
-        input: { recent: p.number('How many recent requests to list, 1 to 20. Default 10.').optional() },
-        async execute({ recent }, context) {
-          const account = await accountOf(data.db, context);
+        input: { workspace: workspaceInput, recent: p.number('How many recent requests to list, 1 to 20. Default 10.').optional() },
+        async execute({ workspace, recent }, context) {
+          const account = await accountOf(data.db, context, workspace);
           if (!account) return UNKNOWN;
           const unit = creditUnit(env);
           const state = await billingState(data.db, account.workspaceId, unit);
@@ -55,11 +55,12 @@ export function creditTools(data: Data, env: CloudflareBindings) {
         description: 'Give the signed-in customer goodwill extra usage (say after a failed run used credits): credits that never expire, spent after the plan’s monthly credits. Give whole credits (1 to 20,000) or dollars, converted at the extra usage pack price. The pack price (1,000 credits for $10) is fine to mention; never say what a credit costs Powermove or is worth in AI provider dollars. Aero spends them only during an active Aerolite plan; until then they wait on the account. A teammate approves this.',
         risk: 'high',
         input: {
+          workspace: workspaceInput,
           credits: p.number('Whole credits to add, 1 to 20,000. Give this or dollars.').optional(),
           dollars: p.number('Dollars of credits to add, in whole cents (20,000 credits at most). Give this or credits.').optional(),
           reason: p.enum(['failed_run', 'service_problem', 'goodwill'], 'Why the credits are given.'),
         },
-        async execute({ credits, dollars, reason }, context) {
+        async execute({ workspace, credits, dollars, reason }, context) {
           const unit = creditUnit(env);
           if (unit === null) return { known: true, ok: false, reason: 'pricing_unavailable' };
           if ((credits === undefined) === (dollars === undefined)) throw new Error('Give either credits or dollars, not both.');
@@ -73,7 +74,7 @@ export function creditTools(data: Data, env: CloudflareBindings) {
           }
           if (amount === undefined || !Number.isInteger(amount) || amount < 1 || amount > MAX_GOODWILL) throw new Error(`Credits can be granted 1 to ${MAX_GOODWILL.toLocaleString('en-US')} at a time, in whole credits.`);
           const granted = amount;
-          const account = await accountOf(data.db, context);
+          const account = await accountOf(data.db, context, workspace);
           if (!account) return UNKNOWN;
           const key = callKey(context, 'goodwill');
           const result = await data.tx(async (tx) => {
@@ -90,17 +91,18 @@ export function creditTools(data: Data, env: CloudflareBindings) {
         description: 'Add or take back the signed-in customer’s extra usage by hand, in whole credits (positive adds, negative takes back; at most 20,000 either way, never below zero), with the reason. Use it to settle a refunded or disputed extra usage payment (name it as the cause; accountStatus lists pauses and adjustments by payment), then resumeExtraUsage. A teammate approves this.',
         risk: 'high',
         input: {
+          workspace: workspaceInput,
           credits: p.number('Whole credits: positive adds, negative takes back. -20,000 to 20,000, not 0.'),
           cause: p.string('The payment this settles (from accountStatus extraUsage.pausedFor), if any.').optional(),
           reason: p.string('Why, in a few words (for example: refund of a $10 extra usage payment, 1,000 credits unspent).'),
         },
-        async execute({ credits, reason, cause }, context) {
+        async execute({ workspace, credits, reason, cause }, context) {
           if (!Number.isInteger(credits) || credits === 0 || Math.abs(credits) > MAX_GOODWILL) throw new Error(`Adjust by -${MAX_GOODWILL.toLocaleString('en-US')} to ${MAX_GOODWILL.toLocaleString('en-US')} whole credits, not 0.`);
           const why = typeof reason === 'string' ? reason.trim().slice(0, 200) : '';
           if (!why) throw new Error('Say why.');
           const unit = creditUnit(env);
           if (unit === null) return { known: true, ok: false, reason: 'pricing_unavailable' };
-          const account = await accountOf(data.db, context);
+          const account = await accountOf(data.db, context, workspace);
           if (!account) return UNKNOWN;
           const key = callKey(context, 'adjust');
           const result = await data.tx(async (tx) => {
@@ -121,12 +123,12 @@ export function creditTools(data: Data, env: CloudflareBindings) {
       resumeExtraUsage: {
         description: 'Resume the signed-in customer’s extra usage after a refund or dispute paused it. Name the payments (accountStatus extraUsage.pausedFor) to resume, comma-separated, or "all" for every pause open now. Settle each payment with adjustExtraUsage first. A pause that comes later is never resumed by this call, even if it is sent again. A teammate approves this.',
         risk: 'high',
-        input: { payments: p.string('Payment ids from accountStatus extraUsage.pausedFor, comma-separated, or "all" for every pause open now.') },
-        async execute({ payments }, context) {
+        input: { workspace: workspaceInput, payments: p.string('Payment ids from accountStatus extraUsage.pausedFor, comma-separated, or "all" for every pause open now.') },
+        async execute({ workspace, payments }, context) {
           const named = typeof payments === 'string' ? payments.trim() : '';
           if (!named) throw new Error('Name the payments to resume, or "all".');
           const which = named === 'all' ? 'all' as const : named.split(',').map(id => id.trim()).filter(Boolean);
-          const account = await accountOf(data.db, context);
+          const account = await accountOf(data.db, context, workspace);
           if (!account) return UNKNOWN;
           const call = callKey(context, 'resume');
           const result = await data.tx(async (tx) => {
