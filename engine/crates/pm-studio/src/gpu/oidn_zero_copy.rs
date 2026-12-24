@@ -3,44 +3,11 @@
 use super::{Renderer, storage, uniform};
 use wgpu::util::DeviceExt;
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CString, c_void},
     time::Instant,
 };
 
-pub(super) type Device = *mut c_void;
-pub(super) type Filter = *mut c_void;
-pub(super) type Buffer = *mut c_void;
-
-pub(super) const FORMAT_FLOAT3: i32 = 3;
-
-unsafe extern "C" {
-    pub(super) fn oidnNewMetalDevice(command_queues: *const *mut c_void, num_queues: i32) -> Device;
-    pub(super) fn oidnCommitDevice(device: Device);
-    pub(super) fn oidnReleaseDevice(device: Device);
-    pub(super) fn oidnGetDeviceError(device: Device, message: *mut *const c_char) -> i32;
-    pub(super) fn oidnNewSharedBufferFromMetal(device: Device, buffer: *mut c_void) -> Buffer;
-    pub(super) fn oidnReleaseBuffer(buffer: Buffer);
-    pub(super) fn oidnNewFilter(device: Device, kind: *const c_char) -> Filter;
-    pub(super) fn oidnSetFilterImage(
-        filter: Filter,
-        name: *const c_char,
-        buffer: Buffer,
-        format: i32,
-        width: usize,
-        height: usize,
-        offset: usize,
-        pixel_stride: usize,
-        row_stride: usize,
-    );
-    pub(super) fn oidnSetFilterBool(filter: Filter, name: *const c_char, value: bool);
-    pub(super) fn oidnSetFilterInt(filter: Filter, name: *const c_char, value: i32);
-    pub(super) fn oidnSetFilterFloat(filter: Filter, name: *const c_char, value: f32);
-    pub(super) fn oidnCommitFilter(filter: Filter);
-    pub(super) fn oidnExecuteFilterAsync(filter: Filter);
-    pub(super) fn oidnSyncDevice(device: Device);
-    pub(super) fn oidnReleaseFilter(filter: Filter);
-    pub(super) fn oidnUnsetFilterImage(filter: Filter, name: *const c_char);
-}
+use crate::denoise::{self, Buffer, Device, Filter, Work};
 
 /// Retained Metal private buffer shared between wgpu (`accum`/`bgsum`/`gbuf`)
 /// and OIDN (`oidnNewSharedBufferFromMetal`) on the same `MTLCommandQueue`.
@@ -55,6 +22,19 @@ unsafe impl Send for SharedMetalBuffer {}
 impl SharedMetalBuffer {
     pub(super) fn as_raw(&self) -> *mut c_void {
         objc2::rc::Retained::as_ptr(&self.0) as *mut c_void
+    }
+}
+
+/// The denoiser's own memory as a buffer, until it next runs: see
+/// `studioDenoiseScratch`.
+fn denoiser_scratch(device: &wgpu::Device, denoiser: Device, desc: &wgpu::BufferDescriptor) -> Option<wgpu::Buffer> {
+    // SAFETY: The denoiser returns one of its live buffers, or null. Retained
+    // here, on the device that both share. Every pass writes before it reads.
+    unsafe {
+        let raw = denoise::studioDenoiseScratch(denoiser, desc.size as usize);
+        let metal = objc2::rc::Retained::retain(raw.cast())?;
+        let buffer = wgpu::hal::metal::Device::buffer_from_raw(metal, desc.size);
+        Some(device.create_buffer_from_hal::<wgpu::hal::api::Metal>(buffer, desc))
     }
 }
 
@@ -142,11 +122,20 @@ pub(super) struct ExportTemporal {
     apply: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
-    /// The history of the last frame, and scratch for the next.
-    history: [Option<wgpu::Buffer>; 2],
+    /// The history of the last frame.
+    history: Option<wgpu::Buffer>,
     size: (u32, u32),
     previous_camera: Option<[[f32; 4]; 4]>,
     previous_worlds: Vec<[f32; 12]>,
+}
+
+impl ExportTemporal {
+    fn release(&mut self) {
+        self.history = None;
+        self.tiles = None;
+        self.size = (0, 0);
+        self.previous_camera = None;
+    }
 }
 
 #[repr(C)]
@@ -817,29 +806,29 @@ impl LayeredOidn {
             || self.mtl_buffers.iter().any(Option::is_some);
         if has_any && !device.is_null() {
             unsafe {
-                oidnSyncDevice(device);
+                denoise::studioSyncDenoise(device);
                 for f in [self.beauty, self.shade] {
                     if !f.is_null() {
                         for name in [c"color", c"albedo", c"normal", c"output"] {
-                            oidnUnsetFilterImage(f, name.as_ptr());
+                            denoise::studioUnsetDenoiseImage(f, name.as_ptr());
                         }
                     }
                 }
                 if !self.albedo.is_null() {
                     for name in [c"albedo", c"output"] {
-                        oidnUnsetFilterImage(self.albedo, name.as_ptr());
+                        denoise::studioUnsetDenoiseImage(self.albedo, name.as_ptr());
                     }
                 }
                 if !self.normal.is_null() {
                     for name in [c"normal", c"output"] {
-                        oidnUnsetFilterImage(self.normal, name.as_ptr());
+                        denoise::studioUnsetDenoiseImage(self.normal, name.as_ptr());
                     }
                 }
             }
         }
         for b in &mut self.oidn_buffers {
             if !b.is_null() {
-                unsafe { oidnReleaseBuffer(*b) };
+                unsafe { denoise::studioReleaseDenoiseBuffer(*b) };
                 *b = std::ptr::null_mut();
             }
         }
@@ -856,7 +845,7 @@ impl LayeredOidn {
         unsafe {
             for f in [self.beauty, self.shade, self.albedo, self.normal] {
                 if !f.is_null() {
-                    oidnReleaseFilter(f);
+                    denoise::studioReleaseDenoiseFilter(f);
                 }
             }
         }
@@ -914,29 +903,29 @@ impl Drop for ZeroCopyOidn {
     fn drop(&mut self) {
         unsafe {
             if !self.device.is_null() {
-                oidnSyncDevice(self.device);
+                denoise::studioSyncDenoise(self.device);
             }
             if let Some(layered) = self.layered.take() {
                 layered.release_all(self.device);
             }
             if !self.filter.is_null() {
-                oidnReleaseFilter(self.filter);
+                denoise::studioReleaseDenoiseFilter(self.filter);
             }
             if !self.albedo_filter.is_null() {
-                oidnReleaseFilter(self.albedo_filter);
+                denoise::studioReleaseDenoiseFilter(self.albedo_filter);
             }
             if !self.normal_filter.is_null() {
-                oidnReleaseFilter(self.normal_filter);
+                denoise::studioReleaseDenoiseFilter(self.normal_filter);
             }
             for b in &mut self.oidn_buffers {
                 if !b.is_null() {
-                    oidnReleaseBuffer(*b);
+                    denoise::studioReleaseDenoiseBuffer(*b);
                     *b = std::ptr::null_mut();
                 }
             }
             self.mtl_buffers = std::array::from_fn(|_| None);
             if !self.device.is_null() {
-                oidnReleaseDevice(self.device);
+                denoise::studioReleaseDenoiseDevice(self.device);
             }
         }
     }
@@ -948,44 +937,26 @@ impl ZeroCopyOidn {
     }
 
     pub(super) fn check_device(device: Device) -> Result<(), String> {
-        let mut msg = std::ptr::null();
-        let code = unsafe { oidnGetDeviceError(device, &mut msg) };
-        if code == 0 {
-            return Ok(());
-        }
-        let text = if msg.is_null() {
-            format!("OIDN Metal error {code}")
-        } else {
-            unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned()
-        };
-        Err(text)
+        denoise::check(device)
     }
 
     fn new(r: &Renderer) -> Result<Self, String> {
         let queue_hal = unsafe { r.queue.as_hal::<wgpu::hal::api::Metal>() }
             .ok_or("Zero-copy OIDN requires Metal queue")?;
         let raw_queue: *mut c_void = (queue_hal.as_raw() as *const _ as *mut c_void).cast();
-        let device = unsafe { oidnNewMetalDevice(&raw_queue, 1) };
         drop(queue_hal);
-        if device.is_null() {
-            return Err("OIDN Metal device unavailable (libOpenImageDenoise_device_metal missing)".into());
-        }
-        unsafe { oidnCommitDevice(device) };
-        if let Err(e) = Self::check_device(device) {
-            unsafe { oidnReleaseDevice(device) };
-            return Err(e);
-        }
-        let filter = unsafe { oidnNewFilter(device, cname("RT").as_ptr()) };
+        let device = denoise::device(raw_queue)?;
+        let filter = unsafe { denoise::studioNewDenoiseFilter(device, false) };
         if filter.is_null() {
             unsafe {
-                oidnReleaseDevice(device);
+                denoise::studioReleaseDenoiseDevice(device);
             }
             return Err("OIDN RT filter unavailable on Metal".into());
         }
         if let Err(e) = Self::check_device(device) {
             unsafe {
-                oidnReleaseFilter(filter);
-                oidnReleaseDevice(device);
+                denoise::studioReleaseDenoiseFilter(filter);
+                denoise::studioReleaseDenoiseDevice(device);
             }
             return Err(e);
         }
@@ -1234,7 +1205,7 @@ impl ZeroCopyOidn {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            history: [None, None],
+            history: None,
             size: (0, 0),
             previous_camera: None,
             previous_worlds: Vec::new(),
@@ -1306,25 +1277,25 @@ impl ZeroCopyOidn {
             || self.mtl_buffers.iter().any(Option::is_some);
         if has_any && !self.device.is_null() {
             unsafe {
-                oidnSyncDevice(self.device);
+                denoise::studioSyncDenoise(self.device);
                 for name in [c"color", c"albedo", c"normal", c"output"] {
-                    oidnUnsetFilterImage(self.filter, name.as_ptr());
+                    denoise::studioUnsetDenoiseImage(self.filter, name.as_ptr());
                 }
                 if !self.albedo_filter.is_null() {
                     for name in [c"albedo", c"output"] {
-                        oidnUnsetFilterImage(self.albedo_filter, name.as_ptr());
+                        denoise::studioUnsetDenoiseImage(self.albedo_filter, name.as_ptr());
                     }
                 }
                 if !self.normal_filter.is_null() {
                     for name in [c"normal", c"output"] {
-                        oidnUnsetFilterImage(self.normal_filter, name.as_ptr());
+                        denoise::studioUnsetDenoiseImage(self.normal_filter, name.as_ptr());
                     }
                 }
             }
         }
         for b in &mut self.oidn_buffers {
             if !b.is_null() {
-                unsafe { oidnReleaseBuffer(*b) };
+                unsafe { denoise::studioReleaseDenoiseBuffer(*b) };
                 *b = std::ptr::null_mut();
             }
         }
@@ -1334,6 +1305,30 @@ impl ZeroCopyOidn {
         self.bound_size = (0, 0);
         self.bound_clean_aux = None;
         self.release_transient();
+    }
+
+    /// Filters the bound film, its guides first with `neural_guides`, and waits.
+    fn filter_native(&self, neural_guides: bool, cancelled: Option<&dyn Fn() -> bool>) -> Result<(), String> {
+        if neural_guides && !self.albedo_filter.is_null() && !self.normal_filter.is_null() {
+            // Half of the denoiser's time: a picture that can be dropped is
+            // asked about again before the rest.
+            for filter in [self.albedo_filter, self.normal_filter] {
+                unsafe {
+                    denoise::studioExecuteDenoise(filter);
+                    if cancelled.is_some() {
+                        denoise::studioSyncDenoise(self.device);
+                    }
+                }
+                if cancelled.is_some_and(|c| c()) {
+                    return Err(crate::SUPERSEDED.into());
+                }
+            }
+        }
+        unsafe {
+            denoise::studioExecuteDenoise(self.filter);
+            denoise::studioSyncDenoise(self.device);
+        }
+        Self::check_device(self.device)
     }
 
     pub(super) fn invalidate_pack_groups(&mut self) {
@@ -1368,7 +1363,7 @@ impl ZeroCopyOidn {
             let handle = handle.ok_or("Missing shared Metal output buffer")?;
             self.output = Some(output);
             for (i, buf) in bufs.into_iter().chain([&handle]).enumerate() {
-                let obuf = unsafe { oidnNewSharedBufferFromMetal(self.device, buf.as_raw()) };
+                let obuf = unsafe { denoise::studioNewDenoiseBuffer(self.device, buf.as_raw()) };
                 if obuf.is_null() {
                     self.unbind_shared_buffers();
                     Self::check_device(self.device)?;
@@ -1391,11 +1386,10 @@ impl ZeroCopyOidn {
             ];
             for (name, buf) in bindings {
                 unsafe {
-                    oidnSetFilterImage(
+                    denoise::studioSetDenoiseImage(
                         self.filter,
                         cname(name).as_ptr(),
                         buf,
-                        FORMAT_FLOAT3,
                         w as usize,
                         h as usize,
                         0,
@@ -1413,61 +1407,53 @@ impl ZeroCopyOidn {
                 let use_neural_aux = !clean_aux && quality >= 6;
                 if use_neural_aux {
                     if self.albedo_filter.is_null() {
-                        self.albedo_filter = oidnNewFilter(self.device, cname("RT").as_ptr());
+                        self.albedo_filter = denoise::studioNewDenoiseFilter(self.device, false);
                     }
                     if self.normal_filter.is_null() {
-                        self.normal_filter = oidnNewFilter(self.device, cname("RT").as_ptr());
+                        self.normal_filter = denoise::studioNewDenoiseFilter(self.device, false);
                     }
                     for (aux_filter, aux_name, aux_buf) in [
                         (self.albedo_filter, "albedo", self.oidn_buffers[1]),
                         (self.normal_filter, "normal", self.oidn_buffers[2]),
                     ] {
                         if !aux_filter.is_null() {
-                            oidnSetFilterImage(
+                            denoise::studioSetDenoiseImage(
                                 aux_filter,
                                 cname(aux_name).as_ptr(),
                                 aux_buf,
-                                FORMAT_FLOAT3,
                                 w as usize,
                                 h as usize,
                                 0,
                                 stride,
                                 row,
                             );
-                            oidnSetFilterImage(
+                            denoise::studioSetDenoiseImage(
                                 aux_filter,
                                 cname("output").as_ptr(),
                                 aux_buf,
-                                FORMAT_FLOAT3,
                                 w as usize,
                                 h as usize,
                                 0,
                                 stride,
                                 row,
                             );
-                            oidnSetFilterInt(aux_filter, cname("quality").as_ptr(), 4);
-                            oidnSetFilterInt(aux_filter, cname("maxMemoryMB").as_ptr(), 64);
-                            oidnCommitFilter(aux_filter);
+                            denoise::commit(aux_filter, Work::Alone, 4, Some(64));
                         }
                     }
                 } else if !self.albedo_filter.is_null() || !self.normal_filter.is_null() {
-                    oidnSyncDevice(self.device);
+                    denoise::studioSyncDenoise(self.device);
                     if !self.albedo_filter.is_null() {
-                        oidnReleaseFilter(self.albedo_filter);
+                        denoise::studioReleaseDenoiseFilter(self.albedo_filter);
                         self.albedo_filter = std::ptr::null_mut();
                     }
                     if !self.normal_filter.is_null() {
-                        oidnReleaseFilter(self.normal_filter);
+                        denoise::studioReleaseDenoiseFilter(self.normal_filter);
                         self.normal_filter = std::ptr::null_mut();
                     }
                 }
                 let high_res = u64::from(w) * u64::from(h) > 2_500_000;
                 let max_mem = if use_neural_aux || high_res { 128 } else { 256 };
-                oidnSetFilterBool(self.filter, cname("hdr").as_ptr(), true);
-                oidnSetFilterBool(self.filter, cname("cleanAux").as_ptr(), true);
-                oidnSetFilterInt(self.filter, cname("quality").as_ptr(), quality);
-                oidnSetFilterInt(self.filter, cname("maxMemoryMB").as_ptr(), max_mem);
-                oidnCommitFilter(self.filter);
+                denoise::commit(self.filter, Work::Beauty(true), quality, Some(max_mem));
             }
             if let Err(error) = Self::check_device(self.device) {
                 // A failed quality switch leaves the filter uncommitted even
@@ -1490,16 +1476,16 @@ impl ZeroCopyOidn {
         queue: &wgpu::Queue,
     ) -> Result<(), String> {
         if self.layered.is_none() {
-            let albedo = unsafe { oidnNewFilter(self.device, cname("RT").as_ptr()) };
-            let normal = unsafe { oidnNewFilter(self.device, cname("RT").as_ptr()) };
-            let beauty = unsafe { oidnNewFilter(self.device, cname("RT").as_ptr()) };
-            let shade = unsafe { oidnNewFilter(self.device, cname("RT").as_ptr()) };
+            let albedo = unsafe { denoise::studioNewDenoiseFilter(self.device, false) };
+            let normal = unsafe { denoise::studioNewDenoiseFilter(self.device, false) };
+            let beauty = unsafe { denoise::studioNewDenoiseFilter(self.device, false) };
+            let shade = unsafe { denoise::studioNewDenoiseFilter(self.device, false) };
             let dev_err = Self::check_device(self.device).err();
             if albedo.is_null() || normal.is_null() || beauty.is_null() || shade.is_null() || dev_err.is_some() {
                 unsafe {
                     for f in [beauty, shade, albedo, normal] {
                         if !f.is_null() {
-                            oidnReleaseFilter(f);
+                            denoise::studioReleaseDenoiseFilter(f);
                         }
                     }
                 }
@@ -1592,7 +1578,7 @@ impl ZeroCopyOidn {
                 layered.release_buffers(self.device);
                 return Err("Missing shared Metal layered OIDN buffer".into());
             };
-            let obuf = unsafe { oidnNewSharedBufferFromMetal(self.device, mtl.as_raw()) };
+            let obuf = unsafe { denoise::studioNewDenoiseBuffer(self.device, mtl.as_raw()) };
             if obuf.is_null() {
                 layered.release_buffers(self.device);
                 Self::check_device(self.device)?;
@@ -1608,6 +1594,14 @@ impl ZeroCopyOidn {
         }
         layered.size = (w, h);
         Ok(())
+    }
+
+    /// Lets go of all that the next frame makes again. Its history is gone, so
+    /// it starts a new shot.
+    pub(super) fn rest(&mut self) {
+        self.unbind_shared_buffers();
+        self.temporal.release();
+        denoise::release_idle(self.device);
     }
 
     pub(super) fn release_transient(&mut self) {
@@ -2002,11 +1996,10 @@ impl Renderer {
                     ("normal", layered.oidn_buffers[2]),
                     ("output", layered.oidn_buffers[3]),
                 ] {
-                    oidnSetFilterImage(
+                    denoise::studioSetDenoiseImage(
                         filter,
                         cname(param).as_ptr(),
                         buf,
-                        FORMAT_FLOAT3,
                         roi.2 as usize,
                         roi.3 as usize,
                         byte_off,
@@ -2014,11 +2007,7 @@ impl Renderer {
                         row,
                     );
                 }
-                oidnSetFilterBool(filter, cname("hdr").as_ptr(), true);
-                oidnSetFilterBool(filter, cname("cleanAux").as_ptr(), clean_aux);
-                oidnSetFilterInt(filter, cname("quality").as_ptr(), quality);
-                oidnSetFilterFloat(filter, cname("inputScale").as_ptr(), f32::NAN);
-                oidnCommitFilter(filter);
+                denoise::commit(filter, Work::Beauty(clean_aux), quality, None);
             }
             cache.set(Some((roi, quality, clean_aux)));
         };
@@ -2043,21 +2032,19 @@ impl Renderer {
                     let row = (aw as usize) * stride;
                     let nrm_off = (aw as usize) * (ah as usize) * stride;
                     unsafe {
-                        oidnSetFilterImage(layered.albedo, cname("albedo").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, 0, stride, row);
-                        oidnSetFilterImage(layered.albedo, cname("output").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, 0, stride, row);
-                        oidnSetFilterInt(layered.albedo, cname("quality").as_ptr(), aux_q);
-                        oidnCommitFilter(layered.albedo);
-                        oidnSetFilterImage(layered.normal, cname("normal").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, nrm_off, stride, row);
-                        oidnSetFilterImage(layered.normal, cname("output").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, nrm_off, stride, row);
-                        oidnSetFilterInt(layered.normal, cname("quality").as_ptr(), aux_q);
-                        oidnCommitFilter(layered.normal);
+                        denoise::studioSetDenoiseImage(layered.albedo, cname("albedo").as_ptr(), layered.oidn_buffers[3], aw as usize, ah as usize, 0, stride, row);
+                        denoise::studioSetDenoiseImage(layered.albedo, cname("output").as_ptr(), layered.oidn_buffers[3], aw as usize, ah as usize, 0, stride, row);
+                        denoise::commit(layered.albedo, Work::Alone, aux_q, None);
+                        denoise::studioSetDenoiseImage(layered.normal, cname("normal").as_ptr(), layered.oidn_buffers[3], aw as usize, ah as usize, nrm_off, stride, row);
+                        denoise::studioSetDenoiseImage(layered.normal, cname("output").as_ptr(), layered.oidn_buffers[3], aw as usize, ah as usize, nrm_off, stride, row);
+                        denoise::commit(layered.normal, Work::Alone, aux_q, None);
                     }
                     layered.aux_cfg.set(Some((key, aux_q)));
                 }
                 submit(enc, 3, a_roi, 0);
                 unsafe {
-                    oidnExecuteFilterAsync(layered.albedo);
-                    oidnExecuteFilterAsync(layered.normal);
+                    denoise::studioExecuteDenoise(layered.albedo);
+                    denoise::studioExecuteDenoise(layered.normal);
                 }
                 submit(enc, 4, a_roi, 0);
             } else if single_packed {
@@ -2067,19 +2054,18 @@ impl Renderer {
                     let row = (aw as usize) * stride;
                     unsafe {
                         for (filter, param) in [(layered.albedo, "albedo"), (layered.normal, "normal")] {
-                            oidnSetFilterImage(filter, cname(param).as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, 0, stride, row);
-                            oidnSetFilterImage(filter, cname("output").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, 0, stride, row);
-                            oidnSetFilterInt(filter, cname("quality").as_ptr(), aux_q);
-                            oidnCommitFilter(filter);
+                            denoise::studioSetDenoiseImage(filter, cname(param).as_ptr(), layered.oidn_buffers[3], aw as usize, ah as usize, 0, stride, row);
+                            denoise::studioSetDenoiseImage(filter, cname("output").as_ptr(), layered.oidn_buffers[3], aw as usize, ah as usize, 0, stride, row);
+                            denoise::commit(filter, Work::Alone, aux_q, None);
                         }
                     }
                     layered.aux_cfg.set(Some((key, aux_q)));
                 }
                 submit(enc, 3, a_roi, 1);
-                unsafe { oidnExecuteFilterAsync(layered.albedo); }
+                unsafe { denoise::studioExecuteDenoise(layered.albedo); }
                 submit(enc, 4, a_roi, 1);
                 submit(enc, 3, a_roi, 2);
-                unsafe { oidnExecuteFilterAsync(layered.normal); }
+                unsafe { denoise::studioExecuteDenoise(layered.normal); }
                 submit(enc, 4, a_roi, 2);
             } else {
                 let full = (2, 0, w, h);
@@ -2091,23 +2077,22 @@ impl Renderer {
                             (layered.albedo, "albedo", layered.oidn_buffers[1]),
                             (layered.normal, "normal", layered.oidn_buffers[2]),
                         ] {
-                            oidnSetFilterImage(filter, cname(param).as_ptr(), buf, FORMAT_FLOAT3, w as usize, h as usize, 0, stride, row);
-                            oidnSetFilterImage(filter, cname("output").as_ptr(), buf, FORMAT_FLOAT3, w as usize, h as usize, 0, stride, row);
-                            oidnSetFilterInt(filter, cname("quality").as_ptr(), aux_q);
-                            oidnCommitFilter(filter);
+                            denoise::studioSetDenoiseImage(filter, cname(param).as_ptr(), buf, w as usize, h as usize, 0, stride, row);
+                            denoise::studioSetDenoiseImage(filter, cname("output").as_ptr(), buf, w as usize, h as usize, 0, stride, row);
+                            denoise::commit(filter, Work::Alone, aux_q, None);
                         }
                     }
                     layered.aux_cfg.set(Some((full, aux_q)));
                 }
                 unsafe {
-                    oidnExecuteFilterAsync(layered.albedo);
-                    oidnExecuteFilterAsync(layered.normal);
+                    denoise::studioExecuteDenoise(layered.albedo);
+                    denoise::studioExecuteDenoise(layered.normal);
                 }
             }
         }
         if beauty != 0 {
             commit_roi(layered.beauty, &layered.beauty_cfg, b_roi, 6, true);
-            unsafe { oidnExecuteFilterAsync(layered.beauty); }
+            unsafe { denoise::studioExecuteDenoise(layered.beauty); }
         }
         submit(enc, 1, b_roi, 0);
         // For large frames (>1.2 MP), filter the low-frequency monochrome floor
@@ -2127,26 +2112,22 @@ impl Renderer {
                     let row = (hw as usize) * stride;
                     let plane = (hw as usize) * (hh as usize) * stride;
                     unsafe {
-                        oidnSetFilterImage(layered.shade, cname("color").as_ptr(), layered.oidn_buffers[0], FORMAT_FLOAT3, hw as usize, hh as usize, 0, stride, row);
-                        oidnSetFilterImage(layered.shade, cname("albedo").as_ptr(), layered.oidn_buffers[0], FORMAT_FLOAT3, hw as usize, hh as usize, plane, stride, row);
-                        oidnSetFilterImage(layered.shade, cname("normal").as_ptr(), layered.oidn_buffers[0], FORMAT_FLOAT3, hw as usize, hh as usize, 2 * plane, stride, row);
-                        oidnSetFilterImage(layered.shade, cname("output").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, hw as usize, hh as usize, 0, stride, row);
-                        oidnSetFilterBool(layered.shade, cname("hdr").as_ptr(), true);
-                        oidnSetFilterBool(layered.shade, cname("cleanAux").as_ptr(), true);
-                        oidnSetFilterInt(layered.shade, cname("quality").as_ptr(), 6);
-                        oidnSetFilterFloat(layered.shade, cname("inputScale").as_ptr(), f32::NAN);
-                        oidnCommitFilter(layered.shade);
+                        denoise::studioSetDenoiseImage(layered.shade, cname("color").as_ptr(), layered.oidn_buffers[0], hw as usize, hh as usize, 0, stride, row);
+                        denoise::studioSetDenoiseImage(layered.shade, cname("albedo").as_ptr(), layered.oidn_buffers[0], hw as usize, hh as usize, plane, stride, row);
+                        denoise::studioSetDenoiseImage(layered.shade, cname("normal").as_ptr(), layered.oidn_buffers[0], hw as usize, hh as usize, 2 * plane, stride, row);
+                        denoise::studioSetDenoiseImage(layered.shade, cname("output").as_ptr(), layered.oidn_buffers[3], hw as usize, hh as usize, 0, stride, row);
+                        denoise::commit(layered.shade, Work::Beauty(true), 6, None);
                     }
                     layered.shade_cfg.set(Some(key));
                 }
                 submit(enc, 5, (0, 0, hw, hh), 0);
-                unsafe { oidnExecuteFilterAsync(layered.shade); }
+                unsafe { denoise::studioExecuteDenoise(layered.shade); }
             } else {
                 commit_roi(layered.shade, &layered.shade_cfg, s_roi, 6, true);
-                unsafe { oidnExecuteFilterAsync(layered.shade); }
+                unsafe { denoise::studioExecuteDenoise(layered.shade); }
             }
         }
-        unsafe { oidnSyncDevice(zc.device); }
+        unsafe { denoise::studioSyncDenoise(zc.device); }
         ZeroCopyOidn::check_device(zc.device)?;
         if cancelled() { return Err(crate::SUPERSEDED.into()); }
         if half_shade {
@@ -2573,16 +2554,14 @@ impl Renderer {
         let device = self.device.clone();
         let zc = self.oidn_zc.as_mut().unwrap();
         let t = &mut zc.temporal;
-        if t.size != (w, h) || t.history.iter().any(Option::is_none) {
-            let bytes = u64::from(w) * u64::from(h) * 16;
-            t.history = std::array::from_fn(|_| {
-                Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("oidn temporal history"),
-                    size: bytes.max(16),
-                    usage: wgpu::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                }))
-            });
+        let plane = wgpu::BufferDescriptor {
+            label: Some("oidn temporal history"),
+            size: (u64::from(w) * u64::from(h) * 16).max(16),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        };
+        if t.size != (w, h) || t.history.is_none() {
+            t.history = Some(device.create_buffer(&plane));
             // Two planes per 16-pixel tile and three per 8-pixel tile.
             let entries = 2 * u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16))
                 + 3 * u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8));
@@ -2619,11 +2598,14 @@ impl Renderer {
             spike: [tuning("STUDIO_OIDN_SPIKE", 10.0), f32::from(u8::from(before)), tuning("STUDIO_TEMPORAL_BLOTCH", 0.02), f32::from(u8::from(moves.is_some()))],
         };
         self.queue.write_buffer(&t.params, 0, bytemuck::bytes_of(&params));
+        let history = t.history.as_ref().unwrap();
+        // Nothing in it is kept from before the filter to after it.
+        let scratch = &denoiser_scratch(&device, zc.device, &plane).unwrap_or_else(|| device.create_buffer(&plane));
         let output = zc.output.as_ref().unwrap();
         let (subject, other) = if before { (&self.accum, output) } else { (output, &self.accum) };
         // `blend` reads the history around a pixel, so it cannot also write it in
         // place: it moves the reprojected history back into the first buffer.
-        let [group, swapped] = [[0, 1], [1, 0]].map(|[from, to]| device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let [group, swapped] = [[history, scratch], [scratch, history]].map(|[from, to]| device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("oidn temporal group"),
             layout: &t.layout,
             entries: &[
@@ -2632,8 +2614,8 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: other.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: self.bgsum.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: self.gbuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: t.history[from].as_ref().unwrap().as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: t.history[to].as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: from.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: to.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: t.tiles.as_ref().unwrap().as_entire_binding() },
             ],
         }));
@@ -2655,7 +2637,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 1, resource: self.bgsum.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: self.gbuf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: deltas.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: t.history[1].as_ref().unwrap().as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: scratch.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: tlas.as_binding() },
                 ],
             });
@@ -2934,26 +2916,14 @@ impl Renderer {
         //    before checking device errors so runtime Metal/OIDN failures are
         //    always surfaced rather than silently packing stale output buffers.
         let zc = self.oidn_zc.as_ref().unwrap();
-        if use_neural_aux && !zc.albedo_filter.is_null() && !zc.normal_filter.is_null() {
-            // Half of the denoiser's time: a picture that can be dropped is
-            // asked about again before the rest.
-            for filter in [zc.albedo_filter, zc.normal_filter] {
-                unsafe {
-                    oidnExecuteFilterAsync(filter);
-                    if cancelled.is_some() {
-                        oidnSyncDevice(zc.device);
-                    }
-                }
-                if cancelled.is_some_and(|c| c()) {
-                    return Err(crate::SUPERSEDED.into());
-                }
-            }
-        }
-        unsafe {
-            oidnExecuteFilterAsync(zc.filter);
-            oidnSyncDevice(zc.device);
-        }
-        ZeroCopyOidn::check_device(zc.device)?;
+        // The guides of a still are in the film's planes by now, and are drawn
+        // again for the next: the denoiser can have their first home.
+        let spent = self.aov_mtl.as_ref().filter(|_| use_adaptive && !self.shutter_guides);
+        // SAFETY: Taken back before `self.aov` can be replaced or used.
+        unsafe { denoise::studioLendDenoiseMemory(zc.device, spent.map_or(std::ptr::null_mut(), |b| b.as_raw())) };
+        let filtered = zc.filter_native(use_neural_aux, cancelled);
+        unsafe { denoise::studioLendDenoiseMemory(zc.device, std::ptr::null_mut()) };
+        filtered?;
 
         let oidn_gpu_ms = t_oidn.elapsed().as_secs_f64() * 1000.0;
         self.last_zc_oidn_timings = Some(crate::oidn::FilterTimings {

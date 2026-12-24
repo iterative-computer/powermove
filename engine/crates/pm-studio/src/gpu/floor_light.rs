@@ -7,6 +7,7 @@
 //! Then a look at the floor, straight on or in a reflection, is one lookup.
 use super::oidn_zero_copy::{self as oidn, SharedMetalBuffer};
 use super::*;
+use crate::denoise;
 use crate::math::{Vec3, v3};
 
 /// Rays through each point of the map.
@@ -232,13 +233,13 @@ impl Plan {
 
 /// The cleaning of one size of map, on the queue that draws.
 pub(super) struct Cleaner {
-    device: oidn::Device,
+    device: denoise::Device,
     sides: [u32; MAPS],
-    filters: Vec<oidn::Filter>,
+    filters: Vec<denoise::Filter>,
     images: [wgpu::Buffer; 2],
     // Keep the storage alive until the filters are done with it.
     _shared: [SharedMetalBuffer; 2],
-    buffers: [oidn::Buffer; 2],
+    buffers: [denoise::Buffer; 2],
 }
 
 // SAFETY: Exclusive access through &mut Renderer.
@@ -247,12 +248,12 @@ unsafe impl Send for Cleaner {}
 impl Drop for Cleaner {
     fn drop(&mut self) {
         unsafe {
-            oidn::oidnSyncDevice(self.device);
+            denoise::studioSyncDenoise(self.device);
             for &filter in &self.filters {
-                if !filter.is_null() { oidn::oidnReleaseFilter(filter); }
+                if !filter.is_null() { denoise::studioReleaseDenoiseFilter(filter); }
             }
             for buffer in self.buffers {
-                if !buffer.is_null() { oidn::oidnReleaseBuffer(buffer); }
+                if !buffer.is_null() { denoise::studioReleaseDenoiseBuffer(buffer); }
             }
         }
     }
@@ -279,7 +280,7 @@ impl Cleaner {
         };
         // An error drops `c`, which gives back whatever was made until then.
         for k in 0..2 {
-            c.buffers[k] = unsafe { oidn::oidnNewSharedBufferFromMetal(device, c._shared[k].as_raw()) };
+            c.buffers[k] = unsafe { denoise::studioNewDenoiseBuffer(device, c._shared[k].as_raw()) };
             if c.buffers[k].is_null() { return Err("no shared denoiser buffer for the floor".into()); }
         }
         let mut offset = 0;
@@ -288,15 +289,13 @@ impl Cleaner {
             if side == 0 { c.filters.push(std::ptr::null_mut()); continue; }
             unsafe {
                 // The filter for pictures darkens an open floor by half a level.
-                let filter = oidn::oidnNewFilter(device, c"RTLightmap".as_ptr());
+                let filter = denoise::studioNewDenoiseFilter(device, true);
                 if filter.is_null() { return Err("no denoiser filter for the floor".into()); }
                 c.filters.push(filter);
                 for (name, buffer) in [(c"color", c.buffers[0]), (c"output", c.buffers[1])] {
-                    oidn::oidnSetFilterImage(filter, name.as_ptr(), buffer, oidn::FORMAT_FLOAT3, side, side, offset, 16, side * 16);
+                    denoise::studioSetDenoiseImage(filter, name.as_ptr(), buffer, side, side, offset, 16, side * 16);
                 }
-                oidn::oidnSetFilterInt(filter, c"quality".as_ptr(), 5);
-                oidn::oidnSetFilterInt(filter, c"maxMemoryMB".as_ptr(), 128);
-                oidn::oidnCommitFilter(filter);
+                denoise::commit(filter, denoise::Work::Alone, 5, Some(128));
             }
             offset += side * side * 16;
         }
@@ -313,7 +312,16 @@ pub(super) struct FloorLight {
     light: f32,
     solve: Option<((u32, u32), wgpu::ComputePipeline)>,
     cleaner: Option<Cleaner>,
+    /// How large its maps are. The next plan keeps to them where it can.
+    room: [u32; MAPS],
     failed: bool,
+}
+
+impl FloorLight {
+    /// Lets go of what the next frame makes again.
+    pub(super) fn rest(&mut self) {
+        self.cleaner = None;
+    }
 }
 
 impl Renderer {
@@ -348,7 +356,7 @@ impl Renderer {
             focus: b.cam_fwd[3],
             pixel: 2. * b.cam_up[3] / self.height as f32,
         };
-        let room = self.floor_light.cleaner.as_ref().map_or([0; MAPS], |c| c.sides);
+        let room = self.floor_light.room;
         self.floor_light.plan = Plan::new(self.bounds, b.ground[3], &view, self.floor_light.light, room)
             .filter(|plan| self.full_film_bytes() + plan.bytes() <= u64::from(self.device.limits().max_storage_buffer_binding_size));
     }
@@ -368,8 +376,12 @@ impl Renderer {
         self.floor_light.light = plan.light;
         if self.floor_light.cleaner.as_ref().is_none_or(|c| c.sides != plan.room) {
             self.floor_light.cleaner = None;
+            self.floor_light.room = [0; MAPS];
             match Cleaner::new(self, &plan) {
-                Ok(cleaner) => self.floor_light.cleaner = Some(cleaner),
+                Ok(cleaner) => {
+                    self.floor_light.room = plan.room;
+                    self.floor_light.cleaner = Some(cleaner);
+                }
                 Err(error) => {
                     eprintln!("Studio traces the floor's light: {error}");
                     self.floor_light.failed = true;
@@ -431,7 +443,7 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
         // Both sides commit to one Metal queue, which keeps them in order.
         for (&filter, map) in cleaner.filters.iter().zip(&plan.maps) {
-            if map.side > 0 { unsafe { oidn::oidnExecuteFilterAsync(filter) }; }
+            if map.side > 0 { unsafe { denoise::studioExecuteDenoise(filter) }; }
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(&cleaner.images[1], 0, &self.ebuf, maps, bytes);
