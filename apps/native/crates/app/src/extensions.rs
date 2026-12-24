@@ -2463,7 +2463,7 @@ impl Controller {
                     Some(editor) => {
                         Self::apply_extension_workspace_layout(editor, &layout, cx)
                     }
-                    None => Err(anyhow::anyhow!("No editor workspace is open.")),
+                    None => Err(anyhow::anyhow!("No editor window is open.")),
                 };
                 if let Some(owner) = owner.upgrade() {
                     owner.update(cx, |this, cx| match result {

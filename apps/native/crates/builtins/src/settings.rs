@@ -1159,7 +1159,7 @@ impl Backend {
                             "powermove" | "after-effects" | "premiere-pro" | "davinci-resolve"
                         )
                     })
-                    .ok_or("Unknown workspace preset")?;
+                    .ok_or("Unknown layout preset")?;
                 self.native.platform.push((
                     "command".into(),
                     json!({"name": "workspacePreset", "args": [id]}),

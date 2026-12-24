@@ -1,62 +1,63 @@
-# Workspaces, Panel Library and generated panels
+# Layouts, Panel Library and generated panels
 
 Rows S099 S100 S101 S102. Grammar: [README](README.md) §1–5. Sources:
 `R/panels/WorkspacesPanel.svelte`, `R/legacy/core/workspace.ts`,
 `R/legacy/ui/library.ts`, `R/library/LibraryScreen.svelte`,
 `R/panels/GeneratedPanel.svelte`. Workspace vocabulary is settled in
-reviews/na-shell2.md (*Workspace*, never *Layout*).
+reviews/na-shell2.md; since 2.2 a saved panel arrangement is a *Layout* (a
+*Workspace* is where projects are shared).
 S012 owns the delete alert. No new tokens.
 
 The word **Library** is taken: `File ▸ Project Library` is S017. v1.2.0's panel and
-workspace Library is named **Panel Library** here.
+layout Library is named **Panel Library** here.
 
-## S099 Workspaces panel
+## S099 Layouts panel
 
 **Decision: retain the panel.** The owner's call moves the switcher to `Window ▸
-Workspace` and an optional toolbar pop-up, and that stands. The panel survives
+Layout` and an optional toolbar pop-up, and that stands. The panel survives
 because it is the only place with delete, JSON entry and the agent hint side by
 side, and v1–3 projects may have it docked. It stays optional and is not in any
-default workspace.
+default layout.
 
-Dockable panel `workspaces`, title `Workspaces`, default extent 200 pt.
+Dockable panel `workspaces`, title `Layouts`, default extent 200 pt.
 
 | Action | Panel | Menu equivalent |
 |---|---|---|
-| Activate | click row; current row has `checkmark` leading (AX `current`) | `Window ▸ Workspace ▸ {name}` |
-| Save current | `Save Workspace…` | `Window ▸ Workspace ▸ Save Workspace…` |
-| Edit JSON | `Edit Workspace JSON…`, tooltip `Edit workspace layout as JSON` | `Window ▸ Workspace ▸ Edit Workspace JSON…` |
-| Delete | hover `trash`, AX `Delete {name}`, tooltip `Delete {name} Workspace`; not on built-ins | `Window ▸ Workspace ▸ Delete Workspace` |
-| Reset | not in the panel | `Window ▸ Workspace ▸ Reset Workspace` |
+| Activate | click row; current row has `checkmark` leading (AX `current`) | `Window ▸ Layout ▸ {name}` |
+| Save current | `Save Layout…` | `Window ▸ Layout ▸ Save Layout…` |
+| Edit JSON | `Edit Layout JSON…`, tooltip `Edit layout as JSON` | `Window ▸ Layout ▸ Edit Layout JSON…` |
+| Delete | hover `trash`, AX `Delete {name}`, tooltip `Delete {name} Layout`; not on built-ins | `Window ▸ Layout ▸ Delete Layout` |
+| Reset | not in the panel | `Window ▸ Layout ▸ Reset Layout` |
 
-Layout: `List` of workspaces (`m.row`), footer with the two push buttons, then hint
+Layout: `List` of layouts (`m.row`), footer with the two push buttons, then hint
 `t.minimum` `c.muted`: `Ask the Powermove agent to redesign or add an interface
 section.`
 
 Status (one line `t.minimum` `c.muted` above the hint, polite live region):
-`Activated {name}`, `Deleted {name}`. v1.2.0's `Save workspace dialog opened` is
-dropped: the sheet itself says so. `Built-in workspaces can’t be deleted` is a tooltip
+`Activated {name}`, `Deleted {name}`. v1.2.0's `Save layout dialog opened` is
+dropped: the sheet itself says so. `Built-in layouts can’t be deleted` is a tooltip
 on the disabled menu item.
 
-Delete confirmation: S012 `Delete the workspace “{name}”?` stands.
+Delete confirmation: S012 `Delete the layout “{name}”?` stands.
 
-Activating fires the viewer banner `Workspace · {name}` only when the switch came
+Activating fires the viewer banner `Layout · {name}` only when the switch came
 from a shortcut; from this panel the row state is enough.
 
 ## S100 Save and JSON sheets
 
-**Save Workspace** — sheet from the shell review, stands. Title `Save Workspace`, row
-`Workspace Name`, buttons `Cancel`, `Save`.
+**Save Layout** — sheet from the shell review, stands. Title `Save Layout`, row
+`Layout Name`, buttons `Cancel`, `Save`.
 
-**Save as New** — same sheet, title `Save Workspace as New`, used when editing a
+**Save as New** — same sheet, title `Save Layout as New`, used when editing a
 built-in or when the name exists. A built-in can never be overwritten.
 
 | Case | Spec |
 |---|---|
 | Empty name | `Save` disabled |
-| Name exists, custom | Error under the field: `A workspace named “{name}” already exists.`; secondary leading button `Replace` |
-| Saved | banner `Workspace saved` |
+| Name exists, custom | Error under the field: `A layout named “{name}” already exists.`; secondary leading button `Replace` |
+| Saved | banner `Layout saved` |
 
-**Workspace Definition** — wide sheet (`m.sheet_width_wide`), title `Workspace
+**Layout Definition** — wide sheet (`m.sheet_width_wide`), title `Layout
 Definition`.
 
 | Element | Spec |
@@ -65,9 +66,9 @@ Definition`.
 | Footer | `Cancel`, `Apply` (default) |
 | Valid check | on Apply, not per keystroke, as v1.2.0 |
 | Invalid JSON | sheet stays; Error above the footer `This isn’t valid JSON. {parser message}`; caret moves to the reported offset |
-| Invalid definition | same line: `This workspace can’t be used. {validator message}`. Nothing is applied, so nothing half-changes |
-| Changed elsewhere | if the workspace changed since the sheet opened, Error `This workspace changed while you were editing. Close and reopen to see the latest version.`; `Apply` disables |
-| Applied | sheet closes, banner `Workspace updated` |
+| Invalid definition | same line: `This layout can’t be used. {validator message}`. Nothing is applied, so nothing half-changes |
+| Changed elsewhere | if the layout changed since the sheet opened, Error `This layout changed while you were editing. Close and reopen to see the latest version.`; `Apply` disables |
+| Applied | sheet closes, banner `Layout updated` |
 
 Tab inserts two spaces in the editor; Esc then Tab leaves it (shader-lab.md rule).
 Plain Esc while the text is unchanged cancels the sheet; with changes, the first Esc
@@ -81,9 +82,9 @@ Library`, same frame recipe as S017 (`NSSplitViewController`, sidebar
 
 | Sidebar group | Items |
 |---|---|
-| Top | search field `Search` (AX per view: `Search panels`, `Search workspaces`, `Search After Effects imports`) |
+| Top | search field `Search` (AX per view: `Search panels`, `Search layouts`, `Search After Effects imports`) |
 | `Panels` | `All Panels` `{n}`, `Built In`, `Made by You`, `From the Store` |
-| `Workspaces` | `All Workspaces` `{n}`, `Built In`, `Saved by You` |
+| `Layouts` | `All Layouts` `{n}`, `Built In`, `Saved by You` |
 | `Imported` | `After Effects`, shown only when imports exist or a transfer is available |
 | Bottom | `Browse the Store` (opens the Store) |
 
@@ -91,14 +92,14 @@ Content: page title `t.heading`; shelves of cards, heading `t.title` when groupe
 
 **Panel card**: `m.thumbnail_min` minimum width; live thumbnail or the panel's symbol
 on `c.panel_secondary`, `m.control_radius`; title `t.body`; trailing round `m.hit`
-button: `plus` (`Add {panel} to Workspace`) or `eye` (`Show {panel} in Workspace`).
+button: `plus` (`Add {panel} to Layout`) or `eye` (`Show {panel} in Layout`).
 Hover adds `trash` on user panels (`Delete {panel} Panel`). Click opens the editor.
 
 **Store card**: icon, name, status line (`statusText`, else `Turned off` / `Not
 loaded`). Click opens it in the Store's Library. A last card `Find Panels in the
 Store`.
 
-**Workspace card**: name, summary `{n} panels`, or `Active`. Click activates; hover
+**Layout card**: name, summary `{n} panels`, or `Active`. Click activates; hover
 `trash` on saved ones.
 
 | State | Spec |
@@ -106,20 +107,20 @@ Store`.
 | Empty search | `EmptyState` `magnifyingglass`, `No Results`, `There’s nothing here.` |
 | Empty shelf | `EmptyState`, `Nothing on This Shelf Yet` |
 | After Effects empty | `EmptyState`, `Your After Effects imports will appear here.` + `Bring My Workspace…` (S110) |
-| Transfer failed | inline notice `Couldn’t start the workspace transfer. Try again.` |
+| Transfer failed | inline notice `Couldn’t start the After Effects workspace transfer. Try again.` |
 
 **Panel editor** replaces the content pane, with `Back to Panels` in the toolbar and
-`In Workspace` as a subtitle when it is.
+`In Layout` as a subtitle when it is.
 
 | Region | Spec |
 |---|---|
 | Stage | leading, the real panel in its panel card at a fixed `m.agent_width`, on `c.viewer`, centred, labelled `Panel preview`. It is live: controls work |
-| No preview | `EmptyState` `No Live Preview Yet`, `Add {panel} to your workspace to see and edit the real panel here.` + `Add to Workspace` |
+| No preview | `EmptyState` `No Live Preview Yet`, `Add {panel} to your layout to see and edit the real panel here.` + `Add to Layout` |
 | Conversation | trailing `m.agent_width`, agent conversation and composer recipes, placeholder `Describe a change to {panel}…`, labelled `Panel conversation` |
 | Suggestions | three borderless buttons above the composer: `Make It More Compact`, `Clarify the Layout`, `Add a Control` |
 
 **Delete a panel** — alert: `Delete the panel “{panel}”?` / `It leaves the Panel
-Library and every workspace. Powermove keeps an archived copy on this Mac.` /
+Library and every layout. Powermove keeps an archived copy on this Mac.` /
 `Cancel` (default) · `Delete Panel` (destructive). This supersedes S012's sentence
 on local panels for this one case, since v1.2.0's “cannot be undone” isn't true under
 N4.
@@ -130,7 +131,7 @@ closes. VoiceOver: each shelf is a list; card actions are `AXCustomActions`.
 
 ## S102 Generated panels
 
-A workspace definition or the agent can declare a panel made of controls. The host
+A layout definition or the agent can declare a panel made of controls. The host
 renders them with kit components; nothing in here is authored HTML.
 
 Control mapping (`GeneratedPanel.svelte`, `workspace.ts`):
@@ -184,7 +185,7 @@ plus panel title on first focus.
 
 ## Don't
 
-- Don't put the workspace switcher back in the toolbar by default.
-- Don't apply a Workspace Definition partially.
+- Don't put the layout switcher back in the toolbar by default.
+- Don't apply a Layout Definition partially.
 - Don't let a preview write to the project.
-- Don't overwrite a built-in workspace.
+- Don't overwrite a built-in layout.

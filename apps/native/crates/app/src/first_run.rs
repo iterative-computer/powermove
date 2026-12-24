@@ -1316,7 +1316,7 @@ impl Flow {
                     }
                     Err(_) => {
                         self.error =
-                            Some("Couldn’t open your workspace. Try again, or start fresh.".into())
+                            Some("Couldn’t open Powermove. Try again, or start fresh.".into())
                     }
                 }
             }
