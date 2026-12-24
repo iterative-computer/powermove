@@ -1192,6 +1192,10 @@ impl Backend {
                 e["source"] = json!(format!("From {from}"));
             }
             let own: Vec<Value> = rows.iter().filter(|r| r["extension"] == id).cloned().collect();
+            // Deleting goes by name, and would take the person's own of it.
+            if shared["from"][&id].is_string() || !own.is_empty() {
+                e["canArchive"] = json!(false);
+            }
             if !own.is_empty() {
                 e["project"] = json!(own);
             }
