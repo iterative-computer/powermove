@@ -61,7 +61,8 @@ fn an_extensions_backend_holds_no_account_or_settings_facts() {
             "provider":{"revision":1},"agentClients":{"revision":1},"userMcp":{"on":true},
             "settingsHeader":{"path":"/Users/ada/Film.powermove"},"shortcuts":{"stamp":1},
             "extensionHistory":{"id":"tally"},"mediaSettings":{"rows":[]},
-            "storageSettings":{"rows":[]}})
+            "storageSettings":{"rows":[]},
+            "workspaces":{"rows":[{"label":"Ana Reyes","detail":"ana@example.com"}]}})
     };
     let held = |panels: &Builtins, panel: &str| -> Value {
         let backend = panels.broker.entry(panel).unwrap().shared().backend.clone();

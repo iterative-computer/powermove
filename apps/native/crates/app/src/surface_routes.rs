@@ -620,6 +620,8 @@ impl Controller {
                     }
                 }
                 Outbound::HideHome => v.hide_home(cx),
+                Outbound::Share(id) => v.share_sheet(&id, cx),
+                Outbound::OpenShared(id) => v.open_shared(id, cx),
                 // Home's line about newer work in the original app.
                 Outbound::Command("bringInRecentWork") => {
                     let window = v.host.borrow().window.clone();
@@ -917,7 +919,29 @@ impl Controller {
                 v.pump(cx);
             });
         }
+        cx.defer(crate::collab::refresh_if_old);
         cx.notify();
+    }
+    /// Who has a shared project, by its id in the cloud.
+    pub(crate) fn share_sheet(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Ok(id) = crate::collab::id(id) else {
+            return;
+        };
+        let at = self.at();
+        cx.defer(move |cx| crate::collab::share_sheet::open(&id, at, cx));
+    }
+    /// Opens a shared project this Mac doesn't have.
+    pub(crate) fn open_shared(&mut self, _id: String, _cx: &mut Context<Self>) {
+        crate::collab::invite_sheet::refused(
+            "This project isn’t on this Mac yet.",
+            "Its files can’t be fetched here.",
+            &self.host.borrow().window,
+        );
+    }
+    /// Where this window's cloud sheets go.
+    pub(crate) fn at(&self) -> crate::collab::person::At {
+        let host = self.host.borrow();
+        crate::collab::person::At { window: host.window.clone(), tokens: host.tokens.clone() }
     }
     /// Back to the project behind Home; a window without one keeps Home.
     pub(crate) fn hide_home(&mut self, cx: &mut Context<Self>) {

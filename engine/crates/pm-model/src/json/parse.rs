@@ -657,6 +657,23 @@ impl RawHistory {
 pub struct JsonSlice<'a>(&'a str);
 
 impl<'a> JsonSlice<'a> {
+    /// The value a file holds. What it says is only checked where it is
+    /// read: a scan of what isn't JSON finds nothing.
+    pub fn of(text: &'a str) -> Self {
+        Self(text)
+    }
+
+    /// The value of the first `name` member and all that follows it: to look
+    /// into a large object without going through it once for its end.
+    pub fn enter(self, name: &str) -> Option<Self> {
+        let mut scan = Scan {
+            bytes: self.0.as_bytes(),
+            pos: 0,
+        };
+        scan.enter_member(name)?;
+        Some(Self(&self.0[scan.pos..]))
+    }
+
     pub fn as_str(self) -> &'a str {
         self.0
     }

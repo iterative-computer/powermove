@@ -32,6 +32,7 @@ mod cloud_human;
 mod cloud_media;
 #[cfg(test)]
 mod cloud_tests;
+mod collab;
 mod colour;
 mod colour_panel;
 mod colour_model;
@@ -857,6 +858,7 @@ fn main() -> Result<()> {
                 #[cfg(debug_assertions)]
                 memory_review::install(&entity, service.clone(), cx);
                 cloud::init(profile.clone(), cx);
+                collab::init(&profile, cx);
                 let opening = entry::take_for_new_window(cx)
                     .or_else(|| launch.take().map(entry::Pending::File));
                 entity.update(cx, |v, cx| v.initialize(opening, cx));

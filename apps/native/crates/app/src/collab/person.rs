@@ -1,0 +1,302 @@
+//! What only the person at this Mac may do: Touch ID or the Mac's password,
+//! then the call it was for. The first time, this Mac is approved for the
+//! account: by an emailed code, or from a Mac that already is.
+use super::form::Form;
+use crate::{
+    dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId},
+    sheets::from_surface,
+};
+use gpui::App;
+use objc2::rc::Retained;
+use objc2_app_kit::NSWindow;
+use pm_cloud_client::{
+    Cloud, Error,
+    person::{Action, Key, NoKey, NoYes, Person, Proof},
+    wire::people::{CodeApproves, Mac, MacState},
+};
+use pm_design::Tokens;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+/// Where a yes is asked for.
+#[derive(Clone)]
+pub struct At {
+    pub window: Retained<NSWindow>,
+    pub tokens: Tokens,
+}
+type Call<T> = Arc<dyn Fn(&Cloud, Proof) -> Result<T, Error> + Send + Sync>;
+type Done<T> = Box<dyn FnOnce(Result<T, String>, &mut App)>;
+
+/// Asks the person to agree to `action` ("Powermove is trying to `reason`"),
+/// then does `call`. `done` gets its answer, or why nothing was done.
+pub fn agreed<T: Send + 'static>(
+    at: At,
+    action: Action,
+    reason: &str,
+    cx: &mut App,
+    call: impl Fn(&Cloud, Proof) -> Result<T, Error> + Send + Sync + 'static,
+    done: impl FnOnce(Result<T, String>, &mut App) + 'static,
+) {
+    ask(at, action, reason.to_owned(), Arc::new(call), Box::new(done), true, cx);
+}
+/// This Mac's key and whose it is. `None` before the account is known.
+pub(super) fn person(cx: &App) -> Option<(String, Arc<dyn Key>)> {
+    #[cfg(debug_assertions)]
+    if super::fake::cloud().is_some() {
+        return Some((super::fake::ME.into(), super::fake::key()));
+    }
+    let account = crate::cloud::account_id(cx)?;
+    let profile = &cx.try_global::<super::Collab>()?.profile;
+    let key = pm_cloud_client::person::Enclave::new(profile, &account);
+    Some((account, Arc::new(key)))
+}
+/// Who is signed in, by the id the cloud gives them.
+pub fn account(cx: &App) -> Option<String> {
+    #[cfg(debug_assertions)]
+    if super::fake::cloud().is_some() {
+        return Some(super::fake::ME.into());
+    }
+    crate::cloud::account_id(cx)
+}
+/// The fingerprint of this Mac's key, if it has one. Asks nothing.
+pub fn here(cx: &App) -> Option<String> {
+    let (_, key) = person(cx)?;
+    let public = key.exists().then(|| key.public().ok()).flatten()?;
+    Some(pm_cloud_client::person::fingerprint(&public))
+}
+/// The answer of one try.
+enum Tried<T> {
+    Done(T),
+    /// This Mac has to be approved first.
+    Approve(Mac, CodeApproves),
+    No(String),
+}
+fn ask<T: Send + 'static>(
+    at: At,
+    action: Action,
+    reason: String,
+    call: Call<T>,
+    done: Done<T>,
+    may_approve: bool,
+    cx: &mut App,
+) {
+    let Some((account, key)) = person(cx) else {
+        return done(Err("Powermove is still reading your account. Try again.".into()), cx);
+    };
+    let (sent, why, answer) = (action.clone(), reason.clone(), call.clone());
+    let name = mac_name();
+    let try_it = move |cloud: &Cloud| {
+        let person = Person { cloud, account: &account, key: &*key };
+        Ok(match person.yes(&sent, &why) {
+            Ok(proof) => match answer(cloud, proof) {
+                Ok(done) => Tried::Done(done),
+                Err(error) => Tried::No(super::why(&error)),
+            },
+            Err(NoYes::NotApproved { mac: Some(mac), code }) => Tried::Approve(mac, code),
+            Err(NoYes::NotApproved { mac: None, code }) => match person.add(&name) {
+                Ok(mac) => Tried::Approve(mac, code),
+                Err(why) => Tried::No(said(&why)),
+            },
+            Err(why) => Tried::No(said(&why)),
+        })
+    };
+    super::run(cx, try_it, move |tried, cx| match tried {
+        Ok(Tried::Done(answer)) => done(Ok(answer), cx),
+        Ok(Tried::No(why)) => done(Err(why), cx),
+        Err(error) => done(Err(super::why(&error)), cx),
+        Ok(Tried::Approve(..)) if !may_approve => {
+            done(Err("This Mac can’t approve things for your account yet.".into()), cx)
+        }
+        // Known already, as when it was added just now.
+        Ok(Tried::Approve(mac, _)) if mac.state == MacState::Approved => {
+            ask(at, action, reason, call, done, false, cx)
+        }
+        Ok(Tried::Approve(mac, code)) => approve_this_mac(at.clone(), mac, code, cx, move |yes, cx| {
+            match yes {
+                true => ask(at, action, reason, call, done, false, cx),
+                false => done(Err(said(&NoYes::Key(NoKey::Refused))), cx),
+            }
+        }),
+    });
+}
+/// Makes sure this Mac can approve things, before a push or a pull that will
+/// ask for the yes itself.
+pub fn ready(at: At, cx: &mut App, done: impl FnOnce(Result<(), String>, &mut App) + 'static) {
+    let Some((account, key)) = person(cx) else {
+        return done(Err("Powermove is still reading your account. Try again.".into()), cx);
+    };
+    let name = mac_name();
+    let look = move |cloud: &Cloud| {
+        let person = Person { cloud, account: &account, key: &*key };
+        Ok(person.mac().and_then(|(mac, code)| match mac {
+            Some(mac) => Ok((mac, code)),
+            None => Ok((person.add(&name)?, code)),
+        }))
+    };
+    super::run(cx, look, move |answer, cx| match answer {
+        Ok(Ok((mac, _))) if mac.state == MacState::Approved => done(Ok(()), cx),
+        Ok(Ok((mac, code))) => approve_this_mac(at, mac, code, cx, move |yes, cx| {
+            let refused = || said(&NoYes::Key(NoKey::Refused));
+            done(yes.then_some(()).ok_or_else(refused), cx)
+        }),
+        Ok(Err(why)) => done(Err(said(&why)), cx),
+        Err(error) => done(Err(super::why(&error)), cx),
+    });
+}
+fn said(why: &NoYes) -> String {
+    match why {
+        NoYes::Cloud(error) => super::why(error),
+        why => why.to_string(),
+    }
+}
+/// What another Mac's list shows this one as.
+#[allow(deprecated)] // Nothing else gives the name System Settings shows.
+pub fn mac_name() -> String {
+    let name = objc2_foundation::NSHost::currentHost().localizedName();
+    let name = name.map(|n| n.to_string()).unwrap_or_default();
+    let name: String = name.trim().chars().take(80).collect();
+    if name.is_empty() { "Mac".into() } else { name }
+}
+/// `4f09 c2a7 1be3`, as both Macs show it.
+pub fn fingerprint(text: &str) -> String {
+    let digits: Vec<char> = text.chars().collect();
+    digits.chunks(4).map(String::from_iter).collect::<Vec<_>>().join(" ")
+}
+
+const WHY: &str = "Inviting, joining and sharing code need Touch ID or this Mac’s password, so nothing else can do them for you.";
+
+/// The sheet for a Mac an emailed code lets in at once.
+fn code_surface(email: &str) -> Surface {
+    let mut code = Field::new("code", "Code", NativePiece::TextField, vec![String::new()]);
+    code.placeholder = Some("123456");
+    code.description = Some(format!("Sent to {email}."));
+    let mut sheet = sheet("Approve This Mac", vec![code], "Approve");
+    sheet.line = Some(WHY.into());
+    enable(&mut sheet, false);
+    sheet
+}
+/// The sheet for a Mac that another has to let in.
+fn wait_surface(mac: &Mac) -> Surface {
+    let mut sheet = sheet("Approve This Mac", vec![], "Check Again");
+    let here = format!(
+        "On a Mac you already use, open Settings › Approved Macs and approve “{}” if it shows {}.",
+        mac.name,
+        fingerprint(&mac.fingerprint)
+    );
+    let line = match mac.usable_at.filter(|_| mac.state == MacState::Waiting) {
+        Some(at) => format!(
+            "This Mac can approve things from {}. To use it sooner, approve it on a Mac you already use.",
+            super::day(at)
+        ),
+        None => here,
+    };
+    sheet.line = Some(format!("{WHY}\n\n{line}"));
+    if mac.state == MacState::Asking {
+        let email = Button {
+            id: "email",
+            label: "No Other Mac…",
+            default: false,
+            destructive: false,
+            enabled: true,
+        };
+        sheet.buttons.insert(0, email);
+    }
+    sheet
+}
+fn sheet(title: &str, fields: Vec<Field>, action: &'static str) -> Surface {
+    Surface::sheet(
+        DialogId("approve-mac".into()),
+        WindowId("collab".into()),
+        title,
+        fields,
+        action,
+    )
+}
+fn enable(sheet: &mut Surface, enabled: bool) {
+    if let Some(button) = sheet.buttons.iter_mut().find(|b| b.id == "apply") {
+        button.enabled = enabled;
+    }
+}
+fn approve_this_mac(
+    at: At,
+    mac: Mac,
+    code: CodeApproves,
+    cx: &mut App,
+    done: impl FnOnce(bool, &mut App) + 'static,
+) {
+    let done = Rc::new(RefCell::new(Some(done)));
+    if code == CodeApproves::Now {
+        code_sheet(at, mac, cx, done);
+    } else {
+        wait_sheet(at, mac, cx, done);
+    }
+}
+type Once<F> = Rc<RefCell<Option<F>>>;
+fn finish<F: FnOnce(bool, &mut App)>(done: &Once<F>, yes: bool, cx: &mut App) {
+    let done = done.borrow_mut().take();
+    if let Some(done) = done {
+        done(yes, cx);
+    }
+}
+fn code_sheet<F: FnOnce(bool, &mut App) + 'static>(at: At, mac: Mac, cx: &mut App, done: Once<F>) {
+    let email = crate::cloud::identity(cx).unwrap_or_else(|| "your address".into());
+    let parts = from_surface(&code_surface(&email), &at.tokens);
+    let (id, next) = (mac.id.clone(), at.clone());
+    let form = Form::present(parts, &at.window, Some("code"), &at.tokens, cx, move |form, action, cx| {
+        let code: String = form.open.text("code").chars().filter(char::is_ascii_digit).collect();
+        match action {
+            "changed:code" => form.open.enable("apply", code.len() == 6),
+            "cancel" => finish(&done, false, cx),
+            "apply" if code.len() == 6 => {
+                form.wait("apply");
+                let (form, done, id, at) = (form.clone(), done.clone(), id.clone(), next.clone());
+                super::run(cx, move |cloud| cloud.confirm_mac(&id, &code), move |answer, cx| {
+                    match answer {
+                        Ok(mac) => {
+                            form.close();
+                            super::refresh(cx);
+                            match mac.state {
+                                MacState::Approved => finish(&done, true, cx),
+                                _ => wait_sheet(at, mac, cx, done),
+                            }
+                        }
+                        Err(error) => form.failed("apply", &super::why(&error)),
+                    }
+                });
+            }
+            _ => {}
+        }
+    });
+    super::run(cx, move |cloud| cloud.send_mac_code(&mac.id), move |answer, _| {
+        if let Err(error) = answer {
+            form.failed("", &super::why(&error));
+        }
+    });
+}
+fn wait_sheet<F: FnOnce(bool, &mut App) + 'static>(at: At, mac: Mac, cx: &mut App, done: Once<F>) {
+    let parts = from_surface(&wait_surface(&mac), &at.tokens);
+    let next = at.clone();
+    Form::present(parts, &at.window, None, &at.tokens, cx, move |form, action, cx| match action {
+        "cancel" => finish(&done, false, cx),
+        "email" => {
+            form.close();
+            code_sheet(next.clone(), mac.clone(), cx, done.clone());
+        }
+        "apply" => {
+            form.wait("apply");
+            let (form, done, id) = (form.clone(), done.clone(), mac.id.clone());
+            super::run(cx, |cloud| cloud.macs(), move |answer, cx| {
+                let now = answer.map(|macs| macs.items.into_iter().find(|m| m.id == id));
+                match now {
+                    Ok(Some(mac)) if mac.state == MacState::Approved => {
+                        form.close();
+                        finish(&done, true, cx);
+                    }
+                    Ok(Some(_)) => form.failed("apply", "It isn’t approved yet."),
+                    Ok(None) => form.failed("apply", "This Mac was refused."),
+                    Err(error) => form.failed("apply", &super::why(&error)),
+                }
+            });
+        }
+        _ => {}
+    });
+}

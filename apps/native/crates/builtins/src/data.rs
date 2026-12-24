@@ -1590,6 +1590,9 @@ fn media_stamp(facts: &Value) -> u64 {
     facts["mediaSettings"].to_string().hash(&mut hash);
     // Settings › Storage: a new measurement or a removal redraws its rows.
     facts["storageSettings"].to_string().hash(&mut hash);
+    // Settings › Workspaces and Approved Macs: another one is chosen, the
+    // cloud answers, someone joins.
+    facts["workspaces"].to_string().hash(&mut hash);
     // Settings › General › Timeline › Hover to Scrub follows View ▸ Skimming.
     facts["skimming"].as_bool().hash(&mut hash);
     // Settings › General › Interface › Reduce Interface Motion.

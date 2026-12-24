@@ -1314,6 +1314,7 @@ fn glyph(id: &str) -> Option<&'static str> {
         "privacy" => pierre!("ShieldFill"),
         "about" => pierre!("InfoFill"),
         "account" => drawn!("account"),
+        "workspaces" => drawn!("team"),
         // The sign-in sheet's tile.
         "powermove" => drawn!("powermove"),
         // Settings › Agents' apps with no mark of their own.
@@ -1639,8 +1640,9 @@ pub fn remember_section(id: &str) {
 mod tile_tests {
     use super::*;
 
-    const IDS: [&str; 14] = [
+    const IDS: [&str; 15] = [
         "general",
+        "workspaces",
         "project",
         "media",
         "shortcuts",
