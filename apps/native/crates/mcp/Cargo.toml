@@ -36,6 +36,7 @@ png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
+pm-compat-runner = { path = "../compat-runner" }
 flate2 = "1"
 tar = "0.4"
 pm-glsl = { path = "../../../../engine/crates/pm-glsl", features = ["test-admission"] }
