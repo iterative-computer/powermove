@@ -420,3 +420,48 @@ fn a_look_keeps_its_own_program_and_the_place_it_was_made_for() {
     let error = pm_code3d::build("sphere(1,{shade:5})", &Default::default()).unwrap_err().to_string();
     assert!(error.contains("shade is a function"), "{error}");
 }
+
+#[test]
+fn a_moving_picture_takes_coarser_shapes() {
+    let get = |code: &str, light| build(code, &Inputs { time: 1., duration: 5., light, ..Inputs::default() }).unwrap();
+    // The sea keeps its extent and its colour, on a small part of the triangles.
+    let sea = "surf((u,v)=>[u*20-10,sin(u*9+t)*cos(v*7)*.5,v*20-10],{n:[640,960],color:p=>mix(#123,#eef,p.y+.5)})";
+    let (full, light) = (get(sea, false), get(sea, true));
+    assert!(full.heavy && light.heavy);
+    assert_eq!(full.triangles(), 640 * 960 * 2);
+    assert!((40_000..=48_000).contains(&light.triangles()), "{}", light.triangles());
+    let ((a, b), (c, d)) = (full.bounds().unwrap(), light.bounds().unwrap());
+    assert!((0..3).all(|k| (a[k] - c[k]).abs() < 0.01 && (b[k] - d[k]).abs() < 0.01), "{a:?} {c:?} {b:?} {d:?}");
+    // What is light already stays as it is.
+    for code in ["sphere(1)", "surf((u,v)=>[u,sin(u+t),v])", "copies(box(1),i=>({at:[i*2,0,0]}),{n:50})"] {
+        let (full, light) = (get(code, false), get(code, true));
+        assert!(!full.heavy && !light.heavy && same(&full, &light), "{code}");
+    }
+}
+
+#[test]
+fn things_strewn_over_a_fine_surface_stay_where_they_are() {
+    let code = "g=surf((u,v)=>[u*20-10,sin(u*9+t)*.5,v*20-10],{n:600})\ncopies(box(.1),i=>{ s=on(g,i); return {at:s.p,dir:s.n} },{n:40})";
+    let get = |light| build(code, &Inputs { time: 1., duration: 5., light, ..Inputs::default() }).unwrap();
+    // The second time it is known not to be made coarser from the start.
+    for _ in 0..2 {
+        let (full, light) = (get(false), get(true));
+        assert!(!full.heavy && !light.heavy);
+        assert!(same(&full, &light));
+    }
+}
+
+#[test]
+fn only_a_moving_sky_is_painted_smaller() {
+    let get = |code: &str, light| build(code, &Inputs { time: 1., duration: 5., light, ..Inputs::default() }).unwrap();
+    let moving = "sky(d=>[.4+.2*sin(d.x*3+t),.5,.6])";
+    let (full, light) = (get(moving, false), get(moving, true));
+    assert!(full.heavy && light.heavy);
+    let mean = |s: &Scene| s.sky.as_ref().map(|s| s.pixels.iter().map(|p| p[0]).sum::<f32>() / s.pixels.len() as f32).unwrap();
+    assert_eq!(light.sky.as_ref().unwrap().width * 2, full.sky.as_ref().unwrap().width);
+    assert!((mean(&full) - mean(&light)).abs() < 1e-3);
+    let still = "sky(d=>[.4+.2*sin(d.x*3),.5,.6])\nbox(1+t)";
+    let (full, light) = (get(still, false), get(still, true));
+    assert!(!light.heavy);
+    assert_eq!(full.sky.as_ref().unwrap().pixels, light.sky.as_ref().unwrap().pixels);
+}

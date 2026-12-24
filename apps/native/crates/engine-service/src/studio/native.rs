@@ -1389,6 +1389,15 @@ impl SceneSource for DocumentSource {
         ))
     }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        self.scene_for(request, false)
+    }
+    fn moving_scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        self.scene_for(request, true)
+    }
+}
+impl DocumentSource {
+    /// `moving` is for a picture that will not stay, see `moving_scene`.
+    fn scene_for(&self, request: &SceneRequest, moving: bool) -> Result<SceneInput, String> {
         let r = self.resolve(request)?;
         let c = &r.scene["camera"];
         let cp = &c["p"];
@@ -1830,6 +1839,7 @@ impl SceneSource for DocumentSource {
             &mut materials,
             &request.composition,
             &mut failures,
+            moving,
         )?;
         scatter::apply(
             self,

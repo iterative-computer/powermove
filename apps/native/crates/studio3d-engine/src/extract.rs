@@ -37,6 +37,9 @@ pub trait SceneSource: Send + Sync {
     /// rather than through the composition's camera.
     fn through_shot(&self, _request: &SceneRequest) -> bool { true }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String>;
+    /// The same scene while someone scrubs, looks around or plays it. Very
+    /// fine shapes that are worked out anew for every picture may be coarser.
+    fn moving_scene(&self, request: &SceneRequest) -> Result<SceneInput, String> { self.scene(request) }
     /// Optional layer transforms before rounding for the GPU. They only hint
     /// which layers to guard when capturing light paths for moving objects.
     fn layer_motion_hints(&self, _request: &SceneRequest, _layers: &[String]) -> Vec<Option<[f64; 16]>> {

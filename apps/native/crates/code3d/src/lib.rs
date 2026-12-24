@@ -71,6 +71,9 @@ pub struct Inputs {
     pub track_key: u64,
     /// Other layers' shapes by name, in this layer's space.
     pub layers: BTreeMap<String, Arc<Geo>>,
+    /// For a picture that is moving: very fine shapes are made coarser, which
+    /// takes a fraction of the time. Never for a still or an export.
+    pub light: bool,
     /// Give up past this, saying so: for trying code out, never for drawing.
     pub until: Option<std::time::Instant>,
 }
@@ -172,6 +175,8 @@ pub struct Scene {
     pub moves: bool,
     /// Whether another length of its layer can.
     pub lasts: bool,
+    /// Whether `Inputs::light` makes a difference to it.
+    pub heavy: bool,
     /// Controls in the order the code names them, with its own values.
     pub knobs: Vec<(String, Knob)>,
     /// The layers the code asked for.

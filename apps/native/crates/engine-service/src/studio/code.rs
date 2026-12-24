@@ -8,6 +8,13 @@ use std::collections::{BTreeMap, HashMap};
 
 /// Copies with fewer triangles than this in all are written into one mesh.
 const BAKED: usize = 1_500_000;
+/// The same for a model that is made anew for every picture, where writing
+/// them all out takes far longer than placing one mesh many times.
+const BAKED_MOVING: usize = 8_000;
+/// But thousands of tiny lamps, such as sparks, take several times longer to
+/// draw when each is a mesh of its own.
+const SPARK: usize = 100;
+const BAKED_SPARKS: usize = 2_100_000;
 
 type Meshes = Vec<(Arc<Mesh>, Option<Arc<VertexAttributes>>)>;
 /// Meshes of the scenes in use, so an unchanged model keeps its GPU copy.
@@ -32,15 +39,28 @@ pub(super) fn apply(
     materials: &mut Vec<GpuMaterial>,
     composition: &str,
     failures: &mut Vec<pm_render::LayerFailure>,
+    moving: bool,
 ) -> Result<Option<Fill>, String> {
     let mut fill = None;
     let objects = r.scene["objects"].as_array().ok_or("Missing Studio objects")?;
     let written = objects
         .iter()
+        .filter(|o| instances.iter().any(|i| Some(i.layer.as_str()) == o["id"].as_str()))
         .filter_map(|o| pm_scene3d::code::of(o).map(|c| (o, pm_code3d::layers(c))))
         .collect();
     let mut programs = Programs::default();
-    for (object, layers, looped) in in_order(written) {
+    let written = in_order(written);
+    let make = |object: &Value, shapes| {
+        let code = pm_scene3d::code::of(object).unwrap_or("");
+        let built = pm_scene3d::code::build(code, pm_scene3d::code::inputs(object, shapes, moving)).map_err(|e| e.to_string())?;
+        let meshes = meshes(&built)?;
+        Ok::<_, String>((built, meshes))
+    };
+    // Those that stand alone are made side by side.
+    let alone: Vec<&Value> = written.iter().filter(|(_, layers, _)| layers.is_empty()).map(|(o, ..)| *o).collect();
+    let mut made = if alone.len() > 1 { pm_model::parallel::map(alone.len(), |i| make(alone[i], BTreeMap::new())) } else { vec![] }.into_iter();
+    for (object, layers, looped) in written {
+        let ready = if layers.is_empty() { made.next() } else { None };
         let id = object["id"].as_str().ok_or("Studio object has no ID")?;
         let Some(at) = instances.iter().position(|i| i.layer == id) else { continue };
         let own = instances.remove(at);
@@ -56,9 +76,7 @@ pub(super) fn apply(
                 let from = other["id"].as_str().unwrap_or("");
                 shapes.insert(name, Arc::new(shape_of(instances, from, &own.world)?));
             }
-            let code = pm_scene3d::code::of(object).unwrap_or("");
-            let built = pm_scene3d::code::build(code, pm_scene3d::code::inputs(object, shapes)).map_err(|e| e.to_string())?;
-            let meshes = meshes(&built)?;
+            let (built, meshes) = ready.unwrap_or_else(|| make(object, shapes))?;
             for (part, (mesh, attributes)) in built.parts.iter().zip(meshes) {
                 let first = materials.len();
                 let looks = match part.look.as_deref().filter(|_| attributes.is_some()) {
@@ -95,7 +113,7 @@ pub(super) fn apply(
                         world,
                     });
                 };
-                if part.places.is_empty() || baked(part) {
+                if part.places.is_empty() || baked(part, built.moves) {
                     push(own.world, 0);
                 } else {
                     let world = own.world.0.map(f64::from);
@@ -391,40 +409,53 @@ fn blend(v: &pm_code3d::Volume, q: [f32; 3]) -> (f32, [f32; 3]) {
     (d, if v.color.len() > 1 { v.color[at(near)] } else { v.color[0] })
 }
 
-fn baked(part: &Part) -> bool {
-    part.places.len() * part.geo.triangles.len() <= BAKED
+fn baked(part: &Part, moves: bool) -> bool {
+    let (each, count) = (part.geo.triangles.len(), part.places.len());
+    // The renderer holds a placed mesh once for each of its materials, and a
+    // place weighs about as much as four triangles.
+    let placed = each * part.materials.len().min(count) + count * 4;
+    let glows = || part.materials.iter().flatten().any(|m| m.glow.iter().any(|c| *c > 0.));
+    each * count <= match moves {
+        true if each < SPARK && glows() => BAKED_SPARKS,
+        true if placed * 2 < each * count => BAKED_MOVING,
+        _ => BAKED,
+    }
 }
 fn meshes(built: &Arc<pm_code3d::Scene>) -> Result<Meshes, String> {
     let same = |weak: &std::sync::Weak<pm_code3d::Scene>| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(built));
-    let mut kept = MESHES.lock().map_err(|_| "Code mesh cache poisoned")?;
-    kept.retain(|(scene, _)| scene.strong_count() > 0);
-    if let Some((_, meshes)) = kept.iter().find(|(scene, _)| same(scene)) {
+    if let Some((_, meshes)) = MESHES.lock().map_err(|_| "Code mesh cache poisoned")?.iter().find(|(scene, _)| same(scene)) {
         return Ok(meshes.clone());
     }
     let made: Meshes = pm_model::parallel::map(built.parts.len(), |i| {
         let part = &built.parts[i];
-        Ok::<_, String>((Arc::new(mesh(part)?), rest(part)?))
+        Ok::<_, String>((Arc::new(mesh(part, built.moves)?), rest(part, built.moves)?))
     }).into_iter().collect::<Result<_, _>>()?;
+    let mut kept = MESHES.lock().map_err(|_| "Code mesh cache poisoned")?;
+    kept.retain(|(scene, _)| scene.strong_count() > 0);
+    // Another thread may have made the same ones meanwhile.
+    if let Some((_, meshes)) = kept.iter().find(|(scene, _)| same(scene)) {
+        return Ok(meshes.clone());
+    }
     kept.push((Arc::downgrade(built), made.clone()));
     Ok(made)
 }
 /// The corners as a look written in code knows them.
-fn rest(part: &Part) -> Result<Option<Arc<VertexAttributes>>, String> {
+fn rest(part: &Part, moves: bool) -> Result<Option<Arc<VertexAttributes>>, String> {
     let (Some(_), Some(rest)) = (&part.look, &part.rest) else { return Ok(None) };
     if rest.positions.len() != part.geo.positions.len() || rest.normals.len() != rest.positions.len() {
         return Ok(None);
     }
-    let times = if part.places.is_empty() || !baked(part) { 1 } else { part.places.len() };
+    let times = if part.places.is_empty() || !baked(part, moves) { 1 } else { part.places.len() };
     let one: Vec<[f32; 4]> = rest.positions.iter().zip(&rest.normals)
         .map(|(p, n)| [p[0], p[1], p[2], VertexAttributes::facing(v3(n[0], n[1], n[2]))])
         .collect();
     let items = if rest.item.len() == one.len() { rest.item.repeat(times) } else { vec![] };
     VertexAttributes { rest: Arc::new(one.repeat(times)), items: Arc::new(items), ..Default::default() }.shared().map(Some)
 }
-fn mesh(part: &Part) -> Result<Mesh, String> {
+fn mesh(part: &Part, moves: bool) -> Result<Mesh, String> {
     let g = &part.geo;
     let v = |p: &[f32; 3]| v3(p[0], p[1], p[2]);
-    let made = if part.places.is_empty() || !baked(part) {
+    let made = if part.places.is_empty() || !baked(part, moves) {
         Mesh {
             positions: g.positions.iter().map(v).collect(),
             normals: g.normals.iter().map(v).collect(),
@@ -579,6 +610,28 @@ mod tests {
             // The picture is soft where a step is not.
             assert!(far < picture.len() / 25, "{w}: {far} of {} differ", picture.len());
             assert!(picture.iter().any(|v| *v > 0.05));
+        }
+    }
+
+    /// Copies that move are placed, not written out for every picture, unless
+    /// they are few, or sparks.
+    #[test]
+    fn moving_copies_are_placed_unless_they_are_sparks() {
+        let part = |code: &str| {
+            let built = pm_scene3d::code::build(code, Default::default()).unwrap();
+            (built.parts[0].clone(), built.moves)
+        };
+        for (code, one) in [
+            ("copies(sphere(1,{n:24}),i=>({at:[i*3,sin(t),0]}),{n:400})", false),
+            ("copies(sphere(1,{n:24}),i=>({at:[i*3,0,0]}),{n:400})", true),
+            ("copies(box(1),i=>({at:[i*3,sin(t),0]}),{n:20000})", false),
+            ("copies(box(1),i=>({at:[i*3,sin(t),0],glow:[1,.5,.2]}),{n:20000})", true),
+            ("copies(sphere(1,{n:24}),i=>({at:[i*3,sin(t),0]}),{n:10})", true),
+        ] {
+            let (part, moves) = part(code);
+            assert_eq!(baked(&part, moves), one, "{code}: {} x {}", part.geo.triangles.len(), part.places.len());
+            let mesh = mesh(&part, moves).unwrap();
+            assert_eq!(mesh.indices.len(), part.geo.triangles.len() * if one { part.places.len() } else { 1 });
         }
     }
 }

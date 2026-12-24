@@ -1551,16 +1551,23 @@ fn a_model_written_as_code_becomes_meshes_that_follow_its_sliders_and_time() {
         json!({}),
     );
     let made = |ticks| at(ticks).instances.iter().filter(|i| i.layer == "made").cloned().collect::<Vec<_>>();
-    let high = |i: &studio::MeshInstance| i.mesh.positions.iter().fold(f32::MIN, |m, p| m.max(p.y));
+    let high = |i: &studio::MeshInstance| i.mesh.positions.iter().fold(f32::MIN, |m, p| m.max(p.y * i.world.0[5] + i.world.0[13]));
+    // Copies come as one mesh, or as one that is placed several times.
+    let copies = |made: &[studio::MeshInstance], y: f32| {
+        made.len() > 1 && made[1..].iter().all(|i| (high(i) - y).abs() < 1e-2)
+    };
     let first = made(0);
-    assert_eq!(first.len(), 2);
-    assert!((high(&first[0]) - 0.5).abs() < 1e-3 && (high(&first[1]) - 0.1).abs() < 1e-2);
+    assert!((high(&first[0]) - 0.5).abs() < 1e-3 && copies(&first, 0.1));
     let second = pm_protocol::common::TICKS_PER_SECOND as i64;
     let later = made(second);
     assert!((high(&later[0]) - 1.).abs() < 1e-3, "{}", high(&later[0]));
-    assert!((high(&later[1]) - 1.1).abs() < 1e-2, "{}", high(&later[1]));
+    assert!(copies(&later, 1.1), "{}", high(&later[1]));
     // Going back gives the same picture.
-    assert_eq!(made(0)[1].mesh.positions, first[1].mesh.positions);
+    let again = made(0);
+    assert_eq!(again.len(), first.len());
+    for (a, b) in again.iter().zip(&first) {
+        assert!(a.mesh.positions == b.mesh.positions && a.world.0 == b.world.0);
+    }
 }
 
 #[test]

@@ -209,6 +209,10 @@ impl Geo {
             .collect();
         Geo::turned(&profile, n)
     }
+    /// The plainest ball there is, for thousands of tiny ones.
+    pub fn dot(r: f32) -> Geo {
+        Geo::turned(&[[0., -r, 0., -1.], [r, 0., 1., 0.], [0., r, 0., 1.]], 4)
+    }
     pub fn tapered(bottom: f32, top: f32, h: f32, sides: usize) -> Geo {
         let slope = (bottom - top) / h.max(1e-9);
         let y = h / 2.;
