@@ -13,6 +13,9 @@ mod glow;
 mod glow_aim;
 mod photon_replay;
 mod solids;
+#[cfg(all(feature="oidn",target_os="macos"))]
+mod floor_light;
+mod focus;
 mod mirrors;
 #[cfg(any(feature = "metalfx", feature = "oidn"))]
 #[cfg(target_os = "macos")]
@@ -469,6 +472,8 @@ const SPEC2_FILTERED_SHADOWS: u32 = 1 << 9;
 // Disabled when the scene has no instanced transforms (every vertex and normal
 // is already in world space with unit scale).
 const SPEC2_TRANSFORMED_INSTANCES: u32 = 1 << 10;
+/// The floor's light is stored ahead of the frame (gpu/floor_light.rs).
+const SPEC2_STORED_FLOOR: u32 = 1 << 11;
 
 fn final_shadow_mask(mask: u32, caps2: u32, mode: u32, mapped: bool) -> u32 {
     if mode == 0 && mapped && mask & CAP_TEXTURE_COLOR_ALPHA == 0
@@ -2493,6 +2498,12 @@ pub struct Renderer {
     material_tri_counts: Vec<u32>,
     solids: solids::Solids,
     mirrors: mirrors::Mirrors,
+    focus: focus::Focus,
+    #[cfg(all(feature="oidn",target_os="macos"))]
+    floor_light: floor_light::FloorLight,
+    /// Let quick exports solve the studio floor's light once per frame. See
+    /// floor_light.rs. Off, every ray works it out by itself.
+    pub store_floor_light: bool,
     total_tris: usize,
     uploaded_world_generation: Option<u64>,
     streamed_map_row: Option<usize>,
@@ -2880,6 +2891,10 @@ impl Renderer {
             material_tri_counts: Vec::new(),
             solids: Default::default(),
             mirrors: Default::default(),
+            focus: Default::default(),
+            #[cfg(all(feature="oidn",target_os="macos"))]
+            floor_light: Default::default(),
+            store_floor_light: true,
             total_tris: 0,
             uploaded_world_generation: None,
             streamed_map_row: None,
@@ -3116,7 +3131,7 @@ impl Renderer {
     }
 
     fn ensure_photon_grid(&mut self) {
-        let needed = if self.photon_replay.is_some() { photon_replay::BYTES } else { PHOTON_GRID_BYTES };
+        let needed = if self.photon_replay.is_some() { photon_replay::BYTES } else { PHOTON_GRID_BYTES + focus::BYTES };
         if self.grid.size() < needed {
             let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
             self.grid = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3531,7 +3546,9 @@ impl Renderer {
         self.solids.begin_triangles();
         self.solids.add_triangles(&prepared.tris);
         self.mirrors.begin_triangles(prepared.instancing.as_ref().map_or(&[], |i| &i.geometries));
+        self.focus.begin_triangles(&prepared.materials, prepared.instancing.as_ref().map_or(&[], |i| &i.geometries));
         self.mirrors.add_triangles(&prepared.tris, &prepared.positions);
+        self.focus.add_triangles(&prepared.tris, &prepared.positions);
         for tri in &prepared.tris {
             let index = tri.uv2m[2] as usize;
             if let Some(c) = counts.get_mut(index) {
@@ -3645,6 +3662,7 @@ impl Renderer {
             let mut has_vertex_alpha = false;
             self.solids.begin_triangles();
             self.mirrors.begin_triangles(geometries);
+            self.focus.begin_triangles(&prepared.materials, geometries);
             if triangle_count > 0 {
                 const CHUNK_TRIS: usize = 16_384;
                 let chunk_cap = triangle_count.min(CHUNK_TRIS);
@@ -3688,6 +3706,7 @@ impl Renderer {
                     has_vertex_alpha |= chunk_alpha;
                     self.solids.add_triangles(&cpu_tris[..written]);
                     self.mirrors.add_triangles(&cpu_tris[..written], &cpu_pos);
+                    self.focus.add_triangles(&cpu_tris[..written], &cpu_pos);
                     if need_counts {
                         for tri in &cpu_tris[..written] {
                             let index = tri.uv2m[2] as usize;
@@ -3751,6 +3770,7 @@ impl Renderer {
             self.adaptive_floor = 0;
             self.set_camera(scene);
             self.mirrors.update(&prepared.materials, geometries, placements);
+            self.focus.update(&prepared.materials, geometries, placements);
             self.classify_scene(scene, prepared);
             self.release_photon_grid();
 
@@ -3996,6 +4016,7 @@ impl Renderer {
         let (g, p) = instances.unwrap_or_default();
         self.solids.update(&prepared.materials, g, p, &self.opaque_layers);
         self.mirrors.update(&prepared.materials, g, p);
+        self.focus.update(&prepared.materials, g, p);
         if let Some((geometries, placements)) = instances {
             self.glow.update(&prepared.materials, geometries, placements, true);
         } else {
@@ -4142,6 +4163,7 @@ impl Renderer {
         self.glow.update(&prepared.materials, geometries, placements, geometry_changed);
         self.solids.update(&prepared.materials, geometries, placements, &self.opaque_layers);
         self.mirrors.update(&prepared.materials, geometries, placements);
+        self.focus.update(&prepared.materials, geometries, placements);
         self.instance_count = placements.len() as u32;
         if placements.len() != self.previous_instance_worlds.len() {
             self.previous_instance_worlds.clear();
@@ -4912,6 +4934,9 @@ impl Renderer {
         self.caustics && self.caustics_enabled && !live && self.light_count > 0
     }
 
+    #[cfg(not(all(feature="oidn",target_os="macos")))]
+    fn stores_floor_light(&self) -> bool { false }
+
     /// The path tracer's mask. It also notes what later passes of the same
     /// frame need. See glow.rs.
     fn trace_mask(&self, photons: bool, mode_opt: u32) -> Option<u32> {
@@ -4943,6 +4968,9 @@ impl Renderer {
 
     fn effective_scene_caps2(&self, mode_opt: u32) -> u32 {
         let mut caps2 = self.scene_caps2;
+        if mode_opt == 3 && self.stores_floor_light() {
+            caps2 |= SPEC2_STORED_FLOOR;
+        }
         if self.samples_glow_inline(mode_opt) {
             caps2 |= SPEC2_GLOW_INLINE;
             if mode_opt != 2 && self.glow.crowded() {
@@ -5933,13 +5961,27 @@ impl Renderer {
 
     /// Trace `count` photons from every light into the grid, `chunk` at a time.
     /// `p` describes the frame. Seed, launch count and progress are filled in.
-    /// `restart` clears the map first, as does an empty one. Returns false if
+    /// `restart` clears the map first, as does an empty one. `aimed` launches
+    /// them at what can focus light instead of the whole scene. Returns false if
     /// cancelled between chunks, which leaves no partial map marked complete.
-    fn emit_photons(&mut self, mut p: Params, count: u32, chunk: u32, mask: Option<u32>, restart: bool, cancelled: &dyn Fn() -> bool) -> bool {
+    fn emit_photons(&mut self, mut p: Params, count: u32, chunk: u32, mask: Option<u32>, restart: bool, aimed: bool, cancelled: &dyn Fn() -> bool) -> bool {
         if let Some(replay) = &mut self.photon_replay {
             // Clearing the grid also clears the stored paths behind it.
             replay.fall_back();
-            p.iris = [0.; 4];
+        }
+        // The lens shape means nothing to photons, which use its lanes.
+        p.iris = [0.; 4];
+        let mut targets = None;
+        if aimed {
+            let (rows, share) = self.focus.targets();
+            p.iris = [rows.len() as f32, 0., share, 0.];
+            if !rows.is_empty() {
+                targets = Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("photon targets"),
+                    contents: bytemuck::cast_slice(&rows),
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                }));
+            }
         }
         let use_rt = self.uses_hardware_rt();
         let mut emitted = 0;
@@ -5956,6 +5998,9 @@ impl Renderer {
             let mut enc = self.device.create_command_encoder(&Default::default());
             if index == 0 && (restart || self.photons_emitted == 0.) {
                 enc.clear_buffer(&self.grid, 0, None);
+            }
+            if index == 0 && let Some(rows) = &targets {
+                enc.copy_buffer_to_buffer(rows, 0, &self.grid, PHOTON_GRID_BYTES, rows.size());
             }
             self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
             let group = self.trace_group().clone();
@@ -6038,6 +6083,11 @@ impl Renderer {
         if cache_floor {
             self.ensure_film_storage(FLOOR_CACHE_BYTES);
         }
+        #[cfg(all(feature="oidn",target_os="macos"))]
+        {
+            self.plan_floor_light();
+            self.ensure_floor_light();
+        }
         let kernel = self.prepare_trace(mode_opt, photons, bounces, path_guiding);
         let use_reservoirs = kernel.uses_reservoirs();
         let clear_air = self.effective_scene_caps() & CAP_VOLUMES == 0;
@@ -6085,6 +6135,11 @@ impl Renderer {
                     && photon_mask.is_some_and(|mask| self.try_replay(p, mask));
                 if !replayed {
                     photon_count = self.budgeted_photons(photon_count);
+                    let aimed = self.stores_floor_light() && self.focus.found();
+                    #[cfg(all(feature="oidn",target_os="macos"))]
+                    if aimed {
+                        photon_count /= floor_light::PHOTON_SHARE;
+                    }
                     if glance {
                         self.coarse_photons = true;
                         photon_count = photon_count.min(PHOTONS_PER_PASS * 64 / caustic_watch::GLANCE);
@@ -6092,7 +6147,7 @@ impl Renderer {
                     // A replay repeats the launches of one dispatch, so a full
                     // map that stands in for it must not be split either.
                     let chunk = if self.photon_replay.is_some() { photon_count.max(1) } else { PHOTON_CHUNK };
-                    if !self.emit_photons(p, photon_count, chunk, photon_mask, reset && first, cancelled) {
+                    if !self.emit_photons(p, photon_count, chunk, photon_mask, reset && first, aimed, cancelled) {
                         break;
                     }
                 }
@@ -6112,6 +6167,11 @@ impl Renderer {
 
             if cache_floor && first {
                 self.cache_floor();
+            }
+            #[cfg(all(feature="oidn",target_os="macos"))]
+            if first && self.stores_floor_light() {
+                let p = self.trace_params(&kernel, 1, bounces, clamp, true, mapped);
+                self.solve_floor_light(p, photons);
             }
             // Build 1..=batch_chunk steps in this submission.
             // Stop the chunk right after the very first step when adaptive edge
@@ -6385,7 +6445,7 @@ impl Renderer {
             p.counts = [self.light_count, bounces, 1, clamp];
             p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
             p.caustic = [self.bounds[3] / 160.0, 0., if self.precompute_caustics { 2.0 } else { 1.0 }, 0.];
-            if !self.emit_photons(p, photon_count, PHOTON_CHUNK, None, true, &cancelled) {
+            if !self.emit_photons(p, photon_count, PHOTON_CHUNK, None, true, false, &cancelled) {
                 restore(self);
                 return Err(crate::SUPERSEDED.into());
             }

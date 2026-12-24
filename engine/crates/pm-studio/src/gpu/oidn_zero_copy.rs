@@ -7,21 +7,21 @@ use std::{
     time::Instant,
 };
 
-type Device = *mut c_void;
-type Filter = *mut c_void;
-type Buffer = *mut c_void;
+pub(super) type Device = *mut c_void;
+pub(super) type Filter = *mut c_void;
+pub(super) type Buffer = *mut c_void;
 
-const FORMAT_FLOAT3: i32 = 3;
+pub(super) const FORMAT_FLOAT3: i32 = 3;
 
 unsafe extern "C" {
-    fn oidnNewMetalDevice(command_queues: *const *mut c_void, num_queues: i32) -> Device;
-    fn oidnCommitDevice(device: Device);
-    fn oidnReleaseDevice(device: Device);
-    fn oidnGetDeviceError(device: Device, message: *mut *const c_char) -> i32;
-    fn oidnNewSharedBufferFromMetal(device: Device, buffer: *mut c_void) -> Buffer;
-    fn oidnReleaseBuffer(buffer: Buffer);
-    fn oidnNewFilter(device: Device, kind: *const c_char) -> Filter;
-    fn oidnSetFilterImage(
+    pub(super) fn oidnNewMetalDevice(command_queues: *const *mut c_void, num_queues: i32) -> Device;
+    pub(super) fn oidnCommitDevice(device: Device);
+    pub(super) fn oidnReleaseDevice(device: Device);
+    pub(super) fn oidnGetDeviceError(device: Device, message: *mut *const c_char) -> i32;
+    pub(super) fn oidnNewSharedBufferFromMetal(device: Device, buffer: *mut c_void) -> Buffer;
+    pub(super) fn oidnReleaseBuffer(buffer: Buffer);
+    pub(super) fn oidnNewFilter(device: Device, kind: *const c_char) -> Filter;
+    pub(super) fn oidnSetFilterImage(
         filter: Filter,
         name: *const c_char,
         buffer: Buffer,
@@ -32,14 +32,14 @@ unsafe extern "C" {
         pixel_stride: usize,
         row_stride: usize,
     );
-    fn oidnSetFilterBool(filter: Filter, name: *const c_char, value: bool);
-    fn oidnSetFilterInt(filter: Filter, name: *const c_char, value: i32);
-    fn oidnSetFilterFloat(filter: Filter, name: *const c_char, value: f32);
-    fn oidnCommitFilter(filter: Filter);
-    fn oidnExecuteFilterAsync(filter: Filter);
-    fn oidnSyncDevice(device: Device);
-    fn oidnReleaseFilter(filter: Filter);
-    fn oidnUnsetFilterImage(filter: Filter, name: *const c_char);
+    pub(super) fn oidnSetFilterBool(filter: Filter, name: *const c_char, value: bool);
+    pub(super) fn oidnSetFilterInt(filter: Filter, name: *const c_char, value: i32);
+    pub(super) fn oidnSetFilterFloat(filter: Filter, name: *const c_char, value: f32);
+    pub(super) fn oidnCommitFilter(filter: Filter);
+    pub(super) fn oidnExecuteFilterAsync(filter: Filter);
+    pub(super) fn oidnSyncDevice(device: Device);
+    pub(super) fn oidnReleaseFilter(filter: Filter);
+    pub(super) fn oidnUnsetFilterImage(filter: Filter, name: *const c_char);
 }
 
 /// Retained Metal private buffer shared between wgpu (`accum`/`bgsum`/`gbuf`)
@@ -53,7 +53,7 @@ pub(super) struct SharedMetalBuffer(
 unsafe impl Send for SharedMetalBuffer {}
 
 impl SharedMetalBuffer {
-    fn as_raw(&self) -> *mut c_void {
+    pub(super) fn as_raw(&self) -> *mut c_void {
         objc2::rc::Retained::as_ptr(&self.0) as *mut c_void
     }
 }
@@ -943,7 +943,11 @@ impl Drop for ZeroCopyOidn {
 }
 
 impl ZeroCopyOidn {
-    fn check_device(device: Device) -> Result<(), String> {
+    pub(super) fn device(&self) -> Device {
+        self.device
+    }
+
+    pub(super) fn check_device(device: Device) -> Result<(), String> {
         let mut msg = std::ptr::null();
         let code = unsafe { oidnGetDeviceError(device, &mut msg) };
         if code == 0 {
@@ -2319,6 +2323,7 @@ impl Renderer {
         if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }
+        self.reset_floor_light();
     }
 
     /// Give the pixels the denoiser cannot settle by itself more samples. See
