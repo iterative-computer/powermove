@@ -1,0 +1,103 @@
+//! What this Mac remembers of the Library it keeps in step, and the key it
+//! signs with. The key asks nobody anything: joining was the person's yes,
+//! and the cloud lets the Mac go when theirs does.
+use crate::{
+    Error, Result,
+    person::{Key, NoKey, base64url},
+    wire::{ExtensionCloudId, Sha1, Uuid, library::StoreItem},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// One account's Library as this Mac last left it. Written after the thing it
+/// tells of was done: a crash before that finds it done and writes it then.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Known {
+    /// This Mac's id while it is one of the Library's.
+    pub mac: Option<Uuid>,
+    /// The Library's extensions that are or were in this Mac's: one of them
+    /// that is gone was removed here, any other is new.
+    pub present: BTreeSet<ExtensionCloudId>,
+    /// Since when one of them is missing, in seconds.
+    pub missing: BTreeMap<ExtensionCloudId, u64>,
+    /// Where the lines were when this Mac joined: the person took these.
+    pub had: BTreeMap<ExtensionCloudId, Sha1>,
+    /// Macs let in by email whose changes the person takes here.
+    pub accepted: BTreeSet<Uuid>,
+    /// The Store extensions installed here when the list was last the same.
+    pub store: Vec<StoreItem>,
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// This Mac, for one account's Library.
+pub struct ThisMac {
+    account: String,
+    file: PathBuf,
+    pub(super) key: Arc<dyn Key>,
+}
+impl std::fmt::Debug for ThisMac {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ThisMac")
+    }
+}
+impl ThisMac {
+    /// `key`: one that signs without asking (`Enclave::quiet`).
+    pub fn new(profile: &Path, account: &str, key: Arc<dyn Key>) -> Self {
+        let name: String = Sha256::digest(account).iter().map(|b| format!("{b:02x}")).collect();
+        Self {
+            account: account.to_owned(),
+            file: profile.join("cloud/library").join(name + ".json"),
+            key,
+        }
+    }
+    /// Whether it joined and wasn't told otherwise since.
+    pub fn joined(&self) -> bool {
+        self.known().is_ok_and(|known| known.mac.is_some())
+    }
+    pub(super) fn known(&self) -> Result<Known> {
+        match fs::read(&self.file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| Error::Here(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Known::default()),
+            Err(e) => Err(Error::Here(e.to_string())),
+        }
+    }
+    pub(super) fn keep(&self, known: &Known) -> Result<()> {
+        let write = || -> std::io::Result<()> {
+            let folder = self.file.parent().unwrap_or(Path::new("."));
+            fs::create_dir_all(folder)?;
+            let writing = self.file.with_extension("writing");
+            let mut file = fs::File::create(&writing)?;
+            file.write_all(&serde_json::to_vec_pretty(known)?)?;
+            file.sync_all()?;
+            fs::rename(&writing, &self.file)?;
+            fs::File::open(folder)?.sync_all()
+        };
+        write().map_err(|e| Error::Here(e.to_string()))
+    }
+    /// The header that says this Mac sent exactly this request, once it
+    /// joined.
+    pub(crate) fn signs(&self, method: &str, path: &str, body: &[u8]) -> Option<(&'static str, String)> {
+        let mac = self.known().ok()?.mac?;
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
+        let body: String = Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect();
+        let message = ["powermove-mac", "1", mac.as_str(), &self.account, &time.to_string(), method, path, &body].join("\n");
+        let signature = self.key.sign(message.as_bytes(), "").ok()?;
+        Some(("X-Powermove-Mac", format!("{mac}.{time}.{}", base64url(&signature))))
+    }
+}
+impl From<NoKey> for Error {
+    fn from(why: NoKey) -> Self {
+        eprintln!("[library] this Mac's key: {why:?}");
+        Self::Here("This Mac can’t keep a key of its own, so your Library can’t sync here.".into())
+    }
+}

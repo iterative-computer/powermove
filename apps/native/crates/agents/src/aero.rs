@@ -160,8 +160,8 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
     match tool {
         // A script's every call is checked again as the op it maps to, so
         // an Editor run's script reads but can't edit.
-        // Others get what a push sends, and a pull brings what they did.
-        "project" if matches!(op, "pull" | "push") => match access {
+        // Others get what a push or a sync sends, and it brings what they did.
+        "project" if matches!(op, "pull" | "push" | "library") => match access {
             Access::Editor => Deny,
             _ => Approve,
         },

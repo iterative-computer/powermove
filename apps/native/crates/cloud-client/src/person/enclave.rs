@@ -18,9 +18,10 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn pm_enclave_make(wrapped: *mut u8, capacity: usize, length: *mut usize, point: *mut u8) -> i32;
+    fn pm_enclave_make(asks: bool, wrapped: *mut u8, capacity: usize, length: *mut usize, point: *mut u8) -> i32;
     fn pm_enclave_public(wrapped: *const u8, length: usize, point: *mut u8) -> i32;
     fn pm_enclave_sign(
+        asks: bool,
         wrapped: *const u8,
         length: usize,
         message: *const u8,
@@ -30,17 +31,28 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-/// `account`'s key, in `<profile>/cloud/person/`.
+/// `account`'s key, in `<profile>/cloud/person/`, or the one this Mac signs
+/// its Library with, in `cloud/library/`.
 pub struct Enclave {
     file: PathBuf,
+    asks: bool,
     /// Two asks at once make one key.
     making: Mutex<()>,
 }
 impl Enclave {
     pub fn new(profile: &Path, account: &str) -> Self {
+        Self::kept(&profile.join("cloud/person"), account, true)
+    }
+    /// One that signs without asking: it says which Mac this is, never that a
+    /// person agreed ([`crate::library::ThisMac`]).
+    pub fn quiet(profile: &Path, account: &str) -> Self {
+        Self::kept(&profile.join("cloud/library"), account, false)
+    }
+    fn kept(folder: &Path, account: &str, asks: bool) -> Self {
         let name: String = Sha256::digest(account).iter().map(|b| format!("{b:02x}")).collect();
         Self {
-            file: profile.join("cloud/person").join(name),
+            file: folder.join(name),
+            asks,
             making: Mutex::new(()),
         }
     }
@@ -64,7 +76,7 @@ impl Enclave {
         let (mut wrapped, mut length, mut point) = (vec![0u8; 4096], 0usize, [0u8; 65]);
         // SAFETY: both buffers are as long as they say.
         self.answer(unsafe {
-            pm_enclave_make(wrapped.as_mut_ptr(), wrapped.len(), &mut length, point.as_mut_ptr())
+            pm_enclave_make(self.asks, wrapped.as_mut_ptr(), wrapped.len(), &mut length, point.as_mut_ptr())
         })?;
         wrapped.truncate(length);
         self.keep(&wrapped).map_err(|e| {
@@ -111,6 +123,7 @@ impl Key for Enclave {
         // SAFETY: the lengths are the buffers', and the reason ends in a NUL.
         self.answer(unsafe {
             pm_enclave_sign(
+                self.asks,
                 wrapped.as_ptr(),
                 wrapped.len(),
                 message.as_ptr(),
