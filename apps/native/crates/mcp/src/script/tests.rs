@@ -246,8 +246,9 @@ fn the_overview_is_short_and_names_the_catalog() {
     // 23k before contrast protection, title retiming and effect parameters
     // (w260), and under 23.5k before pm.audio.effects / enhance / presets
     // (w264), and under 24.5k before pm.scene3d.extrude, and under 25k
-    // before pm.shapes, and under 25.5k before pm.media.cutout.
-    assert!(text.len() < 25_700, "{}", text.len());
+    // before pm.shapes, and under 25.5k before pm.media.cutout, and under
+    // 25.7k before pm.make3d, whose page spares a 3D scene every other read.
+    assert!(text.len() < 29_000, "{}", text.len());
     for shape in ["TightenOptions: voice?, transcript?, cuts?", "CutChange: outEdge?, inEdge?, outAt?, inAt?, snap?, leave?, exact?", "WordsOptions: start?, end?, dialogue?"] {
         assert!(text.contains(shape), "{shape}\n{text}");
     }
@@ -283,7 +284,7 @@ fn the_overview_is_short_and_names_the_catalog() {
     let listed = spec["description"].as_str().unwrap();
     assert!(listed.len() < 1500, "description too long: {}", listed.len());
     let script = spec["inputSchema"]["properties"]["script"]["description"].as_str().unwrap();
-    assert!(script.len() < 6_500, "script description too long: {}", script.len());
+    assert!(script.len() < 10_200, "script description too long: {}", script.len());
     assert!(script.contains(pm_agents::AGENT_CALLS), "{script}");
     assert!(script.contains("colorCurves") && script.contains("crossfade"), "{script}");
     assert!(!script.contains("colorCurves (RGB"), "{script}");

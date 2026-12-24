@@ -2,7 +2,7 @@
 //! the kernel remains the only writer and retains its existing inverse journal.
 use crate::{Error, Result, fail, schema};
 use serde_json::{Value, json};
-pub const GROUPS: &[&str] = &["world", "fog", "terrain", "scatter", "materialOptions"];
+pub const GROUPS: &[&str] = &["world", "fog", "terrain", "scatter", "materialOptions", "code"];
 pub fn source(value: &Value, nullable: bool) -> Result<()> {
     if nullable && value.is_null() {
         return Ok(());
@@ -60,6 +60,7 @@ pub fn node(kind: &str, mut v: Value) -> Result<Value> {
                     "overcast",
                     "blue-hour",
                     "night",
+                    "studio",
                 ],
             )?;
             source(&v["source"], true)?;
@@ -174,7 +175,8 @@ pub fn normalize_object(v: &mut Value) -> Result<()> {
     {
         return fail("Choose one environment layer kind");
     }
-    for kind in GROUPS {
+    crate::code::normalize(v)?;
+    for kind in GROUPS.iter().filter(|k| **k != "code") {
         if let Some(raw) = v.get(*kind).cloned() {
             v[*kind] = node(kind, raw)?;
         }
@@ -386,6 +388,8 @@ pub fn plan(
             Some("overcast") => (45., 4., 1., 0.1),
             Some("blue-hour") => (-5., 2., 0., 0.),
             Some("night") => (-20., 2., 0., 0.),
+            // Soft boxes instead of a sky; only its strength and turn count.
+            Some("studio") => (45., 2., 1., 0.),
             _ => return fail("Invalid Studio sky preset"),
         };
         let authored = patch.get("p").cloned().unwrap_or(json!({}));

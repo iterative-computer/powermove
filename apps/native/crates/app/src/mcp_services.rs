@@ -1818,6 +1818,20 @@ impl Capture {
     pub(crate) fn draws_offline_cards(self) -> bool {
         matches!(self, Capture::AgentStill)
     }
+    /// How finely a look at the project draws its 3D; the composition's own
+    /// quality for nothing. Home's poster is Draft: a card needs the picture,
+    /// not a clean render. An agent's small still keeps the composition's
+    /// look with fewer samples: past 32 a denoised picture this size gains
+    /// nothing one can see, and the agent waits for it on every edit.
+    fn studio_quality(self, published: &Published, size: Size) -> Option<serde_json::Value> {
+        let (document, comp) = (&published.snapshot.document, published.snapshot.render_comp());
+        let quality = match self {
+            Capture::Poster => serde_json::json!("draft"),
+            Capture::AgentStill if size.width <= AGENT_LOOK_WIDTH => serde_json::json!("look"),
+            _ => return None,
+        };
+        pm_engine_service::draws_studio(document, &comp).then_some(quality)
+    }
 }
 #[allow(clippy::too_many_arguments)]
 fn frame(
@@ -1831,14 +1845,7 @@ fn frame(
     capture: Capture,
     resources: Resources,
 ) -> AnyResult<Vec<u8>> {
-    // Home's poster draws 3D at Draft: a card needs the picture, not a
-    // clean render. A project with no 3D asks for nothing.
-    let studio_quality = (matches!(capture, Capture::Poster)
-        && pm_engine_service::draws_studio(
-            &published.snapshot.document,
-            &published.snapshot.render_comp(),
-        ))
-    .then(|| serde_json::json!("draft"));
+    let studio_quality = capture.studio_quality(published, size);
     frame_with(
         jobs,
         published,
@@ -1852,6 +1859,9 @@ fn frame(
         resources,
     )
 }
+/// How wide a still is still a glance: `run_script`'s frames are 640 px, and
+/// render_frames without a width 720.
+const AGENT_LOOK_WIDTH: u32 = 720;
 /// How many frames an agent's look renders at once: each is its own engine
 /// job (a child process that opens, seeks and decodes its media), so they
 /// run side by side instead of one after another.
@@ -2060,7 +2070,7 @@ fn frames_studio_batch(
         true,
         capture.draws_offline_cards(),
         capture == Capture::Poster,
-        None,
+        capture.studio_quality(published, size),
         None,
         Some(still_ticks),
         resources,

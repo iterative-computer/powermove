@@ -508,7 +508,8 @@ fn compute_scene_caps2(scene: &Scene, prepared: &Prepared) -> u32 {
     }
     if scene.world.volume_noise.iter().any(|n| {
         (n.noise_scale > 0.0 && n.noise_amp > 0.0) || n.edge_softness > 0.0 || n.emission > 0.0
-    }) {
+    }) || scene.world.volume_grids.iter().any(Option::is_some)
+    {
         caps2 |= SPEC2_HETERO_VOL;
     }
     if !prepared.lights.is_empty()

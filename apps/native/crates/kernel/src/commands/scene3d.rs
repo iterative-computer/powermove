@@ -1097,17 +1097,20 @@ pub fn prepare_geometry(
         }
         let source = layer
             .get("d")
-            .and_then(|d| d.get("data")?.get("object")?.get("source"));
-        let source = pm_scene3d::from_model(&source.map_or(Value::Null, pm_model::Node::to_value))
-            .map_err(invalid)?;
+            .and_then(|d| d.get("data")?.get("object"));
+        let object = pm_scene3d::from_model(&source.map_or(Value::Null, |o| {
+            Value::Object(pm_scene3d::node_fields(o, &["source", "code"]))
+        }))
+        .map_err(invalid)?;
+        let source = &object["source"];
         if let Some(asset) = source["assetId"].as_str()
             && records.get(asset).is_none()
             && let Some(record) = root.get("assets").and_then(|assets| assets.get(asset))
         {
             records[asset] = pm_scene3d::from_model(&record.to_value()).map_err(invalid)?;
         }
-        let local = pm_scene3d::geometry::local_bounds(
-            &source,
+        let local = pm_scene3d::geometry::object_bounds(
+            &object,
             assets,
             &records,
             time - pm_eval::node::number(layer.get("from")).unwrap_or(0.),

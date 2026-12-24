@@ -24,7 +24,7 @@
   // this list may change the document and clears them (w247: three reels
   // read the timeline 739 times).
   const read = new Map();
-  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.progress", "script.card", "script.show", "script.watch", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout"]);
+  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.code3d", "script.progress", "script.card", "script.show", "script.watch", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout"]);
   const CACHED = new Set(["get_timeline", "get_project_state"]);
   Object.defineProperty(globalThis, "__settle", {
     value: (id, ok, text) => {
@@ -187,6 +187,24 @@
     const text = JSON.stringify(v) ?? "null";
     return text.length > 160 ? `${text.slice(0, 160)}…` : text;
   };
+  // What a 3D layer shows, in place of its whole stored scene node.
+  const OUTLINE_3D = {
+    clearcoatRoughness: 0.03, emissive: "#000000", emissiveIntensity: 1, ior: 1.5, opacity: 1, specular: 1, visible: true,
+    "light.angle": 45, "light.decay": 2, "light.penumbra": 0.4, "light.color": "#FFFFFF", "camera.near": 0.01, "camera.far": 1000, "camera.zoom": 1,
+    "environment.ambientColor": "#FFFFFF", "environment.exposure": 1,
+    "materialOptions.castsShadows": "on", "materialOptions.acceptsShadows": true, "materialOptions.acceptsLights": true, "materialOptions.appearsInReflections": true,
+  };
+  const outline3d = (kind, data) => {
+    if (kind === "light") return `3D ${data.light?.type ?? "sun"} light`;
+    if (kind === "camera") return `3D camera${data.environment?.background ? `, background ${data.environment.background}` : ""}`;
+    const o = data.object ?? {}, s = o.source ?? {};
+    for (const k of ["world", "fog", "terrain", "scatter"]) if (o[k]) return `3D ${k}${o[k].preset ? ` ${o[k].preset}` : ""}${o[k].model ? ` of ${o[k].model} on ${o[k].surface}` : ""}`;
+    if (s.code) return `3D model from code (${s.code.length} characters; pm.read3d reads it, pm.make3d changes it)`;
+    if (s.primitive) return `3D ${s.primitive} ${JSON.stringify(s.parameters ?? {})}`;
+    if (o.modeling) return `3D model, recipe ${JSON.stringify({ solid: o.modeling.solid }).slice(0, 300)}`;
+    if (s.mesh) return `3D mesh of ${Math.round((s.mesh.indices?.length ?? s.mesh.positions?.length ?? 0) / 3)} triangles`;
+    return `3D ${s.assetId ? `imported model ${s.assetId}` : s.nature ?? (s.lathe ? "turned shape" : "extruded shape")}`;
+  };
   const outlineLine = (l, item, names) => {
     const parts = [`${l.id} ${JSON.stringify(l.name)} ${l.type} ${num3(l.start)}–${num3(l.end)}`];
     const flags = [l.visible ? null : "hidden", l.locked ? "locked" : null, l.solo ? "solo" : null, l.group ? `in ${l.group}` : null, l.parent ? `parent ${l.parent}` : null].filter(Boolean);
@@ -202,12 +220,9 @@
     };
     const own = new Set(props.map((p) => p.path));
     const content = [];
-    // A 3D layer's record is its channels (light.*, camera.*, geo.*, ms.*),
-    // which read below as its values.
-    const role = /^powermove\.3d\.(\w+)$/.exec(item.content?.definition ?? "")?.[1];
-    if (role) content.push(`3D ${role}`);
-    for (const [key, raw] of Object.entries(item.content ?? {})) {
-      if (role || (key === "extrusion" && (raw?.enabled !== true || own.has("geo.depth")))) continue;
+    const studio = String(item.content?.definition ?? "").match(/^powermove\.3d\.(object|light|camera)$/)?.[1];
+    if (studio) content.push(outline3d(studio, item.content.data ?? {}));
+    for (const [key, raw] of studio ? [] : Object.entries(item.content ?? {})) {
       if (["asset", "w", "h", "fit"].includes(key) && l.asset) continue;
       if (own.has(`c.${key}`)) continue;
       const v = raw && typeof raw === "object" && !Array.isArray(raw) && "v" in raw ? raw.v : raw;
@@ -218,6 +233,8 @@
     const changed = [];
     for (const p of props) {
       if (effects.some((e) => p.path.startsWith(`${e.id}.`)) || p.path.startsWith("anchor.")) continue;
+      if (studio && !(p.keyframes ?? []).length && !p.expression && (p.value === OUTLINE_3D[p.path.replace(/^m\./, "")]
+        || p.path.startsWith("camera.target") && item.content.data?.camera?.autoOrient === "off")) continue;
       if ((p.keyframes ?? []).length) changed.push(`${p.path} ${keyed(p)}`);
       else if (p.expression) changed.push(`${p.path} expression ${outlineValue(p.expression)}`);
       else if (p.value !== (OUTLINE_DEFAULTS[p.path] ?? 0) && p.value !== null && p.value !== undefined) changed.push(`${p.path} ${outlineValue(p.value)}`);
@@ -8045,7 +8062,155 @@
       studio: async (target) => pm.scene3d.edit({ operation: "auto_studio", target }),
     };
 
+    // One call for a model written as code: check it, add or change its
+    // layer, and give a new scene a camera and light so it can be seen.
+    // Sky [height of the sun in degrees, haze, overcast, sun strength] and exposure.
+    const SKIES = { noon: [38, 2, 0, 1, 0.45], sunset: [1.6, 2, 0, 0.6, 2.2], overcast: [45, 4, 1, 0.1, 1.5], dusk: [-2, 2, 0, 0, 12] };
+    const LIGHTS = ["studio", "dark", "night", ...Object.keys(SKIES)];
+    const r2 = (v) => Math.round(v * 100) / 100;
+    const written = () => run("get_3d_scene", { written: true });
+    const findWritten = (layers, name) => layers.find((l) => l.id === name) ?? layers.find((l) => l.name === name && l.code) ?? layers.find((l) => l.name === name && l.shape) ?? null;
+    const read3d = async (name) => {
+      const l = findWritten((await written()).layers, name);
+      return l?.code ?? fail(`${name} is not a model made with pm.make3d.`);
+    };
+    const eyeFrom = ([az, el], to, distance) => {
+      const [a, e] = [az, el].map((d) => d * Math.PI / 180);
+      return [to[0] + Math.sin(a) * Math.cos(e) * distance, to[1] + Math.sin(e) * distance, to[2] + Math.cos(a) * Math.cos(e) * distance];
+    };
+    const cameraPatch = (cam, box, aspect, field) => {
+      const size = box.max.map((v, i) => v - box.min[i]);
+      const mid = box.max.map((v, i) => (v + box.min[i]) / 2);
+      const place = (c, wide) => {
+        const fov = wide ?? c.fov ?? 35;
+        if (Array.isArray(c)) {
+          // The whole model fits. On a sea or a meadow there is room around it.
+          const down = Math.tan(fov * Math.PI / 360) * 0.9;
+          const to = eyeFrom(c, [0, 0, 0], -1);
+          const right = [Math.cos(c[0] * Math.PI / 180), 0, -Math.sin(c[0] * Math.PI / 180)];
+          const up = [right[1] * to[2] - right[2] * to[1], right[2] * to[0] - right[0] * to[2], right[0] * to[1] - right[1] * to[0]];
+          const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+          const corners = [0, 1, 2, 3, 4, 5, 6, 7].map((k) => size.map((v, i) => (k >> i & 1 ? v : -v) / 2)).map((p) => [dot(p, right), dot(p, up), dot(p, to)]);
+          // Near corners look larger, so the middle of the picture is found
+          // along with the distance.
+          let [x, y, far] = [0, 0, 0];
+          for (let n = 0; n < 6; n++) {
+            far = Math.max(...corners.map(([a, b, z]) => Math.max(Math.abs(a - x) / (down * aspect), Math.abs(b - y) / down) - z));
+            const middle = (axis) => { const seen = corners.map((q) => q[axis] / (far + q[2])); return (Math.max(...seen) + Math.min(...seen)) / 2 * far; };
+            [x, y] = [middle(0), middle(1)];
+          }
+          const distance = (field ? Math.min(0.45 * field, 2.2 * far) : far) * (c[2] ?? 1);
+          const at = mid.map((v, i) => v + right[i] * x + up[i] * y);
+          return { from: eyeFrom(c, at, Math.max(distance, 0.05)), to: at, fov };
+        }
+        const to = c.to ?? mid;
+        return { from: c.from ?? eyeFrom([25, 14], to, 3 * Math.hypot(...size)), to, fov };
+      };
+      const moves = Array.isArray(cam) && typeof cam[0] === "object";
+      const placed = (moves ? cam : [cam]).map((c) => {
+        const view = place(moves && c.angle ? c.angle : c, moves ? c.fov : undefined);
+        const [x, y, z] = view.from.map((v, i) => v - view.to[i]);
+        const r = Math.hypot(x, y, z);
+        const angle = (moves && c.angle) || (Array.isArray(c) ? c : [Math.atan2(x, z) * 180 / Math.PI, Math.asin(y / (r || 1)) * 180 / Math.PI]);
+        return { t: moves ? c.t ?? 0 : 0, ease: c.ease ?? "easeInOut", ...view, r, angle, turned: Boolean(moves && c.angle) };
+      });
+      // Around one point the camera swings, where a straight path would cut
+      // the corner.
+      const shots = placed.flatMap((c, i) => {
+        const next = placed[i + 1];
+        if (!next) return [c];
+        let around = next.angle[0] - c.angle[0];
+        if (!c.turned || !next.turned) around = ((around + 540) % 360 + 360) % 360 - 180;
+        const up = next.angle[1] - c.angle[1];
+        const steps = Math.min(Math.ceil(Math.hypot(around, up) / 6), 120);
+        if (steps < 3 || !(c.turned && next.turned) && Math.hypot(...c.to.map((v, k) => v - next.to[k])) > 0.02 * c.r) return [c];
+        const mix = (a, b, k) => a + (b - a) * k;
+        return Array.from({ length: steps }, (_, n) => {
+          const [at, k] = [n / steps, c.ease === "linear" ? n / steps : (n / steps) ** 2 * (3 - 2 * n / steps)];
+          const to = c.to.map((v, j) => mix(v, next.to[j], k));
+          return { t: mix(c.t, next.t, at), ease: "linear", to, fov: mix(c.fov, next.fov, k), from: eyeFrom([c.angle[0] + around * k, c.angle[1] + up * k], to, mix(c.r, next.r, k)) };
+        });
+      });
+      const p = {};
+      const put = (key, get) => {
+        const values = shots.map(get);
+        p[key] = shots.length > 1 && values.some((v) => v !== values[0])
+          ? { v: values[0], kf: shots.map((s, i) => ({ t: s.t, v: values[i], ease: s.ease === "linear" ? "linear" : "ease-in-out" })), expr: null }
+          : values[0];
+      };
+      ["x", "y", "z"].forEach((k, i) => put(k, (s) => s.from[i]));
+      ["targetX", "targetY", "targetZ"].forEach((k, i) => put(k, (s) => s.to[i]));
+      put("fov", (s) => s.fov);
+      return { autoOrient: "target", p };
+    };
+    const make3d = async (name, code, o = {}) => {
+      if (typeof name !== "string" || !name.trim()) fail("pm.make3d(name, code): the name comes first.");
+      const now = await written();
+      const old = findWritten(now.layers, name);
+      if (Array.isArray(code)) {
+        if (!old?.code) fail(`${name} has no code to change; give all of it.`);
+        let next = old.code;
+        for (const [from, to] of code.length && !Array.isArray(code[0]) ? [code] : code) {
+          if (next.split(from).length !== 2) fail(`${JSON.stringify(from)} is in the code ${next.split(from).length - 1} times; give text that is there once. The code is now:\n${old.code}`);
+          next = next.replace(from, () => to);
+        }
+        code = next;
+      }
+      if (code === undefined || code === null) code = old?.code ?? fail("pm.make3d(name, code): the code is missing.");
+      const start = o.start ?? old?.from ?? 0;
+      const duration = o.duration ?? old?.dur ?? Math.max(now.dur - start, 0.1);
+      const models = now.layers.filter((l) => l.role === "object" && !l.world);
+      const at = JSON.parse(raw("script.code3d", JSON.stringify({ code, duration, times: [0, 0.37, 0.8].map((k) => k * duration), layers: models.flatMap((l) => [l.id, l.name]) })));
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^[^a-z]+|_$/g, "").slice(0, 40) || "model";
+      let id = old?.id ?? slug;
+      for (let k = 2; !old && strips().some((l) => l.id === id); k++) id = `${slug}_${k}`;
+      const place = Object.fromEntries((o.at ?? []).map((v, i) => [["x", "y", "z"][i], v]));
+      await pm.change(old ? `Edit ${name}` : `Make ${name}`, async () => {
+        await run("edit_3d", old
+          ? { operation: "update_object", target: id, patch: { source: { code }, ...(old.imported ? { useSourceMaterials: false } : {}), ...(o.at ? { p: place } : {}) } }
+          : { operation: "add_object", id, name, object: { source: { code }, material: { p: { color: "#D2D2D6", roughness: 0.5 } }, p: place } });
+        if (o.start !== undefined || o.duration !== undefined || !old) await pm.layers.set(id, { start, duration });
+        const box = at.min ? { min: at.min.map((v, i) => v + (o.at?.[i] ?? 0)), max: at.max.map((v, i) => v + (o.at?.[i] ?? 0)) } : { min: [-1, -1, -1], max: [1, 1, 1] };
+        const camera = now.layers.find((l) => l.role === "camera" && l.on !== false);
+        if (o.cam || !camera) {
+          const patch = cameraPatch(o.cam ?? [25, 14], box, now.w / now.h, at.field);
+          await run("edit_3d", camera ? { operation: "set_camera", target: camera.id, patch } : { operation: "add_camera", name: "Camera", camera: { camera: patch, environment: {} } });
+        }
+        const lit = now.layers.some((l) => l.role === "light" || l.world);
+        const light = o.light ?? (lit || at.sky ? null : "studio");
+        // A painted sky is the backdrop and the light.
+        if (at.sky && !light) await run("edit_3d", { operation: "set_environment", patch: { shadowCatcher: false, background: o.bg ?? null, ...(lit ? {} : { p: { ambient: 0, exposure: 1 } }) } });
+        else if (light) {
+          if (!LIGHTS.includes(light)) fail(`light is ${LIGHTS.join(", ")}.`);
+          const [sky, night] = [SKIES[light], light === "night"];
+          for (const l of now.layers) if (l.studio || (l.world && night)) await run("edit_3d", { operation: "remove", target: l.id });
+          await run("edit_3d", { operation: "set_environment", patch: { shadowCatcher: false, background: o.bg ?? ({ studio: "#E9E9EC", dark: "#050507", night: "#070B18" }[at.sky ? "" : light] ?? null),
+            p: { ambient: night ? 0.3 : 0, ambientColor: night ? "#6D86D6" : "#FFFFFF", exposure: at.sky ? 1 : sky?.[4] ?? 1 } } });
+          if (sky && at.sky) return;
+          if (sky) await run("edit_3d", { operation: "set_world", world: { mode: "sky", p: { elevation: sky[0], haze: sky[1], overcast: sky[2], sunIntensity: sky[3], groundColor: light === "noon" ? "#8FA9BE" : "#7C7C7C" } } });
+          else {
+            // Soft boxes that stay out of the picture, turned with the camera.
+            if (!night && !at.sky) await run("edit_3d", { operation: "set_world", world: { mode: "sky", preset: "studio", p: { visible: false, intensity: light === "dark" ? 0.14 : 1, rotation: Array.isArray(o.cam) && typeof o.cam[0] === "number" ? o.cam[0] : 25 } } });
+            const c = box.max.map((v, i) => (v + box.min[i]) / 2);
+            const r = Math.max(Math.hypot(...box.max.map((v, i) => v - box.min[i])) / 2, 0.1);
+            for (const [slot, title, angle, power, w, h] of night ? [["key", "Moon", [-50, 42], 9, 2.4, 2.4], ["rim", "Rim light", [150, 30], 5, 1.8, 0.8]] : [["key", "Key light", [-40, 48], 6, 2.6, 1.7], ["fill", "Fill light", [62, 18], 1.8, 3.4, 2.2], ["rim", "Rim light", [152, 28], 7, 1.8, 0.5]]) {
+              const [x, y, z] = eyeFrom(angle, c, r * 3.4);
+              await run("edit_3d", { operation: "add_light", name: title, light: { type: "area", studioSlot: slot, p: { x, y, z, targetX: c[0], targetY: c[1], targetZ: c[2], width: r * w, height: r * h, intensity: light === "dark" ? power * 0.25 : power, ...(night ? { color: "#A9C1FF" } : {}) } } });
+            }
+          }
+        } else if (o.bg) await run("edit_3d", { operation: "set_environment", patch: { background: o.bg } });
+      });
+      return {
+        id, ...(at.min ? { box: [at.min.map(r2), at.max.map(r2)] } : {}), triangles: at.triangles, ms: at.ms,
+        ...(at.sliders?.length ? { sliders: at.sliders.map((s) => `code.${s}`) } : {}),
+        ...(at.notes?.length ? { notes: at.notes } : {}),
+        ...(!at.min ? { warning: "Nothing is drawn." } : {}),
+      };
+    };
+
     const pm = {
+      make3d,
+      read3d,
       show: (...given) => {
         // Never throws (w242): what cannot be shown is a warning.
         const frames = given.flat();

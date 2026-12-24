@@ -2,6 +2,8 @@
 //! Source contracts: 3D source b81b94c66; shipped reference c7f46a056.
 pub mod geometry;
 pub mod extrusion;
+pub mod code;
+pub mod letters;
 pub mod contract;
 pub mod quality;
 pub mod import;

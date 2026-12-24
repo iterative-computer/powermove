@@ -976,6 +976,34 @@ fn volume_fbm(p: vec3f) -> f32 {
   return nature_noise(p) * 0.5714 + nature_noise(p * 2.03 + vec3f(17.1, 31.7, 11.3)) * 0.2857
        + nature_noise(p * 4.07 + vec3f(53.3, 19.9, 41.2)) * 0.1429;
 }
+// A measured volume: cells of tint and density behind the volume's own rows.
+// Taking one cell of the eight around a point, by its share, gives the blend
+// of them on average and needs one read.
+const GRID_BLOCKS: u32 = 12u;
+fn grid_cell(at: u32, p: vec3f) -> vec4f {
+  let center = world_row(at);
+  let size = world_row(at + 1u);
+  let grid = world_row(at + 3u);
+  let u = (p - center.xyz) / size.xyz * .5 + .5;
+  if (any(u < vec3f(0.)) || any(u > vec3f(1.))) { return vec4f(0.); }
+  let nxy = u32(grid.y);
+  let dims = vec3u(nxy & 1023u, nxy >> 10u, u32(abs(grid.z)));
+  let jitter = vec3f(rnd2(), rnd()) - .5;
+  let c = vec3u(clamp(u * vec3f(dims) + jitter, vec3f(0.), vec3f(dims) - 1.));
+  let k = c.x + dims.x * (c.y + dims.y * c.z);
+  let first = u32(world_row(4u).x) + u32(grid.x) + GRID_BLOCKS * GRID_BLOCKS * GRID_BLOCKS / 4u;
+  if (grid.z < 0.) { return world_row(first + k); }
+  return vec4f(world_row(at + 2u).xyz, world_row(first + (k >> 2u))[k & 3u]);
+}
+fn volume_is_grid(at: u32) -> bool { return spec2_on(4u) && world_row(at).w == 2.; }
+// Tint in xyz, extinction in w.
+fn volume_cell(at: u32, p: vec3f) -> vec4f {
+  if (volume_is_grid(at)) {
+    let cell = grid_cell(at, p);
+    return vec4f(cell.xyz, cell.w * world_row(at + 1u).w);
+  }
+  return vec4f(world_row(at + 2u).xyz, volume_density_at(at, p));
+}
 fn volume_density_at(at: u32, p: vec3f) -> f32 {
   let center = world_row(at);
   let size = world_row(at + 1u);
@@ -1022,9 +1050,9 @@ fn medium_at(p:vec3f)->Medium {
   let config=world_row(4u);
   for(var i=0u;i<u32(config.y);i++){
     let at=u32(config.x)+4u*i;
-    let d=volume_density_at(at,p);
+    let cell=volume_cell(at,p);let d=cell.w;
     if(d>0.){
-      let color=world_row(at+2u);
+      let color=vec4f(cell.xyz,world_row(at+2u).w);
       let noise=world_row(at+3u);
       sigma+=d;albedo+=color.xyz*d;g+=color.w*d;
       emission+=color.xyz*(noise.w*d);
@@ -1044,10 +1072,10 @@ fn sample_medium(p:vec3f)->Medium {
   let config=world_row(4u);
   for(var i=0u;i<u32(config.y);i++){
     let at=u32(config.x)+4u*i;
-    let d=volume_density_at(at,p);
+    let cell=volume_cell(at,p);let d=cell.w;
     if(d>0.){
       if(choice<d){
-        let color=world_row(at+2u);
+        let color=vec4f(cell.xyz,world_row(at+2u).w);
         let noise=world_row(at+3u);
         return Medium(combined.sigma,color.xyz,color.w,color.xyz*noise.w);
       }
@@ -1064,7 +1092,7 @@ fn medium_majorant()->f32 {
 }
 fn volume_interval(center:vec4f,size:vec4f,ro:vec3f,rd:vec3f,end:f32)->vec2f {
   let q=ro-center.xyz;var near=0.;var far=0.;
-  if (center.w > 0.5) {
+  if (center.w == 1.) {
     // As for sphere lights, subtract the squared perpendicular offset.
     // The difference of two squared ray distances loses small smoke plumes.
     let offset = cross(q, rd);
@@ -1101,6 +1129,47 @@ fn tracking_segment(ro:vec3f,rd:vec3f,dist:f32)->vec3f {
   }
   return vec3f(near,far,majorant);
 }
+// Measured volumes are mostly empty or far thinner than their thickest cell.
+// The most extinction from a distance on, and how far that holds.
+fn has_grids() -> bool {
+  if (!spec2_on(4u)) { return false; }
+  let config = world_row(4u);
+  for (var i = 0u; i < u32(config.y); i++) { if (world_row(u32(config.x) + 4u * i).w == 2.) { return true; } }
+  return false;
+}
+fn block_majorant(ro: vec3f, rd: vec3f, t: f32, end: f32) -> vec2f {
+  // The haze thins with height, and never exceeds this.
+  var sigma = 0.;
+  if (world_row(2u).w > 0.) {
+    let fog = fog_interval(ro, rd, end);
+    if (t < fog.x) { return vec2f(0., min(end, fog.x)); }
+    if (t < fog.y) { sigma = world_row(2u).w; }
+  }
+  var until = end;
+  let config = world_row(4u);
+  for (var i = 0u; i < u32(config.y); i++) {
+    let at = u32(config.x) + 4u * i;
+    let center = world_row(at);
+    let size = world_row(at + 1u);
+    let span = volume_interval(center, size, ro, rd, end);
+    if (span.y <= span.x || t >= span.y) { continue; }
+    if (t < span.x) { until = min(until, span.x); continue; }
+    until = min(until, span.y);
+    let block = 2. * size.xyz / f32(GRID_BLOCKS);
+    // In thin haze a ray meets less than there are walls to stop at.
+    if (center.w != 2. || size.w * max(block.x, max(block.y, block.z)) < .5) { sigma += size.w; continue; }
+    let low = center.xyz - size.xyz;
+    let b = clamp(floor((ro + rd * t - low) / block), vec3f(0.), vec3f(f32(GRID_BLOCKS) - 1.));
+    let wall = low + (b + step(vec3f(0.), rd)) * block;
+    let out = select((wall - ro) / rd, vec3f(BIG), abs(rd) < vec3f(1e-20));
+    until = min(until, min(out.x, min(out.y, out.z)));
+    let c = vec3u(b);
+    let k = c.x + GRID_BLOCKS * (c.y + GRID_BLOCKS * c.z);
+    sigma += size.w * world_row(u32(config.x) + u32(world_row(at + 3u).x) + (k >> 2u))[k & 3u];
+  }
+  // Always past the wall it stands at.
+  return vec2f(sigma, max(until, t) * (1. + 2e-6) + 1e-6 * length(ro) + 1e-7);
+}
 // Exact optical depth for exponential height fog plus homogeneous local shapes.
 // Homogeneous volumes use analytic integrals to avoid unnecessary Bernoulli noise.
 // Heterogeneous 3D noise volumes use unbiased ratio tracking (Novak et al. 2014).
@@ -1119,7 +1188,12 @@ fn live_optical_depth(ro:vec3f,rd:vec3f,end:f32)->f32 {
   let config=world_row(4u);
   for(var i=0u;i<u32(config.y);i++){
     let at=u32(config.x)+4u*i;let size=world_row(at+1u);let interval=volume_interval(world_row(at),size,ro,rd,end);
-    optical+=size.w*max(0.,interval.y-interval.x);
+    let span=max(0.,interval.y-interval.x);
+    if(span>0. && volume_is_grid(at)){
+      let steps=clamp(u32(size.w*span)+6u,6u,24u);var total=0.;let jitter=rnd();
+      for(var k=0u;k<steps;k++){total+=grid_cell(at,ro+rd*(interval.x+span*(f32(k)+jitter)/f32(steps))).w;}
+      optical+=size.w*span*total/f32(steps);
+    }else{optical+=size.w*span;}
   }
   return optical;
 }
@@ -1129,6 +1203,24 @@ fn ratio_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> f32 {
   if (majorant <= 0. || seg.y <= seg.x) { return 1.; }
   var tr = 1.;
   var t = seg.x;
+  if (has_grids()) {
+    var here = vec2f(0., t);
+    for (var step = 0u; step < 1024u; step++) {
+      if (t >= here.y || step == 0u) {
+        here = block_majorant(ro, rd, t, seg.y);
+      }
+      let next = select(BIG, t - log(max(1. - rnd(), 1e-7)) / here.x, here.x > 0.);
+      if (next >= here.y) {
+        t = here.y;
+        if (t >= seg.y) { break; }
+        continue;
+      }
+      t = next;
+      tr *= max(0., 1. - medium_at(ro + rd * t).sigma / here.x);
+      if (tr < 1e-4) { return 0.; }
+    }
+    return tr;
+  }
   for (var step = 0u; step < 512u; step++) {
     t += -log(max(1. - rnd(), 1e-7)) / majorant;
     if (t >= seg.y) { break; }
@@ -1393,6 +1485,21 @@ fn medium_event(ro:vec3f,rd:vec3f,dist:f32,first:bool)->f32 {
   if (first && stratify_camera() && !has_heterogeneous_volumes()) { return camera_event(ro,rd,dist); }
   let segment=tracking_segment(ro,rd,dist);let majorant=segment.z;if(majorant<=0.){return -1.;}
   let end=segment.y;var t=segment.x;
+  if (has_grids()) {
+    var here = vec2f(0., t);
+    for (var step = 0u; step < 1024u; step++) {
+      if (t >= here.y || step == 0u) { here = block_majorant(ro, rd, t, end); }
+      let next = select(BIG, t - log(max(1. - rnd(), 1e-7)) / here.x, here.x > 0.);
+      if (next >= here.y) {
+        t = here.y;
+        if (t >= end) { return -1.; }
+        continue;
+      }
+      t = next;
+      if (rnd() * here.x < medium_at(ro + rd * t).sigma) { return t; }
+    }
+    return -1.;
+  }
   for (var step = 0u; step < 1024u; step++) {
     t+=-log(max(1.-rnd(),1e-7))/majorant;
     if(t>=end){return -1.;}
@@ -1419,7 +1526,7 @@ fn fire_cone(at: u32, p: vec3f) -> FireCone {
   if (noise.w <= 0.) { return FireCone(vec3f(0., 1., 0.), 2., 0.); }
   let center = world_row(at);
   let size = world_row(at + 1u);
-  let radius = select(length(size.xyz), size.x, center.w > 0.5);
+  let radius = select(length(size.xyz), size.x, center.w == 1.);
   let to = center.xyz - p;
   let d2 = dot(to, to);
   var omc = 2.;
@@ -4464,6 +4571,26 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
         if (dot(candidate, ng) > 0.) { n = candidate; }
       }
     }
+    if(kind==9u){
+      // Fine relief of a stated strength and size, which may drift like
+      // ripples. What is too fine to see widens the highlight instead.
+      let own=materials[mi].imported.specular_color;
+      var f=own.y;var part=own.x*.45;var slope=vec3f(0.);var lost=0.;
+      for(var oct=0u;oct<select(5u,2u,mode()==1u);oct++){
+        let seen=1.-smoothstep(.3,1.,f*footprint);
+        lost+=part*part*(1.-seen*seen);
+        if(seen>0.){
+          let q=(local+own.z*select(vec3f(.9,.2,-.4),vec3f(-.5,.3,.8),(oct&1u)==1u))*f+vec3f(f32(oct)*7.3);
+          let h0=nature_noise(q);
+          slope+=vec3f(nature_noise(q+vec3f(.1,0.,0.))-h0,nature_noise(q+vec3f(0.,.1,0.))-h0,nature_noise(q+vec3f(0.,0.,.1))-h0)*(10.*part*seen);
+        }
+        f*=2.17;part*=.75;
+      }
+      let o=inst_base(h.inst)+3u;let bump=vec3f(dot(sdata[o].xyz,slope),dot(sdata[o+1u].xyz,slope),dot(sdata[o+2u].xyz,slope));
+      let candidate=safe_normalize(n-(bump-n*dot(n,bump)));
+      if(dot(candidate,ng)>0.){n=candidate;}
+      m.spec.x=clamp(pow(pow(m.spec.x,4.)+min(lost*.5,.25),.25),.02,1.);
+    }
     // Procedural tint must remain a bounded surface reflectance (including snow).
     m.base=vec4f(clamp(m.base.xyz,vec3f(0.),vec3f(1.)),m.base.w);
   }
@@ -4731,6 +4858,8 @@ fn other_light(i: u32, ro: vec3f, rd: vec3f, pdf: f32, hits: LightHits, absorpti
   var t = BIG;
   if (light_kind(l) == 3u) {
     if (hits.panel.t < BIG || dot(rd, safe_normalize(l.pos.xyz)) < l.u.x) { return vec3f(0.); }
+    // A fill has no disc to see, directly or in a mirror.
+    if (l.u.y > 0. && pdf <= 0.) { return vec3f(0.); }
   } else {
     if (!hits.overlap || i == hits.bulb.light || light_kind(l) == 0u) { return vec3f(0.); }
     t = hit_light(ro, rd, l);
@@ -5239,6 +5368,8 @@ fn path_core(px: vec2f)->Sample {
     let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() != 2u), split_leg);
     var hair_exits = 0u;
     var clear_passes = 0u;
+  // How much of the empty backdrop an uneven haze leaves open (-1: no haze).
+  var open_sky = -1.;
   for (var b = 0u; b <= leg_max + 2u + clear_bounces; b++) {
     path_depth = b;
     if (b > leg_max + clear_bounces && !primary) { break; }
@@ -5282,6 +5413,19 @@ fn path_core(px: vec2f)->Sample {
         }
         haze_pdf = 0.;
         s.radiance += limit_indirect(tp * share * fire_radiance(ro, rd, segment, select(8u, 24u, primary)), indirect);
+      }
+      // Before the empty backdrop, flames and smoke are the only thing seen:
+      // their brightness is part of what covers it, and the share they cover
+      // is measured, not left to where each path happens to scatter.
+      if (primary && b == 0u && !split_leg && spec2_on(4u) && h.tri < 0 && !(map_count() > 0u && world_row(1u).z > 0.5)
+          && !separate_receiver() && !bounce_receiver() && has_heterogeneous_volumes()) {
+        let glow = max(s.radiance.x, max(s.radiance.y, s.radiance.z)) * P.env_zenith.w;
+        open_sky = 1. - pow(clamp(glow, 0., 1.), 1. / 2.2);
+        if (tf >= h.t) {
+          open_sky *= haze_march(ro, rd, segment).clear;
+          s.bg = P.backdrop.xyz * open_sky;
+          s.void_hit = open_sky;
+        }
       }
       if (mode() == 3u && b == 0u && !split_leg) {
         // A few samples cannot average a coin toss between the haze and the
@@ -5395,7 +5539,7 @@ fn path_core(px: vec2f)->Sample {
           sample_normal = -rd;
         }
         if(map_count()>0u && world_row(1u).z>0.5){s.radiance+=tp*(environment(rd)+sun_seen(rd));}
-        else{let transmission=clamp(max(tp.x,max(tp.y,tp.z)),0.,1.);s.bg = P.backdrop.xyz*transmission;s.void_hit = transmission;}
+        else{let transmission=select(clamp(max(tp.x,max(tp.y,tp.z)),0.,1.),open_sky,open_sky>=0.);s.bg = P.backdrop.xyz*transmission;s.void_hit = transmission;}
       } else {
         let pe=environment_pdf(rd);
         var mis=1.;if(last_pdf>0. && pe>0.){mis=last_pdf*last_pdf/(last_pdf*last_pdf+pe*pe);}
@@ -5445,7 +5589,7 @@ fn path_core(px: vec2f)->Sample {
           sample_normal = vec3f(0.0, 1.0, 0.0);
           hard_pixel_spp = select(2u, 4u, separate_receiver()) * max(P.dims.w, 1u);
         }
-        let transmission=clamp(max(tp.x,max(tp.y,tp.z)),0.,1.);
+        let transmission=clamp(max(tp.x,max(tp.y,tp.z)),0.,1.)*select(1.,open_sky,open_sky>=0.);
         s.bg = P.backdrop.xyz * catcher_ratio(p)*transmission;
         s.void_hit = transmission;
         if (bounce_receiver() && receiver_ray.y > 0. && max_b > 0u) {
