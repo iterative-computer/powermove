@@ -1,6 +1,5 @@
 /* Push and pull of shared projects: the conversation in the registry's wire/sync.ts. Every handler asks who the caller is
    to the project first (`projectAccess`), and nothing here decides that another way. */
-import { and, eq } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import type { ZodType } from 'zod';
 import { PERSON_HEADER, Storage, Sync, SYNC_LIMITS } from '@powermove/registry/wire';
@@ -16,9 +15,8 @@ import { missingObjects, readObject, storeObjects, type ReadObject, type Rejecti
 import { parseMultipart } from '../objects/multipart';
 import { objectFrames } from '../objects/frames';
 import { requirePerson } from '../person';
-import { membersOf, record, tell } from '../people';
-import { extensionBlocks } from '../db/schema';
 import { usage } from '../storage';
+import { block, clear } from '../sync/blocks';
 import { accept, expose, restart } from '../sync/decide';
 import { downloads, listObjects, mediaKey, objectsFor, readLink } from '../sync/fetch';
 import { endingOf } from '../lapse';
@@ -200,25 +198,14 @@ export const storageRoutes = new Hono<Env>()
     return c.json(await funded(c.var.data, c.env, () => restoreMedia(c.var.data, callerOf(c), workspaceOf(c), media)));
   })
   .put('/:workspaceId/blocked/:id/:tree', async (c) => {
-    const caller = callerOf(c), { workspaceId, id, tree } = Storage.Block.Req.shape.params.parse(c.req.param());
-    await c.var.data.tx(async (tx) => {
-      await ownerOf(tx, caller, workspaceId, { hold: true });
-      const [made] = await tx.insert(extensionBlocks).values({ workspaceId, id, tree, by: caller.userId }).onConflictDoNothing().returning({ id: extensionBlocks.id });
-      if (!made) return;
-      await tell(tx, await membersOf(tx, workspaceId), 'extension_blocked', { extension: { id, tree } }, caller.userId);
-      await record(tx, workspaceId, caller.userId, 'extension_blocked', { extension: { id, tree } });
-    });
+    const { workspaceId, ...version } = Storage.Block.Req.shape.params.parse(c.req.param());
+    await block(c.var.data, callerOf(c), workspaceId, version);
     return c.body(null, 204);
   })
   .delete('/:workspaceId/blocked/:id/:tree', async (c) => {
     const caller = callerOf(c), { workspaceId, id, tree } = Storage.Block.Req.shape.params.parse(c.req.param());
     await ownerOf(c.var.data.db, caller, workspaceId);
     await requirePerson(c, 'unblock_extension', { workspaceId, id, tree });
-    await c.var.data.tx(async (tx) => {
-      await ownerOf(tx, caller, workspaceId, { hold: true });
-      // Blocked whatever id it comes under, so lifted the same way.
-      const lifted = await tx.delete(extensionBlocks).where(and(eq(extensionBlocks.workspaceId, workspaceId), eq(extensionBlocks.tree, tree))).returning({ id: extensionBlocks.id });
-      if (lifted.length) await record(tx, workspaceId, caller.userId, 'extension_unblocked', { extension: { id, tree } });
-    });
+    await clear(c.var.data, caller, workspaceId, { id, tree });
     return c.body(null, 204);
   });

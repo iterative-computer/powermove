@@ -72,9 +72,9 @@ export const RenderFailure = z.enum(['files_missing', 'fonts_missing', 'extensio
 export type RenderFailure = z.infer<typeof RenderFailure>;
 export const RenderRequest = z.object({
   id: Uuid, projectId: Uuid, commit: Sha1, /** The composition's id. */ comp: z.string(), settings: RenderSettings,
-  /** Nothing else is loaded to draw it. `guest`: this version carries that guest's change, which no member had accepted
-      when it was asked for, or has not now: it runs in the sandbox on every Mac but that guest's own. */
-  extensions: z.array(z.union([z.object({ ...Running, guest: Stamp.nullable(), blocked: z.boolean() }), z.object(RunningFromStore)])),
+  /** Nothing else is loaded to draw it. `guests`: this version carries their changes, which no member had accepted when
+      it was asked for, or has not now: read as in `HeldExtension`. */
+  extensions: z.array(z.union([z.object({ ...Running, guests: z.array(Stamp), blocked: z.boolean() }), z.object(RunningFromStore)])),
   /** Who asks, and who is asked. As in `Stamp`, null is someone the caller isn't to know. */
   from: Stamp.shape.user, to: Stamp.shape.user,
   state: RenderState, askedAt: IsoDate, expiresAt: IsoDate, answeredAt: IsoDate.nullable(), endedAt: IsoDate.nullable(),

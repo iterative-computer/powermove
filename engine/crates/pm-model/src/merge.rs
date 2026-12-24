@@ -72,7 +72,8 @@ pub enum ConflictKind {
     /// Two different keyframes at one time.
     SameTime,
     /// Both sides moved it, to different places. The values are where it
-    /// stands on each side: a position, or a composition's id.
+    /// stands on each side: the item of its list it comes after, of those
+    /// neither side moved (null at the front), or a composition's id.
     Moved,
     /// One side deleted what the other now refers to.
     Missing,
@@ -839,6 +840,7 @@ pub fn merge(
         out: Files::new(),
         conflicts: Vec::new(),
         restack: BTreeSet::new(),
+        asked: BTreeSet::new(),
     };
     let fates = run.comps()?;
     run.layers(&fates)?;
@@ -910,6 +912,9 @@ struct Run<'a> {
     conflicts: Vec<Conflict>,
     /// Compositions whose layer list may not match the layers kept.
     restack: BTreeSet<String>,
+    /// The layers and assets that are where they are, or there at all, by a
+    /// person's answer, as file names have them.
+    asked: BTreeSet<String>,
 }
 
 impl<'a> Run<'a> {
@@ -1150,6 +1155,7 @@ impl<'a> Run<'a> {
                 let merged =
                     values.clash(ConflictKind::Deleted, [b.as_ref(), o.as_ref(), t.as_ref()]);
                 self.conflicts.append(&mut values.conflicts);
+                self.asked.insert(id.to_owned());
                 self.restack
                     .extend(comps.into_iter().flatten().map(str::to_owned));
                 if let Some(value) = merged {
@@ -1170,6 +1176,7 @@ impl<'a> Run<'a> {
         } else if ours == base {
             theirs
         } else {
+            self.asked.insert(id.to_owned());
             let texts = comps.map(Option::unwrap_or_default);
             match self.decide(
                 ConflictKind::Moved,
@@ -1240,7 +1247,12 @@ impl<'a> Run<'a> {
                 t.cloned()
             } else {
                 let sides = [read(base, path)?, read(ours, path)?, read(theirs, path)?];
-                let mut values = Values::new(self.choices, path, Some(&self.out));
+                if file == File::Asset && (o.is_none() || t.is_none()) {
+                    let name = &path["assets/".len()..path.len() - ".json".len()];
+                    self.asked.insert(name.to_owned());
+                }
+                let kept = Some((&self.out, &self.asked));
+                let mut values = Values::new(self.choices, path, kept);
                 let sides = sides.each_ref().map(Option::as_ref);
                 let value = match file {
                     File::Asset => values.asset(sides),

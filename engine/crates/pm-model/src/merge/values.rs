@@ -21,8 +21,9 @@ pub(super) struct Values<'a> {
     choices: &'a BTreeMap<String, Choice>,
     name: &'a str,
     file: Option<File>,
-    /// The files kept so far, for one that orders them.
-    kept: Option<&'a Files>,
+    /// The files kept so far, for one that orders them, and the names of
+    /// those that are there or not by a person's answer.
+    kept: Option<(&'a Files, &'a BTreeSet<String>)>,
     /// Whether the layer's `d.data` is the app's own.
     own_data: bool,
     /// Whether what differs is a fact of this Mac's that no one chose.
@@ -35,7 +36,7 @@ impl<'a> Values<'a> {
     pub fn new(
         choices: &'a BTreeMap<String, Choice>,
         name: &'a str,
-        kept: Option<&'a Files>,
+        kept: Option<(&'a Files, &'a BTreeSet<String>)>,
     ) -> Self {
         Values {
             choices,
@@ -113,8 +114,10 @@ impl<'a> Values<'a> {
         let merged = match shape {
             Shape::One => None,
             Shape::Order => {
-                let kept = self.kept.map(|files| ordered_files(files, self.name));
-                kept.map(|kept| self.order(sides, &kept))
+                let kept = self.kept;
+                kept.map(|(files, asked)| {
+                    self.order(sides, &ordered_files(files, self.name), asked)
+                })
             }
             Shape::Keyed(keys, _) => self.list(shape, keys, sides),
             Shape::Property(_) if changes_mode(sides) => None,
@@ -459,7 +462,15 @@ impl<'a> Values<'a> {
                 order.sort_by(|x, y| at(x).total_cmp(&at(y)).then_with(|| x.cmp(y)));
                 order
             }
-            None => self.sequence(&b.order, &o.order, &t.order, |id| items.contains_key(id)),
+            None => {
+                let asked = |id: &str| {
+                    let sides = [b.get(id), o.get(id), t.get(id)];
+                    matches!(sides, [Some(_), None, Some(_)] | [Some(_), Some(_), None])
+                        && !same(sides[1].or(sides[2]), sides[0])
+                };
+                let kept = |id: &str| items.contains_key(id);
+                self.sequence(&b.order, &o.order, &t.order, kept, asked)
+            }
         };
         if order.is_empty()
             && let Some(none) = sides[1..]
@@ -519,7 +530,12 @@ impl<'a> Values<'a> {
     }
 
     /// An ordering list, of the files the merge kept.
-    fn order(&mut self, sides: Sides<'_>, kept: &BTreeSet<String>) -> Value {
+    fn order(
+        &mut self,
+        sides: Sides<'_>,
+        kept: &BTreeSet<String>,
+        asked: &BTreeSet<String>,
+    ) -> Value {
         let [b, o, t] = sides.map(|side| {
             let mut seen = HashSet::new();
             let ids = side
@@ -531,43 +547,64 @@ impl<'a> Values<'a> {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         });
-        let order = self.sequence(&b, &o, &t, |id| kept.contains(&name_of(id)));
+        let [kept, asked] = [kept, asked].map(|names| |id: &str| names.contains(&name_of(id)));
+        let order = self.sequence(&b, &o, &t, kept, asked);
         Value::Array(order.into_iter().map(Value::from).collect())
     }
 
     /// Both sides' order. What neither side moved keeps its place; each
     /// other item follows the nearest such item before it on the side that
-    /// put it there.
+    /// put it there. `asked` are those it takes an answer to keep or not:
+    /// what else is asked is the same either way.
     fn sequence(
         &mut self,
         base: &[String],
         ours: &[String],
         theirs: &[String],
         kept: impl Fn(&str) -> bool,
+        asked: impl Fn(&str) -> bool,
     ) -> Vec<String> {
         let (moved_o, moved_t) = (moved(base, ours), moved(base, theirs));
         let old: HashSet<&str> = base.iter().map(String::as_str).collect();
         let still = |id: &str| old.contains(id) && !moved_o.contains(id) && !moved_t.contains(id);
-        let anchors = |side: &[String]| -> HashMap<String, Option<String>> {
-            let mut anchor = None;
+        // By every such item, there or not: other answers don't change it.
+        let follows = |side: &[String]| -> HashMap<String, Option<String>> {
+            let mut last = None;
             let mut out = HashMap::new();
             for id in side {
-                if still(id) && kept(id) {
-                    anchor = Some(id.clone());
+                if still(id) {
+                    last = Some(id.clone());
                 } else {
-                    out.insert(id.clone(), anchor.clone());
+                    out.insert(id.clone(), last.clone());
                 }
             }
             out
         };
-        let (after_o, after_t) = (anchors(ours), anchors(theirs));
+        let sides = [base, ours, theirs].map(follows);
+        // By the nearest of them that is there.
+        let after = |there: &dyn Fn(&str) -> bool| {
+            let mut nearest: HashMap<&String, Option<&String>> = HashMap::new();
+            let mut last = None;
+            for id in base.iter().filter(|id| still(id)) {
+                last = if there(id) { Some(id) } else { last };
+                nearest.insert(id, last);
+            }
+            [&sides[1], &sides[2]].map(|side| {
+                let anchor = |to: &Option<String>| nearest.get(to.as_ref()?).copied()?.cloned();
+                side.iter()
+                    .map(|(id, to)| (id.clone(), anchor(to)))
+                    .collect::<HashMap<_, _>>()
+            })
+        };
+        let [after_o, after_t] = after(&kept);
+        let [could_o, could_t] = after(&|id| kept(id) || asked(id));
         // Which side places each item: `None` when both put it in one place.
         let mut placed: HashMap<&str, Option<Side>> = HashMap::new();
         for id in ours.iter().chain(theirs) {
             if still(id) || !kept(id) || placed.contains_key(id.as_str()) {
                 continue;
             }
-            let (o, t) = (after_o.get(id), after_t.get(id));
+            let (o, t) = (could_o.get(id), could_t.get(id));
             let by = match (o, t) {
                 (Some(_), None) => Some(Side::Ours),
                 (None, Some(_)) => Some(Side::Theirs),
@@ -582,12 +619,12 @@ impl<'a> Values<'a> {
                     Some(if o < t { Side::Ours } else { Side::Theirs })
                 }
                 _ => {
-                    let at = |list: &[String]| {
-                        list.iter()
-                            .position(|i| i == id)
-                            .map(|i| Value::from(i as f64))
-                    };
-                    let (b, o, t) = (at(base), at(ours), at(theirs));
+                    // Never the same on both sides, or they would stand in
+                    // one place.
+                    let [b, o, t] = sides.each_ref().map(|side| {
+                        let to = side.get(id)?.as_deref();
+                        Some(to.map_or(Value::Null, Value::from))
+                    });
                     self.path.push(PathPart::from(id.as_str()));
                     let held =
                         self.clash(ConflictKind::Moved, [b.as_ref(), o.as_ref(), t.as_ref()]);

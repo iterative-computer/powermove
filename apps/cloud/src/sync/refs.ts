@@ -7,6 +7,7 @@ import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
 import { locksOf, manifestsOf, readable } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
+import { blocksOf } from './blocks';
 import { takesOnlyProxies } from './proxies';
 
 export type RefState = z.infer<typeof Sync.Refs.Res>;
@@ -37,9 +38,14 @@ export async function libraryOf(db: Db, workspaceId: string): Promise<Map<string
   return new Map(lines.map(({ id, extension_id, commit, tree }) => [id, { id, extensionId: extension_id, commit, tree, dependsOn: manifests.get(tree)?.dependsOn ?? [] }]));
 }
 
-/** A recorded version of an extension in a project, with whose unaccepted change it carries. */
-interface Version extends StampRow { id: string; tree: string; marked: boolean; guest_id: string | null; guest_name: string | null; guest_at: string | null }
-const isMarked = sql`(v.guest_mark and v.accepted_at is null)`;
+/** Everyone whose unaccepted change these versions of a project carry, by "<id> <tree>", in the order they made them. */
+export async function guestsOn(db: Db, projectId: string, trees: string[]): Promise<Map<string, StampRow[]>> {
+  const found = new Map<string, StampRow[]>();
+  if (!trees.length) return found;
+  for (const { id, tree, ...stamp } of rowsOf<StampRow & { id: string; tree: string }>(await db.execute(sql`select v.id, v.tree, ${stampColumns(sql`g.guest`, sql`'guest'`, sql`g.at`)} from project_versions v
+    join version_guests g on g.project_id = v.project_id and g.id = v.id and g.tree = v.tree where v.project_id = ${projectId}::uuid and v.accepted_at is null and v.tree in ${list(new Set(trees))} order by g.at, g.guest`))) found.set(`${id} ${tree}`, [...found.get(`${id} ${tree}`) ?? [], stamp]);
+  return found;
+}
 
 export async function refState(db: Db, access: ProjectAccess): Promise<RefState> {
   const guest = access.as === 'guest', ref = await projectRef(db, access.projectId), commit = guest ? ref?.guestCommit ?? null : ref?.commit ?? null;
@@ -52,18 +58,17 @@ export async function refState(db: Db, access: ProjectAccess): Promise<RefState>
     join extension_commits c on c.workspace_id = e.workspace_id and c.id = e.id and c.sha = ${guest ? sql`pe.guest_commit` : sql`e.commit`}
     where pe.project_id = ${access.projectId}::uuid and ${guest ? sql`pe.guests and (pe.used or pe.id in ${list(lock.map(({ id }) => id))})` : sql`pe.used`} order by e.extension_id`));
   const held = lock.filter((entry) => entry.held);
-  const versions = new Map(rowsOf<Version>(await db.execute(sql`select v.id, v.tree, ${isMarked} as marked, ${stampColumns(sql`v.by`, sql`v.role`, sql`v.at`)}, v.guest as guest_id, (select u.name from "user" u where u.id = v.guest) as guest_name, ${iso(sql`v.guest_at`)} as guest_at
+  const guests = await guestsOn(db, access.projectId, held.map(({ tree }) => tree)), versions = new Map(rowsOf<StampRow & { id: string; tree: string }>(await db.execute(sql`select v.id, v.tree, ${stampColumns(sql`v.by`, sql`v.role`, sql`v.at`)}
     from project_versions v where v.project_id = ${access.projectId}::uuid and v.tree in ${list(held.map(({ tree }) => tree))}`)).map((row) => [`${row.id} ${row.tree}`, row]));
-  const blocked = rowsOf<{ id: string; tree: string }>(await db.execute(sql`select b.id, b.tree from extension_blocks b where b.workspace_id = ${access.workspaceId}::uuid ${guest ? sql`and ${readable(access, sql`b.tree`)}` : sql``} order by b.at`));
   return {
     as: access.as, proxiesOnly: await takesOnlyProxies(db, access.workspaceId),
     project: pushed ? { commit: commit!, by: stampOf(pushed), waiting: ref!.commit !== commit } : null,
     extensions: extensions.map((row) => ({ id: row.id, extensionId: row.extension_id, commit: row.commit, tree: row.tree, by: stampOf(row, row.known), waiting: row.waiting })),
     held: held.flatMap(({ id, extensionId, tree, held: hold }) => {
       const version = versions.get(`${id} ${tree}`);
-      return version ? [{ id, extensionId, tree, base: hold!.base, by: stampOf(version), guest: version.marked ? stampOf({ user_id: version.guest_id, user_name: version.guest_name, role: 'guest', at: version.guest_at! }) : null }] : [];
+      return version ? [{ id, extensionId, tree, base: hold!.base, by: stampOf(version), guests: (guests.get(`${id} ${tree}`) ?? []).map((row) => stampOf(row)) }] : [];
     }),
-    blocked,
+    ...await blocksOf(db, access),
   };
 }
 

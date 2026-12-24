@@ -61,8 +61,8 @@ test('a guest’s mark stays when all of their change was in the workspace alrea
   expect((await pushed(s.guest, s.film, film.commit, files)).status).toBe(200);
   const holding = (tree: string, parent: string) => commitOf({ a: '1', ...lock({ [glow]: { id: 'glow', tree, held: { base: v1.commit } } }) }, [parent]);
   const held = await holding(theirs.tree, files.commit), more = await holding(edited.tree, held.commit);
-  expect((await pushed(s.guest, s.film, files.commit, held)).body.held[0].guest).toMatchObject({ user: { id: s.guest.id } });
-  expect((await pushed(s.member, s.film, held.commit, more, { also: edited.objects })).body.held[0]).toMatchObject({ tree: edited.tree, guest: { user: { id: s.guest.id } } });
+  expect((await pushed(s.guest, s.film, files.commit, held)).body.held[0].guests).toMatchObject([{ user: { id: s.guest.id } }]);
+  expect((await pushed(s.member, s.film, held.commit, more, { also: edited.objects })).body.held[0]).toMatchObject({ tree: edited.tree, guests: [{ user: { id: s.guest.id } }] });
   // Nor does a line take it, whole or in part, from another project where nothing says it is held.
   const v2 = await lineOf(source('glow', 'guest'), [v1.commit]), part = await lineOf({ ...source('rig', 'x'), 'glow.js': 'guest' });
   const push = async (id: string, name: string, made: typeof v2, from: string | null) => pushed(s.member, s.other, null, await commitOf(lock({ [id]: { id: name, tree: made.tree } })), { also: made.objects, extensions: [line(id, name, from, made.commit)] });
@@ -167,10 +167,10 @@ test('a guest’s change that was taken back can’t be accepted any more', () =
   await pushed(s.guest, s.film, film.commit, held, { also: theirs.objects });
   await pushed(s.guest, s.film, held.commit, back);
   expect(code(await accept(s.member, s.film, glow, theirs.tree, [s.guest.id]))).toEqual([409, 'changed']);
-  expect((await pushed(s.member, s.film, back.commit, clean)).body.held).toMatchObject([{ tree: v1.tree, guest: null }]);
+  expect((await pushed(s.member, s.film, back.commit, clean)).body.held).toMatchObject([{ tree: v1.tree, guests: [] }]);
   expect(code(await accept(s.member, s.film, glow, theirs.tree, [s.guest.id]))).toEqual([409, 'changed']);
   await pushed(s.member, s.film, clean.commit, again);
-  expect((await accept(s.member, s.film, glow, theirs.tree, [s.guest.id])).body.held).toMatchObject([{ tree: theirs.tree, guest: null }]);
+  expect((await accept(s.member, s.film, glow, theirs.tree, [s.guest.id])).body.held).toMatchObject([{ tree: theirs.tree, guests: [] }]);
 }));
 
 test('whoever is invited counts as a reader', () => withData(async (data) => {
