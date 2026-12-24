@@ -240,7 +240,7 @@ the extension's contributions when its realm closes.
   - Dropdown entries use `{ id?, label, icon?, key?, checked?, disabled?, separator?, submenu?, run? }`.
     Nested menus use the same descriptor. `run` handles selection.
   - `toolbar.modify(target, { hidden?, label?, icon?, tooltip?, badge?, order? })`
-    patches `"title"`, `"tools"`, `"add"`, `"tasks"`, `"agent"`, `"export"`, or `"panelLibrary"`.
+    patches `"title"`, `"tools"`, `"add"`, `"tasks"`, `"sync"`, `"agent"`, `"export"`, or `"panelLibrary"`.
     `"tools"` also takes `segments`: one to eight of `"toolSelect"`, `"toolAnchor"`,
     `"toolShape"`, `"toolPen"`, `"toolText"`, `"toolHand"`, `"toolZoom"`, `"toolRotate"`,
     in order (stock shows the first five).

@@ -3,6 +3,7 @@ import type { Option } from "../../src/components";
 
 export const sections = [
   "account",
+  "workspaces",
   "general",
   "project",
   "media",
@@ -48,6 +49,11 @@ export const sectionCopy: Record<
     title: "Account",
     description: "",
     symbol: "person.crop.circle",
+  },
+  workspaces: {
+    title: "Workspaces",
+    description: "Who shares your projects, and what they can do.",
+    symbol: "person.2",
   },
   providers: {
     title: "Providers",

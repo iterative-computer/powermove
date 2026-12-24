@@ -26,7 +26,7 @@ pub const BROWSER_EXPIRY_MS: u64 = 600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
-    /// Empty when only an older version of the app cached it.
+    /// Empty in one kept by a version before shared projects.
     #[serde(default)]
     pub id: String,
     pub email: String,
@@ -422,7 +422,7 @@ mod tests {
             assert!(!valid_handle(s));
         }
         let a = Account {
-            id: String::new(),
+            id: "u".into(),
             email: "test@example.com".into(),
             handle: None,
             image: None,

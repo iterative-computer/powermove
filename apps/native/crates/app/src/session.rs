@@ -6542,7 +6542,8 @@ impl Controller {
                 }
             }
             // Settings › Account / Transcription / Shortcuts / Project.
-            "accountSettings" => self.open_settings("account", window, cx),
+            "accountSettings" | "approvedMacs" => self.open_settings("account", window, cx),
+            "workspaceSettings" => self.open_settings("workspaces", window, cx),
             "transcriptionSettings" => self.open_settings("transcription", window, cx),
             "keyboardShortcuts" => self.open_settings("shortcuts", window, cx),
             "projectSettings" => {

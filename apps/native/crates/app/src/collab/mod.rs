@@ -1,0 +1,396 @@
+//! Workspaces and shared projects, as everything in the app shows them: what
+//! the cloud last said of who is signed in, read again when it may have
+//! changed, and kept on this Mac so Home lists a team's projects offline.
+//!
+//! Calls go through [`run`]: on a thread of their own, one answer back on the
+//! main one. Views read [`Collab`] and say what they need in words from the
+//! cloud's own errors.
+use crate::library_surface::places::{Place, Scope, Shared};
+use gpui::{App, Global};
+use pm_cloud_client::{
+    Cloud, Error,
+    wire::{
+        Uuid,
+        people::{Notice, Notices, Project, ReceivedInvite, Role, Workspace, WorkspaceRole},
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[cfg(debug_assertions)]
+pub mod fake;
+mod form;
+pub mod invite_sheet;
+pub mod notices;
+pub mod person;
+pub mod report_sheet;
+pub mod settings;
+pub mod share_sheet;
+pub mod team_sheet;
+
+/// In the profile.
+const FILE: &str = "workspaces.json";
+/// How long what was read stands before Home or the app coming forward asks
+/// again.
+const FRESH: Duration = Duration::from_secs(30);
+
+/// What the cloud says of the person's workspaces, all at once.
+#[derive(Clone, Debug, Default)]
+pub struct Lists {
+    pub workspaces: Vec<Workspace>,
+    pub shared: Vec<Shared>,
+    pub invites: Vec<ReceivedInvite>,
+    pub notices: Vec<Notice>,
+    pub unread: u32,
+}
+/// What is kept of it on this Mac, for the account it was read for.
+#[derive(Default, Serialize, Deserialize)]
+struct Kept {
+    account: String,
+    /// The name of their own workspace.
+    #[serde(default)]
+    own: String,
+    teams: BTreeMap<String, String>,
+    shared: Vec<Shared>,
+}
+pub struct Collab {
+    /// `None` signed out.
+    account: Option<String>,
+    lists: Option<Lists>,
+    own: String,
+    scope: Scope,
+    reading: bool,
+    again: bool,
+    read_at: Option<Instant>,
+    error: Option<Error>,
+    profile: PathBuf,
+    page: settings::Page,
+}
+impl Global for Collab {}
+
+/// Starts following who is signed in. Once, at launch.
+pub fn init(profile: &std::path::Path, cx: &mut App) {
+    cx.set_global(Collab {
+        account: None,
+        lists: None,
+        own: String::new(),
+        scope: Scope::default(),
+        reading: false,
+        again: false,
+        read_at: None,
+        error: None,
+        profile: profile.to_owned(),
+        page: Default::default(),
+    });
+    crate::cloud::on_change(cx, account_changed);
+    let who = crate::cloud::identity(cx);
+    account_changed(who, cx);
+}
+fn account_changed(who: Option<String>, cx: &mut App) {
+    let collab = cx.global_mut::<Collab>();
+    if collab.account == who {
+        return;
+    }
+    let kept: Kept = (std::fs::read(collab.profile.join(FILE)).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    (collab.own, collab.scope) = match &who {
+        Some(who) if *who == kept.account => {
+            (kept.own, Scope { place: Place::Own, teams: kept.teams, shared: kept.shared })
+        }
+        _ => Default::default(),
+    };
+    collab.account = who;
+    collab.lists = None;
+    collab.read_at = None;
+    collab.error = None;
+    settings::forget(cx);
+    refresh(cx);
+    changed(cx);
+}
+/// The cloud's calls for who is signed in.
+pub fn cloud(cx: &App) -> Option<Cloud> {
+    cx.try_global::<Collab>()?.account.as_ref()?;
+    #[cfg(debug_assertions)]
+    if let Some(fake) = fake::cloud() {
+        return Some(fake);
+    }
+    crate::cloud::shared_projects(cx)
+}
+pub fn lists(cx: &App) -> Option<&Lists> {
+    cx.try_global::<Collab>()?.lists.as_ref()
+}
+/// What Home needs to list the projects of `place`. `None` signed out.
+pub fn scope(place: &Place, cx: &App) -> Option<Arc<Scope>> {
+    let collab = cx.try_global::<Collab>()?;
+    collab.account.as_ref()?;
+    let known = match place {
+        Place::Team(id) => collab.scope.teams.contains_key(id),
+        _ => true,
+    };
+    Some(Arc::new(Scope {
+        // A team left or deleted is no place to stand in.
+        place: if known { place.clone() } else { Place::Own },
+        ..collab.scope.clone()
+    }))
+}
+/// The name of the person's own workspace, once it was ever read.
+pub fn own_name(cx: &App) -> String {
+    let own = cx.try_global::<Collab>().map(|collab| collab.own.as_str());
+    own.filter(|own| !own.is_empty()).unwrap_or("My Workspace").to_owned()
+}
+/// Why nothing is known of the account's workspaces, when a read said so.
+fn unread(cx: &App) -> Option<String> {
+    let collab = cx.try_global::<Collab>()?;
+    collab.error.as_ref().filter(|_| collab.lists.is_none()).map(why)
+}
+pub fn workspace<'a>(id: &str, cx: &'a App) -> Option<&'a Workspace> {
+    lists(cx)?.workspaces.iter().find(|w| w.id.as_str() == id)
+}
+
+/// `call` on a thread of its own; `done` with its answer on the main one.
+/// Signed out, nothing is called.
+pub fn run<T: Send + 'static>(
+    cx: &mut App,
+    call: impl FnOnce(&Cloud) -> Result<T, Error> + Send + 'static,
+    done: impl FnOnce(Result<T, Error>, &mut App) + 'static,
+) {
+    let Some(cloud) = cloud(cx) else {
+        return done(Err(Error::SignedOut), cx);
+    };
+    let (tx, rx) = async_channel::bounded(1);
+    let spawned = std::thread::Builder::new().name("pm-shared".into()).spawn(move || {
+        let _ = tx.send_blocking(call(&cloud));
+    });
+    if let Err(e) = spawned {
+        return done(Err(Error::Here(e.to_string())), cx);
+    }
+    cx.spawn(async move |cx| {
+        let answer = rx.recv().await.unwrap_or(Err(Error::Unexpected));
+        cx.update(|cx| done(answer, cx));
+    })
+    .detach();
+}
+
+/// Reads it all again, unless it was just read.
+pub fn refresh_if_old(cx: &mut App) {
+    let old = |c: &Collab| c.read_at.is_none_or(|at| at.elapsed() > FRESH);
+    if cx.try_global::<Collab>().is_some_and(old) {
+        refresh(cx);
+    }
+}
+/// Reads it all again. Asked for while reading, it reads once more after.
+pub fn refresh(cx: &mut App) {
+    let Some(account) = cx.try_global::<Collab>().and_then(|c| c.account.clone()) else {
+        return;
+    };
+    let collab = cx.global_mut::<Collab>();
+    if collab.reading {
+        collab.again = true;
+        return;
+    }
+    collab.reading = true;
+    run(cx, read, move |answer, cx| {
+        let collab = cx.global_mut::<Collab>();
+        collab.reading = false;
+        let again = std::mem::take(&mut collab.again);
+        // Someone else signed in meanwhile: theirs is still to be read.
+        if collab.account.as_ref() != Some(&account) {
+            return refresh(cx);
+        }
+        collab.read_at = Some(Instant::now());
+        match answer {
+            Ok(lists) => {
+                collab.error = None;
+                let own = lists.workspaces.iter().find(|w| w.personal);
+                collab.own = own.map(|w| w.name.clone()).unwrap_or_default();
+                let teams = lists.workspaces.iter().filter(|w| !w.personal && w.deleted_at.is_none());
+                collab.scope.teams =
+                    teams.map(|w| (w.id.to_string(), w.name.clone())).collect();
+                collab.scope.shared = lists.shared.clone();
+                keep(collab, account);
+                collab.lists = Some(lists);
+            }
+            Err(error) => collab.error = Some(error),
+        }
+        changed(cx);
+        if again {
+            refresh(cx);
+        }
+    });
+}
+fn keep(collab: &Collab, account: String) {
+    let kept = Kept {
+        account,
+        own: collab.own.clone(),
+        teams: collab.scope.teams.clone(),
+        shared: collab.scope.shared.clone(),
+    };
+    let written = serde_json::to_vec(&kept)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| pm_agents::runtime::atomic_write(&collab.profile.join(FILE), &bytes));
+    if let Err(e) = written {
+        eprintln!("workspaces.json: {e}");
+    }
+}
+fn read(cloud: &Cloud) -> Result<Lists, Error> {
+    let workspaces = cloud.workspaces()?;
+    let mut shared = vec![];
+    for workspace in workspaces.iter().filter(|w| w.deleted_at.is_none()) {
+        shared.extend(cloud.workspace_projects(&workspace.id, false)?);
+        if workspace.role == WorkspaceRole::Owner {
+            shared.extend(cloud.workspace_projects(&workspace.id, true)?);
+        }
+    }
+    let with_me = cloud.shared_projects()?;
+    shared.extend(with_me.into_iter().map(|found| found.project));
+    let Notices { items, unread } = cloud.notices()?;
+    Ok(Lists {
+        shared: shared.iter().map(listed).collect(),
+        invites: cloud.invites()?,
+        notices: items,
+        unread,
+        workspaces,
+    })
+}
+fn listed(project: &Project) -> Shared {
+    Shared {
+        id: project.id.to_string(),
+        name: project.name.clone(),
+        place: match project.role {
+            Role::Guest => Place::WithMe,
+            _ if project.workspace.personal => Place::Own,
+            _ => Place::Team(project.workspace.id.to_string()),
+        },
+        workspace: project.workspace.name.clone(),
+        owner: project.role == Role::Owner,
+        updated_ms: project.updated_at.0,
+        deleted_ms: project.deleted_at.map(|at| at.0),
+    }
+}
+/// What was read, or the person, changed: every Home and Settings follow.
+fn changed(cx: &mut App) {
+    // Deferred: it may come from inside one of theirs.
+    cx.defer(|cx| {
+        for editor in crate::entry::editors(cx) {
+            let library = editor.read(cx).library.clone();
+            if let Some(library) = library {
+                library.update(cx, |library, cx| library.workspaces_changed(cx));
+            }
+            editor.update(cx, |editor, cx| editor.update_builtins(cx));
+        }
+    });
+}
+
+/// The person looked at their notices.
+pub fn read_notices(cx: &mut App) {
+    let unread = |n: &&Notice| n.read_at.is_none();
+    let ids: Vec<Uuid> = (lists(cx).into_iter())
+        .flat_map(|l| l.notices.iter().filter(unread))
+        .map(|n| n.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    run(cx, move |cloud| cloud.read_notices(&ids), |answer, cx| {
+        // Not told, they stay new: the next look tells it again.
+        if answer.is_ok() {
+            refresh(cx);
+        }
+    });
+}
+/// A team just made or joined, before the next read says so.
+pub fn joined(team: &Workspace, cx: &mut App) {
+    let collab = cx.global_mut::<Collab>();
+    collab.scope.teams.insert(team.id.to_string(), team.name.clone());
+    if let Some(lists) = collab.lists.as_mut()
+        && !lists.workspaces.iter().any(|w| w.id == team.id)
+    {
+        lists.workspaces.push(team.clone());
+    }
+    changed(cx);
+    refresh(cx);
+}
+/// Why something wasn't done, for the person who asked.
+pub fn why(error: &Error) -> String {
+    let Error::Refused(refusal) = error else {
+        return error.to_string();
+    };
+    let limit = |what: &str| format!("That’s as many {what} as an account or workspace can have.");
+    match (refusal.code.as_str(), refusal.reason.as_deref()) {
+        ("no_such_handle", _) => "Nobody has this handle.".into(),
+        ("already_in", _) => "They’re already here.".into(),
+        ("last_owner", _) => "A team needs an owner. Make someone else an owner first.".into(),
+        ("own_workspace", _) => "Your own workspace is only you.".into(),
+        ("invite_closed", _) => "This invite isn’t open any more. Ask for a new one.".into(),
+        ("project_exists", _) => "This project was shared again since. Open that one.".into(),
+        ("bad_code", _) => "That code isn’t right, or it’s too old. Ask for a new one.".into(),
+        ("in_use", _) => "A project still uses this.".into(),
+        ("limit_reached", Some("teams")) => limit("teams"),
+        ("limit_reached", Some("members")) => limit("people"),
+        ("limit_reached", Some("guests")) => limit("guests"),
+        ("limit_reached", Some("projects")) => limit("projects"),
+        ("limit_reached", _) => "This is as many as there can be.".into(),
+        _ => error.to_string(),
+    }
+}
+/// Whether a team can be made that could ever share anything: one needs a
+/// plan with teams in it, and it has to be on sale.
+pub fn can_make_team(cx: &App) -> bool {
+    let account = crate::cloud::fact(cx);
+    let plans = account["billing"]["plans"].as_array();
+    plans.is_some_and(|plans| plans.iter().any(|plan| plan["id"] == TEAM_PLAN))
+}
+/// The plan teams are part of.
+const TEAM_PLAN: &str = "aero";
+
+/// `Jan 7`, or `Jan 7, 2028` in another year.
+pub fn day(at: pm_cloud_client::wire::Time) -> String {
+    use objc2_foundation::{NSDate, NSDateFormatter, NSString};
+    let formatter = NSDateFormatter::new();
+    let year = |ms: i64| ms.div_euclid(31_556_952_000);
+    let now = pm_kernel::locks::now_ms() as i64;
+    let template = if year(at.0) == year(now) { "MMMd" } else { "MMMdyyyy" };
+    formatter.setLocalizedDateFormatFromTemplate(&NSString::from_str(template));
+    let date = NSDate::dateWithTimeIntervalSince1970(at.0 as f64 / 1000.);
+    formatter.stringFromDate(&date).to_string()
+}
+/// Development review link `powermove://review/collab/<sheet>`: one of the
+/// sheets, on the front window, with what the made-up cloud has.
+#[cfg(debug_assertions)]
+pub fn review(sheet: &str, cx: &mut App) {
+    let editor = crate::entry::editors(cx).into_iter().next();
+    let (Some(editor), Some(lists)) = (editor, lists(cx).cloned()) else {
+        return;
+    };
+    let at = editor.read(cx).at();
+    match sheet {
+        "team" => team_sheet::open(&at.window, &at.tokens, cx, |_, _| {}),
+        "invite" => {
+            if let Some(invite) = lists.invites.first() {
+                invite_sheet::open(invite.id.as_str(), &at.window, &at.tokens, cx, |_, _| {});
+            }
+        }
+        "invite-to-team" => {
+            if let Some(team) = lists.workspaces.into_iter().find(|w| !w.personal) {
+                share_sheet::invite_to_workspace(team, at, cx);
+            }
+        }
+        // The project whose name starts so.
+        name => {
+            let named = lists.shared.iter().find(|p| p.name.starts_with(name));
+            if let Some(Ok(project)) = named.map(|p| id(&p.id)) {
+                share_sheet::open(&project, at, cx);
+            }
+        }
+    }
+}
+/// An id the cloud gave, kept as text.
+pub fn id(text: &str) -> Result<Uuid, Error> {
+    Uuid::new(text).ok_or(Error::Unexpected)
+}

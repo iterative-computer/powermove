@@ -41,6 +41,8 @@ fn row(id: &str, name: &str, trashed: bool) -> Row {
             height: Some(1080),
             fps: Some(30.0),
         }),
+        kept: Default::default(),
+        whereabouts: Default::default(),
     }
 }
 fn sample() -> Snapshot {
@@ -804,6 +806,7 @@ fn worker_port_returns_before_io_and_wakes_with_id_correlated_completion() {
     .unwrap();
     port.enqueue(Request {
         serial: 99,
+        team: None,
         command: Command::Load(Query::default()),
     })
     .unwrap();

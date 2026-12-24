@@ -1,7 +1,8 @@
 //! Immutable presentation; values come from the kernel, dates from the host.
 use crate::alert::{Alert, Button};
 use pm_services::ServiceErrorCode;
-use std::{collections::BTreeSet, path::PathBuf};
+use super::places::{self, Kept, Place, Scope, Whereabouts};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 /// Home's sections, as v1.2.0's sidebar (`legacy/ui/projects.ts`): Recents
 /// and Trash. `All` is Recents without its limit (tests and searches).
@@ -104,6 +105,8 @@ pub struct Row {
     pub file: Option<PathBuf>,
     pub edited: bool,
     pub open: bool,
+    pub kept: Kept,
+    pub whereabouts: Whereabouts,
 }
 impl Row {
     /// v1's card line: `Edited 3 min ago · Launch Film.pmv · 1920×1080`, or
@@ -156,7 +159,7 @@ impl Row {
             }
         });
         let file = file.filter(|f| !f.is_empty());
-        [Some(date), file, dims]
+        [Some(date), self.whereabouts.text(), file, dims]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -209,28 +212,42 @@ pub struct Snapshot {
     /// Membership is supplied by the service, not guessed from a time cutoff.
     pub recents: BTreeSet<String>,
 }
+impl Snapshot {
+    /// `rows`, none of them unsaved.
+    #[cfg(test)]
+    pub fn of(rows: Vec<Row>) -> Self {
+        Self {
+            recents: rows.iter().map(|r| r.id.clone()).collect(),
+            rows,
+        }
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
     pub section: Section,
     pub text: String,
     pub sort: Sort,
+    /// Signed in: the workspace whose projects are listed.
+    pub scope: Option<Arc<Scope>>,
 }
 impl Query {
     /// Newest first, or by name.
     pub fn apply(&self, snapshot: &Snapshot) -> Vec<Row> {
         let text = self.text.trim().to_lowercase();
-        let mut rows: Vec<_> = snapshot
-            .rows
-            .iter()
-            .filter(|row| {
-                (match self.section {
-                    Section::Deleted => row.trashed,
-                    Section::All => !row.trashed,
-                    Section::Recents => !row.trashed && snapshot.recents.contains(&row.id),
-                }) && row.name.to_lowercase().contains(&text)
-            })
-            .cloned()
-            .collect();
+        let listed = |row: &Row| {
+            (match self.section {
+                Section::Deleted => row.trashed,
+                Section::All => !row.trashed,
+                Section::Recents => {
+                    !row.trashed
+                        && (snapshot.recents.contains(&row.id) || places::absent(&row.id).is_some())
+                }
+            }) && row.name.to_lowercase().contains(&text)
+        };
+        let mut rows: Vec<_> = match &self.scope {
+            None => snapshot.rows.iter().filter(|row| listed(row)).cloned().collect(),
+            Some(scope) => scope.rows(snapshot).into_iter().filter(listed).collect(),
+        };
         match self.sort {
             Sort::Recent => rows.sort_by(|a, b| {
                 let at = |r: &Row| r.modified_ms.or(r.deleted_ms);
@@ -245,7 +262,9 @@ impl Query {
         }
         // Authored v1.2.0 recents behavior: 12 until a search is entered.
         // The native spec removes pagination, not this deliberate limit.
-        if self.section == Section::Recents && text.is_empty() {
+        // What others share is all listed: it may be here for the first time.
+        let own = self.scope.as_ref().is_none_or(|scope| scope.place == Place::Own);
+        if self.section == Section::Recents && text.is_empty() && own {
             rows.truncate(12);
         }
         rows
@@ -277,6 +296,22 @@ pub fn empty_state(query: &Query) -> EmptyState {
                     .into(),
             action: None,
         }
+    } else if let Some(place) = query.scope.as_ref().map(|s| &s.place).filter(|p| **p != Place::Own) {
+        match place {
+            Place::WithMe => EmptyState {
+                title: "Nothing shared with you",
+                symbol: "folder",
+                detail: "Projects you’re invited to are listed here, whichever workspace they’re from."
+                    .into(),
+                action: None,
+            },
+            _ => EmptyState {
+                title: "No projects yet",
+                symbol: "folder",
+                detail: "Everyone in this workspace can open its projects once they’re pushed.".into(),
+                action: Some("Create a project"),
+            },
+        }
     } else {
         EmptyState {
             title: "No projects yet",
@@ -292,6 +327,7 @@ pub fn empty_state(query: &Query) -> EmptyState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     Open,
+    Share,
     OpenNewWindow,
     Rename,
     Duplicate,
@@ -304,6 +340,7 @@ impl MenuAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Open => "Open",
+            Self::Share => "Share…",
             Self::OpenNewWindow => "Open in New Window",
             Self::Rename => "Rename…",
             Self::Duplicate => "Duplicate",
@@ -316,6 +353,12 @@ impl MenuAction {
 }
 /// None is a native separator. Same data drives card, row and title menu.
 pub fn context_menu(row: &Row) -> Vec<Option<MenuAction>> {
+    if places::absent(&row.id).is_some() {
+        return match row.trashed {
+            true => vec![Some(MenuAction::PutBack)],
+            false => vec![Some(MenuAction::Open), None, Some(MenuAction::Share)],
+        };
+    }
     if row.trashed {
         return vec![
             Some(MenuAction::PutBack),
@@ -332,6 +375,9 @@ pub fn context_menu(row: &Row) -> Vec<Option<MenuAction>> {
     ];
     if row.file.is_some() {
         items.push(Some(MenuAction::Reveal));
+    }
+    if row.kept.cloud.is_some() {
+        items.extend([None, Some(MenuAction::Share)]);
     }
     items.extend([None, Some(MenuAction::Trash)]);
     items

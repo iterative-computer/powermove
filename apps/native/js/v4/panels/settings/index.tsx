@@ -387,7 +387,7 @@ function Group({
   title: string;
   symbol?: string;
   muted?: boolean;
-  /** The card's one row says what the title would (Appearance). */
+  /** The card's first row says what the title would (Appearance). */
   untitled?: boolean;
   note?: string;
   children: ComponentChildren;
@@ -1534,10 +1534,7 @@ function SectionContent({
               ? "Add Powermove’s MCP server to external agent apps so they can control Powermove. To sign in for Powermove’s built-in Agent, use Providers."
               : undefined
           }
-          untitled={
-            rows.filter((row) => row.group === group).length === 1 &&
-            rows.find((row) => row.group === group)?.label === group
-          }
+          untitled={rows.find((row) => row.group === group)?.label === group}
         >
           {keysCard(
             rows.filter((row) => row.group === group),

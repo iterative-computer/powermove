@@ -446,6 +446,26 @@ impl Cloud {
         });
         self.billing(workspace, "plan", body, yes)
     }
+    /// The workspace's plan and what is on sale, as the billing routes say it.
+    pub fn billing_now(&self, workspace: &Uuid) -> Result<Value> {
+        let request = Request {
+            headers: vec![paying(workspace)],
+            ..request("GET", "/v2/billing".into())
+        };
+        read(&self.ask(request, &mut |_| true)?)
+    }
+    /// Where to pay for `plan`, or, with none, to change how it is paid.
+    pub fn billing_page(&self, workspace: &Uuid, plan: Option<&str>) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Page {
+            url: String,
+        }
+        let (what, body) = match plan {
+            Some(plan) => ("checkout", json!({ "plan": plan })),
+            None => ("portal", json!({})),
+        };
+        self.billing::<Page>(workspace, what, body, None).map(|p| p.url)
+    }
     fn billing<T: DeserializeOwned>(
         &self,
         workspace: &Uuid,
@@ -453,7 +473,7 @@ impl Cloud {
         body: Value,
         yes: Option<Proof>,
     ) -> Result<T> {
-        let mut headers = vec![("X-Powermove-Workspace", workspace.to_string())];
+        let mut headers = vec![paying(workspace)];
         headers.extend(yes.map(Proof::header));
         let request = Request {
             body: json_body(&body),
@@ -655,6 +675,9 @@ fn read<T: DeserializeOwned>(reply: &Reply) -> Result<T> {
         eprintln!("[cloud] an answer that can't be read: {e}");
         Error::Unexpected
     })
+}
+fn paying(workspace: &Uuid) -> (&'static str, String) {
+    ("X-Powermove-Workspace", workspace.to_string())
 }
 fn sync(project: &Uuid, what: &str) -> String {
     format!("/v2/projects/{project}/{what}")

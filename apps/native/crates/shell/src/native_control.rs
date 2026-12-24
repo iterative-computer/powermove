@@ -994,6 +994,17 @@ define_class!(
     }
 );
 
+/// The kit's segmented control for a sheet's row, with nothing chosen yet.
+pub fn segments(mtm: MainThreadMarker, options: &[&str]) -> Retained<NSControl> {
+    let control = SegmentedControl::new(mtm, NSControlSize::Regular, options.len());
+    for (index, title) in options.iter().enumerate() {
+        control.setLabel_forSegment(&NSString::from_str(title), index as isize);
+    }
+    control.setSelectedSegment(-1);
+    control.sizeToFit();
+    Retained::into_super(Retained::into_super(control))
+}
+
 impl SegmentedControl {
     /// AppKit supplies the bezel, selection and tracking in every context.
     pub(crate) fn new(mtm: MainThreadMarker, size: NSControlSize, count: usize) -> Retained<Self> {
