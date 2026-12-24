@@ -1509,6 +1509,8 @@ impl DocumentStore {
         inverse.reverse();
         let document = Document::from_root(root, revision);
         validate(&document, &forward)?;
+        #[cfg(feature = "field-audit")]
+        audit_fields(start, document.root());
         let media = commands
             .iter()
             .flat_map(|command| {
@@ -2868,6 +2870,26 @@ fn value_at(root: Option<&Node>, path: &[PathPart]) -> Patch {
         Some(node) => Patch::set(path.to_vec(), node.to_value()),
         None => Patch::delete(path.to_vec()),
     }
+}
+
+/// A field a command writes is shared, or kept on this Mac, by one table:
+/// this fails when the table doesn't know one it added. Projects large enough
+/// to time a command by are left out.
+#[cfg(feature = "field-audit")]
+fn audit_fields(before: Option<&Node>, after: Option<&Node>) {
+    let unknown = |root: Option<&Node>| {
+        let root = root.filter(|root| !spends(root, &mut (256 << 10)));
+        let split = root.and_then(|root| pm_model::shared_tree::split(&root.to_value()).ok());
+        split.map(|split| split.unknown)
+    };
+    let (Some(old), Some(new)) = (unknown(before), unknown(after)) else {
+        return;
+    };
+    let added: Vec<_> = new.iter().filter(|name| !old.contains(name)).collect();
+    assert!(
+        added.is_empty(),
+        "pm_model::shared_tree::fields doesn't know {added:?}: decide where it may go"
+    );
 }
 
 /// The operation that undoes `op` on `root` (the tree right before it), and

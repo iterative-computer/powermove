@@ -106,7 +106,8 @@ fn furnished() -> Value {
         ],
         "comps": {
             "main": {"id": "main", "name": "Main", "w": 100, "h": 100, "fps": 30, "dur": 2, "layers": [
-                {"id": "L2", "type": "text", "name": "Two", "collapsed": true, "solo": true, "d": {"text": "Hi"}},
+                {"id": "L2", "type": "text", "name": "Two", "collapsed": true, "solo": true, "d": {"text": "Hi"},
+                 "ext": {"mod": {"kept": 1, "file": "/Users/ada/mod.txt"}}},
                 {"id": "l2", "type": "captions", "name": "Words", "d": {
                     "cues": [{"id": "q", "start": 0, "end": 1, "text": "kept"}],
                     "nativeCaptionArchive": [{"text": "deleted words"}]}}

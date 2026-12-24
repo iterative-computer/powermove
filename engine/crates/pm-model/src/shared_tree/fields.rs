@@ -112,6 +112,7 @@ static EXPORT: Record = Record {
         ("bitrate", Share),
         ("format", Share),
         ("fps", Share),
+        ("fpsChosen", Share),
         ("mblur", Share),
         ("quality", Share),
         ("range", Share),
@@ -274,9 +275,17 @@ pub static LAYER: Record = Record {
         ("threeD", Share),
         ("compat", Share),
         ("effectSpace", Share),
+        ("groupSpace", Share),
+        ("parentSpace", Share),
+        ("continuousRaster", Share),
+        ("separateDimensions", Share),
         ("editLink", Share),
         ("followPath", Of(&FOLLOW)),
         ("smartControls", Open),
+        ("labelColor", Share),
+        ("audioRole", Share),
+        // What each mod keeps with the layer.
+        ("ext", Open),
         ("locked_intent", Share),
         ("p", Map(&Prop)),
         ("fx", keyed(&Of(&EFFECT))),
@@ -306,6 +315,8 @@ static TRANSITION: Record = Record {
         ("p", Map(&OpenProp)),
         ("missing", Share),
         ("ease", Share),
+        ("paired", Share),
+        ("offset", Share),
     ],
 };
 
@@ -511,7 +522,8 @@ static CONTENT: Record = Record {
         ("embeddedAudio", Share),
         ("audioMuted", Share),
         ("audioGain", Prop),
-        ("audioRole", Share),
+        ("audioFadeIn", Prop),
+        ("audioFadeOut", Prop),
         ("gain", Prop),
         ("fadeIn", Prop),
         ("fadeOut", Prop),
@@ -620,6 +632,7 @@ static KEY: Record = Record {
         ("hold", Share),
         ("morph", Share),
         ("paired", Share),
+        ("ease", Share),
     ],
 };
 
@@ -658,6 +671,7 @@ static OPEN_KEY: Record = Record {
         ("hold", Share),
         ("morph", Share),
         ("paired", Share),
+        ("ease", Share),
     ],
 };
 
@@ -706,6 +720,7 @@ pub static ASSET: Record = Record {
         ("native3dBounds", Open),
         ("native3dMaterials", Open),
         ("native3dSourceFormat", Share),
+        ("ext", Open),
         ("sourcePath", SAME_FILE),
         ("sourceFile", SAME_FILE),
         ("path", SAME_FILE),

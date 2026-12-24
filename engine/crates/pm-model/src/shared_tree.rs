@@ -32,7 +32,7 @@ mod names;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use crate::canonical::{canonical_project, project_of};
 use crate::json::write::{Sink, push_quoted, write_canonical};
@@ -542,7 +542,8 @@ struct Sort<'a> {
     cuts: Vec<Cut<'a>>,
     /// By record and key schema: a project has millions of objects and a
     /// handful of shapes.
-    shapes: HashMap<(usize, usize), Arc<Shape>>,
+    shapes: HashMap<(usize, usize), Rc<Shape>>,
+    last: Option<((usize, usize), Rc<Shape>)>,
 }
 
 impl<'a> Sort<'a> {
@@ -578,22 +579,38 @@ impl<'a> Sort<'a> {
                 }
             }
             (Rule::List { id, of }, Value::Array(items)) => {
-                let mut seen = HashSet::new();
                 for (index, item) in items.iter().enumerate() {
-                    let id = id.and_then(|key| Some((key, item.get(key)?.as_js_string()?)));
-                    let id = id.filter(|(_, id)| seen.insert(*id));
                     let before = self.cuts.len();
-                    self.at.push(Step::Item { index, id });
+                    self.at.push(Step::Item { index, id: None });
                     self.value(item, of);
                     self.at.pop();
-                    if id.is_none() {
-                        self.tie(item, before);
+                    if self.cuts.len() == before {
+                        continue;
+                    }
+                    let own = |item: &'a Value| id.and_then(|key| item.get(key)?.as_js_string());
+                    let first = own(item)
+                        .filter(|id| !items[..index].iter().any(|item| own(item) == Some(*id)));
+                    match (id, first) {
+                        (Some(key), Some(id)) => self.know(before, index, (key, id)),
+                        _ => self.tie(item, before),
                     }
                 }
             }
             // A constant where the app writes one, or a shape it never gives
             // this member: nothing in it is known, so it is carried.
             _ => self.open(value),
+        }
+    }
+
+    /// Finds what stays from a record in a list by the record's id, wherever
+    /// the record moves.
+    fn know(&mut self, from: usize, index: usize, id: (&'static str, &'a JsString)) {
+        let depth = self.at.len();
+        for cut in &mut self.cuts[from..] {
+            cut.at[depth] = Step::Item {
+                index,
+                id: Some(id),
+            };
         }
     }
 
@@ -644,19 +661,24 @@ impl<'a> Sort<'a> {
         }
     }
 
-    fn shape(&mut self, map: &Map, record: &'static Record) -> Arc<Shape> {
+    fn shape(&mut self, map: &Map, record: &'static Record) -> Rc<Shape> {
         let id = (
             std::ptr::from_ref(record) as usize,
             map.as_members().schema_id(),
         );
-        self.shapes
-            .entry(id)
-            .or_insert_with(|| {
-                let rules: Vec<_> = map.keys().map(|key| record.rule(key.as_str()?)).collect();
-                let plain = rules.iter().all(|r| matches!(r, Some(Rule::Share)));
-                Arc::new(Shape { rules, plain })
-            })
-            .clone()
+        // The records of a list are mostly of one shape.
+        if let Some((last, shape)) = &self.last
+            && *last == id
+        {
+            return shape.clone();
+        }
+        let shape = self.shapes.entry(id).or_insert_with(|| {
+            let rules: Vec<_> = map.keys().map(|key| record.rule(key.as_str()?)).collect();
+            let plain = rules.iter().all(|r| matches!(r, Some(Rule::Share)));
+            Rc::new(Shape { rules, plain })
+        });
+        self.last = Some((id, shape.clone()));
+        shape.clone()
     }
 
     /// Data the app only carries.
