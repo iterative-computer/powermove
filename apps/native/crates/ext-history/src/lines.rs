@@ -438,67 +438,32 @@ impl History {
         make_commit(&repo, tree, &[newest, commit], &Author::app(), message)?;
         Ok(())
     }
-    /// What each of `commits` holds: itself, its folders and its files, once.
+    /// What `commits` hold: files, then folders, then the commits, each once.
     pub fn objects_of(&self, key: &str, commits: &[ObjectId]) -> Result<Vec<ObjectId>> {
-        fn walk(
-            repo: &gix::Repository,
-            tree: ObjectId,
-            seen: &mut HashSet<ObjectId>,
-            out: &mut Vec<ObjectId>,
-        ) -> Result<()> {
-            if !seen.insert(tree) {
-                return Ok(());
-            }
-            let found = repo.find_tree(tree).map_err(fail)?;
-            for entry in found.iter() {
-                let entry = entry.map_err(fail)?;
-                let id = entry.object_id();
-                match entry.mode().kind() {
-                    EntryKind::Tree => walk(repo, id, seen, out)?,
-                    EntryKind::Commit => {}
-                    _ if seen.insert(id) => out.push(id),
-                    _ => {}
-                }
-            }
-            out.push(tree);
-            Ok(())
-        }
-        let repo = self.existing(key)?;
-        let (mut seen, mut out) = (HashSet::new(), Vec::new());
-        for &commit in commits {
-            walk(&repo, version(&repo, commit)?.tree, &mut seen, &mut out)?;
-            if seen.insert(commit) {
-                out.push(commit);
-            }
-        }
+        let repo = self.kept(key)?;
+        let trees = commits
+            .iter()
+            .map(|&id| Ok(repo.version(id)?.tree))
+            .collect::<Result<Vec<_>>>()?;
+        let mut out = repo.objects_in(&trees)?;
+        out.extend(commits);
         Ok(out)
     }
     /// `ids` as [`History::import`] and [`History::import_line`] read them,
     /// each checked against its id.
     pub fn frames(&self, key: &str, ids: &[ObjectId]) -> Result<Vec<u8>> {
-        let repo = self.existing(key)?;
+        let repo = self.kept(key)?;
         let mut out = Vec::new();
         for &id in ids {
-            if !sound(&repo, id) {
-                return Err(fail("damaged object"));
-            }
-            let object = repo.find_object(id).map_err(fail)?;
-            let mut loose = gix::zlib::stream::deflate::Write::new(
-                Vec::new(),
-                gix::zlib::Compression::default(),
-            );
-            loose.write_all(&gix::objs::encode::loose_header(
-                object.kind,
-                object.data.len() as u64,
-            ))?;
-            loose.write_all(&object.data)?;
-            loose.flush()?;
-            let loose = loose.into_inner();
+            let loose = repo.loose(id)?;
             out.extend_from_slice(id.as_bytes());
             out.extend_from_slice(&(loose.len() as u32).to_be_bytes());
             out.extend_from_slice(&loose);
         }
         Ok(out)
+    }
+    fn kept(&self, key: &str) -> Result<repo::Repo> {
+        repo::Repo::open(&self.dir(key))?.ok_or_else(|| fail("no history"))
     }
 }
 fn decoded(body: &[u8]) -> Result<gix::objs::CommitRef<'_>> {
