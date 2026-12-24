@@ -64,13 +64,37 @@ pub struct Then {
     /// Those that can't, a sentence each.
     pub not: Vec<String>,
 }
-pub fn then(profile: &Path, now: &ExtensionLock, list: &Value) -> Said<Then> {
+pub fn then(profile: &Path, project: &str, now: &ExtensionLock, list: &Value) -> Said<Then> {
     let history = History::new(profile);
     let mut then = Then::default();
-    for extension in &now.entries {
+    // One the project has stopped using is used again once it goes back.
+    let registry = Registry::read(profile).map_err(said)?;
+    let mut others = vec![];
+    for (cloud_id, was) in list["extensions"].as_object().into_iter().flatten() {
+        let Some(id) = was["id"].as_str().filter(|_| now.entries.iter().all(|x| x.cloud_id != *cloud_id)) else {
+            continue;
+        };
+        let own = registry.outside(project).into_iter().find(|x| x.cloud_id == *cloud_id);
+        let folder = own.map(|own| own.folder).or_else(|| registry.library_folder(cloud_id));
+        let key = folder.as_deref().map(|folder| pm_ext_history::key(folder, id));
+        let head = key.as_deref().map(|key| history.head(key)).transpose().map_err(said)?.flatten();
+        match (folder, key, head) {
+            (Some(folder), Some(key), Some(head)) => {
+                others.push(Locked { cloud_id: cloud_id.clone(), id: id.into(), folder, key, tree: head.tree });
+            }
+            // It came inside the project's file, and comes back with it.
+            _ if history.head(&format!("{cloud_id}~{id}")).map_err(said)?.is_some() => {}
+            _ => then.not.push(format!("“{}” isn’t on this Mac.", super::extensions::called(id))),
+        }
+    }
+    for extension in now.entries.iter().chain(&others) {
         let (id, was) = (super::extensions::called(&extension.id), &list["extensions"][&extension.cloud_id]);
         if !can_hold(extension) {
-            let (was, is) = (&was["version"], &now.json["extensions"][&extension.cloud_id]["version"]);
+            let known = &now.json["extensions"][&extension.cloud_id]["version"];
+            let manifest = std::fs::read(extension.folder.join("manifest.json")).unwrap_or_default();
+            let manifest: Value = serde_json::from_slice(&manifest).unwrap_or_default();
+            let is = if known.is_null() { &manifest["version"] } else { known };
+            let was = &was["version"];
             if let (Some(was), true) = (was.as_str(), was != is) {
                 then.not.push(format!("“{id}” was at version {was}."));
             }
@@ -283,12 +307,36 @@ mod tests {
             glow.cloud_id.clone(): {"id": "glow", "tree": tree},
             "store:1": {"id": "grain", "version": "1.0.0"},
         }});
-        let found = then(dir.path(), &now, &list(&tree)).unwrap();
+        let found = then(dir.path(), "p1", &now, &list(&tree)).unwrap();
         assert_eq!(found.back, [(glow.clone(), two)]);
         assert_eq!(found.not, ["“grain” was at version 1.0.0."]);
         // As it is now: nothing to say.
-        assert!(then(dir.path(), &now, &list(&glow.tree.to_string())).unwrap().back.is_empty());
-        let found = then(dir.path(), &now, &list(&"1".repeat(40))).unwrap();
+        assert!(then(dir.path(), "p1", &now, &list(&glow.tree.to_string())).unwrap().back.is_empty());
+        let found = then(dir.path(), "p1", &now, &list(&"1".repeat(40))).unwrap();
         assert!(found.back.is_empty() && found.not[0].contains("isn’t on this Mac"));
+    }
+    /// Nothing in the project uses them now; the version it goes back to does.
+    #[test]
+    fn what_only_the_earlier_version_used_goes_back_too() {
+        let (dir, glow) = library();
+        let (listed, _) = versions(dir.path(), &glow, 10).unwrap();
+        let two = ObjectId::from_hex(listed[1].id.as_bytes()).unwrap();
+        let tree = |version| History::new(dir.path()).version(&glow.key, version).unwrap().tree.to_string();
+        let now = ExtensionLock { json: json!({"extensions": {}}), ..Default::default() };
+        let list = |tree: &str| json!({"extensions": {
+            glow.cloud_id.clone(): {"id": "glow", "tree": tree},
+            "gone": {"id": "rays", "tree": tree},
+        }});
+        let found = then(dir.path(), "p1", &now, &list(&tree(two))).unwrap();
+        assert_eq!(found.back, [(glow.clone(), two)]);
+        assert_eq!(found.not, ["“rays” isn’t on this Mac."]);
+        assert!(then(dir.path(), "p1", &now, &list(&glow.tree.to_string())).unwrap().back.is_empty());
+
+        // From the copy the project has, not the Library's.
+        hold(dir.path(), "p1", None, &glow, two).unwrap();
+        let folder = copy(dir.path(), &glow);
+        let one = ObjectId::from_hex(listed[2].id.as_bytes()).unwrap();
+        let found = then(dir.path(), "p1", &now, &list(&tree(one))).unwrap();
+        assert_eq!(found.back.iter().map(|(x, _)| &x.folder).collect::<Vec<_>>(), [&folder]);
     }
 }

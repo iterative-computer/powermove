@@ -124,7 +124,7 @@ impl Controller {
             // Without them the project still goes back, and draws with what
             // it has now.
             let then = loaded(&history, &inventory, &published)
-                .and_then(|now| held::then(&profile, &now, &held::list_of(&history, version)?))
+                .and_then(|now| held::then(&profile, history.id(), &now, &held::list_of(&history, version)?))
                 .unwrap_or_default();
             let back = Back {
                 at: history.version(version).map_err(said)?.time,
