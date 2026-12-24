@@ -33,7 +33,8 @@ export const PersonAction = z.enum([
   'widen_guest_reading',
   /** { workspaceId, id, tree } */
   'unblock_extension',
-  /** { workspaceId, extensions }: each extension that joins a team's library as "<id> <its line's newest commit>" */
+  /** { workspaceId, extensions }: each extension new to a team as "<id> <its line's newest commit>", or "<id> <tree>" for
+      one only held in a project; the `extensions` of the push's `person_required` */
   'share_extension',
   /** { workspaceId, bytes, cents }: storing up to so much past the plan, for up to so much a month before tax */
   'raise_storage_limit',

@@ -26,6 +26,7 @@ CREATE TABLE "storage_payments" (
 	CONSTRAINT "storage_payments_invoice_id_unique" UNIQUE("invoice_id")
 );
 --> statement-breakpoint
+ALTER TABLE "subscriptions" ADD COLUMN "next_plan" text;--> statement-breakpoint
 ALTER TABLE "storage_accounts" ADD CONSTRAINT "storage_accounts_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "storage_accounts" ADD CONSTRAINT "storage_accounts_limit_by_user_id_fk" FOREIGN KEY ("limit_by") REFERENCES "public"."user"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "storage_payments" ADD CONSTRAINT "storage_payments_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint

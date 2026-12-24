@@ -68,10 +68,15 @@ async function grant(tx: Db, projectId: string, whole: boolean, lines: Line[]): 
       and not exists (select 1 from project_objects o where o.project_id = c.project_id and o.sha = c.sha and o.leased_until is null)`))) { give.add(sha); trees.add(tree); }
     await tx.execute(sql`update project_media set guests = true where project_id = ${projectId}::uuid and leased_until is null and not guests`);
   }
-  // Every version of an extension the project's history names, held ones too, once the extension itself may be read.
+  // Every version of an extension the project's history names, held ones too, once the extension itself may be read. Not
+  // one its line got to after the last they were given: that waits with the line.
   for (const { tree } of rowsOf<{ tree: string }>(await tx.execute(sql`select v.tree from project_versions v where v.project_id = ${projectId}::uuid
     and exists (select 1 from project_extensions pe where pe.project_id = v.project_id and pe.id = v.id and pe.guests)
-    and not exists (select 1 from project_objects o where o.project_id = v.project_id and o.sha = v.tree and o.leased_until is null)`))) trees.add(tree);
+    and not exists (select 1 from project_objects o where o.project_id = v.project_id and o.sha = v.tree and o.leased_until is null)
+    and (v.held or not exists (select 1 from project_extensions pe join projects p on p.id = pe.project_id join extension_commits c on c.workspace_id = p.workspace_id and c.id = pe.id and c.tree = v.tree and c.retired_at is null
+        where pe.project_id = v.project_id and pe.id = v.id)
+      or exists (select 1 from project_extensions pe join projects p on p.id = pe.project_id join extension_commits g on g.workspace_id = p.workspace_id and g.id = pe.id and g.sha = pe.guest_commit
+        join extension_commits c on c.workspace_id = g.workspace_id and c.id = g.id and c.tree = v.tree and c.retired_at is null and c.seq <= g.seq where pe.project_id = v.project_id and pe.id = v.id))`))) trees.add(tree);
   for (const sha of everything(await closureOf(tx, null, trees))) give.add(sha);
   await tx.execute(sql`insert into project_objects (project_id, sha) select ${projectId}::uuid, n.sha from jsonb_array_elements_text(${JSON.stringify([...give])}::jsonb) n(sha)
     on conflict (project_id, sha) do update set leased_until = null where project_objects.leased_until is not null`);

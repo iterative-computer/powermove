@@ -1,6 +1,6 @@
 {
-  "id": "5e042916-80c7-4638-9a5e-51be0277dd68",
-  "prevId": "47fcd30d-0614-4125-be15-2ba4abc9932f",
+  "id": "b3d734be-c5dc-4d82-adbc-3ade63017428",
+  "prevId": "d635be96-4f06-4058-bcf1-098e9bbae2e8",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1354,6 +1354,13 @@
           "primaryKey": false,
           "notNull": true
         },
+        "extension_id": {
+          "name": "extension_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
         "guest": {
           "name": "guest",
           "type": "text",
@@ -1404,11 +1411,12 @@
         }
       },
       "compositePrimaryKeys": {
-        "guest_content_workspace_id_sha_pk": {
-          "name": "guest_content_workspace_id_sha_pk",
+        "guest_content_workspace_id_sha_extension_id_pk": {
+          "name": "guest_content_workspace_id_sha_extension_id_pk",
           "columns": [
             "workspace_id",
-            "sha"
+            "sha",
+            "extension_id"
           ]
         }
       },
@@ -1736,6 +1744,14 @@
             "user_id",
             "workspace_id",
             "team_id"
+          ]
+        },
+        "library_links_one_extension": {
+          "name": "library_links_one_extension",
+          "nullsNotDistinct": false,
+          "columns": [
+            "user_id",
+            "extension_id"
           ]
         }
       },

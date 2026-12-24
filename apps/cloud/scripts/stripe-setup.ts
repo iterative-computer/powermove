@@ -15,8 +15,22 @@ if (!key) throw new Error('Set STRIPE_SECRET_KEY.');
 if (key.startsWith('sk_live_') && !process.argv.includes('--live')) throw new Error('A live key: pass --live to set up the live account.');
 const stripe = stripeClient({ STRIPE_SECRET_KEY: key, STRIPE_API_BASE: process.env.STRIPE_API_BASE } as CloudflareBindings);
 
-for (const plan of PLANS) /** What is sold once, by its own price. */
-const ONCE = [
+for (const plan of PLANS) {
+  const existing = (await stripe.prices.list({ lookup_keys: [plan.lookupKey], active: true, limit: 1 })).data[0];
+  if (existing) {
+    console.log(`${plan.envPrice}=${existing.id}   (exists: ${plan.lookupKey})`);
+    continue;
+  }
+  const product = await stripe.products.create({ name: `Powermove ${plan.name}`, metadata: { plan: plan.id } }, { idempotencyKey: `powermove-product-${plan.lookupKey}` });
+  const price = await stripe.prices.create({
+    product: product.id, currency: 'usd', unit_amount: plan.priceCents, recurring: { interval: 'month' },
+    lookup_key: plan.lookupKey, tax_behavior: 'exclusive', metadata: { plan: plan.id },
+  }, { idempotencyKey: `powermove-price-${plan.lookupKey}` });
+  console.log(`${plan.envPrice}=${price.id}   (created: ${plan.lookupKey})`);
+}
+
+/** What is sold once, by its own price. */
+const ONCE: { env: string; lookupKey: string; cents: number; name: string; metadata: Record<string, string> }[] = [
   { env: 'STRIPE_PRICE_EXTRA_USAGE', lookupKey: PACK.lookupKey, cents: PACK.priceCents, name: `Powermove extra usage: ${PACK.credits.toLocaleString('en-US')} credits`, metadata: { pack: 'extra_usage' } },
   { env: 'STRIPE_PRICE_STORAGE', lookupKey: EXTRA_STORAGE.lookupKey, cents: EXTRA_STORAGE.stepCents, name: 'Powermove extra storage', metadata: { storage: 'extra' } },
 ];

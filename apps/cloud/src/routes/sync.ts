@@ -23,7 +23,6 @@ import { accept, expose, restart } from '../sync/decide';
 import { downloads, listObjects, mediaKey, objectsFor, readLink } from '../sync/fetch';
 import { oldMedia, removeMedia, restoreMedia } from '../sync/footage';
 import { exposureOf } from '../sync/guests';
-import { joining } from '../sync/lines';
 import { signingMac } from '../sync/macs';
 import { push } from '../sync/push';
 import { extensionHistory, libraryOf, projectHistory, refState } from '../sync/refs';
@@ -126,10 +125,15 @@ export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(ente
     return c.json(await extensionHistory(c.var.data.db, access, id, Sync.ExtensionHistory.Req.shape.query.parse(c.req.query()).before));
   })
   .post('/:projectId/push', async (c) => {
-    const { caller, access: { projectId, workspaceId, as } } = await enter(c), { asked, mac } = await signedBody(c, Sync.Push.Req);
-    const joins = as === 'guest' || c.req.header(PERSON_HEADER) === undefined ? [] : await joining(c.var.data.db, workspaceId, asked.extensions);
-    if (joins.length) await requirePerson(c, 'share_extension', { workspaceId, extensions: joins.map(({ id, to }) => `${id} ${to}`) });
-    return c.json(await push(c.var.data, caller, projectId, asked, { mac, share: joins.length > 0 }));
+    const { caller, access: { projectId, workspaceId } } = await enter(c), { asked, mac } = await signedBody(c, Sync.Push.Req);
+    const go = (shared: string[]) => push(c.var.data, caller, projectId, asked, { mac, shared });
+    // The push itself says what a team would newly read; the yes that came must be to just that.
+    try { return c.json(await go([])); } catch (error) {
+      if (!(error instanceof V2Error) || error.code !== 'person_required' || c.req.header(PERSON_HEADER) === undefined) throw error;
+      const extensions = error.more!.extensions as string[];
+      await requirePerson(c, 'share_extension', { workspaceId, extensions });
+      return c.json(await go(extensions));
+    }
   })
   .post('/:projectId/downloads', async (c) => {
     const { access, userId } = await enter(c), { media } = await body(c, Sync.Downloads.Req);

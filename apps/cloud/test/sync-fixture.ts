@@ -68,12 +68,12 @@ export async function studio(data: Data) {
       const { body: { id: challenge, message } } = await ask('POST', '/v2/person/challenges', { action, subject });
       return ask(method, path, body, { [PERSON_HEADER]: `${made!.id}.${challenge}.${await key.sign(message)}` });
     };
-    /** Pushes with a yes to every extension the push adds to a team's library. */
+    /** Pushes, with a yes to every extension the push says a team would newly read. */
     const push = async (project: string, body: { extensions?: { id: string; from: string | null; to: string }[]; [key: string]: unknown }) => {
-      const path = `/v2/projects/${project}/push`, starts = body.extensions?.filter(({ from }) => from === null) ?? [];
-      if (!starts.length) return ask('POST', path, body);
+      const path = `/v2/projects/${project}/push`, answer = await ask('POST', path, body), extensions = answer.body?.error?.code === 'person_required' && answer.body.error.extensions;
+      if (!extensions) return answer;
       const [at] = await db.select({ workspaceId: projects.workspaceId }).from(projects).where(eq(projects.id, project));
-      return signed('share_extension', { workspaceId: at!.workspaceId, extensions: starts.map(({ id, to }) => `${id} ${to}`) }, 'POST', path, body);
+      return signed('share_extension', { workspaceId: at!.workspaceId, extensions }, 'POST', path, body);
     };
     return { id, name, headers, request, ask, signed, push, keyId: made!.id, send: async (project: string, objects: Obj[]) => ask('POST', `/v2/projects/${project}/objects`, await objectForm(objects)) };
   };
