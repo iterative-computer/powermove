@@ -25,8 +25,10 @@ export function within(limit: keyof typeof LIMITS, count: number): void {
 /** A person's row for a DTO; needs `publishers` left joined on the user. */
 export const personColumns = { id: user.id, name: user.name, email: user.email, emailVerified: user.emailVerified, handle: publishers.handle, handleGone: publishers.tombstonedAt };
 type PersonRow = { id: string; name: string; email: string; emailVerified: boolean; handle: string | null; handleGone: Date | null };
+/** What someone is called: signing in with a mailed code gives an account no name, so then it's their handle, or how their address starts. */
+const calledBy = (row: PersonRow): string => row.name.trim() || (!row.handleGone && row.handle) || row.email.split('@')[0]!;
 export const toPerson = (row: PersonRow, showEmail: boolean): Person =>
-  ({ id: row.id, name: row.name, handle: row.handleGone ? null : row.handle, email: showEmail && row.emailVerified ? row.email : null });
+  ({ id: row.id, name: calledBy(row), handle: row.handleGone ? null : row.handle, email: showEmail && row.emailVerified ? row.email : null });
 export async function peopleById(db: Db, ids: Iterable<string | null>, showEmail: boolean): Promise<Map<string, Person>> {
   const wanted = [...new Set([...ids].filter((id) => id !== null))];
   if (!wanted.length) return new Map();
@@ -35,8 +37,8 @@ export async function peopleById(db: Db, ids: Iterable<string | null>, showEmail
 }
 /** Someone as a notice names them. */
 export async function named(db: Db, userId: string): Promise<{ id: string; name: string }> {
-  const [row] = await db.select({ name: user.name, email: user.email }).from(user).where(eq(user.id, userId)).limit(1);
-  return { id: userId, name: row?.name.trim() || row?.email.split('@')[0] || '' };
+  const [row] = await db.select(personColumns).from(user).leftJoin(publishers, eq(publishers.userId, user.id)).where(eq(user.id, userId)).limit(1);
+  return { id: userId, name: row ? calledBy(row) : '' };
 }
 
 export async function ownersOf(db: Db, workspaceIds: string[], showEmail = false): Promise<Map<string, Person[]>> {
