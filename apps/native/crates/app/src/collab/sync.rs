@@ -43,7 +43,7 @@ pub struct Sync {
     pub(super) told: super::extensions::Told,
 }
 
-/// " from Chike", " from Sam and Ada", " from 3 people"; nothing for nobody.
+/// " from Kit", " from Sam and Ada", " from 3 people"; nothing for nobody.
 fn from(by: &[String]) -> String {
     match by {
         [] => String::new(),
@@ -596,14 +596,14 @@ mod tests {
         assert_eq!(title(&state(2, 0, &[]), false, false, false), "Push 2");
         // What isn't saved yet is one more.
         assert_eq!(title(&state(2, 0, &[]), false, false, true), "Push 3");
-        assert_eq!(title(&state(0, 3, &["Chike"]), false, false, false), "Pull 3 from Chike");
+        assert_eq!(title(&state(0, 3, &["Kit"]), false, false, false), "Pull 3 from Kit");
         // Pull comes first.
-        assert_eq!(title(&state(2, 3, &["Chike", "Sam"]), false, false, true), "Pull 3 from 2 People");
+        assert_eq!(title(&state(2, 3, &["Kit", "Sam"]), false, false, true), "Pull 3 from 2 People");
         assert_eq!(title(&state(0, 4, &["A", "B", "C"]), false, false, false), "Pull 4 from 3 People");
         assert_eq!(title(&state(0, 1, &[]), false, false, false), "Pull 1");
         assert_eq!(title(&state(0, 0, &[]), false, false, false), "Up to Date");
-        assert_eq!(title(&state(2, 3, &["Chike"]), true, false, true), "Offline");
-        assert_eq!(title(&state(0, 3, &["Chike"]), true, true, false), "Conflicts");
+        assert_eq!(title(&state(2, 3, &["Kit"]), true, false, true), "Offline");
+        assert_eq!(title(&state(0, 3, &["Kit"]), true, true, false), "Conflicts");
         assert_eq!(status(None, false, false, true), None);
         // Opened without the cloud: only a shared project needs it.
         assert_eq!(status(None, true, false, true).unwrap().title, "Offline");

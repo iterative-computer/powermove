@@ -98,6 +98,18 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                 "Locks and protected hand edits are respected; locked layers must be unlocked in the editor.",
             ));
         }
+        if name == "set_panel_layout" {
+            // Saved panel arrangements are layouts now; no other word differs.
+            let mut text = tool["description"].as_str().unwrap().to_owned();
+            for (now, frozen) in [
+                ("NEW named Powermove layout", "NEW named Powermove workspace"),
+                ("previous layouts", "previous workspaces"),
+            ] {
+                assert_eq!(text.matches(now).count(), 1, "{now}");
+                text = text.replace(now, frozen);
+            }
+            tool["description"] = json!(text);
+        }
         if name == "apply_commands" {
             // The composition commands' note, after the frozen description.
             let text = tool["description"].as_str().unwrap();

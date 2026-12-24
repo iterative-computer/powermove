@@ -118,7 +118,7 @@ fn sheet(clashes: &[Clash], who: &[String], tokens: &pm_design::Tokens) -> Sheet
         sheet.choice(ALL, "All of Them", &SIDES);
     }
     sheet.scroll_from_here();
-    // "Chike’s", but never "Sam and Ada’s".
+    // "Kit’s", but never "Sam and Ada’s".
     let theirs = match who {
         [one] => format!("{one}’s"),
         _ => "Theirs".to_owned(),
