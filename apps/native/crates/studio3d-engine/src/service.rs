@@ -26,6 +26,9 @@ fn interactive_size(width: u32, height: u32, dense: bool, reconstruct: bool) -> 
 
 /// Playback trades resolution and path count for pace from this size up.
 const DENSE_TRIANGLES: usize = 250_000;
+/// Samples every pixel of a glance gets, and how long it may refine after them.
+const GLANCE_SAMPLES: u32 = 8;
+const GLANCE_MS: u64 = 1500;
 
 /// A focus blur wider than this many pixels needs the native denoiser.
 const SHALLOW_BLUR_PX: f32 = 2.;
@@ -1642,14 +1645,17 @@ impl StudioService {
                 // (budget_ms = 0) with fast_adaptive enabled so smooth interiors
                 // finish cleanly in ~5-6s at 1080p and stay watchdog-safe at 4K
                 // while specular/edge detail climbs to max_samples.
-                let min_spp = q.min_samples.max(1);
+                // A glance at a heavy scene stops refining after a moment
+                // instead: the denoiser hides the difference at its size.
+                let glance = source.is_glance();
+                let min_spp = q.min_samples.max(1).min(if glance { GLANCE_SAMPLES } else { u32::MAX });
                 let max_spp = q.max_samples.max(min_spp);
                 pm_studio::gpu::AdaptiveConfig {
                     min_samples: min_spp,
                     max_samples: max_spp,
                     relative_error: q.noise_threshold,
                     absolute_error: (q.noise_threshold * 0.15).clamp(0.004, 0.012),
-                    budget_ms: 0,
+                    budget_ms: if glance { GLANCE_MS } else { 0 },
                     fast_adaptive: true,
                 }
             };

@@ -1006,12 +1006,17 @@ fn source_mesh(source: pm_model::Value) -> Result<Mesh, String> {
     }
     Ok(mesh)
 }
+/// The widest an agent's look is shown (`AGENT_LOOK_WIDTH` in the app).
+const GLANCE_WIDTH: f32 = 720.;
 impl pm_studio3d_engine::compositor::Source for DocumentSource {
     fn is_offline_export(&self) -> bool {
         self.export_render_scale.is_some()
     }
-    fn final_render_scale(&self, _request: &SceneRequest) -> Result<f32, String> {
-        Ok(self.export_render_scale.unwrap_or(1.))
+    fn final_render_scale(&self, request: &SceneRequest) -> Result<f32, String> {
+        let scale = self.export_render_scale.unwrap_or(1.);
+        // An effect such as a glow has the whole frame drawn at its full size
+        // and then shrunk. The 3D in a glance needs no more than is shown.
+        Ok(if self.glance { scale.min(GLANCE_WIDTH / request.width.max(1) as f32) } else { scale })
     }
     fn within_shot(&self, request: &SceneRequest) -> Result<SceneRequest, String> {
         if let Some(still) = &request.still {
@@ -2412,6 +2417,11 @@ mod immutable_mesh_cache_tests {
             assert!(export.is_offline_export());
             assert_eq!(export.final_render_scale(&request).unwrap(), scale);
         }
+        // Only what an agent looks at is traced at the size it is shown.
+        let mut look = source().with_export_render_scale(1.).unwrap();
+        look.glance = true;
+        assert_eq!(look.final_render_scale(&request).unwrap(), 0.375);
+        assert_eq!(look.final_render_scale(&SceneRequest { width: 640, height: 360, ..request }).unwrap(), 1.);
     }
 
     #[test]
