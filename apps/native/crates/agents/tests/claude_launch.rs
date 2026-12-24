@@ -71,6 +71,10 @@ fn native_claude_profiles_preserve_project_arguments_and_confine_editor_tools() 
                 };
             }
         }
+        if access == Access::Project {
+            let at = expected.iter().position(|s| s == "--mcp-config").unwrap() + 2;
+            expected.insert(at, "--strict-mcp-config".into());
+        }
         // These CLI values are parsed as JSON; property order has no meaning.
         // The MCP configuration and the system prompt main put in the
         // arguments are files here, with the same content. All flag/value

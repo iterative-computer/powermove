@@ -274,8 +274,14 @@ latest run. It no longer starts from zero on every message.
   the panel identifies that failed run. A new message never takes a retry
   simply because it uses the same words.
 - A continued run (`launch::Resume`) gets this request with its observation,
-  without the thread history. Codex Project and Full access threads are no longer
-  ephemeral, so the next run resumes them with `thread/resume`. If Codex no
+  without the thread history. A successful Project or Full access turn can keep
+  its provider and MCP socket for the next message. The app keeps at most three
+  idle providers for three minutes. Typing in a Project thread without personal
+  servers can start the handshake before Send, without a message or a grant.
+  A single socket claims the connection key once. Each run binds its own grant
+  and starts a new tool session. Stop or completion detaches the grant.
+  A changed sign-in, configuration, or session rules out reuse.
+- On a cold start Codex resumes with `thread/resume`. If Codex no
   longer has the thread, a new thread runs the whole request with its history
   (`codex::Run::fresh_prompt`). Claude Code resumes with `--resume <id>` only
   when the transcript is in the run's config home

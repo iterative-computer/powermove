@@ -95,6 +95,9 @@ impl Options {
                 json!({"mcpServers":external}).to_string(),
             )?,
         ];
+        if authority.access == Access::Project {
+            args.push("--strict-mcp-config".into());
+        }
         for (flag, value) in [("--model", &self.model), ("--effort", &self.effort)] {
             if let Some(value) = value.as_ref().filter(|s| !s.is_empty()) {
                 args.extend([flag.into(), value.clone()]);
@@ -209,7 +212,7 @@ impl Options {
         run: String,
         authority: Authority,
     ) -> Result<transport::Handle, String> {
-        self.launch_fenced(process, run, authority, None)
+        self.launch_fenced(process, run, authority, None, None)
     }
     pub(crate) fn launch_fenced(
         &self,
@@ -217,6 +220,7 @@ impl Options {
         run: String,
         authority: Authority,
         fallback: Option<(Self, crate::launch::SignInFence)>,
+        mut warm: Option<transport::Warm>,
     ) -> Result<transport::Handle, String> {
         let files = RunFiles::new(&process.cwd).map_err(unwritten)?;
         process.args = self.argv(&authority, &files)?;
@@ -250,11 +254,18 @@ impl Options {
             )
             .transpose()?
             .unzip();
+        let files = if let Some(warm) = &mut warm {
+            warm.files = Some(files);
+            None
+        } else {
+            Some(files)
+        };
         Ok(transport::spawn_prepared(
             process,
             transport::Machine::Claude(client(self)),
             vec![claude::user_message(&self.prompt, &self.image_paths)],
             before_spawn,
+            warm,
         )
         .hold((files, fresh_files)))
     }

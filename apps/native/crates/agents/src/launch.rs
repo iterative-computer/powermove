@@ -49,11 +49,9 @@ impl Asked {
         }
     }
 }
-/// Tool grants: each launched run's tool server gets a random token, never
-/// the run id. Only that run's process is told the token; the app's MCP host
-/// resolves it to the run and its access, and a token stops resolving when
-/// the run's process handle drops. Any other connection, even with the
-/// profile's credential, can't act as a run.
+/// A fresh random grant for each run, revoked when its handle drops. A
+/// reusable provider receives only a one-use connection key. The host binds
+/// the socket to a grant for one turn at a time (transport::AgentConnection).
 pub mod grants {
     use super::Asked;
     use crate::{Access, Provider};
@@ -89,6 +87,11 @@ pub mod grants {
             table().lock().unwrap().remove(&self.0);
         }
     }
+    pub(crate) fn random_token() -> std::io::Result<String> {
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
     pub fn issue_for_workspace(
         run: &str,
         access: Access,
@@ -97,9 +100,7 @@ pub mod grants {
         provider: Option<Provider>,
         model: Option<String>,
     ) -> std::io::Result<Grant> {
-        let mut bytes = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let token = random_token()?;
         table().lock().unwrap().insert(
             token.clone(),
             Entry {
@@ -665,6 +666,8 @@ pub fn launch_resuming(
 }
 #[derive(Default)]
 pub struct LaunchContext {
+    /// A panel thread whose next message may continue this session.
+    pub keep_process: bool,
     pub retry_of: Option<String>,
     pub automated: bool,
     pub before_aero_open: Option<crate::aero::BeforeOpen>,
@@ -677,6 +680,7 @@ pub fn launch_prepared(
     context: LaunchContext,
 ) -> Result<Handle, String> {
     let LaunchContext {
+        keep_process,
         automated,
         retry_of,
         before_aero_open,
@@ -716,6 +720,12 @@ pub fn launch_prepared(
     let prompt = prepare(&request.prompt);
     request.prompt = prompt;
     let authority = Authority::new(request.access, request.approval, request.computer_consent)?;
+    if !keep_process
+        || request.access == Access::Editor
+        || !matches!(request.provider, Provider::Chatgpt | Provider::Claude)
+    {
+        transport::warm::forget(&request.workspace);
+    }
     let grant = grants::issue_for_workspace(
         &request.run,
         request.access,
@@ -780,6 +790,7 @@ pub fn launch_prepared(
             &loaded,
             resume,
             automated,
+            keep_process,
         ),
         Provider::Chatgpt if request.access == Access::Editor => {
             codex_app(environment, request, &token, &loaded, resume, automated)
@@ -792,6 +803,7 @@ pub fn launch_prepared(
             &loaded,
             resume,
             automated,
+            keep_process,
         ),
         Provider::Compatible => compatible(environment, request, &token),
         Provider::Aero => unreachable!("handled without a process"),
@@ -860,15 +872,7 @@ fn compatible(env: &Environment, request: Request, token: &str) -> Result<Handle
 fn missing(name: &str) -> String {
     format!("Sign in to {name} in Settings to download and connect its runtime.")
 }
-fn claude(
-    env: &Environment,
-    request: Request,
-    authority: Authority,
-    token: &str,
-    user_mcp: &crate::user_mcp::Loaded,
-    resume: Option<Resume>,
-    automated: bool,
-) -> Result<Handle, String> {
+fn claude_spec(env: &Environment, workspace: PathBuf) -> Result<ProcessSpec, String> {
     let executable = env
         .binary(Runtime::Claude)
         .ok_or_else(|| missing("Claude"))?;
@@ -888,6 +892,25 @@ fn claude(
     {
         vars.insert("ANTHROPIC_API_KEY".into(), key);
     }
+    Ok(ProcessSpec {
+        executable,
+        args: vec![],
+        cwd: workspace,
+        env: vars,
+    })
+}
+fn claude(
+    env: &Environment,
+    request: Request,
+    authority: Authority,
+    token: &str,
+    user_mcp: &crate::user_mcp::Loaded,
+    resume: Option<Resume>,
+    automated: bool,
+    keep: bool,
+) -> Result<Handle, String> {
+    let spec = claude_spec(env, request.workspace.clone())?;
+    let vars = &spec.env;
     let workspace = request.workspace.clone();
     let run = request.run.clone();
     // `--resume` of a session Claude Code no longer has fails the run:
@@ -896,6 +919,19 @@ fn claude(
         vars.get("CLAUDE_CONFIG_DIR")
             .is_some_and(|home| claude_session_saved(Path::new(home), &workspace, &r.session))
     });
+    let warm = (keep && request.access != Access::Editor)
+        .then(|| {
+            transport::Warm::new(
+                env,
+                &request,
+                &spec,
+                &user_mcp.servers,
+                resume.as_ref(),
+                token,
+            )
+        })
+        .transpose()?;
+    let token = warm.as_ref().map_or(token, |w| w.connection());
     let fallback = resume.as_ref().map(|resume| {
         let mut fresh = claude_options(env, request.clone(), token, user_mcp, None);
         fresh.automated = automated;
@@ -903,13 +939,7 @@ fn claude(
     });
     let mut options = claude_options(env, request, token, user_mcp, resume);
     options.automated = automated;
-    let spec = ProcessSpec {
-        executable,
-        args: vec![],
-        cwd: workspace,
-        env: vars,
-    };
-    options.launch_fenced(spec, run, authority, fallback)
+    options.launch_fenced(spec, run, authority, fallback, warm)
 }
 /// A thread's Aero session: its id and the folder its journal lives in, one
 /// per project and thread workspace.
@@ -1105,6 +1135,124 @@ fn codex_app(
         .map_err(|_| "The agent runtime is not accepting work.".to_owned())?;
     Ok(handle)
 }
+fn codex_spec(env: &Environment, request: &Request) -> Result<ProcessSpec, String> {
+    let executable = env
+        .binary(Runtime::Codex)
+        .ok_or_else(|| missing("ChatGPT"))?;
+    Ok(ProcessSpec {
+        executable,
+        args: vec!["app-server".into()],
+        cwd: request.workspace.clone(),
+        env: env.codex_vars()?,
+    })
+}
+
+fn native_server(env: &Environment, token: &str) -> Value {
+    let (command, args) = env.mcp(token);
+    json!({
+        "command":command,"args":args,"required":true,"startup_timeout_sec":30,
+        "tool_timeout_sec":TOOL_TIMEOUT_SECONDS,"default_tools_approval_mode":"approve"
+    })
+}
+
+fn project_run(
+    request: &Request,
+    instructions: &str,
+    powermove: Value,
+    user_mcp: &crate::user_mcp::Loaded,
+    resume: Option<Resume>,
+    automated: bool,
+) -> codex::Run {
+    let mut servers = serde_json::Map::new();
+    servers.insert("powermove".into(), powermove);
+    for (name, server) in &user_mcp.servers {
+        servers
+            .entry(name.clone())
+            .or_insert_with(|| server.clone());
+    }
+    let (prompt, resume_thread, fresh_prompt) = continued(
+        format!("{instructions}\n\nUSER REQUEST\n{}", request.prompt),
+        resume,
+    );
+    codex::Run {
+        id: request.run.clone(),
+        cwd: request.workspace.to_string_lossy().into_owned(),
+        prompt,
+        model: request.model.clone(),
+        reasoning_effort: request.effort.clone(),
+        schema: Some(reply_schema()),
+        image_paths: request.images.clone(),
+        config: json!({"mcp_servers":Value::Object(servers),"tool_output_token_limit":MCP_OUTPUT_TOKENS}),
+        resume_thread,
+        fresh_prompt,
+        project: Some(codex::Project {
+            access: request.access,
+            supervised: request.approval == ApprovalMode::Supervised,
+        }),
+        automated,
+    }
+}
+
+/// Prepare a Project thread after typing begins. Personal server processes
+/// and Full access wait for an explicit send.
+pub fn prewarm(
+    env: &Environment,
+    request: Request,
+    resume: Option<Resume>,
+    ticket: transport::warm::Ticket,
+) -> Result<(), String> {
+    if !ticket.live()
+        || request.access != Access::Project
+        || !matches!(request.provider, Provider::Chatgpt | Provider::Claude)
+    {
+        return Ok(());
+    }
+    let servers = env.user_servers(request.provider, request.access);
+    if !servers.servers.is_empty()
+        || resume.as_ref().is_some_and(|r| {
+            !crate::workspace::valid_session_id(&r.session)
+                || r.fence(env, request.provider).changed()
+        })
+    {
+        return Ok(());
+    }
+    fs::create_dir_all(&request.workspace).map_err(|e| e.to_string())?;
+    let mut spec = if request.provider == Provider::Claude {
+        claude_spec(env, request.workspace.clone())?
+    } else {
+        codex_spec(env, &request)?
+    };
+    let mut warm =
+        transport::Warm::new(env, &request, &spec, &servers.servers, resume.as_ref(), "")?;
+    let run = if request.provider == Provider::Claude {
+        let authority = Authority::new(request.access, request.approval, false)?;
+        if let Some(saved) = &resume
+            && !claude_session_saved(
+                Path::new(&spec.env["CLAUDE_CONFIG_DIR"]),
+                &spec.cwd,
+                &saved.session,
+            )
+        {
+            return Ok(());
+        }
+        let options = claude_options(env, request, warm.connection(), &servers, resume);
+        let files = RunFiles::new(&spec.cwd).map_err(|e| e.to_string())?;
+        spec.args = options.argv(&authority, &files)?;
+        warm.files = Some(files);
+        None
+    } else {
+        Some(project_run(
+            &request,
+            "",
+            native_server(env, warm.connection()),
+            &servers,
+            resume,
+            false,
+        ))
+    };
+    warm.prepare(spec, run, ticket).map_err(|e| e.to_string())
+}
+
 /// Project and Full access run on the App Server too, so a steer reaches the
 /// running turn (`turn/steer`). The sandbox and reviewer are the turn's policy.
 fn codex_project(
@@ -1115,29 +1263,22 @@ fn codex_project(
     user_mcp: &crate::user_mcp::Loaded,
     resume: Option<Resume>,
     automated: bool,
+    keep: bool,
 ) -> Result<Handle, String> {
-    let executable = env
-        .binary(Runtime::Codex)
-        .ok_or_else(|| missing("ChatGPT"))?;
-    let (command, args) = env.mcp(token);
+    let spec = codex_spec(env, &request)?;
+    let warm = keep
+        .then(|| {
+            transport::Warm::new(
+                env,
+                &request,
+                &spec,
+                &user_mcp.servers,
+                resume.as_ref(),
+                token,
+            )
+        })
+        .transpose()?;
     let instructions = codex_instructions(&request);
-    let powermove = json!({
-        "command":command,"args":args,"required":true,"startup_timeout_sec":30,
-        "tool_timeout_sec":TOOL_TIMEOUT_SECONDS,"default_tools_approval_mode":"approve"
-    });
-    let mut servers = serde_json::Map::new();
-    servers.insert("powermove".into(), powermove.clone());
-    for (name, server) in &user_mcp.servers {
-        servers
-            .entry(name.clone())
-            .or_insert_with(|| server.clone());
-    }
-    let spec = ProcessSpec {
-        executable,
-        args: vec!["app-server".into()],
-        cwd: request.workspace.clone(),
-        env: env.codex_vars()?,
-    };
     let before_spawn = resume.as_ref().map(|resume| {
         let fence = resume.fence(env, Provider::Chatgpt);
         Box::new(
@@ -1150,28 +1291,16 @@ fn codex_project(
             },
         ) as transport::BeforeSpawn
     });
-    let (prompt, resume_thread, fresh_prompt) = continued(
-        format!("{instructions}\n\nUSER REQUEST\n{}", request.prompt),
+    let powermove = native_server(env, warm.as_ref().map_or(token, |w| w.connection()));
+    let run = project_run(
+        &request,
+        &instructions,
+        powermove,
+        user_mcp,
         resume,
-    );
-    let run = codex::Run {
-        id: request.run.clone(),
-        cwd: request.workspace.to_string_lossy().into_owned(),
-        prompt,
-        model: request.model.clone(),
-        reasoning_effort: request.effort.clone(),
-        schema: Some(reply_schema()),
-        image_paths: request.images.clone(),
-        config: json!({"mcp_servers":Value::Object(servers),"tool_output_token_limit":MCP_OUTPUT_TOKENS}),
-        resume_thread,
-        fresh_prompt,
-        project: Some(codex::Project {
-            access: authority.access,
-            supervised: authority.approval == ApprovalMode::Supervised,
-        }),
         automated,
-    };
-    let mcp_config = powermove
+    );
+    let mcp_config = native_server(env, token)
         .as_object()
         .unwrap()
         .iter()
@@ -1187,7 +1316,7 @@ fn codex_project(
     let mut accepted = Vec::<transport::Direction>::new();
     let profile = env.profile.clone();
     let mut sign_in = crate::workspace::sign_in_mark(&profile, Provider::Chatgpt);
-    transport::spawn_project(spec, run, before_spawn, move |session, directions| {
+    transport::spawn_project(spec, run, before_spawn, warm, move |session, directions| {
         let mut spec = exec_spec.clone();
         let reply = RunFiles::new(&spec.cwd).map_err(|e| e.to_string())?;
         let schema = reply
