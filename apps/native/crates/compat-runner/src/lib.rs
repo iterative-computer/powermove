@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub mod adapter;
+pub mod cloud_transport;
 pub mod compile;
 pub mod discovery;
 pub mod ext_write;

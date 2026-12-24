@@ -152,6 +152,14 @@ mod system {
         pub fn cancel(&self) {
             self.0.cancel();
         }
+        /// Body bytes sent and received so far.
+        pub fn moved(&self) -> (u64, u64) {
+            let count = |n: i64| n.max(0) as u64;
+            (
+                count(self.0.countOfBytesSent()),
+                count(self.0.countOfBytesReceived()),
+            )
+        }
     }
 
     struct Delivery {
@@ -404,7 +412,7 @@ impl HostRequest for Http {
 /// Starts `request` and returns at once. The body stops at the caller's limit
 /// while it arrives; it is never buffered past it.
 pub fn fetch(request: FetchRequest, reach: Reach, _: Cancellation) -> Result<Box<dyn HostRequest>> {
-    begin(request, reach, None)
+    Ok(Box::new(begin(request, reach, None)))
 }
 /// What a streamed request delivers before it completes.
 #[derive(Debug)]
@@ -419,13 +427,13 @@ pub fn stream(
     reach: Reach,
     chunks: std::sync::mpsc::Sender<Streamed>,
 ) -> Result<Box<dyn HostRequest>> {
-    begin(request, reach, Some(chunks))
+    Ok(Box::new(begin(request, reach, Some(chunks))))
 }
 fn begin(
     request: FetchRequest,
     reach: Reach,
     chunks: Option<std::sync::mpsc::Sender<Streamed>>,
-) -> Result<Box<dyn HostRequest>> {
+) -> Http {
     let http = Http {
         result: Arc::default(),
         task: Arc::default(),
@@ -451,7 +459,7 @@ fn begin(
             Err(error) => *result.lock().unwrap() = Some(Err(error)),
         }
     });
-    Ok(Box::new(http))
+    http
 }
 
 /// Worker-only: the whole response, or the first failure.
@@ -486,11 +494,30 @@ fn request(url: &str, max_bytes: usize, seconds: u64, reach: Reach) -> Result<Fe
 }
 /// Worker-only: any method, headers and body, waited for until its deadline.
 pub fn send(request: FetchRequest, reach: Reach) -> Result<FetchResponse> {
+    send_watched(request, reach, &mut |_, _| true)
+}
+/// [`send`], telling `watch` the bytes sent and received so far while it
+/// waits; it stops ([`Error::Terminated`]) once `watch` says false.
+pub fn send_watched(
+    request: FetchRequest,
+    reach: Reach,
+    watch: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<FetchResponse> {
     let deadline = request.deadline;
-    let mut request = fetch(request, reach, Cancellation::default())?;
+    let mut request = begin(request, reach, None);
     loop {
         if let Some(result) = request.poll() {
             return result;
+        }
+        let (sent, received) = request
+            .task
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or((0, 0), system::Task::moved);
+        if !watch(sent, received) {
+            request.cancel();
+            return Err(Error::Terminated);
         }
         if std::time::Instant::now() >= deadline {
             request.cancel();
