@@ -192,7 +192,10 @@ fn an_upload_cut_short_goes_on_where_it_was_and_a_changed_file_is_noticed() {
     let stop = transfer.clone();
     let stopped = std::thread::scope(|scope| {
         let sending = scope.spawn(|| s.send(std::slice::from_ref(&file), &transfer));
-        std::thread::sleep(Duration::from_millis(100));
+        // Until the first part is there and the connection is gone.
+        while s.fake.held().cut_after != Some(0) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         stop.cancel();
         sending.join().unwrap()
     });
