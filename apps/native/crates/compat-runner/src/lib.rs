@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 pub mod adapter;
+#[cfg(test)]
+mod agent_publishing_tests;
 pub mod cloud_transport;
 pub mod compile;
 pub mod discovery;

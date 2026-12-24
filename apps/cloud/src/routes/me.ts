@@ -14,15 +14,16 @@ import { requireSession } from './session';
 import { enforce } from '../abuse';
 import { projectGoneEmail } from '../email';
 import { mail, named, tell } from '../people';
-import { releaseCards } from '../billing/cardholder';
-import { cancelSubscriptionsNow, forgetBilling } from '../billing/checkout';
+import { cardsOf, release } from '../billing/cardholder';
+import { endPlan, existingCustomer, forgetBilling, orUnavailable } from '../billing/checkout';
+import { outer } from '../db/list';
 import { ownWorkspace } from '../access';
 
 /** Refuses to close an account that is the only owner of a team: it is handed over or deleted first. */
 async function leavesNoTeam(tx: Db, userId: string) {
   const alone = await tx.select({ id: workspaces.id, name: workspaces.name }).from(workspaceMembers).innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
     .where(and(eq(workspaceMembers.userId, userId), eq(workspaceMembers.role, 'owner'), isNull(workspaces.personalOf), isNull(workspaces.deletedAt),
-      sql`not exists (select 1 from workspace_members other where other.workspace_id = ${workspaces.id} and other.role = 'owner' and other.user_id <> ${userId})`)).orderBy(workspaces.name);
+      sql`not exists (select 1 from workspace_members other where other.workspace_id = ${outer(workspaces.id)} and other.role = 'owner' and other.user_id <> ${userId})`)).orderBy(workspaces.name);
   if (alone.length) throw new ApiError({ error: 'sole_owner', workspaces: alone });
 }
 /** Tells the guests of the account's own workspace that its projects are going, and answers with who to mail. */
@@ -134,16 +135,11 @@ export const me = new Hono<Env>()
   )
   .delete('/', async (c) => {
     const s = requireSession(c);
-    await leavesNoTeam(c.var.data.db, s.userId);
-    // Its own workspace's plan ends with the account, and its card comes off any team's, whose plan stays: a Stripe
-    // failure refuses the delete (503 billing_unavailable).
-    const own = await ownWorkspace(c.var.data.db, s.userId);
-    await cancelSubscriptionsNow(c.var.data, c.env, own);
-    await releaseCards(c.var.data, c.env, s.userId);
     const guests = await c.var.data.tx(async (tx) => {
-      // Asked again with the teams held: another owner may have left meanwhile.
-      await tx.execute(sql`select 1 from workspaces where id in (select workspace_id from workspace_members where user_id = ${s.userId}) order by id for update`);
+      // With its workspaces held: no other owner leaves meanwhile, and nobody opens a Checkout.
+      await tx.execute(sql`select 1 from workspaces where id in (select workspace_id from workspace_members where user_id = ${s.userId}) order by id for no key update`);
       await leavesNoTeam(tx, s.userId);
+      const own = await ownWorkspace(tx, s.userId), customer = await existingCustomer(tx, own), cards = await cardsOf(tx, s.userId, own);
       const guests = await tellGuests(tx, s.userId);
       // The account's own workspace goes with it, and what it was billed; a team's stays the team's.
       await forgetBilling(tx, own);
@@ -163,6 +159,10 @@ export const me = new Hono<Env>()
         }
       }
       await tx.delete(user).where(eq(user.id, s.userId));
+      // Its own plan ends with it, and its card comes off any team's, whose plan stays. Last, when nothing else can refuse
+      // the delete: what Stripe can't do now keeps the account (503 billing_unavailable).
+      await endPlan(c.env, customer);
+      for (const card of cards) await orUnavailable(() => release(tx, c.env, card));
       return guests;
     });
     for (const { email, project } of guests) await mail(c, email, projectGoneEmail(project));
