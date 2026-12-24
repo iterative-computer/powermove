@@ -202,38 +202,35 @@ pub fn encode_index_buffer(indices: &[u32]) -> Vec<u8> {
     let mut codes = Vec::with_capacity(tri_count);
     let mut data = Vec::with_capacity(tri_count * 2);
 
-    let mut edge_fifo = [(u32::MAX, u32::MAX); 16];
+    let pair = |a: u32, b: u32| (a as u64) << 32 | b as u64;
+    let mut edge_fifo = [u64::MAX; 16];
     let mut edge_pos = 0usize;
     let mut vert_fifo = [u32::MAX; 16];
     let mut vert_pos = 0usize;
     let mut next = 0u32;
     let mut last = 0u32;
 
-    let push_edge = |fifo: &mut [(u32, u32); 16], pos: &mut usize, a: u32, b: u32| {
-        fifo[*pos] = (a, b);
+    let push_edge = |fifo: &mut [u64; 16], pos: &mut usize, a: u32, b: u32| {
+        fifo[*pos] = pair(a, b);
         *pos = (*pos + 1) & 15;
     };
     let push_vert = |fifo: &mut [u32; 16], pos: &mut usize, v: u32| {
         fifo[*pos] = v;
         *pos = (*pos + 1) & 15;
     };
-    let find_edge = |fifo: &[(u32, u32); 16], pos: usize, a: u32, b: u32| -> Option<usize> {
-        for i in 0..16 {
-            let idx = pos.wrapping_sub(1 + i) & 15;
-            if fifo[idx] == (a, b) {
-                return Some(i);
-            }
+    // How long ago the edge was seen, comparing all 16 at once.
+    let find_edge = |fifo: &[u64; 16], pos: usize, a: u32, b: u32| -> Option<usize> {
+        let key = pair(a, b);
+        if !fifo.iter().fold(false, |any, &e| any | (e == key)) {
+            return None;
         }
-        None
+        (0..16).find(|i| fifo[pos.wrapping_sub(1 + i) & 15] == key)
     };
     let find_vert = |fifo: &[u32; 16], pos: usize, v: u32| -> Option<usize> {
-        for i in 0..16 {
-            let idx = pos.wrapping_sub(1 + i) & 15;
-            if fifo[idx] == v {
-                return Some(i);
-            }
+        if !fifo.iter().fold(false, |any, &e| any | (e == v)) {
+            return None;
         }
-        None
+        (0..16).find(|i| fifo[pos.wrapping_sub(1 + i) & 15] == v)
     };
     let encode_idx_delta = |data: &mut Vec<u8>, v: u32, last: u32| {
         let d = v.wrapping_sub(last) as i32;

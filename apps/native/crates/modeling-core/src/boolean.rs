@@ -295,9 +295,15 @@ fn stitch(polys: Vec<Loop>, stitch_box: Option<Aabb>) -> Result<Mesh> {
     Ok(mesh)
 }
 
-/// Fast AABB-localized 3D CSG boolean.
-/// Triangles outside the overlap AABB bypass the BSP completely!
+/// Combine two solids with the local arrangement engine.
 pub fn combine(a: &Mesh, b: &Mesh, mode: BoolMode) -> Result<Mesh> {
+    crate::csg::combine(a.clone(), b, mode)
+}
+
+/// Combine two solids by partitioning space with the planes of both. Slow and
+/// it splits faces everywhere, but it is a second opinion when faces meet in a
+/// way the arrangement cannot settle.
+pub(crate) fn combine_bsp(a: &Mesh, b: &Mesh, mode: BoolMode) -> Result<Mesh> {
     let bb_a = a.bounds();
     let bb_b = b.bounds();
     let overlap_exists = bb_a.overlaps(bb_b, EPS * 4.0);
@@ -377,21 +383,90 @@ pub fn combine(a: &Mesh, b: &Mesh, mode: BoolMode) -> Result<Mesh> {
     Ok(res)
 }
 
-/// Supporting-plane segmented fillet on convex edges.
+/// Keep the part of a convex solid behind a plane, closing it there.
+fn slice(faces: Vec<Loop>, plane: &Plane, work: &mut usize) -> Result<(Vec<Loop>, bool)> {
+    if !faces.iter().flatten().any(|&p| plane.distance(p) > EPS) {
+        return Ok((faces, false));
+    }
+    let mut next = Vec::with_capacity(faces.len() + 1);
+    let mut rim = Vec::new();
+    for f in faces {
+        spend(work, f.len())?;
+        let (_, mut kept) = plane.split(&f);
+        kept.dedup_by(|a, b| a.dist(*b) < EPS);
+        if kept.len() >= 3 {
+            rim.extend(kept.iter().filter(|&&p| plane.distance(p).abs() < EPS));
+            next.push(kept);
+        }
+    }
+    let mut cut = false;
+    if rim.len() >= 3 {
+        let mut c = V3::ZERO;
+        for &pt in &rim {
+            c += pt;
+        }
+        c = c / (rim.len() as f64);
+        let x = plane.n.any_ortho();
+        let y = plane.n.cross(x);
+        let theta = |pt: V3| fatan2((pt - c).dot(y), (pt - c).dot(x));
+        crate::math::sort_by(&mut rim, |&a, &b| theta(a) < theta(b));
+        rim.dedup_by(|a, b| a.dist(*b) < EPS);
+        if rim.len() >= 3 {
+            next.push(rim);
+            cut = true;
+        }
+    }
+    Ok((next, cut))
+}
+
+/// The inside of a convex solid whose walls are `t` thick, or `None` when the
+/// solid is not convex. With `open`, the inside sticks out of the top.
+pub fn hollow(m: &Mesh, t: f64, open: bool) -> Result<Option<Mesh>> {
+    let bb = m.bounds();
+    let mut planes: Vec<Plane> = Vec::new();
+    for i in 0..m.face_count() {
+        let (n, p) = (m.face_normal(i), m.p[m.face(i)[0] as usize]);
+        if m.p.iter().any(|&q| n.dot(q - p) > 1e-7) {
+            return Ok(None);
+        }
+        if open && n.y > 1.0 - 1e-8 {
+            continue;
+        }
+        let plane = Plane { n, origin: p - n * t };
+        if !planes.iter().any(|q| q.n.dot(n) > 1.0 - 1e-12 && q.distance(plane.origin).abs() < 1e-9) {
+            planes.push(plane);
+        }
+    }
+    let mut start = crate::generate::sharp_box(bb.extent() + V3::ONE * (2.0 * t))?;
+    start.translate(bb.center());
+    let mut faces = mesh_polygons(&start)?;
+    let mut work = 8_000_000usize;
+    for p in &planes {
+        faces = slice(faces, p, &mut work)?.0;
+    }
+    if faces.len() < 4 {
+        return Err("shell thickness leaves no room inside");
+    }
+    stitch(faces, None).map(Some)
+}
+
+/// Round or chamfer the chosen edges. Convex bodies are cut by planes.
 pub fn bevel(m: &Mesh, edges: &str, width: f64, steps: usize) -> Result<Mesh> {
+    let matches = crate::bevel::selector(edges)
+        .ok_or("unknown edges (all sharp top bot rim vertical horizontal)")?;
     let fc = m.face_count();
     let mut ns = Vec::with_capacity(fc);
     for i in 0..fc {
         ns.push(m.face_normal(i));
     }
     if fc > 1024 {
-        return Err("bevel a convex part before combining or bending it");
+        return crate::bevel::bevel(m, matches, width, steps);
     }
     for i in 0..fc {
         let f0 = m.p[m.face(i)[0] as usize];
         let n = ns[i];
         if m.p.iter().any(|&p| n.dot(p - f0) > EPS) {
-            return Err("bevel a convex part before combining or bending it");
+            return crate::bevel::bevel(m, matches, width, steps);
         }
     }
     let mut faces: Vec<Loop> = (0..fc)
@@ -403,16 +478,7 @@ pub fn bevel(m: &Mesh, edges: &str, width: f64, steps: usize) -> Result<Mesh> {
         let (p, q) = (m.p[i as usize], m.p[j as usize]);
         let (u, v) = (ns[a as usize], ns[b as usize]);
         let cos = u.dot(v);
-        let vertical = (q - p).normalize().y.abs();
-        let matched = match edges {
-            "vertical" | "vert" => vertical > 0.999,
-            "horizontal" | "horiz" => vertical < 0.001,
-            "top_rim" | "top" => u.y.max(v.y) > 0.999,
-            "bottom_rim" | "bot" => u.y.min(v.y) < -0.999,
-            "sharp" | "outer_rim" => cos < 0.8,
-            "all" | "seam" => true,
-            _ => false,
-        };
+        let matched = matches(u, v, (q - p).normalize());
         if cos > 0.999999 || !matched {
             continue;
         }
@@ -425,37 +491,8 @@ pub fn bevel(m: &Mesh, edges: &str, width: f64, steps: usize) -> Result<Mesh> {
                 n,
                 origin: center + n * (width * fcos(arc / (2.0 * steps as f64))),
             };
-            let mut next = Vec::with_capacity(faces.len() + 1);
-            let mut rim = Vec::new();
-            for f in faces {
-                spend(&mut work, f.len())?;
-                let (_, mut kept) = plane.split(&f);
-                kept.dedup_by(|a, b| a.dist(*b) < EPS);
-                if kept.len() >= 3 {
-                    for &pt in &kept {
-                        if plane.distance(pt).abs() < EPS {
-                            rim.push(pt);
-                        }
-                    }
-                    next.push(kept);
-                }
-            }
-            if rim.len() >= 3 {
-                let mut c = V3::ZERO;
-                for &pt in &rim {
-                    c += pt;
-                }
-                c = c / (rim.len() as f64);
-                let x = n.any_ortho();
-                let y = n.cross(x);
-                let theta = |pt: V3| fatan2((pt - c).dot(y), (pt - c).dot(x));
-                crate::math::sort_by(&mut rim, |&a, &b| theta(a) < theta(b));
-                rim.dedup_by(|a, b| a.dist(*b) < EPS);
-                if rim.len() >= 3 {
-                    next.push(rim);
-                    cuts += 1;
-                }
-            }
+            let (next, cut) = slice(faces, &plane, &mut work)?;
+            cuts += cut as usize;
             faces = next;
         }
     }
@@ -463,6 +500,17 @@ pub fn bevel(m: &Mesh, edges: &str, width: f64, steps: usize) -> Result<Mesh> {
         return Err("no matching bevel edges");
     }
     let mut res = stitch(faces, None)?;
+    // A bevel may round a small side away, but not make the body smaller.
+    let (old, new) = (m.bounds(), res.bounds());
+    let gone = |n: V3| {
+        let k = n.abs().max_axis();
+        let slack = 0.05 * old.extent().get(k);
+        n.get(k).abs() > 1.0 - 1e-9
+            && if n.get(k) > 0.0 { new.max.get(k) < old.max.get(k) - slack } else { new.min.get(k) > old.min.get(k) + slack }
+    };
+    if ns.iter().any(|&n| gone(n)) {
+        return Err("bevel is wider than the body has room for");
+    }
     res.analytic_clean = true;
     Ok(res)
 }

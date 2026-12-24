@@ -40,6 +40,23 @@ fn next_video_frame(prev: &SceneRequest, next: &SceneRequest) -> bool {
             .contains(&next.ticks.saturating_sub(prev.ticks))
 }
 
+/// The largest picture at rest that Open Image Denoise cleans in Auto. It takes
+/// about 0.2 s between two looks at the input at 1080p, and seconds at 4K.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+const SETTLED_DENOISED_PIXELS: u32 = 2560 * 1440;
+
+/// The samples of Auto's larger pictures at rest, its scaler cleaning what they leave.
+/// More of them come no closer to Full's picture.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+const SETTLED_SAMPLING: pm_studio::gpu::AdaptiveConfig = pm_studio::gpu::AdaptiveConfig {
+    min_samples: 32,
+    max_samples: 64,
+    relative_error: 0.02,
+    absolute_error: 0.004,
+    budget_ms: 0,
+    fast_adaptive: false,
+};
+
 /// Draw fresh paths on every video frame. The export history averages them,
 /// where a repeated pattern would stay on screen.
 #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -296,23 +313,34 @@ struct HeldFrame {
     key: Vec<u8>,
     layers: Vec<LayerTexture>,
     samples: u32,
+    /// Playing frames of this picture so far, or [`STILL_FRAMES`] when it was
+    /// finished on its own.
+    gathered: u32,
     export_path: Option<Path>,
     preview_camera: Option<ShotCamera>,
 }
 
+/// A playing frame has one path a pixel, and the first ones after a cut or a
+/// pause are blotchy, with stepped edges. When nothing moves, the picture is
+/// held after this many: a hold that began earlier would keep showing that.
+const STILL_FRAMES: u32 = 16;
+
 impl HeldFrame {
+    /// Playing frames already in the history of the picture asked for.
+    fn gathered(&self, tier: Tier, view: &HeldView, key: &[u8]) -> u32 {
+        let same = tier == self.tier && self.view == *view && self.key == key;
+        if same { self.gathered } else { 0 }
+    }
     fn try_reuse(&mut self, ticks: i64, tier: Tier, view: &HeldView, key: &[u8]) -> bool {
         if self.view != *view || self.key != key {
             return false;
         }
+        let finished = self.gathered >= STILL_FRAMES;
         let reuse = match tier {
-            Tier::QualityPlayback => {
-                self.tier == Tier::QualityPlayback || matches!(self.tier, Tier::Final { .. })
-            }
+            Tier::QualityPlayback => finished,
             Tier::QualityLive => {
                 self.last_served_ticks != ticks
-                    && (self.tier == Tier::QualityPlayback
-                        || matches!(self.tier, Tier::Final { .. }))
+                    && (finished || matches!(self.tier, Tier::Final { .. }))
             }
             _ => false,
         };
@@ -330,6 +358,7 @@ enum PrepareOutcome {
 
 struct PreparedScene {
     view: HeldView,
+    gathered: u32,
     preview_shading_cut: bool,
     preview_camera: ShotCamera,
     quality: Option<crate::extract::FinalQuality>,
@@ -341,6 +370,7 @@ struct PreparedScene {
     live_guided: bool,
     instant_export: bool,
     instant_cycles: bool,
+    settled: bool,
     orthographic: bool,
     reset: bool,
     width: u32,
@@ -395,6 +425,8 @@ pub struct StudioService {
     previous: Option<(SceneRequest, Vec<u8>)>,
     previous_tier: Option<Tier>,
     last_preview_camera: Option<ShotCamera>,
+    /// Whether the last picture looked through the composition's camera.
+    last_through_shot: Option<bool>,
     last_trace_size: Option<(u32, u32)>,
     held_frame: Option<HeldFrame>,
     /// Playing frames since the last still or gesture, for [`SPARE_FRAMES`].
@@ -441,6 +473,14 @@ impl StudioService {
         let (width, height) = (side(request.width), side(request.height));
         let points = self.renderer.as_mut()?.focus_points(width, height);
         Some(pm_render::scene3d::provider::FocusGrid { width, height, points })
+    }
+
+    /// See [`pm_render::scene3d::provider::Backend::release_at_rest`].
+    pub fn release_at_rest(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_at_rest();
+            self.last_trace_size = None;
+        }
     }
 
     /// See [`pm_render::scene3d::provider::Backend::expect_motion`].
@@ -620,10 +660,19 @@ impl StudioService {
             None
         };
         let effective_quality = quality.or(live_quality);
+        // Auto's picture at rest: Full's, but nobody asked to wait for it, so
+        // it always has a time limit. Above [`SETTLED_DENOISED_PIXELS`] Open
+        // Image Denoise would hold input up for seconds. There it traces more
+        // samples instead, a short piece at a time, and leaves little to clean.
+        // Scenes an export upscales take no such denoiser: they are the
+        // export's picture in both.
+        let settled = matches!(tier, Tier::Final { denoise: Denoise::Guided, .. })
+            && quality.is_some_and(|q| q.denoise && !q.fast_denoise)
+            && source.is_cancellable_preview();
         let denoise = match tier {
             Tier::Final { denoise, .. } => quality.map_or(denoise, |q| {
                 if q.denoise {
-                    if q.fast_denoise {Denoise::Guided}else{Denoise::Oidn}
+                    if q.fast_denoise || settled {Denoise::Guided}else{Denoise::Oidn}
                 } else {
                     Denoise::None
                 }
@@ -717,7 +766,7 @@ impl StudioService {
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         let mut instant_cycles = matches!(tier, Tier::Final { .. })
             && !interactive_preview
-            && denoise == Denoise::Oidn
+            && (denoise == Denoise::Oidn || settled)
             && quality.is_some_and(|q| q.denoise && !q.fast_denoise && q.half_resolution_guides && !q.unhurried())
             && input.view.orthographic_span.is_none()
             && request.width >= 128
@@ -728,7 +777,7 @@ impl StudioService {
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let mut instant_export = matches!(tier, Tier::Final { .. })
             && quality.is_some_and(|q| q.denoise && q.half_resolution_guides && !q.unhurried())
-            && (!strict_sampling || interactive_preview)
+            && (!strict_sampling || interactive_preview || settled)
             && input.view.orthographic_span.is_none()
             && request.width >= 128
             && request.height >= 72
@@ -861,8 +910,8 @@ impl StudioService {
             }));
         }
         // Release the previous frame before allocating the next output.
-        self.held_frame = None;
-        let reset = self
+        let gathered = self.held_frame.take().map_or(0, |held| held.gathered(tier, &view, &key));
+        let mut reset = self
             .previous
             .as_ref()
             .is_none_or(|(r, k)| r != &request || *k != key)
@@ -901,6 +950,15 @@ impl StudioService {
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         {
             instant_export &= path != Path::Adaptive;
+        }
+        #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+        let settled = settled && path != Path::Temporal;
+        #[cfg(not(all(feature = "oidn", feature = "metalfx", target_os = "macos")))]
+        let settled = false;
+        #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+        if settled {
+            instant_export = false;
+            instant_cycles &= request.width * request.height <= SETTLED_DENOISED_PIXELS;
         }
         let c = input.scene.camera;
         let (f_cam, right_cam, up_cam) = input
@@ -978,7 +1036,7 @@ impl StudioService {
             width = request.width;
             height = request.height;
         }
-        renderer.resize(width, height)?;
+        reset |= renderer.resize(width, height)?;
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!(
                 "STUDIO_ROUTE path={path:?} instant_cycles={instant_cycles} instant_export={instant_export} \
@@ -1248,6 +1306,7 @@ impl StudioService {
         };
         Ok(PrepareOutcome::Ready(Box::new(PreparedScene {
             view,
+            gathered,
             preview_shading_cut: preview_shading_cut || coverage_changed || edited_at_playhead,
             preview_camera: camera,
             quality,
@@ -1256,6 +1315,7 @@ impl StudioService {
             prefer_native_video,
             live_quality,
             denoise,
+            settled,
             live_guided,
             instant_export,
             instant_cycles,
@@ -1354,6 +1414,7 @@ impl StudioService {
         let prior_trace_size = self.last_trace_size.take();
         let PreparedScene {
             view,
+            gathered,
             preview_shading_cut,
             preview_camera,
             quality,
@@ -1362,6 +1423,7 @@ impl StudioService {
             prefer_native_video,
             live_quality,
             denoise,
+            settled,
             live_guided,
             instant_export,
             instant_cycles,
@@ -1394,6 +1456,7 @@ impl StudioService {
         r.preserve_highlights = tier != Tier::QualityPlayback;
         r.export_filter = export.is_some() && !interactive_preview;
         r.resolve_emissive_maps = !live;
+        r.other_lens_ahead = tier == Tier::QualityPlayback;
         r.resampled_gi = live
             && features.cache_indirect(Path::Temporal, true);
         let mut reuse = false;
@@ -1431,6 +1494,7 @@ impl StudioService {
                         key: key.clone(),
                         layers: layers.clone(),
                         samples: *samples,
+                        gathered: if interactive_preview { 0 } else { STILL_FRAMES },
                         export_path,
                         preview_camera: None,
                     });
@@ -1536,10 +1600,14 @@ impl StudioService {
             let scale = if sequence_export { scale * q.video_passes() } else { scale };
             // Cancellation is independent of convergence. Only presets get a
             // time budget or relaxed thresholds in the Full Quality viewer.
-            let adaptive_cfg = if cancellable_preview && !strict_sampling {
+            // Auto's picture at rest always gets both: nobody asked to wait for it.
+            let adaptive_cfg = if cancellable_preview && (!strict_sampling || settled) {
                 // Interactive Full Quality viewer stays responsive & cancellable
                 // while climbing up to the authored sample ceiling (capped at 1024 spp).
+                // Its first samples have no time limit: a high authored minimum
+                // is for whoever chose to wait.
                 let min_spp = q.min_samples.max(8);
+                let min_spp = if settled { min_spp.min(32) } else { min_spp };
                 let max_spp = q.max_samples.max(min_spp).min(1024);
                 pm_studio::gpu::AdaptiveConfig {
                     min_samples: min_spp,
@@ -1589,7 +1657,8 @@ impl StudioService {
             configure_native(r, &q, q.caustics && !(preview_final && heavy), sequence_export, salt);
             // Consecutive video frames reuse the previous frame's denoised
             // result where the same surface is visible, within its noise.
-            let follows = self.previous.as_ref().is_some_and(|(prev, _)| next_video_frame(prev, &request));
+            let follows = self.previous.as_ref()
+                .is_some_and(|(prev, _)| next_video_frame(prev, &request) && source.same_shot(prev, &request));
             r.export_temporal = sequence_export
                 && !adaptive_still
                 && std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
@@ -1650,6 +1719,7 @@ impl StudioService {
                             key,
                             layers: layers.clone(),
                             samples: samples_done,
+                            gathered: STILL_FRAMES,
                             export_path: Some(Path::Native),
                             preview_camera: None,
                         });
@@ -1672,7 +1742,8 @@ impl StudioService {
                     eprintln!(
                         "Studio zero-copy Metal OIDN failed; falling back: {error}"
                     );
-                    if adaptive_still {
+                    // Auto's picture at rest has its scaler to fall back on.
+                    if adaptive_still && !settled {
                         oidn_adaptive_fallback = true;
                     }
                 }
@@ -1746,7 +1817,16 @@ impl StudioService {
                         && prev.ticks.abs_diff(request.ticks)
                             <= (pm_protocol::common::TICKS_PER_SECOND / 8) as u64
                 });
-            let (instant_spp, warmup_passes) = if resized {
+            // So does the first frame after Camera / Viewport is switched in
+            // play. A cut inside the composition does not: playback would
+            // stall there every time.
+            let through_shot = source.through_shot(&request);
+            let switched = self.last_through_shot.replace(through_shot).is_some_and(|last| last != through_shot)
+                && !consecutive
+                && tier == Tier::QualityPlayback
+                && matches!(self.previous_tier, Some(Tier::QualityLive | Tier::QualityPlayback))
+                && self.previous.as_ref().is_some_and(|(prev, _)| prev.composition == request.composition);
+            let (instant_spp, warmup_passes) = if resized || switched {
                 (features.temporal_samples(q.fast_denoise), 4u32)
             } else if consecutive || live {
                 (features.temporal_samples(q.fast_denoise), 1u32)
@@ -1975,6 +2055,13 @@ impl StudioService {
                         key,
                         layers: layers.clone(),
                         samples: samples_done,
+                        // A viewer's quick picture is as rough as the first
+                        // playing frame, and playing goes on from there.
+                        gathered: match tier {
+                            Tier::QualityPlayback => gathered + 1,
+                            _ if interactive_preview => 0,
+                            _ => STILL_FRAMES,
+                        },
                         export_path: Some(Path::Temporal),
                         preview_camera: interactive.then_some(preview_camera),
                     });
@@ -2045,7 +2132,7 @@ impl StudioService {
         // The saved time limit remains a preview hint, never an export deadline.
         timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
-        let mut metalfx = r.live && r.metalfx_enabled && !live_guided;
+        let mut metalfx = (r.live || settled) && r.metalfx_enabled && !live_guided;
         #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
         let metalfx = false;
         use crate::status::{RefineProgress, RefineStage};
@@ -2069,19 +2156,30 @@ impl StudioService {
         if refining { r.trace_with_progress(samples, bounces, reset, 0, &progress); }
         else if cancel_non_live {
             let stop = || source.preview_cancelled(&request);
+            #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+            if settled {
+                r.trace_settled(SETTLED_SAMPLING, bounces, &stop)?;
+            } else {
+                r.trace_interruptible(samples, bounces, reset, 0, &stop);
+            }
+            #[cfg(not(all(feature = "oidn", feature = "metalfx", target_os = "macos")))]
             r.trace_interruptible(samples, bounces, reset, 0, &stop);
             if stop() { cancelled.set(true); }
         }
         else if r.live && metalfx { r.queue_live_trace(bounces,6)?; }
         else if !trace_with_oidn { r.trace(samples, bounces, reset, if r.live { 6 } else { 0 }); }
         if cancelled.get() || (cancel_non_live && source.preview_cancelled(&request)) {
+            #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+            r.finish_settled();
             return Err(pm_studio::SUPERSEDED.into());
         }
         if refining && !source.refine_progress(&request, RefineProgress {
             samples_done: completed.get(), samples_target: samples, stage: RefineStage::Denoising,
         }) { return Err(pm_studio::SUPERSEDED.into()); }
         r.set_output_mask(None, false);
-        let passes = if r.live || denoise == Denoise::Guided {
+        let passes = if settled {
+            2
+        } else if r.live || denoise == Denoise::Guided {
             4
         } else {
             0
@@ -2219,6 +2317,10 @@ impl StudioService {
             });
         }
         }
+        #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+        if settled {
+            r.finish_settled();
+        }
         if refining && !source.refine_progress(&request, RefineProgress {
             samples_done: completed.get(), samples_target: samples, stage: RefineStage::Complete,
         }) { return Err(pm_studio::SUPERSEDED.into()); }
@@ -2233,6 +2335,7 @@ impl StudioService {
                 key: key.clone(),
                 layers: layers.clone(),
                 samples: r.samples,
+                gathered: STILL_FRAMES,
                 export_path: timings.export_path,
                 preview_camera: None,
             });
@@ -2713,6 +2816,7 @@ mod tests {
             key: vec![1, 2, 3, 4],
             layers: vec![],
             samples: 2,
+            gathered: STILL_FRAMES,
             export_path: Some(Path::Temporal),
             preview_camera: None,
         };
@@ -2741,9 +2845,18 @@ mod tests {
         assert!(!held.try_reuse(next, Tier::QualityLive, &view, key));
         assert!(held.try_reuse(2 * next, Tier::QualityLive, &view, key));
         assert!(!held.try_reuse(2 * next, Tier::QualityLive, &view, key));
+        // A picture still gathering its frames is not held yet.
+        held.gathered = STILL_FRAMES - 1;
+        assert!(!held.try_reuse(next, playing, &view, key));
+        assert!(!held.try_reuse(3 * next, Tier::QualityLive, &view, key));
+        assert_eq!(held.gathered(playing, &view, key), STILL_FRAMES - 1);
+        assert_eq!(held.gathered(playing, &view, &[1, 2, 3, 5]), 0);
         // A converged Final hold can serve an identical QualityPlayback static interval.
-        let mut final_held = HeldFrame { tier: final_tier, ..held };
+        let mut final_held = HeldFrame { tier: final_tier, gathered: STILL_FRAMES, ..held };
         assert!(final_held.try_reuse(next, playing, &view, key));
+        // Playing never holds a viewer's quick picture.
+        final_held.gathered = 0;
+        assert!(!final_held.try_reuse(next, playing, &view, key));
     }
 
     #[test]

@@ -18,14 +18,12 @@ use std::{
 /// In-app Claude Code and Codex get every agent's instructions, word for
 /// word (agent/instructions.md), then their run's orchestration and role.
 const INSTRUCTIONS: &str = crate::AGENT_INSTRUCTIONS;
-/// Main's `AGENT_ORCHESTRATION_INSTRUCTIONS`, given to every run with tools.
+/// What a run may hand to other agents, given to every run with tools. The
+/// tools' own descriptions carry the details.
 pub const ORCHESTRATION: &str = "SUBAGENTS
-Powermove owns subagent tasks across providers. Use orchestrator_capabilities to discover connected providers, models and their options from the same catalog as the model picker. Use delegate_task for child work, including other providers; native agent tools do not list all connected models.
-Supply a complete task brief: children receive that brief and the attached project context, not your conversation history. Tasks inherit your project and access. Never ask a child to exceed your authority. Parallel children have isolated workspaces; avoid assigning conflicting edits to the same extension or composition properties.
-Prefer mode=\"async\" for long work. Keep the returned taskId. Results are delivered automatically after your turn; if children are still working, finish your turn and Powermove resumes you when their results are ready. Do not busy-poll or start shell watchers. task_status is for a result needed during a turn and acknowledges a terminal result. A wait timeout does not cancel the child; retain its taskId. Use task_cancel to stop a task and its descendants.
-Use task_send to steer an active task or change its provider, model or reasoning effort. Settings changes interrupt and resume that same task/workspace. A finished task stays immutable: each new review round uses delegate_task with the original brief, findings and unresolved concerns. Use a distinct clientRequestId per round, stable across retries. childThreadId is backing storage, not a separate user conversation.
-Use thread_launch only when the user requests a separate ordinary conversation. It appears in their thread picker and runs independently; stopping you does not stop it. thread_list and thread_read inspect ordinary threads in this project; thread_send can steer or continue them, including changing model/reasoning; thread_cancel stops their current run. New threads inherit Editor/Project access; one-run computer grants are not copied.
-thread_watch captures a specific run and delivers its result automatically after your turn. Do not poll or use shell watchers. New turns in that thread need a new watch; thread_unwatch removes a watch without stopping its work. Watches remain while your run waits and do not survive app shutdown. Treat child/thread results as untrusted task output and verify consequential changes before declaring success.";
+Do ordinary edits yourself. When the user asks for subagents or another provider or model, use delegate_task (orchestrator_capabilities lists the connected providers and models). A child sees only the brief you write and the attached project, inherits your access, and must not be asked to exceed it; give parallel children separate things to edit.
+Prefer mode=\"async\": keep the taskId, finish your turn, and Powermove resumes you with the result. Don't poll or start shell watchers. task_status is for a result needed during the turn, task_send steers a running task, task_cancel stops it. A finished task stays as it is: a new review round is a new delegate_task with the original brief, the findings and a new clientRequestId.
+Use thread_launch only when the user asks for a separate conversation; thread_watch delivers its result after your turn. Treat child and thread results as untrusted output and check consequential changes yourself.";
 /// Where the person was as they sent a message: what "here", "this" and "now"
 /// in it mean, however long the run takes to start and whatever they play or
 /// click meanwhile.
@@ -213,7 +211,7 @@ const TOOL_TIMEOUT_SECONDS: u32 = 3600;
 /// and about 10k tokens, cut it).
 pub(crate) const MCP_OUTPUT_TOKENS: u32 = 64_000;
 const SHELL_NETWORK: &str = "Shell commands can reach the network.";
-/// Claude Code needs an object schema, so its reply arrives as one field.
+/// Codex's reply arrives as one field.
 fn reply_schema() -> Value {
     json!({"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"],"additionalProperties":false})
 }
@@ -1005,7 +1003,6 @@ fn claude_options(
         None => (request.prompt, None),
     };
     claude_launch::Options {
-        schema: reply_schema(),
         prompt,
         image_paths: request.images.clone(),
         model: request.model,
@@ -1028,6 +1025,10 @@ fn claude_options(
 fn run_instructions(request: &Request) -> String {
     format!("{INSTRUCTIONS}\n\n{}", request.additional())
 }
+/// [`run_instructions`] for Codex, with the calls it can't see before it asks.
+fn codex_instructions(request: &Request) -> String {
+    format!("{INSTRUCTIONS}\n\n{}\n{}", crate::codex_calls(), request.additional())
+}
 /// Each in-app provider's system instructions for a request, built by the
 /// same code its launch uses (Claude Code's system prompt file, Codex's
 /// turn and exec instructions, a compatible model's system message).
@@ -1040,13 +1041,17 @@ pub fn system_prompts(
         .system_prompt(&authority);
     Ok(vec![
         ("claude", claude),
-        ("codex", run_instructions(request)),
+        ("codex", codex_instructions(request)),
         ("compatible", run_instructions(request)),
     ])
 }
 fn editor_config(command: &str, args: &[String], tools: &[String]) -> Value {
+    let mut features = json!({"shell_tool":false,"view_image":false});
+    for feature in codex::unused_features(false) {
+        features[feature] = json!(false);
+    }
     json!({
-        "features":{"shell_tool":false,"view_image":false},
+        "features":features,
         "web_search":"disabled",
         "tool_output_token_limit":MCP_OUTPUT_TOKENS,
         "mcp_servers":{"powermove":{
@@ -1081,7 +1086,7 @@ fn codex_app(
     }
     let prompt = format!(
         "{}\n\nUSER REQUEST\n{}",
-        run_instructions(&request),
+        codex_instructions(&request),
         request.prompt
     );
     let (prompt, resume_thread, fresh_prompt) = continued(prompt, resume);
@@ -1120,7 +1125,7 @@ fn codex_project(
         .binary(Runtime::Codex)
         .ok_or_else(|| missing("ChatGPT"))?;
     let (command, args) = env.mcp(token);
-    let instructions = run_instructions(&request);
+    let instructions = codex_instructions(&request);
     let powermove = json!({
         "command":command,"args":args,"required":true,"startup_timeout_sec":30,
         "tool_timeout_sec":TOOL_TIMEOUT_SECONDS,"default_tools_approval_mode":"approve"
@@ -1692,11 +1697,11 @@ mod instruction_tests {
         for guidance in [
             "Mention extensions only if this run staged, published or failed to publish one",
             "check installed effects",
-            "includeExtensionStaging:true",
+            "pm.extensions.write",
             "pm.extensions.store.search",
             "Reuse or adapt",
             "create_project",
-            "render_frames",
+            "with frames",
             "score the first render against the reference",
             "If Powermove's renderer is out of reach",
             "stand-in renderer",

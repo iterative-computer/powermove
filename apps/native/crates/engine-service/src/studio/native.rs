@@ -1214,6 +1214,9 @@ impl SceneSource for DocumentSource {
     fn refine_progress(&self, request: &SceneRequest, progress: super::RefineProgress) -> bool {
         self.refine_observer.as_ref().is_none_or(|f| f(request,progress))
     }
+    fn through_shot(&self, request: &SceneRequest) -> bool {
+        matches!(self.camera_for(request), super::ViewCamera::Active | super::ViewCamera::Layer { .. })
+    }
     fn is_interactive_preview(&self) -> bool {
         self.viewer_frame.as_ref().and_then(|f| f()).is_some_and(|v| v.fast)
     }
@@ -1225,6 +1228,13 @@ impl SceneSource for DocumentSource {
     }
     fn is_video_sequence(&self) -> bool {
         self.video_sequence
+    }
+    fn same_shot(&self, one: &SceneRequest, other: &SceneRequest) -> bool {
+        match (self.resolve(one), self.resolve(other)) {
+            (Ok(one), Ok(other)) => one.camera_id == other.camera_id,
+            // What failed is reported where the scene is drawn.
+            _ => true,
+        }
     }
     fn layer_failures(
         &self,
@@ -2295,6 +2305,9 @@ mod immutable_mesh_cache_tests {
         let source = DocumentSource::new(doc.clone(), Default::default());
         let (before, after) = (sample(second - 1000), sample(second + 1000));
         assert_eq!(source.within_shot(&after).unwrap(), after);
+        let whole = |ticks| SceneRequest { still: None, ..sample(ticks) };
+        assert!(source.same_shot(&whole(second), &whole(second + 1000)));
+        assert!(!source.same_shot(&whole(second - 1000), &whole(second)));
         let at = source.within_shot(&before).unwrap();
         assert_eq!((at.ticks, at.still), (second, None));
     }

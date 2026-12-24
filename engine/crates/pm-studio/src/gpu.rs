@@ -2154,7 +2154,7 @@ fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
             r.trace_adaptive_variable(AdaptiveConfig {
                 min_samples: 4, max_samples: 4, relative_error: 0., absolute_error: 0.,
                 budget_ms: 60_000, fast_adaptive: false,
-            }, 1, 64, false, &|| false).unwrap();
+            }, 1, 64, false, None).unwrap();
         }));
         for (name, path) in paths {
             r.set_maps_layers(&[&[255u8; 4]], 1, 1);
@@ -2568,6 +2568,8 @@ pub struct Renderer {
     metalfx:Option<metalfx::MetalFX>,
     #[cfg(all(feature="metalfx",target_os="macos"))]
     parked_fx:Option<metalfx::MetalFX>,
+    #[cfg(all(feature="metalfx",feature="oidn",target_os="macos"))]
+    settling:Option<metalfx::Settling>,
     #[cfg(all(feature="oidn",target_os="macos"))]
     oidn_mtl: [Option<oidn_zero_copy::SharedMetalBuffer>; 3],
     #[cfg(all(feature="oidn",target_os="macos"))]
@@ -2583,7 +2585,14 @@ pub struct Renderer {
     /// Supersample what glows in plain sight: lamps, signs, lit windows. For
     /// delivery. At preview sizes it costs a third of a frame.
     pub resolve_emissive_maps: bool,
+    /// A playing viewer, which may switch between a view with a lens and one
+    /// without: have the pipelines of both.
+    pub other_lens_ahead: bool,
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
+    other_lens: metalfx::OtherLens,
     pub last_surface:Option<u64>,
+    /// See [`Renderer::release_at_rest`].
+    film_released: bool,
     pub resampled_lighting:bool,
     /// Spatiotemporal indirect-bounce reservoir reuse (ReSTIR GI) for eligible
     /// native interactive/motion paths. Refine/Final (`mode_opt == 0`) never use it.
@@ -2926,16 +2935,21 @@ impl Renderer {
             rt,
             #[cfg(all(feature="metalfx",target_os="macos"))] metalfx:None,
             #[cfg(all(feature="metalfx",target_os="macos"))] parked_fx:None,
+            #[cfg(all(feature="metalfx",feature="oidn",target_os="macos"))] settling:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_mtl:[accum_mtl,bgsum_mtl,gbuf_mtl],
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc_failed: false,
             #[cfg(all(feature="oidn",target_os="macos"))] last_zc_oidn_timings: None,
             last_surface:None,
+            film_released: false,
             metalfx_enabled:metalfx_ok&&cfg!(all(feature="metalfx",target_os="macos"))&&std::env::var_os("STUDIO_NO_METALFX").is_none(),
             synchronous_metalfx_init: false,
             query:None,
             resampling, resampled_lighting: std::env::var_os("STUDIO_NO_RIS").is_none(),
             resolve_emissive_maps: false,
+            other_lens_ahead: false,
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
+            other_lens: Default::default(),
             resampled_gi: std::env::var_os("STUDIO_NO_RESTIR_GI").is_none(),
             has_gi_surfaces: false,
             photons_emitted: 0.0,
@@ -2951,8 +2965,27 @@ impl Renderer {
     /// acceleration structures. Live's adaptive budget uses this between frames.
     pub fn resize(&mut self, width:u32, height:u32)->Result<bool,String> {
         crate::validation::target_bytes(width,height,u64::from(self.device.limits().max_storage_buffer_binding_size))?;
-        if (width,height)==(self.width,self.height) {return Ok(false);}
-        let pixels=u64::from(width)*u64::from(height);
+        if (width,height)==(self.width,self.height) && !self.film_released {return Ok(false);}
+        self.film_released=false;
+        self.replace_film(u64::from(width)*u64::from(height));
+        self.width=width;self.height=height;
+        self.set_pixel_filter(self.pixel_filter)?;
+        Ok(true)
+    }
+
+    /// Lets go of what only tracing needs: the film, the scaler's pictures
+    /// and the notes on lamps. The scene, the pipelines and the scaler stay,
+    /// so the next trace starts at once, but from its first sample.
+    pub fn release_at_rest(&mut self) {
+        if self.film_released { return; }
+        self.film_released=true;
+        self.replace_film(4);
+        self.release_glow_notes();
+        #[cfg(all(feature="metalfx",target_os="macos"))]
+        self.rest_scalers();
+    }
+
+    fn replace_film(&mut self, pixels:u64) {
         // Drop the bindings before replacing their buffers, so they cannot
         // keep a complete old target alive alongside the replacement.
         self.trace_group=None;
@@ -2986,13 +3019,11 @@ impl Renderer {
         self.readback=buffer("readback",64,wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST);
         *self.f32_readback.borrow_mut()=None;
         self.history=[buffer("history a",64,rw),buffer("history b",64,rw)];
-        self.width=width;self.height=height;self.samples=0;self.history_valid=false;self.history_index=0;
+        self.samples=0;self.history_valid=false;self.history_index=0;
         if let Some(r) = self.resampling.as_mut() {
             r.shrink(&self.device);
         }
         self.invalidate_resampling();
-        self.set_pixel_filter(self.pixel_filter)?;
-        Ok(true)
     }
 
     pub(super) fn ensure_full_ebuf(&mut self) {
@@ -5389,7 +5420,9 @@ impl Renderer {
     }
 
     #[cfg(all(feature = "oidn", target_os = "macos"))]
-    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32) {
+    /// `has_glow`: the traced film already holds the light of blurred lamps, as
+    /// adaptive tracing leaves it, so only the sharp part is taken from here.
+    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32, has_glow: bool) {
         if self.rt.is_none() { return; }
         {
             let rt = self.rt.as_mut().unwrap();
@@ -5415,7 +5448,7 @@ impl Renderer {
         let (w, h) = (self.width, self.height);
         let mut p = self.base;
         p.dims = [w, h, self.frame, samples];
-        p.counts = [self.light_count, 0, 1, 0];
+        p.counts = [self.light_count, 0, 1, u32::from(has_glow)];
         p.opts = [3, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let group = self.trace_group().clone();
@@ -5476,17 +5509,26 @@ impl Renderer {
         let (ris_module, ris_layout) = rt.resampled_src.as_ref().unwrap();
         // Use the same material specialization for reused and fresh lighting.
         // Otherwise every live bounce still runs the full general shader.
-        let (opaque_native, mask, caps2, mode_opt, flags) = key;
         if rt.resampled.contains_key(&key) {
             return;
         }
         if rt.resampled.len() >= 16 {
             rt.resampled.clear();
         }
-        let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipe = Self::compile_resampled(&self.device, ris_layout, ris_module, key);
+        rt.resampled.insert(key, pipe);
+    }
+
+    fn compile_resampled(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        (opaque_native, mask, caps2, mode_opt, flags): (bool, u32, u32, u32, u32),
+    ) -> wgpu::ComputePipeline {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("trace reservoirs"),
-            layout: Some(ris_layout),
-            module: ris_module,
+            layout: Some(layout),
+            module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &[
@@ -5499,8 +5541,7 @@ impl Renderer {
                 ..Default::default()
             },
             cache: None,
-        });
-        rt.resampled.insert(key, pipe);
+        })
     }
 
     fn ensure_aovs(&mut self, use_rt: bool) {
@@ -5744,6 +5785,10 @@ impl Renderer {
     /// Choose how to trace the current scene and compile what that needs.
     fn prepare_trace(&mut self, mode_opt: u32, photons: bool, bounces: u32, path_guiding: bool) -> TraceKernel {
         let use_rt = self.uses_hardware_rt();
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        if mode_opt == 2 {
+            self.take_other_lens();
+        }
         if mode_opt == 2 && use_rt {
             self.prepare_glow();
         } else if use_rt && self.samples_glow_inline(mode_opt) {
@@ -5812,6 +5857,10 @@ impl Renderer {
             }
         }
         kernel.glow_add = self.ensure_glow_add(mask.filter(|_| use_rt));
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        if mode_opt == 2 {
+            self.build_other_lens(&kernel, photons);
+        }
         kernel
     }
 
@@ -6146,7 +6195,7 @@ impl Renderer {
                     self.emitters.encode(&mut enc, &group, &self.accum);
                 }
                 if use_compact {
-                    self.encode_compact_step(&mut enc, &group, rebuild, kernel.mask, kernel.caps2, false);
+                    self.encode_compact_step(&mut enc, &group, rebuild, kernel.mask, kernel.caps2, false, None);
                 } else {
                     self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref(), None);
                 }
@@ -6223,14 +6272,16 @@ impl Renderer {
     /// close-up detail (knurling, metallic bevels, grilles, sharp shadows) climbs
     /// to `max_samples` at 100% SIMD occupancy within `trace_budget_ms`.
     #[cfg(all(feature = "oidn", target_os = "macos"))]
-    pub(super) fn trace_adaptive_variable(
+    pub fn trace_adaptive_variable(
         &mut self,
         config: AdaptiveConfig,
         bounces: u32,
         clamp: u32,
         instant_detail: bool,
-        cancelled: &dyn Fn() -> bool,
+        interrupt: Option<&dyn Fn() -> bool>,
     ) -> Result<(f64, u32, f64, u32), String> {
+        let cancelled = || interrupt.is_some_and(|stop| stop());
+        let mut parts = interrupt.map(|_| compact::Parts::new());
         let AdaptiveConfig {
             min_samples, max_samples, relative_error, absolute_error,
             budget_ms: trace_budget_ms, fast_adaptive,
@@ -6278,6 +6329,12 @@ impl Renderer {
         let caps2 = self.effective_scene_caps2(0);
         // Compile a single RT pipeline (`main_compact`) for BOTH base and
         // compacted adaptive passes, cutting cold Metal shader compile time in half.
+        while interrupt.is_some() && !self.compact_pipeline_comes(specialize_mask, caps2, opaque_native) {
+            if cancelled() {
+                return Err(crate::SUPERSEDED.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         self.ensure_compact_pipeline(specialize_mask, caps2, opaque_native);
         let glow_add = self.ensure_glow_add(specialize_mask.filter(|_| use_rt));
 
@@ -6328,7 +6385,7 @@ impl Renderer {
             p.counts = [self.light_count, bounces, 1, clamp];
             p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
             p.caustic = [self.bounds[3] / 160.0, 0., if self.precompute_caustics { 2.0 } else { 1.0 }, 0.];
-            if !self.emit_photons(p, photon_count, PHOTON_CHUNK, None, true, cancelled) {
+            if !self.emit_photons(p, photon_count, PHOTON_CHUNK, None, true, &cancelled) {
                 restore(self);
                 return Err(crate::SUPERSEDED.into());
             }
@@ -6384,14 +6441,13 @@ impl Renderer {
             let p = make_params(self, self.frame, n, u32::from(is_first));
             self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
             let group = self.trace_group().clone();
-            let mut enc = self.device.create_command_encoder(&Default::default());
             // First step populates the full-frame active list (counts.z == 1
             // bypasses convergence in compact.wgsl); second base step reuses it.
-            self.encode_compact_step(&mut enc, &group, is_first, specialize_mask, caps2, opaque_native);
-            if let Some(pipeline) = &glow_add {
-                self.encode_glow_add(&mut enc, pipeline, &group);
+            let kernel = (specialize_mask, caps2, opaque_native);
+            if !self.trace_list(&group, kernel, is_first, total_pixels as u32, n, glow_add.as_ref(), parts.as_mut(), &cancelled) {
+                restore(self);
+                return Err(crate::SUPERSEDED.into());
             }
-            self.queue.submit([enc.finish()]);
             if is_first {
                 self.classify_edges();
             }
@@ -6475,12 +6531,11 @@ impl Renderer {
             let p = make_params(self, self.frame, batch, 0);
             self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
             let group = self.trace_group().clone();
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            self.encode_compact_step(&mut enc, &group, false, specialize_mask, caps2, opaque_native);
-            if let Some(pipeline) = &glow_add {
-                self.encode_glow_add(&mut enc, pipeline, &group);
+            let kernel = (specialize_mask, caps2, opaque_native);
+            if !self.trace_list(&group, kernel, false, active, batch, glow_add.as_ref(), parts.as_mut(), &cancelled) {
+                restore(self);
+                return Err(crate::SUPERSEDED.into());
             }
-            self.queue.submit([enc.finish()]);
             self.wait();
             samples_done += batch;
             cumulative_pixel_samples += u64::from(active) * u64::from(batch);
@@ -6495,6 +6550,48 @@ impl Renderer {
         self.timings.sample_mean = Some(mean_spp);
         self.timings.trace_deferred = false;
         Ok((elapsed, samples_done, mean_spp, last_active))
+    }
+
+    /// Trace the active pixel list once and add the glow. With `parts` the list
+    /// is traced a part at a time, each waited for, and `false` means that
+    /// `cancelled` stopped it between two of them. The picture is the same.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    fn trace_list(
+        &mut self,
+        group: &wgpu::BindGroup,
+        (mask, caps2, opaque_native): (Option<u32>, u32, bool),
+        rebuild: bool,
+        active: u32,
+        samples: u32,
+        glow_add: Option<&wgpu::ComputePipeline>,
+        parts: Option<&mut compact::Parts>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        if let Some(parts) = parts {
+            let mut start = 0;
+            while start < active {
+                if cancelled() {
+                    return false;
+                }
+                let began = Instant::now();
+                let part = parts.next(start, active, samples);
+                self.encode_compact_step(&mut enc, group, rebuild && start == 0, mask, caps2, opaque_native, Some(part));
+                self.queue.submit([enc.finish()]);
+                self.wait();
+                parts.note(part, samples, began.elapsed().as_secs_f64() * 1000.0);
+                start += part.count;
+                enc = self.device.create_command_encoder(&Default::default());
+            }
+        } else {
+            self.encode_compact_step(&mut enc, group, rebuild, mask, caps2, opaque_native, None);
+        }
+        if let Some(pipeline) = glow_add {
+            self.encode_glow_add(&mut enc, pipeline, group);
+        }
+        self.queue.submit([enc.finish()]);
+        true
     }
 
     fn post_group(&self, slot: usize, src: usize, dst: usize) -> wgpu::BindGroup {

@@ -37,7 +37,7 @@ fn world_on() -> bool {
 fn world_row(i: u32) -> vec4f { return sdata[world_base() + i]; }
 fn film_data() -> bool { return arrayLength(&ebuf) >= 2u * P.dims.x * P.dims.y + 256u; }
 
-fn is_converged(idx: u32) -> bool {
+fn settled(idx: u32) -> bool {
   if (P.counts.z != 0u) { return false; }
   let w = P.dims.x;
   let h = P.dims.y;
@@ -129,8 +129,11 @@ fn is_converged(idx: u32) -> bool {
       if (detail) {
         // Tight convergence on edges, micro-bevels, knurling, and glossy metal
         // so close-up detail climbs from 16 -> 1024 spp at 100% SIMD occupancy.
-        relative = settings.z * 0.28;
-        abs_err = settings.w * 0.25;
+        // What glass reflects is no longer left to chance and shows its noise
+        // sooner, so it needs fewer paths to look the same.
+        let glass = select(1., 1.6, observations >= 128u);
+        relative = settings.z * 0.28 * glass;
+        abs_err = settings.w * 0.25 * glass;
       } else {
         // Smooth diffuse interiors (no geometry/normal/contrast edge and matte)
         // denoise cleanly via OIDN cleanAux=true right at min_samples (8 spp).
@@ -153,6 +156,37 @@ fn is_converged(idx: u32) -> bool {
     return quiet;
   }
   return false;
+}
+
+fn brightness(idx: u32) -> f32 {
+  return dot(accum[idx].xyz + ebuf[idx].xyz + bgsum[idx].xyz, vec3f(0.2126, 0.7152, 0.0722)) / max(accum[idx].w, 1.);
+}
+
+// Glass and polish see some things by rare chance. A pixel whose first paths
+// all missed one shows no noise, only a dot among its neighbours. An edge or a
+// line has like pixels beside it and does not count.
+fn stray(idx: u32) -> bool {
+  let own = brightness(idx);
+  let p = vec2i(vec2u(idx % P.dims.x, idx / P.dims.x));
+  var above = 0u;
+  var below = 0u;
+  for (var i = 0u; i < 9u; i++) {
+    if (i == 4u) { continue; }
+    let q = p + vec2i(vec2u(i % 3u, i / 3u)) - 1;
+    if (any(q < vec2i(0)) || any(q >= vec2i(P.dims.xy))) { return false; }
+    let other = brightness(u32(q.y) * P.dims.x + u32(q.x));
+    let gap = other - own;
+    if (abs(gap) > 0.1 * max(own, other) + 0.004) {
+      if (gap > 0.) { above++; } else { below++; }
+    }
+  }
+  return max(above, below) >= 6u;
+}
+
+fn is_converged(idx: u32) -> bool {
+  if (!settled(idx)) { return false; }
+  if (accum[idx].w >= 64. || !film_data()) { return true; }
+  return (u32(ebuf[P.dims.x * P.dims.y + idx].w) >> 1u) < 16u || !stray(idx);
 }
 
 // Classify active pixel into material-coherent bucket (0=bg, 1=matte, 2=specular/edge)

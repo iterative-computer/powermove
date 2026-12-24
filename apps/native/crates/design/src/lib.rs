@@ -953,7 +953,7 @@ macro_rules! patchable {
                 $(patchable!(@key $($seg).+) => {
                     patchable!(@set self, $($seg).+, $kind, value, name)
                 })*
-                _ => Err(PatchError(format!("unknown token {name}"))),
+                _ => Err(Self::unknown_token(name)),
             }
         }
     };

@@ -1371,12 +1371,10 @@ fn quality_playback_reuses_static_intervals_and_invalidates_on_motion_or_edits()
             let mut input = self.0.scene(request)?;
             input.instances[1].layer = input.instances[0].layer.clone();
             let frame = request.ticks / FRAME_30;
-            // Frames 0..=2 are a static hold; frames 3..=4 move smoothly;
-            // frames 5..=6 hold again.
+            // Still, two moving frames, and still again.
             let x = match frame {
-                0..=2 => 0.0,
-                3 => 0.05,
-                4 => 0.10,
+                0..=17 => 0.0,
+                18 => 0.05,
                 _ => 0.10,
             };
             input.scene.camera = Camera::lens(v3(x, 0., 5.), Vec3::ZERO, 35., 0.);
@@ -1399,33 +1397,47 @@ fn quality_playback_reuses_static_intervals_and_invalidates_on_motion_or_edits()
     }
     let p0 = pixels(&service, &f0);
 
-    // Static hold reuses exact rendered pixels with zero trace/metalfx dispatch.
-    for frame in [1, 2] {
+    // One path a pixel is a blotchy picture with stepped edges: the first
+    // frames clean it up before one is held.
+    let mut last = p0.clone();
+    for frame in 1..16 {
+        let still = service.render(&source, req(frame), Tier::QualityPlayback).unwrap();
+        assert!(still.timings.reused_history, "still frame {frame}");
+        assert!(still.timings.pipeline.trace_ms > 0., "frame {frame} was held too early");
+        last = pixels(&service, &still);
+    }
+    assert_ne!(last, p0);
+
+    // Then the hold reuses exact pixels with zero trace/metalfx dispatch.
+    for frame in [16, 17] {
         let held = service.render(&source, req(frame), Tier::QualityPlayback).unwrap();
         assert!(held.timings.reused_history, "static hold frame {frame}");
         assert_eq!(held.timings.pipeline.trace_ms, 0.0, "static hold must not trace");
-        assert_eq!(pixels(&service, &held), p0, "static hold must stay bit-exact");
+        assert_eq!(pixels(&service, &held), last, "static hold must stay bit-exact");
     }
 
     // Motion after hold invalidates hold and smoothly resumes temporal history.
-    let f3 = service.render(&source, req(3), Tier::QualityPlayback).unwrap();
-    assert!(f3.timings.reused_history, "smooth motion after hold resumes temporal history");
-    assert!(f3.timings.pipeline.trace_ms > 0.0, "moving frame must trace");
-    let p3 = pixels(&service, &f3);
-    assert_ne!(p3, p0, "moving frame must differ from hold");
+    let moving = service.render(&source, req(18), Tier::QualityPlayback).unwrap();
+    assert!(moving.timings.reused_history, "smooth motion after hold resumes temporal history");
+    assert!(moving.timings.pipeline.trace_ms > 0.0, "moving frame must trace");
+    assert_ne!(pixels(&service, &moving), last, "moving frame must differ from hold");
 
-    let f4 = service.render(&source, req(4), Tier::QualityPlayback).unwrap();
-    let p4 = pixels(&service, &f4);
-    let f5 = service.render(&source, req(5), Tier::QualityPlayback).unwrap();
-    assert!(f5.timings.reused_history, "second hold reuses frame 4");
-    assert_eq!(f5.timings.pipeline.trace_ms, 0.0);
-    assert_eq!(pixels(&service, &f5), p4);
+    // The frame that comes to rest is the first of the next picture.
+    for frame in 19..35 {
+        let still = service.render(&source, req(frame), Tier::QualityPlayback).unwrap();
+        assert!(still.timings.pipeline.trace_ms > 0., "frame {frame} was held too early");
+        last = pixels(&service, &still);
+    }
+    let held = service.render(&source, req(35), Tier::QualityPlayback).unwrap();
+    assert!(held.timings.reused_history, "second hold reuses frame 34");
+    assert_eq!(held.timings.pipeline.trace_ms, 0.0);
+    assert_eq!(pixels(&service, &held), last);
 
     // Material edit during hold invalidates immediately.
     source.0.changed.store(1, Ordering::SeqCst);
-    let edited = service.render(&source, req(6), Tier::QualityPlayback).unwrap();
+    let edited = service.render(&source, req(36), Tier::QualityPlayback).unwrap();
     assert!(edited.timings.pipeline.trace_ms > 0.0, "edit during hold must re-trace");
-    assert_ne!(pixels(&service, &edited), p4, "edit during hold must reflect new material");
+    assert_ne!(pixels(&service, &edited), last, "edit during hold must reflect new material");
 }
 
 /// Glass raises the authored minimum sample count for the trace. That must not
@@ -1461,6 +1473,11 @@ fn playback_holds_a_finished_still_of_a_glass_scene() {
     let mut service = StudioService::default();
     let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Guided };
     let paused = service.render(&source, request(), still).unwrap();
+    // Only a viewer at rest may trade the scene's own denoiser for a lighter one.
+    let export = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Oidn };
+    let mut other = StudioService::default();
+    let exported = other.render(&source, request(), export).unwrap();
+    assert!(pixels(&other, &exported) == pixels(&service, &paused), "a caller's default weakened an export");
     let next = SceneRequest { ticks: FRAME_30, ..request() };
     let playing = service.render(&source, next, Tier::QualityPlayback).unwrap();
     assert!(playing.timings.reused_history, "an unchanged scene must keep the finished still");
@@ -2584,9 +2601,8 @@ fn long_playback_gives_back_the_paused_pictures_scaler() {
         assert!(draw(1, still).0, "the playing scaler stays ready while paused");
         assert!(draw(2, Tier::QualityPlayback).0, "a short play keeps both scalers");
         for frame in 3..80 { draw(frame, Tier::QualityPlayback); }
-        // A scene that has not moved still shows the paused picture. The
-        // scaler its next movement needs is the spare, and stays.
-        assert_eq!(draw(80, Tier::QualityPlayback).0, !moving);
+        // Whether it moves or not: a still scene plays its own frames too.
+        assert!(!draw(80, Tier::QualityPlayback).0, "a long play keeps one scaler");
         assert!(draw(81, still).0, "pausing again parks the playing scaler");
     }
 }
@@ -2645,6 +2661,60 @@ fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
         .err()
         .expect("paused Full Quality viewer frame must cancel");
     assert_eq!(err, pm_studio::SUPERSEDED);
+}
+
+/// Auto's picture at rest asks for the guided cleanup. Up to 1440p it is Full's
+/// picture; larger ones must not hold input up in Open Image Denoise.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_viewer_at_rest_in_auto_gets_the_picture_of_full_within_a_time_limit() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    use pm_studio::strategy::Path;
+    struct Resting(Source, FinalQuality);
+    impl SceneSource for Resting {
+        fn is_cancellable_preview(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(req)?;
+            input.scene.camera.f_stop = 2.;
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(self.1))
+        }
+    }
+    let preset = FinalQuality {
+        sampling: Default::default(),
+        min_samples: 4,
+        max_samples: 16,
+        noise_threshold: 0.1,
+        max_bounces: 4,
+        caustics: false,
+        denoise: true,
+        fast_denoise: false,
+        half_resolution_guides: true,
+        custom: false,
+    };
+    let mut service = StudioService::for_image_comparison();
+    let mut revision = 0;
+    let mut draw = |quality: FinalQuality, denoise, width, height| {
+        revision += 1;
+        let source = Resting(Source::new(), quality);
+        let req = SceneRequest { revision, width, height, ..request() };
+        let tier = Tier::Final { samples: quality.max_samples, salt: 1, denoise };
+        let frame = service.render_bottom_up_combined(&source, req, tier, &["left", "right"]).unwrap();
+        (frame.timings.export_path, frame.samples, pixels(&service, &frame))
+    };
+    let full = draw(preset, Denoise::Oidn, 160, 90);
+    if full.0 != Some(Path::Native) { return; } // no hardware ray tracing
+    assert!(draw(preset, Denoise::Guided, 160, 90) == full);
+    let large = draw(preset, Denoise::Guided, 2720, 1530);
+    assert_ne!(large.0, Some(Path::Native));
+
+    // An authored sample count is no reason to keep the viewer drawing.
+    let custom = FinalQuality { min_samples: 1024, max_samples: 4096, noise_threshold: 0., custom: true, ..preset };
+    let began = std::time::Instant::now();
+    let (_, samples, _) = draw(custom, Denoise::Guided, 160, 90);
+    assert!((32..=1024).contains(&samples), "{samples} samples in {:?}", began.elapsed());
 }
 
 #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -2944,6 +3014,68 @@ fn a_stop_within_the_shutter_does_not_hold_its_blur() {
     assert!([16, 20].into_iter().all(|count| expose(1, count).is_some()));
 }
 
+/// The first frame after a cut is the one that an export from the cut starts
+/// with, and the last one before it has nothing of the shot to come.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn an_export_carries_nothing_across_a_cut() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    const CUT: i64 = 2 * FRAME_30;
+    struct Cuts(Source);
+    impl SceneSource for Cuts {
+        fn is_video_sequence(&self) -> bool { true }
+        fn same_shot(&self, one: &SceneRequest, other: &SceneRequest) -> bool {
+            (one.ticks < CUT) == (other.ticks < CUT)
+        }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(req)?;
+            input.instances[0].world.0[13] = req.ticks as f32 / (8 * FRAME_30) as f32;
+            if req.ticks >= CUT {
+                input.scene.camera.position.x += 0.4;
+            }
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let source = Cuts(Source::new());
+    let at = |ticks| SceneRequest { ticks, width: 320, height: 180, ..request() };
+    let tier = Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn };
+    let layers = ["left", "right"];
+    let sharp = |service: &mut StudioService, ticks| {
+        let picture = service.render_bottom_up_combined(&source, at(ticks), tier, &layers).unwrap();
+        pixels(service, &picture).remove(0)
+    };
+    let blurred = |service: &mut StudioService, ticks: [i64; 4]| {
+        let picture = service.render_exposure(&source, &ticks.map(at), tier, &layers, &mut |_| Ok(())).unwrap()?;
+        Some(pixels(service, &picture).remove(0))
+    };
+    let [mut through, mut from_cut] = [(); 2].map(|()| StudioService::for_image_comparison());
+    sharp(&mut through, CUT - FRAME_30);
+    assert!(sharp(&mut through, CUT) == sharp(&mut from_cut, CUT), "the old shot shows through");
+
+    let [mut through, mut from_cut] = [(); 2].map(|()| StudioService::for_image_comparison());
+    let part = FRAME_30 / 8;
+    let around = |ticks: i64| [-3, -1, 1, 3].map(|i| ticks + i * part);
+    // Devices without the native denoiser render the moments apart.
+    if blurred(&mut through, around(CUT - FRAME_30)).is_none() { return }
+    // The frame on the cut opens its shutter before it.
+    let within = [CUT, CUT, CUT + part, CUT + 3 * part];
+    assert!(blurred(&mut through, around(CUT)) == blurred(&mut from_cut, within), "the blur crosses the cut");
+    // A cut between two frames of the export belongs to the later one.
+    let [mut through, mut alone] = [(); 2].map(|()| StudioService::for_image_comparison());
+    let own = CUT - part / 2;
+    let within = [own - 3 * part, own - part, own, own];
+    assert!(blurred(&mut through, around(own)) == blurred(&mut alone, within), "the frame shows the shot to come");
+}
+
 /// A scaler made ahead for motion, or for a size that never comes, draws the
 /// same pictures as one made when its first frame needs it.
 #[cfg(all(feature = "metalfx", target_os = "macos"))]
@@ -2990,6 +3122,107 @@ fn a_scaler_made_ahead_draws_the_same_frames() {
             assert!(draw(size, Some(expected)).unwrap() == plain, "{size:?} {expected:?}");
         }
     }
+}
+
+/// What a scene lets go of at rest is not seen: motion, stills and refinement
+/// go on with the pictures they would have drawn anyway.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_scene_released_at_rest_draws_the_same_frames() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Viewer(Source);
+    impl SceneSource for Viewer {
+        fn is_interactive_preview(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> { self.0.scene(req) }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let source = Viewer(Source::new());
+    let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Oidn };
+    let draw = |size: (u32, u32), tiers: &[Tier], rest: bool| {
+        let mut service = StudioService::for_image_comparison();
+        let mut drawn = Vec::new();
+        for (frame, &tier) in tiers.iter().enumerate() {
+            let ticks = if matches!(tier, Tier::QualityRefine { .. }) { 0 } else { frame as i64 * FRAME_30 };
+            let at = SceneRequest { ticks, width: size.0, height: size.1, ..request() };
+            let picture = service.render(&source, at, tier).unwrap();
+            if !picture.hardware_rt { return None; }
+            if rest { service.release_at_rest(); }
+            drawn.push(pixels(&service, &picture));
+        }
+        Some(drawn)
+    };
+    let refine = |samples| Tier::QualityRefine { samples };
+    for size in [(3200, 1800), (1280, 720)] {
+        let tiers = [still, Tier::QualityPlayback, still, still];
+        let Some(plain) = draw(size, &tiers, false) else { return };
+        assert!(draw(size, &tiers, true).unwrap() == plain, "{size:?}");
+        let refined = draw(size, &[refine(8), refine(16)], true).unwrap();
+        assert!(refined[1] == draw(size, &[refine(16)], false).unwrap()[0], "{size:?} refined");
+    }
+}
+
+/// Camera / Viewport switched in play: the first frame of the other view looks
+/// like one of a shot that has played for a while, not like a flash of grain.
+/// A cut inside the composition is not held up for that.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_view_switched_in_play_shows_no_grain() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    /// From frame 10 on, another eye: a view of the viewer's own, or a cut.
+    struct Viewer { scene: Source, moves: bool, own: bool }
+    impl Viewer {
+        fn moved(&self, req: &SceneRequest) -> bool { self.moves && req.ticks >= 10 * FRAME_30 }
+    }
+    impl SceneSource for Viewer {
+        fn is_interactive_preview(&self) -> bool { true }
+        fn through_shot(&self, req: &SceneRequest) -> bool { !(self.own && self.moved(req)) }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.scene.scene(req)?;
+            input.scene.materials[0] = Material::glass(Vec3::splat(1.), 0.35);
+            let side = if self.moves && !self.moved(req) { -3. } else { 0. };
+            let x = side + req.ticks as f32 / FRAME_30 as f32 * 0.005;
+            input.scene.camera = Camera::lens(v3(x, 0., 5.), Vec3::ZERO, 35., 0.);
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let play = |moves, own| {
+        let source = Viewer { scene: Source::new(), moves, own };
+        let mut service = StudioService::for_image_comparison();
+        let mut drawn = Vec::new();
+        for frame in 0..20 {
+            let at = SceneRequest { ticks: frame * FRAME_30, width: 960, height: 540, ..request() };
+            let picture = service.render(&source, at, Tier::QualityPlayback).unwrap();
+            if !picture.hardware_rt || picture.timings.export_path.is_none() { return None; }
+            drawn.push(pixels(&service, &picture));
+        }
+        Some(drawn)
+    };
+    let Some(steady) = play(false, false) else { return };
+    let off = |drawn: &[Vec<Vec<u8>>], frame: usize| {
+        let pairs = drawn[frame].iter().flatten().zip(steady[frame].iter().flatten());
+        let (sum, n) = pairs.fold((0., 0.), |(sum, n), (a, b)| (sum + (f64::from(*a) - f64::from(*b)).powi(2), n + 1.));
+        f64::sqrt(sum / n)
+    };
+    let (view, cut) = (play(true, true).unwrap(), play(true, false).unwrap());
+    let (view, settled, cut) = (off(&view, 10), off(&view, 19), off(&cut, 10));
+    eprintln!("view {view:.3} settled {settled:.3} cut {cut:.3}");
+    assert!(view < 1.6 * settled, "{view} against {settled}");
+    assert!(view < 0.8 * cut, "{view} against {cut} after a cut");
 }
 
 /// Auto may change the size of a playing scene. The first frame at the other

@@ -361,6 +361,16 @@ fn glow_light(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> GlowDraw {
   }
   return best;
 }
+// Match BSDF ray visibility: an analytical lamp placed in front of an emissive
+// mesh stops BSDF rays in `path_core`, so it must also occlude NEE of the mesh
+// to keep MIS invariant to sampling density.
+fn glow_behind_lamp(p: vec3f, dir: vec3f, dist: f32) -> bool {
+  let saved = shading.prev_light_group;
+  shading.prev_light_group = shading.light_group;
+  let lamps = light_hits(p, dir, dist);
+  shading.prev_light_group = saved;
+  return min(lamps.panel.t, lamps.bulb.t) < dist;
+}
 // Light of a lamp or a glowing mesh, whichever promises more, with the
 // probability that keeps the sum of both right. One shadow ray serves both.
 fn glow_direct(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
@@ -387,6 +397,7 @@ fn glow_direct(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
   // Light far below one display step survives as a few brighter samples.
   let keep = clamp(dot(value, lum) * P.env_zenith.w * 15., .03, 1.);
   if (tile_rnd(71u) >= keep) { value = vec3f(0.); }
+  if (!lamp && any(value > vec3f(0.)) && glow_behind_lamp(p, dir, mesh.toward.w)) { value = vec3f(0.); }
   if (any(value > vec3f(0.)) && shadows_on() && (u32(m.policy.y) & 2u) != 0u) {
     value *= transmittance(p, dir, end);
   }
@@ -780,14 +791,7 @@ fn glow_inline_from(r: GlowReceiver, m: Material, w: Lobes) -> vec3f {
   if (spec2_on(32u) && (primary_lighting || glass_exit_nee)) { at = glow_choose(r, m, w, qmc_rnd2(0x47109a3bu)); }
   else { at = glow_single(r, m, w); }
   if (all(at.light <= vec3f(0.))) { return vec3f(0.); }
-  // Match BSDF ray visibility: an analytical lamp placed in front of an emissive
-  // mesh stops BSDF rays in `path_core`, so it must also occlude inline NEE to
-  // keep MIS invariant to sampling density.
-  let saved_plg = shading.prev_light_group;
-  shading.prev_light_group = shading.light_group;
-  let lh = light_hits(p, at.dir, at.dist);
-  shading.prev_light_group = saved_plg;
-  if (min(lh.panel.t, lh.bulb.t) < at.dist) { return vec3f(0.); }
+  if (glow_behind_lamp(p, at.dir, at.dist)) { return vec3f(0.); }
   if (shadows_on() && (u32(m.policy.y) & 2u) != 0u) {
     let end = at.dist + 2. * ray_epsilon() - 4. * coverage_minimum(p, at.dist);
     if (end > ray_epsilon()) {

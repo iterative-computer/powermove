@@ -646,6 +646,12 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
             runtime.connection.bind_agent_run(token);
         }
     }
+    fn instructions(&self) -> Option<String> {
+        pm_mcp::transport::client_instructions(
+            self.agent_run.is_some(),
+            self.client.as_ref().map(|(name, _)| name.as_str()),
+        )
+    }
 
     fn list(&mut self) -> Result<Value> {
         let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());

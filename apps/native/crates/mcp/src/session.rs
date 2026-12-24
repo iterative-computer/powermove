@@ -243,6 +243,11 @@ pub struct McpSession {
     /// The client's own name and version (`initialize`'s `clientInfo`):
     /// what a client Powermove didn't launch is handed (`pm.watch`).
     pub(crate) client: Option<(String, String)>,
+    /// The session began by itself on an outside client's first tool call
+    /// (no start_session): each edit is kept as it lands, one Undo step a
+    /// script, and a disconnect keeps them. A session the client started
+    /// itself still rolls back what it left unfinished.
+    pub(crate) implicit: bool,
     /// Where the running call's progress lines go (`pm.progress`): the
     /// transport sets it around a call whose client asked for progress.
     pub(crate) progress_sink: Option<Box<dyn FnMut(Value) + Send>>,
@@ -408,6 +413,7 @@ impl McpSession {
             heard_held: 0.,
             heard_in: None,
             client: None,
+            implicit: false,
             progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
@@ -1145,6 +1151,10 @@ impl McpSession {
             }
             return self.finish(args["commit"] == true);
         }
+        // A session that began by itself is not in the way of another project.
+        if self.implicit && ["create_project", "open_project"].contains(&name) {
+            self.finish(true)?;
+        }
         let shared = self.host.clone();
         let mut host = Automation::fenced(
             &shared,
@@ -1185,7 +1195,7 @@ impl McpSession {
             }
             return Ok(result);
         }
-        if self.active.is_none() && self.agent_token.is_some() {
+        if self.active.is_none() && self.starts_itself() {
             drop(host);
             self.auto_start_agent_session()?;
             host = Automation::fenced(
@@ -2619,7 +2629,7 @@ impl McpSession {
     /// Renderer/document replacement ends the run, not the external connection.
     /// Never restore an old snapshot into a replacement document. Preserve staged
     /// files even when archival fails; cleanup cannot replace the primary loss.
-    fn retire_replaced_document(&mut self) -> Result<()> {
+    pub(crate) fn retire_replaced_document(&mut self) -> Result<()> {
         let replaced = if let Some(session) = self.active.as_ref() {
             if let Some(id) = session.project.as_deref() {
                 let host = self
@@ -2642,11 +2652,32 @@ impl McpSession {
                     "MCP replaced-document workspace retained after archive failure: {error}"
                 );
             }
+            // What was asked for was meant for that document, not for
+            // whichever is open now: the next call begins there knowingly.
+            if std::mem::take(&mut self.implicit) {
+                return Err(Error::conflict(
+                    "The project this connection was working in was closed or reopened, so nothing ran. Call again to work in the project that is open now, reading it first.",
+                ));
+            }
         }
         Ok(())
     }
+    /// What `initialize` tells this client's model.
+    pub fn client_instructions(&self) -> Option<String> {
+        crate::transport::client_instructions(
+            self.agent_token.is_some(),
+            self.client.as_ref().map(|(name, _)| name.as_str()),
+        )
+    }
+    /// Whether a tool call may begin the session: a run Powermove launched,
+    /// or an outside client that said who it is when it connected. A model
+    /// spent a request on start_session, one on finish_session, and often one
+    /// more finding out that it had to.
+    pub(crate) fn starts_itself(&self) -> bool {
+        self.agent_token.is_some() || self.client.is_some()
+    }
     pub(crate) fn auto_start_agent_session(&mut self) -> Result<()> {
-        if self.active.is_some() || self.agent_token.is_none() || self.closed {
+        if self.active.is_some() || !self.starts_itself() || self.closed {
             return Ok(());
         }
         let context = {
@@ -2670,6 +2701,7 @@ impl McpSession {
             "context": context,
             "includeExtensionStaging": true,
         }))?;
+        self.implicit = self.agent_token.is_none();
         Ok(())
     }
 
@@ -2718,7 +2750,6 @@ impl McpSession {
             let input = crate::memory::agent_snapshot_model(&host.read_document_model(id)?);
             result["project"] = json_value(&input);
         }
-        result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
         if session.access == "editor" {
             result["situation"] = json!(
                 "Planning only: read with run_script and look with render_frames; edits are refused in this session."
@@ -2748,7 +2779,12 @@ impl McpSession {
             if self.agent_token.is_some() {
                 return self.reuse_active_session(args);
             }
-            return Err(Error::invalid("Finish the current MCP session first."));
+            if !self.implicit {
+                return Err(Error::invalid("Finish the current MCP session first."));
+            }
+            // The one that began by itself gives way, its edits kept.
+            crate::validation::session("start_session", args)?;
+            self.finish(true)?;
         }
         crate::validation::session("start_session", args)?;
         let mut host = self
@@ -2834,9 +2870,12 @@ impl McpSession {
             result["project"] = json_value(&input);
         }
         // Every agent's instructions, word for word (pm-agents
-        // agent/instructions.md); what is particular to this session is
-        // its situation.
-        result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
+        // agent/instructions.md), for a client that may not show its model
+        // the ones `initialize` gave it. A run Powermove launched has them in
+        // its prompt. What is particular to this session is its situation.
+        if self.agent_token.is_none() {
+            result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
+        }
         if access == "editor" {
             result["situation"] = json!(
                 "Planning only: read with run_script and look with render_frames; edits are refused in this session."
@@ -2979,6 +3018,7 @@ impl McpSession {
             host.keep_script_overflow(state_key(id, active.owner.as_deref()), self.script_overflow.take());
         }
         self.script_overflow = None;
+        let implicit = std::mem::take(&mut self.implicit);
         let Some(mut session) = self.active.take() else {
             return Ok(json!({"changed":false}));
         };
@@ -3001,6 +3041,10 @@ impl McpSession {
                 let Some(tx) = session.transaction.as_ref() else {
                     return Ok(json!({"changed":session.committed}));
                 };
+                // Its scripts are each an Undo step already: they stay so.
+                if commit && implicit {
+                    return Ok(json!({"changed": session.committed || tx.changed}));
+                }
                 if commit {
                     let history = checkpoint(&mut session, &mut host, &id, agent)?;
                     return Ok(
@@ -3185,7 +3229,11 @@ impl McpSession {
         self.cancel_hold();
         // In-app Stop preserves every acknowledged edit. Explicit rollback
         // and external MCP disconnect retain their existing contract.
-        let result = self.finish(self.agent_token.is_some()).map(|_| ());
+        // An outside client that never opened a session asked for nothing to
+        // be undone when it leaves.
+        let result = self
+            .finish(self.agent_token.is_some() || self.implicit)
+            .map(|_| ());
         self.closed = true;
         result
     }

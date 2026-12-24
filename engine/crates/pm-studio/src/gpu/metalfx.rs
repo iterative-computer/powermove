@@ -3,6 +3,10 @@
 //! texture work stays ordered on that queue; CPU readback still waits.
 use super::{Renderer, rt_source, storage, uniform};
 use std::{ffi::c_void, time::Instant};
+
+mod other_lens;
+pub(super) use other_lens::OtherLens;
+
 unsafe extern "C" {
     fn studio_metalfx_create(
         device: *mut c_void,
@@ -100,6 +104,30 @@ const INPUT_FORMATS: [wgpu::TextureFormat; 12] = [
     wgpu::TextureFormat::Rgba16Float, // 11: firefly-clamped color (native export only)
 ];
 
+/// See shaders/metalfx-lens.wgsl.
+struct LensPass {
+    /// `lens_tiles`, `lens_spread`, `lens_parts`, `lens_gather`, in this order.
+    pipelines: [wgpu::ComputePipeline; 4],
+    layouts: [wgpu::BindGroupLayout; 2],
+    params: wgpu::Buffer,
+    /// What the guide pass wrote, and the groups that read it.
+    frame: Option<LensFrame>,
+}
+struct LensFrame {
+    /// The guide pass writes here instead of the scaler's inputs.
+    guides: wgpu::BindGroup,
+    traced: wgpu::BindGroup,
+    outputs: wgpu::BindGroup,
+    traced_from: [wgpu::Buffer; 2],
+}
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LensParams {
+    dims: [u32; 4],
+    camera: [f32; 4],
+    exposure: [f32; 4],
+}
+
 /// A scaler no renderer has yet.
 struct Loose(*mut c_void);
 // SAFETY: as for `MetalFX`: it may move between threads, and one uses it.
@@ -116,6 +144,14 @@ struct Ahead {
     input: (u32, u32),
     output: (u32, u32),
     job: std::thread::JoinHandle<Result<Loose, String>>,
+}
+/// The viewer's scalers while a still of another size is drawn: the sizes of
+/// the last one, the one that comes next, and the parked one.
+#[cfg(feature = "oidn")]
+pub(super) struct Settling {
+    before: ((u32, u32), (u32, u32)),
+    next: Option<Ahead>,
+    spare: Option<MetalFX>,
 }
 /// Lets go of a scaler no frame is encoded with any more.
 fn retire(context: Loose) {
@@ -137,6 +173,7 @@ pub(super) struct MetalFX {
     guide_pl: wgpu::PipelineLayout,
     guides_specialized: std::collections::HashMap<(u32, u32), (wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>,
     guide_group: Option<wgpu::BindGroup>,
+    lens: Option<LensPass>,
     distance_pipeline: wgpu::ComputePipeline,
     distance_group: Option<wgpu::BindGroup>,
     stabilize_pipeline: wgpu::ComputePipeline,
@@ -813,6 +850,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             guides_specialized: std::collections::HashMap::new(),
             ahead: None,
             guide_group: None,
+            lens: None,
             distance_pipeline,
             distance_group: None,
             stabilize_pipeline,
@@ -855,6 +893,11 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             fx.ensure_guide_pipeline_key(device, cap_mask, mode_opt);
         }
         Ok(fx)
+    }
+    fn release_lens(&mut self) {
+        if let Some(lens) = &mut self.lens {
+            lens.frame = None;
+        }
     }
     fn invalidate_pack_groups(&mut self) {
         self.pack_groups = std::array::from_fn(|_| None);
@@ -910,14 +953,25 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
         if self.guides_specialized.len() >= 16 {
             self.guides_specialized.clear();
         }
+        self.guides_specialized.insert(key, Self::compile_guides(device, &self.guide_pl, &self.guide_module, cap_mask, mode_opt));
+        key
+    }
+    /// `fx_guides`, and `fx_resolve` where the mask asks for it.
+    fn compile_guides(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        cap_mask: u32,
+        mode_opt: u32,
+    ) -> (wgpu::ComputePipeline, Option<wgpu::ComputePipeline>) {
         let constants = [
             ("cap_mask", f64::from(cap_mask)),
             ("trace_mode", f64::from(mode_opt)),
         ];
         let make = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("MetalFX guides specialized"),
-            layout: Some(&self.guide_pl),
-            module: &self.guide_module,
+            layout: Some(layout),
+            module,
             entry_point: Some(entry),
             compilation_options: if cap_mask == u32::MAX && mode_opt == 255 {
                 Default::default()
@@ -931,15 +985,62 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             cache: None,
         });
         let resolve = cap_mask != u32::MAX && cap_mask & super::SPEC_MAPPED_EMISSION != 0;
-        self.guides_specialized.insert(key, (make("fx_guides"), resolve.then(|| make("fx_resolve"))));
-        key
+        (make("fx_guides"), resolve.then(|| make("fx_resolve")))
     }
     fn ensure_guide_group(&mut self, device: &wgpu::Device) {
-        if self.guide_group.is_some() {
-            return;
+        if self.guide_group.is_none() {
+            self.guide_group = Some(self.make_guide_group(device, &self.inputs));
         }
-        let views: Vec<_> = self
-            .inputs
+    }
+    fn ensure_lens(&mut self, device: &wgpu::Device, traced_from: [&wgpu::Buffer; 2]) {
+        let lens = self.lens.take().unwrap_or_else(|| LensPass::new(device));
+        let frame = lens.frame.filter(|f| [0, 1].iter().all(|&i| f.traced_from[i] == *traced_from[i]));
+        let frame = frame.unwrap_or_else(|| {
+            let (w, h) = self.input_size;
+            let raw: Vec<_> = INPUT_FORMATS[..8].iter()
+                .map(|&format| surface(device, "MetalFX lens", format, (w, h), wgpu::TextureUsages::empty()))
+                .collect();
+            let tiles = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MetalFX lens tiles"),
+                size: 2 * 16 * u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8)),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let seen = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MetalFX lens light"),
+                size: 8 * u64::from(w) * u64::from(h),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let parts = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MetalFX lens parts"),
+                size: 2 * 48 * u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2)),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let views = |textures: &[wgpu::Texture]| -> Vec<_> {
+                textures.iter().take(8).map(|t| t.create_view(&Default::default())).collect()
+            };
+            let (read, write) = (views(&raw), views(&self.inputs));
+            let bind = |views: &[wgpu::TextureView], buffers: &[&wgpu::Buffer], layout| {
+                let mut entries: Vec<_> = (0u32..).zip(views)
+                    .map(|(binding, v)| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) })
+                    .collect();
+                entries.extend((8u32..).zip(buffers)
+                    .map(|(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }));
+                device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("MetalFX lens"), layout, entries: &entries })
+            };
+            LensFrame {
+                guides: self.make_guide_group(device, &raw),
+                traced: bind(&read, &[&lens.params, traced_from[0], traced_from[1], &tiles, &seen, &parts], &lens.layouts[0]),
+                outputs: bind(&write, &[], &lens.layouts[1]),
+                traced_from: traced_from.map(Clone::clone),
+            }
+        });
+        self.lens = Some(LensPass { frame: Some(frame), ..lens });
+    }
+    fn make_guide_group(&self, device: &wgpu::Device, textures: &[wgpu::Texture]) -> wgpu::BindGroup {
+        let views: Vec<_> = textures
             .iter()
             .take(8)
             .map(|t| t.create_view(&Default::default()))
@@ -960,16 +1061,37 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             binding: 9,
             resource: self.motion_deltas.as_entire_binding(),
         });
-        self.guide_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MetalFX guides"),
             layout: &self.guide_layout,
             entries: &entries,
-        }));
+        })
     }
-    pub(super) fn park(&mut self, device: &wgpu::Device) {
-        self.valid = false;
+    fn park(&mut self, device: &wgpu::Device) {
         self.ahead = None;
+        self.release_pictures(device);
+    }
+    /// The picture at rest needs no scaler, or no longer: the one for the next
+    /// size is on its way, and this one's memory goes.
+    fn give_way(&mut self) {
+        if self.ahead.is_some() && !self.context.is_null() {
+            let previous = Loose(std::mem::replace(&mut self.context, std::ptr::null_mut()));
+            self.valid = false;
+            self.input_size = (0, 0);
+            std::thread::spawn(move || retire(previous));
+        }
+    }
+    /// A denoised still is drawn without the scaler: lets go of its pictures,
+    /// but not of the scaler for the movement after it.
+    pub(super) fn sit_out(&mut self, device: &wgpu::Device) {
+        self.give_way();
+        self.release_pictures(device);
+    }
+    /// The scaler and the pipelines stay, and the one for the next size.
+    fn release_pictures(&mut self, device: &wgpu::Device) {
+        self.valid = false;
         self.guide_group = None;
+        self.release_lens();
         self.distance_group = None;
         self.stable = [None, None];
         self.stabilize_groups = [None, None];
@@ -1020,6 +1142,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                 .map(|&format| surface(device, "MetalFX", format, self.input_size, wgpu::TextureUsages::empty()))
                 .collect();
             self.guide_group = None;
+            self.release_lens();
             self.invalidate_pack_groups();
             self.distance_group = None;
         }
@@ -1093,6 +1216,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
         let output_changed = self.output_size != (ow, oh);
         self.valid = false;
         self.guide_group = None;
+        self.release_lens();
         self.distance_group = None;
         self.stabilize_groups = [None, None];
         self.stable_valid = false;
@@ -1162,6 +1286,53 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
         self.resize_io(device, iw, ih, ow, oh)
     }
 }
+impl LensPass {
+    fn new(device: &wgpu::Device) -> Self {
+        let texture = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None,
+        };
+        let mut traced: Vec<_> = (0..8).map(|i| texture(i, wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        })).collect();
+        traced.extend([uniform(8), storage(9, true), storage(10, true), storage(11, false), storage(12, false), storage(13, false)]);
+        let outputs: Vec<_> = (0u32..).zip(&INPUT_FORMATS[..8]).map(|(i, &format)| texture(i, wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        })).collect();
+        let layouts = [traced, outputs].map(|entries| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("MetalFX lens"), entries: &entries })
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("MetalFX lens"),
+            bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("MetalFX lens"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/metalfx-lens.wgsl").into()),
+        });
+        let pipelines = ["lens_tiles", "lens_spread", "lens_parts", "lens_gather"].map(|entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("MetalFX lens"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("MetalFX lens"),
+            size: std::mem::size_of::<LensParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { pipelines, layouts, params, frame: None }
+    }
+}
 impl Renderer {
     /// Metal's allocations for this process/device; unified allocations can
     /// overlap RSS and must not be added to it as an independent resident sum.
@@ -1173,7 +1344,8 @@ impl Renderer {
     /// Frames traced at `input` and scaled to `output` come next: makes their
     /// scaler on another thread. At 4K it takes about 80 ms. Whether they can
     /// be drawn without waiting for it. In a `moving` picture others are drawn
-    /// until then; at rest a large scaler makes way, not to hold two.
+    /// until then, and so is the final still after a quick one; at rest a large
+    /// scaler makes way, not to hold two.
     pub fn expect_scaler(&mut self, input: (u32, u32), output: (u32, u32), moving: bool) -> bool {
         let is = |f: &MetalFX| (f.input_size, f.output_size) == (input, output);
         if !self.metalfx_enabled || self.parked_fx.as_ref().is_some_and(is) {
@@ -1183,8 +1355,27 @@ impl Renderer {
         if !fx.comes(input, output) {
             let keep = moving || parks(fx.input_size, fx.output_size);
             fx.resize_ahead(&self.device, input, output, keep);
+        } else if !moving && !parks(fx.input_size, fx.output_size) {
+            fx.give_way();
         }
         fx.ahead.as_ref().is_none_or(|ahead| ahead.job.is_finished())
+    }
+    /// Of two scalers the one for motion stays, for the next play. The larger
+    /// one for stills goes, unless it is small enough to keep.
+    pub(super) fn rest_scalers(&mut self) {
+        let pixels = |f: &MetalFX| u64::from(f.input_size.0) * u64::from(f.input_size.1);
+        if let (Some(used), Some(spare)) = (&self.metalfx, &self.parked_fx) {
+            let still = if pixels(used) > pixels(spare) { used } else { spare };
+            if !parks(still.input_size, still.output_size) {
+                if pixels(used) > pixels(spare) {
+                    std::mem::swap(&mut self.metalfx, &mut self.parked_fx);
+                }
+                self.parked_fx = None;
+            }
+        }
+        if let Some(fx) = &mut self.metalfx {
+            fx.release_pictures(&self.device);
+        }
     }
     /// Drop the scaler parked for the paused picture. Its textures went when it
     /// was parked, but a scaler's own memory is 190 to 340 MB at 1080p. While
@@ -1196,6 +1387,53 @@ impl Renderer {
             && pixels(spare) > pixels(used)
         {
             self.parked_fx = None;
+        }
+    }
+    /// Traces a still at its full size, to be cleaned by a scaler of that size.
+    /// It is made on another thread meanwhile, so that `cancelled` never waits
+    /// for more than a piece of the trace. [`Self::finish_settled`] ends it.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    pub fn trace_settled(&mut self, config: super::AdaptiveConfig, bounces: u32, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        let size = (self.width, self.height);
+        if self.metalfx_enabled
+            && let Some(fx) = self.metalfx.as_mut().filter(|fx| (fx.input_size, fx.output_size) != (size, size))
+        {
+            let before = (fx.input_size, fx.output_size);
+            let next = fx.ahead.take();
+            let keep = parks(before.0, before.1);
+            fx.resize_ahead(&self.device, size, size, keep);
+            self.settling = Some(Settling { before, next, spare: self.parked_fx.take() });
+        }
+        let traced = self.trace_adaptive_variable(config, bounces, 64, false, Some(cancelled)).map(|_| ());
+        let made = |r: &Self| r.metalfx.as_ref().and_then(|fx| fx.ahead.as_ref()).is_none_or(|a| a.job.is_finished());
+        let ready = traced.and_then(|()| {
+            while !made(self) {
+                if cancelled() {
+                    return Err(crate::SUPERSEDED.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(())
+        });
+        if ready.is_err() {
+            self.finish_settled();
+        }
+        ready
+    }
+    /// Gives the viewer's scalers their places back, as before the still.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    pub fn finish_settled(&mut self) {
+        let Some(Settling { before, next, spare }) = self.settling.take() else { return };
+        self.parked_fx = spare;
+        let Some(fx) = &mut self.metalfx else { return };
+        let drawn = fx.input_size == (self.width, self.height);
+        fx.ahead = next;
+        if drawn {
+            fx.release_pictures(&self.device);
+            if fx.ahead.is_none() && parks(before.0, before.1) {
+                fx.resize_ahead(&self.device, before.0, before.1, false);
+            }
+            fx.give_way();
         }
     }
     pub fn holds_spare_scaler(&self) -> bool {
@@ -1262,6 +1500,50 @@ mod resize_tests {
             for axis in 0..2 {
                 assert_eq!(six[axis], (2. * a[axis] + b[axis]) / 3.);
                 assert_eq!(eight[axis], (a[axis] + b[axis]) / 2.);
+            }
+        }
+    }
+
+    #[test]
+    fn a_scene_at_rest_keeps_the_scaler_and_none_of_its_pictures() {
+        let Ok(mut r) = Renderer::new(640, 360) else { return };
+        if !r.metalfx_enabled { return; }
+        let scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        r.set_scene(&scene, &scene.prepare());
+        r.render_instant_metalfx(1280, 720, 1, 2, 1, true).unwrap();
+        let scaler = r.metalfx.as_ref().unwrap().context;
+        r.release_at_rest();
+        let film = [&r.accum, &r.bgsum, &r.gbuf, &r.ebuf, &r.aov, &r.packed, &r.glow.memory];
+        assert!(film.iter().all(|b| b.size() <= 64), "{:?}", film.map(|b| b.size()));
+        let fx = r.metalfx.as_ref().unwrap();
+        assert!(fx.context == scaler && fx.inputs.is_empty() && fx.output.is_none());
+        assert!(fx.frame_images.iter().chain(&fx.stable).all(Option::is_none));
+        assert!(r.resize(640, 360).unwrap(), "the next frame makes its film again");
+        r.render_instant_metalfx(1280, 720, 1, 2, 1, true).unwrap();
+        assert_eq!(r.metalfx.as_ref().unwrap().context, scaler);
+    }
+
+    #[test]
+    fn two_scalers_at_rest_leave_the_one_for_motion() {
+        let Ok(mut r) = Renderer::new(640, 360) else { return };
+        if !r.metalfx_enabled { return; }
+        let scaler = |r: &Renderer, input, output| {
+            let mut fx = MetalFX::new(r, 1280, 720).unwrap();
+            (fx.input_size, fx.output_size) = (input, output);
+            fx
+        };
+        let motion = ((716, 403), (1440, 810));
+        for (still, both) in [(((2560, 1440), (3840, 2160)), false), (((1280, 720), (1920, 1080)), true)] {
+            for playing in [false, true] {
+                r.film_released = false;
+                (r.metalfx, r.parked_fx) = (Some(scaler(&r, still.0, still.1)), Some(scaler(&r, motion.0, motion.1)));
+                if playing {
+                    std::mem::swap(&mut r.metalfx, &mut r.parked_fx);
+                }
+                r.release_at_rest();
+                assert_eq!(r.parked_fx.is_some(), both);
+                let used = r.metalfx.as_ref().unwrap();
+                assert!(both || (used.input_size, used.output_size) == motion);
             }
         }
     }
@@ -1448,6 +1730,93 @@ mod resize_tests {
         let (mean, noise) = green(1);
         assert!((mean / reference - 1.).abs() < 0.02, "{mean} against {reference}");
         assert!(noise < 0.25, "relative noise {noise}");
+    }
+
+    #[test]
+    fn a_lamp_in_front_of_a_glowing_mesh_blocks_it_in_the_viewer_as_in_a_still() {
+        use crate::math::{Vec3, v3};
+        let Ok(mut r) = Renderer::new(64, 36) else { return };
+        if !r.metalfx_enabled || !r.hardware_rt { return; }
+        let sheet = |y: f32, half: f32, up: f32| crate::mesh::Mesh {
+            positions: vec![v3(-half, y, -half), v3(-half, y, half), v3(half, y, half), v3(half, y, -half)],
+            normals: vec![v3(0., up, 0.); 4],
+            uvs: vec![[0., 0.], [0., 1.], [1., 1.], [1., 0.]],
+            indices: if up > 0. { vec![[0, 1, 2], [0, 2, 3]] } else { vec![[0, 2, 1], [0, 3, 2]] },
+            ..Default::default()
+        };
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.shadow_catcher = false;
+        scene.extra_lights.clear();
+        scene.environment = (Vec3::ZERO, Vec3::ZERO);
+        scene.materials = vec![
+            crate::scene::Material { specular: 0., ..crate::scene::Material::dielectric(Vec3::splat(0.5), 1.) },
+            crate::scene::Material { emission: v3(0., 0., 20.), ..crate::scene::Material::dielectric(Vec3::ZERO, 1.) },
+        ];
+        scene.objects = vec![
+            crate::scene::Object { mesh: sheet(0., 90., 1.), material: 0 },
+            crate::scene::Object { mesh: sheet(40., 10., -1.), material: 1 },
+        ];
+        // A red panel between the floor and the blue glow, facing down.
+        scene.lights = vec![crate::scene::Softbox {
+            center: v3(0., 30., 0.),
+            u: v3(20., 0., 0.),
+            v: v3(0., 0., 20.),
+            radiance: v3(1., 0., 0.),
+        }];
+        scene.camera = crate::scene::Camera::lens(v3(0., 10., 10.), v3(0., 0., 0.), 48., 0.);
+        r.set_scene(&scene, &scene.prepare());
+        let mean = |light: Vec<f32>, n: f32| {
+            let sum = light.chunks_exact(4).fold([0.; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]);
+            sum.map(|v: f32| v / (64. * 36. * n))
+        };
+        r.trace(64, 1, true, 64);
+        let still = mean(r.linear_beauty(), 1.);
+        r.trace_instant_neural(16, 1, 64, true);
+        let viewer = mean(r.read_f32(&r.accum, 64 * 36 * 16), 16.);
+        assert!(still[0] > 0.05 && still[2] < still[0] * 0.05, "still {still:?}");
+        assert!(viewer[0] > 0.05 && viewer[2] < viewer[0] * 0.05, "viewer {viewer:?}");
+    }
+
+    #[test]
+    fn a_slightly_blurred_edge_covers_what_lies_below() {
+        use crate::math::{Vec3, v3};
+        let (w, h) = (640, 360);
+        let Ok(mut r) = Renderer::new(w, h) else { return };
+        if !r.metalfx_enabled || !r.hardware_rt { return; }
+        let sheet = |x: [f32; 2], y: f32, z: f32| crate::mesh::Mesh {
+            positions: vec![v3(x[0], -y, z), v3(x[1], -y, z), v3(x[1], y, z), v3(x[0], y, z)],
+            normals: vec![v3(0., 0., 1.); 4],
+            uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        };
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.shadow_catcher = false;
+        scene.lights.clear();
+        scene.extra_lights.clear();
+        scene.environment = (Vec3::splat(1.), Vec3::splat(1.));
+        scene.materials = vec![crate::scene::Material {
+            specular: 0.,
+            ..crate::scene::Material::dielectric(Vec3::splat(0.2), 1.)
+        }];
+        // The wall fills the frame, far out of focus. The slanted sheet runs
+        // from the focus to a little in front of it.
+        let mut slanted = sheet([-40., 0.], 60., 0.);
+        for p in &mut slanted.positions { p.z = (p.y + 60.) * 0.07; }
+        scene.objects = vec![
+            crate::scene::Object { mesh: sheet([-900., 900.], 900., -300.), material: 0 },
+            crate::scene::Object { mesh: slanted, material: 0 },
+        ];
+        scene.camera = crate::scene::Camera::lens(v3(0., 0., 100.), Vec3::ZERO, 35., 0.);
+        scene.camera.f_stop = 2.;
+        r.set_scene(&scene, &scene.prepare());
+        r.set_void(None);
+        r.instant_neural = true;
+        r.trace_instant_neural(4, 1, 64, false);
+        let (pixels, _) = r.finish_metalfx(w * 2, h * 2, false, None).unwrap();
+        // Over other layers, each pixel says how much of them it covers.
+        let least = pixels.chunks_exact(4).map(|p| p[3]).min().unwrap();
+        assert!(least >= 254, "the layers below show through: {least}");
     }
 
     #[test]
@@ -1915,7 +2284,10 @@ impl Renderer {
         }
         let mode_opt = self.last_trace_mode;
         let neural = mode_opt == 2;
-        let j = if neural {
+        let j = if mode_opt == 0 {
+            // Its samples cover the pixel evenly.
+            [0.; 2]
+        } else if neural {
             exposure_jitter(self.frame, self.samples)
         } else {
             jitter(self.frame)
@@ -1949,6 +2321,7 @@ impl Renderer {
                 });
                 fx_mut.motion_deltas_cap = cap;
                 fx_mut.guide_group = None;
+                fx_mut.release_lens();
             }
             let mask = self.specialized_cap_mask(false).unwrap_or(u32::MAX);
             let spec_mask = self.guide_cap_mask(mask, mode_opt);
@@ -1961,10 +2334,14 @@ impl Renderer {
             } else {
                 1.
             };
+            let through_lens = neural && self.base.cam_pos[3] > 0.;
             let guide_key = {
                 let fx_mut = self.metalfx.as_mut().unwrap();
                 let key = fx_mut.ensure_guide_pipeline_key(&self.device, spec_mask, mode_opt);
                 fx_mut.ensure_guide_group(&self.device);
+                if through_lens {
+                    fx_mut.ensure_lens(&self.device, [&self.ebuf, &self.accum]);
+                }
                 key
             };
             let needs_output_clear = std::mem::take(&mut self.metalfx.as_mut().unwrap().needs_output_clear);
@@ -2037,6 +2414,7 @@ impl Renderer {
                 });
             }
             {
+                // One pass for all of it: the GPU runs dry at the end of each.
                 let (guides, resolve) = &fx.guides_specialized[&guide_key];
                 let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx guides"));
                 pass.set_pipeline(guides);
@@ -2046,16 +2424,34 @@ impl Renderer {
                 } else {
                     pass.set_bind_group(1, &fx.empty_group, &[]);
                 }
-                pass.set_bind_group(2, fx.guide_group.as_ref().unwrap(), &[]);
+                let lens = fx.lens.as_ref().and_then(|l| l.frame.as_ref()).filter(|_| through_lens);
+                pass.set_bind_group(2, lens.map_or(fx.guide_group.as_ref(), |l| Some(&l.guides)), &[]);
                 if let Some(resolve) = resolve {
                     pass.set_pipeline(resolve);
                     pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
                     pass.set_pipeline(guides);
                 }
                 pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
-            }
-            {
-                let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx aux"));
+                if let Some(lens) = fx.lens.as_ref().filter(|_| through_lens) {
+                    let frame = lens.frame.as_ref().unwrap();
+                    let focus = self.base.cam_fwd[3].max(1e-5);
+                    self.queue.write_buffer(&lens.params, 0, bytemuck::bytes_of(&LensParams {
+                        dims: [self.width, self.height, self.base.opts[3] & 1, u32::from(self.backdrop[3] < 0.5)],
+                        camera: [
+                            self.base.cam_pos[3] * self.base.iris[3].max(1.) * self.height as f32
+                                / (2. * self.base.cam_up[3]).max(1e-6)
+                                / if self.base.opts[3] & 1 != 0 { 1. } else { focus },
+                            focus, near, far,
+                        ],
+                        exposure: [self.exposure, 0., 0., 0.],
+                    }));
+                    for (pipeline, unit) in lens.pipelines.iter().zip([64, 64, 16, 8]) {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, &frame.traced, &[]);
+                        pass.set_bind_group(1, &frame.outputs, &[]);
+                        pass.dispatch_workgroups(self.width.div_ceil(unit), self.height.div_ceil(unit), 1);
+                    }
+                }
                 pass.set_pipeline(&fx.distance_pipeline);
                 pass.set_bind_group(0, fx.distance_group.as_ref().unwrap(), &[]);
                 pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);

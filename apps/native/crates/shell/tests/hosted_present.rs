@@ -18,6 +18,7 @@ fn main() {
     macos::rows();
     macos::host_rows();
     macos::viewer_slot(mtm);
+    macos::held_picture();
     macos::hidden_moves(mtm);
     macos::hidden_in_region_no_transaction(mtm);
     macos::regions(mtm);
@@ -1343,6 +1344,38 @@ mod macos {
         viewer_slot::show(&view, &layer, false);
         assert!(view.isHidden());
         window.close();
+    }
+
+    /// Studio 3D's Camera and Viewport shape the picture differently, and the
+    /// layer takes the new shape before the new view is drawn: the picture it
+    /// still shows keeps its size and its place, where a resized panel's fills.
+    pub fn held_picture() {
+        use pm_shell::viewer_slot;
+        let rect =
+            |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let layer = metal::MetalLayer::new();
+        let gravity = || -> String {
+            let g: Retained<objc2_foundation::NSString> =
+                unsafe { msg_send![layer.as_ptr() as *mut AnyObject, contentsGravity] };
+            g.to_string()
+        };
+        let (shot, all) = (rect(100., 20., 400., 225.), rect(0., 0., 600., 265.));
+        viewer_slot::place(&layer, shot, false);
+        assert_eq!(gravity(), "resize");
+        // To the Viewport: held about the middle, which both shapes share.
+        viewer_slot::place(&layer, all, true);
+        assert_eq!(gravity(), "center");
+        let middle = |r: NSRect| (r.origin.x + r.size.width / 2., r.origin.y + r.size.height / 2.);
+        assert_eq!(middle(shot), middle(all));
+        // Placed again before the picture arrives: still held.
+        viewer_slot::place(&layer, all, false);
+        assert_eq!(gravity(), "center");
+        // A panel resized meanwhile fills as ever.
+        viewer_slot::place(&layer, rect(0., 0., 700., 265.), false);
+        assert_eq!(gravity(), "resize");
+        viewer_slot::place(&layer, shot, true);
+        viewer_slot::fit_picture(&layer, false);
+        assert_eq!(gravity(), "resize", "the new view's picture is in");
     }
 
     /// An opaque GPUI popover (such as Inspector's color picker) hides native

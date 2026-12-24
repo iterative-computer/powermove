@@ -15,6 +15,7 @@ mod registry;
 use crate::catalog;
 use pm_kernel::state::StateSnapshot;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 pub use registry::{Registry, entries as visible};
@@ -578,19 +579,30 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
         }
         "registry" | "effects" => {
             return Ok(if name == "effects" {
+                // One line an effect: every parameter's own text is long, and
+                // one effect is what a script goes on to use.
+                let rows: Vec<String> = registry.data["effects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|row| effect_line(row, false))
+                    .collect();
                 format!(
-                    "{}\n\n{}",
+                    "{}\n\n// Installed, with the keys of their parameters. One in full, with ranges and options: types [\"effect:<id>\"].\n{}",
                     sections()
                         .iter()
                         .find(|(n, _)| *n == "effects")
                         .map_or("", |(_, b)| b),
-                    registry.declarations
+                    rows.join("\n")
                 )
             } else {
                 registry.declarations.clone()
             });
         }
         "toolargs" => return Ok(tool_args().to_owned()),
+        "EffectParams" => {
+            return Ok("Each effect's parameters are their own topic: \"effect:<id>\" (effect:blur, effect:colorWheels). The ids are in run_script's script parameter.".into());
+        }
         _ => {}
     }
     for (kind, list) in [("effect", "effects"), ("transition", "transitions")] {
@@ -640,7 +652,17 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
     secs.iter()
         .find(|(n, _)| *n == name || *n == stripped)
         .map(|(_, body)| (*body).to_owned())
-        .or_else(|| member(stripped))
+        .or_else(|| {
+            // A function comes with the shapes it takes, which is the next
+            // thing a script needs of it.
+            let text = member(stripped)?;
+            if !signatures().contains_key(stripped) {
+                return Some(text);
+            }
+            let help = declarations_of(registry, &[stripped.to_owned()]);
+            let shapes: Vec<&str> = help.lines().filter(|l| !l.starts_with("pm.")).collect();
+            Some(format!("{text}\n{}", shapes.join("\n")).trim_end().to_owned())
+        })
         // A type the registry declares (CaptionStyle, PropertyPath, an
         // effect's params), by its name (w261: "No topic" for those).
         .or_else(|| member_in(&registry.declarations, name).or_else(|| member_in(&tool_args(), name)))
@@ -734,21 +756,264 @@ fn member_in(dts: &str, name: &str) -> Option<String> {
         } {
             top -= 1;
         }
-        // A namespace or an interface runs to its closing brace.
-        let mut end = i;
-        if line.trim_end().ends_with('{') {
+        out.push((within(&lines, i), lines[top..=declared_to(&lines, i)].join("\n")));
+    }
+    // "text.set" is text's: every namespace with a `set` is not what was asked.
+    if let Some(space) = name.rsplit('.').nth(1)
+        && out.iter().any(|(at, _)| *at == Some(space))
+    {
+        out.retain(|(at, _)| *at == Some(space));
+    }
+    let out: Vec<String> = out.into_iter().map(|(_, text)| text).collect();
+    (!out.is_empty()).then(|| out.join("\n\n"))
+}
+
+/// The namespace (or object) the declaration on line `i` is written in.
+fn within<'a>(lines: &[&'a str], i: usize) -> Option<&'a str> {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    lines[..i].iter().rev().find_map(|l| {
+        if l.trim().is_empty() || indent(l) >= indent(lines[i]) {
+            return None;
+        }
+        let text = l.trim();
+        text.strip_prefix("namespace ")
+            .and_then(|r| r.strip_suffix(" {"))
+            .or_else(|| text.strip_prefix("const ").and_then(|r| r.strip_suffix(": {")))
+    })
+}
+
+/// The last line of the declaration that starts on line `i`: where its
+/// brackets close, and past the members of a union written a line each.
+fn declared_to(lines: &[&str], i: usize) -> usize {
+    let (mut depth, mut comment) = (0i32, false);
+    for (at, line) in lines.iter().enumerate().skip(i) {
+        let mut rest = *line;
+        while !rest.is_empty() {
+            if comment {
+                let Some(end) = rest.find("*/") else { break };
+                comment = false;
+                rest = &rest[end + 2..];
+            } else if rest.starts_with("/*") {
+                comment = true;
+                rest = &rest[2..];
+            } else if rest.starts_with("//") {
+                break;
+            } else {
+                let c = rest.chars().next().unwrap_or(' ');
+                depth += match c {
+                    '{' | '(' | '[' => 1,
+                    '}' | ')' | ']' => -1,
+                    _ => 0,
+                };
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        let more = lines[at + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.starts_with("/*") && !l.starts_with('*'))
+            .is_some_and(|l| l.starts_with('|') || l.starts_with('&'));
+        if depth <= 0 && !comment && !more {
+            return at;
+        }
+    }
+    i
+}
+
+/// The `pm` calls an error at `line`:`column` (as the author counts them)
+/// belongs to: those written on that line, else the last one before it (an
+/// argument on its own line).
+pub fn calls_at(source: &str, line: usize, column: usize) -> Vec<String> {
+    let start: usize = source
+        .split_inclusive('\n')
+        .take(line.saturating_sub(1))
+        .map(str::len)
+        .sum();
+    let on = source[start.min(source.len())..].lines().next().unwrap_or("");
+    let paths = |text: &str| -> Vec<(usize, String)> {
+        text.match_indices("pm.")
+            .filter(|(i, _)| {
+                !text[..*i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+            })
+            .map(|(i, _)| {
+                let path: String = text[i + 3..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_')
+                    .collect();
+                (i, path.trim_end_matches('.').to_owned())
+            })
+            .filter(|(_, path)| !path.is_empty())
+            .collect()
+    };
+    let here = paths(on);
+    // The call the error sits in, else (an error before any) the line's first.
+    if let Some((_, path)) = here.iter().rev().find(|(i, _)| *i <= column).or(here.first()) {
+        return vec![path.clone()];
+    }
+    let before = &source[..start.min(source.len())];
+    paths(before).pop().map(|(_, path)| path).into_iter().collect()
+}
+
+/// `text` without its comments, on fewer lines.
+fn bare(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("/*") {
+        out.push_str(&rest[..at]);
+        rest = rest[at..].find("*/").map_or("", |end| &rest[at + end + 2..]);
+    }
+    out.push_str(rest);
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Every function api.d.ts declares, by its path under `pm` ("layers.get",
+/// "chrome.statusBar.set"), overloads together.
+fn signatures() -> &'static BTreeMap<String, Vec<String>> {
+    static ALL: std::sync::OnceLock<BTreeMap<String, Vec<String>>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // Each open namespace, with how far it is indented and whether it is
+        // an object (`const timeline: {`) whose methods have no `function`.
+        let mut open: Vec<(usize, &str, bool)> = vec![];
+        let mut inside = false;
+        for line in API_DTS.lines() {
+            let text = line.trim();
             let indent = line.len() - line.trim_start().len();
-            while end + 1 < lines.len() {
-                end += 1;
-                let l = lines[end];
-                if l.trim_start().starts_with('}') && l.len() - l.trim_start().len() == indent {
-                    break;
+            if !inside {
+                inside = text == "declare namespace pm {";
+                continue;
+            }
+            if text.starts_with('}') {
+                if indent == 0 {
+                    inside = false;
+                    open.clear();
+                } else if open.last().is_some_and(|(at, ..)| *at == indent) {
+                    open.pop();
+                }
+                continue;
+            }
+            if let Some(name) = text.strip_prefix("namespace ").and_then(|r| r.strip_suffix(" {")) {
+                open.push((indent, name, false));
+                continue;
+            }
+            if let Some(name) = text.strip_prefix("const ").and_then(|r| r.strip_suffix(": {")) {
+                open.push((indent, name, true));
+                continue;
+            }
+            let sig = match text.strip_prefix("function ") {
+                Some(sig) => sig,
+                None if open.last().is_some_and(|(.., object)| *object) => text,
+                None => continue,
+            };
+            let name: String = sig.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            if name.is_empty() || !sig[name.len()..].starts_with(['(', '<']) {
+                continue;
+            }
+            let mut path: Vec<&str> = open.iter().map(|(_, n, _)| *n).collect();
+            path.push(&name);
+            let sig = sig.split(" // ").next().unwrap_or(sig);
+            all.entry(path.join(".")).or_default().push(sig.to_owned());
+        }
+        all
+    })
+}
+
+/// The declarations an error's calls need (each function's signatures with
+/// the shapes they name, or, for a name that isn't there, what its namespace
+/// has), short enough to come with the error: a wrong guess is put right from
+/// the error, without another read.
+pub fn declarations_of(registry: &Registry, calls: &[String]) -> String {
+    const EACH: usize = 900;
+    const ALL: usize = 3_000;
+    let mut out: Vec<String> = vec![];
+    let mut shapes: Vec<String> = vec![];
+    for call in calls.iter().take(4) {
+        let Some(sigs) = signatures().get(call) else {
+            let space = call.rsplit_once('.').map_or(call.as_str(), |(space, _)| space);
+            let names: Vec<&str> = signatures()
+                .keys()
+                .filter_map(|path| path.strip_prefix(space)?.strip_prefix('.'))
+                .collect();
+            if !names.is_empty() {
+                out.push(format!("pm.{space} has: {}", names.join(", ")));
+            }
+            continue;
+        };
+        for sig in sigs {
+            out.push(format!("pm.{}{}", call.rsplit_once('.').map_or(String::new(), |(space, _)| format!("{space}.")), sig));
+            // What it takes, not what it returns.
+            let takes = sig.split("): ").next().unwrap_or(sig);
+            for word in takes.split(|c: char| !c.is_alphanumeric()) {
+                if word.starts_with(|c: char| c.is_ascii_uppercase())
+                    && !word.ends_with("Id")
+                    // Every effect's: the ones the script names come alone.
+                    && !["EffectParams", "TransitionParams"].contains(&word)
+                    && !shapes.iter().any(|s| s == word)
+                {
+                    shapes.push(word.to_owned());
                 }
             }
         }
-        out.push(lines[top..=end].join("\n"));
     }
-    (!out.is_empty()).then(|| out.join("\n\n"))
+    let mut size: usize = out.iter().map(String::len).sum();
+    for shape in shapes {
+        let Some(text) = member(&shape)
+            .or_else(|| member_in(&registry.declarations, &shape))
+            .map(|text| bare(&text))
+            .filter(|text| text.starts_with("interface ") || text.starts_with("type "))
+        else {
+            continue;
+        };
+        let text = if text.len() > EACH {
+            format!("{shape}: read it with types [\"{shape}\"]")
+        } else {
+            text
+        };
+        if size + text.len() > ALL {
+            break;
+        }
+        size += text.len();
+        out.push(text);
+    }
+    out.join("\n")
+}
+
+/// An effect on one line: its id and parameter keys, with their ranges and
+/// defaults when `ranges`.
+fn effect_line(row: &Value, ranges: bool) -> String {
+    let params: Vec<String> = row["params"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let key = p["key"].as_str()?;
+            if !ranges {
+                return Some(key.to_owned());
+            }
+            let range = match (p["min"].as_f64(), p["max"].as_f64()) {
+                (Some(min), Some(max)) => format!(" {min}\u{2013}{max}"),
+                _ => String::new(),
+            };
+            Some(match &p["default"] {
+                Value::Null | Value::Array(_) | Value::Object(_) => format!("{key}{range}"),
+                default => format!("{key}{range} = {default}"),
+            })
+        })
+        .collect();
+    let id = row["id"].as_str().unwrap_or("");
+    if ranges {
+        format!("{id} ({})", params.join(", "))
+    } else {
+        format!(
+            "{id} ({}): {}",
+            row["label"].as_str().unwrap_or(""),
+            params.join(", ")
+        )
+    }
 }
 
 /// Every named topic.
@@ -830,35 +1095,55 @@ pub fn registry(state: &StateSnapshot, project: Option<&str>) -> Registry {
     reg
 }
 
-/// The tool's listing: short pointer to `types: ["overview"]` (the full
-/// installed catalog lives in `overview` rather than in every `tools/list`).
+/// The tool's listing: what it does, the calls most requests need (in the
+/// `script` parameter, where every client shows them whole) and the installed
+/// effects and transitions by id. The full catalog stays behind `types`.
 pub fn spec_for(registry: &Registry) -> Value {
-    let effect_count = registry.data["effects"]
-        .as_array()
-        .map_or(0, Vec::len);
-    let transition_count = registry.data["transitions"]
-        .as_array()
-        .map_or(0, Vec::len);
+    // The effects an edit usually asks for come with their parameters, which
+    // saves a request to look one up.
+    const USUAL: [&str; 6] = ["blur", "vignette", "glow", "grain", "sharpen", "shadow"];
+    let ids = |kind: &str| -> String {
+        registry.data[kind]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let id = row["id"].as_str()?;
+                Some(if kind == "effects" && USUAL.contains(&id) {
+                    effect_line(row, true)
+                } else {
+                    id.to_owned()
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let output_kb = pm_runtime_v8::OUTPUT_BYTES / 1024;
     json!({
         "name": TOOL,
         "description": format!(
-            "Edit and read the project by running one TypeScript script against the typed `pm` API: the main way to make any change (cuts, layers, effects, colour, keyframes, text, captions, audio, transitions, media, exports, extensions, panels). \
-             The script is type-checked in strict mode first: a wrong name, id kind or parameter is reported with the valid options and nothing runs. \
-             Call with types: [\"overview\"] once to read every pm function and the full installed catalog ({effect_count} effects, {transition_count} transitions, caption/ease presets, layer types); drill in with types: [\"effect:<id>\"], a namespace, or [\"roadmap\"]. \
-             Reads (pm.media.probe/waveform/transcribe) run in parallel with Promise.all; `pm.show(...)` hands frames back as images; `pm.state` keeps notes and whole values (big ones by reference) across this run's scripts and sessions, and never fails the script; `pm.result.get(id)` reads an earlier script's returned value; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
-             Everything the script changes is one Undo step; on a runtime error, timeout or refusal its changes roll back atomically by default (pass keepPartial: true to keep earlier changes). \
-             Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 128 MB of heap, 2000 calls, {output_kb} KB of output."
+            "Read and edit the project with one TypeScript script against the typed `pm` API: cuts, layers, effects, colour, keyframes, text, captions, audio, transitions, media, exports, the interface, extensions. The usual calls are in the `script` parameter. \
+             Pass frames: [seconds] to get the changed composition back as pictures in the same reply. \
+             The script is type-checked first: a wrong name or parameter runs nothing and comes back with the right declarations. Each script is one Undo step, and one that fails rolls back whole. \
+             Reads run together with Promise.all; `pm.show(...)` returns images; `pm.state` keeps values between scripts; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
+             Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 2000 calls, {output_kb} KB of output."
         ),
+        // Claude Code defers tools it finds by search; this one is in every
+        // run, so it is there from the first request.
+        "_meta": {"anthropic/alwaysLoad": true},
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "TypeScript: the body of an async function (top-level await and return work)."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, model, scene, scene3d, geometry, exports, commands, extensions, panels, controls, ui, results, commands-raw, registry, toolargs), effect:<id>, transition:<id>, or any pm function or type by name (TightenOptions, CaptionStyle, PropertyPath). A name not found is listed in `missing`; the others still come back."},
-                "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS, "description": format!("Wall time limit; default {DEFAULT_SECONDS}.")},
+                "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": format!(
+                    "The body of an async TypeScript function: await and return work at the top level. The usual calls:\n{}Installed effects: {}. Transitions: {}.",
+                    pm_agents::AGENT_CALLS, ids("effects"), ids("transitions")
+                )},
+                "frames": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 1, "maxItems": 5, "description": "Composition seconds to render after the script succeeds."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "Instead of a script: the declarations of these. A namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, model, scene, scene3d, geometry, exports, commands, extensions, panels, controls, ui, results), effect:<id>, transition:<id>, any pm function or type by name (layers.set, CaptionStyle), or compact, overview and roadmap for everything (long)."},
+                "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
-                "keepPartial": {"type": "boolean", "default": false, "description": "Keep changes applied before an error instead of rolling back atomically."}
+                "keepPartial": {"type": "boolean", "default": false, "description": "Keep what ran before an error."}
             }
         }
     })

@@ -4,7 +4,13 @@ struct Pack {
   texture_only: u32,
   flip_y: u32,
   film_mode: u32,
+  // w: 0 for nothing behind the scene, 1 where the film already holds the
+  // backdrop, 2 where it is still to be put behind what the scene covers, 3
+  // where the film holds it by its plain shade: see finish_floor().
   backdrop: vec4f,
+  // Rays through each pixel where light seen directly has been evened out
+  // (`steady_glow`), else 0.
+  glow_rays: f32,
 }
 @group(0) @binding(0) var<uniform> Q: Pack;
 @group(0) @binding(1) var<storage, read> denoised: array<vec4f>;
@@ -13,7 +19,8 @@ struct Pack {
 @group(0) @binding(4) var frame_image: texture_storage_2d<rgba8unorm, write>;
 
 // After OIDN has consumed the albedo guide, its plane holds the two pairs
-// of horizontal (received, unoccluded) irradiance sums for one dispatch.
+// of horizontal (received, unoccluded) irradiance sums for one dispatch, or
+// the light seen directly beside the first-hit distance.
 @group(0) @binding(5) var<storage, read_write> horizontal: array<vec4f>;
 
 fn neutral(c0: vec3f) -> vec3f {
@@ -40,11 +47,97 @@ fn filtered(xy: vec2i, idx: u32) -> vec3f {
   return max(denoised[select(idx, k, same)].xyz, vec3f(0.));
 }
 
+// Only for a floor held by its shade. Beside the film, from floor_v(): how much
+// of the floor shows, in shares of FLOOR_MOST, and how far its light is dimmed.
+// In its second channel, where only floor shows, the clean shade.
+// Beside the normal: the blur.
+@group(0) @binding(6) var<storage, read> film: array<vec4f>;
+@group(0) @binding(7) var<storage, read> normals: array<vec4f>;
+
+fn direct(k: u32) -> vec3f {
+  if (Q.glow_rays > 0.) { return horizontal[k].xyz; }
+  return emission_cov[k].xyz;
+}
+
+// Light seen directly skips the denoiser to stay crisp, so the edge of
+// something that glows is as even as the few rays that drew it: a dotted line.
+// Average each pixel with those around it whose own surroundings look the
+// same but for that noise, which are the ones further along the edge. The
+// tracer marks where two surfaces share a pixel: a picture on a lit screen is
+// one surface, and all of its detail is meant to be there.
+const GLOW_REACH = 3;
+const GLOW_SPAN = 2 * GLOW_REACH + 3;
+var<private> glow_around: array<f32, 81>;
+
+// The mean and the noise of the 3x3 pixels around one of the window's.
+fn glow_noise(at: i32, low: f32, range: f32) -> f32 {
+  var sum = 0.;
+  for (var j = 0; j < 9; j++) { sum += glow_around[at + (j / 3 - 1) * GLOW_SPAN + j % 3 - 1]; }
+  let share = clamp((sum / 9. - low) / range, 0., 1.);
+  return share * (1. - share) / Q.glow_rays * range * range;
+}
+
+@compute @workgroup_size(8, 8)
+fn steady_glow(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let idx = g.y * Q.dims.x + g.x;
+  let own = emission_cov[idx].xyz;
+  let far = vec2i(Q.dims.xy) - 1;
+  var outline = false;
+  for (var j = 0; j < 9; j++) {
+    let p = clamp(vec2i(g.xy) + vec2i(j % 3, j / 3) - 1, vec2i(0), far);
+    outline = outline || (bitcast<u32>(horizontal[u32(p.y) * Q.dims.x + u32(p.x)].w) & 1u) != 0u;
+  }
+  if (!outline) {
+    horizontal[idx] = vec4f(own, horizontal[idx].w);
+    return;
+  }
+  var low = 1e30;
+  var high = 0.;
+  for (var j = 0; j < 25; j++) {
+    let p = clamp(vec2i(g.xy) + vec2i(j % 5, j / 5) - 2, vec2i(0), far);
+    let l = dot(emission_cov[u32(p.y) * Q.dims.x + u32(p.x)].xyz, vec3f(.2126, .7152, .0722));
+    low = min(low, l);
+    high = max(high, l);
+  }
+  let range = high - low;
+  let amount = smoothstep(.02, .1, range / (high + .18));
+  if (!(amount > 0.)) {
+    horizontal[idx] = vec4f(own, horizontal[idx].w);
+    return;
+  }
+  for (var j = 0; j < GLOW_SPAN * GLOW_SPAN; j++) {
+    let p = clamp(vec2i(g.xy) + vec2i(j % GLOW_SPAN, j / GLOW_SPAN) - GLOW_REACH - 1, vec2i(0), far);
+    glow_around[j] = dot(emission_cov[u32(p.y) * Q.dims.x + u32(p.x)].xyz, vec3f(.2126, .7152, .0722));
+  }
+  let middle = GLOW_SPAN * GLOW_SPAN / 2;
+  let noise = glow_noise(middle, low, range);
+  var sum = vec3f(0.);
+  var total = 0.;
+  for (var y = -GLOW_REACH; y <= GLOW_REACH; y++) {
+    for (var x = -GLOW_REACH; x <= GLOW_REACH; x++) {
+      let there = middle + y * GLOW_SPAN + x;
+      var apart = 0.;
+      for (var j = 0; j < 9; j++) {
+        let step = (j / 3 - 1) * GLOW_SPAN + j % 3 - 1;
+        let d = glow_around[there + step] - glow_around[middle + step];
+        apart += d * d / 9.;
+      }
+      let both = noise + glow_noise(there, low, range);
+      let weight = exp(-max(apart - both, 0.) / (.5 * both + 1e-9));
+      let p = clamp(vec2i(g.xy) + vec2i(x, y), vec2i(0), far);
+      sum += weight * emission_cov[u32(p.y) * Q.dims.x + u32(p.x)].xyz;
+      total += weight;
+    }
+  }
+  horizontal[idx] = vec4f(mix(own, sum / total, amount), horizontal[idx].w);
+}
+
 // Complete the film footprint in linear light. The native subpixel rays
 // already integrate the centre pixel. Only exchange energy between opaque
 // neighbours, keeping coverage and premultiplied silhouettes intact.
 fn film_color(xy: vec2i, idx: u32) -> vec3f {
-  let center = filtered(xy, idx) + emission_cov[idx].xyz;
+  let center = filtered(xy, idx) + direct(idx);
   // Limit residual lens noise to the out-of-focus part of a surface.
   // A symmetric exchange preserves linear energy and cannot carry light
   // across a focused boundary, even on a tiny printed legend.
@@ -58,8 +151,8 @@ fn film_color(xy: vec2i, idx: u32) -> vec3f {
     let p = clamp(xy + offsets[i], vec2i(0), vec2i(Q.dims.xy) - 1);
     let k = u32(p.y) * Q.dims.x + u32(p.x);
     let neighbour = emission_cov[k];
-    if (neighbour.w == 1.0) {
-      let value = filtered(p, k) + neighbour.xyz;
+    if (neighbour.w == 1.0 || Q.backdrop.w > 2.5) {
+      let value = filtered(p, k) + direct(k);
       var amount = weight;
       if (Q.film_mode == 2u) {
         amount = min(weight, 0.075 * emission_cov[plane + k].z);
@@ -159,6 +252,92 @@ fn receiver_shade(xy: vec2i, idx: u32, color: vec3f) -> Receiver {
   return Receiver(shade, foreground);
 }
 
+fn floor_blur(k: u32) -> f32 { return abs(normals[k].w); }
+
+fn backdrop_light(shade: f32) -> vec3f {
+  return inv_neutral(decode_srgb(clamp(Q.backdrop.xyz * clamp(shade, 0., 1.), vec3f(0.), vec3f(1.))));
+}
+
+// The film holds the floor as its shade times a light dimmed to suit the shade
+// around it (floor_v() in oidn_zero_copy.rs), which keeps noise from making a
+// shadow lighter. Now that it is clean, make it the light that shows as the
+// backdrop under that very shade.
+const FLOOR_MOST = 4.;
+const FLOOR_REACH = 3;
+fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
+  let cover = clamp(emission_cov[idx].w, 0., 1.);
+  if (cover >= 1. && floor_blur(idx) <= 1.) { return light; }
+  let dim = unpack2x16unorm(bitcast<u32>(film[idx].w)).y / .49;
+  let full = backdrop_light(1.) * dim;
+  let whole = max(dot(full, vec3f(1.)), 1e-6);
+  let own = filtered(xy, idx) + direct(idx);
+  let plain = dot(own, vec3f(1.)) / whole;
+  // An empty pixel with nothing near it shows only the floor.
+  var shade = plain;
+  var open = 0.;
+  var sum = 0.;
+  var blur = floor_blur(idx);
+  var clear = vec2f(0.);
+  var low = vec3f(1e30);
+  var high = vec3f(0.);
+  var solids = vec4f(0.);
+  for (var y = -FLOOR_REACH; y <= FLOOR_REACH; y++) {
+    for (var x = -FLOOR_REACH; x <= FLOOR_REACH; x++) {
+      let p = clamp(xy + vec2i(x, y), vec2i(0), vec2i(Q.dims.xy) - 1);
+      let k = u32(p.y) * Q.dims.x + u32(p.x);
+      let kernel = f32((FLOOR_REACH + 1 - abs(x)) * (FLOOR_REACH + 1 - abs(y)));
+      let c = clamp(emission_cov[k].w, 0., 1.);
+      if (c <= 0.) { clear += kernel * vec2f(film[k].y, 1.); }
+      if (c >= 1. && cover > 0. && max(abs(x), abs(y)) < FLOOR_REACH) {
+        let solid = filtered(p, k) + direct(k);
+        solids += kernel * vec4f(solid, 1.);
+        low = min(low, solid);
+        high = max(high, solid);
+      }
+      open += kernel * (1. - c);
+      sum += kernel * FLOOR_MOST * unpack2x16unorm(bitcast<u32>(film[k].w)).x;
+      blur = max(blur, select(0., floor_blur(k), c > 0.));
+    }
+  }
+  if (cover >= 1.) { return light; }
+  // Nothing else shows here: take the shade floor_even_v() left.
+  if (cover <= 0.) {
+    return max(light - filtered(xy, idx) + backdrop_light(film[idx].y), vec3f(0.));
+  }
+  // What else a covered pixel shows hides how much of it is floor. Take that
+  // from the floor around it.
+  if (open > 0.) {
+    var near = sum / open;
+    if (clear.y > 0.) { near = clear.x / clear.y; }
+    shade = mix(plain, near, smoothstep(0., .1, cover));
+    // Out of focus there is no clear floor within reach. What floor_v() saw
+    // of it all around is free of what is in front, and just as smooth.
+    let s = pow(clamp((dim - .2) / .8, 0., .99), 1. / 1.5);
+    let wide = s / pow(1. - pow(s, 8.), .125);
+    shade = mix(shade, mix(plain, wide, smoothstep(0., .03, cover)), smoothstep(1., 2., blur));
+  }
+  let lit = backdrop_light(shade);
+  var share = 1. - cover;
+  if (solids.w > 0. && blur <= 1.) {
+    // The filter's edge is not quite where the rays counted it. How far the
+    // pixel's colour is from the surface's to the floor's says how much floor
+    // it holds, as far as the two differ.
+    let solid = solids.xyz / solids.w;
+    let across = full * shade - solid;
+    let apart = dot(across, across);
+    let seen = dot(own - solid, across) / max(apart, 1e-9);
+    let sure = apart / (apart + .06 * dot(full * shade, full * shade) + 1e-9);
+    share = clamp(share + clamp(seen - share, -.2, .2) * sure, 0., 1.);
+  }
+  var result = max(light + (lit - full * shade) * share, vec3f(0.));
+  // Nor may the exchange overshoot what is on both sides of the edge.
+  if (solids.w > 0.) {
+    result = max(result, min(min(low, lit), light));
+    result = min(result, max(max(high, lit), light));
+  }
+  return result;
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
@@ -173,6 +352,13 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     linear = max(receiver.foreground.xyz, vec3f(0.));
   }
   var c = vec4f(0.0);
+  if (Q.backdrop.w > 2.5) {
+    linear = finish_floor(vec2i(g.xy), idx, linear);
+    cov = 1.;
+  } else if (Q.backdrop.w > 1.5) {
+    // As light, like the other films: a bright backdrop eats into a dark edge.
+    linear += inv_neutral(decode_srgb(Q.backdrop.xyz)) * (1. - cov);
+  }
   if (Q.backdrop.w < 0.5 || Q.dims.z != 0u) {
     if (cov > 0.001) {
       let straight = linear / max(cov, 0.001);

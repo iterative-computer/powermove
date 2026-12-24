@@ -152,6 +152,9 @@ pub enum Preview {
     /// Internal transport state, never stored as a user preference.
     Playback,
     Refine,
+    /// Internal: a paused viewer in Auto, once it rests. It looks finished, but
+    /// never holds up input: see `settled` in the Studio service.
+    Settled,
     Final,
 }
 impl Preview {
@@ -307,6 +310,11 @@ fn preview_tier(
             salt: 1,
             denoise: Denoise::Oidn,
         },
+        Preview::Settled => Tier::Final {
+            samples: source.final_samples(request)?,
+            salt: 1,
+            denoise: Denoise::Guided,
+        },
     })
 }
 
@@ -420,6 +428,10 @@ impl SceneSource for ViewerSource {
             .unwrap_or(false)
     }
 
+    fn through_shot(&self, request: &SceneRequest) -> bool {
+        self.read(|s| Ok(s.through_shot(request))).unwrap_or(true)
+    }
+
     fn is_interactive_preview(&self) -> bool {
         self.read(|s| Ok(s.is_interactive_preview())).unwrap_or(false)
     }
@@ -434,6 +446,10 @@ impl SceneSource for ViewerSource {
 
     fn is_video_sequence(&self) -> bool {
         self.read(|s| Ok(s.is_video_sequence())).unwrap_or(false)
+    }
+
+    fn same_shot(&self, one: &SceneRequest, other: &SceneRequest) -> bool {
+        self.read(|s| Ok(s.same_shot(one, other))).unwrap_or(true)
     }
 
     fn layer_failures(
@@ -460,6 +476,10 @@ impl SceneSource for ViewerSource {
 
 #[cfg(feature = "kernel")]
 impl pm_studio3d_engine::compositor::Source for ViewerSource {
+    fn within_shot(&self, request: &SceneRequest) -> Result<SceneRequest, String> {
+        self.read(|s| s.within_shot(request))
+    }
+
     fn final_samples(&self, request: &SceneRequest) -> Result<u32, String> {
         self.read(|s| s.final_samples(request))
     }

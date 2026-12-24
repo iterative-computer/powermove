@@ -25,11 +25,12 @@ This applies to both native generated panels and extension/webview panels.
 
 ## The loop
 
-1. Call `start_session` with `includeExtensionStaging: true` to get
+1. Call `pm.extensions.staging()` in `run_script` to get
    `stagingDirectory`, a private copy of the user's extensions, and
    `apiPackDirectory`, the authoring guides and types. Nothing in the staging
    folder runs until you publish.
-2. Write or edit one folder per extension in `stagingDirectory`. The folder name
+2. Write or edit one folder per extension in `stagingDirectory`, with your own
+   file tools or `pm.extensions.write`. The folder name
    is the manifest `id`.
 3. Call `pm.extensions.publish` in `run_script` with every folder you changed:
    `{ extensions: [{ id: "hello-panel", action: "created", summary: "..." }] }`.

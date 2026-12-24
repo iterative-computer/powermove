@@ -723,6 +723,9 @@ struct View {
     studio_preview: studio::Preview,
     studio_view: studio::ViewCamera,
     camera_rest_at: Option<f64>,
+    /// The camera at `camera_rest_at` is a view just opened on the shot, not
+    /// one on the move.
+    view_opened: bool,
     focus_group: Option<String>,
     point_edit_layer: Option<String>,
     /// Auto draws dragged frames of a slow project reduced (an editor's
@@ -1398,6 +1401,11 @@ impl Viewer {
                 }
                 v.camera_rest_at =
                     interactive.then(|| trace::now() + policy::CAMERA_SETTLE_IDLE_SECONDS);
+                v.view_opened = interactive
+                    && matches!(
+                        v.studio_view,
+                        studio::ViewCamera::Active | studio::ViewCamera::Layer { .. },
+                    );
                 v.studio_view = camera;
                 v.stamp.sequence += 1;
                 if interactive {
@@ -2370,6 +2378,7 @@ impl EngineService {
                 studio_preview: studio::Preview::debug_default().map_err(anyhow::Error::msg)?,
                 studio_view: studio::ViewCamera::Active,
                 camera_rest_at: None,
+                view_opened: false,
                 focus_group: None,
                 point_edit_layer: None,
                 adapt_drags: false,
@@ -2468,6 +2477,9 @@ struct Runtime {
     /// preview's, taken when it was handed over. Any newer picture (a seek,
     /// an edit, play) is a preview again.
     full_for: Option<Stamp>,
+    /// The quick picture of a paused 3D scene was drawn for this stamp: the
+    /// settled one after it is the finished one.
+    quick_for: Option<Stamp>,
     /// A wide preview for this stamp fell back to the live renderer.
     preview_fallback: Option<Stamp>,
     /// First time a wide preview of this stamp needed override answers.
@@ -2725,6 +2737,7 @@ fn draw_ahead(
         let spec = spec_at(&turn);
         flights.push_back(Flight {
             studio_epoch: None,
+            studio_still: None,
             id,
             studio_render_id: None,
             stamp,
@@ -3020,8 +3033,17 @@ mod ready_frames_tests {
         }
     }
 }
+/// The two pictures of a paused 3D scene in Auto.
+#[derive(Clone, Copy, PartialEq)]
+enum StudioStill {
+    /// Drawn at once on the grid it moves on, with a few samples: a preview.
+    Quick,
+    /// The finished one, once the viewer has rested on the quick one.
+    Final,
+}
 struct Flight {
     studio_epoch: Option<u64>,
+    studio_still: Option<StudioStill>,
     id: u64,
     studio_render_id: Option<u64>,
     stamp: Stamp,
@@ -3153,6 +3175,7 @@ thread_local! {
 /// One frame taken from the shared state, drawn without its lock.
 struct Work {
     studio_epoch: Option<u64>,
+    studio_still: Option<StudioStill>,
     transient: bool,
     id: u64,
     stamp: Stamp,
@@ -3529,6 +3552,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         id: u64,
         stamp: Stamp,
         viewer: Option<bool>,
+        /// A resting viewer's: whatever another viewer wants comes first.
+        gives_way: bool,
     }
     let progress_work = Arc::new(Mutex::new(None::<Drawing>));
     let progress_context = progress_work.clone();
@@ -3550,7 +3575,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
     let cancel_context = progress_work.clone();
     let cancel_weak = Arc::downgrade(&shared);
     engine.studio_viewer_frame = Some(Arc::new(move || {
-        let Drawing { id, stamp, viewer } = (*cancel_context.lock().unwrap())?;
+        let Drawing { id, stamp, viewer, gives_way } = (*cancel_context.lock().unwrap())?;
         let fast = viewer?;
         let superseded = cancel_weak.upgrade().is_none_or(|shared| {
             let state = shared.state.lock().unwrap();
@@ -3560,6 +3585,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     .views
                     .get(&id)
                     .is_none_or(|v| v.stamp != stamp || !v.commands.is_empty())
+                || (gives_way
+                    && state.views.iter().any(|(other, v)| {
+                        *other != id && ((v.dirty && !v.hidden) || !v.commands.is_empty())
+                    }))
         });
         Some(studio::ViewerFrame { fast, superseded })
     }));
@@ -3849,6 +3878,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     if t.gpu_ok && !t.cache_hit && t.disk != 2 {
                         r.studio_auto.completed(epoch, t.render_submitted.max(t.worker_start), t.completed);
                     }
+                } else if f.studio_still == Some(StudioStill::Final) {
+                    // The finished picture says nothing about a moving one,
+                    // but only the scaler for that is needed from here.
+                    r.studio_auto.note_busy_until(t.completed);
+                    if t.gpu_ok && !r.transport.running() {
+                        let spec = FrameSpec { scale: r.studio_auto.scale(), ..f.spec };
+                        engine.expect_studio_motion(&spec, false);
+                    }
                 } else if t.gpu_ok && !t.cache_hit && f.spec.moment != Moment::Playing {
                     r.studio_auto.note_busy_until(t.completed);
                     // The picture at rest is done. What it took says where 3D
@@ -3863,7 +3900,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     {
                         r.studio_auto.rested(f.stamp.doc_id, ms, f.spec.scale);
                         let spec = FrameSpec { scale: r.studio_auto.scale(), ..f.spec };
-                        engine.expect_studio_motion(&spec, false);
+                        // The final picture may still want this one's scaler.
+                        let more = f.studio_still == Some(StudioStill::Quick);
+                        engine.expect_studio_motion(&spec, more);
                     }
                     let cost = (t.completed - t.worker_start) * 1000.;
                     #[cfg(test)]
@@ -4368,6 +4407,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         ids.sort_by_key(|id| (*id <= cursor, *id));
         let mut ask = None::<SettleAsk>;
         let mut ahead = None::<Work>;
+        let running: Vec<u64> = runtime
+            .iter()
+            .filter(|(_, r)| r.transport.running())
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             let v = state.views.get_mut(&id).unwrap();
             let r = runtime.entry(id).or_insert_with(|| {
@@ -4419,6 +4463,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     full_owed: None,
                     settle_at: None,
                     full_for: None,
+                    quick_for: None,
                     preview_fallback: None,
                     preview_pending: None,
                     was_playing: false,
@@ -4689,6 +4734,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 } else if v.dirty {
                     // Its preview is being drawn again first.
                     r.settle_at = Some((owed, now + policy::SETTLE_IDLE_SECONDS));
+                } else if r.quick_for == Some(owed)
+                    && running.iter().any(|other| *other != id)
+                {
+                    // The finished 3D picture is traced on this thread: it
+                    // waits while another viewer plays.
+                    r.settle_at = Some((owed, now + policy::SETTLE_IDLE_SECONDS));
                 } else if settling.is_some() || ask.is_some() {
                     // One settled picture at a time: this one is next.
                     r.settle_at = Some((owed, now + SETTLE_NEXT_SECONDS));
@@ -4722,6 +4773,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         look: v.look(false, false, false),
                     });
                 }
+            }
+            // A view opened while playing goes on as playback draws it. As a
+            // move, its first half second would be drawn another way.
+            if std::mem::take(&mut v.view_opened) && playing {
+                v.camera_rest_at = None;
             }
             if v.camera_rest_at.is_some_and(|at| now >= at) {
                 v.camera_rest_at = None;
@@ -4907,6 +4963,16 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // mode and auto-settles via `camera_rest_at`.
             let resting =
                 !camera_motion && quality == 1. && moment == Moment::Paused && !r.transport.running();
+            // Prime the actual interactive MetalFX grid on open. Returning
+            // to it after the first full frame can reuse the parked scaler.
+            let warm_grid = grid.filter(|(scale, _)| opening && *scale < full);
+            let studio_still = (adaptive && resting && warm_grid.is_none()).then(|| {
+                if settling && r.quick_for == Some(v.stamp) {
+                    StudioStill::Final
+                } else {
+                    StudioStill::Quick
+                }
+            });
             let text_grid = (!studio_scene && !camera_motion
                 && quality == 1.
                 && (moment != Moment::Scrub || v.editing || v.recent_edit))
@@ -4916,9 +4982,6 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 .ready
                 .scale(v.stamp, time)
                 .filter(|_| turn && playing && !capture);
-            // Prime the actual interactive MetalFX grid on open. Returning
-            // to it after the first full frame can reuse the parked scaler.
-            let warm_grid = grid.filter(|(scale, _)| opening && *scale < full);
             let (scale, settled) = if capture {
                 (full, false)
             } else if let Some(scale) = ready {
@@ -4930,6 +4993,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             } else if full_studio || (studio_scene && resting) {
                 // Go straight from motion to the production grid. Keep the
                 // displayed frame until its replacement finishes on the GPU.
+                if studio_still == Some(StudioStill::Quick) {
+                    r.quick_for = Some(v.stamp);
+                    (r.full_owed, r.full_for) = (Some(v.stamp), None);
+                }
                 (full, resting)
             } else if let Some(scale) = text_grid {
                 // Keep the native glyph grid at Play and at Stop; the
@@ -4981,6 +5048,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let mut look = v.look(capture, transport_running, moment == Moment::Scrub);
             if full_studio && resting {
                 look.studio_preview = studio::Preview::Final;
+            } else if studio_still == Some(StudioStill::Final) {
+                look.studio_preview = studio::Preview::Settled;
+                look.studio_full_quality = true;
             } else if warm_grid.is_some() {
                 // The first transient frame primes the interactive scaler
                 // before idle refinement creates the full-size one.
@@ -4995,6 +5065,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 ahead: !turn,
                 turns,
                 studio_epoch,
+                studio_still,
                 transient: v.transient_snapshot.is_some(),
                 id,
                 stamp: v.stamp,
@@ -5143,6 +5214,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         }
         if let Some(Work {
             studio_epoch,
+            studio_still,
             transient,
             id,
             stamp,
@@ -5181,7 +5253,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 });
             let started = trace::now();
             // Live playback, scrubbing and captures never publish per-frame UI.
-            let studio_job = if matches!(look.studio_preview, studio::Preview::Refine | studio::Preview::Final)
+            let studio_job = if matches!(look.studio_preview, studio::Preview::Refine | studio::Preview::Settled | studio::Preview::Final)
                 && !look.camera_motion
                 && spec.moment == Moment::Paused && !capture
                 && engine.draws_studio(&scene, spec.time)
@@ -5367,6 +5439,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 id,
                 stamp,
                 viewer: (!capture).then_some(!look.studio_full_quality),
+                gives_way: studio_still == Some(StudioStill::Final),
             });
             let result = if !drag_commit && interrupted() {
                 Err(pm_render::RenderError::Abandoned.into())
@@ -5487,7 +5560,19 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     }
                     v.capture |= capture;
                     v.dirty = true;
-                    if studio_epoch.is_none() && spec.moment != Moment::Playing
+                    if studio_still == Some(StudioStill::Final) {
+                        // The quick picture is still up. Given way to another
+                        // viewer, the finished one is asked for again after it.
+                        if v.stamp == stamp
+                            && v.commands.is_empty()
+                            && let Some(r) = runtime.get_mut(&id)
+                        {
+                            v.dirty = false;
+                            r.full_for = None;
+                            r.settle_at =
+                                Some((stamp, trace::now() + policy::SETTLE_IDLE_SECONDS));
+                        }
+                    } else if studio_epoch.is_none() && spec.moment != Moment::Playing
                         && let Some(r) = runtime.get_mut(&id)
                     {
                         r.auto.record_interrupted(
@@ -5600,7 +5685,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         }
                         #[cfg(test)]
                         {
-                            s.before_completed = shared.before_completed.lock().unwrap().take();
+                            let mut held = shared.before_completed.lock().unwrap();
+                            s.before_completed = held.take();
                             if shared
                                 .invalidate_next_submission
                                 .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -5627,13 +5713,16 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         v.status.studio_render = studio_job;
                         flights.push_back(Flight {
                             studio_epoch,
+                            studio_still,
                             id,
                             studio_render_id: studio_job.map(|job| job.id),
                             stamp,
                             moves,
                             spec,
                             camera_motion: look.camera_motion,
-                            settled: !look.camera_motion && spec.final_picture(&scene),
+                            settled: !look.camera_motion
+                                && studio_still != Some(StudioStill::Quick)
+                                && spec.final_picture(&scene),
                             submission: s,
                             gpu_done: false,
                             drag_bytes: (spec.moment == Moment::Scrub && !spec.exact)
@@ -6837,6 +6926,38 @@ mod worker_tests {
         v.retire();
     }
 
+    /// Camera / Viewport while playing: the picture goes on, drawn as playback
+    /// is, and only a view being moved counts as a camera on the move.
+    #[test]
+    fn a_view_opened_while_playing_is_drawn_as_playback() {
+        let service = EngineService::start(pm_gpu::Gpu::new("view-while-playing").unwrap()).unwrap();
+        let v = shapes_viewer(&service, None);
+        v.studio_preview(studio::Preview::Refine).unwrap();
+        v.command(TransportCommand::Play { rate: pm_protocol::common::PlaybackRate::NORMAL }).unwrap();
+        wait_for(&v, "playback", |s| {
+            s.frame.as_ref().is_some_and(|f| f.gpu_ok && f.moment == Moment::Playing)
+        });
+        let mut camera =
+            studio::FreeView { ortho: false, roll: 0., eye: [0., 0., 5.], target: [0.; 3], zoom: 1. };
+        let tier = |v: &Viewer| {
+            service.shared.state.lock().unwrap().views[&v.id].look(false, true, false).studio_preview
+        };
+        for view in [Some(camera), None, Some(camera)] {
+            v.studio_view_at(view, trace::now()).unwrap();
+            let stamp = v.stamp();
+            wait_for(&v, "a playing frame of the new view", |s| {
+                s.frame.as_ref().is_some_and(|f| {
+                    f.gpu_ok && Some(f.stamp) == stamp && f.moment == Moment::Playing
+                })
+            });
+            assert_eq!(tier(&v), studio::Preview::Playback);
+        }
+        camera.eye[0] = 1.;
+        v.studio_view_at(Some(camera), trace::now()).unwrap();
+        assert_eq!(tier(&v), studio::Preview::Live, "a view being moved answers at once");
+        v.retire();
+    }
+
     #[test]
     fn camera_input_keeps_the_oldest_origin_across_superseded_frames() {
         let service=EngineService::start(pm_gpu::Gpu::new("camera-input-origin").unwrap()).unwrap();
@@ -7720,13 +7841,29 @@ mod worker_tests {
         std::sync::mpsc::Receiver<metal::MTLCommandBufferStatus>,
         std::sync::mpsc::Sender<()>,
     ) {
+        hold_next(service, false)
+    }
+
+    /// The next frame's completion waits, and fails when `invalid`: both of the
+    /// same frame, also when one is drawn just now.
+    fn hold_next(
+        service: &EngineService,
+        invalid: bool,
+    ) -> (
+        std::sync::mpsc::Receiver<metal::MTLCommandBufferStatus>,
+        std::sync::mpsc::Sender<()>,
+    ) {
         let (entered, hold) = std::sync::mpsc::channel();
         let (resume, release) = std::sync::mpsc::channel();
         let release = Mutex::new(release);
-        *service.shared.before_completed.lock().unwrap() = Some(Arc::new(move |status| {
+        let mut next = service.shared.before_completed.lock().unwrap();
+        *next = Some(Arc::new(move |status| {
             let _ = entered.send(status);
             let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(5));
         }));
+        let failing = &service.shared.invalidate_next_submission;
+        failing.store(invalid, std::sync::atomic::Ordering::Relaxed);
+        drop(next);
         (hold, resume)
     }
 
@@ -7824,11 +7961,7 @@ mod worker_tests {
         let service = EngineService::start(pm_gpu::Gpu::new("failed-flight").unwrap()).unwrap();
         let v = shapes_viewer(&service, None);
         wait_for_pose(&v, seconds(0.));
-        let (hold, resume) = hold_next_completion(&service);
-        service
-            .shared
-            .invalidate_next_submission
-            .store(true, Ordering::Relaxed);
+        let (hold, resume) = hold_next(&service, true);
         v.scrub(seconds(0.2)).unwrap();
         assert_eq!(
             hold.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -8956,8 +9089,8 @@ mod worker_tests {
             .unwrap()
             .iter()
             .rev()
-            .find(|(exact, m, _)| !exact && *m == Moment::Paused)
-            .and_then(|(_, _, paths)| paths.paths.get("large-clip").cloned());
+            .filter(|(exact, m, _)| !exact && *m == Moment::Paused)
+            .find_map(|(_, _, paths)| paths.paths.get("large-clip").cloned());
         assert_eq!(last, Some(optimized));
         v.retire();
     }

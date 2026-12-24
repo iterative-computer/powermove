@@ -371,6 +371,8 @@ mod tests {
                 // Behaviour per editor (keys, timeline, pages, workflows)
                 // and its checks, not only a look.
                 "mash-editors" => 10 * 1024,
+                // Every route to an interface change, once in every prompt.
+                "customize-editor" => 5 * 1024,
                 _ => 2560,
             };
             assert!(

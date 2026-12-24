@@ -14,6 +14,17 @@ Any change is authorized, from a tweak to a 1:1 rebuild of another editor's inte
 - **Beyond the stock surfaces:** `pm.extensions.staging()`, then a v4 extension (`timeline.paint`, `tools.register`, `slots.contribute`, `commands.register`, `pm.extensions.fork({ id })`, `pm.panels.replace`), then `pm.extensions.publish()`.
 - **Look at it:** `capture_panel("window"|"toolbar"|<panel>)` returns a `path`; `computer_use_panel` uses a panel as a person would.
 
+## When a setting isn't enough
+Start with `await pm.ui.tree()`: every node lists its source (built-in or fork) and its `change` routes (setting, mount, fork, or protected). Use them instead of saying something can't be changed. In order:
+1. Settings: `pm.chrome.timeline.set` (columns, clipColors, clipColorMode, timecodeSize), `pm.timelineUi.set` (zoom, scroll), `pm.layers.set(id, { labelColor })`.
+2. Hide the native item and `pm.controls.mount` your own.
+3. Fork the built-in, edit it and publish: `toolbar` (an ordered list of items; macOS still draws it), `status-bar`, `panel-header` (tab text and order), `timeline` (clip fills, bar text, badges, outlines, timecode colour and size: its clipStylesForModel and timecodeStyleForModel), inspector, viewer, assets, color, easing, export, fxbrowser, layer-effects, agent.
+4. A new extension panel: `pm.panels.begin(placement, planned)`, `pm.panels.build` for each step until it is ready (or cancelled, with the error). Say where it is.
+
+The top left of the bar: `pm.chrome.home.set({ visible, icon, tooltip, command })` is the Home button, `pm.chrome.projectTitle.set({ visible, showSubtitle, showChevron })` the project's name, `pm.chrome.projectMenu.set({ items, recent, recentCount })` its menu (items: `{ builtin: home|open|newProject|newWindow|recent|rename|revealInFinder|projectSettings|export|close }`, `{ separator: true }` or `{ label, command }`). Project settings are `pm.project.settings.get/set`. The Settings gear always stays at the top right; only its glass can go (`pm.chrome.settingsButton.set({ glass: false })`).
+
+Make related changes in one script (one Undo step). The work is done when a whole-window capture after the last change shows every requested part, never with a list of how the window still differs. Call a part impossible only after the routes above failed, quoting the error.
+
 ## Facts
 - The person's view, playhead, zoom and selection change through `pm.ui.present(cmd, { ask })`.
 - `toolbar.settings`, `settings.*` and `system.*` can't be changed.

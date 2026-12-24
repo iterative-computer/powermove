@@ -263,6 +263,21 @@ impl Mesh {
 }
 
 impl Glow {
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
+    pub(super) fn has_add(&self, mask: u32) -> bool {
+        self.add.contains_key(&mask)
+    }
+
+    #[cfg(all(test, feature = "metalfx", target_os = "macos"))]
+    pub(super) fn adds(&self) -> usize {
+        self.add.len()
+    }
+
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
+    pub(super) fn keep_add(&mut self, mask: u32, pipeline: Option<wgpu::ComputePipeline>) {
+        self.add.extend(pipeline.map(|p| (mask, p)));
+    }
+
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
             buffer: blank(device, 4),
@@ -481,24 +496,19 @@ impl Renderer {
         true
     }
 
+    pub(super) fn release_glow_notes(&mut self) {
+        let Some(rt) = &mut self.rt else { return };
+        self.glow.memory = blank(&self.device, 0);
+        self.glow.forget = true;
+        rt.group = rt.tlas.as_ref().map(|tlas| super::rt_group(&self.device, &rt.layout, tlas, &self.glow));
+    }
+
     /// The pass that draws glowing meshes for the picture just traced.
     pub(super) fn ensure_glow_add(&mut self, mask: Option<u32>) -> Option<wgpu::ComputePipeline> {
         let mask = mask.filter(|mask| mask & super::SPEC_GLOW != 0)?;
         let rt = self.rt.as_ref()?;
         let device = &self.device;
-        Some(self.glow.add.entry(mask).or_insert_with(|| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("glow add"),
-                layout: Some(&rt.pl),
-                module: &rt.module,
-                entry_point: Some("glow_add"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[("cap_mask", f64::from(mask)), ("trace_mode", 2.)],
-                    ..Default::default()
-                },
-                cache: None,
-            })
-        }).clone())
+        Some(self.glow.add.entry(mask).or_insert_with(|| add_pipeline(device, &rt.pl, &rt.module, mask)).clone())
     }
 
     pub(super) fn encode_glow_add(&self, enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup) {
@@ -623,6 +633,20 @@ impl Renderer {
         }
         Vec::new()
     }
+}
+
+pub(super) fn add_pipeline(device: &wgpu::Device, pl: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, mask: u32) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("glow add"),
+        layout: Some(pl),
+        module,
+        entry_point: Some("glow_add"),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants: &[("cap_mask", f64::from(mask)), ("trace_mode", 2.)],
+            ..Default::default()
+        },
+        cache: None,
+    })
 }
 
 fn read<T: bytemuck::AnyBitPattern + bytemuck::NoUninit>(device: &wgpu::Device, queue: &wgpu::Queue, from: &wgpu::Buffer, bytes: u64) -> Vec<T> {
