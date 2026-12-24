@@ -81,10 +81,11 @@ pub(crate) fn missing_fonts_line(news: &[FontNotice]) -> Option<String> {
             }
             _ => format!("{family} isn’t on this Mac. Its text is drawn in {drawn}."),
         },
-        _ => format!(
-            "{} aren’t on this Mac. Their text is drawn in {drawn}.",
-            crate::collab::share_sheet::listed(&families)
+        [ref rest @ .., last] => format!(
+            "{} and {last} aren’t on this Mac. Their text is drawn in {drawn}.",
+            rest.join(", ")
         ),
+        [] => return None,
     })
 }
 /// One query mirror per project: it follows publications incrementally and

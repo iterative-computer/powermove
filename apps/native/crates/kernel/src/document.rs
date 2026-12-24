@@ -29,6 +29,7 @@ use crate::commands::{Command, Origin};
 use crate::error::{ProjectIoError, TransactionError};
 use crate::history::{History, HistoryMark, next_token};
 use crate::model::{self, LayerInfo};
+use crate::project_files::Locks;
 use crate::project_fonts::{FontStep, RestoredFonts, SharedProjectFonts};
 use crate::project_io::save::HistoryToWrite;
 use crate::project_io::{
@@ -295,8 +296,8 @@ pub struct DocumentStore {
     runtime_project: Option<String>,
     text_host: Option<crate::text_host::SharedTextHost>,
     fonts: Option<SharedProjectFonts>,
-    /// Every font the project was set in at its last save.
-    saved_fonts: Option<Value>,
+    /// What the project used at its last save.
+    saved_locks: Locks,
     doc_id: u64,
     current: Arc<Document>,
     file: ProjectFile,
@@ -490,7 +491,7 @@ impl DocumentStore {
             runtime_project: None,
             text_host: None,
             fonts: None,
-            saved_fonts: None,
+            saved_locks: Locks::default(),
             doc_id: new_doc_id(),
             current,
             file,
@@ -2185,8 +2186,8 @@ impl DocumentStore {
     pub(crate) fn set_fonts(&mut self, fonts: Option<SharedProjectFonts>) {
         self.fonts = fonts;
     }
-    pub(crate) fn saved_fonts(&self) -> Option<&Value> {
-        self.saved_fonts.as_ref()
+    pub(crate) fn saved_locks(&self) -> &Locks {
+        &self.saved_locks
     }
     /// The fonts a library project carries ([`crate::project_fonts`]).
     pub(crate) fn set_fonts_member(&mut self, member: Option<Value>) {
@@ -2226,7 +2227,7 @@ impl DocumentStore {
             let file = &mut self.file;
             crate::project_fonts::adopt(&mut file.envelope.extra, &mut file.media, fonts);
         }
-        self.saved_fonts = receipt.fonts_lock.clone();
+        self.saved_locks = receipt.locks.clone();
         if let Some(root) = self.root().cloned() {
             crate::media_versions::hydrate_embedded(
                 &root,

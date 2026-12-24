@@ -1,13 +1,13 @@
 //! Who is ahead, for the title bar: asked when the window gets the focus and
 //! now and then. It fetches nothing and changes nothing but the list of
 //! blocked versions.
-use super::{Link, Shared, lock::Lock};
+use super::{Link, Shared, ask::Extension, lock::Lock};
 use crate::{
     Result,
     wire::{
         ExtensionCloudId, ExtensionId, Sha1,
         people::Role,
-        sync::{Guests, Refs},
+        sync::Guests,
     },
 };
 use pm_ext_history::ObjectId;
@@ -24,10 +24,11 @@ pub struct State {
     /// Newer versions exist that a member has to let guests read first.
     pub waiting: bool,
     /// Extensions held in this project that carry a guest's change no member
-    /// has added or undone.
+    /// has added or undone, and whose.
     pub guests_changes: Vec<(ExtensionCloudId, ExtensionId, Sha1, Guests)>,
-    /// Extensions here whose version an owner blocked: they aren't loaded.
-    pub blocked: Vec<ExtensionId>,
+    /// Extensions here whose version an owner blocked, or that was made from
+    /// such a one: they aren't loaded until an owner clears that version.
+    pub blocked: Vec<Extension>,
 }
 /// What a pull would bring.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -99,10 +100,10 @@ impl Shared<'_> {
                 .filter(|held| !held.guests.accepted())
                 .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guests.clone()))
                 .collect(),
-            blocked: self.blocked(&refs, &lock)?,
+            blocked: self.blocked(&lock)?,
         }))
     }
-    fn blocked(&self, refs: &Refs, lock: &Lock) -> Result<Vec<ExtensionId>> {
+    fn blocked(&self, lock: &Lock) -> Result<Vec<Extension>> {
         let registry = self.registry()?;
         let mut out = vec![];
         for (id, entry) in &lock.entries {
@@ -110,8 +111,9 @@ impl Shared<'_> {
                 Some(_) => self.own_copy(id, &entry.id)?,
                 None => self.library(id, &entry.id)?,
             };
-            if refs.blocked.iter().any(|x| x.id == *id) && registry.is_blocked(&at.folder) {
-                out.push(entry.id.clone());
+            if at.folder.is_dir() && registry.is_blocked(&at.folder) {
+                let (cloud_id, id) = (id.clone(), entry.id.clone());
+                out.push(Extension { cloud_id, id, tree: Sha1(at.tree) });
             }
         }
         Ok(out)

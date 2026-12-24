@@ -82,6 +82,7 @@ use super::envelope::{self, DocumentParts, HistoryPart};
 use super::{MediaEntry, MediaSource, MediaTable};
 use crate::error::{ProjectIoError, io_err};
 use crate::history::HistorySnapshot;
+use crate::project_files::Locks;
 
 const CHUNK: usize = 1 << 20;
 /// `Math.max(16 * 1024 * 1024, liveBytes / 2)`.
@@ -164,6 +165,8 @@ pub struct SaveOptions {
     pub unconfirmed: Option<PathBuf>,
     /// Says which fonts the project carries. `None`: the ones the file has.
     pub fonts: Option<crate::project_fonts::FontsOf>,
+    /// Says which extensions the project uses, for its history.
+    pub extensions: Option<crate::project_files::ExtensionsOf>,
 }
 
 /// The `history` member a plan writes.
@@ -282,8 +285,8 @@ pub struct SaveReceipt {
     pub media: MediaTable,
     /// The fonts the file now carries; `None` when nothing was written.
     pub(crate) fonts: Option<crate::project_fonts::Written>,
-    /// Every font the project was set in; `None` when nobody could say.
-    pub(crate) fonts_lock: Option<Value>,
+    /// What the project used.
+    pub(crate) locks: Locks,
     /// Bytes of media kept without being written again (append layout) or
     /// copied from the previous file's ranges (compaction).
     pub reused_media_bytes: u64,
@@ -659,12 +662,15 @@ impl SavePlan {
     /// [`ProjectIoError::Finalize`] and [`ProjectIoError::Conflict`] for the
     /// two cases that say otherwise).
     pub fn run(&self) -> Result<SaveReceipt, ProjectIoError> {
+        // Before the file is written: a folder that changes from now on
+        // belongs to the next save.
+        let extensions = (self.options.extensions.as_ref()).and_then(|of| of.now(&self.document));
         let fonts = self.fonts_now();
         let mut receipt = match fonts.as_ref().and_then(|fonts| self.with_fonts(fonts)) {
             Some(plan) => plan.write(),
             None => self.write(),
         }?;
-        receipt.fonts_lock = fonts.and_then(|fonts| fonts.lock);
+        receipt.locks = Locks { extensions, fonts: fonts.and_then(|fonts| fonts.lock) };
         Ok(receipt)
     }
 
@@ -779,7 +785,7 @@ impl SavePlan {
             // The store keeps its media ranges as they are.
             media: MediaTable::default(),
             fonts: None,
-            fonts_lock: None,
+            locks: Locks::default(),
             reused_media_bytes: 0,
             backup: None,
             displaced: None,
@@ -1223,7 +1229,7 @@ impl SavePlan {
             document_sha256: doc_sha,
             version,
             fonts: Some(self.fonts_written(&table)),
-            fonts_lock: None,
+            locks: Locks::default(),
             media: table,
             reused_media_bytes,
             backup,

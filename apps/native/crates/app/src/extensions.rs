@@ -494,6 +494,7 @@ impl Drop for Extensions {
     fn drop(&mut self) {
         if let Some(doc_id) = self.doc_id {
             crate::mcp_services::set_resources(doc_id, None);
+            crate::project_extensions::forget_inventory(doc_id);
         }
     }
 }
@@ -2138,6 +2139,10 @@ impl Controller {
             Some((publication.revision, native_rev, self.extensions.native_loading));
         let mut publication = publication.clone();
         publication.settled &= self.extensions.native_loading == 0;
+        // One still loading would be missing from it.
+        if publication.settled {
+            self.note_inventory();
+        }
         if let Some(value) = publication.contributions.as_deref() {
             let mut value = value.clone();
             value["definitions"] = json!(native_effect_definitions(

@@ -13,6 +13,7 @@ use std::{
     io::Read,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// A project's `pending-media/` folder.
@@ -28,6 +29,13 @@ pub enum Pinned {
     /// The project isn't shared: nothing is kept.
     NotShared,
 }
+
+/// Held from before a save keeps an original until its version names it.
+pub(crate) struct Saving(#[allow(dead_code)] fs::File);
+
+/// How long a push waits for the saves being made into versions before it
+/// leaves every original to the next push.
+const SAVES: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
 
 pub(crate) fn is_hash(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -143,20 +151,53 @@ impl PendingMedia<'_> {
         }
         keep_in(&self.dir(), sha256, bring)
     }
+    fn saves(&self) -> Result<fs::File> {
+        let mut open = fs::OpenOptions::new();
+        open.create(true).truncate(false).read(true).write(true);
+        Ok(open.open(self.0.dir().join(".saving"))?)
+    }
+    /// Keeps [`PendingMedia::release_sent`], in any process, from taking what
+    /// a save keeps before its version names it. `None` when the project
+    /// isn't shared.
+    pub(crate) fn saving(&self) -> Result<Option<Saving>> {
+        if self.0.sidecar()?.cloud_project.is_none() {
+            return Ok(None);
+        }
+        let file = self.saves()?;
+        flock(&file, libc::LOCK_SH)?;
+        Ok(Some(Saving(file)))
+    }
+    /// Waits, before anything else is held, until no save is being made into
+    /// a version. `None` when one still is.
+    fn no_saves(&self) -> Result<Option<fs::File>> {
+        let (file, until) = (self.saves()?, Instant::now() + SAVES);
+        while !flock(&file, libc::LOCK_EX | libc::LOCK_NB)? {
+            if Instant::now() >= until {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(Some(file))
+    }
     /// Lets go of every original the cloud has: what no version since the
     /// cloud's newest names. Call it after a push is confirmed
-    /// ([`ProjectHistory::set_cloud_head`]). Returns how many went.
+    /// ([`ProjectHistory::set_cloud_head`]). Returns how many went: none while
+    /// a save is being made into a version, which the next push makes up for.
     pub fn release_sent(&self) -> Result<usize> {
+        if !self.dir().is_dir() {
+            return Ok(0);
+        }
+        let Some(_no_saves) = self.no_saves()? else {
+            return Ok(0);
+        };
         let _held = self.0.lock()?;
         let kept: Vec<_> = match fs::read_dir(self.dir()) {
             Ok(entries) => entries.flatten().collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e.into()),
         };
-        let unsent = match self.0.repo()? {
-            Some(repo) => named_since(&repo, self.0.head()?, self.0.cloud_head()?)?,
-            None => BTreeSet::new(),
-        };
+        let mut unsent = self.unsent()?;
+        unsent.extend(self.0.small_to_name()?);
         let mut gone = 0;
         for entry in kept {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -174,6 +215,23 @@ impl PendingMedia<'_> {
         match self.0.repo()? {
             Some(repo) => named_since(&repo, self.0.head()?, self.0.cloud_head()?),
             None => Ok(BTreeSet::new()),
+        }
+    }
+}
+
+/// False when `how` says not to wait and another holds it.
+fn flock(file: &fs::File, how: i32) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: a descriptor `file` owns.
+        if unsafe { libc::flock(file.as_raw_fd(), how) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => {}
+            std::io::ErrorKind::WouldBlock => return Ok(false),
+            _ => return Err(error),
         }
     }
 }

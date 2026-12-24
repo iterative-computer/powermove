@@ -404,6 +404,10 @@ impl pm_mcp::store::StoreRead for StoreHttp {
 /// Makes a version of every save of the profile's project files.
 pub fn project_files(profile: &Path) -> pm_kernel::project_files::SharedProjectFiles {
     let keeper = Keeper::start(profile);
+    let home = profile.to_owned();
+    keeper.ask_extensions(Box::new(move |project, doc_id, document| {
+        crate::project_extensions::saved(&home, project, doc_id, document)
+    }));
     *KEEPER.lock().unwrap() = Arc::downgrade(&keeper);
     pm_kernel::project_files::SharedProjectFiles(keeper)
 }

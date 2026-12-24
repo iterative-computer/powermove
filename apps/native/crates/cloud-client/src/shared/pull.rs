@@ -306,18 +306,7 @@ impl Shared<'_> {
                 trust: version.guests.trusted_by(&self.account.id),
                 by: author(&version.by).name,
             };
-            // What this account brought is in its own Library.
-            let loaded = uses.loaded.iter().find(|x| x.cloud_id == version.id.as_str());
-            let at = match loaded {
-                Some(loaded) if guest && self.is_library(loaded)? => {
-                    let mut write = write;
-                    write.place = Where::Library;
-                    self.fetch_held(link, &loaded.key, HELD, version)?;
-                    plans.push((write, loaded.clone(), version.by.clone()));
-                    continue;
-                }
-                _ => self.own_copy(&version.id, &version.extension_id)?,
-            };
+            let at = self.own_copy(&version.id, &version.extension_id)?;
             self.fetch_held(link, &at.key, HELD, version)?;
             plans.push((write, at, version.by.clone()));
         }

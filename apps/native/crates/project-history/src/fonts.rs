@@ -2,7 +2,7 @@
 //! and the font files it names in the project's `fonts/` folder. Every
 //! version is kept, so every one of these files is.
 use crate::media::{bring, cut_out, is_hash, keep_in};
-use crate::{ObjectId, ProjectHistory, Result, storage};
+use crate::{Files, ProjectHistory, Result, keeper::put_lock, storage};
 use pm_kernel::project_fonts::{MAX_FONT_BYTES, RECORD, RestoredFonts};
 use pm_model::container::MediaRecord;
 use pm_model::{Map, Value, json};
@@ -82,7 +82,7 @@ impl ProjectHistory {
     /// for one that says nothing of fonts.
     pub(crate) fn fonts_of(
         &self,
-        files_of: &crate::Files,
+        files_of: &Files,
     ) -> Result<Option<(RestoredFonts, BTreeSet<String>)>> {
         let Some(bytes) = files_of.get(LOCK) else {
             return Ok(None);
@@ -103,39 +103,33 @@ impl ProjectHistory {
     }
 }
 
-/// The `fonts.lock` of a project file: what the save that wrote it `found`,
-/// what the file carries, or, where neither says, what `head` says of the
-/// fonts no project file carries. Its font files are kept first.
+/// Puts the `fonts.lock` of a project file in `locks`, which holds the one
+/// before it: what the save that wrote it `found`, what the file carries, or,
+/// where neither says, what was said before of the fonts no project file
+/// carries. Its font files are kept first.
 pub(crate) fn of_file(
     history: &ProjectHistory,
-    head: Option<ObjectId>,
+    locks: &mut Files,
     found: Option<&Value>,
     carried: Option<&Value>,
     file: &fs::File,
     records: &[&MediaRecord],
-) -> Result<Option<Vec<u8>>> {
-    let before = match head {
-        Some(head) => history.file(head, LOCK)?,
-        None => None,
-    };
-    let named = before.is_some();
-    let lock = match (found.or(carried), before) {
-        (Some(lock), _) => lock.clone(),
+) -> Result<()> {
+    let lock = match (found.or(carried), locks.get(LOCK)) {
+        (Some(lock), _) => shared(lock),
         (None, Some(before)) => {
-            let before = json::parse_bytes(&before).map_err(|_| storage(LOCK))?;
+            let before = json::parse_bytes(before).map_err(|_| storage(LOCK))?;
             only_fonts(&before, |face| face.get("sha256").is_none())
         }
-        (None, None) => return Ok(None),
+        (None, None) => return Ok(()),
     };
     history.fonts().keep_all(&lock, file, records);
-    Ok(as_file(&lock, named))
+    put_lock(locks, LOCK, &lock);
+    Ok(())
 }
-/// `lock` as a version holds it. A project without a font has no such file,
-/// unless the version before it `had` one.
-pub(crate) fn as_file(lock: &Value, had: bool) -> Option<Vec<u8>> {
-    let lock = only_fonts(lock, |_| true);
-    (had || faces(&lock).next().is_some())
-        .then(|| (json::to_canonical_string(&lock) + "\n").into_bytes())
+/// `lock` as a version holds it.
+pub(crate) fn shared(lock: &Value) -> Value {
+    only_fonts(lock, |_| true)
 }
 /// The faces of `lock` that `keep` keeps, and nothing beside them: what undo
 /// steps need belongs to this Mac.

@@ -13,7 +13,7 @@ use pm_project_history::{
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PROJECT: &str = r##"{"id":"p","name":"Base","compId":"c","compName":"Main","w":320,"h":180,"fps":30,"dur":1,"bg":"#000000","layers":[],"assets":{},"comps":{},"notes":"mine"}"##;
 
@@ -358,6 +358,87 @@ fn a_save_keeps_the_lists_of_extensions_and_fonts() {
 }
 
 #[test]
+fn an_extension_that_changed_is_a_version_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::start(dir.path());
+    let uses = Arc::new(std::sync::Mutex::new(r#"{"extensions":{}}"#.to_owned()));
+    let now = uses.clone();
+    app.keeper.ask_extensions(Box::new(move |_, _, _| Some(parse(&now.lock().unwrap()).unwrap())));
+    let glow = |tree: &str| format!(r#"{{"extensions":{{"ext_1":{{"id":"glow","tree":"{tree}"}}}}}}"#);
+    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
+    let history = history(dir.path(), "p");
+    let list = |version: &Version| {
+        let list = history.file(version.id, "extensions.lock").unwrap();
+        list.map(|list| String::from_utf8(list).unwrap())
+    };
+    assert_eq!(list(&app.log("p")[0]), None, "it uses none");
+
+    // Nothing in the file changes.
+    for tree in ["one", "one", "two"] {
+        *uses.lock().unwrap() = glow(tree);
+        save(app.kernel(), &s);
+        app.log("p");
+    }
+    let log = app.log("p");
+    assert_eq!(log.iter().map(list).collect::<Vec<_>>(), [Some(glow("two") + "\n"), Some(glow("one") + "\n"), None]);
+    assert_eq!(app.keeper.versioned("p", Duration::from_secs(20)), Ok(true));
+
+    // Once shared, the list is what a push said: only it asks who may know.
+    history.update_sidecar(|s| s.cloud_project = Some("cloud".into())).unwrap();
+    *uses.lock().unwrap() = glow("private");
+    rename(app.kernel(), &s, "Next", Caller::native());
+    save(app.kernel(), &s);
+    let log = app.log("p");
+    assert_eq!((log.len(), list(&log[0])), (4, Some(glow("two") + "\n")));
+}
+
+#[test]
+fn a_save_as_takes_the_projects_own_extensions_along_after_a_crash_too() {
+    use pm_ext_history::{History, registry::Registry};
+    const GLOW: &str = "ext_00000000-0000-4000-8000-000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
+    app.log("p");
+    let change = |f: &dyn Fn(&mut Registry) -> pm_ext_history::Result<PathBuf>| {
+        let held = History::new(dir.path()).lock().unwrap();
+        Registry::change(dir.path(), &held, |r| f(r)).unwrap()
+    };
+    let glow = change(&|r| r.put_copy("p", GLOW, "glow", None));
+    std::fs::create_dir_all(&glow).unwrap();
+    std::fs::write(glow.join("manifest.json"), "{}").unwrap();
+
+    // The app quits before the keeper gets to it.
+    app.keeper.settle(Duration::from_secs(20));
+    let busy = History::new(dir.path()).lock().unwrap();
+    let two = dir.path().join("two.pmv");
+    save_as(app.kernel(), &s, &two);
+    let new = app.kernel().file_project(&s.project).unwrap().to_owned();
+    let noted = history(dir.path(), &new).sidecar().unwrap().other;
+    assert_eq!(noted["copiesFrom"], "p");
+    drop(busy);
+    app.log(&new);
+    let own = |project: &str| Registry::read(dir.path()).unwrap().outside(project);
+    assert_eq!(own(&new).len(), 1);
+    assert_ne!(own(&new)[0].folder, own("p")[0].folder);
+    assert!(own(&new)[0].folder.join("manifest.json").is_file());
+    assert!(history(dir.path(), &new).sidecar().unwrap().other.is_empty());
+
+    // As the next start finds one that had only been noted.
+    let other = PROJECT.replace(r#""id":"p""#, r#""id":"o""#);
+    let file = dir.path().join("three.pmv");
+    std::fs::write(&file, &other).unwrap();
+    pm_kernel::project_files::ProjectFiles::saved_as(&*app.keeper, "p", "o");
+    drop(app);
+    let mut app = App::start(dir.path());
+    open(app.kernel(), "o", SessionSource::File(file));
+    app.log("o");
+    assert_eq!(own("o").len(), 1);
+}
+
+#[test]
 fn a_save_keeps_what_a_pull_said_about_media_that_is_not_here() {
     let dir = tempfile::tempdir().unwrap();
     let with = PROJECT.replace(
@@ -422,6 +503,116 @@ fn a_shared_project_keeps_the_originals_its_versions_name() {
     std::fs::write(&clip, "other").unwrap();
     let kept = history.pending_media().path(&sha256).unwrap();
     assert_eq!(std::fs::read(kept).unwrap(), b"frames");
+}
+
+/// Whether anything can be added to the history of `project`, as on a full
+/// disk.
+fn writable(profile: &Path, project: &str, can: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let objects = history(profile, project).dir().join("history/objects");
+    let mode = std::fs::Permissions::from_mode(if can { 0o755 } else { 0o555 });
+    for folder in std::fs::read_dir(&objects).unwrap().flatten() {
+        if folder.path().is_dir() {
+            std::fs::set_permissions(folder.path(), mode.clone()).unwrap();
+        }
+    }
+    std::fs::set_permissions(objects, mode).unwrap();
+}
+
+#[test]
+fn a_version_that_could_not_be_written_is_said_and_made_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
+    app.log("p");
+    let other = PROJECT.replace(r#""id":"p""#, r#""id":"o""#);
+    let o = open(app.kernel(), "o", SessionSource::New(parse(&other).unwrap()));
+
+    writable(dir.path(), "p", false);
+    rename(app.kernel(), &s, "Not kept yet", Caller::native());
+    save(app.kernel(), &s);
+    assert!(!app.keeper.settle(Duration::from_secs(20)), "the newest version is an older save");
+    let said = app.keeper.versioned("p", Duration::from_secs(20)).unwrap_err();
+    assert_eq!(said, pm_project_history::Error::Storage);
+    assert_eq!(app.keeper.trouble("p"), Some(said));
+    assert_eq!(history(dir.path(), "p").log(9).unwrap().len(), 1);
+    // Another project's versions don't wait for it.
+    save_as(app.kernel(), &o, &dir.path().join("two.pmv"));
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while history(dir.path(), "o").head().unwrap().is_none() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Nobody does anything: it is tried again by itself.
+    writable(dir.path(), "p", true);
+    while history(dir.path(), "p").log(9).unwrap().len() < 2 {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.log("p").len(), 2);
+    assert_eq!(app.keeper.versioned("p", Duration::from_secs(20)), Ok(true));
+    assert_eq!(app.keeper.trouble("p"), None);
+}
+
+#[test]
+fn a_push_leaves_what_a_save_in_progress_has_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mov");
+    std::fs::write(&clip, "first").unwrap();
+    let with = PROJECT.replace(
+        r#""assets":{}"#,
+        &format!(
+            r#""assets":{{"a":{{"id":"a","name":"clip","kind":"video","size":6,"sourcePath":{:?}}}}}"#,
+            clip.to_str().unwrap()
+        ),
+    );
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(&with).unwrap()));
+    save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
+    app.log("p");
+    let history = history(dir.path(), "p");
+    history.update_sidecar(|s| s.cloud_project = Some("cloud".into())).unwrap();
+    rename(app.kernel(), &s, "Shared", Caller::native());
+    save(app.kernel(), &s);
+    let sent = app.log("p")[0].id;
+
+    // The save has kept the clip and its version isn't written yet.
+    std::fs::write(&clip, "second").unwrap();
+    writable(dir.path(), "p", false);
+    rename(app.kernel(), &s, "Replaced", Caller::native());
+    save(app.kernel(), &s);
+    app.keeper.settle(Duration::from_secs(20));
+    history.set_cloud_head(sent).unwrap();
+    history.pending_media().release_sent().unwrap();
+    let kept = std::fs::read_dir(history.dir().join("pending-media")).unwrap().flatten();
+    let mut kept = kept.map(|file| std::fs::read(file.path()).unwrap());
+    assert!(kept.any(|bytes| bytes == b"second"), "the one the save kept");
+
+    writable(dir.path(), "p", true);
+    app.log("p");
+    let unsent = history.pending_media().unsent().unwrap();
+    let sha256 = unsent.first().expect("the version names the clip");
+    let kept = history.pending_media().path(sha256).expect("and its bytes are here");
+    assert_eq!(std::fs::read(kept).unwrap(), b"second");
+
+    // A small copy waits for the version that names it, too.
+    let small = dir.path().join("small.mp4");
+    std::fs::write(&small, "tiny").unwrap();
+    let newest = |app: &App| history.files(app.log("p")[0].id).unwrap();
+    let footage = shared_tree::media(&newest(&app)).unwrap();
+    let of = pm_project_history::known_as(&footage["a"]);
+    history.note_small(&of, Some(&small)).unwrap();
+    let small = history.small_copies()[&of].clone().unwrap().sha256;
+    history.set_cloud_head(app.log("p")[0].id).unwrap();
+    history.pending_media().release_sent().unwrap();
+    assert!(history.pending_media().path(&small).is_some());
+    app.keeper.again("p").unwrap();
+    assert_eq!(shared_tree::proxies(&newest(&app)).unwrap()["a"].0, small);
+    history.set_cloud_head(app.log("p")[0].id).unwrap();
+    history.pending_media().release_sent().unwrap();
+    assert!(history.pending_media().path(&small).is_none(), "sent");
 }
 
 /// The document doesn't hold what small copy an asset has, so a save takes it
@@ -694,7 +885,14 @@ fn a_kill_while_saving_leaves_the_file_and_its_history_consistent() {
             assert!(child.try_wait().unwrap().is_none(), "the child ended");
             std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(500 + round * 37));
+        // However slow the Mac is now, the child saves a few versions first.
+        let made = || history(dir.path(), "p").log(1000).unwrap().len();
+        let until = Instant::now() + Duration::from_secs(60);
+        while made() < versions + 2 {
+            assert!(Instant::now() < until, "the child makes no versions");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(round * 37));
         child.kill().unwrap();
         child.wait().unwrap();
 

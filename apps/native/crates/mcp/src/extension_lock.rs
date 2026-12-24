@@ -62,12 +62,21 @@ pub fn lock(
     used: Used,
     before: &Value,
 ) -> pm_ext_history::Result<ExtensionLock> {
+    lock_under(&History::new(profile).lock()?, profile, project, used, before)
+}
+/// [`lock`] for who holds the history lock already.
+pub fn lock_under(
+    held: &pm_ext_history::Lock,
+    profile: &Path,
+    project: &str,
+    used: Used,
+    before: &Value,
+) -> pm_ext_history::Result<ExtensionLock> {
     let direct = providers(used.items, used.installed, used.owners, used.builtins);
     let needed = dependencies(direct.clone(), used.installed, used.builtins);
     let before = before["extensions"].as_object().cloned().unwrap_or_default();
     let history = History::new(profile);
-    let held = history.lock()?;
-    Registry::change(profile, &held, |registry| {
+    Registry::change(profile, held, |registry| {
         let mut lock = ExtensionLock::default();
         let mut entries = Map::new();
         let mut store = None;
