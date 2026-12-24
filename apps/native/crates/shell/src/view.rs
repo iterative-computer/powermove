@@ -1261,7 +1261,7 @@ impl Editor {
                     // A page bar may name a layout preset rather than a saved
                     // workspace (e.g. "after-effects"): apply it instead.
                     None => plane.apply_named_preset(wanted).map_err(|_| {
-                        format!("No workspace or layout preset is named \u{201c}{wanted}\u{201d}.")
+                        format!("No layout is named \u{201c}{wanted}\u{201d}.")
                     }),
                 }
             }
@@ -1747,7 +1747,7 @@ impl Editor {
             .as_ref()
             != Some(&self.record)
         {
-            self.status = "This workspace changed while you were editing. Edit it again to see the latest version.".into();
+            self.status = "This layout changed while you were editing. Edit it again to see the latest version.".into();
             return;
         }
         let mut value = match workspace::check_definition(text) {
@@ -1768,7 +1768,7 @@ impl Editor {
             value["id"] = self.layout.workspace.clone().into();
         }
         self.activate_record(value);
-        self.status = "Workspace updated".into();
+        self.status = "Layout updated".into();
     }
     /// The workspace records this window offers: (id, name, built-in).
     pub fn workspace_choices(&self) -> Vec<(String, String, bool)> {
@@ -2432,7 +2432,7 @@ impl Editor {
                 copy["scope"] = "global".into();
                 copy["projectId"] = serde_json::Value::Null;
                 self.activate_record(copy);
-                self.status = format!("Saved workspace “{name}”");
+                self.status = format!("Saved layout “{name}”");
             }),
             ("layout", "edit") => {
                 if let Some(h) = &self.host {
@@ -2443,7 +2443,7 @@ impl Editor {
             }
             ("layout", "delete") => match self.workspaces.get(rest).cloned() {
                 Some(r) if workspace::is_builtin(&r) => {
-                    Err(anyhow::anyhow!("Built-in workspaces can’t be deleted."))
+                    Err(anyhow::anyhow!("Built-in layouts can’t be deleted."))
                 }
                 Some(r) => {
                     let write = workspace::Write::Archive(rest.to_owned());
@@ -2453,10 +2453,10 @@ impl Editor {
                         let fallback = self.workspaces.fallback();
                         self.activate_record(fallback);
                     }
-                    self.status = format!("Deleted workspace “{}”", workspace::record_name(&r));
+                    self.status = format!("Deleted layout “{}”", workspace::record_name(&r));
                     Ok(())
                 }
-                None => Err(anyhow::anyhow!("That workspace no longer exists.")),
+                None => Err(anyhow::anyhow!("That layout no longer exists.")),
             },
             ("layout", "reset") => {
                 // A built-in returns to how it shipped; a saved workspace keeps
@@ -2885,7 +2885,7 @@ impl Editor {
                     let r = r.clone();
                     self.activate_record(r);
                 }
-                None => self.status = "That workspace no longer exists.".into(),
+                None => self.status = "That layout no longer exists.".into(),
             },
             name if name.starts_with("tool") && name.len() > 4 => {}
             name if self.shell_command(name, cx) => {}
@@ -4018,10 +4018,10 @@ impl Editor {
             );
         }
         items.push(MenuEntry::separator());
-        items.push(MenuEntry::item("Save Workspace…", "layout:save"));
+        items.push(MenuEntry::item("Save Layout…", "layout:save"));
         // Was in the panel menu; the original app's panel menu has no
         // workspace items.
-        items.push(MenuEntry::item("Reset Workspace", "layout:reset"));
+        items.push(MenuEntry::item("Reset Layout", "layout:reset"));
         h.borrow()
             .context_menu(&items, f32::from(position.x), f32::from(position.y));
     }
@@ -7819,7 +7819,7 @@ impl Editor {
                             this.workspace_menu(e.position())
                         }))
                         .role(Role::Button)
-                        .aria_label(format!("Workspace: {workspace}"))
+                        .aria_label(format!("Layout: {workspace}"))
                         .flex()
                         .items_center()
                         .gap(px(m.border * 2.))
@@ -8709,7 +8709,7 @@ mod keyboard_tests {
             assert!(v.layout.find("ext.two").is_none());
             assert!(v.layout.find("ext.one").is_none());
             assert!(workspace::layout(&v.record).find("ext.one").is_none(),
-                "a suspended panel from another project cannot enter this workspace");
+                "a suspended panel from another project cannot enter this window");
         }).unwrap();
     }
 
@@ -8983,7 +8983,7 @@ mod keyboard_tests {
                 assert_eq!(
                     stops.last(),
                     Some(&v.workspace_focus),
-                    "workspace follows panels/splitters"
+                    "layout follows panels/splitters"
                 );
                 for handle in v.panel_order.iter().map(|id| &v.panel_focus[id]) {
                     assert!(stops.contains(handle));
@@ -9165,7 +9165,7 @@ mod tests {
                 assert!(v.layout.open_panels().contains(&"inspector"));
                 v.save();
                 let saved = serde_json::to_string(&v.record).unwrap();
-                assert!(saved.contains(ID), "the workspace keeps it: {saved}");
+                assert!(saved.contains(ID), "the layout keeps it: {saved}");
                 // Its extension is installed: it is back where it was.
                 *kernel.contributed.borrow_mut() = vec![(ID.into(), "Background Remover".into())];
                 v.settle_absent_panels(cx);
@@ -9177,7 +9177,7 @@ mod tests {
             .unwrap();
     }
 
-    /// PM-613: with no project (Home after the last one closed) Save Workspace
+    /// PM-613: with no project (Home after the last one closed) Save Layout
     /// is consumed and saves nothing; Home over an open project, or the
     /// project itself, still saves its layout.
     #[gpui::test]
@@ -9611,7 +9611,7 @@ mod tests {
         });
         view.read_with(cx, |v, _| {
             assert!(v.gesture.is_none());
-            assert_eq!(v.layout, before, "a cancelled drag leaves the workspace");
+            assert_eq!(v.layout, before, "a cancelled drag leaves the layout");
         });
     }
 

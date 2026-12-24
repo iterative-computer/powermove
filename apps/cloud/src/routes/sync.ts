@@ -21,7 +21,8 @@ import { extensionBlocks } from '../db/schema';
 import { usage } from '../storage';
 import { accept, expose, restart } from '../sync/decide';
 import { downloads, listObjects, mediaKey, objectsFor, readLink } from '../sync/fetch';
-import { oldMedia, removeMedia, restoreMedia } from '../sync/footage';
+import { endingOf } from '../lapse';
+import { finishProject, oldMedia, removeMedia, restoreMedia } from '../sync/footage';
 import { exposureOf } from '../sync/guests';
 import { signingMac } from '../sync/macs';
 import { push } from '../sync/push';
@@ -139,6 +140,7 @@ export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(ente
     const { access, userId } = await enter(c), { media } = await body(c, Sync.Downloads.Req);
     return c.json({ media: await downloads(c.var.data.db, c.env, access, userId, media) });
   })
+  .post('/:projectId/finish', async (c) => c.json(await finishProject(c.var.data, await syncing(c), Sync.Finish.Req.shape.params.parse(c.req.param()).projectId)))
   .get('/:projectId/exposure', async (c) => {
     const { access } = await member(c), { db } = c.var.data;
     return c.json(await exposureOf(db, access.projectId, await libraryOf(db, access.workspaceId)));
@@ -186,7 +188,7 @@ const workspaceOf = (c: Context<Env>) => Storage.Get.Req.shape.params.parse(c.re
 export const storageRoutes = new Hono<Env>()
   .get('/:workspaceId/storage', async (c) => {
     const { db } = c.var.data, caller = callerOf(c), { workspaceId, role } = await memberOf(db, caller, workspaceOf(c)), now = await usage(db, workspaceId);
-    return c.json({ ...now, limit: await storageLimit(db, workspaceId), extra: role === 'owner' ? await extraStorage(db, c.env, workspaceId, caller.userId, now.used) : null });
+    return c.json({ ...now, limit: await storageLimit(db, workspaceId), extra: role === 'owner' ? await extraStorage(db, c.env, workspaceId, caller.userId, now.used) : null, ending: c.env.STORAGE_REMOVAL === '1' ? await endingOf(db, workspaceId) : null });
   })
   .get('/:workspaceId/storage/old', async (c) => {
     const { db } = c.var.data, { workspaceId } = await ownerOf(db, callerOf(c), workspaceOf(c));

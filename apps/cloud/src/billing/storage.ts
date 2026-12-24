@@ -38,6 +38,8 @@ export const monthlyCents = (bytes: number) => Math.ceil(bytes * EXTRA_STORAGE.c
 /** How much further than 30 days a renewal pays, so that a large workspace is charged twice a month and not each day. */
 const AHEAD_DAYS = 15;
 
+/** When a balance is used up, with so much stored past the plan. */
+export const untilEmpty = (balance: number, past: number) => new Date(Date.now() + balance / (past * DAY) * 86_400_000);
 /** What is left of what was paid, in nano-USD. */
 export async function storageBalance(db: Db, workspaceId: string): Promise<number> {
   const [row] = rowsOf<{ paid: string; spent: string }>(await db.execute(sql`select
@@ -154,10 +156,10 @@ export async function collect(data: Data, env: CloudflareBindings, payment: Stor
   let trouble: StoragePayment['trouble'] = 'card';
   try {
     const paid = await stripe.invoices.pay(invoiceId, { off_session: true, payment_method: await cardOf(stripe, data.db, workspaceId) });
-    return await data.tx((tx) => recordPaid(tx, paid));
+    return Boolean(await data.tx((tx) => recordPaid(tx, paid)));
   } catch (error) {
     const { code, type } = error as Stripe.errors.StripeError;
-    if (code === 'invoice_already_paid') { const paid = await stripe.invoices.retrieve(invoiceId); return data.tx((tx) => recordPaid(tx, paid)); }
+    if (code === 'invoice_already_paid') { const paid = await stripe.invoices.retrieve(invoiceId); return Boolean(await data.tx((tx) => recordPaid(tx, paid))); }
     if (type !== 'StripeCardError' && type !== 'StripeInvalidRequestError') throw error;
     if (code === 'invoice_payment_intent_requires_action' || code === 'authentication_required') trouble = 'bank';
   }
@@ -190,14 +192,15 @@ const byInvoice = async (tx: Db, invoiceId: string | null | undefined) => {
   return row ?? null;
 };
 
-/** A payment's invoice is paid: it counts from now on. By its own invoice only, and once. */
-export async function recordPaid(tx: Db, invoice: Stripe.Invoice): Promise<boolean> {
+/** A payment's invoice is paid: it counts from now on. By its own invoice only, and once (`known`: it did already). Null when
+    it isn't one of ours. */
+export async function recordPaid(tx: Db, invoice: Stripe.Invoice): Promise<'paid' | 'known' | null> {
   const row = await byInvoice(tx, invoice.id);
-  if (!row || invoice.status !== 'paid' || invoice.subtotal !== row.cents) return false;
-  if (row.state === 'paid') return true;
+  if (!row || invoice.status !== 'paid' || invoice.subtotal !== row.cents) return null;
+  if (row.state === 'paid') return 'known';
   // Paid while it was being given up: Stripe has the last word.
   await tx.update(storagePayments).set({ state: 'paid', trouble: null, url: null, paidAt: new Date(), totalCents: invoice.total }).where(eq(storagePayments.id, row.id));
-  return true;
+  return 'paid';
 }
 /** Its invoice wasn't paid, or can't be any more. False when it isn't one of ours. */
 export async function recordUnpaid(tx: Db, invoiceId: string, what: 'bank' | 'card' | 'void'): Promise<boolean> {
@@ -232,6 +235,17 @@ export async function takeBack(tx: Db, invoiceId: string, back: { refundedCents:
   await set({ takenCents: row.takenCents + Math.max(0, Math.min(goes, left)) });
   await tx.update(storageAccounts).set({ limitBytes: 0, limitBy: null }).where(eq(storageAccounts.workspaceId, row.workspaceId));
   return true;
+}
+
+/** What of a paid invoice for storage no day has used yet, in cents with its tax; null when it isn't this workspace's. */
+export async function unspentOf(data: Data, workspaceId: string, invoiceId: string): Promise<number | null> {
+  return data.tx(async (tx) => {
+    await lockStorage(tx, workspaceId);
+    const [row] = await tx.select().from(storagePayments).where(and(eq(storagePayments.invoiceId, invoiceId), eq(storagePayments.workspaceId, workspaceId), eq(storagePayments.state, 'paid'))).limit(1);
+    if (!row) return null;
+    const left = Math.floor(await settleStorage(tx, workspaceId, (await usage(tx, workspaceId)).used) / NANO);
+    return row.dispute || row.refundedCents ? 0 : Math.floor(Math.max(0, Math.min(row.cents, left)) * (row.totalCents ?? row.cents) / row.cents);
+  });
 }
 
 /** The scheduled run: charges every balance for the days gone by, and tops up those that no longer cover 30 more. */
@@ -280,7 +294,7 @@ export async function extraStorage(db: Db, env: CloudflareBindings, workspaceId:
   const past = pastPlan(used), left = Math.max(0, balance - (account ? Math.floor(past * DAY * Math.max(0, Date.now() - account.meteredAt.getTime()) / 86_400_000) : 0));
   return {
     limit, limitCents: monthlyCents(limit), stored: past, storedCents: monthlyCents(past), balanceCents: Math.round(left / NANO), most, centsPerGb: env.STRIPE_PRICE_STORAGE ? EXTRA_STORAGE.centsPerGb : null,
-    paidUntil: past ? new Date(Date.now() + left / (past * DAY) * 86_400_000).toISOString() : null, disputed,
+    paidUntil: past ? untilEmpty(left, past).toISOString() : null, disputed,
     payment: open?.state === 'open' && open.trouble ? { trouble: open.trouble, cents: open.cents, url: open.userId === userId ? open.url : null } : null,
   };
 }

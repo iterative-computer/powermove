@@ -109,7 +109,7 @@
   },
   {
     "name": "panel_build",
-    "description": "Send real authoring progress for a panel_begin build_id: plan a row, commit a control only after its definition/code is committed, ready with the registered panelId after publish_extensions or workspace publication, or cancel/error to fade and close the slot. ready waits for the target first rendered layout before handing off; never report successful completion before publication. For incremental generated panels, publish each control and include its registered panelId on commit so the real control fades through its ink while building continues.",
+    "description": "Send real authoring progress for a panel_begin build_id: plan a row, commit a control only after its definition/code is committed, ready with the registered panelId after publish_extensions or layout publication, or cancel/error to fade and close the slot. ready waits for the target first rendered layout before handing off; never report successful completion before publication. For incremental generated panels, publish each control and include its registered panelId on commit so the real control fades through its ink while building continues.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,

@@ -1294,6 +1294,17 @@ pub fn aero_account(
     let cloud = cx.try_global::<Cloud>()?;
     Some(std::sync::Arc::new(cloud.aero.clone()))
 }
+/// Shared projects' calls over the same session, for a worker to make.
+/// `None` until the account service has started.
+pub fn shared_projects(cx: &App) -> Option<pm_cloud_client::Cloud> {
+    let cloud = cx.try_global::<Cloud>()?;
+    let transport = pm_compat_runner::cloud_transport::AccountTransport::new(
+        cloud.origin,
+        std::sync::Arc::new(cloud.aero.clone()),
+        env!("CARGO_PKG_VERSION"),
+    );
+    Some(pm_cloud_client::Cloud::new(std::sync::Arc::new(transport)))
+}
 /// Settings › Account reads this through the built-in facts.
 pub fn fact(cx: &App) -> Value {
     let Some(cloud) = cx.try_global::<Cloud>() else {

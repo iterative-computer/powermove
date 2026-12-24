@@ -291,7 +291,7 @@ while any development setting is present or a required one is missing
 4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
    limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, `RL_STORE`, and the cron (it also
    sweeps expired Aero holds into full-hold spends, takes off the cards of people who are no longer owners, and charges
-   and renews prepaid storage).
+   and renews prepaid storage). `STORAGE_REMOVAL` stays unset: see “Footage nobody pays for” below.
 5. **Stripe dashboard** (live mode): business branding **Iterative Computer**;
    **Stripe Tax on** with the registrations in place; the **Customer Portal**
    limited to Aerolite (no switching to other prices, cancellation at period
@@ -304,11 +304,12 @@ while any development setting is present or a required one is missing
 6. **Spend alerts**: provider budget alerts on the OpenAI and Anthropic accounts
    (hard limits where offered) at or under `AERO_GLOBAL_DAILY_USD` × 30; alerts
    on the logs `aero global daily ceiling reached`, `aero spend over its hold`
-   (an account blocked for review in `aero_blocks`), `billing: duplicate
-   subscription` (`… left for the next sweep` on one: Stripe refused to undo it, and the cron tries again),
+   (an account blocked for review in `aero_blocks`), `billing: to be undone`
+   (a second plan, or a payment for a workspace that is gone: it is refunded and ended by itself), `billing: not undone yet`
+   (Stripe refused, and the cron tries again; look when it goes on for a day),
    `billing: a payment of a customer the Worker did not make` and `email ceiling reached`; a Stripe alert on disputes.
-   `scripts/lost-payments.ts` lists, reading only, money that was taken for a plan nobody has. A restricted Stripe key
-   must also be allowed to read customers and Checkout Sessions, and to write refunds, invoices and invoice items.
+   `scripts/lost-payments.ts` lists, reading only, money that was taken for something nobody has. A restricted Stripe key
+   must also be allowed to read customers, Checkout Sessions and disputes, and to write refunds, invoices and invoice items.
 7. **Migrations** applied to the production database (`bun run db:migrate`) before the Worker deploy.
 8. **Support (Median) after every deploy**: `MEDIAN_KEY` (`median_key_…`) is a Worker secret and
    `MEDIAN_TOOLS_URL` a var. Right after the deploy run `MEDIAN_KEY=… bun run median:check`: it re-syncs Mallo's
@@ -449,6 +450,13 @@ token-minting route later); do not commit it anywhere.
 
 ## Operations
 
+- **Footage nobody pays for** (`src/lapse.ts`). When a plan ends, or gets smaller than what is stored, footage stays 30 days
+  (7 if the payment is disputed), and extra storage until what was paid for it is used up. Everyone in the project is
+  reminded, then just enough of it is taken out, held for two more days, and deleted. Paying before that brings it all
+  back. The edit, its history and extensions stay. It happens only with `STORAGE_REMOVAL=1`; without it nothing is
+  taken, nobody is reminded, and the cron logs `storage: would be removed` for what it would take. Read those logs for a
+  while before setting it. Each step is logged: `storage: to be removed` a day ahead, `storage: removed`, and
+  `storage: Stripe says it is paid for` when our records and Stripe's differ (nothing is taken then, and someone should look).
 - **GC** runs on the cron (`0 */6 * * *`): claim unreferenced, unleased
   objects idle for 24 h → recheck → mark `deleting` → delete the R2 key →
   delete the row. It also expires leases and `desktop_auth` rows.

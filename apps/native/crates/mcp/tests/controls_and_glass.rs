@@ -118,7 +118,7 @@ fn controls_discovery_compact_and_topics() {
     assert!(control_topic.contains("namespace controls"));
 
     let overview = read_types(&mut session, "overview");
-    assert!(overview.contains("pm.{tools,layout,workspace,theme,chrome,keymap,viewport,timelineUi,fonts,controls}"));
+    assert!(overview.contains("pm.{tools,layout,layouts,theme,chrome,keymap,viewport,timelineUi,fonts,controls}"));
 }
 
 #[test]

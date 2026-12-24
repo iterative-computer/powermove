@@ -248,7 +248,7 @@ pub fn namespace_index() -> Value {
     json!({
         "drillIn": "run_script({ types: [\"compact\"|\"overview\"|\"control\"|\"<namespace>\"|\"effect:<id>\"] })",
         "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "comments", "model", "scene", "scene3d", "geometry", "exports", "commands", "extensions", "change", "context"],
-        "control": ["tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport", "timelineUi", "fonts", "panels", "controls", "ui"],
+        "control": ["tools", "layout", "layouts", "theme", "chrome", "keymap", "viewport", "timelineUi", "fonts", "panels", "controls", "ui"],
     })
 }
 
@@ -260,7 +260,7 @@ pub fn compact_overview(registry: &Registry) -> String {
     format!(
         "Powermove `pm` compact index (strict TS; 1 Undo step/script; atomic rollback unless keepPartial:true).\n\
 Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, comments, model, scene, scene3d, geometry, exports(video/status/project), commands, extensions(+staging), change, context.\n\
-Control: tools(get/set/list/Defaults), layout(get/set/movePanel/tabWith/setSizes/collapse/maximize/open/close/popout/dockFloating), workspace(list/get/activate/create/update/rename/duplicate/delete/reset/export/import/exportJson/importJson/applyPreset), theme(get/setMode/patch/applyCss/reset), chrome(toolbar/home/projectTitle/projectMenu/settingsButton/panelHeaders/statusBar/timeline), keymap(get/presets/setPreset/bind/unbind/conflicts/set), viewport, timelineUi, fonts(list/measure), panels(+slots/listRegistered/replace/restore), controls(inventory/get/set/setMany/preset/mount/unmount/reset; chrome.* rails/timeline:mode), ui.\n\
+Control: tools(get/set/list/Defaults), layout(get/set/movePanel/tabWith/setSizes/collapse/maximize/open/close/popout/dockFloating), layouts(list/get/activate/create/update/rename/duplicate/delete/reset/export/import/exportJson/importJson/applyPreset), theme(get/setMode/patch/applyCss/reset), chrome(toolbar/home/projectTitle/projectMenu/settingsButton/panelHeaders/statusBar/timeline), keymap(get/presets/setPreset/bind/unbind/conflicts/set), viewport, timelineUi, fonts(list/measure), panels(+slots/listRegistered/replace/restore), controls(inventory/get/set/setMany/preset/mount/unmount/reset; chrome.* rails/timeline:mode), ui.\n\
 Drill in: run_script({{ types: [\"overview\"|\"control\"|\"effects\"|\"effect:<id>\"|\"<ns>\"] }}) or pm.help(topic). Verify UI: capture_panel(\"window\"|\"toolbar\")."
     )
 }
@@ -377,8 +377,8 @@ pub fn overview(registry: &Registry) -> String {
                  pm.panels: layout, setLayout, open, state, interact, pointer, begin, build, workspace, inspect*, slots, listRegistered, replace, restore\n\
                  pm.edit(commands, opts?)\n\
                  pm.ui: tree(opts?), surfaces(), read(id), act(...), place(id, placement), bind(...), present(...), presented()\n\
-                 Control (types [\"control\"|\"tools\"|\"layout\"|\"workspace\"|\"theme\"|\"chrome\"|\"keymap\"|\"viewport\"|\"timelineUi\"|\"fonts\"|\"controls\"]):\n\
-                 pm.{tools,layout,workspace,theme,chrome,keymap,viewport,timelineUi,fonts,controls} (mount chrome.topBar/bottomBar/leftRail/rightRail; capture_panel(\"window\"|\"toolbar\"))\n",
+                 Control (types [\"control\"|\"tools\"|\"layout\"|\"layouts\"|\"theme\"|\"chrome\"|\"keymap\"|\"viewport\"|\"timelineUi\"|\"fonts\"|\"controls\"]):\n\
+                 pm.{tools,layout,layouts,theme,chrome,keymap,viewport,timelineUi,fonts,controls} (mount chrome.topBar/bottomBar/leftRail/rightRail; capture_panel(\"window\"|\"toolbar\"))\n",
             );
             in_control = true;
             continue;
@@ -558,7 +558,7 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
             let layout_types = dts_block("// #layout-types", "// #end-layout-types");
             let control_types = dts_block("// #controls-types", "// #end-controls-types");
             let joined: Vec<String> = [
-                "tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport",
+                "tools", "layout", "layouts", "theme", "chrome", "keymap", "viewport",
                 "timelineUi", "fonts", "controls",
             ]
             .iter()
@@ -627,6 +627,12 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
         }
     }
     let stripped = name.strip_prefix("pm.").unwrap_or(name);
+    // The earlier name of pm.layouts.
+    let renamed = stripped
+        .strip_prefix("workspace")
+        .filter(|rest| rest.is_empty() || rest.starts_with('.'))
+        .map(|rest| format!("layouts{rest}"));
+    let stripped = renamed.as_deref().unwrap_or(stripped);
     let root = stripped.split('.').next().unwrap_or(stripped);
     let secs = sections();
     if stripped == "controls"
