@@ -89,7 +89,7 @@ pub enum Kept {
     Secrets(Vec<Secret>),
     /// It holds a guest's change nobody accepted.
     GuestChange,
-    /// An owner blocked this very version.
+    /// An owner blocked this version, or one it was made from.
     Blocked,
     /// The Store's extension of this name is here, and the Library's isn't.
     StoreHasName,

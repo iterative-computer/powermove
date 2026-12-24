@@ -514,8 +514,17 @@ fn a_blocked_version_stops_on_every_mac() {
         mac.sync();
         assert!(blocked(mac) && mac.5.loaded.load(Ordering::Relaxed) > loads);
     }
-    // A repaired one runs again.
+    // One made from it waits for an owner to say that it was repaired.
     desk.change("glow", "// good");
+    assert_eq!(desk.sync().kept[&line.extension_id], Kept::Blocked);
+    let files = pm_ext_history::read_folder(&desk.profile().join("extensions/glow")).unwrap();
+    let tree = pm_ext_history::registry::tree_of(&files).unwrap();
+    let version = ExtensionTree::new(&line.id, Sha1(tree));
+    let workspace = desk.1.workspace.clone();
+    let clear = Action::UnblockExtension { workspace: workspace.clone(), version: version.clone() };
+    let cloud = desk.cloud();
+    let yes = desk.person(&cloud).yes(&clear, "let it run").unwrap();
+    cloud.unblock(&workspace, &version, yes).unwrap();
     desk.synced();
     laptop.synced();
     assert!(!blocked(&desk) && !blocked(&laptop));
