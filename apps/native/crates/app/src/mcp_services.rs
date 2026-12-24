@@ -838,7 +838,9 @@ impl EngineJobs {
         settled_resources(|id| {
             host.as_ref().is_none_or(|host| {
                 let scope = host.project_extensions(id);
-                scope.root.is_none() && scope.excluded.is_empty()
+                scope.root.is_none()
+                    && scope.excluded.is_empty()
+                    && !pm_compat_runner::host::loads_its_own(id)
             })
         })
     }

@@ -29,6 +29,11 @@ pub trait StoreAuthority: Send + Sync + 'static {
     fn transact(&self, tx: StateTransaction) -> std::result::Result<(), String>;
     /// `(generation, realized project)` of an open project.
     fn project(&self, project: &str) -> Option<(u64, pm_model::Value)>;
+    /// It answers for files a guest may have changed and no member has
+    /// accepted: nothing is granted, and nobody is asked.
+    fn sandboxed(&self) -> bool {
+        false
+    }
 }
 impl StoreAuthority for KernelHandle {
     fn state(&self) -> Arc<StateSnapshot> {
@@ -77,12 +82,14 @@ impl StoreAuthority for Mutex<Kernel> {
 pub(crate) struct ProjectStore {
     kernel: KernelHandle,
     state: Mutex<StateSnapshot>,
+    sandboxed: bool,
 }
 impl ProjectStore {
-    pub fn new(kernel: KernelHandle) -> Self {
+    pub fn new(kernel: KernelHandle, sandboxed: bool) -> Self {
         Self {
             kernel,
             state: Mutex::new(StateSnapshot::default()),
+            sandboxed,
         }
     }
 }
@@ -96,8 +103,13 @@ impl StoreAuthority for ProjectStore {
         *state = next;
         Ok(())
     }
+    /// A sandboxed copy may see the shared fields only; until those can be
+    /// told from the rest it sees no project.
     fn project(&self, project: &str) -> Option<(u64, pm_model::Value)> {
-        StoreAuthority::project(&self.kernel, project)
+        (!self.sandboxed).then(|| StoreAuthority::project(&self.kernel, project))?
+    }
+    fn sandboxed(&self) -> bool {
+        self.sandboxed
     }
 }
 

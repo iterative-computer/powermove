@@ -11,7 +11,7 @@ use pm_runtime_v8::{Error, Result};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 /// How long a realm started before its project's open finished waits for
@@ -436,16 +436,30 @@ struct Sent {
     lazy: bool,
 }
 
+/// The setting that keeps on or off for extensions outside the Library.
+pub(crate) const STATE: &str = "ext._state";
+/// A realm's `ext.<id>` keys that are kept under another name, by id.
+pub type StorageNames = Arc<Mutex<BTreeMap<String, String>>>;
 /// `ext.*` settings as a realm's storage object: durable, and already the
-/// keys the shipped app wrote.
-pub fn storage_of(kernel: &KernelHandle) -> Value {
+/// keys the shipped app wrote. Each id in `names` reads its own; what is
+/// kept for an extension this realm doesn't load isn't there.
+pub fn storage_of(kernel: &KernelHandle, names: &BTreeMap<String, String>) -> Value {
     let state = kernel.state();
-    let values = state
-        .settings
-        .iter()
-        .filter(|(key, _)| key.starts_with("ext."))
-        .map(|(key, value)| (key.clone(), wire(value)));
-    Value::Object(values.collect())
+    let mut values = serde_json::Map::new();
+    for (key, value) in state.settings.iter() {
+        let Some(name) = key.strip_prefix("ext.").filter(|_| key != STATE) else {
+            continue;
+        };
+        let id = match name.split_once("_ext_") {
+            Some((id, _)) if names.get(id).is_some_and(|kept| kept == name) => id,
+            // No extension's id has a `_`.
+            Some((id, _)) if crate::manifest::extension_id(id) => continue,
+            _ if names.contains_key(name) => continue,
+            _ => name,
+        };
+        values.insert(format!("ext.{id}"), wire(value));
+    }
+    Value::Object(values)
 }
 pub struct KernelAdapter {
     kernel: KernelHandle,
@@ -465,6 +479,7 @@ pub struct KernelAdapter {
     frozen: Option<Arc<Published>>,
     /// An export's realm: its extensions' storage as the export started.
     pinned_storage: Option<Value>,
+    names: StorageNames,
 }
 /// What an export's extensions are told when they try to change the project.
 const FROZEN: &str = "An export's extensions cannot change the project or its history";
@@ -487,7 +502,12 @@ impl KernelAdapter {
             mirror: None,
             frozen: None,
             pinned_storage: None,
+            names: StorageNames::default(),
         }
+    }
+    pub fn with_storage_names(mut self, names: StorageNames) -> Self {
+        self.names = names;
+        self
     }
     /// An export's realm (`export.rs`): it reads `published`, the project the
     /// export froze, whatever the window does meanwhile. Nothing reaches the
@@ -540,7 +560,7 @@ impl KernelAdapter {
     pub fn storage(&self) -> Value {
         match &self.pinned_storage {
             Some(storage) => storage.clone(),
-            None => storage_of(&self.kernel),
+            None => storage_of(&self.kernel, &self.names.lock().unwrap()),
         }
     }
     /// The app's own effect and transition definitions (the kernel's seeded
@@ -566,11 +586,14 @@ impl KernelAdapter {
         }
         let value = pm_model::json::parse(&value.to_string())
             .map_err(|_| Error::Invalid("storage value"))?;
+        let kept = key
+            .strip_prefix("ext.")
+            .and_then(|id| self.names.lock().unwrap().get(id).cloned());
         self.kernel
             .state_transaction(StateTransaction {
                 expected_revision: None,
                 ops: vec![StateOp::Setting {
-                    key: key.to_owned(),
+                    key: kept.map_or_else(|| key.to_owned(), |name| format!("ext.{name}")),
                     value: Some(value),
                 }],
             })

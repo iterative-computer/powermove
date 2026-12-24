@@ -5681,12 +5681,19 @@ impl Controller {
                     || op == "ext.shell.exec" =>
                 {
                     let profile = self.profile.clone();
-                    let panel = request.panel.clone();
+                    // An extension that isn't the Library's of its id keeps
+                    // values of its own.
+                    let own = (self.extensions.host.as_ref())
+                        .and_then(|host| host.storage_name(&request.panel));
                     let operation = request.operation.clone();
                     let input = request.input.clone();
                     // A Store extension's fetch keeps v1–3's network rules.
-                    let public = op == "ext.net.fetch" && runtime.is_confined(&panel);
-                    let owner = crate::ext_capabilities::StorageOwner::of(&self.kernel, &panel);
+                    let public = op == "ext.net.fetch" && runtime.is_confined(&request.panel);
+                    let owner = match own {
+                        Some(_) => None,
+                        None => crate::ext_capabilities::StorageOwner::of(&self.kernel, &request.panel),
+                    };
+                    let panel = own.unwrap_or_else(|| request.panel.clone());
                     let runtime = runtime.clone();
                     cx.spawn(async move |_, cx| {
                         let reply = cx

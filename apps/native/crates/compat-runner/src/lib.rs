@@ -17,6 +17,7 @@ pub mod ext_write;
 pub mod files;
 pub mod host;
 mod image;
+mod loads;
 pub mod manifest;
 pub mod net;
 pub mod provenance;
