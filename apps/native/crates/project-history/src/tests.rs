@@ -87,6 +87,19 @@ fn versions_come_back_exactly_and_the_same_files_make_no_version() {
 }
 
 #[test]
+fn a_lock_a_kill_left_behind_stops_no_later_version() {
+    let s = setup();
+    let first = s.history.commit(project("one"), &me(), SAVED, None);
+    let first = first.unwrap().id();
+    let lock = s.history.dir().join("history/refs/heads/main.lock");
+    fs::write(&lock, "").unwrap();
+    let second = s.history.commit(project("two"), &me(), SAVED, None);
+    assert_ne!(second.unwrap().id(), first);
+    assert_eq!(s.history.log(9).unwrap().len(), 2);
+    assert!(!lock.exists());
+}
+
+#[test]
 fn a_large_first_version_is_one_file_and_later_ones_only_what_changed() {
     let s = setup();
     let mut files = project("large");

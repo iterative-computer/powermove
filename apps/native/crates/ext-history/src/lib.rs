@@ -1163,6 +1163,15 @@ fn ref_id(repo: &gix::Repository, name: &str) -> Result<Option<ObjectId>> {
         .and_then(|r| r.target().try_id().map(ToOwned::to_owned)))
 }
 /// Points `name` at `id` if it still holds what was `expected`.
+/// Removes the lock a crash left beside the reference `name`, which would
+/// refuse every later version. Whoever moves a reference holds this app's own
+/// [`Lock`], and that ends with its process, so no one can be using it.
+fn clear_lock(repo: &gix::Repository, name: &str) -> Result<()> {
+    match fs::remove_file(repo.git_dir().join(format!("{name}.lock"))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
 fn set_ref(
     repo: &gix::Repository,
     name: &str,
@@ -1170,12 +1179,13 @@ fn set_ref(
     expected: gix::refs::transaction::PreviousValue,
 ) -> Result<()> {
     use gix::refs::transaction::RefEdit;
-    let name = gix::refs::FullName::try_from(name)
+    let full = gix::refs::FullName::try_from(name)
         .map_err(|_| Error("That version name can't be kept in the history.".into()))?;
+    clear_lock(repo, name)?;
     let app = signature_of(&Author::app());
     let mut c = Default::default();
     repo.edit_references_as(
-        Some(RefEdit::update(name, id, expected, "Powermove")),
+        Some(RefEdit::update(full, id, expected, "Powermove")),
         Some(app.to_ref(&mut c)),
     )
     .map_err(fail)?;
@@ -1197,6 +1207,7 @@ fn make_commit(
         ..signature_of(&Author::app())
     };
     let (mut a, mut c) = (Default::default(), Default::default());
+    clear_lock(repo, BRANCH)?;
     let id = repo
         .commit_as(
             app.to_ref(&mut c),
