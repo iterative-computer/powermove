@@ -143,22 +143,35 @@ impl Folders {
         }
     }
 }
+fn lock(
+    profile: &Path,
+    project: &str,
+    document: &Document,
+    before: &Value,
+) -> Result<ExtensionLock, String> {
+    let mut roots = uses::library_roots(profile);
+    roots.extend(project_roots(profile, project));
+    let library = uses::installed(&roots);
+    let owners = (library.keys())
+        .map(|id| (("effect".to_owned(), format!("{id}.look")), id.clone()))
+        .collect();
+    let found = uses::Found {
+        refs: document.root().map(uses::references).unwrap_or_default(),
+        library,
+        owners,
+        builtins: Default::default(),
+        unavailable: Default::default(),
+    };
+    found.lock(profile, project, before).map_err(|e| e.to_string())
+}
+/// The list a version was saved with.
+fn list(history: &ProjectHistory, version: pm_ext_history::ObjectId) -> Value {
+    let list = history.file(version, "extensions.lock").unwrap();
+    list.map(|list| serde_json::from_slice(&list).unwrap()).unwrap_or_default()
+}
 impl Window for Folders {
     fn extensions(&self, project: &Snapshot, before: &Value) -> Result<ExtensionLock, String> {
-        let mut roots = uses::library_roots(&self.profile);
-        roots.extend(project_roots(&self.profile, &self.project));
-        let library = uses::installed(&roots);
-        let owners = (library.keys())
-            .map(|id| (("effect".to_owned(), format!("{id}.look")), id.clone()))
-            .collect();
-        let found = uses::Found {
-            refs: project.root().map(uses::references).unwrap_or_default(),
-            library,
-            owners,
-            builtins: Default::default(),
-            unavailable: Default::default(),
-        };
-        found.lock(&self.profile, &self.project, before).map_err(|e| e.to_string())
+        lock(&self.profile, &self.project, &project.document, before)
     }
     fn fonts(&self, _: u64, _: &Document) -> Option<FontsLock> {
         None
@@ -265,6 +278,14 @@ impl MacAt {
         }
         let profile = self.profile();
         let keeper = Keeper::start(&profile);
+        let home = profile.clone();
+        keeper.ask_extensions(Box::new(move |project, _, document| {
+            let history = ProjectHistory::open(&home, project).unwrap();
+            let head = history.head().unwrap();
+            let before = head.map(|head| list(&history, head)).unwrap_or_default();
+            let lock = lock(&home, project, document, &before).unwrap();
+            Some(pm_model::json::parse(&lock.json.to_string()).unwrap())
+        }));
         let actor = KernelActor::spawn(KernelConfig {
             journal_root: Some(profile.join("journals")),
             project_files: Some(SharedProjectFiles(keeper.clone())),
@@ -1421,6 +1442,46 @@ fn a_shared_project_saved_as_another_file_keeps_its_extensions() {
     assert_eq!(loads(&now), loads(&mac.project));
     let history = ProjectHistory::open(&p.two.profile, &now).unwrap();
     assert_eq!(history.sidecar().unwrap().cloud_project, None);
+    // Its first version names what it was saved with.
+    let first = list(&history, history.head().unwrap().unwrap());
+    let names: Vec<_> = first["extensions"].as_object().unwrap().keys().cloned().collect();
+    assert_eq!(names, [loads(&now)[0].0.clone()]);
+}
+
+/// A push sends the last save or says why it can't, never the one before.
+#[test]
+fn a_push_never_sends_an_older_save_than_the_last() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let desk = sam.open(&sam.file("film.pmv", &project("film", &[layer("a", None)])));
+    desk.push_as(Some(&sam.1.workspace), |_| None);
+    let history = desk.history();
+    let sent = history.cloud_head().unwrap();
+    let writable = |can: bool| {
+        let objects = history.dir().join("history/objects");
+        let mode = fs::Permissions::from_mode(if can { 0o755 } else { 0o555 });
+        for folder in fs::read_dir(&objects).unwrap().flatten() {
+            fs::set_permissions(folder.path(), mode.clone()).unwrap();
+        }
+        fs::set_permissions(objects, mode).unwrap();
+    };
+    writable(false);
+    desk.edit(|project| layers(project)[0]["name"] = json!("Newest"));
+    let answers = Answers::default();
+    let push = Push { answers: &answers, workspace: None };
+    for _ in 0..2 {
+        let refused = desk.here.shared(By::Person, |shared| shared.push(push)).unwrap_err();
+        assert!(refused.to_string().contains("couldn’t be written"), "{refused}");
+        assert_eq!(history.cloud_head().unwrap(), sent);
+    }
+    writable(true);
+    desk.push();
+    let newest = history.cloud_head().unwrap();
+    assert_ne!(newest, sent);
+    assert!(history.files(newest.unwrap()).unwrap().values().any(|file| {
+        String::from_utf8_lossy(file).contains("Newest")
+    }));
 }
 
 #[test]
