@@ -362,6 +362,62 @@ fn sources_past_the_preparation_cap_still_open_together() {
     assert_eq!((stats.cached, stats.decoded), (n, 0), "{stats:?}");
 }
 
+/// A wall of clips playing together keeps every clip's decoder from frame to
+/// frame, though it is more clips than stay warm while scrubbing.
+#[test]
+fn clips_on_screen_together_keep_their_decoders() {
+    let _serial = serial_preparation();
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/video/h264-709-limited.mp4");
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (256, 144);
+    let n = 6;
+    let mut assets = MapResolver::default();
+    let layers = (0..n)
+        .map(|i| {
+            let path = dir.path().join(format!("clip{i}.mp4"));
+            std::os::unix::fs::symlink(&fixture, &path).unwrap();
+            assets.paths.insert(format!("clip{i}"), path);
+            doc::layer(
+                &format!("v{i}"),
+                "video",
+                json!({"asset":format!("clip{i}"),"fit":"stretch","w":w,"h":h,"trim":0,"speed":1}),
+                f64::from(w) / 2.0,
+                f64::from(h) / 2.0,
+                2.0,
+            )
+        })
+        .collect();
+    let mut project = doc::project(w, h, 2.0, doc::no_fill(), layers);
+    for i in 0..n {
+        doc::asset(&mut project, &format!("clip{i}"), "video", "mp4", w, h, 2.0);
+    }
+    let document = doc::load(&project);
+    let request = RenderRequest {
+        export: false,
+        output_kind: OutputKind::Final,
+        ..RenderRequest::at_scale(Size::new(w, h), 1.0, Precision::Float32)
+    };
+    let mut renderer = Renderer::headless().unwrap();
+    let opened = || {
+        pm_media::decode::diag::SESSIONS_OPENED.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let mut first = 0;
+    for frame in 0..5 {
+        let time = pm_protocol::common::Ticks::new(frame * pm_time::TICKS_PER_SECOND / 25).unwrap();
+        let drawn = renderer
+            .render(&document, "Ptest-root", time, &request, &assets)
+            .unwrap();
+        renderer.wait_idle();
+        assert!(drawn.failures.is_empty(), "{:?}", drawn.failures);
+        assert_eq!(renderer.media_usage().sessions, n, "after frame {frame}");
+        if frame == 0 {
+            first = opened();
+        }
+    }
+    assert_eq!(opened() - first, 0, "decoders opened again after the first frame");
+}
+
 /// A layer the renderer cannot draw (here an unknown type, as a missing
 /// extension's) leaves the media of every other layer prepared.
 #[test]
