@@ -24,6 +24,7 @@ const STOCK: &[(&str, &str)] = &[
     ),
     ("reels", include_str!("../skills/reels/SKILL.md")),
     ("clips", include_str!("../skills/clips/SKILL.md")),
+    ("montage", include_str!("../skills/montage/SKILL.md")),
     (
         "add-captions",
         include_str!("../skills/add-captions/SKILL.md"),
@@ -372,7 +373,7 @@ mod tests {
         for skill in library_in(None) {
             let most = match skill.name.as_str() {
                 "dialogue-pass" => 5 * 1024,
-                "reels" => 4 * 1024,
+                "reels" | "montage" => 4 * 1024,
                 // Behaviour per editor (keys, timeline, pages, workflows)
                 // and its checks, not only a look.
                 "mash-editors" => 10 * 1024,

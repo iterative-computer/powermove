@@ -13,7 +13,7 @@
 //! so a run on either gets its frames four to a contact sheet, each cell
 //! stamped with its time.
 
-use crate::media_tools::{self, Frame, FrameRequest, MediaSource, SheetRequest, Sound, SoundRequest, Stop, Voice};
+use crate::media_tools::{self, Frame, FrameRequest, MediaSource, SheetOutput, SheetRequest, Sound, SoundRequest, Stop, Voice};
 use crate::services::{FrozenProject, Image, MediaOperation, MediaRequest};
 use crate::{CaptureRequest, EngineHook, Error, Result};
 use serde_json::{Value, json};
@@ -614,55 +614,56 @@ pub fn frames(
         }
         Layout::Sheets => {
             let aspect = picture.0 / picture.1.max(1.);
-            'sheets: for (k, chunk) in plan.times.chunks(SHEET_CELLS).enumerate() {
-                // A composition sheet may come back with a finished prefix:
-                // the rest of its cells go on another sheet, which counts.
-                let mut from = 0;
-                while from < chunk.len() {
-                    if seen.images.len() >= images {
-                        break 'sheets;
-                    }
-                    if stop.now() {
-                        seen.stopped = true;
-                        break 'sheets;
-                    }
-                    let left = &chunk[from..];
-                    let mut sheet = media_tools::plan_sheet(left.len(), aspect, Some(sheet_columns(aspect).min(left.len())));
-                    if let Some(w) = width.filter(|w| *w < sheet.cell_width) {
-                        sheet.cell_height = ((f64::from(sheet.cell_height) * f64::from(w) / f64::from(sheet.cell_width) / 2.).round().max(1.) * 2.) as u32;
-                        sheet.cell_width = w;
-                    }
-                    seen.size = (sheet.cell_width, sheet.cell_height);
-                    let first = k * SHEET_CELLS + from;
-                    let request = SheetRequest {
-                        request: target.request.clone(),
-                        source: target.source.clone(),
-                        cells: (first..first + left.len()).map(cell).collect(),
-                        plan: sheet,
-                        stop: stop.clone(),
-                    };
-                    let drawn = if target.kind == Kind::Composition {
-                        engine.composition_sheet(&request).map(|out| (out.image, out.completed.clamp(1, left.len())))
-                    } else {
-                        engine.sheet(&request).map(|image| (image, left.len()))
-                    };
-                    let cut = stop.now();
-                    let (png, done) = match drawn {
-                        Ok(drawn) => drawn,
-                        Err(_) if cut => {
-                            seen.stopped = true;
-                            break 'sheets;
+            let mut from = 0;
+            while from < plan.times.len() && seen.images.len() < images && !seen.stopped {
+                if stop.now() {
+                    seen.stopped = true;
+                    break;
+                }
+                let starts = (from..plan.times.len()).step_by(SHEET_CELLS).take(images - seen.images.len());
+                let sheets: Vec<SheetRequest> = starts
+                    .map(|first| {
+                        let count = (plan.times.len() - first).min(SHEET_CELLS);
+                        let mut sheet = media_tools::plan_sheet(count, aspect, Some(sheet_columns(aspect).min(count)));
+                        if let Some(w) = width.filter(|w| *w < sheet.cell_width) {
+                            sheet.cell_height = ((f64::from(sheet.cell_height) * f64::from(w) / f64::from(sheet.cell_width) / 2.).round().max(1.) * 2.) as u32;
+                            sheet.cell_width = w;
                         }
-                        Err(e) => return Err(e),
-                    };
-                    let (jpeg, _) = to_jpeg(&png)?;
-                    seen.images.push((left[..done].to_vec(), jpeg));
+                        SheetRequest {
+                            request: target.request.clone(),
+                            source: target.source.clone(),
+                            cells: (first..first + count).map(cell).collect(),
+                            plan: sheet,
+                            stop: stop.clone(),
+                        }
+                    })
+                    .collect();
+                // The composition's sheets are one look; it may come back
+                // with those finished, and the rest take another.
+                let sheets = if target.kind == Kind::Composition { &sheets[..] } else { &sheets[..1] };
+                let drawn = if target.kind == Kind::Composition {
+                    engine.composition_sheets(sheets)
+                } else {
+                    engine.sheet(&sheets[0]).map(|image| vec![SheetOutput { image, completed: sheets[0].cells.len() }])
+                };
+                let cut = stop.now();
+                let drawn = match drawn {
+                    Ok(drawn) if !drawn.is_empty() => drawn,
+                    Err(_) if cut => vec![],
+                    Ok(_) => return Err(Error::invalid("The composition did not render every frame watched.")),
+                    Err(e) => return Err(e),
+                };
+                for (request, sheet) in sheets.iter().zip(drawn) {
+                    let done = sheet.completed.clamp(1, request.cells.len());
+                    let (jpeg, _) = to_jpeg(&sheet.image)?;
+                    seen.images.push((plan.times[from..from + done].to_vec(), jpeg));
+                    seen.size = (request.plan.cell_width, request.plan.cell_height);
                     from += done;
-                    if cut {
-                        seen.stopped = true;
-                        break 'sheets;
+                    if done < request.cells.len() {
+                        break;
                     }
                 }
+                seen.stopped = cut;
             }
         }
     }

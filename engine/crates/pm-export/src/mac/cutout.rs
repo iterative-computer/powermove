@@ -313,7 +313,7 @@ fn masked(frame: &PixelBuffer, mask: Option<&Mask>, deep: bool, pool: &Pool) -> 
             }
         })
     })?;
-    unsafe { CVBufferPropagateAttachments(&frame.0, &out.0) };
+    CVBufferPropagateAttachments(&frame.0, &out.0);
     out.straight_alpha();
     Ok(out)
 }

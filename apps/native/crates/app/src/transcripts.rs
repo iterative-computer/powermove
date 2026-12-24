@@ -457,8 +457,8 @@ impl Transcripts {
     /// The first look at a project only notes what it has; later looks
     /// queue each clip that is new or whose original changed (an import by
     /// any route: the Project panel, a drop, an agent, a linked folder; a
-    /// replace or relink).
-    pub fn observe(&self, project: &str, media: Vec<(String, String, PathBuf)>) {
+    /// replace or relink). Returns the assets that are new.
+    pub fn observe(&self, project: &str, media: Vec<(String, String, PathBuf)>) -> Vec<String> {
         let now: HashSet<(String, PathBuf)> = media
             .into_iter()
             .filter(|(_, kind, _)| matches!(kind.as_str(), "video" | "audio"))
@@ -466,13 +466,14 @@ impl Transcripts {
             .collect();
         let mut state = self.state();
         let Some(before) = state.seen.insert(project.to_owned(), now.clone()) else {
-            return;
+            return vec![];
         };
         let mut added: Vec<_> = now.difference(&before).cloned().collect();
-        if added.is_empty() || !(self.hooks.enabled)() {
-            return;
-        }
         added.sort();
+        let new = added.iter().map(|(asset, _)| asset.clone()).collect();
+        if added.is_empty() || !(self.hooks.enabled)() {
+            return new;
+        }
         for (asset, path) in added {
             let item = Imported {
                 project: project.to_owned(),
@@ -489,10 +490,15 @@ impl Transcripts {
         drop(state);
         self.changed();
         self.wake.notify_all();
+        new
+    }
+    /// The viewer plays or draws, or something exports.
+    pub(crate) fn busy(&self) -> bool {
+        (self.hooks.busy)()
     }
 
     /// The content name of the file at `path` (see the module notes).
-    fn content(&self, path: &Path) -> std::io::Result<String> {
+    pub(crate) fn content(&self, path: &Path) -> std::io::Result<String> {
         if path.parent() == Some(self.objects.as_path())
             && let Some(name) = path.file_name().and_then(|n| n.to_str())
         {
@@ -827,8 +833,8 @@ impl Transcripts {
     }
 }
 
-/// The queue's own thread runs at utility QoS.
-fn set_thread_qos() {
+/// A background queue's own thread runs at utility QoS.
+pub(crate) fn set_thread_qos() {
     #[cfg(target_os = "macos")]
     // SAFETY: sets the calling thread's QoS class; no pointers involved.
     unsafe {

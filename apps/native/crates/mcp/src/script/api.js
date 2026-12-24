@@ -7630,14 +7630,15 @@
     };
     // Text and shapes with depth, in a finish that looks like what it names.
     // Metal shows what surrounds it, so it comes with its surroundings: a dim
-    // sky nobody sees and strip softboxes beside the camera, whose reflections
-    // run across the faces as the piece turns.
+    // studio nobody sees and strip softboxes beside the camera, whose
+    // reflections run across the faces as the piece turns. Faces are a little
+    // rough, so a word shades smoothly instead of letter by letter.
     const FINISHES = {
-      gold: [["#F6BE58", 0.2], ["#FFDC94", 0.12], ["#CF8E34", 0.24], ["#8A5A1C", 0.3]],
-      roseGold: [["#EDB09A", 0.2], ["#FFDACB", 0.12], ["#B9715C", 0.24], ["#7C4638", 0.3]],
-      silver: [["#DDE1E6", 0.2], ["#FFFFFF", 0.12], ["#9EA4AD", 0.24], ["#6B7078", 0.3]],
-      steel: [["#8E959F", 0.28], ["#D5DAE0", 0.16], ["#565C66", 0.32], ["#3C4149", 0.35]],
-      copper: [["#E08A5B", 0.22], ["#FFC09A", 0.13], ["#A0522F", 0.26], ["#6A3018", 0.32]],
+      gold: [["#FBB858", 0.3], ["#FFDC94", 0.13], ["#CC8232", 0.3], ["#8A5A1C", 0.3]],
+      roseGold: [["#EDB09A", 0.3], ["#FFDACB", 0.13], ["#B9715C", 0.24], ["#7C4638", 0.3]],
+      silver: [["#DDE1E6", 0.3], ["#FFFFFF", 0.13], ["#9EA4AD", 0.24], ["#6B7078", 0.3]],
+      steel: [["#8E959F", 0.32], ["#D5DAE0", 0.16], ["#565C66", 0.32], ["#3C4149", 0.35]],
+      copper: [["#E08A5B", 0.3], ["#FFC09A", 0.13], ["#A0522F", 0.26], ["#6A3018", 0.32]],
     };
     const SURFACES = ["front", "bevel", "side", "back"];
     const tint = (hex, k) => `#${[1, 3, 5].map((i) => Math.min(255, Math.round(parseInt(hex.slice(i, i + 2), 16) * k)).toString(16).padStart(2, "0")).join("")}`;
@@ -7654,7 +7655,7 @@
       const size = d.type === "text" ? Number(plain(d.content?.size)) || 100 : Math.min(at("c.w", 200), at("c.h", 200));
       const own = String(o.color ?? plain(d.content?.color) ?? "#E8E2CF").slice(0, 7);
       const looks = finish === "satin" || o.color !== undefined
-        ? [[own, finish === "satin" ? 0.32 : 0.2], [tint(own, 1.25), finish === "satin" ? 0.16 : 0.12], [tint(own, 0.6), 0.4], [tint(own, 0.5), 0.45]]
+        ? [[own, finish === "satin" ? 0.32 : 0.3], [tint(own, 1.25), finish === "satin" ? 0.16 : 0.12], [tint(own, 0.6), 0.4], [tint(own, 0.5), 0.45]]
         : FINISHES[finish];
       const edit3d = (args) => run("edit_3d", args);
       await edit3d({ operation: "set_extrusion", target: layer, patch: {
@@ -7674,7 +7675,7 @@
         const add = async (args) => { lights.push(needId((await edit3d(args)).result?.id, "pm.scene3d.extrude")); };
         const strip = (name, turn, p) => add({ operation: "add_light", name, light: { type: "area", p: {
           x: x + 8 * Math.sin((turn * Math.PI) / 180), y, z: 8 * Math.cos((turn * Math.PI) / 180), targetX: x, targetY: y, targetZ: 0, color: "#FFFDF6", ...p } } });
-        const sky = await edit3d({ operation: "set_world", world: { mode: "sky", preset: "overcast", p: { visible: false, intensity: finish === "satin" ? 0.8 : 0.4, sunIntensity: 0 } } });
+        const sky = await edit3d({ operation: "set_world", world: { mode: "sky", preset: finish === "satin" ? "overcast" : "studio", p: { visible: false, sunIntensity: 0, ...(finish === "satin" ? { intensity: 0.8 } : { intensity: 0.45, rotation: 90 }) } } });
         await strip("Sweep", 12, { width: 0.6, height: 6, intensity: 6 });
         await strip("Wide sweep", -30, { width: 1.8, height: 6, intensity: 3.5 });
         await strip("Top light", 0, { y: y + 6, z: 3, width: 10, height: 2, intensity: 9 });
