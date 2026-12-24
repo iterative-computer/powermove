@@ -40,6 +40,7 @@ fn transcript(model: &str, words: &[(&str, f64, f64)]) -> Transcript {
             })
             .collect(),
         timing: "word".into(),
+        ear: None,
     }
 }
 fn service(fake: &Arc<Fake>) -> (tempfile::TempDir, Arc<Transcripts>) {

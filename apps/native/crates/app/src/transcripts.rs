@@ -386,6 +386,7 @@ fn within(transcript: &Transcript, start: f64, end: f64) -> Transcript {
     Transcript {
         duration: (end.min(transcript.duration) - start).max(0.),
         segments,
+        ear: None,
         ..transcript.clone()
     }
 }
@@ -685,8 +686,8 @@ impl Transcripts {
     }
 
     /// Holds a background clip between audio blocks while the viewer is
-    /// busy or anything exports (unless a call waits on it), and on battery
-    /// runs it at half speed.
+    /// busy or anything exports, and on battery runs it at half speed. Once a
+    /// call waits on it, it runs on as that call's own job would.
     fn gate(self: &Arc<Self>, flight: &Arc<Flight>) -> Gate {
         let service = Arc::downgrade(self);
         let flight = Arc::downgrade(flight);
@@ -713,6 +714,7 @@ impl Transcripts {
             if held {
                 crate::diag::line(serde_json::json!({"transcript":"resumed"}));
             }
+            transcription::set_qos(flight.waiters.load(Ordering::Acquire) == 0);
             if let Ok(mut t) = worked_since.lock() {
                 *t = Instant::now();
             }
@@ -801,14 +803,17 @@ impl Transcripts {
             if t.timing == "word"
                 && let Some(profile) = self.root.parent()
             {
+                let gate = self.gate(&flight);
+                (gate.0)(&flight.cancel);
                 let _ = crate::dialogue::reading(
                     &item.path,
                     profile,
                     t,
                     None,
                     flight.cancel.clone(),
-                    Some(self.gate(&flight)),
+                    Some(gate),
                 );
+                transcription::set_qos(true);
             }
         }
         let yielded =

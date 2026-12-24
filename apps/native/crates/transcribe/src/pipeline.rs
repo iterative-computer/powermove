@@ -7,6 +7,13 @@
 //! native runtime.
 use crate::runtime::{RunResult, SAMPLE_RATE};
 use serde::{Deserialize, Serialize};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread::{Scope, ScopedJoinHandle},
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Word {
@@ -533,6 +540,9 @@ pub struct Heard {
     pub segments: Vec<Segment>,
     /// The language the model detected, as its own tag.
     pub language: Option<String>,
+    /// What the aligner's own model hears in a whole file, given no words
+    /// ([`crate::ear`]); `None` without one, or of a span.
+    pub ear: Option<Vec<Word>>,
 }
 #[derive(Debug)]
 pub enum Failure {
@@ -543,17 +553,52 @@ pub enum Failure {
 /// Re-times a transcript's words on its sound: it hears the audio as it is
 /// decoded and fits the joined words at the end ([`crate::align::Aligner`]
 /// in the app, a stand-in in tests).
-pub trait Refine {
-    fn begin(&self) -> Box<dyn Refining + '_>;
+pub trait Refine: Sync {
+    fn begin(&self) -> Box<dyn Refining + Send + '_>;
 }
 pub trait Refining {
     /// The next decoded samples, in order from the decoded start.
     fn push(&mut self, samples: &[f32]);
-    /// Re-times `words` (seconds from the decoded start).
-    fn finish(self: Box<Self>, words: &mut [Word]);
+    /// All the audio is here: hears the rest, and leaves what fits the words.
+    fn finish(self: Box<Self>) -> Retime;
+}
+/// Re-times words (seconds from the decoded start) and says what the aligner
+/// heard by itself, if it can.
+pub type Retime = Box<dyn FnOnce(&mut [Word]) -> Option<Vec<Word>> + Send>;
+/// The aligner beside the speech model, on its own thread: one is on the CPU
+/// and the other on the GPU, so a file takes as long as the slower of them.
+struct Refiner<'s> {
+    audio: SyncSender<(Vec<f32>, libc::qos_class_t)>,
+    thread: ScopedJoinHandle<'s, Option<Retime>>,
+}
+/// Reads (half a second each) that wait for the aligner at most.
+const READS_AHEAD: usize = 240;
+impl<'s> Refiner<'s> {
+    fn start<'e>(threads: &'s Scope<'s, 'e>, refine: &'e dyn Refine, cancel: &'e AtomicBool) -> Self {
+        let (audio, reads) = sync_channel::<(Vec<f32>, _)>(READS_AHEAD);
+        let thread = threads.spawn(move || {
+            let mut refining = refine.begin();
+            while let Ok((samples, priority)) = reads.recv() {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                crate::priority::adopt(priority);
+                refining.push(&samples);
+            }
+            (!cancel.load(Ordering::Relaxed)).then(|| refining.finish())
+        });
+        Self { audio, thread }
+    }
+    fn push(&self, samples: &[f32]) {
+        let _ = self.audio.send((samples.to_vec(), crate::priority::current()));
+    }
+    fn finish(self) -> Option<Retime> {
+        drop(self.audio);
+        self.thread.join().ok().flatten()
+    }
 }
 impl Refine for crate::align::Aligner {
-    fn begin(&self) -> Box<dyn Refining + '_> {
+    fn begin(&self) -> Box<dyn Refining + Send + '_> {
         Box::new(self.stream())
     }
 }
@@ -561,9 +606,12 @@ impl Refining for crate::align::Stream<'_> {
     fn push(&mut self, samples: &[f32]) {
         crate::align::Stream::push(self, samples);
     }
-    fn finish(self: Box<Self>, words: &mut [Word]) {
+    fn finish(self: Box<Self>) -> Retime {
         let emissions = crate::align::Stream::finish(*self);
-        crate::align::refine(&emissions, words);
+        Box::new(move |words| {
+            crate::align::refine(&emissions, words);
+            Some(crate::align::greedy(&emissions))
+        })
     }
 }
 /// [`transcribe`] with the joined words re-timed by `refine`, so every
@@ -577,10 +625,26 @@ pub fn transcribe_aligned(
     timing: Timing,
     lag: Option<[f64; 3]>,
     refine: Option<&dyn Refine>,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(f64),
 ) -> Result<Heard, Failure> {
-    use std::sync::atomic::Ordering;
+    std::thread::scope(|threads| {
+        let refiner = refine.map(|r| Refiner::start(threads, r, cancel));
+        transcribe_beside(recognizer, audio, span, seconds, timing, lag, refiner, cancel, progress)
+    })
+}
+#[allow(clippy::too_many_arguments)]
+fn transcribe_beside(
+    recognizer: &mut dyn Recognizer,
+    audio: &mut dyn Audio,
+    span: Span,
+    seconds: Option<f64>,
+    timing: Timing,
+    lag: Option<[f64; 3]>,
+    refiner: Option<Refiner>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f64),
+) -> Result<Heard, Failure> {
     let offset = span.start;
     let mut chunker = Chunker::new(chunking_for(timing));
     let mut words: Vec<Word> = vec![];
@@ -641,7 +705,6 @@ pub fn transcribe_aligned(
         }
         Ok(())
     };
-    let mut refining = refine.map(|r| r.begin());
     let mut buffer = vec![];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -649,7 +712,7 @@ pub fn transcribe_aligned(
         }
         buffer.clear();
         let more = audio.read(&mut buffer).map_err(Failure::Audio)?;
-        if let Some(r) = refining.as_mut() {
+        if let Some(r) = &refiner {
             r.push(&buffer);
         }
         for window in chunker.push(&buffer) {
@@ -675,18 +738,20 @@ pub fn transcribe_aligned(
     if cancel.load(Ordering::Relaxed) {
         return Err(Failure::Cancelled);
     }
-    if let Some(r) = refining {
+    let mut ear = None;
+    if let Some(retime) = refiner.and_then(Refiner::finish) {
         for w in words.iter_mut() {
             (w.start, w.end) = (w.start - offset, w.end - offset);
         }
-        r.finish(&mut words);
+        ear = retime(&mut words);
         for w in words.iter_mut() {
             (w.start, w.end) = (round(w.start + offset), round(w.end + offset));
         }
     }
     let duration =
         round(((offset + chunker.received()).min(span.keep_to) - span.keep_from).max(0.));
-    let kept = if span.keep_from > 0. || span.keep_to.is_finite() {
+    let whole = span.keep_from <= 0. && !span.keep_to.is_finite();
+    let kept = if !whole {
         let from = if span.keep_from > 0. {
             span.keep_from
         } else {
@@ -701,6 +766,7 @@ pub fn transcribe_aligned(
         duration,
         segments: words_to_segments(kept),
         language: (!language.is_empty()).then_some(language),
+        ear: ear.filter(|_| whole),
     })
 }
 
@@ -955,7 +1021,7 @@ mod tests {
     struct Loudest;
     struct Listened(Vec<f32>);
     impl Refine for Loudest {
-        fn begin(&self) -> Box<dyn Refining + '_> {
+        fn begin(&self) -> Box<dyn Refining + Send + '_> {
             Box::new(Listened(vec![]))
         }
     }
@@ -963,15 +1029,18 @@ mod tests {
         fn push(&mut self, samples: &[f32]) {
             self.0.extend_from_slice(samples);
         }
-        fn finish(self: Box<Self>, words: &mut [Word]) {
+        fn finish(self: Box<Self>) -> Retime {
             let onsets: Vec<f64> = (1..self.0.len())
                 .filter(|&i| self.0[i].abs() > 0.3 && self.0[i - 1].abs() <= 0.3)
                 .map(|i| i as f64 / 16_000.)
                 .collect();
-            for w in words {
-                let at = onsets.iter().copied().min_by(|a, b| (a - w.start).abs().total_cmp(&(b - w.start).abs())).unwrap();
-                (w.start, w.end) = (at + 0.1, at + 0.2);
-            }
+            Box::new(move |words| {
+                for w in words {
+                    let at = onsets.iter().copied().min_by(|a, b| (a - w.start).abs().total_cmp(&(b - w.start).abs())).unwrap();
+                    (w.start, w.end) = (at + 0.1, at + 0.2);
+                }
+                Some(vec![])
+            })
         }
     }
     #[test]
@@ -1000,6 +1069,19 @@ mod tests {
         let starts: Vec<f64> = heard.segments.iter().flat_map(|s| &s.words).map(|w| w.start).collect();
         // Bursts at 2, 31 and 50 s of decoded audio are 4, 33 and 52 s of source.
         assert_eq!(starts, vec![4.1, 33.1, 52.1]);
+        assert!(heard.ear.is_none(), "a span's own hearing is not the file's");
+        let whole = transcribe_aligned(
+            &mut Echo(0),
+            &mut Blocks(vec![vec![0.; samples(1.)]]),
+            padded_span(None, None),
+            None,
+            Timing::None,
+            None,
+            Some(&Loudest),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert!(whole.unwrap().ear.is_some());
     }
     #[test]
     fn a_job_keeps_the_requested_span_and_reports_progress() {

@@ -57,7 +57,6 @@ mod blas {
             c: *mut f32,
             ldc: i32,
         );
-        pub fn erff(x: f32) -> f32;
     }
 }
 /// `c[m×n] = a[m×k] · bᵀ` with `b` stored `[n×k]` (a PyTorch weight), row-major.
@@ -75,6 +74,35 @@ fn matmul_t(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
         );
     }
 }
+/// `c[m×n] += a[m×n] · bᵀ` with `b` stored `[n×n]`, the rows of `a` and `c`
+/// `stride` apart.
+fn add_matmul_t(a: &[f32], b: &[f32], m: usize, n: usize, stride: usize, c: &mut [f32]) {
+    if m == 0 {
+        return;
+    }
+    let reach = (m - 1) * stride + n;
+    assert!(a.len() >= reach && b.len() >= n * n && c.len() >= reach);
+    // SAFETY: as in `matmul_t`, the last row ending at `reach`.
+    unsafe {
+        blas::cblas_sgemm(
+            101, 111, 112, m as i32, n as i32, n as i32, 1., a.as_ptr(), stride as i32, b.as_ptr(),
+            n as i32, 1., c.as_mut_ptr(), stride as i32,
+        );
+    }
+}
+/// A PyTorch convolution's weights `[out × channel × tap]` in the order the
+/// frames are read, `[out × tap × channel]`: a window is then one copy.
+fn as_read(w: &[f32], channels: usize, taps: usize) -> Vec<f32> {
+    let mut out = vec![0f32; w.len()];
+    for (from, to) in w.chunks_exact(channels * taps).zip(out.chunks_exact_mut(channels * taps)) {
+        for c in 0..channels {
+            for tap in 0..taps {
+                to[tap * channels + c] = from[c * taps + tap];
+            }
+        }
+    }
+    out
+}
 /// `c[m×n] = a[m×k] · b[k×n]`, row-major.
 fn matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
     debug_assert!(a.len() >= m * k && b.len() >= k * n && c.len() >= m * n);
@@ -89,19 +117,101 @@ fn matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
         );
     }
 }
+/// `e^x` for `x` in ±87, within 2 units in the last place: plain arithmetic,
+/// so a loop over it runs on whole vectors (the C library's is a call a value).
+#[inline(always)]
+fn exp(x: f32) -> f32 {
+    const ROUND: f32 = 12_582_912.;
+    let x = x.clamp(-87., 87.);
+    let shifted = x.mul_add(std::f32::consts::LOG2_E, ROUND);
+    let n = shifted - ROUND;
+    let r = n.mul_add(-1.428_606_8e-6, n.mul_add(-0.693_145_75, x));
+    let p = r
+        .mul_add(1.388_888_9e-3, 8.333_334e-3)
+        .mul_add(r, 4.166_666_8e-2)
+        .mul_add(r, 1.666_666_7e-1)
+        .mul_add(r, 0.5)
+        .mul_add(r, 1.)
+        .mul_add(r, 1.);
+    p * f32::from_bits(shifted.to_bits().wrapping_add(127) << 23)
+}
+/// `x · Φ(x)`, the normal curve's area by Abramowitz and Stegun 7.1.26
+/// (within 1.5e-7).
 fn gelu(x: &mut [f32]) {
     for v in x {
-        // SAFETY: a pure libm function.
-        *v = 0.5 * *v * (1. + unsafe { blas::erff(*v * std::f32::consts::FRAC_1_SQRT_2) });
+        let z = v.abs() * std::f32::consts::FRAC_1_SQRT_2;
+        let t = 1. / z.mul_add(0.327_591_1, 1.);
+        let tail = t
+            * t.mul_add(1.061_405_4, -1.453_152)
+                .mul_add(t, 1.421_413_7)
+                .mul_add(t, -0.284_496_74)
+                .mul_add(t, 0.254_829_6)
+            * exp(-z * z);
+        *v = 0.5 * (*v + v.abs() * (1. - tail));
+    }
+}
+/// The sum of `f` over `x`, in lanes a vector wide.
+#[inline(always)]
+fn sum(x: &[f32], f: impl Fn(f32) -> f32) -> f32 {
+    let mut lanes = [0f32; 16];
+    let (whole, rest) = x.as_chunks::<16>();
+    for part in whole {
+        for (lane, v) in lanes.iter_mut().zip(part) {
+            *lane += f(*v);
+        }
+    }
+    lanes.iter().sum::<f32>() + rest.iter().map(|v| f(*v)).sum::<f32>()
+}
+fn largest(x: &[f32]) -> f32 {
+    let mut lanes = [f32::NEG_INFINITY; 16];
+    let (whole, rest) = x.as_chunks::<16>();
+    for part in whole {
+        for (lane, v) in lanes.iter_mut().zip(part) {
+            *lane = lane.max(*v);
+        }
+    }
+    lanes.iter().chain(rest).copied().fold(f32::NEG_INFINITY, f32::max)
+}
+fn softmax(row: &mut [f32]) {
+    let max = largest(row);
+    for s in row.iter_mut() {
+        *s = exp(*s - max);
+    }
+    let inv = 1. / sum(row, |v| v);
+    for s in row.iter_mut() {
+        *s *= inv;
     }
 }
 fn layer_norm(x: &mut [f32], width: usize, w: &[f32], b: &[f32]) {
     for row in x.chunks_exact_mut(width) {
-        let mean = row.iter().sum::<f32>() / width as f32;
-        let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / width as f32;
+        let mean = sum(row, |v| v) / width as f32;
+        let var = sum(row, |v| (v - mean) * (v - mean)) / width as f32;
         let inv = 1. / (var + 1e-5).sqrt();
-        for (i, v) in row.iter_mut().enumerate() {
-            *v = (*v - mean) * inv * w[i] + b[i];
+        for ((v, w), b) in row.iter_mut().zip(w).zip(b) {
+            *v = (*v - mean) * inv * w + b;
+        }
+    }
+}
+/// Each of the 512 channels over time (a group per channel).
+fn group_norm(y: &mut [f32], w: &[f32], b: &[f32]) {
+    let over = (y.len() / 512) as f32;
+    let (mut mean, mut scale) = (vec![0f32; 512], vec![0f32; 512]);
+    for row in y.chunks_exact(512) {
+        for (m, v) in mean.iter_mut().zip(row) {
+            *m += v / over;
+        }
+    }
+    for row in y.chunks_exact(512) {
+        for ((s, v), m) in scale.iter_mut().zip(row).zip(&mean) {
+            *s += (v - m) * (v - m) / over;
+        }
+    }
+    for (s, w) in scale.iter_mut().zip(w) {
+        *s = w / (*s + 1e-5).sqrt();
+    }
+    for row in y.chunks_exact_mut(512) {
+        for (((v, m), s), b) in row.iter_mut().zip(&mean).zip(&scale).zip(b) {
+            *v = (*v - m) * s + b;
         }
     }
 }
@@ -129,7 +239,7 @@ pub struct Aligner {
     group_norm: (Vec<f32>, Vec<f32>),
     projection_norm: (Vec<f32>, Vec<f32>),
     projection: (Vec<f32>, Vec<f32>),
-    /// Weight-normalised, `[768 × 48 × 128]`.
+    /// Weight-normalised, `[16 × 128 × 48 × 48]`: group, tap, out, in.
     position: (Vec<f32>, Vec<f32>),
     encoder_norm: (Vec<f32>, Vec<f32>),
     layers: Vec<Layer>,
@@ -210,7 +320,7 @@ impl Aligner {
         let mut conv = vec![];
         for (i, (k, _)) in CONV.iter().enumerate() {
             let cin = if i == 0 { 1 } else { 512 };
-            conv.push(t.get(&format!("{fe}.{i}.conv.weight"), &[512, cin, *k])?);
+            conv.push(as_read(&t.get(&format!("{fe}.{i}.conv.weight"), &[512, cin, *k])?, cin, *k));
         }
         let group_norm = t.pair(&format!("{fe}.0.layer_norm"), &[512])?;
         let projection_norm = t.pair("wav2vec2.feature_projection.layer_norm", &[512])?;
@@ -224,7 +334,17 @@ impl Aligner {
                 v[i * 128 + k] *= g[k] / norm.max(1e-12);
             }
         }
-        let position = (v, t.get("wav2vec2.encoder.pos_conv_embed.conv.bias", &[HIDDEN])?);
+        // [group × tap × out × in], a tap's weights together.
+        let mut taps = vec![0f32; v.len()];
+        for (o, kernel) in v.chunks_exact(48 * 128).enumerate() {
+            let (group, out) = (o / 48, o % 48);
+            for (i, channel) in kernel.chunks_exact(128).enumerate() {
+                for (tap, w) in channel.iter().enumerate() {
+                    taps[((group * 128 + tap) * 48 + out) * 48 + i] = *w;
+                }
+            }
+        }
+        let position = (taps, t.get("wav2vec2.encoder.pos_conv_embed.conv.bias", &[HIDDEN])?);
         let encoder_norm = t.pair("wav2vec2.encoder.layer_norm", &[HIDDEN])?;
         let mut layers = vec![];
         for i in 0..LAYERS {
@@ -281,30 +401,14 @@ impl Aligner {
             let mut col = vec![0f32; block.min(frames) * cols];
             for start in (0..frames).step_by(block) {
                 let rows = block.min(frames - start);
-                for r in 0..rows {
-                    let t = (start + r) * stride;
-                    let dst = &mut col[r * cols..(r + 1) * cols];
-                    for ci in 0..width {
-                        for kk in 0..k {
-                            dst[ci * k + kk] = h[(t + kk) * width + ci];
-                        }
-                    }
+                for (r, window) in col.chunks_exact_mut(cols).take(rows).enumerate() {
+                    let from = (start + r) * stride * width;
+                    window.copy_from_slice(&h[from..from + cols]);
                 }
                 matmul_t(&col, &self.conv[i], rows, 512, cols, &mut y[start * 512..]);
             }
             if i == 0 {
-                // GroupNorm with a group per channel: each channel over time.
-                let (w, b) = &self.group_norm;
-                for c in 0..512 {
-                    let mean = (0..frames).map(|t| y[t * 512 + c]).sum::<f32>() / frames as f32;
-                    let var = (0..frames).map(|t| (y[t * 512 + c] - mean).powi(2)).sum::<f32>()
-                        / frames as f32;
-                    let inv = 1. / (var + 1e-5).sqrt();
-                    for t in 0..frames {
-                        let v = &mut y[t * 512 + c];
-                        *v = (*v - mean) * inv * w[c] + b[c];
-                    }
-                }
+                group_norm(&mut y, &self.group_norm.0, &self.group_norm.1);
             }
             gelu(&mut y);
             h = y;
@@ -316,32 +420,17 @@ impl Aligner {
         matmul_t(&h, &self.projection.0, t, HIDDEN, 512, &mut x);
         add_bias(&mut x, &self.projection.1);
         drop(h);
-        // Convolutional position embedding: 16 groups of 48, kernel 128, padding 64.
+        // Convolutional position embedding: 16 groups of 48, kernel 128,
+        // padding 64; a tap at a time, straight from the padded frames.
         let mut pos = vec![0f32; t * HIDDEN];
-        let cols = 48 * 128;
-        let mut col = vec![0f32; t * cols];
-        let mut part = vec![0f32; t * 48];
+        let mut padded = vec![0f32; (t + 128) * HIDDEN];
+        padded[64 * HIDDEN..(t + 64) * HIDDEN].copy_from_slice(&x);
         for g in 0..16 {
-            for r in 0..t {
-                let dst = &mut col[r * cols..(r + 1) * cols];
-                for ci in 0..48 {
-                    for kk in 0..128 {
-                        let src = r as isize + kk as isize - 64;
-                        dst[ci * 128 + kk] = if src >= 0 && (src as usize) < t {
-                            x[src as usize * HIDDEN + g * 48 + ci]
-                        } else {
-                            0.
-                        };
-                    }
-                }
-            }
-            matmul_t(&col, &self.position.0[g * 48 * cols..(g + 1) * 48 * cols], t, 48, cols, &mut part);
-            for r in 0..t {
-                pos[r * HIDDEN + g * 48..r * HIDDEN + g * 48 + 48]
-                    .copy_from_slice(&part[r * 48..(r + 1) * 48]);
+            for (tap, weight) in self.position.0[g * 128 * 48 * 48..(g + 1) * 128 * 48 * 48].chunks_exact(48 * 48).enumerate() {
+                add_matmul_t(&padded[tap * HIDDEN + g * 48..], weight, t, 48, HIDDEN, &mut pos[g * 48..]);
             }
         }
-        drop(col);
+        drop(padded);
         add_bias(&mut pos, &self.position.1);
         gelu(&mut pos);
         for (a, b) in x.iter_mut().zip(&pos) {
@@ -378,17 +467,7 @@ impl Aligner {
                     head_v[r * 64..(r + 1) * 64].copy_from_slice(&v[at..at + 64]);
                 }
                 matmul_t(&head_q, &head_k, t, t, 64, &mut scores);
-                for row in scores.chunks_exact_mut(t) {
-                    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum = 0.;
-                    for s in row.iter_mut() {
-                        *s = (*s - max).exp();
-                        sum += *s;
-                    }
-                    for s in row.iter_mut() {
-                        *s /= sum;
-                    }
-                }
+                scores.chunks_exact_mut(t).for_each(softmax);
                 matmul(&scores, &head_v, t, 64, t, &mut head_o);
                 for r in 0..t {
                     ctx[r * HIDDEN + hd * 64..r * HIDDEN + hd * 64 + 64]
@@ -487,10 +566,16 @@ impl Stream<'_> {
             })
             .collect();
         let (aligner, samples, base) = (self.aligner, &self.samples, self.base);
+        let priority = crate::priority::current();
         let rows: Vec<Vec<f32>> = std::thread::scope(|s| {
             let runs: Vec<_> = spans
                 .iter()
-                .map(|&(_, from, to)| s.spawn(move || aligner.forward(&samples[from - base..to - base])))
+                .map(|&(_, from, to)| {
+                    s.spawn(move || {
+                        crate::priority::adopt(priority);
+                        aligner.forward(&samples[from - base..to - base])
+                    })
+                })
                 .collect();
             runs.into_iter().map(|r| r.join().unwrap_or_default()).collect()
         });
@@ -950,6 +1035,30 @@ mod tests {
     use super::*;
     fn word(text: &str, start: f64, end: f64) -> Word {
         Word { text: text.into(), start, end, confidence: None }
+    }
+    /// The network's own arithmetic against the exact values.
+    #[test]
+    fn the_fast_functions_stay_on_the_exact_ones() {
+        for i in -8700..=880 {
+            let x = i as f32 / 100.;
+            let exact = f64::from(x).exp();
+            assert!((f64::from(exp(x)) / exact - 1.).abs() < 5e-7, "e^{x}");
+        }
+        // x · Φ(x) at whole numbers, from a table of the normal curve.
+        let area = [0.5, 0.841_344_746, 0.977_249_868, 0.998_650_102, 0.999_968_329];
+        for (i, area) in area.iter().enumerate() {
+            let x = i as f32;
+            let mut both = [x, -x];
+            gelu(&mut both);
+            let exact = [x * *area as f32, -x * (1. - *area) as f32];
+            assert!(both.iter().zip(exact).all(|(a, b)| (a - b).abs() < 1e-6), "{both:?} {exact:?}");
+        }
+        let mut row: Vec<f32> = (0..37).map(|i| (i as f32 * 0.7).sin() * 9.).collect();
+        softmax(&mut row);
+        assert!((row.iter().sum::<f32>() - 1.).abs() < 1e-6);
+        let mut row: Vec<f32> = (0..37).map(|i| i as f32).collect();
+        layer_norm(&mut row, 37, &[1.; 37], &[0.; 37]);
+        assert!(row.iter().sum::<f32>().abs() < 1e-4 && (row.iter().map(|v| v * v).sum::<f32>() / 37. - 1.).abs() < 1e-4);
     }
     /// Emissions where `plan[f]` is the class frame `f` is sure of.
     fn sure(plan: &[usize]) -> Vec<f32> {

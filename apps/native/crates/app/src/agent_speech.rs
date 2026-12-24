@@ -2268,6 +2268,7 @@ mod tests {
                 },
             ],
             timing: "word".into(),
+            ear: None,
         }
     }
     #[test]

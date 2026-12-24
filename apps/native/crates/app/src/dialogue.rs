@@ -221,10 +221,14 @@ pub fn reading(
     // "a", "uh", "um"), says when a short word is the word itself and not a
     // drawn-out hesitation, and hears nothing where a re-read hole's words
     // were made up of music or noise.
-    let ear: Option<Vec<Word>> = (transcript.timing == "word")
-        .then(transcription::word_aligner)
-        .flatten()
-        .map(|aligner| pm_transcribe::align::greedy(&aligner.emissions(&pcm)));
+    // The transcription heard it on the way; a transcript kept from before
+    // that is heard here.
+    let ear: Option<Vec<Word>> = transcript.ear.clone().or_else(|| {
+        (transcript.timing == "word")
+            .then(transcription::word_aligner)
+            .flatten()
+            .map(|aligner| pm_transcribe::align::greedy(&aligner.emissions(&pcm)))
+    });
     let voiced = pm_transcribe::voice::Voice::read(&pcm, RATE, &heard);
     let quiet = voiced.quiet(levels, &sound.quiet);
     // Word times brought in to the sound, so the waits they covered show.
@@ -787,6 +791,7 @@ mod tests {
             duration: 3.,
             segments: vec![Segment { text: "one two".into(), start: 0.2, end: 2.8, words }],
             timing: "word".into(),
+            ear: None,
         };
         let cancel = Arc::new(AtomicBool::new(true));
         let read = reading(&media, &profile, &transcript, None, cancel, None);

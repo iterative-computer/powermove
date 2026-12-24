@@ -97,6 +97,10 @@ pub struct Transcript {
     pub duration: f64,
     pub segments: Vec<Segment>,
     pub timing: String,
+    /// The second ear's words of a whole file ([`pm_transcribe::ear`]), heard
+    /// on the way, so reading the dialogue doesn't hear the file again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ear: Option<Vec<pipeline::Word>>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Failure {
@@ -688,9 +692,10 @@ fn fell_back(why: &str) {
     eprintln!("[transcription] cloud fell back to this Mac: {why}");
     pm_builtins::speech::set_note(Some(format!("{why} The last transcription ran on this Mac.")));
 }
-/// The worker's QoS class for the job it starts: utility for a background
-/// job, background class on battery (efficiency cores); default otherwise.
-fn set_qos(background: bool) {
+/// The calling thread's QoS class for a transcription: utility for a
+/// background job, background class on battery (efficiency cores), and a
+/// person's class while someone waits for it.
+pub(crate) fn set_qos(background: bool) {
     #[cfg(target_os = "macos")]
     {
         use libc::qos_class_t::*;
@@ -699,8 +704,7 @@ fn set_qos(background: bool) {
             (true, false) => QOS_CLASS_UTILITY,
             (true, true) => QOS_CLASS_BACKGROUND,
         };
-        // SAFETY: sets the calling thread's QoS class; no pointers involved.
-        unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+        pm_transcribe::priority::adopt(class);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = background;
@@ -836,6 +840,7 @@ fn transcribe_locally(
         duration: heard.duration,
         segments: heard.segments,
         timing: model.timing.clone(),
+        ear: heard.ear,
     })
 }
 
@@ -1041,6 +1046,7 @@ fn transcribe_in_cloud(
         duration: ((span.start + seconds).min(span.keep_to) - span.keep_from).max(0.),
         segments: pipeline::words_to_segments(words),
         timing: "word".into(),
+        ear: None,
     })
 }
 
