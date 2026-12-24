@@ -591,6 +591,7 @@ fn script_mutates_project(script: &str) -> bool {
         "pm.layers.lock",
         "pm.layers.unlock",
         "pm.layers.rename",
+        "pm.shapes.",
         "pm.effects.add",
         "pm.effects.set",
         "pm.effects.update",

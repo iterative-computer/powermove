@@ -9451,6 +9451,67 @@
       // placed by a box in fractions of the layer's picture (a video, image
       // or solid) or of the frame (an adjustment, text or any other layer),
       // feathered in composition pixels.
+      shapes: (() => {
+        // The shape layers named, a group standing for every shape in it in
+        // the order the SVG draws them (the bottom one first).
+        const shapesIn = async (where, ids) => {
+          const all = strips();
+          const inside = (id) => {
+            const s = all.find((x) => x.id === id) ?? fail(`${where}: no layer ${JSON.stringify(id)}.`);
+            return s.type === "group" ? all.filter((x) => x.group === id).reverse().flatMap((x) => inside(x.id)) : s.type === "shape" ? [id] : [];
+          };
+          const found = [...new Set(list(ids).flatMap(inside))];
+          return found.length ? getLayers(found) : fail(`${where}: no shape layer there. pm.shapes.svg(markup) draws some.`);
+        };
+        const oneShape = async (where, id) => {
+          const found = await shapesIn(where, id);
+          return found.length === 1 ? found[0] : fail(`${where}: that group holds ${found.length} shapes; name one (art.layers.<id>).`);
+        };
+        const value = (x) => (isObj(x) && "v" in x ? x.v : x);
+        // A new animator on each layer, its numbers set and its lists keyed.
+        const animators = async (kind, on) => {
+          const first = (v) => (Array.isArray(v) ? v[0]?.value ?? fail(`pm.shapes.animate: keyframes are [{ time, value }, …].`) : v);
+          const r = await edit(on.map(({ id, params }) => ({ type: "edit_vector", target: id, action: "addAnimator", patch: { kind, ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, first(v)])) } })));
+          const paths = r.results.map((x) => `sa.${x.data.animatorId}`);
+          const keyed = on.flatMap(({ id, start, params }, i) => Object.entries(params).filter(([, v]) => Array.isArray(v)).map(([k, v]) => ({
+            type: "replace_keyframes", target: id, path: `${paths[i]}.${k}`, keyframes: v.map((key) => ({ ...key, time: key.time - start })) })));
+          if (keyed.length) await edit(keyed);
+          return paths;
+        };
+        return {
+          svg: async (markup, o = {}) => {
+            const r = await one({ type: "add_svg", svg: markup, ...(o.name ? { name: o.name } : {}), from: o.at ?? 0, ...(o.duration !== undefined ? { duration: o.duration } : {}), ...(o.position ? { position: [...o.position] } : {}), ...(o.scale !== undefined ? { scale: o.scale } : {}) });
+            return { group: needId(r.id, "pm.shapes.svg"), layers: r.layers, notes: r.notes };
+          },
+          draw: async (ids, o = {}) => {
+            const drawn = (await shapesIn("pm.shapes.draw", ids)).filter(({ content: c }) => (c.paths?.length ? c.paths.some((p) => value(p.p.strokeWidth) > 0) : c.shape === "line" || value(c.stroke) > 0));
+            if (!drawn.length) fail('pm.shapes.draw: no stroke to draw. Give the part one: stroke="#fff" stroke-width="4" in the SVG, { stroke: 4, strokeColor: "#ffffff" } in a shape layer\'s content.');
+            const [from, to] = o.reverse ? [100, 0] : [0, 100];
+            const spans = drawn.map((l, i) => { const at = (o.at ?? l.start) + i * (o.stagger ?? 0); return [at, at + (o.duration ?? 1)]; });
+            await animators("trim", drawn.map((l, i) => ({ id: l.id, start: l.start, params: { end: [{ time: spans[i][0], value: from, ease: o.ease ?? "easeInOut" }, { time: spans[i][1], value: to }] } })));
+            // The engine fills an outline once it is whole: ease that in.
+            const fills = o.reverse ? [] : drawn.flatMap((l, i) => (l.content.paths ?? []).filter((p) => value(p.p.fillEnabled) !== false && !p.p.fillOpacity?.kf?.length).map((p) => ({
+              type: "replace_keyframes", target: l.id, path: `g.${p.id}.fillOpacity`, keyframes: [{ time: spans[i][1] - l.start, value: 0, ease: "easeOut" }, { time: spans[i][1] + 0.3 - l.start, value: value(p.p.fillOpacity) ?? 100 }] })));
+            if (fills.length) await edit(fills);
+            return drawn.map((l) => l.id);
+          },
+          morph: async (id, to, o = {}) => {
+            const l = await oneShape("pm.shapes.morph", id);
+            const d = /^\s*[Mm][\s\d.+-]/.test(to);
+            const target = d ? { action: "morphToGeometry", patch: { geometry: to } } : { action: "morphToLayer", patch: { sourceLayerId: (await oneShape("pm.shapes.morph", to)).id } };
+            const at = o.at ?? l.start;
+            const step = (command) => ({ type: "edit_vector", target: l.id, pathId: l.content.paths?.[0]?.id ?? "path", time: at, ...command });
+            await edit([...(l.content.paths?.length ? [] : [step({ action: "convertShape" })]), step({ action: "key" }), step({ ...target, time: at + (o.duration ?? 1) }), step({ action: "setMorph", patch: { ease: o.ease ?? "easeInOut" } })]);
+          },
+          animate: async (id, kind, params = {}) => {
+            const l = await oneShape("pm.shapes.animate", id);
+            // Turned about the part's own middle, not the artboard's corner.
+            const middle = (axis) => l.properties.find((p) => p.path === `anchor.${axis}`)?.value ?? 0;
+            const about = kind === "twist" || kind === "repeater" ? { centerX: middle("x"), centerY: middle("y"), ...(kind === "repeater" ? { x: 0 } : {}) } : {};
+            return (await animators(kind, [{ id: l.id, start: l.start, params: { ...about, ...params } }]))[0];
+          },
+        };
+      })(),
       masks: (() => {
         const MODES = ["add", "subtract", "intersect", "difference"];
         const num = (x, d) => (typeof x === "number" ? x : typeof x?.v === "number" ? x.v : d);
@@ -10459,6 +10520,7 @@
     "timeline.insert": ["asset:media"],
     "properties.set": ["layer:layer"], "properties.expression": ["layer:layer"],
     "keyframes.set": ["layer:layer"], "keyframes.simplify": ["layers:layerList?"],
+    "shapes.draw": ["layers:layers"], "shapes.morph": ["layer:layer"], "shapes.animate": ["layer:layer"],
     "effects.add": ["layer:layer"], "effects.on": ["layer:layer"], "effects.get": ["layer:layer"],
     "color.grade": ["clips:layerList"], "color.lut": ["layer:layer"], "color.measure": ["target:sourceOrComposition?"],
     "transitions.set": ["clip:layer", "edge", "transition", { options: { with: "layer" } }], "transitions.clear": ["clip:layer"],

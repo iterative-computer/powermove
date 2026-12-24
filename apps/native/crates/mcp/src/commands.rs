@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 /// Commands accepted beyond the published list, documented in the script types.
-pub const MORE_OPERATIONS: &[&str] = &["set_media_ext", "reply_comment", "set_comment_status"];
+pub const MORE_OPERATIONS: &[&str] = &["add_svg", "set_media_ext", "reply_comment", "set_comment_status"];
 pub const OPERATIONS: &[&str] = &[
     "set_property",
     "replace_keyframes",
@@ -125,7 +125,7 @@ fn index(v: &Value, k: &str) -> Result<usize> {
         .map(|v| v as usize)
         .ok_or_else(|| Error::invalid(format!("{k} must be a nonnegative integer")))
 }
-fn ease(v: &Value) -> Result<Option<EaseSpec>> {
+pub(crate) fn ease(v: &Value) -> Result<Option<EaseSpec>> {
     if v.is_null() {
         Ok(None)
     } else if let Some(s) = v.as_str() {
@@ -1038,7 +1038,21 @@ fn plan_on_store(
             "edit_vector" => {
                 let id = target()?;
                 data = json!({"id":id,"pathId":c["pathId"],"action":c["action"]});
+                if c["action"] == "addAnimator" && c["patch"].is_object() {
+                    if c["patch"]["id"].is_null() {
+                        c["patch"]["id"] = json!(pm_kernel::new_id("sa"));
+                    }
+                    data["animatorId"] = c["patch"]["id"].clone();
+                }
                 crate::vector_commands::plan(&c, id, time)?
+            }
+            "add_svg" => {
+                let at = number(&c, "from", 0.)?;
+                let (w, h) = comp_size(&p);
+                let end = p.comp_field("dur").as_f64().unwrap_or(5.0);
+                let (command, drawn) = crate::vector_commands::draw(&c, at, end, (w, h))?;
+                data = drawn;
+                command
             }
             // Layer masks (w263): add, remove, set (mode, on, inverted,
             // name) and reorder; a mask's shape, feather and the rest are
@@ -1902,6 +1916,7 @@ pub fn describe(c: &Value) -> String {
         "set_expression" => "Set expression",
         "set_content" => "Edit content",
         "edit_vector" => "Edit vector",
+        "add_svg" => "Draw SVG",
         "edit_mask" => "Edit mask",
         "edit_timing" => "Edit timing",
         "set_media_ext" => "Change media",
@@ -2243,7 +2258,10 @@ fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
     ];
     let aliases = match kind {
         "text" => TEXT,
-        "shape" => SHAPE,
+        "shape" => {
+            crate::vector_commands::check_shape(content)?;
+            SHAPE
+        }
         _ => return Ok(()),
     };
     let wrong = content

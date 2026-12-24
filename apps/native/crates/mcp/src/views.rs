@@ -468,6 +468,9 @@ fn project_state_from_document(
                         .is_none_or(|v| v.is_null() || v == false);
                 let value = if static_prop {
                     prop.get("v").cloned().unwrap_or(Value::Null)
+                } else if prop.is_number() || prop.is_boolean() || prop.is_string() {
+                    // A shape animator's parameter nobody has keyed yet.
+                    prop.clone()
                 } else {
                     json_value(&queries.as_mut().expect("property queries").query(&model(&json!({"op":"evP","comp":comp,"open":comp,"layer":index,"t":time,"key":key,"prop":prop}))).map_err(Error::kernel)?)
                 };

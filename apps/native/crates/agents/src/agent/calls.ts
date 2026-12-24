@@ -10,6 +10,7 @@ await pm.text.add("Hello", { name: "Hello", x: 640, y: 360, size: 80, color: "#f
 await pm.text.title("Chapter Two", { kind: "center", subtitle: "The harbour", at: 2, duration: 4, from: "bottom", group: true }); // or "top", "lowerThird": finished, fading in and out; from slides it in from a side, group makes its Agent Group
 const plate = await pm.layers.add("solid", { name: "Plate", start: 0, duration: 3, index: 1, properties: { "c.color": "#101820", "c.w": 1280, "c.h": 720 } }); // or "shape", "adjustment", "null"; index 0 is the top, 999 the bottom; solids sit by their top left, shapes by their centre
 const dot = await pm.layers.add("shape", { name: "Dot", start: 0, duration: 3, color: "#ff3b30", content: { shape: "ellipse" }, properties: { "c.w": 160, "c.h": 160, "position.x": 640, "position.y": 360 } }); // "rect" (radius), "polygon" and "star" (points), "line"; stroke, strokeColor
+const art = await pm.shapes.svg('<svg viewBox="0 0 400 400">…</svg>', { at: 0, duration: 4 }); await pm.shapes.draw(art.group); // any logo or icon as live layers: art.layers.<svg id>; also shapes.morph, .animate
 const rig = await pm.layers.add("null", { name: "Rig" }); await pm.layers.set([dot, plate], { parent: rig }); // they turn, scale and move with it, around its position; after that their own position is measured from it
 await pm.layers.agentGroup([plate], "Background", [{ layer: plate, path: "c.color", label: "Colour" }]); // what you create goes in one
 await pm.layers.remove([id]); // leaves the gap

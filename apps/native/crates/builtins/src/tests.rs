@@ -3025,6 +3025,7 @@ mod vector_panels;
 mod trim_paths;
 
 mod precomp_delta;
+mod drawn_svg;
 
 #[test]
 fn project_rows_follow_a_media_observation_that_lands_without_an_edit() {

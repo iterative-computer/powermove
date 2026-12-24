@@ -265,7 +265,7 @@ pub fn may_move_clips(tool: &str, args: &Value) -> bool {
         }),
         "add_effect" | "remove_effect" | "set_effect" | "edit_mask" | "edit_vector" | "reorder_layer"
         | "set_smart_controls" | "set_scene_parameter" | "rename_composition" | "reply_comment"
-        | "set_comment_status" | "add_captions" | "edit_captions" => true,
+        | "set_comment_status" | "add_captions" | "edit_captions" | "add_svg" => true,
         _ => false,
     };
     tool != "apply_commands"

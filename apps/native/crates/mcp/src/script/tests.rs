@@ -245,8 +245,9 @@ fn the_overview_is_short_and_names_the_catalog() {
     // ljCut, audio.crossfade and the graphics templates (w263), and under
     // 23k before contrast protection, title retiming and effect parameters
     // (w260), and under 23.5k before pm.audio.effects / enhance / presets
-    // (w264), and under 24.5k before pm.scene3d.extrude.
-    assert!(text.len() < 25_000, "{}", text.len());
+    // (w264), and under 24.5k before pm.scene3d.extrude, and under 25k
+    // before pm.shapes.
+    assert!(text.len() < 25_500, "{}", text.len());
     for shape in ["TightenOptions: voice?, transcript?, cuts?", "CutChange: outEdge?, inEdge?, outAt?, inAt?, snap?, leave?, exact?", "WordsOptions: start?, end?, dialogue?"] {
         assert!(text.contains(shape), "{shape}\n{text}");
     }
