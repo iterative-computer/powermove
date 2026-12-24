@@ -37,6 +37,9 @@ pub struct Frozen {
     resources: Arc<pm_engine_service::resources::ResourceSnapshot>,
     extensions: Arc<pm_mcp::project_extensions::Bundle>,
     playhead: f64,
+    /// The project's own fonts, for an export from the queue: the project may
+    /// have closed or changed since.
+    fonts: Option<pm_engine_service::project_fonts::JobFontSet>,
     pub destination: PathBuf,
     /// The person said Replace: the files there are replaced once the export
     /// succeeded, the old ones archived. A retry keeps the answer.
@@ -374,6 +377,7 @@ impl Controller {
             |frozen| frozen.resources.clone(),
         );
         let retry_extensions = saved.as_ref().map(|frozen| frozen.extensions.clone());
+        let retry_fonts = saved.as_ref().and_then(|frozen| frozen.fonts.clone());
         cx.spawn(async move |this, cx| {
             let needs_picker = saved.is_none() && chosen.is_none();
             let (folder, export_key) = if saved.is_none() {
@@ -585,9 +589,27 @@ impl Controller {
             } else {
                 Arc::default()
             };
+            let fonts = if enqueue {
+                let snapshot = p.snapshot.clone();
+                let frozen = cx
+                    .background_executor()
+                    .spawn(async move { crate::text_host::freeze_fonts(&snapshot) })
+                    .await;
+                match frozen {
+                    Ok(fonts) => fonts,
+                    Err(why) => {
+                        // Said when the queue comes to it, were it left out.
+                        eprintln!("the queued export keeps no fonts of its own: {why}");
+                        None
+                    }
+                }
+            } else {
+                retry_fonts
+            };
             let frozen = Frozen {
                 queue: queue_id,
                 publication: p,
+                fonts,
                 options: typed,
                 media,
                 resources,
@@ -1115,7 +1137,13 @@ async fn execute_inner(
             &frozen.destination,
             frozen.replace,
             &job.cancel,
-            |plan| frozen.extensions.add_to(plan),
+            |plan| {
+                plan.carry_fonts(
+                    crate::text_host::fonts_to_carry(frozen.queue.is_some(), &frozen.fonts),
+                    frozen.publication.snapshot.doc_id,
+                );
+                frozen.extensions.add_to(plan)
+            },
         )?;
         return Ok(Finished {
             path: path.to_string_lossy().into(),
@@ -1153,6 +1181,9 @@ async fn execute_inner(
             )
             .is_empty()
         });
+    if frozen.queue.is_some() {
+        request.use_fonts(frozen.fonts.clone());
+    }
     request.replace = frozen.replace;
     // The sheet's per-export 3D quality; the composition's saved one otherwise.
     request.studio_quality = frozen
@@ -1605,7 +1636,7 @@ impl Frozen {
             "options": self.options, "originals": self.media.originals, "proxies":self.media.proxies,
             "resources":self.resources, "extensionBundle":self.extensions.queued(),
             "playhead":self.playhead, "destination":self.destination,
-            "replace": self.replace, "withoutOffline":self.without_offline}))
+            "replace": self.replace, "withoutOffline":self.without_offline, "fonts":self.fonts}))
     }
     fn restore(record: &Value, template: &pm_kernel::Published, id: u64) -> Result<Self, String> {
         let mut publication = template.clone();
@@ -1620,6 +1651,8 @@ impl Frozen {
             resources: Arc::new(serde_json::from_value(record["resources"].clone()).map_err(|e|e.to_string())?),
             extensions: Arc::new(pm_mcp::project_extensions::Bundle::from_queue(&record["extensionBundle"])?),
             playhead: record["playhead"].as_f64().unwrap_or(0.), destination:serde_json::from_value(record["destination"].clone()).map_err(|e|e.to_string())?,
+            fonts: serde_json::from_value::<Option<pm_engine_service::project_fonts::JobFontSet>>(record["fonts"].clone())
+                .map_err(|e|e.to_string())?.map(|fonts| fonts.reopened()).transpose()?,
             replace:record["replace"] == true, without_offline:record["withoutOffline"] == true })
     }
 }
@@ -1806,6 +1839,7 @@ mod frozen_queue_tests {
             resources: Arc::default(),
             extensions: Arc::default(),
             playhead: 0.,
+            fonts: None,
             destination: directory.path().join("launch-video.mp4"),
             replace: false,
             without_offline: false,
@@ -1874,7 +1908,7 @@ mod frozen_queue_tests {
         });
         let frozen = Frozen { publication:publication.clone(), queue:None, options,
             media, resources:Arc::default(), extensions:Arc::new(extensions),
-            playhead:1.25, destination:PathBuf::from("/exports/Film.pmv"),
+            playhead:1.25, fonts:None, destination:PathBuf::from("/exports/Film.pmv"),
             replace:false, without_offline:false };
         let record = frozen.record().unwrap();
         let mut changed = (*publication).clone();

@@ -557,6 +557,7 @@ impl DocumentStore {
         project: &str,
         text: Option<crate::text_host::SharedTextHost>,
     ) {
+        let text = text.map(|text| text.for_document(self.doc_id));
         if self
             .runtime_state
             .as_ref()
@@ -2136,6 +2137,11 @@ impl DocumentStore {
         })
     }
 
+    /// The fonts a library project carries ([`crate::project_fonts`]).
+    pub(crate) fn set_fonts_member(&mut self, member: Option<Value>) {
+        crate::project_fonts::set_member(&mut self.file.envelope.extra, member);
+    }
+
     /// Adopts a finished save: the file's new identity and media ranges,
     /// and *exactly* the saved state as clean (edits made while it ran stay
     /// dirty).
@@ -2164,6 +2170,10 @@ impl DocumentStore {
             {
                 self.file.media.insert(entry.clone());
             }
+        }
+        if let Some(fonts) = &receipt.fonts {
+            let file = &mut self.file;
+            crate::project_fonts::adopt(&mut file.envelope.extra, &mut file.media, fonts);
         }
         if let Some(root) = self.root().cloned() {
             crate::media_versions::hydrate_embedded(

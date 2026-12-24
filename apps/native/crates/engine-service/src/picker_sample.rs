@@ -71,7 +71,7 @@ pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
         return;
     }
     engine.set_resources(resources);
-    engine.use_compat_document(stamp.doc_id);
+    engine.use_document(stamp.doc_id);
     let raw = engine.export(&scene, p.time, p.size);
     if raw.as_ref().is_err_and(render::transient) && std::time::Instant::now() < p.deadline {
         let mut state = shared.state.lock().unwrap();

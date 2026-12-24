@@ -671,6 +671,7 @@ fn main() -> Result<()> {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
             journal_root: Some(worker_profile.join("journals")),
             text: Some(text_host::text_host(&text_fonts)),
+            fonts: Some(text_host::project_font_host(&text_fonts, &worker_profile)),
             backup_root: Some(worker_profile.join("backups")),
             project_files: Some(mcp_services::project_files(&worker_profile)),
             defer_backup_retention: true,

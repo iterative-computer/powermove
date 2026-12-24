@@ -360,7 +360,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   }
   async function dispute(invoiceId: string) { await disputeCharge(chargeOf(invoiceId)); }
   async function closeDispute(invoiceId: string, status: 'won' | 'lost') {
-    const charge = chargeOf(invoiceId), made = [...disputes.values()].find(entry => entry.charge === charge.id);
+    const charge = chargeOf(invoiceId), made = [...disputes.values()].reverse().find(entry => entry.charge === charge.id);
     if (!made) throw new Error('no dispute of that payment');
     if (status === 'won') charge.disputed = false;
     await emit('charge.dispute.closed', Object.assign(made, { status }));
@@ -590,7 +590,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
           .map(invoice => ({ id: id('inpay'), object: 'invoice_payment', invoice: invoice.id, status: 'paid', is_default: true, payment: { type: 'payment_intent', payment_intent: invoice.payment_intent } }));
         return Response.json(list(data, path));
       }
-      if (path === '/v1/disputes' && method === 'GET') return Response.json(list([...disputes.values()].filter(dispute => dispute.payment_intent === url.searchParams.get('payment_intent')), path));
+      if (path === '/v1/disputes' && method === 'GET') return Response.json(list([...disputes.values()].reverse().filter(dispute => dispute.payment_intent === url.searchParams.get('payment_intent')), path));
       if (path === '/v1/refunds' && method === 'GET') return Response.json(list([...state.charges.values()].filter(charge => charge.payment_intent === url.searchParams.get('payment_intent') && charge.amount_refunded).map(charge => ({ id: `re_${charge.id}`, object: 'refund', amount: charge.amount_refunded, status: 'succeeded' })), path));
       if (path === '/v1/refunds' && method === 'POST') {
         const charge = [...state.charges.values()].find(entry => entry.payment_intent === form.payment_intent || entry.id === form.charge);

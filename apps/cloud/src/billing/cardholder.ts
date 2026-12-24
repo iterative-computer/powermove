@@ -6,13 +6,13 @@
 
    Every change of cardholder, and every page opened for one, is made while the person's membership and the workspace's
    balance are held: nobody stops being an owner, and nobody else takes over, between the look and what is done with it. */
-import { and, asc, eq, ne, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, inArray, ne, sql, type SQL } from 'drizzle-orm';
 import type Stripe from 'stripe';
 import { memberOf } from '../access';
 import type { Data, Db } from '../db/client';
 import { user } from '../db/auth-schema';
 import { outer } from '../db/list';
-import { checkoutSessions, stripeCustomers, workspaceMembers } from '../db/schema';
+import { checkoutSessions, storagePayments, stripeCustomers, workspaceMembers } from '../db/schema';
 import { lockBalance } from './ledger';
 import { closeCheckouts, liveSubscriptions, stripeClient, voidStorageInvoices } from './stripe';
 import { V2Error } from '../v2-error';
@@ -45,7 +45,7 @@ export async function asCardholder<T>(data: Data, env: CloudflareBindings, { wor
       // A Checkout left open would put its person's card back. One paid by now is the plan, whether we were told or not.
       const paid = await closeCheckouts(stripe, row.customer);
       if (starting && (paid || (await liveSubscriptions(stripe, row.customer)).length)) throw new V2Error(409, 'has_plan');
-      await takeOff(stripe, row.customer, await contact(tx, eq(user.id, userId)));
+      await takeOff(tx, stripe, workspaceId, row.customer, await contact(tx, eq(user.id, userId)));
       await tx.update(stripeCustomers).set({ userId }).where(eq(stripeCustomers.workspaceId, workspaceId));
     }
     return act(tx, row.customer);
@@ -72,7 +72,7 @@ export async function release(tx: Db, env: CloudflareBindings, { workspaceId, cu
   const stripe = stripeClient(env);
   await closeCheckouts(stripe, customer);
   // Stripe's mail about the workspace's payments goes to an owner who is there.
-  await takeOff(stripe, customer, await contact(tx, and(ne(user.id, holder), eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.role, 'owner'))!));
+  await takeOff(tx, stripe, workspaceId, customer, await contact(tx, and(ne(user.id, holder), eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.role, 'owner'))!));
   await tx.update(stripeCustomers).set({ userId: null }).where(eq(stripeCustomers.workspaceId, workspaceId));
   await tx.delete(checkoutSessions).where(eq(checkoutSessions.workspaceId, workspaceId));
 }
@@ -98,9 +98,15 @@ async function contact(db: Db, which: SQL): Promise<Contact | undefined> {
   const [row] = await db.select({ id: user.id, email: user.email, name: user.name }).from(user).leftJoin(workspaceMembers, eq(workspaceMembers.userId, user.id)).where(which).orderBy(asc(workspaceMembers.createdAt)).limit(1);
   return row;
 }
-/** Every saved way to pay goes from the customer, which becomes `next`'s. Safe to repeat. */
-async function takeOff(stripe: Stripe, customer: string, next: Contact | undefined) {
+/** A payment for storage that isn't made yet was agreed to by whoever held the card then, for as much as they said: it ends
+    with either. One made just now still counts, once Stripe says so. */
+export async function endPayment(tx: Db, stripe: Stripe, workspaceId: string, customer: string): Promise<void> {
   await voidStorageInvoices(stripe, customer);
+  await tx.update(storagePayments).set({ state: 'void' }).where(and(eq(storagePayments.workspaceId, workspaceId), inArray(storagePayments.state, ['starting', 'open'])));
+}
+/** Every saved way to pay goes from the customer, which becomes `next`'s. Safe to repeat. */
+async function takeOff(tx: Db, stripe: Stripe, workspaceId: string, customer: string, next: Contact | undefined) {
+  await endPayment(tx, stripe, workspaceId, customer);
   for (const method of await stripe.customers.listPaymentMethods(customer, { limit: 100 }).autoPagingToArray({ limit: 1000 })) await stripe.paymentMethods.detach(method.id);
   if (next) await stripe.customers.update(customer, { email: next.email, name: next.name, metadata: { userId: next.id } });
 }

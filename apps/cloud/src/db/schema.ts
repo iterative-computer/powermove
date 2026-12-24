@@ -64,8 +64,9 @@ export const extraUsagePauses = pgTable('extra_usage_pauses', { eventId: text('e
 export const extraUsageOffers = pgTable('extra_usage_offers', { sessionId: text('session_id').primaryKey(), userId: text('user_id').references(() => user.id, { onDelete: 'set null' }), workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }), priceId: text('price_id').notNull(), creditsPerUnit: integer('credits_per_unit').notNull(), createdAt: time('created_at').notNull().defaultNow() });
 /* Extra storage is prepaid (billing/storage.ts): what these payments brought, less what the ledger's `storage` rows took, one
    a day for a workspace. `limit_bytes` is how much past the plan its cardholder lets it store, and counts only while
-   `limit_by` still holds the card. `metered_at`: charged up to then. */
-export const storageAccounts = pgTable('storage_accounts', { workspaceId: uuid('workspace_id').primaryKey().references(() => workspaces.id, { onDelete: 'cascade' }), limitBytes: bigint('limit_bytes', { mode: 'number' }).notNull().default(0), limitBy: text('limit_by').references(() => user.id, { onDelete: 'set null' }), meteredAt: time('metered_at').notNull().defaultNow() });
+   `limit_by` still holds the card. `metered_at`: charged up to then, for `past_bytes`: what is stored past the plan, which
+   the balance goes on paying for once the plan has ended. */
+export const storageAccounts = pgTable('storage_accounts', { workspaceId: uuid('workspace_id').primaryKey().references(() => workspaces.id, { onDelete: 'cascade' }), limitBytes: bigint('limit_bytes', { mode: 'number' }).notNull().default(0), limitBy: text('limit_by').references(() => user.id, { onDelete: 'set null' }), meteredAt: time('metered_at').notNull().defaultNow(), pastBytes: bigint('past_bytes', { mode: 'number' }).notNull().default(0) });
 /* One charge of the cardholder's card for it. `starting` until Stripe has its invoice, `open` while that isn't paid
    (`trouble` says why, `url` is where a person can), then `paid` or `void`; one at a time is under way. `cents` is what it
    brings, `total_cents` what was charged, tax included; `taken_cents` what a refund or a dispute took back out of the
@@ -82,8 +83,8 @@ export const storageRemovals = pgTable('storage_removals', { workspaceId: uuid('
 /* A refunded, disputed, voided or uncollectible invoice, once: it revokes the grants of its period (and any grant
    for it that arrives later). */
 export const billingReversals = pgTable('billing_reversals', { invoiceId: text('invoice_id').primaryKey(), userId: text('user_id').references(() => user.id, { onDelete: 'set null' }), workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }), periodStart: time('period_start'), reason: text('reason').notNull(), eventId: text('event_id').notNull(), createdAt: time('created_at').notNull().defaultNow() });
-/* The workspace's one open Checkout Session, reused until it expires. */
-export const checkoutSessions = pgTable('checkout_sessions', { userId: text('user_id').references(() => user.id, { onDelete: 'set null' }), workspaceId: uuid('workspace_id').primaryKey().references(() => workspaces.id, { onDelete: 'cascade' }), sessionId: text('session_id').notNull(), url: text('url').notNull(), expiresAt: time('expires_at').notNull(), createdAt: time('created_at').notNull().defaultNow() });
+/* The workspace's one open Checkout Session, reused for the same plan until it expires. */
+export const checkoutSessions = pgTable('checkout_sessions', { userId: text('user_id').references(() => user.id, { onDelete: 'set null' }), workspaceId: uuid('workspace_id').primaryKey().references(() => workspaces.id, { onDelete: 'cascade' }), sessionId: text('session_id').notNull(), plan: text('plan'), url: text('url').notNull(), expiresAt: time('expires_at').notNull(), createdAt: time('created_at').notNull().defaultNow() });
 /* Accounts Aero stops admitting until someone reviews them (a settled provider cost passed its hold). */
 export const aeroBlocks = pgTable('aero_blocks', { userId: text('user_id').primaryKey().references(() => user.id, { onDelete: 'cascade' }), reason: text('reason').notNull(), key: text('key'), createdAt: time('created_at').notNull().defaultNow() });
 export const stripeEvents = pgTable('stripe_events', { id: text('id').primaryKey(), type: text('type').notNull(), processedAt: time('processed_at').notNull().defaultNow() });

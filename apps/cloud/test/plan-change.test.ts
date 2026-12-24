@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { withData } from './db';
-import { answer, billing, checkout, invoiceOf, later, pay, selling, signer, stack, state, subscribe, team, type Stack } from './billing-helpers';
+import { answer, billing, checkout, invoiceOf, later, pay, selling, signer, stack, state, subscribe, team, unheard, type Stack } from './billing-helpers';
 import { seedSession } from './helpers';
 import { creditLedger, subscriptions } from '../src/db/schema';
 import type { Data } from '../src/db/client';
@@ -116,5 +116,71 @@ test('only the cardholder changes a plan; a team has no smaller one; one that fa
     expect(await answer(await s.request('/v2/billing/plan/quote', { json: { plan: 'aero' } }))).toEqual([409, 'payment_failed']);
     expect((await s.request('/v2/billing/plan', { json: { plan: null } })).status).toBe(200);
     expect((await state(s, s.user.headers)).cancelAtPeriodEnd).toBe(true);
+  } finally { await s.stop(); }
+})));
+
+test('a change that fails leaves what was chosen before: an end stays an end, and a smaller plan a smaller plan', () => withData(async (data) => selling(async () => {
+  const { s } = await opened(data);
+  try {
+    const { subscriptionId } = await subscribe(s, 'aero'), to = async (plan: string | null) => (await s.request('/v2/billing/plan', { json: { plan } })).status;
+    const sub = () => s.stripe.state.subscriptions.get(subscriptionId)!, chosen = async () => { const now = await billing(s); return [now.nextPlan, now.cancelAtPeriodEnd, sub().cancel_at_period_end, sub().schedule ? s.stripe.state.schedules.get(sub().schedule)!.phases.length : 0]; };
+    expect(await to(null)).toBe(200);
+    for (const step of [/subscription_schedules$/, /subscription_schedules\/sub_sched_\w+$/]) {
+      s.stripe.failRequests(step);
+      expect(await to('aerolite')).toBeGreaterThanOrEqual(500);
+      s.stripe.failRequests(null);
+      expect(await chosen()).toEqual([null, true, true, 0]);
+    }
+    expect(await to('aerolite')).toBe(200);
+    expect(await chosen()).toEqual(['aerolite', false, false, 2]);
+    s.stripe.failRequests(/POST \/v1\/subscriptions\/sub_\w+$/);
+    expect(await to(null)).toBeGreaterThanOrEqual(500);
+    s.stripe.failRequests(null);
+    expect(await chosen()).toEqual(['aerolite', false, false, 2]);
+  } finally { await s.stop(); }
+})), 60_000);
+
+test('moving up in the last minute of a month brings the whole credits of the new plan', () => withData(async (data) => selling(async () => {
+  const { s, sign, subject } = await opened(data);
+  try {
+    const { subscriptionId } = await subscribe(s), item = s.stripe.state.subscriptions.get(subscriptionId)!.items.data[0];
+    await begun(s, data, subscriptionId, (item.current_period_end - Date.now() / 1000 - 60) / 86_400);
+    const shown = await quote(s, 'aero');
+    expect(shown).toMatchObject({ creditedCents: 0, dueCents: 1999 });
+    expect(await (await s.request('/v2/billing/plan', { json: { plan: 'aero', quote: shown.quote } }, { ...s.user.headers, ...await sign('change_plan', subject(1999)) })).json()).toEqual({ state: 'done' } as never);
+    expect((await billing(s)).credits).toEqual({ included: 2000, used: 0, remaining: 2000 });
+  } finally { await s.stop(); }
+})));
+
+test('a page opened for one plan is not handed to someone who chose the other', () => withData(async (data) => selling(async () => {
+  const s = await stack(data);
+  try {
+    const open = async (plan: string) => ((await (await s.request('/v2/billing/checkout', { json: { plan } })).json()) as { url: string }).url.split('/').at(-1)!;
+    const aero = await open('aero'), lite = await open('aerolite');
+    expect(await open('aerolite')).toBe(lite);
+    expect([s.stripe.state.sessions.get(aero)!.status, s.stripe.state.prices.get(s.stripe.state.sessions.get(lite)!.line_items[0].price)!.lookup_key]).toEqual(['expired', 'powermove_aerolite_monthly']);
+  } finally { await s.stop(); }
+})));
+
+test('a dispute heard of before the payment, and won, leaves the month its credits; so does one of a month paid twice', () => withData(async (data) => selling(async () => {
+  const s = await stack(data);
+  try {
+    let id = '';
+    await unheard(s, async () => { id = (await subscribe(s)).subscriptionId; });
+    const event = (type: string) => s.stripe.state.events.find((event) => event.type === type)!.id;
+    await s.stripe.redeliver(event('customer.subscription.created'));
+    await s.stripe.dispute(invoiceOf(s, id));
+    await s.stripe.redeliver(event('invoice.paid'));
+    expect((await billing(s)).credits).toMatchObject({ included: 0, remaining: 0 });
+    await s.stripe.closeDispute(invoiceOf(s, id), 'won');
+    expect((await billing(s)).credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
+    // Two payments for one period, the later disputed: both halves are there again.
+    const first = invoiceOf(s, id);
+    await later(); await s.stripe.switchPlan(id, 'powermove_aero_monthly');
+    expect((await billing(s)).credits.included).toBe(2000);
+    await s.stripe.dispute(first);
+    expect((await billing(s)).credits.included).toBe(0);
+    await s.stripe.closeDispute(first, 'won');
+    expect((await billing(s)).credits.included).toBe(2000);
   } finally { await s.stop(); }
 })));

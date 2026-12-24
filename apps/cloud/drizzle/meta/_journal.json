@@ -169,6 +169,13 @@
       "when": 1798121828053,
       "tag": "0023_storage_lapses",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798124898263,
+      "tag": "0024_paid_past_the_plan",
+      "breakpoints": true
     }
   ]
 }

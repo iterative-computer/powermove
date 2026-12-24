@@ -7,6 +7,7 @@ pub mod compat;
 pub mod export_estimate;
 pub use export_estimate::{ExportEstimate, ExportEstimateState, PresetEstimate};
 mod font_warm;
+pub mod project_fonts;
 pub mod frame_codec;
 mod frame_inputs;
 pub mod jobs;
@@ -4199,7 +4200,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         render::Settled::Pending(needs) => {
                             // Asked of the realm; its answers redraw.
                             if current {
-                                engine.use_compat_document(job.stamp.doc_id);
+                                engine.use_document(job.stamp.doc_id);
                                 if let Some(store) = engine.compat() {
                                     store.request(needs);
                                 }

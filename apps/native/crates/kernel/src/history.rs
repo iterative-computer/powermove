@@ -1430,6 +1430,10 @@ impl HistorySnapshot {
     pub(crate) fn saved_steps(&self) -> SavedSteps {
         history_steps(&self.records, self.cursor)
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
 }
 
 fn history_identity(records: &[HistoryRecord], cursor: usize) -> String {

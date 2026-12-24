@@ -34,6 +34,8 @@ pub struct KernelConfig {
     pub journal: JournalConfig,
     /// Fonts for commands that measure text. `None`: those commands refuse.
     pub text: Option<crate::text_host::SharedTextHost>,
+    /// Which fonts a project carries. `None`: the ones its file has.
+    pub fonts: Option<crate::project_fonts::SharedProjectFonts>,
     /// Previous versions (`<root>/<project id>/`). Every production host sets
     /// this: a save without it deletes the file it replaces.
     pub backup_root: Option<PathBuf>,
@@ -340,6 +342,13 @@ impl Kernel {
             OpenSource::LibraryWithFile { file, .. } => Some(file.clone()),
             _ => None,
         };
+        // A library project has no file to carry its fonts' names.
+        let library_fonts = match &source {
+            OpenSource::Library(lib) => (lib.session.as_ref())
+                .and_then(|m| m.get(crate::project_fonts::MEMBER))
+                .cloned(),
+            _ => None,
+        };
         let mut store = match source {
             OpenSource::Untitled(project) => DocumentStore::new_untitled(project),
             OpenSource::File(opened) => {
@@ -405,6 +414,9 @@ impl Kernel {
         };
         if let Some(file) = associated_file {
             store.inherit_file(file);
+        }
+        if let Some(fonts) = library_fonts {
+            store.set_fonts_member(Some(fonts));
         }
         // An upgraded or history-rejected open differs from what its base
         // holds; its first checkpoint is what recovery replays from.
@@ -491,6 +503,15 @@ impl Kernel {
             history_error,
             extension_bundle,
         };
+        if let Some(fonts) = &self.config.fonts {
+            let store = project.store();
+            let file = store.file();
+            fonts.0.opened(
+                store.doc_id(),
+                file.envelope.extra.get(crate::project_fonts::MEMBER),
+                &|sha256| crate::project_fonts::read(&file.media, sha256),
+            );
+        }
         self.slots.insert(
             id.to_owned(),
             Slot {
@@ -524,7 +545,11 @@ impl Kernel {
         self.unproven.remove(id);
         std::sync::Arc::make_mut(&mut self.state.ui).remove(id);
         self.history_order.retain(|p| p != id);
-        self.slots.remove(id).is_some()
+        let closed = self.slots.remove(id);
+        if let (Some(fonts), Some(slot)) = (&self.config.fonts, &closed) {
+            fonts.0.closed(slot.project.store().doc_id());
+        }
+        closed.is_some()
     }
 
     /// `ProjectFiles.commit`: a save keeps the version it replaces, whichever
@@ -545,6 +570,12 @@ impl Kernel {
             profile: self.profile_dir().map(Into::into),
             coordinator: self.config.write_coordinator.clone(),
             unconfirmed: self.unconfirmed_dir(project),
+            fonts: self.project_fonts().zip(self.project(project)).map(|(host, p)| {
+                crate::project_fonts::FontsOf {
+                    host,
+                    doc_id: p.store().doc_id(),
+                }
+            }),
             ..Default::default()
         }
     }
@@ -558,6 +589,9 @@ impl Kernel {
     /// its volume cannot prove that save durable.
     pub(crate) fn unconfirmed_dir(&self, project: &str) -> Option<PathBuf> {
         Some(self.profile_dir()?.join("unconfirmed").join(project))
+    }
+    pub(crate) fn project_fonts(&self) -> Option<crate::project_fonts::SharedProjectFonts> {
+        self.config.fonts.clone()
     }
     /// The profile folder this kernel keeps its journals in.
     pub(crate) fn profile_dir(&self) -> Option<&std::path::Path> {

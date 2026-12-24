@@ -162,6 +162,7 @@ export type SectionAction =
   | "animator"
   | "release-precomp"
   | "refresh-fonts"
+  | "use-this-font"
   | "set-up-studio"
   | "time-remap"
   | "freeze-frame"

@@ -3,6 +3,8 @@ use super::{
     ScriptFallback, content_key, select_face, source_key, web_synthesis,
 };
 use crate::font::{FaceFacts, FaceId, FaceInfo, FontBytes, FontDesc, FontResolver, WebDescriptors};
+use crate::host::FontOrigin;
+use crate::project_fonts::{FontSet, SetAnswer};
 use crate::sfnt::build_sfnt;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -193,6 +195,17 @@ struct ProjectFace {
     ct: CFRetained<CTFont>,
 }
 
+/// An open project's own fonts, and what the registry made of them. All of it
+/// goes when the set does.
+struct LoadedSet {
+    set: Arc<FontSet>,
+    /// `faces` slots this set's faces fill, by face of the set and synthesis.
+    faces: HashMap<(usize, bool, bool), FaceId>,
+    variable: HashMap<usize, Option<FaceId>>,
+    /// Every blob those faces read, with the file a sanitized one is of.
+    blobs: HashMap<String, (FontBytes, Option<FontBytes>)>,
+}
+
 /// Errors from registering fonts with the registry.
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
@@ -212,7 +225,8 @@ pub enum RegistryError {
 
 pub struct CoreTextRegistry {
     fm: Retained<NSFontManager>,
-    faces: Vec<Face>,
+    /// By id; a forgotten project's are empty and their ids never reused.
+    faces: Vec<Option<Face>>,
     by_key: HashMap<String, FaceId>,
     unavailable: HashSet<String>,
     family_cache: HashMap<(String, u32, bool, u32), Option<FaceId>>,
@@ -226,9 +240,17 @@ pub struct CoreTextRegistry {
     sbix_metrics: HashMap<(FaceId, u32, u32), Option<[f64; 4]>>,
     variable: HashMap<String, Option<FaceId>>,
     project: Vec<ProjectFace>,
-    /// `PM.fontSource(family)` sources (project font bytes the variable-font
-    /// path reads), by family.
+    /// `PM.fontSource(family)` sources a family is given without a face of
+    /// its own ([`Self::set_font_source`]).
     sources: HashMap<String, (FontBytes, String)>,
+    /// The projects' own fonts in use, by [`FontSet::version`].
+    sets: HashMap<u64, LoadedSet>,
+    /// The set questions are asked with now.
+    current: Option<u64>,
+    /// Blobs of macOS's own files.
+    system_blobs: HashSet<String>,
+    /// The files sanitized variable sources were made of, by the copy's blob.
+    variable_files: HashMap<String, (FontBytes, bool)>,
     subsets: HashMap<(String, u32), Arc<Vec<u8>>>,
     manifests: HashMap<String, FallbackManifest>,
     generation: u64,
@@ -295,6 +317,10 @@ impl CoreTextRegistry {
             variable: HashMap::new(),
             project: Vec::new(),
             sources: HashMap::new(),
+            sets: HashMap::new(),
+            current: None,
+            system_blobs: HashSet::new(),
+            variable_files: HashMap::new(),
             subsets: HashMap::new(),
             manifests: HashMap::new(),
             generation: 0,
@@ -324,8 +350,8 @@ impl CoreTextRegistry {
             table_fonts: self.table_fonts.len(),
             blobs: self.blobs.len(),
             sources: self.sources.len(),
-            project_faces: self.project.len(),
-            faces: self.faces.len(),
+            project_faces: self.project.len() + self.set_faces().count(),
+            faces: self.faces.iter().flatten().count(),
             subsets: self.subsets.len(),
             ..FontMemoryUsage::default()
         };
@@ -334,8 +360,16 @@ impl CoreTextRegistry {
         usage.table_font_bytes = self.table_fonts.values().map(|(data, _)| bytes(data)).sum();
         usage.blob_bytes = self.blobs.values().map(bytes).sum();
         usage.source_bytes = self.sources.values().map(|(data, _)| bytes(data)).sum();
-        usage.project_face_bytes = self.project.iter().map(|face| bytes(&face.data)).sum();
-        usage.face_bytes = self.faces.iter().map(|face| bytes(&face.info.data)).sum();
+        usage.project_face_bytes = self
+            .project
+            .iter()
+            .map(|face| &face.data)
+            .chain(self.set_faces())
+            .map(bytes)
+            .sum();
+        usage.face_bytes = (self.faces.iter().flatten())
+            .map(|face| bytes(&face.info.data))
+            .sum();
         usage.subset_bytes = self.subsets.values().map(|bytes| bytes.len() as u64).sum();
         usage.unique_full_bytes = unique_font_bytes(
             self.files
@@ -345,10 +379,16 @@ impl CoreTextRegistry {
                 .chain(self.blobs.values())
                 .chain(self.sources.values().map(|(data, _)| data))
                 .chain(self.project.iter().map(|face| &face.data))
-                .chain(self.faces.iter().map(|face| &face.info.data)),
+                .chain(self.set_faces())
+                .chain(self.faces.iter().flatten().map(|face| &face.info.data)),
         );
         usage.total_unique_payload_bytes = usage.unique_full_bytes + usage.subset_bytes;
         usage
+    }
+
+    fn set_faces(&self) -> impl Iterator<Item = &FontBytes> {
+        let sets = self.sets.values();
+        sets.flat_map(|s| s.set.faces().iter().map(|f| &f.data))
     }
 
     /// Increments whenever project fonts or sources change, and with every
@@ -379,6 +419,192 @@ impl CoreTextRegistry {
         self.manifests.clear();
     }
 
+    /// Answers what follows with `project`'s own fonts beside the installed
+    /// ones, or with the installed ones alone. Every other set that nothing
+    /// but this registry holds is forgotten: its faces, bytes and answers.
+    pub fn use_fonts(&mut self, project: Option<&Arc<FontSet>>) {
+        self.current = project.map(|p| p.version());
+        if let Some(set) = project {
+            self.sets.entry(set.version()).or_insert_with(|| LoadedSet {
+                set: set.clone(),
+                faces: HashMap::new(),
+                variable: HashMap::new(),
+                blobs: HashMap::new(),
+            });
+        }
+        let current = self.current;
+        let dead: Vec<u64> = (self.sets.iter())
+            .filter(|(v, s)| Some(**v) != current && Arc::strong_count(&s.set) == 1)
+            .map(|(v, _)| *v)
+            .collect();
+        for version in dead {
+            let gone = self.sets.remove(&version).expect("listed above");
+            let ids: HashSet<FaceId> = (gone.faces.values().copied())
+                .chain(gone.variable.values().copied().flatten())
+                .collect();
+            for id in &ids {
+                self.faces[*id as usize] = None;
+            }
+            self.em_advances.retain(|(id, _), _| !ids.contains(id));
+            self.sbix_metrics.retain(|(id, _, _), _| !ids.contains(id));
+        }
+    }
+
+    fn face_of(&self, id: FaceId) -> &Face {
+        self.faces[id as usize]
+            .as_ref()
+            .expect("a face of fonts still in use")
+    }
+
+    fn current_set(&self) -> Option<&LoadedSet> {
+        self.sets.get(&self.current?)
+    }
+
+    /// The face the project's lock records for a request, or `None`.
+    fn recorded_face(&mut self, family: &str, desc: &FontDesc) -> Option<FaceId> {
+        let set = &self.current_set()?.set;
+        let answer = set.asked(family, desc.weight, desc.italic)?;
+        self.set_face(answer)
+    }
+
+    /// A style of a family the project carries that its lock does not
+    /// record: the project's face, or the installed one when that is nearer
+    /// the style asked for (a bold the project never used).
+    fn unrecorded_face(&mut self, family: &str, desc: &FontDesc) -> Option<FaceId> {
+        let set = &self.current_set()?.set;
+        let face = set.nearest(family, desc.weight, desc.italic)?;
+        let d = &set.faces()[face].file.descriptors;
+        let distance = |italic: bool, weight: f32| (italic != desc.italic, (weight - desc.weight).abs());
+        let ours = distance(d.italic, d.weight);
+        if ours != (false, 0.0)
+            && let Some(installed) = self.get_font_data(family, desc, false)
+        {
+            let ct = &self.face_of(installed).ct;
+            let theirs = distance(
+                symbolic(ct) & TRAIT_ITALIC != 0,
+                to_css_weight(ct_font_weight(ct)) as f32,
+            );
+            if theirs < ours {
+                return Some(installed);
+            }
+        }
+        let ct = self.set_ct(face)?;
+        let traits = symbolic(&ct);
+        self.set_face(SetAnswer {
+            face,
+            synthetic_bold: desc.weight > 500.0 && traits & TRAIT_BOLD == 0,
+            synthetic_italic: desc.italic && traits & TRAIT_ITALIC == 0,
+        })
+    }
+
+    /// The CTFont of a face of the current set: made from the sanitized
+    /// face, at the lock's variation.
+    fn set_ct(&self, face: usize) -> Option<CFRetained<CTFont>> {
+        let f = &self.current_set()?.set.faces()[face];
+        let (_, _, ct) = sanitized_web_font(f.data.as_slice(), f.file.face_index).ok()?;
+        let coords = f.file.descriptors.coords();
+        Some(if coords.is_empty() {
+            ct
+        } else {
+            varied(&ct, 16.0, &coords)
+        })
+    }
+
+    /// A face of the current set, as the installed font it was collected
+    /// from: the file's own bytes, at the index, name and variation the lock
+    /// records.
+    fn set_face(&mut self, answer: SetAnswer) -> Option<FaceId> {
+        let key = (answer.face, answer.synthetic_bold, answer.synthetic_italic);
+        let loaded = self.current_set()?;
+        if let Some(id) = loaded.faces.get(&key) {
+            return Some(*id);
+        }
+        let f = &loaded.set.faces()[answer.face];
+        let (data, file) = (f.data.clone(), f.file.clone());
+        let ct = self.set_ct(answer.face)?;
+        let ps = file.descriptors.postscript_name.clone();
+        let coords = file.descriptors.coords();
+        let index = file.face_index;
+        let blob = file.sha256[..32].to_owned();
+        let info = FaceInfo {
+            index,
+            blob: blob.clone(),
+            synthetic_bold: answer.synthetic_bold,
+            synthetic_italic: answer.synthetic_italic,
+            custom: false,
+            web: None,
+            synthesized_hyphens: synthesized_hyphens(&ct, data.as_slice(), index),
+            typeface_key: format!("{ps}|{coords:?}file:{blob}:{index}"),
+            fallback_key: (!ps.is_empty()).then(|| ps.clone()),
+            postscript_name: ps,
+            coords,
+            facts: FaceFacts::of(data.as_slice(), index),
+            data: data.clone(),
+        };
+        let id = self.faces.len() as FaceId;
+        self.faces.push(Some(Face { info, ct }));
+        let loaded = self.sets.get_mut(&self.current?)?;
+        loaded.faces.insert(key, id);
+        loaded.blobs.insert(blob, (data, None));
+        Some(id)
+    }
+
+    /// Apple's font the project's lock names for `ch`, when macOS picked
+    /// another here (it picks by the languages a person reads).
+    fn locked_substitute(
+        &self,
+        desc: &FontDesc,
+        ch: u32,
+        primary: FaceId,
+        picked: &CTFont,
+    ) -> Option<CFRetained<CTFont>> {
+        let set = &self.current_set()?.set;
+        let of = &self.face_of(primary).info.postscript_name;
+        let name = set.system_fallback(of, desc.weight, desc.italic, char::from_u32(ch)?)?;
+        let is_named = |ct: &CTFont| unsafe { ct.post_script_name() }.to_string() == name;
+        if is_named(picked) || name.starts_with('.') {
+            return None;
+        }
+        let size = f64::from(desc.size);
+        let ct = unsafe { CTFont::with_name(&cfstr(name), size, std::ptr::null()) };
+        let covers = unsafe { ct.character_set() }.is_long_character_member(ch);
+        (is_named(&ct) && covers).then_some(ct)
+    }
+
+    /// The variable font of `family` among the project's own.
+    fn set_variable_face(&mut self, family: &str) -> Option<FaceId> {
+        let loaded = self.current_set()?;
+        let face = loaded.set.variable(family)?;
+        if let Some(id) = loaded.variable.get(&face) {
+            return *id;
+        }
+        let file = loaded.set.faces()[face].data.clone();
+        // Face 0 of the file, as `installed_variable_source` reads it.
+        let id = sanitized_web_font(file.as_slice(), 0)
+            .ok()
+            .map(|(data, blob, ct)| {
+                let info = face_info(
+                    &ct,
+                    Custom {
+                        data: data.clone(),
+                        index: 0,
+                        blob: blob.clone(),
+                        web: None,
+                    },
+                );
+                let id = self.faces.len() as FaceId;
+                self.faces.push(Some(Face { info, ct }));
+                (id, blob, data)
+            });
+        let loaded = self.sets.get_mut(&self.current?)?;
+        let id = id.map(|(id, blob, data)| {
+            loaded.blobs.insert(blob, (data, Some(file)));
+            id
+        });
+        loaded.variable.insert(face, id);
+        id
+    }
+
 
     /// Registers a project font face under `family` (a `FontFace(family,
     /// data, descriptors)` added to the document). Project families take
@@ -392,8 +618,6 @@ impl CoreTextRegistry {
         descriptors: ProjectDescriptors,
     ) -> Result<(), RegistryError> {
         let (data, blob, ct) = sanitized_web_font(data, index)?;
-        self.sources
-            .insert(family.to_string(), (data.clone(), blob.clone()));
         self.blobs.insert(blob.clone(), data.clone());
         self.project.push(ProjectFace {
             family: family.to_string(),
@@ -414,6 +638,20 @@ impl CoreTextRegistry {
         self.sources.insert(family.to_string(), (data, blob));
         self.changed();
         Ok(())
+    }
+
+    /// The variable-font source `family` was given: its own, or that of the
+    /// last of its project faces that varies (the last of them when none
+    /// does), whatever other faces the family has.
+    fn variable_source(&self, family: &str) -> Option<(FontBytes, String)> {
+        if let Some(source) = self.sources.get(family) {
+            return Some(source.clone());
+        }
+        let mut faces = self.project.iter().rev().filter(|p| p.family == family);
+        let last = faces.clone().next()?;
+        let varies = |p: &&ProjectFace| !crate::font::axes(p.data.as_slice(), 0).is_empty();
+        let face = faces.find(varies).unwrap_or(last);
+        Some((face.data.clone(), face.blob.clone()))
     }
 
     fn changed(&mut self) {
@@ -468,9 +706,12 @@ impl CoreTextRegistry {
             unsafe { CFRetained::cast_unchecked(families) };
         let mut out: Vec<String> = families.iter().map(|s| s.to_string()).collect();
         let mut seen: HashSet<String> = out.iter().map(|s| s.to_lowercase()).collect();
-        for p in &self.project {
-            if seen.insert(p.family.to_lowercase()) {
-                out.push(p.family.clone());
+        let carried = self.current_set().map(|s| s.set.faces());
+        let families = (self.project.iter().map(|p| &p.family))
+            .chain(carried.into_iter().flatten().map(|f| &f.family));
+        for family in families {
+            if seen.insert(family.to_lowercase()) {
+                out.push(family.clone());
             }
         }
         out
@@ -682,7 +923,7 @@ impl CoreTextRegistry {
             if let Query::Fallback { primary: id, .. }
             | Query::EmAdvance { face: id, .. }
             | Query::SbixMetric { face: id, .. } = q
-                && *id as usize >= self.faces.len()
+                && !self.faces.get(*id as usize).is_some_and(Option::is_some)
             {
                 return Err(RegistryError::UnknownFace(*id));
             }
@@ -693,7 +934,28 @@ impl CoreTextRegistry {
 
     /// The bytes of a blob a face reads.
     pub fn blob(&self, key: &str) -> Option<FontBytes> {
-        self.blobs.get(key).cloned()
+        let carried = self.current_set().and_then(|s| s.blobs.get(key));
+        carried.map(|(data, _)| data).or_else(|| self.blobs.get(key)).cloned()
+    }
+
+    /// Where a blob came from.
+    pub fn origin(&self, key: &str) -> FontOrigin {
+        if let Some((_, file)) = self.current_set().and_then(|s| s.blobs.get(key)) {
+            return FontOrigin {
+                system: false,
+                file: file.clone(),
+            };
+        }
+        match self.variable_files.get(key) {
+            Some((file, system)) => FontOrigin {
+                system: *system,
+                file: Some(file.clone()),
+            },
+            None => FontOrigin {
+                system: self.system_blobs.contains(key),
+                file: None,
+            },
+        }
     }
 
     /// The metrics-and-shaping subset of face `index` of blob `key` (cached).
@@ -702,8 +964,7 @@ impl CoreTextRegistry {
             return Ok(s.clone());
         }
         let data = self
-            .blobs
-            .get(key)
+            .blob(key)
             .ok_or_else(|| RegistryError::UnknownBlob(key.to_string()))?;
         let (bytes, _) =
             crate::subset::metrics_subset(data.as_slice(), index).map_err(|source| {
@@ -746,6 +1007,9 @@ impl CoreTextRegistry {
             font_file_snapshot(path, &meta)?
         };
         self.blobs.insert(key.clone(), data.clone());
+        if path.starts_with("/System/") {
+            self.system_blobs.insert(key.clone());
+        }
         self.files
             .insert(path.to_path_buf(), (data.clone(), key.clone()));
         // Whoever holds work to these bytes sees the file change under them
@@ -786,6 +1050,10 @@ impl CoreTextRegistry {
             }
             let bytes = sfnt_from_tables(ct);
             let key = content_key(&bytes);
+            // A font with no file is one macOS makes up, like its last resort.
+            if url.is_none_or(|path| path.starts_with("/System/")) {
+                self.system_blobs.insert(key.clone());
+            }
             let d = FontBytes::new(bytes);
             self.blobs.insert(key.clone(), d.clone());
             self.table_fonts.insert(ps, (d.clone(), key.clone()));
@@ -800,59 +1068,39 @@ impl CoreTextRegistry {
         synthetic_italic: bool,
         custom: Option<Custom>,
     ) -> FaceId {
-        let ps = unsafe { ct.post_script_name() }.to_string();
-        let mut coords: Vec<(u32, f32)> = Vec::new();
-        if let Some(var) = unsafe { ct.variation() } {
-            let var: CFRetained<CFDictionary<CFNumber, CFNumber>> =
-                unsafe { CFRetained::cast_unchecked(var) };
-            let (keys, values) = var.to_vecs();
-            for (k, v) in keys.iter().zip(values.iter()) {
-                if let (Some(k), Some(v)) = (k.as_i64(), v.as_f64()) {
-                    coords.push((k as u32, v as f32));
-                }
-            }
-            coords.sort_by_key(|c| c.0);
-        }
-        let custom_key = custom
-            .as_ref()
-            .map(|c| format!("custom:{}:{}:{:?}", c.blob, c.index, c.web))
-            .unwrap_or_default();
+        let (ps, coords) = (unsafe { ct.post_script_name() }.to_string(), variation(&ct));
+        let custom_key = custom.as_ref().map(Custom::key).unwrap_or_default();
         let typeface_key = format!("{ps}|{coords:?}{custom_key}");
         let key = format!("{typeface_key}|{synthetic_bold}|{synthetic_italic}");
         if let Some(&id) = self.by_key.get(&key) {
             return id;
         }
-        let is_custom = custom.is_some();
-        let (data, index, blob, web) = match custom {
-            Some(c) => (c.data, c.index, c.blob, c.web),
+        let info = match custom {
+            Some(custom) => face_info(&ct, custom),
             None => {
-                let (d, i, b) = self.font_bytes(&ct);
-                (d, i, b, None)
+                let (data, index, blob) = self.font_bytes(&ct);
+                FaceInfo {
+                    custom: false,
+                    ..face_info(
+                        &ct,
+                        Custom {
+                            data,
+                            index,
+                            blob,
+                            web: None,
+                        },
+                    )
+                }
             }
         };
-        let synthesized_hyphens = [
-            hyphen_glyph(&ct, data.as_slice(), index, 0x2010),
-            hyphen_glyph(&ct, data.as_slice(), index, 0x2011),
-        ];
-        let fallback_key = fallback_identifier(&ct);
-        let facts = FaceFacts::of(data.as_slice(), index);
         let info = FaceInfo {
-            data,
-            index,
-            blob,
-            coords,
             synthetic_bold,
             synthetic_italic,
-            custom: is_custom,
-            web,
-            synthesized_hyphens,
-            postscript_name: ps,
             typeface_key,
-            fallback_key,
-            facts,
+            ..info
         };
         let id = self.faces.len() as FaceId;
-        self.faces.push(Face { info, ct });
+        self.faces.push(Some(Face { info, ct }));
         self.by_key.insert(key, id);
         id
     }
@@ -915,23 +1163,25 @@ impl CoreTextRegistry {
         family: &str,
     ) -> Option<(FontBytes, String, CFRetained<CTFont>)> {
         for path in installed_family_files(family) {
-            let Some((data, _)) = self.file_bytes(&path) else {
+            let Some((whole, whole_blob)) = self.file_bytes(&path) else {
                 continue;
             };
-            let file = match read_fonts::FileRef::new(data.as_slice()) {
+            let file = match read_fonts::FileRef::new(whole.as_slice()) {
                 Ok(f) => f,
                 Err(_) => continue,
             };
             let variable = file
                 .fonts()
                 .enumerate()
-                .any(|(i, _)| !crate::font::axes(data.as_slice(), i as u32).is_empty());
+                .any(|(i, _)| !crate::font::axes(whole.as_slice(), i as u32).is_empty());
             if !variable {
                 continue;
             }
-            let Ok((data, blob, ct)) = sanitized_web_font(data.as_slice(), 0) else {
+            let Ok((data, blob, ct)) = sanitized_web_font(whole.as_slice(), 0) else {
                 continue;
             };
+            let system = self.system_blobs.contains(&whole_blob);
+            self.variable_files.insert(blob.clone(), (whole, system));
             return Some((data, blob, ct));
         }
         None
@@ -1171,16 +1421,7 @@ impl CoreTextRegistry {
                 }
             }
         }
-        let wght = CFNumber::new_i64(u32::from_be_bytes(*b"wght") as i64);
-        let value = CFNumber::new_f32(weight);
-        let variations: CFRetained<CFDictionary<CFNumber, CFNumber>> =
-            CFDictionary::from_slices(&[&*wght], &[&*value]);
-        let attrs: CFRetained<CFDictionary<CFString, CFType>> = CFDictionary::from_slices(
-            &[unsafe { kCTFontVariationAttribute }],
-            &[variations.as_ref() as &CFType],
-        );
-        let var_desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
-        Some(unsafe { font.copy_with_attributes(size, std::ptr::null(), Some(&var_desc)) })
+        Some(varied(&font, size, &[(crate::font::WGHT, weight)]))
     }
 
     /// `GetAlternateFontPlatformData` and `GetSubstituteFont`.
@@ -1192,8 +1433,8 @@ impl CoreTextRegistry {
             return None;
         }
         let size = desc.size as f64;
-        let base = self.faces[primary as usize].ct.clone();
-        let base_info = &self.faces[primary as usize].info;
+        let base = self.face_of(primary).ct.clone();
+        let base_info = &self.face_of(primary).info;
         let (base_bold, base_italic) = (base_info.synthetic_bold, base_info.synthetic_italic);
         let string = char_string(ch);
         let range = CFRange {
@@ -1201,6 +1442,9 @@ impl CoreTextRegistry {
             length: string.length(),
         };
         let mut substitute = unsafe { base.for_string(&string, range) };
+        if let Some(named) = self.locked_substitute(desc, ch, primary, &substitute) {
+            substitute = named;
+        }
         if unsafe { substitute.post_script_name() }.to_string() == "LastResort" {
             return None;
         }
@@ -1264,6 +1508,69 @@ struct Custom {
     index: u32,
     blob: String,
     web: Option<WebDescriptors>,
+}
+
+impl Custom {
+    fn key(&self) -> String {
+        format!("custom:{}:{}:{:?}", self.blob, self.index, self.web)
+    }
+}
+
+/// The variation dictionary of a platform typeface, by axis tag.
+fn variation(ct: &CTFont) -> Vec<(u32, f32)> {
+    let mut coords: Vec<(u32, f32)> = Vec::new();
+    if let Some(var) = unsafe { ct.variation() } {
+        let var: CFRetained<CFDictionary<CFNumber, CFNumber>> =
+            unsafe { CFRetained::cast_unchecked(var) };
+        let (keys, values) = var.to_vecs();
+        for (k, v) in keys.iter().zip(values.iter()) {
+            if let (Some(k), Some(v)) = (k.as_i64(), v.as_f64()) {
+                coords.push((k as u32, v as f32));
+            }
+        }
+        coords.sort_by_key(|c| c.0);
+    }
+    coords
+}
+
+/// A face made from bytes, upright and unsynthesized.
+fn face_info(ct: &CTFont, from: Custom) -> FaceInfo {
+    let (ps, coords) = (unsafe { ct.post_script_name() }.to_string(), variation(ct));
+    let typeface_key = format!("{ps}|{coords:?}{}", from.key());
+    FaceInfo {
+        synthesized_hyphens: synthesized_hyphens(ct, from.data.as_slice(), from.index),
+        fallback_key: fallback_identifier(ct),
+        facts: FaceFacts::of(from.data.as_slice(), from.index),
+        data: from.data,
+        index: from.index,
+        blob: from.blob,
+        coords,
+        synthetic_bold: false,
+        synthetic_italic: false,
+        custom: true,
+        web: from.web,
+        postscript_name: ps,
+        typeface_key,
+    }
+}
+
+/// `font` at `coords`.
+fn varied(font: &CTFont, size: f64, coords: &[(u32, f32)]) -> CFRetained<CTFont> {
+    let tags: Vec<_> = coords
+        .iter()
+        .map(|c| CFNumber::new_i64(i64::from(c.0)))
+        .collect();
+    let values: Vec<_> = coords.iter().map(|c| CFNumber::new_f32(c.1)).collect();
+    let variations: CFRetained<CFDictionary<CFNumber, CFNumber>> = CFDictionary::from_slices(
+        &tags.iter().map(|t| &**t).collect::<Vec<_>>(),
+        &values.iter().map(|v| &**v).collect::<Vec<_>>(),
+    );
+    let attrs: CFRetained<CFDictionary<CFString, CFType>> = CFDictionary::from_slices(
+        &[unsafe { kCTFontVariationAttribute }],
+        &[variations.as_ref() as &CFType],
+    );
+    let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_opaque()) };
+    unsafe { font.copy_with_attributes(size, std::ptr::null(), Some(&desc)) }
 }
 
 /// A copied font file can serve multiple registries without copying it again.
@@ -1363,6 +1670,12 @@ fn sanitized_web_font(
     Ok((FontBytes::new(clean), blob, ct))
 }
 
+/// Whether CoreText reads a sanitized face.
+pub(crate) fn accepts(clean: &[u8]) -> bool {
+    let data = CFData::from_bytes(clean);
+    unsafe { CTFontManagerCreateFontDescriptorFromData(&data) }.is_some()
+}
+
 impl Default for CoreTextRegistry {
     fn default() -> Self {
         Self::new()
@@ -1371,21 +1684,22 @@ impl Default for CoreTextRegistry {
 
 impl FontResolver for CoreTextRegistry {
     fn face(&self, id: FaceId) -> &FaceInfo {
-        &self.faces[id as usize].info
+        &self.face_of(id).info
     }
 
     fn family(&mut self, family: &str, desc: &FontDesc) -> Option<FaceId> {
         self.sync_system();
-        if let Some(f) = self.project_face(family, desc) {
-            return Some(f);
-        }
-        self.get_font_data(family, desc, true)
+        self.project_face(family, desc)
+            .or_else(|| self.recorded_face(family, desc))
+            .or_else(|| self.unrecorded_face(family, desc))
+            .or_else(|| self.get_font_data(family, desc, true))
     }
 
     fn standard(&mut self, desc: &FontDesc) -> Option<FaceId> {
         self.sync_system();
         // Chrome's macOS default standard font (locale_settings_mac.grd).
-        self.get_font_data("Times", desc, true)
+        self.recorded_face("Times", desc)
+            .or_else(|| self.get_font_data("Times", desc, true))
     }
 
     fn fallback_for_char(
@@ -1395,30 +1709,49 @@ impl FontResolver for CoreTextRegistry {
         primary: FaceId,
         emoji_presentation: bool,
     ) -> Option<FaceId> {
-        if emoji_presentation {
+        // A character the project's own font drew for this one.
+        let carried = |r: &mut Self, any: bool| {
+            let ch = char::from_u32(ch)?;
+            let of = &r.face_of(primary).info.postscript_name;
+            let set = &r.current_set()?.set;
+            let answer = if any {
+                set.any_fallback(ch)
+            } else {
+                set.fallback(of, desc.weight, desc.italic, ch)
+            };
+            r.set_face(answer?)
+        };
+        if let Some(f) = carried(self, false) {
+            return Some(f);
+        }
+        let installed = if emoji_presentation {
             match self.get_font_data("Apple Color Emoji", desc, true) {
                 Some(f) => Some(f),
                 None => self.alternate_for_char(desc, ch, primary),
             }
         } else {
             self.alternate_for_char(desc, ch, primary)
-        }
+        };
+        installed.or_else(|| carried(self, true))
     }
 
     fn last_resort(&mut self, desc: &FontDesc) -> Option<FaceId> {
         self.sync_system();
-        self.get_font_data("Times", desc, true)
+        self.recorded_face("Times", desc)
+            .or_else(|| self.get_font_data("Times", desc, true))
             .or_else(|| self.get_font_data("Lucida Grande", desc, true))
     }
 
     fn variable_face(&mut self, family: &str) -> Option<FaceId> {
         self.sync_system();
+        if let Some(face) = self.set_variable_face(family) {
+            return Some(face);
+        }
         if let Some(v) = self.variable.get(family) {
             return *v;
         }
-        let source = match self.sources.get(family) {
+        let source = match self.variable_source(family) {
             Some((data, blob)) => {
-                let (data, blob) = (data.clone(), blob.clone());
                 let cfdata = CFData::from_bytes(data.as_slice());
                 unsafe { CTFontManagerCreateFontDescriptorFromData(&cfdata) }.map(|desc| {
                     (data, blob, unsafe {
@@ -1451,7 +1784,7 @@ impl FontResolver for CoreTextRegistry {
         if let Some(v) = self.em_advances.get(&key) {
             return *v;
         }
-        let f = &self.faces[face as usize];
+        let f = self.face_of(face);
         let v = sbix_em_advance(&f.ct, f.info.data.as_slice(), f.info.index, size);
         self.em_advances.insert(key, v);
         v
@@ -1462,7 +1795,7 @@ impl FontResolver for CoreTextRegistry {
         if let Some(v) = self.sbix_metrics.get(&key) {
             return *v;
         }
-        let f = &self.faces[face as usize];
+        let f = self.face_of(face);
         let v = if f.info.facts.has_sbix {
             sbix_metric_rect(&f.ct, glyph, size)
         } else {
@@ -1663,6 +1996,10 @@ fn face_index(data: &[u8], names: &[&str]) -> Option<u32> {
         }
     }
     if fonts.len() == 1 { Some(0) } else { None }
+}
+
+fn synthesized_hyphens(ct: &CTFont, data: &[u8], index: u32) -> [Option<u16>; 2] {
+    [0x2010, 0x2011].map(|ch| hyphen_glyph(ct, data, index, ch))
 }
 
 /// The glyph CoreText maps a hyphen code point to when the cmap lacks it

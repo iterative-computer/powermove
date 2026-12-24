@@ -71,6 +71,11 @@ name = "fonts"
 harness = false
 
 [[test]]
+name = "project_fonts"
+harness = false
+required-features = ["kernel"]
+
+[[test]]
 name = "playback_start"
 harness = false
 

@@ -97,6 +97,10 @@ pub struct ExportRequest {
     /// with it. `None`: no comparison (no app registry).
     #[serde(default)]
     pub faces_of: Option<u64>,
+    /// The fonts the project carries: the job draws with exactly these
+    /// beside [`Self::fonts`], or fails.
+    #[serde(default)]
+    pub project_fonts: Option<crate::project_fonts::JobFontSet>,
 }
 /// The folder of translated shaders this process's jobs are given: the
 /// viewer engine's own (`EngineService::start_with_fonts`). Entries are
@@ -108,6 +112,16 @@ static SHADER_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
 static FONT_BROKER: Mutex<Option<pm_text::host::FontBroker>> = Mutex::new(None);
 pub fn set_font_broker(broker: Option<pm_text::host::FontBroker>) {
     *FONT_BROKER.lock().unwrap_or_else(|e| e.into_inner()) = broker;
+}
+/// The asking app's fonts as a job of `set`'s project resolves them.
+pub(crate) fn font_broker_with(
+    set: Option<&crate::project_fonts::JobFontSet>,
+) -> Option<pm_text::host::FontBroker> {
+    let broker = font_broker()?;
+    Some(match set.and_then(|fonts| fonts.set()) {
+        Some(set) => broker.holding(set.clone()),
+        None => broker,
+    })
 }
 pub(crate) fn font_broker() -> Option<pm_text::host::FontBroker> {
     FONT_BROKER
@@ -141,6 +155,9 @@ pub(crate) fn fonts_uncompared_message(why: &str) -> String {
 /// ([`ExportRequest::fonts`]), or whose fonts changed while it rendered.
 pub const FONTS_CHANGED: &str =
     "Rendering stopped because the fonts on this Mac changed. Try again.";
+/// A job that could not read the fonts the project carries.
+pub const PROJECT_FONTS_LOST: &str =
+    "Rendering stopped because the project's own fonts could not be read. Save the project, then try again.";
 /// A job whose fonts resolved some text to another face (another file,
 /// face, variation or synthesized style) than the app's do.
 pub const FACES_DIFFER: &str =
@@ -634,6 +651,7 @@ impl ExportRequest {
             .document
             .root()
             .ok_or_else(|| anyhow::anyhow!("missing document"))?;
+        let project_fonts = crate::project_fonts::JobFontSet::of_project(snapshot.doc_id)?;
         Ok(Self {
             job,
             spec,
@@ -658,11 +676,17 @@ impl ExportRequest {
                 pm_text::system_fonts::Inventory::current()
             }),
             shader_cache: shader_cache(),
-            faces_of: font_broker().map(|broker| broker.generation()),
+            faces_of: font_broker_with(project_fonts.as_ref()).map(|b| b.generation()),
+            project_fonts,
             studio_quality: None,
             studio_render_scale: None,
             still_times: None,
         })
+    }
+    /// The project's fonts as they were frozen, instead of the open ones.
+    pub fn use_fonts(&mut self, fonts: Option<crate::project_fonts::JobFontSet>) {
+        self.faces_of = font_broker_with(fonts.as_ref()).map(|b| b.generation());
+        self.project_fonts = fonts;
     }
 }
 fn status(
@@ -854,6 +878,7 @@ impl ExportHandle {
         let mut input = child.stdin.take().unwrap();
         let id = request.job.clone();
         let faces_of = request.faces_of;
+        let app_fonts = font_broker_with(request.project_fonts.as_ref());
         let exporting = request.cache.is_none().then(Exporting::start);
         if let Err(e) = send(&mut input, &ParentMessage::Start(Box::new(request))) {
             let _ = child.kill();
@@ -912,7 +937,7 @@ impl ExportHandle {
                     Ok(ChildMessage::Status(s)) => events.set(*s),
                     Ok(ChildMessage::Frame(report)) => reports.lock().unwrap().push(report),
                     Ok(ChildMessage::Faces { id: ask, answers }) => {
-                        let agree = faces_agree(&answers, faces_of);
+                        let agree = faces_agree(&answers, app_fonts.as_ref(), faces_of);
                         if let Err(why) = &agree {
                             eprintln!("job {}: {why:?}", id.as_str());
                         }
@@ -1249,7 +1274,24 @@ pub fn run_child() -> Result<()> {
         let _ = asked.try_send(());
     }));
     broker.set_generation(font_service.generation());
-    let fonts = pm_render::text::host::RenderFonts::new(broker.clone());
+    // Read from the files, checked against their hashes, before the first
+    // frame: a job without them would draw another font.
+    let project_fonts = request.project_fonts.take().map(|fonts| fonts.load());
+    let asking = match project_fonts.transpose() {
+        Ok(set) => set.flatten().map(|set| broker.holding(set)),
+        Err(why) => {
+            eprintln!("the project's fonts could not be used: {why}");
+            emit(status(
+                &request.job,
+                JobState::Failed,
+                0.,
+                None,
+                Some(PROJECT_FONTS_LOST.into()),
+            ))?;
+            return Ok(());
+        }
+    };
+    let fonts = pm_render::text::host::RenderFonts::new(asking.unwrap_or_else(|| broker.clone()));
     let job_id = request.job.clone();
     // A failure names the text layers it is about.
     let document = request.document.clone();
@@ -1958,8 +2000,14 @@ impl<S: pm_text::host::FontSource> pm_text::host::FontSource for Recorded<'_, S>
         self.answers.lock().unwrap().merge(&answers);
         Ok(answers)
     }
+    fn use_fonts(&mut self, project: Option<&Arc<pm_text::project_fonts::FontSet>>) {
+        self.inner.use_fonts(project);
+    }
     fn blob(&self, key: &str) -> Option<pm_text::font::FontBytes> {
         self.inner.blob(key)
+    }
+    fn origin(&self, key: &str) -> pm_text::host::FontOrigin {
+        self.inner.origin(key)
     }
 }
 /// A face as two registries can both name it: its file (the registry's
@@ -2021,15 +2069,16 @@ fn in_app_terms(
 /// fonts were taken at (before and after the comparison).
 fn faces_agree(
     child: &pm_text::answers::Answers,
+    broker: Option<&pm_text::host::FontBroker>,
     faces_of: Option<u64>,
 ) -> std::result::Result<(), Dispute> {
-    let broker = font_broker()
+    let broker = broker
         .ok_or_else(|| Dispute::Moved("the app has no font registry to compare with".into()))?;
     let moved = || (Some(broker.generation()) != faces_of).then_some(Dispute::Changed);
     if let Some(moved) = moved() {
         return Err(moved);
     }
-    let same = same_faces(child, &broker);
+    let same = same_faces(child, broker);
     if let Some(moved) = moved() {
         return Err(moved);
     }
