@@ -296,7 +296,8 @@ struct Shown<'a> {
 /// Every row of the page and the account's Macs. Empty signed out.
 pub fn fact(cx: &App) -> Value {
     let (Some(at), Some(lists)) = (chosen(cx), super::lists(cx)) else {
-        return json!({"rows": []});
+        let why = super::unread(cx);
+        return json!({"rows": why.map(|why| unread("Couldn’t read your workspaces", &why)).as_slice()});
     };
     let me = person::account(cx);
     let shown = Shown {
@@ -322,12 +323,15 @@ pub fn fact(cx: &App) -> Value {
     }
     json!({"rows": rows})
 }
+const WORKSPACE: &str = "Workspace";
+fn unread(what: &str, why: &str) -> Value {
+    said(button(row("again", WORKSPACE, what, "action"), "again", "Try Again", Value::Null), why)
+}
 impl Shown<'_> {
     fn owner(&self) -> bool {
         self.at.role == WorkspaceRole::Owner
     }
     fn rows(&self) -> Vec<Value> {
-        const WORKSPACE: &str = "Workspace";
         let mut rows = vec![];
         if self.workspaces.len() > 1 {
             let mut which = row("which", WORKSPACE, "Workspace", "choice");
@@ -366,8 +370,7 @@ impl Shown<'_> {
         }
         let Some(read) = &self.page.read else {
             if let Some(error) = &self.page.error {
-                let failed = row("again", WORKSPACE, "Couldn’t read this workspace", "action");
-                rows.push(said(button(failed, "again", "Try Again", Value::Null), error));
+                rows.push(unread("Couldn’t read this workspace", error));
             }
             return rows;
         };
@@ -678,7 +681,8 @@ fn confirm(
 pub fn act(input: &Value, at: At, cx: &mut App) {
     let id = input["id"].as_str().unwrap_or_default().to_owned();
     let Some(workspace) = chosen(cx) else {
-        return;
+        // Nothing was read yet: the one button there is asks again.
+        return super::refresh(cx);
     };
     if let Some(action) = input["action"].as_str() {
         let action = action.trim_start_matches("workspaces.");

@@ -52,6 +52,9 @@ pub struct Lists {
 #[derive(Default, Serialize, Deserialize)]
 struct Kept {
     account: String,
+    /// The name of their own workspace.
+    #[serde(default)]
+    own: String,
     teams: BTreeMap<String, String>,
     shared: Vec<Shared>,
 }
@@ -59,6 +62,7 @@ pub struct Collab {
     /// `None` signed out.
     account: Option<String>,
     lists: Option<Lists>,
+    own: String,
     scope: Scope,
     reading: bool,
     again: bool,
@@ -74,6 +78,7 @@ pub fn init(profile: &std::path::Path, cx: &mut App) {
     cx.set_global(Collab {
         account: None,
         lists: None,
+        own: String::new(),
         scope: Scope::default(),
         reading: false,
         again: false,
@@ -94,13 +99,11 @@ fn account_changed(who: Option<String>, cx: &mut App) {
     let kept: Kept = (std::fs::read(collab.profile.join(FILE)).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    collab.scope = match &who {
-        Some(who) if *who == kept.account => Scope {
-            place: Place::Own,
-            teams: kept.teams,
-            shared: kept.shared,
-        },
-        _ => Scope::default(),
+    (collab.own, collab.scope) = match &who {
+        Some(who) if *who == kept.account => {
+            (kept.own, Scope { place: Place::Own, teams: kept.teams, shared: kept.shared })
+        }
+        _ => Default::default(),
     };
     collab.account = who;
     collab.lists = None;
@@ -136,11 +139,15 @@ pub fn scope(place: &Place, cx: &App) -> Option<Arc<Scope>> {
         ..collab.scope.clone()
     }))
 }
-/// The name of the person's own workspace, once read.
+/// The name of the person's own workspace, once it was ever read.
 pub fn own_name(cx: &App) -> String {
-    let lists = lists(cx);
-    let own = lists.and_then(|l| l.workspaces.iter().find(|w| w.personal));
-    own.map_or_else(|| "My Workspace".into(), |w| w.name.clone())
+    let own = cx.try_global::<Collab>().map(|collab| collab.own.as_str());
+    own.filter(|own| !own.is_empty()).unwrap_or("My Workspace").to_owned()
+}
+/// Why nothing is known of the account's workspaces, when a read said so.
+fn unread(cx: &App) -> Option<String> {
+    let collab = cx.try_global::<Collab>()?;
+    collab.error.as_ref().filter(|_| collab.lists.is_none()).map(why)
 }
 pub fn workspace<'a>(id: &str, cx: &'a App) -> Option<&'a Workspace> {
     lists(cx)?.workspaces.iter().find(|w| w.id.as_str() == id)
@@ -200,6 +207,8 @@ pub fn refresh(cx: &mut App) {
         match answer {
             Ok(lists) => {
                 collab.error = None;
+                let own = lists.workspaces.iter().find(|w| w.personal);
+                collab.own = own.map(|w| w.name.clone()).unwrap_or_default();
                 let teams = lists.workspaces.iter().filter(|w| !w.personal && w.deleted_at.is_none());
                 collab.scope.teams =
                     teams.map(|w| (w.id.to_string(), w.name.clone())).collect();
@@ -218,6 +227,7 @@ pub fn refresh(cx: &mut App) {
 fn keep(collab: &Collab, account: String) {
     let kept = Kept {
         account,
+        own: collab.own.clone(),
         teams: collab.scope.teams.clone(),
         shared: collab.scope.shared.clone(),
     };
