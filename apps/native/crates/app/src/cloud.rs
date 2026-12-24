@@ -2100,7 +2100,7 @@ pub(crate) fn billing_url(raw: &str) -> Option<String> {
         && url.port().is_none()
         && matches!(
             url.host_str(),
-            Some("checkout.stripe.com" | "billing.stripe.com")
+            Some("checkout.stripe.com" | "billing.stripe.com" | "invoice.stripe.com")
         );
     let local = pm_agents::inference::LOCAL_ORIGINS
         && url.fragment().is_none()

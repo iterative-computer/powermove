@@ -27,7 +27,7 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
     let workspace = plain(&detail.workspace, "a workspace");
     let project = quoted(&detail.project);
     let mac = plain(&detail.mac, "A Mac");
-    let extension = detail.extension.as_ref().map_or("an extension", |e| e.id.as_str());
+    let extension = detail.extension.as_ref().map_or_else(|| "an extension".into(), |e| super::extensions::called(e.id.as_str()));
     Some(match kind {
         "guest_joined" => format!("{person} joined {project} as a guest."),
         "member_joined" => format!("{person} joined {workspace} as {}.", role(detail.role)),
@@ -87,7 +87,7 @@ pub fn activity(line: &Activity) -> Option<String> {
     let workspace = plain(&detail.workspace, "the workspace");
     let project = quoted(&detail.project);
     let to = detail.to.as_deref().unwrap_or("someone");
-    let extension = detail.extension.as_ref().map_or("an extension", |e| e.id.as_str());
+    let extension = detail.extension.as_ref().map_or_else(|| "an extension".into(), |e| super::extensions::called(e.id.as_str()));
     let did = match line.action.as_str() {
         "workspace_created" => format!("made {workspace}"),
         "workspace_renamed" => match &detail.from {

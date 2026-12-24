@@ -205,9 +205,9 @@ mod tests {
     use super::*;
     #[test]
     fn a_version_says_who_made_it_and_what_it_was() {
-        let entry = |what: &str, now| Entry { id: "a".into(), at: 0, by: "Chike".into(), what: what.into(), now };
-        assert_eq!(meta(&entry("", false)), "Chike");
-        assert_eq!(meta(&entry("Pulled 3 changes", true)), "Chike · Pulled 3 changes · Current");
+        let entry = |what: &str, now| Entry { id: "a".into(), at: 0, by: "Kit".into(), what: what.into(), now };
+        assert_eq!(meta(&entry("", false)), "Kit");
+        assert_eq!(meta(&entry("Pulled 3 changes", true)), "Kit · Pulled 3 changes · Current");
     }
     #[test]
     fn a_day_reads_from_here() {
