@@ -3179,6 +3179,120 @@ mod tests {
                 );
             }
         }
+        /// An agent publishing, Store updates and Restore, all at once on one
+        /// extension: nobody's version is lost, whoever reads the folder
+        /// finds it whole, and folder, kernel and History agree at the end.
+        #[test]
+        fn an_agent_a_store_update_and_a_restore_racing_lose_nothing() {
+            use crate::agent_publishing_tests::Host;
+            use crate::ext_write::{self, After, Version, Who};
+            use pm_mcp::extensions::{prepare, publish};
+            const TURNS: usize = 8;
+            let store = two_releases();
+            store.publish(git::THREE, "1.2.0", &[("index.ts", "export default 3\n"), V1[1]]);
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+            let key = pm_ext_history::store_key(git::REPO, ID);
+            let live = folder(&profile);
+            let done = AtomicBool::new(false);
+            let agent = || {
+                let host = Host::new(&profile);
+                for turn in 0..TURNS {
+                    let run = format!("run-{turn}");
+                    // A newer version refuses the run; the agent starts again
+                    // from it.
+                    (0..200)
+                        .find(|_| {
+                            let staging = profile.join("stage");
+                            let stage = prepare(&host, &staging, "p", &run).unwrap();
+                            std::thread::yield_now();
+                            fs::write(staging.join(ID).join(format!("agent-{turn}")), &run).unwrap();
+                            let change = json!({"id":ID,"action":"updated","summary":run});
+                            match publish(&host, &stage, &[change], "Claude") {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    assert!(error.message.starts_with("Newer changes"), "{error:?}");
+                                    false
+                                }
+                            }
+                        })
+                        .expect("the agent gets its turn");
+                }
+            };
+            // `extension_history::restore`, back to the first release.
+            let restore = |turn: usize| {
+                let history = History::new(&profile);
+                let held = history.lock().unwrap();
+                history.record(&key, &live, &Author::person(None), "Edited on this Mac").unwrap();
+                let chosen = history.tag(&key, "1.0.0").unwrap().unwrap();
+                let fill = |staged: &Path| {
+                    history.write_tree(&key, chosen, staged).unwrap();
+                    let marker = pm_ext_history::STORE_MARKER;
+                    fs::copy(live.join(marker), staged.join(marker)).map(drop)
+                };
+                let after = After {
+                    key: key.clone(),
+                    version: Some(Version::Folder {
+                        who: Who::Person,
+                        message: format!("Restored {turn}"),
+                        always: true,
+                    }),
+                    ..After::default()
+                };
+                let write = ext_write::stage(
+                    &history,
+                    &held,
+                    &profile.join("extensions"),
+                    ID,
+                    ext_write::Commit::Swap,
+                    Some(&fill),
+                    Some(after),
+                )
+                .unwrap();
+                let finished = write.complete(&held, |_| Ok(())).unwrap();
+                assert_eq!(finished, ext_write::Finished::Recorded);
+            };
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        assert!(live.join("manifest.json").is_file());
+                        assert!(live.join("lib/util.ts").is_file());
+                    }
+                });
+                let writers = [
+                    scope.spawn(agent),
+                    scope.spawn(|| {
+                        install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
+                        install_git(&store, &kernel, &profile, git::THREE, "1.2.0").unwrap();
+                    }),
+                    scope.spawn(|| (0..TURNS).for_each(restore)),
+                ];
+                let ended: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+                done.store(true, Ordering::SeqCst);
+                reader.join().unwrap();
+                assert!(ended.iter().all(|w| w.is_ok()), "{ended:?}");
+            });
+            let history = History::new(&profile);
+            let log = history.log(&key, 200).unwrap();
+            for turn in 0..TURNS {
+                let run = format!("run-{turn}");
+                let version = log.iter().find(|v| v.trailer("Change-Set") == Some(&run));
+                let files = history.files(&key, version.unwrap().tree).unwrap();
+                assert_eq!(files[&format!("agent-{turn}")].data, run.as_bytes());
+                assert!(log.iter().any(|v| v.message == format!("Restored {turn}")));
+            }
+            for version in ["1.1.0", "1.2.0"] {
+                let release = history.tag(&key, version).unwrap().unwrap();
+                assert!(history.contains(&key, log[0].id, release).unwrap(), "{version}");
+            }
+            assert_eq!(marker_release(&profile), git::THREE);
+            assert_eq!(kernel_version(&kernel), "1.2.0");
+            let edited = history.record(&key, &live, &Author::person(None), "x").unwrap();
+            assert_eq!(edited, None, "History's newest version is the folder");
+            assert_eq!(journals(&profile), 0);
+            only_live_folders(&profile);
+        }
         /// Item 3: when the kernel refuses, the folder goes back as it was,
         /// and a retry succeeds; an uninstall the kernel refuses keeps the
         /// folder.

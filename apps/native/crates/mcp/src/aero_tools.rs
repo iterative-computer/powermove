@@ -1010,12 +1010,7 @@ impl Tools {
                 .extensions
                 .clone()
                 .ok_or_else(|| Error::unavailable("extension history"))?;
-            let result = extensions::restore(host.as_ref(), &self.project, id)?;
-            extensions::record_restore(
-                host.as_ref(),
-                &result,
-                &pm_ext_history::Author::agent("Aero"),
-            );
+            let result = extensions::restore(host.as_ref(), &self.project, id, Some("Aero"))?;
             // Only the restored extensions follow the installed trees again;
             // the session's other drafts stay staged.
             let restored: Vec<String> = result["changes"]
@@ -1030,7 +1025,7 @@ impl Tools {
                 .stage
                 .as_mut()
                 .ok_or_else(|| Error::unavailable("session extension staging"))?;
-            extensions::refresh(stage, &restored)?;
+            extensions::refresh(host.as_ref(), stage, &restored)?;
             save_stage(&stage_path, stage)?;
             return Ok(result);
         }
