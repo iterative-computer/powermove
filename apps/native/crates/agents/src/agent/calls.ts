@@ -22,5 +22,5 @@ await pm.timeline.trim(clip, { end: 5 }, { ripple: true }); await pm.timeline.sp
 await pm.timeline.sequence([clip, next], { at: 0 }); // end to end in this order; pm.timeline.move(clip, { at: 3 })
 await pm.compositions.set({ duration: 8, background: "#101820" });
 await pm.audio.set(clip, { gain: 0.5, fadeIn: 0.2, fadeOut: 1 });
-await pm.workspace.applyPreset("davinci-resolve"); // the interface: also pm.keymap.setPreset(id), pm.chrome (toolbar, statusBar, home: get and set), pm.theme, pm.layout
+await pm.layouts.applyPreset("davinci-resolve"); // the interface: also pm.keymap.setPreset(id), pm.chrome (toolbar, statusBar, home: get and set), pm.theme, pm.layout
 return await pm.exports.video(); // MP4; { path }

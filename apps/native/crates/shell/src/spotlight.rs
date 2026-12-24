@@ -240,7 +240,7 @@ fn row_symbol(command: &str, category: &str) -> (&'static str, Tone) {
         ("palette.selectLayer", _) | (_, "Layer") => (LAYER_SYMBOL, Tone::Layer),
         ("export" | "exportCaptions", _) | (_, "Export") => ("square.and.arrow.up", Tone::Neutral),
         (_, "Panels") => ("sidebar.left", Tone::Neutral),
-        (_, "Workspace") => ("rectangle.3.group", Tone::Neutral),
+        (_, "Layout") => ("rectangle.3.group", Tone::Neutral),
         (_, "View") => ("eye", Tone::Neutral),
         _ => ("command", Tone::Neutral),
     }

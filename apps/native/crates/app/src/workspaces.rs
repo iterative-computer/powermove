@@ -1,4 +1,5 @@
-//! The shell's workspace store is the kernel's: the `workspaces`,
+//! Saved panel layouts: the workspaces of code and stored settings. The
+//! shell's store of them is the kernel's: the `workspaces`,
 //! `workspace`, `defaultWorkspace` settings and the project's saved
 //! workspace (`pm_shell::workspace`). Reads come from published state and
 //! never wait; writes go to the kernel without waiting for its answer.
@@ -181,7 +182,7 @@ fn switch_studio(
 
 /// Window ▸ Panels ▸ Workspaces (S099): the workspaces, current one checked.
 /// Click activates; right-click a saved one to delete it (asked first);
-/// Save Workspace… and Edit Workspace JSON… act on the active one; Panel
+/// Save Layout… and Edit Layout JSON… act on the active one; Panel
 /// Library… opens S101 for this window.
 pub fn panel(
     v: &mut Controller,
@@ -232,7 +233,7 @@ fn render(
     let mut list = div()
         .id("workspaces-rows")
         .role(Role::List)
-        .aria_label("Workspaces")
+        .aria_label("Layouts")
         .flex()
         .flex_col()
         .flex_1()
@@ -309,10 +310,10 @@ fn render(
                 .flex_wrap()
                 .gap(px(m.gap))
                 .pt(px(m.gap))
-                .child(button("workspaces-save", "Save Workspace…", "layout:save"))
+                .child(button("workspaces-save", "Save Layout…", "layout:save"))
                 .child(button(
                     "workspaces-json",
-                    "Edit Workspace JSON…",
+                    "Edit Layout JSON…",
                     "layout:edit",
                 ))
                 .child(button(
@@ -356,7 +357,7 @@ impl Controller {
         self.workspaces_status = format!("Deleted {name}");
         cx.notify();
     }
-    /// S012: `Delete the workspace “{name}”?`, Cancel the default.
+    /// S012: `Delete the layout “{name}”?`, Cancel the default.
     pub fn confirm_workspace_delete(
         &mut self,
         id: String,
@@ -378,11 +379,11 @@ impl Controller {
     ) {
         use crate::alert::{Alert, Button};
         let alert = Alert::new(
-            format!("Delete the workspace “{name}”?"),
-            "This removes the saved workspace layout. Your project and its layers will not be deleted.",
+            format!("Delete the layout “{name}”?"),
+            "This removes the saved layout. Your project and its layers will not be deleted.",
             vec![
                 Button::new("Cancel", false).default().cancel(),
-                Button::new("Delete Workspace", true).destructive(),
+                Button::new("Delete Layout", true).destructive(),
             ],
         );
         let answer = alert.sheet(&window);
@@ -453,7 +454,7 @@ mod tests {
         for id in ["A", "B"] {
             open(&kernel, id);
         }
-        // A saved workspace both projects show (as Save Workspace… writes it).
+        // A saved workspace both projects show (as Save Layout… writes it).
         let mut mine = workspace::preset("edit").unwrap();
         mine["id"] = "mine".into();
         mine["name"] = "Mine".into();
@@ -587,7 +588,7 @@ mod tests {
         assert_eq!(
             on(&kernel),
             ["mine"],
-            "a refused workspace write switched extensions"
+            "a refused layout write switched extensions"
         );
         assert_eq!(owned(&kernel), Value::Null);
         let landed = super::switch_studio(&kernel, (vec![], studio.clone()), || true);

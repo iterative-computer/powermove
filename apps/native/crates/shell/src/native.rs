@@ -169,7 +169,7 @@ pub struct MenuState {
     pub palette_layers: crate::integration::Names,
     pub palette_effects: crate::integration::Names,
     pub open: Vec<String>,
-    /// Window ▸ Workspace: id, name, built-in (built-ins first).
+    /// Window ▸ Layout: id, name, built-in (built-ins first).
     pub workspaces: Vec<(String, String, bool)>,
     pub workspace: String,
     pub sidebar: bool,
@@ -1936,7 +1936,7 @@ fn rebuild_menu(menu: &NSMenu, kind: MenuKind) {
         }
     }
 }
-/// Window ▸ Workspace: built-ins, then saved workspaces (current one
+/// Window ▸ Layout: built-ins, then saved workspaces (current one
 /// checked), then Save / Delete / Reset.
 fn workspace_menu(state: &MenuState) -> Vec<Retained<NSMenuItem>> {
     let mtm = MainThreadMarker::new().unwrap();
@@ -1956,12 +1956,12 @@ fn workspace_menu(state: &MenuState) -> Vec<Retained<NSMenuItem>> {
         items.push(item);
     }
     items.push(NSMenuItem::separatorItem(mtm));
-    items.push(named_item(mtm, "Save Workspace…", "layout:save"));
-    items.push(named_item(mtm, "Edit Workspace JSON…", "layout:edit"));
+    items.push(named_item(mtm, "Save Layout…", "layout:save"));
+    items.push(named_item(mtm, "Edit Layout JSON…", "layout:edit"));
     let delete = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
-            &NSString::from_str("Delete Workspace"),
+            &NSString::from_str("Delete Layout"),
             None,
             &NSString::from_str(""),
         )
@@ -1973,7 +1973,7 @@ fn workspace_menu(state: &MenuState) -> Vec<Retained<NSMenuItem>> {
     delete.setSubmenu(Some(&names));
     delete.setEnabled(state.workspaces.iter().any(|w| !w.2));
     items.push(delete);
-    items.push(named_item(mtm, "Reset Workspace", "layout:reset"));
+    items.push(named_item(mtm, "Reset Layout", "layout:reset"));
     items
 }
 /// How many of [`TOOLS`] the toolbar shows; an extension picks others with
@@ -8629,7 +8629,7 @@ pub struct Host {
     /// The restored project's name as the window last showed it.
     pub restored_name: Option<String>,
     menu_state: RefCell<Option<MenuState>>,
-    /// The open Save Workspace sheet (kept alive while attached).
+    /// The open Save Layout sheet (kept alive while attached).
     sheet: RefCell<Option<Sheet>>,
     /// The open Workspace Definition sheet, kept alive while it shows.
     definition: RefCell<Option<Retained<DefinitionTarget>>>,
@@ -12124,14 +12124,14 @@ impl Host {
             .on_search()
         }));
         for (id, name, _) in &state.workspaces {
-            choices.push(Choice::new(name.clone(), format!("workspace:{id}")).within("Workspace"));
+            choices.push(Choice::new(name.clone(), format!("workspace:{id}")).within("Layout"));
         }
         for (label, command) in [
-            ("Edit Workspace JSON…", "layout:edit"),
-            ("Save Workspace…", "layout:save"),
-            ("Reset Workspace", "layout:reset"),
+            ("Edit Layout JSON…", "layout:edit"),
+            ("Save Layout…", "layout:save"),
+            ("Reset Layout", "layout:reset"),
         ] {
-            choices.push(Choice::new(label, command).within("Workspace"));
+            choices.push(Choice::new(label, command).within("Layout"));
         }
         if self.fields.borrow().model.open {
             self.fields.borrow_mut().hide();
@@ -12197,7 +12197,7 @@ impl Host {
             let _: () = msg_send![&*self._target,performSelector:sel!(showPendingMenu:),withObject:std::ptr::null::<AnyObject>(),afterDelay:0.0f64];
         }
     }
-    /// Save Workspace… : a window-modal sheet attached below the toolbar.
+    /// Save Layout… : a window-modal sheet attached below the toolbar.
     /// Return = Save (the accent default button), Esc = Cancel. Save sends
     /// `layout:save:<name>`.
     pub fn prompt_workspace_name(&self, workspace: &str) {
@@ -12235,7 +12235,7 @@ impl Host {
         sheet.window.makeFirstResponder(Some(&sheet.field));
         *self.sheet.borrow_mut() = Some(sheet);
     }
-    /// Edit Workspace JSON… (S100): the active workspace's definition in a
+    /// Edit Layout JSON… (S100): the active workspace's definition in a
     /// wide sheet. Apply closes it only when the text is a usable definition
     /// (else the reason shows above the buttons, and nothing changes), then
     /// sends `layout:define` with the text and the definition it started from.
@@ -12992,10 +12992,10 @@ fn definition_sheet(t: &Tokens, json: &str) -> Retained<DefinitionTarget> {
     unsafe { window.setReleasedWhenClosed(false) };
     appearance(&window, t);
     window.setBackgroundColor(Some(&native_color(c.panel)));
-    window.setTitle(&NSString::from_str("Workspace Definition"));
+    window.setTitle(&NSString::from_str("Layout Definition"));
     let content = window.contentView().unwrap();
     let mut y = height - pad - heading_h;
-    let title = NSTextField::labelWithString(&NSString::from_str("Workspace Definition"), mtm);
+    let title = NSTextField::labelWithString(&NSString::from_str("Layout Definition"), mtm);
     title.setFont(Some(&NSFont::systemFontOfSize_weight(
         ty.heading as f64,
         unsafe { NSFontWeightSemibold },
@@ -13038,7 +13038,7 @@ fn definition_sheet(t: &Tokens, json: &str) -> Retained<DefinitionTarget> {
     )));
     text.setTextColor(Some(&native_color(c.text)));
     text.setString(&NSString::from_str(json));
-    text.setAccessibilityLabel(Some(&NSString::from_str("Workspace definition")));
+    text.setAccessibilityLabel(Some(&NSString::from_str("Layout definition")));
     scroll.setDocumentView(Some(&text));
     content.addSubview(&scroll);
     y -= m.gap as f64 + error_h;
@@ -13105,7 +13105,7 @@ pub struct Sheet {
     save: Retained<NSButton>,
     _target: Retained<SheetTarget>,
 }
-/// The Save Workspace sheet (language §9 sheets): `heading` title, one
+/// The Save Layout sheet (language §9 sheets): `heading` title, one
 /// `reading` sentence, a labelled name field, then Cancel and the accent
 /// default button named for the action. Content sits on the panel material.
 pub fn workspace_sheet(t: &Tokens, placeholder: &str) -> Sheet {
@@ -13132,7 +13132,7 @@ pub fn workspace_sheet(t: &Tokens, placeholder: &str) -> Sheet {
     unsafe { window.setReleasedWhenClosed(false) };
     appearance(&window, t);
     window.setBackgroundColor(Some(&native_color(c.panel)));
-    window.setTitle(&NSString::from_str("Save Workspace"));
+    window.setTitle(&NSString::from_str("Save Layout"));
     let content = window.contentView().unwrap();
     // Top-down layout in AppKit's bottom-up coordinates.
     let mut y = height - pad;
@@ -13143,7 +13143,7 @@ pub fn workspace_sheet(t: &Tokens, placeholder: &str) -> Sheet {
         l
     };
     let title = label(
-        "Save Workspace",
+        "Save Layout",
         ty.heading,
         unsafe { NSFontWeightSemibold },
         c.text,
@@ -13156,7 +13156,7 @@ pub fn workspace_sheet(t: &Tokens, placeholder: &str) -> Sheet {
     content.addSubview(&title);
     y -= m.gap as f64 + reading_h;
     let reading = label(
-        "Saved workspaces are available in every project from Window ▸ Workspace.",
+        "Saved layouts are available in every project from Window ▸ Layout.",
         ty.reading,
         unsafe { NSFontWeightRegular },
         c.secondary,
@@ -13189,7 +13189,7 @@ pub fn workspace_sheet(t: &Tokens, placeholder: &str) -> Sheet {
     );
     field.setFont(Some(&NSFont::systemFontOfSize(ty.reading as f64)));
     field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
-    field.setAccessibilityLabel(Some(&NSString::from_str("Workspace Name")));
+    field.setAccessibilityLabel(Some(&NSString::from_str("Layout Name")));
     content.addSubview(&field);
     // Footer: a separator, then Cancel and Save trailing.
     let line = filled_box(mtm, NSRect::new(

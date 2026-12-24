@@ -132,7 +132,7 @@ fn wire_discovery_compact_is_at_least_10x_smaller_than_overview() {
     for ns in [
         "tools",
         "layout",
-        "workspace",
+        "layouts",
         "theme",
         "chrome",
         "keymap",

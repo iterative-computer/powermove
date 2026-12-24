@@ -401,7 +401,7 @@ impl Layout {
             {
                 next.workspace = s.trim().to_owned();
             } else {
-                return Err("Layout workspace must be a string or { id }".to_owned());
+                return Err("Layout must be a string or { id }".to_owned());
             }
         }
         if let Some(fwb) = obj
@@ -808,7 +808,7 @@ impl Layout {
         }
         anyhow::ensure!(
             ids.iter().any(|id| *id == VIEWER),
-            "Viewer must remain in workspace"
+            "Viewer must remain in layout"
         );
         Ok(())
     }
@@ -3520,14 +3520,14 @@ pub const LAYOUT_NAME_MAX: usize = 80;
 /// Trims and validates a workspace name.
 pub fn layout_name(name: &str) -> anyhow::Result<String> {
     let name = name.trim();
-    anyhow::ensure!(!name.is_empty(), "Enter a name for the workspace.");
+    anyhow::ensure!(!name.is_empty(), "Enter a name for the layout.");
     anyhow::ensure!(
         name.chars().count() <= LAYOUT_NAME_MAX,
-        "Workspace names can be up to {LAYOUT_NAME_MAX} characters."
+        "Layout names can be up to {LAYOUT_NAME_MAX} characters."
     );
     anyhow::ensure!(
         !name.chars().any(char::is_control),
-        "Workspace names can’t contain control characters."
+        "Layout names can’t contain control characters."
     );
     Ok(name.to_string())
 }
@@ -3630,7 +3630,7 @@ const BUILTINS: [(&str, &str, EmptyState); 19] = [
     ("mixer", "Mixer", ("No Audio", "No audio in this composition.", None)),
     ("captions", "Captions", ("No Captions", "Open a project to see its captions.", None)),
     ("transcript", "Transcript", ("No Transcript", "Open a project to read what its clips say.", None)),
-    ("workspaces", "Workspaces", NOTHING),
+    ("workspaces", "Layouts", NOTHING),
     ("agent", "Agent", NOTHING),
 ];
 /// The built-in panels' ids, in that order.
