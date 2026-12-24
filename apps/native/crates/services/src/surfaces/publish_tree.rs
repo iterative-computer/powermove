@@ -2,7 +2,7 @@
 //! folder, its loose objects and commit, and the secret and permission scans
 //! the shipped app ran before uploading (v1.2.0 packages/registry snapshot.ts,
 //! git/objects.ts, scan.ts and main/cloud/permission-scan.ts). Pure CPU.
-use regex::Regex;
+use regex::{Regex, bytes};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use std::{collections::BTreeMap, sync::LazyLock};
@@ -264,10 +264,8 @@ pub struct Finding {
     /// A `// powermove-secret-ok: <reason>` beside it.
     pub waived: Option<String>,
 }
-static TEXT_FILE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:\.(?:ts|tsx|js|mjs|svelte|json|md|txt|css|html|frag|vert|glsl|wgsl|yml|yaml|toml)|(?:^|/)\.env[^/]*)$").unwrap()
-});
-static HARD: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+/// What is a key by its shape alone, in whatever holds it.
+static HARD: LazyLock<Vec<(&'static str, bytes::Regex)>> = LazyLock::new(|| {
     [
         ("anthropic_key", r"\bsk-ant-[A-Za-z0-9_-]{16,}\b"),
         ("stripe_key", r"\b(?:sk_live_|rk_live_)[A-Za-z0-9]{16,}\b"),
@@ -289,22 +287,53 @@ static HARD: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
             "pem_private_key",
             r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
         ),
+        ("npm_token", r"\bnpm_[A-Za-z0-9]{36}\b"),
+        ("huggingface_token", r"\bhf_[A-Za-z0-9]{30,}\b"),
     ]
     .into_iter()
-    .map(|(kind, pattern)| (kind, Regex::new(pattern).unwrap()))
+    .map(|(kind, pattern)| (kind, bytes::Regex::new(&format!("(?-u){pattern}")).unwrap()))
     .collect()
 });
-fn hard(line: &str) -> Vec<&'static str> {
+/// The kinds of key `text` holds, by their shape.
+pub fn keys_in(text: impl AsRef<[u8]>) -> Vec<&'static str> {
     HARD.iter()
         .filter(|(kind, pattern)| {
-            pattern.find_iter(line).any(|m| {
-                let text = m.as_str();
+            pattern.find_iter(text.as_ref()).any(|m| {
+                let text = m.as_bytes();
                 *kind != "openai_key"
-                    || !(text.starts_with("sk-ant-") || text.starts_with("sk-live_"))
+                    || !(text.starts_with(b"sk-ant-") || text.starts_with(b"sk-live_"))
             })
         })
         .map(|(kind, _)| *kind)
         .collect()
+}
+/// [`keys_in`] a file of any kind and size, also where it has two bytes a
+/// letter.
+pub fn keys_in_file(mut file: impl std::io::Read) -> std::io::Result<Vec<&'static str>> {
+    /// Read again with the next part, for a key across the two.
+    const OVERLAP: usize = 4 << 10;
+    let mut part = vec![0; 1 << 20];
+    let (mut has, mut found) = (0, vec![]);
+    loop {
+        let read = file.read(&mut part[has..])?;
+        has += read;
+        if read != 0 && has < part.len() {
+            continue;
+        }
+        let text = &part[..has];
+        found.extend(keys_in(text));
+        if text.contains(&0) {
+            let packed: Vec<u8> = text.iter().copied().filter(|byte| *byte != 0).collect();
+            found.extend(keys_in(packed));
+        }
+        if read == 0 {
+            found.sort_unstable();
+            found.dedup();
+            return Ok(found);
+        }
+        part.copy_within(has - OVERLAP.., 0);
+        has = OVERLAP;
+    }
 }
 fn entropy(s: &str) -> f64 {
     let mut counts = BTreeMap::new();
@@ -317,78 +346,81 @@ fn entropy(s: &str) -> f64 {
         bits - p * p.log2()
     })
 }
-fn waiver(lines: &[&str], index: usize) -> Option<String> {
+fn waiver(lines: &[&str], index: usize, comment: &str) -> Option<String> {
     static WAIVER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"powermove-secret-ok:\s*(.{3,200})").unwrap());
     [Some(lines[index]), index.checked_sub(1).map(|i| lines[i])]
         .into_iter()
         .flatten()
         .find_map(|line| {
-            let comment = line.find("//")?;
+            let comment = line.find(comment)?;
             let reason = WAIVER.captures(&line[comment..])?.get(1)?.as_str().trim();
             (reason.chars().count() >= 3).then(|| reason.to_owned())
         })
 }
-/// Secrets in text files (v1 `scanText`): hard findings block; long random
-/// quoted values need a reason unless a waiver comment gives one.
-pub fn scan_secrets(path: &str, text: &str) -> Vec<Finding> {
+/// Whether `value` reads as a credential: long, random, and one word.
+fn random(value: &str) -> bool {
+    value.chars().count() >= 32
+        && value.chars().any(|c| c.is_ascii_alphabetic())
+        && value.chars().any(|c| c.is_ascii_digit())
+        && !(value.starts_with('#') && value[1..].chars().all(|c| c.is_ascii_hexdigit()))
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control() || "/\\;:(),{}<>\u{fffd}".contains(c))
+        && keys_in(value).is_empty()
+        && entropy(value) > 4.5
+}
+/// Secrets in a file that leaves this Mac, whatever it is called. One that
+/// has a line 0 is in the file's name, or in a file that has no lines.
+/// What isn't plainly a key, a long random value, needs a reason in a
+/// comment beside it.
+pub fn scan_file(path: &str, data: &[u8]) -> Vec<Finding> {
     static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#""([^"'`\r\n]*?)"|'([^"'`\r\n]*?)'|`([^"'`\r\n]*?)`"#).unwrap()
     });
-    if !TEXT_FILE.is_match(path)
-        || text
-            .get(..8192.min(text.len()))
-            .is_some_and(|h| h.contains('\0'))
-    {
-        return Vec::new();
+    // `.npmrc`, `.env` and the like quote nothing.
+    static SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|/)(?:\.env[^/]*|\.npmrc|\.netrc|[^/]+\.(?:env|ini|conf|cfg|properties|sh))$")
+            .unwrap()
+    });
+    static SETTING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:export\s+)?([\w./:@-]+)\s*[=:]\s*([^\s$<{]\S{11,})\s*$").unwrap()
+    });
+    static NAMED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)token|secret|passw|api_?key|private_?key").unwrap());
+    let found = |line, kind, waived| Finding { path: path.into(), line, kind, waived };
+    let mut out: Vec<_> = keys_in(path).into_iter().map(|kind| found(0, kind, None)).collect();
+    if data[..data.len().min(8192)].contains(&0) {
+        let keys = keys_in_file(data).unwrap_or_default();
+        out.extend(keys.into_iter().map(|kind| found(0, kind, None)));
+        return out;
     }
+    let text = String::from_utf8_lossy(data);
+    let settings = SETTINGS.is_match(path);
     let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-    let mut out = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let number = i as u32 + 1;
-        for kind in hard(line) {
-            out.push(Finding {
-                path: path.into(),
-                line: number,
-                kind,
-                waived: None,
-            });
+        out.extend(keys_in(line).into_iter().map(|kind| found(number, kind, None)));
+        let quoted = QUOTED.captures_iter(line).filter_map(|c| (1..=3).find_map(|g| c.get(g)));
+        let mut values = vec!["high_entropy"; quoted.filter(|value| random(value.as_str())).count()];
+        if values.is_empty()
+            && settings
+            && let Some(setting) = SETTING.captures(line)
+            && (random(&setting[2]) || NAMED.is_match(&setting[1]) && setting[2].contains(|c: char| c.is_ascii_digit()))
+            && keys_in(&setting[2]).is_empty()
+        {
+            values.push("setting");
         }
-        for captures in QUOTED.captures_iter(line) {
-            let value = (1..=3)
-                .find_map(|g| captures.get(g))
-                .map_or("", |m| m.as_str());
-            if value.chars().count() < 32
-                || value.chars().any(char::is_whitespace)
-                || !value.chars().any(|c| c.is_ascii_alphabetic())
-                || !value.chars().any(|c| c.is_ascii_digit())
-            {
-                continue;
-            }
-            let lower = value.to_ascii_lowercase();
-            if lower.starts_with("http://")
-                || lower.starts_with("https://")
-                || lower.starts_with("data:image/")
-                || value.starts_with("./")
-                || value.starts_with("../")
-                || value.contains('/')
-                || value.contains('\\')
-                || (value.starts_with('#') && value[1..].chars().all(|c| c.is_ascii_hexdigit()))
-                || value.chars().any(|c| ";:(),{}<>".contains(c))
-                || !hard(value).is_empty()
-                || entropy(value) <= 4.5
-            {
-                continue;
-            }
-            out.push(Finding {
-                path: path.into(),
-                line: number,
-                kind: "high_entropy",
-                waived: waiver(&lines, i),
-            });
-        }
+        let comment = if settings { "#" } else { "//" };
+        out.extend(values.into_iter().map(|kind| found(number, kind, waiver(&lines, i, comment))));
     }
     out
+}
+/// Whether the Store looks for long random values in a file of this name. It
+/// takes no reason for one it didn't find itself.
+pub fn store_reads(path: &str) -> bool {
+    static READS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\.(?:ts|tsx|js|mjs|svelte|json|md|txt|css|html|frag|vert|glsl|wgsl|yml|yaml|toml)|(?:^|/)\.env[^/]*)$").unwrap()
+    });
+    READS.is_match(path)
 }
 pub use super::publish_scan::{dynamic_imports, permission_findings};
 
@@ -466,17 +498,16 @@ mod tests {
     #[test]
     fn scans_find_secrets_and_waivers() {
         let key = format!("const k = \"sk-ant-{}\";", "a".repeat(20));
-        assert_eq!(scan_secrets("index.ts", &key)[0].kind, "anthropic_key");
-        assert!(scan_secrets("image.png", &key).is_empty());
+        assert_eq!(scan_file("index.ts", key.as_bytes())[0].kind, "anthropic_key");
         let random = "const t = \"Zq8Xw2Lp9Rt4Vn7Ks1Mb6Jh3Gf5Dc0Ae2Bq9Wy\";";
-        let found = scan_secrets("index.ts", random);
+        let found = scan_file("index.ts", random.as_bytes());
         assert_eq!(
             (found[0].kind, found[0].waived.is_none()),
             ("high_entropy", true)
         );
         let waived = format!("{random} // powermove-secret-ok: test fixture id");
         assert_eq!(
-            scan_secrets("index.ts", &waived)[0].waived.as_deref(),
+            scan_file("index.ts", waived.as_bytes())[0].waived.as_deref(),
             Some("test fixture id")
         );
     }

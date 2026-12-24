@@ -299,14 +299,21 @@ fn check(inputs: &[Input], manifest: &Value) -> Checks {
         .iter()
         .filter_map(|i| Some((i.path.clone(), String::from_utf8(i.bytes.clone()).ok()?)))
         .collect();
-    let secrets: Vec<_> = texts
+    let secrets: Vec<_> = inputs
         .iter()
-        .flat_map(|(path, text)| publish_tree::scan_secrets(path, text))
+        .flat_map(|input| publish_tree::scan_file(&input.path, &input.bytes))
         .collect();
+    // The Store takes a reason only for what it finds too; any other needs
+    // its reason in the file.
+    let waivable = |f: &&publish_tree::Finding| {
+        f.kind == "high_entropy"
+            && publish_tree::store_reads(&f.path)
+            && texts.iter().any(|(path, _)| *path == f.path)
+    };
     Checks {
         blocked: secrets
             .iter()
-            .filter(|f| f.waived.is_none() && f.kind != "high_entropy")
+            .filter(|f| f.waived.is_none() && !waivable(f))
             .map(|f| json!({"path":f.path,"line":f.line,"kind":f.kind}))
             .collect(),
         permissions: publish_tree::permission_findings(&texts, manifest)
@@ -319,7 +326,7 @@ fn check(inputs: &[Input], manifest: &Value) -> Checks {
             .collect(),
         waivable: secrets
             .iter()
-            .filter(|f| f.kind == "high_entropy")
+            .filter(waivable)
             .map(|f| Finding { path: f.path.clone(), line: f.line })
             .collect(),
         reasons: secrets

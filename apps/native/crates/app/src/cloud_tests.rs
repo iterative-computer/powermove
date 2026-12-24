@@ -943,6 +943,19 @@ fn publish_refuses_secrets_undeclared_permissions_and_a_signed_out_mac() {
         "const id = \"Zq8Xw2Lp9Rt4Vn7Ks1Mb6Jh3Gf5Dc0Ae2Bq9Wy\"; // powermove-secret-ok: public sample id\n",
     )
     .unwrap();
+    // The Store finds nothing in this file, so a reason sent with it would be
+    // refused: it has to be in the file.
+    let random = "\"Zq8Xw2Lp9Rt4Vn7Ks1Mb6Jh3Gf5Dc0Ae2Bq9Wy\"";
+    std::fs::write(folder.join("src/more.jsx"), random).unwrap();
+    let mut prepare = || {
+        crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(())).unwrap().plan
+    };
+    let plan = prepare();
+    assert!(plan.waivable_findings.iter().all(|f| f.path == "src/key.ts"));
+    assert_eq!(plan.blocked_findings.len(), 1);
+    let noted = format!("{random} // powermove-secret-ok: public sample id\n");
+    std::fs::write(folder.join("src/more.jsx"), noted).unwrap();
+    assert!(prepare().blocked_findings.is_empty());
     assert!(publish(&mut s, &profile, "0.9.0").is_ok());
     // Never signed out.
     assert!(matches!(

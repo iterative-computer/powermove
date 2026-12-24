@@ -41,6 +41,11 @@ pub trait ExtensionHost: Send + Sync {
     fn project_roots(&self, _project: &str) -> Vec<PathBuf> {
         vec![]
     }
+    /// Whether `project` loads `id` with nothing of this Mac's in its reach,
+    /// until someone here says yes to it.
+    fn confined(&self, _project: &str, _id: &str) -> bool {
+        false
+    }
     /// App-owned change history; agent processes never get this path.
     fn history(&self) -> PathBuf;
     /// The shipped built-in extension sources, read-only.
@@ -427,6 +432,25 @@ impl Roots {
         let holds = |root: &&PathBuf| root.join(id).is_dir();
         self.project.iter().rev().find(holds).cloned()
     }
+    /// Adds to `change`, of extension `id`, where its files are if that isn't
+    /// the Library, and that it was confined there if it was.
+    fn note_place(
+        &self,
+        change: &mut Value,
+        host: &dyn ExtensionHost,
+        project: &str,
+        id: &str,
+    ) -> Result<()> {
+        if let Some(root) = self.outside(id) {
+            let profile = self.live.parent().unwrap_or(&self.live);
+            let place = root.strip_prefix(profile).unwrap_or(&root);
+            change["place"] = json!(place.to_str().ok_or_else(|| invalid("Invalid folder name."))?);
+        }
+        if host.confined(project, id) {
+            change["confined"] = json!(true);
+        }
+        Ok(())
+    }
 }
 /// A same-named staged package takes precedence only when it is a draft.
 pub fn is_draft(stage: &Stage, id: &str) -> bool {
@@ -764,10 +788,15 @@ fn promote(
             None => after.remove(id),
         };
     }
-    let changes: Vec<Value> = declared
+    let changes = declared
         .iter()
-        .map(|c| json!({"id":c["id"],"action":c["action"],"summary":c["summary"]}))
-        .collect();
+        .map(|c| {
+            let mut change = json!({"id":c["id"],"action":c["action"],"summary":c["summary"]});
+            let id = c["id"].as_str().unwrap_or_default();
+            roots.note_place(&mut change, host, &stage.project, id)?;
+            Ok(change)
+        })
+        .collect::<Result<Vec<Value>>>()?;
     let record = record_json(
         &stage.run,
         &stage.project,
@@ -1085,6 +1114,20 @@ pub fn restore(
                 .as_str()
                 .filter(|id| extension_id(id))
                 .ok_or_else(|| invalid("Invalid extension id."))?;
+            // The same files elsewhere aren't what the agent changed, and
+            // those before them may be what somebody hadn't said yes to.
+            let mut now = json!({});
+            roots.note_place(&mut now, host, project, id)?;
+            if now.get("place") != change.get("place") {
+                return Err(invalid(format!(
+                    "{id} is kept in another place than when this was changed, so its earlier files can’t be put back. Nothing was undone."
+                )));
+            }
+            if now.get("confined") != change.get("confined") {
+                return Err(invalid(format!(
+                    "What {id} may do on this Mac was decided since this was changed, so its earlier files can’t be put back. Nothing was undone."
+                )));
+            }
             let files = before.join(id);
             Ok(Replaced {
                 id: id.to_owned(),

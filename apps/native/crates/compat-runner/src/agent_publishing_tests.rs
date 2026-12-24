@@ -37,6 +37,9 @@ impl ExtensionHost for Host {
     fn project_roots(&self, project: &str) -> Vec<PathBuf> {
         pm_ext_history::registry::project_roots(&self.profile, project)
     }
+    fn confined(&self, project: &str, id: &str) -> bool {
+        pm_ext_history::registry::confined(&self.profile, project, id)
+    }
     fn history(&self) -> PathBuf {
         self.history.clone()
     }
@@ -799,4 +802,48 @@ fn an_agent_in_a_shared_project_edits_the_copy_it_loads() {
     extension(&new.staging, "sparkle", "new");
     publish(&f.host, &new, &[change("sparkle", "created")], "Claude").unwrap();
     assert!(f.live().join("sparkle").is_dir());
+}
+
+/// The same files elsewhere, or trusted by now, are not what the agent
+/// changed: what was there before it is not put there.
+#[test]
+fn an_undo_goes_only_where_the_agent_changed_something() {
+    use pm_ext_history::registry::{Registry, tree_of};
+    const STUDIO: &str = "ext_00000000-0000-4000-8000-000000000001";
+    for accepted in [false, true] {
+        let f = Fixture::new();
+        extension(&f.live(), "glow", "mine");
+        let profile = f.dir.path();
+        let change_registry = |change: &dyn Fn(&mut Registry)| {
+            let held = f.host.hold().unwrap();
+            Registry::change(profile, &held, |r| {
+                change(r);
+                Ok(())
+            })
+            .unwrap();
+        };
+        // A guest's change nobody here has said yes to.
+        change_registry(&|r| {
+            r.put_copy("project-a", STUDIO, "glow", None).unwrap();
+        });
+        let copy = profile.join("project-extensions/project-a").join(STUDIO);
+        extension(&copy, "glow", "a guest's");
+        let read = |folder: &Path| fs::read_to_string(folder.join("glow/index.tsx")).unwrap();
+        let stage = f.stage("run-1");
+        fs::write(stage.staging.join("glow/index.tsx"), "by the agent").unwrap();
+        publish(&f.host, &stage, &[change("glow", "updated")], "Claude").unwrap();
+
+        let (from, why) = if accepted {
+            let tree = tree_of(&pm_ext_history::read_folder(&copy.join("glow")).unwrap()).unwrap();
+            change_registry(&|r| assert!(r.trust_copy("project-a", STUDIO, tree).unwrap()));
+            (copy, "What glow may do")
+        } else {
+            change_registry(&|r| r.end_copy("project-a", STUDIO));
+            extension(&f.live(), "glow", "by the agent");
+            (f.live(), "glow is kept in another place")
+        };
+        let refused = restore(&f.host, "project-a", "run-1", None).unwrap_err();
+        assert!(refused.message.contains(why), "{}", refused.message);
+        assert_eq!(read(&from), "by the agent");
+    }
 }

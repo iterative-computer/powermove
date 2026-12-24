@@ -2,8 +2,8 @@
 //! Free, the plan the account is on, as a quiet Settings card; each plan the
 //! backend offers as the highlighted card, dark in both appearances with the
 //! site's warm light rising from its foot. Each card, top down, on one
-//! padding: the name; the price large with a quiet period; one line saying
-//! who it is for; its action (a real push button, "Get Aerolite", which
+//! padding: the name; the price large with a quiet period (below it, on every
+//! card, when three make them narrow); one line saying who it is for; its action (a real push button, "Get Aerolite", which
 //! starts Checkout for that plan; Free says "Current plan"); a hairline;
 //! the features, each a check mark, a line and a quieter detail. Every size
 //! and colour is a token.
@@ -180,6 +180,17 @@ fn top_trim(ty: &Type) -> f64 {
     ty.name.ascender() - ty.name.capHeight()
 }
 
+/// `text`'s width on one line.
+fn wide(text: &str, font: &NSFont) -> f64 {
+    let attrs = attributes(font, &NSColor::labelColor());
+    unsafe { NSString::from_str(text).sizeWithAttributes(Some(&attrs)) }.width.ceil()
+}
+/// Whether the cards are too narrow for a period beside its price: then every card has it below.
+fn stacked(ty: &Type, plans: &[Plan], width: f64) -> bool {
+    let gap = space().xs as f64;
+    plans.iter().any(|p| wide(&p.price, &ty.price) + gap + wide(&p.period, &ty.period) > width)
+}
+
 /// Where each part of a card stands, from its top (padding included), for a
 /// text column `width` wide.
 struct Layout {
@@ -190,7 +201,7 @@ struct Layout {
     features: Vec<(f64, f64)>,
     height: f64,
 }
-fn layout(ty: &Type, plan: &Plan, width: f64) -> Layout {
+fn layout(ty: &Type, plan: &Plan, width: f64, stacked: bool) -> Layout {
     let (p, sm, md, lg) = (
         padding(),
         space().sm as f64,
@@ -199,7 +210,7 @@ fn layout(ty: &Type, plan: &Plan, width: f64) -> Layout {
     );
     let mut y = p - top_trim(ty) + line_height(&ty.name) + sm;
     let price = y;
-    y += line_height(&ty.price) + space().xs as f64;
+    y += line_height(&ty.price) + if stacked { line_height(&ty.period) } else { 0. } + space().xs as f64;
     let note = y;
     y += wrapped(&plan.note, &ty.note, width).max(line_height(&ty.note)) + lg;
     let action = y;
@@ -208,8 +219,8 @@ fn layout(ty: &Type, plan: &Plan, width: f64) -> Layout {
     y += lg;
     let text = width - line_height(&ty.feature) - sm;
     let mut features = vec![];
-    for (_, detail) in &plan.features {
-        let below = y + line_height(&ty.feature) + space().hair as f64 / 2.;
+    for (title, detail) in &plan.features {
+        let below = y + wrapped(title, &ty.feature, text).max(line_height(&ty.feature)) + space().hair as f64 / 2.;
         features.push((y, below));
         y = below + wrapped(detail, &ty.detail, text) + md;
     }
@@ -257,24 +268,50 @@ define_class!(
                 return;
             }
             let ty = Type::new();
+            let stacked = stacked(&ty, &self.ivars().all_plans, width);
             let needed = self
                 .ivars()
                 .all_plans
                 .iter()
-                .map(|plan| layout(&ty, plan, width).height)
+                .map(|plan| layout(&ty, plan, width, stacked).height)
                 .fold(0., f64::max);
             if let Some(constraint) = self.ivars().height.get()
                 && (constraint.constant() - needed).abs() > 0.5
             {
                 constraint.setConstant(needed);
             }
-            let y = layout(&ty, &self.ivars().plan, width).action;
+            let y = layout(&ty, &self.ivars().plan, width, stacked).action;
             for view in self.subviews().iter() {
                 view.setFrame(NSRect::new(
                     NSPoint::new(p, y),
                     NSSize::new(width, action_height()),
                 ));
             }
+        }
+        /// The button's bezel is tinted only in the active window: its label
+        /// is dark on the tint, light on the plain glass.
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn moved(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
+            let centre = objc2_foundation::NSNotificationCenter::defaultCenter();
+            unsafe { centre.removeObserver(self) };
+            let Some(window) = self.window() else {
+                return;
+            };
+            let names = unsafe {
+                use objc2_app_kit::*;
+                [NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+                 NSWindowDidBecomeMainNotification, NSWindowDidResignMainNotification]
+            };
+            for name in names {
+                // SAFETY: the method below takes the notification; the observer is dropped with the view.
+                unsafe { centre.addObserver_selector_name_object(self, objc2::sel!(windowChanged:), Some(name), Some(&window)) };
+            }
+            self.label_buttons();
+        }
+        #[unsafe(method(windowChanged:))]
+        fn window_changed(&self, _: &objc2_foundation::NSNotification) {
+            self.label_buttons();
         }
         #[unsafe(method(drawRect:))]
         fn draw(&self, _: NSRect) {
@@ -289,10 +326,29 @@ define_class!(
             );
             let pixel = 1. / self.window().map_or(2., |w| w.backingScaleFactor());
             let state = self.ivars();
-            draw_card(&state.plan, card, state.radius, dark, pixel);
+            draw_card(&state.plan, &state.all_plans, card, state.radius, dark, pixel);
         }
     }
 );
+
+impl Card {
+    fn label_buttons(&self) {
+        let active = self.window().is_some_and(|w| w.isKeyWindow() || w.isMainWindow());
+        let ink = match active {
+            true => native_color_alpha(pm_shell::brand::AEROLITE_NIGHT, 1.),
+            false => native_color_alpha(0xffffff, 1.),
+        };
+        for view in self.subviews().iter() {
+            if let Some(button) = view.downcast_ref::<NSButton>() {
+                button.setAttributedTitle(&button_label(&button.title(), &ink));
+            }
+        }
+    }
+}
+fn button_label(title: &NSString, ink: &NSColor) -> Retained<NSAttributedString> {
+    let attrs = attributes(&font(text_size().base, st().heading_weight), ink);
+    unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), title, Some(&attrs)) }
+}
 
 fn gradient() -> objc2::rc::Allocated<NSGradient> {
     <NSGradient as objc2::AnyThread>::alloc()
@@ -334,7 +390,7 @@ fn check(at: NSPoint, side: f64, ink: &NSColor) {
     path.stroke();
 }
 
-fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
+fn draw_card(plan: &Plan, all: &[Plan], card: NSRect, r: f64, dark: bool, pixel: f64) {
     let ty = Type::new();
     let here = Colors::of(if dark { Scheme::Dark } else { Scheme::Light });
     let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(card, r, r);
@@ -413,9 +469,12 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
     };
     let p = padding();
     let (x, width) = (card.origin.x + p, card.size.width - 2. * p);
-    let at = layout(&ty, plan, width);
+    let stacked = stacked(&ty, all, width);
+    let at = layout(&ty, plan, width, stacked);
     let top = card.origin.y;
-    if white
+    // Aerolite wears its wordmark; every other plan its name.
+    if plan.name == "Aerolite"
+        && white
         && let Some((wm, wm_w)) = pm_shell::brand::aerolite_wordmark_ns(20.)
     {
         let fit_w = wm_w.min(width);
@@ -442,12 +501,16 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
     );
     let gap = space().xs as f64;
     let baseline = ty.price.ascender() - ty.period.ascender();
+    let (from, down) = match stacked {
+        true => (0., line_height(&ty.price)),
+        false => (price_width + gap, baseline),
+    };
     line(
         &plan.period,
         &ty.period,
         &quiet,
-        NSPoint::new(x + price_width + gap, top + at.price + baseline),
-        width - price_width - gap,
+        NSPoint::new(x + from, top + at.price + down),
+        width - from,
     );
     lines(
         &plan.note,
@@ -481,12 +544,13 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
     };
     for ((title, detail), (y, below)) in plan.features.iter().zip(&at.features) {
         check(NSPoint::new(x, top + y), side, &mark);
-        line(
+        lines(
             title,
             &ty.feature,
             &label,
             NSPoint::new(text_x, top + y),
             text,
+            wrapped(title, &ty.feature, text).max(line_height(&ty.feature)),
         );
         let h = wrapped(detail, &ty.detail, text);
         lines(
@@ -558,7 +622,7 @@ impl Plans {
         let width = card_width() - 2. * padding();
         let height = plans
             .iter()
-            .map(|p| layout(&ty, p, width).height)
+            .map(|p| layout(&ty, p, width, stacked(&ty, &plans, width)).height)
             .fold(0., f64::max);
         let mut buttons = vec![];
         for (index, plan) in plans.into_iter().enumerate() {
@@ -599,18 +663,6 @@ impl Plans {
                 button.setBezelStyle(NSBezelStyle::Push);
                 button.setControlSize(NSControlSize::Regular);
                 button.setBezelColor(Some(&native_color_alpha(pm_shell::brand::AEROLITE_SKY, 1.)));
-                let btn_attrs = attributes(
-                    &font(text_size().base, st().heading_weight),
-                    &native_color_alpha(pm_shell::brand::AEROLITE_NIGHT, 1.),
-                );
-                let attr_title = unsafe {
-                    NSAttributedString::initWithString_attributes(
-                        NSAttributedString::alloc(),
-                        &NSString::from_str(&title),
-                        Some(&btn_attrs),
-                    )
-                };
-                button.setAttributedTitle(&attr_title);
                 button.setTag(index as isize);
                 // The night card's appearance: untinted (its window not
                 // key) it is dark glass with light text, never lost.
