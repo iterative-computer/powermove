@@ -10283,7 +10283,8 @@
       },
     };
     // Its earlier name, in scripts written before saved layouts were called that.
-    pm.workspace = pm.layouts;
+    // It works but isn't listed, so whoever looks through `pm` finds one name.
+    Object.defineProperty(pm, "workspace", { value: pm.layouts });
     // Blurred fills follow their pieces after any timeline or cut edit,
     // and before an export renders them (w263: a cut split a fitted piece
     // and its fill kept the old range; restore and adjust were refused).

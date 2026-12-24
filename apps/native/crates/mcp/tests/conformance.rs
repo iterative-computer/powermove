@@ -1456,10 +1456,10 @@ fn served_catalog_output_is_pinned_for_every_client_kind() {
             hash(serde_json::to_vec(&bundle).unwrap()),
         ],
         [
-            "dc4d465f519ffa9f4b754ad43e52d1af8d8b5d30d3b8990ffb9c8137756f7fd3",
-            "725b1d7263468db9eb8e18a983c2f6ab5f08f99d2e6273a43a325c8b73b509b2",
+            "ede352197980641fb988988222a011d9de58026093fca5390caa7f8f39496b0f",
+            "5f1306a163a416d65ffc5f0011d114c93fcf107ed35424e5dbd615ce3ba72e26",
             "35741a4e2a4d3a21cf76487814b7aa20837c71da78a834be63861c6bb5cc1e28",
-            "f7635dfbab29463797a681bd2b8e726e5734e6c1fc36449743d976e78e078a64",
+            "0a92767af58fdc29ba62b4dd94dfb401a1bea9d9bddcd888a2df0c3ccf4b3cb8",
         ]
     );
 }
