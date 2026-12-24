@@ -111,6 +111,8 @@ struct Pack {
     flip_y: u32,
     film_mode: u32,
     backdrop: [f32; 4],
+    glow_rays: f32,
+    pad: [f32; 3],
 }
 
 #[repr(C)]
@@ -769,6 +771,7 @@ pub(super) struct ZeroCopyOidn {
     bound_quality: i32,
     bound_clean_aux: Option<bool>,
     horizontal: wgpu::ComputePipeline,
+    steady_glow: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
     prepare: wgpu::ComputePipeline,
     smooth_dof_aux_h: wgpu::ComputePipeline,
@@ -911,6 +914,14 @@ impl ZeroCopyOidn {
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: Some("receiver_horizontal"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let steady_glow = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("steady glow"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("steady_glow"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -1128,6 +1139,7 @@ impl ZeroCopyOidn {
             bound_quality: -1,
             bound_clean_aux: None,
             horizontal,
+            steady_glow,
             pack,
             prepare,
             smooth_dof_aux_h,
@@ -1489,6 +1501,15 @@ impl ZeroCopyOidn {
         }
         self.frame_images = std::array::from_fn(|_| None);
         self.pack_groups = std::array::from_fn(|_| None);
+    }
+
+    /// Even out the light seen directly along the edges of what glows, into the
+    /// spent albedo guide. The pack parameters must be written.
+    fn even_glow(&self, enc: &mut wgpu::CommandEncoder, slot: usize, w: u32, h: u32) {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&self.steady_glow);
+        pass.set_bind_group(0, self.pack_groups[slot].as_ref().unwrap(), &[]);
+        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
     }
 
     fn ensure_pack_slot(
@@ -2805,6 +2826,9 @@ impl Renderer {
         if !use_adaptive && !self.film_holds_backdrop() && backdrop[3] > 0.5 {
             backdrop[3] = 2.0;
         }
+        // Where the guide pass draws the light seen directly it has rays of its
+        // own, and stills have many more. This path spends about 16 a pixel.
+        let glow_rays = if use_adaptive || use_guides { 0.0 } else { 16.0 * sample_scale.max(1) as f32 };
         let pack_params = Pack {
             dims: [w, h, contact_radius, shadow_radius],
             film_weight: if use_adaptive || use_guides { 0.0 } else { self.pixel_filter.neighbour_weight() },
@@ -2818,6 +2842,8 @@ impl Renderer {
                 u32::from(directional_film)
             },
             backdrop,
+            glow_rays,
+            pad: [0.0; 3],
         };
         let slot = {
             let zc_mut = self.oidn_zc.as_mut().unwrap();
@@ -2844,6 +2870,9 @@ impl Renderer {
             pass.set_pipeline(&zc.horizontal);
             pass.set_bind_group(0, pack_group, &[]);
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        if glow_rays > 0.0 {
+            zc.even_glow(&mut enc, slot, w, h);
         }
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -3216,6 +3245,170 @@ fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
             assert!((cover - 0.4).abs() < 0.06, "grain left at ({x},{y}): {cover}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_edge_of_a_glow_is_even_and_lettering_in_it_stays_sharp() {
+    let (w, h) = (160u32, 96u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    // How many of 16 rays meet something that covers this share of a pixel.
+    let mut seed = 1u32;
+    let mut met = |share: f32| {
+        let rays = (0..16).filter(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0 < share
+        });
+        rays.count() as f32 / 16.0
+    };
+    // A glowing sheet from row 40 down, whose edge covers 15% of row 39, and
+    // black strokes on it from row 60: one and two pixels wide, and dots.
+    // From row 80 it shows a grainy picture, which is one surface.
+    let picture = 80;
+    let mut light = vec![0.0f32; (w * h) as usize * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let stroke = y >= 60 && match x / 40 {
+                0 => false,
+                1 => x % 5 == 0,
+                2 => y % 6 < 2,
+                _ => x % 4 == 0 && y % 4 == 0,
+            };
+            let lit = match y {
+                39 => met(0.15),
+                _ if y >= picture => met(0.5),
+                _ => f32::from(y >= 40 && !stroke),
+            };
+            light[at(x, y)..at(x, y) + 4].copy_from_slice(&[0.7 * lit, 0.7 * lit, 0.7 * lit, 1.0]);
+        }
+    }
+    r.queue.write_buffer(&r.ebuf, 0, bytemuck::cast_slice(&light));
+    // The tracer marks where surfaces share a pixel in the distance's last bit.
+    let distance = |y: u32| f32::from_bits(7.0f32.to_bits() | u32::from(y + 10 < picture));
+    let depth: Vec<f32> = (0..w * h).flat_map(|i| [distance(i / w); 4]).collect();
+    r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&depth));
+    let params = Pack {
+        dims: [w, h, 0, 0],
+        film_weight: 0.0,
+        texture_only: 0,
+        flip_y: 0,
+        film_mode: 0,
+        backdrop: [0.0; 4],
+        glow_rays: 16.0,
+        pad: [0.0; 3],
+    };
+    r.oidn_zc.as_mut().unwrap().ensure_pack_slot(&r.device, 0, 1, 1, &r.ebuf, &r.packed, &r.bgsum);
+    let zc = r.oidn_zc.as_ref().unwrap();
+    r.queue.write_buffer(&zc.pack_params, 0, bytemuck::bytes_of(&params));
+    let mut enc = r.device.create_command_encoder(&Default::default());
+    zc.even_glow(&mut enc, 0, w, h);
+    r.queue.submit([enc.finish()]);
+    let out = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+    let spread = |row: &[f32]| {
+        let edge = (8..w - 8).map(|x| row[at(x, 39)]);
+        let mean = edge.clone().sum::<f32>() / edge.len() as f32;
+        (edge.map(|v| (v - mean).powi(2)).sum::<f32>() / (w - 16) as f32).sqrt()
+    };
+    let (before, after) = (spread(&light), spread(&out));
+    assert!(after < 0.4 * before, "the edge is still dotted: {before} became {after}");
+    for y in 0..h {
+        for x in 0..w {
+            assert_eq!(out[at(x, y) + 3], distance(y), "the first-hit distance changed at ({x},{y})");
+            let (was, now) = (light[at(x, y)], out[at(x, y)]);
+            assert!(y < picture || now == was, "the picture changed at ({x},{y})");
+            assert!(y == 39 || (now - was).abs() < 0.02, "({x},{y}) went from {was} to {now}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_slightly_blurred_glowing_edge_is_even_in_video() {
+    use crate::{
+        environment::World,
+        math::{Vec3, v3},
+        mesh::Mesh,
+        oidn::Quality,
+        scene::{Camera, Material, Object, Scene},
+    };
+    let (w, h) = (128u32, 128u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    // A glowing sheet whose straight edge covers a fifth of one column, a
+    // little behind the focus.
+    let mut camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 50., 1.);
+    camera.focus = Some(v3(0., 0., -5.));
+    let edge = 0.2 * 10. * (0.5 * camera.fov.to_radians()).tan() / h as f32;
+    let sheet = |right: f32, z: f32| Mesh {
+        positions: vec![v3(-10., -10., z), v3(right, -10., z), v3(right, 10., z), v3(-10., 10., z)],
+        normals: vec![v3(0., 0., 1.); 4],
+        uvs: vec![[0., 0.]; 4],
+        indices: vec![[0, 1, 2], [0, 2, 3]],
+        ..Default::default()
+    };
+    let scene = Scene {
+        meters_per_unit: 1.,
+        world: World::default(),
+        // Glass, here behind the camera, keeps the light seen directly out of
+        // the guide pass, which has rays of its own to spend on it.
+        objects: vec![
+            Object { mesh: sheet(edge, 0.), material: 0 },
+            Object { mesh: sheet(10., 20.), material: 1 },
+        ],
+        materials: vec![
+            Material {
+                emission: Vec3::splat(0.7),
+                specular: 0.,
+                ..Material::dielectric(Vec3::ZERO, 0.7)
+            },
+            Material { transmission: 1., ..Material::dielectric(Vec3::splat(1.), 0.) },
+        ],
+        camera,
+        lights: vec![],
+        extra_lights: vec![],
+        backdrop: Vec3::ZERO,
+        environment: (Vec3::ZERO, Vec3::ZERO),
+        exposure: 1.,
+        shadow_catcher: false,
+        layers: None,
+        instances: vec![],
+        scatters: vec![],
+        terrains: vec![],
+        displacements: vec![],
+    };
+    r.set_scene(&scene, &scene.prepare());
+    r.set_void(Some([0.; 3]));
+    r.caustics_enabled = false;
+    r.instant_cycles = true;
+    let (pixels, _) = r.render_instant_cycles(1, 4, Quality::Balanced).unwrap();
+    assert_eq!(r.last_trace_mode, 3);
+    assert!(!r.use_native_guides());
+    let film = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+    let marked = |x: u32| (0..h).filter(|y| film[((y * w + x) * 4 + 3) as usize].to_bits() & 1 != 0).count();
+    assert!(marked(64) > h as usize * 4 / 5, "{} marked", marked(64));
+    assert_eq!((marked(40), marked(90)), (0, 0));
+    let spread = |at: &dyn Fn(u32) -> f32| {
+        let mean = (0..h).map(at).sum::<f32>() / h as f32;
+        ((0..h).map(|y| (at(y) - mean).powi(2)).sum::<f32>() / h as f32).sqrt()
+    };
+    let light = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+    let before = spread(&|y| light[((y * w + 64) * 4) as usize]);
+    let after = spread(&|y| film[((y * w + 64) * 4) as usize]);
+    assert!(after < 0.5 * before, "the edge is dotted: {before} became {after}");
+    let shown = spread(&|y| f32::from(pixels[((y * w + 64) * 4) as usize]));
+    let uneven = spread(&|y| 255. * light[((y * w + 64) * 4) as usize].powf(1. / 2.2));
+    assert!(shown < 0.5 * uneven, "the picture's edge is dotted: {uneven} became {shown}");
 }
 
 #[cfg(test)]
