@@ -2565,9 +2565,17 @@ impl Owner {
     fn loads(&self) -> std::sync::MutexGuard<'_, Loads> {
         self.loads.lock().unwrap()
     }
+    /// What the registry knows the open project by: its file's id, which a
+    /// Save As changes and a copy opened from Finder doesn't say.
+    fn file_project(&self) -> String {
+        let project = &self.config.project;
+        (self.config.kernel.published(project))
+            .and_then(|published| published.file_project.clone())
+            .unwrap_or_else(|| project.clone())
+    }
     /// What the project loads now, taken up as this host's.
     fn scan(&mut self) -> Vec<Discovered> {
-        let (loads, found) = Loads::scan(&self.config.roots, &self.config.project, &self.scope);
+        let (loads, found) = Loads::scan(&self.config.roots, &self.file_project(), &self.scope);
         *self.loads() = loads;
         self.folders = found
             .iter()
@@ -2837,11 +2845,7 @@ impl Owner {
         }
     }
     fn stamp(&self) -> u64 {
-        loads::stamp(&Loads::scan(
-            &self.config.roots,
-            &self.config.project,
-            &self.scope,
-        ))
+        loads::stamp(&Loads::scan(&self.config.roots, &self.file_project(), &self.scope))
     }
     /// Every found extension's record, compiled in the live realm's pool. The
     /// compiler starts only for one missing from the compile cache.

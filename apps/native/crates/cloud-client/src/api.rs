@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{cmp::Ordering, sync::Arc, time::Duration};
 
 /// Longer than a phone's connection takes for a request of this size…
 const SMALL: Duration = Duration::from_secs(30);
@@ -371,10 +371,12 @@ impl Cloud {
         let reply = self.ask(request, watch)?;
         // The whole file is only the stretch asked for when it starts there.
         let whole = reply.status == 200 && offset == 0;
-        if (reply.status == 206 || whole) && reply.body.len() as u64 == length {
-            Ok(reply.body)
-        } else {
-            Err(Error::Unexpected)
+        match (reply.body.len() as u64).cmp(&length) {
+            _ if reply.status != 206 && !whole => Err(Error::Unexpected),
+            Ordering::Equal => Ok(reply.body),
+            // The connection ended early.
+            Ordering::Less => Err(Error::Offline),
+            Ordering::Greater => Err(Error::Unexpected),
         }
     }
 
@@ -465,6 +467,12 @@ impl Cloud {
 
     pub fn storage(&self, workspace: &Uuid) -> Result<Storage> {
         self.get(&format!("/v2/workspaces/{workspace}/storage"))
+    }
+    /// Takes a finished project's footage out of the cloud, every file no
+    /// other project stores: the edit and its history stay. An owner's.
+    /// [`Cloud::restore_media`] puts it back until `freed_at`.
+    pub fn finish_project(&self, project: &Uuid) -> Result<RemovedMedia> {
+        self.post(&sync(project, "finish"), json!({}))
     }
     /// Files only old versions use, biggest first, for owners.
     pub fn old_media(&self, workspace: &Uuid) -> Result<Vec<OldMedia>> {

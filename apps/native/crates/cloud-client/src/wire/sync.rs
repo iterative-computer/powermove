@@ -320,6 +320,23 @@ pub struct Storage {
     pub uploading: u64,
     /// An owner's to see.
     pub extra: Option<ExtraStorage>,
+    /// Footage starts to leave the cloud then, as it isn't all paid for.
+    /// Until then all of it can be downloaded.
+    #[serde(default)]
+    pub ending: Option<Ending>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Ending {
+    pub at: Time,
+    pub why: EndingWhy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EndingWhy {
+    /// More than the plan holds.
+    Plan,
+    /// What was paid for past the plan runs out.
+    Extra,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct OldMediaProject {

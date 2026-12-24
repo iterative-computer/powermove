@@ -1,0 +1,253 @@
+//! What sharing asks of the app for one open project
+//! ([`pm_cloud_client::shared::Mac`]): its document and file through the
+//! kernel, its extensions' folders through their one writer. What only a
+//! window knows is a [`Window`].
+use crate::{
+    ext_write,
+    workspace_line::{self, Pulled},
+};
+use pm_cloud_client::{
+    Cloud,
+    person::{Key, Person},
+    shared::{Account, Loaded, Mac, Open, Shared, Take, Taken, Uses},
+    transfer::Transfer,
+};
+use pm_ext_history::History;
+use pm_kernel::{
+    Caller, KernelError, KernelHandle, Reply, Request, Snapshot,
+    actor::Published,
+    session::{SessionDestination, SessionHandle, ShellReply},
+};
+use pm_mcp::extension_lock::ExtensionLock;
+use pm_model::{Document, Value};
+use pm_project_history::{Keeper, ProjectHistory, SavedFile};
+use pm_text::project_fonts::FontsLock;
+use std::{
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// How long a drag or an open edit may keep a pull waiting before it is said
+/// that the project keeps changing.
+const EDIT: Duration = Duration::from_secs(20);
+/// How long a save's version may take.
+const VERSION: Duration = Duration::from_secs(60);
+
+type Said<T> = Result<T, String>;
+
+/// What is known only where the project is open.
+pub trait Window: Send + Sync {
+    /// The extensions the project uses, given the list of its newest version.
+    fn extensions(
+        &self,
+        project: &Snapshot,
+        before: &serde_json::Value,
+    ) -> Said<ExtensionLock>;
+    /// The fonts its text is set in; `None` when they can't be asked for.
+    fn fonts(&self, project: u64, document: &Document) -> Option<FontsLock>;
+    fn take_fonts(&self, project: u64, lock: &FontsLock);
+    /// Extension folders, or which of them projects load, changed.
+    fn extensions_changed(&self);
+}
+
+pub struct OpenProject {
+    pub kernel: KernelHandle,
+    pub session: SessionHandle,
+    pub profile: PathBuf,
+    /// Its id in the history ([`pm_kernel::Kernel::file_project`]).
+    pub project: String,
+    pub keeper: Arc<Keeper>,
+    pub window: Arc<dyn Window>,
+}
+impl OpenProject {
+    fn published(&self) -> Said<Arc<Published>> {
+        let published = self.kernel.published(&self.session.project);
+        published.ok_or_else(|| "The project was closed.".into())
+    }
+    fn history(&self) -> Said<ProjectHistory> {
+        ProjectHistory::open(&self.profile, &self.project).map_err(|e| e.to_string())
+    }
+    /// The file as the last save left it.
+    fn file(&self) -> Said<SavedFile> {
+        let published = self.published()?;
+        let meta = published.session.as_ref().map(|session| session.metadata.clone());
+        let hash = meta.as_ref().and_then(|m| m.get("file")?.get("savedHash")?.as_str());
+        let (Some(path), Some(sha256)) = (published.path.clone(), hash) else {
+            return Err("Save the project as a file first.".into());
+        };
+        let stat = std::fs::metadata(&path).map_err(|_| "The project’s file is gone.")?;
+        Ok(SavedFile {
+            path,
+            sha256: sha256.to_owned(),
+            device: stat.dev(),
+            inode: stat.ino(),
+        })
+    }
+    /// Waits until the last save is a version.
+    fn versioned(&self) -> Said<()> {
+        if self.keeper.settle(VERSION) {
+            return Ok(());
+        }
+        Err("The project’s history isn’t up to date yet. Try again in a moment.".into())
+    }
+}
+impl Mac for OpenProject {
+    fn open(&self) -> Said<Open> {
+        let snapshot = &self.published()?.snapshot;
+        let project = snapshot.root().ok_or("The project is empty.")?.to_value();
+        Ok(Open {
+            project,
+            at: (snapshot.doc_id, snapshot.revision),
+        })
+    }
+    fn replace(&self, project: Value, label: &str, at: (u64, u64)) -> Said<bool> {
+        let since = Instant::now();
+        // In between two edits, never in one.
+        loop {
+            let published = self.published()?;
+            if (published.snapshot.doc_id, published.revision()) != at {
+                return Ok(false);
+            }
+            if published.entry.is_none() {
+                break;
+            }
+            if since.elapsed() > EDIT {
+                return Err("The project is being edited. Try again in a moment.".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let call = pm_kernel::Call::Restore {
+            project,
+            label: label.to_owned(),
+            expected_revision: at.1,
+            expected_document: at.0,
+        };
+        let request = Request::new(Caller::native(), call);
+        let done = self.kernel.call_blocking(&self.session.project, request);
+        match done.map_err(|e| e.to_string())?.reply {
+            Reply::Applied { .. } => Ok(true),
+            // Something was edited first.
+            Reply::Throw(KernelError::Guard(_)) => Ok(false),
+            Reply::Throw(error) => Err(error.to_string()),
+            _ => Err("The project can’t be changed now.".into()),
+        }
+    }
+    fn save(&self) -> Said<SavedFile> {
+        let published = self.published()?;
+        let destination = published.session.as_ref().map(|session| &session.destination);
+        if !matches!(destination, Some(SessionDestination::File(_))) {
+            return Err("Save the project as a file first.".into());
+        }
+        if published.dirty {
+            let closed = || "The project was closed.".to_owned();
+            let save = self.kernel.prepare_save(self.session.clone(), None);
+            let save = save.wait().ok_or_else(closed)?.map_err(|e| e.to_string())?;
+            let saved = self.kernel.finish_save(save.run());
+            match saved.wait().ok_or_else(closed)?.map_err(|e| e.to_string())? {
+                ShellReply::Saved {
+                    recovery_copy: None,
+                    ..
+                } => {}
+                _ => return Err("The project couldn’t be saved.".into()),
+            }
+        }
+        // The pull being finished makes this save's version itself.
+        if !self.history()?.pull_waiting() {
+            self.versioned()?;
+        }
+        self.file()
+    }
+    fn save_again(&self) -> Said<()> {
+        self.keeper.again(&self.project).map_err(|e| e.to_string())?;
+        self.versioned()
+    }
+    fn uses(&self, before: &serde_json::Value) -> Said<Uses> {
+        let lock = self.window.extensions(&self.published()?.snapshot, before)?;
+        let loaded = (lock.entries.into_iter())
+            .map(|entry| Loaded {
+                cloud_id: entry.cloud_id,
+                id: entry.id,
+                folder: entry.folder,
+                key: entry.key,
+                tree: entry.tree,
+            })
+            .collect();
+        Ok(Uses {
+            lock: lock.json,
+            loaded,
+            missing: lock.missing,
+            ..Uses::default()
+        })
+    }
+    fn fonts(&self) -> Said<Option<FontsLock>> {
+        let snapshot = &self.published()?.snapshot;
+        Ok(self.window.fonts(snapshot.doc_id, &snapshot.document))
+    }
+    fn take_fonts(&self, lock: &FontsLock) -> Said<()> {
+        self.window.take_fonts(self.published()?.snapshot.doc_id, lock);
+        Ok(())
+    }
+    fn take(&self, take: &Take<'_>) -> Said<Taken> {
+        let history = History::new(&self.profile);
+        let held = ext_write::hold(&history).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(take.root).map_err(|e| ext_write::unchanged(e).to_string())?;
+        let pull = workspace_line::Pull {
+            root: take.root,
+            id: take.id,
+            key: take.key,
+            workspace: take.line,
+            choices: take.choices,
+            by: take.by,
+            message: take.message,
+        };
+        Ok(match workspace_line::pull(&history, &held, &pull).map_err(|e| e.to_string())? {
+            Pulled::Nothing => Taken::Nothing,
+            Pulled::Clashed(clashes) => Taken::Clashed(clashes),
+            Pulled::Taken(_) => Taken::Taken,
+        })
+    }
+    fn extensions_changed(&self) {
+        self.window.extensions_changed();
+    }
+}
+
+/// Who asked for what is done to a shared project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    /// Someone at this Mac, who can be asked to sign.
+    Person,
+    Agent,
+}
+/// An open project, and the account it is shared with.
+pub struct Here {
+    pub cloud: Cloud,
+    pub account: Account,
+    pub key: Arc<dyn Key>,
+    pub mac: OpenProject,
+    pub transfer: Transfer,
+}
+impl Here {
+    /// Blocks as long as `work` does: never on the main thread.
+    pub fn shared<T>(
+        &self,
+        by: By,
+        work: impl FnOnce(&Shared<'_>) -> pm_cloud_client::Result<T>,
+    ) -> pm_cloud_client::Result<T> {
+        let person = Person {
+            cloud: &self.cloud,
+            account: &self.account.id,
+            key: &*self.key,
+        };
+        work(&Shared {
+            cloud: &self.cloud,
+            profile: &self.mac.profile,
+            account: &self.account,
+            person: (by == By::Person).then_some(person),
+            history: ProjectHistory::open(&self.mac.profile, &self.mac.project)?,
+            mac: &self.mac,
+            transfer: &self.transfer,
+        })
+    }
+}
