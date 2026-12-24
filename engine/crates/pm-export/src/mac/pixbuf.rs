@@ -17,6 +17,7 @@ use crate::convert::{EncoderInput, Plane, PlaneData, plane_layout};
 use crate::settings::{AlphaOutput, ChromaLocation, ColorTags, InputFormat};
 
 /// A retained CVPixelBuffer.
+#[derive(Clone)]
 pub struct PixelBuffer(pub CFRetained<CVPixelBuffer>);
 
 // CVPixelBuffers are reference-counted CF objects that may cross threads.

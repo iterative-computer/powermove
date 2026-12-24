@@ -56,6 +56,10 @@ pub struct Cutout {
 const INSIDE: u8 = 128;
 /// Less than this share of the picture is no subject.
 const NOTHING: f64 = 0.002;
+/// Above this many frames a second, every other frame takes a mask between
+/// its neighbours': so little moves in that time that finding the subject in
+/// each only takes twice as long.
+const FAST: f64 = 45.0;
 
 fn fail(what: &str, detail: impl std::fmt::Display) -> Error {
     Error::Encode(format!("{what}: {detail}"))
@@ -78,6 +82,20 @@ struct Mask {
 impl Mask {
     fn coverage(&self) -> f64 {
         self.data.iter().filter(|&&v| v >= INSIDE).count() as f64 / self.data.len().max(1) as f64
+    }
+
+    /// Halfway between this one and `next`, unless they are of different
+    /// shots or something moves too fast to say.
+    fn between(&self, next: &Self) -> Option<Self> {
+        if (self.w, self.h) != (next.w, next.h) {
+            return None;
+        }
+        let pairs = || self.data.iter().zip(&next.data);
+        let apart = pairs().filter(|&(&a, &b)| a.abs_diff(b) > 100).count();
+        if apart * 200 > self.data.len() {
+            return None;
+        }
+        Some(Self { data: pairs().map(|(&a, &b)| a.midpoint(b)).collect(), ..*self })
     }
 
     /// The mask at `w` × `h`, bilinear.
@@ -527,18 +545,26 @@ fn write(
     let reader = Reader::new(&asset, &track, read_as, span(from, to))?;
 
     let mut target: Option<(Pool, Writer)> = None;
-    let (mut frames, mut covered) = (0u64, 0.0);
+    let (mut frames, mut found, mut covered) = (0u64, 0u64, 0.0);
     // When the last picture stops, by how far apart the last two are: decoded
     // samples don't say how long they last.
     let (mut gap, mut end) = (whole, whole);
     let mut before = None;
     let mut last = None;
+    let rate = f64::from(unsafe { track.nominalFrameRate() }).max(1.0);
+    // The mask of the last frame that has its own, and the frame after it,
+    // waiting for the next one's.
+    let mut seen: Option<Mask> = None;
+    let mut waiting: Option<(PixelBuffer, CMTime)> = None;
     loop {
         if stop() {
             return Err(Error::Cancelled);
         }
         let more = autoreleasepool(|_| -> Result<bool, Error> {
             let Some((frame, at)) = reader.next()? else {
+                if let (Some((frame, at)), Some((pool, writer)), Some(mask)) = (waiting.take(), &target, &seen) {
+                    writer.append(&masked(&frame, Some(mask), deep, pool)?, at, stop)?;
+                }
                 return Ok(false);
             };
             let (w, h) = (frame.width() as u32, frame.height() as u32);
@@ -551,11 +577,23 @@ fn write(
                 target = Some((pool, writer));
             }
             let (pool, writer) = target.as_ref().expect("made above");
-            let mask = finder.mask(&frame)?;
-            covered += mask.coverage();
-            writer.append(&masked(&frame, Some(&mask), deep, pool)?, at, stop)?;
+            if rate > FAST && waiting.is_none() && seen.is_some() {
+                waiting = Some((frame.clone(), at));
+            } else {
+                let mask = finder.mask(&frame)?;
+                if let (Some((frame, at)), Some(seen)) = (waiting.take(), &seen) {
+                    let mask = match seen.between(&mask) {
+                        Some(mask) => mask,
+                        None => finder.mask(&frame)?,
+                    };
+                    writer.append(&masked(&frame, Some(&mask), deep, pool)?, at, stop)?;
+                }
+                writer.append(&masked(&frame, Some(&mask), deep, pool)?, at, stop)?;
+                covered += mask.coverage();
+                found += 1;
+                seen = Some(mask);
+            }
             frames += 1;
-            let rate = f64::from(unsafe { track.nominalFrameRate() }).max(1.0);
             gap = before.map_or(time(1.0 / rate), |b| unsafe { at.subtract(b) });
             end = unsafe { at.add(gap) };
             before = Some(at);
@@ -570,7 +608,7 @@ fn write(
     let (Some((pool, writer)), Some(last)) = (target, last) else {
         return Err(Error::InvalidSpec("the video has no pictures in that range".into()));
     };
-    let coverage = covered / frames as f64;
+    let coverage = covered / found as f64;
     if coverage < NOTHING {
         return Err(Error::InvalidSpec("nothing in the shot stands out enough to cut out".into()));
     }
@@ -594,6 +632,9 @@ mod tests {
 
     #[test]
     fn a_mask_scales_and_turns_with_its_frame() {
+        let (a, b) = (Mask { data: vec![0, 255], w: 2, h: 1 }, Mask { data: vec![100, 255], w: 2, h: 1 });
+        assert_eq!(a.between(&b).unwrap().data, [50, 255]);
+        assert!(a.between(&Mask { data: vec![255, 0], w: 2, h: 1 }).is_none());
         let m = Mask { data: vec![0, 255], w: 2, h: 1 };
         assert_eq!(m.scaled(4, 2), [0, 64, 191, 255, 0, 64, 191, 255]);
         // Shown a quarter turn clockwise, the picture's top right is stored top left.
