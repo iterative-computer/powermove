@@ -16,7 +16,6 @@ use crate::{
     transfer::{Phase, send_files, send_objects},
     wire::{
         ExtensionCloudId, Sha1, Sha256, Uuid,
-        people::Role,
         sync::{self, DriveMedia, Exposure, ExtensionTree, MISSING, Missing, NewToTeam, Newest, Refs, SyncRefusal},
     },
 };
