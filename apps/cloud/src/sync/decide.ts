@@ -12,7 +12,9 @@ import { record, tell } from '../people';
 import { dropUnreached } from '../sweep';
 import { V2Error } from '../v2-error';
 import { exposureOf, readersOf, settle } from './guests';
-import { about, Move, pushLock } from './push';
+import { pushLock } from './lines';
+import { movingMac } from './macs';
+import { about, Move } from './push';
 import { headLock, libraryOf, refState, type RefState } from './refs';
 
 type Body<K extends 'Expose' | 'Accept' | 'Restart'> = z.infer<(typeof Sync)[K]['Req']>['body'];
@@ -67,7 +69,7 @@ export async function accept(data: Data, caller: Caller, projectId: string, { id
   });
 }
 
-export async function restart(data: Data, caller: Caller, projectId: string, asked: Body<'Restart'>): Promise<RefState> {
+export async function restart(data: Data, caller: Caller, projectId: string, asked: Body<'Restart'>, signedBy: string | null): Promise<RefState> {
   return data.tx(async (tx) => {
     const { workspaceId } = await projectAccess(tx, caller, projectId);
     await pushLock(tx, workspaceId);
@@ -77,7 +79,7 @@ export async function restart(data: Data, caller: Caller, projectId: string, ask
     const [done] = rowsOf<{ all: boolean }>(await tx.execute(sql`select exists (select 1 from project_refs where project_id = ${projectId}::uuid and commit = ${asked.to})
       and not exists (select 1 from ${rows(asked.extensions, 'id text, "to" text')} where not exists (select 1 from workspace_extensions e where e.workspace_id = ${workspaceId}::uuid and e.id = r.id and e.commit = r."to")) as all`));
     if (!done!.all) {
-      await new Move(tx, access, caller.userId, { ...asked, driveMedia: [], giveMedia: [], withhold: true }, true).run();
+      await new Move(tx, access, caller.userId, { ...asked, driveMedia: [], giveMedia: [], withhold: true }, await movingMac(tx, access, caller.userId, asked.extensions, signedBy), true).run();
       const [{ tree }] = rowsOf<{ tree: string }>(await tx.execute(sql`select tree from object_links where sha = ${asked.to}`)) as [{ tree: string }];
       await tx.execute(sql`delete from project_media where project_id = ${projectId}::uuid and leased_until is null and sha256 not in ${list(await mediaIn(tx, access, (await closureOf(tx, access, [tree])).files))}`);
       // Videos of the old history go with it, and nobody is still asked to make one.

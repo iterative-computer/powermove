@@ -2,7 +2,7 @@
    old versions, uploads under way, and what is held for deletion. Asked when bytes are admitted, never when they are
    pushed: what is stored already was let in. */
 import { sql, type SQL } from 'drizzle-orm';
-import type { ProjectAccess } from './access';
+import type { Place } from './access';
 import { storageLimit } from './billing/workspace-plan';
 import type { Db } from './db/client';
 import { rowsOf } from './db/list';
@@ -30,7 +30,7 @@ export async function usage(db: Db, workspaceId: string, guest?: string): Promis
 }
 
 /** Lets `bytes` more into the project's workspace or refuses. In a transaction, nothing else is let in until it ends. */
-export async function admit(tx: Db, access: ProjectAccess, userId: string, bytes: number): Promise<void> {
+export async function admit(tx: Db, access: Place, userId: string, bytes: number): Promise<void> {
   if (bytes <= 0) return;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`storage:${access.workspaceId}`}))`);
   const limit = await storageLimit(tx, access.workspaceId);

@@ -9,7 +9,7 @@ import { closureOf, mediaIn } from '../objects/closure';
 import { record } from '../people';
 import { HOLD_DAYS } from '../storage';
 import { syncError } from '../v2-error';
-import { pushLock } from './push';
+import { pushLock } from './lines';
 import { isOpen } from './renders';
 
 /** What the newest version of any project names, the one its guests are still on, and any someone was asked to render. A project that was deleted may be

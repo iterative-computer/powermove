@@ -67,9 +67,9 @@ export async function refState(db: Db, access: ProjectAccess): Promise<RefState>
   };
 }
 
-const PAGE = 200;
+export const PAGE = 200;
 /** One page of what `rows` finds, newest first, and where the next begins. */
-function page<T extends { sha: string }, U>(rows: T[], of: (row: T) => U): { commits: U[]; next: string | null } {
+export function page<T extends { sha: string }, U>(rows: T[], of: (row: T) => U): { commits: U[]; next: string | null } {
   return { commits: rows.slice(0, PAGE).map(of), next: rows.length > PAGE ? rows[PAGE - 1]!.sha : null };
 }
 

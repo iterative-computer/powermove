@@ -12,7 +12,8 @@ import { closureOf, mediaIn } from '../objects/closure';
 import { named, record, tell, within, type NoticeKind } from '../people';
 import { syncError, V2Error } from '../v2-error';
 import { assetsIn } from './proxies';
-import { about, pushLock } from './push';
+import { pushLock } from './lines';
+import { about } from './push';
 import { iso, knownTo, stampColumns, stampOf, type StampRow } from './refs';
 
 type Body<K extends 'Ask' | 'Accept' | 'Fail'> = z.infer<(typeof Renders)[K]['Req']>['body'];
