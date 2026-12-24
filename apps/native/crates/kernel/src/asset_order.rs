@@ -6,40 +6,12 @@
 //! document so history and the journal carry it, one leaf per asset. A list
 //! already in key order has no member. Files never store it: the writer emits
 //! `assets` in this order and the reader rebuilds it from the text.
-use pm_model::json::member_order;
+pub use pm_model::asset_order::{FIELD, arrange, keys};
+pub(crate) use pm_model::asset_order::{adopt, adopt_text};
 use pm_model::ops::Op;
 use pm_model::patch::{Patch, PathPart};
 use pm_model::{JsString, Map, Node, NodeKind, Value};
 use std::collections::{BTreeMap, HashSet};
-
-pub const FIELD: &str = "nativeAssetOrder";
-
-/// The stored project's member from the keys a file listed, if they need one.
-pub(crate) fn adopt(project: &mut Value, keys: Option<Vec<JsString>>) {
-    let Some(map) = project.as_object_mut() else {
-        return;
-    };
-    map.remove(FIELD);
-    let Some(keys) = keys else { return };
-    if keys.is_sorted() {
-        return;
-    }
-    let mut order = Map::new();
-    for (index, key) in keys.into_iter().enumerate() {
-        order.insert(key, Value::from(index as f64));
-    }
-    map.insert(FIELD, Value::Object(order));
-}
-
-/// [`adopt`] for an envelope or bare project parsed from `text`.
-pub(crate) fn adopt_text(document: &mut Value, text: &str) {
-    let bytes = text.as_bytes();
-    let keys = member_order(bytes, &["proj", "assets"]);
-    match document.as_object_mut().and_then(|d| d.get_mut("proj")) {
-        Some(project) if project.is_truthy() => adopt(project, keys),
-        _ => adopt(document, member_order(bytes, &["assets"])),
-    }
-}
 
 fn numbered<'a>(
     order: impl Iterator<Item = (&'a JsString, Option<f64>)>,
@@ -62,18 +34,6 @@ fn sequence(root: &Node) -> BTreeMap<&JsString, f64> {
     }
 }
 
-/// Unnumbered ids first in key order, then numbered ids by number.
-pub fn arrange(keys: Vec<JsString>, sequence: &dyn Fn(&JsString) -> Option<f64>) -> Vec<JsString> {
-    let mut keys: Vec<_> = keys.into_iter().map(|id| (sequence(&id), id)).collect();
-    keys.sort_by(|(a, x), (b, y)| {
-        a.is_some()
-            .cmp(&b.is_some())
-            .then_with(|| a.unwrap_or(0.).total_cmp(&b.unwrap_or(0.)))
-            .then_with(|| x.cmp(y))
-    });
-    keys.into_iter().map(|(_, id)| id).collect()
-}
-
 /// `Object.keys(assets)` of a document tree.
 pub fn node_keys(root: &Node) -> Vec<JsString> {
     let Some(NodeKind::Object(assets)) = root.get("assets").map(Node::kind) else {
@@ -83,20 +43,6 @@ pub fn node_keys(root: &Node) -> Vec<JsString> {
     arrange(assets.keys().cloned().collect(), &|id| {
         order.get(id).copied()
     })
-}
-
-/// `Object.keys(assets)` of a project value.
-pub fn keys(project: &Value) -> Vec<String> {
-    let Some(assets) = project.get("assets").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let order = project.get(FIELD).and_then(Value::as_object);
-    arrange(assets.keys().cloned().collect(), &|id| {
-        order?.get_key(id)?.as_f64()
-    })
-    .into_iter()
-    .map(|id| id.to_string())
-    .collect()
 }
 
 /// Numbers `ids` after everything in `project`, in this order, for a batch
