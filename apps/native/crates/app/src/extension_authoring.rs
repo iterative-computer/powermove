@@ -3,7 +3,7 @@
 //! compiles and activates staged code before it is promoted. Runs on MCP
 //! workers, never on the main thread.
 use pm_builtins::{BUILTIN_PANELS, Builtins, is_protected_surface};
-use pm_compat_runner::{CompatRunner, manifest};
+use pm_compat_runner::{CompatRunner, ext_write, manifest};
 use pm_mcp::{effect::compile_program, extensions::ExtensionHost};
 use pm_protocol::definitions::DefinitionSnapshot;
 use pm_runtime_v8::{Evaluation, Ticket};
@@ -140,8 +140,19 @@ impl ExtensionHost for AppExtensions {
     fn history(&self) -> PathBuf {
         self.profile.join("agent-change-history")
     }
-    fn recorder(&self) -> Option<pm_ext_history::History> {
-        Some(pm_ext_history::History::new(&self.profile))
+    fn versions(&self) -> pm_ext_history::History {
+        pm_ext_history::History::new(&self.profile)
+    }
+    fn hold(&self) -> pm_mcp::Result<pm_ext_history::Lock> {
+        ext_write::hold(&self.versions()).map_err(|error| pm_mcp::Error::invalid(error.0))
+    }
+    fn replace(
+        &self,
+        held: &pm_ext_history::Lock,
+        change: pm_mcp::extensions::Change<'_>,
+    ) -> pm_mcp::Result<()> {
+        let root = self.roots.last().expect("a writable extension folder");
+        ext_write::publish(&self.versions(), held, root, change)
     }
     fn builtins(&self) -> Option<PathBuf> {
         pm_builtins::builtin_sources(&self.profile.join("builtin-extensions")).ok()

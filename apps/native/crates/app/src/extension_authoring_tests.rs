@@ -693,7 +693,7 @@ fn an_agent_adds_a_panel_a_timeline_column_and_a_viewer_overlay_then_one_is_undo
     let newest =
         pm_mcp::extensions::change_sets(&pm_mcp::extensions::history_for(&extensions, &project));
     assert_eq!(newest[0]["id"], published["changeSetId"]);
-    pm_mcp::extensions::restore(&extensions, &project, newest[0]["id"].as_str().unwrap()).unwrap();
+    pm_mcp::extensions::restore(&extensions, &project, newest[0]["id"].as_str().unwrap(), None).unwrap();
     assert!(!live.join("viewer-fork").exists());
     assert!(live.join("timeline-fork").exists() && live.join("shot-notes").exists());
     let _ = fs::remove_dir_all(profile);
