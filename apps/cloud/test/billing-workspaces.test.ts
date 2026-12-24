@@ -191,7 +191,7 @@ test('an owner hands a team over and deletes their account: its plan, credits an
       const [was, ledger] = [await state(s, studio.as(next)), await rows()];
       await data.db.update(workspaceMembers).set({ role: 'owner' }).where(eq(workspaceMembers.userId, next.id));
       expect(cards(s, customer)).toBe(1);
-      // Stepping down takes the card off at once, and the hourly sweep would have.
+      // Stepping down takes the card off at once.
       expect((await s.request(`/v2/workspaces/${studio.id}/members/${s.user.id}`, member, next.headers)).status).toBe(204);
       expect([cards(s, customer), s.stripe.state.customers.get(customer)!.email]).toEqual([0, 'next@example.com']);
       expect(await answer(await portal(s, studio.as(s.user)))).toEqual([403, 'owners_only']);

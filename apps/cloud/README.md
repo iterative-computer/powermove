@@ -270,7 +270,8 @@ while any development setting is present or a required one is missing
 1. **Secrets set** (`wrangler secret put`): `AERO_PRICING` (JSON, shape in
    `src/aero/pricing.ts`; without it Aero answers 503 `misconfigured`), `BETTER_AUTH_SECRET`,
    `TURNSTILE_SECRET_KEY` (live, not Cloudflare's `1x0000…` test key),
-   `STRIPE_SECRET_KEY` (`sk_live_` or a live restricted `rk_live_` key),
+   `STRIPE_SECRET_KEY` (`sk_live_` or a live restricted `rk_live_` key, which must also
+   be allowed to write customers and payment methods: an owner's card is taken off when they leave),
    `STRIPE_WEBHOOK_SECRET`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
    `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `DATABASE_URL`.
 2. **Vars set** (wrangler.jsonc or `--var`): `ENVIRONMENT=production`,
@@ -288,7 +289,7 @@ while any development setting is present or a required one is missing
    must show none of them.
 4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
    limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, `RL_STORE`, and the cron (it also
-   sweeps expired Aero holds into full-hold spends).
+   sweeps expired Aero holds into full-hold spends, and takes off the cards of people who are no longer owners).
 5. **Stripe dashboard** (live mode): business branding **Iterative Computer**;
    **Stripe Tax on** with the registrations in place; the **Customer Portal**
    limited to Aerolite (no switching to other prices, cancellation at period
