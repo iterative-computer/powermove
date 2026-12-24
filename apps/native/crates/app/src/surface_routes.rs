@@ -508,6 +508,18 @@ impl Controller {
     ) {
         use crate::alert::{Alert, Button};
         let name = self.extension_name(&id);
+        // The window shows another of that name than the one it would take.
+        if self.sync.used.iter().any(|used| used.id == id) {
+            drop(
+                Alert::new(
+                    format!("{name} couldn’t be deleted."),
+                    "This project uses another copy of it. Open another project to delete yours.",
+                    vec![Button::new("OK", ()).default()],
+                )
+                .sheet(&window),
+            );
+            return;
+        }
         let rx = confirm.then(|| {
             Alert::new(
                 format!("Delete {name}?"),

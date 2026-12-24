@@ -627,6 +627,31 @@ test("an extension's History lists its versions and restores an earlier one", as
   root.dispose();
   f.model.dispose();
 });
+test("an extension of a shared project says whose it is and what can be done there", async () => {
+  const row = {
+    id: "workspaces.add.fixture-0",
+    section: "extensions",
+    label: "Your Library",
+    detail: "Studio’s library has it. Yours doesn’t.",
+    reading: true,
+    control: "action",
+    action: "workspaces.add-to-mine",
+    actionLabel: "Add to My Library…",
+  } as unknown as Row;
+  const f = fixture({ extensions: [{ ...extension(), source: "From Studio", project: [row] }] });
+  f.model.show("extensions");
+  f.model.viewExtension("fixture-0");
+  await Promise.resolve();
+  f.actions.length = 0;
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  find(root, "In This Project");
+  await event(root, find(root, "Add to My Library…").id, "click");
+  await Promise.resolve();
+  expect(f.actions).toEqual([{ type: "row", id: row.id, action: "workspaces.add-to-mine" }]);
+  root.dispose();
+  f.model.dispose();
+});
 test("an extension waiting on the person's OK says so and asks with Allow…", async () => {
   const waiting = "Waiting for your OK to use the clipboard";
   const f = fixture({ extensions: [{ ...extension(), waiting }, { ...extension(), id: "fixture-1", name: "Other" }] });

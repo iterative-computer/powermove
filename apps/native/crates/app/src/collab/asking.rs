@@ -1,0 +1,352 @@
+//! What each question of a push or a pull reads, and what can be said to it.
+use super::{
+    ask_sheet::{Part, Pick, Row, Words},
+    conflict_sheet::{Choices, Clash, Key, Side, said},
+    settings::bytes,
+    share_sheet::listed,
+};
+use pm_cloud_client::{
+    shared::{self, Answers, Asked, Conflicts, Joining, NotHere, Question, Reply, Secret, font_clash},
+    transfer::Fetched,
+    wire::{library::LibraryReaders, sync::{Exposure, Reader, Stamp}},
+};
+use pm_kernel::project_merge::{self, ConflictKind};
+use pm_text::project_fonts::LockedFace;
+use std::collections::BTreeSet;
+
+/// What can be said to a question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Say {
+    Reply(Reply),
+    /// Yes to what joins a library, with every extension that can be kept
+    /// together with the person's own.
+    Together,
+    /// The project uses the library's version instead of a guest's.
+    UndoChange,
+}
+/// Who made something, when the cloud says.
+pub fn person_named(by: Option<&Stamp>) -> Option<&str> {
+    Some(by?.user.as_ref()?.name.as_str())
+}
+/// Whether `say` is something the person signs for.
+pub fn signs(question: &Question, say: Say) -> bool {
+    let asks = matches!(
+        question,
+        Question::GuestsRead(_) | Question::Joins { .. } | Question::KeepTogether { .. } | Question::GuestChange { .. }
+    );
+    asks && !matches!(say, Say::Reply(Reply::Withhold) | Say::UndoChange)
+}
+/// Adds what the person said to `asked` to what the next try is told.
+pub fn reply(answers: &mut Answers, asked: &Asked, say: Say) {
+    let said = match say {
+        Say::Reply(reply) => reply,
+        Say::Together => {
+            if let Question::Joins { extensions, .. } = &asked.question {
+                let can = extensions.iter().filter(|x| x.can_keep_together);
+                answers.together.extend(can.map(|x| x.extension.id.clone()));
+            }
+            Reply::Yes
+        }
+        // Another thing to ask for, not an answer to this.
+        Say::UndoChange => return,
+    };
+    answers.replies.insert(asked.id.clone(), said);
+}
+/// What the sheet for `question` says. `None` for a clash, which has a sheet
+/// of its own ([`super::conflict_sheet`]).
+pub fn words(question: &Question) -> Option<Words<Say>> {
+    Some(match question {
+        Question::Secrets(found) => secrets(found),
+        Question::OldFiles(files) => {
+            let total: u64 = files.iter().map(|f| f.size).sum();
+            let rows = files.iter().map(|f| Row::new(&f.name, bytes(f.size), "")).collect();
+            let mut words = Words::new(
+                "Send Files You No Longer Use?",
+                format!(
+                    "Only older versions of this project use {}, {} in all. Everyone with the project could go back to those versions and see them.",
+                    if files.len() == 1 { "this file" } else { "these files" },
+                    bytes(total)
+                ),
+            )
+            .rows("", rows);
+            words.yes = Some(("Send Everything", Some(Say::Reply(Reply::Yes))));
+            words.other = Some(("Send Only the Latest Version", Say::Reply(Reply::LatestOnly)));
+            words
+        }
+        Question::NoSmallCopy(files) => {
+            let rows = files.iter().map(|f| Row::new(&f.name, bytes(f.size), "")).collect();
+            let mut words = Words::new(
+                "Some Files Stay on This Mac",
+                "This workspace takes small copies in place of full-size files, and these have none. Everyone else sees them as missing until you send them the files yourself.",
+            )
+            .rows("", rows);
+            words.yes = Some(("Push the Rest", Some(Say::Reply(Reply::Yes))));
+            words
+        }
+        Question::StaysHere(fields) => {
+            let rows = fields.iter().map(|f| Row::new(f, "", "")).collect();
+            let mut words = Words::new(
+                "Some of This Project Stays Here",
+                "This version of Powermove doesn’t know what these are, so it doesn’t send them. They stay on this Mac, and nobody else has them.",
+            )
+            .rows("", rows);
+            words.yes = Some(("Push the Rest", Some(Say::Reply(Reply::Yes))));
+            words
+        }
+        Question::Joins { workspace, extensions } => joins(workspace, extensions),
+        Question::KeepTogether { extension, readers } => keep_together(extension, readers),
+        Question::Exists { extension, .. } => {
+            let mut words = Words::new(
+                format!("The Library Has Another “{}”", extension.id),
+                "A workspace’s library holds one extension of each name, and this one isn’t yours.",
+            );
+            words.options = vec![
+                Pick {
+                    answer: Say::Reply(Reply::Theirs),
+                    title: "Use Theirs".into(),
+                    note: "This project draws with the library’s. Yours stays in your own Library.".into(),
+                },
+                Pick {
+                    answer: Say::Reply(Reply::Merge),
+                    title: "Merge Yours Into It".into(),
+                    note: "Everyone in the workspace gets your changes. You choose wherever the two differ.".into(),
+                },
+            ];
+            words.yes = Some(("Push", None));
+            words
+        }
+        Question::GuestsRead(exposures) => guests_read(exposures),
+        Question::GuestChange { extension, by, guests } => {
+            let who = person_named(by.as_ref()).unwrap_or("A guest");
+            let mut words = Words::new(
+                format!("Add {who}’s Change to “{}”?", extension.id),
+                "It goes into the library, and from then on it runs like any other extension: it can read files and run programs on the Mac of everyone who uses it. Undo it, and the project uses the library’s version again.",
+            )
+            .rows("Guests Who Can Read It", people(guests));
+            words.yes = Some(("Add to Library", Some(Say::Reply(Reply::Yes))));
+            words.other = Some(("Undo Change", Say::UndoChange));
+            words
+        }
+        Question::Conflicts(_) => return None,
+    })
+}
+fn secrets(found: &[Secret]) -> Words<Say> {
+    let rows = (found.iter())
+        .map(|s| {
+            let at = match &s.extension {
+                Some(extension) => format!("{extension} · {}, line {}", s.file, s.line),
+                None => s.file.clone(),
+            };
+            let old = if s.latest { "" } else { "Only in older versions" };
+            Row::new(at, kind(s.kind), old)
+        })
+        .collect();
+    let now = found.iter().any(|s| s.latest);
+    let mut words = Words::new(
+        "This Looks Like a Password or a Key",
+        match now {
+            true => "Nothing was sent. Take it out, or keep it in the extension’s settings, and push again. If it was ever shared, replace it.",
+            false => "Nothing was sent. Only older versions have it: send the latest version alone, and those stay on this Mac.",
+        },
+    )
+    .rows("", rows);
+    if now {
+        words.agent = true;
+    } else {
+        words.yes = Some(("Send Only the Latest Version", Some(Say::Reply(Reply::LatestOnly))));
+    }
+    words
+}
+/// What the agent is asked to do about them: where each is, never what it is.
+pub fn take_out(found: &[Secret]) -> String {
+    let mut text = "Pushing this project stopped because something in it looks like a password or a key. Take each of these out. One an extension needs belongs in the extension’s saved settings, not in its code.\n".to_owned();
+    for s in found.iter().filter(|s| s.latest).take(AGENT_READS) {
+        let at = match &s.extension {
+            Some(id) => format!("{id}: {}, line {}", s.file, s.line),
+            None => s.file.clone(),
+        };
+        text.push_str(&format!("\n{at} ({})", kind(s.kind)));
+    }
+    text
+}
+const AGENT_READS: usize = 40;
+/// `scan_secrets`' kinds, as a person knows them.
+fn kind(kind: &str) -> &'static str {
+    match kind {
+        "anthropic_key" => "Anthropic key",
+        "stripe_key" => "Stripe key",
+        "openai_key" => "OpenAI key",
+        "aws_access_key" => "AWS key",
+        "github_token" => "GitHub token",
+        "gitlab_token" => "GitLab token",
+        "slack_token" => "Slack token",
+        "google_api_key" => "Google key",
+        "jwt" => "Sign-in token",
+        "pem_private_key" => "Private key",
+        _ => "Long random value",
+    }
+}
+fn joins(workspace: &str, extensions: &[Joining]) -> Words<Say> {
+    let one = extensions.len() == 1;
+    let (these, them) = if one { ("this extension", "it") } else { ("these extensions", "them") };
+    let mut words = Words::new(
+        format!("Add to {workspace}’s Library?"),
+        format!("The project uses {these}. Everyone in {workspace} will be able to read the code and use {them}."),
+    );
+    if extensions.iter().any(|x| x.can_keep_together) {
+        words.options = together_or_not(workspace, Say::Together, Say::Reply(Reply::Yes));
+        words.yes = Some(("Push", None));
+    } else {
+        words.text.push_str(&format!(" {workspace} gets a copy of its own, and nothing passes between that and yours."));
+        words.yes = Some(("Push", Some(Say::Reply(Reply::Yes))));
+    }
+    let some = !words.options.is_empty();
+    let row = |x: &Joining| {
+        let apart = some && !x.can_keep_together;
+        Row::new(x.extension.id.as_str(), "", if apart { "Stays separate either way" } else { "" })
+    };
+    words.rows("Extensions", extensions.iter().map(row).collect())
+}
+/// The person's copy of an extension and `workspace`'s: one, or two.
+pub fn together_or_not<A>(workspace: &str, together: A, separate: A) -> Vec<Pick<A>> {
+    vec![
+        Pick {
+            answer: together,
+            title: "Keep Together".into(),
+            note: format!(
+                "Yours and {workspace}’s stay one: a change to either reaches the other’s projects, and any guests who can read it there."
+            ),
+        },
+        Pick {
+            answer: separate,
+            title: "Keep Separate".into(),
+            note: "Two copies. Nothing passes between them.".into(),
+        },
+    ]
+}
+fn keep_together(extension: &str, readers: &[LibraryReaders]) -> Words<Say> {
+    let mut words = Words::new(
+        format!("Keep Both Copies of “{extension}” Together?"),
+        "Guests can read one of them. From now on a change to either copy reaches these people too.",
+    );
+    for readers in readers {
+        words = words.rows(&readers.name, people(&readers.guests));
+    }
+    words.yes = Some(("Keep Together", Some(Say::Reply(Reply::Yes))));
+    words
+}
+fn guests_read(exposures: &[Exposure]) -> Words<Say> {
+    let mut words = Words::new(
+        "Guests Would Read New Code",
+        "They couldn’t read these extensions until now. Push without them, and guests stay on the last version they could read.",
+    );
+    for exposure in exposures {
+        let mut code: Vec<&str> = exposure.extensions.iter().map(|e| e.extension_id.as_str()).collect();
+        code.sort_unstable();
+        let code = Row::new(listed(&code), "", "");
+        let mut rows = vec![code];
+        rows.extend(people(&exposure.guests));
+        words.parts.push(Part { heading: exposure.name.clone(), rows });
+    }
+    words.yes = Some(("Let Them Read It", Some(Say::Reply(Reply::Yes))));
+    words.other = Some(("Push Without Them", Say::Reply(Reply::Withhold)));
+    words
+}
+fn people(guests: &[Reader]) -> Vec<Row> {
+    let people: BTreeSet<_> = guests.iter().map(|g| (&g.name, g.invited)).collect();
+    let row = |(name, invited): (&String, bool)| Row::new(name, if invited { "Invited" } else { "Guest" }, "");
+    people.into_iter().map(row).collect()
+}
+
+/// Each thing two people changed, with both values.
+pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
+    let value = |v: &Option<pm_model::Value>| {
+        let text = v.as_ref().map(pm_model::json::to_canonical_string);
+        said(&text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+    };
+    let project = conflicts.project.iter().map(|c| {
+        let place = match (&c.object, &c.composition) {
+            (Some(object), Some(composition)) if object != composition => format!("{object} · {composition}"),
+            (Some(one), _) | (None, Some(one)) => one.clone(),
+            (None, None) => "Project".into(),
+        };
+        let (what, mine, theirs) = match c.kind {
+            ConflictKind::Changed | ConflictKind::SameTime | ConflictKind::Invalid => {
+                (c.property.clone(), value(&c.ours), value(&c.theirs))
+            }
+            // Where it is on each side is a number or an id nobody knows it by.
+            ConflictKind::Moved => (Some("Order".into()), "Where you moved it".into(), "Where they moved it".into()),
+            ConflictKind::Cycle => (c.property.clone(), "Your link".into(), "Their link".into()),
+            ConflictKind::Deleted | ConflictKind::Missing => {
+                let side = |v: &Option<pm_model::Value>| if v.is_some() { "Changed" } else { "Deleted" };
+                (c.property.clone(), side(&c.ours).into(), side(&c.theirs).into())
+            }
+        };
+        let what = what.unwrap_or_else(|| "Everything in It".into());
+        Clash { key: Key::Project(c.id.clone()), place, what, mine, theirs }
+    });
+    let extensions = conflicts.extensions.iter().flat_map(|(extension, clashes)| {
+        clashes.iter().map(|c| {
+            let side = |file: &Option<pm_ext_history::File>| match file {
+                Some(file) => match std::str::from_utf8(&file.data) {
+                    Ok(text) => format!("{} lines", text.lines().count()),
+                    Err(_) => bytes(file.data.len() as u64),
+                },
+                None => "Deleted".into(),
+            };
+            Clash {
+                key: Key::Extension(c.id.clone()),
+                place: extension.id.to_string(),
+                what: c.path.clone(),
+                mine: side(&c.ours),
+                theirs: side(&c.theirs),
+            }
+        })
+    });
+    let fonts = conflicts.fonts.iter().map(|c| {
+        let side = |face: &LockedFace| match face {
+            LockedFace::System { .. } => "Apple’s own".to_owned(),
+            LockedFace::File(_) => "A font file".to_owned(),
+        };
+        Clash {
+            key: Key::Font(font_clash(c)),
+            place: "Fonts".into(),
+            what: format!("{} {}", c.family, c.style),
+            mine: side(&c.ours),
+            theirs: side(&c.theirs),
+        }
+    });
+    project.chain(extensions).chain(fonts).collect()
+}
+/// Adds what the person chose to what the next pull is told.
+pub fn answer(answers: &mut Answers, choices: Choices) {
+    for (key, side) in choices {
+        let mine = side == Side::Mine;
+        match key {
+            Key::Project(id) => {
+                let choice = if mine { project_merge::Choice::Ours } else { project_merge::Choice::Theirs };
+                answers.project.insert(id, choice);
+            }
+            Key::Extension(id) => {
+                let choice = if mine { pm_ext_history::Choice::Ours } else { pm_ext_history::Choice::Theirs };
+                answers.extensions.insert(id, choice);
+            }
+            Key::Font(id) => {
+                let side = if mine { shared::Side::Ours } else { shared::Side::Theirs };
+                answers.fonts.insert(id, side);
+            }
+        }
+    }
+}
+/// Why a file of the project isn't on this Mac.
+pub fn not_here(file: &NotHere) -> String {
+    match &file.why {
+        Fetched::Drive(by) => match &by.user {
+            Some(who) => format!("On {}’s drive", who.name),
+            None => "On someone else’s drive".into(),
+        },
+        Fetched::Removed => "Taken out of the cloud".into(),
+        Fetched::NotShared => "Never shared".into(),
+        Fetched::Here(_) => String::new(),
+    }
+}

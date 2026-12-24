@@ -13,6 +13,7 @@ export const toolbar: ToolbarDeclarationItem[] = [
   { id: "tasks", kind: "builtin:tasks", placement: "trailing" },
   { id: "task-spacing", kind: "space" },
   { id: "sync", kind: "builtin:sync", placement: "trailing" },
+  { id: "sync-spacing", kind: "space" },
   { id: "agent", kind: "builtin:agent", placement: "trailing" },
   { id: "export", kind: "builtin:export", placement: "trailing" },
   { id: "panel-spacing", kind: "space" },

@@ -77,7 +77,7 @@ export interface Extension {
   /** It waits on the person's OK for access its files ask for
    * ("Waiting for your OK to use the clipboard"): Allow… asks. */
   waiting?: string | null;
-  source: "Built in" | "Installed" | "AI-created" | "Custom" | `From project ${string}`;
+  source: "Built in" | "Installed" | "AI-created" | "Custom" | `From ${string}`;
   /** Installed from the Store: its row shows the Store's picture of it. */
   store?: boolean;
   enabled: boolean;
@@ -95,6 +95,8 @@ export interface Extension {
   binding?: string;
   /** Its versions, newest first, once its page has asked for them. */
   history?: readonly ExtensionVersion[];
+  /** What the open shared project has to say about it, and to do. */
+  project?: readonly Row[];
 }
 /** One version in an extension's History. */
 export interface ExtensionVersion {
@@ -840,7 +842,9 @@ export class SettingsModel {
       if (!row || row.fixed) return false;
     }
     if (action.type === "row") {
-      const row = this.rows.find((r) => r.id === id);
+      const row =
+        this.rows.find((r) => r.id === id) ??
+        this.publication.extensions.flatMap((e) => e.project ?? []).find((r) => r.id === id);
       // A row offers its action and, while a sign-in waits on the browser,
       // two more (Enter Code… and Open Sign-In Page beside Cancel).
       const offered =

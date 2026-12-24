@@ -326,6 +326,8 @@ pub struct Controller {
     pub captions: crate::captions_panel::State,
     /// A cut heard Before, while it plays (Review Cuts).
     pub cut_preview: crate::cut_review::Preview,
+    /// The project against the cloud, on the titlebar.
+    pub(crate) sync: crate::collab::sync::Sync,
     /// What the latest agent turn changed, shown on the timeline.
     pub review: crate::see_changes::State,
     pub agent_changes: crate::agent_changes::State,
@@ -1895,6 +1897,7 @@ impl Controller {
             cloud: Default::default(),
             captions: Default::default(),
             cut_preview: Default::default(),
+            sync: Default::default(),
             review: Default::default(),
             agent_changes: Default::default(),
             transcript: Default::default(),
@@ -2662,7 +2665,14 @@ impl Controller {
             before.workspace != p.workspace
                 || before.ui_state.timeline.get("columns") != p.ui_state.timeline.get("columns")
                 || before.ui_state.timeline.get("nativeLayerColumn") != p.ui_state.timeline.get("nativeLayerColumn"));
+        let push_changed = self
+            .published
+            .as_ref()
+            .is_none_or(|before| before.dirty != p.dirty || before.project != p.project);
         self.published = Some(p);
+        if push_changed {
+            self.show_sync(cx);
+        }
         if interface_changed {
             // Publication may be delivered while the shell is drawing. Never
             // lease the shell Editor synchronously from that callback.
@@ -4135,24 +4145,33 @@ impl Controller {
             other,
         })
     }
-    /// Says once which of the project's fonts neither it nor this Mac has,
-    /// and what is drawn meanwhile; the inspector says so for as long.
-    fn tell_missing_fonts(&mut self, cx: &mut Context<Self>) {
-        let (Some(session), Some(published), Some(host)) = (
-            self.session.clone(),
-            self.published.clone(),
-            crate::text_host::project_fonts().cloned(),
-        ) else {
-            return;
+    /// Which of the project's fonts neither it nor this Mac has, those not
+    /// told of before.
+    pub(crate) fn new_missing_fonts(
+        &self,
+        cx: &gpui::App,
+    ) -> gpui::Task<Vec<pm_kernel::project_fonts::FontNotice>> {
+        let (Some(published), Some(host)) =
+            (self.published.clone(), crate::text_host::project_fonts().cloned())
+        else {
+            return gpui::Task::ready(vec![]);
         };
-        let news = cx.background_executor().spawn(async move {
+        cx.background_executor().spawn(async move {
             let snapshot = &published.snapshot;
             if let Err(why) = host.look(snapshot.doc_id, &snapshot.document) {
                 eprintln!("the project's fonts could not be looked at: {why}");
                 return Vec::new();
             }
             host.news(snapshot.doc_id, &published.project)
-        });
+        })
+    }
+    /// Says those once, and what is drawn meanwhile; the inspector says so
+    /// for as long.
+    fn tell_missing_fonts(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let news = self.new_missing_fonts(cx);
         cx.spawn(async move |this, cx| {
             let news = news.await;
             let Some(text) = crate::text_host::missing_fonts_line(&news) else {
@@ -6560,6 +6579,12 @@ impl Controller {
                 }
                 self.open_settings("project", window, cx);
             }
+            // A sheet is answered before another is asked for.
+            "projectHistory" | "share" | "sync" if self.host.borrow().window.attachedSheet().is_some() => {}
+            "projectHistory" => self.project_history(cx),
+            "share" => self.share_project(cx),
+            "sync" => self.sync_clicked(cx),
+            "sync.pause" | "sync.resume" | "sync.stop" => self.sync_transfer(&cmd.name, cx),
             "actualSize" => self.step_zoom(1., Some(1.), window, cx),
             "viewer.zoom200" => self.step_zoom(1., Some(2.), window, cx),
             "zoomIn" => self.step_zoom(1.25, None, window, cx),
