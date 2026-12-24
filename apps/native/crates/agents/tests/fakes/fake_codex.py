@@ -161,7 +161,7 @@ def login(login_id):
 
 def main():
     if sys.argv[1:2] == ["--version"]:
-        print("codex-cli 0.178.0")
+        print("codex-cli 0.179.0")
         return
     if sys.argv[1:2] != ["app-server"]:
         sys.exit("fake codex: only app-server")
@@ -173,7 +173,7 @@ def main():
             continue
         try:
             if method == "initialize":
-                result = {"userAgent": "fake-codex/0.178.0"}
+                result = {"userAgent": "fake-codex/0.179.0"}
             elif method == "account/read":
                 if params.get("refreshToken"):
                     refresh_if_stale()

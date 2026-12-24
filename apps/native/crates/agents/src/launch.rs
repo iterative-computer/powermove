@@ -247,9 +247,10 @@ pub struct Environment {
     /// and Aero can use the person's MCP servers.
     /// Off by default.
     pub user_mcp: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// What this app may ask about the Claude Code approved now (`approved`):
-    /// everything in a shipping build, only withdrawals there with Download
-    /// Updates Automatically off, and nothing elsewhere (the default).
+    /// What this app may ask about the Claude Code and Codex approved now
+    /// (`approved`): everything in a shipping build, only withdrawals there
+    /// with Download Updates Automatically off, and nothing elsewhere (the
+    /// default).
     pub runtime_updates: std::sync::Arc<crate::approved::Switch>,
 }
 impl Environment {
@@ -294,17 +295,12 @@ impl Environment {
     pub fn runtimes_root(&self) -> PathBuf {
         self.profile.join("runtimes")
     }
-    pub fn approvals(&self) -> crate::approved::Approvals {
-        crate::approved::Approvals::new(&self.runtimes_root(), &self.vars)
+    pub fn approvals(&self, provider: Runtime) -> crate::approved::Approvals {
+        crate::approved::Approvals::new(provider, &self.runtimes_root(), &self.vars)
     }
-    /// The exact runtime to run: this build's own, or the Claude Code
-    /// approved since.
+    /// The exact runtime to run: this build's own, or one approved since.
     pub fn pin(&self, provider: Runtime) -> runtime::Pin {
-        let arch = runtime::current_arch();
-        match provider {
-            Runtime::Claude => self.approvals().pin(arch),
-            Runtime::Codex => runtime::bundled_pin(provider, arch),
-        }
+        self.approvals(provider).pin(runtime::current_arch())
     }
     /// This build's runtime, else one an earlier build downloaded (an update
     /// that moved the pin keeps the one a person signed in with running).

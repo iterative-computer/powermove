@@ -190,8 +190,9 @@ pub(crate) const MODELS: [Model; 4] = [
         default_effort: "high",
     },
     Model {
-        id: "chatgpt:gpt-5.5",
-        label: "GPT-5.5",
+        // Codex's own default: the newest model the plan has.
+        id: "chatgpt:",
+        label: "ChatGPT",
         mark: "provider.chatgpt",
         connect: "Connect ChatGPT",
         efforts: &["low", "medium", "high", "xhigh"],
@@ -1010,7 +1011,7 @@ mod tests {
     fn the_model_follows_the_agent_until_one_is_picked() {
         let mut mash = Mash::default();
         assert_eq!(mash.model_for("claude"), "claude:opus");
-        assert_eq!(mash.model_for("chatgpt"), "chatgpt:gpt-5.5");
+        assert_eq!(mash.model_for("chatgpt"), "chatgpt:");
         assert_eq!(mash.model_for("compatible"), "aero:");
         mash.model = Some("claude:sonnet".into());
         assert_eq!(mash.model_for("aero"), "claude:sonnet");
@@ -1029,5 +1030,8 @@ mod tests {
         assert_eq!(r["editors"][0], "premiere-pro");
         assert_eq!(r["purposes"][0], "film");
         assert!(r["prompt"].as_str().unwrap().contains("Premiere Pro"));
+        // ChatGPT names no model: Codex's own default, at a level it takes.
+        let r = record(&mash, "chatgpt").unwrap();
+        assert_eq!((&r["provider"], &r["model"], &r["effort"]), (&"chatgpt".into(), &"".into(), &"medium".into()));
     }
 }

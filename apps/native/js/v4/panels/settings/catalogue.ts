@@ -242,7 +242,7 @@ export function generalRows(multiWindow: boolean, updates = false): Row[] {
             value: true,
             profileKey: "autoDownloadUpdates",
             detail:
-              "New versions of Powermove and Claude Code download in the background. Powermove’s own install when you quit.",
+              "New versions of Powermove, Claude Code and Codex download in the background. Powermove’s own install when you quit.",
           },
         ]
       : []),
