@@ -2,7 +2,8 @@
    old versions, uploads under way, and what is held for deletion. Asked when bytes are admitted, never when they are
    pushed: what is stored already was let in. */
 import { sql, type SQL } from 'drizzle-orm';
-import type { ProjectAccess } from './access';
+import type { Place } from './access';
+import { admitPastPlan, lockStorage, storageDisputed } from './billing/storage';
 import { storageLimit } from './billing/workspace-plan';
 import type { Db } from './db/client';
 import { rowsOf } from './db/list';
@@ -29,16 +30,26 @@ export async function usage(db: Db, workspaceId: string, guest?: string): Promis
   return { used: Number(row!.objects) + Number(row!.media) + uploading, held: Number(row!.held), uploading };
 }
 
-/** Lets `bytes` more into the project's workspace or refuses. In a transaction, nothing else is let in until it ends. */
-export async function admit(tx: Db, access: ProjectAccess, userId: string, bytes: number): Promise<void> {
-  if (bytes <= 0) return;
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`storage:${access.workspaceId}`}))`);
+/** What comes in: `bytes` the workspace doesn't hold, and `back`, those it holds for deletion and would keep again. */
+export interface Coming { bytes: number; back: number }
+/** `removed`: whether the workspace holds one for deletion, or undefined when it doesn't hold it. */
+export const coming = <T>(items: T[], removed: (item: T) => boolean | undefined, size: (item: T) => number): Coming => items.reduce((sum, item) => {
+  const was = removed(item);
+  return was === undefined ? { ...sum, bytes: sum.bytes + size(item) } : was ? { ...sum, back: sum.back + size(item) } : sum;
+}, { bytes: 0, back: 0 });
+/** Lets them into the project's workspace or refuses. In a transaction, nothing else is let in until it ends. */
+export async function admit(tx: Db, access: Place, userId: string, { bytes, back }: Coming): Promise<void> {
+  if (bytes <= 0 && back <= 0) return;
+  await lockStorage(tx, access.workspaceId);
   const limit = await storageLimit(tx, access.workspaceId);
-  const { used } = await usage(tx, access.workspaceId);
+  const { used, held } = await usage(tx, access.workspaceId);
   // How full the workspace is, and on what plan, isn't a guest's to know.
   const told = access.as === 'guest' ? { used: 0, limit: 0, needed: bytes } : { used, limit, needed: bytes };
   if (!limit) throw syncError({ code: 'plan_required', ...told });
-  if (used + bytes > limit) throw syncError({ code: 'storage_full', ...told });
+  // A guest's is never paid for past the plan.
+  if (used + bytes > limit && access.as === 'guest') throw syncError({ code: 'storage_full', ...told });
+  if (await storageDisputed(tx, access.workspaceId)) throw syncError({ code: 'payment_needed', ...told });
+  if (used + bytes > limit) await admitPastPlan(tx, access.workspaceId, { before: used, used: used + bytes, live: used + bytes + back - held }, told);
   if (access.as !== 'guest') return;
   const theirs = await usage(tx, access.workspaceId, userId), share = Math.floor(limit * GUEST_SHARE);
   if (theirs.used + bytes > share) throw syncError({ code: 'guest_storage_full', used: theirs.used, limit: share, needed: bytes });

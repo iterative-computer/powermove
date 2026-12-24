@@ -11,12 +11,16 @@ const MAX_NAME: usize = 160;
 ///
 /// `a`-`z`, `0`-`9`, `-` and `_` stand for themselves, a capital is `+` and
 /// its small letter, and every other byte is `%` and two hex digits, so a name
-/// has no `.`, no `/` and no accents. A file also holds its id, which is where
+/// has no `.`, no `/` and no accents. `node_modules`, a folder no history
+/// keeps, starts with its `n` in hex. A file also holds its id, which is where
 /// a reader takes it from.
 pub fn encode(id: &JsString) -> String {
     let bytes = id.as_bytes();
     if bytes.is_empty() {
         return "%".to_owned();
+    }
+    if bytes == b"node_modules" {
+        return "%6eode_modules".to_owned();
     }
     let mut out = String::with_capacity(bytes.len() + 4);
     for &b in bytes {
@@ -109,6 +113,7 @@ mod tests {
             assert!(seen.insert(name.to_lowercase()), "{id} gave {name} again");
         }
         assert_eq!(encode(&JsString::from("Cnwo0m7d")), "+cnwo0m7d");
+        assert_eq!(encode(&JsString::from("node_modules")), "%6eode_modules");
     }
 
     #[test]

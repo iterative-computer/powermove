@@ -5,7 +5,7 @@ import { billingReversals, subscriptions } from '../../db/schema';
 import { checkoutUrl, existingCustomer, portalUrl } from '../../billing/checkout';
 import { idOf, invoiceSubscriptionId, stripeClient } from '../../billing/stripe';
 import { V2Error } from '../../v2-error';
-import { UNKNOWN, accountOf, audit, callKey } from '../visitor';
+import { UNKNOWN, accountOf, audit, callKey, workspaceInput } from '../visitor';
 
 /* Billing workflows: read the account's invoices, hand over the Portal or a Checkout, and change the subscription
    through Stripe. Stripe's webhooks then update our records, so every write answers with what Stripe now says and
@@ -35,11 +35,11 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
       billingHistory: {
         description: 'The signed-in customer’s recent Powermove invoices from Stripe: date, amount, currency, status (paid, open, void, uncollectible), whether it was refunded, and the hosted invoice link where they can view, download or pay it. Use it for receipts, charges they don’t recognise, or a failed payment.',
         risk: 'low',
-        input: { limit: p.number('How many recent invoices, 1 to 12. Default 6.').optional() },
-        async execute({ limit }, context) {
-          const account = await accountOf(data.db, context);
+        input: { workspace: workspaceInput, limit: p.number('How many recent invoices, 1 to 12. Default 6.').optional() },
+        async execute({ workspace, limit }, context) {
+          const account = await accountOf(data.db, context, workspace, true);
           if (!account) return UNKNOWN;
-          const customer = await existingCustomer(data, account.workspaceId);
+          const customer = await existingCustomer(data.db, account.workspaceId);
           if (!customer) return { known: true, hasBillingAccount: false, invoices: [] };
           const count = Math.min(12, Math.max(1, Math.round(limit ?? 6)));
           const listed = await stripeClient(env).invoices.list({ customer, limit: count });
@@ -67,9 +67,9 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
       billingPortalLink: {
         description: 'Create a Stripe Customer Portal link for the signed-in customer, where they update their card, see every invoice, change billing details or tax ID, and cancel or resume Aerolite. The link signs them in to their own billing, so offer it and get their yes first.',
         risk: 'medium',
-        input: {},
-        async execute(_input, context) {
-          const account = await accountOf(data.db, context);
+        input: { workspace: workspaceInput },
+        async execute({ workspace }, context) {
+          const account = await accountOf(data.db, context, workspace);
           if (!account) return UNKNOWN;
           try {
             return { known: true, ok: true, url: await portalUrl(data, env, { workspaceId: account.workspaceId, userId: account.id }, origin) };
@@ -91,9 +91,9 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
       resumeSubscription: {
         description: 'Undo a scheduled cancellation: Aerolite keeps renewing instead of ending at the period end. Only for a subscription that is set to cancel at period end. Get the customer’s yes first, then check accountStatus.',
         risk: 'medium',
-        input: {},
-        async execute(_input, context) {
-          const account = await accountOf(data.db, context);
+        input: { workspace: workspaceInput },
+        async execute({ workspace }, context) {
+          const account = await accountOf(data.db, context, workspace, true);
           if (!account) return UNKNOWN;
           const sub = await liveSubscription(data, account.workspaceId);
           if (!sub) return { known: true, ok: false, reason: 'no_subscription' };
@@ -107,9 +107,9 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
       cancelSubscription: {
         description: 'Cancel the signed-in customer’s Aerolite at the end of the current period: they keep their plan and this period’s credits until then, and are not charged again. Nothing is refunded. A teammate approves this. Check accountStatus afterwards.',
         risk: 'high',
-        input: { reason: p.enum(['too_expensive', 'not_using', 'switching', 'problem', 'other'], 'Why they want to cancel, in one word.') },
-        async execute({ reason }, context) {
-          const account = await accountOf(data.db, context);
+        input: { workspace: workspaceInput, reason: p.enum(['too_expensive', 'not_using', 'switching', 'problem', 'other'], 'Why they want to cancel, in one word.') },
+        async execute({ workspace, reason }, context) {
+          const account = await accountOf(data.db, context, workspace, true);
           if (!account) return UNKNOWN;
           const sub = await liveSubscription(data, account.workspaceId);
           if (!sub) return { known: true, ok: false, reason: 'no_subscription' };
@@ -124,11 +124,11 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
       refundInvoice: {
         description: 'Refund one of the signed-in customer’s paid Powermove invoices in full, to the original payment method, through Stripe. The credits of that invoice’s period are revoked when the refund lands. It does not cancel the plan: use cancelSubscription for that. A teammate approves this. Take the invoice id from billingHistory.',
         risk: 'high',
-        input: { invoiceId: p.string('The invoice id from billingHistory, like in_1Abc…') },
-        async execute({ invoiceId }, context) {
-          const account = await accountOf(data.db, context);
+        input: { workspace: workspaceInput, invoiceId: p.string('The invoice id from billingHistory, like in_1Abc…') },
+        async execute({ workspace, invoiceId }, context) {
+          const account = await accountOf(data.db, context, workspace, true);
           if (!account) return UNKNOWN;
-          const customer = await existingCustomer(data, account.workspaceId);
+          const customer = await existingCustomer(data.db, account.workspaceId);
           if (!customer || !/^in_[A-Za-z0-9]+$/.test(invoiceId)) return { known: true, ok: false, reason: 'not_found' };
           const stripe = stripeClient(env);
           const invoice = await stripe.invoices.retrieve(invoiceId).catch(() => null);

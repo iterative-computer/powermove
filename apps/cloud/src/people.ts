@@ -17,7 +17,7 @@ export const goneAt = (deletedAt: Date | null) => deletedAt && new Date(deletedA
 export const stillHeld = (deletedAt: typeof projects.deletedAt | typeof workspaces.deletedAt) => sql`${deletedAt} > now() - make_interval(days => ${HOLD_DAYS})`;
 
 /** Soft limits: generous for real teams, there to stop abuse. */
-export const LIMITS = { teams: 10, members: 50, guests: 25, openInvites: 50, projects: 1000 } as const;
+export const LIMITS = { teams: 10, members: 50, guests: 25, openInvites: 50, projects: 1000, renders: 20 } as const;
 export function within(limit: keyof typeof LIMITS, count: number): void {
   if (count >= LIMITS[limit]) throw new V2Error(409, 'limit_reached', undefined, limit);
 }
@@ -59,11 +59,11 @@ export const guestsIn = async (db: Db, workspaceId: string) =>
 
 export type NoticeKind = 'guest_joined' | 'member_joined' | 'guest_left' | 'member_left' | 'removed_from_workspace' | 'removed_from_project' | 'role_changed'
   | 'project_deleted' | 'project_restored' | 'workspace_deleted' | 'workspace_restored' | 'owner_closed_account' | 'suspended' | 'unsuspended'
-  | 'guest_change_accepted' | 'extension_blocked' | 'mac_asking' | 'mac_approved' | 'mac_recovering' | 'mac_removed' | 'signed_in';
+  | 'guest_change_accepted' | 'extension_blocked' | 'render_asked' | 'render_accepted' | 'render_declined' | 'render_cancelled' | 'render_failed' | 'render_finished' | 'mac_asking' | 'mac_approved' | 'mac_recovering' | 'mac_removed' | 'signed_in';
 export type ActivityAction = 'workspace_created' | 'workspace_renamed' | 'workspace_deleted' | 'workspace_restored' | 'member_invited' | 'member_joined' | 'member_left'
   | 'member_removed' | 'role_changed' | 'invite_cancelled' | 'invite_declined' | 'project_created' | 'project_renamed' | 'project_deleted' | 'project_restored'
   | 'guest_invited' | 'guest_joined' | 'guest_left' | 'guest_removed' | 'guest_change_accepted' | 'guests_may_read'
-  | 'extension_blocked' | 'extension_unblocked' | 'extension_updated' | 'suspended' | 'unsuspended';
+  | 'extension_blocked' | 'extension_unblocked' | 'extension_updated' | 'history_started_again' | 'media_removed' | 'media_restored' | 'proxies_only' | 'originals_too' | 'render_asked' | 'render_finished' | 'suspended' | 'unsuspended';
 
 /** Leaves a notice for each of `people` but the one whose doing it was. */
 export async function tell(tx: Db, people: Iterable<string>, kind: NoticeKind, detail: Detail, except?: string): Promise<void> {

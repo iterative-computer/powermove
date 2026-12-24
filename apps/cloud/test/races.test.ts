@@ -4,7 +4,8 @@ import { expect, test } from 'bun:test';
 import { and, eq } from 'drizzle-orm';
 import { projectAccess } from '../src/access';
 import { localData } from '../src/db/client';
-import { projectGuests, projects, workspaceMembers } from '../src/db/schema';
+import { creditLedger, projectGuests, projects, subscriptions, workspaceMembers } from '../src/db/schema';
+import { MAX_TRANSCRIBING, reserve } from '../src/transcribe/meter';
 import { withData } from './db';
 import { cloud, code, join } from './people-helpers';
 
@@ -41,7 +42,7 @@ race('two owners going at once never leave a team without one', () => withData(a
 race('one signature, one invite and one document are each used once', () => withData(async (data) => {
   const { someone } = await cloud(data, () => localData(url!)), jude = await someone('jude', { plan: 'aerolite' }), film = await jude.project('film');
   for (let round = 0; round < ROUNDS; round++) {
-    const guest = await someone(`guest${round}`), proof = await jude.proof('invite', { projectId: film, to: guest.email });
+    const guest = await someone(`guest${round}`), proof = await jude.proof('invite', { projectId: film, to: guest.email, extensions: [] });
     const sent = await Promise.all([1, 2, 3].map(() => jude.call('POST', `/v2/projects/${film}/invites`, { to: guest.email }, proof)));
     expect(statuses(sent)).toEqual([201, 403, 403]);
     const { invite } = sent.find(([status]) => status === 201)![1];
@@ -75,4 +76,18 @@ race('a removal waits for a push that holds access, and a push after it finds th
     expect(await pusher.tx((tx) => projectAccess(tx, caller, film, { hold: true })).catch((error) => error.code)).toBe('not_found');
   } finally { await pusher.end(); }
   expect(code(await gil.call('GET', `/v2/projects/${film}`))).toEqual([404, 'not_found']);
+}), 60000);
+
+race('one person starts no more at once by spending from several workspaces', () => withData(async (data) => {
+  const { someone } = await cloud(data, () => localData(url!)), a = await someone('ann', { plan: 'aero' }), teams = [a.own, ...await Promise.all([1, 2, 3].map(async (n) => (await a.team(`Studio ${n}`)).id))];
+  for (const { workspaceId, currentPeriodStart, currentPeriodEnd } of await data.db.select().from(subscriptions)) {
+    await data.db.insert(creditLedger).values({ workspaceId, userId: a.id, kind: 'grant', idempotencyKey: `invoice:${workspaceId}`, credits: 1000, periodStart: currentPeriodStart, periodEnd: currentPeriodEnd });
+  }
+  for (let round = 0; round < ROUNDS; round++) {
+    const own = localData(url!), other = localData(url!);
+    const asked = await Promise.allSettled([...teams, ...teams].map((workspaceId, i) => reserve(i % 2 ? own : other, { workspaceId, userId: a.id, key: `${round}:${i}`, seconds: 1, unit: 1e6, globalDailyNano: 1e15 })));
+    expect(asked.filter((one) => one.status === 'fulfilled')).toHaveLength(MAX_TRANSCRIBING);
+    await data.db.delete(creditLedger).where(eq(creditLedger.kind, 'hold'));
+    await Promise.all([own.end(), other.end()]);
+  }
 }), 60000);

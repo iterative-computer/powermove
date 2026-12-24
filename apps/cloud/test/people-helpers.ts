@@ -32,7 +32,7 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
     const session = await seedSession(data, env, `${name}@example.com`), key = await mac();
     await data.db.update(user).set({ name }).where(eq(user.id, session.id));
     await data.db.insert(publishers).values({ handle: `${name}-h`, userId: session.id });
-    if (options.plan) await subscribe(session.id, options.plan);
+    if (options.plan) await subscribe(session.id, options.plan, session.workspaceId);
     const [own] = await data.db.select().from(workspaces).where(eq(workspaces.personalOf, session.id));
     const keyId = options.keyless ? '' : (await data.db.insert(personKeys).values({ userId: session.id, name: `${name}'s Mac`, publicKey: key.publicKey, usableAt: new Date(Date.now() - 1000) }).returning())[0]!.id;
     const call = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => request({ ...session.headers, ...headers }, method, path, body);
@@ -46,7 +46,7 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
       id: session.id, name, email: `${name}@example.com`, own: own!.id, mac: { ...key, id: keyId } as Mac, call, proof, signed,
       invite: (at: { workspaceId: string; role: 'owner' | 'member' } | { projectId: string }, to: string) => 'workspaceId' in at
         ? signed('invite', { workspaceId: at.workspaceId, to, role: at.role }, 'POST', `/v2/workspaces/${at.workspaceId}/invites`, { to, role: at.role })
-        : signed('invite', { projectId: at.projectId, to }, 'POST', `/v2/projects/${at.projectId}/invites`, { to }),
+        : signed('invite', { projectId: at.projectId, to, extensions: [] }, 'POST', `/v2/projects/${at.projectId}/invites`, { to }),
       accept: (inviteId: string) => signed('accept_invite', { inviteId }, 'POST', `/v2/invites/${inviteId}/accept`),
       project: async (name: string, workspaceId = own!.id): Promise<string> => (await call('POST', '/v2/projects', { workspaceId, documentId: `doc-${name}`, name }))[1].id,
       /** A team of theirs, on a plan of its own. */
@@ -59,8 +59,8 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
     };
     return me;
   }
-  const subscribe = (userId: string, plan: 'aerolite' | 'aero', workspaceId?: string) => data.db.insert(subscriptions).values({
-    id: `sub_${workspaceId ?? userId}`, userId, workspaceId, stripeCustomerId: `cus_${workspaceId ?? userId}`, stripePriceId: 'price', plan, status: 'active',
+  const subscribe = (userId: string, plan: 'aerolite' | 'aero', workspaceId: string) => data.db.insert(subscriptions).values({
+    id: `sub_${workspaceId}`, userId, workspaceId, stripeCustomerId: `cus_${workspaceId}`, stripePriceId: 'price', plan, status: 'active',
     currentPeriodStart: new Date(Date.now() - 86400000), currentPeriodEnd: new Date(Date.now() + 86400000), stripeUpdatedAt: new Date(),
   });
   return { env, outbox, request, someone };

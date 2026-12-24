@@ -24,7 +24,7 @@ test('a new account is Free: no plan, no credits, and the plans it can buy', asy
     const s = await stack(data);
     try {
       expect(await billing(s)).toEqual({
-        plan: null, status: null, cancelAtPeriodEnd: false, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [],
+        plan: null, status: null, cancelAtPeriodEnd: false, nextPlan: null, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [],
         plans: [{ id: 'aerolite', name: 'Aerolite', priceCents: 999, credits: 1000 }],
         extra: { remaining: 0, usable: false, paused: false },
         usage: { inference: 0, transcription: 0 },
@@ -112,7 +112,7 @@ test('a renewal resets credits to the plan’s grant; nothing rolls over', async
     const s = await stack(data);
     try {
       const { subscriptionId } = await subscribe(s);
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: 'request:test:one', credits: 0, costNanoUsd: 188 * CREDIT_NANO_USD, model: 'openai/gpt-6.2-sol', ...await periodOf(data, s.user.id) });
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: 'request:test:one', credits: 0, costNanoUsd: 188 * CREDIT_NANO_USD, model: 'openai/gpt-6.2-sol', ...await periodOf(data, s.user.id) });
       expect((await billing(s)).credits).toEqual({ included: 1000, used: 188, remaining: 812 });
       await new Promise(resolve => setTimeout(resolve, 1100)); // the new period starts on a later second
       await s.stripe.renew(subscriptionId);

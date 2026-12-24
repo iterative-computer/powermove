@@ -1,5 +1,7 @@
-import { and, desc, eq, gte, inArray, isNull, lt, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, like, lt, notInArray, sql } from 'drizzle-orm';
+import { memberOf } from '../access';
 import type { Db } from '../db/client';
+import { outer } from '../db/list';
 import { billingReversals, creditLedger, extraUsagePauses, subscriptions } from '../db/schema';
 import { PLANS, isPlanId, planById } from './plans';
 
@@ -32,7 +34,7 @@ export interface Balance { includedNano: number; usedNano: number; heldNano: num
 /** What AI used: Aero's requests and transcriptions. */
 export const isAi = inArray(creditLedger.usage, ['inference', 'transcription']);
 /** The period's requests: the holds and spends admitted in it, wherever they settle. */
-const inPeriod = (period: Period) => sql`${creditLedger.kind} in ('spend', 'hold') and ${creditLedger.periodStart} = ${period.start.toISOString()}::timestamptz`;
+const inPeriod = (period: Period) => sql`${creditLedger.pool} <> 'storage' and ${creditLedger.kind} in ('spend', 'hold') and ${creditLedger.periodStart} = ${period.start.toISOString()}::timestamptz`;
 /** A request's share of the balance. A spend is its cost. A hold counts in full until it settles: a live one as
     reserved, one older than its expiry (its call never settled) as spent, the safe side. */
 const live = sql`${creditLedger.kind} = 'hold' and ${creditLedger.holdExpiresAt} > now()`;
@@ -79,6 +81,8 @@ export interface BillingState {
   plan: { id: string; name: string; priceCents: number; interval: 'month' } | null;
   status: Status | null;
   cancelAtPeriodEnd: boolean;
+  /** The plan it moves down to when its period ends. */
+  nextPlan: string | null;
   credits: Credits;
   period: { start: string; end: string } | null;
   daily: Array<{ date: string; credits: number }>;
@@ -102,7 +106,7 @@ export async function billingState(db: Db, workspaceId: string, unit: number | n
   const extraLeft = unit === null ? 0 : Math.max(0, Math.floor((await extraBalance(db, workspaceId, unit)).remainingNano / unit));
   const paused = await extraPaused(db, workspaceId);
   if (!sub || !status || status === 'canceled' || !isPlanId(sub.plan)) {
-    return { plan: null, status: status === 'canceled' ? 'canceled' : null, cancelAtPeriodEnd: false, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [], plans, extra: { remaining: extraLeft, usable: false, paused }, usage: { inference: 0, transcription: 0 } };
+    return { plan: null, status: status === 'canceled' ? 'canceled' : null, cancelAtPeriodEnd: false, nextPlan: null, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [], plans, extra: { remaining: extraLeft, usable: false, paused }, usage: { inference: 0, transcription: 0 } };
   }
   const plan = planById(sub.plan);
   const period = { start: sub.currentPeriodStart, end: sub.currentPeriodEnd };
@@ -134,6 +138,7 @@ export async function billingState(db: Db, workspaceId: string, unit: number | n
     plan: { id: plan.id, name: plan.name, priceCents: plan.priceCents, interval: 'month' },
     status,
     cancelAtPeriodEnd: sub.cancelAtPeriodEnd,
+    nextPlan: sub.cancelAtPeriodEnd ? null : sub.nextPlan,
     credits,
     period: { start: period.start.toISOString(), end: period.end.toISOString() },
     daily,
@@ -144,11 +149,29 @@ export async function billingState(db: Db, workspaceId: string, unit: number | n
 }
 
 /** Serialises everything that changes what a workspace may spend (admitting a request, a subscription's period
-    changing) for the rest of the transaction. While a Worker that locks accounts may still run, the lock of the account
-    whose own workspace it is comes first: that one is all an older Worker takes. */
+    changing) for the rest of the transaction. */
 export async function lockBalance(tx: Db, workspaceId: string) {
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-balance:' || personal_of)) from workspaces where id = ${workspaceId} and personal_of is not null`);
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`aero-balance:${workspaceId}`}))`);
+}
+
+/** Holds what a person may spend of a workspace's, for the transaction that reserves it: they are in the workspace, and
+    stay in it until it ends (`not_found`, `suspended`); nothing else spends its balance; and they start nothing else
+    anywhere, so a limit on what one person runs at once counts every workspace. */
+export async function lockSpender(tx: Db, workspaceId: string, userId: string) {
+  await memberOf(tx, { kind: 'person', userId }, workspaceId, { hold: true });
+  await lockBalance(tx, workspaceId);
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`aero-person:${userId}`}))`);
+}
+
+/** Since midnight UTC. By `now()`, which an index can be read by (`clock_timestamp()` reads the whole ledger): a transaction
+    that began before midnight also counts the day before. */
+export const isToday = sql`${creditLedger.createdAt} >= date_trunc('day', now() at time zone 'UTC') at time zone 'UTC'`;
+/** What AI has spent and holds today across every workspace, in nano-USD, for the transaction that adds to it: nobody else
+    adds until it ends. */
+export async function spentToday(tx: Db): Promise<number> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-global-daily'))`);
+  const [row] = await tx.select({ nano: sql<string>`coalesce(sum(${amount}), 0)` }).from(creditLedger).where(and(isAi, isToday));
+  return Number(row!.nano);
 }
 
 /** The subscription and period an Aero request spends against now, by the database's clock (sampled with the
@@ -251,7 +274,7 @@ export async function sweepHolds(db: Db): Promise<number> {
 }
 
 /** Grants a period's credits, once per key (the invoice id), unless that invoice was already reversed. */
-export async function recordGrant(db: Db, grant: { workspaceId: string; userId: string; key: string; invoiceId: string; credits: number; subscriptionId: string; period: Period }): Promise<boolean> {
+export async function recordGrant(db: Db, grant: { workspaceId: string; userId: string | null; key: string; invoiceId: string; credits: number; subscriptionId: string; period: Period }): Promise<boolean> {
   const [reversed] = await db.select({ id: billingReversals.invoiceId }).from(billingReversals).where(eq(billingReversals.invoiceId, grant.invoiceId)).limit(1);
   if (reversed) return false;
   const rows = await db.insert(creditLedger).values({
@@ -263,16 +286,22 @@ export async function recordGrant(db: Db, grant: { workspaceId: string; userId: 
 
 /** Reverses an invoice (refunded, disputed, voided, uncollectible), once: records it, and revokes every grant of
     its period, so the period's remaining credits are zero. Returns whether this call recorded it. */
-export async function reverseInvoice(db: Db, reversal: { invoiceId: string; workspaceId: string; userId: string; reason: string; eventId: string }): Promise<boolean> {
+export async function reverseInvoice(db: Db, { periodStart, ...reversal }: { invoiceId: string; workspaceId: string; userId: string | null; reason: string; eventId: string; /** The period it paid for, when it isn't granted yet. */ periodStart: Date | null }): Promise<boolean> {
   const [grant] = await db.select({ periodStart: creditLedger.periodStart }).from(creditLedger)
     .where(and(eq(creditLedger.idempotencyKey, `invoice:${reversal.invoiceId}`), eq(creditLedger.workspaceId, reversal.workspaceId))).limit(1);
-  const recorded = await db.insert(billingReversals).values({ ...reversal, periodStart: grant?.periodStart ?? null }).onConflictDoNothing().returning({ id: billingReversals.invoiceId });
+  const recorded = await db.insert(billingReversals).values({ ...reversal, periodStart: grant?.periodStart ?? periodStart }).onConflictDoNothing().returning({ id: billingReversals.invoiceId });
   if (grant?.periodStart) {
     // The period's plan credits only: extra usage is never part of a plan invoice.
     await db.update(creditLedger).set({ revokedAt: sql`now()` })
       .where(and(eq(creditLedger.workspaceId, reversal.workspaceId), isPlanGrant, eq(creditLedger.periodStart, grant.periodStart), isNull(creditLedger.revokedAt)));
   }
   return recorded.length === 1;
+}
+
+/** Undoes `reverseInvoice`, for a dispute the bank decided for us: the period is paid again, with the credits it brought. */
+export async function restoreInvoice(db: Db, invoiceId: string): Promise<void> {
+  await db.delete(billingReversals).where(and(eq(billingReversals.invoiceId, invoiceId), like(billingReversals.reason, 'charge.dispute.%')));
+  await db.update(creditLedger).set({ revokedAt: null }).where(and(eq(creditLedger.idempotencyKey, `invoice:${invoiceId}`), sql`not exists (select 1 from billing_reversals r where r.workspace_id = ${outer(creditLedger.workspaceId)} and r.period_start = ${outer(creditLedger.periodStart)})`));
 }
 
 /** Credits already granted for the period that starts at `start`, revoked ones included (a reversed period gets no
@@ -288,7 +317,7 @@ export const packKey = (paymentIntentId: string) => `extra-pack:${paymentIntentI
 
 /** Adds extra usage (or takes it back, a support adjustment's negative credits), once per key: a bought pack or a
     support grant. */
-export async function grantExtra(db: Db, grant: { workspaceId: string; userId: string; key: string; credits: number; cause?: string | null }): Promise<boolean> {
+export async function grantExtra(db: Db, grant: { workspaceId: string; userId: string | null; key: string; credits: number; cause?: string | null }): Promise<boolean> {
   const rows = await db.insert(creditLedger).values({ workspaceId: grant.workspaceId, userId: grant.userId, kind: 'grant', pool: 'extra', idempotencyKey: grant.key, credits: grant.credits, cause: grant.cause ?? null })
     .onConflictDoNothing({ target: creditLedger.idempotencyKey }).returning({ id: creditLedger.id });
   return rows.length === 1;
@@ -296,7 +325,7 @@ export async function grantExtra(db: Db, grant: { workspaceId: string; userId: s
 
 /** Pauses a workspace's extra usage for a refunded or disputed payment of it, once per Stripe event. Nothing is
     taken back: a teammate looks at it and adjusts by hand (Median's adjustExtraUsage, resumeExtraUsage). */
-export async function pauseExtra(db: Db, pause: { eventId: string; workspaceId: string; userId: string; paymentIntentId: string; reason: string }): Promise<boolean> {
+export async function pauseExtra(db: Db, pause: { eventId: string; workspaceId: string; userId: string | null; paymentIntentId: string; reason: string }): Promise<boolean> {
   const rows = await db.insert(extraUsagePauses).values(pause).onConflictDoNothing().returning({ id: extraUsagePauses.eventId });
   return rows.length === 1;
 }
@@ -339,18 +368,17 @@ export async function everPaused(db: Db, workspaceId: string, paymentIntentId: s
     (`extra-from:<key>`) holds the rest. Plan credits are spent first, so a period's goodwill is unspent up to what
     the period has left. Ended periods count too: goodwill never should have expired. An account with a request
     still running is skipped (what its hold releases isn't known yet) and listed, to run again later. Idempotent. */
-export async function migrateGoodwill(data: { tx: <T>(fn: (tx: Db) => Promise<T>) => Promise<T>; db: Db }, unit: number): Promise<{ moved: Array<{ userId: string; key: string; moved: number }>; skipped: string[] }> {
+export async function migrateGoodwill(data: { tx: <T>(fn: (tx: Db) => Promise<T>) => Promise<T>; db: Db }, unit: number): Promise<{ moved: Array<{ userId: string | null; key: string; moved: number }>; skipped: string[] }> {
   const grants = await data.db.select({ workspaceId: creditLedger.workspaceId, userId: creditLedger.userId, key: creditLedger.idempotencyKey }).from(creditLedger)
     .where(and(isPlanGrant, sql`${creditLedger.idempotencyKey} like 'goodwill:%'`, isNull(creditLedger.revokedAt)))
     .orderBy(creditLedger.createdAt);
-  const moved: Array<{ userId: string; key: string; moved: number }> = [];
+  const moved: Array<{ userId: string | null; key: string; moved: number }> = [];
   const skipped = new Set<string>();
-  for (const { workspaceId: id, userId, key } of grants) {
-    const workspaceId = id!;
+  for (const { workspaceId, userId, key } of grants) {
     const result = await data.tx(async (tx) => {
       await lockBalance(tx, workspaceId);
       const [running] = await tx.select({ id: creditLedger.id }).from(creditLedger).where(and(eq(creditLedger.workspaceId, workspaceId), eq(creditLedger.kind, 'hold'))).limit(1);
-      if (running) { skipped.add(userId); return 0; }
+      if (running) { skipped.add(userId ?? workspaceId); return 0; }
       const [grant] = await tx.select().from(creditLedger).where(eq(creditLedger.idempotencyKey, key)).limit(1);
       if (!grant || grant.pool !== 'plan' || grant.revokedAt || !grant.periodStart || !grant.periodEnd) return 0;
       const left = Math.max(0, Math.floor((await periodBalance(tx, workspaceId, { start: grant.periodStart, end: grant.periodEnd }, unit)).remainingNano / unit));

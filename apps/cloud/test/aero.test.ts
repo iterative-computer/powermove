@@ -69,7 +69,7 @@ test('402 at zero credits: Free accounts and spent plans', async () =>
       expect(r.status).toBe(402);
       expect(await r.json() as unknown).toEqual({ error: { code: 'credits_exhausted' } });
       await subscribe(s);
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: 'request:all', credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD, model: 'openai/gpt-6.2-sol', ...await periodOf(data, s.user.id) });
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: 'request:all', credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD, model: 'openai/gpt-6.2-sol', ...await periodOf(data, s.user.id) });
       r = await chat(s, { model: 'openai/gpt-6.2-sol', messages: [{ role: 'user', content: 'hi' }] });
       expect(r.status).toBe(402);
       expect(s.ai.requests).toHaveLength(0);

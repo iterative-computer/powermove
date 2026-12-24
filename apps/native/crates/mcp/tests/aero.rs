@@ -1,4 +1,6 @@
 //! Exercise the same in-process Handle and kernel tool session the Agent panel uses.
+mod writer;
+
 use pm_agents::{
     Access, Event, Provider, RunResult,
     aero::{self, Model, Options, Reply},
@@ -1140,6 +1142,19 @@ impl pm_mcp::extensions::ExtensionHost for Extensions {
     fn reload(&self, _: &[String]) {}
     fn health(&self) -> pm_mcp::Result<Vec<Value>> {
         Ok(Vec::new())
+    }
+    fn versions(&self) -> pm_ext_history::History {
+        pm_ext_history::History::new(&self.0)
+    }
+    fn hold(&self) -> pm_mcp::Result<pm_ext_history::Lock> {
+        writer::hold(&self.0)
+    }
+    fn replace(
+        &self,
+        held: &pm_ext_history::Lock,
+        change: pm_mcp::extensions::Change<'_>,
+    ) -> pm_mcp::Result<()> {
+        writer::replace(&self.0, held, change)
     }
     fn api_pack(&self) -> Vec<(String, String)> {
         Vec::new()

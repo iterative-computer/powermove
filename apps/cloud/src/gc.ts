@@ -3,8 +3,12 @@ import type { Data } from './db/client';
 import { abuseCounters, desktopAuth, notices, objectLeases, objects, personChallenges, personKeys } from './db/schema';
 import { hasReference } from './objects/references';
 import { dataFor } from './db/client';
+import { outer } from './db/list';
+import { releaseCards } from './billing/cardholder';
 import { sweepHolds } from './billing/ledger';
+import { renewStorage } from './billing/storage';
 import { sweepStorage } from './sweep';
+import { reconcileAll } from './billing/webhook';
 import { productionProblems } from './production';
 
 const SWEEP_MS = 5 * 60_000;
@@ -30,8 +34,8 @@ export async function claimGcCandidates(data: Data, limit = 500): Promise<string
  */
 export async function markDeleting(data: Data, sha: string): Promise<boolean> {
   return data.tx(async tx => {
-    const [row] = await tx.select({gcState:objects.gcState,referenced:sql<boolean>`${hasReference(sql`${objects.sha}`)}`,
-      leased:sql<boolean>`exists (select 1 from object_leases l where l.sha = ${objects.sha} and l.expires_at > now())`})
+    const [row] = await tx.select({gcState:objects.gcState,referenced:sql<boolean>`${hasReference(outer(objects.sha))}`,
+      leased:sql<boolean>`not ${noLease(outer(objects.sha))}`})
       .from(objects).where(eq(objects.sha,sha)).for('update').limit(1);
     if (!row) return false;
     if (row.gcState === 'deleting') return true;
@@ -66,6 +70,10 @@ export async function sweepClaimed(data: Data, env: CloudflareBindings, shas: st
 
 export async function runGc(data: Data, env: CloudflareBindings): Promise<void> {
   await sweepHolds(data.db);
+  await releaseCards(data, env);
+  await reconcileAll(data, env);
+  // Before anything stored goes: until now it was kept, and that is paid for.
+  await renewStorage(data, env);
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
   await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - interval '2 days'`);

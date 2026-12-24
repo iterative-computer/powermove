@@ -9,7 +9,7 @@ import { endpointFor } from '../aero/providers';
 import { priced, pricingOf } from '../aero/pricing';
 import { ChatRequest, UnsupportedRequest, invalidRequest, prepare } from '../aero/translate';
 import { V2Error } from '../v2-error';
-import { ownWorkspace } from '../access';
+import { requestWorkspace } from '../access';
 
 async function sha256(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -57,7 +57,7 @@ export const aero = new Hono<Env>()
     const userId = c.var.session!.userId;
     const rate = await consume(c.var.data.db, 'aero_user', userId);
     if (!rate.ok) throw new V2Error(429, 'rate_limited', rate.retryAfterSeconds);
-    const workspaceId = await ownWorkspace(c.var.data.db, userId);
+    const { workspaceId } = await requestWorkspace(c);
     const { remainingNano, subscriptionId, period, refusal: empty } = await spendable(c.var.data.db, workspaceId, pricingOf(c.env).creditNanoUsd);
     if (!subscriptionId || !period) throw new V2Error(402, await refusal(c.var.data.db, workspaceId));
     if (remainingNano <= 0) throw new V2Error(402, empty);

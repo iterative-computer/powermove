@@ -17,6 +17,10 @@ export interface ObjectFacts {
   extensions?: LockEntry[] | null;
   /** An extension's `manifest.json`. */
   extension?: { id: string; dependsOn: string[] };
+  /** An asset's record: what it is called, its proxy, and the length of its originals, which are all else it names. */
+  asset?: { name: string; proxy: string | null; length: number };
+  /** All this file names are originals: the versions of them a project uses. */
+  originals?: true;
 }
 export interface Links { tree: string | null; parents: string[]; folders: string[]; files: string[]; media: string[]; facts: ObjectFacts | null }
 
@@ -75,13 +79,27 @@ function linksOfJson(body: Uint8Array): Links | null {
   // hold a hash that is no file of ours.
   if (!isRecord(json.fonts) && (typeof json.kind !== 'string' || ['project', 'comp', 'layer'].includes(json.kind))) return null;
   const media = new Set<string>();
-  collect(json, media);
-  return media.size ? { ...none(), media: [...media] } : null;
+  const { proxy, ...rest } = json;
+  collect(rest, media);
+  const facts: ObjectFacts | null = json.kind === 'asset' ? { asset: { name: nameOf(json), proxy: proxyOf(proxy, media), length: lengthOf(json.media) } } : json.kind === 'mediaVersions' ? { originals: true } : null;
+  collect({ proxy }, media);
+  return media.size ? { ...none(), media: [...media], facts } : null;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** Every `"sha256": "<hash>"`, and the hashes of a sequence's `frames`. */
+const nameOf = ({ value }: Record<string, unknown>) => isRecord(value) && typeof value.name === 'string' ? value.name.slice(0, 300) : '';
+/** The file beside the original, unless the asset names it as the original too. */
+const proxyOf = (proxy: unknown, originals: Set<string>) => isRecord(proxy) && typeof proxy.sha256 === 'string' && isSha256Hex(proxy.sha256) && !originals.has(proxy.sha256) ? proxy.sha256 : null;
+/** Of one file, or of a sequence's frames together. */
+function lengthOf(media: unknown): number {
+  if (!isRecord(media)) return 0;
+  const files = isRecord(media.sequence) && Array.isArray(media.sequence.frames) ? media.sequence.frames : [media];
+  return files.reduce((sum: number, file: unknown) => sum + (isRecord(file) && typeof file.length === 'number' && file.length > 0 ? file.length : 0), 0);
+}
+
+/** Every `"sha256": "<hash>"`: a file's, a comment's, each frame's of a sequence. Not what an extension keeps with an
+    asset (`ext`), which may be no file of ours. */
 function collect(value: unknown, into: Set<string>): void {
   const waiting = [value];
   while (waiting.length) {
@@ -90,8 +108,7 @@ function collect(value: unknown, into: Set<string>): void {
     if (!isRecord(next)) continue;
     for (const [key, item] of Object.entries(next)) {
       if (key === 'sha256' && typeof item === 'string' && isSha256Hex(item)) into.add(item);
-      else if (key === 'frames' && Array.isArray(item)) for (const frame of item) { if (typeof frame === 'string' && isSha256Hex(frame)) into.add(frame); else waiting.push(frame); }
-      else waiting.push(item);
+      else if (key !== 'ext') waiting.push(item);
     }
   }
 }
