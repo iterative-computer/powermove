@@ -70,6 +70,8 @@ const PLACES: &[(&str, &[(&str, usize)])] = &[
         &[
             ("compat-runner/src/compile.rs", 1),
             ("compat-runner/src/host.rs", 1),
+            // What an undo puts back only where it still holds.
+            ("mcp/src/extensions/mod.rs", 1),
         ],
     ),
     // What someone or the server accepted.
