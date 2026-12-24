@@ -6287,10 +6287,9 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
         let heavy_bokeh = dof_inline && mean_blur > 3.5;
         let albedo_edge = !native_guides() && !heavy_bokeh && i > 0u
           && dot(abs(sample_albedo - albedo_sum / f32(i)), vec3f(1.0)) > 0.35;
-        let sample_l = dot(smp.radiance, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
-        let mean_l = dot(rad, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w / f32(i);
-        let lum_edge = !native_guides() && dof_inline && i > 0u
-          && abs(sample_l - mean_l) > max(0.75, 0.75 * max(mean_l, sample_l));
+        // Nothing here may depend on how bright a sample came out. Drawing more
+        // after a bright one, and averaging them all, waters down every bright
+        // sample and darkens whatever is lit unevenly, however many are drawn.
         // The rim of something brighter than white shows every missing
         // sample, and what the camera sees directly is never denoised.
         let glow = dot(smp.emit, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
@@ -6304,7 +6303,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           mixed = mixed || sample_material != first_material || dot(nd.xyz, smp.normal) < .97;
         }
         let geom_edge = !heavy_bokeh && (first_object != smp.object || (smp.object != 0u && dot(nd.xyz, smp.normal) < 0.92));
-        if (geom_edge || albedo_edge || lum_edge) {
+        if (geom_edge || albedo_edge) {
           if (native_guides()) {
             // Bevels can belong to the same mesh as the front face. The
             // denoiser sees their normals, but still needs enough lighting
@@ -6317,10 +6316,10 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
             // (e.g. blind slats & pull-cords within one mesh). Preserve
             // complete RGB sets if either side of this edge is dispersive.
             // Heavily defocused bokeh relies on DoF-smoothed aux guides
-            // and caps at 8 spp on luminance outliers (6 spp baseline).
+            // and caps at 8 spp (6 spp baseline).
             let dispersive = pixel_dispersive;
             let edge_target = select(
-              select(8u, 12u, dispersive || albedo_edge || lum_edge),
+              select(8u, 12u, dispersive || albedo_edge),
               select(select(10u, 8u, heavy_bokeh), 12u, dispersive),
               dof_inline,
             );
