@@ -12,6 +12,7 @@ import type { LockEntry } from '../objects/links';
 import { record } from '../people';
 import { syncError, V2Error } from '../v2-error';
 import { settle, ungrant } from './guests';
+import { assetsIn, nameKinds, refuseBytes, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
 import { libraryOf, projectRef, refState, type Line, type RefState } from './refs';
 
 export type Asked = z.infer<typeof Sync.Push.Req>['body'];
@@ -53,6 +54,7 @@ async function landed(tx: Db, access: ProjectAccess, { to, extensions }: Asked):
     that the workspace has it for another project, never does it. */
 async function give(tx: Db, { projectId, workspaceId, as }: ProjectAccess, userId: string, media: string[]): Promise<void> {
   if (!media.length) return;
+  await refuseBytes(tx, projectId, workspaceId, media);
   await tx.execute(sql`update project_media m set state = 'stored', size = w.size, by = ${userId}, role = ${as}, at = now() from workspace_media w
     where m.project_id = ${projectId}::uuid and m.state = 'drive' and m.sha256 in ${list(media)} and w.workspace_id = ${workspaceId}::uuid and w.sha256 = m.sha256 and w.removed_at is null`);
   await tx.execute(sql`update workspace_media set leased_until = null where workspace_id = ${workspaceId}::uuid and leased_until is not null and sha256 in ${list(media)}
@@ -92,8 +94,7 @@ export class Move {
     const named = [...(await locksOf(tx, access, commits.map(({ sha }) => sha))).values()].flatMap((lock) => lock ?? []), moved = [...lines.values()].flat();
     const sources = await closureOf(tx, access, [...named, ...moved].map(({ tree }) => tree!));
     const fresh = await this.keep([...commits, ...moved].map(({ sha }) => sha), files, sources);
-    await this.media(await mediaIn(tx, access, files.files));
-    this.refuseMissing();
+    await this.media(files.files);
 
     const locks = await this.locks(commits, ref?.commit ?? null, moves, library);
     const entries = commits.flatMap(({ sha }) => locks.get(sha)!);
@@ -184,19 +185,27 @@ export class Move {
   /** Records the media the new versions name. A member shares what their workspace has; a guest only what is the
       project's already, or what they sent it. What stays on a drive is written down and gives nobody anything, and it
       stays that way until someone gives it (`give`): a guest may have named it, for a member's next version to carry. */
-  private async media(named: string[]): Promise<void> {
-    const { tx, access: { projectId, workspaceId, as } } = this, held = list(named);
+  private async media(files: string[]): Promise<void> {
+    const { tx, access, access: { projectId, workspaceId, as }, asked: { driveMedia } } = this, named = await mediaIn(tx, access, files), held = list(named);
+    const assets = await assetsIn(tx, files), only = assets.length > 0 && await takesOnlyProxies(tx, workspaceId);
+    if (only) await refuseOriginals(tx, projectId, workspaceId, this.guest, assets, driveMedia);
+    // Sent, and then left on a drive after all.
+    if (driveMedia.length) await tx.execute(sql`update project_media set state = 'drive', by = ${this.userId}, role = ${as} where project_id = ${projectId}::uuid and state = 'stored' and leased_until is not null
+      and (by = ${this.userId} or ${only} and sha256 in ${list(assets.flatMap(({ originals }) => originals))}) and sha256 in ${list(driveMedia.map(({ sha256 }) => sha256))} and sha256 in ${held}`);
     await tx.execute(sql`update workspace_media set leased_until = null where workspace_id = ${workspaceId}::uuid and removed_at is null and leased_until is not null and sha256 in ${held}`);
     await tx.execute(sql`update project_media set leased_until = null where project_id = ${projectId}::uuid and leased_until is not null and sha256 in ${held}`);
     if (!this.guest) {
       await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role) select ${projectId}::uuid, w.sha256, w.size, 'stored', ${this.userId}, ${as} from workspace_media w
-        where w.workspace_id = ${workspaceId}::uuid and w.removed_at is null and w.sha256 in ${held} and w.sha256 not in ${list(this.asked.driveMedia.map(({ sha256 }) => sha256))}
+        where w.workspace_id = ${workspaceId}::uuid and w.removed_at is null and w.sha256 in ${held} and w.sha256 not in ${list(driveMedia.map(({ sha256 }) => sha256))}
         on conflict (project_id, sha256) do update set state = 'stored', size = excluded.size where project_media.state = 'removed'`);
     }
     const wanted = new Set(named);
     await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role) select ${projectId}::uuid, r.sha256, r.size, 'drive', ${this.userId}, ${as}
-      from ${rows([...new Map(this.asked.driveMedia.filter(({ sha256 }) => wanted.has(sha256)).map((file) => [file.sha256, file])).values()], 'sha256 text, size bigint')} on conflict do nothing`);
+      from ${rows([...new Map(driveMedia.filter(({ sha256 }) => wanted.has(sha256)).map((file) => [file.sha256, file])).values()], 'sha256 text, size bigint')} on conflict do nothing`);
     for (const { sha256 } of rowsOf<{ sha256: string }>(await tx.execute(sql`select n.sha256 from jsonb_array_elements_text(${JSON.stringify(named)}::jsonb) n(sha256) where not exists (select 1 from project_media m where m.project_id = ${projectId}::uuid and m.sha256 = n.sha256 ${this.guest ? sql`and (m.guests or m.state <> 'stored')` : sql``})`))) this.absent.media.add(sha256);
+    this.refuseMissing();
+    await nameKinds(tx, projectId, assets);
+    if (only) await refuseUnproxied(tx, projectId, assets, driveMedia);
   }
 
   /** A guest names what this project already gave its guests, or holds what they changed. */

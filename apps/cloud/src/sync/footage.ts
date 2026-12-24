@@ -1,6 +1,7 @@
 /* What an owner does about a workspace's storage: files only old versions use can be taken out, held for 30 days, and put
    back until then. */
 import { sql } from 'drizzle-orm';
+import type { MediaKind } from '@powermove/registry/wire';
 import { ownerOf, type Caller } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
@@ -19,7 +20,7 @@ async function inUse(db: Db, workspaceId: string): Promise<Set<string>> {
 
 export async function oldMedia(db: Db, workspaceId: string) {
   const used = await inUse(db, workspaceId);
-  const files = rowsOf<{ sha256: string; size: string; projects: { id: string; name: string }[] }>(await db.execute(sql`select w.sha256, w.size, jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name) order by p.name) as projects
+  const files = rowsOf<{ sha256: string; size: string; kind: MediaKind; projects: { id: string; name: string }[] }>(await db.execute(sql`select w.sha256, w.size, min(m.kind) as kind, jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name) order by p.name) as projects
     from workspace_media w join project_media m on m.sha256 = w.sha256 and m.state = 'stored' join projects p on p.id = m.project_id and p.workspace_id = w.workspace_id
     where w.workspace_id = ${workspaceId}::uuid and w.removed_at is null and w.leased_until is null and p.deleted_at is null group by w.sha256, w.size order by w.size desc, w.sha256`));
   return files.filter(({ sha256 }) => !used.has(sha256)).map((file) => ({ ...file, size: Number(file.size) }));

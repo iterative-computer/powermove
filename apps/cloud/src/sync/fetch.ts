@@ -1,7 +1,7 @@
 /* What a pull reads: objects in the Store's frame format, and media by short-lived links. */
 import { sql } from 'drizzle-orm';
 import type { z } from 'zod';
-import type { Stamp, Sync } from '@powermove/registry/wire';
+import type { MediaKind, Stamp, Sync } from '@powermove/registry/wire';
 import type { ProjectAccess } from '../access';
 import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
@@ -45,15 +45,16 @@ const LINK_MS = 15 * 60_000;
 interface Link { project: string; user: string; sha256: string; expires: number }
 type Download = z.infer<typeof Sync.Downloads.Res>['media'][number];
 export async function downloads(db: Db, env: CloudflareBindings, access: ProjectAccess, userId: string, media: string[]): Promise<Download[]> {
-  const found = new Map(rowsOf<StampRow & { sha256: string; size: string; state: 'stored' | 'drive' | 'removed'; mine: boolean }>(await db.execute(sql`
-    select m.sha256, m.size, m.state, ${access.as !== 'guest'} or m.guests as mine, ${stampColumns(sql`m.by`, sql`m.role`, sql`m.at`)} from project_media m where m.project_id = ${access.projectId}::uuid and m.sha256 in ${list(media)}`)).map((row) => [row.sha256, row]));
+  const found = new Map(rowsOf<StampRow & { sha256: string; size: string; state: 'stored' | 'drive' | 'removed'; kind: MediaKind; mine: boolean }>(await db.execute(sql`
+    select m.sha256, m.size, m.state, m.kind, ${access.as !== 'guest'} or m.guests as mine, ${stampColumns(sql`m.by`, sql`m.role`, sql`m.at`)} from project_media m where m.project_id = ${access.projectId}::uuid and m.sha256 in ${list(media)}`)).map((row) => [row.sha256, row]));
   const expires = Date.now() + LINK_MS;
   return Promise.all(media.map(async (sha256): Promise<Download> => {
     const row = found.get(sha256), size = Number(row?.size);
     if (!row?.mine) return { sha256, state: 'unknown' };
-    if (row.state === 'drive') return { sha256, state: 'drive', size, by: stampOf(row) satisfies Stamp };
-    if (row.state === 'removed') return { sha256, state: 'removed', size };
-    return { sha256, state: 'stored', size, url: `/v2/media/${await seal(env, 'media', { project: access.projectId, user: userId, sha256, expires } satisfies Link)}`, expiresAt: new Date(expires).toISOString() };
+    const { kind } = row;
+    if (row.state === 'drive') return { sha256, state: 'drive', kind, size, by: stampOf(row) satisfies Stamp };
+    if (row.state === 'removed') return { sha256, state: 'removed', kind, size };
+    return { sha256, state: 'stored', kind, size, url: `/v2/media/${await seal(env, 'media', { project: access.projectId, user: userId, sha256, expires } satisfies Link)}`, expiresAt: new Date(expires).toISOString() };
   }));
 }
 export async function readLink(env: CloudflareBindings, token: string): Promise<Link | null> {
@@ -73,6 +74,6 @@ export async function versionOf(db: Db, projectId: string, commit: string) {
   const [there] = rowsOf<{ tree: string }>(await db.execute(sql`select l.tree from project_commits c join object_links l on l.sha = c.sha where c.project_id = ${projectId}::uuid and c.sha = ${commit} and c.retired_at is null`));
   if (!there) return null;
   const own = await closureOf(db, null, [there.tree]), extensions = (await locksOf(db, null, [commit])).get(commit) ?? [], sources = await closureOf(db, null, extensions.map(({ tree }) => tree));
-  const media = rowsOf<{ sha256: string; size: string; state: 'stored' | 'drive' | 'removed' }>(await db.execute(sql`select sha256, size, state from project_media where project_id = ${projectId}::uuid and sha256 in ${list(await mediaIn(db, null, own.files))}`));
+  const media = rowsOf<{ sha256: string; size: string; state: 'stored' | 'drive' | 'removed'; kind: MediaKind }>(await db.execute(sql`select sha256, size, state, kind from project_media where project_id = ${projectId}::uuid and sha256 in ${list(await mediaIn(db, null, own.files))}`));
   return { objects: [...new Set([commit, ...everything(own), ...everything(sources)])], extensions, media: media.map((file) => ({ ...file, size: Number(file.size) })) };
 }

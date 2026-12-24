@@ -167,7 +167,7 @@ test('footage only old versions use can be taken out, and put back for 30 days',
   await pushed(s.owner, s.film, null, one);
   await pushed(s.owner, s.film, one.commit, two);
   const base = `/v2/workspaces/${s.workspace}/storage`, state = async (sha: string) => (await s.guest.ask('POST', `/v2/projects/${s.film}/downloads`, { media: [sha] })).body.media[0].state;
-  expect((await s.owner.ask('GET', `${base}/old`)).body).toEqual({ media: [{ sha256: a, size: 8, projects: [{ id: s.film, name: 'film' }] }] });
+  expect((await s.owner.ask('GET', `${base}/old`)).body).toEqual({ media: [{ sha256: a, size: 8, kind: 'original', projects: [{ id: s.film, name: 'film' }] }] });
   expect(code(await s.member.ask('GET', `${base}/old`))).toEqual([403, 'owners_only']);
   expect((await s.owner.ask('POST', `${base}/remove`, { media: [a, b] })).body.error).toEqual({ code: 'in_use', media: [b] });
   const before = (await s.member.ask('GET', base)).body;

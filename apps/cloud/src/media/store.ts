@@ -7,6 +7,7 @@ import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import { each } from '../objects/ingest';
 import { admit, leaseEnd } from '../storage';
+import { refuseBytes } from '../sync/proxies';
 
 export interface MediaFile { sha256: string; bytes: Uint8Array }
 export type MediaRejection = 'hash_mismatch' | 'too_large' | 'try_again';
@@ -61,6 +62,7 @@ export async function storeMedia(data: Data, bucket: R2Bucket, access: ProjectAc
     else rejected.push({ sha256: file.sha256, code: 'hash_mismatch' });
   }
   if (!good.length) return { stored: [], rejected };
+  await refuseBytes(data.db, access.projectId, access.workspaceId, good.map(({ sha256 }) => sha256));
   const sizes = good.map(({ sha256, bytes }) => ({ sha256, size: bytes.length }));
   await data.tx(async (tx) => admit(tx, access, userId, await newMediaBytes(tx, access.workspaceId, sizes)));
   const blobs = new Map(rowsOf<{ sha256: string; key: string; ready: boolean }>(await data.db.execute(sql`
