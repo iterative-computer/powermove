@@ -27,13 +27,10 @@ pub struct EngineFonts {
 impl EngineFonts {
     /// Fonts at the broker's current generation.
     pub fn new(broker: &FontBroker, health: &FontHealth) -> Self {
-        let generation = broker.generation();
+        let resolver = BrokerResolver::new(broker.clone(), health.clone());
         EngineFonts {
-            measure: pm_eval::text_measure::CompatMeasure::new(BrokerResolver::new(
-                broker.clone(),
-                health.clone(),
-            )),
-            generation,
+            generation: resolver.generation(),
+            measure: pm_eval::text_measure::CompatMeasure::new(resolver),
             broker: broker.clone(),
         }
     }
@@ -116,24 +113,41 @@ impl RenderFonts {
         }
     }
 
-    /// The registry generation (includes project font changes).
+    /// The next frames are of `project` ([`FontBroker::for_project`]).
+    pub fn use_project(&mut self, project: u64) {
+        if self.broker.project() != Some(project) {
+            self.broker = self.broker.for_project(project);
+        }
+    }
+
+    /// The next frames are of no open project.
+    pub fn leave_project(&mut self) {
+        self.broker = self.broker.for_none();
+    }
+
+    /// The registry generation (includes the project's own fonts).
     pub fn generation(&self) -> u64 {
         self.broker.generation()
     }
 
     /// Installs fonts at the broker's generation into `renderer` when it has
-    /// none or older ones; true when it installed.
+    /// none or others; true when they were made anew, false when they are
+    /// the ones it has or had for another project.
     pub fn sync(&self, renderer: &mut crate::Renderer, installed: &mut Option<u64>) -> bool {
         let generation = self.generation();
         let reinstall = self.reinstall.swap(false, Ordering::AcqRel);
         if *installed == Some(generation) && !reinstall {
             return false;
         }
-        let fonts: Box<dyn crate::text::TextFonts> =
-            Box::new(EngineFonts::new(&self.broker, &self.health));
-        renderer.set_text_fonts(Some(fonts));
+        let make = || -> Box<dyn crate::text::TextFonts> {
+            Box::new(EngineFonts::new(&self.broker, &self.health))
+        };
         *installed = Some(generation);
-        true
+        if reinstall {
+            renderer.set_text_fonts(Some(make()));
+            return true;
+        }
+        renderer.switch_text_fonts(generation, |g| self.broker.is_current(g), make)
     }
 
     /// After a render: the font failure it met, if any. The renderer's fonts

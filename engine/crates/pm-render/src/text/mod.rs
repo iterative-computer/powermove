@@ -152,8 +152,12 @@ pub struct TextContext {
     outlines: Outlines,
     bitmaps: Bitmaps,
     generation: u64,
+    /// The last `generation` given, whichever fonts it was for.
+    last_generation: u64,
     /// The fonts' own generation when last synced.
     fonts_generation: u64,
+    /// Other open projects' fonts ([`Self::switch_fonts`]).
+    parked: Vec<ParkedFonts>,
     captions_hidden: bool,
     unsupported: Vec<String>,
     /// Each plain level 1 layer's last device plan, by node address:
@@ -162,6 +166,17 @@ pub struct TextContext {
     /// How heavy text draws.
     smoothing: TextWeight,
 }
+
+/// Fonts another project draws with, and the generations they were in use
+/// with: back in use, what they drew is still theirs.
+struct ParkedFonts {
+    fonts: Box<dyn TextFonts>,
+    generation: u64,
+    fonts_generation: u64,
+}
+
+/// Projects whose fonts are kept while others draw.
+const PARKED_FONTS: usize = 3;
 
 /// How heavy text draws (TEXT-SMOOTH-1, docs/engine/text-render.md).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -327,7 +342,9 @@ impl Default for TextContext {
             outlines: Outlines::new(),
             bitmaps: Bitmaps::new(),
             generation: 0,
+            last_generation: 0,
             fonts_generation: 0,
+            parked: Vec::new(),
             captions_hidden: false,
             unsupported: Vec::new(),
             level1_plans: Default::default(),
@@ -344,9 +361,53 @@ impl TextContext {
 
     pub fn set_fonts(&mut self, fonts: Option<Box<dyn TextFonts>>) {
         self.fonts = fonts;
+        self.parked.clear();
         self.forget_glyphs();
-        self.generation += 1;
+        self.next_generation();
         self.fonts_generation = self.fonts.as_ref().map_or(0, |f| f.generation());
+    }
+
+    /// Draws with the fonts of `generation`: the ones kept from when they
+    /// were last in use, or `make`'s. Viewers of two projects with fonts of
+    /// their own take turns on one renderer, and neither starts over at the
+    /// other's turn. Fonts no longer `live` go. True when they were made.
+    pub(crate) fn switch_fonts(
+        &mut self,
+        generation: u64,
+        live: impl Fn(u64) -> bool,
+        make: impl FnOnce() -> Box<dyn TextFonts>,
+    ) -> bool {
+        self.parked.retain(|p| live(p.fonts_generation));
+        if live(self.fonts_generation)
+            && let Some(fonts) = self.fonts.take()
+        {
+            self.parked.push(ParkedFonts {
+                fonts,
+                generation: self.generation,
+                fonts_generation: self.fonts_generation,
+            });
+        }
+        let kept = |p: &ParkedFonts| p.fonts_generation == generation;
+        if let Some(at) = self.parked.iter().position(kept) {
+            let parked = self.parked.remove(at);
+            self.fonts = Some(parked.fonts);
+            self.generation = parked.generation;
+            self.fonts_generation = generation;
+            return false;
+        }
+        let excess = self.parked.len().saturating_sub(PARKED_FONTS);
+        self.parked.drain(..excess);
+        let fonts = make();
+        self.fonts_generation = fonts.generation();
+        self.fonts = Some(fonts);
+        self.forget_glyphs();
+        self.next_generation();
+        true
+    }
+
+    fn next_generation(&mut self) {
+        self.last_generation += 1;
+        self.generation = self.last_generation;
     }
 
     /// Before a layer: the fonts catch up with their registry, and a new
@@ -368,7 +429,7 @@ impl TextContext {
             if g != self.fonts_generation {
                 before_reset(self);
                 self.fonts_generation = g;
-                self.generation += 1;
+                self.next_generation();
                 self.forget_glyphs();
             }
         }
@@ -393,7 +454,8 @@ impl TextContext {
     pub fn set_weight(&mut self, weight: TextWeight) {
         if self.smoothing != weight {
             self.smoothing = weight;
-            self.generation += 1;
+            self.parked.clear();
+            self.next_generation();
         }
     }
 

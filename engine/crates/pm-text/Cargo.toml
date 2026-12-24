@@ -74,6 +74,11 @@ harness = false
 
 [[test]]
 # Runs on the main thread (the CoreText registry uses AppKit's font manager).
+name = "project_fonts"
+harness = false
+
+[[test]]
+# Runs on the main thread (the CoreText registry uses AppKit's font manager).
 name = "blink_sizes"
 harness = false
 

@@ -783,6 +783,7 @@ pub(crate) mod tests {
         fn generation(&self) -> u64 {
             0
         }
+        fn use_fonts(&mut self, _: Option<&Arc<pm_text::project_fonts::FontSet>>) {}
         fn answer(&mut self, queries: &[Query]) -> Result<Answers, String> {
             for q in queries {
                 if self.seen.insert(q.clone()) {

@@ -1958,8 +1958,14 @@ impl<S: pm_text::host::FontSource> pm_text::host::FontSource for Recorded<'_, S>
         self.answers.lock().unwrap().merge(&answers);
         Ok(answers)
     }
+    fn use_fonts(&mut self, project: Option<&Arc<pm_text::project_fonts::FontSet>>) {
+        self.inner.use_fonts(project);
+    }
     fn blob(&self, key: &str) -> Option<pm_text::font::FontBytes> {
         self.inner.blob(key)
+    }
+    fn origin(&self, key: &str) -> pm_text::host::FontOrigin {
+        self.inner.origin(key)
     }
 }
 /// A face as two registries can both name it: its file (the registry's

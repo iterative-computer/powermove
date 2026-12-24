@@ -9,8 +9,7 @@
 //! stateful logic over the same deterministic registry answers.
 
 use crate::blink::chars;
-use crate::font::{FaceId, FaceInfo, FontDesc, FontResolver};
-use read_fonts::{FontRef, TableProvider};
+use crate::font::{FaceId, FaceInfo, FontDesc, FontResolver, has_glyph};
 use std::collections::HashMap;
 
 type Key = (String, u32, bool, u32);
@@ -30,15 +29,6 @@ impl<R: FontResolver> FallbackCached<R> {
             map: HashMap::new(),
         }
     }
-}
-
-/// `typeface->unicharToGlyph(ch) != 0`.
-fn has_glyph(info: &FaceInfo, ch: u32) -> bool {
-    FontRef::from_index(info.data.as_slice(), info.index)
-        .ok()
-        .and_then(|f| f.cmap().ok())
-        .and_then(|c| c.map_codepoint(ch))
-        .is_some_and(|g| g.to_u32() != 0)
 }
 
 impl<R: FontResolver> FontResolver for FallbackCached<R> {
