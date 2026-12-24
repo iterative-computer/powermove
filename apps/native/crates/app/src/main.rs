@@ -699,7 +699,7 @@ fn main() -> Result<()> {
             fonts: jobs_broker,
         });
         mcp_services::connect_engine(&tools, engine.export_activity(), agent_overrides)?;
-        tools.keep_for_stills();
+        tools.keep();
         {
             let mut automation = tools.automation.lock().unwrap();
             automation.surfaces = Some(Arc::new(bridge));

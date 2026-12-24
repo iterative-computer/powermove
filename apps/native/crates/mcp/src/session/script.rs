@@ -1835,11 +1835,14 @@ impl McpSession {
         let started = Instant::now();
         let checked = Arc::new(Mutex::new(None));
         if let Source::Whole(source) = &source {
-            let found = check(&bundle, source, stop_check.clone()).map_err(Error::invalid)?;
+            let mut found = check(&bundle, source, stop_check.clone()).map_err(Error::invalid)?;
             if !found.is_empty() {
                 let checked_ms = started.elapsed().as_millis() as u64;
+                // What stops it is all there is to fix.
+                let stops = !found.iter().all(only_loose);
+                found.retain(|d| !stops || !only_loose(d));
                 let mut errors = type_errors(&bundle.registry, source, &found, checked_ms);
-                if !found.iter().all(only_loose) {
+                if stops {
                     add_types(&mut errors, declarations.as_ref());
                     self.failed_script = Some(source.clone());
                     return Ok(Plan::Answer(errors));
@@ -1881,6 +1884,7 @@ impl McpSession {
         self.script_focus = self.active.as_ref().map(|active| FocusMark {
             focus: active.focus.clone(),
             focus_comp: active.focus_comp.clone(),
+            default_comp: active.default_comp.clone(),
             comp_focus: active.comp_focus.clone(),
             known_layers: active.known_layers.clone(),
             interface,
@@ -1996,6 +2000,7 @@ impl McpSession {
             if let Some(mark) = mark {
                 session.focus = mark.focus;
                 session.focus_comp = mark.focus_comp;
+                session.default_comp = mark.default_comp;
                 session.comp_focus = mark.comp_focus;
             }
             if let Some(known) = known {
@@ -2086,6 +2091,7 @@ impl McpSession {
                 {
                     session.focus = mark.focus;
                     session.focus_comp = mark.focus_comp;
+                    session.default_comp = mark.default_comp;
                     session.comp_focus = mark.comp_focus;
                     session.known_layers = mark.known_layers;
                 }
@@ -2287,7 +2293,7 @@ impl McpSession {
                     crate::views::open_composition(&*host, id)?
                 }
             };
-            if let Some(changed) = crate::views::composition_change(script.seen_comp.as_ref(), &now)
+            if let Some(changed) = self.composition_change(script.seen_comp.as_ref(), &now)
             {
                 result["compositionChanged"] = changed;
             }
@@ -2304,7 +2310,7 @@ impl McpSession {
 fn only_loose(d: &pm_runtime_v8::Diagnostic) -> bool {
     match d.code {
         // Possibly null, undefined or unknown; an untyped parameter.
-        2531..=2533 | 18046..=18049 | 7005 | 7006 | 7019 | 7031 | 7034 | 7053 => true,
+        2531..=2533 | 18046..=18049 | 7005 | 7006 | 7015 | 7019 | 7031 | 7034 | 7053 => true,
         2322 | 2345 => {
             let named: Vec<&str> = d.message.lines().next().unwrap_or("").split('\'').collect();
             let (Some(from), Some(to)) = (named.get(1), named.get(3)) else {
@@ -2426,6 +2432,7 @@ pub(crate) enum Plan {
 pub(crate) struct FocusMark {
     focus: Vec<String>,
     focus_comp: Option<String>,
+    default_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
     known_layers: std::collections::HashSet<String>,
     interface: Option<Vec<String>>,
@@ -3738,6 +3745,16 @@ mod tests {
         );
         assert_eq!(s2["isError"], false, "{s2}");
         assert_eq!(result(&s2)["value"], 3);
+        // The way it is naturally written: a member of pm.state.
+        let member = session.call(
+            script::TOOL,
+            json!({"script":"pm.state.ids = ['a', 'b'];\nconst had = 'ids' in pm.state;\nconst ids = pm.state.ids;\ndelete pm.state.ids;\nreturn { had, ids, count: pm.state.note.count, gone: pm.state.ids ?? null, keys: pm.state.keys() };"}),
+        );
+        assert_eq!(member["isError"], false, "{member}");
+        assert_eq!(
+            result(&member)["value"],
+            json!({ "had": true, "ids": ["a", "b"], "count": 3, "gone": null, "keys": ["note"] })
+        );
         // w242: a big value is kept by reference, and nothing a set cannot
         // keep fails the script or takes back its edits.
         let big = session.call(

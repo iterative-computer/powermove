@@ -2420,6 +2420,28 @@ fn an_adjusted_cut_keeps_its_id_and_its_other_edge() {
     assert!((num(&r["duration"]) - clips[1].1).abs() < 1e-6, "{r} {clips:?}");
 }
 
+/// An adjust that leaves nothing to cut puts the cut back as it was. The
+/// cut was lost, and tighten failed on the cut it could no longer find.
+#[test]
+fn an_adjust_refused_keeps_the_cut() {
+    let f = Fixture::new();
+    // The dialogue read hears a sound where the first cut took silence.
+    let mut read = talk();
+    read.as_array_mut().unwrap().insert(11, json!({"text":"Uh","start":5.92,"end":6.38}));
+    f.host.lock().unwrap().speech = Some(Arc::new(Dialogue { transcript: talk(), read, gaps: json!([]) }));
+    let r = f.script(
+        &talk(),
+        "await pm.timeline.cut(pm.ids.layer(\"clip\"), [{ start: 5.5, end: 5.8, kind: \"pause\", reason: \"dead air\", exact: true }]);\n\
+         const before = await pm.cuts.list();\n\
+         const a = await pm.cuts.adjust(before[0].id, { inEdge: -0.04 });\n\
+         return { before, a, after: await pm.cuts.list() };",
+    );
+    assert_eq!(r["a"]["adjusted"], false, "{r}");
+    assert!(r["a"]["why"].as_str().unwrap().starts_with("Nothing was cut"), "{r}");
+    assert_eq!(r["after"][0]["id"], r["before"][0]["id"], "{r}");
+    assert_eq!(r["after"][0]["source"], r["before"][0]["source"], "{r}");
+}
+
 /// w230: an edge moved past a kept word's transcript edge is placed exactly
 /// where asked ("So" leaks there by ear) and the result says which word.
 #[test]

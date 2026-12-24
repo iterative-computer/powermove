@@ -4099,7 +4099,7 @@ impl Properties {
         time: f64,
     ) -> Result<Option<Request>, String> {
         if intent["type"] == "row-action" && intent["action"] == "toggle-smart-control" {
-            return self.toggle_control(model, caller, intent, time).map(Some);
+            return self.toggle_control(model, caller, intent).map(Some);
         }
         if intent["type"] == "stagger-curve" {
             return self.stagger_curve(model, caller, intent, time);

@@ -77,7 +77,6 @@ pub enum GroupCommand {
         members: Option<Vec<String>>,
         name: Option<String>,
         controls: Value,
-        time: f64,
     },
     /// Scale member offsets, spans and layer-local animation about the group in point.
     Stretch { group_id: String, factor: f64 },
@@ -114,13 +113,12 @@ impl GroupCommand {
                 group_id,
                 name,
                 time,
-            } => group(cx, layer_ids, group_id, name.as_deref(), *time),
+            } => group(cx, layer_ids, group_id, name.as_deref(), Some(*time)),
             GroupCommand::Smart {
                 group_id,
                 members,
                 name,
                 controls,
-                time,
             } => {
                 if let Some(ids) = members {
                     group(
@@ -128,7 +126,7 @@ impl GroupCommand {
                         ids,
                         group_id,
                         Some(name.as_deref().unwrap_or("Agent Group")),
-                        *time,
+                        None,
                     )?;
                 }
                 publish_controls(cx, group_id, controls)
@@ -162,13 +160,14 @@ fn index_of(layers: &[Value], id: &str) -> Option<usize> {
         .position(|l| values::text(l, "id") == Some(id))
 }
 
-/// `PM.groupLayers(ids, name)`.
+/// `PM.groupLayers(ids, name)`. The pivot is the members' centre at `time`;
+/// without one, or at a time none of them plays, in the middle of the group.
 pub(super) fn group(
     cx: &mut Cx<'_>,
     ids: &[String],
     group_id: &str,
     name: Option<&str>,
-    time: f64,
+    time: Option<f64>,
 ) -> Result<(), CommandError> {
     let comp = check_targets(cx, ids)?;
     // Grouping reads ids, types and groups: the layers' heads.
@@ -290,7 +289,9 @@ pub(super) fn group(
     let mut next = layers.clone();
     next.insert(at, g.clone());
     // The new group is placed in pixels. Its own group may not be.
-    let time = values::finite(time, "time")?;
+    let time = time
+        .filter(|t| (group_from..group_from + group_dur).contains(t))
+        .unwrap_or(group_from + group_dur / 2.0);
     let outer = parent.as_deref().and_then(|p| index_of(&next, p));
     let indices: Vec<usize> = next
         .iter()

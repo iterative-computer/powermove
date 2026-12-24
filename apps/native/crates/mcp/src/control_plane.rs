@@ -400,6 +400,9 @@ impl McpSession {
         if op == "context.get" {
             return self.handle_context_get();
         }
+        if op == "layers.bounds" {
+            return self.layer_bounds(payload);
+        }
         if op == "script.help" {
             let topic = payload["topic"].as_str().unwrap_or("overview");
             let text = crate::script::topic(&self.script_registry(), topic).map_err(Error::invalid)?;
@@ -810,6 +813,56 @@ impl McpSession {
             "facets": facets,
             "assets": out_assets,
         }))
+    }
+
+    /// `pm.layers.bounds`: what each layer covers, at `time` or in the
+    /// middle of its own span.
+    fn layer_bounds(&mut self, payload: &Value) -> Result<Value> {
+        self.flush_script_staging(None)?;
+        let active = self.active.as_ref();
+        let project = active
+            .and_then(|a| a.project.clone())
+            .ok_or_else(|| Error::invalid("This tool requires an attached project."))?;
+        let mut host = Automation::fenced(&self.host, active.and_then(|a| a.document))?;
+        host.composition = payload["compositionId"].as_str().map(str::to_owned).or_else(|| {
+            active.and_then(|a| a.default_comp.clone()).filter(|_| self.agent_token.is_some())
+        });
+        let view = host.view(&project)?;
+        let engine = host
+            .engine
+            .clone()
+            .ok_or_else(|| Error::unavailable("native layer bounds"))?;
+        drop(host);
+        let comp = view.snapshot.render_comp();
+        let known: std::collections::HashMap<String, (f64, f64)> = view
+            .snapshot
+            .layers(None)
+            .into_iter()
+            .map(|l| (l.id, (l.in_time, l.out_time - l.in_time)))
+            .collect();
+        let asked = payload["ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|id| {
+                let (from, dur) = known
+                    .get(id)
+                    .ok_or_else(|| Error::invalid(format!("Layer not found or ambiguous: {id}")))?;
+                Ok((id.to_owned(), payload["time"].as_f64().unwrap_or(from + dur / 2.)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let boxes = engine.layer_boxes(&project, view.document, view.revision, &comp, &asked)?;
+        let r = |v: f64| (v * 10.).round() / 10.;
+        Ok(boxes
+            .into_iter()
+            .map(|b| {
+                b.map_or(Value::Null, |[x0, y0, x1, y1]| {
+                    json!({"left": r(x0), "top": r(y0), "right": r(x1), "bottom": r(y1),
+                        "width": r(x1 - x0), "height": r(y1 - y0)})
+                })
+            })
+            .collect())
     }
 
     fn handle_context_get(&mut self) -> Result<Value> {

@@ -22,46 +22,12 @@ pub(crate) async fn take_fence(host: &Host, executor: &gpui::BackgroundExecutor)
     }
 }
 
-/// The app's own way to the agent's render path, for a still the person
-/// selects (the composer's Select part of the screen).
-static STILLS: std::sync::OnceLock<Arc<Mutex<Automation>>> = std::sync::OnceLock::new();
+/// The running app's tool host, for Aero's runs and completion checks.
+static AUTOMATION: std::sync::OnceLock<Arc<Mutex<Automation>>> = std::sync::OnceLock::new();
 static COMPLETION_HOST: std::sync::OnceLock<Arc<Host>> = std::sync::OnceLock::new();
-/// PNGs of `project`'s composition at each of `times`, in order, at most
-/// `width` pixels wide, rendered as the agent's render_frames renders, off
-/// the main thread. One render serves them all: the engine freezes the
-/// project and opens each source once. Times the renderer would fold
-/// together (the same frame) render one by one.
-pub fn stills(project: &str, times: &[f64], width: u32) -> std::result::Result<Vec<Vec<u8>>, String> {
-    use base64::Engine;
-    let automation = STILLS.get().ok_or("Frame capture isn't ready yet.")?;
-    let render = |times: &[f64]| {
-        automation
-            .lock()
-            .map_err(|_| "Frame capture is unavailable.".to_owned())?
-            .render(project, &serde_json::json!({"times": times, "width": width}))
-            .map_err(|e| e.to_string())
-    };
-    let decode = |data: &str| {
-        base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|e| e.to_string())
-    };
-    let out = render(times)?;
-    if out.images.len() == times.len() {
-        return out.images.iter().map(|image| decode(&image.data)).collect();
-    }
-    times
-        .iter()
-        .map(|t| {
-            let out = render(std::slice::from_ref(t))?;
-            decode(&out.images.first().ok_or("The frame couldn't be rendered.")?.data)
-        })
-        .collect()
-}
-
 pub(crate) fn aero_launcher() -> pm_agents::aero::Launcher {
     pm_agents::aero::Launcher(Arc::new(|request, scope, token| {
-        let host = STILLS.get().ok_or("Powermove's tool host is still starting.")?;
+        let host = AUTOMATION.get().ok_or("Powermove's tool host is still starting.")?;
         let project = request.project.as_deref().ok_or("Open a project to use Aero.")?;
         pm_mcp::session::aero_tools::Tools::open(
             host.clone(), project, None, scope, request.access, Some(token),
@@ -118,9 +84,9 @@ pub struct Tools {
     pub automation: Arc<Mutex<Automation>>,
 }
 impl Tools {
-    /// Lets `still` render through this host (once, at startup).
-    pub fn keep_for_stills(&self) {
-        let _ = STILLS.set(self.automation.clone());
+    /// Aero and completion checks work through this host (once, at startup).
+    pub fn keep(&self) {
+        let _ = AUTOMATION.set(self.automation.clone());
         let _ = COMPLETION_HOST.set(self.host.clone());
     }
     pub fn new(host: Arc<Host>, exports: PathBuf) -> Self {
@@ -402,7 +368,7 @@ pub fn completion(
         COMPLETION_HOST
             .get()
             .ok_or("Completion host is not ready")?,
-        STILLS.get().ok_or("Completion host is not ready")?,
+        AUTOMATION.get().ok_or("Completion host is not ready")?,
         operation,
         project,
         run,
