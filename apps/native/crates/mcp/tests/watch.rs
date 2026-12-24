@@ -428,7 +428,7 @@ fn a_watch_never_fails_on_transcription() {
         let (content, reply) = f.run(CLAUDE, "return await pm.watch(\"clip\" as LayerId);");
         let w = &reply["value"];
         assert_eq!((&w["heard"], &w["why"]), (&json!("nothing"), &json!(why)), "{w}");
-        assert_eq!(w["watched"], "IMG_6476.MOV 0:02–0:11 · 28 frames · no sound");
+        assert_eq!(w["watched"], "IMG_6476.MOV 0:02–0:11 · 28 frames · nothing heard");
         assert_eq!((w["frames"].as_u64(), of_type(&content, "image").len()), (Some(28), 7));
         assert_eq!(w["sound"]["speech"], json!([[2.5, 3.9]]), "what sounds where stands");
         assert!(!f.speech.asked.lock().unwrap().is_empty());
