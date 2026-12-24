@@ -21,6 +21,7 @@ use pm_mcp::{
     transport::ToolConnection,
 };
 use pm_model::json::to_canonical_string;
+use pm_project_history::Keeper;
 use pm_protocol::{
     color::{OutputColor, Precision},
     common::{FrameRate, SessionId, Size, TickRange, Ticks},
@@ -30,7 +31,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex, Weak, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -245,6 +246,7 @@ pub(crate) fn connect_engine_with_executable(
     crate::extension_history::start(tools.host.profile.clone());
     automation.extensions = Some(Arc::new(extensions));
     automation.store_reads = Some(Arc::new(StoreHttp));
+    automation.sharing = Some(Arc::new(crate::sharing::ForAgents));
     automation.services = Some(jobs.clone());
     Ok(jobs)
 }
@@ -398,7 +400,14 @@ impl pm_mcp::store::StoreRead for StoreHttp {
 }
 /// Makes a version of every save of the profile's project files.
 pub fn project_files(profile: &Path) -> pm_kernel::project_files::SharedProjectFiles {
-    pm_kernel::project_files::SharedProjectFiles(pm_project_history::Keeper::start(profile))
+    let keeper = Keeper::start(profile);
+    *KEEPER.lock().unwrap() = Arc::downgrade(&keeper);
+    pm_kernel::project_files::SharedProjectFiles(keeper)
+}
+static KEEPER: Mutex<Weak<Keeper>> = Mutex::new(Weak::new());
+/// The one the app's kernel has, which a push and a pull work with.
+pub(crate) fn keeper() -> Option<Arc<Keeper>> {
+    KEEPER.lock().unwrap().upgrade()
 }
 
 struct HeadlessRuntime {

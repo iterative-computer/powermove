@@ -1648,6 +1648,15 @@ impl McpSession {
                 _ => crate::store::source(store, args),
             };
         }
+        if crate::sharing::TOOLS.contains(&name) {
+            let sharing = host.sharing.clone().ok_or_else(|| crate::sharing::unavailable(name))?;
+            catalog::validate(name, args)?;
+            let id = (session.project.clone())
+                .ok_or_else(|| Error::invalid("This tool requires an attached project."))?;
+            assert_project(session, &host, &id)?;
+            drop(host);
+            return sharing.call(&id, name, args);
+        }
         if !catalog::IMPLEMENTED.contains(&name) {
             return Err(Error::unavailable(catalog::backing(name)));
         }

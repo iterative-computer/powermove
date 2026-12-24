@@ -355,6 +355,11 @@ impl Tools {
 
     fn project(&mut self, op: &str, args: &Value) -> Result<Value> {
         let backing = route("project", op)?;
+        // Not reads of the document: they take their own time, and a pull
+        // moves the revision itself.
+        if crate::sharing::TOOLS.contains(&backing) {
+            return self.session.dispatch(backing, args);
+        }
         // A view reads the document in several steps while the editor may
         // write. Its data belongs to a revision only when the revision is
         // the same right before and right after it (revisions only grow).
@@ -1283,6 +1288,9 @@ pub(crate) const ROUTES: &[(&str, &str, &str)] = &[
     ("project", "check", "check_project"),
     ("project", "scene", "get_3d_scene"),
     ("project", "commands", "list_commands"),
+    ("project", "history", "project_history"),
+    ("project", "pull", "pull_project"),
+    ("project", "push", "push_project"),
     ("edit", "commands", "apply_commands"),
     ("edit", "strips", "edit_layer_strips"),
     ("edit", "video", "edit_video"),

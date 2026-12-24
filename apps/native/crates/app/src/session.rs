@@ -4612,6 +4612,7 @@ impl Controller {
         self.media_resolved = false;
         self.selected = None;
         self.refresh(cx);
+        self.sharing_opened(cx);
         // The status bar shows document state and counts; only exceptions get words.
         let notice = self.errors.borrow_mut().take_notice();
         self.message = [

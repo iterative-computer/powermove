@@ -221,6 +221,13 @@ fn clean_cache(
     }
     let reclaimed_by_budget = crate::media::with_idle_cache(|| {
         let mut list = Vec::new();
+        // Downloaded for a shared project that is on this Mac: like
+        // thumbnails in use, outside the limit.
+        let kept = pm_cloud_client::shared::kept_files(profile);
+        let kept = |path: &Path| {
+            let name = path.file_stem().and_then(|name| name.to_str());
+            name.is_some_and(|name| kept.contains(name))
+        };
         for folder in CACHE_FOLDERS {
             if let Some(root) = owned_dir(profile, folder) {
                 for entry in children(&root) {
@@ -231,6 +238,7 @@ fn clean_cache(
                     // Thumbnails in use are outside the limit: they can't go,
                     // and counting them would push out everything else.
                     if cached_file(&path)
+                        && !kept(&path)
                         && !crate::media_thumbs::in_use(&path)
                         && let Some(file) = File::read(path)
                     {

@@ -58,6 +58,7 @@ mod first_run;
 mod first_run_mash;
 mod star_nudge;
 mod fork_auto_rebase;
+mod sharing;
 mod sign_in;
 mod first_run_stage;
 // Development builds only (it draws with `pm_shell::capture_app`); the
@@ -857,6 +858,7 @@ fn main() -> Result<()> {
                 #[cfg(debug_assertions)]
                 memory_review::install(&entity, service.clone(), cx);
                 cloud::init(profile.clone(), cx);
+                sharing::init(cx);
                 let opening = entry::take_for_new_window(cx)
                     .or_else(|| launch.take().map(entry::Pending::File));
                 entity.update(cx, |v, cx| v.initialize(opening, cx));

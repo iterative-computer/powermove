@@ -172,7 +172,11 @@ fn identify(
         let held = matches!(found.place, Place::Project { .. })
             .then(|| registry.copy(project, &found.cloud_id)?.held.clone())
             .flatten();
-        return Ok(Some((found.cloud_id, found.key, held)));
+        let cloud_id = match found.place {
+            Place::Library => registry.called_in(project, found.cloud_id),
+            _ => found.cloud_id,
+        };
+        return Ok(Some((cloud_id, found.key, held)));
     }
     if library.iter().any(|root| folder.starts_with(root)) {
         return Ok(None);
