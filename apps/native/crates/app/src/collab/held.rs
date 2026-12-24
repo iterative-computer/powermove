@@ -75,7 +75,7 @@ pub fn then(profile: &Path, project: &str, now: &ExtensionLock, list: &Value) ->
             continue;
         };
         let own = registry.outside(project).into_iter().find(|x| x.cloud_id == *cloud_id);
-        let folder = own.map(|own| own.folder).or_else(|| registry.library_folder(cloud_id));
+        let folder = own.map(|own| own.folder).or_else(|| registry.library_folder(registry.workspace(project), cloud_id));
         let key = folder.as_deref().map(|folder| pm_ext_history::key(folder, id));
         let head = key.as_deref().map(|key| history.head(key)).transpose().map_err(said)?.flatten();
         match (folder, key, head) {
@@ -202,7 +202,7 @@ pub fn hold(profile: &Path, project: &str, workspace: Option<&str>, extension: &
         put()?;
     }
     if trusted {
-        Registry::change(profile, &held, |registry| registry.trust_copy(project, cloud_id, tree)).map_err(said)?;
+        Registry::change(profile, &held, |registry| registry.keep_trust(project, cloud_id, tree)).map_err(said)?;
     }
     Ok(())
 }
@@ -289,6 +289,41 @@ mod tests {
         assert_eq!(text(&folder), "one");
         let_go(profile, "p1", &glow.cloud_id).unwrap();
         assert!(Registry::read(profile).unwrap().outside("p1").is_empty());
+    }
+    /// Going back is no way to accept what a guest changed.
+    #[test]
+    fn a_guests_version_put_back_is_still_nobodys_to_trust() {
+        use pm_ext_history::origin::{Origin, Runs};
+        let (dir, glow) = library();
+        let (profile, history) = (dir.path(), History::new(dir.path()));
+        hold(profile, "p1", None, &glow, history.head(&glow.key).unwrap().unwrap().id).unwrap();
+        let folder = copy(profile, &glow);
+        let key = pm_ext_history::key(&folder, "glow");
+        let keep = |text: &str| {
+            std::fs::write(folder.join("index.ts"), text).unwrap();
+            history.record(&key, &folder, &Author::person(None), text).unwrap();
+            let head = history.head(&key).unwrap().unwrap();
+            (head.id, head.tree)
+        };
+        let change = |f: &dyn Fn(&mut Registry) -> pm_ext_history::Result<()>| {
+            let held = history.lock().unwrap();
+            Registry::change(profile, &held, f).unwrap();
+        };
+        let (guests, tree) = keep("guest");
+        change(&|r| r.doubt_copy("p1", &glow.cloud_id, tree));
+        let (edited, _) = keep("guest, and mine");
+        let (accepted, tree) = keep("accepted");
+        change(&|r| r.trust_copy("p1", &glow.cloud_id, tree).map(|_| ()));
+        let own = Locked { folder: folder.clone(), key: key.clone(), tree, ..glow.clone() };
+        for (version, runs) in [
+            (guests, Runs::Unaccepted),
+            (accepted, Runs::Freely),
+            (edited, Runs::Unaccepted),
+            (accepted, Runs::Freely),
+        ] {
+            hold(profile, "p1", None, &own, version).unwrap();
+            assert_eq!(Origin::of(&folder).may_run([]), Ok(runs), "{}", text(&folder));
+        }
     }
     #[test]
     fn a_version_names_what_was_different_and_what_cant_come_back() {

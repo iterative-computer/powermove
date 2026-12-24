@@ -433,16 +433,23 @@ impl Registry {
     /// the folder holds exactly those files; edits made here afterwards keep
     /// it. True when it was.
     pub fn trust_copy(&mut self, project: &str, cloud_id: &str, tree: ObjectId) -> Result<bool> {
+        let trusted = self.keep_trust(project, cloud_id, tree)?;
+        if let Some(copy) = self.project_mut(project)?.copies.get_mut(cloud_id).filter(|_| trusted) {
+            copy.unaccepted.remove(&tree.to_string());
+            copy.accepted.insert(tree.to_string());
+        }
+        Ok(trusted)
+    }
+    /// Version `tree` was put back in `project`'s copy, which was trusted.
+    /// It is again, except for what was made from a version nobody accepted
+    /// ([`crate::origin`]): putting one back accepts nothing.
+    pub fn keep_trust(&mut self, project: &str, cloud_id: &str, tree: ObjectId) -> Result<bool> {
         let copies = self.copies(project)?;
         let Some(copy) = self.project_mut(project)?.copies.get_mut(cloud_id) else {
             return Ok(false);
         };
         let folder = copies.join(cloud_id).join(&copy.id);
         copy.trusted = tree_of(&read_folder(&folder)?)? == tree;
-        if copy.trusted {
-            copy.unaccepted.remove(&tree.to_string());
-            copy.accepted.insert(tree.to_string());
-        }
         Ok(copy.trusted)
     }
     /// Version `tree` arrived in `project`'s copy with a change nobody has

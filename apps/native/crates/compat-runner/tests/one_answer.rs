@@ -82,6 +82,13 @@ const PLACES: &[(&str, &[(&str, usize)])] = &[
         ],
     ),
     (
+        ".keep_trust(",
+        &[
+            ("app/src/collab/held.rs", 1),
+            ("ext-history/src/registry.rs", 1),
+        ],
+    ),
+    (
         ".trust(",
         &[
             ("app/src/project_extensions.rs", 1),

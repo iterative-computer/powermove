@@ -239,8 +239,9 @@ impl History {
     /// one: back through this Mac's versions from those with these files,
     /// the first that was cleared, or that the cloud has and nobody blocked
     /// (it judged that one), lets it run. Files no version holds yet were
-    /// made from the newest. One of several versions behind a merge is
-    /// enough; one version with these files made without any is, too.
+    /// made from the newest, and those put back when they first were. One of
+    /// several versions behind a merge is enough; one version with these
+    /// files made without any is, too.
     fn made_from(
         &self,
         key: &str,
@@ -276,7 +277,14 @@ impl History {
         if starts.is_empty() {
             starts.extend(head);
         }
+        let mut first = vec![];
         for start in &starts {
+            let before = ancestors(&repo, crate::parents(&repo, *start)?)?;
+            if !starts.iter().any(|other| before.contains(other)) {
+                first.push(*start);
+            }
+        }
+        for start in &first {
             let (mut next, mut seen, mut blocked) = (vec![*start], HashSet::new(), false);
             while let Some(id) = next.pop().filter(|_| !blocked) {
                 let at = trees[&id];
@@ -293,7 +301,7 @@ impl History {
                 return Ok(false);
             }
         }
-        Ok(!starts.is_empty())
+        Ok(!first.is_empty())
     }
     /// Whether no workspace's line was ever in history `key`.
     fn on_no_line(&self, key: &str) -> bool {

@@ -118,6 +118,11 @@ fn an_older_version_put_back_is_what_it_was() {
     assert_eq!(runs(&held), Ok(Runs::Unaccepted));
     keep("accepted");
     assert_eq!(runs(&held), Ok(Runs::Freely));
+    // Put back on top of the accepted one, it still isn't made from that.
+    keep("guest, edited here");
+    assert_eq!(runs(&held), Ok(Runs::Unaccepted));
+    keep("edited here");
+    assert_eq!(runs(&held), Ok(Runs::Freely));
 }
 
 #[test]
@@ -156,6 +161,12 @@ fn what_was_made_from_a_blocked_version_waits_until_it_is_cleared() {
     assert_eq!(runs(&shelf), Ok(Runs::Freely));
     keep("one, and more");
     assert_eq!(runs(&shelf), Err(Refused::Blocked), "it follows the blocked one here");
+    // Put back on top of one that was cleared, a fix nobody cleared stays off.
+    let clean = keep("clean");
+    judge(&[bad], &[clean]);
+    assert_eq!(runs(&shelf), Ok(Runs::Freely));
+    keep("fixed");
+    assert_eq!(runs(&shelf), Err(Refused::Blocked));
 }
 
 #[test]
