@@ -357,8 +357,9 @@ pub fn findings(host: &Automation, id: &str, p: Value, stride: Option<usize>) ->
     }
     let mut issues = vec![];
     let mut unusable = HashSet::new();
-    if let (Some(fonts), Some(published)) =
-        (host.kernel.project_fonts(), host.kernel.published(project))
+    if let Some(app) = host.coedit_host()
+        && let (Some(fonts), Some(published)) =
+            (app.kernel.project_fonts(), app.kernel.published(project))
     {
         use pm_kernel::project_fonts::Problem;
         let snapshot = &published.snapshot;
