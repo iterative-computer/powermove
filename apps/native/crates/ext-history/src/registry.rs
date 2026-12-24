@@ -1,0 +1,797 @@
+//! Which extension each folder holds, apart from what the folder is called.
+//! Two people's extensions can share a name, so what identifies one is its
+//! cloud id: `ext_<uuid>`, made on this Mac the first time a project records
+//! using it, or `store:<repoId>` for a Store install.
+//!
+//! An extension's folder is in one of three places:
+//! - the Library (`extensions-shared`, `extensions`), which every window loads.
+//!   Its ids belong to the signed-in account: each account's Library has ids
+//!   of its own;
+//! - a team's shelf, `team-extensions/<cloudId>/<id>`, loaded only by the
+//!   projects that use it;
+//! - a project's own copies, `project-extensions/<projectId>/<cloudId>/<id>`,
+//!   loaded only by that project.
+//!
+//! `<profile>/extension-registry.json` keeps this, written whole under the
+//! history lock. A profile without one is what every profile was before:
+//! only a Library.
+use crate::{Error, Files, Lock, Result, extension_id, fail, folders, read_folder, store_marker};
+use gix::{
+    ObjectId,
+    bstr::BString,
+    object::Kind,
+    objs::tree::{Entry, EntryKind},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+};
+
+/// The registry's file in the profile.
+pub const FILE: &str = "extension-registry.json";
+/// The profile folder of teams' extensions.
+pub const TEAM: &str = "team-extensions";
+/// The profile folder of projects' own copies.
+pub const PROJECT: &str = "project-extensions";
+/// The Library's folders, later ones winning.
+pub const LIBRARY: [&str; 2] = ["extensions-shared", "extensions"];
+const VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Saved {
+    version: u32,
+    /// The account signed in last (empty: none ever was). Signed out, this
+    /// Mac goes on as that account.
+    #[serde(default)]
+    account: String,
+    /// Each account's Library: folder (from the profile) to cloud id.
+    #[serde(default)]
+    library: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    team: BTreeMap<String, Team>,
+    #[serde(default)]
+    projects: BTreeMap<String, Project>,
+    /// Versions (trees) an owner blocked, by cloud id.
+    #[serde(default)]
+    blocked: BTreeMap<String, BTreeSet<String>>,
+    /// What a newer app wrote here.
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Team {
+    id: String,
+    workspace: String,
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+/// What is known of one project's extensions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Project {
+    /// Set once it is shared: cloud id to extension id of all it uses.
+    uses: Option<BTreeMap<String, String>>,
+    copies: BTreeMap<String, Copy>,
+    /// Extensions that came inside its file and aren't in the Library, by id.
+    brought: BTreeMap<String, String>,
+    /// Each used extension's tree here when the project was last committed
+    /// or pulled: its lock entry changes only when this did.
+    trees: BTreeMap<String, String>,
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+/// A project's own copy of one extension.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Copy {
+    pub id: String,
+    /// The version of the line it was held from. `None`: not held (a guest's
+    /// project keeps every extension here).
+    pub held: Option<String>,
+    /// The server said its files hold nothing a member hasn't accepted (or
+    /// only this account's own changes): it runs as its author's Mac runs
+    /// it. Otherwise it runs in the Store's sandbox.
+    pub trusted: bool,
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            account: String::new(),
+            library: BTreeMap::new(),
+            team: BTreeMap::new(),
+            projects: BTreeMap::new(),
+            blocked: BTreeMap::new(),
+            rest: Map::new(),
+        }
+    }
+}
+
+/// Where a folder is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    Library,
+    Team { workspace: String },
+    Project { project: String },
+}
+/// What the registry says of one folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub cloud_id: String,
+    /// The history its versions are kept in ([`crate::key`]).
+    pub key: String,
+    pub place: Place,
+}
+/// An extension a project loads from outside the Library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outside {
+    pub id: String,
+    pub cloud_id: String,
+    pub folder: PathBuf,
+    /// What its on or off and saved values are kept under ([`Registry::state`]).
+    pub state: String,
+    pub place: Place,
+    /// It runs in the Store's sandbox ([`Copy::trusted`]).
+    pub sandboxed: bool,
+}
+
+/// The registry as read; [`Registry::change`] is the one way to write it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Registry {
+    profile: PathBuf,
+    saved: Saved,
+}
+impl Registry {
+    /// The profile's registry. An unreadable one is an error, never an empty
+    /// one: ids lost would be made again and never match the cloud's.
+    pub fn read(profile: &Path) -> Result<Self> {
+        let saved = match fs::read(profile.join(FILE)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(fail)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            profile: profile.to_owned(),
+            saved,
+        })
+    }
+    /// Reads, changes and writes the registry (only when something changed),
+    /// whole: a crash leaves the one before or this one.
+    pub fn change<T>(
+        profile: &Path,
+        _held: &Lock,
+        change: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut registry = Self::read(profile)?;
+        if registry.saved.version > VERSION {
+            return Err(Error(
+                "Update Powermove to share this project’s extensions.".into(),
+            ));
+        }
+        let before = registry.saved.clone();
+        let answer = change(&mut registry)?;
+        if registry.saved != before {
+            // Named so a scan of the profile never takes it for the registry.
+            let writing = profile.join(format!(".{FILE}.writing"));
+            let mut file = fs::File::create(&writing)?;
+            serde_json::to_writer_pretty(&mut file, &registry.saved).map_err(fail)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            fs::rename(&writing, profile.join(FILE))?;
+            fs::File::open(profile)?.sync_all()?;
+        }
+        Ok(answer)
+    }
+
+    /// `account` signed in. The first ever takes on the ids made before
+    /// anyone had; another account's Library starts with none.
+    pub fn sign_in(&mut self, account: &str) {
+        if self.saved.account.is_empty()
+            && let Some(made) = self.saved.library.remove("")
+        {
+            self.saved.library.entry(account.into()).or_insert(made);
+        }
+        self.saved.account = account.into();
+    }
+    fn library(&self) -> Option<&BTreeMap<String, String>> {
+        self.saved.library.get(&self.saved.account)
+    }
+    fn name(&self, folder: &Path) -> Option<String> {
+        Some(folder.strip_prefix(&self.profile).ok()?.to_str()?.into())
+    }
+
+    /// What `folder` holds, if it has a cloud id.
+    pub fn find(&self, folder: &Path) -> Option<Found> {
+        let id = folder.file_name()?.to_str()?;
+        let (cloud_id, place) = match outside(folder) {
+            Some((None, cloud_id)) => {
+                let workspace = self.saved.team.get(cloud_id)?.workspace.clone();
+                (cloud_id.to_owned(), Place::Team { workspace })
+            }
+            Some((Some(project), cloud_id)) => {
+                let project = project.to_owned();
+                (cloud_id.to_owned(), Place::Project { project })
+            }
+            None => {
+                let cloud_id = match store_marker(folder) {
+                    Some(marker) => store_id(&marker)?,
+                    None => self.library()?.get(&self.name(folder)?)?.clone(),
+                };
+                (cloud_id, Place::Library)
+            }
+        };
+        Some(Found {
+            cloud_id,
+            key: crate::key(folder, id),
+            place,
+        })
+    }
+    /// The cloud id of the Library extension in `folder`, made now if it has
+    /// none. `None` for a Store install that doesn't say its listing.
+    pub fn record(&mut self, folder: &Path) -> Result<Option<String>> {
+        if let Some(found) = self.find(folder) {
+            return Ok(Some(found.cloud_id));
+        }
+        if store_marker(folder).is_some() || outside(folder).is_some() {
+            return Ok(None);
+        }
+        let name = self
+            .name(folder)
+            .ok_or_else(|| fail("an extension outside the profile"))?;
+        let made = new_id()?;
+        let account = self.saved.account.clone();
+        let library = self.saved.library.entry(account).or_default();
+        library.insert(name, made.clone());
+        Ok(Some(made))
+    }
+    /// The cloud id of extension `id` that came inside `project`'s file and
+    /// is unpacked only while it is open.
+    pub fn record_brought(&mut self, project: &str, id: &str) -> Result<String> {
+        let brought = &mut self.project_mut(project)?.brought;
+        if let Some(made) = brought.get(id) {
+            return Ok(made.clone());
+        }
+        let made = new_id()?;
+        brought.insert(id.into(), made.clone());
+        Ok(made)
+    }
+    /// A local extension's folder was renamed: every account's id goes along.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        let (Some(from), Some(to)) = (self.name(from), self.name(to)) else {
+            return;
+        };
+        for library in self.saved.library.values_mut() {
+            if let Some(cloud_id) = library.remove(&from) {
+                library.insert(to.clone(), cloud_id);
+            }
+        }
+    }
+    /// The Library folder that is `cloud_id` for this account.
+    pub fn library_folder(&self, cloud_id: &str) -> Option<PathBuf> {
+        if cloud_id.starts_with(STORE) {
+            return folders(&self.library_roots()).into_values().find(|folder| {
+                store_marker(folder).and_then(|m| store_id(&m)).as_deref() == Some(cloud_id)
+            });
+        }
+        let (name, _) = self.library()?.iter().find(|(_, made)| *made == cloud_id)?;
+        let folder = self.profile.join(name);
+        // A Store install in its place is another extension.
+        (folder.is_dir() && store_marker(&folder).is_none()).then_some(folder)
+    }
+    pub fn library_roots(&self) -> Vec<PathBuf> {
+        LIBRARY.map(|root| self.profile.join(root)).to_vec()
+    }
+    /// What `cloud_id`'s on or off, saved values and `vars` are kept under.
+    /// The Library's is the bare id, as every version of the app keeps it;
+    /// any other is one no extension folder can be named.
+    pub fn state(&self, cloud_id: &str, id: &str) -> String {
+        if self.library_folder(cloud_id).is_some() {
+            id.to_owned()
+        } else {
+            format!("{id}_{cloud_id}")
+        }
+    }
+
+    /// The shelf folder of `workspace`'s extension, for whoever fills it.
+    pub fn put_team(&mut self, cloud_id: &str, id: &str, workspace: &str) -> Result<PathBuf> {
+        let folder = self.profile.join(TEAM).join(safe(cloud_id, id)?).join(id);
+        let team = self
+            .saved
+            .team
+            .entry(cloud_id.into())
+            .or_insert_with(|| Team {
+                id: id.into(),
+                workspace: workspace.into(),
+                rest: Map::new(),
+            });
+        (team.id, team.workspace) = (id.into(), workspace.into());
+        Ok(folder)
+    }
+    /// The folder of `project`'s own copy, for whoever fills it. Call this
+    /// **before** new files go in: whatever was trusted there no longer is
+    /// until [`Registry::trust_copy`] names the files that arrived.
+    pub fn put_copy(
+        &mut self,
+        project: &str,
+        cloud_id: &str,
+        id: &str,
+        held: Option<&str>,
+    ) -> Result<PathBuf> {
+        let folder = self.copies(project)?.join(safe(cloud_id, id)?).join(id);
+        let copy = self
+            .project_mut(project)?
+            .copies
+            .entry(cloud_id.into())
+            .or_default();
+        copy.id = id.into();
+        copy.held = held.map(str::to_owned);
+        copy.trusted = false;
+        Ok(folder)
+    }
+    /// The server says version `tree` of `project`'s copy holds no change a
+    /// member hasn't accepted, or only this account's own. Taken only while
+    /// the folder holds exactly those files; edits made here afterwards keep
+    /// it. True when it was.
+    pub fn trust_copy(&mut self, project: &str, cloud_id: &str, tree: ObjectId) -> Result<bool> {
+        let copies = self.copies(project)?;
+        let Some(copy) = self.project_mut(project)?.copies.get_mut(cloud_id) else {
+            return Ok(false);
+        };
+        let folder = copies.join(cloud_id).join(&copy.id);
+        copy.trusted = tree_of(&read_folder(&folder)?)? == tree;
+        Ok(copy.trusted)
+    }
+    /// `project` stops loading its own copy; the folder is the caller's to
+    /// remove.
+    pub fn end_copy(&mut self, project: &str, cloud_id: &str) {
+        if let Some(project) = self.saved.projects.get_mut(project) {
+            project.copies.remove(cloud_id);
+        }
+    }
+    pub fn copy(&self, project: &str, cloud_id: &str) -> Option<&Copy> {
+        self.saved.projects.get(project)?.copies.get(cloud_id)
+    }
+    /// `project` is shared and uses these (cloud id to extension id).
+    pub fn set_uses(&mut self, project: &str, uses: BTreeMap<String, String>) -> Result<()> {
+        self.project_mut(project)?.uses = Some(uses);
+        Ok(())
+    }
+    /// What a shared project uses; `None` for one that isn't shared.
+    pub fn uses(&self, project: &str) -> Option<&BTreeMap<String, String>> {
+        self.saved.projects.get(project)?.uses.as_ref()
+    }
+    /// The ids of the Library's own extensions a shared project uses.
+    pub fn needs(&self, project: &str) -> BTreeSet<String> {
+        let copies = self.saved.projects.get(project).map(|p| &p.copies);
+        self.uses(project)
+            .into_iter()
+            .flatten()
+            .filter(|(cloud_id, _)| copies.is_none_or(|copies| !copies.contains_key(*cloud_id)))
+            .filter_map(|(cloud_id, _)| {
+                let folder = self.library_folder(cloud_id)?;
+                Some(folder.file_name()?.to_str()?.to_owned())
+            })
+            .collect()
+    }
+    /// The extensions `project` loads from outside the Library, later ones
+    /// winning: its own copies win over a team's of the same id.
+    pub fn outside(&self, project: &str) -> Vec<Outside> {
+        let Some(known) = self.saved.projects.get(project) else {
+            return vec![];
+        };
+        let team = known.uses.iter().flatten().filter_map(|(cloud_id, _)| {
+            let team = self.saved.team.get(cloud_id)?;
+            if known.copies.contains_key(cloud_id) || self.library_folder(cloud_id).is_some() {
+                return None;
+            }
+            let folder = self.profile.join(TEAM).join(cloud_id).join(&team.id);
+            let place = Place::Team {
+                workspace: team.workspace.clone(),
+            };
+            Some((cloud_id, &team.id, folder, place, false))
+        });
+        let copies = known.copies.iter().filter_map(|(cloud_id, copy)| {
+            let folder = self.copies(project).ok()?.join(cloud_id).join(&copy.id);
+            let place = Place::Project {
+                project: project.into(),
+            };
+            Some((cloud_id, &copy.id, folder, place, !copy.trusted))
+        });
+        team.chain(copies)
+            .filter(|(_, _, folder, ..)| folder.is_dir())
+            .map(|(cloud_id, id, folder, place, sandboxed)| Outside {
+                id: id.clone(),
+                cloud_id: cloud_id.clone(),
+                state: self.state(cloud_id, id),
+                folder,
+                place,
+                sandboxed,
+            })
+            .collect()
+    }
+
+    /// The versions the server says are blocked, all of them.
+    pub fn set_blocked(&mut self, blocked: BTreeMap<String, BTreeSet<String>>) {
+        self.saved.blocked = blocked;
+    }
+    /// Whether the files in `folder` are a version that was blocked. A folder
+    /// that can't be read to tell is refused with it.
+    pub fn is_blocked(&self, folder: &Path) -> bool {
+        self.find(folder)
+            .and_then(|found| self.saved.blocked.get(&found.cloud_id))
+            .is_some_and(|trees| {
+                read_folder(folder)
+                    .and_then(|files| tree_of(&files))
+                    .map_or(true, |tree| trees.contains(&tree.to_string()))
+            })
+    }
+
+    /// Each used extension's tree when `project` was last committed or
+    /// pulled here.
+    pub fn trees(&self, project: &str) -> Option<&BTreeMap<String, String>> {
+        Some(&self.saved.projects.get(project)?.trees)
+    }
+    /// `project` was committed or pulled with its extensions at `trees`.
+    pub fn set_trees(&mut self, project: &str, trees: BTreeMap<String, String>) -> Result<()> {
+        self.project_mut(project)?.trees = trees;
+        Ok(())
+    }
+
+    fn copies(&self, project: &str) -> Result<PathBuf> {
+        Ok(self.profile.join(PROJECT).join(safe_project(project)?))
+    }
+    fn project_mut(&mut self, project: &str) -> Result<&mut Project> {
+        safe_project(project)?;
+        Ok(self.saved.projects.entry(project.into()).or_default())
+    }
+}
+
+/// The prefix of a Store listing's cloud id.
+pub const STORE: &str = "store:";
+fn store_id(marker: &Value) -> Option<String> {
+    let repo = marker["repoId"].as_str().filter(|repo| !repo.is_empty())?;
+    Some(format!("{STORE}{repo}"))
+}
+/// The key of a folder without the Store's marker.
+pub(crate) fn local_key(folder: &Path, id: &str) -> String {
+    match outside(folder) {
+        Some((None, cloud_id)) => format!("{cloud_id}~{id}"),
+        Some((Some(project), cloud_id)) => format!("{project}.{cloud_id}~{id}"),
+        None => format!("local~{id}"),
+    }
+}
+/// `(project, cloud id)` of a folder that is outside the Library, by where
+/// it is.
+fn outside(folder: &Path) -> Option<(Option<&str>, &str)> {
+    let name = |path: &'_ Path| -> Option<String> { Some(path.file_name()?.to_str()?.into()) };
+    let shelf = folder.parent()?;
+    let cloud_id = shelf.file_name()?.to_str().filter(|c| cloud_id_ok(c))?;
+    let above = shelf.parent()?;
+    if name(above)? == TEAM {
+        return Some((None, cloud_id));
+    }
+    let project = above.file_name()?.to_str()?;
+    (name(above.parent()?)? == PROJECT).then_some((Some(project), cloud_id))
+}
+/// `ext_<uuid>`: letters, digits and dashes only, so it is one path part.
+fn cloud_id_ok(id: &str) -> bool {
+    id.strip_prefix("ext_").is_some_and(|uuid| {
+        uuid.len() == 36 && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    })
+}
+/// Ids come from other people's projects and become folder names.
+fn safe<'a>(cloud_id: &'a str, id: &str) -> Result<&'a str> {
+    if cloud_id_ok(cloud_id) && extension_id(id) {
+        Ok(cloud_id)
+    } else {
+        Err(fail("an extension id that can't be a folder"))
+    }
+}
+fn safe_project(project: &str) -> Result<&str> {
+    let ok = (1..=120).contains(&project.len())
+        && project
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if ok {
+        Ok(project)
+    } else {
+        Err(fail("a project id that can't be a folder"))
+    }
+}
+fn new_id() -> Result<String> {
+    use std::io::Read as _;
+    let mut b = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(
+        "ext_{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+/// The tree `files` make, as [`crate::History::store`] names it, without a
+/// history to keep them in.
+pub fn tree_of(files: &Files) -> Result<ObjectId> {
+    let hash = |kind, data: &[u8]| {
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, data).map_err(fail)
+    };
+    let mut tree = gix::objs::Tree::empty();
+    let mut dirs = BTreeMap::<&str, Files>::new();
+    for (path, file) in files {
+        if let Some((dir, rest)) = path.split_once('/') {
+            dirs.entry(dir)
+                .or_default()
+                .insert(rest.into(), file.clone());
+            continue;
+        }
+        let kind = if file.executable {
+            EntryKind::BlobExecutable
+        } else {
+            EntryKind::Blob
+        };
+        tree.entries.push(Entry {
+            mode: kind.into(),
+            filename: BString::from(path.as_str()),
+            oid: hash(Kind::Blob, &file.data)?,
+        });
+    }
+    for (name, files) in &dirs {
+        tree.entries.push(Entry {
+            mode: EntryKind::Tree.into(),
+            filename: BString::from(*name),
+            oid: tree_of(files)?,
+        });
+    }
+    tree.entries.sort();
+    let mut bytes = Vec::new();
+    gix::objs::WriteTo::write_to(&tree, &mut bytes)?;
+    hash(Kind::Tree, &bytes)
+}
+
+/// Every extension folder outside the Library, with its id: teams' shelves
+/// and projects' own copies.
+pub fn outside_folders(profile: &Path) -> Vec<(String, PathBuf)> {
+    let inside = |root: &Path| -> Vec<PathBuf> {
+        let entries = fs::read_dir(root).into_iter().flatten().flatten();
+        let mut found: Vec<_> = entries
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        found.sort();
+        found
+    };
+    let mut shelves = inside(&profile.join(TEAM));
+    for project in inside(&profile.join(PROJECT)) {
+        shelves.extend(inside(&project));
+    }
+    shelves
+        .into_iter()
+        .filter(|shelf| {
+            shelf
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(cloud_id_ok)
+        })
+        .flat_map(|shelf| folders(&[shelf]))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Author, History};
+
+    fn write(folder: &Path, body: &str) {
+        fs::create_dir_all(folder.join("lib")).unwrap();
+        fs::write(folder.join("manifest.json"), "{}").unwrap();
+        fs::write(folder.join("lib/a.ts"), body).unwrap();
+        fs::write(folder.join("lib.ts"), body).unwrap();
+    }
+    fn change<T>(profile: &Path, f: impl FnOnce(&mut Registry) -> Result<T>) -> T {
+        let held = History::new(profile).lock().unwrap();
+        Registry::change(profile, &held, f).unwrap()
+    }
+
+    #[test]
+    fn a_library_extension_keeps_the_id_its_first_project_gave_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let glow = profile.join("extensions/glow");
+        write(&glow, "one");
+        assert_eq!(Registry::read(profile).unwrap().find(&glow), None);
+        assert!(!profile.join(FILE).exists());
+        let id = change(profile, |r| r.record(&glow)).unwrap();
+        assert_eq!(change(profile, |r| r.record(&glow)).unwrap(), id);
+        let found = Registry::read(profile).unwrap().find(&glow).unwrap();
+        assert_eq!(
+            (found.cloud_id.as_str(), found.key.as_str()),
+            (id.as_str(), "local~glow")
+        );
+        // Renamed, folder and id: still the same extension.
+        let halo = profile.join("extensions/halo");
+        fs::rename(&glow, &halo).unwrap();
+        change(profile, |r| Ok(r.renamed(&glow, &halo)));
+        let registry = Registry::read(profile).unwrap();
+        assert_eq!(registry.find(&halo).unwrap().cloud_id, id);
+        assert_eq!(registry.library_folder(&id), Some(halo));
+        assert_eq!(registry.state(&id, "halo"), "halo");
+    }
+
+    #[test]
+    fn each_account_has_ids_of_its_own_and_the_first_takes_on_the_earlier_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let glow = profile.join("extensions/glow");
+        write(&glow, "one");
+        let before = change(profile, |r| r.record(&glow));
+        let mine = change(profile, |r| {
+            r.sign_in("ana");
+            r.record(&glow)
+        });
+        assert_eq!(mine, before);
+        let theirs = change(profile, |r| {
+            r.sign_in("ben");
+            r.record(&glow)
+        });
+        assert_ne!(theirs, mine);
+        change(profile, |r| {
+            r.sign_in("ana");
+            Ok(())
+        });
+        assert_eq!(change(profile, |r| r.record(&glow)), mine);
+    }
+
+    #[test]
+    fn a_store_install_is_its_listing_whatever_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let glow = profile.join("extensions/glow");
+        write(&glow, "one");
+        let local = change(profile, |r| r.record(&glow)).unwrap();
+        fs::write(glow.join(crate::STORE_MARKER), r#"{"repoId":"r1"}"#).unwrap();
+        assert_eq!(change(profile, |r| r.record(&glow)).unwrap(), "store:r1");
+        let registry = Registry::read(profile).unwrap();
+        assert_eq!(registry.find(&glow).unwrap().key, "store-r1~glow");
+        assert_eq!(registry.library_folder("store:r1"), Some(glow));
+        // What was there before is not the Store's extension.
+        assert_eq!(registry.library_folder(&local), None);
+        assert_eq!(registry.state(&local, "glow"), format!("glow_{local}"));
+    }
+
+    #[test]
+    fn a_project_loads_its_own_copy_then_the_teams_and_shares_nothing_with_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let mine = profile.join("extensions/glow");
+        write(&mine, "mine");
+        let own = change(profile, |r| r.record(&mine)).unwrap();
+        let (studio, rig) = (new_id().unwrap(), new_id().unwrap());
+        let shelf = change(profile, |r| {
+            r.set_uses(
+                "p1",
+                [(&studio, "glow"), (&rig, "rig"), (&own, "glow")]
+                    .map(|(a, b)| (a.clone(), b.to_owned()))
+                    .into(),
+            )?;
+            r.put_team(&rig, "rig", "studio")?;
+            r.put_team(&studio, "glow", "studio")
+        });
+        write(&shelf, "studio");
+        let registry = Registry::read(profile).unwrap();
+        let [found] = &registry.outside("p1")[..] else {
+            panic!()
+        };
+        assert_eq!(found.folder, shelf);
+        assert_eq!(found.state, format!("glow_{studio}"));
+        assert!(!found.sandboxed);
+        assert_eq!(registry.needs("p1"), ["glow".to_owned()].into());
+        assert!(registry.outside("p2").is_empty() && registry.needs("p2").is_empty());
+        let held = change(profile, |r| r.put_copy("p1", &studio, "glow", Some("c0")));
+        write(&held, "held");
+        let registry = Registry::read(profile).unwrap();
+        let [found] = &registry.outside("p1")[..] else {
+            panic!()
+        };
+        assert_eq!((&found.folder, found.sandboxed), (&held, true));
+        let keys = [&mine, &shelf, &held].map(|f| crate::key(f, "glow"));
+        assert_eq!(
+            keys,
+            [
+                "local~glow".into(),
+                format!("{studio}~glow"),
+                format!("p1.{studio}~glow")
+            ]
+        );
+        assert_eq!(outside_folders(profile).len(), 2);
+    }
+
+    #[test]
+    fn a_copy_is_trusted_only_for_the_files_the_server_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let id = new_id().unwrap();
+        let copy = change(profile, |r| r.put_copy("p1", &id, "glow", None));
+        write(&copy, "accepted");
+        let history = History::new(profile);
+        history
+            .record("local~x", &copy, &Author::app(), "x")
+            .unwrap();
+        let tree = history.head("local~x").unwrap().unwrap().tree;
+        assert_eq!(tree_of(&read_folder(&copy).unwrap()).unwrap(), tree);
+        write(&copy, "guest");
+        assert!(!change(profile, |r| r.trust_copy("p1", &id, tree)));
+        write(&copy, "accepted");
+        assert!(change(profile, |r| r.trust_copy("p1", &id, tree)));
+        assert!(!Registry::read(profile).unwrap().outside("p1")[0].sandboxed);
+        // An edit made here stays trusted; files that arrive don't.
+        write(&copy, "my edit");
+        assert!(!Registry::read(profile).unwrap().outside("p1")[0].sandboxed);
+        change(profile, |r| r.put_copy("p1", &id, "glow", None));
+        assert!(Registry::read(profile).unwrap().outside("p1")[0].sandboxed);
+        // A blocked version, wherever it is.
+        write(&copy, "accepted");
+        change(profile, |r| {
+            r.set_blocked([(id.clone(), [tree.to_string()].into())].into());
+            Ok(())
+        });
+        assert!(Registry::read(profile).unwrap().is_blocked(&copy));
+        write(&copy, "fixed");
+        assert!(!Registry::read(profile).unwrap().is_blocked(&copy));
+    }
+
+    #[test]
+    fn a_damaged_or_newer_registry_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let held = History::new(profile).lock().unwrap();
+        for text in ["{\"version\":1,", "{\"version\":2,\"later\":true}"] {
+            fs::write(profile.join(FILE), text).unwrap();
+            let changed = Registry::change(profile, &held, |r| {
+                r.sign_in("ana");
+                Ok(())
+            });
+            assert!(changed.is_err());
+            assert_eq!(fs::read_to_string(profile.join(FILE)).unwrap(), text);
+        }
+        // What this version doesn't know stays.
+        fs::write(profile.join(FILE), "{\"version\":1,\"later\":true}").unwrap();
+        Registry::change(profile, &held, |r| {
+            r.sign_in("ana");
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            fs::read_to_string(profile.join(FILE))
+                .unwrap()
+                .contains("\"later\": true")
+        );
+    }
+
+    #[test]
+    fn ids_from_elsewhere_cannot_name_another_folder() {
+        let mut registry = Registry::default();
+        let id = new_id().unwrap();
+        for (project, cloud_id, name) in [
+            ("../p", id.as_str(), "glow"),
+            ("p", "ext_../../../../../../../../../../../..", "glow"),
+            ("p", "store:r", "glow"),
+            ("p", id.as_str(), "../glow"),
+        ] {
+            assert!(registry.put_copy(project, cloud_id, name, None).is_err());
+        }
+        assert!(registry.put_team(&id, "..", "w").is_err());
+    }
+}

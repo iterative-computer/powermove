@@ -36,6 +36,7 @@ use std::{
 };
 
 mod merge;
+pub mod registry;
 
 /// The profile folder that holds every extension's history.
 pub const FOLDER: &str = "extension-history";
@@ -338,14 +339,18 @@ pub fn carry_untracked(live: &Path, staging: &Path) -> Result<Vec<String>> {
     Ok(kept)
 }
 
+/// The Store marker of a Store install's folder.
+pub(crate) fn store_marker(folder: &Path) -> Option<serde_json::Value> {
+    let bytes = fs::read(folder.join(STORE_MARKER)).ok()?;
+    Some(serde_json::from_slice(&bytes).unwrap_or_default())
+}
 /// The owner + id an extension folder's history is kept under: a Store install
-/// belongs to its Store listing, anything else to this Mac.
+/// belongs to its Store listing, anything else to where it is
+/// ([`registry`]): this Mac's Library, a team's shelf or one project.
 pub fn key(folder: &Path, id: &str) -> String {
-    fs::read(folder.join(STORE_MARKER))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    store_marker(folder)
         .and_then(|v| v["repoId"].as_str().map(|repo| store_key(repo, id)))
-        .unwrap_or_else(|| format!("local~{id}"))
+        .unwrap_or_else(|| registry::local_key(folder, id))
 }
 /// The key a Store install of `id` from listing `repo` is kept under, before
 /// its folder (and marker) exist.
