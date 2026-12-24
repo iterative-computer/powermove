@@ -218,7 +218,10 @@ impl Open {
                         root
                     };
                     let dest = root.path().join(&entry.id);
-                    if let Err(error) = unpack(&dest, files).and_then(|()| origin(&dest, name)) {
+                    let unpacked = fs::create_dir(&dest)
+                        .and_then(|()| unpack(&dest, files))
+                        .and_then(|()| origin(&dest, name));
+                    if let Err(error) = unpacked {
                         let _ = fs::remove_dir_all(dest);
                         return Err(error);
                     }
@@ -246,7 +249,6 @@ fn unpack(
     directory: &Path,
     files: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> std::io::Result<()> {
-    fs::create_dir(directory)?;
     for (path, data) in files {
         let dest = directory.join(path);
         if let Some(parent) = dest.parent() {
@@ -275,48 +277,15 @@ fn install_library(
     if crate::extensions::roots(profile).into_iter().any(taken) {
         return Ok(false);
     }
-    let library = profile.join("extensions");
-    fs::create_dir_all(&library)?;
-    let stage = tempfile::Builder::new()
-        .prefix(".project-extension-")
-        .tempdir_in(&library)?;
-    let incoming = stage.path().join(id);
-    unpack(&incoming, files)?;
-    origin(&incoming, project)?;
-    match rename_install(&incoming, &library.join(id)) {
-        Ok(()) => Ok(true),
-        // One arrived in the meantime.
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error),
-    }
+    pm_compat_runner::ext_write::add(profile, id, &|staged| {
+        unpack(staged, files)?;
+        origin(staged, project)
+    })
 }
 
 fn origin(directory: &Path, project: &str) -> std::io::Result<()> {
     let marker = serde_json::json!({"project":project}).to_string();
     fs::write(directory.join(ORIGIN), marker)
-}
-
-/// Moves a complete folder into place at once, never over another.
-pub(crate) fn rename_install(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let destination = CString::new(destination.as_os_str().as_bytes())?;
-    // Paths are NUL-terminated, and the verified source is a private
-    // directory on the same volume as the Library.
-    let result = unsafe {
-        libc::renameatx_np(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
 }
 
 pub fn sheet(

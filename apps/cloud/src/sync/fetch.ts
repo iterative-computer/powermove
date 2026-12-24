@@ -2,7 +2,7 @@
 import { sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import type { MediaKind, Stamp, Sync } from '@powermove/registry/wire';
-import type { ProjectAccess } from '../access';
+import type { Place, ProjectAccess } from '../access';
 import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
 import { ancestry, closureOf, everything, locksOf, mediaIn, missingFrom, readable } from '../objects/closure';
@@ -16,12 +16,12 @@ const COMMITS = 100_000;
 const never = () => sql`false`;
 
 /** What the caller may read of these, with the bytes each takes. */
-async function sizesOf(db: Db, access: ProjectAccess, shas: string[]): Promise<(StoredObject & { type: string })[]> {
+async function sizesOf(db: Db, access: Place, shas: string[]): Promise<(StoredObject & { type: string })[]> {
   return rowsOf<StoredObject & { type: string }>(await db.execute(sql`select o.sha, w.size, o.type::text as type from objects o join workspace_objects w on w.sha = o.sha and w.workspace_id = ${access.workspaceId}::uuid
     where o.sha in ${list(shas)} and ${readable(access, sql`o.sha`)}`)).map((row) => ({ ...row, size: Number(row.size) }));
 }
 
-export async function listObjects(db: Db, access: ProjectAccess, want: string[], have: string[]): Promise<StoredObject[]> {
+export async function listObjects(db: Db, access: Place, want: string[], have: string[]): Promise<StoredObject[]> {
   const wanted = await sizesOf(db, access, want), there = new Map(wanted.map((object) => [object.sha, object.type]));
   const absent = want.filter((sha) => !there.has(sha));
   if (absent.length) throw syncError({ code: 'objects_missing', objects: absent, media: [] });
@@ -35,7 +35,7 @@ export async function listObjects(db: Db, access: ProjectAccess, want: string[],
 }
 
 /** The objects asked for, in that order, or a refusal that names what the caller can't have. */
-export async function objectsFor(db: Db, access: ProjectAccess, shas: string[]): Promise<StoredObject[]> {
+export async function objectsFor(db: Db, access: Place, shas: string[]): Promise<StoredObject[]> {
   const found = new Map((await sizesOf(db, access, shas)).map((object) => [object.sha, object])), absent = shas.filter((sha) => !found.has(sha));
   if (absent.length) throw syncError({ code: 'objects_missing', objects: absent, media: [] });
   return shas.map((sha) => found.get(sha)!);

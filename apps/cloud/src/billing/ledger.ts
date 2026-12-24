@@ -1,4 +1,5 @@
 import { and, desc, eq, gte, inArray, isNull, lt, notInArray, sql } from 'drizzle-orm';
+import { memberOf } from '../access';
 import type { Db } from '../db/client';
 import { billingReversals, creditLedger, extraUsagePauses, subscriptions } from '../db/schema';
 import { PLANS, isPlanId, planById } from './plans';
@@ -149,6 +150,26 @@ export async function lockBalance(tx: Db, workspaceId: string) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`aero-balance:${workspaceId}`}))`);
 }
 
+/** Holds what a person may spend of a workspace's, for the transaction that reserves it: they are in the workspace, and
+    stay in it until it ends (`not_found`, `suspended`); nothing else spends its balance; and they start nothing else
+    anywhere, so a limit on what one person runs at once counts every workspace. */
+export async function lockSpender(tx: Db, workspaceId: string, userId: string) {
+  await memberOf(tx, { kind: 'person', userId }, workspaceId, { hold: true });
+  await lockBalance(tx, workspaceId);
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`aero-person:${userId}`}))`);
+}
+
+/** Since midnight UTC. By `now()`, which an index can be read by (`clock_timestamp()` reads the whole ledger): a transaction
+    that began before midnight also counts the day before. */
+export const isToday = sql`${creditLedger.createdAt} >= date_trunc('day', now() at time zone 'UTC') at time zone 'UTC'`;
+/** What AI has spent and holds today across every workspace, in nano-USD, for the transaction that adds to it: nobody else
+    adds until it ends. */
+export async function spentToday(tx: Db): Promise<number> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-global-daily'))`);
+  const [row] = await tx.select({ nano: sql<string>`coalesce(sum(${amount}), 0)` }).from(creditLedger).where(and(isAi, isToday));
+  return Number(row!.nano);
+}
+
 /** The subscription and period an Aero request spends against now, by the database's clock (sampled with the
     subscription, after any lock the caller holds): a paid plan whose period hasn't ended. Past the period's end,
     before the renewal arrives, there is nothing to spend against. */
@@ -261,10 +282,10 @@ export async function recordGrant(db: Db, grant: { workspaceId: string; userId: 
 
 /** Reverses an invoice (refunded, disputed, voided, uncollectible), once: records it, and revokes every grant of
     its period, so the period's remaining credits are zero. Returns whether this call recorded it. */
-export async function reverseInvoice(db: Db, reversal: { invoiceId: string; workspaceId: string; userId: string | null; reason: string; eventId: string }): Promise<boolean> {
+export async function reverseInvoice(db: Db, { periodStart, ...reversal }: { invoiceId: string; workspaceId: string; userId: string | null; reason: string; eventId: string; /** The period it paid for, when it isn't granted yet. */ periodStart: Date | null }): Promise<boolean> {
   const [grant] = await db.select({ periodStart: creditLedger.periodStart }).from(creditLedger)
     .where(and(eq(creditLedger.idempotencyKey, `invoice:${reversal.invoiceId}`), eq(creditLedger.workspaceId, reversal.workspaceId))).limit(1);
-  const recorded = await db.insert(billingReversals).values({ ...reversal, periodStart: grant?.periodStart ?? null }).onConflictDoNothing().returning({ id: billingReversals.invoiceId });
+  const recorded = await db.insert(billingReversals).values({ ...reversal, periodStart: grant?.periodStart ?? periodStart }).onConflictDoNothing().returning({ id: billingReversals.invoiceId });
   if (grant?.periodStart) {
     // The period's plan credits only: extra usage is never part of a plan invoice.
     await db.update(creditLedger).set({ revokedAt: sql`now()` })
