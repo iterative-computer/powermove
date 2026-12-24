@@ -8,6 +8,7 @@ import { creditUnit } from '../aero/pricing';
 import { consume } from '../abuse';
 import { icons, page } from '../page';
 import { V2Error } from '../v2-error';
+import { ownWorkspace } from '../access';
 
 /** Reading the balance makes any repayment a settlement couldn't (plan credits free while extra usage paid for
     them), under the account's lock. Best effort: the read never fails for it. */
@@ -26,6 +27,8 @@ function signedIn(c: Context<Env>): string {
   return session.userId;
 }
 
+const payer = async (c: Context<Env>, userId: string) => ({ workspaceId: await ownWorkspace(c.var.data.db, userId), userId });
+
 async function limited(c: Context<Env>, userId: string) {
   const result = await consume(c.var.data.db, 'billing_user', userId);
   if (!result.ok) throw new V2Error(429, 'rate_limited', result.retryAfterSeconds);
@@ -43,18 +46,18 @@ export const billing = new Hono<Env>()
     const body = await c.req.json().catch(() => null) as { plan?: unknown } | null;
     if (!isForSale(body?.plan)) throw new V2Error(400, 'invalid_plan');
     await limited(c, userId);
-    const url = await checkoutUrl(c.var.data, c.env, userId, body.plan, new URL(c.req.url).origin);
+    const url = await checkoutUrl(c.var.data, c.env, await payer(c, userId), body.plan, new URL(c.req.url).origin);
     return c.json({ url });
   })
   .post('/extra-usage/checkout', async (c) => {
     const userId = signedIn(c);
     await limited(c, userId);
-    return c.json({ url: await extraUsageCheckoutUrl(c.var.data, c.env, userId, new URL(c.req.url).origin) });
+    return c.json({ url: await extraUsageCheckoutUrl(c.var.data, c.env, await payer(c, userId), new URL(c.req.url).origin) });
   })
   .post('/portal', async (c) => {
     const userId = signedIn(c);
     await limited(c, userId);
-    return c.json({ url: await portalUrl(c.var.data, c.env, userId, new URL(c.req.url).origin) });
+    return c.json({ url: await portalUrl(c.var.data, c.env, await payer(c, userId), new URL(c.req.url).origin) });
   })
   .get('/return', (c) => {
     const raw = c.req.query('status');

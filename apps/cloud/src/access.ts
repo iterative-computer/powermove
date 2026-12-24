@@ -41,6 +41,13 @@ export const lockWorkspace = (tx: Db, workspaceId: string) => tx.execute(sql`sel
 export const shareWorkspace = (tx: Db, workspaceId: string) => tx.execute(sql`select 1 from workspaces where id = ${workspaceId}::uuid for share`);
 export const lockProject = (tx: Db, projectId: string) => tx.execute(sql`select 1 from projects where id = ${projectId}::uuid for update`);
 
+/** The person's own workspace: what a request that names no workspace is about. */
+export async function ownWorkspace(db: Db, userId: string): Promise<string> {
+  const [row] = await db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.personalOf, userId)).limit(1);
+  if (!row) throw new V2Error(401, 'unauthorized');
+  return row.id;
+}
+
 /** The caller's place in a workspace, or a 404. */
 export async function memberOf(tx: Db, caller: Caller, workspaceId: string, { hold }: Hold = {}): Promise<Member> {
   if (!UUID.test(workspaceId)) throw notFound();

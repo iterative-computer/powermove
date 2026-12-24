@@ -15,6 +15,7 @@ import { enforce } from '../abuse';
 import { projectGoneEmail } from '../email';
 import { mail, named, tell } from '../people';
 import { cancelSubscriptionsNow } from '../billing/checkout';
+import { ownWorkspace } from '../access';
 
 /** Refuses to close an account that is the only owner of a team: it is handed over or deleted first. */
 async function leavesNoTeam(tx: Db, userId: string) {
@@ -134,7 +135,7 @@ export const me = new Hono<Env>()
     const s = requireSession(c);
     await leavesNoTeam(c.var.data.db, s.userId);
     // Aerolite ends with the account: a Stripe failure refuses the delete (503 billing_unavailable).
-    await cancelSubscriptionsNow(c.var.data, c.env, s.userId);
+    await cancelSubscriptionsNow(c.var.data, c.env, await ownWorkspace(c.var.data.db, s.userId));
     const guests = await c.var.data.tx(async (tx) => {
       // Asked again with the teams held: another owner may have left meanwhile.
       await tx.execute(sql`select 1 from workspaces where id in (select workspace_id from workspace_members where user_id = ${s.userId}) order by id for update`);
