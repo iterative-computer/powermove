@@ -196,6 +196,9 @@ export async function pay(s: Stack, r: Response) {
 export const cards = (s: Stack, customer: string) => [...s.stripe.state.paymentMethods.values()].filter(card => card.customer === customer).length;
 export const invoiceOf = (s: Stack, subscription: string) => [...s.stripe.state.invoices.values()].filter(invoice => invoice.parent?.subscription_details.subscription === subscription).at(-1)!.id as string;
 
+/** What Stripe sends doesn't arrive while this runs. */
+export const unheard = async (s: Stack, run: () => Promise<unknown>) => { const secret = s.env.STRIPE_WEBHOOK_SECRET; s.env.STRIPE_WEBHOOK_SECRET = 'whsec_other'; try { await run(); } finally { s.env.STRIPE_WEBHOOK_SECRET = secret; } };
+
 /** `data` whose next transaction starts only once `act` is done: what someone does between a look and what follows it. */
 export function meanwhile(data: Data) {
   let next: (() => Promise<unknown>) | null = null;
