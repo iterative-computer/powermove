@@ -205,7 +205,9 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         ("GET", ["workspaces", id]) => {
             let workspace = of(state, id, false)?.clone();
             let sent = state["sent"].as_array().cloned().unwrap_or_default();
-            let sent: Vec<_> = sent.into_iter().filter(|x| x["in"] == **id).collect();
+            // Only owners invite, and only they are told of it.
+            let owns = workspace["role"] == "owner";
+            let sent: Vec<_> = sent.into_iter().filter(|x| owns && x["in"] == **id).collect();
             Ok(json!({"workspace": workspace, "people": state["people"][*id], "invites": sent}))
         }
         ("PATCH", ["workspaces", id]) => {
@@ -262,7 +264,7 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             Ok(json!({"used": used, "limit": 250_000_000_000u64, "held": 0, "uploading": 0}))
         }
         ("GET", ["workspaces", id, "storage", "old"]) => of(state, id, true).map(|_| json!({"media": [
-            {"sha256": "a".repeat(64), "size": 2_400_000_000u64,
+            {"sha256": "a".repeat(64), "size": 2_400_000_000u64, "kind": "original",
              "projects": [{"id": self::id(21), "name": "Spring Campaign"}]},
         ]})),
         ("POST", ["workspaces", _, "storage", "remove"]) => {
@@ -333,7 +335,7 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         }
         ("GET", ["projects", id, "refs"]) => {
             let role = find(state, "projects", id)?["as"].clone();
-            Ok(json!({"as": role, "project": null, "extensions": state["extensions"], "held": [],
+            Ok(json!({"as": role, "proxiesOnly": false, "project": null, "extensions": state["extensions"], "held": [],
                 "blocked": state["blocked"]}))
         }
         ("PUT", ["workspaces", _, "blocked", ext, tree]) => {

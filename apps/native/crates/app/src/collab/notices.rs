@@ -37,6 +37,7 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
             format!("You’re not in {workspace} any more. What’s on this Mac stays here.")
         }
         "removed_from_project" => {
+            let project = detail.project.as_ref().map_or("A project".into(), |_| project);
             format!("{project} isn’t shared with you any more. What’s on this Mac stays here.")
         }
         "role_changed" => format!("{person} is now {} of {workspace}.", role(detail.role)),
