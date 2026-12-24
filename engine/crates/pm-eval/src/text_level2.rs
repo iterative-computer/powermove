@@ -8,7 +8,7 @@ use crate::{
     node,
     scope::Scope,
     text_anim::{StyleState, TextAnimation},
-    text_geom::{Selection, TextMeasure, TextRaster, text_content},
+    text_geom::{Selection, TextMeasure, TextRaster, text_content, text_outline},
     transform::{Mat2d, mul},
 };
 use pm_model::{JsString, Node};
@@ -39,6 +39,8 @@ pub struct Draw {
 }
 
 pub struct Frame {
+    /// The resolved content the frame was laid out from.
+    pub content: Content,
     pub layout: Level2Layout,
     pub draws: Vec<Draw>,
     /// The padded resting interaction box that bounds and picks use. An
@@ -329,14 +331,15 @@ impl<'d> Scope<'_, 'd> {
             w: 0.0,
             h: layout.height,
         };
+        let outline = text_outline(&d);
         // Blank text has no ink: its box is the interaction box alone.
         let (rest, mut ink) = if tc.text.trim().is_empty() {
             (None, None)
         } else {
-            bounds(&draws, &tc.text, measure)
+            bounds(&draws, &tc.text, outline, measure)
         };
         let mut resting = rest.unwrap_or(empty);
-        let mut selection = resting_selection(&tc, &layout, rest);
+        let mut selection = resting_selection(&tc, &layout, rest.map(|r| grown(&r, outline)));
         if !state.styles.is_empty()
             && let Some(posed) = ink
         {
@@ -368,6 +371,7 @@ impl<'d> Scope<'_, 'd> {
             }
         }
         Ok(Frame {
+            content: d,
             layout,
             draws,
             selection,
@@ -380,7 +384,8 @@ impl<'d> Scope<'_, 'd> {
 }
 
 /// The resting styled ink box (no pose, hidden glyphs included) and the
-/// posed visible ink (transformed outline control boxes with blur reach),
+/// posed visible ink (transformed outline control boxes with the text's
+/// `outline` and blur reach),
 /// from one glyph box per glyph. `None` when no glyph has ink: blank text,
 /// or (posed) every glyph hidden by an animator. Glyphs of whitespace,
 /// controls and default-ignorables never have ink, even when a font gives
@@ -388,6 +393,7 @@ impl<'d> Scope<'_, 'd> {
 fn bounds(
     draws: &[Draw],
     text: &str,
+    outline: f64,
     measure: &mut dyn TextMeasure,
 ) -> (Option<Selection>, Option<Selection>) {
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -422,11 +428,11 @@ fn bounds(
             let Some(ink) = measure.level2_ink(&draw.data, &draw.run, glyph.id) else {
                 continue;
             };
-            for (x, y) in [
-                (ink[0], ink[1]),
-                (ink[2], ink[1]),
-                (ink[0], ink[3]),
-                (ink[2], ink[3]),
+            for (x, y, dx, dy) in [
+                (ink[0], ink[1], -outline, -outline),
+                (ink[2], ink[1], outline, -outline),
+                (ink[0], ink[3], -outline, outline),
+                (ink[2], ink[3], outline, outline),
             ] {
                 let (x, y) = (x + glyph.x, y + glyph.y);
                 resting_box[0] = resting_box[0].min(x);
@@ -434,6 +440,7 @@ fn bounds(
                 resting_box[2] = resting_box[2].max(x);
                 resting_box[3] = resting_box[3].max(y);
                 if visible {
+                    let (x, y) = (x + dx, y + dy);
                     let (px, py) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
                     posed_box[0] = posed_box[0].min(px - pad);
                     posed_box[1] = posed_box[1].min(py - pad);
@@ -489,6 +496,10 @@ fn rect(b: [f64; 4]) -> Selection {
         w: b[2] - b[0],
         h: b[3] - b[1],
     }
+}
+
+fn grown(s: &Selection, by: f64) -> Selection {
+    rect([s.x0 - by, s.y0 - by, s.x1 + by, s.y1 + by])
 }
 
 fn union(a: &Selection, b: &Selection) -> Selection {
@@ -681,7 +692,7 @@ mod tests {
             blur: 0.0,
             color: JsValue::from("#fff"),
         };
-        let (resting, ink) = bounds(std::slice::from_ref(&draw), "A\u{2003}", &mut measure);
+        let (resting, ink) = bounds(std::slice::from_ref(&draw), "A\u{2003}", 0.0, &mut measure);
         let resting = resting.unwrap();
         assert_eq!((resting.x0, resting.x1), (0.5, 4.5));
         assert_eq!(ink.unwrap().x1, 4.5);

@@ -219,6 +219,8 @@ impl Inspector {
                     ("leading", number(0.02, None, None)),
                     ("align", FieldType::Choice),
                     ("color", FieldType::Color),
+                    ("stroke", number(0.5, Some(0.0), None)),
+                    ("strokeColor", FieldType::Color),
                 ] {
                     content(field, kind);
                 }

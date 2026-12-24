@@ -1661,7 +1661,9 @@ interface TextPatch { text?: string; font?: string; weight?: number; size?: numb
   /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. */
   tracking?: number;
   /** Line height as a multiple of the size (1.15 by default), not pixels: 94px lines at size 77 is leading 94 / 77 ≈ 1.22. Values above 10 are refused. */
-  leading?: number; boxWidth?: number }
+  leading?: number; boxWidth?: number;
+  /** Outline width in pixels outside the letters (0: none), and its colour (black by default). Outline-only text: a see-through `color`, "#FFFFFF00". Key them as c.stroke and c.strokeColor. */
+  stroke?: number; strokeColor?: Color }
 type CaptionStyleInput = CaptionPreset | CaptionStyle;
 interface CueInput { start: Seconds; end: Seconds; text: string }
 interface Cue { id: CueId; start: Seconds; end: Seconds; text: string }

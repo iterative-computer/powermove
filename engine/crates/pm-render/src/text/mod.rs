@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use kurbo::{Affine, PathEl, Rect};
 use pm_eval::captions::CaptionFrame;
-use pm_eval::text_geom::{TextMeasure, TextRaster, text_content, text_geometry};
+use pm_eval::text_geom::{TextMeasure, TextRaster, text_content, text_geometry, text_outline};
 use pm_eval::transform::Mat2d;
 use pm_eval::{Content, JsResult, JsValue, Scope};
 use pm_model::{JsString, Node};
@@ -31,8 +31,8 @@ use pm_text::render::bitmap::Bitmaps;
 use pm_text::render::color::{self, Rgba};
 use pm_text::render::outline::Outlines;
 use pm_text::render::scene::{
-    CanvasRows, ImagePixels, Item, ItemContent, Painter, PathStyle, PlacedPath, TextScene,
-    blur_radius, fill_path, rounded_rect,
+    CanvasRows, ImagePixels, Item, ItemContent, Painter, PathStyle, PlacedPath, TextOutlines,
+    TextScene, blur_radius, fill_path, rounded_rect,
 };
 
 /// The fonts a renderer lays text out with: `pm-text`'s level 1 layout
@@ -256,7 +256,8 @@ impl Level1PaintRun {
 struct Level1Layout {
     lines: Vec<(Vec<GlyphRun>, (f64, f64))>,
     fill: Rgba,
-    /// What laying out reported unsupported (the fill color).
+    outline: Option<TextOutline>,
+    /// What laying out reported unsupported (the colors).
     unsupported: Vec<String>,
 }
 
@@ -289,6 +290,12 @@ fn level1_key(
     (b"level1 layout", generation, target, crop, matrix).hash(&mut h);
     for c in layout.fill {
         c.to_bits().hash(&mut h);
+    }
+    if let Some(outline) = &layout.outline {
+        outline.width.to_bits().hash(&mut h);
+        for c in outline.color {
+            c.to_bits().hash(&mut h);
+        }
     }
     for (runs, (x, y)) in &layout.lines {
         (x.to_bits(), y.to_bits(), runs.len()).hash(&mut h);
@@ -588,6 +595,50 @@ fn css_color(s: &str, previous: Rgba, unsupported: &mut Vec<String>) -> Rgba {
     }
 }
 
+/// A text layer's outline: `stroke` px outside its letters, `strokeColor`.
+#[derive(Clone, Copy)]
+struct TextOutline {
+    width: f64,
+    color: Rgba,
+}
+
+impl TextOutline {
+    fn of(d: &Content, unsupported: &mut Vec<String>) -> Option<Self> {
+        let width = text_outline(d);
+        (width > 0.0).then(|| {
+            let color = get(d, "strokeColor");
+            let color = if color.truthy() {
+                color.clone()
+            } else {
+                JsValue::from("#000")
+            };
+            TextOutline {
+                width,
+                color: fill_style(&color, color::BLACK, unsupported),
+            }
+        })
+    }
+
+    /// Gathers the outline of `runs`, which are filled with `fill`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        painter: &mut Painter<'_>,
+        out: &mut TextOutlines,
+        runs: &[pm_text::render::scene::Run<'_>],
+        origin: (f64, f64),
+        m: Affine,
+        fill: Rgba,
+        opacity: f64,
+        blur: f64,
+    ) {
+        let hollow = fill[3] * opacity < 1.0;
+        painter.outline_text(
+            out, runs, origin, m, self.width, hollow, self.color, opacity, blur,
+        );
+    }
+}
+
 /// `hexToRgba(hex, opacity)` of `captions/render.ts` as the canvas setter
 /// takes the `rgba(...)` string it builds: `None` when the string holds a
 /// `NaN` (a short or non-hex code) and the setter keeps its previous style.
@@ -651,6 +702,7 @@ fn scene_key(scene: &TextScene, crop: [u32; 4], generation: u64) -> [u64; 2] {
                         }
                         match &p.style {
                             PathStyle::Fill => 0u8.hash(&mut h),
+                            PathStyle::Outline => 2u8.hash(&mut h),
                             PathStyle::Stroke(s) => {
                                 1u8.hash(&mut h);
                                 s.width.to_bits().hash(&mut h);
@@ -769,7 +821,8 @@ impl TextContext {
             // The geometry has no raster shadow/blur surface.
             if item.blur>0. {continue;}
             let mut color=item.color.map(|x|x as f32);color[3]*=item.opacity as f32;
-            for path in paths {
+            // Extruded text has no outline: it would share the letters' faces.
+            for path in paths.iter().filter(|p| p.style == PathStyle::Fill) {
                 for mut shape in pm_text::render::scene::filled_contours(path,transform,tolerance) {
                     if shape.is_empty(){continue;}
                     outlines.push(pm_geom3d::extrusion::Outline{outer:shape.remove(0),holes:shape,color});
@@ -1170,6 +1223,24 @@ impl TextContext {
             items: Vec::new(),
         };
         let (mut painter, _, unsupported) = self.painter();
+        let layout = &cache.layout;
+        if let Some(outline) = &layout.outline {
+            let mut outlines = TextOutlines::default();
+            for ((runs, origin), faces) in layout.lines.iter().zip(faces) {
+                let refs = run_refs(runs, faces);
+                outline.draw(
+                    &mut painter,
+                    &mut outlines,
+                    &refs,
+                    *origin,
+                    m,
+                    layout.fill,
+                    1.0,
+                    0.0,
+                );
+            }
+            scene.items = outlines.behind(Vec::new());
+        }
         for ((runs, origin), faces) in cache.layout.lines.iter().zip(faces) {
             let refs = run_refs(runs, faces);
             if let Some(rows) = deferred.as_deref_mut() {
@@ -1219,6 +1290,8 @@ impl TextContext {
                     items: Vec::new(),
                 };
                 let (mut painter, fonts, unsupported) = self.painter();
+                let outline = TextOutline::of(&d, &mut painter.unsupported);
+                let (mut outlines, mut fills) = (TextOutlines::default(), Vec::new());
                 for (g, baseline) in a.glyphs.iter().zip(&a.baselines) {
                     if g.opacity.is_nan() || g.opacity <= 0.0 {
                         continue;
@@ -1244,8 +1317,20 @@ impl TextContext {
                     let runs = fonts.text_runs(&style, &g.unit.text, 0.0);
                     let faces = run_faces(fonts, &runs, glyph_m);
                     let refs = run_refs(&runs, &faces);
+                    if let Some(outline) = &outline {
+                        outline.draw(
+                            &mut painter,
+                            &mut outlines,
+                            &refs,
+                            (0.0, 0.0),
+                            glyph_m,
+                            style_color,
+                            g.opacity,
+                            blur,
+                        );
+                    }
                     painter.fill_text(
-                        &mut scene.items,
+                        &mut fills,
                         &refs,
                         (0.0, 0.0),
                         glyph_m,
@@ -1254,6 +1339,7 @@ impl TextContext {
                         blur,
                     );
                 }
+                scene.items = outlines.behind(fills);
                 unsupported.append(&mut painter.unsupported);
                 return Ok(scene);
             }
@@ -1285,6 +1371,7 @@ impl TextContext {
         };
         let mut unsupported = Vec::new();
         let fill = fill_style(&fill, color::BLACK, &mut unsupported);
+        let outline = TextOutline::of(d, &mut unsupported);
         let lines = fonts
             .line_runs(&tc)
             .iter()
@@ -1303,6 +1390,7 @@ impl TextContext {
         Level1Layout {
             lines,
             fill,
+            outline,
             unsupported,
         }
     }
@@ -1315,11 +1403,25 @@ impl TextContext {
             items: Vec::new(),
         };
         let (mut painter, fonts, unsupported) = self.painter();
+        let (mut outlines, mut fills) = (TextOutlines::default(), Vec::new());
         for (runs, origin) in &layout.lines {
             let faces = run_faces(fonts, runs, m);
             let refs = run_refs(runs, &faces);
-            painter.fill_text(&mut scene.items, &refs, *origin, m, layout.fill, 1.0, 0.0);
+            if let Some(outline) = &layout.outline {
+                outline.draw(
+                    &mut painter,
+                    &mut outlines,
+                    &refs,
+                    *origin,
+                    m,
+                    layout.fill,
+                    1.0,
+                    0.0,
+                );
+            }
+            painter.fill_text(&mut fills, &refs, *origin, m, layout.fill, 1.0, 0.0);
         }
+        scene.items = outlines.behind(fills);
         unsupported.append(&mut painter.unsupported);
         scene
     }
@@ -1360,6 +1462,8 @@ impl TextContext {
             // Level 2: the macOS look (CoreText with font smoothing).
             smoothing: self.smoothing.level2(),
         };
+        let outline = TextOutline::of(&frame.content, &mut painter.unsupported);
+        let (mut outlines, mut fills) = (TextOutlines::default(), Vec::new());
         for draw in &frame.draws {
             if !draw.opacity.is_finite() || draw.opacity <= 0.0 {
                 continue;
@@ -1381,16 +1485,23 @@ impl TextContext {
                 bitmap_size: None,
             }];
             let fill = fill_style(&draw.color, color::BLACK, &mut painter.unsupported);
-            painter.fill_text(
-                &mut scene.items,
-                &refs,
-                (0.0, 0.0),
-                m * Affine::new(draw.matrix),
-                fill,
-                draw.opacity,
-                draw.blur * scale,
-            );
+            let (at, blur) = (m * Affine::new(draw.matrix), draw.blur * scale);
+            if let Some(outline) = &outline {
+                let out = &mut outlines;
+                outline.draw(
+                    &mut painter,
+                    out,
+                    &refs,
+                    (0.0, 0.0),
+                    at,
+                    fill,
+                    draw.opacity,
+                    blur,
+                );
+            }
+            painter.fill_text(&mut fills, &refs, (0.0, 0.0), at, fill, draw.opacity, blur);
         }
+        scene.items = outlines.behind(fills);
         self.unsupported.append(&mut painter.unsupported);
         Ok(self.finish(scene))
     }
@@ -1492,13 +1603,14 @@ impl TextContext {
                 .collect();
             let q_step = choose_step(&draw_weights);
             let mut bucket_index: HashMap<Vec<i64>, usize> = HashMap::new();
-            let mut buckets: Vec<(Vec<f64>, TextScene)> = Vec::new();
+            let mut buckets: Vec<(Vec<f64>, TextScene, TextOutlines)> = Vec::new();
             let mut painter = Painter {
                 outlines: &mut self.outlines,
                 bitmaps: &mut self.bitmaps,
                 unsupported: Vec::new(),
                 smoothing: self.smoothing.level2(),
             };
+            let outline = TextOutline::of(&frame.content, &mut painter.unsupported);
             for (draw, weights) in frame.draws.iter().zip(draw_weights) {
                 if !draw.opacity.is_finite() || draw.opacity <= 0.0 {
                     continue;
@@ -1513,6 +1625,7 @@ impl TextContext {
                             height: target.1,
                             items: Vec::new(),
                         },
+                        TextOutlines::default(),
                     ));
                     i
                 });
@@ -1533,20 +1646,27 @@ impl TextContext {
                     bitmap_size: None,
                 }];
                 let fill = fill_style(&draw.color, color::BLACK, &mut painter.unsupported);
-                painter.fill_text(
-                    &mut buckets[idx].1.items,
-                    &refs,
-                    (0.0, 0.0),
-                    m * Affine::new(draw.matrix),
-                    fill,
-                    draw.opacity,
-                    draw.blur * m_scale,
-                );
+                let (_, TextScene { items, .. }, outlines) = &mut buckets[idx];
+                let (at, blur) = (m * Affine::new(draw.matrix), draw.blur * m_scale);
+                if let Some(outline) = &outline {
+                    outline.draw(
+                        &mut painter,
+                        outlines,
+                        &refs,
+                        (0.0, 0.0),
+                        at,
+                        fill,
+                        draw.opacity,
+                        blur,
+                    );
+                }
+                painter.fill_text(items, &refs, (0.0, 0.0), at, fill, draw.opacity, blur);
             }
             self.unsupported.append(&mut painter.unsupported);
             let quads = buckets
                 .into_iter()
-                .filter_map(|(weights, scene)| {
+                .filter_map(|(weights, mut scene, outlines)| {
+                    scene.items = outlines.behind(scene.items);
                     self.finish(scene)
                         .map(|plan| (weights, Self::quad(plan, w, h, ax, ay)))
                 })
@@ -1591,8 +1711,9 @@ impl TextContext {
             .collect();
         let q_step = choose_step(&glyph_weights);
         let mut bucket_index: HashMap<Vec<i64>, usize> = HashMap::new();
-        let mut buckets: Vec<(Vec<f64>, TextScene)> = Vec::new();
+        let mut buckets: Vec<(Vec<f64>, TextScene, TextOutlines)> = Vec::new();
         let (mut painter, fonts, unsupported) = self.painter();
+        let outline = TextOutline::of(&d, &mut painter.unsupported);
         for ((g, baseline), weights) in a.glyphs.iter().zip(&a.baselines).zip(glyph_weights) {
             if g.opacity.is_nan() || g.opacity <= 0.0 {
                 continue;
@@ -1607,6 +1728,7 @@ impl TextContext {
                         height: target.1,
                         items: Vec::new(),
                     },
+                    TextOutlines::default(),
                 ));
                 i
             });
@@ -1629,8 +1751,21 @@ impl TextContext {
             let runs = fonts.text_runs(&style, &g.unit.text, 0.0);
             let faces = run_faces(fonts, &runs, glyph_m);
             let refs = run_refs(&runs, &faces);
+            let (_, TextScene { items, .. }, outlines) = &mut buckets[idx];
+            if let Some(outline) = &outline {
+                outline.draw(
+                    &mut painter,
+                    outlines,
+                    &refs,
+                    (0.0, 0.0),
+                    glyph_m,
+                    style_color,
+                    g.opacity,
+                    blur,
+                );
+            }
             painter.fill_text(
-                &mut buckets[idx].1.items,
+                items,
                 &refs,
                 (0.0, 0.0),
                 glyph_m,
@@ -1642,7 +1777,8 @@ impl TextContext {
         unsupported.append(&mut painter.unsupported);
         let quads = buckets
             .into_iter()
-            .filter_map(|(weights, scene)| {
+            .filter_map(|(weights, mut scene, outlines)| {
+                scene.items = outlines.behind(scene.items);
                 self.finish(scene)
                     .map(|plan| (weights, Self::local_quad(plan, raster)))
             })

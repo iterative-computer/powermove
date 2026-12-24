@@ -230,6 +230,30 @@ fn content_color_fans_out_across_types() {
     f.undo();
     assert_eq!(f.value("b", "c.color"), "#00ff00".into());
 }
+/// Text saved without an outline offers one, and stores it when it is set.
+#[test]
+fn text_without_an_outline_offers_one() {
+    let mut f = Fixture::new();
+    f.select(&["b"]);
+    let fields = f.model.fields_for_layer("b").unwrap();
+    for (field, stands) in [
+        ("stroke", Value::from(0.0)),
+        ("strokeColor", "#000000".into()),
+    ] {
+        let found = fields.iter().find(|d| d.binding == content("b", field));
+        assert!(found.is_some_and(|d| d.animatable), "{field}");
+        let state = f.model.binding_state(&content("b", field), 2.0).unwrap();
+        assert_eq!(state.value, stands);
+        assert_eq!(
+            f.model.layer("b").unwrap().get("d").unwrap().get(field),
+            None
+        );
+    }
+    f.set(content("b", "stroke"), 2.0);
+    assert_eq!(f.value("b", "c.stroke"), 2.0.into());
+    act(&mut f, "b", "c.strokeColor", PropertyAction::AddKey);
+    assert_eq!(f.value("b", "c.strokeColor"), "#000000".into());
+}
 #[test]
 fn type_private_content_does_not_fan_out() {
     let mut f = Fixture::new();
