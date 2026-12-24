@@ -6578,6 +6578,42 @@
       return layerId;
     };
 
+    // Titles, lower thirds, stat cards and end cards share one build: each
+    // line measured as it is drawn, then rising to its place a beat after
+    // the one before; the way out is a fade.
+    const RISE = [0.16, 1, 0.3, 1];
+    const FADE = 0.3;
+    const addLine = async (words, o) => {
+      const { style, ...rest } = o;
+      const id = await pm.text.add(words, { align: "left", color: style.color, ...(style.font ? { font: style.font } : {}), ...rest });
+      return { id, words, o, y: o.y, size: o.size };
+    };
+    // Where a line is drawn, or near it where nothing can measure.
+    const lineBox = async (l) => {
+      const { size, weight, align, x, boxWidth, start, duration } = l.o;
+      const seen = await pm.layers.bounds(l.id, start + duration / 2).catch(() => null);
+      if (seen) return seen;
+      const width = Math.min(boxWidth || Infinity, textWidth(l.words, size, weight)), height = size * 0.86;
+      const left = align === "center" ? x - width / 2 : x;
+      return { left, right: left + width, width, top: l.y - height / 2, bottom: l.y + height / 2, height };
+    };
+    // Lines that would pass `most` pixels take a smaller size, all by the
+    // same share.
+    const fitLines = async (lines, most) => {
+      const boxes = await Promise.all(lines.map(lineBox));
+      const by = Math.min(1, most / Math.max(...boxes.map((b) => b.width)));
+      return { by, width: Math.max(...boxes.map((b) => b.width)) * by };
+    };
+    const key = (target, path, keys) => ({ type: "replace_keyframes", target, path, keyframes: local(target, keys) });
+    const inOut = (at, t, end, peak = 100) => {
+      const out = Math.min(FADE, (end - at) / 4);
+      return [{ time: t, value: 0, ease: "easeOut" }, { time: Math.min(t + 0.3, end - out), value: peak }, { time: end - out, value: peak, ease: "easeIn" }, { time: end, value: 0 }];
+    };
+    const riseLine = (l, i, at, end, wait = 0.1) => {
+      const pace = Math.min(1, (end - at) / 2), t = at + (wait + i * 0.09) * pace;
+      return [key(l.id, "position.y", [{ time: t, value: l.y + l.size * 0.45, ease: RISE }, { time: t + 0.7 * pace, value: l.y }]), key(l.id, "opacity", inOut(at, t, end))];
+    };
+    const softShadow = (l, size = l.size) => pm.effects.add(l.id, "shadow", { distance: 0, softness: Math.round(Math.max(12, size * 0.45)), opacity: 60 });
     const titleFade = (id, at, duration, peak) => {
       const edge = Math.min(0.4, duration / 3);
       return pm.keyframes.set(id, "opacity", [
@@ -6588,7 +6624,7 @@
     // A title moved or made longer or shorter (w260: none could be): every
     // layer of it, its fades in and out at the new edges.
     const retimeTitle = async (t, o = {}) => {
-      const ids = (typeof t === "string" ? [t] : [t?.text, t?.subtitle, t?.bar]).filter((x) => typeof x === "string");
+      const ids = (typeof t === "string" ? [t] : [t?.text, t?.subtitle, t?.bar, t?.plate]).filter((x) => typeof x === "string");
       if (!ids.length) fail("pm.text.retime(title, { at, duration }): title is what pm.text.title returned, or a text layer.");
       const ds = await pm.layers.get(ids);
       const at = o.at ?? ds[0].start, duration = o.duration ?? ds[0].duration;
@@ -6601,68 +6637,90 @@
       return { at, duration, layers: ids };
     };
     const title = async (content, o) => {
-      const s = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
-      const [W, H] = [s.width, s.height];
-      const short = Math.min(W, H);
-      const at = o.at ?? 0, duration = o.duration ?? (o.kind === "lowerThird" ? 5 : 3.5);
-      const fade = (id, peak) => titleFade(id, at, duration, peak);
+      const c = openComp();
+      const [W, H] = [c.width, c.height], short = Math.min(W, H);
       const kind = o.kind ?? "center";
+      const at = o.at ?? 0, duration = o.duration ?? (kind === "lowerThird" ? 5 : 3.5), end = at + duration;
+      const g = graphicsStyle(o);
+      const label = kind === "lowerThird" ? "Lower third" : "Title";
+      const base = { style: g, start: at, duration };
       // `from`: in from past that edge of the frame, easing to its place.
-      const enter = async (ids, box) => {
-        if (!o.from) return;
-        const axis = o.from === "left" || o.from === "right" ? "x" : "y";
-        const off = { left: -(box.x + box.w), right: W - box.x, top: -(box.y + box.h), bottom: H - box.y }[o.from];
-        const edge = Math.min(0.6, duration / 3);
-        for (const [id, x, y] of ids) {
-          const home = axis === "x" ? x : y;
-          await pm.keyframes.set(id, `position.${axis}`, [{ time: at, value: home + off, ease: "easeOut" }, { time: at + edge, value: home }]);
-        }
+      const enter = (id, x, y, box) => {
+        const side = o.from === "left" || o.from === "right";
+        const off = { left: -box.right, right: W - box.left, top: -box.bottom, bottom: H - box.top }[o.from];
+        const home = side ? x : y;
+        return key(id, side ? "position.x" : "position.y", [{ time: at, value: home + off, ease: RISE }, { time: at + Math.min(0.8, duration / 3), value: home }]);
       };
+      const come = (lines, box) => lines.flatMap((l, i) => (o.from ? [enter(l.id, l.o.x, l.y, box), key(l.id, "opacity", inOut(at, at, end))] : riseLine(l, i, at, end)));
       // `group`: one Agent Group, with the words and the bar as its controls.
       const finish = async (t) => {
         if (!o.group) return t;
-        const group = await pm.layers.agentGroup([t.text, t.subtitle, t.bar].filter(Boolean), typeof o.group === "string" ? o.group : `Title: ${content}`, [
+        const group = await pm.layers.agentGroup([t.text, t.subtitle, t.bar, t.plate].filter(Boolean), typeof o.group === "string" ? o.group : `Title: ${content}`, [
           { layer: t.text, path: "c.text", label: kind === "lowerThird" ? "Name" : "Title" }, { layer: t.text, path: "c.color", label: "Colour" },
           ...(t.subtitle ? [{ layer: t.subtitle, path: "c.text", label: "Second line" }] : []),
           ...(t.bar ? [{ layer: t.bar, path: "c.color", label: "Bar colour" }] : []),
         ]);
         return { ...t, group };
       };
-      const g = graphicsStyle(o);
-      o = { ...o, font: g.font, accent: o.accent ?? g.plate };
-      const color = g.color;
       if (kind === "lowerThird") {
-        const margin = Math.round(short * 0.07);
-        const size = Math.round(short * 0.048);
-        const barH = Math.round(size * (o.subtitle ? 2.4 : 1.6));
-        const top = Math.round(H * 0.62);
-        const barW = Math.round(Math.min(W - margin * 2, Math.max(content.length, (o.subtitle ?? "").length * 0.6) * size * 0.62 + size * 2));
-        const bar = await pm.layers.add("solid", { name: `Lower third bar: ${content}`, start: at, duration, properties: { "c.w": barW, "c.h": barH, "c.color": o.accent ?? "#0B1F3A", "position.x": margin, "position.y": top } });
-        const txt = await pm.text.add(content, { name: `Lower third: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 1.15, size, weight: 700, color, align: "left", ...(o.font ? { font: o.font } : {}) });
-        const subtitle = o.subtitle
-          ? await pm.text.add(o.subtitle, { name: `Lower third line 2: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 2.05, size: Math.round(size * 0.6), weight: 400, color: g.muted, align: "left", ...(o.font ? { font: o.font } : {}) })
-          : null;
-        await fade(bar, 85);
-        await fade(txt, 100);
-        if (subtitle) await fade(subtitle, 100);
-        const x = margin + size * 0.6;
-        await enter([[bar, margin, top], [txt, x, top + size * 1.15], ...(subtitle ? [[subtitle, x, top + size * 2.05]] : [])], { x: margin, y: top, w: barW, h: barH });
-        return await finish({ text: txt, subtitle, bar });
+        const margin = Math.round(short * 0.075);
+        let size = Math.round(short * 0.06), small = Math.round(short * 0.032);
+        const gap = Math.round(size * 0.45), pad = g.boxed ? Math.round(size * 0.5) : 0;
+        const x = margin + pad + gap;
+        // Its foot in the safe area; higher where captions run under it.
+        const captioned = strips().some((l) => l.type === "captions" && l.visible !== false && l.from < end && l.end > at);
+        const foot = Math.round(H * (W >= H ? (captioned ? 0.72 : 0.89) : captioned ? 0.56 : 0.76)) - pad;
+        const plate = g.boxed ? await pm.layers.add("solid", { name: `Lower third plate: ${content}`, start: at, duration, content: { radius: Math.round(pad * 0.6) }, properties: { "c.color": g.plate } }) : null;
+        const bar = await pm.layers.add("solid", { name: `Lower third bar: ${content}`, start: at, duration, content: { radius: 2 }, properties: { "c.w": Math.max(3, Math.round(short * 0.005)), "c.color": g.accent, "position.x": margin + pad } });
+        const lines = [await addLine(content, { ...base, name: `Lower third: ${content}`, x, y: foot, size, weight: g.weight })];
+        if (o.subtitle) lines.push(await addLine(o.subtitle, { ...base, name: `Lower third line 2: ${content}`, x, y: foot, size: small, weight: 500, color: g.muted }));
+        const { by, width } = await fitLines(lines, W - margin * 2 - pad * 2 - gap);
+        if (by < 1) {
+          [size, small] = [Math.floor(size * by), Math.floor(small * by)];
+          for (const [i, l] of lines.entries()) await pm.text.set(l.id, { size: (l.size = i ? small : size), tracking: trackingFor(l.size) });
+        }
+        const tall = Math.round(size + (lines[1] ? small * 1.35 : 0)), top = foot - tall;
+        lines[0].y = top + size * 0.46;
+        if (lines[1]) lines[1].y = foot - small * 0.46;
+        if (!plate) for (const l of lines) await softShadow(l);
+        const box = { left: margin, right: x + width + pad, top: top - pad, bottom: foot + pad };
+        const grow = Math.min(0.5, duration / 4);
+        await edit([
+          ...lines.map((l) => ({ type: "set_property", target: l.id, path: "position.y", value: l.y })),
+          { type: "set_property", target: bar, path: "c.h", value: tall }, { type: "set_property", target: bar, path: "position.y", value: top },
+          ...(o.from ? [enter(bar, margin + pad, top, box)] : [
+            key(bar, "c.h", [{ time: at, value: 0, ease: RISE }, { time: at + grow, value: tall }]),
+            key(bar, "position.y", [{ time: at, value: foot, ease: RISE }, { time: at + grow, value: top }]),
+          ]),
+          key(bar, "opacity", inOut(at, at, end)),
+          ...(plate ? [
+            { type: "set_property", target: plate, path: "c.w", value: Math.round(box.right - box.left + gap * 0.5) }, { type: "set_property", target: plate, path: "c.h", value: tall + pad * 2 },
+            { type: "set_property", target: plate, path: "position.x", value: box.left }, { type: "set_property", target: plate, path: "position.y", value: box.top },
+            ...(o.from ? [enter(plate, box.left, box.top, box)] : []), key(plate, "opacity", inOut(at, at, end, 90)),
+          ] : []),
+          ...come(lines, box),
+        ], "Lower third");
+        return await finish({ text: lines[0].id, subtitle: lines[1]?.id ?? null, bar, ...(plate ? { plate } : {}) });
       }
-      const size = Math.round(short * (kind === "center" ? 0.09 : 0.06));
-      const y = kind === "center" ? H * 0.45 : H * 0.18;
-      const txt = await pm.text.add(content, { name: `Title: ${content}`, start: at, duration, x: W / 2, y, size, weight: 700, color, align: "center", ...(o.font ? { font: o.font } : {}) });
-      await pm.effects.add(txt, "shadow", {});
-      await fade(txt, 100);
-      const subtitle = o.subtitle
-        ? await pm.text.add(o.subtitle, { name: `Title line 2: ${content}`, start: at, duration, x: W / 2, y: y + size * 1.1, size: Math.round(size * 0.45), weight: 500, color, align: "center", ...(o.font ? { font: o.font } : {}) })
-        : null;
-      if (subtitle) {
-        await pm.effects.add(subtitle, "shadow", {});
-        await fade(subtitle, 100);
+      const top = kind === "top";
+      const x = W / 2, boxWidth = Math.round(W * 0.86);
+      const mid = top ? H * 0.16 : H * 0.5;
+      const small = Math.round(short * (top ? 0.032 : 0.04));
+      const head = await addLine(content, { ...base, name: `Title: ${content}`, align: "center", x, y: mid, size: Math.round(short * (top ? 0.08 : 0.135)), weight: g.weight, leading: 1.05, boxWidth });
+      // Two lines at most: a longer title is set smaller.
+      let box = await lineBox(head);
+      for (let k = 0; k < 6 && box.height > head.size * 2.6; k++) {
+        head.size = head.o.size = Math.floor(head.size * 0.85);
+        await pm.text.set(head.id, { size: head.size, tracking: trackingFor(head.size) });
+        box = await lineBox(head);
       }
-      await enter([[txt, W / 2, y], ...(subtitle ? [[subtitle, W / 2, y + size * 1.1]] : [])], { x: 0, y: y - size, w: W, h: size * 2.5 });
-      return await finish({ text: txt, subtitle, bar: null });
+      const lines = [head];
+      if (o.subtitle) lines.push(await addLine(o.subtitle, { ...base, name: `Title line 2: ${content}`, align: "center", x, y: box.bottom + small * 1.2, size: small, weight: 500, color: g.muted, boxWidth }));
+      // The two together sit on the middle.
+      const shift = lines[1] ? (small * 1.7) / 2 : 0;
+      for (const l of lines) { l.y -= shift; await softShadow(l, head.size * 0.6); }
+      await edit([...lines.map((l) => ({ type: "set_property", target: l.id, path: "position.y", value: l.y })), ...come(lines, { left: 0, right: W, top: box.top - shift, bottom: box.bottom + small * 2 })], label);
+      return await finish({ text: head.id, subtitle: lines[1]?.id ?? null, bar: null });
     };
 
     // The graphics house style (w263): titles, lower thirds, stat cards and
@@ -6679,7 +6737,9 @@
       let saved = null;
       try { const h = skillsCall({ op: "house", kind: "graphics" }); saved = h.project ?? h.user ?? null; } catch { saved = null; }
       const pick = (x) => Object.fromEntries(Object.entries(isObj(x) ? x : {}).filter(([k, v]) => GRAPHICS_KEYS.includes(k) && v !== undefined && v !== null));
-      return { color: "#FFFFFF", muted: "#C9D4E3", accent: "#5EE6FF", plate: "#0B1F3A", weight: 700, ...pick(saved), ...pick(o) };
+      const own = { ...pick(saved), ...pick(o) };
+      // boxed: a plate was asked for, by the call or the saved style.
+      return { color: "#FFFFFF", muted: "#FFFFFFD0", accent: "#FF7A3D", plate: "#0E0E10", weight: 700, ...own, boxed: own.plate !== undefined };
     };
     // An ease preset as the editor plays it: its cubic-bezier, solved for
     // the progress at a share of the time.
@@ -6728,16 +6788,17 @@
       await one({ type: "replace_keyframes", target: layer, path: "c.text", keyframes: local(layer, keys) });
       return { layer, from: fmt(from), to: fmt(o.to), start: t0, end: t1, keys: keys.length };
     };
+    // San Francisco, on every Mac: "SF Pro Display" is only there once
+    // someone installs it, and draws as another font until then.
+    const SYSTEM_FONT = "system-ui";
+    // Letter spacing for a size: large type a little tighter, small as it is.
+    const trackingFor = (size) => (size < 40 ? 0 : -Number((size * 0.022).toFixed(1)));
     // A text's width in pixels, a little wide (the caption fit's per-letter
     // advances, plus tracking in px).
     const textWidth = (text, size, weight, tracking = 0) => wordEm(text, { weight }) * size + tracking * Math.max(0, [...String(text)].length - 1);
-    const fadeKeys = (at, end, peak = 100, inS = 0.35, outS = 0.35) => [
-      { time: at, value: 0, ease: "easeOut" }, { time: at + inS, value: peak }, { time: end - outS, value: peak, ease: "easeIn" }, { time: end, value: 0 },
-    ];
-    // A stat card (w263, r08 built three by hand in ~35 commands each): a
-    // plate in a corner of the safe area with an accent bar, a small kicker,
-    // the value (counting up when it is a number and `count` isn't false)
-    // and a label; it slides in and out. Everything rides on the plate.
+    // A stat card (w263): a plate in a corner of the safe area holding a
+    // small kicker, the value (counting up when it is a number and `count`
+    // isn't false) and a label.
     const statCard = async (value, o = {}) => {
       const c = openComp();
       const [W, H] = [c.width, c.height], short = Math.min(W, H);
@@ -6796,37 +6857,50 @@
       const at = o.at ?? Math.max(0, (tl.duration ?? c.duration) - duration);
       const end = at + duration;
       if (end > (tl.duration ?? 0) + 1e-6) await roomFor(end);
-      const font = g.font ? { font: g.font } : {};
-      const hSize = Math.round(short * 0.085), kSize = Math.round(hSize * 0.32), cSize = Math.round(hSize * 0.55);
-      const cy = H * 0.46;
       // Over picture it fades in; after the picture ends (nothing under its
       // first moments) it cuts in, or the fade shows black (w263, r08).
       const under = strips().some((x) => ["video", "image", "solid", "shape", "composition"].includes(x.type) && x.visible !== false && x.from < at + 0.2 && x.end > at + 0.2);
       const backdrop = await pm.layers.add("solid", { name: "End card · backdrop", start: at, duration, properties: { "c.w": W, "c.h": H, "c.color": g.plate, "position.x": 0, "position.y": 0 } });
-      const kicker = o.kicker ? await pm.text.add(o.kicker.toUpperCase(), { name: "End card · kicker", start: at, duration, size: kSize, weight: 600, tracking: kSize * 0.12, color: g.accent, align: "center", x: W / 2, y: cy - hSize * 1.1, ...font }) : null;
-      const head = await pm.text.add(headline, { name: "End card · headline", start: at, duration, size: hSize, weight: g.weight, color: g.color, align: "center", x: W / 2, y: cy, ...font, boxWidth: Math.round(W * 0.84) });
+      const base = { style: g, start: at, duration, align: "center", x: W / 2, boxWidth: Math.round(W * 0.86) };
+      const kSize = Math.round(short * 0.032), cSize = Math.round(short * 0.036), pillH = Math.round(cSize * 2.2);
+      const head = await addLine(headline, { ...base, name: "End card · headline", y: H / 2, size: Math.round(short * 0.125), weight: g.weight, leading: 1.05 });
+      let box = await lineBox(head);
+      for (let k = 0; k < 6 && box.height > head.size * 2.6; k++) {
+        head.size = head.o.size = Math.floor(head.size * 0.85);
+        await pm.text.set(head.id, { size: head.size, tracking: trackingFor(head.size) });
+        box = await lineBox(head);
+      }
+      const gap = Math.round(short * 0.055);
+      const kicker = o.kicker ? await addLine(o.kicker, { ...base, name: "End card · kicker", y: box.top - kSize * 0.9, size: kSize, weight: 600, color: g.accent }) : null;
       let pill = null, cta = null;
       if (o.cta) {
-        const pw = Math.round(textWidth(o.cta, cSize, 600) + cSize * 1.6), ph = Math.round(cSize * 1.9);
-        const py = cy + hSize * 1.15;
-        pill = await pm.layers.add("shape", { name: "End card · button", start: at, duration, content: { shape: "rect", w: pw, h: ph, radius: ph / 2, color: /^#[0-9a-f]{6}$/i.test(g.accent) ? `${g.accent}22` : g.plate, stroke: 2, strokeColor: g.accent }, properties: { "position.x": W / 2, "position.y": py } });
-        cta = await pm.text.add(o.cta, { name: "End card · call to action", start: at, duration, size: cSize, weight: 600, color: g.color, align: "center", x: W / 2, y: py + cSize * 0.35, ...font });
+        const y = box.bottom + gap + pillH / 2;
+        const button = o.accent ?? g.color;
+        pill = await pm.layers.add("shape", { name: "End card · button", start: at, duration, content: { shape: "rect", h: pillH, radius: pillH / 2, color: button }, properties: { "position.x": W / 2, "position.y": y } });
+        cta = await addLine(o.cta, { ...base, boxWidth: 0, name: "End card · call to action", y, size: cSize, weight: 600, color: wordsOn(button) });
       }
+      // All of it together sits on the middle.
+      const shift = ((cta ? gap + pillH : 0) - (kicker ? kSize * 1.4 : 0)) / 2;
+      const lines = [kicker, head, cta].filter(Boolean);
+      for (const l of lines) l.y -= shift;
       const black = await pm.layers.add("solid", { name: "End card · fade to black", start: end - 0.6, duration: 0.6, properties: { "c.w": W, "c.h": H, "c.color": "#000000", "position.x": 0, "position.y": 0 } });
-      const rise = (id, t, y0) => [
-        { type: "replace_keyframes", target: id, path: "opacity", keyframes: local(id, [{ time: t, value: 0, ease: "easeOut" }, { time: t + 0.5, value: 100 }]) },
-        { type: "replace_keyframes", target: id, path: "position.y", keyframes: local(id, [{ time: t, value: y0 + short * 0.02, ease: "expoOut" }, { time: t + 0.7, value: y0 }]) },
-      ];
+      const pillW = cta ? Math.round((await lineBox(cta)).width + pillH * 1.1) : 0;
+      const rises = (l, i) => {
+        const t = at + 0.25 + i * 0.1;
+        return [key(l.id, "position.y", [{ time: t, value: l.y + l.size * 0.45, ease: RISE }, { time: t + 0.8, value: l.y }]), key(l.id, "opacity", [{ time: t, value: 0, ease: "easeOut" }, { time: t + 0.35, value: 100 }])];
+      };
+      const pressed = at + 0.25 + lines.length * 0.1;
       await edit([
-        ...(under ? [{ type: "replace_keyframes", target: backdrop, path: "opacity", keyframes: local(backdrop, [{ time: at, value: 0, ease: "easeOut" }, { time: at + 0.4, value: 100 }]) }] : []),
-        ...(kicker ? rise(kicker, at + 0.3, cy - hSize * 1.1) : []),
-        ...rise(head, at + 0.45, cy),
-        ...(pill ? [{ type: "replace_keyframes", target: pill, path: "opacity", keyframes: local(pill, [{ time: at + 0.8, value: 0, ease: "easeOut" }, { time: at + 1.2, value: 100 }]) },
-          { type: "replace_keyframes", target: pill, path: "c.w", keyframes: local(pill, [{ time: at + 0.8, value: Math.round(cSize * 1.9), ease: "expoOut" }, { time: at + 1.4, value: Math.round(textWidth(o.cta, cSize, 600) + cSize * 1.6) }]) },
-          ...rise(cta, at + 1.0, cy + hSize * 1.15 + cSize * 0.35)] : []),
-        { type: "replace_keyframes", target: black, path: "opacity", keyframes: local(black, [{ time: end - 0.6, value: 0 }, { time: end, value: 100 }]) },
+        ...(under ? [key(backdrop, "opacity", [{ time: at, value: 0, ease: "easeOut" }, { time: at + 0.4, value: 100 }])] : []),
+        ...lines.flatMap(rises),
+        ...(pill ? [
+          key(pill, "position.y", [{ time: pressed - 0.1, value: cta.y + cSize * 0.45, ease: RISE }, { time: pressed + 0.7, value: cta.y }]),
+          key(pill, "opacity", [{ time: pressed - 0.1, value: 0, ease: "easeOut" }, { time: pressed + 0.25, value: 100 }]),
+          key(pill, "c.w", [{ time: pressed - 0.1, value: pillH, ease: RISE }, { time: pressed + 0.6, value: pillW }]),
+        ] : []),
+        key(black, "opacity", [{ time: end - 0.6, value: 0 }, { time: end, value: 100 }]),
       ], "End card");
-      return { backdrop, kicker, headline: head, button: pill, cta, fade: black, layers: [backdrop, kicker, head, pill, cta, black].filter(Boolean), start: at, end };
+      return { backdrop, kicker: kicker?.id ?? null, headline: head.id, button: pill, cta: cta?.id ?? null, fade: black, layers: [backdrop, kicker?.id, head.id, pill, cta?.id, black].filter(Boolean), start: at, end };
     };
 
     const isMusicOnly = (c, detail, beds) => {
@@ -9751,6 +9825,8 @@
           const properties = {};
           if (x !== undefined) properties["position.x"] = x;
           if (y !== undefined) properties["position.y"] = y;
+          style.font ??= SYSTEM_FONT;
+          style.tracking ??= trackingFor(typeof style.size === "number" ? style.size : 128);
           return pm.layers.add("text", { name: name ?? content.slice(0, 40), ...(start !== undefined ? { start } : {}), ...(duration !== undefined ? { duration } : {}), ...(parent ? { parent } : {}), content: { text: content, ...style }, ...(Object.keys(properties).length ? { properties } : {}) });
         },
         set: async (layerId, patch) => {

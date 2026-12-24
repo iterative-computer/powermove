@@ -58,7 +58,7 @@ interface SplitEdit { picture: Seconds; sound: Seconds; kind: "L" | "J" | "cut";
 interface ToLength { duration: Seconds; frames: number; fps: number; trimmed?: { clip: LayerId; from: Seconds; to: Seconds }[]; aligned?: { layer: LayerId; end?: Seconds; removed?: true }[] }
 interface Crossfaded { at: Seconds; duration: Seconds; how: string; clips: [LayerId, LayerId]; audio?: [LayerId, LayerId] }
 interface StatOptions extends GraphicsStyle { at: Seconds; duration?: Seconds; kicker?: string; label?: string; place?: "lowerLeft" | "lowerRight" | "upperLeft" | "upperRight" | "center"; count?: boolean; countFrom?: number }
-interface StatCard { plate: LayerId; bar: LayerId; kicker: LayerId | null; value: LayerId; label: LayerId | null; layers: LayerId[]; start: Seconds; end: Seconds; counts?: { from: string; to: string } }
+interface StatCard { plate: LayerId; kicker: LayerId | null; value: LayerId; label: LayerId | null; layers: LayerId[]; start: Seconds; end: Seconds; counts?: { from: string; to: string } }
 interface EndCardOptions extends GraphicsStyle { at?: Seconds; duration?: Seconds; kicker?: string; cta?: string }
 interface EndCard { backdrop: LayerId; kicker: LayerId | null; headline: LayerId; button: LayerId | null; cta: LayerId | null; fade: LayerId; layers: LayerId[]; start: Seconds; end: Seconds }
 interface CountOptions { to: number; from?: number; start?: Seconds; end?: Seconds; decimals?: number; separator?: string; prefix?: string; suffix?: string; ease?: Ease }
@@ -446,13 +446,13 @@ declare namespace pm {
 
   // #topic text
   namespace text {
-    /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name on a bar with an optional second line), with fades, a shadow and safe margins for the frame. `from` slides it in from that edge; `group: true` puts it in one Agent Group with its words and colours as controls. */
+    /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name and an optional second line beside an accent bar; `plate` puts a box behind). Sized to the frame, clear of its edges and of captions, the lines rising in one after the other; `from` slides it in from that edge instead. `group: true` puts it in one Agent Group with its words and colours as controls. */
     function title(content: string, options?: TitleOptions): Promise<Title>;
     /** Move a title or change how long it shows: every layer of it (text, line 2, bar) and its fades in and out at the new edges. `at` and `duration` in seconds; either kept when not given. */
     function retime(title: Title | LayerId, options: { at?: Seconds; duration?: Seconds }): Promise<{ at: Seconds; duration: Seconds; layers: LayerId[] }>;
-    /** A stat card in a corner of the safe area (`place`, default lowerLeft): a plate with an accent bar, an optional `kicker` above the value and `label` under it; it slides in at `at` (on the line that states it) and out after `duration` (5 s). A number in the value counts up to itself (`countFrom`, default 0; `count: false` holds it). Colours and font from the graphics house style unless given. */
+    /** A stat card in a corner of the safe area (`place`, default lowerLeft): a plate with an optional `kicker` above the value and `label` under it, in at `at` (on the line that states it) for `duration` (5 s). A number in the value counts up to itself (`countFrom`, default 0; `count: false` holds it). Colours and font from the graphics house style unless given. */
     function stat(value: string | number, options: StatOptions): Promise<StatCard>;
-    /** An end card over the whole frame: backdrop, optional `kicker`, the headline and an optional call to action (`cta`) in an outlined button, built in and faded to black at its end. By default the last `duration` (5 s) of the composition; put it after the last word (pm.review flags a card over speech). */
+    /** An end card over the whole frame: backdrop, optional `kicker`, the headline and an optional call to action (`cta`) on a button (`accent` colours it), built in and faded to black at its end. By default the last `duration` (5 s) of the composition; put it after the last word (pm.review flags a card over speech). */
     function endCard(headline: string, options?: EndCardOptions): Promise<EndCard>;
     /** Count a text layer's number from `from` (0) to `to` between `start` (its start) and `end` (1.5 s later), eased (`ease`, default easeOut), with `decimals`, a thousands `separator` (",") and a `prefix`/`suffix` ("$", "%"). Its text is keyed (held) on each frame it changes; any text can be keyed the same way: pm.keyframes.set(layer, "c.text", [{ time, value, hold: true }]). */
     function count(layer: LayerId, options: CountOptions): Promise<Counted>;
@@ -1667,7 +1667,7 @@ type Span = readonly [Seconds, Seconds];
 interface Snapped { start: Seconds; end: Seconds; sentences: number; first: string; last: string; text: string }
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number; parent?: LayerId }
 interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean;
-  /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. */
+  /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. Added text is a little tighter from 40 px up, unless given. */
   tracking?: number;
   /** Line height as a multiple of the size (1.15 by default), not pixels: 94px lines at size 77 is leading 94 / 77 ≈ 1.22. Values above 10 are refused. */
   leading?: number; boxWidth?: number;
