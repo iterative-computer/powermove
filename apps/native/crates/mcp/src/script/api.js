@@ -8,6 +8,8 @@
   // What a script returns with its logs (pm_runtime_v8::OUTPUT_BYTES, w255:
   // 64 KB): the compact reads and pages are sized inside it.
   const RETURN_BYTES = 64 * 1024, RETURN_KB = RETURN_BYTES / 1024;
+  // A read over this comes back lean by default: what to act on.
+  const LEAN_BYTES = 8 * 1024;
   delete globalThis.__call;
   delete globalThis.__start;
   // Parallel reads: the host runs them off the script's thread and settles
@@ -4087,6 +4089,15 @@
       const dissolved = pieces.some((x) => isObj(all.get(x.id)?.transitions?.out));
       const choice = !punched && dissolved ? { punchIn: false } : {};
       try {
+        // Punch-ins laid before come off first (the framing of the nearest
+        // piece they were made from), or a second round scales them again.
+        const framings = pieces.map((x) => TRANSFORM.map((path) => all.get(x.id)?.properties.find((y) => y.path === path)).map((y) => (y && typeof y.value === "number" && !y.keyframes.length && !y.expression ? y.value : NaN)));
+        const back = [];
+        framings.forEach((f, i) => {
+          const from = framings.map((g, j) => [Math.abs(i - j), g]).filter(([, g]) => Math.abs(f[0] - g[0] * PUNCH / 100) < 0.05 && Math.abs(f[1] - g[1] * PUNCH / 100) < 0.05).sort((a, b) => a[0] - b[0])[0]?.[1];
+          if (from) TRANSFORM.forEach((path, j) => back.push({ type: "set_property", target: pieces[i].id, path, value: from[j], mode: "static" }));
+        });
+        if (back.length) await edit(back);
         const h = await hideJoins(pieces[0], pieces, { shots: [], fps, ...choice });
         return { relaid: true, punchedIn: h.punchedIn?.length ?? 0, dissolved: h.dissolved?.length ?? 0, ...(choice.punchIn === false ? { kept: "dissolves, as the other joins (no punch-ins)" } : {}) };
       } catch (e) { return { relaid: false, why: String(e?.message ?? e) }; }
@@ -4797,7 +4808,7 @@
       // running). A word a cut removes is in neither (w261: listing them
       // apart read as the edit still holding a removed "know,").
       const shown = out.filter((w) => !w.cut);
-      return { words: shown, text: shown.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, confidence: "low", why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it may hold another word's sound or quiet; it stays in the text, low-confidence` })) } : {}) };
+      return { text: shown.map((w) => w.text).join(" "), duration: call("get_timeline", { limit: 1 }).duration ?? 0, words: shown, ...(unheard.length ? { unheard: unheard.map((w) => ({ index: w.index, text: w.text, start: w.start, confidence: "low", why: `not heard when the joins were listened to (${w.listened}): the transcript's time for it may hold another word's sound or quiet; it stays in the text, low-confidence` })) } : {}) };
     };
     // The nearest quiet either side of a source moment (within 0.75 s).
     const quietNear = (q, t) => {
@@ -4986,6 +4997,7 @@
       return [Math.min(Math.max(fx, xa), xb), Math.min(Math.max(fy, ya), yb)];
     };
     // Each join between a clip's pieces, hidden per its measured jump.
+    const PUNCH = 112;
     const hideJoins = async (s, pieces, o) => {
       const { fps } = o;
       const r3 = (x) => (typeof x === "number" ? Number(x.toFixed(3)) : null);
@@ -5000,7 +5012,7 @@
       if (!pairs.length) return out;
       const opts = typeof o.punchIn === "object" && o.punchIn ? o.punchIn : {};
       let allowPunch = o.punchIn !== false;
-      const scale = opts.scale ?? 112;
+      const scale = opts.scale ?? PUNCH;
       if (!(scale > 100 && scale <= 130)) fail(`punchIn.scale is a percentage, 101–130 (110–115 is usual); got ${scale}.`);
       // Insets baked into the footage stay whole: the punch-in scales about
       // a point that keeps them in frame, or isn't made at all.
@@ -5026,6 +5038,10 @@
       const all = strips();
       const order = new Map(all.map((x, i) => [x.id, i]));
       // Other media over the cut (an inset, b-roll), above the piece.
+      // A piece with a title card (or another section kept whole) in it plays
+      // at its own framing: a punch-in would push in on the card too.
+      const whole = o.whole ?? (await programmeOf(s.assetId, {})).spans;
+      const cardIn = (x) => whole.find((w) => w.kind !== "music" && w.end > x.sourceIn + 1 / fps && w.start < x.sourceOut - 1 / fps);
       const cutaway = (b) => all.some((x) => (order.get(x.id) ?? 0) < (order.get(b.id) ?? 0) && (x.type === "video" || x.type === "image") && x.assetId && x.assetId !== s.assetId
         && x.visible !== false && x.from <= b.from + 1e-3 && x.from + x.duration >= b.from - 1e-3);
       let level = 0, lastChange = pieces[0].from, focus = null;
@@ -5037,7 +5053,13 @@
         const fj = m ? faceJumpOf(m.faces?.[0], m.faces?.[1]) : null;
         const shift = m && typeof m.shift === "number" ? m.shift : null, change = m && typeof m.change === "number" ? m.change : null;
         if (m) Object.assign(row, { faceJump: r3(fj), shift: r3(shift), change: r3(change) });
-        if (p.shot) why = "a shot change (shots)";
+        const card = cardIn(p.b);
+        if (card && level) {
+          did = "punch-out";
+          why = `back out: the next piece holds a section kept whole (${card.kind})`;
+          level = 0;
+          lastChange = p.b.from;
+        } else if (p.shot) why = "a shot change (shots)";
         else if (!p.butts) why = "the pieces don't meet";
         else if (cutaway(p.b)) why = "it lands under a cutaway (other media plays over it)";
         else if (change !== null && change >= JOIN_NEW_SHOT && (fj === null || fj >= 1)) why = `the picture changes wholesale (change ${r3(change)}): a new shot, no jump`;
@@ -5062,11 +5084,12 @@
           // only where that is quiet (no word and no sound in the handles).
           const frames = small && (fj ?? 0) < 0.08 && (shift ?? 0) < 0.02 ? 2 : small ? 3 : 4;
           const quietHandles = handlesQuiet(p.a, p.b, frames, o);
-          if (out.dissolveId && change !== null && quietHandles && (small || !allowPunch || held < JOIN_MIN_SHOT)) {
+          if (out.dissolveId && change !== null && quietHandles && (small || !allowPunch || card || held < JOIN_MIN_SHOT)) {
             did = "dissolve";
-            why = small ? `the head barely moves on a static frame (${what})` : !allowPunch ? `${what}; no punch-ins asked, so a dissolve softens it` : `${what}, but a punch here would hold the last framing only ${r3(held)} s`;
+            why = card ? `${what}; the next piece holds a section kept whole (${card.kind}), so a dissolve softens it` : small ? `the head barely moves on a static frame (${what})` : !allowPunch ? `${what}; no punch-ins asked, so a dissolve softens it` : `${what}, but a punch here would hold the last framing only ${r3(held)} s`;
             row.frames = frames;
-          } else if (allowPunch) {
+          } else if (card) why = `${what}; the next piece holds a section kept whole (${card.kind}), so no punch-in`;
+          else if (allowPunch) {
             did = level ? "punch-out" : "punch-in";
             const face = (m?.faces?.[1] ?? [])[0];
             why = did === "punch-in" ? `${what}: a ${scale}% punch-in${face ? " on the face" : ""}` : `${what}: back out to the wide framing`;
@@ -5130,7 +5153,8 @@
     // read hears it: a piece whose voice sits 4 dB or more off the clip's
     // typical level, with a step at its join, is evened with clip gain
     // (at most 6 dB); a room-tone or tone step is bridged with a 2-frame
-    // crossfade of the clip's own air either side.
+    // crossfade of the clip's own air either side. A piece holding a section
+    // kept whole (a card's music) is only eased next to the join.
     const JOIN_LEVEL_FIX_DB = 4, JOIN_GAIN_MAX_DB = 6;
     // A voice step at one join this big (dB) is eased there (JOIN_RAMP_HOLD s
     // at the new level next to the join, JOIN_RAMP s back to the piece's own).
@@ -5165,7 +5189,7 @@
       };
       const stepped = (id) => mine.some((j) => (j.outLayer === id || j.inLayer === id) && Math.abs(j.audio?.levelJumpDb ?? 0) >= JOIN_LEVEL_FIX_DB);
       if (typical !== null) {
-        const off = pieces.filter((x) => levelOf.has(x.id) && Math.abs(levelOf.get(x.id) - typical) >= JOIN_LEVEL_FIX_DB && stepped(x.id));
+        const off = pieces.filter((x) => levelOf.has(x.id) && !o.whole.some((w) => w.end > x.sourceIn && w.start < x.sourceOut) && Math.abs(levelOf.get(x.id) - typical) >= JOIN_LEVEL_FIX_DB && stepped(x.id));
         if (off.length) {
           for (const d of await gainLayers(off.map((x) => x.id))) {
             const path = d.type === "audio" ? "c.gain" : "c.audioGain";
@@ -6367,13 +6391,13 @@
       // `punchIn: false`: no punch-ins (dissolves only); `jumpCuts: false`:
       // cuts only.
       const hidden = s.type === "video" && o.jumpCuts !== false
-        ? await hideJoins(s, pieces, { shots: o.shots ?? prog.shotChanges, punchIn: o.punchIn, fps, speed, words, q })
+        ? await hideJoins(s, pieces, { shots: o.shots ?? prog.shotChanges, whole: prog.spans, punchIn: o.punchIn, fps, speed, words, q })
         : { joins: [], jumps: [], punchedIn: [], dissolved: [], skipped: 0, scale: null };
       const { jumps, punchedIn, skipped } = hidden;
       // The sound at each join (w236): a level step between pieces is
       // evened with clip gain; a room-tone or tone step is bridged with a
       // short crossfade (the clip's own air either side).
-      const sound = gated && o.sound !== false && pieces.length > 1 ? await smoothJoins(s, pieces, hidden, { fps, speed, words, q }) : null;
+      const sound = gated && o.sound !== false && pieces.length > 1 ? await smoothJoins(s, pieces, hidden, { whole: prog.spans, fps, speed, words, q }) : null;
       const shortest = pieces.reduce((m, x) => Math.min(m, x.duration), Infinity);
       // What each range takes now (an edge widened or moved since the cut),
       // and the total from the committed timeline: what this clip's pieces
@@ -6426,6 +6450,27 @@
           (shortKept.length ? ` ${shortKept.length} short piece${shortKept.length === 1 ? " holds a word" : "s hold words"} you kept, left short rather than after a long pause (shortKept).` : "") +
           (joinedKept.length ? ` ${joinedKept.map((x) => `"${x.text}"`).join(", ")} said in one breath with a filler ${joinedKept.length === 1 ? "was" : "were"} kept: a conjunction carries the sentence (joinedKept; name it in a cut to take it).` : "") +
           (review.some((x) => x.held) ? ` Held cuts stay in the project until settled or dismissed (pm.cuts.held()).` : "") + reviewNote() + audioNote,
+      };
+    };
+
+    // What a script gets of a long clean-up, unless it asks for `full`: every
+    // cut, what still needs a decision, and only the joins something was
+    // done to or heard at. The measures behind them filled 20 KB of an
+    // agent's read.
+    const leanTighten = (r, o) => {
+      if (o?.full || !r.ranges || JSON.stringify(r).length <= LEAN_BYTES) return r;
+      const { jumps, joins, sound, folded, joinedTaken, ...rest } = r;
+      const bad = (x) => x.heard && x.heard !== "clean";
+      return {
+        ...rest,
+        ranges: r.ranges.map(({ start, end, compStart, compEnd, edges, leave, paced, restart, ...x }) => ({
+          ...Object.fromEntries(Object.entries(x).filter(([k, v]) => v !== null && v !== "" && !(k === "reason" && x.kind === "pause"))),
+          ...(restart ? { restart: { won: restart.won, does: restart.does, ...(bad(x) ? { tried: restart.tried } : {}) } } : {}),
+        })),
+        joins: (joins ?? []).filter((j) => j.did !== "none").map(({ at, did, pieces }) => ({ at, did, pieces })),
+        ...(sound?.some((j) => j.did.length) ? { sound: sound.filter((j) => j.did.length).map(({ at, did }) => ({ at, did })) } : {}),
+        ...(folded?.length ? { folded: folded.map(({ at, ...x }) => x) } : {}), ...(joinedTaken?.length ? { joinedTaken } : {}),
+        compact: "{ full: true } returns every join's measures and each cut's edges",
       };
     };
 
@@ -7326,7 +7371,7 @@
       const joinOf = (f) => (typeof f.time === "number" ? joins.find((j) => Math.abs(j.at - f.time) < 1e-3) ?? null : null);
       for (const f of findings) if (f.rank === "blocking") { const j = joinOf(f); if (j) j.rank = "blocking"; }
       const flaggedJoin = (j) => (j.problems?.length ?? 0) > 0 || (j.listen && j.listen.verdict !== "clean") || !!j.doubled;
-      const compact = o.compact ?? (JSON.stringify({ findings, joins, listened }).length > RETURN_BYTES * 0.73);
+      const compact = o.compact ?? (JSON.stringify({ findings, joins, listened }).length > LEAN_BYTES);
       // Compact joins carry what to act on (where, the words, the problems,
       // the verdict), not the measures behind them (w242: 20 flagged joins
       // passed 16 KB even compact). Their problems already say what the
@@ -7380,7 +7425,7 @@
         ...(scopedOut.length ? { outside: scopedOut.slice(0, 12).map((f) => ({ kind: f.kind, rank: f.rank, time: f.time ?? null, message: String(f.message).slice(0, 200) })) } : {}),
         joins: shown,
         ...(compact && findings.some(atListedJoin) ? { findingsInJoins: findings.filter(atListedJoin).length } : {}),
-        ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins, without its sound measures (audio, the listen details). Heard-join and cut-in-word findings at a listed join are its problems there (findingsInJoins counts them). A join heard not clean: move its edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore). review({ compact: false }) lists them all whole${o.compact === undefined ? ` (it would pass the ${RETURN_KB} KB a script returns: read it with pm.result.last() or pm.result.page(n) in the next script)` : ""}.` } : {}),
+        ...(compact ? { compact: true, joinsClean: joins.length - shown.length, note: `${joins.length - shown.length} of ${joins.length} joins are clean and counted, not listed (compact); every join with a problem is in joins, without its sound measures (audio, the listen details). Heard-join and cut-in-word findings at a listed join are its problems there (findingsInJoins counts them). A join heard not clean: move its edge onto the quiet beside the word (pm.cuts.adjust with the cut id), or restore the cut (pm.cuts.restore). review({ compact: false }) lists them all whole.` } : {}),
         ...(listened ? { listened } : {}),
         took,
         loudness: {
@@ -8930,8 +8975,8 @@
           const out = tail ? { ...r, blankTail: tail, duration: call("get_timeline", { limit: 1 }).duration ?? r.duration } : r;
           return edges.length ? { ...out, edges } : out;
         },
-        tighten: async (clip, o) => withReflow(await tighten(clip, o ?? {})),
-        roughCut: async (clip, o) => withReflow(await roughCut(clip, o ?? {})),
+        tighten: async (clip, o) => withReflow(leanTighten(await tighten(clip, o ?? {}), o)),
+        roughCut: async (clip, o) => withReflow(leanTighten(await roughCut(clip, o ?? {}), o)),
         toComposition: (sourceTime, clip) => {
           if (typeof sourceTime !== "number" || !Number.isFinite(sourceTime)) fail("pm.timeline.toComposition(sourceTime, clip?): source seconds of the clip's media.");
           let asset = null;

@@ -36,6 +36,8 @@ fn the_declarations_type_check_in_strict_mode_with_no_any() {
     let declarations = declarations(&builtin());
     let errors = pm_runtime_v8::check_declarations(&declarations).unwrap();
     assert!(errors.is_empty(), "{errors:#?}");
+    // The one exception: `pm.state.x` gives back whatever was put there.
+    let declarations = declarations.replacen("[key: string]: any;", "", 1);
     for any in [
         ": any", "<any>", "any[]", " any;", "any |", "| any", "(any)",
     ] {
