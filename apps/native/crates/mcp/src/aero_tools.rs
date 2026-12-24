@@ -2454,8 +2454,9 @@ mod tests {
         );
         let host = fixture.host.lock().unwrap();
         let layers = host.view(&fixture.project).unwrap().snapshot.layers(None);
-        assert!(layers.iter().any(|l| l.name == "One"));
-        assert!(!layers.iter().any(|l| l.name == "Two"));
+        // What it had done is taken back around the person's own edit.
+        assert!(!layers.iter().any(|l| l.name == "One" || l.name == "Two"));
+        assert!(layers.iter().any(|l| l.name == "Theirs"));
         // A script without a revision plans on the project as it starts.
         drop(host);
         let unplanned = json!({"op":"run","args":{"script":"return 1"}});
