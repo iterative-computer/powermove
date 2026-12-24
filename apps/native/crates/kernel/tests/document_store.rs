@@ -536,7 +536,7 @@ fn selection_is_by_id_and_survives_reorder() {
     layers.reverse();
     let reversed = project.clone();
     store
-        .restore_project(project, "Reverse", Origin::Interface)
+        .restore_project(project, "Reverse", Origin::Interface, None)
         .unwrap()
         .unwrap();
     let change = store.changes_since(1).unwrap().pop().unwrap();
@@ -574,7 +574,7 @@ fn selection_is_by_id_and_survives_reorder() {
         .unwrap();
     layers.retain(|l| l.get("id").and_then(Value::as_str) != Some("anim"));
     store
-        .restore_project(without, "Delete", Origin::Interface)
+        .restore_project(without, "Delete", Origin::Interface, None)
         .unwrap()
         .unwrap();
     assert_eq!(store.selection().layers(), ["s1"]);

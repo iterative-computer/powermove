@@ -48,6 +48,7 @@ mod render_queue;
 mod render_request;
 mod expression_sheet;
 mod extension_authoring;
+mod extension_fonts;
 mod extension_history;
 mod extension_template;
 mod extension_transfer;

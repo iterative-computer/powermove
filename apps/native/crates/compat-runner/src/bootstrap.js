@@ -527,6 +527,7 @@ globalThis.__compat = {
         }
         this.realm.PM.bus.emit("fonts", fonts.families);
         this.realm.PM.rasterClear?.();
+        this.realm.facesChanged();
         this.realm.PM.invalidate();
       });
     };
@@ -589,7 +590,7 @@ globalThis.__compat = {
     const navigator = this.dom?.window?.navigator ?? (globalThis.navigator ??= {});
     Object.defineProperty(navigator, "clipboard", { value: textClipboard, configurable: true });
     const capabilities = {
-      rasterProducing: (on, epoch) => call("compat.producing", { on: !!on, epoch }),
+      rasterProducing: (on, wrappers, epoch) => call("compat.producing", { on: !!on, wrappers, epoch }),
       // A capture this realm waits for asks it for overrides: answered inline.
       answerRasters: (batch, needs, ask) => this.answerRasters(batch, needs, ask),
       ui: { controls: PowermoveCompat.controls },

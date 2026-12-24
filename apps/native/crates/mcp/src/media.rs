@@ -138,7 +138,7 @@ pub fn body(before: &Value, after: &Value) -> Result<WriteBody> {
     let mut scratch = DocumentStore::new_untitled(model(before));
     let start = scratch.snapshot();
     scratch
-        .restore_project(model(after), "MCP domain edit", Origin::Mcp)
+        .restore_project(model(after), "MCP domain edit", Origin::Mcp, None)
         .map_err(Error::kernel)?;
     Ok(WriteBody::Ops(pm_model::ops::diff_node_ops(
         start.root(),

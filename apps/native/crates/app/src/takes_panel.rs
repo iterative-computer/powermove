@@ -221,6 +221,7 @@ impl TakeRestoreHost for Restorer<'_> {
         let call = Call::Restore {
             project,
             label: self.label.clone(),
+            fonts: None,
             expected_revision: revision,
             expected_document: session.incarnation,
         };

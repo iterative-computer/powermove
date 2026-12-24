@@ -11,17 +11,18 @@ use pm_cloud_client::{
     library::{Answers, Asked, Standing, Synced, ThisMac, Turned},
     person::Key,
     transfer::Transfer,
-    wire::ExtensionCloudId,
+    wire::{ExtensionCloudId, ExtensionId, Uuid, sync::ExtensionTree},
 };
 use pm_compat_runner::{
-    library_mac::{OwnLibrary, Running, STILL},
+    library_mac::{self, OwnLibrary, Running, STILL},
     shared_mac::By,
+    store_install::{Listed, listed},
 };
 use pm_ext_history::registry::LIBRARY;
 use pm_kernel::KernelHandle;
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{
         Arc, Mutex, PoisonError,
@@ -49,6 +50,11 @@ pub enum Ask {
     Sync(Answers),
     /// Ends "Keep Together" for the person's own extension. They sign.
     KeepSeparate(ExtensionCloudId),
+    /// Lets a version of the person's own that they blocked run again. They
+    /// sign.
+    Allow(ExtensionTree),
+    /// Undoes a removal another Mac made, for all of them.
+    PutBack(ExtensionId),
 }
 #[derive(Clone, Debug)]
 pub enum Done {
@@ -58,26 +64,42 @@ pub enum Done {
     Question(Asked),
     Off,
     Separate,
+    Allowed,
+    Back,
 }
+type Then = Box<dyn FnOnce(Result<Done, Error>, &mut App)>;
 #[derive(Default)]
 pub struct Status {
     /// The last sync that got through; `None` before the first.
     pub synced: Option<Synced>,
-    /// What runs now, and its transfer to follow, pause or stop.
-    pub running: Option<(Ask, Transfer)>,
-    /// The last thing the person asked for and what came of it.
-    pub last: Option<(Ask, Result<Done, Error>)>,
+    /// When that was.
+    pub at: Option<i64>,
+    /// The person's own is being done.
+    pub asked: bool,
+    /// What the Store calls the releases in [`Synced::install`].
+    pub listed: BTreeMap<Uuid, Listed>,
     /// The last sync failed in a way that passes by itself.
     pub offline: bool,
     /// Why the last sync failed otherwise.
     pub failed: Option<Error>,
+    /// This Mac keeps the Library in step, by what it last heard.
+    joined: bool,
+    /// What runs now, to stop it.
+    running: Option<Transfer>,
+    /// What the person asked for meanwhile.
+    next: VecDeque<(Ask, Then)>,
     looked: Option<Instant>,
     /// The folders as they were when the last sync began.
     folders: Option<u64>,
 }
 impl Status {
     pub fn standing(&self) -> Standing {
-        self.synced.as_ref().map(|synced| synced.standing).unwrap_or_default()
+        let unheard = if self.joined { Standing::On } else { Standing::Off };
+        self.synced.as_ref().map_or(unheard, |synced| synced.standing)
+    }
+    /// Whether anything is known of it yet.
+    pub fn heard(&self) -> bool {
+        self.synced.is_some() || self.joined || self.failed.is_some()
     }
 }
 
@@ -102,8 +124,12 @@ pub fn init(kernel: KernelHandle, cx: &mut App) {
         if who.is_some() {
             return look(cx);
         }
-        if let Some((_, transfer)) = std::mem::take(status).running {
+        let gone = std::mem::take(status);
+        if let Some(transfer) = gone.running {
             transfer.cancel();
+        }
+        for (_, then) in gone.next {
+            then(Err(Error::SignedOut), cx);
         }
     });
     cx.spawn(async move |cx| {
@@ -160,45 +186,58 @@ pub fn look(cx: &mut App) {
 /// By itself: nothing the person asked for, so nothing they are told of but
 /// in [`Status`].
 fn sync(cx: &mut App) {
-    start(Ask::Sync(Answers::default()), false, cx);
+    if status(cx).is_some_and(|status| status.running.is_none()) {
+        start(Ask::Sync(Answers::default()), None, cx);
+    }
+}
+/// Development review link `powermove://review/collab/library/<state>`.
+#[cfg(debug_assertions)]
+pub fn review(state: &str, cx: &mut App) {
+    fake::show(state);
+    cx.global_mut::<Syncs>().status = Status { joined: fake::stands_on(state), ..Status::default() };
+    sync(cx);
 }
 pub fn status(cx: &App) -> Option<&Status> {
     cx.try_global::<Syncs>().map(|syncs| &syncs.status)
 }
-/// Starts `ask`; [`status`] says how it goes. False when it can't be now:
-/// signed out, or something runs.
-pub fn run(ask: Ask, cx: &mut App) -> bool {
-    start(ask, true, cx)
-}
-fn start(ask: Ask, asked: bool, cx: &mut App) -> bool {
-    if status(cx).is_none_or(|status| status.running.is_some()) {
-        return false;
+/// Does `ask`, after what runs now. `then` gets what came of it.
+pub fn run(ask: Ask, cx: &mut App, then: impl FnOnce(Result<Done, Error>, &mut App) + 'static) {
+    let then = Box::new(then);
+    if !cx.has_global::<Syncs>() {
+        return then(Err(Error::SignedOut), cx);
     }
+    let status = &mut cx.global_mut::<Syncs>().status;
+    if status.running.is_some() {
+        status.next.push_back((ask, then));
+    } else {
+        start(ask, Some(then), cx);
+    }
+}
+/// `then`: the person asked for it.
+fn start(ask: Ask, then: Option<Then>, cx: &mut App) {
     #[cfg(debug_assertions)]
     if fake::shown() {
-        let status = &mut cx.global_mut::<Syncs>().status;
-        status.running = Some((ask.clone(), Transfer::default()));
-        status.looked = Some(Instant::now());
-        cx.refresh_windows();
+        began(Transfer::default(), then.is_some(), cx);
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_millis(600)).await;
             let done = fake::run(&ask);
-            cx.update(|cx| ended(ask, asked, done, 0, cx));
+            cx.update(|cx| {
+                cx.global_mut::<Syncs>().status.listed = fake::listed();
+                ended(ask, then, done, None, cx)
+            });
         })
         .detach();
-        return true;
+        return;
     }
     let Some(here) = here(cx) else {
-        return false;
+        return then.map_or((), |then| then(Err(Error::SignedOut), cx));
     };
     let account = here.account.id.clone();
-    let status = &mut cx.global_mut::<Syncs>().status;
-    status.running = Some((ask.clone(), here.transfer.clone()));
-    status.looked = Some(Instant::now());
-    cx.refresh_windows();
+    began(here.transfer.clone(), then.is_some(), cx);
     let work = cx.background_spawn(async move {
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let folders = folders(&here.profile);
+        let mac = here.mac.clone();
         let done = here.with(By::Person, |library| -> Result<Done, Error> {
             Ok(match &ask {
                 Ask::TurnOn(answers) => match library.turn_on(answers)? {
@@ -214,43 +253,119 @@ fn start(ask: Ask, asked: bool, cx: &mut App) -> bool {
                     library.keep_separate(own)?;
                     Done::Separate
                 }
+                Ask::Allow(version) => {
+                    library.allow(version)?;
+                    Done::Allowed
+                }
+                Ask::PutBack(id) => {
+                    library_mac::put_back(library.profile, id.as_str()).map_err(Error::Here)?;
+                    library.folders.changed();
+                    Done::Back
+                }
             })
         });
-        (ask, done, folders)
+        (ask, done, Seen { folders, joined: mac.joined() })
     });
     cx.spawn(async move |cx| {
-        let (ask, done, folders) = work.await;
+        let (ask, done, seen) = work.await;
         cx.update(|cx| {
             // Someone else signed in meanwhile.
             if crate::cloud::shared_account(cx).is_none_or(|now| now.id != account) {
-                cx.global_mut::<Syncs>().status = Status::default();
+                let gone = std::mem::take(&mut cx.global_mut::<Syncs>().status);
+                for then in then.into_iter().chain(gone.next.into_iter().map(|(_, then)| then)) {
+                    then(Err(Error::SignedOut), cx);
+                }
                 return look(cx);
             }
-            ended(ask, asked, done, folders, cx);
+            ended(ask, then, done, Some(seen), cx);
         });
     })
     .detach();
-    true
 }
-/// What came of `ask`; `asked`: the person did.
-fn ended(ask: Ask, asked: bool, done: Result<Done, Error>, folders: u64, cx: &mut App) {
+fn began(transfer: Transfer, asked: bool, cx: &mut App) {
     let status = &mut cx.global_mut::<Syncs>().status;
-    status.running = None;
-    match &done {
-        Ok(Done::Synced(synced)) => {
-            (status.synced, status.folders) = (Some((**synced).clone()), Some(folders));
-            (status.offline, status.failed) = (false, None);
+    status.running = Some(transfer);
+    status.looked = Some(Instant::now());
+    status.asked = asked;
+    if asked {
+        crate::collab::library::changed(cx);
+    }
+}
+/// This Mac, as the work found and left it.
+struct Seen {
+    folders: u64,
+    joined: bool,
+}
+/// What came of `ask`.
+fn ended(ask: Ask, then: Option<Then>, done: Result<Done, Error>, seen: Option<Seen>, cx: &mut App) {
+    let status = &mut cx.global_mut::<Syncs>().status;
+    (status.running, status.asked) = (None, false);
+    if let Some(seen) = &seen {
+        status.joined = seen.joined;
+    }
+    match (&ask, &done) {
+        (_, Ok(Done::Synced(synced))) => {
+            (status.synced, status.folders) = (Some((**synced).clone()), seen.map(|seen| seen.folders));
+            status.at = Some(pm_kernel::locks::now_ms() as i64);
         }
-        Ok(Done::Off) => status.synced = None,
-        Ok(_) => {}
-        Err(error) if !asked && error.passes() => status.offline = true,
-        Err(error) if !asked => status.failed = Some(error.clone()),
+        // Until the next sync says the same.
+        (_, Ok(Done::Off)) => {
+            let library = status.synced.take().and_then(|synced| synced.library);
+            status.synced = Some(Synced { library, ..Synced::default() });
+        }
+        (Ask::KeepSeparate(own), Ok(_)) => {
+            if let Some(library) = status.synced.as_mut().and_then(|synced| synced.library.as_mut()) {
+                library.links.retain(|link| link.id != *own);
+            }
+        }
+        (Ask::PutBack(id), Ok(_)) => {
+            if let Some(synced) = &mut status.synced {
+                synced.gone.remove(id);
+            }
+        }
+        _ => {}
+    }
+    match &done {
+        Ok(_) => (status.offline, status.failed) = (false, None),
+        Err(error) if error.passes() => status.offline = true,
+        Err(error) if then.is_none() => status.failed = Some(error.clone()),
         Err(_) => {}
     }
-    if asked {
-        status.last = Some((ask, done));
+    read_listed(cx);
+    crate::collab::library::synced(then.is_some(), cx);
+    if let Some(then) = then {
+        then(done, cx);
     }
-    cx.refresh_windows();
+    let status = &mut cx.global_mut::<Syncs>().status;
+    if status.running.is_some() {
+        return;
+    }
+    if let Some((ask, then)) = status.next.pop_front() {
+        start(ask, Some(then), cx);
+    } else if matches!(ask, Ask::PutBack(_) | Ask::KeepSeparate(_) | Ask::Allow(_)) {
+        sync(cx);
+    }
+}
+/// Asks the Store what it calls what the person has on another Mac.
+fn read_listed(cx: &mut App) {
+    let status = &cx.global::<Syncs>().status;
+    let wanted = status.synced.iter().flat_map(|synced| &synced.install).map(|item| item.release.clone());
+    let new: Vec<_> = wanted.filter(|release| !status.listed.contains_key(release)).collect();
+    if new.is_empty() {
+        return;
+    }
+    let read = cx.background_spawn(async move {
+        new.into_iter().filter_map(|release| Some((listed(release.as_str()).ok()?, release))).collect::<Vec<_>>()
+    });
+    cx.spawn(async move |cx| {
+        let read = read.await;
+        cx.update(|cx| {
+            let known = &mut cx.global_mut::<Syncs>().status.listed;
+            known.extend(read.into_iter().map(|(listed, release)| (release, listed)));
+            crate::collab::library::changed(cx);
+        });
+    })
+    .detach();
 }
 fn look_busy(cx: &App) {
     let busy = crate::export_coordinator::exporting()

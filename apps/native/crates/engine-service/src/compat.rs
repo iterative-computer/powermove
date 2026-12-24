@@ -30,8 +30,7 @@ use pm_render::compat::{CompatRaster, CompatRasters};
 /// One base raster request: the layer by id, or the layer object an
 /// override passed (`content`, `{ ...L, d: { ...L.d, text } }`).
 pub struct BaseRequest {
-    /// The open project it paints for: its own fonts.
-    pub doc_id: u64,
+    pub fonts: pm_text::host::FontsFor,
     pub document: Arc<Document>,
     pub composition: String,
     pub layer: String,
@@ -125,7 +124,7 @@ impl LayerRasters {
                         }
                         let (renderer, generation) = worker.as_mut().expect("raster renderer");
                         if let Some(fonts) = &mut fonts {
-                            fonts.use_project(request.doc_id);
+                            fonts.use_fonts(&request.fonts);
                             fonts.sync(renderer, generation);
                         }
                         let _ = reply.send(paint(renderer, request));
@@ -266,7 +265,8 @@ enum Late {
 #[derive(Default)]
 struct Answers {
     revision: u64,
-    /// The realm's generation of `raster` wrappers the answers are from.
+    /// What the realm answers with: another number once its `raster` wrappers
+    /// or the fonts it measures with are others.
     epoch: u64,
     producing: bool,
     /// One frame of the open composition in ticks, for asking ahead.
@@ -586,19 +586,22 @@ pub struct CompatStore {
     /// Redraws the viewers that wait for answers when answers land.
     redraw: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Redraws every viewer of the document when overrides start or stop
-    /// answering: each of its pictures is another one.
+    /// answering, or answer with something else: each of its pictures is
+    /// another one.
     rewrapped: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Redraws again when each unavailable need's backoff ends.
     wakes: Wakes,
-    /// The code the wrappers come from (`set_code`); 0 while unknown.
-    code: std::sync::atomic::AtomicU64,
+    /// The code the wrappers come from (0 while unknown) and their
+    /// generation (`set_code`).
+    code: Mutex<(u64, u64)>,
 }
 
 impl CompatStore {
     /// Identity of the extension code the wrappers come from, the same on
-    /// every launch while that code is unchanged.
-    pub fn set_code(&self, code: u64) {
-        self.code.store(code, std::sync::atomic::Ordering::Release);
+    /// every launch while that code is unchanged, and the wrappers'
+    /// generation in this realm.
+    pub fn set_code(&self, code: u64, generation: u64) {
+        *self.code.lock().unwrap() = (code, generation);
     }
     /// What the disk render cache keys override frames by: the wrappers'
     /// code and their generation in this realm. Frames rendered with the
@@ -607,19 +610,21 @@ impl CompatStore {
     pub fn cache_identity(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        match self.code.load(std::sync::atomic::Ordering::Acquire) {
+        let (code, generation) = *self.code.lock().unwrap();
+        match code {
             0 => (std::process::id(), process_started()).hash(&mut hash),
             code => code.hash(&mut hash),
         }
-        self.epoch().hash(&mut hash);
+        generation.hash(&mut hash);
         hash.finish()
     }
-    /// Whether an override is registered, the generation of wrappers
-    /// answering, and the document revision frames are drawn at. A new
-    /// generation forgets every answer; during a dragged edit, a new revision
+    /// Whether an override is registered, the document revision frames are
+    /// drawn at, and the epoch of what answers (its wrappers and fonts). A new
+    /// epoch forgets every answer; during a dragged edit, a new revision
     /// keeps each layer's last good answer as a temporary stand-in.
     pub fn set_state(&self, producing: bool, revision: u64, epoch: u64) {
         let mut answers = self.answers.lock().unwrap();
+        let changed = answers.producing != producing || (producing && answers.epoch != epoch);
         if answers.revision != revision || answers.epoch != epoch {
             // Exact answers belong to one revision and wrapper generation.
             // Drag stand-ins are retained separately until release.
@@ -649,7 +654,6 @@ impl CompatStore {
                 ..Answers::default()
             };
         }
-        let changed = answers.producing != producing;
         answers.producing = producing;
         drop(answers);
         if changed && let Some(redraw) = self.rewrapped.lock().unwrap().clone() {
@@ -674,7 +678,7 @@ impl CompatStore {
     pub fn producing_now(&self) -> bool {
         self.answers.lock().unwrap().producing
     }
-    /// The generation of wrappers answering now.
+    /// The epoch of what answers now.
     pub fn epoch(&self) -> u64 {
         self.answers.lock().unwrap().epoch
     }
@@ -1003,16 +1007,27 @@ impl CompatStores {
             .lock()
             .unwrap()
             .entry(doc_id)
-            .or_insert_with(|| {
-                let store = Arc::new(CompatStore::default());
-                if let Some(redraw) = self.redraw.lock().unwrap().clone() {
-                    let answers = redraw.clone();
-                    store.set_redraw(Arc::new(move || answers(doc_id, false)));
-                    store.set_rewrapped(Arc::new(move || redraw(doc_id, true)));
-                }
-                store
-            })
+            .or_insert_with(|| self.answering(doc_id, Arc::default()))
             .clone()
+    }
+    /// `store` answers for the document: extensions that started before it
+    /// had opened answered into one of their own.
+    pub(crate) fn adopt(&self, doc_id: u64, store: Arc<CompatStore>) {
+        let store = self.answering(doc_id, store);
+        self.stores.lock().unwrap().insert(doc_id, store.clone());
+        if store.producing_now()
+            && let Some(redraw) = self.redraw.lock().unwrap().clone()
+        {
+            redraw(doc_id, true);
+        }
+    }
+    fn answering(&self, doc_id: u64, store: Arc<CompatStore>) -> Arc<CompatStore> {
+        if let Some(redraw) = self.redraw.lock().unwrap().clone() {
+            let answers = redraw.clone();
+            store.set_redraw(Arc::new(move || answers(doc_id, false)));
+            store.set_rewrapped(Arc::new(move || redraw(doc_id, true)));
+        }
+        store
     }
     /// A closed document's answers go.
     pub fn forget(&self, doc_id: u64) {
@@ -1185,10 +1200,10 @@ mod tests {
     /// (this process only) don't.
     #[test]
     fn override_cache_identity_follows_code_and_generation() {
-        let launch = |code: u64, epoch: u64| {
+        let launch = |code: u64, generation: u64| {
             let store = CompatStore::default();
-            store.set_code(code);
-            store.set_state(true, 1, epoch);
+            store.set_code(code, generation);
+            store.set_state(true, 1, generation);
             store.cache_identity()
         };
         assert_eq!(launch(7, 2), launch(7, 2));

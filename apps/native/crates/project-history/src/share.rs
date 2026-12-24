@@ -1,10 +1,8 @@
 //! What a push sends of a history and a pull adds to it.
 use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, MAIN, ObjectId, ProjectHistory, Result, Version, storage};
 use pm_ext_history::repo::Repo;
+use pm_model::shared_tree::LOCKS;
 use std::collections::{BTreeSet, HashMap, HashSet};
-
-/// The lists of what a version uses, which their owners compare.
-const LOCKS: [&str; 2] = ["extensions.lock", "fonts.lock"];
 
 /// The sidecar's member for [`ProjectHistory::not_ours`].
 const NOT_OURS: &str = "notOurs";

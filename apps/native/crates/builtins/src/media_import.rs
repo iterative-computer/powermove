@@ -2595,6 +2595,7 @@ mod tests {
                     pm_kernel::Call::Restore {
                         project: crate::data::model(&project).unwrap(),
                         label: "Seed linked folder".into(),
+                        fonts: None,
                         expected_revision: before.revision(),
                         expected_document: document(&f),
                     },

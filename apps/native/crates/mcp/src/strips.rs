@@ -462,7 +462,7 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
     }
     if let Some(value) = reordered {
         scratch
-            .restore_project(model(&value), "Reorder strips", Origin::Mcp)
+            .restore_project(model(&value), "Reorder strips", Origin::Mcp, None)
             .map_err(Error::kernel)?;
     }
     if matches!(operation, "close_gap" | "remove")

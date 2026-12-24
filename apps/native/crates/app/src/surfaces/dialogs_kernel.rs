@@ -397,6 +397,7 @@ impl PreparedEdit {
                 Call::Restore {
                     project: self.after,
                     label: self.label,
+                    fonts: None,
                     expected_revision: self.revision,
                     expected_document: self.document,
                 },

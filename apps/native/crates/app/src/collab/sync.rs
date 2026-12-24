@@ -4,7 +4,7 @@
 use super::{
     ask_sheet::{self, Row, Said, Words},
     asking::{self, Say},
-    conflict_sheet::{self, Settled},
+    conflict_sheet::{self, Between, Settled, counted},
     extensions::called,
     invite_sheet::refused,
     settings::bytes,
@@ -51,9 +51,6 @@ fn from(by: &[String]) -> String {
         [one, two] => format!(" from {one} and {two}"),
         all => format!(" from {} people", all.len()),
     }
-}
-fn counted(n: usize, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let (done, total) = (progress.done(), progress.total());
@@ -413,7 +410,7 @@ impl Controller {
                 self.sync.conflicts = Some(asked.clone());
             }
             cx.defer(move |cx| {
-                conflict_sheet::open(clashes, &who, &at, cx, move |settled, cx| {
+                conflict_sheet::open(clashes, &Between::people(&who), &at, cx, move |settled, cx| {
                     let _ = this.update(cx, |v, cx| v.conflicts_settled(ask, settled, cx));
                 });
             });
@@ -504,11 +501,11 @@ impl Controller {
     }
     fn ask_about_push(&mut self, asked: &Asked, cx: &mut Context<Self>) {
         if let Question::Secrets(found) = &asked.question {
-            self.ask_later(&asking::take_out(found), cx);
+            self.ask_later(&asking::take_out("Pushing this project stopped because", found), cx);
         }
     }
     /// Asks the agent once this update is over.
-    fn ask_later(&mut self, prompt: &str, cx: &mut Context<Self>) {
+    pub(super) fn ask_later(&mut self, prompt: &str, cx: &mut Context<Self>) {
         self.host.borrow().send_command("agent.ask", vec![prompt.into()]);
         cx.notify();
     }
@@ -561,8 +558,11 @@ fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
     let files: Vec<Row> = arrived.files.iter().map(|f| Row::new(&f.name, "", asking::not_here(f))).collect();
     let extensions: Vec<Row> = arrived.missing.iter().map(|id| Row::new(called(id.as_str()), "", "")).collect();
     let store: Vec<Row> = arrived.store.iter().map(|s| Row::new(&s.id, "Store", "")).collect();
-    let fonts: Vec<Row> =
-        fonts.iter().map(|f| Row::new(&f.family, "", format!("Drawn in {}", f.drawn))).collect();
+    let drawn = |f: &FontNotice| match f.drawn == f.family {
+        true => "Can’t be read, drawn in this Mac’s".to_owned(),
+        false => format!("Drawn in {}", f.drawn),
+    };
+    let fonts: Vec<Row> = fonts.iter().map(|f| Row::new(&f.family, "", drawn(f))).collect();
     if [&files, &fonts, &extensions, &store].iter().all(|rows| rows.is_empty()) {
         return None;
     }

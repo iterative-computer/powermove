@@ -101,6 +101,9 @@ pm-panel-timeline = { path = "../panel-timeline" }
 name = "text_commands"
 harness = false
 [[test]]
+name = "extension_fonts"
+harness = false
+[[test]]
 name = "close_guard_gpui"
 harness = false
 # AppKit text views live on the main thread: this binary keeps it (PM-749).

@@ -263,11 +263,6 @@ impl Window for Editor {
         let locked = crate::text_host::project_fonts()?.lock(project, document);
         locked.ok().map(|locked| locked.lock)
     }
-    fn take_fonts(&self, project: u64, lock: &FontsLock) {
-        if let Some(fonts) = crate::text_host::project_fonts() {
-            fonts.register(project, lock.clone(), &|_| None);
-        }
-    }
     fn extensions_changed(&self) {
         pm_compat_runner::host::rescan_all();
     }

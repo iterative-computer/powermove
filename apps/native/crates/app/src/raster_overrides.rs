@@ -6,7 +6,9 @@
 //! painted by the engine's own raster worker. Nothing here runs on the main
 //! thread or waits on the viewer.
 use pm_compat_runner::host::RasterInbox;
-use pm_compat_runner::{BaseRasterReply, BaseRasterRequest, RasterAnswer, RasterHooks};
+use pm_compat_runner::{
+    BaseRasterReply, BaseRasterRequest, FontsFor, Producing, RasterAnswer, RasterHooks,
+};
 use pm_engine_service::EngineService;
 use pm_engine_service::compat::{
     BaseRequest, CompatAnswer, CompatStore, Reply, hidden_raster, override_raster,
@@ -108,7 +110,8 @@ pub(crate) struct JobOverrides {
     store: Arc<CompatStore>,
     kernel: KernelHandle,
     project: String,
-    /// The document this window's extensions answer for.
+    /// The document this window's extensions answer for (0 until it opens:
+    /// they start with the open).
     doc_id: u64,
     batches: Arc<Mutex<Batches>>,
     realm: Arc<Mutex<Option<RasterInbox>>>,
@@ -184,21 +187,32 @@ impl Overrides {
         project: String,
         windows: OverrideWindows,
     ) -> Self {
-        let doc_id = kernel.published(&project).map_or(0, |p| p.snapshot.doc_id);
-        let jobs = JobOverrides {
-            store: engine.compat(doc_id),
-            doc_id,
-            kernel,
-            project,
-            batches: Arc::default(),
-            realm: Arc::default(),
-        };
-        windows.0.lock().unwrap().insert(doc_id, jobs.clone());
-        Self {
+        let published = kernel.published(&project);
+        let mut overrides = Self {
             rasters: engine.layer_rasters(),
-            jobs,
+            jobs: JobOverrides {
+                store: Arc::default(),
+                doc_id: 0,
+                kernel,
+                project,
+                batches: Arc::default(),
+                realm: Arc::default(),
+            },
             windows,
+        };
+        if let Some(published) = published {
+            overrides.opened(engine, &published);
         }
+        overrides
+    }
+    /// The project has opened: its frames and jobs ask these extensions.
+    pub(crate) fn opened(&mut self, engine: &EngineService, p: &Published) {
+        let doc_id = p.snapshot.doc_id;
+        self.jobs.doc_id = doc_id;
+        engine.adopt_compat(doc_id, self.jobs.store.clone());
+        published(engine, p);
+        let mut windows = self.windows.0.lock().unwrap();
+        windows.insert(doc_id, self.jobs.clone());
     }
     /// For a project no window has open: the jobs an agent starts are
     /// answered by this host's extensions exactly as a window's would be.
@@ -238,15 +252,20 @@ impl Overrides {
     }
     pub(crate) fn hooks(&self) -> RasterHooks {
         let rasters = self.rasters.clone();
-        let doc_id = self.jobs.doc_id;
-        // An export realm's layers paint from its frozen document.
+        let (kernel, project) = (self.jobs.kernel.clone(), self.jobs.project.clone());
+        // An export realm's layers paint from its frozen document, in the
+        // fonts its job froze.
         let base = Arc::new(move |request: BaseRasterRequest| {
             let rasters = rasters
                 .as_ref()
                 .ok_or("This window has no layer raster worker")?;
             let started = std::time::Instant::now();
+            let fonts = request.fonts.unwrap_or_else(|| {
+                let open = kernel.published(&project);
+                open.map_or(FontsFor::Job(None), |p| FontsFor::Project(p.snapshot.doc_id))
+            });
             let painted = rasters.raster(BaseRequest {
-                doc_id,
+                fonts,
                 document: request.document,
                 composition: request.composition,
                 layer: request.layer,
@@ -313,13 +332,13 @@ impl Overrides {
             self.jobs.kernel.clone(),
             self.jobs.project.clone(),
         );
-        let producing = Arc::new(move |on: bool, epoch: u64, code: u64| {
+        let producing = Arc::new(move |p: Producing| {
             let revision = kernel.published(&project).map_or(0, |p| p.revision());
             // The disk render cache keys override frames by the compiled
             // records the wrappers run (the ones export realms pin).
-            store.set_code(code);
+            store.set_code(p.code, p.wrappers);
             // Jobs started while an override is registered ask this realm.
-            store.set_state(on, revision, epoch);
+            store.set_state(p.on, revision, p.epoch);
         });
         RasterHooks {
             base,
@@ -359,7 +378,7 @@ impl Overrides {
 }
 
 impl JobOverrides {
-    /// The generation of override wrappers drawing the project now (none: no
+    /// The epoch of what draws the project's override layers now (none: no
     /// override).
     pub(crate) fn epoch(&self) -> Option<u64> {
         self.store.producing_now().then(|| self.store.epoch())
@@ -387,6 +406,7 @@ impl JobOverrides {
         }
         let job = session.request.job.as_str().to_owned();
         let revision = session.request.revision;
+        let fonts = session.request.fonts_for();
         let cancel = session.cancellation();
         // A job frozen from the viewer's scene a moment after `published`:
         // the window's publication while it is still at the job's revision.
@@ -399,12 +419,13 @@ impl JobOverrides {
             });
         if !look && let (Some(realm), Some(frozen)) = (self.realm.lock().unwrap().clone(), &frozen)
         {
-            let _ = realm.export(&job, frozen.clone(), cancel.clone());
+            let _ = realm.export(&job, frozen.clone(), fonts.clone(), cancel.clone());
         }
         session.answer_overrides(self.answers(
             job,
             revision,
             frozen,
+            fonts,
             look,
             cancel,
             waiting.clone(),
@@ -428,6 +449,7 @@ impl JobOverrides {
         job: String,
         revision: u64,
         frozen: Option<Arc<Published>>,
+        fonts: FontsFor,
         look: bool,
         cancel: Arc<AtomicBool>,
         waiting: ExportWaiting,
@@ -527,7 +549,7 @@ impl JobOverrides {
             let answers = match answers {
                 Some(answers) => answers,
                 None => {
-                    realm.export(&job, frozen, cancel.clone())?;
+                    realm.export(&job, frozen, fonts.clone(), cancel.clone())?;
                     ask(json!({"job": job}))?
                 }
             };
@@ -796,6 +818,7 @@ mod tests {
             "job".into(),
             published.revision(),
             Some(published.clone()),
+            FontsFor::Job(None),
             false,
             pinned.cancellation(),
             ExportWaiting::default(),

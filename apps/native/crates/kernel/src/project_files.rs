@@ -41,6 +41,17 @@ pub trait ProjectFiles: Send + Sync {
     fn seen(&self, file: ProjectFileSeen);
 }
 
+/// What a save found its project uses, each as the project's history names it
+/// in the file of that name. The project file doesn't: it names fonts only
+/// beside those it carries. `None` when nobody could say.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Locks {
+    /// `extensions.lock`.
+    pub extensions: Option<Value>,
+    /// `fonts.lock`: every font, Apple's too.
+    pub fonts: Option<Value>,
+}
+
 /// Whom a save asks for the extensions of its project.
 #[derive(Clone, Debug)]
 pub struct ExtensionsOf {
@@ -76,9 +87,8 @@ pub struct ProjectFileSeen {
     /// after a later save replaced it.
     pub version: Arc<FileVersion>,
     pub why: Seen,
-    /// The extensions a save found the project uses, as its history names
-    /// them; the file doesn't. `None` for an open, and when nobody could say.
-    pub extensions: Option<Value>,
+    /// Neither for an open.
+    pub locks: Locks,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seen {
@@ -163,7 +173,7 @@ impl Kernel {
             project,
             version,
             why: Seen::Opened { ours },
-            extensions: None,
+            locks: Locks::default(),
         });
     }
     /// Before a save to a project file: the document takes the id of the
@@ -239,13 +249,13 @@ impl Kernel {
             .file_project
             .clone()
             .unwrap_or_else(|| id.clone());
-        let extensions = self.project(session).and_then(|p| p.store().saved_extensions());
+        let locks = self.project(session).map(|p| p.store().saved_locks().clone());
         files.0.seen(ProjectFileSeen {
             copy_of: (project != id).then_some(id),
             project,
             version,
             why,
-            extensions: extensions.cloned(),
+            locks: locks.unwrap_or_default(),
         });
     }
     /// The takes of project `was` belong to `now` as well: the same project,

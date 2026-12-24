@@ -2610,7 +2610,17 @@ impl Kernel {
                 // the undo history it holds now. A start base alone matches any
                 // history, so another writer's same document with its own
                 // history would be adopted in place and its history replaced.
-                let history = opened_state(&mut source).1.map(|(h, _)| h.identity());
+                let history = opened_state(&mut source).1.map(|(h, _)| h);
+                if let (
+                    Some(saved),
+                    OpenSource::LibraryWithFile { file, .. }
+                    | OpenSource::File(project_io::OpenedProject { file, .. }),
+                ) = (&history, &mut source)
+                {
+                    let extra = &mut file.envelope.extra;
+                    crate::project_fonts::recover_member(extra, saved, &recovered.history);
+                }
+                let history = history.map(|h| h.identity());
                 let ancestors: Vec<crate::journal::Ancestor> = recovered
                     .bases
                     .iter()
@@ -2837,7 +2847,10 @@ impl Kernel {
         let history = recovered.history.snapshot().to_saved_packed();
         let workspace = recovered.workspace.clone();
         let mut meta = Value::Object(Map::new());
-        if let Some(file) = file.filter(|f| !f.media.is_empty()) {
+        if let Some(mut file) = file.filter(|f| !f.media.is_empty()) {
+            if let Some(fonts) = recovered.history.fonts_now() {
+                crate::project_fonts::set_member(&mut file.envelope.extra, fonts.clone());
+            }
             let mut store = crate::DocumentStore::recovered(recovered.document, recovered.history);
             store.inherit_file(file);
             store.set_workspace(Some(workspace.clone()));

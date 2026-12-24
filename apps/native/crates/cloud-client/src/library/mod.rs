@@ -13,7 +13,7 @@ mod known;
 mod lines;
 mod store;
 
-pub use known::ThisMac;
+pub use known::{Removed, ThisMac};
 
 use crate::{
     Cloud, Error, Result,
@@ -23,7 +23,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Uuid,
         library::{Library, LibraryReaders, StoreItem, shown},
-        sync::{Exposure, blocks},
+        sync::{Exposure, ExtensionTree, blocks},
     },
 };
 use known::Known;
@@ -90,7 +90,7 @@ pub enum Kept {
     /// It holds a guest's change nobody accepted.
     GuestChange,
     /// An owner blocked this version, or one it was made from.
-    Blocked,
+    Blocked(ExtensionTree),
     /// The Store's extension of this name is here, and the Library's isn't.
     StoreHasName,
     /// In words for the person.
@@ -107,6 +107,9 @@ pub struct Synced {
     pub arrived: BTreeSet<ExtensionId>,
     /// Removed on another Mac, and now in this one's archive.
     pub removed: BTreeSet<ExtensionId>,
+    /// Every removal of the last weeks that wasn't undone, for the person to
+    /// see and to undo.
+    pub gone: BTreeMap<ExtensionId, Removed>,
     pub kept: BTreeMap<ExtensionId, Kept>,
     /// To ask the person; sync again with the answers. Everything else went
     /// on without them.
@@ -304,6 +307,18 @@ impl Syncing<'_> {
         }
         self.heed(&self.transfer.ask(|_| self.cloud.library())?)
     }
+    /// Lets `version` of the person's own, which they blocked or made from
+    /// one they did, run and be sent again. They sign for it.
+    pub fn allow(&self, version: &ExtensionTree) -> Result<()> {
+        let library = self.transfer.ask(|_| self.cloud.library())?;
+        let action = Action::UnblockExtension {
+            workspace: library.workspace_id.clone(),
+            version: version.clone(),
+        };
+        let yes = self.signed(&action, "let this version of your extension run again")?;
+        self.cloud.unblock(&library.workspace_id, version, yes)?;
+        self.heed(&self.transfer.ask(|_| self.cloud.library())?)
+    }
     /// This Mac's id in the Library, if it is one of its Macs.
     fn is_in(&self, library: &Library) -> Result<Option<Uuid>> {
         if !self.mac.key.exists() {
@@ -363,7 +378,14 @@ impl Syncing<'_> {
                 return Ok(out);
             }
             match self.round(&mut known, answers, &mut out) {
-                Ok(()) => return Ok(out),
+                Ok(()) => {
+                    let here = own_folders(self.profile);
+                    if known.forget(|id| here.contains_key(id.as_str())) {
+                        self.mac.keep(&known)?;
+                    }
+                    out.gone = known.removed;
+                    return Ok(out);
+                }
                 Err(Stop::Moved) => {}
                 // The plan ended meanwhile.
                 Err(Stop::Failed(error)) if error.code() == Some("plan_required") => {

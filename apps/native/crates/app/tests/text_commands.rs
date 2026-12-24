@@ -9,7 +9,7 @@ use pm_kernel::{Call, Caller, Command, KernelActor, KernelConfig, OpenSource, Re
 use pm_kernel::{SelectionCall, WriteBody};
 use pm_model::Value;
 use pm_render::text::host::RenderFonts;
-use pm_text::host::{FontBroker, FontService, serve};
+use pm_text::host::{FontBroker, FontService, FontsFor, serve};
 use std::{sync::mpsc, time::Duration};
 
 fn project(text: &str) -> Value {
@@ -181,7 +181,7 @@ fn run(fonts: RenderFonts) {
     // The compat page measures with the engine's own faces for the families
     // it has; a family this Mac lacks is left to the page's standard font, as
     // today's DOM resolved it.
-    let faces = text_host::page_faces(None, &[
+    let faces = text_host::page_faces(&FontsFor::Job(None), &[
         ("Helvetica".into(), 400, false),
         ("No Such Family Q".into(), 400, false),
         ("system-ui".into(), 400, false),

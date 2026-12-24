@@ -5,6 +5,7 @@ use crate::raster_overrides::OverrideWindows;
 use anyhow::{Context, Result as AnyResult};
 use pm_cloud_client::wire::renders::RenderFailure;
 use pm_engine_service::jobs::{ExportHandle, ExportRequest, JobSession};
+use pm_engine_service::project_fonts::JobFontSet;
 use pm_kernel::media_archive::Archive;
 use pm_kernel::{KernelHandle, Published};
 use pm_mcp::{
@@ -28,6 +29,7 @@ use pm_protocol::{
     common::{FrameRate, SessionId, Size, TickRange, Ticks},
     priority::{AlphaOutput, ExportFormat, ExportSettings, JobSpec, JobState, QualityTier},
 };
+use pm_text::host::FontsFor;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -984,9 +986,10 @@ impl EngineJobs {
                         roots: crate::extensions::roots(&self.profile),
                         cache: self.profile.join("extensions-build"),
                         owner: None,
-                        text: Some(crate::extensions::canvas_text(
+                        text: Some(crate::extension_fonts::canvas_text(
                             fonts,
-                            Some(published.snapshot.doc_id),
+                            self.kernel.clone(),
+                            published.project.clone(),
                         )),
                         frames: None,
                         rasters: Some(overrides.hooks()),
@@ -1135,6 +1138,7 @@ impl EngineJobs {
         studio_render_scale: Option<f32>,
         still_times: Option<Vec<i64>>,
         resources: Resources,
+        fonts: Option<&FontsFor>,
     ) -> AnyResult<ExportHandle> {
         let media = crate::media::for_session(
             &published.snapshot,
@@ -1154,6 +1158,10 @@ impl EngineJobs {
             media,
             destination,
         )?;
+        // An export realm's capture is drawn with its job's fonts.
+        if let Some(FontsFor::Job(set)) = fonts {
+            request.use_fonts(set.clone().map(JobFontSet::of).transpose()?);
+        }
         request.preview = preview;
         request.replace = replace;
         request.studio_quality = studio_quality;
@@ -1233,6 +1241,7 @@ impl EngineJobs {
             studio_render_scale,
             None,
             resources,
+            None,
         )
     }
 }
@@ -1761,6 +1770,7 @@ pub(crate) fn frame_renderer(
                 request.stop,
                 capture,
                 resources,
+                request.fonts.as_ref(),
             )
             .map_err(|e| e.to_string())
         },
@@ -1808,9 +1818,12 @@ fn cached_frames(
             // A windowless v4 provider can change independently of the compat
             // publication number. A refreshed stale window pin can reuse that
             // number too: cache the actual pinned definitions, not just it.
+            // The project's fonts change without a revision.
             let pins = serde_json::to_vec(resources.as_ref()).map_err(|e| e.to_string())?;
+            let project = FontsFor::Project(doc_id);
+            let fonts = crate::text_host::generation(request.fonts.as_ref().unwrap_or(&project));
             Some(format!(
-                "{doc_id}:{}:{:?}:{}:{}:{}x{}:{}",
+                "{doc_id}:{}:{fonts}:{:?}:{}:{}:{}x{}:{}",
                 published.revision(),
                 epoch(doc_id),
                 blake3::hash(&pins).to_hex(),
@@ -1885,6 +1898,7 @@ fn frame(
     stop: &(dyn Fn() -> bool + Sync),
     capture: Capture,
     resources: Resources,
+    fonts: Option<&FontsFor>,
 ) -> AnyResult<Vec<u8>> {
     // Home's poster draws 3D at Draft: a card needs the picture, not a
     // clean render. A project with no 3D asks for nothing.
@@ -1905,6 +1919,7 @@ fn frame(
         capture,
         studio_quality,
         resources,
+        fonts,
     )
 }
 /// How many frames an agent's look renders at once: each is its own engine
@@ -1952,7 +1967,7 @@ fn frames_side_by_side(
                 .map(|&time| {
                     let resources = resources.clone();
                     s.spawn(move || {
-                        frame(jobs, published, fps, time, size, MCP_LOOK, stop, capture, resources)
+                        frame(jobs, published, fps, time, size, MCP_LOOK, stop, capture, resources, None)
                     })
                 })
                 .collect();
@@ -1986,6 +2001,7 @@ fn frame_with(
     capture: Capture,
     studio_quality: Option<serde_json::Value>,
     resources: Resources,
+    fonts: Option<&FontsFor>,
 ) -> AnyResult<Vec<u8>> {
     let rate = pm_time::rate_from_document(None, fps)?.rate;
     let start = pm_time::ticks_from_seconds(time)?;
@@ -2014,7 +2030,7 @@ fn frame_with(
         draft_from_proxies: true,
         delivery: Default::default(),
     };
-    let handle = jobs.start(
+    let handle = jobs.start_with_still_times(
         published,
         settings,
         destination,
@@ -2024,7 +2040,9 @@ fn frame_with(
         capture == Capture::Poster,
         studio_quality,
         None,
+        None,
         resources,
+        fonts,
     )?;
     while matches!(
         handle.status().state,
@@ -2119,6 +2137,7 @@ fn frames_studio_batch(
         None,
         Some(still_ticks),
         resources,
+        None,
     )?;
     while matches!(
         handle.status().state,
@@ -3291,6 +3310,7 @@ impl EngineHook for EngineJobs {
                     &stop,
                     Capture::AgentStill,
                     resources,
+                    None,
                 )
                 .map_err(failed)?,
             )
@@ -4942,6 +4962,7 @@ mod tests {
                 motion_blur: true,
                 stop: &never,
                 published: None,
+                fonts: None,
             })
         };
         let drawn = |generation: u64| Ok(generation.to_le_bytes().to_vec());
@@ -5071,6 +5092,7 @@ mod tests {
             motion_blur: false,
             stop: &stop,
             published: None,
+            fonts: None,
         });
         assert_eq!(answer, Err(CAPTURE_STOPPED.to_owned()));
         assert!(

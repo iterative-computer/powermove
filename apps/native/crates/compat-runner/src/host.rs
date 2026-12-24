@@ -325,8 +325,9 @@ pub struct HostConfig {
     pub cache: PathBuf,
     /// The app's clock. Every realm generation asks the same owner.
     pub owner: Option<Arc<dyn TransportOwner>>,
-    /// Canvas text against the app's font service, built on the owner thread.
-    pub text: Option<Box<dyn Fn() -> CanvasText + Send>>,
+    /// Canvas text against the app's font service, built on the owner thread:
+    /// in the open project's fonts, or an export's.
+    pub text: Option<Box<dyn Fn(Option<&crate::FontsFor>) -> CanvasText + Send>>,
     /// Published state changed. Runs on any thread; must only schedule.
     pub wake: Arc<dyn Fn() + Send + Sync>,
     /// The open composition rendered by the engine at a time and size, as PNG
@@ -364,6 +365,7 @@ enum Input {
     Export(
         String,
         Arc<pm_kernel::Published>,
+        crate::FontsFor,
         Arc<AtomicBool>,
         (Sender<export::RunInput>, Receiver<export::RunInput>),
     ),
@@ -1167,13 +1169,15 @@ impl RasterInbox {
         let progress = self.shared.exports.lock().unwrap().progress(job)?;
         Some(progress.read())
     }
-    /// The export `job` froze `published`: its overrides are answered by a
-    /// realm of its own (`export.rs`), started now, until `cancel` is set
-    /// (the export ended) or the window's extensions stop.
+    /// The export `job` froze `published` and draws with `fonts`: its
+    /// overrides are answered by a realm of its own (`export.rs`), started
+    /// now, until `cancel` is set (the export ended) or the window's
+    /// extensions stop.
     pub fn export(
         &self,
         job: &str,
         published: Arc<pm_kernel::Published>,
+        fonts: crate::FontsFor,
         cancel: Arc<AtomicBool>,
     ) -> std::result::Result<(), String> {
         // A capture the window's realm is waiting for, at its own revision
@@ -1195,6 +1199,7 @@ impl RasterInbox {
             export::Route {
                 inbox: tx.clone(),
                 view: export::next_view(),
+                fonts: fonts.clone(),
                 batches: VecDeque::new(),
                 host: None,
                 progress: Arc::default(),
@@ -1206,7 +1211,13 @@ impl RasterInbox {
         self.inbox
             .lock()
             .unwrap()
-            .send(Input::Export(job.to_owned(), published, cancel, (tx, rx)))
+            .send(Input::Export(
+                job.to_owned(),
+                published,
+                fonts,
+                cancel,
+                (tx, rx),
+            ))
             .map_err(|_| {
                 self.shared.exports.lock().unwrap().remove(job);
                 "The project's extensions stopped".to_owned()
@@ -1524,9 +1535,9 @@ impl ExtensionHost {
             shared: self.shared.clone(),
         }
     }
-    /// Running exports' realms (job, view): each gets a hidden page in the
-    /// window for the layout reads its overrides make.
-    pub fn export_pages(&self) -> Vec<(String, u64)> {
+    /// Running exports' realms (job, view, the job's fonts): each gets a
+    /// hidden page in the window for the layout reads its overrides make.
+    pub fn export_pages(&self) -> Vec<(String, u64, crate::FontsFor)> {
         self.shared.exports.lock().unwrap().pages()
     }
     pub fn take_export_batches(&self, job: &str) -> VecDeque<AdmittedDomBatch> {
@@ -2138,7 +2149,7 @@ impl Owner {
                     wire["needs"]
                 ));
             }
-            Input::Export(job, frozen, cancel, (tx, rx)) => {
+            Input::Export(job, frozen, fonts, cancel, (tx, rx)) => {
                 let progress = self
                     .shared
                     .exports
@@ -2157,7 +2168,8 @@ impl Owner {
                     ),
                     frames: self.config.frames.clone(),
                     viewport: self.viewport,
-                    text: self.config.text.as_ref().map(|text| text()),
+                    text: (self.config.text.as_ref()).map(|text| text(Some(&fonts))),
+                    fonts,
                     rasters: self.config.rasters.clone(),
                     vars: self.config.vars.clone(),
                     kernel: self.config.kernel.clone(),
@@ -3346,7 +3358,7 @@ impl Owner {
             Box::new(events.clone()),
         ));
         if let Some(text) = &self.config.text {
-            host.set_text(text());
+            host.set_text(text(None));
         }
         host.set_frames(self.config.frames.clone());
         host.set_rasters(self.config.rasters.clone());
@@ -6602,7 +6614,7 @@ mod tests {
                     ));
                 }
             }),
-            producing: Arc::new(|_, _, _| ()),
+            producing: Arc::new(|_| ()),
         };
         let fixture = Fixture::start_full(root, document, Some(hooks), frames);
         fixture.until("activation", |host| host.is_ready());
@@ -6677,7 +6689,7 @@ mod tests {
             let hooks = crate::RasterHooks {
                 base: Arc::new(|_| Ok(None)),
                 answers: Arc::new(|_, _| ()),
-                producing: Arc::new(move |on, _, code| log.lock().unwrap().push((on, code))),
+                producing: Arc::new(move |p| log.lock().unwrap().push((p.on, p.code))),
             };
             let fixture =
                 Fixture::start_with(root, crate::initial()["document"].clone(), Some(hooks));
@@ -6703,7 +6715,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         // The export starts: its realm pins the extensions' code and storage now.
         inbox
-            .export("job-1", frozen.clone(), cancel.clone())
+            .export("job-1", frozen.clone(), crate::FontsFor::Job(None), cancel.clone())
             .unwrap();
         // The person edits the project and the extension's storage meanwhile.
         fixture.host.run_command("spy.store", json!(["abcdef"]));
@@ -6759,7 +6771,7 @@ mod tests {
         let needs = needs(&fixture);
         let inbox = fixture.host.raster_inbox();
         let cancel = Arc::new(AtomicBool::new(false));
-        inbox.export("job-p", frozen, cancel.clone()).unwrap();
+        inbox.export("job-p", frozen, crate::FontsFor::Job(None), cancel.clone()).unwrap();
         inbox.ask(1, needs, json!({"job":"job-p"}));
         let mut seen: Vec<(u64, String)> = vec![];
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -6799,7 +6811,7 @@ mod tests {
             r.lock().unwrap().push(published.revision());
             let (inbox, answered) = w.lock().unwrap().clone().unwrap();
             let comp = published.snapshot.render_comp();
-            inbox.export("capture-1", published, Arc::default())?;
+            inbox.export("capture-1", published, crate::FontsFor::Job(None), Arc::default())?;
             inbox.ask(
                 77,
                 json!([{"composition":comp,"layer":"t1","seconds":0,"scale":1}]),
@@ -6829,7 +6841,7 @@ mod tests {
         let inbox = fixture.host.raster_inbox();
         let cancel = Arc::new(AtomicBool::new(false));
         inbox
-            .export("job-2", frozen.clone(), cancel.clone())
+            .export("job-2", frozen.clone(), crate::FontsFor::Job(None), cancel.clone())
             .unwrap();
         edit_text(&fixture, "spy.text", "edited meanwhile");
         inbox.ask(5, needs(&fixture), json!({"job":"job-2"}));
@@ -6997,7 +7009,7 @@ mod tests {
                     let ask = json!({"revision": published.revision(), "exact": true});
                     inbox.ask(batch, needs.clone(), ask);
                 } else {
-                    inbox.export("capture-1", published.clone(), Arc::default())?;
+                    inbox.export("capture-1", published.clone(), crate::FontsFor::Job(None), Arc::default())?;
                     inbox.ask(batch, needs.clone(), json!({"job":"capture-1"}));
                 }
                 // A number is a drawn width; anything else is "ask again".
@@ -7071,7 +7083,7 @@ mod tests {
         let inbox = fixture.host.raster_inbox();
         let frozen = fixture.kernel.published("window").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        inbox.export("job-3", frozen, cancel.clone()).unwrap();
+        inbox.export("job-3", frozen, crate::FontsFor::Job(None), cancel.clone()).unwrap();
         inbox.ask(1, needs(&fixture), json!({"job":"job-3"}));
         let answer = answer_of(&answered, 1, Duration::from_secs(30));
         assert_eq!(answer, json!("flaky could not start for the export"));
@@ -7096,7 +7108,7 @@ mod tests {
         assert_eq!(answer_of(&answered, 1, Duration::from_secs(10)), json!(1));
         let cancel = Arc::new(AtomicBool::new(false));
         let frozen = fixture.kernel.published("window").unwrap();
-        inbox.export("job-5", frozen, cancel.clone()).unwrap();
+        inbox.export("job-5", frozen, crate::FontsFor::Job(None), cancel.clone()).unwrap();
         inbox.ask(2, needs(&fixture), json!({"job":"job-5"}));
         assert_eq!(answer_of(&answered, 2, Duration::from_secs(40)), json!(3));
         cancel.store(true, Ordering::Release);
@@ -7114,7 +7126,7 @@ mod tests {
         let inbox = fixture.host.raster_inbox();
         let cancel = Arc::new(AtomicBool::new(false));
         let frozen = fixture.kernel.published("window").unwrap();
-        inbox.export("job-4", frozen, cancel.clone()).unwrap();
+        inbox.export("job-4", frozen, crate::FontsFor::Job(None), cancel.clone()).unwrap();
         // No window shows the export's page here: the read cannot be answered.
         inbox.ask(1, needs(&fixture), json!({"job":"job-4"}));
         let answer = answer_of(&answered, 1, Duration::from_secs(40));
@@ -7140,7 +7152,7 @@ mod tests {
         let inbox = fixture.host.raster_inbox();
         let cancel = Arc::new(AtomicBool::new(false));
         let frozen = fixture.kernel.published("window").unwrap();
-        inbox.export("job-6", frozen, cancel.clone()).unwrap();
+        inbox.export("job-6", frozen, crate::FontsFor::Job(None), cancel.clone()).unwrap();
         inbox.ask(1, needs(&fixture), json!({"job":"job-6"}));
         assert_eq!(answer_of(&answered, 1, Duration::from_secs(40)), json!(5));
         cancel.store(true, Ordering::Release);
@@ -7159,7 +7171,7 @@ mod tests {
         let inbox = fixture.host.raster_inbox();
         let cancel = Arc::new(AtomicBool::new(false));
         let frozen = fixture.kernel.published("window").unwrap();
-        inbox.export("job-8", frozen, cancel.clone()).unwrap();
+        inbox.export("job-8", frozen, crate::FontsFor::Job(None), cancel.clone()).unwrap();
         inbox.ask(1, needs(&fixture), json!({"job":"job-8"}));
         assert_eq!(answer_of(&answered, 1, Duration::from_secs(40)), json!(4));
         cancel.store(true, Ordering::Release);
@@ -7185,7 +7197,7 @@ mod tests {
         assert_eq!(answer_of(&answered, 1, Duration::from_secs(20)), json!(3));
         let cancel = Arc::new(AtomicBool::new(false));
         let frozen = fixture.kernel.published("window").unwrap();
-        inbox.export("job-7", frozen, cancel.clone()).unwrap();
+        inbox.export("job-7", frozen, crate::FontsFor::Job(None), cancel.clone()).unwrap();
         inbox.ask(2, needs(&fixture), json!({"job":"job-7"}));
         assert_eq!(answer_of(&answered, 2, Duration::from_secs(40)), json!(1));
         cancel.store(true, Ordering::Release);
@@ -7216,7 +7228,7 @@ mod tests {
             let job = format!("try-{attempt}");
             let cancel = Arc::new(AtomicBool::new(false));
             let frozen = fixture.kernel.published("window").unwrap();
-            inbox.export(&job, frozen, cancel.clone()).unwrap();
+            inbox.export(&job, frozen, crate::FontsFor::Job(None), cancel.clone()).unwrap();
             let ask = 10 + attempt;
             inbox.ask(ask, needs(&fixture), json!({"job": job}));
             assert_eq!(
