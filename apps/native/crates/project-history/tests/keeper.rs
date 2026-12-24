@@ -1,0 +1,404 @@
+//! The keeper with the real kernel: saves become versions, a version comes
+//! back as an edit, and a kill at any moment leaves the file and its history
+//! telling the same story. Nobody is signed in anywhere here. Synthetic
+//! projects only.
+use pm_kernel::project_files::SharedProjectFiles;
+use pm_kernel::{persistence::DiskFormat, session::*, *};
+use pm_model::{Value, json::parse, shared_tree};
+use pm_project_history::{
+    Inexact, Keeper, ProjectHistory, SAVED, SAVED_OUTSIDE, SavedFile, Version,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+const PROJECT: &str = r##"{"id":"p","name":"Base","compId":"c","compName":"Main","w":320,"h":180,"fps":30,"dur":1,"bg":"#000000","layers":[],"assets":{},"comps":{},"notes":"mine"}"##;
+
+struct App {
+    kernel: Option<Kernel>,
+    keeper: Arc<Keeper>,
+    profile: PathBuf,
+}
+impl App {
+    fn start(profile: &Path) -> App {
+        let keeper = Keeper::start(profile);
+        let kernel = kernel(profile, Some(SharedProjectFiles(keeper.clone())));
+        App {
+            kernel: Some(kernel),
+            keeper,
+            profile: profile.to_owned(),
+        }
+    }
+    fn kernel(&mut self) -> &mut Kernel {
+        self.kernel.as_mut().unwrap()
+    }
+    fn log(&self, project: &str) -> Vec<Version> {
+        assert!(self.keeper.settle(Duration::from_secs(20)));
+        history(&self.profile, project).log(100).unwrap()
+    }
+    /// Newest first: author and message.
+    fn said(&self, project: &str) -> Vec<(String, String)> {
+        let log = self.log(project).into_iter();
+        log.map(|v| (v.author, v.message.trim().to_owned()))
+            .collect()
+    }
+}
+fn history(profile: &Path, project: &str) -> ProjectHistory {
+    ProjectHistory::open(profile, project).unwrap()
+}
+fn kernel(profile: &Path, project_files: Option<SharedProjectFiles>) -> Kernel {
+    let mut k = Kernel::new(KernelConfig {
+        journal_root: Some(profile.join("journals")),
+        project_files,
+        ..Default::default()
+    });
+    k.shell(ShellCall::AttachLibrary {
+        profile: profile.into(),
+        format: DiskFormat::V1_2,
+        electron_profile: None,
+    })
+    .unwrap();
+    k
+}
+fn open(k: &mut Kernel, id: &str, source: SessionSource) -> SessionHandle {
+    let call = ShellCall::Open {
+        id: id.into(),
+        source,
+        electron_profile: None,
+    };
+    match k.shell(call).unwrap() {
+        ShellReply::Opened { session, .. } => session,
+        other => panic!("{other:?}"),
+    }
+}
+fn save(k: &mut Kernel, s: &SessionHandle) {
+    k.shell(ShellCall::Save(s.clone())).unwrap();
+}
+fn save_as(k: &mut Kernel, s: &SessionHandle, path: &Path) {
+    k.shell(ShellCall::SaveAs {
+        session: s.clone(),
+        path: path.into(),
+        replace: false,
+    })
+    .unwrap();
+}
+fn call(k: &mut Kernel, s: &SessionHandle, by: Caller, call: Call) {
+    let reply = k.handle(&s.project, Request::new(by, call)).unwrap();
+    assert!(!matches!(reply.reply.unwrap().reply, Reply::Throw(_)));
+}
+fn rename(k: &mut Kernel, s: &SessionHandle, name: &str, by: Caller) {
+    let patch = commands::comps::CompPatch {
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    let set = CompCommand::Set {
+        patch: Box::new(patch),
+    };
+    let edit = Call::Transact {
+        label: Some("Rename".into()),
+        body: vec![set.into()].into(),
+        expected_revision: None,
+    };
+    call(k, s, by, edit);
+}
+fn agent() -> Caller {
+    Caller::realm(7, 1, Origin::Agent)
+}
+fn project(k: &Kernel, s: &SessionHandle) -> Value {
+    k.project(&s.project).unwrap().store().root().unwrap().to_value()
+}
+fn text<'v>(project: &'v Value, key: &str) -> Option<&'v str> {
+    project.get(key).and_then(Value::as_str)
+}
+fn name(project: &Value) -> String {
+    text(project, "name").unwrap().to_owned()
+}
+
+#[test]
+fn every_save_is_a_version_and_an_earlier_one_comes_back_as_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::start(dir.path());
+    let (one, two) = (dir.path().join("one.pmv"), dir.path().join("two.pmv"));
+
+    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    save_as(app.kernel(), &s, &one);
+    app.log("p");
+    rename(app.kernel(), &s, "By an agent", agent());
+    save(app.kernel(), &s);
+    app.log("p");
+    // Nothing changed: no version.
+    save(app.kernel(), &s);
+    let you = |m: &str| ("You".to_owned(), m.to_owned());
+    let agent = ("Agent via Powermove".to_owned(), SAVED.to_owned());
+    assert_eq!(app.said("p"), [agent.clone(), you(SAVED)]);
+
+    // Another project, saved beside it.
+    let other = open(
+        app.kernel(),
+        "o",
+        SessionSource::New(parse(&PROJECT.replace(r#""id":"p""#, r#""id":"o""#)).unwrap()),
+    );
+    save_as(app.kernel(), &other, &two);
+    let others = (app.log("o")[0].id, std::fs::read(&two).unwrap());
+
+    // The first version comes back, as one step that can be undone.
+    let first = app.log("p").pop().unwrap();
+    let now = project(app.kernel(), &s);
+    let media = Default::default();
+    let history = history(dir.path(), "p");
+    let restore = history.restore(first.id, &now, &one, &media).unwrap();
+    assert_eq!(restore.inexact, []);
+    let label = restore.label.clone();
+    assert!(label.starts_with("Restore the version from "), "{label}");
+    let store = app.kernel().project(&s.project).unwrap().store();
+    let (revision, doc) = (store.revision(), store.doc_id());
+    call(
+        app.kernel(),
+        &s,
+        Caller::native(),
+        restore.clone().call(revision, doc),
+    );
+    let back = project(app.kernel(), &s);
+    assert_ne!(name(&now), name(&back));
+    assert_eq!(text(&back, "id"), Some("p"));
+    assert_eq!(text(&back, "notes"), Some("mine"), "notes stay on this Mac");
+    call(app.kernel(), &s, Caller::native(), Call::History(HistoryCall::Undo));
+    assert_eq!(name(&project(app.kernel(), &s)), "By an agent");
+    call(app.kernel(), &s, Caller::native(), Call::History(HistoryCall::Redo));
+    save(app.kernel(), &s);
+    assert_eq!(app.said("p"), [you(&label), agent, you(SAVED)]);
+    let log = app.log("p");
+    assert_eq!(log[0].tree, first.tree, "exactly the files it had");
+
+    assert_eq!(app.log("o")[0].id, others.0);
+    assert_eq!(std::fs::read(&two).unwrap(), others.1);
+}
+
+#[test]
+fn a_file_saved_without_history_is_committed_when_it_is_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("one.pmv");
+    {
+        let mut app = App::start(dir.path());
+        let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+        save_as(app.kernel(), &s, &file);
+        app.kernel().shell(ShellCall::Close(s)).unwrap();
+    }
+    // Another Mac, or an app before this one, changes it.
+    let elsewhere = tempfile::tempdir().unwrap();
+    {
+        let mut k = kernel(elsewhere.path(), None);
+        let s = open(&mut k, "x", SessionSource::File(file.clone()));
+        rename(&mut k, &s, "Elsewhere", Caller::native());
+        save(&mut k, &s);
+        k.shell(ShellCall::Close(s)).unwrap();
+    }
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::File(file.clone()));
+    let said = app.said("p");
+    let outside = ("Powermove".to_owned(), SAVED_OUTSIDE.to_owned());
+    assert_eq!(said[0], outside);
+    assert_eq!(said.len(), 2);
+    app.kernel().shell(ShellCall::Close(s)).unwrap();
+    // Opened again as it is: nothing new.
+    open(app.kernel(), "p", SessionSource::File(file));
+    assert_eq!(app.said("p").len(), 2);
+}
+
+#[test]
+fn a_copy_in_finder_and_a_save_as_have_histories_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    save_as(app.kernel(), &s, &at("one.pmv"));
+    let first = app.log("p")[0].id;
+    app.kernel().shell(ShellCall::Close(s)).unwrap();
+    std::fs::copy(at("one.pmv"), at("one copy.pmv")).unwrap();
+
+    let s = open(app.kernel(), "q", SessionSource::File(at("one copy.pmv")));
+    let copy = app.kernel().file_project(&s.project).unwrap().to_owned();
+    assert_ne!(copy, "p");
+    assert_eq!(app.log(&copy).len(), 1);
+    // Reopened before it was ever saved, it is the same copy.
+    app.kernel().shell(ShellCall::Close(s)).unwrap();
+    let s = open(app.kernel(), "q", SessionSource::File(at("one copy.pmv")));
+    assert_eq!(app.kernel().file_project(&s.project), Some(&*copy));
+    rename(app.kernel(), &s, "Copy", Caller::native());
+    save(app.kernel(), &s);
+    assert_eq!(app.log(&copy).len(), 2);
+    assert_eq!(text(&project(app.kernel(), &s), "id"), Some(&*copy));
+
+    save_as(app.kernel(), &s, &at("two.pmv"));
+    let two = app.kernel().file_project(&s.project).unwrap().to_owned();
+    assert!(two != copy && two != "p");
+    assert_eq!(app.log(&two).len(), 1);
+    assert_eq!(app.log(&copy).len(), 2);
+
+    let s = open(app.kernel(), "p", SessionSource::File(at("one.pmv")));
+    assert_eq!(app.kernel().file_project(&s.project), Some("p"));
+    assert_eq!(app.log("p")[0].id, first);
+    assert_eq!(app.log("p").len(), 1);
+}
+
+#[test]
+fn a_restore_says_what_it_cannot_bring_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::start(dir.path());
+    for name in ["gone.mov", "changed.mov", "same.mov"] {
+        std::fs::write(dir.path().join(name), "12345").unwrap();
+    }
+    let asset = |name: &str| {
+        let path = dir.path().join(name);
+        format!(
+            r#""{name}":{{"id":"{name}","name":"{name}","kind":"video","size":5,"sourcePath":{:?}}}"#,
+            path.to_str().unwrap()
+        )
+    };
+    let assets = [asset("gone.mov"), asset("changed.mov"), asset("same.mov")].join(",");
+    let with = PROJECT.replace(r#""assets":{}"#, &format!(r#""assets":{{{assets}}}"#));
+    let s = open(app.kernel(), "p", SessionSource::New(parse(&with).unwrap()));
+    let file = dir.path().join("one.pmv");
+    save_as(app.kernel(), &s, &file);
+    let first = app.log("p")[0].id;
+    let without = parse(PROJECT).unwrap();
+    std::fs::remove_file(dir.path().join("gone.mov")).unwrap();
+    std::fs::write(dir.path().join("changed.mov"), "changed since").unwrap();
+
+    let history = history(dir.path(), "p");
+    let media = Default::default();
+    let restore = history.restore(first, &without, &file, &media).unwrap();
+    let mut inexact = restore.inexact;
+    inexact.sort_by_key(|i| i.to_string());
+    let name = |name: &str| name.to_owned();
+    assert_eq!(
+        inexact,
+        [
+            Inexact::MediaMissing { name: name("gone.mov") },
+            Inexact::MediaChanged { name: name("changed.mov") }
+        ]
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+    );
+    // The paths, which no version holds, came back from this Mac's list.
+    let assets = restore.project.get("assets").unwrap();
+    assert!(text(assets.get("same.mov").unwrap(), "sourcePath").is_some());
+}
+
+#[test]
+fn a_save_keeps_the_lists_of_extensions_and_fonts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
+    let first = app.log("p")[0].id;
+    let history = history(dir.path(), "p");
+    let mut files = history.files(first).unwrap();
+    let list = b"{\"extensions\":{}}\n".to_vec();
+    files.insert("extensions.lock".into(), list.clone());
+    let you = pm_project_history::Author::person(None);
+    history.commit(files, &you, SAVED, None).unwrap();
+    rename(app.kernel(), &s, "Next", Caller::native());
+    save(app.kernel(), &s);
+    let log = app.log("p");
+    assert_eq!(log.len(), 3);
+    assert_eq!(history.file(log[0].id, "extensions.lock").unwrap(), Some(list));
+    assert_eq!(history.file(log[0].id, "fonts.lock").unwrap(), None);
+}
+
+#[test]
+fn a_shared_project_keeps_the_originals_its_versions_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mov");
+    std::fs::write(&clip, "frames").unwrap();
+    let with = PROJECT.replace(
+        r#""assets":{}"#,
+        &format!(
+            r#""assets":{{"a":{{"id":"a","name":"clip","kind":"video","size":6,"sourcePath":{:?}}}}}"#,
+            clip.to_str().unwrap()
+        ),
+    );
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(&with).unwrap()));
+    save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
+    app.log("p");
+    let history = history(dir.path(), "p");
+    let kept = history.dir().join("pending-media");
+    assert!(!kept.exists(), "a project that isn't shared keeps nothing");
+
+    history
+        .update_sidecar(|s| s.cloud_project = Some("cloud".into()))
+        .unwrap();
+    rename(app.kernel(), &s, "Shared", Caller::native());
+    save(app.kernel(), &s);
+    app.log("p");
+    let sha256 = history.pending_media().unsent().unwrap();
+    let sha256 = sha256.first().expect("the version names the clip").clone();
+    // Replaced on the disk before it was sent.
+    std::fs::write(&clip, "other").unwrap();
+    let kept = history.pending_media().path(&sha256).unwrap();
+    assert_eq!(std::fs::read(kept).unwrap(), b"frames");
+}
+
+/// Not a test on its own: saves until it is killed.
+#[test]
+fn saving_child() {
+    let Some(profile) = std::env::var_os("PM_HISTORY_CHILD").map(PathBuf::from) else {
+        return;
+    };
+    let mut app = App::start(&profile);
+    let file = profile.join("one.pmv");
+    let s = if file.exists() {
+        open(app.kernel(), "p", SessionSource::File(file))
+    } else {
+        let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+        save_as(app.kernel(), &s, &file);
+        s
+    };
+    for n in 0.. {
+        let name = format!("{n} of {}", std::process::id());
+        rename(app.kernel(), &s, &name, Caller::native());
+        save(app.kernel(), &s);
+    }
+}
+#[test]
+fn a_kill_while_saving_leaves_the_file_and_its_history_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("one.pmv");
+    let mut versions = 0;
+    for round in 0..8u64 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "saving_child", "--nocapture"])
+            .env("PM_HISTORY_CHILD", dir.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        while !file.exists() {
+            assert!(child.try_wait().unwrap().is_none(), "the child ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(500 + round * 37));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // Opened as the app opens it next: the newest version is the file.
+        let mut app = App::start(dir.path());
+        open(app.kernel(), "p", SessionSource::File(file.clone()));
+        let log = app.log("p");
+        assert!(log.len() >= versions, "no version is lost");
+        versions = log.len();
+        let history = history(dir.path(), "p");
+        let known: SavedFile = history.sidecar().unwrap().file.unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(known.path, file);
+        let read = pm_model::container::read_container(&bytes[..], Default::default()).unwrap();
+        let split = shared_tree::split(&read.document).unwrap();
+        assert_eq!(history.files(log[0].id).unwrap(), split.files);
+        for version in &log {
+            history.files(version.id).unwrap();
+        }
+    }
+    assert!(versions > 8, "{versions}");
+}

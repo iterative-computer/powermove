@@ -2747,12 +2747,13 @@ impl Kernel {
         // What an open writes to the library (view state, a format upgrade,
         // a file's entry) is not an edit: the row keeps its edit time.
         let kept = self.library.as_ref().map(|w| w.keep_time(true));
+        let ours = self.last_save_was_here(&handle.project);
         let written = self.write_opened_entry(&handle, slot_current, &mut info);
         if let (Some(w), Some(was)) = (&self.library, kept) {
             w.keep_time(was);
         }
         written?;
-        self.file_opened(&handle.project);
+        self.file_opened(&handle.project, ours);
         Ok(ShellReply::Opened {
             session: handle,
             info,

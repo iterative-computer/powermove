@@ -98,8 +98,16 @@ impl Kernel {
     pub fn file_project(&self, session: &str) -> Option<&str> {
         self.sessions.get(session)?.file_project.as_deref()
     }
+    /// Whether the file is as this library's last save left it, asked before
+    /// the open notes the file it found.
+    pub(crate) fn last_save_was_here(&self, session: &str) -> bool {
+        let entry = self.sessions[session].meta.get("file");
+        let saved = entry.and_then(|f| f.get("savedHash"));
+        self.own_file(session)
+            .is_some_and(|v| saved.and_then(Value::as_str) == Some(v.hash.as_str()))
+    }
     /// A project file was opened to be edited in place.
-    pub(crate) fn file_opened(&mut self, session: &str) {
+    pub(crate) fn file_opened(&mut self, session: &str, ours: bool) {
         let Some(files) = self.project_files() else {
             return;
         };
@@ -107,12 +115,6 @@ impl Kernel {
             return;
         };
         let project = files.0.identify(&version.path, &id);
-        let ours = self.sessions[session]
-            .meta
-            .get("file")
-            .and_then(|f| f.get("savedHash"))
-            .and_then(Value::as_str)
-            == Some(version.hash.as_str());
         self.sessions.get_mut(session).unwrap().file_project = Some(project.clone());
         files.0.seen(ProjectFileSeen {
             copy_of: (project != id).then_some(id),
