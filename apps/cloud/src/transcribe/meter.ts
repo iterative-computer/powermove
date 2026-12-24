@@ -96,7 +96,7 @@ export async function settle(data: Data, hold: Hold, outcome: Outcome, seconds: 
       if (updated.length === 0) return false;
       const [row] = updated;
       if (row!.start && row!.end) {
-        const period = { start: row!.start, end: row!.end }, workspaceId = row!.workspaceId!;
+        const period = { start: row!.start, end: row!.end }, workspaceId = row!.workspaceId;
         await data.tx(async (tx) => { await lockBalance(tx, workspaceId); await repayExtra(tx, workspaceId, period, hold.unit); })
           .catch(error => console.error('transcribe repay extra usage deferred', hold.key, (error as Error)?.name));
       }

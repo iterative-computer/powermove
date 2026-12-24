@@ -24,7 +24,7 @@ import { FrameCounter, STREAMINFO_BYTES, foreignSamples, slackSamples, streamInf
 import { type Hold, reserve, settle, billedSeconds, costNano } from '../transcribe/meter';
 import { LANGUAGE, scribeEndpoint, sendToScribe, transcriptOf } from '../transcribe/scribe';
 import { emitter } from '../telemetry';
-import { ownWorkspace } from '../access';
+import { requestWorkspace } from '../access';
 
 /** The largest upload: under the Workers request body limit (100 MB). About an hour and a half of 16 kHz mono FLAC
     speech; the app sends longer audio in parts. */
@@ -59,7 +59,7 @@ export const transcribe = new Hono<Env>()
     if (edge && !edge.success) throw new V2Error(429, 'rate_limited', 60);
     const rate = await consume(c.var.data.db, 'transcribe_user', userId);
     if (!rate.ok) throw new V2Error(429, 'rate_limited', rate.retryAfterSeconds);
-    const workspaceId = await ownWorkspace(c.var.data.db, userId);
+    const { workspaceId } = await requestWorkspace(c);
     const pricing = pricingOf(c.env);
     scribeEndpoint(c.env);
     const type = (c.req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
