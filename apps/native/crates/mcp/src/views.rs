@@ -171,17 +171,45 @@ pub(crate) fn open_composition_from_snapshot(
 }
 /// What a read says when the open composition is not the one at the last
 /// read: the person opened another (or a command did). Reads and edits
-/// without a compositionId follow the open composition.
+/// without a compositionId follow the open composition, except an app run's,
+/// which stay in the composition it works in (`own`).
 pub fn composition_change(
     seen: Option<&(String, String)>,
     now: &(String, String),
+    own: Option<&str>,
 ) -> Option<Value> {
     let (was, was_name) = seen.filter(|seen| seen.0 != now.0)?;
     let (id, name) = now;
+    let message = match own {
+        Some(own) if own == id => return None,
+        Some(own) => format!(
+            "The person opened “{name}” ({id}). You are still working in {own}: reads and edits without a compositionId stay there. pm.compositions.with(\"{id}\", …) works in theirs."
+        ),
+        None => format!(
+            "The open composition is now “{name}” ({id}); at your last read it was “{was_name}” ({was}). The person opened it (or a command did): nothing was lost, and “{was_name}” is unchanged. Reads and edits without a compositionId now target “{name}”; pass compositionId \"{was}\" (pm.compositions.with in a script) to keep working in “{was_name}”."
+        ),
+    };
     Some(
-        json!({"from":{"id":was,"name":was_name},"to":{"id":id,"name":name},
-        "message":format!("The open composition is now “{name}” ({id}); at your last read it was “{was_name}” ({was}). The person opened it (or a command did): nothing was lost, and “{was_name}” is unchanged. Reads and edits without a compositionId now target “{name}”; pass compositionId \"{was}\" (pm.compositions.with in a script) to keep working in “{was_name}”.")}),
+        json!({"from":{"id":was,"name":was_name},"to":{"id":id,"name":name},"message":message}),
     )
+}
+
+/// The other composition a layer is in, as an error's hint.
+pub(crate) fn layer_elsewhere(root: &pm_model::Node, layer: &str) -> Option<String> {
+    let comps = match root.get("comps").map(pm_model::Node::kind) {
+        Some(pm_model::NodeKind::Object(comps)) => comps,
+        _ => return None,
+    };
+    comps.iter().find_map(|(id, comp)| {
+        pm_kernel::model::layers_of(comp)
+            .any(|l| node_str(l.get("id")) == Some(layer))
+            .then(|| {
+                let name = node_str(comp.get("name")).unwrap_or_default();
+                format!(
+                    "It is in the composition “{name}” ({id}): pm.compositions.with(\"{id}\", async (pm) => …) edits it there."
+                )
+            })
+    })
 }
 
 fn node_str(n: Option<&pm_model::Node>) -> Option<&str> {

@@ -7920,7 +7920,12 @@
           return err instanceof Error ? err.message : String(err);
         }
       },
-      state: stateApi,
+      state: new Proxy(stateApi, {
+        get: (api, key) => typeof key !== "string" || key in api ? api[key] : api.get(key),
+        set: (api, key, value) => (key in api ? fail(`pm.state.${key} is a function: keep the value under another name.`) : api.set(key, value), true),
+        deleteProperty: (api, key) => (api.remove(key), true),
+        has: (api, key) => key in api || api.keys().includes(key),
+      }),
       result: resultApi,
       skills: skillsApi,
       ids: {

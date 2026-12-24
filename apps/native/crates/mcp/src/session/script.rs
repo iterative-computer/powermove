@@ -1881,6 +1881,7 @@ impl McpSession {
         self.script_focus = self.active.as_ref().map(|active| FocusMark {
             focus: active.focus.clone(),
             focus_comp: active.focus_comp.clone(),
+            default_comp: active.default_comp.clone(),
             comp_focus: active.comp_focus.clone(),
             known_layers: active.known_layers.clone(),
             interface,
@@ -1996,6 +1997,7 @@ impl McpSession {
             if let Some(mark) = mark {
                 session.focus = mark.focus;
                 session.focus_comp = mark.focus_comp;
+                session.default_comp = mark.default_comp;
                 session.comp_focus = mark.comp_focus;
             }
             if let Some(known) = known {
@@ -2086,6 +2088,7 @@ impl McpSession {
                 {
                     session.focus = mark.focus;
                     session.focus_comp = mark.focus_comp;
+                    session.default_comp = mark.default_comp;
                     session.comp_focus = mark.comp_focus;
                     session.known_layers = mark.known_layers;
                 }
@@ -2287,7 +2290,7 @@ impl McpSession {
                     crate::views::open_composition(&*host, id)?
                 }
             };
-            if let Some(changed) = crate::views::composition_change(script.seen_comp.as_ref(), &now)
+            if let Some(changed) = self.composition_change(script.seen_comp.as_ref(), &now)
             {
                 result["compositionChanged"] = changed;
             }
@@ -2426,6 +2429,7 @@ pub(crate) enum Plan {
 pub(crate) struct FocusMark {
     focus: Vec<String>,
     focus_comp: Option<String>,
+    default_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
     known_layers: std::collections::HashSet<String>,
     interface: Option<Vec<String>>,
@@ -3738,6 +3742,16 @@ mod tests {
         );
         assert_eq!(s2["isError"], false, "{s2}");
         assert_eq!(result(&s2)["value"], 3);
+        // The way it is naturally written: a member of pm.state.
+        let member = session.call(
+            script::TOOL,
+            json!({"script":"pm.state.ids = ['a', 'b'];\nconst had = 'ids' in pm.state;\nconst ids = pm.state.ids;\ndelete pm.state.ids;\nreturn { had, ids, count: pm.state.note.count, gone: pm.state.ids ?? null, keys: pm.state.keys() };"}),
+        );
+        assert_eq!(member["isError"], false, "{member}");
+        assert_eq!(
+            result(&member)["value"],
+            json!({ "had": true, "ids": ["a", "b"], "count": 3, "gone": null, "keys": ["note"] })
+        );
         // w242: a big value is kept by reference, and nothing a set cannot
         // keep fails the script or takes back its edits.
         let big = session.call(

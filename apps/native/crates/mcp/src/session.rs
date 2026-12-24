@@ -723,6 +723,32 @@ impl McpSession {
         }
         Ok(())
     }
+    /// An app run works in one composition wherever the person goes. One it
+    /// opens itself is where it works from then on.
+    fn follow_own_open(&mut self, args: &Value) -> Result<()> {
+        let opens = args["commands"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c["type"] == "open_composition"));
+        let Some(active) = self.active.as_mut().filter(|_| opens && self.agent_token.is_some())
+        else {
+            return Ok(());
+        };
+        let Some(project) = active.project.as_deref() else {
+            return Ok(());
+        };
+        let host = Automation::fenced(&self.host, active.document)?;
+        let now = views::open_composition(&host, project)?;
+        active.default_comp = Some(now.0.clone());
+        self.seen_comp = Some(now);
+        Ok(())
+    }
+
+    /// Says once that the person opened another composition.
+    fn composition_change(&self, seen: Option<&(String, String)>, now: &(String, String)) -> Option<Value> {
+        let pinned = self.active.as_ref().and_then(|s| s.default_comp.as_deref());
+        views::composition_change(seen, now, pinned.filter(|_| self.agent_token.is_some()))
+    }
+
     pub fn dispatch(&mut self, name: &str, args: &Value) -> Result<Value> {
         self.check_agent_grant()?;
         if !self.take_hold(name == "finish_session")? {
@@ -763,6 +789,19 @@ impl McpSession {
                 return Ok(held);
             }
             ran = self.dispatch_inner(name, args);
+        }
+        if ran.is_ok() && name == "apply_commands" {
+            self.follow_own_open(args)?;
+        }
+        if let Err(e) = &mut ran
+            && let Some((_, layer)) = e.message.split_once("Layer not found or ambiguous: ")
+            && let Some(active) = &self.active
+            && let Some(project) = &active.project
+            && let Ok(host) = Automation::fenced(&self.host, active.document)
+            && let Ok(view) = host.original_view(project)
+            && let Some(hint) = view.snapshot.root().and_then(|r| views::layer_elsewhere(r, layer))
+        {
+            e.message = format!("{}. {hint}", e.message);
         }
         let mut result = match ran {
             Err(e) if whole_window && e.is_no_window() => {
@@ -1017,7 +1056,7 @@ impl McpSession {
                             views::open_composition_from_snapshot(&snap, &staging.project)
                     {
                         if let Some(changed) =
-                            views::composition_change(self.seen_comp.as_ref(), &now)
+                            views::composition_change(self.seen_comp.as_ref(), &now, None)
                         {
                             result["compositionChanged"] = changed;
                         }
@@ -1866,9 +1905,18 @@ impl McpSession {
                 views::timeline(&host, &id, args)?
             };
             if name == "get_project_state" {
+                // To an app run the open composition is the one it works in.
+                if self.agent_token.is_some()
+                    && let Some(own) = &session.default_comp
+                {
+                    for comp in result["compositions"].as_array_mut().into_iter().flatten() {
+                        comp["open"] = json!(comp["id"] == own.as_str());
+                    }
+                }
                 if args.get("compositionId").is_none() {
                     let now = views::open_composition(&host, &id)?;
-                    if let Some(changed) = views::composition_change(self.seen_comp.as_ref(), &now)
+                    let pinned = session.default_comp.as_deref().filter(|_| self.agent_token.is_some());
+                    if let Some(changed) = views::composition_change(self.seen_comp.as_ref(), &now, pinned)
                     {
                         result["compositionChanged"] = changed;
                     }

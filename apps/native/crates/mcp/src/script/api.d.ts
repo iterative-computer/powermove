@@ -99,16 +99,18 @@ declare namespace pm {
   /** The editor as it is now: active project, open composition, playhead, selection, active tool, workspace, viewport, timelineUi, theme, keymap. `asked`: where the person was as they sent their last message ({ playhead, selection, panel: the panel they last worked in }), null for a session no message started. */
   function context(): Promise<JsonObject>;
 
-  /** Scratchpad for this project and agent run, kept across scripts, sessions and connections (a failed script's changes roll back). Small values share 64 KB and 128 keys; a value over 8 KB (a whole read, a Reel, up to 32 MB) is kept whole by reference and does not count. A set never fails the script: what cannot be kept comes back as `{ ok: false, warning }` (logged too) and the edits stay. */
-  namespace state {
-    /** What was stored (typed reads too: `pm.state.get<DialogueCompact>(key)`). */
-    function get<T = Json>(key: string): T | undefined;
-    /** Store any JSON-serialisable value, typed reads included (a DialogueCompact, a Reel); functions and frames are not stored. */
-    function set(key: string, value: unknown): StateSet;
-    function remove(key: string): void;
-    function keys(): string[];
-    function clear(): void;
-  }
+  /** Values kept for this project and agent run across scripts, sessions and connections: `pm.state.ids = [a, b]`, later `pm.state.ids` (a failed script's changes roll back). Small values share 64 KB and 128 keys; a value over 8 KB (a whole read, a Reel, up to 32 MB) is kept whole by reference and does not count. Keeping one never fails the script: what cannot be kept is logged and the edits stay. Assign a whole value: changing a member of one read back keeps nothing. */
+  const state: {
+    /** A kept value by name, undefined when there is none. Assigning keeps any JSON-serialisable value; functions and frames are not stored. */
+    [key: string]: any;
+    /** What was kept, typed: `pm.state.get<DialogueCompact>(key)`. */
+    get<T = Json>(key: string): T | undefined;
+    /** `pm.state[key] = value`, saying whether it was kept. */
+    set(key: string, value: unknown): StateSet;
+    remove(key: string): void;
+    keys(): string[];
+    clear(): void;
+  };
 
   /** A script returns at most 64 KB with its logs. A bigger value comes back as an outline (each part's size) with its first page. Every returned value is kept with its id (`resultId` in the script's result; the run's last 12): read it here from a later script, in this session or a later one of the same agent run on this project. Keep what you need small (pm.media.words, pm.state) rather than returning whole reads. */
   namespace result {
@@ -143,7 +145,7 @@ declare namespace pm {
   }
 
   namespace project {
-    /** The open composition, its size, rate, duration, playhead, selection and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
+    /** The open composition, its size, rate, duration, playhead, selection and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm works in the open composition. */
     function state(): Promise<ProjectState>;
     /** Start here: the open composition as short text, one line a layer (id, name, type, times, content, and only what differs from the defaults: values, keyframes, effects with their ids, transitions). Enough to edit from; about a tenth of pm.layers.get. The filter is pm.layers.list's. */
     function outline(filter?: LayerFilter): Promise<string>;
@@ -1178,7 +1180,7 @@ interface ProjectState {
   projectId: string;
   /** The composition this pm works in: the open one, or the one compositions.with targets. Its id is the one pm.compositions.list() lists. */
   composition: { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; background: string; workArea: [Seconds, Seconds] | null };
-  /** Set when the open composition changed since this session's last read (the person opened another tab, or a command did): which one it was and which it is now, in words. null otherwise. The script's result says it too. */
+  /** Set when the person opened another composition since the last read: which, and where your edits go. null otherwise. The script's result says it too. */
   compositionChanged: string | null;
   /** The person's playhead as they sent their message; a script's transport.seek moves it for this session only. */
   playhead: Seconds;
