@@ -159,6 +159,8 @@ struct AdaptivePrepare {
 
 const OIDN_ADAPTIVE_PREPARE_WGSL: &str = r#"
 struct AdaptivePrepare {
+  // z: the guides are here too, w: the film is to hold the floor, as
+  // floor_apart() in trace.wgsl has it.
   dims: vec4u,
   backdrop: vec4f,
   // y: blur at infinity in pixels, z: focus distance, negative without
@@ -192,7 +194,7 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
   let coverage = clamp((n - nbg) * inv_n, 0.0, 1.0);
   let scene_lin = a.xyz * inv_n * Q.exposure.x;
   let emit_lin = e.xyz * inv_n * Q.exposure.x;
-  if (Q.backdrop.w >= 0.5) {
+  if (Q.dims.w != 0u) {
     var shade = 1.0;
     if (nbg > 0.0) {
       shade = dot(b.xyz / nbg, vec3f(1.0)) / max(dot(Q.backdrop.xyz, vec3f(1.0)), 1e-6);
@@ -203,10 +205,10 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
         }
       }
     }
-    let bg_target = decode_srgb(clamp(Q.backdrop.xyz * min(shade, 1.0), vec3f(0.0), vec3f(1.0)));
-    let hdr = scene_lin + inv_neutral(bg_target) * (1.0 - coverage);
-    accum[idx] = vec4f(clamp(hdr, vec3f(0.0), vec3f(60000.0)), 1.0);
-    ebuf[idx] = vec4f(emit_lin, 1.0);
+    let open = clamp(shade, 0.0, FLOOR_MOST) * (1.0 - coverage);
+    let hdr = scene_lin + inv_neutral(decode_srgb(clamp(Q.backdrop.xyz, vec3f(0.0), vec3f(1.0)))) * open;
+    accum[idx] = vec4f(clamp(hdr, vec3f(0.0), vec3f(60000.0)), open / FLOOR_MOST);
+    ebuf[idx] = vec4f(emit_lin, coverage);
   } else {
     accum[idx] = vec4f(clamp(scene_lin, vec3f(0.0), vec3f(60000.0)), coverage);
     ebuf[idx] = vec4f(emit_lin, coverage);
@@ -2845,8 +2847,8 @@ impl Renderer {
         }
 
         // See floor_apart() in trace.wgsl.
-        let floor_apart = !use_adaptive && !use_guides && self.film_holds_backdrop();
-        if floor_apart {
+        let floor_apart = !use_guides && self.film_holds_backdrop();
+        if floor_apart && !use_adaptive {
             self.dim_floor();
             // The floor's share of the film is spent: more rays cannot join it.
             self.film_reset = true;
@@ -2860,7 +2862,7 @@ impl Renderer {
                 self.queue.submit([enc.finish()]);
             }
             let prep = AdaptivePrepare {
-                dims: [w, h, u32::from(!use_guides), 0],
+                dims: [w, h, u32::from(!use_guides), u32::from(floor_apart)],
                 backdrop: self.backdrop,
                 exposure: [
                     self.exposure,
@@ -2894,6 +2896,9 @@ impl Renderer {
                 self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 }, true);
             }
             self.queue.submit([enc.finish()]);
+            if floor_apart {
+                self.dim_floor();
+            }
         } else if use_guides {
             let mut enc = self.device.create_command_encoder(&Default::default());
             // Only the densest tiles use this ceiling. Keep lower tiers
@@ -2902,7 +2907,7 @@ impl Renderer {
             self.queue.submit([enc.finish()]);
         }
         if !use_guides && self.base.cam_pos[3] > 0.0
-            && (floor_apart || self.backdrop[3] < 0.5 || !use_adaptive && !self.film_holds_backdrop())
+            && (floor_apart || self.backdrop[3] < 0.5 || !self.film_holds_backdrop())
         {
             self.smooth_coverage(w, h, floor_apart);
         }
@@ -2990,7 +2995,7 @@ impl Renderer {
         }
         // One pass adds the backdrop itself only where it also draws its floor.
         let mut backdrop = self.backdrop;
-        if !use_adaptive && !self.film_holds_backdrop() && backdrop[3] > 0.5 {
+        if !self.film_holds_backdrop() && backdrop[3] > 0.5 {
             backdrop[3] = 2.0;
         }
         if floor_apart {

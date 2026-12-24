@@ -2315,6 +2315,42 @@ fn fabric_fit(m:Material) -> vec4f {
   if (!cap_on(2048u) || (u32(m.policy.y) & NATIVE_FIBER) == 0u) { return vec4f(0.); }
   return vec4f(shading.sheen.xyz, (1. - m.base.w) * (1. - m.spec.w));
 }
+// The visible strand: its smooth normal, its flat side, and how far the round
+// surface stands above that side. Packed, since every path carries it.
+var<private> strand: vec3u;
+fn on_strand(m:Material) -> bool {
+  return cap_on(2048u) && path_depth == 0u && (u32(m.policy.y) & NATIVE_FIBER) != 0u;
+}
+// Cloth keeps its smooth normal for the sheen and the matte layer, as Cycles
+// does. Only the mirror layer needs the one settled by strand_normal().
+fn cloth_normal(m:Material, n:vec3f) -> vec3f {
+  if (!on_strand(m)) { return n; }
+  return oct_decode(unpack2x16snorm(strand.x));
+}
+// A strand has few sides, and light from behind it would stop at the flat side
+// it just left. Near the limb start from the round surface the sides stand for,
+// as Cycles does (shadow_ray_smooth_surface_offset).
+fn cloth_rise(m:Material, l:vec3f) -> vec3f {
+  if (!on_strand(m)) { return vec3f(0.); }
+  let n = oct_decode(unpack2x16snorm(strand.x));
+  let nl = abs(dot(n, l));
+  let face = dot(oct_decode(unpack2x16snorm(strand.y)), l);
+  let near = select(1. - face / .1, 2. - (face + nl) / .1, nl < .1);
+  return n * (bitcast<f32>(strand.z) * saturate(near));
+}
+// How far the round surface stands above this point of a flat triangle.
+fn round_height(e1:vec3f, e2:vec3f, n0:vec3f, n1:vec3f, n2:vec3f, b:vec2f) -> f32 {
+  let u = 1. - b.x - b.y;
+  let q = e1 * b.x + e2 * b.y;
+  let c0 = dot(n2 - n0, -e2);
+  let c1 = dot(n2 - n1, e1 - e2);
+  let c2 = dot(n1 - n0, e1);
+  let h = c0*u*(u - 1.) + (c0 + c1 + c2)*u*b.x + c1*b.x*(b.x - 1.);
+  let h0 = max(dot(-q, n0) + max(max(dot(e1, n0), dot(e2, n0)), 0.), 0.);
+  let h1 = max(dot(e1 - q, n1) + max(max(dot(-e1, n1), dot(e2 - e1, n1)), 0.), 0.);
+  let h2 = max(dot(e2 - q, n2) + max(max(dot(-e2, n2), dot(e1 - e2, n2)), 0.), 0.);
+  return max(min(min(h0, h1), h2), .5*h);
+}
 fn fabric_tint(m:Material) -> vec3f {
   return select(shading.sheen.xyz,vec3f(1.), (u32(m.policy.y) & NATIVE_FIBER) != 0u);
 }
@@ -2883,7 +2919,7 @@ fn microfiber_pdf(f:vec4f, n:vec3f, v:vec3f, l:vec3f) -> f32 {
   let tangent = v - n*dot(n,v);
   let xy = f.x*(l - n*nl) + (f.y*nl)*tangent;
   let scale = f.x / (dot(xy,xy) + nl*nl);
-  return (nl / PI) * scale * scale;
+  return (max(nl, 0.) / PI) * scale * scale;
 }
 
 fn microfiber_dir(f:vec4f, n:vec3f, v:vec3f, u:vec2f) -> vec3f {
@@ -3137,12 +3173,15 @@ fn brush_dir(m:Material, n:vec3f, v:vec3f, rho:f32, u:vec2f) -> vec3f {
 fn pdf_reflect(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> f32 {
   if(thin_leaf(m)){return sampling_lobes.x*abs(dot(n,l))/PI * select(0.35,0.65,dot(n,l)>=0.);}
   if(is_hair(m)){return eval_hair_pdf(m, n, v, l).pdf;}
-  let nl = dot(n, l);
+  let soft = cloth_normal(m, n);
+  let soft_nl = dot(soft, l);
+  let lit = dot(n, l) > 0.;
+  let nl = select(1e-6, dot(n, l), lit);
   let nv = dot(n, v);
-  if (nl <= 0.0 || nv <= 0.0) { return 0.0; }
+  if ((!lit && soft_nl <= 0.) || nv <= 0.0) { return 0.0; }
   var fiber_pdf = 0.;
   if (w.fiber > 0.) {
-    fiber_pdf = sampling_lobes.x * w.fiber * microfiber_pdf(fabric_fit(m), n, v, l);
+    fiber_pdf = sampling_lobes.x * w.fiber * microfiber_pdf(fabric_fit(m), soft, v, l);
   }
   let h = safe_normalize(v + l);
   let nh = max(dot(n, h), 0.0);
@@ -3171,7 +3210,8 @@ fn pdf_reflect(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> f32 {
       sp = mix(sp, mix(broad_pdf, strip_pdf, rho), broad);
     }
   }
-  let diff_pdf = select(sampling_lobes.x * w.diff * guide_diffuse_pdf(guide_pos, n, l, nl), 0.0, m.emit.w > 0.0);
+  if (!lit) { sp = 0.; }
+  let diff_pdf = select(sampling_lobes.x * w.diff * guide_diffuse_pdf(guide_pos, soft, l, max(soft_nl, 0.)), 0.0, m.emit.w > 0.0);
   var coat_pdf = 0.0;
   if (spec_on(134217728u) && w.coat > 0.0) {
     coat_pdf = w.coat * spec_pdf(max(dot(shading.coat_normal,v),1e-4),max(dot(shading.coat_normal,h),0.),ca);
@@ -3188,9 +3228,12 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
     return ReflectionPdf(f_leaf, f_leaf, p_leaf);
   }
   if (is_hair(m)) { return eval_hair_pdf(m, n, v, l); }
-  let nl = dot(n, l);
+  let soft = cloth_normal(m, n);
+  let soft_nl = dot(soft, l);
+  let lit = dot(n, l) > 0.;
+  let nl = select(1e-6, dot(n, l), lit);
   let nv = dot(n, v);
-  if (nl <= 0.0 || nv <= 0.0) { return ReflectionPdf(vec3f(0.), vec3f(0.), 0.0); }
+  if ((!lit && soft_nl <= 0.) || nv <= 0.0) { return ReflectionPdf(vec3f(0.), vec3f(0.), 0.0); }
   let hs = v + l;
   let hl2 = dot(hs, hs);
   let h = select(vec3f(0.0), hs * inverseSqrt(hl2), hl2 > 1e-12);
@@ -3266,9 +3309,10 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
       multi = isotropic_multiple_scattering(m, nv, nl);
     }
   }
+  if (!lit) { spec = vec3f(0.); multi = vec3f(0.); sp = 0.; }
   let tr = m.spec.w * (1.0 - metallic);
   spec = spec * (1.0 - tr) + multi;
-  let diff = select(m.base.xyz * (1.0 - metallic) * (1.0 - m.spec.w) * diffuse_weight * nl / PI, vec3f(0.0), m.emit.w > 0.0);
+  let diff = select(m.base.xyz * (1.0 - metallic) * (1.0 - m.spec.w) * diffuse_weight * max(soft_nl, 0.) / PI, vec3f(0.0), m.emit.w > 0.0);
   var coat = 0.0;
   var atten = 1.0;
   var coat_pdf = 0.0;
@@ -3292,12 +3336,12 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
   }
   let layer = sheen_layer_weight(m, nv, nl);
   let top = sampling_lobes.y * vec3f(coat);
-  let fabric = sampling_lobes.x * sheen(m, n, v, l, nh, nl, nv);
+  let fabric = sampling_lobes.x * sheen(m, soft, v, l, nh, nl, nv);
   let matte = sampling_lobes.x * diff;
-  let diff_pdf = select(sampling_lobes.x * w.diff * guide_diffuse_pdf(guide_pos, n, l, nl), 0.0, m.emit.w > 0.0);
+  let diff_pdf = select(sampling_lobes.x * w.diff * guide_diffuse_pdf(guide_pos, soft, l, max(soft_nl, 0.)), 0.0, m.emit.w > 0.0);
   var fiber_pdf = 0.0;
   if (cap_on(2048u) && w.fiber > 0.0) {
-    fiber_pdf = sampling_lobes.x * w.fiber * microfiber_pdf(fabric_fit(m), n, v, l);
+    fiber_pdf = sampling_lobes.x * w.fiber * microfiber_pdf(fabric_fit(m), soft, v, l);
   }
   let pdf = sampling_lobes.y * (coat_pdf + w.spec * sp) + (diff_pdf + fiber_pdf);
   return ReflectionPdf(
@@ -3543,7 +3587,7 @@ fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
   if (score <= 0.) { return RigDraw(); }
   let l = light_at(lamp);
   let s = surface_light(l, p, qmc_rnd2(5u + lamp), n, v, m, w);
-  if (s.pdf <= 0. || all(s.radiance <= vec3f(0.)) || (dot(n, s.dir) <= 0. && !thin_leaf(m) && !is_hair(m))) { return RigDraw(); }
+  if (s.pdf <= 0. || all(s.radiance <= vec3f(0.)) || (dot(n, s.dir) <= 0. && dot(cloth_normal(m, n), s.dir) <= 0. && !thin_leaf(m) && !is_hair(m))) { return RigDraw(); }
   let rp = eval_reflect_pdf(m, w, n, v, s.dir);
   let f = select(rp.total, rp.residual, photon_lighting);
   let mis = select(1., s.pdf * s.pdf / (s.pdf * s.pdf + rp.pdf * rp.pdf), !shadowless(l));
@@ -3724,7 +3768,7 @@ fn sample_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
   value *= worth_a_ray(value, 0u);
   if (all(value <= vec3f(0.))) { return vec3f(0.); }
   if (shadows_on() && (u32(m.policy.y) & 2u) != 0u) {
-    value *= transmittance(p - select(vec3f(0.), n * ray_epsilon() * 2., (thin_leaf(m) || is_hair(m)) && dot(n, s.dir) < 0.), s.dir, s.dist);
+    value *= transmittance(p + cloth_rise(m, s.dir) - select(vec3f(0.), n * ray_epsilon() * 2., (thin_leaf(m) || is_hair(m)) && dot(n, s.dir) < 0.), s.dir, s.dist);
   }
   return value;
 }
@@ -3800,7 +3844,7 @@ fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Mate
         primary_unshadowed += dot(contrib, vec3f(0.2126, 0.7152, 0.0722));
       }
     }
-    let t = transmittance(shadow_origin-select(vec3f(0.),n*ray_epsilon()*2.,(thin_leaf(m) || is_hair(m)) && dot(n,s.dir)<0.), s.dir, s.dist);
+    let t = transmittance(shadow_origin+cloth_rise(m,s.dir)-select(vec3f(0.),n*ray_epsilon()*2.,(thin_leaf(m) || is_hair(m)) && dot(n,s.dir)<0.), s.dir, s.dist);
     if (all(t <= vec3f(0.0))) { return vec3f(0.0); }
     contrib *= t;
     if (track_shadow) {
@@ -3828,7 +3872,7 @@ fn sample_environment(p:vec3f,n:vec3f,v:vec3f,m:Material,w:Lobes)->vec3f {
   let origin = select(p, glass_exit_p, exit_trans);
   // A reflected ray sees the diffuse floor instead of the environment
   // below it. The direct sky estimator must use the same visibility.
-  if((dot(n,d)<=0. && !thin_leaf(m) && !is_hair(m) && !exit_trans) || floor_t(origin,d)<BIG){return vec3f(0.);}
+  if((dot(n,d)<=0. && dot(cloth_normal(m,n),d)<=0. && !thin_leaf(m) && !is_hair(m) && !exit_trans) || floor_t(origin,d)<BIG){return vec3f(0.);}
   let pe=es.pdf;
   var f: vec3f;
   var pb: f32;
@@ -3848,7 +3892,7 @@ fn sample_environment(p:vec3f,n:vec3f,v:vec3f,m:Material,w:Lobes)->vec3f {
   if(all(light<=vec3f(0.))){return vec3f(0.);}
   var tr=vec3f(1.);
   if(shadows_on() && (u32(m.policy.y)&2u)!=0u){
-    tr=transmittance(origin-select(vec3f(0.),n*ray_epsilon()*2.,(thin_leaf(m) || is_hair(m)) && dot(n,d)<0.),d,BIG);
+    tr=transmittance(origin+cloth_rise(m,d)-select(vec3f(0.),n*ray_epsilon()*2.,(thin_leaf(m) || is_hair(m)) && dot(n,d)<0.),d,BIG);
     if(all(tr<=vec3f(0.))){return vec3f(0.);}
   }
   return light*tr;
@@ -4429,9 +4473,16 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   // makes every reflective BSDF return zero. Fall back to the real face normal
   // only for that invalid frame; retain authored smooth/bump normals elsewhere.
   let facing = select(-1., 1., dot(ng, -rd) >= 0.);
+  var strand_nv = 0.;
   if (cap_on(2048u) && m.layers.x > 0. && !is_imported) {
     // Settled before the sheen's strength is worked out below: that depends
     // steeply on this angle, and the wrong one gives strands silver outlines.
+    if (path_depth == 0u) {
+      // world_scale is measured only for instanced geometry, else it is 1.
+      let rise = length(n_l) * world_scale * round_height(e1, e2, tn0.xyz, tn1.xyz, tn2.xyz, h.b);
+      strand = vec3u(pack2x16snorm(oct_encode(n * facing)), pack2x16snorm(oct_encode(ng * facing)), bitcast<u32>(select(0., rise, facing > 0.)));
+      strand_nv = dot(n, -rd) * facing;
+    }
     n = strand_normal(ng, -rd * facing, n);
   } else if (dot(n, -rd) * facing <= 0.) { n = ng; }
   if (spec_on(134217728u) && dot(coat_normal, -rd) * facing <= 0.) { coat_normal = ng; }
@@ -4445,7 +4496,7 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
     if (cap_on(2048u) && m.layers.x > 0. && !is_imported) {
       let fraction = (1. - m.base.w) * (1. - m.spec.w);
       if (fraction > 0.) {
-        let f = microfiber(abs(dot(n,rd)), m.maps.w, fraction * m.layers.x);
+        let f = microfiber(select(abs(dot(n,rd)), strand_nv, path_depth == 0u), m.maps.w, fraction * m.layers.x);
         shading.sampled_sheen = vec4f(f, sheen_color.w);
         m.policy.y = f32(u32(m.policy.y) | NATIVE_FIBER);
       }
@@ -4938,6 +4989,7 @@ fn path_core(px: vec2f)->Sample {
   sampling_lobes=vec2f(1.);
   specular_observation=0.;
   hard_pixel_spp=1u;
+  strand = vec3u(0u);
   indirect_light_sampling=false;
   rig_lighting=false;
   if (watches_caustics()) { caustic_light=vec3f(0.); }
@@ -5658,7 +5710,9 @@ fn path_core(px: vec2f)->Sample {
     // the faint reflection of a bright sky in a panel behind glass would be
     // darkness with a few white dots.
     let in_view = mode() == 2u && view_blur < 0.1 && b <= 3u;
-    if (b >= rr_start && !in_view && (mode() != 2u || w.trans > 0. || thin_leaf(m) || m.emit.w > 0.)) {
+    // Dark strands bounce little light, so an export decides after the first.
+    let dim_cloth = mode() == 3u && b == 1u && strand.x != 0u;
+    if ((b >= rr_start || dim_cloth) && !in_view && (mode() != 2u || w.trans > 0. || thin_leaf(m) || m.emit.w > 0.)) {
       let q = clamp(max(tp.x, max(tp.y, tp.z)) * select(1., .5, mode() == 2u), select(0.10, 0.05, mode() == 2u), 0.95);
       if (select(rnd(), tile_rnd(b * 4u + 2u), mode() == 2u) > q) { break; }
       tp /= q;
@@ -5832,7 +5886,7 @@ fn path_core(px: vec2f)->Sample {
     } else if (w.fiber > 0. && r < (w.coat + w.spec + w.fiber) / wr) {
       if (sampling_lobes.x <= 0.) { break; }
       used.x++;
-      l = microfiber_dir(fabric_fit(m), n, v, select(rnd2(), camera_direction(3u), use_qmc));
+      l = microfiber_dir(fabric_fit(m), cloth_normal(m, n), v, select(rnd2(), camera_direction(3u), use_qmc));
       view_blur = 1.;
       chain = select(0, 1, photons_on);
     } else if (cap_on(1024u) && m.emit.w > 0.0) {
@@ -5909,7 +5963,7 @@ fn path_core(px: vec2f)->Sample {
       }
       let diff_u = select(rnd2(), camera_direction(3u), use_qmc);
       view_blur = 1.;
-      l = sample_guided_diffuse(sf.p, n, diff_u);
+      l = sample_guided_diffuse(sf.p, cloth_normal(m, n), diff_u);
       if (dot(l, ng) <= 0.0) { break; }
       if (guide_training && guide_train_slot == 0xffffffffu && b < 2u) {
         let uv_g = equal_area_sphere_to_square(l);
@@ -6123,6 +6177,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var first_material = 0u;
   var first_seen = vec2u(0u);
   var outline = false;
+  var misses = 0u;
   var first_sample = 0u;
   if (mode() == 0u && P.counts.z == 0u) { first_sample = u32(accum[idx].w); }
   // Go on where the steps before stopped: the same points on the lens again
@@ -6343,6 +6398,10 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       bg += smp.bg;
     }
     nbg += smp.void_hit;
+    // An outline against a plain backdrop is as even as the count of rays that
+    // drew it, and few pixels hold one. Out of focus there are many, all soft.
+    if (smp.object == 0u) { misses++; }
+    if (floor_apart() && misses > 0u && misses <= i && blur_sum <= blur_n) { total_samples = max(total_samples, 24u); }
     if (i == 0u && object == 0u) { nd = vec4f(smp.normal,smp.depth); }
     if (smp.object != 0u && (object == 0u || smp.depth < nd.w)) { nd = vec4f(smp.normal,smp.depth); object = smp.object; }
     i++;
@@ -6550,6 +6609,14 @@ fn oct_encode(n: vec3f) -> vec2f {
   let a = n / (abs(n.x) + abs(n.y) + abs(n.z));
   if (a.z >= 0.0) { return a.xy; }
   return (1.0 - abs(a.yx)) * select(vec2f(-1.0), vec2f(1.0), a.xy >= vec2f(0.0));
+}
+
+fn oct_decode(e: vec2f) -> vec3f {
+  var n = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
+  if (n.z < 0.0) {
+    n = vec3f((1.0 - abs(n.yx)) * select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0)), n.z);
+  }
+  return normalize(n);
 }
 
 // ── Caustics: photons from the lights through glass and mirrors ──
