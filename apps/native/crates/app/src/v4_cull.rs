@@ -529,7 +529,8 @@ impl SurfaceView {
     /// The scroll ended (its steps rested, or the pointer moved).
     fn end_scroll(&mut self, cx: &mut gpui::Context<Self>) {
         self.cull.wheeling = None;
-        if self.heading.settle() {
+        let crossed = std::mem::take(&mut self.groups_crossed);
+        if self.heading.settle() || crossed {
             cx.notify();
         }
     }

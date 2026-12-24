@@ -56,7 +56,7 @@ const fields = {
   },
 } satisfies Record<string, Row>;
 
-test("Point Position's one trailing diamond drives the Path key action", async () => {
+test("each axis of Point Position has a diamond, and either drives the Path key action", async () => {
   const state = snapshot();
   state.sections = [
     {
@@ -72,16 +72,20 @@ test("Point Position's one trailing diamond drives the Path key action", async (
   try {
     await p.render(<InspectorPanel session={f.session} />);
     expect(read(p.commits).lines.slice(-5)).toEqual([
-      'DisclosureTriangle "2 points selected" open',
-      'Group "Position"',
-      'NumberInput "Position X" = "22"',
-      'NumberInput "Position Y" = "40"',
+      'NumberInput "Position X" = "22 pixels"',
+      'Button "Keyframe, Position" = "not animated"',
+      'Group "Position" (Position Y)',
+      'NumberInput "Position Y" = "40 pixels"',
       'Button "Keyframe, Position" = "not animated"',
     ]);
     const mark = p.node("key:vector-point.position");
     const slot = p.result.nodes[String(mark.parent)];
     expect(slot?.props["data-pm-slot"]).toBe("cell");
-    expect(mark.props.metadata).toEqual({ symbol: "diamond" });
+    // Out of the way until the pointer is on its well.
+    expect(mark.props.metadata).toMatchObject({
+      symbol: "diamond",
+      hoverOnly: true,
+    });
     expect(p.node("value:vector-point.position:X").props.mixed).toBe(true);
     await p.drive(mark.id, "click");
     expect(f.model.intents).toEqual([

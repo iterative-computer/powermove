@@ -2636,29 +2636,47 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
     select_layer(&kernel, "a");
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
-    let publication = panels.take_publications().pop().unwrap();
-    let handle = publication
-        .surface
-        .nodes()
-        .values()
-        .find(|n| n.props.get("id").and_then(Value::as_str) == Some("value:opacity:0"))
-        .unwrap()
-        .props["binding"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    finish(panels.realms.lock().unwrap().get("inspector").unwrap().eval("__pmBuiltin.command('panel.inspector',{type:'collapse',section:'transform',collapsed:true})").unwrap());
-    let before = kernel.published("synthetic").unwrap().revision();
-    let ticket = panels.write("inspector", &handle, json!(77.)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(result) = ticket.try_take() {
-            assert!(result.is_err());
-            break;
+    let act = |panels: &mut Builtins, intent: Value| {
+        let script = format!("__pmBuiltin.command('panel.inspector',{intent})");
+        finish(panels.realms.lock().unwrap().get("inspector").unwrap().eval(&script).unwrap());
+    };
+    let handle = |panels: &mut Builtins, field: &dyn Fn(&str) -> bool| {
+        panels
+            .take_publications()
+            .pop()
+            .unwrap()
+            .surface
+            .nodes()
+            .values()
+            .find(|n| n.props.get("id").and_then(Value::as_str).is_some_and(field))
+            .unwrap()
+            .props["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let write = |panels: &mut Builtins, handle: &str| {
+        let ticket = panels.write("inspector", handle, json!(77.)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(result) = ticket.try_take() {
+                return result.is_ok();
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
         }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(1));
-    }
+    };
+    let collapse = |section: &str| json!({"type":"collapse","section":section,"collapsed":true});
+    // Opacity is Transform's in the model and stands in Blending, which folds
+    // by itself: it can still be edited.
+    let opacity = handle(&mut panels, &|id| id == "value:opacity:0");
+    act(&mut panels, collapse("transform"));
+    assert!(write(&mut panels, &opacity));
+    act(&mut panels, json!({"type":"section-action","section":"masks","action":"mask"}));
+    let feather = handle(&mut panels, &|id| id.starts_with("value:m.") && id.contains(".feather"));
+    act(&mut panels, collapse("masks"));
+    let before = kernel.published("synthetic").unwrap().revision();
+    assert!(!write(&mut panels, &feather));
     assert_eq!(kernel.published("synthetic").unwrap().revision(), before);
 }
 

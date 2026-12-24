@@ -58,17 +58,17 @@ test("one text layer: who it is, how to align it, then its values", () => {
     'Heading "Headline, text layer"',
     '"Headline"',
     '"· Text"',
+    'Group "Transform"',
     'Group "Align"',
     ...align("composition"),
-    ...distribute(" disabled"),
-    'DisclosureTriangle "Transform" open',
+    'DisclosureTriangle "Blending" open',
     'NumberInput "Opacity" = "100 percent"',
     'Button "Keyframe, Opacity" = "not animated"',
   ]);
   expect(usual.tabStops).toEqual([
     "Add Effect",
     "Align Left",
-    "Transform",
+    "Blending",
     "Opacity",
     "Keyframe, Opacity",
   ]);
@@ -117,6 +117,7 @@ test("with no layer selected it shows the composition", async () => {
     'Button "Keyframe, Width" = "not animated"',
     'NumberInput "Frame Rate" = "100 percent"',
     'Button "Keyframe, Frame Rate" = "not animated"',
+    'DisclosureTriangle "Background" open',
     'ColorWell "Background" = "#F5F3EF"',
     '"Select a layer to edit its properties."',
   ]);
@@ -139,7 +140,9 @@ test("several layers say how many, align to each other and can be spread out", a
       `+ Heading "${count} layers selected"`,
       `+ "${count} Layers" (Headline)`,
       '+ "· Mixed"',
-      ...changed([...align("selection"), ...distribute()]),
+      '+ Group "Distribute"',
+      ...distribute().map((line) => `+ ${line}`),
+      ...changed(align("selection")),
     ]);
     expect(many.props("value:opacity:0")).toMatchObject({ mixed: true });
   }
@@ -158,7 +161,7 @@ test("a locked layer shows its values and changes nothing", async () => {
     '~ NumberInput "Opacity" = "100 percent" disabled',
     '~ Button "Keyframe, Opacity" = "not animated" disabled',
   ]);
-  expect(locked.tabStops).toEqual(["Transform"]);
+  expect(locked.tabStops).toEqual(["Blending"]);
 });
 
 test("an audio layer has nothing to align and takes no effects", async () => {
@@ -176,7 +179,7 @@ test("an audio layer has nothing to align and takes no effects", async () => {
     'Heading "Headline, audio layer"',
     '"Headline"',
     '"· Audio"',
-    'DisclosureTriangle "Transform" open',
+    'DisclosureTriangle "Blending" open',
     'NumberInput "Opacity" = "100 percent"',
     'Button "Keyframe, Opacity" = "not animated"',
   ]);
@@ -217,13 +220,9 @@ test.each<[string, (value: InspectorSnapshot, row: Row) => void, string[]]>([
     ['+ Status "Enter a number."'],
   ],
   [
-    "a closed section",
+    "Transform closed: what blends the layer has its own section",
     (value) => (value.sections[0].collapsed = true),
-    [
-      '- NumberInput "Opacity"',
-      '- Button "Keyframe, Opacity"',
-      '~ DisclosureTriangle "Transform" closed',
-    ],
+    [],
   ],
   ["playback leaves the fields as they are", (v) => (v.playing = true), []],
 ])("%s", async (_, change, expected) => {
@@ -399,7 +398,7 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
     expect(ax("value:position:X")).toMatchObject({
       role: "NumberInput",
       label: "Position X",
-      value: "960",
+      value: "960 pixels",
       step: 1,
       increment: true,
       decrement: true,
@@ -415,14 +414,17 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
     );
     expect(focus).toEqual([
       "inspector:add-effect",
-      "align:left",
       "Transform",
+      "align:left",
       "value:position:X",
-      "value:position:Y",
       "key:position",
+      "value:position:Y",
+      "key:position:1",
       "value:scale:0",
-      "link:scale",
       "key:scale",
+      "link:scale",
+      "flip:horizontal",
+      "flip:vertical",
       "value:visible",
       "value:colour",
       "hex:colour",
@@ -445,7 +447,8 @@ test("selection identity, axes, order, unit actions and checkbox AX semantics", 
 test("focus target arms a viewport pick without changing the number", async () => {
   const s = snapshot();
   s.sections[0].rows = [numberRow("camera.focusDistance", "Focus Distance")];
-  const f = fixture(s), p = new Probe();
+  const f = fixture(s),
+    p = new Probe();
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
@@ -578,7 +581,12 @@ test("3D Scene shows Sky and ignores the legacy Set Up Studio action", async () 
     await p.render(<InspectorPanel session={f.session} />);
     expect(p.node("value:3d.scene.sky").props.label).toBe("Sky");
     const labels = p.result.accessibility.map((node) => node.label);
-    for (const label of ["Set Up Studio", "Shot", "Add Shot…", "Render Quality"]) {
+    for (const label of [
+      "Set Up Studio",
+      "Shot",
+      "Add Shot…",
+      "Render Quality",
+    ]) {
       expect(labels).not.toContain(label);
     }
     expect(() => p.node("section-action:3d.scene")).toThrow();
@@ -634,7 +642,9 @@ test("header/menu anchors, alignment roving focus and exact effect destination",
 });
 
 test("disabled callbacks, invalid drops, row context menu and disclosure remove descendants", async () => {
-  const f = fixture(),
+  const s = snapshot();
+  Object.assign(s.sections[0], { id: "camera", title: "Camera" });
+  const f = fixture(s),
     p = new Probe();
   await f.session.start();
   try {
@@ -649,10 +659,10 @@ test("disabled callbacks, invalid drops, row context menu and disclosure remove 
       drag: { types: ["text/plain"], data: {}, effect: "copy" },
     });
     expect(f.model.intents).toEqual([]);
-    await p.drive(p.named("Transform").id, "click");
+    await p.drive(p.named("Camera").id, "click");
     expect(f.model.intents.at(-1)).toEqual({
       type: "collapse",
-      section: "transform",
+      section: "camera",
       collapsed: true,
     });
     f.model.value.sections[0].collapsed = true;
@@ -774,12 +784,16 @@ test("60000 selection renders the same bounded rows and preserves stable IDs on 
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
-    const count = Object.keys(p.result.nodes).length,
-      id = p.node("value:opacity:0").id;
-    several(60_000)(f.model.value, f.model.value.sections[0].rows[0]);
-    f.publish();
-    await f.session.settled();
-    await p.flush();
+    const id = p.node("value:opacity:0").id;
+    const select = async (layers: number) => {
+      several(layers)(f.model.value, f.model.value.sections[0].rows[0]);
+      f.publish();
+      await f.session.settled();
+      await p.flush();
+    };
+    await select(3);
+    const count = Object.keys(p.result.nodes).length;
+    await select(60_000);
     expect(Object.keys(p.result.nodes).length).toBe(count);
     expect(p.node("value:opacity:0").id).toBe(id);
     f.model.value.playing = true;
@@ -837,15 +851,37 @@ test("Stagger edits the curve directly without displaying coordinate fields", as
     if (row.control.kind === "number") row.control.axes[0].value = values[i];
     return row;
   });
-  s.sections = [{
-    id: "animators", title: "Text Animators", collapsed: false, rows: [],
-    animators: [{id:"a", name:"Stagger", rows:[
-      {id:"animator.a.easing", label:"Ease", control:{kind:"choice", binding:binding("ease"),
-        value:"customBezier",options:[{v:"customBezier",label:"Custom Bézier"}]}},
-      ...coordinates, numberRow("ta.a.amount", "Amount"), numberRow("ta.a.appear", "Appear")
-    ]}]
-  }];
-  const f = fixture(s), p = new Probe();
+  s.sections = [
+    {
+      id: "animators",
+      title: "Text Animators",
+      collapsed: false,
+      rows: [],
+      animators: [
+        {
+          id: "a",
+          name: "Stagger",
+          rows: [
+            {
+              id: "animator.a.easing",
+              label: "Ease",
+              control: {
+                kind: "choice",
+                binding: binding("ease"),
+                value: "customBezier",
+                options: [{ v: "customBezier", label: "Custom Bézier" }],
+              },
+            },
+            ...coordinates,
+            numberRow("ta.a.amount", "Amount"),
+            numberRow("ta.a.appear", "Appear"),
+          ],
+        },
+      ],
+    },
+  ];
+  const f = fixture(s),
+    p = new Probe();
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
@@ -856,14 +892,22 @@ test("Stagger edits the curve directly without displaying coordinate fields", as
     for (const coordinate of coordinates)
       expect(() => p.node(`value:${coordinate.id}:0`)).toThrow();
     const next = [0.55, -0.1, 0.68, 1];
-    await p.drive(id, "input", {value: next});
+    await p.drive(id, "input", { value: next });
     expect(p.node(id).props.value).toEqual(next);
     expect(f.model.intents).toEqual([]);
-    await p.drive(id, "change", {value: next});
-    expect(f.model.intents).toEqual([{type:"stagger-curve",row:"animator.a.easing",handle:"ease",curve:next}]);
+    await p.drive(id, "change", { value: next });
+    expect(f.model.intents).toEqual([
+      {
+        type: "stagger-curve",
+        row: "animator.a.easing",
+        handle: "ease",
+        curve: next,
+      },
+    ]);
     await p.drive("reset-curve:a", "click");
     expect(f.model.intents.at(-1)).toMatchObject({
-      type: "stagger-curve", curve: [0.33, 1, 0.68, 1],
+      type: "stagger-curve",
+      curve: [0.33, 1, 0.68, 1],
     });
     await p.drive(p.named("More options").id, "click");
     expect(p.node("value:ta.a.amount:0")).toBeDefined();
@@ -880,28 +924,50 @@ test("Stagger edits the curve directly without displaying coordinate fields", as
 test("Custom Spring previews Bounce and Speed and edits the existing tracks only on commit", async () => {
   const s = snapshot();
   const settings = [
-    ["springStiffness", 100], ["springDamping", 10], ["springMass", 1], ["duration", 0.6],
+    ["springStiffness", 100],
+    ["springDamping", 10],
+    ["springMass", 1],
+    ["duration", 0.6],
   ] as const;
   const rows = settings.map(([key, value]) => {
     const row = numberRow("ta.a." + key, key);
     if (row.control.kind === "number") row.control.axes[0].value = value;
     return row;
   });
-  s.sections = [{
-    id: "animators", title: "Text Animators", collapsed: false, rows: [],
-    animators: [{ id: "a", name: "Spring", rows: [
-      { id: "animator.a.easing", label: "Ease", control: {
-        kind: "choice", binding: binding("ease"), value: "customSpring",
-        options: [{ v: "customSpring", label: "Custom Spring" }],
-      } },
-      ...rows,
-    ] }],
-  }];
-  const f = fixture(s), p = new Probe();
+  s.sections = [
+    {
+      id: "animators",
+      title: "Text Animators",
+      collapsed: false,
+      rows: [],
+      animators: [
+        {
+          id: "a",
+          name: "Spring",
+          rows: [
+            {
+              id: "animator.a.easing",
+              label: "Ease",
+              control: {
+                kind: "choice",
+                binding: binding("ease"),
+                value: "customSpring",
+                options: [{ v: "customSpring", label: "Custom Spring" }],
+              },
+            },
+            ...rows,
+          ],
+        },
+      ],
+    },
+  ];
+  const f = fixture(s),
+    p = new Probe();
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
-    const graph = () => p.node("spring-graph:ta.a.springDamping").props.metadata;
+    const graph = () =>
+      p.node("spring-graph:ta.a.springDamping").props.metadata;
     const bounce = "spring-bounce:ta.a.springDamping";
     const speed = "spring-speed:ta.a.duration";
     expect(graph()).toEqual({ springGraph: [100, 10, 1, 0.6] });
@@ -922,7 +988,8 @@ test("Custom Spring previews Bounce and Speed and edits the existing tracks only
       { type: "set-value", row: "ta.a.springDamping", value: 20 },
     ]);
     const plot = "spring-graph:ta.a.springDamping";
-    const press = () => p.drive(plot, "pointerdown", { button: 0, x: 150, y: 60 });
+    const press = () =>
+      p.drive(plot, "pointerdown", { button: 0, x: 150, y: 60 });
     await press();
     await p.drive(plot, "pointermove", { x: 145, y: 40 });
     expect(Number(p.node(bounce).props.value)).toBeCloseTo(70.25);
@@ -939,11 +1006,18 @@ test("Custom Spring previews Bounce and Speed and edits the existing tracks only
     expect(p.node(speed).props.value).toBe(2);
     await p.drive(plot, "pointerup", { x: 60, y: 55 });
     expect(f.model.intents).toHaveLength(4);
-    expect(f.model.intents.at(-1)).toMatchObject({ row: "ta.a.duration", value: 0.3 });
+    expect(f.model.intents.at(-1)).toMatchObject({
+      row: "ta.a.duration",
+      value: 0.3,
+    });
     await p.drive("spring-key:ta.a.springDamping", "click");
-    expect(f.model.intents.at(-1)).toMatchObject({ type: "key", row: "ta.a.springDamping" });
+    expect(f.model.intents.at(-1)).toMatchObject({
+      type: "key",
+      row: "ta.a.springDamping",
+    });
     await p.drive(p.named("More options").id, "click");
-    for (const row of rows) expect(p.node(`value:${row.id}:0`).props.binding).toBe(row.id);
+    for (const row of rows)
+      expect(p.node(`value:${row.id}:0`).props.binding).toBe(row.id);
     expect(f.errors).toEqual([]);
   } finally {
     await p.dispose();
@@ -954,6 +1028,7 @@ test("Custom Spring previews Bounce and Speed and edits the existing tracks only
 test("a mask is headed as an effect is: its switch, its name, its removal", async () => {
   const { lines } = await show((value, row) => {
     row.hidden = true;
+    value.sections[0].id = "masks";
     value.sections[0].masks = [
       {
         id: "m1",
@@ -972,13 +1047,44 @@ test("a mask is headed as an effect is: its switch, its name, its removal", asyn
     ];
   });
   expect(lines.slice(-8)).toEqual([
-    'CheckBox "Enabled" on',
-    '"Mask 1"',
+    'Group "Mask 1"',
     'Button "Keyframe, Enabled" = "not animated"',
+    'Button "Hide Mask 1" = "on"',
     'Button "Remove Mask 1" (Remove Mask)',
     'NumberInput "Width" = "100 percent"',
     'Button "Keyframe, Width" = "not animated"',
     'NumberInput "Height" = "100 percent"',
     'Button "Keyframe, Height" = "not animated"',
   ]);
+});
+
+test("the Corners switch turns each corner's radius on", async () => {
+  const s = snapshot();
+  s.sections.push({
+    ...s.sections[0],
+    id: "content",
+    title: "Shape",
+    rows: [
+      {
+        ...numberRow("content.independentCorners", "Independent Corners"),
+        control: { kind: "toggle", value: false, binding: binding("corners") },
+      },
+    ],
+  });
+  const f = fixture(s),
+    p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    expect(p.result.diagnostics).toEqual([]);
+    await p.drive(p.named("Each Corner").id, "click");
+    expect(f.model.intents).toContainEqual({
+      type: "set-value",
+      row: "content.independentCorners",
+      value: true,
+    });
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
 });

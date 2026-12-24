@@ -259,13 +259,15 @@ impl TextField {
     pub fn set_bare(&mut self, bare: bool) {
         self.bare = bare;
     }
-    /// An inline name keeps the surrounding text's line box while editing.
+    /// Part of a well that holds more than the field: the well draws the
+    /// fill and the edges, `kit::editing_edge` included.
     pub fn set_segment(&mut self, segment: bool) {
         self.segment = segment;
     }
     pub fn set_prefix(&mut self, prefix: Option<FieldPrefix>) {
         self.prefix = prefix;
     }
+    /// An inline name keeps the surrounding text's line box while editing.
     pub fn set_inline_name(&mut self, inline: bool) {
         self.inline_name = inline;
     }
@@ -709,13 +711,6 @@ impl Render for TextField {
         // neutral ring marks it (never the accent).
         // The ring is inside the well's edge: panels are translucent, and
         // an outer shadow would show through under the whole well.
-        let ring = BoxShadow {
-            color: crate::kit::ink(t.colors.focus, 1.).into(),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(t.metrics.border),
-            inset: true,
-        };
         div()
             .id("native-text")
             .filter(crate::native_control::reveal_paint(build).0)
@@ -746,6 +741,9 @@ impl Render for TextField {
             .pl(px(if bare { 0. } else { self.tokens.metrics.gap + shift }))
             .pr(px(if bare {
                 0.
+            } else if segment {
+                // The well has the field's marks after it.
+                self.tokens.space.hair
             } else if self.unit.is_some() {
                 self.tokens.space.xs
             } else {
@@ -766,7 +764,9 @@ impl Render for TextField {
                     let over = crate::kit::ink(t.colors.text, t.translucency.selected);
                     d.hover_style(move |s| s.bg(over))
                 })
-                .when(editing, |d| d.shadow(vec![ring]))
+                .when(editing && !segment, |d| {
+                    d.shadow(crate::kit::editing_edge(t))
+                })
             })
             .text_color(rgb(self.ink.unwrap_or(self.tokens.colors.text)))
             .text_size(px(self.tokens.typography.body))

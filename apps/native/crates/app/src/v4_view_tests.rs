@@ -3652,13 +3652,9 @@ fn overlap_inspector_point_children_fit_between_adjacent_rows(cx: &mut TestAppCo
         );
     }
     assert!(x.bottom() <= y.top(), "{x:?} overlaps {y:?}");
-    // Both wells are as wide; X's also holds the point's keyframe mark.
+    // Both wells are as wide.
     assert_eq!(x.left(), y.left(), "coordinate wells: {x:?}, {y:?}");
-    assert_eq!(
-        x.size.width + px(tokens().metrics.symbol_action),
-        y.size.width,
-        "coordinate wells: {x:?}, {y:?}"
-    );
+    assert_eq!(x.size.width, y.size.width, "coordinate wells: {x:?}, {y:?}");
     assert!(start.bottom() <= end.top(), "{start:?} overlaps {end:?}");
 }
 

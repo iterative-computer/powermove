@@ -137,7 +137,12 @@ test("rebind disposes original identity before registration, collapse and retire
       channels: ["replacement-channel"],
     },
   ]);
+  // Opacity stands in Blending, which folds by itself.
   f.model.value.sections[0].collapsed = true;
+  f.publish();
+  await f.session.settled();
+  expect(f.session.ready("opacity")).toBe(true);
+  f.model.value.sections[0].id = "camera";
   f.publish();
   await f.session.settled();
   expect(f.session.ready("opacity")).toBe(false);

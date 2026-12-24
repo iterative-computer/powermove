@@ -69,6 +69,7 @@ interface Field<T> {
 }
 export interface NumberAxis extends Field<number> {
   axis?: string;
+  animation?: Row["animation"];
   unit?: string;
   step: number;
   precision?: number;
@@ -280,6 +281,7 @@ export type Intent =
   | { type: "row-action"; row: string; action: RowAction }
   | { type: "align"; alignment: Alignment }
   | { type: "distribute"; axis: "horizontal" | "vertical" }
+  | { type: "flip"; axis: "horizontal" | "vertical" }
   | { type: "collapse"; section: string; collapsed: boolean }
   | { type: "section-action"; section: string; action: SectionAction }
   | { type: "drop-effect"; effect: Json; target: string }
@@ -347,6 +349,13 @@ export interface NativeServices {
 }
 export interface ReadoutClock {
   schedule(callback: () => void): () => void;
+}
+/** The model's sections whose rows the panel spreads over several of its own
+ * (`compose`), each with its own fold. */
+const spread = new Set(["transform", "content", "layer", "composition"]);
+/** Folded with nothing of it on the panel: its rows need no bindings. */
+export function away(section: Section): boolean {
+  return !!section.collapsed && !spread.has(section.id);
 }
 /** A section's own rows and its masks' rows. */
 export function sectionRows(section: Section): Row[] {

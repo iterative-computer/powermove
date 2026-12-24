@@ -73,6 +73,16 @@ pub fn well_edge(t: &Tokens) -> Vec<BoxShadow> {
         vec![edge]
     }
 }
+/// The edge of the well that is being typed in.
+pub fn editing_edge(t: &Tokens) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: ink(t.colors.focus, 1.).into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(t.metrics.border),
+        inset: true,
+    }]
+}
 /// A selection box: the opposite of the app's ground (white on dark, black on
 /// light), with a hairline of that ground around it so it reads on anything.
 pub fn selection_box(window: &mut Window, area: Bounds<Pixels>, t: &Tokens) {

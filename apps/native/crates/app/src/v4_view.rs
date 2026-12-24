@@ -531,6 +531,9 @@ pub struct SurfaceView {
     /// the frame (scrolled out of the rendered rows, deleted, another
     /// generation) is hovered by nothing.
     hovered_groups: BTreeSet<Id>,
+    /// The pointer crossed a group that waits (`hover_waits`) while the panel
+    /// scrolled: the groups are found again once the scroll rests.
+    groups_crossed: bool,
     /// The hover groups the last frame painted, with their hitboxes; filled
     /// while painting, taken by the next render.
     painted_groups: Rc<RefCell<HashMap<Id, gpui::HitboxId>>>,
@@ -834,6 +837,7 @@ impl SurfaceView {
         let mut this = Self {
             panel_build: None,
             hovered_groups: BTreeSet::new(),
+            groups_crossed: false,
             painted_groups: Rc::default(),
             build_painted: Cell::new(u64::MAX),
             runtime,
@@ -5278,6 +5282,7 @@ impl SurfaceView {
     fn hover_probe(&self, id: Id, cx: &mut Context<Self>) -> AnyElement {
         let (painted, view) = (self.painted_groups.clone(), cx.entity().downgrade());
         let rendered = self.hovered_groups.contains(&id);
+        let waits = self.hover_waits(id);
         canvas(
             |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
             move |_, hitbox, window, cx| {
@@ -5285,7 +5290,7 @@ impl SurfaceView {
                 if hitbox.is_hovered(window) != rendered {
                     let view = view.clone();
                     cx.defer(move |cx| {
-                        let _ = view.update(cx, |_, cx| cx.notify());
+                        let _ = view.update(cx, |v, cx| v.cross_group(waits, cx));
                     });
                 }
             },
@@ -5293,6 +5298,19 @@ impl SurfaceView {
         .absolute()
         .inset_0()
         .into_any_element()
+    }
+    /// The pointer crossed a hover group: the next draw finds the groups
+    /// under it. Properties' wells, many to a scroll step, wait for it to
+    /// rest: its steps replay the page as it was drawn.
+    fn cross_group(&mut self, waits: bool, cx: &mut Context<Self>) {
+        if waits && self.scrolling() {
+            self.groups_crossed = true;
+        } else {
+            cx.notify();
+        }
+    }
+    fn hover_waits(&self, id: Id) -> bool {
+        self.prepared.node(id).is_some_and(|n| n.hover_waits)
     }
     /// The hover group the pointer is over, by its semantic id (tests).
     #[cfg(test)]
@@ -5443,9 +5461,10 @@ impl SurfaceView {
                     })
                     .overflow_hidden()
             } else if node.segment && node.component == Some(Component::Checkbox) {
-                // A check on a cell's line: its marks stand at the far end.
+                // A check on a cell's line, before its name.
                 div()
-                    .flex_1()
+                    .flex_none()
+                    .w(px(width - 2. * overhang))
                     .h(px(t.metrics.field))
                     .flex()
                     .items_center()
@@ -5539,6 +5558,17 @@ impl SurfaceView {
         {
             let ink = pm_design::color::mix(ink_of(color), self.table.tokens.colors.text, lit);
             element = element.text_color(rgb(ink));
+        }
+        // The whole well shows that it is being typed in, not only the part
+        // its field stands in.
+        if node.cell
+            && node.children.iter().any(|child| {
+                self.fields
+                    .get(child)
+                    .is_some_and(|field| field.read(cx).is_editing())
+            })
+        {
+            element = element.shadow(pm_shell::kit::editing_edge(&self.table.tokens));
         }
         if node.hover_group
             && self.hovered_groups.contains(&id)
@@ -7211,7 +7241,7 @@ impl SurfaceView {
                     }),
                 );
         }
-        let group = node.hover_group;
+        let (group, waits) = (node.hover_group, node.hover_waits);
         // A section heading draws no wash; its chevron shows instead.
         let still = node.still;
         let part = node.pill == Some(pm_shell::pill::Role::Part);
@@ -7220,8 +7250,7 @@ impl SurfaceView {
                 // The pointer crossed a group: draw again, which finds the
                 // groups under it (`hovered_groups`).
                 if group {
-                    let _ = hovered;
-                    cx.notify();
+                    v.cross_group(waits, cx);
                 }
                 if still {
                     v.heading.cross(id, *hovered);
@@ -8189,9 +8218,16 @@ impl Render for SurfaceView {
         // Split pills set their parts' ink again as they are built.
         self.pill_ink.borrow_mut().clear();
         let painted = std::mem::take(&mut *self.painted_groups.borrow_mut());
+        let (scrolling, before) = (self.scrolling(), std::mem::take(&mut self.hovered_groups));
         self.hovered_groups = painted
             .into_iter()
-            .filter(|(_, hitbox)| hitbox.is_hovered(window))
+            .filter(|(id, hitbox)| {
+                if scrolling && self.hover_waits(*id) {
+                    before.contains(id)
+                } else {
+                    hitbox.is_hovered(window)
+                }
+            })
             .map(|(id, _)| id)
             .collect();
         if self.focus_requested.is_some() && pm_shell::typing::expecting() {

@@ -322,8 +322,6 @@ const ROLES: &[(&str, &str)] = &[
         "Most an inspector row's label takes before its value",
     ),
     ("metrics.inspector_row", "Inspector row height"),
-    ("metrics.value_well", "Least marked value well"),
-    ("metrics.value_pair", "Least joined pair of axes"),
     ("metrics.keyframe", "Keyframe diamond size"),
     (
         "metrics.border",
@@ -337,6 +335,10 @@ const ROLES: &[(&str, &str)] = &[
     ("metrics.panel_least", "Least height of a docked panel"),
     ("metrics.column_least", "Narrowest side column"),
     ("metrics.column_most", "Widest side column"),
+    (
+        "metrics.panel_column",
+        "Least width of one of a panel's three columns",
+    ),
     ("metrics.band_least", "Least height of the timeline's dock"),
     (
         "metrics.band_room",

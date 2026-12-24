@@ -59,6 +59,9 @@ bars, knockouts by mask, no thinner strokes or outlines.
   `tracking.svg`: what a Properties value is, in its well's leading square instead of a
   label. Drawn a size down inside the grid so they sit beside an axis letter as an equal;
   the four corners are one glyph turned.
+- `flip.svg`, `stroke-width.svg`, `corners-all.svg`, `corners-each.svg`, `fade.svg`, `speed.svg`,
+  `feather.svg`: Properties' other values and small actions in the same grammar; flip vertical and
+  fade out are the same drawings turned and mirrored.
 - `stop.svg`: the composer's Stop inside its circle, a 10 px square with 1.5 px corners.
 - `powermove.svg`: the Powermove harness's mark in the Agent model menu, the brand mark
   (`assets/brand`) filled in one ink, on its own 141 × 116 box.

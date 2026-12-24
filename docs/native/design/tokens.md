@@ -181,7 +181,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.keyboard_step` | Splitter arrow-key step | 10 | 10 | 10 | 10 |
 | `metrics.keyframe` | Keyframe diamond size | 9 | 9 | 9 | 9 |
 | `metrics.kind_badge` | Layer-kind badge square in the timeline and Project list | 18 | 18 | 18 | 18 |
-| `metrics.label_column` | Most an inspector row's label takes before its value | 126 | 126 | 126 | 126 |
+| `metrics.label_column` | Most an inspector row's label takes before its value | 120 | 120 | 120 | 120 |
 | `metrics.layer_column` | Timeline layer list column width | 320 | 320 | 320 | 320 |
 | `metrics.list_gap` | Space between adjacent hoverable or selectable list rows: highlights never touch | 2 | 2 | 2 | 2 |
 | `metrics.mark_bracket` | Width of In and Out brackets on rulers and scrubbers | 6 | 6 | 6 | 6 |
@@ -210,6 +210,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.nav_row` | A source-list row's pitch in Home and utility sidebars | 32 | 32 | 32 | 32 |
 | `metrics.palette_height` | Command palette maximum height | 360 | 360 | 360 | 360 |
 | `metrics.palette_width` | Command palette width | 520 | 520 | 520 | 520 |
+| `metrics.panel_column` | Least width of one of a panel's three columns | 78 | 78 | 78 | 78 |
 | `metrics.panel_drag_threshold` | Travel before a panel header or tab drags | 5 | 5 | 5 | 5 |
 | `metrics.panel_least` | Least height of a docked panel | 88 | 88 | 88 | 88 |
 | `metrics.panel_radius` | Panel corner radius | 12 | 12 | 12 | 12 |
@@ -276,8 +277,6 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.tree_indent` | Indent per outline level | 16 | 16 | 16 | 16 |
 | `metrics.value_column` | Least width of an inspector row's value column | 128 | 128 | 128 | 128 |
 | `metrics.value_column_most` | Most width of a capped inspector row's value column (Effect Controls) | 240 | 240 | 240 | 240 |
-| `metrics.value_pair` | Least joined pair of axes | 164 | 164 | 164 | 164 |
-| `metrics.value_well` | Least marked value well | 84 | 84 | 84 | 84 |
 | `metrics.viewer_3d_collapse` | Viewer width below which the 3D toolbar becomes one pull-down | 560 | 560 | 560 | 560 |
 | `metrics.viewer_3d_labels` | Minimum viewer width for labels in the 3D toolbar | 860 | 860 | 860 | 860 |
 | `metrics.viewer_ruler` | The viewer's ruler bands | 16 | 16 | 16 | 16 |

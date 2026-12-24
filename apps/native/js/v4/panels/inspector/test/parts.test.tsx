@@ -123,9 +123,12 @@ test("Parts tree renders grouped controls, selects and edits through the inspect
     await f.session.settled();
     await p.flush();
     const axes = (name: string, unit = "") => [
-      `Group "${name}"`,
-      ...["X", "Y", "Z"].map((a) => `NumberInput "${name} ${a}" = "0${unit}"`),
-      `Button "Keyframe, ${name}" = "not animated"`,
+      `"${name}"`,
+      ...["X", "Y", "Z"].flatMap((a) => [
+        `Group "${name}" (${name} ${a})`,
+        `NumberInput "${name} ${a}" = "0${unit}"`,
+        `Button "Keyframe, ${name}" = "not animated"`,
+      ]),
     ];
     expect(partsOf().slice(8)).toEqual([
       '"Wrapper"',

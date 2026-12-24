@@ -304,6 +304,9 @@ pub struct Metrics {
     /// A side column's narrowest and widest (the original app's 200–760 pt).
     pub column_least: f32,
     pub column_most: f32,
+    /// The least a panel's column of three narrows to before its line
+    /// breaks: a four-figure value between its mark and its keyframe.
+    pub panel_column: f32,
     /// The timeline's dock is at least this tall and leaves this much above it.
     pub band_least: f32,
     pub band_room: f32,
@@ -374,7 +377,7 @@ pub struct Metrics {
     /// strip wraps a well onto a second line instead of overlapping it.
     pub align_well: f32,
     /// The most a row's value column takes when its panel asks for a cap
-    /// (Effect Controls): on a wide panel the label and its control stay
+    /// (`valueMostToken`): on a wide panel the label and its control stay
     /// together instead of the control stretching to the far edge.
     pub value_column_most: f32,
     /// The most a row's label takes before its value; it gives way first
@@ -382,11 +385,6 @@ pub struct Metrics {
     pub label_column: f32,
     /// An inspector row: a `field` and the room that parts it from the next.
     pub inspector_row: f32,
-    /// The least a marked value keeps in a line of wells ("100%" with its
-    /// mark and its keyframe), and a pair of axes in one: a narrower panel
-    /// gives each a line of its own.
-    pub value_well: f32,
-    pub value_pair: f32,
     /// Keyframe-toggle diamond and its column.
     pub keyframe: f32,
     /// Timeline geometry.
@@ -1102,6 +1100,7 @@ impl Tokens {
                 panel_least: 88.,
                 column_least: 200.,
                 column_most: 760.,
+                panel_column: 78.,
                 band_least: 120.,
                 band_room: 160.,
                 edge_strip: 96.,
@@ -1140,12 +1139,10 @@ impl Tokens {
                 segment_radius: radius.nested(radius.md, space.hair),
                 field: 24.,
                 inspector_row: 32.,
-                value_well: 84.,
-                value_pair: 164.,
                 value_column: 128.,
                 align_well: 72.,
                 value_column_most: 240.,
-                label_column: 126.,
+                label_column: 120.,
                 keyframe: 9.,
                 // v1's row height: the strip is 26 pt, tall enough for its
                 // material to read, with no density lost against v1.

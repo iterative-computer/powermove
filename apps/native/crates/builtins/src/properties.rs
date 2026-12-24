@@ -4406,6 +4406,41 @@ impl Properties {
                 },
             )));
         }
+        if intent["type"] == "flip" {
+            // The picture mirrored about its anchor: only that axis's scale
+            // changes, whether or not the two are locked together.
+            let (path, label) = match intent["axis"].as_str() {
+                Some("horizontal") => ("scale.x", "Flip Horizontal"),
+                Some("vertical") => ("scale.y", "Flip Vertical"),
+                _ => return Err("Unknown flip".into()),
+            };
+            let mut commands: Vec<pm_kernel::Command> = vec![];
+            for layer in model.selected_layers().to_vec() {
+                if !model.editable(&layer) {
+                    continue;
+                }
+                let binding = Binding::Property(PropertyId::new(&layer, path));
+                let Ok(state) = model.binding_state(&binding, time) else {
+                    continue;
+                };
+                let Some(scale) = state.value.as_f64() else {
+                    continue;
+                };
+                let set = pm_kernel::commands::properties::SetProperty::new(&layer, path, pm_model::Value::Number(-scale), time);
+                commands.push(pm_kernel::PropertyCommand::Set(set).into());
+            }
+            if commands.is_empty() {
+                return Err("Locked layers can’t be edited.".into());
+            }
+            return Ok(Some(Request::new(
+                caller,
+                pm_kernel::Call::Transact {
+                    label: Some(label.into()),
+                    expected_revision: Some(model.revision()),
+                    body: pm_kernel::WriteBody::Commands(commands),
+                },
+            )));
+        }
         if intent["type"] == "distribute" {
             use pm_kernel::commands::transform::{Spread, TransformCommand};
             let spread = match intent["axis"].as_str() {

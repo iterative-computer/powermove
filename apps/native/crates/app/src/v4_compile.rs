@@ -400,6 +400,10 @@ pub struct NodeView {
     /// `metadata.hoverGroup`: the host keeps whether the pointer is over
     /// this node (a row), and draws its hover itself: no publication.
     pub hover_group: bool,
+    /// `metadata.hoverGroup: "rest"`: while the panel scrolls, the group
+    /// under the pointer waits for it to rest, where a list's rows light as
+    /// they pass.
+    pub hover_waits: bool,
     /// `metadata.hoverStyle`: the group's look while hovered (its
     /// `background`), compiled as `style` is.
     pub hover_background: Option<gpui::Fill>,
@@ -995,6 +999,16 @@ fn compile(
             }
             // The drawn check stands on its row's middle line.
             Some(Component::Checkbox) => sheet.flex_row().items_center(),
+            // A ruled section's chevron follows its title: the far end of
+            // the heading is the section's actions.
+            Some(Component::DisclosureButton) if kit_flag(node, "still") => sheet
+                .flex_row_reverse()
+                .justify_start()
+                .items_center()
+                .w_full()
+                .gap(px(t.space.xs))
+                .pl(px(t.metrics.inset))
+                .min_h(px(recipe.hit)),
             // A section heading starts on the row-label inset; its chevron is
             // trailing and shows on hover or while collapsed (language §9).
             Some(Component::DisclosureButton) => sheet
@@ -1059,7 +1073,7 @@ fn compile(
             // A ruled one is parted by a hairline across the panel instead.
             Some(Component::DisclosureGroup) if kit_flag(node, "ruled") => sheet
                 .w_full()
-                .pb(px(t.space.xs))
+                .pb(px(if kit_flag(node, "inert") { 0. } else { t.space.xs }))
                 .border_t(px(t.metrics.border))
                 .border_color(rgb(t.colors.hairline)),
             Some(Component::DisclosureGroup) => sheet.w_full().mt(px(t.metrics.gap)),
@@ -1233,8 +1247,8 @@ fn compile(
         }
     }
     // Only as wide as its box: what follows stands a gap from it.
-    if component == Some(Component::Checkbox) && !in_cell {
-        compiled.sheet = compiled.sheet.min_w(px(t.metrics.symbol_panel));
+    if component == Some(Component::Checkbox) {
+        compiled.sheet = compiled.sheet.flex_none().min_w(px(t.metrics.symbol_panel));
     }
     // The hex beside it draws no well of its own, with or without an editor
     // (a locked layer's hex is the dimmed value with no editor).
@@ -1243,7 +1257,10 @@ fn compile(
         compiled.sheet.box_shadow = None;
     }
     let plain_cell = node.props.get("metadata").and_then(|m| m.get("plain")) == Some(&Value::Bool(true));
-    if in_cell && (component == Some(Component::Checkbox) || node.r#type == "text") {
+    if in_cell && component == Some(Component::Checkbox) {
+        compiled.sheet = compiled.sheet.h(px(t.metrics.field)).min_h(px(t.metrics.field));
+    }
+    if in_cell && node.r#type == "text" {
         compiled.sheet = compiled
             .sheet
             .flex_1()
@@ -1271,6 +1288,13 @@ fn compile(
         .parent
         .and_then(|p| surface.node(p))
         .is_some_and(|p| Component::of(p) == Some(Component::InspectorRow));
+    // A row on its panel's grid of three equal columns: its name stands in
+    // the first and its value takes the other two.
+    let in_columns = in_row
+        && node
+            .parent
+            .and_then(|p| surface.node(p))
+            .is_some_and(|p| kit_flag(p, "columns"));
     let has_slot = |row: &Node, name: &str| {
         row.children.iter().any(|c| {
             surface
@@ -1296,6 +1320,32 @@ fn compile(
                 .justify_center()
                 .w(px(t.metrics.hit))
                 .mr(px(t.space.hair));
+        }
+        Some("label") if in_columns => compiled.sheet = compiled.sheet.min_w(px(0.)),
+        Some("value") if in_columns => {
+            compiled.sheet = compiled
+                .sheet
+                .col_span(2)
+                .flex()
+                .flex_row()
+                .items_center()
+                .min_w(px(0.))
+                .gap(px(t.space.md));
+        }
+        // One or more of a panel's three columns (`Columns`): shares its
+        // line by what it spans, and moves to the next below that width.
+        Some("column") => {
+            let span = node
+                .props
+                .get("metadata")
+                .and_then(|m| m.get("span"))
+                .and_then(Value::as_f64)
+                .map_or(1., |span| span.clamp(1., 3.)) as f32;
+            let style = &mut compiled.sheet;
+            style.flex_grow = Some(span);
+            style.flex_shrink = Some(1.);
+            style.flex_basis =
+                Some(px(span * t.metrics.panel_column + (span - 1.) * t.space.md).into());
         }
         // A row's label keeps its column and gives way first in a narrow
         // panel; the value takes the rest, never less than `value_column`.
@@ -1358,16 +1408,6 @@ fn compile(
                 compiled.sheet = walled(compiled.sheet, t);
             }
         }
-        // Between a cell's axes: a line that stops short of its edges.
-        Some("divide") => {
-            compiled.sheet = compiled
-                .sheet
-                .flex_none()
-                .w(px(t.metrics.border))
-                .h(px(t.metrics.field - 2. * t.space.xs))
-                .mt(px(t.space.xs))
-                .bg(rgb(t.colors.hairline));
-        }
         Some("trailing") => {
             compiled.sheet = compiled
                 .sheet
@@ -1392,12 +1432,18 @@ fn compile(
             compiled.sheet = compiled.sheet.flex_row().items_center().w_full();
         }
         Some("accessory") => {
+            // A ruled section's actions end where its wells end.
+            let ruled = node
+                .parent
+                .and_then(|p| surface.node(p)?.parent)
+                .and_then(|p| surface.node(p))
+                .is_some_and(|group| kit_flag(group, "ruled"));
             compiled.sheet = compiled
                 .sheet
                 .flex_none()
                 .flex_row()
                 .items_center()
-                .pr(px(t.metrics.gap));
+                .pr(px(if ruled { t.metrics.inset } else { t.metrics.gap }));
         }
         _ => {}
     }
@@ -1540,6 +1586,7 @@ fn compile(
         })
         .flatten();
     let meta = node.props.get("metadata");
+    let hover_waits = meta.and_then(|m| m.get("hoverGroup")).and_then(Value::as_str) == Some("rest");
     let drag_item = meta
         .and_then(|m| m.get("item"))
         .and_then(Value::as_str)
@@ -1595,7 +1642,8 @@ fn compile(
         prefix,
         code: meta.and_then(|m| m.get("code")) == Some(&Value::Bool(true)),
         sheet_body: slot == Some("body"),
-        hover_group: meta.and_then(|m| m.get("hoverGroup")) == Some(&Value::Bool(true)),
+        hover_group: meta.and_then(|m| m.get("hoverGroup")) == Some(&Value::Bool(true)) || hover_waits,
+        hover_waits,
         hover_background: meta
             .and_then(|m| m.get("hoverStyle"))
             .and_then(Value::as_object)
@@ -1809,6 +1857,8 @@ fn compile(
             .then(|| node.props.get("unit").and_then(Value::as_str))
             .flatten()
             .filter(|u| !u.is_empty())
+            // Spoken only: the value's mark says what it is (`quietUnit`).
+            .filter(|_| node.props.get("metadata").and_then(|m| m.get("quietUnit")) != Some(&Value::Bool(true)))
             // Split wells (Position X | Y) keep their values whole: the pair's
             // units give way when any value and unit would not fit (the row names it).
             .filter(|u| {
