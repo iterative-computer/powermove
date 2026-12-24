@@ -1,17 +1,12 @@
 import { z } from 'zod';
 import { Category, ClientApi, Handle, IsoDate, Sha1, Slug, Uuid, Version, Visibility } from './common';
+import { Empty, NoContent, Ok, Req } from './req';
 import { CompareDto, ExtensionDetailDto, InstallDto, ListingDto, MeDto, PublisherDto, ReleaseDto, SessionDto, TreeDto } from './dto';
 
-const Empty = z.object({});
-const Ok = z.object({ ok: z.literal(true) });
-const NoContent = z.void();
 const Coordinate = z.object({ handle: Handle, slug: Slug });
 const ReleaseCoordinate = Coordinate.extend({ version: Version });
 const ReleaseId = z.object({ releaseId: Uuid });
 const Api = z.object({ api: ClientApi });
-function Req<P extends z.ZodType = typeof Empty, Q extends z.ZodType = typeof Empty, B extends z.ZodType = typeof Empty>(params?: P, query?: Q, body?: B) {
-  return z.object({ params: (params ?? Empty) as P, query: (query ?? Empty) as Q, body: (body ?? Empty) as B });
-}
 const repoList = z.object({ items: z.array(ListingDto) });
 const releaseWithCoordinate = ReleaseDto.extend({ handle: Handle, slug: Slug });
 const listingInput = z.object({ name: z.string().min(1).max(80), tagline: z.string().max(160), about: z.string().max(4000).optional(), category: Category, licence: z.string().max(40).optional() });
@@ -92,8 +87,15 @@ const AdminAccount = AdminUser.extend({
   activeSessions: z.number().int().nonnegative(), lastSessionAt: IsoDate.nullable(),
 });
 const AdminGrant = z.object({ user: AdminUser, grantedAt: IsoDate, grantedBy: AdminUser.nullable() });
-const LogTarget = z.object({ kind: z.enum(['repo', 'publisher', 'user']), id: z.string(), label: z.string().nullable() });
+const LogTarget = z.object({ kind: z.enum(['repo', 'publisher', 'user', 'workspace', 'project']), id: z.string(), label: z.string().nullable() });
 const LogEntry = z.object({ id: Uuid, action: z.string(), reason: z.string(), createdAt: IsoDate, actor: z.object({ id: z.string(), label: z.string().nullable() }), target: LogTarget.nullable() });
+const WorkspaceReport = z.object({
+  id: Uuid, reason: z.string(), createdAt: IsoDate, reporter: AdminUser.nullable(),
+  workspace: z.object({ id: Uuid, name: z.string(), suspended: z.boolean(), owners: z.array(AdminUser) }),
+  project: z.object({ id: Uuid, name: z.string(), suspended: z.boolean() }).nullable(),
+});
+export type WorkspaceReport = z.infer<typeof WorkspaceReport>;
+const Suspension = z.object({ suspended: z.boolean(), reason: z.string().max(1000) });
 const PublisherId = z.object({ publisherId: Uuid });
 const search = z.object({ q: z.string().max(200).optional() });
 export type AdminAccount = z.infer<typeof AdminAccount>;
@@ -130,6 +132,11 @@ export const Admin = {
   Extensions: { Req: Req(Empty, search), Res: z.object({ items: z.array(AdminExtension) }) },
   Extension: { Req: Req(z.object({ repoId: Uuid })), Res: AdminExtension },
   Moderate: { Req: Req(z.object({ repoId: Uuid }), Empty, z.object({ action: z.enum(['hide', 'unhide', 'remove']), reason: z.string().max(1000) })), Res: ListingDto },
+  /** What people reported in workspaces and projects, newest first. */
+  WorkspaceReports: { Req: Req(), Res: z.object({ items: z.array(WorkspaceReport) }) },
+  /** Suspended: nobody opens it, pushes to it or joins it, and nothing is deleted, until it is lifted. */
+  SuspendWorkspace: { Req: Req(z.object({ workspaceId: Uuid }), Empty, Suspension), Res: NoContent },
+  SuspendProject: { Req: Req(z.object({ projectId: Uuid }), Empty, Suspension), Res: NoContent },
   Admins: { Req: Req(), Res: z.object({ items: z.array(AdminGrant) }) },
   /** Grants admin to an existing account by email. Idempotent. */
   Grant: { Req: Req(Empty, Empty, z.object({ email: z.email() })), Res: AdminGrant },

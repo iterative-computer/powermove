@@ -1,0 +1,90 @@
+/* People as others see them, and what they are told: notices, a workspace's activity log, mail, and the soft limits. */
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import type { Context } from 'hono';
+import type { Detail, Person } from '@powermove/registry/wire';
+import { consume, limitOf, type Scope } from './abuse';
+import type { Db } from './db/client';
+import { user } from './db/auth-schema';
+import { notices, projectGuests, projects, publishers, workspaceActivity, workspaceMembers, workspaces } from './db/schema';
+import { deliver, type Mail } from './email';
+import type { Env } from './env';
+import { V2Error } from './v2-error';
+
+/** Deleted workspaces and projects can be restored this long, then their data goes. */
+export const HELD_DAYS = 30;
+export const goneAt = (deletedAt: Date | null) => deletedAt && new Date(deletedAt.getTime() + HELD_DAYS * 86400000).toISOString();
+/** The SQL for "still held": deleted, and not for too long. */
+export const stillHeld = (deletedAt: typeof projects.deletedAt | typeof workspaces.deletedAt) => sql`${deletedAt} > now() - make_interval(days => ${HELD_DAYS})`;
+
+/** Soft limits: generous for real teams, there to stop abuse. */
+export const LIMITS = { teams: 10, members: 50, guests: 25, openInvites: 50, projects: 1000 } as const;
+export function within(limit: keyof typeof LIMITS, count: number): void {
+  if (count >= LIMITS[limit]) throw new V2Error(409, 'limit_reached', undefined, limit);
+}
+
+/** A person's row for a DTO; needs `publishers` left joined on the user. */
+export const personColumns = { id: user.id, name: user.name, email: user.email, emailVerified: user.emailVerified, handle: publishers.handle, handleGone: publishers.tombstonedAt };
+type PersonRow = { id: string; name: string; email: string; emailVerified: boolean; handle: string | null; handleGone: Date | null };
+export const toPerson = (row: PersonRow, showEmail: boolean): Person =>
+  ({ id: row.id, name: row.name, handle: row.handleGone ? null : row.handle, email: showEmail && row.emailVerified ? row.email : null });
+export async function peopleById(db: Db, ids: Iterable<string | null>, showEmail: boolean): Promise<Map<string, Person>> {
+  const wanted = [...new Set([...ids].filter((id) => id !== null))];
+  if (!wanted.length) return new Map();
+  const rows = await db.select(personColumns).from(user).leftJoin(publishers, eq(publishers.userId, user.id)).where(inArray(user.id, wanted));
+  return new Map(rows.map((row) => [row.id, toPerson(row, showEmail)]));
+}
+/** Someone as a notice names them. */
+export async function named(db: Db, userId: string): Promise<{ id: string; name: string }> {
+  const [row] = await db.select({ name: user.name, email: user.email }).from(user).where(eq(user.id, userId)).limit(1);
+  return { id: userId, name: row?.name.trim() || row?.email.split('@')[0] || '' };
+}
+
+export async function ownersOf(db: Db, workspaceIds: string[], showEmail = false): Promise<Map<string, Person[]>> {
+  const owners = new Map<string, Person[]>(workspaceIds.map((id) => [id, []]));
+  if (!workspaceIds.length) return owners;
+  const rows = await db.select({ workspaceId: workspaceMembers.workspaceId, person: personColumns }).from(workspaceMembers)
+    .innerJoin(user, eq(user.id, workspaceMembers.userId)).leftJoin(publishers, eq(publishers.userId, user.id))
+    .where(and(inArray(workspaceMembers.workspaceId, workspaceIds), eq(workspaceMembers.role, 'owner'))).orderBy(asc(workspaceMembers.createdAt), asc(user.id));
+  for (const row of rows) owners.get(row.workspaceId)!.push(toPerson(row.person, showEmail));
+  return owners;
+}
+export const membersOf = async (db: Db, workspaceId: string) =>
+  (await db.select({ id: workspaceMembers.userId }).from(workspaceMembers).where(eq(workspaceMembers.workspaceId, workspaceId))).map((row) => row.id);
+export const guestsOf = async (db: Db, projectId: string) =>
+  (await db.select({ id: projectGuests.userId }).from(projectGuests).where(eq(projectGuests.projectId, projectId)).orderBy(asc(projectGuests.userId))).map((row) => row.id);
+/** The guests of every live project in a workspace. */
+export const guestsIn = async (db: Db, workspaceId: string) =>
+  (await db.selectDistinct({ id: projectGuests.userId }).from(projectGuests).innerJoin(projects, eq(projects.id, projectGuests.projectId))
+    .where(and(eq(projects.workspaceId, workspaceId), isNull(projects.deletedAt)))).map((row) => row.id);
+
+export type NoticeKind = 'guest_joined' | 'member_joined' | 'guest_left' | 'member_left' | 'removed_from_workspace' | 'removed_from_project' | 'role_changed'
+  | 'project_deleted' | 'project_restored' | 'workspace_deleted' | 'workspace_restored' | 'owner_closed_account' | 'suspended' | 'unsuspended'
+  | 'guest_change_accepted' | 'guest_change_undone' | 'extension_blocked' | 'mac_asking' | 'mac_approved' | 'mac_recovering' | 'mac_removed' | 'signed_in';
+export type ActivityAction = 'workspace_created' | 'workspace_renamed' | 'workspace_deleted' | 'workspace_restored' | 'member_invited' | 'member_joined' | 'member_left'
+  | 'member_removed' | 'role_changed' | 'invite_cancelled' | 'invite_declined' | 'project_created' | 'project_renamed' | 'project_deleted' | 'project_restored'
+  | 'guest_invited' | 'guest_joined' | 'guest_left' | 'guest_removed' | 'guest_change_accepted' | 'guest_change_undone' | 'guests_may_read'
+  | 'extension_blocked' | 'extension_unblocked' | 'extension_updated' | 'suspended' | 'unsuspended';
+
+/** Leaves a notice for each of `people` but the one whose doing it was. */
+export async function tell(tx: Db, people: Iterable<string>, kind: NoticeKind, detail: Detail, except?: string): Promise<void> {
+  const to = [...new Set(people)].filter((id) => id !== except);
+  if (to.length) await tx.insert(notices).values(to.map((userId) => ({ userId, kind, detail })));
+}
+/** Adds a line to the workspace's log, which its owners read. */
+export async function record(tx: Db, workspaceId: string, actorId: string | null, action: ActivityAction, detail: Detail): Promise<void> {
+  await tx.insert(workspaceActivity).values({ workspaceId, actorId, action, detail });
+}
+
+export async function limited(c: Context<Env>, scope: Scope, key: string): Promise<void> {
+  const result = await consume(c.var.data.db, scope, key);
+  if (!result.ok) throw new V2Error(429, 'rate_limited', result.retryAfterSeconds);
+}
+/** Sends a mail to one person from the day's one mail budget. Invites and news may take two fifths of it, so sign-in
+    codes always have the rest; mail about who can speak for an account (`security`) isn't held to that part. False
+    when it didn't go out: whatever it was about waits in the app too. */
+export async function mail(c: Context<Env>, to: string, message: Mail, security = false): Promise<boolean> {
+  const { db } = c.var.data, total = limitOf(c.env, 'email_send_global'), now = new Date();
+  if (!security && !(await consume(db, 'email_send_global', 'people', now, Math.floor(total * 2 / 5))).ok) return false;
+  if (!(await consume(db, 'email_send_global', '*', now, total)).ok) { console.error('email ceiling reached'); return false; }
+  return deliver(c.env, to, message);
+}

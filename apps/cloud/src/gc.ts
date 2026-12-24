@@ -1,9 +1,10 @@
 import { and, eq, sql } from 'drizzle-orm';
 import type { Data } from './db/client';
-import { abuseCounters, desktopAuth, objectLeases, objects } from './db/schema';
+import { abuseCounters, desktopAuth, notices, objectLeases, objects, personChallenges, personKeys, projects, workspaces } from './db/schema';
 import { hasReleaseReference } from './objects/references';
 import { dataFor } from './db/client';
 import { sweepHolds } from './billing/ledger';
+import { HELD_DAYS } from './people';
 import { productionProblems } from './production';
 
 const noLease = (sha: ReturnType<typeof sql>) => sql`not exists (
@@ -62,11 +63,24 @@ export async function sweepClaimed(data: Data, env: CloudflareBindings, shas: st
   for (const sha of shas) if (await markDeleting(data, sha)) await deleteMarked(data, env, sha);
 }
 
+/** Ends the hold on what was deleted: a project's row goes, and everything kept by it with it. A suspended one stays. */
+export async function dropDeleted(data: Data): Promise<void> {
+  const over = (deletedAt: typeof projects.deletedAt | typeof workspaces.deletedAt) => sql`${deletedAt} < now() - make_interval(days => ${HELD_DAYS})`;
+  await data.db.delete(projects).where(sql`${over(projects.deletedAt)} and ${projects.suspendedAt} is null`);
+  await data.db.delete(workspaces).where(sql`${over(workspaces.deletedAt)} and ${workspaces.suspendedAt} is null
+    and not exists (select 1 from projects p where p.workspace_id = ${workspaces.id} and p.suspended_at is not null)`);
+}
+
 export async function runGc(data: Data, env: CloudflareBindings): Promise<void> {
   await sweepHolds(data.db);
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
   await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - interval '2 days'`);
+  await data.db.delete(personChallenges).where(sql`${personChallenges.expiresAt} < now() - interval '1 hour'`);
+  // A Mac that asked and was never answered.
+  await data.db.delete(personKeys).where(sql`${personKeys.usableAt} is null and ${personKeys.createdAt} < now() - interval '7 days'`);
+  await data.db.delete(notices).where(sql`${notices.createdAt} < now() - interval '90 days'`);
+  await dropDeleted(data);
   // Resume rows left claimed by an interrupted cron before claiming new work.
   const prior = await data.db.select({sha:objects.sha}).from(objects).where(sql`${objects.gcState} in ('claimed','deleting')`).limit(500);
   const claimed = [...prior.map(row => row.sha), ...await claimGcCandidates(data, 500-prior.length)];
