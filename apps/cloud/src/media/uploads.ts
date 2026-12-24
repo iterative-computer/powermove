@@ -10,6 +10,7 @@ import { mediaBlobs, uploadParts, uploads } from '../db/schema';
 import { chunksOf, missingObjects, readLarge, storeObjects } from '../objects/ingest';
 import { admit } from '../storage';
 import { syncError, V2Error } from '../v2-error';
+import { refuseBytes } from '../sync/proxies';
 import { giveMedia, missingMedia } from './store';
 
 /** Where the parts go (`MEDIA`), and where a large git object ends up. */
@@ -41,6 +42,7 @@ async function uploadOf(db: Db, access: ProjectAccess, userId: string, id: strin
 
 export async function startUpload(data: Data, { MEDIA }: Buckets, access: ProjectAccess, userId: string, asked: { kind: 'media' | 'object'; sha: string; size: number }) {
   if (asked.kind === 'object' && asked.size > SYNC_LIMITS.largeObjectBytes + 1024 * 1024) throw new V2Error(413, 'too_large');
+  if (asked.kind === 'media') await refuseBytes(data.db, access.projectId, access.workspaceId, [asked.sha]);
   const missing = asked.kind === 'media' ? await missingMedia(data.db, access, [asked.sha]) : await missingObjects(data.db, access, [asked.sha]);
   if (!missing.length) return { state: 'stored' as const };
   const same = and(mine(access, userId), eq(uploads.kind, asked.kind), eq(uploads.sha, asked.sha));
