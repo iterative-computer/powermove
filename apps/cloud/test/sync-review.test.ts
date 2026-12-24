@@ -193,3 +193,23 @@ test('guests who wait keep the extensions their version uses', () => withData(as
   expect((await pushed(s.owner, s.film, film.commit, next, { also: r1.objects, extensions: [line(rig, 'rig', null, r1.commit)], withhold: true })).body.extensions).toMatchObject([{ id: rig }]);
   expect(await refs(s.guest, s.film)).toMatchObject({ project: { commit: film.commit, waiting: true }, extensions: [{ id: glow, commit: v1.commit }] });
 }));
+
+test('a file a guest had in common with others marks nothing once their change is undone', () => withData(async (data) => {
+  const s = await studio(data), { v1, film } = await shared(s), LICENSE = 'a common licence', locked = lock({ [glow]: { id: 'glow', tree: v1.tree } });
+  const old = await lineOf({ ...source('fire', '1'), LICENSE }), [fire, third] = [extensionId(3), extensionId(4)];
+  const lines = await commitOf(lock({ [fire]: { id: 'fire', tree: old.tree } }));
+  expect((await pushed(s.member, s.other, null, lines, { also: old.objects, extensions: [line(fire, 'fire', null, old.commit)] })).status).toBe(200);
+  const theirs = await commitOf({ ...source('glow', 'one'), LICENSE, 'more.js': 'theirs' }), held = await commitOf({ a: '2', ...lock({ [glow]: { id: 'glow', tree: theirs.tree, held: { base: v1.commit } } }) }, [film.commit]);
+  expect((await pushed(s.guest, s.film, film.commit, held, { also: theirs.objects.filter(({ sha }) => sha !== theirs.commit) })).status).toBe(200);
+  // While it stands, what came with it is theirs in any extension that didn't have it before.
+  const more = await lineOf({ ...source('fire', '2'), LICENSE }, [old.commit]), taken = await lineOf({ ...source('rig', '1'), 'more.js': 'theirs' }), rigged = await commitOf(lock({ [fire]: { id: 'fire', tree: more.tree }, [rig]: { id: 'rig', tree: taken.tree } }), [lines.commit]);
+  expect((await pushed(s.member, s.other, lines.commit, rigged, { also: [...more.objects, ...taken.objects], extensions: [line(fire, 'fire', old.commit, more.commit), line(rig, 'rig', null, taken.commit)] })).body.error).toEqual({ code: 'guest_change', extensions: [{ id: rig, tree: taken.tree }] });
+  // Undone, a member's own extension with the same licence goes in.
+  const undone = await commitOf({ a: '3', ...locked }, [held.commit]);
+  expect((await pushed(s.member, s.film, held.commit, undone)).status).toBe(200);
+  const mine = await lineOf({ ...source('mine', '1'), LICENSE }), next = await commitOf(lock({ [third]: { id: 'mine', tree: mine.tree } }), [lines.commit]);
+  expect((await pushed(s.member, s.other, lines.commit, next, { also: mine.objects, extensions: [line(third, 'mine', null, mine.commit)] })).status).toBe(200);
+  // In the extension it was brought to it stays a guest's.
+  const again = await lineOf({ ...source('glow', 'two'), 'more.js': 'theirs' }, [v1.commit]);
+  expect(code(await pushed(s.member, s.film, undone.commit, await commitOf({ a: '4', ...lock({ [glow]: { id: 'glow', tree: again.tree } }) }, [undone.commit]), { also: again.objects, extensions: [line(glow, 'glow', v1.commit, again.commit)] }))).toEqual([409, 'guest_change']);
+}));

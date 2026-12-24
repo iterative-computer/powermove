@@ -1,6 +1,10 @@
 /* Small proxies: files of their own beside the originals, and the workspace that takes nothing else. */
 import { expect, test } from 'bun:test';
+import { sql } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
+import type { Data } from '../src/db/client';
+import { projectGuests } from '../src/db/schema';
+import { sweepStorage } from '../src/sweep';
 import { withData } from './db';
 import { bytesOf, commitOf, mediaForm, pushed, studio, type Files, type Studio } from './sync-fixture';
 
@@ -89,4 +93,58 @@ test('footage another project brought before is still an original to a workspace
   await send(s.member, s.other, font, note);
   expect((await pushed(s.member, s.other, null, plain)).status).toBe(200);
   expect(await downloads(s.member, s.other, font, note)).toMatchObject([{ kind: 'other' }, { kind: 'other' }]);
+}));
+
+/** Two days pass, for what is held for one, and long enough for bytes that are nobody's. */
+async function later(data: Data, s: Studio) {
+  await data.db.execute(sql`update workspace_media set leased_until = now() - interval '2 days' where leased_until is not null`);
+  await data.db.execute(sql`update media_blobs set last_seen_at = now() - interval '90 days'`);
+  await sweepStorage(data, s.env.MEDIA); await sweepStorage(data, s.env.MEDIA);
+}
+
+test('an upload begun before the push that names it an original isn’t let in when it is finished', () => withData(async (data) => {
+  const s = await studio(data), full = await file('the full footage, long'), small = await file('small'), at = `/v2/projects/${s.film}/uploads`;
+  await onlyProxies(s);
+  const { body: { id } } = await s.member.ask('POST', at, { kind: 'media', sha: full.sha256, size: full.length });
+  await s.member.request('PUT', `${at}/${id}/parts/1`, full.bytes, { 'content-length': String(full.length) });
+  await send(s.member, s.film, small);
+  expect((await pushed(s.member, s.film, null, await commitOf(asset('clip', named(full), small)), { driveMedia: [drive(full)] })).status).toBe(200);
+  expect((await s.member.ask('POST', `${at}/${id}/finish`)).body.error).toMatchObject({ code: 'proxies_only', files: [{ sha256: full.sha256, why: 'original' }] });
+  expect(await downloads(s.guest, s.film, full)).toMatchObject([{ state: 'drive' }]);
+  // It is gone, and counts no more.
+  expect((await s.member.ask('POST', `${at}/${id}/finish`)).status).toBe(404);
+}));
+
+test('footage sent and then left on a drive is nobody’s to take, and doesn’t stay', () => withData(async (data) => {
+  const s = await studio(data), full = await file('the full footage, long'), film = await commitOf({ a: '1', ...asset('clip', named(full)) }), copy = await commitOf({ b: '1', ...asset('clip', named(full)) });
+  await data.db.insert(projectGuests).values({ projectId: s.other, userId: s.stranger.id });
+  await send(s.member, s.film, full);
+  expect((await pushed(s.member, s.film, null, film, { driveMedia: [drive(full)] })).status).toBe(200);
+  // Not by a copy of the project elsewhere that says nothing of it, before its bytes go or after.
+  const refused = { code: 'objects_missing', media: [full.sha256] };
+  expect((await pushed(s.owner, s.other, null, copy)).body.error).toMatchObject(refused);
+  await later(data, s);
+  expect(await data.db.execute(sql`select 1 from workspace_media`)).toMatchObject({ rows: [] });
+  expect((await pushed(s.owner, s.other, null, copy)).body.error).toMatchObject(refused);
+  expect(await downloads(s.stranger, s.other, full)).toMatchObject([{ state: 'unknown' }]);
+}));
+
+for (const as of ['another’s proxy', 'a comment’s file']) test(`a file the project had as ${as} is an original once an asset says so`, () => withData(async (data) => {
+  const s = await studio(data), full = await file('the full footage, long'), one = await file('one that is much longer than the other footage'), small = await file('small');
+  await onlyProxies(s);
+  await send(s.member, s.film, full, small);
+  const proxy = as === 'another’s proxy', first = await commitOf(proxy ? asset('one', named(one), full) : { 'comments/c.json': JSON.stringify({ kind: 'comment', id: 'c', value: { files: [{ sha256: full.sha256 }] } }) });
+  expect((await pushed(s.member, s.film, null, first, proxy ? { driveMedia: [drive(one)] } : {})).status).toBe(200);
+  expect(why(await pushed(s.member, s.film, first.commit, await commitOf(asset('clip', named(full), small), [first.commit])))).toEqual([422, 'proxies_only', 'clip.mov original']);
+}));
+
+test('an original whose bytes were taken out and are gone holds up no later version', () => withData(async (data) => {
+  const s = await studio(data), full = await file('the full footage, long'), film = await commitOf({ a: '1', ...asset('clip', named(full)) });
+  await send(s.member, s.film, full);
+  await pushed(s.member, s.film, null, film);
+  await data.db.execute(sql`update project_media set state = 'removed'`);
+  await data.db.execute(sql`update workspace_media set removed_at = now()`);
+  await onlyProxies(s);
+  expect((await pushed(s.member, s.film, film.commit, await commitOf({ a: '2', ...asset('clip', named(full)) }, [film.commit]))).status).toBe(200);
+  expect(await downloads(s.member, s.film, full)).toMatchObject([{ state: 'removed' }]);
 }));

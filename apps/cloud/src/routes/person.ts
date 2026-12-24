@@ -98,11 +98,13 @@ export const personRoutes = new Hono<Env>()
   .post('/keys/:keyId/approve', async (c) => {
     const { userId } = callerOf(c), { keyId } = PersonKeys.Approve.Req.shape.params.parse(c.req.param());
     const key = await keyOf(c.var.data.db, userId, keyId);
-    await requirePerson(c, 'approve_mac', { keyId, fingerprint: await fingerprint(key.publicKey) });
+    const { keyId: by } = await requirePerson(c, 'approve_mac', { keyId, fingerprint: await fingerprint(key.publicKey) });
     const { row, to } = await c.var.data.tx(async (tx) => {
       const account = await lockAccount(tx, userId), current = await keyOf(tx, userId, keyId, true);
       if (current.usableAt && current.usableAt <= new Date()) return { row: current, to: null };
-      const [updated] = await tx.update(personKeys).set({ usableAt: sql`now()`, recovered: false, codeHash: null, codeExpiresAt: null }).where(eq(personKeys.id, keyId)).returning();
+      // One let in by a Mac that came back by email is as new to the others as that one.
+      const [approver] = await tx.select({ recovered: personKeys.recovered }).from(personKeys).where(eq(personKeys.id, by));
+      const [updated] = await tx.update(personKeys).set({ usableAt: sql`now()`, recovered: approver?.recovered ?? true, codeHash: null, codeExpiresAt: null }).where(eq(personKeys.id, keyId)).returning();
       await tell(tx, [userId], 'mac_approved', { mac: macOf(key) });
       return { row: updated!, to: account.email };
     });
