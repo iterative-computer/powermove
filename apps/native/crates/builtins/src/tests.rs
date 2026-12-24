@@ -9418,7 +9418,7 @@ fn toolbar_source_declares_native_defaults_and_a_replacement_can_reorder_remove_
     let (rev, list) = panels.toolbar_declaration_since(u64::MAX).unwrap();
     let defaults = list[0]["items"].as_array().unwrap();
     assert_eq!(defaults.iter().map(|i| i["kind"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["builtin:title", "flexibleSpace", "builtin:tools", "builtin:add", "flexibleSpace", "builtin:tasks", "space", "builtin:sync", "builtin:agent", "builtin:export", "space", "builtin:panelLibrary", "builtin:settings"]);
+        ["builtin:title", "flexibleSpace", "builtin:tools", "builtin:add", "flexibleSpace", "builtin:tasks", "space", "builtin:sync", "space", "builtin:agent", "builtin:export", "space", "builtin:panelLibrary", "builtin:settings"]);
     let graph = graph_of(r#"
         export async function mount(env) {
             env.native("toolbar.declare", [
