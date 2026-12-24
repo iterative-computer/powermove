@@ -168,6 +168,7 @@ mod shader_panel;
 mod shape_tool;
 mod sheets;
 mod shortcuts;
+mod shots;
 mod shuttle;
 mod skimming;
 mod smoke;

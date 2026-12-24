@@ -433,6 +433,8 @@ pub struct Host {
     pub agent_closed_by_extension: bool,
     pub agent_parked: bool,
     pub(crate) agent_working: bool,
+    /// Held while an agent works for this window.
+    agent_busy: Option<crate::platform::Busy>,
     /// Where the Agent popover was last put down, from its editor's
     /// top-left corner (GPUI points): it reopens there in this window.
     pub agent_place: Option<(f32, f32)>,
@@ -2630,7 +2632,15 @@ impl Controller {
             }
             self.agent_turn_ended(&ended, cx);
         }
-        if working && !was_working {
+        if !working {
+            self.builtins.agent_busy = None;
+        } else if !was_working {
+            self.builtins.agent_busy = Some(crate::platform::Busy::awake("An agent is working"));
+            // Its first look finds a job process ready, as later ones do.
+            #[cfg(not(test))]
+            if let Ok(executable) = std::env::current_exe() {
+                cx.background_spawn(async move { pm_engine_service::jobs::keep_ready(&executable) }).detach();
+            }
             self.end_changes_pass();
         }
         let undo_available = self.session.as_ref().zip(undo_document)

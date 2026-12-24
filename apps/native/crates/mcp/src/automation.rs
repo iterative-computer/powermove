@@ -184,14 +184,19 @@ pub trait EngineHook: Send + Sync {
             "engine labelled contact-sheet assembler",
         ))
     }
-    fn composition_sheet(
+    /// The sheets in order. One may come back with a finished prefix of its
+    /// cells, and the sheets after it not at all: the time ran out there.
+    fn composition_sheets(
         &self,
-        request: &crate::media_tools::SheetRequest,
-    ) -> Result<crate::media_tools::SheetOutput> {
-        Ok(crate::media_tools::SheetOutput {
-            image: self.sheet(request)?,
-            completed: request.cells.len(),
-        })
+        sheets: &[crate::media_tools::SheetRequest],
+    ) -> Result<Vec<crate::media_tools::SheetOutput>> {
+        let whole = |request: &crate::media_tools::SheetRequest| {
+            Ok(crate::media_tools::SheetOutput {
+                image: self.sheet(request)?,
+                completed: request.cells.len(),
+            })
+        };
+        sheets.iter().map(whole).collect()
     }
     fn waveform(
         &self,
