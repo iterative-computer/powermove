@@ -2595,7 +2595,6 @@ fn smart_group_controls_follow_copies_and_animation_stretches_atomically() {
         group_id: "smart".into(),
         name: Some("Callout".into()),
         controls: parse(controls).unwrap(),
-        time: 0.0,
     };
     refused(
         &mut s,
@@ -2672,7 +2671,6 @@ fn smart_group_stretch_preserves_source_range_and_refuses_animated_speed() {
         group_id: "av".into(),
         name: Some("Demo".into()),
         controls: Value::Array(vec![]),
-        time: 0.,
     };
     let stretch = || GroupCommand::Stretch {
         group_id: "av".into(),
@@ -2744,7 +2742,6 @@ fn agent_group_stretch_keeps_path_and_vertex_motion_in_sync() {
             group_id: "art".into(),
             name: Some("Line".into()),
             controls: Value::Array(vec![]),
-            time: 0.,
         },
     );
     run(
@@ -2761,4 +2758,28 @@ fn agent_group_stretch_keeps_path_and_vertex_motion_in_sync() {
     assert_eq!(num(trim, &["inEase", "speed"]), 24.);
     assert_eq!(num(trim, &["outEase", "speed"]), -8.);
     assert_eq!(num(path, &["vertices", "0", "p", "y", "kf", "0", "t"]), 1.5);
+}
+
+/// The playhead can be anywhere while a group is made: with none of its
+/// members playing there, its pivot was the frame's corner.
+#[test]
+fn a_group_made_away_from_its_layers_turns_around_their_middle() {
+    let anchor = |time: f64| {
+        let mut s = store();
+        run(
+            &mut s,
+            GroupCommand::Group {
+                layer_ids: vec!["clip".into()],
+                group_id: "g".into(),
+                name: None,
+                time,
+            },
+        );
+        let g = layer(&s, "g");
+        ["anchor.x", "anchor.y"].map(|key| get(&g, &["p", key, "v"]).clone())
+    };
+    let playing = anchor(3.);
+    assert_ne!(playing, [Value::Number(0.), Value::Number(0.)]);
+    assert_eq!(anchor(0.), playing);
+    assert_eq!(anchor(9.), playing);
 }

@@ -3034,6 +3034,39 @@ impl EngineHook for EngineJobs {
         Ok(json!(probes))
     }
 
+    fn layer_boxes(
+        &self,
+        project: &str,
+        document: u64,
+        revision: u64,
+        comp: &str,
+        layers: &[(String, f64)],
+    ) -> Result<Vec<Option<[f64; 4]>>> {
+        let published = self.published_at(project, document, revision)?;
+        let comp = Some(comp);
+        let boxes = layers.iter().map(|(id, time)| {
+            crate::text_host::query(&published, |q| {
+                if !q.active(comp, id, *time)? {
+                    return Ok(None);
+                }
+                let own = match q.bounds(comp, id, *time)? {
+                    Some(own) => Some(own),
+                    None => q.group_bounds(comp, id, *time)?,
+                };
+                Ok(own
+                    .and_then(|own| crate::gizmo::project_box_in(q, comp, id, *time, own))
+                    .map(|(corners, _)| {
+                        corners.iter().fold(
+                            [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+                            |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])],
+                        )
+                    }))
+            })
+            .map_err(|error| Error::invalid(format!("Can't measure {id}: {error}")))
+        });
+        boxes.collect()
+    }
+
     fn measure_frame_time(
         &self,
         project: &str,

@@ -198,6 +198,9 @@ declare namespace pm {
     function get(id: LayerId): Promise<LayerDetail>;
     /** Batch-read multiple layers in full (one host read instead of scanning per id). */
     function get(ids: readonly LayerId[]): Promise<LayerDetail[]>;
+    /** The box a layer covers in the frame, measured (text by its font, groups by their members; effects and strokes not counted), at `time` or in the middle of its span. null: nothing drawn then. */
+    function bounds(id: LayerId, time?: Seconds): Promise<LayerBox | null>;
+    function bounds(ids: readonly LayerId[], time?: Seconds): Promise<(LayerBox | null)[]>;
     /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.add. Placement: a solid (like an adjustment layer or pre-comp) is placed by its top-left corner, so position (0, 0) with c.w/c.h fills from the frame's top-left, and a bar along the bottom is position.y = height − c.h; shapes and nulls sit centred on their position (default: the frame's centre), and text by its alignment. A solid's or shape's c.w, c.h and c.radius animate like any property (pm.keyframes.set), so a bar can grow without stretching its corners. */
     function add<T extends AddableLayerType>(type: T, options?: AddLayerOptions): Promise<LayerId>;
     /** Name, timing, visibility, lock, blend mode, parent, 3D, fit in the frame… of one or more layers. */
@@ -336,6 +339,8 @@ declare namespace pm {
 
   // #topic properties
   namespace properties {
+    /** A property as it is: its value (at the playhead when animated), keyframes and expression. pm.layers.get(id).properties[path] is the same. */
+    function get(layer: LayerId, path: PropertyPath | EffectParamPath): Promise<PropertyState>;
     /** Set a property now (static) or as a keyframe at `time`. A four-number ease requires a following keyframe. Use pm.keyframes.set to create both together. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Keyframes on unlocked layers can be edited directly, including manually adjusted camera tracks. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: PropertySetOptions): Promise<void>;
     /** Drive a property with an expression (null removes it). */
@@ -1015,7 +1020,7 @@ declare namespace pm {
   // #topic fonts
   namespace fonts {
     function list(): Promise<string[]>;
-    function measure(spec: { text: string; font?: string; size?: number; weight?: number; lineHeight?: number; maxWidth?: number }): Promise<JsonObject>;
+    function measure(spec: { text: string; font?: string; size?: number; weight?: number; lineHeight?: number; maxWidth?: number }): Promise<{ width: number; height: number; lines: number; ascent: number; descent: number; lineHeight: number; font: string; size: number }>;
   }
 
   // #topic controls
@@ -1283,8 +1288,11 @@ type ClipFilter = (LayerFilter & { type: ClipType | readonly ClipType[] }) | (La
 /** A clip: a video or audio layer playing media, where it plays in it always known. */
 interface ClipLayer extends Layer { type: ClipType; asset: MediaId; sourceIn: Seconds; sourceOut: Seconds; speed: number }
 interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
+/** Composition pixels, from the frame's top-left. */
+interface LayerBox { left: number; top: number; right: number; bottom: number; width: number; height: number }
 interface LayerDetail extends Layer {
-  properties: PropertyState[];
+  /** All of them, each also under its path: properties["position.x"].value. */
+  properties: PropertyState[] & { readonly [path: string]: PropertyState };
   /** The transitions on its edges (type, dur, the clip it plays across), when it has any. */
   transitions?: { in?: JsonObject; out?: JsonObject };
   effects: AppliedEffect[];

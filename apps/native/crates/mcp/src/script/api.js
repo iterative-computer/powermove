@@ -1627,7 +1627,8 @@
       }
       return {
         ...layer(s),
-        properties: props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null })),
+        // A list, and each property under its own path too.
+        properties: ((all) => Object.assign(all, Object.fromEntries(all.map((p) => [p.path, p]))))(props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null }))),
         // Each effect's parameters as set now (w259: an agent could change
         // a look but not read what it was): keyed ones say so in `animated`.
         effects: (item.effects ?? []).map((e) => {
@@ -8784,6 +8785,10 @@
           const at = (target) => (from ? { time: typeof p.from === "number" ? p.from : from.get(target) ?? 0 } : {});
           await edit([...list(ids).map((target) => ({ type: "set_layer", target, patch: p, ...at(target), ...extra })), ...framed]);
         },
+        bounds: async (ids, time) => {
+          const boxes = control("layers.bounds", { ids: list(ids), ...(time !== undefined ? { time } : {}), ...(compId !== null ? { compositionId: compId } : {}) });
+          return Array.isArray(ids) ? boxes : boxes[0];
+        },
         remove: async (ids) => void (await one({ type: "delete_layers", targets: list(ids) })),
         group: async (ids, name) => {
           const r = await one({ type: "group_layers", targets: [...ids], ...(name ? { name } : {}) });
@@ -9329,6 +9334,7 @@
         unlink: async (o) => control("timeline.unlink", o ?? {}),
       },
       properties: {
+        get: async (layerId, path) => (await getLayers(layerId)).properties[path] ?? fail(`Layer "${layerId}" has no property "${path}".`),
         set: async (layerId, path, value, o = {}) =>
           void (await one({ type: "set_property", target: layerId, path, value, ...(o.time !== undefined ? { time: o.time } : {}), ...(o.mode ? { mode: o.mode } : {}), ...(o.ease !== undefined ? { ease: ease(o.ease) } : {}), ...(o.hold !== undefined ? { hold: o.hold } : {}), ...(o.preserveHandEdits !== undefined ? { preserveHandEdits: o.preserveHandEdits } : {}) })),
         expression: async (layerId, path, expression) => void (await one({ type: "set_expression", target: layerId, path, expression })),
@@ -10386,7 +10392,7 @@
   // or a list), layerList, layerOrRanges, media, mediaList, medias (one or a list), source,
   // sourceOrComposition, composition; "?" allows undefined (and null).
   const ARGS = {
-    "layers.get": ["ids:layers"], "layers.set": ["ids:layers"], "layers.remove": ["ids:layers"],
+    "layers.get": ["ids:layers"], "layers.bounds": ["ids:layers"], "properties.get": ["layer:layer"], "layers.set": ["ids:layers"], "layers.remove": ["ids:layers"],
     "layers.agentGroup": ["ids:layerList"], "layers.setAgentControls": ["id:layer"], "layers.stretchAgentGroup": ["id:layer"],
     "layers.group": ["ids:layerList"], "layers.ungroup": ["groups:layerList"], "layers.moveToGroup": ["ids:layerList", "group:layer?"],
     "layers.reorder": ["id:layer"], "layers.reframe": ["clip:layer"], "layers.select": ["ids:layerList"],

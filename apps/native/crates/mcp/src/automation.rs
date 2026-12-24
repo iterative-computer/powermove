@@ -33,6 +33,18 @@ pub trait EngineHook: Send + Sync {
         Ok(())
     }
     fn capture(&self, request: &CaptureRequest) -> Result<Value>;
+    /// The box each layer draws in at its time (composition pixels, as
+    /// placed): `[left, top, right, bottom]`, or null when it draws nothing.
+    fn layer_boxes(
+        &self,
+        _project: &str,
+        _document: u64,
+        _revision: u64,
+        _comp: &str,
+        _layers: &[(String, f64)],
+    ) -> Result<Vec<Option<[f64; 4]>>> {
+        Err(Error::unavailable("native layer bounds"))
+    }
     fn extension_probe(
         &self, _project: &str, _document: u64, _revision: u64, _ids: &[String],
     ) -> Result<Value> {

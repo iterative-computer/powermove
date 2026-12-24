@@ -60,7 +60,7 @@ pub(crate) fn runs_early(name: &str, args: &Value) -> bool {
         s::SKILLS => !matches!(args["op"].as_str(), Some("house" | "saveHouse")),
         crate::control_plane::CONTROL => matches!(
             args["op"].as_str(),
-            Some("fonts.list" | "fonts.measure" | "tools.getDefaults" | "agentTools.list")
+            Some("fonts.list" | "fonts.measure" | "layers.bounds" | "tools.getDefaults" | "agentTools.list")
         ),
         _ => false,
     }

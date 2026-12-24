@@ -4626,3 +4626,44 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert_eq!(crate::session::canonical_tool_name("toolPen"), "pen");
     assert_eq!(crate::session::canonical_tool_name("toolRazor"), "razor");
 }
+
+/// `pm.layers.bounds` measures what is drawn, a group by its members, in the
+/// composition the script works in; a property reads by its path.
+#[test]
+fn scripts_measure_layers() {
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let mut c = f.connection();
+    start(&mut c);
+    let ran = c
+        .invoke(
+            "run_script",
+            json!({"script": r#"const reel = await pm.compositions.add({ name: "Reel", width: 1080, height: 1920, duration: 8 });
+return await pm.compositions.with(reel, async (pm) => {
+  const plate = (y: number, rotation: number) => pm.layers.add("shape", { start: 4, duration: 2, content: { shape: "rect" }, properties: { "c.w": 300, "c.h": 100, "position.x": 540, "position.y": y, rotation } });
+  const [flat, turned] = [await plate(400, 0), await plate(1200, 90)];
+  const group = await pm.layers.agentGroup([flat, turned], "All");
+  const y = await pm.properties.get(turned, "position.y");
+  const pivot = (await pm.layers.get(group)).properties;
+  return { boxes: await pm.layers.bounds([flat, turned, group]), gone: await pm.layers.bounds(flat, 1),
+    y: y.value, same: (await pm.layers.get(turned)).properties["position.y"].value, pivot: [pivot["anchor.x"].value, pivot["anchor.y"].value] };
+});"#}),
+        )
+        .unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    let v = &out["value"];
+    let box_of = |l: i32, t: i32, r: i32, b: i32| json!({"left": l, "top": t, "right": r, "bottom": b, "width": r - l, "height": b - t});
+    let same = |a: &Value, b: &Value| {
+        a.as_object().unwrap().iter().all(|(k, v)| (v.as_f64().unwrap() - b[k].as_f64().unwrap()).abs() < 0.2)
+    };
+    assert!(same(&v["boxes"][0], &box_of(390, 350, 690, 450)), "{out}");
+    assert!(same(&v["boxes"][1], &box_of(490, 1050, 590, 1350)), "{out}");
+    assert!(same(&v["boxes"][2], &box_of(390, 350, 690, 1350)), "{out}");
+    assert!(v["gone"].is_null(), "{out}");
+    assert_eq!(v["y"], v["same"], "{out}");
+    // The group was made with the playhead before any of it plays.
+    assert!(v["pivot"][0].as_f64().unwrap() > 0. && v["pivot"][1].as_f64().unwrap() > 0., "{out}");
+}

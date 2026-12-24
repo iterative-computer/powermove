@@ -1835,11 +1835,14 @@ impl McpSession {
         let started = Instant::now();
         let checked = Arc::new(Mutex::new(None));
         if let Source::Whole(source) = &source {
-            let found = check(&bundle, source, stop_check.clone()).map_err(Error::invalid)?;
+            let mut found = check(&bundle, source, stop_check.clone()).map_err(Error::invalid)?;
             if !found.is_empty() {
                 let checked_ms = started.elapsed().as_millis() as u64;
+                // What stops it is all there is to fix.
+                let stops = !found.iter().all(only_loose);
+                found.retain(|d| !stops || !only_loose(d));
                 let mut errors = type_errors(&bundle.registry, source, &found, checked_ms);
-                if !found.iter().all(only_loose) {
+                if stops {
                     add_types(&mut errors, declarations.as_ref());
                     self.failed_script = Some(source.clone());
                     return Ok(Plan::Answer(errors));
@@ -2307,7 +2310,7 @@ impl McpSession {
 fn only_loose(d: &pm_runtime_v8::Diagnostic) -> bool {
     match d.code {
         // Possibly null, undefined or unknown; an untyped parameter.
-        2531..=2533 | 18046..=18049 | 7005 | 7006 | 7019 | 7031 | 7034 | 7053 => true,
+        2531..=2533 | 18046..=18049 | 7005 | 7006 | 7015 | 7019 | 7031 | 7034 | 7053 => true,
         2322 | 2345 => {
             let named: Vec<&str> = d.message.lines().next().unwrap_or("").split('\'').collect();
             let (Some(from), Some(to)) = (named.get(1), named.get(3)) else {

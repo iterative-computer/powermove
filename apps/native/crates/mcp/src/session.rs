@@ -160,7 +160,7 @@ pub(crate) struct Active {
     own_time: bool,
     /// The person's last message, whose playhead and selection these are.
     pub(crate) asked: Option<pm_agents::launch::Asked>,
-    default_comp: Option<String>,
+    pub(crate) default_comp: Option<String>,
     focus_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
     known_layers: std::collections::HashSet<String>,

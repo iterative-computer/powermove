@@ -1381,7 +1381,6 @@ fn plan_on_store(
                         members: Some(layer_ids),
                         name,
                         controls: model(controls),
-                        time,
                     }
                     .into()
                 } else {
@@ -1402,7 +1401,6 @@ fn plan_on_store(
                     members: None,
                     name: None,
                     controls: model(&c["controls"]),
-                    time,
                 }
                 .into()
             }

@@ -383,7 +383,7 @@ fn split(
     }
     layers::write_layers(cx, comp.as_deref(), stack)?;
     for (members, group_id, name) in grouped {
-        groups::group(cx, &members, group_id, name.as_deref(), time)?;
+        groups::group(cx, &members, group_id, name.as_deref(), Some(time))?;
     }
     Ok(())
 }
