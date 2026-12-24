@@ -2,10 +2,11 @@
 import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { withData } from './db';
-import { buyPack, priceId, stack, subscribe, type Stack } from './billing-helpers';
+import { billing, buyPack, priceId, stack, subscribe, type Stack } from './billing-helpers';
 import { user } from '../src/db/auth-schema';
-import { checkoutSessions, stripeCustomers, subscriptions, workspaces } from '../src/db/schema';
+import { checkoutSessions, stripeCustomers, stripeEvents, subscriptions, workspaces } from '../src/db/schema';
 import { forgetBilling } from '../src/billing/checkout';
+import { spendingPeriod } from '../src/billing/ledger';
 import { runGc } from '../src/gc';
 
 const open = async (s: Stack) => {
@@ -60,16 +61,17 @@ test('a plan paid for an account that is gone is refunded and canceled, however 
     for (const event of [...s.stripe.state.events]) expect(await s.stripe.redeliver(event.id)).toBe(200);
     expect([old!.status, refunded(s, old!.id)]).toEqual(['canceled', [false]]);
 
-    s.stripe.failRequests(/POST \/v1\/refunds/);
-    await s.stripe.pay(await elsewhere(s, customer));
-    const lost = subs(s).at(-1)!, paid = lastPaid(s);
-    expect(answered(s)).toBe(500);
     s.stripe.failRequests(/DELETE \/v1\/subscriptions/);
-    expect(await s.stripe.redeliver(paid.id)).toBe(500);
-    expect([lost.status, refunded(s, lost.id)]).toEqual(['active', [true]]);
+    await s.stripe.pay(await elsewhere(s, customer));
+    const lost = subs(s).at(-1)!, now = () => [lost.status, refunded(s, lost.id)];
+    // Written down, so Stripe needn't send it again, and nothing is refunded while more can be taken.
+    expect([answered(s), ...now()]).toEqual([200, 'active', [false]]);
+    s.stripe.failRequests(/POST \/v1\/refunds/);
+    await runGc(data, s.env);
+    expect(now()).toEqual(['canceled', [false]]);
     s.stripe.failRequests(null);
-    expect(await s.stripe.redeliver(paid.id)).toBe(200);
-    expect([lost.status, refunded(s, lost.id)]).toEqual(['canceled', [true]]);
+    await runGc(data, s.env);
+    expect(now()).toEqual(['canceled', [true]]);
     expect(refunded(s, old!.id)).toEqual([false]);
   } finally { await s.stop(); }
 }));
@@ -156,11 +158,12 @@ for (const [what, pattern] of [['the cancel', /DELETE \/v1\/subscriptions/], ['t
       s.stripe.failRequests(pattern);
       await s.stripe.pay(extra);
       const second = subs(s)[1]!;
-      expect(second.status).toBe('active');
+      const undone = () => second.status === 'canceled' && refunded(s, second.id).every(Boolean);
+      expect(undone()).toBe(false);
       // Stripe sending everything again doesn't make it forget, nor does a sweep that fails too.
       for (const event of [...s.stripe.state.events]) await s.stripe.redeliver(event.id);
       await runGc(data, s.env);
-      expect(second.status).toBe('active');
+      expect(undone()).toBe(false);
       s.stripe.failRequests(null);
       await runGc(data, s.env);
       expect([second.status, refunded(s, second.id), subs(s)[0]!.status, refunded(s, subscriptionId)]).toEqual(['canceled', [true], 'active', [false]]);
@@ -170,3 +173,121 @@ for (const [what, pattern] of [['the cancel', /DELETE \/v1\/subscriptions/], ['t
     } finally { await s.stop(); }
   }));
 }
+
+/** What Stripe sends doesn't arrive while this runs. */
+const unheard = async (s: Stack, run: () => Promise<unknown>) => { const secret = s.env.STRIPE_WEBHOOK_SECRET; s.env.STRIPE_WEBHOOK_SECRET = 'whsec_other'; try { await run(); } finally { s.env.STRIPE_WEBHOOK_SECRET = secret; } };
+const charges = (s: Stack) => [...s.stripe.state.charges.values()];
+
+test('extra usage paid for just as its account is deleted is given back, however often Stripe fails', async () => withData(async (data) => {
+  const s = await stack(data);
+  try {
+    await subscribe(s);
+    const kept = await buyPack(s);
+    let intent = '';
+    await unheard(s, async () => { intent = (await buyPack(s)).paymentIntent; });
+    const paid = s.stripe.state.events.filter(event => event.type === 'checkout.session.completed').at(-1)!;
+    expect((await s.request('/v1/me', { method: 'DELETE' })).status).toBe(204);
+    s.stripe.failRequests(/POST \/v1\/refunds/);
+    expect(await s.stripe.redeliver(paid.id)).toBe(200);
+    const refunds = () => [kept.paymentIntent, intent].map(id => charges(s).find(charge => charge.payment_intent === id)!.refunded);
+    expect(refunds()).toEqual([false, false]);
+    await runGc(data, s.env);
+    expect(refunds()).toEqual([false, false]);
+    s.stripe.failRequests(null);
+    await runGc(data, s.env);
+    // Only the one nobody had anything of.
+    expect(refunds()).toEqual([false, true]);
+    for (const event of [...s.stripe.state.events]) await s.stripe.redeliver(event.id);
+    await runGc(data, s.env);
+    expect(refunds()).toEqual([false, true]);
+  } finally { await s.stop(); }
+}));
+
+test('a second subscription is undone though the first ends meanwhile, and is never the plan in between', async () => withData(async (data) => {
+  const s = await stack(data);
+  try {
+    const { subscriptionId } = await subscribe(s), extra = await elsewhere(s, subs(s)[0]!.customer);
+    await later();
+    s.stripe.failRequests(/POST \/v1\/refunds/);
+    await s.stripe.pay(extra);
+    const second = subs(s)[1]!;
+    expect(refunded(s, second.id)).toEqual([false]);
+    // The first is what they have, with its credits, whatever Stripe says of the other.
+    await s.stripe.emit('customer.subscription.updated', second);
+    expect(await billing(s)).toMatchObject({ plan: { id: 'aerolite' }, credits: { included: 1000, remaining: 1000 } });
+    expect((await spendingPeriod(data.db, s.user.workspaceId!))?.subscriptionId).toBe(subscriptionId);
+    await s.stripe.end(subscriptionId);
+    s.stripe.failRequests(null);
+    await runGc(data, s.env);
+    expect([second.status, refunded(s, second.id), refunded(s, subscriptionId)]).toEqual(['canceled', [true], [false]]);
+  } finally { await s.stop(); }
+}));
+
+test('nothing can be paid for a second subscription once its refunds are listed', async () => withData(async (data) => {
+  const s = await stack(data);
+  try {
+    await subscribe(s);
+    const extra = await elsewhere(s, subs(s)[0]!.customer);
+    await later();
+    // It renews, and that is paid, at the last moment it can.
+    s.stripe.before(/^DELETE \/v1\/subscriptions/, () => unheard(s, () => s.stripe.renew(subs(s)[1]!.id)));
+    await s.stripe.pay(extra);
+    await runGc(data, s.env);
+    const second = subs(s)[1]!;
+    expect([second.status, refunded(s, second.id)]).toEqual(['canceled', [true, true]]);
+  } finally { await s.stop(); }
+}));
+
+test('an invoice nobody paid yet can\'t be paid once its subscription is undone', async () => withData(async (data) => {
+  const s = await stack(data);
+  try {
+    await subscribe(s);
+    const extra = await elsewhere(s, subs(s)[0]!.customer);
+    await later();
+    s.stripe.failRequests(/DELETE \/v1\/subscriptions/);
+    await s.stripe.pay(extra);
+    const second = subs(s)[1]!;
+    await s.stripe.failRenewal(second.id);
+    s.stripe.failRequests(null);
+    await runGc(data, s.env);
+    expect([...s.stripe.state.invoices.values()].filter(invoice => invoice.parent.subscription_details.subscription === second.id).map(({ status }) => status)).toEqual(['paid', 'void']);
+    expect(second.status).toBe('canceled');
+  } finally { await s.stop(); }
+}));
+
+test('a second subscription is the plan when the first turns out to have ended at Stripe', async () => withData(async (data) => {
+  const s = await stack(data);
+  try {
+    const { subscriptionId } = await subscribe(s), extra = await elsewhere(s, subs(s)[0]!.customer);
+    await unheard(s, () => s.stripe.end(subscriptionId));
+    await later();
+    await s.stripe.pay(extra);
+    const second = subs(s)[1]!;
+    await runGc(data, s.env);
+    expect([second.status, refunded(s, second.id)]).toEqual(['active', [false]]);
+    expect((await spendingPeriod(data.db, s.user.workspaceId!))?.subscriptionId).toBe(second.id);
+    expect(await billing(s)).toMatchObject({ credits: { remaining: 1000 } });
+  } finally { await s.stop(); }
+}));
+
+test('a disputed payment stays owed until the bank has decided', async () => withData(async (data) => {
+  const s = await stack(data);
+  try {
+    await subscribe(s);
+    const extra = await elsewhere(s, subs(s)[0]!.customer);
+    await later();
+    s.stripe.failRequests(/POST \/v1\/refunds/);
+    await s.stripe.pay(extra);
+    const second = subs(s)[1]!, invoice = [...s.stripe.state.invoices.values()].at(-1)!, owed = async () => (await data.db.select().from(stripeEvents).where(eq(stripeEvents.id, second.id)))[0]!.type;
+    s.stripe.failRequests(null);
+    await s.stripe.dispute(invoice.id);
+    await runGc(data, s.env);
+    expect([await owed(), second.status]).toEqual(['undo', 'canceled']);
+    // Won: it is ours again, and so still to be given back.
+    const dispute = s.stripe.state.events.at(-1)!.data.object;
+    s.stripe.state.charges.get(invoice.charge)!.disputed = false;
+    await s.stripe.emit('charge.dispute.closed', { ...dispute, status: 'won' });
+    await runGc(data, s.env);
+    expect([await owed(), refunded(s, second.id)]).toEqual(['undone', [true]]);
+  } finally { await s.stop(); }
+}));
