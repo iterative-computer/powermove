@@ -9,7 +9,8 @@ import { Sha256 } from '@powermove/registry/sha256';
 import type { Place } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
-import { admit, leaseEnd } from '../storage';
+import { admit, coming, leaseEnd } from '../storage';
+import { syncError } from '../v2-error';
 import { readable } from './closure';
 import { linksOf, UnsafeName, type Links } from './links';
 
@@ -100,6 +101,8 @@ export async function missingObjects(db: Db, access: Place, shas: string[]): Pro
   return missing;
 }
 
+/** The most a workspace's edits, history and extensions may come to. */
+const OBJECT_BYTES = 5e9;
 /** At most this many bucket writes at once: a Worker has six connections. */
 const AT_ONCE = 6;
 /** Runs `work` on every item, a few at a time. The first failure stops it. */
@@ -116,10 +119,10 @@ export async function storeObjects(data: Data, bucket: R2Bucket, access: Place, 
   const { db } = data, length = (object: ReadObject) => object.stored instanceof Blob ? object.stored.size : object.stored.length;
   // Refused before anything is written when it can't fit; asked again, for certain, when it is recorded.
   const added = async (tx: Db, some: ReadObject[]) => {
-    const held = new Set(rowsOf<{ sha: string }>(await tx.execute(sql`select sha from workspace_objects where workspace_id = ${access.workspaceId}::uuid and sha in ${list(some.map((o) => o.sha))}`)).map((row) => row.sha));
-    return some.filter((object) => !held.has(object.sha)).reduce((sum, object) => sum + length(object), 0);
+    const held = new Map(rowsOf<{ sha: string; dropped: boolean }>(await tx.execute(sql`select sha, dropped_at is not null as dropped from workspace_objects where workspace_id = ${access.workspaceId}::uuid and sha in ${list(some.map((o) => o.sha))}`)).map((row) => [row.sha, row.dropped]));
+    return coming(some, ({ sha }) => held.get(sha), length);
   };
-  await data.tx(async (tx) => admit(tx, access, userId, await added(tx, unique) - (upload?.size ?? 0)));
+  await data.tx(async (tx) => { const { bytes, back } = await added(tx, unique); await admit(tx, access, userId, { bytes: bytes - (upload?.size ?? 0), back }); });
   // The row comes before the bytes, so cleanup knows of everything in the bucket. A referenced object has its bytes.
   const known = new Map(rowsOf<{ sha: string; type: string; size: number; sha256: string; gc_state: string; kept: boolean }>(await db.execute(sql`
     insert into objects (sha, type, size, sha256) select r.sha, r.type, r.size, r.sha256 from ${rows(unique.map(({ sha, type, size, sha256 }) => ({ sha, type, size, sha256 })), 'sha text, type text, size int, sha256 text')} order by r.sha
@@ -144,7 +147,11 @@ export async function storeObjects(data: Data, bucket: R2Bucket, access: Place, 
   if (!good.length) return { stored: [], rejected };
   const stored = await data.tx(async (tx) => {
     if (upload) await tx.execute(sql`update uploads set size = 0 where id = ${upload.id}::uuid`);
-    await admit(tx, access, userId, await added(tx, good));
+    const more = await added(tx, good);
+    await admit(tx, access, userId, more);
+    // They stay when a plan ends, so there is an end to them: far past what edits and extensions come to.
+    const [{ kept: all }] = rowsOf<{ kept: string }>(await tx.execute(sql`select coalesce(sum(size), 0) as kept from workspace_objects where workspace_id = ${access.workspaceId}::uuid`)) as [{ kept: string }];
+    if (more.bytes > 0 && Number(all) + more.bytes > OBJECT_BYTES) throw syncError({ code: 'storage_full', used: access.as === 'guest' ? 0 : Number(all), limit: access.as === 'guest' ? 0 : OBJECT_BYTES, needed: more.bytes });
     // Locked: cleanup can't take one between here and the row that keeps it.
     const live = new Set(rowsOf<{ sha: string }>(await tx.execute(sql`select sha from objects where sha in ${list(good.map((o) => o.sha))} and gc_state <> 'deleting' order by sha for share`)).map((row) => row.sha));
     const kept = good.filter((object) => live.has(object.sha));

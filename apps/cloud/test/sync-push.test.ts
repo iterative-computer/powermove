@@ -92,7 +92,7 @@ test('two projects move one extension’s line: neither overwrites the other', (
   expect((await refs(s.owner, s.film)).extensions[0]).toMatchObject({ commit: both.commit, by: { user: { id: s.member.id }, as: 'member' } });
   // One extension per id, and a line's commits say nothing about who made them.
   const twin = await lineOf(source('glow', 'x')), again = await commitOf(lock({ [extensionId(2)]: { id: 'glow', tree: twin.tree } }), [other.commit]);
-  expect((await pushed(s.owner, s.other, other.commit, again, { also: twin.objects, extensions: [{ id: extensionId(2), extensionId: 'glow', from: null, to: twin.commit }] })).body.error).toEqual({ code: 'extension_exists', extensionId: 'glow', existing: glow });
+  expect((await pushed(s.owner, s.other, other.commit, again, { also: twin.objects, extensions: [{ id: extensionId(2), extensionId: 'glow', from: null, to: twin.commit }] })).body.error).toEqual({ code: 'extension_exists', extensionId: 'glow', existing: glow, newest: { commit: both.commit, tree: both.tree } });
   const signed = await commitOf(source('rig', 'x')), rig = await commitOf(lock({ [extensionId(3)]: { id: 'rig', tree: signed.tree } }), [other.commit]);
   expect((await pushed(s.owner, s.other, other.commit, rig, { also: signed.objects, extensions: [{ id: extensionId(3), extensionId: 'rig', from: null, to: signed.commit }] })).body.error).toEqual({ code: 'bad_extension', extensions: [extensionId(3)] });
 }));

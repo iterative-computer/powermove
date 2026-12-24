@@ -1,11 +1,11 @@
 import { eq, sql } from 'drizzle-orm';
 import type { Data, Db } from '../db/client';
-import { billingReversals, checkoutSessions, creditLedger, extraUsageOffers, extraUsagePauses, stripeCustomers, subscriptions } from '../db/schema';
+import { billingReversals, checkoutSessions, creditLedger, extraUsageOffers, extraUsagePauses, storageAccounts, storagePayments, stripeCustomers, subscriptions } from '../db/schema';
 import { asCardholder, type Payer } from './cardholder';
 import { currentSubscription, extraPaused, periodPaid, publicStatus, spendingPeriod } from './ledger';
 import { type Plan, planById, type PlanId } from './plans';
 import { PACK, packPrice } from './packs';
-import { closeCheckout, closeCheckouts, liveSubscriptions, stripeClient } from './stripe';
+import { closeCheckout, closeCheckouts, liveSubscriptions, stripeClient, voidStorageInvoices } from './stripe';
 import { V2Error } from '../v2-error';
 
 /** The return page Checkout and the Portal send the browser back to, on the Worker's own origin (APP_ORIGIN: under
@@ -20,7 +20,7 @@ export async function existingCustomer(db: Db, workspaceId: string): Promise<str
 }
 
 /** The plan's price: the exact configured price id, never a lookup. */
-function priceFor(env: CloudflareBindings, plan: Plan): string {
+export function priceFor(env: CloudflareBindings, plan: Plan): string {
   const configured = env[plan.envPrice];
   if (!configured) throw new V2Error(503, 'billing_unavailable');
   return configured;
@@ -116,6 +116,7 @@ export async function endPlan(env: CloudflareBindings, customer: string | null):
     const stripe = stripeClient(env);
     // Open Checkouts first: one paid while this runs has started a subscription by the time they are listed.
     await closeCheckouts(stripe, customer);
+    await voidStorageInvoices(stripe, customer);
     // Stripe's own list, not our rows: a subscription whose webhook hasn't arrived yet is cancelled too.
     for (const sub of await liveSubscriptions(stripe, customer)) {
       await stripe.subscriptions.cancel(sub.id, { prorate: false, invoice_now: false, cancellation_details: { comment: 'account deleted' } }, { idempotencyKey: `account-delete:${sub.id}` });
@@ -131,5 +132,5 @@ export async function orUnavailable<T>(act: () => Promise<T>): Promise<T> {
 
 /** Deletes everything a workspace was billed, in the transaction that deletes the account it belonged to. */
 export async function forgetBilling(tx: Db, workspaceId: string): Promise<void> {
-  for (const table of [checkoutSessions, extraUsageOffers, extraUsagePauses, billingReversals, creditLedger, subscriptions, stripeCustomers]) await tx.delete(table).where(eq(table.workspaceId, workspaceId));
+  for (const table of [checkoutSessions, extraUsageOffers, extraUsagePauses, billingReversals, storagePayments, storageAccounts, creditLedger, subscriptions, stripeCustomers]) await tx.delete(table).where(eq(table.workspaceId, workspaceId));
 }

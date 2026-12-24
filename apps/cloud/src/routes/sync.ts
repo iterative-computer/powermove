@@ -6,6 +6,7 @@ import type { ZodType } from 'zod';
 import { PERSON_HEADER, Storage, Sync, SYNC_LIMITS } from '@powermove/registry/wire';
 import { isSha1Hex, isSha256Hex, type InflateMeter } from '@powermove/registry/git';
 import { atProject, callerOf, memberOf, ownerOf, projectAccess, type Caller, type Place } from '../access';
+import { extraStorage, funded } from '../billing/storage';
 import { storageLimit } from '../billing/workspace-plan';
 import { jsonOf, readJsonLimited, readLimited } from '../body';
 import type { Env } from '../env';
@@ -20,9 +21,9 @@ import { extensionBlocks } from '../db/schema';
 import { usage } from '../storage';
 import { accept, expose, restart } from '../sync/decide';
 import { downloads, listObjects, mediaKey, objectsFor, readLink } from '../sync/fetch';
-import { oldMedia, removeMedia, restoreMedia } from '../sync/footage';
+import { endingOf } from '../lapse';
+import { finishProject, oldMedia, removeMedia, restoreMedia } from '../sync/footage';
 import { exposureOf } from '../sync/guests';
-import { joining } from '../sync/lines';
 import { signingMac } from '../sync/macs';
 import { push } from '../sync/push';
 import { extensionHistory, libraryOf, projectHistory, refState } from '../sync/refs';
@@ -75,12 +76,13 @@ export const objectRoutes = (enter: (c: Context<Env>) => Promise<{ userId: strin
       if (typeof object === 'string') rejected.push({ sha, code: object });
       else read.push(object);
     }
-    const done = await storeObjects(c.var.data, c.env.OBJECTS, access, userId, read);
+    const done = await funded(c.var.data, c.env, () => storeObjects(c.var.data, c.env.OBJECTS, access, userId, read));
     return c.json({ stored: done.stored, rejected: [...rejected, ...done.rejected] });
   })
   .post('/uploads', async (c) => {
     const { access, userId } = await enter(c);
-    return c.json(await startUpload(c.var.data, c.env, access, userId, await body(c, Sync.UploadStart.Req)));
+    const asked = await body(c, Sync.UploadStart.Req);
+    return c.json(await funded(c.var.data, c.env, () => startUpload(c.var.data, c.env, access, userId, asked)));
   })
   .put('/uploads/:uploadId/parts/:part', async (c) => {
     const { access, userId } = await enter(c), { uploadId, part } = Sync.UploadPart.Req.shape.params.omit({ projectId: true }).parse(c.req.param());
@@ -91,7 +93,7 @@ export const objectRoutes = (enter: (c: Context<Env>) => Promise<{ userId: strin
   })
   .post('/uploads/:uploadId/finish', async (c) => {
     const { access, userId } = await enter(c), { uploadId } = Sync.UploadFinish.Req.shape.params.omit({ projectId: true }).parse(c.req.param());
-    return c.json(await finishUpload(c.var.data, c.env, access, userId, uploadId));
+    return c.json(await funded(c.var.data, c.env, () => finishUpload(c.var.data, c.env, access, userId, uploadId)));
   })
   .delete('/uploads/:uploadId', async (c) => {
     const { access, userId } = await enter(c), { uploadId } = Sync.UploadAbort.Req.shape.params.omit({ projectId: true }).parse(c.req.param());
@@ -114,7 +116,7 @@ export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(ente
       if (bytes.length > SYNC_LIMITS.mediaBytes) large.push(sha256);
       else files.push({ sha256, bytes });
     }
-    const { stored, rejected } = await storeMedia(c.var.data, c.env.MEDIA, access, userId, files);
+    const { stored, rejected } = await funded(c.var.data, c.env, () => storeMedia(c.var.data, c.env.MEDIA, access, userId, files));
     return c.json({ stored, rejected: [...large.map((sha256) => ({ sha256, code: 'too_large' as const })), ...rejected] });
   })
   .get('/:projectId/refs', async (c) => c.json(await refState(c.var.data.db, (await enter(c)).access)))
@@ -124,15 +126,21 @@ export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(ente
     return c.json(await extensionHistory(c.var.data.db, access, id, Sync.ExtensionHistory.Req.shape.query.parse(c.req.query()).before));
   })
   .post('/:projectId/push', async (c) => {
-    const { caller, access: { projectId, workspaceId, as } } = await enter(c), { asked, mac } = await signedBody(c, Sync.Push.Req);
-    const joins = as === 'guest' || c.req.header(PERSON_HEADER) === undefined ? [] : await joining(c.var.data.db, workspaceId, asked.extensions);
-    if (joins.length) await requirePerson(c, 'share_extension', { workspaceId, extensions: joins.map(({ id, to }) => `${id} ${to}`) });
-    return c.json(await push(c.var.data, caller, projectId, asked, { mac, share: joins.length > 0 }));
+    const { caller, access: { projectId, workspaceId } } = await enter(c), { asked, mac } = await signedBody(c, Sync.Push.Req);
+    const go = (shared: string[]) => push(c.var.data, caller, projectId, asked, { mac, shared });
+    // The push itself says what a team would newly read; the yes that came must be to just that.
+    try { return c.json(await go([])); } catch (error) {
+      if (!(error instanceof V2Error) || error.code !== 'person_required' || c.req.header(PERSON_HEADER) === undefined) throw error;
+      const extensions = error.more!.extensions as string[];
+      await requirePerson(c, 'share_extension', { workspaceId, extensions });
+      return c.json(await go(extensions));
+    }
   })
   .post('/:projectId/downloads', async (c) => {
     const { access, userId } = await enter(c), { media } = await body(c, Sync.Downloads.Req);
     return c.json({ media: await downloads(c.var.data.db, c.env, access, userId, media) });
   })
+  .post('/:projectId/finish', async (c) => c.json(await finishProject(c.var.data, await syncing(c), Sync.Finish.Req.shape.params.parse(c.req.param()).projectId)))
   .get('/:projectId/exposure', async (c) => {
     const { access } = await member(c), { db } = c.var.data;
     return c.json(await exposureOf(db, access.projectId, await libraryOf(db, access.workspaceId)));
@@ -179,8 +187,8 @@ const workspaceOf = (c: Context<Env>) => Storage.Get.Req.shape.params.parse(c.re
 /** What a workspace holds, and which extension versions it blocks. */
 export const storageRoutes = new Hono<Env>()
   .get('/:workspaceId/storage', async (c) => {
-    const { db } = c.var.data, { workspaceId } = await memberOf(db, callerOf(c), workspaceOf(c));
-    return c.json({ ...await usage(db, workspaceId), limit: await storageLimit(db, workspaceId) });
+    const { db } = c.var.data, caller = callerOf(c), { workspaceId, role } = await memberOf(db, caller, workspaceOf(c)), now = await usage(db, workspaceId);
+    return c.json({ ...now, limit: await storageLimit(db, workspaceId), extra: role === 'owner' ? await extraStorage(db, c.env, workspaceId, caller.userId, now.used) : null, ending: c.env.STORAGE_REMOVAL === '1' ? await endingOf(db, workspaceId) : null });
   })
   .get('/:workspaceId/storage/old', async (c) => {
     const { db } = c.var.data, { workspaceId } = await ownerOf(db, callerOf(c), workspaceOf(c));

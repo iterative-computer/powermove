@@ -5,11 +5,12 @@ import type { z } from 'zod';
 import { SYNC_LIMITS, type Exposure, type LineMove as Wire } from '@powermove/registry/wire';
 import type { Place } from '../access';
 import type { Db } from '../db/client';
-import { list, rowsOf } from '../db/list';
+import { list, rows, rowsOf } from '../db/list';
 import { ancestry, closureOf, everything, manifestsOf, missingFrom, parentsFirst, type Closure, type CommitNode } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
 import { syncError, V2Error } from '../v2-error';
 import { settle } from './guests';
+import { key, Marks } from './marks';
 import { libraryOf, type Line } from './refs';
 
 export type LineMove = z.infer<typeof Wire>;
@@ -18,25 +19,13 @@ export type LineMove = z.infer<typeof Wire>;
     wait for each other. */
 export const pushLock = (tx: Db, workspaceId: string) => tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`push:${workspaceId}`}))`);
 
-export interface Mark { guest: string | null; at: string }
-export const key = ({ id, tree }: { id: string; tree: string }) => `${id} ${tree}`;
-/** What the workspace knows of versions by now: `clean` on a line already, `marked` with a guest's change nobody accepted. */
-export interface Marks { clean: Set<string>; marked: Map<string, Mark> }
-
-/** Of these moves, those that would start a line in a team's library, whose members could then read it. */
-export async function joining(db: Db, workspaceId: string, moves: LineMove[]): Promise<LineMove[]> {
-  const starts = moves.filter(({ from }) => from === null);
-  if (!starts.length) return [];
-  const [there] = rowsOf<{ team: boolean; ids: string[] }>(await db.execute(sql`select personal_of is null as team, coalesce((select jsonb_agg(e.id) from workspace_extensions e where e.workspace_id = w.id and e.id in ${list(starts.map(({ id }) => id))}), '[]') as ids
-    from workspaces w where w.id = ${workspaceId}::uuid`));
-  return there?.team ? starts.filter(({ id }) => !there.ids.includes(id)) : [];
-}
-
-/** Refuses to start a line under the id of a copy that whoever pushes has in another library. Each library's copy has its
-    own, so that no id ever makes two of them look like one. */
-async function refuseTaken(tx: Db, workspaceId: string, userId: string, ids: string[]): Promise<void> {
-  const taken = rowsOf<{ id: string }>(await tx.execute(sql`select e.id from workspace_extensions e join workspace_members m on m.workspace_id = e.workspace_id and m.user_id = ${userId} where e.id in ${list(ids)} and e.workspace_id <> ${workspaceId}::uuid
-    union select l.id from library_links l join workspaces w on w.id = ${workspaceId}::uuid and w.personal_of is null where l.user_id = ${userId} and l.id in ${list(ids)}`)).map(({ id }) => id);
+interface Start { id: string; extensionId: string }
+/** Refuses an extension that starts under the id of a copy that whoever pushes has in another library, or a line of their own
+    beside the copy they keep together with a team's. Each library's copy has one id, and no id is two of them. */
+async function refuseTaken(tx: Db, workspaceId: string, userId: string, starts: Start[], lines: Start[]): Promise<void> {
+  const ids = list(starts.map(({ id }) => id)), taken = rowsOf<{ id: string }>(await tx.execute(sql`select e.id from workspace_extensions e join workspace_members m on m.workspace_id = e.workspace_id and m.user_id = ${userId} where e.id in ${ids} and e.workspace_id <> ${workspaceId}::uuid
+    union select l.id from library_links l join workspaces w on w.id = ${workspaceId}::uuid and w.personal_of is null where l.user_id = ${userId} and l.id in ${ids}
+    union select r.id from ${rows(lines, 'id text, "extensionId" text')} join library_links l on l.user_id = ${userId} and l.extension_id = r."extensionId" and l.id <> r.id join workspaces w on w.id = ${workspaceId}::uuid and w.personal_of = ${userId}`)).map(({ id }) => id);
   if (taken.length) throw syncError({ code: 'bad_extension', extensions: taken });
 }
 
@@ -87,8 +76,6 @@ export abstract class Lines {
 
   /** Checks every move of a line, and what each adds to it. Answers with how many commits that is. */
   protected async advanceLines(library: Map<string, Line>): Promise<number> {
-    const starts = this.moves.filter(({ id }) => !library.has(id)).map(({ id }) => id);
-    if (starts.length) await refuseTaken(this.tx, this.access.workspaceId, this.userId, starts);
     for (const move of this.moves) this.lines.set(move.id, await this.advanceLine(move, library));
     return [...this.lines.values()].reduce((sum, line) => sum + line.length, 0);
   }
@@ -98,7 +85,7 @@ export abstract class Lines {
     const commits = await this.advance(sql`from extension_commits c where c.workspace_id = ${this.access.workspaceId}::uuid and c.id = ${id}`, line?.commit ?? null, from, to);
     if (commits.some((commit) => !commit.line)) throw bad();
     const other = line ? undefined : [...library.values()].find((one) => one.extensionId === extensionId);
-    if (other) throw syncError({ code: 'extension_exists', extensionId, existing: other.id });
+    if (other) throw syncError({ code: 'extension_exists', extensionId, existing: other.id, newest: { commit: other.commit, tree: other.tree } });
     return commits;
   }
 
@@ -127,26 +114,24 @@ export abstract class Lines {
     if (bad.length) throw syncError({ code: 'bad_extension', extensions: [...new Set(bad.map(({ id }) => id))] });
   }
 
-  protected async marks(): Promise<Marks> {
-    const { tx, access: { workspaceId } } = this;
-    return {
-      clean: new Set(rowsOf<{ id: string; tree: string }>(await tx.execute(sql`select id, tree from extension_commits where workspace_id = ${workspaceId}::uuid`)).map(key)),
-      marked: new Map(rowsOf<Mark & { id: string; tree: string }>(await tx.execute(sql`select v.id, v.tree, v.guest, v.guest_at::text as at from project_versions v join projects p on p.id = v.project_id
-        where p.workspace_id = ${workspaceId}::uuid and v.guest_mark and v.accepted_at is null`)).map((row) => [key(row), row])),
-    };
+  /** What this push is the first to bring to the workspace, on a line or held in a project: checked, and for a team's
+      members, who could then read it, named as `share_extension` does. */
+  protected async starts(library: Map<string, Line>, entries: LockEntry[] = []): Promise<string[]> {
+    const { tx, access: { workspaceId } } = this, lines = this.moves.filter(({ id }) => !library.has(id)), begun = new Set(lines.map(({ id }) => id));
+    const off = entries.filter(({ id }) => !library.has(id) && !begun.has(id));
+    const known = new Set(off.length ? rowsOf<{ id: string }>(await tx.execute(sql`select distinct v.id from project_versions v join projects p on p.id = v.project_id where p.workspace_id = ${workspaceId}::uuid and v.id in ${list(off.map(({ id }) => id))}`)).map(({ id }) => id) : []);
+    const held = new Map(off.filter(({ id }) => !known.has(id)).map((entry) => [entry.id, entry]));
+    if (!lines.length && !held.size) return [];
+    await refuseTaken(tx, workspaceId, this.userId, [...lines, ...held.values()], lines);
+    const [workspace] = rowsOf<{ team: boolean }>(await tx.execute(sql`select personal_of is null as team from workspaces where id = ${workspaceId}::uuid`));
+    return workspace!.team ? [...lines.map(({ id, to }) => `${id} ${to}`), ...[...held.values()].map(key)] : [];
   }
 
-  /** Whether a version for a line holds what a guest brought, here or in another project. */
-  protected async carries(id: string, tree: string, { clean, marked }: Marks): Promise<boolean> {
-    if (clean.has(key({ id, tree }))) return false;
-    if (marked.has(key({ id, tree }))) return true;
-    const { workspaceId } = this.access, inside = everything(await closureOf(this.tx, null, [tree]));
-    return rowsOf(await this.tx.execute(sql`select 1 from guest_content where workspace_id = ${workspaceId}::uuid and accepted_at is null and sha in ${list(inside)} limit 1`)).length > 0;
-  }
+  protected marks(): Promise<Marks> { return Marks.read(this.tx, this.access.workspaceId, this.userId); }
   /** The versions these moves would put on a line that carry a guest's change. */
   protected async carried(marks: Marks): Promise<{ id: string; tree: string }[]> {
     const found: { id: string; tree: string }[] = [];
-    for (const [id, line] of this.lines) for (const { tree } of line) if (await this.carries(id, tree!, marks)) found.push({ id, tree: tree! });
+    for (const { id, extensionId } of this.moves) for (const { tree } of this.lines.get(id)!) if (await marks.of({ id, extensionId, tree: tree! })) found.push({ id, tree: tree! });
     return found;
   }
 

@@ -92,8 +92,8 @@ export const Library = {
   LinkReaders: { Req: Req(Own, Team), Res: z.object({ readers: z.array(LibraryReaders) }) },
   /** PUT /v2/library/links/:id, with `keep_together`. The team is one the caller is in, and never their own workspace. The
       person's copy may be on their Macs alone (sync off, or no plan); `bad_extension` when `id` is one of a team's, or of
-      another extension. The server only remembers it: a change goes to each side by a push of its own.
-      `changed` 409: `readers` are others by now. `linked` 409: either copy is kept together with another already. */
+      another extension, or not the id their Library has it under. The server only remembers it: a change goes to each side by a push of its own.
+      `changed` 409: `readers` are others by now. `linked` 409: either copy, or another of that extension, is kept together already. */
   Link: { Req: Req(Own, Empty, Team.extend({ readers: Shown.default([]) })), Res: LibraryState },
   /** DELETE /v2/library/links/:id, with `keep_separate`. Leaving the team ends its links too. */
   Unlink: { Req: Req(Own), Res: NoContent },
