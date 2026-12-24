@@ -6,6 +6,7 @@ import { dataFor } from './db/client';
 import { releaseCards } from './billing/cardholder';
 import { sweepHolds } from './billing/ledger';
 import { sweepStorage } from './sweep';
+import { reconcileAll } from './billing/webhook';
 import { productionProblems } from './production';
 
 const SWEEP_MS = 5 * 60_000;
@@ -68,6 +69,7 @@ export async function sweepClaimed(data: Data, env: CloudflareBindings, shas: st
 export async function runGc(data: Data, env: CloudflareBindings): Promise<void> {
   await sweepHolds(data.db);
   await releaseCards(data, env);
+  await reconcileAll(data, env);
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
   await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - interval '2 days'`);
