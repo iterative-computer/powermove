@@ -9,10 +9,11 @@
 //! them read as something else.
 mod api;
 mod http;
+pub mod library;
 pub mod person;
 pub mod shared;
 pub mod transfer;
 pub mod wire;
 
-pub use api::Cloud;
+pub use api::{Cloud, Objects};
 pub use http::{Body, Error, Failed, FileError, Moved, Problem, Refusal, Reply, Request, Result, Transport};

@@ -324,7 +324,7 @@ impl Shared<'_> {
                 objects: objects[part(objects.len())].to_vec(),
                 media: media[part(media.len())].to_vec(),
             };
-            let lacks = self.transfer.ask(|_| self.cloud.missing(&link.project, &named))?;
+            let lacks = self.transfer.ask(|_| self.cloud.missing((&link.project).into(), &named))?;
             out.objects.extend(lacks.objects);
             out.media.extend(lacks.media);
         }
@@ -625,10 +625,10 @@ impl Shared<'_> {
         }
         for (key, ids) in objects {
             let load = |id| Ok(extensions.object(key, id)?);
-            send_objects(self.cloud, project, &ids, &load, transfer)?;
+            send_objects(self.cloud, project.into(), &ids, &load, transfer)?;
         }
         let load = |id| Ok(self.history.object(id)?);
-        send_objects(self.cloud, project, &self.history.unsent_objects(going.to)?, &load, transfer)
+        send_objects(self.cloud, project.into(), &self.history.unsent_objects(going.to)?, &load, transfer)
     }
 
     /// Moves the refs, and records here that they did.
@@ -811,7 +811,7 @@ impl Shared<'_> {
                 let tree = self.extensions().version(&line.key, *commit)?.tree;
                 ids.extend(self.extensions().objects_in(&line.key, &[tree])?);
             }
-            send_objects(self.cloud, &link.project, &ids, &load, self.transfer)?;
+            send_objects(self.cloud, (&link.project).into(), &ids, &load, self.transfer)?;
         }
         Ok(())
     }

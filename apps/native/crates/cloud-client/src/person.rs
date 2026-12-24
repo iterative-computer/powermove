@@ -118,6 +118,16 @@ pub enum Action {
         workspace: Uuid,
         team: ExtensionCloudId,
     },
+    /// Has a Mac keep the person's Library in step by itself.
+    SyncLibrary {
+        /// Of the key that Mac signs with from then on.
+        fingerprint: String,
+        /// Whom a change to the Library reaches, as shown.
+        readers: Vec<String>,
+    },
+    StopLibrarySync {
+        workspace: Uuid,
+    },
     /// Storing up to `bytes` past the plan, for up to `cents` a month before
     /// tax.
     RaiseStorageLimit {
@@ -163,6 +173,8 @@ impl Action {
             Self::ShareExtensions { .. } => "share_extension",
             Self::KeepTogether { .. } => "keep_together",
             Self::KeepSeparate { .. } => "keep_separate",
+            Self::SyncLibrary { .. } => "sync_library",
+            Self::StopLibrarySync { .. } => "stop_library_sync",
             Self::RaiseStorageLimit { .. } => "raise_storage_limit",
             Self::ChangePlan { .. } => "change_plan",
             Self::AcceptRender { .. } => "accept_render_request",
@@ -222,6 +234,10 @@ impl Action {
                 workspace,
                 team,
             } => json!({ "id": own, "workspaceId": workspace, "teamId": team }),
+            Self::SyncLibrary { fingerprint, readers } => {
+                json!({ "fingerprint": fingerprint, "readers": readers })
+            }
+            Self::StopLibrarySync { workspace } => json!({ "workspaceId": workspace }),
             Self::RaiseStorageLimit {
                 workspace,
                 bytes,

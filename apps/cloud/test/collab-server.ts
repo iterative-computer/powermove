@@ -6,12 +6,14 @@
    - people { name, plan? }: an account with its session, and no Mac of its own yet
    - code { email }: the newest six digits mailed to it
    - team { name, owner, members }: account ids; a workspace on Aero
+   - plan { workspaceId, person, plan? }: that plan from now on, or none
+   - week { person }: the days a Mac let in by email waits have passed, by account id
    - spoil { path, times, how }: the next `times` answers to paths holding `path` are wrong: `bytes` (one is changed),
      `cut` (they stop half way) or `busy` (503, and nothing was done) */
 import { createApp } from '../src/app';
-import { publishers, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { personKeys, publishers, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
 import { user } from '../src/db/auth-schema';
-import { eq } from 'drizzle-orm';
+import { and, eq, isNotNull } from 'drizzle-orm';
 import { pgliteData } from './db';
 import { type FakeEmail, makeEnv } from './env';
 import { seedSession } from './helpers';
@@ -41,6 +43,15 @@ const helpers: Record<string, (body: any) => Promise<unknown>> = {
     await data.db.insert(workspaceMembers).values([{ workspaceId, userId: owner, role: 'owner' }, ...members.map((userId: string) => ({ workspaceId, userId, role: 'member' }))]);
     await subscribe(owner, 'aero', workspaceId);
     return { id: workspaceId };
+  },
+  async plan({ workspaceId, person, plan }) {
+    await data.db.delete(subscriptions).where(eq(subscriptions.workspaceId, workspaceId));
+    if (plan) await subscribe(person, plan, workspaceId);
+    return {};
+  },
+  async week({ person }) {
+    await data.db.update(personKeys).set({ usableAt: new Date() }).where(and(eq(personKeys.userId, person), isNotNull(personKeys.usableAt)));
+    return {};
   },
   async spoil(what) { spoiled.push(what); return {}; },
 };
