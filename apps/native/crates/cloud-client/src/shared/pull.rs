@@ -455,7 +455,8 @@ impl Shared<'_> {
             keep_own(&mut project, &open.project);
             media::point(&mut project, &files, &arrived, self.profile, self.id())?;
             let label = "Open the shared version";
-            if self.mac.replace(project, label, open.at).map_err(Error::Here)? {
+            let fonts = media::fonts(&files)?;
+            if self.mac.replace(project, &fonts, label, open.at).map_err(Error::Here)? {
                 self.mac.save().map_err(Error::Here)?;
                 return Ok(());
             }
@@ -529,6 +530,9 @@ impl Shared<'_> {
                 if path.starts_with(&incoming) {
                     let _ = std::fs::remove_file(&path);
                 }
+            }
+            if file.kind == Kind::Font {
+                self.history.fonts().keep(sha256.as_str(), &to)?;
             }
             not_ours.remove(sha256.as_str());
             at.insert(sha256, to);
@@ -656,9 +660,10 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
         shared.mac.extensions_changed();
         Ok(())
     }
-    fn media(&mut self, pull: &Journal, _: &Path) -> Done<()> {
-        let files = self.shared.history.files(pull.to).map_err(said)?;
-        self.shared.mac.take_fonts(&media::fonts(&files).map_err(said)?)
+    /// Every file is in its place already, and the fonts change with the
+    /// text that is set in them.
+    fn media(&mut self, _: &Journal, _: &Path) -> Done<()> {
+        Ok(())
     }
     fn document(&mut self, pull: &Journal, _: &Path) -> Done<()> {
         if pull.from == Some(pull.to) {
@@ -666,19 +671,22 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
         }
         let shared = self.shared;
         let (writes, history) = (self.writes(pull)?, &shared.history);
-        let from = without_locks(match pull.from {
+        let from = match pull.from {
             Some(from) => history.files(from).map_err(said)?,
             None => shared.empty(&shared.mac.open()?.project).map_err(said)?,
-        });
-        let to = without_locks(history.files(pull.to).map_err(said)?);
+        };
+        let to = history.files(pull.to).map_err(said)?;
+        let fonts = media::fonts(&to).map_err(said)?;
+        let same_fonts = media::fonts(&from).map_err(said)? == fonts;
+        let (from, to) = (without_locks(from), without_locks(to));
         // The person may have gone on working: what they did since is theirs.
         for _ in 0..TRIES {
             let open = shared.mac.open()?;
             let live = as_shared(&open.project, &from).map_err(said)?;
-            if live.files == to {
+            if live.files == to && same_fonts {
                 return Ok(());
             }
-            self.edited = live.files != from;
+            self.edited = live.files != from && live.files != to;
             let files = if !self.edited {
                 to.clone()
             } else {
@@ -690,7 +698,7 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
             keep_own(&mut project, &open.project);
             media::point(&mut project, &files, &writes.files, shared.profile, shared.id())
                 .map_err(said)?;
-            if shared.mac.replace(project, &pull.label, open.at)? {
+            if shared.mac.replace(project, &fonts, &pull.label, open.at)? {
                 return Ok(());
             }
         }

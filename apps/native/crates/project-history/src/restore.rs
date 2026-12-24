@@ -7,6 +7,7 @@ use crate::{ObjectId, ProjectHistory, Result, storage};
 use pm_kernel::Call;
 use pm_kernel::media_archive::sampled_fingerprint;
 use pm_kernel::project_files::RESTORE;
+use pm_kernel::project_fonts::RestoredFonts;
 use pm_kernel::project_io::{MediaSource, MediaTable};
 use pm_model::shared_tree::{self, Media};
 use pm_model::{Map, Value};
@@ -17,6 +18,9 @@ use std::{collections::BTreeMap, ffi::CStr, path::Path};
 pub struct Restore {
     /// The whole project as it will be.
     pub project: Value,
+    /// The fonts it was set in; `None` for a version that doesn't say, which
+    /// takes the project's as they are.
+    pub fonts: Option<RestoredFonts>,
     /// The undo step's name, and what its version will say.
     pub label: String,
     /// What won't be as it was then, to show before anything happens.
@@ -29,12 +33,16 @@ pub enum Inexact {
     MediaMissing { name: String },
     /// The file is there and was changed since.
     MediaChanged { name: String },
+    /// A font the version is set in isn't on this Mac any more, so its text
+    /// is drawn with another.
+    FontMissing { family: String },
 }
 impl std::fmt::Display for Inexact {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MediaMissing { name } => write!(f, "“{name}” can’t be found."),
             Self::MediaChanged { name } => write!(f, "“{name}” was changed since then."),
+            Self::FontMissing { family } => write!(f, "The font “{family}” can’t be found."),
         }
     }
 }
@@ -44,6 +52,7 @@ impl Restore {
         Call::Restore {
             project: self.project,
             label: self.label,
+            fonts: self.fonts,
             expected_revision,
             expected_document,
         }
@@ -74,9 +83,13 @@ impl ProjectHistory {
             };
         }
         let known = shared_tree::media(&files).map_err(storage)?;
-        let inexact = inexact(&project, now, &known, file, media);
+        let mut inexact = inexact(&project, now, &known, file, media);
+        let (fonts, gone) = self.fonts_of(&files)?.unzip();
+        let gone = gone.unwrap_or_default().into_iter();
+        inexact.extend(gone.map(|family| Inexact::FontMissing { family }));
         Ok(Restore {
             project,
+            fonts,
             label: format!("{RESTORE}{}", when(self.version(commit)?.time)),
             inexact,
         })

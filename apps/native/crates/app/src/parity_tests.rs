@@ -1610,6 +1610,7 @@ fn linked_folder_save_reopen_resolves_in_place_without_retained_copy() {
                 pm_kernel::Call::Restore {
                     project: pm_model::json::parse(&project.to_string()).unwrap(),
                     label: "Link Folder".into(),
+                    fonts: None,
                     expected_revision: published.revision(),
                     expected_document: published.snapshot.doc_id,
                 },

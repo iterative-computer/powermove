@@ -212,7 +212,13 @@
   // The engine's faces for the project's text, under the names its CSS uses,
   // so a hidden element an extension measures lays out as the engine draws.
   // Later batches wait for them: no read measures a fallback meanwhile.
-  const loadFonts = async (faces) => {
+  // Those that were others before (the project's fonts changed) go with it.
+  const fontFaces = new Map();
+  const loadFonts = async (faces, gone) => {
+    for (const key of gone) {
+      document.fonts.delete(fontFaces.get(key));
+      fontFaces.delete(key);
+    }
     await Promise.all(
       faces.map(async (face) => {
         const font = new FontFace(
@@ -221,6 +227,7 @@
           { weight: String(face.weight), style: face.style },
         );
         document.fonts.add(font);
+        fontFaces.set(face.key, font);
         try {
           await font.load();
         } catch (_) {}
@@ -473,7 +480,7 @@
     } else if (event.kind === "panel_layout") {
       panelLayouts.enqueue(event.placements, event.active, event.sequence);
     } else if (event.kind === "fonts") {
-      await loadFonts(event.faces);
+      await loadFonts(event.faces, event.gone);
     } else if (event.kind === "theme") {
       nativeCSS = event.css;
       nativeScheme = event.scheme;

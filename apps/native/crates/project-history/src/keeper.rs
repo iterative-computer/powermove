@@ -17,7 +17,7 @@
 //! is; [`Keeper::versioned`] says which project's file is still ahead of its
 //! history.
 use crate::{
-    Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
+    fonts, Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
     SAVED_OUTSIDE, SavedFile, media::Saving, new_project_id, place, storage, usable_id,
 };
 use pm_ext_history::{History, registry::Registry};
@@ -36,7 +36,6 @@ use std::{
 /// being finished always, one that couldn't be written later each time.
 const TRY_AGAIN: Duration = Duration::from_secs(2);
 const TRY_AGAIN_AT_MOST: Duration = Duration::from_secs(60);
-const EXTENSIONS: &str = "extensions.lock";
 /// The sidecar's member for the project one was saved from, until it has the
 /// copies of extensions that one keeps.
 const COPIES_FROM: &str = "copiesFrom";
@@ -45,6 +44,7 @@ pub type AskExtensions = dyn Fn(&str, u64, &Document) -> Option<Value> + Send + 
 /// How long a quit waits for the last saves' versions. What isn't done by
 /// then is made when the project is next opened.
 const AT_QUIT: Duration = Duration::from_secs(2);
+const EXTENSIONS: &str = "extensions.lock";
 
 /// Keeps the history of a profile's project files. Give it to the kernel as
 /// `KernelConfig::project_files`.
@@ -376,24 +376,29 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         history.update_sidecar(|s| s.file = Some(file))?;
         return Err(Error::Arriving);
     }
-    let mut lists = Files::new();
+    let mut locks = Files::new();
     for lock in shared_tree::LOCKS {
         if let Some(head) = head
             && let Some(list) = history.file(head, lock)?
         {
-            lists.insert(lock.into(), list);
+            locks.insert(lock.into(), list);
         }
     }
-    let changed = match &seen.extensions {
-        // A shared project's list is its push's to write: every version's is
-        // read there, and a person is asked before it names what the others
-        // don't have.
-        Some(found) if known.cloud_project.is_none() => name_extensions(&mut lists, found),
-        // Nobody could say: they are what the newest version, or a pull, said.
-        _ => false,
-    };
-    // The file doesn't say which extensions it uses, so the same bytes are a
-    // version of their own when those changed.
+    // What nobody could say is what the newest version, or a pull, said.
+    // A shared project's list of extensions is its push's to write: every
+    // version's is read there, and a person is asked before it names what the
+    // others don't have.
+    let mut changed = false;
+    if let Some(found) = &seen.locks.extensions
+        && known.cloud_project.is_none()
+    {
+        changed |= put_lock(&mut locks, EXTENSIONS, found);
+    }
+    if let Some(found) = &seen.locks.fonts {
+        changed |= put_lock(&mut locks, fonts::LOCK, &fonts::shared(found));
+    }
+    // The file says neither which extensions it uses nor all of its fonts, so
+    // the same bytes are a version of their own when those changed.
     if look == Look::New
         && !changed
         && let Some(head) = head
@@ -401,8 +406,8 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
     {
         return Ok(Committed::Already(head));
     }
-    let (mut files, local) = read(&history, seen, head)?;
-    files.extend(lists);
+    let (mut files, local) = read(&history, seen, head, &mut locks)?;
+    files.extend(locks);
     history.remember_local(&local)?;
     let (author, message) = match &seen.why {
         Seen::Saved { by } => (author(*by), SAVED),
@@ -422,16 +427,16 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
     }
     Ok(made)
 }
-/// Puts what a save `found` in `lists`. Whether that is news; a project that
-/// never used an extension has no such file.
-fn name_extensions(lists: &mut Files, found: &Value) -> bool {
-    let none = found.get("extensions").and_then(Value::as_object).is_none_or(|all| all.is_empty());
-    if none && !lists.contains_key(EXTENSIONS) {
+/// Puts what was `found` in `locks` as the file `lock`. Whether that is news;
+/// a project that never used an extension, or a font, has no such file.
+pub(crate) fn put_lock(locks: &mut Files, lock: &str, found: &Value) -> bool {
+    let all = found.get(lock.trim_end_matches(".lock")).and_then(Value::as_object);
+    if all.is_none_or(|all| all.is_empty()) && !locks.contains_key(lock) {
         return false;
     }
     let list = (pm_model::json::to_canonical_string(found) + "\n").into_bytes();
-    let before = lists.insert(EXTENSIONS.into(), list);
-    before.as_ref() != lists.get(EXTENSIONS)
+    let before = locks.insert(lock.into(), list);
+    before.as_ref() != locks.get(lock)
 }
 fn author(by: Origin) -> Author {
     match by {
@@ -442,10 +447,12 @@ fn author(by: Origin) -> Author {
 
 /// The shared files of the project `seen` holds, and what stays on this Mac.
 /// Originals a shared project links to are kept until the cloud has them.
+/// `locks` gets the fonts the file names, where no save said.
 fn read(
     history: &ProjectHistory,
     seen: &ProjectFileSeen,
     head: Option<ObjectId>,
+    locks: &mut Files,
 ) -> Result<(Files, Value)> {
     let file = match seen.version.reader() {
         Some(file) => file?,
@@ -467,6 +474,12 @@ fn read(
     };
     let read = container::read_container(&file, options).map_err(storage)?;
     let mut document = read.document;
+    let carried = document.get(pm_kernel::project_fonts::MEMBER);
+    // No older version of the app knows a font's record, so the container
+    // lists it apart.
+    let records: Vec<_> = read.media.iter().chain(&read.archived_media).collect();
+    let found = seen.locks.fonts.as_ref();
+    fonts::of_file(history, locks, found, carried, &file, &records)?;
     let whole = document.get("proj").is_some_and(Value::is_truthy);
     let project = match document.as_object_mut() {
         Some(members) if whole => members.get_mut("proj").unwrap(),

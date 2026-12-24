@@ -588,7 +588,7 @@ struct StudioSceneKey {
     document: u64,
     revision: u64,
     time: u64,
-    fonts: Option<u64>,
+    fonts: u64,
 }
 struct StudioSceneCache {
     key: StudioSceneKey,
@@ -1654,7 +1654,7 @@ impl GizmoSurface {
                 document: p.snapshot.doc_id,
                 revision: p.snapshot.revision,
                 time: time.to_bits(),
-                fonts: crate::text_host::render_fonts().map(|fonts| fonts.generation()),
+                fonts: crate::text_host::generation(&pm_text::host::FontsFor::Project(p.snapshot.doc_id)),
             };
             let cache = match self.studio_scene_cache.as_ref() {
                 Some(cache) if cache.key == key => cache,

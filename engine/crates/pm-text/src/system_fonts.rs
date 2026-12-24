@@ -80,9 +80,10 @@ pub fn listings() -> u64 {
     LISTINGS.load(Ordering::Relaxed)
 }
 
-/// Calls `listener` after every change, on the thread that saw it (the main
-/// thread for CoreText's own; it must not block), for as long as it answers
-/// true.
+/// Calls `listener` after every change of the installed fonts or of a
+/// project's own ([`crate::host::FontBroker::set_project_fonts`]), on the
+/// thread that saw it (the main thread for CoreText's own; it must not
+/// block), for as long as it answers true.
 pub fn on_change(listener: impl Fn() -> bool + Send + Sync + 'static) {
     watch();
     LISTENERS
@@ -94,6 +95,11 @@ pub fn on_change(listener: impl Fn() -> bool + Send + Sync + 'static) {
 /// A change happened: what the notification does.
 pub fn changed() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
+    tell();
+}
+
+/// Runs the listeners: something draws with other fonts now.
+pub(crate) fn tell() {
     LISTENERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

@@ -984,6 +984,7 @@ impl Automation {
                     Call::Restore {
                         project,
                         label: "Roll back agent changes".into(),
+                        fonts: None,
                         expected_revision: expected,
                         expected_document: view.document,
                     },
@@ -1088,6 +1089,7 @@ impl Automation {
                     Call::Restore {
                         project: model(&value),
                         label: "Roll back agent changes".into(),
+                        fonts: None,
                         expected_revision: expected,
                         expected_document: document,
                     },
@@ -1913,6 +1915,7 @@ impl ActorAutomation {
             Call::Restore {
                 project: model(&value),
                 label: "Roll back agent changes".into(),
+                fonts: None,
                 expected_revision,
                 expected_document,
             },

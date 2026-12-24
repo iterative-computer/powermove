@@ -182,7 +182,7 @@ fn a_save_says_which_extensions_the_project_uses() {
     };
     let said = || {
         let seen = std::mem::take(&mut *keeper.seen.lock().unwrap());
-        let seen = seen.into_iter().map(|file| (file.project, file.extensions));
+        let seen = seen.into_iter().map(|file| (file.project, file.locks.extensions));
         seen.collect::<Vec<_>>()
     };
     uses("p", "before it had a file");

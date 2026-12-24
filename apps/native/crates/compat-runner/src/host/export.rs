@@ -92,6 +92,7 @@ pub(super) struct Exports {
 pub(super) struct Route {
     pub(super) inbox: Sender<RunInput>,
     pub(super) view: u64,
+    pub(super) fonts: crate::FontsFor,
     pub(super) batches: VecDeque<AdmittedDomBatch>,
     pub(super) host: Option<Arc<NativeHost>>,
     pub(super) progress: Arc<ExportProgress>,
@@ -143,8 +144,10 @@ impl Exports {
         self.runs.clear();
         self.captures.clear();
     }
-    pub(super) fn pages(&self) -> Vec<(String, u64)> {
-        self.runs.iter().map(|(j, r)| (j.clone(), r.view)).collect()
+    pub(super) fn pages(&self) -> Vec<(String, u64, crate::FontsFor)> {
+        (self.runs.iter())
+            .map(|(job, r)| (job.clone(), r.view, r.fonts.clone()))
+            .collect()
     }
     pub(super) fn batches(&mut self, job: &str) -> Option<&mut VecDeque<AdmittedDomBatch>> {
         self.runs.get_mut(job).map(|r| &mut r.batches)
@@ -166,6 +169,8 @@ pub(super) struct Start {
     pub(super) frames: Option<crate::FrameRenderer>,
     pub(super) viewport: Option<(f32, f32, f32)>,
     pub(super) text: Option<CanvasText>,
+    /// What the job draws with, whatever the project has by then.
+    pub(super) fonts: crate::FontsFor,
     pub(super) rasters: Option<RasterHooks>,
     pub(super) vars: Option<crate::VarsSource>,
     pub(super) kernel: KernelHandle,
@@ -178,6 +183,7 @@ pub(super) struct Start {
 }
 
 struct Events {
+    job: String,
     inbox: Sender<RunInput>,
     shared: Arc<Shared>,
     measuring: Mutex<Measures>,
@@ -209,10 +215,11 @@ impl RealmEvents for Arc<Events> {
             self.failed.lock().unwrap().insert(id.to_owned());
         }
     }
-    /// The faces its project's text uses reach the window like the live
-    /// realm's; nothing else this realm asks of the window is shown.
-    fn request(&self, request: Value) {
+    /// The faces its project's text uses are asked of the window, for this
+    /// job's page; nothing else this realm asks of the window is shown.
+    fn request(&self, mut request: Value) {
         if request["kind"] == "fonts" {
+            request["job"] = self.job.as_str().into();
             self.shared.update(|p| p.requests.push(request));
         } else if let Some(token) = request["token"].as_u64() {
             let _ = self.inbox.send(RunInput::Refuse(token));
@@ -308,6 +315,7 @@ struct Run {
 /// Runs one export realm on the calling thread until its export or window ends.
 pub(super) fn run(start: Start, inbox: Sender<RunInput>, input: Receiver<RunInput>) {
     let events = Arc::new(Events {
+        job: start.job.clone(),
         inbox,
         shared: start.shared.clone(),
         measuring: Mutex::new(Measures {
@@ -406,6 +414,7 @@ impl Run {
         if let Some(text) = self.start.text.take() {
             host.set_text(text);
         }
+        host.set_fonts(self.start.fonts.clone());
         // Answers go to the export's wait; this realm's wrappers never change
         // what the window's viewer or other exports see.
         // A batch answered after a layout read went unanswered is failed:
@@ -414,7 +423,7 @@ impl Run {
         host.set_rasters(self.start.rasters.clone().map(|hooks| {
             let answers = hooks.answers.clone();
             RasterHooks {
-                producing: Arc::new(move |on, _, _| producing.store(on, Ordering::Release)),
+                producing: Arc::new(move |p| producing.store(p.on, Ordering::Release)),
                 answers: Arc::new(move |batch, given: Vec<RasterAnswer>| {
                     if events.layout_failed.load(Ordering::Acquire) {
                         let failed = given

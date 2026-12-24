@@ -179,9 +179,6 @@ impl Window for Folders {
     fn fonts(&self, _: u64, _: &Document) -> Option<FontsLock> {
         None
     }
-    fn take_fonts(&self, _: u64, _: &FontsLock) {
-        self.step();
-    }
     fn extensions_changed(&self) {
         self.step();
     }
@@ -409,6 +406,7 @@ impl Desk {
         let call = pm_kernel::Call::TakeShared {
             project: pm_model::json::parse_bytes(project.to_string().as_bytes()).unwrap(),
             label: "Edit".into(),
+            fonts: None,
             expected_revision: at.snapshot.revision,
             expected_document: at.snapshot.doc_id,
         };

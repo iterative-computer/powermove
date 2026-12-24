@@ -4,12 +4,15 @@
 //! projects only.
 use pm_kernel::project_files::SharedProjectFiles;
 use pm_kernel::{persistence::DiskFormat, session::*, *};
-use pm_model::{Value, json::parse, shared_tree};
+use pm_kernel::project_fonts::*;
+use pm_model::json::to_canonical_string;
+use pm_model::{Document, Value, json::parse, shared_tree};
 use pm_project_history::{
     Inexact, Keeper, ProjectHistory, SAVED, SAVED_OUTSIDE, SavedFile, Version,
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PROJECT: &str = r##"{"id":"p","name":"Base","compId":"c","compName":"Main","w":320,"h":180,"fps":30,"dur":1,"bg":"#000000","layers":[],"assets":{},"comps":{},"notes":"mine"}"##;
@@ -21,8 +24,12 @@ struct App {
 }
 impl App {
     fn start(profile: &Path) -> App {
+        App::start_with(profile, None)
+    }
+    fn start_with(profile: &Path, fonts: Option<&Arc<Fonts>>) -> App {
         let keeper = Keeper::start(profile);
-        let kernel = kernel(profile, Some(SharedProjectFiles(keeper.clone())));
+        let fonts = fonts.map(|f| SharedProjectFonts(f.clone()));
+        let kernel = kernel(profile, Some(SharedProjectFiles(keeper.clone())), fonts);
         App {
             kernel: Some(kernel),
             keeper,
@@ -46,10 +53,15 @@ impl App {
 fn history(profile: &Path, project: &str) -> ProjectHistory {
     ProjectHistory::open(profile, project).unwrap()
 }
-fn kernel(profile: &Path, project_files: Option<SharedProjectFiles>) -> Kernel {
+fn kernel(
+    profile: &Path,
+    project_files: Option<SharedProjectFiles>,
+    fonts: Option<SharedProjectFonts>,
+) -> Kernel {
     let mut k = Kernel::new(KernelConfig {
         journal_root: Some(profile.join("journals")),
         project_files,
+        fonts,
         ..Default::default()
     });
     k.shell(ShellCall::AttachLibrary {
@@ -210,7 +222,7 @@ fn a_file_saved_without_history_is_committed_when_it_is_opened() {
     // Another Mac, or an app before this one, changes it.
     let elsewhere = tempfile::tempdir().unwrap();
     {
-        let mut k = kernel(elsewhere.path(), None);
+        let mut k = kernel(elsewhere.path(), None, None);
         let s = open(&mut k, "x", SessionSource::File(file.clone()));
         rename(&mut k, &s, "Elsewhere", Caller::native());
         save(&mut k, &s);
@@ -652,6 +664,183 @@ fn a_shared_project_keeps_a_small_copy_until_its_original_is_replaced() {
     rename(app.kernel(), &s, "Replaced", Caller::native());
     save(app.kernel(), &s);
     assert!(proxies(&app).is_empty());
+}
+
+/// Stands in for the application's fonts: what the one open project is set in.
+#[derive(Default)]
+struct Fonts {
+    now: Mutex<(Option<Value>, BTreeMap<String, Vec<u8>>)>,
+    /// The profile's, of files a project brought.
+    cache: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+impl Fonts {
+    /// The project's text is set in these from now on: a font file per
+    /// family, or the version of one of Apple's.
+    fn set(&self, fonts: &[(&str, Result<&[u8], &str>)]) -> String {
+        let mut files = BTreeMap::new();
+        let families: Vec<String> = (fonts.iter())
+            .map(|(family, font)| match font {
+                Ok(file) => {
+                    let sha256 = pm_text::project_fonts::sha256_hex(file);
+                    files.insert(sha256.clone(), file.to_vec());
+                    format!(r#""{family}":{{"Regular":{{"faceIndex":0,"sha256":"{sha256}"}}}}"#)
+                }
+                Err(version) => format!(
+                    r#""{family}":{{"400":{{"system":{{"fingerprint":"f","version":"{version}"}}}}}}"#
+                ),
+            })
+            .collect();
+        let lock = format!(r#"{{"fonts":{{{}}}}}"#, families.join(","));
+        *self.now.lock().unwrap() = (Some(parse(&lock).unwrap()), files);
+        format!("{lock}\n")
+    }
+    /// The families drawn now, with the files they are drawn from.
+    fn drawn(&self) -> (String, Vec<Vec<u8>>) {
+        let now = self.now.lock().unwrap();
+        let lock = to_canonical_string(now.0.as_ref().unwrap());
+        (format!("{lock}\n"), now.1.values().cloned().collect())
+    }
+}
+impl ProjectFonts for Fonts {
+    fn opened(&self, _: u64, member: Option<&Value>, file: &dyn Fn(&str) -> Option<Vec<u8>>) {
+        let empty = || parse(r#"{"fonts":{}}"#).unwrap();
+        let lock = member.cloned().unwrap_or_else(empty);
+        let text = to_canonical_string(&lock);
+        let files = (text.split('"'))
+            .filter(|s| pm_text::project_fonts::is_sha256(s))
+            .filter_map(|s| Some((s.to_owned(), file(s).or_else(|| self.file(s))?)))
+            .collect::<BTreeMap<_, _>>();
+        self.cache.lock().unwrap().extend(files.clone());
+        *self.now.lock().unwrap() = (Some(lock), files);
+    }
+    fn carried(&self, _: u64, _: &Arc<Document>, _: bool) -> Option<CarriedFonts> {
+        let now = self.now.lock().unwrap();
+        let files: BTreeMap<_, _> = (now.1.iter())
+            .map(|(sha256, bytes)| (sha256.clone(), bytes.as_slice().into()))
+            .collect();
+        Some(CarriedFonts {
+            member: now.0.clone().filter(|_| !files.is_empty()),
+            files,
+            lock: now.0.clone(),
+        })
+    }
+    fn now(&self, _: u64) -> Option<Value> {
+        self.now.lock().unwrap().0.clone()
+    }
+    fn file(&self, sha256: &str) -> Option<Vec<u8>> {
+        self.cache.lock().unwrap().get(sha256).cloned()
+    }
+    fn closed(&self, _: u64) {}
+    fn look(&self, _: u64, _: &Document) -> Result<FontReport, String> {
+        Ok(FontReport::default())
+    }
+    fn report(&self, _: u64) -> FontReport {
+        FontReport::default()
+    }
+    fn families(&self, _: u64) -> Vec<String> {
+        vec![]
+    }
+    fn accept(&self, _: u64, _: &str) {}
+    fn axes(&self, _: u64, _: &str) -> Option<Vec<Axis>> {
+        None
+    }
+}
+
+#[test]
+fn a_version_keeps_the_fonts_it_was_set_in_and_brings_them_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("one.pmv");
+    let fonts = Arc::new(Fonts::default());
+    let mut app = App::start_with(dir.path(), Some(&fonts));
+    let s = open(
+        app.kernel(),
+        "p",
+        SessionSource::New(parse(PROJECT).unwrap()),
+    );
+    let lock_of = |id| {
+        let bytes = history(dir.path(), "p").file(id, "fonts.lock").unwrap();
+        bytes.map(|b| String::from_utf8(b).unwrap())
+    };
+
+    // Apple's fonts, which the file itself doesn't name.
+    let apple = fonts.set(&[("Avenir", Err("1"))]);
+    save_as(app.kernel(), &s, &file);
+    assert_eq!(lock_of(app.log("p")[0].id), Some(apple));
+    // A font file, another version of Apple's, and nothing else changed.
+    let studio: &[u8] = b"a studio's font";
+    let with_studio = fonts.set(&[("Avenir", Err("1")), ("Studio", Ok(studio))]);
+    save(app.kernel(), &s);
+    let second = app.log("p")[0].clone();
+    assert_eq!(lock_of(second.id).as_ref(), Some(&with_studio));
+    fonts.set(&[("Avenir", Err("1"))]);
+    save(app.kernel(), &s);
+    app.log("p");
+    let newer = fonts.set(&[("Avenir", Err("2"))]);
+    save(app.kernel(), &s);
+    assert_eq!(lock_of(app.log("p")[0].id).as_ref(), Some(&newer));
+    assert_eq!(app.log("p").len(), 4);
+    save(app.kernel(), &s);
+    assert_eq!(app.log("p").len(), 4, "the same fonts make no version");
+
+    // No project file has the studio's font now: the history does.
+    let sha256 = pm_text::project_fonts::sha256_hex(studio);
+    let kept = history(dir.path(), "p").fonts().path(&sha256).unwrap();
+    assert!(kept.starts_with(dir.path().join("project-history/p")));
+    assert_eq!(std::fs::read(&kept).unwrap(), studio);
+
+    let restore = |app: &mut App, s: &SessionHandle| {
+        let now = project(app.kernel(), s);
+        let history = history(dir.path(), "p");
+        let restore = history.restore(second.id, &now, &file, &Default::default());
+        let restore = restore.unwrap();
+        assert_eq!(restore.inexact, []);
+        let store = app.kernel().project(&s.project).unwrap().store();
+        let restore = restore.call(store.revision(), store.doc_id());
+        call(app.kernel(), s, Caller::native(), restore);
+    };
+    let step = |k: &mut Kernel, s: &SessionHandle, step| {
+        call(k, s, Caller::native(), Call::History(step))
+    };
+    let studios = (with_studio.clone(), vec![studio.to_vec()]);
+    let without = (newer, vec![]);
+    restore(&mut app, &s);
+    assert_eq!(fonts.drawn(), studios);
+    step(app.kernel(), &s, HistoryCall::Undo);
+    assert_eq!(fonts.drawn(), without);
+    step(app.kernel(), &s, HistoryCall::Redo);
+    assert_eq!(fonts.drawn(), studios);
+
+    // A crash before it is saved: the fonts come back with the work.
+    app.kernel().durability_barrier().unwrap();
+    drop(app);
+    let mut app = App::start_with(dir.path(), Some(&fonts));
+    let s = open(app.kernel(), "p", SessionSource::File(file.clone()));
+    assert_eq!(fonts.drawn().0, studios.0);
+    step(app.kernel(), &s, HistoryCall::Undo);
+    restore(&mut app, &s);
+    save(app.kernel(), &s);
+    let log = app.log("p");
+    assert_eq!(log[0].tree, second.tree, "exactly the files it had");
+
+    // Undone and saved, the file keeps what the step goes forward to.
+    step(app.kernel(), &s, HistoryCall::Undo);
+    save(app.kernel(), &s);
+    app.log("p");
+    app.kernel().shell(ShellCall::Close(s.clone())).unwrap();
+    std::fs::remove_file(&kept).unwrap();
+    fonts.cache.lock().unwrap().clear();
+    let s = open(app.kernel(), "p", SessionSource::File(file.clone()));
+    step(app.kernel(), &s, HistoryCall::Redo);
+    assert_eq!(fonts.drawn(), studios);
+
+    // A font that is gone is said before anything is restored.
+    let now = project(app.kernel(), &s);
+    let history = history(dir.path(), "p");
+    let restore = history.restore(second.id, &now, &file, &Default::default());
+    let gone = restore.unwrap().inexact;
+    let family = "Studio".to_owned();
+    assert_eq!(gone, [Inexact::FontMissing { family }]);
+    assert_eq!(gone[0].to_string(), "The font “Studio” can’t be found.");
 }
 
 /// Not a test on its own: saves until it is killed.

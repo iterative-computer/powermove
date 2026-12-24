@@ -806,7 +806,7 @@ fn structural_history_survives_save_and_reopen() {
         .unwrap();
     layers.reverse();
     store
-        .restore_project(project, "Reorder Layers", Origin::Interface)
+        .restore_project(project, "Reorder Layers", Origin::Interface, None)
         .unwrap()
         .unwrap();
     assert_eq!(

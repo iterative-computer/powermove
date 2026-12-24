@@ -4,17 +4,21 @@
 //!
 //! The kernel reads no font. The application attaches a host that says which
 //! ones a project uses; without one a save keeps what the file has.
+use crate::history::History;
+use crate::project_io::save::HistoryToWrite;
 use crate::project_io::{MediaEntry, MediaSource, MediaTable, SavePlan};
 use pm_model::Document;
 use pm_model::json::{Map, Value};
 pub use pm_text::font::Axis;
-pub use pm_text::project_fonts::{FontNotice, FontReport, Problem};
-use std::collections::BTreeMap;
+pub use pm_text::project_fonts::{FontNotice, FontReport, MAX_FONT_BYTES, Problem};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::{fmt, sync::Arc};
 
 /// The envelope member.
 pub const MEMBER: &str = "fonts";
-const RECORD: &str = "font/";
+/// How the record of a font file is named, before its SHA-256.
+pub const RECORD: &str = "font/";
 
 pub fn is_font_record(id: &str) -> bool {
     id.starts_with(RECORD)
@@ -27,11 +31,77 @@ pub struct CarriedFonts {
     pub member: Option<Value>,
     /// Each font file by its SHA-256.
     pub files: BTreeMap<String, Arc<[u8]>>,
+    /// Every font the project is set in, Apple's too, which no file carries:
+    /// what its history keeps.
+    pub lock: Option<Value>,
+}
+
+/// The fonts of an earlier version, coming back with it.
+#[derive(Clone, Debug)]
+pub struct RestoredFonts {
+    /// The lock the version was saved with.
+    pub lock: Value,
+    /// Where each of its font files is, by SHA-256.
+    pub files: BTreeMap<String, PathBuf>,
+}
+
+/// The fonts on either side of an undo step that changed them, as the
+/// member holds them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct FontStep {
+    pub(crate) before: Option<Value>,
+    pub(crate) after: Option<Value>,
+}
+impl FontStep {
+    /// As the undo history and the journal write it.
+    pub(crate) fn to_value(&self) -> Value {
+        let mut out = Map::new();
+        for (side, fonts) in [("before", &self.before), ("after", &self.after)] {
+            if let Some(fonts) = fonts {
+                out.insert(side, fonts.clone());
+            }
+        }
+        Value::Object(out)
+    }
+    pub(crate) fn from_value(value: &Value) -> Self {
+        Self {
+            before: value.get("before").cloned(),
+            after: value.get("after").cloned(),
+        }
+    }
+    /// The steps of `run`, oldest first, as one.
+    pub(crate) fn joined<'a>(run: impl Iterator<Item = &'a Arc<Self>>) -> Option<Arc<Self>> {
+        run.cloned().reduce(|first, last| {
+            Arc::new(Self {
+                before: first.before.clone(),
+                after: last.after.clone(),
+            })
+        })
+    }
+}
+
+/// The font files a member names.
+fn hashes(member: &Value, out: &mut BTreeSet<String>) {
+    match member {
+        Value::Object(members) => {
+            for (key, value) in members.iter() {
+                match value.as_str() {
+                    Some(hash) if key.as_str() == Some("sha256") => {
+                        out.insert(hash.to_owned());
+                    }
+                    _ => hashes(value, out),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| hashes(v, out)),
+        _ => {}
+    }
 }
 
 pub trait ProjectFonts: Send + Sync {
-    /// `doc_id` is open, and draws with what it carries from now on. `file`
-    /// reads one of the font files its project file holds, by its SHA-256.
+    /// `doc_id` is open, or a step changed its fonts: it draws with what
+    /// `member` says from now on. `file` reads one of the font files it
+    /// names, by its SHA-256.
     fn opened(
         &self,
         doc_id: u64,
@@ -43,6 +113,10 @@ pub trait ProjectFonts: Send + Sync {
     /// project has steps to go back to, and what they were set in stays.
     /// Blocks on the font registry.
     fn carried(&self, doc_id: u64, document: &Arc<Document>, undo: bool) -> Option<CarriedFonts>;
+    /// What an open project draws with, as a member holds it.
+    fn now(&self, doc_id: u64) -> Option<Value>;
+    /// A font file the application still has.
+    fn file(&self, sha256: &str) -> Option<Vec<u8>>;
     fn closed(&self, doc_id: u64);
     /// Looks at what `document`, an open project, is set in: the fonts
     /// missing or different here, and what is drawn. Blocks on the registry.
@@ -82,6 +156,15 @@ pub(crate) fn read(media: &MediaTable, sha256: &str) -> Option<Vec<u8>> {
     entry.read().ok()
 }
 
+/// Reads a font file kept on this Mac.
+pub(crate) fn read_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    let size = std::fs::metadata(path).ok()?.len();
+    if size > pm_text::project_fonts::MAX_FONT_BYTES as u64 {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 /// Puts `written`'s fonts in place of the ones `extra` and `media` had.
 pub(crate) fn adopt(extra: &mut Map, media: &mut MediaTable, written: &Written) {
     set_member(extra, written.member.clone());
@@ -94,6 +177,17 @@ pub(crate) fn adopt(extra: &mut Map, media: &mut MediaTable, written: &Written) 
     }
     for record in &written.records {
         media.insert(record.clone());
+    }
+}
+
+/// The member a recovered project opens with, `extra` being its file's and
+/// `saved` the undo history there: a step that changed the fonts since that
+/// save is ahead of it.
+pub(crate) fn recover_member(extra: &mut Map, saved: &History, recovered: &History) {
+    if saved.font_steps() != recovered.font_steps()
+        && let Some(now) = recovered.fonts_now()
+    {
+        set_member(extra, now.clone());
     }
 }
 
@@ -121,11 +215,35 @@ impl SavePlan {
         self.options.fonts = host.map(|host| FontsOf { host, doc_id });
     }
 
-    /// This plan with the fonts its document uses now, when they are not the
-    /// ones it has.
-    pub(crate) fn with_fonts(&self) -> Option<SavePlan> {
+    /// The fonts its document uses now, with the files any step of its undo
+    /// history goes back or forward to. Blocks on the font registry.
+    pub(crate) fn fonts_now(&self) -> Option<CarriedFonts> {
         let of = self.options.fonts.as_ref()?;
-        let fonts = (of.host.0).carried(of.doc_id, &self.document, self.history.has_steps())?;
+        let host = &of.host.0;
+        let mut fonts = host.carried(of.doc_id, &self.document, self.history.has_steps())?;
+        let mut stepped = BTreeSet::new();
+        if let HistoryToWrite::Session(history) = &self.history {
+            for step in history.records().iter().filter_map(|r| r.fonts.as_ref()) {
+                for side in [&step.before, &step.after].into_iter().flatten() {
+                    hashes(side, &mut stepped);
+                }
+            }
+        }
+        for sha256 in stepped {
+            if !fonts.files.contains_key(&sha256) {
+                let id = format!("{RECORD}{sha256}");
+                let held = self.media.iter().find(|m| m.id.as_str() == Some(&id));
+                let bytes = held.and_then(|m| m.read().ok());
+                if let Some(bytes) = bytes.or_else(|| host.file(&sha256)) {
+                    fonts.files.insert(sha256, bytes.into());
+                }
+            }
+        }
+        Some(fonts)
+    }
+
+    /// This plan with `fonts`, when they are not the ones it has.
+    pub(crate) fn with_fonts(&self, fonts: &CarriedFonts) -> Option<SavePlan> {
         let had: Vec<&str> = (self.media.iter())
             .filter_map(|m| m.id.as_str().filter(|id| is_font_record(id)))
             .collect();
@@ -140,19 +258,19 @@ impl SavePlan {
             // Frozen as it is in memory: nothing was going to be written.
             plan.document = crate::model::without_derived_key_ids(&plan.document);
         }
-        set_member(&mut plan.extra, fonts.member);
+        set_member(&mut plan.extra, fonts.member.clone());
         plan.media.retain(|m| {
             let id = m.id.as_str().filter(|id| is_font_record(id));
             id.is_none_or(|id| fonts.files.contains_key(&id[RECORD.len()..]))
         });
-        for (sha256, bytes) in fonts.files {
+        for (sha256, bytes) in &fonts.files {
             let id = format!("{RECORD}{sha256}");
             if !plan.media.iter().any(|m| m.id.as_str() == Some(&id)) {
                 plan.media.push(MediaEntry {
                     id: id.as_str().into(),
                     media_type: "font/sfnt".into(),
                     revision: sha256.as_str().into(),
-                    source: MediaSource::Memory(bytes),
+                    source: MediaSource::Memory(bytes.clone()),
                 });
             }
         }

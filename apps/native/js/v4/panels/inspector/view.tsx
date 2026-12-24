@@ -160,7 +160,7 @@ const sectionSymbols: Partial<Record<SectionAction, string>> = {
 /** What a heading action says; one with a glyph shows only that. */
 const sectionShort: Partial<Record<SectionAction, string>> = {
   "release-precomp": "Release",
-  "use-this-font": "Use This",
+  "use-this-font": "Use This Mac’s",
   "time-remap": "Remap",
   "freeze-frame": "Freeze",
   reverse: "Reverse",

@@ -18,4 +18,5 @@ sha2 = "0.10"
 libc = "0.2"
 
 [dev-dependencies]
+pm-text = { path = "../../../../engine/crates/pm-text" }
 tempfile = "3"

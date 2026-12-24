@@ -87,6 +87,7 @@ impl PreparedEdit {
             Call::Restore {
                 project: self.next.clone(),
                 label: self.label.clone(),
+                fonts: None,
                 expected_revision: self.stamp.revision,
                 expected_document: self.stamp.document,
             },

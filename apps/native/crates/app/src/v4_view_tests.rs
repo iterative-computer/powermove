@@ -923,6 +923,7 @@ fn the_project_grid_hears_its_width_from_a_list_published_again(cx: &mut TestApp
                 pm_kernel::Call::Restore {
                     project: pm_model::json::parse(&project("Renamed")).unwrap(),
                     label: "Rename".into(),
+                    fonts: None,
                     expected_revision: published.revision(),
                     expected_document: published.snapshot.doc_id,
                 },

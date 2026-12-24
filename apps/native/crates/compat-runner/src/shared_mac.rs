@@ -16,10 +16,11 @@ use pm_ext_history::History;
 use pm_kernel::{
     Caller, KernelError, KernelHandle, Reply, Request, Snapshot,
     actor::Published,
+    project_fonts::RestoredFonts,
     session::{SessionDestination, SessionHandle, ShellReply},
 };
 use pm_mcp::extension_lock::ExtensionLock;
-use pm_model::{Document, Value};
+use pm_model::{Document, Value, json::parse_bytes};
 use pm_project_history::{Keeper, ProjectHistory, SavedFile};
 use pm_text::project_fonts::FontsLock;
 use std::{
@@ -47,7 +48,6 @@ pub trait Window: Send + Sync {
     ) -> Said<ExtensionLock>;
     /// The fonts its text is set in; `None` when they can't be asked for.
     fn fonts(&self, project: u64, document: &Document) -> Option<FontsLock>;
-    fn take_fonts(&self, project: u64, lock: &FontsLock);
     /// Extension folders, or which of them projects load, changed.
     fn extensions_changed(&self);
     /// [`Mac::small_copy`].
@@ -127,7 +127,14 @@ impl Mac for OpenProject {
             at: (snapshot.doc_id, snapshot.revision),
         })
     }
-    fn replace(&self, project: Value, label: &str, at: (u64, u64)) -> Said<bool> {
+    fn replace(
+        &self,
+        project: Value,
+        fonts: &FontsLock,
+        label: &str,
+        at: (u64, u64),
+    ) -> Said<bool> {
+        let lock = parse_bytes(fonts.to_value().to_string().as_bytes());
         let since = Instant::now();
         // In between two edits, never in one.
         loop {
@@ -146,6 +153,10 @@ impl Mac for OpenProject {
         let call = pm_kernel::Call::TakeShared {
             project: pm_kernel::project_io::canonical_with_vectors(project),
             label: label.to_owned(),
+            fonts: lock.ok().map(|lock| RestoredFonts {
+                lock,
+                files: Default::default(),
+            }),
             expected_revision: at.1,
             expected_document: at.0,
         };
@@ -202,10 +213,6 @@ impl Mac for OpenProject {
     fn fonts(&self) -> Said<Option<FontsLock>> {
         let snapshot = &self.published()?.snapshot;
         Ok(self.window.fonts(snapshot.doc_id, &snapshot.document))
-    }
-    fn take_fonts(&self, lock: &FontsLock) -> Said<()> {
-        self.window.take_fonts(self.published()?.snapshot.doc_id, lock);
-        Ok(())
     }
     fn take(&self, wanted: &Take<'_>) -> Said<Taken> {
         take(&self.profile, wanted)

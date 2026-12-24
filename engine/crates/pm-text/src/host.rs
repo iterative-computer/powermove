@@ -31,7 +31,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::answers::{Answers, Query, ReplayResolver};
@@ -45,6 +45,16 @@ use crate::project_fonts::FontSet;
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest a question being answered is waited for.
 const ANSWER_LIMIT: Duration = Duration::from_secs(600);
+
+/// Whose fonts text is drawn with.
+#[derive(Clone, Debug)]
+pub enum FontsFor {
+    /// An open project's, whatever they are when asked.
+    Project(u64),
+    /// A job's, as they were when it was made (`None`: the project carried
+    /// none), whether or not its project has changed or closed since.
+    Job(Option<Arc<FontSet>>),
+}
 
 /// Questions a rendering thread has for the registry.
 pub struct FontAsk {
@@ -101,6 +111,8 @@ struct Shared {
     turns: AtomicU64,
     /// The open projects' own fonts, by [`FontBroker::for_project`]'s id.
     projects: Mutex<HashMap<u64, Arc<FontSet>>>,
+    /// Those jobs draw with ([`FontBroker::holding`]).
+    held: Mutex<Vec<Weak<FontSet>>>,
 }
 
 /// The rendezvous between rendering threads and the font service. A handle
@@ -155,6 +167,7 @@ impl FontBroker {
             failed: AtomicU64::new(0),
             turns: AtomicU64::new(0),
             projects: Mutex::new(HashMap::new()),
+            held: Mutex::default(),
         })}
     }
 
@@ -187,9 +200,25 @@ impl FontBroker {
     /// This broker, asking with `fonts` until it is dropped, whether or not
     /// the project they are of is still open.
     pub fn holding(&self, fonts: Arc<FontSet>) -> Self {
+        {
+            let mut held = lock(&self.shared.held);
+            held.retain(|set| set.strong_count() > 0);
+            if !held.iter().any(|set| set.as_ptr() == Arc::as_ptr(&fonts)) {
+                held.push(Arc::downgrade(&fonts));
+            }
+        }
         FontBroker {
             held: Some(fonts),
             ..self.for_none()
+        }
+    }
+
+    /// This broker, asking with `fonts`.
+    pub fn with(&self, fonts: &FontsFor) -> Self {
+        match fonts {
+            FontsFor::Project(project) => self.for_project(*project),
+            FontsFor::Job(Some(set)) => self.holding(set.clone()),
+            FontsFor::Job(None) => self.for_none(),
         }
     }
 
@@ -200,7 +229,8 @@ impl FontBroker {
 
     /// Gives `project` its own fonts, or none: when it closes, or carries
     /// none. True when what the project draws with changed. Takes effect in
-    /// every handle of the project at once, and in no other project.
+    /// every handle of the project at once, and in no other project; whoever
+    /// drew with the earlier ones is told ([`crate::system_fonts::on_change`]).
     pub fn set_project_fonts(&self, project: u64, fonts: Option<Arc<FontSet>>) -> bool {
         let old = {
             let mut projects = lock(&self.shared.projects);
@@ -217,6 +247,7 @@ impl FontBroker {
             drop(old);
             self.sweep();
         }
+        crate::system_fonts::tell();
         true
     }
 
@@ -255,13 +286,13 @@ impl FontBroker {
         self.generation_with(self.project_fonts().as_deref())
     }
 
-    /// Whether `generation` is what some open project, or none, draws with
-    /// now.
+    /// Whether `generation` is what some open project or job, or none, draws
+    /// with now.
     pub fn is_current(&self, generation: u64) -> bool {
+        let is = |set: &FontSet| generation == self.generation_with(Some(set));
         generation == self.generation_with(None)
-            || lock(&self.shared.projects)
-                .values()
-                .any(|set| generation == self.generation_with(Some(set)))
+            || lock(&self.shared.projects).values().any(|set| is(set))
+            || (lock(&self.shared.held).iter()).any(|set| set.upgrade().is_some_and(|set| is(&set)))
     }
 
     fn generation_with(&self, fonts: Option<&FontSet>) -> u64 {

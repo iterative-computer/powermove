@@ -2,9 +2,9 @@
 //! thread with no window, activation or Dock icon, so it never takes focus.
 #[cfg(target_os = "macos")]
 mod mac {
-    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2::{MainThreadMarker, MainThreadOnly, runtime::AnyObject};
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask};
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSString};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSError, NSString};
     use pm_compat_host::*;
     use pm_compat_runner::{
         PAGE_BUNDLE,
@@ -82,6 +82,102 @@ mod mac {
         web.present(viewport)?;
         assert!(web.ground_covers(100., 240.) && !web.ground_covers(420., 240.));
         println!("stage_ground: ok");
+        Ok(())
+    }
+    /// A page already open lays text out in the face it was last given: a
+    /// project's new font takes the place of the one before, and one the
+    /// project has no more goes.
+    pub fn page_fonts() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mtm = MainThreadMarker::new().ok_or("main thread")?;
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        let (feedback, _messages) = mpsc::channel();
+        let page = Rc::new(Page(feedback, RefCell::new(vec![])));
+        let mut web = MacDomHost::new_remote_dom(
+            mtm,
+            Trust::Trusted,
+            page.clone(),
+            &mut StoreDataStores::default(),
+            PAGE_BUNDLE,
+        )?;
+        web.create(PanelSpec {
+            id: 1,
+            label: "Extension panels".into(),
+        })?;
+        let viewport = Rect::new(0., 0., 640., 480.);
+        web.attach(
+            1,
+            PanelSlot {
+                bounds: viewport,
+                clip: viewport,
+            },
+        )?;
+        web.present(viewport)?;
+        let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                if Instant::now() > deadline {
+                    return Err(format!("never: {what}"));
+                }
+                let next = NSDate::dateWithTimeIntervalSinceNow(0.01);
+                objc2_foundation::NSRunLoop::mainRunLoop().runUntilDate(&next);
+            }
+            Ok(())
+        };
+        let mut width = |face: Option<Vec<u8>>| -> std::result::Result<f64, String> {
+            let faces = face.map(|bytes| PageFace {
+                family: "Recorder Test".into(),
+                weight: 400,
+                italic: false,
+                bytes: bytes.into(),
+            });
+            let faces = faces.into_iter().map(|f| (f.key(), f)).collect();
+            page.1.borrow_mut().clear();
+            web.set_fonts(&faces).map_err(|e| e.to_string())?;
+            until("the page has the faces", &mut || {
+                (page.1.borrow().iter()).any(|e| matches!(e, HostEvent::FontsLoaded(_)))
+            })?;
+            let script = "(()=>{const s=document.createElement('span');\
+                s.style.cssText='position:absolute;white-space:pre;font:100px \"Recorder Test\"';\
+                s.textContent='ABBA';document.body.append(s);\
+                const width=s.getBoundingClientRect().width;s.remove();return String(width)})()";
+            let said = Rc::new(RefCell::new(None));
+            let answer = block2::RcBlock::new({
+                let said = said.clone();
+                move |value: *mut AnyObject, error: *mut NSError| {
+                    // SAFETY: WebKit passes each as an object or nil.
+                    let text = unsafe { value.as_ref() }.and_then(|v| v.downcast_ref::<NSString>());
+                    let error = unsafe { error.as_ref() };
+                    let width = text.and_then(|t| t.to_string().parse::<f64>().ok());
+                    *said.borrow_mut() = Some(width.ok_or_else(|| format!("{error:?}")));
+                }
+            });
+            let script = NSString::from_str(script);
+            unsafe {
+                web.web_view()
+                    .evaluateJavaScript_completionHandler(&script, Some(&answer));
+            }
+            until("the text is measured", &mut || said.borrow().is_some())?;
+            let width = said.borrow_mut().take().unwrap()?;
+            Ok(width)
+        };
+        let font = include_bytes!("../../recorder/tests/fixtures/recorder-test.ttf").to_vec();
+        // The same font with every glyph half the size.
+        let mut halved = font.clone();
+        let head = (12..)
+            .step_by(16)
+            .find(|&at| &font[at..at + 4] == b"head")
+            .map(|at| u32::from_be_bytes(font[at + 8..at + 12].try_into().unwrap()) as usize)
+            .unwrap();
+        let em = u16::from_be_bytes([font[head + 18], font[head + 19]]);
+        halved[head + 18..head + 20].copy_from_slice(&(em * 2).to_be_bytes());
+
+        let one = width(Some(font))?;
+        let two = width(Some(halved))?;
+        assert!(two > 0. && (two * 2. - one).abs() < 1., "{one} then {two}");
+        let none = width(None)?;
+        assert!(none != one && none != two, "{none}, the page's own font");
+        println!("page_fonts: ok ({one}, {two}, {none})");
         Ok(())
     }
     /// A Store helper's view: its closures in the confined process, its document
@@ -772,6 +868,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     if let Err(error) = objc2::rc::autoreleasepool(|_| {
         mac::stage_ground()
+            .and_then(|_| mac::page_fonts())
             .and_then(|_| mac::panel_renderer_capture())
             .and_then(|_| mac::run())
     }) {

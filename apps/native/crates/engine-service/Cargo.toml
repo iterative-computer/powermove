@@ -57,6 +57,8 @@ pm-audio = { path = "../../../../engine/crates/pm-audio", features = ["test-hook
 # Parallel test fixtures wait for a compiler slot (pm-glsl `test-admission`).
 pm-glsl = { path = "../../../../engine/crates/pm-glsl", features = ["test-admission"] }
 tempfile = "3"
+# Restoring a version brings its fonts back.
+pm-project-history = { path = "../project-history" }
 # The colour tests read a proxy the app's own generator made.
 pm-proxy = { path = "../../../../engine/crates/pm-proxy" }
 # Sequence export tests write 16-bit frames.

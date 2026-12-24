@@ -94,6 +94,8 @@ pub struct NativeHost {
     transport: crate::transport::Transport,
     events: Box<dyn RealmEvents>,
     text: Mutex<Option<CanvasText>>,
+    /// An export realm's fonts, for what it has the engine draw.
+    fonts: Mutex<Option<crate::FontsFor>>,
     frames: Mutex<Option<crate::FrameRenderer>>,
     rasters: Mutex<Option<crate::RasterHooks>>,
     effects: Mutex<Option<crate::EffectsSlot>>,
@@ -208,6 +210,7 @@ impl NativeHost {
             transport,
             events,
             text: Mutex::new(None),
+            fonts: Mutex::new(None),
             frames: Mutex::new(None),
             rasters: Mutex::new(None),
             effects: Mutex::new(None),
@@ -388,6 +391,7 @@ impl NativeHost {
             scale: number(1, 1.).max(1e-6),
             crop,
             geometry_only: false,
+            fonts: self.fonts.lock().unwrap().clone(),
         })
     }
     /// One batch of override answers: `{batch, answers: [{native} | {hidden} |
@@ -532,6 +536,7 @@ impl NativeHost {
         let stopped = stop.clone();
         *self.nested.lock().unwrap() = Some(tx.clone());
         let published = self.kernel.lock().unwrap().capture_publication();
+        let fonts = self.fonts.lock().unwrap().clone();
         std::thread::Builder::new()
             .name("pm-compat-capture".into())
             .spawn(move || {
@@ -543,6 +548,7 @@ impl NativeHost {
                     motion_blur,
                     stop: &stop,
                     published,
+                    fonts,
                 });
                 let _ = tx.send(CaptureEvent::Frame(png));
             })
@@ -648,6 +654,10 @@ impl NativeHost {
     }
     pub fn set_text(&self, text: CanvasText) {
         *self.text.lock().unwrap() = Some(text);
+    }
+    /// This realm is an export's: the engine draws for it with these.
+    pub fn set_fonts(&self, fonts: crate::FontsFor) {
+        *self.fonts.lock().unwrap() = Some(fonts);
     }
     /// The realm's first publication, built outside JavaScript time.
     pub fn stage(&self) -> Result<()> {
@@ -1700,11 +1710,12 @@ impl EngineProxy for NativeHost {
             "kernel.query" => return self.kernel.lock().unwrap().query(input),
             "compat.producing" => {
                 if let Some(hooks) = self.rasters.lock().unwrap().clone() {
-                    (hooks.producing)(
-                        input["on"] == true,
-                        input["epoch"].as_u64().unwrap_or(0),
-                        self.code.load(std::sync::atomic::Ordering::Acquire),
-                    );
+                    (hooks.producing)(crate::Producing {
+                        on: input["on"] == true,
+                        wrappers: input["wrappers"].as_u64().unwrap_or(0),
+                        epoch: input["epoch"].as_u64().unwrap_or(0),
+                        code: self.code.load(std::sync::atomic::Ordering::Acquire),
+                    });
                 }
                 return Ok(Value::Null);
             }
