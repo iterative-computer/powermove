@@ -9,13 +9,16 @@ use gpui::{
 };
 use pm_compat_runner::host::ProjectScope;
 use pm_mcp::project_extensions::{Bundle, Entry, Status, available_locally, installed};
+use pm_project_history::ProjectHistory;
 use pm_shell::welcome::{Button, Frame, Row, Severity};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 const ORIGIN: &str = ".powermove-project-origin.json";
@@ -353,7 +356,7 @@ pub struct Inventory {
     roots: Vec<PathBuf>,
     project: String,
     profile: PathBuf,
-    _scope: ProjectScope,
+    scope: ProjectScope,
 }
 impl Inventory {
     pub fn new(controller: &crate::session::Controller, snapshot: &pm_kernel::Snapshot) -> Self {
@@ -413,7 +416,7 @@ impl Inventory {
             roots: roots(&controller.profile, &project, &scope),
             project,
             profile: controller.profile.clone(),
-            _scope: scope,
+            scope,
         }
     }
     /// The project's `extensions.lock` ([`pm_mcp::extension_lock`]), given
@@ -423,14 +426,23 @@ impl Inventory {
         snapshot: &pm_kernel::Snapshot,
         before: &serde_json::Value,
     ) -> pm_ext_history::Result<pm_mcp::extension_lock::ExtensionLock> {
-        let items = snapshot.root().map(pm_mcp::project_extensions::references);
+        let held = pm_ext_history::History::new(&self.profile).lock()?;
+        self.lock_under(&held, snapshot.root(), before)
+    }
+    fn lock_under(
+        &self,
+        held: &pm_ext_history::Lock,
+        root: Option<&pm_model::Node>,
+        before: &serde_json::Value,
+    ) -> pm_ext_history::Result<pm_mcp::extension_lock::ExtensionLock> {
+        let items = root.map(pm_mcp::project_extensions::references);
         let used = pm_mcp::extension_lock::Used {
             items: items.unwrap_or_default(),
             installed: &installed(&self.roots),
             owners: &self.owners,
             builtins: builtin_definitions(),
         };
-        pm_mcp::extension_lock::lock(&self.profile, &self.project, used, before)
+        pm_mcp::extension_lock::lock_under(held, &self.profile, &self.project, used, before)
     }
 
     pub fn collect(&self, snapshot: &pm_kernel::Snapshot, include: bool) -> Bundle {
@@ -452,6 +464,59 @@ impl Inventory {
             include,
         )
     }
+}
+
+/// The inventory of each open document, as its window last had it: a save asks
+/// from its own thread, and an agent's has no window at hand.
+static OPEN: Mutex<BTreeMap<u64, Inventory>> = Mutex::new(BTreeMap::new());
+
+fn open_inventories() -> MutexGuard<'static, BTreeMap<u64, Inventory>> {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+impl crate::session::Controller {
+    /// Has the saves of the open project know what it loads now.
+    pub(crate) fn note_inventory(&self) {
+        let published = self.session.as_ref().and_then(|s| self.kernel.published(&s.project));
+        if let Some(published) = published {
+            let inventory = Inventory::new(self, &published.snapshot);
+            open_inventories().insert(published.snapshot.doc_id, inventory);
+        }
+    }
+}
+pub(crate) fn forget_inventory(doc_id: u64) {
+    open_inventories().remove(&doc_id);
+}
+
+/// How long a save waits for whoever changes extensions right now.
+const WAIT: Duration = Duration::from_secs(1);
+
+/// The `extensions.lock` of the open document `doc_id`, for the version its
+/// save becomes. `None` when nobody can say now: the version then names those
+/// the one before did. Blocking.
+pub(crate) fn saved(
+    profile: &Path,
+    project: &str,
+    doc_id: u64,
+    document: &pm_model::Document,
+) -> Option<pm_model::Value> {
+    let mut inventory = open_inventories().get(&doc_id)?.clone();
+    inventory.project = project.to_owned();
+    // The project may have copies of its own since.
+    inventory.roots = roots(profile, project, &inventory.scope);
+    let lock = (|| -> Result<_, String> {
+        let history = ProjectHistory::open(profile, project).map_err(|e| e.to_string())?;
+        let head = history.head().map_err(|e| e.to_string())?;
+        let before = head.map(|head| history.file(head, "extensions.lock")).transpose();
+        let before = before.map_err(|e| e.to_string())?.flatten();
+        let before = before.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let extensions = pm_ext_history::History::new(profile);
+        let held = extensions.lock_within(WAIT).map_err(|e| e.0)?;
+        let held = held.ok_or("extensions are being changed")?;
+        let lock = inventory.lock_under(&held, document.root(), &before).map_err(|e| e.0)?;
+        let lock = serde_json::to_vec(&lock.json).map_err(|e| e.to_string())?;
+        pm_model::json::parse_bytes(&lock).map_err(|e| e.to_string())
+    })();
+    lock.inspect_err(|why| eprintln!("[project history] its extensions are not known: {why}")).ok()
 }
 
 fn builtin_definitions() -> &'static std::collections::BTreeSet<(String, String)> {
