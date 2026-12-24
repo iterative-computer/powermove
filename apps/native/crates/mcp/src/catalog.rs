@@ -275,6 +275,7 @@ pub fn catalog() -> &'static Value {
         fields.remove("add_marker");
         fields.remove("remove_marker");
         value["commandFields"]["edit_vector"] = serde_json::json!(["type", "target", "action", "pathId", "animatorId", "time", "patch"]);
+        value["commandFields"]["add_svg"] = serde_json::json!(["type", "svg", "name", "from", "duration", "position", "scale"]);
         value["commandFields"]["edit_timing"] = serde_json::json!(["type", "target", "targets", "action", "edge", "time", "delta", "speed", "ripple", "keepPitch", "sourceIn", "newId", "start", "end", "close", "track", "lanes"]);
         value["commandFields"]["set_media_ext"] = serde_json::json!(["type", "asset", "ext"]);
         value["commandFields"]["reply_comment"] = serde_json::json!(["type", "comment", "text"]);

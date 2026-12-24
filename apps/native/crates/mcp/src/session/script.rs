@@ -3572,6 +3572,99 @@ mod tests {
         assert!(out["value"]["box"].as_str().unwrap().to_lowercase().contains("#ff0000"), "{out}");
     }
 
+    const ART: &str = r##"const art = await pm.shapes.svg('<svg viewBox="0 0 200 100"><defs><linearGradient id="g"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>'
+        + '<g id="mark" transform="translate(10 0) rotate(30)"><path id="flame" d="M20 20h40v20h-40z" fill="url(#g)" stroke="#fff" stroke-width="2"/><circle cx="50" cy="50" r="8" fill="none" stroke="#0f0" stroke-width="3"/></g>'
+        + '<rect width="10" height="10" x="150" y="40"/><text>no</text></svg>', { name: "Logo 2.0", at: 1, duration: 3, scale: 400 });
+"##;
+
+    /// Markup becomes one group of live shapes named by their SVG ids, each
+    /// about its own middle, in the composition the handle works in.
+    #[test]
+    fn svg_markup_becomes_named_editable_shapes_in_one_undo_step() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let out = ran(&mut session, json!({"script": format!("{ART}
+            const flame = await pm.layers.get(art.layers.flame), group = await pm.layers.get(art.group);
+            const at = (l: LayerDetail, p: string) => l.properties.find((x) => x.path === p)?.value;
+            return {{ keys: Object.keys(art.layers).sort(), notes: art.notes, name: group.name, start: flame.start, end: flame.end, parent: flame.group === art.layers.mark,
+              place: ['position.x', 'position.y', 'anchor.x', 'anchor.y', 'scale.x'].map((p) => at(group, p) ?? null),
+              anchor: [at(flame, 'anchor.x') ?? null, at(flame, 'anchor.y') ?? null], stroke: at(flame, 'g.path.strokeWidth') ?? null }};")}));
+        assert_eq!(out["ok"], true, "{out}");
+        let v = &out["value"];
+        assert_eq!(v["keys"], json!(["circle1", "flame", "mark", "rect1"]), "{out}");
+        assert!(v["notes"][0].as_str().unwrap().contains("Text"), "{out}");
+        assert_eq!((&v["name"], &v["start"], &v["end"], &v["parent"]), (&json!("Logo 2.0"), &json!(1), &json!(4), &json!(true)), "{out}");
+        assert_eq!(v["place"], json!([960, 540, 100, 50, 400]), "{out}");
+        assert_eq!((&v["anchor"], &v["stroke"]), (&json!([40, 30]), &json!(2)), "{out}");
+        assert_eq!(f.layers(), 5);
+        f.host.lock().unwrap().undo(&f.project, Origin::Interface, 7).unwrap();
+        assert_eq!(f.layers(), 0);
+        // A failed script takes it back; a bare path needs no markup.
+        let mut session = f.session("project");
+        let failed = ran(&mut session, json!({"script": format!("{ART}\nthrow new Error('no');")}));
+        assert_eq!((&failed["rolledBack"], f.layers()), (&json!(true), 0), "{failed}");
+        let there = ran(&mut session, json!({"script":
+            "const c = await pm.compositions.add({ name: 'Mark', width: 400, height: 400 });\n\
+             return await pm.compositions.with(c, async (pm) => { const a = await pm.shapes.svg('M10 10h20v20z'); return [Object.keys(a.layers), (await pm.layers.list()).length, (await pm.layers.get(a.group)).properties.filter((p) => /^(position|anchor)\\.[xy]$/.test(p.path)).map((p) => p.value)]; });"}));
+        assert_eq!(there["value"], json!([["path1"], 2, [20, 20, 200, 200]]), "{there}");
+        assert_eq!(f.layers(), 0);
+    }
+
+    #[test]
+    fn strokes_draw_on_shapes_morph_and_take_animators() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let out = ran(&mut session, json!({"script": format!("{ART}
+            const drawn = await pm.shapes.draw(art.group, {{ stagger: 0.5, ease: 'cubicOut' }});
+            const box = await pm.layers.add('shape', {{ start: 2, content: {{ shape: 'star', stroke: 4 }} }});
+            await pm.shapes.draw(box, {{ at: 3, reverse: true }});
+            await pm.shapes.morph(art.layers.flame, 'M20 20L60 30L20 40Z', {{ at: 2, duration: 0.5, ease: 'backOut' }});
+            await pm.shapes.morph(box, art.layers.flame, {{ at: 4 }});
+            const wiggle = await pm.shapes.animate(box, 'wiggle', {{ size: [{{ time: 2, value: 0 }}, {{ time: 3, value: 8 }}], seed: 3 }});
+            await pm.keyframes.set(box, `${{wiggle}}.speed`, [{{ time: 2, value: 1 }}, {{ time: 3, value: 5 }}]);
+            await pm.keyframes.set(art.layers.flame, 'g.path.stroke', [{{ time: 1, value: '#ffffff' }}, {{ time: 2, value: '#ff0000' }}]);
+            await pm.shapes.animate(art.layers.flame, 'repeater', {{ copies: 6, rotation: 60 }});
+            const flame = await pm.layers.get(art.layers.flame), star = await pm.layers.get(box);
+            const keys = (l: LayerDetail, end: string) => l.properties.filter((p) => p.path.endsWith(end)).map((p) => p.keyframes.map((k) => [k.time, end === '.path' ? 0 : k.value]));
+            return {{ drawn: drawn.map((id) => Object.entries(art.layers).find(([, l]) => l === id)?.[0] ?? null), ends: [keys(flame, '.end'), keys(star, '.end')],
+              fill: keys(flame, '.fillOpacity'), paths: [keys(flame, '.path'), keys(star, '.path')], size: keys(star, '.size'), speed: keys(star, '.speed'),
+              about: flame.properties.filter((p) => /\\.(center[XY]|x)$/.test(p.path) && p.path.startsWith('sa.')).map((p) => p.value) }};")}));
+        assert_eq!(out["ok"], true, "{out}");
+        let v = &out["value"];
+        assert_eq!(v["drawn"], json!(["flame", "circle1"]), "{out}");
+        assert_eq!(v["ends"], json!([[[[1, 0], [2, 100]]], [[[3, 100], [4, 0]]]]), "{out}");
+        assert_eq!(v["fill"], json!([[[2, 0], [2.3, 100]]]), "{out}");
+        assert_eq!(v["paths"], json!([[[[2, 0], [2.5, 0]]], [[[4, 0], [5, 0]]]]), "{out}");
+        assert_eq!((&v["size"], &v["speed"]), (&json!([[[2, 0], [3, 8]]]), &json!([[[2, 1], [3, 5]]])), "{out}");
+        assert_eq!(v["about"], json!([40, 30, 0]), "{out}");
+        f.host.lock().unwrap().undo(&f.project, Origin::Interface, 7).unwrap();
+        assert_eq!(f.layers(), 0);
+    }
+
+    /// The guesses agents make at drawing a path each say what to write.
+    #[test]
+    fn a_guessed_path_is_answered_with_the_call_to_write() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let mut said = |script: &str| ran(&mut session, json!({"script": script}))["error"].as_str().unwrap_or("ran").to_owned();
+        for content in ["{ shape: 'path', path: 'M0 0L9 9' }", "{ d: 'M0 0L9 9' }", "{ points: [[0, 0], [9, 9]] }", "{ path: 'M0 0L9 9' }", "{ shape: 'heart' }"] {
+            let error = said(&format!("await pm.layers.add('shape', {{ content: {content} as any }});"));
+            assert!(error.contains("pm.shapes.svg("), "{content}: {error}");
+        }
+        for (patch, names) in [
+            ("action: 'convertShape'", "pathId: a new id"),
+            ("action: 'editPoints', pathId: 'path', patch: {}", "pm.shapes.svg("),
+            ("action: 'addAnimator', patch: { type: 'trim' }", "pm.shapes.draw(layer)"),
+        ] {
+            let error = said(&format!("const id = await pm.layers.add('shape');\nawait pm.edit([{{ type: 'edit_vector', target: id, {patch} }}]);"));
+            assert!(error.contains(names), "{patch}: {error}");
+        }
+        assert!(said("await pm.shapes.svg('hello');").contains("<svg viewBox"), "");
+        assert!(said("await pm.shapes.svg('<svg viewBox=\"0 0 9 9\"><text>hi</text></svg>');").contains("draws no shapes"), "");
+        let plain = said("await pm.shapes.draw(await pm.layers.add('shape'));");
+        assert!(plain.contains("strokeColor"), "{plain}");
+    }
+
     /// `extrude` gives a title depth, its finish, and lights to show it with
     /// once: a second title uses the ones there.
     #[test]

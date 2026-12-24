@@ -2341,7 +2341,7 @@ impl MediaImporter for EngineJobs {
                 let place = pm_builtins::svg_import::Placement {
                     file: &name,
                     source: Some(path),
-                    asset,
+                    asset: Some(asset),
                     at: options.at,
                     duration: (number("dur", 5.) - options.at).max(1. / number("fps", 30.)),
                     center: (number("w", 1920.) / 2., number("h", 1080.) / 2.),

@@ -376,6 +376,23 @@ declare namespace pm {
     function move(effect: Effect<EffectId> | AppliedEffect, index: number): Promise<void>;
   }
 
+  // #topic shapes
+  /** Vector art as live shape layers: draw it as SVG, then animate its parts. Position, scale, rotation and opacity are pm.keyframes.set on a part; so is its paint: "g.path.fill", "g.path.stroke", "g.path.strokeWidth", "g.path.fillOpacity", "g.path.strokeOpacity". */
+  namespace shapes {
+    /**
+     * SVG markup (or only a path's d) as editable layers in one group, centred in the frame. `layers` has every part by its SVG id, so give ids to what you will animate (without one: path1, rect2, group1, its kind and count in the markup). Each part turns and scales about its own middle. `scale` is percent of the markup's own size: a 24-unit icon needs 2000 to be 480 px.
+     * `notes` says what could not be kept: <text> (use pm.text.add), masks, patterns, most filters. Gradients, strokes, clip paths, transforms and <use> stay live.
+     * `const art = await pm.shapes.svg('<svg viewBox="0 0 200 200"><circle id="ring" cx="100" cy="100" r="80" fill="none" stroke="#fff" stroke-width="6"/><path id="flame" fill="#f50" d="M100 40…Z"/></svg>'); await pm.shapes.draw(art.layers.ring); await pm.keyframes.set(art.layers.flame, "scale.y", […]);`
+     */
+    function svg(markup: string, options?: { at?: Seconds; duration?: Seconds; name?: string; position?: readonly [number, number]; scale?: number }): Promise<{ group: LayerId; layers: { [svgId: string]: LayerId }; notes: string[] }>;
+    /** Strokes draw themselves on over `duration` (1 s) from `at` (the layer's start), each `stagger` s after the last; a filled part's fill then fades in. A group draws every stroke in it, in markup order; parts without a stroke are left as they are. `reverse` draws them off. Returns the layers drawn. */
+    function draw(layers: LayerId | readonly LayerId[], options?: { at?: Seconds; duration?: Seconds; ease?: Ease; stagger?: Seconds; reverse?: boolean }): Promise<LayerId[]>;
+    /** Turn a shape into another over `duration` (1 s): a path's d in the coordinates the layer was drawn in (a plain shape layer's 0,0 is its middle), or another shape layer's outline. Call again to go on to the next. */
+    function morph(layer: LayerId, to: string, options?: { at?: Seconds; duration?: Seconds; ease?: Ease }): Promise<void>;
+    /** Add a live modifier to a shape's outline, each parameter a number or keyframes. Returns its path: `const w = await pm.shapes.animate(id, "wiggle", { size: 4 }); await pm.keyframes.set(id, `${w}.size`, […])`. */
+    function animate<K extends keyof ShapeAnimators>(layer: LayerId, kind: K, params?: { [P in keyof ShapeAnimators[K]]?: ShapeAnimators[K][P] | (ShapeAnimators[K][P] extends number ? readonly KeyframeInput[] : never) }): Promise<`sa.${string}`>;
+  }
+
   // #topic masks
   /** Layer masks (the inspector's Mask rows): limit a layer, or an effect, to a region. A box is [x0, y0, x1, y1] in fractions from the top left: of the layer's own picture for a video, image or solid (a face box from pm.media.shots or pm.reframe.read is one, on a clip of that media), of the frame for any other layer (an adjustment layer, text). Masks combine top to bottom by mode. */
   namespace masks {
@@ -1319,7 +1336,8 @@ interface Effect<E extends EffectId> {
   animate<K extends keyof EffectParams[E] & string>(param: K, keys: readonly { time: Seconds; value: Exclude<EffectParams[E][K], undefined>; ease?: Ease }[]): Promise<void>;
   remove(): Promise<void>;
 }
-type EffectParamPath = `${EffectInstanceId}.${string}`;
+/** An effect's parameter, a shape's paint ("g.path.fill") or its animator (`${await pm.shapes.animate(…)}.size`). */
+type EffectParamPath = `${EffectInstanceId}.${string}` | `g.${string}` | `sa.${string}`;
 interface ParamInfo { key: string; label: string; type: "number" | "toggle" | "color" | "layer" | "asset" | "path" | "gradientStops"; default: Json; min?: number; max?: number; unit?: string; step?: number; options?: { value: number; label: string }[] }
 interface EffectInfo { id: EffectId; label: string; category: EffectCategory; description: string; extension: boolean; params: ParamInfo[] }
 interface TransitionInfo { id: TransitionId; label: string; description: string; extension: boolean; params: ParamInfo[] }
@@ -1331,8 +1349,23 @@ interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?
 /** A time remap key: at composition `time` the clip shows its media at `source` seconds; `ease` shapes the speed into the next key. */
 interface RemapKey { time: Seconds; source: Seconds; ease?: Ease }
 interface SimplifyResult { before: number; after: number }
+/** pm.shapes.animate's kinds. Distances are px of the shape's own drawing. Twist and repeater turn about centerX, centerY: by default the shape's middle. */
+interface ShapeAnimators {
+  /** percent of the outline kept; offset in degrees */
+  trim: { start: number; end: number; offset: number; mode: "together" | "individually" };
+  offset: { amount: number; join: "miter" | "round" | "bevel"; miterLimit: number };
+  /** detail: points per 100 px; speed: per second; correlation: 0–100 */
+  wiggle: { size: number; detail: number; speed: number; correlation: number; seed: number };
+  roundCorners: { radius: number };
+  zigZag: { size: number; ridges: number; smooth: boolean };
+  /** −100 to 100 */
+  puckerBloat: { amount: number };
+  twist: { angle: number; centerX: number; centerY: number };
+  /** each copy adds x, y, rotation and scale (percent) to the one before, nothing unless given; fadeStart to fadeEnd is opacity */
+  repeater: { copies: number; x: number; y: number; rotation: number; scale: number; centerX: number; centerY: number; fadeStart: number; fadeEnd: number; delayFrames: number };
+}
 type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precomp">;
-/** `properties` sets any property by path once the layer exists (position, opacity, a solid's c.w / c.h / c.color, a text's c.size…). `color` fills a solid or a shape. `content` is what else a shape is: { shape: "rect" | "ellipse" | "polygon" | "star" | "line", radius, points, stroke, strokeColor }. */
+/** `properties` sets any property by path once the layer exists (position, opacity, a solid's c.w / c.h / c.color, a text's c.size…). `color` fills a solid or a shape. `content` is what else a shape is: { shape: "rect" | "ellipse" | "polygon" | "star" | "line", radius, points, stroke, strokeColor }; for any other outline, pm.shapes.svg. */
 interface AddLayerOptions { name?: string; x?: number; y?: number; start?: Seconds; duration?: Seconds; index?: number;
   /** Moves with this layer from now on; it shows where its own position puts it (composition pixels) at its start, as pm.layers.set({ parent }) keeps it. Parent before animating the parent. */
   parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean };
@@ -2168,6 +2201,9 @@ type Command = HandEditOption & (
   | { type: "open_composition"; target: CompositionId }
   | { type: "add_captions"; id?: string; name?: string; cues?: readonly CueInput[]; text?: string; format?: "srt" | "vtt" | "auto"; offset?: Seconds; style?: CaptionStyleInput; language?: string; from?: Seconds; duration?: Seconds; index?: number; select?: boolean }
   | ({ type: "edit_captions"; target: LayerId } & (CaptionEdit | { op: "style"; style: CaptionStyleInput }))
+  /** pm.shapes.svg. */
+  | { type: "add_svg"; svg: string; name?: string; from?: Seconds; duration?: Seconds; position?: readonly [number, number]; scale?: number }
+  /** Points of a path, one by one; pm.shapes does the rest. */
   | { type: "edit_vector"; target: LayerId; action: VectorAction; pathId?: string; animatorId?: string; time?: Seconds; patch?: { [key: string]: Json } }
   /** Clip timing as a timeline edits it, checked by the kernel like the built-in timeline's own edits: move (by delta), moveTo / moveEndTo (start or end at time), trimIn / trimOut (an edge to time, the source following), slip (sourceIn), rippleTrim (edge to time, later clips follow), split (at time; newId names the tail of one clip), removeRange (start..end; close: true pulls later clips back), track (each clip's track: lanes { id: n } or track n for targets; 0 is the first video track), roll, slide, speed. `targets` acts on several clips at once. */
   | { type: "edit_timing"; target?: LayerId; targets?: readonly LayerId[]; action: "move" | "moveTo" | "moveEndTo" | "trimIn" | "trimOut" | "slip" | "rippleTrim" | "split" | "removeRange" | "track" | "roll" | "slide" | "speed"; edge?: "in" | "out"; time?: Seconds; delta?: Seconds; sourceIn?: Seconds; newId?: string; start?: Seconds; end?: Seconds; close?: boolean; track?: number; lanes?: { [layer: string]: number }; speed?: number; ripple?: boolean; keepPitch?: boolean }
