@@ -7,4 +7,4 @@ export * from './person';
 export * from './workspaces';
 export * from './projects';
 export * from './invites';
-export * from './extension-trust';
+export * from './sync';

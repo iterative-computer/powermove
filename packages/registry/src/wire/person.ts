@@ -27,11 +27,11 @@ export const PersonAction = z.enum([
   'approve_mac',
   /** { keyId, fingerprint }: also refuses one that is asking or waiting. */
   'remove_mac',
-  /** { projectId, cloudId, tree, readers } */
+  /** { projectId, id, tree } */
   'accept_guest_change',
-  /** { projectId, cloudId, tree, readers } */
+  /** { projectId, guests, extensions }: each extension as "<id> <tree>" */
   'widen_guest_reading',
-  /** { workspaceId, tree } */
+  /** { workspaceId, id, tree } */
   'unblock_extension',
   'share_extension',
   'raise_storage_limit',

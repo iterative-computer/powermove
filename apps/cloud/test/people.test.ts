@@ -28,7 +28,7 @@ test('a guest sees their project and nothing else of the workspace', () => withD
   // Everything else answers as if it weren't there.
   const nothing = crypto.randomUUID();
   for (const id of [secret, nothing]) {
-    for (const [method, path, body] of [['GET', ''], ['GET', '/people'], ['GET', '/extension-trust'], ['PATCH', '', { name: 'x' }], ['DELETE', ''], ['POST', '/restore'], ['POST', '/leave'], ['DELETE', `/guests/${jude.id}`], ['POST', '/invites', { to: 'a@example.com' }]] as const) {
+    for (const [method, path, body] of [['GET', ''], ['GET', '/people'], ['PATCH', '', { name: 'x' }], ['DELETE', ''], ['POST', '/restore'], ['POST', '/leave'], ['DELETE', `/guests/${jude.id}`], ['POST', '/invites', { to: 'a@example.com' }]] as const) {
       expect([path, ...code(await gil.call(method, `/v2/projects/${id}${path}`, body))]).toEqual([path, 404, 'not_found']);
     }
   }
@@ -125,6 +125,9 @@ test('a deleted workspace or project is gone for everyone, comes back within 30 
   await data.db.update(workspaces).set({ deletedAt: long }).where(eq(workspaces.id, team.id));
   await dropDeleted(data);
   expect(await data.db.select().from(projects)).toEqual([]);
+  expect(await data.db.select().from(workspaceMembers).where(eq(workspaceMembers.workspaceId, team.id))).toEqual([]);
+  // What it was billed is kept with it.
+  expect(await data.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, team.id))).toEqual([{ id: team.id }]);
 }));
 
 test('a first push makes a project once, on a plan that hosts', () => withData(async (data) => {

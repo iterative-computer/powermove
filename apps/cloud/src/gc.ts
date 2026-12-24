@@ -1,6 +1,6 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { Data } from './db/client';
-import { abuseCounters, desktopAuth, notices, objectLeases, objects, personChallenges, personKeys, projects, workspaces } from './db/schema';
+import { abuseCounters, desktopAuth, notices, objectLeases, objects, personChallenges, personKeys, projects, workspaceActivity, workspaceInvites, workspaceMembers, workspaces } from './db/schema';
 import { hasReleaseReference } from './objects/references';
 import { dataFor } from './db/client';
 import { sweepHolds } from './billing/ledger';
@@ -63,12 +63,13 @@ export async function sweepClaimed(data: Data, env: CloudflareBindings, shas: st
   for (const sha of shas) if (await markDeleting(data, sha)) await deleteMarked(data, env, sha);
 }
 
-/** Ends the hold on what was deleted: a project's row goes, and everything kept by it with it. A suspended one stays. */
+/** Ends the hold on what was deleted: a project's row goes, and everything kept by it with it. A workspace loses its
+    projects and people; its own row stays, because its billing records hang off it. A suspended one stays whole. */
 export async function dropDeleted(data: Data): Promise<void> {
   const over = (deletedAt: typeof projects.deletedAt | typeof workspaces.deletedAt) => sql`${deletedAt} < now() - make_interval(days => ${HELD_DAYS})`;
-  await data.db.delete(projects).where(sql`${over(projects.deletedAt)} and ${projects.suspendedAt} is null`);
-  await data.db.delete(workspaces).where(sql`${over(workspaces.deletedAt)} and ${workspaces.suspendedAt} is null
-    and not exists (select 1 from projects p where p.workspace_id = ${workspaces.id} and p.suspended_at is not null)`);
+  const gone = data.db.select({ id: workspaces.id }).from(workspaces).where(and(over(workspaces.deletedAt), isNull(workspaces.suspendedAt)));
+  await data.db.delete(projects).where(and(isNull(projects.suspendedAt), or(over(projects.deletedAt), inArray(projects.workspaceId, gone))));
+  for (const table of [workspaceInvites, workspaceActivity, workspaceMembers]) await data.db.delete(table).where(inArray(table.workspaceId, gone));
 }
 
 export async function runGc(data: Data, env: CloudflareBindings): Promise<void> {

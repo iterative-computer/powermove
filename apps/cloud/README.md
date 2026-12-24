@@ -80,8 +80,6 @@ Everything under `/v2/workspaces`, `/v2/projects`, `/v2/invites`, `/v2/person`,
   `hold`, so a removal and a write can't pass each other.
 - `src/person.ts` checks the signature that inviting, accepting and approving
   need on top of the sign-in, and says which keys count and why.
-- `src/extension-trust.ts` keeps, by exact version, which extensions a guest
-  changed, which a member accepted, and which an owner blocked.
 - `src/billing/workspace-plan.ts` says what a workspace's plan allows.
 
 ## Local stack

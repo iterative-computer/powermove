@@ -26,7 +26,6 @@ import { medianTools, support } from './routes/support';
 import { workspaceRoutes } from './routes/workspaces';
 import { projectRoutes } from './routes/projects';
 import { inviteRoutes, inviteToProject, inviteToWorkspace } from './routes/invites';
-import { blockRoutes, guestVersionRoutes } from './routes/extension-trust';
 import { noticeRoutes, reportRoutes } from './routes/notices';
 import { personRoutes } from './routes/person';
 import { V2Error, v2Body } from './v2-error';
@@ -140,8 +139,8 @@ export function createApp(deps: {
     '/v1/store',
     storeUtility,
   ).route('/v1/installs', installRoutes).route('/v2/billing', billing).route('/v2/stripe/webhook', stripeWebhook).route('/v2/aero', aero).route('/v2/transcribe', transcribe).route('/v1/support', support).route('/v1/median', medianTools)
-    .route('/v2/workspaces', workspaceRoutes).post('/v2/workspaces/:workspaceId/invites', inviteToWorkspace).route('/v2/workspaces', blockRoutes)
-    .route('/v2/projects', projectRoutes).post('/v2/projects/:projectId/invites', inviteToProject).route('/v2/projects', guestVersionRoutes)
+    .route('/v2/workspaces', workspaceRoutes).post('/v2/workspaces/:workspaceId/invites', inviteToWorkspace)
+    .route('/v2/projects', projectRoutes).post('/v2/projects/:projectId/invites', inviteToProject)
     .route('/v2/invites', inviteRoutes).route('/v2/person', personRoutes).route('/v2/notices', noticeRoutes).route('/v2/reports', reportRoutes);
   // The direct OAuth routes share the auth routes' per-IP edge limit.
   app.post('/v1/auth/sign-in/oauth2', async (c) => {
