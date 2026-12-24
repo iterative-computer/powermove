@@ -42,7 +42,14 @@ impl ProjectFonts for Fonts {
             member: (!now.is_empty())
                 .then(|| parse(&format!("{{\"fonts\":[{}]}}", hashes.join(","))).unwrap()),
             files: now.into_iter().map(|(h, b)| (h, b.into())).collect(),
+            lock: None,
         })
+    }
+    fn now(&self, _: u64) -> Option<Value> {
+        None
+    }
+    fn file(&self, _: &str) -> Option<Vec<u8>> {
+        None
     }
     fn closed(&self, _: u64) {}
     fn look(&self, _: u64, _: &Document) -> Result<FontReport, String> {

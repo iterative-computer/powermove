@@ -7,7 +7,7 @@ use pm_kernel::project_fonts::{FontNotice, SharedProjectFonts};
 use pm_kernel::text_host::{SharedTextHost, TextHost};
 use pm_kernel::{Published, QueryContext, QueryError, QueryMirror};
 use pm_render::text::host::RenderFonts;
-use pm_text::host::{BrokerResolver, FontBroker};
+use pm_text::host::{BrokerResolver, FontBroker, FontsFor};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -32,6 +32,10 @@ impl TextHost for RegistryText {
 static FONTS: OnceLock<RenderFonts> = OnceLock::new();
 pub(crate) fn render_fonts() -> Option<RenderFonts> {
     FONTS.get().map(RenderFonts::sibling)
+}
+/// What text drawn with `fonts` is of: another number once they are others.
+pub(crate) fn generation(fonts: &FontsFor) -> u64 {
+    (FONTS.get()).map_or(0, |app| app.broker.with(fonts).generation())
 }
 /// The open projects' own fonts; set once with the kernel's host.
 static PROJECT_FONTS: OnceLock<Arc<ProjectFontHost>> = OnceLock::new();
@@ -66,22 +70,40 @@ pub(crate) fn fonts_to_carry(
 }
 /// Which fonts a project is missing, in one line.
 pub(crate) fn missing_fonts_line(news: &[FontNotice]) -> Option<String> {
-    let first = news.first()?;
-    let mut families: Vec<&str> = news.iter().map(|f| f.family.as_str()).collect();
-    families.dedup();
-    let drawn = &first.drawn;
-    Some(match families[..] {
-        [family] => match &first.layers[..] {
-            [layer] => {
-                format!("“{layer}” uses {family}, which isn’t on this Mac. It’s drawn in {drawn}.")
-            }
-            _ => format!("{family} isn’t on this Mac. Its text is drawn in {drawn}."),
-        },
-        _ => format!(
-            "{} aren’t on this Mac. Their text is drawn in {drawn}.",
-            families.join(", ")
+    // Drawn in its own name: the project's file can't be read, and this Mac
+    // has a font of that name.
+    let (own, gone): (Vec<_>, Vec<_>) = news.iter().partition(|f| f.drawn == f.family);
+    let families = |of: &[&FontNotice]| -> Vec<String> {
+        let mut names: Vec<_> = of.iter().map(|f| f.family.clone()).collect();
+        names.dedup();
+        names
+    };
+    let gone = gone.first().map(|first| match (&families(&gone)[..], &first.layers[..]) {
+        ([family], [layer]) => format!(
+            "“{layer}” uses {family}, which isn’t on this Mac. It’s drawn in {}.",
+            first.drawn
         ),
-    })
+        ([family], _) => {
+            format!("{family} isn’t on this Mac. Its text is drawn in {}.", first.drawn)
+        }
+        (names, _) => format!(
+            "{} aren’t on this Mac. Their text is drawn in {}.",
+            listed(names),
+            first.drawn
+        ),
+    });
+    let own = families(&own);
+    let own = (!own.is_empty()).then(|| {
+        format!("The project’s copy of {} can’t be read. This Mac’s is used.", listed(&own))
+    });
+    let said: Vec<String> = gone.into_iter().chain(own).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+fn listed(names: &[String]) -> String {
+    match names {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
 }
 /// One query mirror per project: it follows publications incrementally and
 /// keeps the fonts it was given, while they are the ones the project has.
@@ -186,7 +208,7 @@ fn fill(q: &mut QueryContext, broker: Option<&FontBroker>) -> bool {
 /// typewriter caret placed from such a measurement lands where it always
 /// landed). Off main only: it waits on the registry.
 pub fn page_faces(
-    doc_id: Option<u64>,
+    whose: &FontsFor,
     wanted: &[(String, u16, bool)],
 ) -> Vec<pm_compat_host::PageFace> {
     use pm_compat_host::SharedBytes;
@@ -204,11 +226,7 @@ pub fn page_faces(
     let Some(fonts) = FONTS.get() else {
         return vec![];
     };
-    let broker = match doc_id {
-        Some(doc_id) => fonts.broker.for_project(doc_id),
-        None => fonts.broker.clone(),
-    };
-    let mut resolver = BrokerResolver::new(broker, fonts.health.clone());
+    let mut resolver = BrokerResolver::new(fonts.broker.with(whose), fonts.health.clone());
     let mut batch: HashMap<(u64, u32), SharedBytes> = HashMap::new();
     let faces = wanted
         .iter()
@@ -256,4 +274,32 @@ pub fn page_faces(
         })
         .collect();
     faces
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_kernel::project_fonts::Problem;
+    #[test]
+    fn a_missing_font_is_said_with_what_is_drawn() {
+        let notice = |family: &str, drawn: &str| FontNotice {
+            family: family.into(),
+            style: "400".into(),
+            problem: Problem::Missing,
+            layers: vec!["Title".into()],
+            drawn: drawn.into(),
+        };
+        let said = |news: &[FontNotice]| missing_fonts_line(news).unwrap();
+        let (one, two) = (notice("Studio", "Helvetica"), notice("Harbour", "Helvetica"));
+        let own = notice("Georgia", "Georgia");
+        assert_eq!(missing_fonts_line(&[]), None);
+        assert_eq!(
+            said(std::slice::from_ref(&one)),
+            "“Title” uses Studio, which isn’t on this Mac. It’s drawn in Helvetica."
+        );
+        assert_eq!(
+            said(&[one, two, own]),
+            "Studio and Harbour aren’t on this Mac. Their text is drawn in Helvetica. The project’s copy of Georgia can’t be read. This Mac’s is used."
+        );
+    }
 }

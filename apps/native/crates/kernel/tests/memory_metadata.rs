@@ -148,6 +148,7 @@ fn notes_during_live_edit_survive_cancel_undo_redo_and_composition_restore() {
     f.call(Call::Restore {
         project: initial,
         label: "Restore".into(),
+        fonts: None,
         expected_revision: f.revision(),
         expected_document: f.doc(),
     });

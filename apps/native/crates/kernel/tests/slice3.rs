@@ -250,6 +250,7 @@ fn restore_guards_revision_identity_shape_and_open_entry_and_journals_undo() {
                 Call::Restore {
                     project,
                     label: "Restore".into(),
+                    fonts: None,
                     expected_revision,
                     expected_document
                 }
@@ -272,6 +273,7 @@ fn restore_guards_revision_identity_shape_and_open_entry_and_journals_undo() {
             Call::Restore {
                 project: value(),
                 label: "Restore".into(),
+                fonts: None,
                 expected_revision: rev,
                 expected_document: doc
             }
@@ -287,6 +289,7 @@ fn restore_guards_revision_identity_shape_and_open_entry_and_journals_undo() {
             Call::Restore {
                 project: value(),
                 label: "Restore".into(),
+                fonts: None,
                 expected_revision: rev,
                 expected_document: doc
             }

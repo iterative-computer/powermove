@@ -1345,6 +1345,9 @@ fn encode_record(m: &mut Map, r: &HistoryRecord) {
             Value::Array(vec![patches_to_value(&saved.0), patches_to_value(&saved.1)]),
         );
     }
+    if let Some(fonts) = &r.fonts {
+        m.insert("fonts", fonts.to_value());
+    }
 }
 
 fn encode_tap(tap: &Tap) -> Value {
@@ -2156,6 +2159,8 @@ impl Replay {
             saved,
             self.revision,
         );
+        let fonts = m.get("fonts").map(crate::project_fonts::FontStep::from_value);
+        self.history.step_fonts(fonts.map(Arc::new));
         Ok(())
     }
 

@@ -2073,6 +2073,11 @@ impl EngineService {
     pub fn compat(&self, doc_id: u64) -> Arc<compat::CompatStore> {
         self.compat.document(doc_id)
     }
+    /// The document has opened: `store`, which its extensions have answered
+    /// into since they started, is its store.
+    pub fn adopt_compat(&self, doc_id: u64, store: Arc<compat::CompatStore>) {
+        self.compat.adopt(doc_id, store);
+    }
     /// The renderer's latest cache counters (not OS or allocator footprint).
     pub fn memory_usage(&self) -> memory::CacheUsage {
         memory::CacheUsage {

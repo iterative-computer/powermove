@@ -324,6 +324,7 @@ fn seed_linked_root(
                 Call::Restore {
                     project: crate::data::model(&project).unwrap(),
                     label: "Link Folder".into(),
+                    fonts: None,
                     expected_revision: published.revision(),
                     expected_document: document,
                 },

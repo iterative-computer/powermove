@@ -1026,6 +1026,9 @@ export class CompatRealm {
   /** Changes whenever what draws `raster` changes (a wrapper registered,
    * removed or reloaded; `PM.raster` replaced): earlier answers are stale. */
   private rasterEpoch = 0;
+  /** Changes with it, and with the faces the page lays text out in: an
+   * answer measured in the ones before is stale too. */
+  private answerEpoch = 0;
   private rasterTop: unknown[] = [];
   /** Tells the host whether an extension wraps the `raster` service, and
    * which generation of wrappers answers. */
@@ -1035,9 +1038,22 @@ export class CompatRealm {
     if (top[0] === this.rasterTop[0] && top[1] === this.rasterTop[1]) return;
     this.rasterTop = top;
     this.rasterEpoch += 1;
+    this.answerEpoch += 1;
     if (!on && !this.overriding) return;
     this.overriding = on;
-    this.options.capabilities?.rasterProducing?.(on, this.rasterEpoch);
+    this.tellProducing();
+  }
+  /** The page settled other faces: overrides answer again. */
+  facesChanged(): void {
+    this.answerEpoch += 1;
+    if (this.overriding) this.tellProducing();
+  }
+  private tellProducing(): void {
+    this.options.capabilities?.rasterProducing?.(
+      this.overriding,
+      this.rasterEpoch,
+      this.answerEpoch,
+    );
   }
   private overriding = false;
   get rasterGeneration(): number {

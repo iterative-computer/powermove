@@ -178,12 +178,12 @@ fn lite() -> bool {
 /// `GET /v2/billing` for the team.
 fn billing(state: &Value, _: &Value) -> Value {
     let plans = json!([{"id": "aerolite", "name": "Aerolite", "priceCents": 999, "credits": 1000},
-        {"id": "aero", "name": "Aero", "priceCents": 1999, "credits": 2500}]);
+        {"id": "aero", "name": "Aero", "priceCents": 1999, "credits": 2000}]);
     let paid = state["plan"] == "aero";
     let plan = &plans[usize::from(!lite())];
     json!({"plan": paid.then(|| json!({"id": plan["id"], "name": plan["name"], "priceCents": plan["priceCents"]})),
         "status": paid.then_some("active"), "cancelAtPeriodEnd": state["ends"], "nextPlan": state["nextPlan"],
-        "credits": {"included": 2500, "used": 640, "remaining": 1860},
+        "credits": {"included": 2000, "used": 640, "remaining": 1360},
         "period": paid.then(|| json!({"start": at(1), "end": "2027-01-01T00:00:00.000Z"})),
         "daily": [], "plans": plans, "extra": null, "extraUsagePack": null})
 }
@@ -299,7 +299,7 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         ("POST", ["billing", "plan", "quote"]) => {
             let up = body["plan"] == "aero" && (lite() || state["plan"] != "aero");
             let cents = if body["plan"] == "aero" { 1999 } else if body["plan"].is_null() { 0 } else { 999 };
-            Ok(json!({"plan": body["plan"], "monthlyCents": cents, "credits": 2500,
+            Ok(json!({"plan": body["plan"], "monthlyCents": cents, "credits": if cents == 1999 { 2000 } else if cents == 999 { 1000 } else { 0 },
                 "storage": {"used": storage(state, 96_400_000_000)["used"], "limit": if cents == 1999 { 250_000_000_000u64 } else { 10_000_000_000 }},
                 "when": if up { "now" } else { "period_end" }, "at": "2027-01-01T00:00:00.000Z",
                 "dueCents": if up { 1487 } else { 0 }, "creditedCents": if up { 612 } else { 0 },

@@ -300,7 +300,7 @@ fn add_layer(store: &mut DocumentStore, id: &str) {
 /// A whole-project replace (with a layer type only a newer reader opens).
 fn replace(store: &mut DocumentStore, future: bool) {
     store
-        .restore_project(project(6, future), "Replace", Origin::Interface)
+        .restore_project(project(6, future), "Replace", Origin::Interface, None)
         .unwrap();
 }
 
@@ -525,7 +525,7 @@ fn an_outside_write_over_a_recorded_change_keeps_the_requirement() {
     let mut store = DocumentStore::new_untitled(blending(false));
     // 1. Recorded: linear blending on. 2. Recorded: a rename.
     store
-        .restore_project(blending(true), "Linear blending", Origin::Interface)
+        .restore_project(blending(true), "Linear blending", Origin::Interface, None)
         .unwrap();
     edit(&mut store, 0);
     // 3. Outside any entry: linear blending off.

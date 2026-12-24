@@ -200,7 +200,9 @@ fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &st
     };
     let (mut words, yes) = match (quote.when, name) {
         (When::Now, Some(name)) => {
-            let mut rows = vec![];
+            // What the due amount is made of, so its sum can be followed.
+            let price = (quote.due_cents + quote.credited_cents).saturating_sub(quote.tax_cents);
+            let mut rows = vec![Row::new(name, exact(price), "")];
             if quote.credited_cents > 0 {
                 rows.push(Row::new(format!("Left of {from}"), format!("−{}", exact(quote.credited_cents)), ""));
             }
@@ -341,7 +343,7 @@ mod tests {
         let now = quote_words(&quote(When::Now, Some("aero")), "Aerolite", Some("Aero"), "Mine", &day);
         assert_eq!(now.title, "Change to Aero for $14.87?");
         let rows: Vec<(&str, &str)> = now.parts[0].rows.iter().map(|r| (&*r.label, &*r.value)).collect();
-        assert_eq!(rows, [("Left of Aerolite", "−$6.12"), ("Tax", "$1.00"), ("Due Now", "$14.87"), ("From Then On", "$19.99 a month")]);
+        assert_eq!(rows, [("Aero", "$19.99"), ("Left of Aerolite", "−$6.12"), ("Tax", "$1.00"), ("Due Now", "$14.87"), ("From Then On", "$19.99 a month")]);
         let later = quote_words(&quote(When::PeriodEnd, Some("aerolite")), "Aero", Some("Aerolite"), "Mine", &day);
         assert_eq!(later.title, "Change to Aerolite on Jan 12?");
         assert!(later.text.contains("nothing is charged now") && later.text.contains("stores 12 GB"));

@@ -2,7 +2,8 @@ import { expect, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
 import { Admin, ApiErrorBody, Notices, Projects, Workspaces } from '@powermove/registry/wire';
 import { sweepStorage } from '../src/sweep';
-import { projects, workspaceMembers, workspaces } from '../src/db/schema';
+import { user } from '../src/db/auth-schema';
+import { projects, publishers, workspaceMembers, workspaces } from '../src/db/schema';
 import { withData } from './db';
 import { seedAdmin } from './helpers';
 import { cloud, code, join } from './people-helpers';
@@ -47,6 +48,19 @@ test('a guest sees their project and nothing else of the workspace', () => withD
   expect((await max.call('PATCH', `/v2/projects/${film}`, { name: 'Film 2' }))[1].name).toBe('Film 2');
 }));
 
+test('someone who never gave a name goes by their handle, or by how their address starts', () => withData(async (data) => {
+  const { someone } = await cloud(data);
+  const jude = await someone('jude', { plan: 'aero' }), max = await someone('max'), team = await jude.team();
+  await join(jude, max, { workspaceId: team.id, role: 'member' });
+  const names = async () => (await jude.call('GET', `/v2/workspaces/${team.id}`))[1].people.map((one: { name: string }) => one.name);
+  await data.db.update(user).set({ name: '' });
+  expect(await names()).toEqual(['jude-h', 'max-h']);
+  await data.db.delete(publishers).where(eq(publishers.userId, max.id));
+  expect(await names()).toEqual(['jude-h', 'max']);
+  await max.call('POST', `/v2/workspaces/${team.id}/leave`);
+  expect((await jude.call('GET', '/v2/notices'))[1].items[0].detail.person.name).toBe('max');
+}));
+
 test('someone removed is out at once, whichever way they came in', () => withData(async (data) => {
   const { someone } = await cloud(data);
   const jude = await someone('jude', { plan: 'aero' }), max = await someone('max');
@@ -77,7 +91,7 @@ test('teams: one hosts on its own plan, roles change with a yes, and one owner a
   expect((await jude.call('GET', at))[1].workspace).toMatchObject({ plan: 'aero', hosts: true });
   await join(jude, max, { workspaceId: team.id, role: 'member' });
   expect(await jude.notices()).toEqual(['member_joined']);
-  expect(Workspaces.List.Res.parse((await jude.call('GET', '/v2/workspaces'))[1]).items.map((one) => [one.name, one.personal, one.members])).toEqual([["Jude's Workspace", true, 1], ['Studio', false, 2]]);
+  expect(Workspaces.List.Res.parse((await jude.call('GET', '/v2/workspaces'))[1]).items.map((one) => [one.name, one.personal, one.members])).toEqual([['Jude’s Workspace', true, 1], ['Studio', false, 2]]);
   expect(code(await max.call('PATCH', at, { name: 'Mine' }))).toEqual([403, 'owners_only']);
   expect(code(await max.call('DELETE', at))).toEqual([403, 'owners_only']);
   expect(code(await max.call('GET', `${at}/activity`))).toEqual([403, 'owners_only']);

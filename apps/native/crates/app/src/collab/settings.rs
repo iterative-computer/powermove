@@ -70,8 +70,8 @@ pub struct Page {
     /// The row something is being done for, and what went wrong with one.
     busy: Option<String>,
     failed: Option<(String, String)>,
-    /// A checkout open in the browser, for this workspace.
-    paying: Option<String>,
+    /// The payment page open in the browser: whose, and whether it is a checkout.
+    paying: Option<(String, bool)>,
     more: bool,
 }
 fn page(cx: &mut App) -> &mut Page {
@@ -153,7 +153,13 @@ pub fn refresh(cx: &mut App) {
                 again = still.is_some();
             } else {
                 match read {
-                    Ok(read) => (page.read, page.error) = (Some(read), None),
+                    Ok(read) => {
+                        // The plan it was waiting for.
+                        if read.billing.as_ref().is_some_and(Billing::subscribed) {
+                            page.paying.take_if(|(id, buying)| *buying && *id == about.as_str());
+                        }
+                        (page.read, page.error) = (Some(read), None);
+                    }
                     Err(error) => page.error = Some(super::why(&error)),
                 }
             }
@@ -540,7 +546,7 @@ impl Shown<'_> {
             one["secondaryActionLabel"] = json!("Manage Billing…");
             return vec![button(one, "plan", "Change…", self.at.id.as_str())];
         }
-        if self.page.paying.as_deref() == Some(self.at.id.as_str()) {
+        if self.page.paying.as_ref().is_some_and(|(id, buying)| *buying && *id == self.at.id.as_str()) {
             let waiting = row("waiting", PLAN, "Waiting for checkout in your browser…", "action");
             return vec![button(waiting, "stop-paying", "Cancel", Value::Null)];
         }
@@ -848,7 +854,7 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
         "pay-storage" => paying::visit(id, target.as_str().unwrap_or_default(), cx),
         "portal" => pay(row, workspace, "portal", None, cx),
         "stop-paying" => {
-            page(cx).paying = None;
+            stop_waiting(cx);
             super::changed(cx);
         }
         "unblock" => {
@@ -1028,15 +1034,59 @@ fn pay(row: String, workspace: Workspace, what: &'static str, plan: Option<Strin
     doing(&row, cx, call, move |url, cx| {
         let opened = crate::platform::open_url(&url);
         let page = page(cx);
-        match (opened, what) {
-            (true, "checkout") => page.paying = Some(id),
-            (true, _) => {}
-            (false, _) => {
-                let why = "Powermove couldn’t open your browser. Try again.".to_owned();
-                page.failed = Some(("workspaces.plan".into(), why));
-            }
+        if opened {
+            page.paying = Some((id, what == "checkout"));
+        } else {
+            let why = "Powermove couldn’t open your browser. Try again.".to_owned();
+            page.failed = Some(("workspaces.plan".into(), why));
         }
     });
+}
+/// Reads the page and the lists again while a checkout is open; false when none is.
+pub(crate) fn look_for_plan(cx: &mut App) -> bool {
+    let waiting = cx.try_global::<super::Collab>().is_some_and(|c| c.page.paying.is_some());
+    if waiting {
+        refresh(cx);
+        super::refresh(cx);
+    }
+    waiting
+}
+/// Another payment page was opened: the next return isn't this page's.
+pub(crate) fn stop_waiting(cx: &mut App) {
+    if cx.has_global::<super::Collab>() {
+        page(cx).paying = None;
+    }
+}
+/// The browser came back from a payment page this page opened: the workspace it was for comes forward, read again.
+/// False when it was the account's own page. A plan is known to the cloud a moment after the browser is back, so it is
+/// waited for, and what was just paid for is never offered again meanwhile.
+pub(crate) fn paid(status: &str, cx: &mut App) -> bool {
+    let Some((id, buying)) = cx.try_global::<super::Collab>().and_then(|c| c.page.paying.clone()) else {
+        return false;
+    };
+    let wait = buying && status == "success";
+    if !wait {
+        page(cx).paying = None;
+    }
+    choose(Some(id.clone()), cx);
+    super::refresh(cx);
+    crate::settings_window::show_page("workspaces", cx);
+    if wait {
+        cx.spawn(async move |cx| {
+            for seconds in [2, 5, 10, 20] {
+                cx.background_executor().timer(std::time::Duration::from_secs(seconds)).await;
+                if cx.update(|cx| !look_for_plan(cx)) {
+                    break;
+                }
+            }
+            cx.update(|cx| {
+                page(cx).paying.take_if(|(paid, _)| *paid == id);
+                super::changed(cx);
+            });
+        })
+        .detach();
+    }
+    true
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pm_text::font::{FaceId, FaceInfo};
-use pm_text::host::{BrokerResolver, FontBroker, FontHealth};
+use pm_text::host::{BrokerResolver, FontBroker, FontHealth, FontsFor};
 
 /// The fonts a renderer lays text out with, over a broker (the interactive
 /// engine's render thread and the job engine's lanes).
@@ -118,6 +118,11 @@ impl RenderFonts {
         if self.broker.project() != Some(project) {
             self.broker = self.broker.for_project(project);
         }
+    }
+
+    /// The next frames are drawn with `fonts`.
+    pub fn use_fonts(&mut self, fonts: &FontsFor) {
+        self.broker = self.broker.with(fonts);
     }
 
     /// The next frames are of no open project.

@@ -29,6 +29,8 @@ use crate::commands::{Command, Origin};
 use crate::error::{ProjectIoError, TransactionError};
 use crate::history::{History, HistoryMark, next_token};
 use crate::model::{self, LayerInfo};
+use crate::project_files::Locks;
+use crate::project_fonts::{FontStep, RestoredFonts, SharedProjectFonts};
 use crate::project_io::save::HistoryToWrite;
 use crate::project_io::{
     self, MediaTable, OpenedProject, ProjectFile, Publish, SaveOptions, SavePlan, SaveReceipt,
@@ -194,6 +196,8 @@ struct Staged {
     /// Where each inverse was captured (for the leaf-patch file form).
     scopes: Vec<Vec<PathPart>>,
     changed: bool,
+    /// The project's fonts, for a step that changes them.
+    fonts: Option<Arc<FontStep>>,
 }
 
 /// A durable state change, in order, for the kernel journal
@@ -291,8 +295,9 @@ pub struct DocumentStore {
     runtime_state: Option<crate::state::StateSnapshot>,
     runtime_project: Option<String>,
     text_host: Option<crate::text_host::SharedTextHost>,
-    /// The extensions the project used at its last save.
-    saved_extensions: Option<Value>,
+    fonts: Option<SharedProjectFonts>,
+    /// What the project used at its last save.
+    saved_locks: Locks,
     doc_id: u64,
     current: Arc<Document>,
     file: ProjectFile,
@@ -485,7 +490,8 @@ impl DocumentStore {
             runtime_state: None,
             runtime_project: None,
             text_host: None,
-            saved_extensions: None,
+            fonts: None,
+            saved_locks: Locks::default(),
             doc_id: new_doc_id(),
             current,
             file,
@@ -952,6 +958,7 @@ impl DocumentStore {
         project: Value,
         label: &str,
         origin: Origin,
+        fonts: Option<RestoredFonts>,
     ) -> Result<Option<Committed>, TransactionError> {
         if self.gesture.is_some() {
             return Err(TransactionError::GestureInProgress);
@@ -966,7 +973,11 @@ impl DocumentStore {
         .map_err(|e| TransactionError::Invalid(e.to_string()))?;
         let after = Node::from_value(canonical, self.revision() + 1);
         let ops = diff_node_ops(self.current.root(), Some(&after));
-        let staged = self.stage_ops(&ops, true)?;
+        let mut staged = self.stage_ops(&ops, true)?;
+        // Another version's fonts are a step even where its project is this
+        // one, value for value.
+        staged.fonts = fonts.and_then(|fonts| self.take_fonts(fonts));
+        staged.changed |= staged.fonts.is_some();
         Ok(self.commit_staged(
             staged,
             label.to_owned(),
@@ -976,6 +987,33 @@ impl DocumentStore {
                 origin,
             },
         ))
+    }
+
+    /// Draws with `fonts` from now on; `None` when the project does already.
+    fn take_fonts(&self, fonts: RestoredFonts) -> Option<Arc<FontStep>> {
+        let before = self.fonts.as_ref()?.0.now(self.doc_id);
+        let list = |member: &Value| member.get("fonts").cloned();
+        if before.as_ref().and_then(list) == list(&fonts.lock) {
+            return None;
+        }
+        let after = Some(fonts.lock);
+        self.draw_with(&after, &|sha256| {
+            crate::project_fonts::read_file(fonts.files.get(sha256)?)
+        });
+        Some(Arc::new(FontStep { before, after }))
+    }
+    fn draw_with(&self, fonts: &Option<Value>, file: &dyn Fn(&str) -> Option<Vec<u8>>) {
+        if let Some(host) = &self.fonts {
+            host.0.opened(self.doc_id, fonts.as_ref(), file);
+        }
+    }
+    /// An undo or a redo of `record` draws with the fonts of the side it
+    /// goes to: before anything draws the project there.
+    fn step_fonts(&self, record: &crate::history::HistoryRecord, to_before: bool) {
+        if let Some(step) = &record.fonts {
+            let to = if to_before { &step.before } else { &step.after };
+            self.draw_with(to, &|sha256| crate::project_fonts::read(&self.file.media, sha256));
+        }
     }
 
     /// Clears stale persisted `"missing": true` flags on effects and transitions
@@ -1149,6 +1187,7 @@ impl DocumentStore {
             saved,
             revision,
         );
+        self.history.step_fonts(staged.fonts);
         self.history_owned = true;
         self.tap_push();
         for item in staged.media {
@@ -1566,6 +1605,7 @@ impl DocumentStore {
             inverse,
             scopes,
             changed,
+            fonts: None,
         })
     }
 
@@ -1598,6 +1638,7 @@ impl DocumentStore {
         let document = Document::from_root(root, revision);
         validate(&document, &applied)?;
         Ok(Staged {
+            fonts: None,
             media: vec![],
             document,
             forward: applied,
@@ -1785,6 +1826,7 @@ impl DocumentStore {
             inverse,
             scopes,
             changed,
+            fonts: None,
         })
     }
 
@@ -2140,8 +2182,12 @@ impl DocumentStore {
         })
     }
 
-    pub(crate) fn saved_extensions(&self) -> Option<&Value> {
-        self.saved_extensions.as_ref()
+    /// Who says which fonts the project carries.
+    pub(crate) fn set_fonts(&mut self, fonts: Option<SharedProjectFonts>) {
+        self.fonts = fonts;
+    }
+    pub(crate) fn saved_locks(&self) -> &Locks {
+        &self.saved_locks
     }
     /// The fonts a library project carries ([`crate::project_fonts`]).
     pub(crate) fn set_fonts_member(&mut self, member: Option<Value>) {
@@ -2181,7 +2227,7 @@ impl DocumentStore {
             let file = &mut self.file;
             crate::project_fonts::adopt(&mut file.envelope.extra, &mut file.media, fonts);
         }
-        self.saved_extensions = receipt.extensions.clone();
+        self.saved_locks = receipt.locks.clone();
         if let Some(root) = self.root().cloned() {
             crate::media_versions::hydrate_embedded(
                 &root,
@@ -2783,13 +2829,18 @@ impl DocumentStore {
                 label: record.label,
             });
         }
-        let (ops, reverse) = self.history_step(
+        self.step_fonts(&record, true);
+        let step = self.history_step(
             &record.inverse.to_vec().into(),
             &record.forward.to_vec().into(),
             ChangeCause::Undo {
                 label: record.label.clone(),
             },
-        )?;
+        );
+        if step.is_err() {
+            self.step_fonts(&record, false);
+        }
+        let (ops, reverse) = step?;
         if let Some(selection) = &record.document_selection {
             self.restore_history_selection(selection.0.clone());
         }
@@ -2831,13 +2882,18 @@ impl DocumentStore {
                 label: record.label,
             });
         }
-        let (ops, reverse) = self.history_step(
+        self.step_fonts(&record, false);
+        let step = self.history_step(
             &record.forward.to_vec().into(),
             &record.inverse.to_vec().into(),
             ChangeCause::Redo {
                 label: record.label.clone(),
             },
-        )?;
+        );
+        if step.is_err() {
+            self.step_fonts(&record, true);
+        }
+        let (ops, reverse) = step?;
         if let Some(selection) = &record.document_selection {
             self.restore_history_selection(selection.1.clone());
         }
