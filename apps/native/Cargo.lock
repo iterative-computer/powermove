@@ -5718,6 +5718,7 @@ name = "pm-acceptance"
 version = "0.1.0"
 dependencies = [
  "pm-compat-runner",
+ "pm-ext-history",
  "pm-kernel",
  "pm-mcp",
  "pm-model",
@@ -6153,6 +6154,7 @@ dependencies = [
  "pm-eval",
  "pm-expr",
  "pm-fx-defs",
+ "pm-kernel",
  "pm-model",
  "pm-perf",
  "pm-protocol",
@@ -6183,6 +6185,7 @@ dependencies = [
  "pm-agents",
  "pm-builtins",
  "pm-captions",
+ "pm-compat-runner",
  "pm-design",
  "pm-ext-history",
  "pm-fx-defs",

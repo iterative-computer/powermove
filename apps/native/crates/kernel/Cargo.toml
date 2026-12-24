@@ -38,6 +38,8 @@ zstd = "0.14"
 base64 = "0.22"
 
 [dev-dependencies]
+# Every test of this crate audits the fields its commands write.
+pm-kernel = { path = ".", features = ["field-audit"] }
 pm-render = { path = "../../../../engine/crates/pm-render" }
 pm-time = { path = "../../../../engine/crates/pm-time" }
 tempfile = "3"
@@ -47,6 +49,9 @@ serde_json = "1"
 # Panic injection on the transaction path (crate::fault_injection), for tests
 # of the hosts that must survive a contained kernel panic.
 fault-injection = []
+# Fails when a command writes a field `pm_model::shared_tree` doesn't know, for
+# the tests of this crate and of those that turn it on.
+field-audit = []
 # Synthetic large projects for the scale benches (crate::synthetic).
 synthetic = []
 # The save writer before step texts, kept for the byte-equality checks of the

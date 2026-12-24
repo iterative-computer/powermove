@@ -33,6 +33,9 @@ export const usable = and(isNull(personKeys.endedAt), lte(personKeys.usableAt, s
 
 const bytes = (text: string) => Uint8Array.from(atob(text.replaceAll('-', '+').replaceAll('_', '/')), (char) => char.charCodeAt(0));
 export const importKey = (publicKey: string) => crypto.subtle.importKey('raw', bytes(publicKey), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+/** Whether this key signed this message. */
+export const signedBy = async (publicKey: string, signature: string, message: string) =>
+  crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await importKey(publicKey), bytes(signature), new TextEncoder().encode(message));
 /** What a person compares on two Macs. */
 export async function fingerprint(publicKey: string): Promise<string> {
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes(publicKey)));
@@ -74,7 +77,7 @@ export async function requirePerson(c: Context<Env>, action: PersonAction, subje
   const [key] = await db.select().from(personKeys).where(and(sql`${personKeys.id}::text = ${keyId}`, eq(personKeys.userId, userId), usable)).limit(1);
   if (!key) throw refuse('unknown_key');
   const asked = { id, userId, action, subject: canonical(subject) };
-  const signed = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await importKey(key.publicKey), bytes(signature), new TextEncoder().encode(messageOf(asked)));
+  const signed = await signedBy(key.publicKey, signature, messageOf(asked));
   // Signed or not, one that names this challenge can't be tried again.
   const [spent] = await db.update(personChallenges).set({ usedAt: new Date() }).where(and(
     eq(personChallenges.id, id), eq(personChallenges.userId, userId), eq(personChallenges.action, action), eq(personChallenges.subject, asked.subject),

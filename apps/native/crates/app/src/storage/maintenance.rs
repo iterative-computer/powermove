@@ -604,8 +604,10 @@ fn clean_history(
             HISTORY_LIMIT.saturating_sub(logical(&other))
         };
         if let Some(root) = owned_dir(profile, history) {
-            freed =
-                freed.saturating_add(pm_mcp::extensions::tidy_history(&root, now, limit, idle)?);
+            let versions = pm_ext_history::History::new(profile);
+            freed = freed.saturating_add(pm_mcp::extensions::tidy_history(
+                &root, &versions, now, limit, idle,
+            )?);
         }
     }
     Ok(freed)

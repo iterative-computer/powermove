@@ -19,8 +19,8 @@ import { BlockedVersion, ExtensionCloudId, Exposure, LineMove, SYNC_LIMITS } fro
    Objects go up and down as a project's do. These are the same requests as in `Sync`, with `/v2/library` in place of the
    project: /missing (objects), /objects, /uploads and its parts (kind `object`), /objects/list, /objects/fetch.
 
-   Without a plan that syncs a Library, whatever would add to it is `plan_required` 402. Reading, stopping and ending links
-   go on, and everything stays. */
+   Without a plan that syncs a Library, joining and pushing are `plan_required` 402. Reading, stopping and links go on, and
+   everything stays. */
 export const LIBRARY_MAC_HEADER = 'X-Powermove-Mac';
 
 /** The Mac that moved something, by the key it signed with. Null: moved while sync was off, by a project's push. `asks`:
@@ -90,8 +90,10 @@ export const Library = {
   },
   /** GET /v2/library/links/:id/readers?workspaceId=…&teamId=…: whose guests a link would reach, on both sides. */
   LinkReaders: { Req: Req(Own, Team), Res: z.object({ readers: z.array(LibraryReaders) }) },
-  /** PUT /v2/library/links/:id, with `keep_together`. The team is one the caller is in, and never their own workspace.
-      `changed` 409: `readers` are others by now. `linked` 409: either copy is kept together with another already. */
+  /** PUT /v2/library/links/:id, with `keep_together`. The team is one the caller is in, and never their own workspace. The
+      person's copy may be on their Macs alone (sync off, or no plan); `bad_extension` when `id` is one of a team's, or of
+      another extension, or not the id their Library has it under. The server only remembers it: a change goes to each side by a push of its own.
+      `changed` 409: `readers` are others by now. `linked` 409: either copy, or another of that extension, is kept together already. */
   Link: { Req: Req(Own, Empty, Team.extend({ readers: Shown.default([]) })), Res: LibraryState },
   /** DELETE /v2/library/links/:id, with `keep_separate`. Leaving the team ends its links too. */
   Unlink: { Req: Req(Own), Res: NoContent },

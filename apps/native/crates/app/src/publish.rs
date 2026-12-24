@@ -660,31 +660,19 @@ pub(crate) fn import_folder(profile: &Path, selected: &Path) -> Result<String, S
         .as_str()
         .ok_or("The extension needs an id in manifest.json.")?;
     publish_tree::snapshot(&inputs).map_err(|(problem, path)| problem.text(&path))?;
-    let library = profile.join("extensions");
-    let install = || -> std::io::Result<()> {
-        std::fs::create_dir_all(&library)?;
-        let stage = tempfile::Builder::new()
-            .prefix(".store-import-")
-            .tempdir_in(&library)?;
-        let folder = stage.path().join(id);
-        std::fs::create_dir(&folder)?;
-        for input in inputs {
-            let path = folder.join(input.path);
+    let added = pm_compat_runner::ext_write::add(profile, id, &|staged| {
+        for input in &inputs {
+            let path = staged.join(&input.path);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(path, input.bytes)?;
+            std::fs::write(path, &input.bytes)?;
         }
-        crate::project_extensions::rename_install(&folder, &library.join(id))
-    };
-    install().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            "An extension with that id is already on this Mac."
-        } else {
-            UNREADABLE
-        }
-        .to_owned()
-    })?;
+        Ok(())
+    });
+    if !added.map_err(|_| UNREADABLE)? {
+        return Err("An extension with that id is already on this Mac.".into());
+    }
     pm_compat_runner::host::rescan_all();
     Ok(manifest["name"].as_str().unwrap_or(id).to_owned())
 }
