@@ -164,7 +164,9 @@ export const Sync = {
    * `noProxy` says the person was told this one gets none and stays where it is.
    *
    * A line that starts in a team's library (`from` null) shows its source to the team: the push then needs
-   * `share_extension`. A line of the caller's own Library needs the Mac's signature while Library sync is on (library.ts).
+   * `share_extension` for all that start with it. Without one it is checked first and refused (`person_required`) only if
+   * it would go through, so ask the person then and send it again. Each library's copy has an id of its own: `bad_extension`
+   * for one that another library of the caller's has. A line of the caller's own Library needs the Mac's signature while Library sync is on (library.ts).
    */
   Push: {
     Req: Req(Project, z.object({
@@ -256,7 +258,8 @@ export const SyncError = z.discriminatedUnion('code', [
   z.object({ code: z.literal('guest_change'), extensions: z.array(z.object({ id: ExtensionCloudId, tree: Sha1 })) }),
   /** 409. The library already has another extension with this id: use it (`existing`) or merge into it. */
   z.object({ code: z.literal('extension_exists'), extensionId: z.string(), existing: ExtensionCloudId }),
-  /** 422. A lock names an extension the library has no line for, or a line commit isn't one (`LINE_IDENTITY`). */
+  /** 422. A lock names an extension the library has no line for, a line commit isn't one (`LINE_IDENTITY`), or a line would
+      start under an id that isn't this library's own. */
   z.object({ code: z.literal('bad_extension'), extensions: z.array(ExtensionCloudId) }),
   /** 402 (`plan_required`: the workspace's plan includes no storage) or 413 (`storage_full`, `guest_storage_full`). */
   z.object({ code: z.enum(['plan_required', 'storage_full', 'guest_storage_full']), used: Size, limit: Size, needed: Size }),

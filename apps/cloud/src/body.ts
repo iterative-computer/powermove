@@ -35,6 +35,8 @@ export async function readLimited(c: Context<Env>, max: number): Promise<string>
 
 /** The body as JSON under the cap, or null when it isn't JSON. */
 export async function readJsonLimited(c: Context<Env>, max: number): Promise<unknown> {
-  const text = await readLimited(c, max);
+  return jsonOf(await readLimited(c, max));
+}
+export function jsonOf(text: string): unknown {
   try { return JSON.parse(text); } catch { return null; }
 }

@@ -11,6 +11,9 @@ import { ExtensionCloudId, Stamp } from './sync';
    The server takes from the asker only what they could have pushed: a version of this project, extension versions it or
    its library holds, nothing blocked, and all of it readable by both of them. Unpushed edits are pushed first.
 
+   Accept, Decline, Fail and Finish are for the person asked, Cancel for the asker: `not_yours` 403 for anyone else.
+   Any of them is `changed` 409 when the request is past it; the same one again answers as it did.
+
    asked -> accepted -> done | failed. While asked: declined, cancelled or expired (7 days). While accepted: cancelled,
    or expired 7 days after the yes. */
 
