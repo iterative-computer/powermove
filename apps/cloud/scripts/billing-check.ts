@@ -3,6 +3,7 @@
 
    DATABASE_URL=… bun scripts/billing-check.ts --save before.json      every billing row, before a step
    DATABASE_URL=… bun scripts/billing-check.ts --against before.json   the checks, and what became of those rows since
+   DATABASE_URL=… bun scripts/billing-check.ts --back                  whether a Worker from before teams may be put back
 
    Exits 1 when a row has no workspace or another person's, when a total differs, when a saved row is gone or says
    something else, or when a row is new that shouldn't be: dated before the file, or a month's credits given twice. What
@@ -13,8 +14,8 @@ import { Pool } from 'pg';
 
 type Row = Record<string, any>;
 const url = process.env.DATABASE_URL, [mode, file] = process.argv.slice(2);
-if (!url || (mode !== undefined && !((mode === '--save' || mode === '--against') && file))) {
-  console.error('Usage: DATABASE_URL=… bun scripts/billing-check.ts [--save <file> | --against <file>]');
+if (!url || (mode !== undefined && mode !== '--back' && !((mode === '--save' || mode === '--against') && file))) {
+  console.error('Usage: DATABASE_URL=… bun scripts/billing-check.ts [--save <file> | --against <file> | --back]');
   process.exit(2);
 }
 /** Each table's key, and what never changes in a row once it is written. */
@@ -69,6 +70,12 @@ try {
     const [byUser, byWorkspace] = [await rows(totals('b.user_id')), await rows(totals('w.personal_of'))].map(list => new Map(list.map(row => [row.who, JSON.stringify(row.lines)])));
     for (const who of new Set([...byUser!.keys(), ...byWorkspace!.keys()])) if (who && byUser!.get(who) !== byWorkspace!.get(who)) problems.push(`account ${who}: its plans or money differ by account and by workspace`);
     console.log(`${byWorkspace!.size} account(s) with billing, the same by account and by workspace: ${problems.length === 0 ? 'yes' : 'NO'}`);
+  }
+  if (mode === '--back') {
+    // Every team that has a plan, had one or has a Checkout open: an older Worker takes its events and its requests for a person's own.
+    const teams = new Set(Object.values(now).flat().filter(row => row.whose.startsWith('workspace ') && !row.closed).map(row => row.whose));
+    if (teams.size) problems.push(`${teams.size} team(s) have billing of their own: do not go back to an older Worker, fix it forward`);
+    else console.log('No team has billing of its own: an older Worker may be put back.');
   }
   if (mode === '--save') await writeFile(file!, JSON.stringify({ at: (await rows('select now() as at'))[0]!.at, saved: now }), { mode: 0o600 });
   if (mode === '--against') {

@@ -27,8 +27,13 @@ real('someone who deletes their account is no problem; what appeared since is li
   const shared = localData(own), data = { ...shared, end: async () => {} }, s = await stack(data);
   try {
     const [bo, cy] = [await seedSession(data, s.env, 'bo@example.com'), await seedSession(data, s.env, 'cy@example.com')], studio = await team(data, [[s.user, 'member'], [bo, 'owner']]);
+    const { subscriptionId } = await subscribe(s);
+    expect(await check('--back')).toMatchObject({ ok: true });
     await pay(s, await checkout(s, studio.as(bo)));
-    const { subscriptionId } = await subscribe(s), as = (person: Person) => ({ ...s, request: (path: string, init?: RequestInit) => s.request(path, init, person.headers) });
+    const back = await check('--back');
+    expect(back.ok).toBe(false);
+    expect(back.said).toContain('do not go back to an older Worker');
+    const as = (person: Person) => ({ ...s, request: (path: string, init?: RequestInit) => s.request(path, init, person.headers) });
     const cys = await subscribe(as(cy));
     await (await chat(s, s.user.headers)).text();
     await (await chat(s, studio.as(s.user))).text();
