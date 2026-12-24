@@ -472,6 +472,7 @@ fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
     tools.push(PROGRESS.to_owned());
     tools.push(CARD.to_owned());
     tools.push(WATCH.to_owned());
+    tools.push(super::SCRIPT_CUTOUT.to_owned());
     tools.push(MODEL.to_owned());
     tools
 }
@@ -853,7 +854,7 @@ impl McpSession {
 
     /// Whether a watch's engine work should stop: the script stopped (Stop,
     /// its time), the run ended, or the connection went.
-    fn watch_stop(&self) -> crate::media_tools::Stop {
+    pub(super) fn watch_stop(&self) -> crate::media_tools::Stop {
         let deadline = self.script_deadline;
         let run = self.run_stop();
         crate::media_tools::Stop::new(move || deadline.is_some_and(|deadline| Instant::now() >= deadline) || run.now())
@@ -1442,6 +1443,9 @@ impl McpSession {
         }
         if name == WATCH {
             return self.script_watch(args).map(Ok);
+        }
+        if name == super::SCRIPT_CUTOUT {
+            return self.script_cutout(args).map(Ok);
         }
         if name == MODEL {
             let output = pm_modeling::evaluate(args)

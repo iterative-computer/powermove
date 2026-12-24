@@ -95,6 +95,20 @@ pub trait EngineHook: Send + Sync {
             "engine original media resolver and evaluated source timing",
         ))
     }
+    /// Writes a movie to `out` with only the subject of the source left, from
+    /// `range.0` to `range.1` seconds of it, at the source's own times.
+    /// `subject`: "person", "object" or "auto".
+    fn cut_out(
+        &self,
+        _: &crate::services::MediaRequest,
+        _out: &std::path::Path,
+        _range: (f64, f64),
+        _subject: &str,
+        _progress: &dyn Fn(f64),
+        _stop: &crate::media_tools::Stop,
+    ) -> Result<crate::services::Cutout> {
+        Err(Error::unavailable("engine subject cutout"))
+    }
     fn probe(
         &self,
         _: &crate::services::MediaRequest,

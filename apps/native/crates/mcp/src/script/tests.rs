@@ -246,8 +246,8 @@ fn the_overview_is_short_and_names_the_catalog() {
     // 23k before contrast protection, title retiming and effect parameters
     // (w260), and under 23.5k before pm.audio.effects / enhance / presets
     // (w264), and under 24.5k before pm.scene3d.extrude, and under 25k
-    // before pm.shapes.
-    assert!(text.len() < 25_500, "{}", text.len());
+    // before pm.shapes, and under 25.5k before pm.media.cutout.
+    assert!(text.len() < 25_700, "{}", text.len());
     for shape in ["TightenOptions: voice?, transcript?, cuts?", "CutChange: outEdge?, inEdge?, outAt?, inAt?, snap?, leave?, exact?", "WordsOptions: start?, end?, dialogue?"] {
         assert!(text.contains(shape), "{shape}\n{text}");
     }

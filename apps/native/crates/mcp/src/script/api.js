@@ -9828,6 +9828,43 @@
           const r = call("import_media_to_timeline", { path, ...(o.at !== undefined ? { at: o.at } : {}), ...(o.svg ? { svgMode: o.svg } : {}), ...(o.sequenceFps ? { sequence: { fps: o.sequenceFps } } : {}) });
           return { asset: needId(r.assetId, "pm.media.add"), layer: r.layerId ?? null };
         },
+        // The subject of a clip as a clip of its own, right above it: what
+        // goes between the two is behind the subject.
+        cutout: async (clip, o = {}) => {
+          const at = "pm.media.cutout";
+          const all = strips();
+          const s = all.find((x) => x.id === clip) ?? fail(`${at}: no layer "${clip}".`);
+          if (s.type !== "video" || !s.assetId) fail(`${at}: ${s.name} is not a video clip.`);
+          if (o.subject !== undefined && !["person", "object"].includes(o.subject)) fail(`${at}: subject is "person" or "object" (default: people, else what stands out).`);
+          const behind = [o.behind ?? []].flat();
+          const under = behind.map((id) => all.find((x) => x.id === id) ?? fail(`${at}: no layer "${id}" to put behind.`));
+          const from = Math.max(s.from, o.start ?? (under.length ? Math.min(...under.map((x) => x.from)) : s.from));
+          const to = Math.min(s.end, o.end ?? (under.length ? Math.max(...under.map((x) => x.end)) : s.end));
+          if (!(to > from)) fail(`${at}: ${s.name} plays ${s.from}–${s.end} s, outside the time asked.`);
+          const { content } = await getLayers(clip);
+          const plain = (t) => s.sourceIn + (t - s.from) * (s.speed ?? 1);
+          // A remapped clip may show any of its media at any time.
+          const remapped = (content.timeRemap?.v ?? content.timeRemap) === true;
+          const keys = (content.sourceTime?.kf ?? []).map((k) => k.v);
+          const shown = remapped ? (keys.length ? keys : [content.sourceTime?.v ?? content.sourceTime ?? 0]) : [plain(from), plain(to)];
+          read.clear();
+          const r = JSON.parse(raw("script.cutout", JSON.stringify({
+            assetId: s.assetId, subject: o.subject ?? "auto",
+            start: Math.max(0, Math.min(...shown) - 0.1), end: Math.max(...shown) + 0.1,
+          })));
+          const [layer] = await pm.timeline.duplicate([clip], { at: s.from });
+          await edit([
+            { type: "set_content", target: layer, patch: { asset: r.assetId } },
+            { type: "set_layer", target: layer, patch: { name: `${s.name} cutout` } },
+          ], "Cut out subject");
+          await pm.timeline.restack([layer], clip, "before");
+          if (from > s.from + 1e-3 || to < s.end - 1e-3) await pm.timeline.trim(layer, { start: from, end: to });
+          for (const [edge, moved] of [["in", from > s.from + 1e-3], ["out", to < s.end - 1e-3]]) {
+            if (moved) await pm.transitions.clear(layer, edge);
+          }
+          if (behind.length) await pm.timeline.restack(behind, clip, "before");
+          return { layer, media: r.assetId, subject: r.subject, coverage: r.coverage, start: from, end: to };
+        },
         probe: async (s) => probe(await parallel("probe_media", source(s))),
         snapToSentences: (range, ws) => snapSentences(range, ws.map(wordOf)),
         waveform: async (s, o) => {
