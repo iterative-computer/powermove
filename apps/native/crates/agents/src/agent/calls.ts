@@ -1,0 +1,26 @@
+// Times are composition seconds. Ids are the strings the outline shows, and what add() returns. x/y are pixels from the top left.
+await pm.project.outline(); // the first read: playhead, selection, and each layer's id, times, content, keys, effects (id) and changed values
+(await pm.layers.find("title"))?.id; // by name; pm.layers.list({ type, at }); pm.layers.get(id) is everything (long)
+await pm.text.set(id, { text: "Hi", color: "#ff3b30", size: 96, weight: 700, font: "Inter", align: "center" }); // a text layer's words and style
+await pm.layers.set(id, { name: "Intro", start: 1, duration: 3, visible: true, locked: false, blend: "screen", parent: null });
+await pm.properties.set(id, "position.x", 640); // position.y, scale.x, scale.y (100 = full), rotation, opacity (0-100); on solids and shapes c.color, c.w, c.h, c.radius
+await pm.keyframes.set(id, "opacity", [{ time: 0, value: 0, ease: "easeOut" }, { time: 0.5, value: 100 }]);
+for (const p of ["scale.x", "scale.y"] as const) await pm.keyframes.set(id, p, [{ time: 0, value: 80 }, { time: 0.5, value: 100 }]);
+await pm.text.add("Hello", { name: "Hello", x: 640, y: 360, size: 80, color: "#ffffff", start: 0, duration: 3 });
+await pm.text.title("Chapter Two", { kind: "center", subtitle: "The harbour", at: 2, duration: 4, from: "bottom", group: true }); // or "top", "lowerThird": finished, fading in and out; from slides it in from a side, group makes its Agent Group
+const plate = await pm.layers.add("solid", { name: "Plate", start: 0, duration: 3, index: 1, properties: { "c.color": "#101820", "c.w": 1280, "c.h": 720 } }); // or "shape", "adjustment", "null"; index 0 is the top, 999 the bottom; solids sit by their top left, shapes by their centre
+await pm.layers.agentGroup([plate], "Background", [{ layer: plate, path: "c.color", label: "Colour" }]); // what you create goes in one
+await pm.layers.remove([id]); // leaves the gap
+const fx = await pm.effects.add(id, "glow", { threshold: 40 }); await fx.set({ threshold: 30 }); await fx.animate("threshold", [{ time: 2, value: 100 }, { time: 4, value: 30 }]); // on blur, repeatEdgePixels: true keeps a full-frame layer's edges solid
+await pm.masks.add(id, { shape: "ellipse", box: [0.2, 0.1, 0.8, 0.9] }); // shows part of a layer (an adjustment too); box is left, top, right, bottom of its picture, 0-1; or "rect"
+await pm.layers.set(id, { threeD: true }); await pm.properties.set(id, "rotation.x", 35); // and rotation.y, position.z
+for (const e of await pm.effects.on(id)) await pm.effects.remove(e); // to change one already on: (await pm.effects.get(id, "glow"))[0].set({ threshold: 50 })
+await pm.color.grade([clip], { look: "warm", strength: 0.6 }); // natural, cinematic, warm, cool, punchy, muted, blackAndWhite; or exact: { wheels: { temperature: 20, tint: 3, exposure: 0.2, contrast: 8, saturation: 110, liftMaster: 0.04, gammaMaster: 0.02, gainMaster: 1 } } (lift is the shadows)
+await pm.transitions.set(clip, "out", "wipe", { duration: 1, with: next }); // the earlier clip of a cut, with the later one; also slide, zoom, and crossfade for full-frame clips (text and see-through layers: overlap them and key opacity)
+await pm.timeline.cut([{ start: 2, end: 4, kind: "other", reason: "off topic" }], { exact: true }); // removes these ranges and closes the gaps; without exact, edges move onto quiet in speech
+await pm.timeline.trim(clip, { end: 5 }, { ripple: true }); await pm.timeline.split(clip, 2); await pm.timeline.speed(clip, 2);
+await pm.timeline.sequence([clip, next], { at: 0 }); // end to end in this order; pm.timeline.move(clip, { at: 3 })
+await pm.compositions.set({ duration: 8, background: "#101820" });
+await pm.audio.set(clip, { gain: 0.5, fadeIn: 0.2, fadeOut: 1 });
+await pm.workspace.applyPreset("davinci-resolve"); // the interface: also pm.keymap.setPreset(id), pm.chrome (toolbar, statusBar, home: get and set), pm.theme, pm.layout
+return await pm.exports.video(); // MP4; { path }

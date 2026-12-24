@@ -27,6 +27,13 @@ const KEPT_WITH_PROBLEMS: &str = "This edit introduced the problems listed in pr
 
 #[path = "aero_tools/files.rs"]
 mod files;
+/// A read, write or list of a session's staged extension files.
+pub(crate) fn staged_file(stage: &crate::extensions::Stage, op: &str, args: &Value) -> Result<Value> {
+    match op {
+        "read" | "write" | "list" => files::call(stage, op, args),
+        _ => Err(Error::invalid("Choose write, read or files.")),
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -775,10 +782,18 @@ impl Tools {
                 result[key] = value;
             }
         }
-        // Images the script showed or watched come back as images (Aero
-        // stores each as a handle the model views).
-        if !self.session.script_shown.is_empty() || !self.session.script_watched.is_empty() {
-            return Ok(Value::Array(self.session.with_shown(&result)));
+        // Images the script showed or watched, and the frames it was asked to
+        // finish with, come back as images (Aero stores each as a handle).
+        let frames = self.session.frames_after(args, &mut result, &mut |session, name, args| {
+            session.dispatch(name, &args)
+        });
+        if !frames.is_empty()
+            || !self.session.script_shown.is_empty()
+            || !self.session.script_watched.is_empty()
+        {
+            let mut content = self.session.with_shown(&result);
+            content.extend(frames);
+            return Ok(Value::Array(content));
         }
         Ok(result)
     }

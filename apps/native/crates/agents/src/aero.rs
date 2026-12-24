@@ -295,7 +295,14 @@ const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"op":{"type":"strin
 
 /// Aero's primary tool: every read and edit is a TypeScript script against
 /// the typed `pm` API, checked before it runs.
-const SCRIPT: &str = "Read and edit the project with one TypeScript script against the typed pm API. op types: args {types:[\"overview\"]} lists every pm function and the installed effects, transitions and presets; [\"effect:<id>\"] or a namespace drills in. op run: args {script, label?}, optionally the revision you planned on. A script that doesn't type-check never runs; the error names the valid options. Promise.all runs reads together. One script is one Undo step.";
+const SCRIPT: &str = concat!(
+    "Read and edit the project with one TypeScript script against the typed pm API. ",
+    "op run: args {script, frames?, label?}. frames: [seconds] (up to 5) hands back pictures of the changed composition with the result, so an edit and the look at it are one call. ",
+    "A script that doesn't type-check never runs and comes back with the right declarations. One script is one Undo step. Promise.all runs reads together. ",
+    "op types: args {types: [a namespace, a pm function or type by name, or \"effect:<id>\"]}, for what the calls below don't cover; compact lists everything. ",
+    "The usual calls:\n",
+    include_str!("agent/calls.ts"),
+);
 
 /// What each of Aero's Powermove tools does, for the model. The tools and
 /// their ops come from [`crate::agent_surface`]: the MCP agent tools' Aero

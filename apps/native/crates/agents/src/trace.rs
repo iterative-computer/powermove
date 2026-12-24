@@ -225,14 +225,18 @@ pub fn effects(tool: &str, _input: &Value, output: &Value) -> Option<Value> {
                         step[key] = text;
                     }
                 }
-                if call["durationMs"].is_number() {
-                    step["durationMs"] = call["durationMs"].clone();
+                for key in ["durationMs", "times"] {
+                    if call[key].is_number() {
+                        step[key] = call[key].clone();
+                    }
                 }
                 step
             })
             .collect();
+        // Runs of the same step come as one row with its `times`.
+        let count: u64 = calls.iter().map(|call| call["times"].as_u64().unwrap_or(1)).sum();
         let mut done = json!({"ok": reply["ok"] == true, "changed": reply["changed"] == true,
-            "trace": steps, "count": calls.len()});
+            "trace": steps, "count": count});
         for key in ["undo", "error"] {
             if let Some(text) = words(&reply[key], 600) {
                 done[key] = text;

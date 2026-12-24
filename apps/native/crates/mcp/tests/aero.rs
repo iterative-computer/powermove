@@ -3224,7 +3224,12 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
             reply["result"].clone()
         };
         let init = send("initialize", json!({"protocolVersion":"2025-06-18"}));
-        assert_eq!(init["instructions"], shared, "initialize, in app: {in_app}");
+        // An in-app run has them in its launch prompt already.
+        if in_app {
+            assert!(init.get("instructions").is_none(), "{init}");
+        } else {
+            assert_eq!(init["instructions"], shared, "initialize");
+        }
         let tools = send("tools/list", json!({}))["tools"].clone();
         let mut call = |name: &str, args: Value| {
             let result = send("tools/call", json!({"name":name,"arguments":args}));
@@ -3232,10 +3237,12 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
             serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
         };
         let started = call("start_session", json!({"prompt":"Synthetic"}));
-        assert_eq!(
-            started["instructions"], shared,
-            "start_session, in app: {in_app}"
-        );
+        // An in-app run already has them in its system prompt.
+        if in_app {
+            assert!(started.get("instructions").is_none(), "{started}");
+        } else {
+            assert_eq!(started["instructions"], shared, "start_session");
+        }
         let types = call(pm_mcp::script::TOOL, json!({"types":["overview"]}));
         call("finish_session", json!({"commit":false}));
         served.push((tools, types));
@@ -3388,7 +3395,9 @@ fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
         let init = rpc
             .handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}))
             .unwrap();
-        assert!(init["result"]["instructions"].as_str().unwrap().contains("pm.skills.read"));
+        // An in-app run has them from its launch; an outside client gets them here.
+        let told = init["result"]["instructions"].as_str().unwrap_or_default();
+        assert_eq!(told.contains("pm.skills.read"), !in_app, "{told}");
         let mut id = 0;
         let mut call = |name: &str, args: Value| {
             id += 1;
@@ -3472,4 +3481,31 @@ fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
     for name in pm_agents::skills::stock_names() {
         assert!(pm_agents::AGENT_INSTRUCTIONS.contains(name), "{name}");
     }
+}
+
+/// `pm.extensions.write` reaches the session's own extension stage and nothing
+/// outside it.
+#[test]
+fn extension_files_stay_in_the_stage() {
+    let f = Fixture::new().with_extensions();
+    let mut session = McpSession::new(f.host.clone());
+    let started = session.call(
+        "start_session",
+        json!({"prompt":"Synthetic test","includeExtensionStaging":true}),
+    );
+    assert_eq!(started["isError"], false, "{started}");
+    let mut run = |script: &str| -> Value {
+        let reply = session.call("run_script", json!({"script": script}));
+        serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let kept = run(
+        "await pm.extensions.write({ 'mine/index.ts': 'export function activate() {}' }); return await pm.extensions.read('mine/index.ts');",
+    );
+    assert_eq!(kept["value"], "export function activate() {}", "{kept}");
+    for path in ["../out.ts", "mine/../../out.ts", "/tmp/pm-out.ts"] {
+        let refused = run(&format!("await pm.extensions.write({{ '{path}': 'x' }});"));
+        assert_eq!(refused["ok"], false, "{path}: {refused}");
+    }
+    let read = run("return await pm.extensions.read('../../../../etc/hosts');");
+    assert_eq!(read["ok"], false, "{read}");
 }

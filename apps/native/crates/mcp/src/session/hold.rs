@@ -216,6 +216,7 @@ impl McpSession {
             heard_held: 0.,
             heard_in: None,
             client: self.client.clone(),
+            implicit: self.implicit,
             progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),

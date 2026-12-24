@@ -96,12 +96,29 @@ impl Tokens {
         }
     }
 
+    /// The refusal of a name that is no token, with the tokens it is close
+    /// to ("accent" is "colors.accent"), so the next try can be right.
+    pub(crate) fn unknown_token(name: &str) -> PatchError {
+        let last = name.rsplit(['.', '-']).next().unwrap_or(name).to_ascii_lowercase();
+        let near: Vec<&str> = Self::PATCHABLE
+            .iter()
+            .copied()
+            .filter(|token| last.len() > 1 && token.to_ascii_lowercase().contains(&last))
+            .take(12)
+            .collect();
+        PatchError(if near.is_empty() {
+            format!("unknown token {name}; the tokens are {}", Self::PATCHABLE.join(", "))
+        } else {
+            format!("unknown token {name}; did you mean {}?", near.join(", "))
+        })
+    }
+
     /// Parses a string token value (`"#1D1D1D"`, `"0x2D8CEB"`, `"12"`, `"12px"`)
     /// for patchable token `name` (including friendly clip-colour aliases).
     pub fn parse_token_str(name: &str, raw: &str) -> Result<f64, PatchError> {
         let canonical = Self::canonical_token_name(name);
         if !Self::PATCHABLE.contains(&canonical) {
-            return Err(PatchError(format!("unknown token {name}")));
+            return Err(Tokens::unknown_token(name));
         }
         let s = raw.trim();
         if Self::is_color_token(canonical) {
@@ -294,7 +311,7 @@ impl ThemeOverride {
         for (name, value) in entries {
             let canonical = Tokens::canonical_token_name(name);
             if !Tokens::PATCHABLE.contains(&canonical) {
-                return Err(PatchError(format!("unknown token {name}")));
+                return Err(Tokens::unknown_token(name));
             }
             if Tokens::is_color_token(canonical) {
                 if !((0. ..=16_777_215.).contains(&value) && value.fract() == 0.) {

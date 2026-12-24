@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Options {
-    pub schema: Value,
     pub prompt: String,
     pub image_paths: Vec<String>,
     pub model: Option<String>,
@@ -29,8 +28,15 @@ pub struct Options {
     #[serde(default)]
     pub automated: bool,
 }
-const PROJECT_TOOLS: &str = "Read,Glob,Grep,Bash,WebSearch,WebFetch,Skill,Agent,Task";
-const EDITOR_TOOLS: &str = "Skill,Agent,Task";
+/// Claude Code's own tools a Project or Full access run is given. Every tool's
+/// description is sent with every request, so this is what an edit can need:
+/// a shell (which also searches files), files, the web and a question to the
+/// person. Powermove's delegate_task and skills stand in for Claude Code's.
+const CODING_TOOLS: &str = "Bash,Read,Edit,Write,WebSearch,WebFetch,AskUserQuestion,ToolSearch";
+/// Those a Project run uses without asking.
+const PROJECT_TOOLS: &str = "Read,Bash,WebSearch,WebFetch,ToolSearch";
+/// A Composition-only run has Powermove's tools and the search that loads them.
+const EDITOR_TOOLS: &str = "ToolSearch";
 const DISALLOWED: &str =
     "Bash,Monitor,PowerShell,Read,Glob,Grep,Write,Edit,NotebookEdit,WebSearch,WebFetch";
 const ASKING: &str = "APPROVALS\nThe sandbox confines writes to this workspace. When a command genuinely needs to run outside it, such as installing a font or writing to the user's home folder, retry that one command with dangerouslyDisableSandbox: true and a clear description. Powermove asks the user to approve it; if they decline, do not retry it.";
@@ -44,8 +50,8 @@ impl Options {
     /// tokens of the person's own servers) and the system prompt are written
     /// to `files` and named by path.
     pub fn argv(&self, authority: &Authority, files: &RunFiles) -> Result<Vec<String>, String> {
-        if self.instructions.is_empty() || !self.schema.is_object() {
-            return Err("Claude requires run instructions and a result schema".into());
+        if self.instructions.is_empty() {
+            return Err("Claude requires run instructions".into());
         }
         let mut external = self
             .external_mcp_servers
@@ -88,8 +94,6 @@ impl Options {
                 "mcp-config.json",
                 json!({"mcpServers":external}).to_string(),
             )?,
-            "--json-schema".into(),
-            self.schema.to_string(),
         ];
         for (flag, value) in [("--model", &self.model), ("--effort", &self.effort)] {
             if let Some(value) = value.as_ref().filter(|s| !s.is_empty()) {
@@ -106,7 +110,7 @@ impl Options {
             args.extend([
                 "--dangerously-skip-permissions".into(),
                 "--tools".into(),
-                "default".into(),
+                CODING_TOOLS.into(),
             ]);
         } else {
             let editor = authority.access == Access::Editor;
@@ -154,7 +158,7 @@ impl Options {
                 "--settings".into(),
                 json!({"sandbox":sandbox}).to_string(),
                 "--tools".into(),
-                if editor { EDITOR_TOOLS } else { "default" }.into(),
+                if editor { EDITOR_TOOLS } else { CODING_TOOLS }.into(),
                 "--allowedTools".into(),
                 tools,
             ]);
@@ -187,7 +191,6 @@ impl Options {
                 });
             }
         }
-        system.push_str("\n\nReturn the final answer only through the requested JSON schema.");
         if let Some(extra) = self
             .additional_instructions
             .as_ref()

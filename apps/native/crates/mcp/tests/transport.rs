@@ -13,6 +13,21 @@ use std::{
 };
 
 struct Connection;
+/// Each client is told once what it needs: a run Powermove launched nothing
+/// (its prompt has it), Codex also the call it can't see.
+#[test]
+fn each_client_is_told_only_what_it_does_not_have() {
+    use pm_mcp::transport::client_instructions;
+    let shared = pm_agents::AGENT_INSTRUCTIONS;
+    assert_eq!(client_instructions(true, Some("claude-code")), None);
+    assert_eq!(client_instructions(false, None).as_deref(), Some(shared));
+    assert_eq!(client_instructions(false, Some("claude-code")).as_deref(), Some(shared));
+    let codex = client_instructions(false, Some("codex-mcp-client")).unwrap();
+    assert!(codex.starts_with(shared) && codex.contains("tools.mcp__powermove__run_script("));
+    assert!(codex.contains(pm_agents::AGENT_CALLS));
+    // Claude Code shows a model the first 4 KB of a server's instructions.
+    assert!(shared.len() < 4_000, "{}", shared.len());
+}
 impl ToolConnection for Connection {
     fn list(&mut self) -> Result<Value> {
         Ok(json!([]))
