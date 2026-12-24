@@ -54,11 +54,13 @@ test('small media is checked, kept once, and never found by its hash', () => wit
   const s = await studio(data), clip = bytesOf('clip'), sha = await sha256Hex(clip), path = `/v2/projects/${s.film}/media`;
   expect((await s.owner.ask('POST', path, await mediaForm([clip]))).body).toEqual({ stored: [sha], rejected: [] });
   expect((await missing(s.member, s.other, [], [sha])).media).toEqual([]);
-  expect((await missing(s.guest, s.film, [], [sha])).media).toEqual([]);
+  // Sent and in no version yet, it is not the project's guests' to hear of.
+  expect((await missing(s.guest, s.film, [], [sha])).media).toEqual([sha]);
   const lie = new FormData(); lie.append('b'.repeat(64), new Blob(['clip']), 'file');
   expect((await s.owner.ask('POST', path, lie)).body).toEqual({ stored: [], rejected: [{ sha256: 'b'.repeat(64), code: 'hash_mismatch' }] });
   // Sent again it is still one file, and counts once.
   await s.guest.ask('POST', path, await mediaForm([clip]));
+  expect((await missing(s.guest, s.film, [], [sha])).media).toEqual([]);
   expect((await (s.env.MEDIA as FakeR2).list()).objects.length).toBe(1);
   expect((await usage(data.db, s.workspace)).used).toBe(4);
   // A guest of one project learns nothing of a file only another holds.

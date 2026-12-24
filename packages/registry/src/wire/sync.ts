@@ -221,7 +221,8 @@ export const SyncError = z.discriminatedUnion('code', [
   z.object({ code: z.literal('not_forward'), reason: z.enum(['parents', 'restarted']), commits: z.array(Sha1) }),
   /** 422. Named by the push and not there for this caller: send them. At most 1,000 of each; there may be more. */
   z.object({ code: z.literal('objects_missing'), objects: z.array(Sha1), media: z.array(Sha256) }),
-  /** 409. Guests would read new source. A member says yes (`Expose`), or pushes with `withhold`. */
+  /** 409. Guests would read new source, listed as this push would leave it. Push again with `withhold`; if the member
+      said yes, `Expose` each project after. */
   z.object({ code: z.literal('needs_yes'), exposures: z.array(Exposure) }),
   /** 403. A guest's push that moves a line, or changes an extension without holding it. */
   z.object({ code: z.literal('guest_extension'), extensions: z.array(ExtensionCloudId) }),

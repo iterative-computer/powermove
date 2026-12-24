@@ -10,11 +10,11 @@ import type { LockEntry } from '../objects/links';
 
 export type RefState = z.infer<typeof Sync.Refs.Res>;
 type Role = Stamp['as'];
-const iso = (time: SQL) => sql`to_char(${time} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+export const iso = (time: SQL) => sql`to_char(${time} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 /** The columns `stampOf` reads: who, from the server's own record. */
-const stampColumns = (by: SQL, role: SQL, at: SQL) => sql`${by} as user_id, (select u.name from "user" u where u.id = ${by}) as user_name, ${role} as role, ${iso(at)} as at`;
-interface StampRow { user_id: string | null; user_name: string | null; role: Role; at: string }
-const stampOf = (row: StampRow, known = true): Stamp => known && row.user_id !== null
+export const stampColumns = (by: SQL, role: SQL, at: SQL) => sql`${by} as user_id, (select u.name from "user" u where u.id = ${by}) as user_name, ${role} as role, ${iso(at)} as at`;
+export interface StampRow { user_id: string | null; user_name: string | null; role: Role; at: string }
+export const stampOf = (row: StampRow, known = true): Stamp => known && row.user_id !== null
   ? { user: { id: row.user_id, name: row.user_name ?? '' }, as: row.role, at: row.at }
   : { user: null, as: row.role, at: known ? row.at : null };
 /** People a guest knows from the project: its guests, and whoever pushed to it. */
@@ -48,7 +48,7 @@ export async function refState(db: Db, access: ProjectAccess): Promise<RefState>
     from project_extensions pe join workspace_extensions e on e.workspace_id = ${access.workspaceId}::uuid and e.id = pe.id
     join extension_commits c on c.workspace_id = e.workspace_id and c.id = e.id and c.sha = ${guest ? sql`pe.guest_commit` : sql`e.commit`}
     where pe.project_id = ${access.projectId}::uuid and pe.used ${guest ? sql`and pe.guests` : sql``} order by e.extension_id`));
-  const held = commit === null ? [] : ((await locksOf(db, [commit])).get(commit) ?? []).filter((entry) => entry.held);
+  const held = commit === null ? [] : ((await locksOf(db, access, [commit])).get(commit) ?? []).filter((entry) => entry.held);
   const versions = new Map(rowsOf<Version>(await db.execute(sql`select v.id, v.tree, ${isMarked} as marked, ${stampColumns(sql`v.by`, sql`v.role`, sql`v.at`)}, v.guest as guest_id, (select u.name from "user" u where u.id = v.guest) as guest_name, ${iso(sql`v.guest_at`)} as guest_at
     from project_versions v where v.project_id = ${access.projectId}::uuid and v.tree in ${list(held.map(({ tree }) => tree))}`)).map((row) => [`${row.id} ${row.tree}`, row]));
   const blocked = rowsOf<{ id: string; tree: string }>(await db.execute(sql`select b.id, b.tree from extension_blocks b where b.workspace_id = ${access.workspaceId}::uuid ${guest ? sql`and ${readable(access, sql`b.tree`)}` : sql``} order by b.at`));
@@ -90,5 +90,5 @@ export async function extensionHistory(db: Db, access: ProjectAccess, id: string
 /** What the newest version of a project is locked to. A push only takes locks that can be read. */
 export async function headLock(db: Db, projectId: string): Promise<LockEntry[]> {
   const ref = await projectRef(db, projectId);
-  return ref ? (await locksOf(db, [ref.commit])).get(ref.commit) ?? [] : [];
+  return ref ? (await locksOf(db, null, [ref.commit])).get(ref.commit) ?? [] : [];
 }

@@ -1,10 +1,11 @@
 import { encodeCommit, encodeLoose, encodeTree, hashObject, sha256Hex, type GitObjectType, type TreeEntry } from '@powermove/registry/git';
-import { LINE_IDENTITY } from '@powermove/registry/wire';
+import { LINE_IDENTITY, PERSON_HEADER, type PersonAction, type PersonSubject } from '@powermove/registry/wire';
 import { createApp } from '../src/app';
 import type { Data } from '../src/db/client';
-import { projectGuests, projects, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { personKeys, projectGuests, projects, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
 import { makeEnv } from './env';
 import { seedSession } from './helpers';
+import { mac } from './people-helpers';
 
 export const bytesOf = (text: string) => new TextEncoder().encode(text);
 export interface Obj { sha: string; type: GitObjectType; body: Uint8Array }
@@ -59,7 +60,14 @@ export async function studio(data: Data) {
       const response = await request(method, path, body, more), text = await response.text();
       return { status: response.status, body: (text ? JSON.parse(text) : null) as any };
     };
-    return { id, headers, request, ask, send: async (project: string, objects: Obj[]) => ask('POST', `/v2/projects/${project}/objects`, await objectForm(objects)) };
+    const key = await mac();
+    const [made] = await db.insert(personKeys).values({ userId: id, name: `${name}'s Mac`, publicKey: key.publicKey, usableAt: new Date(Date.now() - 1000) }).returning();
+    /** As `ask`, with the person's own yes to `action` on `subject`. */
+    const signed = async (action: PersonAction, subject: PersonSubject, method: string, path: string, body?: unknown) => {
+      const { body: { id: challenge, message } } = await ask('POST', '/v2/person/challenges', { action, subject });
+      return ask(method, path, body, { [PERSON_HEADER]: `${made!.id}.${challenge}.${await key.sign(message)}` });
+    };
+    return { id, name, headers, request, ask, signed, send: async (project: string, objects: Obj[]) => ask('POST', `/v2/projects/${project}/objects`, await objectForm(objects)) };
   };
   const owner = await person('owner'), member = await person('member'), guest = await person('guest'), stranger = await person('stranger');
   const [workspace] = await db.insert(workspaces).values({ name: 'Studio' }).returning();
@@ -70,4 +78,14 @@ export async function studio(data: Data) {
   await db.insert(projectGuests).values({ projectId: film!.id, userId: guest.id });
   return { env, app, owner, member, guest, stranger, workspace: workspace!.id, film: film!.id, other: other!.id, person };
 }
+/** Sends a version's objects and pushes it. */
+export async function pushed(who: Studio['owner'], project: string, from: string | null, made: Made, more: { extensions?: { id: string; extensionId: string; from: string | null; to: string }[]; also?: Obj[]; withhold?: boolean; driveMedia?: { sha256: string; size: number }[] } = {}) {
+  const { also = [], ...rest } = more, sent = await who.send(project, [...made.objects, ...also]);
+  if (sent.status !== 200 || sent.body.rejected.length) throw new Error(`not sent: ${JSON.stringify(sent)}`);
+  return who.ask('POST', `/v2/projects/${project}/push`, { from, to: made.commit, ...rest });
+}
+/** An extension's folder. */
+export const source = (extensionId: string, code: string, dependsOn?: string[]): Files => ({ 'manifest.json': JSON.stringify({ id: extensionId, name: extensionId, version: '1.0.0', apiVersion: 4, ...(dependsOn && { dependsOn }) }), 'index.js': code });
+/** An `extensions.lock` of these. */
+export const lock = (entries: Record<string, { id: string; tree: string; held?: { base: string | null } }>): Files => ({ 'extensions.lock': JSON.stringify({ extensions: entries }) });
 export type Studio = Awaited<ReturnType<typeof studio>>;
