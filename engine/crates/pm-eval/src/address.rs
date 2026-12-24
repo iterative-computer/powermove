@@ -88,6 +88,8 @@ pub fn content_fields(layer_type: &[u8]) -> &'static [&'static str] {
             "italic",
             "boxWidth",
             "boxHeight",
+            "stroke",
+            "strokeColor",
         ],
         b"solid" => &["color", "w", "h", "radius"],
         b"shape" => &[

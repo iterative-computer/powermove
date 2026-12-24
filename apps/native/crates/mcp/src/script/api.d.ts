@@ -384,13 +384,13 @@ declare namespace pm {
      * `notes` says what could not be kept: <text> (use pm.text.add), masks, patterns, most filters. Gradients, strokes, clip paths, transforms and <use> stay live.
      * `const art = await pm.shapes.svg('<svg viewBox="0 0 200 200"><circle id="ring" cx="100" cy="100" r="80" fill="none" stroke="#fff" stroke-width="6"/><path id="flame" fill="#f50" d="M100 40…Z"/></svg>'); await pm.shapes.draw(art.layers.ring); await pm.keyframes.set(art.layers.flame, "scale.y", […]);`
      */
-    function svg(markup: string, options?: { at?: Seconds; duration?: Seconds; name?: string; position?: readonly [number, number]; scale?: number }): Promise<{ group: LayerId; layers: { [svgId: string]: LayerId }; notes: string[] }>;
+    function svg(markup: string, options?: { at?: Seconds; duration?: Seconds; name?: string; position?: readonly [number, number]; scale?: number }): Promise<SvgArt>;
     /** Strokes draw themselves on over `duration` (1 s) from `at` (the layer's start), each `stagger` s after the last; a filled part's fill then fades in. A group draws every stroke in it, in markup order; parts without a stroke are left as they are. `reverse` draws them off. Returns the layers drawn. */
     function draw(layers: LayerId | readonly LayerId[], options?: { at?: Seconds; duration?: Seconds; ease?: Ease; stagger?: Seconds; reverse?: boolean }): Promise<LayerId[]>;
     /** Turn a shape into another over `duration` (1 s): a path's d in the coordinates the layer was drawn in (a plain shape layer's 0,0 is its middle), or another shape layer's outline. Call again to go on to the next. */
     function morph(layer: LayerId, to: string, options?: { at?: Seconds; duration?: Seconds; ease?: Ease }): Promise<void>;
     /** Add a live modifier to a shape's outline, each parameter a number or keyframes. Returns its path: `const w = await pm.shapes.animate(id, "wiggle", { size: 4 }); await pm.keyframes.set(id, `${w}.size`, […])`. */
-    function animate<K extends keyof ShapeAnimators>(layer: LayerId, kind: K, params?: { [P in keyof ShapeAnimators[K]]?: ShapeAnimators[K][P] | (ShapeAnimators[K][P] extends number ? readonly KeyframeInput[] : never) }): Promise<`sa.${string}`>;
+    function animate<K extends keyof ShapeAnimators>(layer: LayerId, kind: K, params?: ShapeParams<K>): Promise<`sa.${string}`>;
   }
 
   // #topic masks
@@ -1037,7 +1037,7 @@ declare namespace pm {
   // #topic fonts
   namespace fonts {
     function list(): Promise<string[]>;
-    function measure(spec: { text: string; font?: string; size?: number; weight?: number; lineHeight?: number; maxWidth?: number }): Promise<{ width: number; height: number; lines: number; ascent: number; descent: number; lineHeight: number; font: string; size: number }>;
+    function measure(spec: { text: string; font?: string; size?: number; weight?: number; lineHeight?: number; maxWidth?: number }): Promise<TextSize>;
   }
 
   // #topic controls
@@ -1305,6 +1305,8 @@ type ClipFilter = (LayerFilter & { type: ClipType | readonly ClipType[] }) | (La
 /** A clip: a video or audio layer playing media, where it plays in it always known. */
 interface ClipLayer extends Layer { type: ClipType; asset: MediaId; sourceIn: Seconds; sourceOut: Seconds; speed: number }
 interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
+/** pm.fonts.measure. */
+interface TextSize { width: number; height: number; lines: number; ascent: number; descent: number; lineHeight: number; font: string; size: number }
 /** Composition pixels, from the frame's top-left. */
 interface LayerBox { left: number; top: number; right: number; bottom: number; width: number; height: number }
 interface LayerDetail extends Layer {
@@ -1349,6 +1351,9 @@ interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?
 /** A time remap key: at composition `time` the clip shows its media at `source` seconds; `ease` shapes the speed into the next key. */
 interface RemapKey { time: Seconds; source: Seconds; ease?: Ease }
 interface SimplifyResult { before: number; after: number }
+/** pm.shapes.svg. */
+interface SvgArt { group: LayerId; layers: { [svgId: string]: LayerId }; notes: string[] }
+type ShapeParams<K extends keyof ShapeAnimators> = { [P in keyof ShapeAnimators[K]]?: ShapeAnimators[K][P] | (ShapeAnimators[K][P] extends number ? readonly KeyframeInput[] : never) };
 /** pm.shapes.animate's kinds. Distances are px of the shape's own drawing. Twist and repeater turn about centerX, centerY: by default the shape's middle. */
 interface ShapeAnimators {
   /** percent of the outline kept; offset in degrees */
@@ -1661,7 +1666,9 @@ interface TextPatch { text?: string; font?: string; weight?: number; size?: numb
   /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. */
   tracking?: number;
   /** Line height as a multiple of the size (1.15 by default), not pixels: 94px lines at size 77 is leading 94 / 77 ≈ 1.22. Values above 10 are refused. */
-  leading?: number; boxWidth?: number }
+  leading?: number; boxWidth?: number;
+  /** Outline width in pixels outside the letters (0: none), and its colour (black by default). Outline-only text: a see-through `color`, "#FFFFFF00". Key them as c.stroke and c.strokeColor. */
+  stroke?: number; strokeColor?: Color }
 type CaptionStyleInput = CaptionPreset | CaptionStyle;
 interface CueInput { start: Seconds; end: Seconds; text: string }
 interface Cue { id: CueId; start: Seconds; end: Seconds; text: string }

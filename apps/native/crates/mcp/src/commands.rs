@@ -2247,6 +2247,7 @@ fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
         ("fill", "color"),
         ("fillColor", "color"),
         ("textColor", "color"),
+        ("strokeWidth", "stroke"),
     ];
     const SHAPE: &[(&str, &str)] = &[
         ("width", "w"),
