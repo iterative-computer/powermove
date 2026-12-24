@@ -110,8 +110,6 @@ enum Where {
 struct Plan {
     write: Write,
     at: Loaded,
-    /// The files the folder will have.
-    after: ObjectId,
     by: Stamp,
 }
 
@@ -366,7 +364,7 @@ impl Shared<'_> {
             {
                 entry.set_tree(Sha1(after));
             }
-            out.push(Plan { write, at, after, by });
+            out.push(Plan { write, at, by });
         }
         let known = |id: &ExtensionCloudId| {
             refs.extensions.iter().any(|line| line.id == *id)
