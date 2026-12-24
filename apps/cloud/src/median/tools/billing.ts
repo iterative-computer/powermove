@@ -5,7 +5,7 @@ import { billingReversals, moderationLog, subscriptions } from '../../db/schema'
 import { checkoutUrl, existingCustomer, portalUrl } from '../../billing/checkout';
 import { idOf, invoiceSubscriptionId, stripeClient } from '../../billing/stripe';
 import { V2Error } from '../../v2-error';
-import { unspentOf } from '../../billing/storage';
+import { refundUnspent } from '../../billing/storage';
 import { keepLonger } from '../../lapse';
 import { UNKNOWN, accountOf, audit, callKey, workspaceInput } from '../visitor';
 
@@ -138,17 +138,17 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
           if (!invoice || idOf(invoice.customer) !== customer) return { known: true, ok: false, reason: 'not_found' };
           const subscriptionId = invoiceSubscriptionId(invoice);
           const [owned] = subscriptionId ? await data.db.select({ id: subscriptions.id }).from(subscriptions).where(and(eq(subscriptions.id, subscriptionId), eq(subscriptions.workspaceId, account.workspaceId))).limit(1) : [];
-          const unspent = owned ? null : await unspentOf(data, account.workspaceId, invoiceId);
-          if (!owned && unspent === null) return { known: true, ok: false, reason: 'not_found' };
+          if (!owned && !invoice.metadata?.storage_payment) return { known: true, ok: false, reason: 'not_found' };
           const [reversed] = await data.db.select({ reason: billingReversals.reason }).from(billingReversals).where(eq(billingReversals.invoiceId, invoiceId)).limit(1);
           if (reversed) return { known: true, ok: false, reason: 'already_reversed', how: reversed.reason };
           if (invoice.status !== 'paid' || !(invoice.amount_paid > 0)) return { known: true, ok: false, reason: 'not_refundable', status: invoice.status, amountPaid: (invoice.amount_paid ?? 0) / 100 };
-          if (unspent === 0) return { known: true, ok: false, reason: 'used_up' };
           callKey(context, 'median-refund');
           const payments = await stripe.invoicePayments.list({ invoice: invoiceId, limit: 10 });
           const intent = idOf(payments.data.find(payment => payment.payment?.payment_intent)?.payment?.payment_intent as string | { id: string } | undefined);
           if (!intent) return { known: true, ok: false, reason: 'no_payment' };
-          const refund = await stripe.refunds.create({ payment_intent: intent, ...(unspent && { amount: unspent }), metadata: { invoice: invoiceId, source: 'support' } }, { idempotencyKey: `median-refund:${invoiceId}` });
+          const ask = (amount?: number) => stripe.refunds.create({ payment_intent: intent, ...(amount && { amount }), metadata: { invoice: invoiceId, source: 'support' } }, { idempotencyKey: `median-refund:${invoiceId}${amount ? `:${amount}` : ''}` });
+          const refund = owned ? await ask() : await refundUnspent(data, account.workspaceId, invoiceId, ask);
+          if (!refund || refund === 'used_up') return { known: true, ok: false, reason: refund ?? 'not_found' };
           await audit(data.db, account.id, 'support_refund_invoice', invoiceId, context);
           // charge.refunded reaches the webhook, which records the reversal and revokes the period's credits.
           return { known: true, ok: true, status: refund.status === 'succeeded' ? 'updated' : 'queued', refundId: refund.id, refundStatus: refund.status, amount: (refund.amount ?? invoice.amount_paid) / 100, currency: invoice.currency };
@@ -165,7 +165,7 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
           const key = callKey(context, 'keep');
           // Once per call, however often it is sent.
           const [done] = await data.db.select({ id: moderationLog.id }).from(moderationLog).where(and(eq(moderationLog.userId, account.id), eq(moderationLog.action, 'support_keep_footage'), like(moderationLog.reason, `%/${key.slice('keep:'.length)})`))).limit(1);
-          const until = done ? null : await keepLonger(data, account.workspaceId, days);
+          const until = done ? null : await keepLonger(data, env, account.workspaceId, days);
           if (until) await audit(data.db, account.id, 'support_keep_footage', `${days} more days for ${account.workspaceId}`, context);
           return done || until ? { known: true, ok: true, status: done ? 'unchanged' : 'updated', footageLeaves: until?.toISOString() ?? null } : { known: true, ok: false, reason: 'nothing_leaving' };
         },

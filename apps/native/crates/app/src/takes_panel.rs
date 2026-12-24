@@ -55,10 +55,15 @@ pub fn document_id(p: &Published) -> Option<String> {
     }
 }
 /// The open project's takes: a take names its project (`project`), or, for
-/// takes v1 saved, its snapshot's `id` does.
+/// takes v1 saved, its snapshot's `id` does; and `alsoIn` names those saved
+/// from it under ids of their own.
 pub fn rows_for(all: &[Value], project: &str) -> Vec<Row> {
     all.iter()
         .filter(|take| {
+            let also = take["alsoIn"].as_array();
+            if also.is_some_and(|ids| ids.iter().any(|id| id == project)) {
+                return true;
+            }
             take["project"].as_str().map_or_else(
                 || {
                     take["json"]
@@ -129,9 +134,13 @@ pub fn restore(
         revision: 0,
         entries: all.to_vec(),
     };
+    let document = document_id(p).ok_or("This project has no id.")?;
+    if !rows_for(all, &document).iter().any(|r| r.id == row.id) {
+        return Err("This take belongs to another project.".into());
+    }
     let mut host = Restorer {
         kernel,
-        document: document_id(p).ok_or("This project has no id.")?,
+        document,
         label: format!("Restore {}", row.label),
     };
     projects::restore_take(&mut host, &session, p.revision(), &records, &row.id)
@@ -202,11 +211,13 @@ impl TakeRestoreHost for Restorer<'_> {
         let failed = |why: String| {
             pm_services::ServiceError::message(pm_services::ServiceErrorCode::InvalidData, why)
         };
-        let project = pm_model::json::parse(snapshot)
+        let mut project = pm_model::json::parse(snapshot)
             .map_err(|_| failed("This take can't be read.".into()))?;
-        if project.get("id").and_then(pm_model::Value::as_str) != Some(self.document.as_str()) {
-            return Err(failed("This take belongs to another project.".into()));
-        }
+        let Some(members) = project.as_object_mut() else {
+            return Err(failed("This take can't be read.".into()));
+        };
+        // The project may have been saved under an id of its own since.
+        members.insert("id", pm_model::Value::from(self.document.as_str()));
         let call = Call::Restore {
             project,
             label: self.label.clone(),

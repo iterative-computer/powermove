@@ -307,9 +307,11 @@ while any development setting is present or a required one is missing
    (an account blocked for review in `aero_blocks`), `billing: to be undone`
    (a second plan, or a payment for a workspace that is gone: it is refunded and ended by itself), `billing: not undone yet`
    (Stripe refused, and the cron tries again; look when it goes on for a day),
+   `billing: the end of a plan is not as it was chosen`
+   (a change of plan failed halfway, and so did going back: set what they chose at Stripe),
    `billing: a payment of a customer the Worker did not make` and `email ceiling reached`; a Stripe alert on disputes.
    `scripts/lost-payments.ts` lists, reading only, money that was taken for something nobody has. A restricted Stripe key
-   must also be allowed to read customers, Checkout Sessions and disputes, and to write refunds, invoices and invoice items.
+   must also be allowed to read customers, Checkout Sessions, charges, invoice payments and disputes, and to write refunds, invoices and invoice items.
 7. **Migrations** applied to the production database (`bun run db:migrate`) before the Worker deploy.
 8. **Support (Median) after every deploy**: `MEDIAN_KEY` (`median_key_…`) is a Worker secret and
    `MEDIAN_TOOLS_URL` a var. Right after the deploy run `MEDIAN_KEY=… bun run median:check`: it re-syncs Mallo's
@@ -451,12 +453,14 @@ token-minting route later); do not commit it anywhere.
 ## Operations
 
 - **Footage nobody pays for** (`src/lapse.ts`). When a plan ends, or gets smaller than what is stored, footage stays 30 days
-  (7 if the payment is disputed), and extra storage until what was paid for it is used up. Everyone in the project is
+  (7 if the payment is disputed), and extra storage until what was paid for it is used up;
+  money left for storage once the plan's days are up goes on keeping what it can. Everyone in the project is
   reminded, then just enough of it is taken out, held for two more days, and deleted. Paying before that brings it all
   back. The edit, its history and extensions stay. It happens only with `STORAGE_REMOVAL=1`; without it nothing is
   taken, nobody is reminded, and the cron logs `storage: would be removed` for what it would take. Read those logs for a
   while before setting it. Each step is logged: `storage: to be removed` a day ahead, `storage: removed`, and
-  `storage: Stripe says it is paid for` when our records and Stripe's differ (nothing is taken then, and someone should look).
+  `storage: Stripe says it is paid for` when a webhook was lost for good:
+  the cron asks Stripe about everyone with something unpaid, puts our records right, and brings everything back.
 - **GC** runs on the cron (`0 */6 * * *`): claim unreferenced, unleased
   objects idle for 24 h → recheck → mark `deleting` → delete the R2 key →
   delete the row. It also expires leases and `desktop_auth` rows.

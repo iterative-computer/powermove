@@ -1084,6 +1084,30 @@ impl DocumentStore {
         Ok(true)
     }
 
+    /// The project becomes `id` (its file is a copy, or a new file). Like
+    /// [`Self::reconcile_missing_definitions`] this is not an edit: no undo
+    /// step, and it doesn't make the file unsaved.
+    pub(crate) fn take_id(&mut self, id: &str) -> Result<(), TransactionError> {
+        if self.gesture.is_some() {
+            return Err(TransactionError::GestureInProgress);
+        }
+        let staged = self.stage_ops(
+            &[Op::Leaf(Patch::set(vec!["id".into()], Value::from(id)))],
+            false,
+        )?;
+        if staged.changed {
+            self.publish(
+                staged.document,
+                staged.forward.into(),
+                ChangeCause::Edit {
+                    label: "Project".into(),
+                    origin: Origin::Interface,
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn commit_staged(
         &mut self,
         staged: Staged,

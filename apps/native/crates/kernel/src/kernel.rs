@@ -55,6 +55,9 @@ pub struct KernelConfig {
     /// needs go, instead of being deleted (`project_io::TrashHook`).
     /// `None`: they stay where they are and the Error Log lists them.
     pub trash: Option<crate::project_io::TrashHook>,
+    /// Who keeps the history of project files
+    /// ([`crate::project_files::ProjectFiles`]). `None`: nobody.
+    pub project_files: Option<crate::project_files::SharedProjectFiles>,
     /// Test hooks on publication for a kernel a test does not hold (one on
     /// its own thread); `trash` above still names the Trash.
     #[doc(hidden)]
@@ -575,6 +578,9 @@ impl Kernel {
             }),
             ..Default::default()
         }
+    }
+    pub(crate) fn project_files(&self) -> Option<crate::project_files::SharedProjectFiles> {
+        self.config.project_files.clone()
     }
     pub(crate) fn write_coordinator(&self) -> Option<&crate::project_io::SharedWriteCoordinator> {
         self.config.write_coordinator.as_ref()

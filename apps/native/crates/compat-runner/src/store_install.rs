@@ -12,7 +12,7 @@ use crate::{
     net,
     store_host::STORE_MARKER,
 };
-use pm_ext_history::{Author, History, ObjectId};
+use pm_ext_history::{Author, Choices, History, ObjectId, Sides};
 use pm_runtime_v8::{Error, Result};
 use pm_store_host::{
     identity::ExtensionId,
@@ -1119,11 +1119,13 @@ fn install_once(
                     Plan::Release
                 }
                 Some(base) => {
-                    let merge = history.merge(&key, Some(base), main, new).map_err(failed)?;
+                    let merge = history
+                        .merge(&key, Some(base), main, new, Sides::Release, &Choices::new())
+                        .map_err(failed)?;
                     match merge.tree {
                         Some(merged) if merged != new_tree => Plan::Kept(merged),
                         Some(_) => Plan::Release,
-                        None => Plan::Clashed(merge.conflicts),
+                        None => Plan::Clashed(merge.clashes.into_iter().map(|c| c.path).collect()),
                     }
                 }
                 // That release isn't in History: the kernel's record of its
@@ -3454,7 +3456,8 @@ mod tests {
                 .join("extension-history")
                 .join(pm_ext_history::store_key(git::REPO, ID))
                 .join("refs/heads/main.lock");
-            fs::write(&stuck, "").unwrap();
+            // A folder there isn't a lock a crash left, which is cleared.
+            fs::create_dir(&stuck).unwrap();
             let error = install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap_err();
             assert!(
                 error.to_string().contains("couldn't be saved to History"),
@@ -3462,7 +3465,7 @@ mod tests {
             );
             assert_eq!(fingerprint(&folder(&profile)), before);
             assert_eq!(kernel_version(&kernel), "1.0.0");
-            fs::remove_file(stuck).unwrap();
+            fs::remove_dir(stuck).unwrap();
             install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
             assert_eq!(
                 fs::read_to_string(folder(&profile).join("lib/util.ts")).unwrap(),

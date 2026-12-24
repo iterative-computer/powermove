@@ -2,12 +2,13 @@ import type Stripe from 'stripe';
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Data, Db } from '../db/client';
 import { user } from '../db/auth-schema';
-import { checkoutSessions, extraUsageOffers, stripeCustomers, stripeEvents, subscriptions, workspaces } from '../db/schema';
+import { billingReversals, checkoutSessions, extraUsageOffers, storagePayments, stripeCustomers, stripeEvents, subscriptions, workspaces } from '../db/schema';
 import { everPaused, grantExtra, grantedFor, lockBalance, packKey, paidSince, pauseExtra, recordGrant, restoreInvoice, reverseInvoice } from './ledger';
 import { isOwed, owe, payBack } from './owed';
 import { recordPaid, recordUnpaid, takeBack } from './storage';
 import { planForPrice, type Plan } from './plans';
-import { idOf, invoiceSubscriptionId, stripeClient, subscriptionPeriod } from './stripe';
+import { idOf, invoiceSubscriptionId, liveSubscriptions, stripeClient, subscriptionPeriod } from './stripe';
+import { storageLimit } from './workspace-plan';
 import type { Emit } from '../telemetry';
 import { putBack } from '../lapse';
 
@@ -30,21 +31,57 @@ type Apply = (tx: Db) => Promise<string | { undo: string } | null | void>;
 /** Analytics events an event's changes produce, sent only once its transaction has committed. */
 type Pending = Array<{ event: string; who: string; properties: Record<string, unknown> }>;
 
-/** Processes a verified event once. Returns false for a replay of an event already processed. */
-export async function processEvent(data: Data, env: CloudflareBindings, event: Stripe.Event, emit?: Emit): Promise<boolean> {
+/** Processes a verified event once. Returns false for a replay of an event already processed. `asked`: it is no event, but what
+    Stripe answered (`askStripe`), and may be heard again. */
+export async function processEvent(data: Data, env: CloudflareBindings, event: Stripe.Event, emit?: Emit, asked = false): Promise<boolean> {
   const pending: Pending = [];
   const apply = HANDLED.has(event.type) ? await prepare(env, data.db, event, pending) : null;
   const result = await data.tx(async (tx) => {
-    const fresh = await tx.insert(stripeEvents).values({ id: event.id, type: event.type }).onConflictDoNothing().returning({ id: stripeEvents.id });
-    if (fresh.length === 0) return { processed: false, workspaceId: null, owed: [] };
+    const fresh = asked || (await tx.insert(stripeEvents).values({ id: event.id, type: event.type }).onConflictDoNothing().returning({ id: stripeEvents.id })).length > 0;
+    if (!fresh) return { processed: false, workspaceId: null, owed: [] };
     const done = apply ? await apply(tx) : null;
     if (done && typeof done === 'object') { await owe(tx, done.undo); return { processed: true, workspaceId: null, owed: [done.undo] }; }
     return { processed: true, workspaceId: done ?? null, owed: done ? await undoSeconds(tx, env, done) : [] };
   });
   if (result.processed) for (const item of pending) emit?.(item.event, item.who, item.properties);
   await payBack(data, env, result.owed);
-  if (result.workspaceId) await putBack(data, result.workspaceId);
+  if (result.workspaceId) await putBack(data, env, result.workspaceId);
   return result.processed;
+}
+
+/** What Stripe has of a workspace now, heard as if its webhooks had just come: any of them can be lost for good. Returns why
+    Stripe calls more paid for than our records still do, or null. Throws when it doesn't answer. */
+export async function askStripe(data: Data, env: CloudflareBindings, workspaceId: string): Promise<string | null> {
+  const { db } = data, now = Math.floor(Date.now() / 1000), [row] = await db.select({ customer: stripeCustomers.stripeCustomerId }).from(stripeCustomers).where(eq(stripeCustomers.workspaceId, workspaceId)).limit(1);
+  if (!row) return null;
+  const stripe = stripeClient(env), hear = (type: string, object: object) => processEvent(data, env, { id: 'asked', type, created: now, data: { object } } as Stripe.Event, undefined, true);
+  /** An invoice that was paid, and what became of the money. */
+  const money = async (invoice: Stripe.Invoice) => {
+    await hear('invoice.paid', invoice);
+    for (const { payment } of (await stripe.invoicePayments.list({ invoice: invoice.id!, status: 'paid', limit: 100 })).data) {
+      const payment_intent = idOf(payment?.payment_intent);
+      if (!payment_intent) continue;
+      for (const charge of (await stripe.charges.list({ payment_intent, limit: 100 })).data) if (charge.amount_refunded) await hear('charge.refunded', charge);
+      // The latest decides.
+      for (const dispute of (await stripe.disputes.list({ payment_intent, limit: 100 })).data.reverse()) await hear('charge.dispute.closed', dispute);
+    }
+  };
+  const subs = await liveSubscriptions(stripe, row.customer), storage = await db.select({ id: storagePayments.invoiceId, state: storagePayments.state, dispute: storagePayments.dispute }).from(storagePayments).where(eq(storagePayments.workspaceId, workspaceId));
+  for (const sub of subs) await hear('customer.subscription.updated', sub);
+  const known = new Set(storage.filter(({ state }) => state === 'paid').map(({ id }) => id));
+  for (const invoice of await stripe.invoices.list({ customer: row.customer, status: 'paid', created: { gte: now - 60 * 86_400 }, limit: 100 }).autoPagingToArray({ limit: 1000 }))
+    if (invoice.metadata?.storage_payment ? !known.has(invoice.id!) : invoice.lines.data.some(({ period }) => period.end > now)) await money(invoice);
+  for (const { id, dispute } of storage) if (dispute === 'open') await money(await stripe.invoices.retrieve(id!));
+
+  const limit = await storageLimit(db, workspaceId);
+  for (const sub of subs) {
+    const plan = sub.items.data.map(({ price }) => planForPrice(env, price)).find((one) => one !== null), latest = idOf(sub.latest_invoice);
+    if (!plan || plan.includes.storageBytes <= limit || sub.status !== 'active' && sub.status !== 'trialing') continue;
+    // Active is paid for, unless that money went back.
+    const [back] = latest === null ? [] : await db.select({ id: billingReversals.invoiceId }).from(billingReversals).where(eq(billingReversals.invoiceId, latest)).limit(1);
+    if (!back) return `${sub.id} is ${plan.name}, and ${sub.status}`;
+  }
+  return null;
 }
 
 /** The workspace a Stripe customer pays for, and its cardholder if it has one, by the Worker's own mapping only. */
@@ -58,14 +95,16 @@ async function ownerOf(db: Db, customerId: string | null): Promise<Owner | null>
 
 /** The line of an invoice that pays for a plan, for this subscription: by its exact price id, nothing else. */
 function planLine(env: CloudflareBindings, invoice: Stripe.Invoice, subscriptionId: string | null): { plan: Plan; line: Stripe.InvoiceLineItem } | null {
+  let paid: { plan: Plan; line: Stripe.InvoiceLineItem } | null = null;
   for (const line of invoice.lines?.data ?? []) {
     const price = (line as any).pricing?.price_details?.price ?? (line as any).price?.id;
     const lineSub = (line as any).parent?.subscription_item_details?.subscription ?? (line as any).subscription;
     const plan = typeof price === 'string' && lineSub === subscriptionId ? planForPrice(env, price) : null;
-    // Leaving a plan partway credits what is left of it, on a line below zero: that pays for nothing.
-    if (plan && !(line.amount < 0)) return { plan, line };
+    // Leaving a plan partway credits what is left of it, on a line below zero, or of nothing in its last minutes: that pays
+    // for nothing. The period paid for is the one that ends last.
+    if (plan && !(line.amount < 0) && !(paid && paid.line.period.end >= line.period.end)) paid = { plan, line };
   }
-  return null;
+  return paid;
 }
 
 /** A $0 invoice zeroed by one of our own comp coupons (COMP_COUPONS: coupon ids, comma-separated). Only we can
