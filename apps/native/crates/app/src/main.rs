@@ -673,6 +673,7 @@ fn main() -> Result<()> {
             journal_root: Some(worker_profile.join("journals")),
             text: Some(text_host::text_host(&text_fonts)),
             backup_root: Some(worker_profile.join("backups")),
+            project_files: Some(mcp_services::project_files(&worker_profile)),
             defer_backup_retention: true,
             write_coordinator: Some(file_coordination::system()),
             trash: Some(file_coordination::trash()),

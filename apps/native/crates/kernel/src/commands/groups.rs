@@ -6,7 +6,7 @@
 //! `groups::move_to_group`, `groups::ungroup`), and the group lock policy of
 //! `policyCommand`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pm_eval::bounds::LayerHost;
 use pm_eval::parenting::ParentSpace;
@@ -697,6 +697,32 @@ fn stretch(cx: &mut Cx<'_>, id: &str, factor: f64) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Drops published controls of layers that aren't inside `owner`, by the
+/// group each layer is in. Whether any went.
+pub(crate) fn retain_members_controls(
+    controls: &mut Vec<Value>,
+    owner: &str,
+    parents: &HashMap<&str, &str>,
+) -> bool {
+    let old = controls.len();
+    controls.retain(|item| {
+        let Some(mut id) = values::text(item, "layer") else {
+            return false;
+        };
+        for _ in 0..parents.len() {
+            let Some(&parent) = parents.get(id) else {
+                break;
+            };
+            if parent == owner {
+                return true;
+            }
+            id = parent;
+        }
+        false
+    });
+    controls.len() != old
+}
+
 /// Membership changes must retire displaced bindings in the same undo step.
 /// Read only layer heads so a reparent does not copy media or geometry.
 pub(super) fn prune_controls(cx: &mut Cx<'_>, comp: Option<&str>) -> Result<(), CommandError> {
@@ -705,7 +731,7 @@ pub(super) fn prune_controls(cx: &mut Cx<'_>, comp: Option<&str>) -> Result<(), 
     if !layers_of(root).any(|l| l.get("smartControls").is_some()) {
         return Ok(());
     }
-    let parents: std::collections::HashMap<_, _> = layers_of(root)
+    let parents: HashMap<&str, &str> = layers_of(root)
         .filter_map(|node| Some((str_of(node.get("id")?)?, str_of(node.get("group")?)?)))
         .collect();
     let mut changes = Vec::new();
@@ -719,23 +745,7 @@ pub(super) fn prune_controls(cx: &mut Cx<'_>, comp: Option<&str>) -> Result<(), 
         let Some(items) = list.as_array_mut() else {
             continue;
         };
-        let old = items.len();
-        items.retain(|item| {
-            let Some(mut id) = values::text(item, "layer") else {
-                return false;
-            };
-            for _ in 0..parents.len() {
-                let Some(&parent) = parents.get(id) else {
-                    break;
-                };
-                if parent == owner {
-                    return true;
-                }
-                id = parent;
-            }
-            false
-        });
-        if items.len() != old {
+        if retain_members_controls(items, owner, &parents) {
             changes.push((index, list));
         }
     }

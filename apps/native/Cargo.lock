@@ -2432,10 +2432,12 @@ dependencies = [
  "gix-object",
  "gix-parallel",
  "gix-path",
+ "gix-tempfile",
  "gix-trace",
  "gix-utils",
  "gix-zlib",
  "memmap2",
+ "parking_lot",
  "smallvec",
 ]
 
@@ -6063,6 +6065,7 @@ name = "pm-ext-history"
 version = "0.1.0"
 dependencies = [
  "gix",
+ "gix-pack",
  "libc",
  "serde_json",
  "tempfile",
@@ -6485,6 +6488,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "pm-ext-history",
+ "pm-kernel",
  "pm-model",
  "serde",
  "serde_json",

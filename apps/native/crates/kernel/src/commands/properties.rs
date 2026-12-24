@@ -840,6 +840,61 @@ fn toggle_stopwatch(
     cx.put_layer(&loc, layer)
 }
 
+/// What the app calls a member of a layer's `d`, for a layer of this type.
+pub fn content_label(layer_type: &str, field: &str) -> Option<&'static str> {
+    Some(match field {
+        "text" => "Text",
+        "font" => "Font",
+        "weight" => "Weight",
+        "align" => "Align",
+        "size" => "Size",
+        "tracking" => "Tracking",
+        "leading" => "Leading",
+        "color" if matches!(layer_type, "text" | "audio") => "Color",
+        "color" => "Fill",
+        "w" => "Width",
+        "h" => "Height",
+        "shape" => "Shape",
+        "radius" => "Corner Radius",
+        "radiusTL" => "Top Left",
+        "radiusTR" => "Top Right",
+        "radiusBL" => "Bottom Left",
+        "radiusBR" => "Bottom Right",
+        "smoothing" => "Corner Smoothing",
+        "independentCorners" => "Independent Corners",
+        "stroke" => "Stroke",
+        "strokeColor" => "Stroke Color",
+        "points" => "Points",
+        "fit" => "Fit in Box",
+        "trim" => "Trim Start",
+        "speed" => "Speed",
+        "timeRemap" => "Time Remap",
+        "sourceTime" => "Source Time",
+        "gain" | "audioGain" => "Gain",
+        "fadeIn" => "Fade In",
+        "fadeOut" => "Fade Out",
+        "audioMuted" => "Mute Audio",
+        _ => return None,
+    })
+}
+
+/// What the app calls a layer's own member.
+pub fn layer_label(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "parent" => "Parent",
+        "matteSource" => "Track Matte",
+        "threeD" => "3D",
+        "continuousRaster" => "Rasterize",
+        "solo" => "Solo",
+        "visible" => "Visible",
+        "color" => "Label Color",
+        "blend" => "Blend Mode",
+        "mblur" => "Motion Blur",
+        "matteMode" => "Matte Mode",
+        _ => return None,
+    })
+}
+
 /// `PM.CH[key].label` for transform channels, else the key's last part.
 pub fn channel_label(channel: &str) -> String {
     let key = super::values::channel_key(channel);

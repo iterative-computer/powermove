@@ -30,6 +30,7 @@ pub mod store_install;
 mod store_kernel;
 mod store_runtime;
 mod video;
+pub mod workspace_line;
 pub use store_dispatch::KernelStoreDispatch;
 pub mod transport;
 pub use recorder::{CanvasText, NativeHost, NoEvents, RealmEvents};
