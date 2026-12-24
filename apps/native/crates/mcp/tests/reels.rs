@@ -724,7 +724,7 @@ fn review_keeps_vertical_captions_in_the_safe_zone() {
     );
     assert_eq!(r["before"].as_array().unwrap().len(), 1, "{r}");
     assert!(
-        r["before"][0].as_str().unwrap().contains("bottom 25%"),
+        r["before"][0].as_str().unwrap().contains("bottom 20%"),
         "{r}"
     );
     assert_eq!(r["after"], json!([]), "{r}");
@@ -3052,7 +3052,7 @@ fn captions_glide_off_a_face_lock_in_one_band_and_keep_it_through_a_restyle() {
     let r = f.script(
         &talk(),
         "await pm.timeline.tighten(pm.ids.layer(\"clip\"), { transcript: { words }, deadAir: false, minPiece: false, punchIn: false, audio: false, cuts: [{ from: 6, to: 8, kind: \"retake\", reason: \"retake\" }] });\n\
-         const cap = await pm.captions.add([{ start: 0.6, end: 1.5, text: \"Do you know\" }, { start: 1.5, end: 2.4, text: \"what I mean\" }, { start: 5.2, end: 6, text: \"asking people.\" }], { style: \"pop\" });\n\
+         const cap = await pm.captions.add([{ start: 0.6, end: 1.5, text: \"Do you know\" }, { start: 5.2, end: 6, text: \"asking people\" }, { start: 6, end: 7, text: \"what I mean.\" }], { style: { preset: \"pop\", size: 170 } });\n\
          const y = async () => (await pm.layers.get(cap)).properties.find((p) => p.path === \"position.y\")!;\n\
          const free = await pm.captions.place(cap);\n\
          const glide = (await y()).keyframes;\n\
@@ -4605,13 +4605,13 @@ fn captions_keep_the_lower_band_clear_for_most_of_the_reel() {
     );
     let (y0, y1) = (num(&r["band"][0]), num(&r["band"][1]));
     assert!(r["lowerBand"]["clearFor"].as_f64().unwrap_or(0.) >= 0.6, "{r}");
-    // The safe zone is 12–75% of 1920 px: its lower half from 835 px.
-    assert!((y0 + y1) / 2. >= 835., "the lower half: {r}");
+    // The safe zone is 12–80% of 1920 px: its lower half from 883 px.
+    assert!((y0 + y1) / 2. >= 883., "the lower half: {r}");
     // In composition pixels (the 16:9 picture fits 420–1500 px): clear of
     // the early face (to 636) and the inset (from 1176).
     assert!(y0 >= 636. && y1 <= 1176., "{r}");
     for m in r["movedCues"].as_array().unwrap() {
-        assert!(num(&m["by"]) + (y0 + y1) / 2. >= 835., "a cue moved over the head: {r}");
+        assert!(num(&m["by"]) + (y0 + y1) / 2. >= 883., "a cue moved over the head: {r}");
     }
 }
 
@@ -4675,7 +4675,7 @@ fn a_lower_band_clear_for_most_beats_a_clear_band_over_the_head() {
          return await pm.captions.place(cap) as unknown as Json;",
     );
     let (y0, y1) = (num(&r["band"][0]), num(&r["band"][1]));
-    assert!((y0 + y1) / 2. >= 835., "the band went over the head: {r}");
+    assert!((y0 + y1) / 2. >= 883., "the band went over the head: {r}");
     assert!(r["lowerBand"]["clearFor"].as_f64().unwrap_or(0.) >= 0.6, "{r}");
     // Clear of the early face (to 0.25 of the 16:9 picture: 690 px) and the inset (from 1176).
     assert!(y0 >= 690. && y1 <= 1176., "{r}");
@@ -5279,7 +5279,7 @@ fn a_rough_cut_trims_dead_air_as_plain_cuts_and_hears_only_joins_near_speech() {
 /// deck clip (x 0.357–0.768, y 0.363–0.586 of the
 /// vertical frame): under it, less room than two lines of large captions
 /// need; above it, a clear stretch on the hat and forehead.
-struct DeckSelfie;
+struct DeckSelfie([f64; 4]);
 impl pm_mcp::EngineHook for DeckSelfie {
     fn capture(&self, _: &pm_mcp::CaptureRequest) -> pm_mcp::Result<Value> {
         unreachable!()
@@ -5301,10 +5301,7 @@ impl pm_mcp::EngineHook for DeckSelfie {
         Ok(vec![])
     }
     fn faces(&self, _: &pm_mcp::media_tools::FrameRequest) -> pm_mcp::Result<Vec<[f64; 4]>> {
-        // The landscape test clip sits letterboxed in the vertical
-        // composition: this box lands on 697–1125 px, where the deck's face
-        // sits on the 1920 px frame.
-        Ok(vec![[0.357, 0.256, 0.768, 0.653]])
+        Ok(vec![self.0])
     }
 }
 
@@ -5316,7 +5313,9 @@ impl pm_mcp::EngineHook for DeckSelfie {
 #[test]
 fn an_asked_lower_band_stays_under_the_face_when_two_lines_do_not_fit() {
     let f = Fixture::new();
-    f.host.lock().unwrap().engine = Some(Arc::new(DeckSelfie));
+    // The landscape test clip sits letterboxed in the vertical composition:
+    // this box lands on 697–1202 px, where the deck's face sits.
+    f.host.lock().unwrap().engine = Some(Arc::new(DeckSelfie([0.357, 0.256, 0.768, 0.724])));
     let r = f.script(
         &talk(),
         "const cap = await pm.captions.add([{ start: 0.6, end: 1.6, text: \"Learn editing\" }, { start: 1.8, end: 3.0, text: \"five tips.\" }], { style: { preset: \"pop\", size: 120 } });\n\
@@ -5324,21 +5323,39 @@ fn an_asked_lower_band_stays_under_the_face_when_two_lines_do_not_fit() {
          const plain = await pm.captions.place(cap);\n\
          return { placed, plain } as unknown as Json;",
     );
-    // Locked: under the face (to 1125 px) and inside the safe zone (to 75%:
-    // 1440 px), the captions fitted to the room.
+    // Locked: under the face (to 1202 px) and inside the safe zone (to 80%:
+    // 1536 px), the captions fitted to the room.
     let band = |k: &str| (num(&r[k]["band"][0]), num(&r[k]["band"][1]));
     let (y0, y1) = band("placed");
-    assert!(y0 >= 1125. && y1 <= 1440. + 1., "{r}");
+    assert!(y0 >= 1202. && y1 <= 1536. + 1., "{r}");
     assert_eq!(r["placed"]["locked"], true, "{r}");
     // Unlocked: never over the head; a cue meeting the face glides instead.
     let (y0, y1) = band("plain");
-    assert!((y0 + y1) / 2. >= (0.12 + 0.75) / 2. * 1920., "{r}");
+    assert!((y0 + y1) / 2. >= (0.12 + 0.8) / 2. * 1920., "{r}");
     assert!(
         r["placed"]["fitted"]["note"]
             .as_str()
             .is_some_and(|n| n.contains("didn't fit")),
         "{r}"
     );
+}
+
+/// A close-up leaves no room under the chin: the captions cross it, under
+/// the mouth, big enough to read, however they are made.
+#[test]
+fn captions_on_a_close_up_stay_under_the_mouth() {
+    let f = Fixture::new();
+    // 636–1467 px: brow to mouth ends at 1317 px.
+    f.host.lock().unwrap().engine = Some(Arc::new(DeckSelfie([0.3, 0.2, 0.7, 0.97])));
+    let r = f.script(
+        &talk(),
+        "const cap = await pm.captions.add([{ start: 0.6, end: 1.6, text: \"Learn editing\" }, { start: 1.8, end: 3.0, text: \"five tips.\" }], { style: { preset: \"pop\", size: 120 } });\n\
+         return await pm.captions.place(cap) as unknown as Json;",
+    );
+    let (y0, y1) = (num(&r["band"][0]), num(&r["band"][1]));
+    assert!(y0 >= 1317. && y1 <= 1537., "{r}");
+    assert!(y1 - y0 > 90., "readable: {r}");
+    assert_eq!(r["movedCues"], json!([]), "{r}");
 }
 
 /// The picture under the captions, as the app reads it on real frames

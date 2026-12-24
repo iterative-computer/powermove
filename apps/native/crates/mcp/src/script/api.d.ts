@@ -602,7 +602,7 @@ declare namespace pm {
   // #topic look
   /** Frames to look at, as handles: pm.show them to see them. */
   namespace look {
-    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. `overlay` tints a preview over the frames (never left in the edit): "safe" the platform's unsafe top 12% / bottom 25% in red; "captions" that, each captions band in yellow and the faces and insets captions keep clear of in blue. */
+    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. `overlay` tints a preview over the frames (never left in the edit): "safe" the platform's unsafe top 12% / bottom 20% in red; "captions" that, each captions band in yellow and the faces and insets captions keep clear of in blue. */
     function frames(times: readonly Seconds[], options?: FramesOpts): Promise<FrameHandle[]>;
     /** A join card (at: composition time or cut id): levels ±1 s, the cut, the words on their times (one cut into in red) and what listening heard. */
     function join(at: Seconds | string, options?: Listen): Promise<FrameHandle>;
@@ -1705,12 +1705,12 @@ interface CaptionGen { style?: CaptionPreset; /** the size in px (the most place
 /** Contrast protection: the picture under the band read per clip; a soft shadow where the words would not read on it, a dark plate where even a shadow would not, nothing where they read (WCAG contrast; thin words need more, a dark outline counts). A shadow or backplate you set is kept. */
 interface CaptionProtection { shadow?: number; backplate?: number; /** the contrast at the lightest picture and what it needs */ readable?: string; /** your own shadow or backplate was kept */ kept?: string; note?: string }
 type CaptionBand = "lower" | "upper" | { y: number };
-interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string; locked: boolean; /** a band asked for ({ y }) kept where asked (it overlaps no face or inset) */ asked?: string; /** a band asked for moved, with the face or inset it overlapped */ askedMoved?: string; /** seconds of cues over a face or inset in the band */ covered?: number; /** cues that glide off the band while a face or inset is in it (not when locked) */ movedCues: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[]; /** a locked lower band too tall for the room under the faces: the size or lines the captions came down to so it fits */ fitted?: { size?: number; maxLines?: number; note: string }; protection?: CaptionProtection }
+interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string; locked: boolean; /** a band asked for ({ y }) kept where asked (it overlaps no face or inset) */ asked?: string; /** a band asked for moved, with the face or inset it overlapped */ askedMoved?: string; /** seconds of cues over a face or inset in the band */ covered?: number; /** cues that glide off the band while a face or inset is in it (not when locked) */ movedCues: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[]; /** a lower band too tall for the room under the faces (or, in a close-up, under the mouth): the size or lines the captions came down to so it fits */ fitted?: { size?: number; maxLines?: number; note: string }; protection?: CaptionProtection }
 /** A range rippleDelete takes out, with its cut's kind and reason. */
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
-/** A graphics house style: text `color`, second-line `muted`, `accent` (kickers, bars, buttons), `plate` (card fill), `font`, headline `weight`. */
+/** A graphics style: text `color`, second-line `muted`, `accent` (kickers, bars), `plate` (what cards are filled with), `font`, headline `weight`. */
 interface GraphicsStyle { font?: string; color?: Color; muted?: Color; accent?: Color; plate?: Color; weight?: number }
-interface TitleOptions { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; color?: Color; accent?: Color; font?: string; from?: "left" | "right" | "top" | "bottom"; group?: boolean | string }
+interface TitleOptions extends GraphicsStyle { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; from?: "left" | "right" | "top" | "bottom"; group?: boolean | string }
 interface SkillPage { page?: number }
 /** One clip or several. */
 type Clips = LayerId | readonly LayerId[];
