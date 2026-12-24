@@ -13,6 +13,7 @@
 //!   from recorded answers and metrics-and-shaping subsets (`subset`).
 //! - `served`: a resolver answered synchronously by a registry on another
 //!   thread, over full fonts (the engines' render threads).
+//! - `project_fonts`: the font files a project carries, and its lock.
 //! - `corpus`: the S4 corpus and its comparison with Canvas2D captures.
 //! - `render` (feature `render`): unhinted glyph outlines, color glyphs,
 //!   the ordered text scene, and float CPU paint (`docs/engine/text-render.md`).
@@ -31,6 +32,7 @@ pub mod host;
 #[cfg(feature = "level2")]
 pub mod level2;
 pub mod measure;
+pub mod project_fonts;
 pub mod registry;
 #[cfg(feature = "ink")]
 pub mod render;

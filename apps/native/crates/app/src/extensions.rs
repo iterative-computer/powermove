@@ -742,11 +742,54 @@ fn document_has_missing_flags(document: &pm_model::Document) -> bool {
 /// window's host and a pageless one measure and draw text alike.
 pub(crate) fn canvas_text(
     broker: pm_text::host::FontBroker,
+    doc_id: Option<u64>,
 ) -> Box<dyn Fn() -> pm_compat_runner::CanvasText + Send> {
-    Box::new(move || {
+    let broker = match doc_id {
+        Some(doc_id) => broker.for_project(doc_id),
+        None => broker,
+    };
+    Box::new(move || Box::new(CanvasFonts::new(broker.clone())) as pm_compat_runner::CanvasText)
+}
+/// A canvas's text in the fonts of the project it draws for. The fonts it
+/// has met are dropped when the project's change; what an extension draws
+/// with is told to the project, whose document does not name it.
+struct CanvasFonts {
+    broker: pm_text::host::FontBroker,
+    generation: u64,
+    engine: pm_recorder::TextEngine<BrokerResolver>,
+}
+impl CanvasFonts {
+    fn new(broker: pm_text::host::FontBroker) -> Self {
         let resolver = BrokerResolver::new(broker.clone(), Default::default());
-        Box::new(pm_recorder::TextEngine::new(resolver)) as pm_compat_runner::CanvasText
-    })
+        Self {
+            generation: resolver.generation(),
+            engine: pm_recorder::TextEngine::new(resolver),
+            broker,
+        }
+    }
+}
+impl pm_recorder::TextProvider for CanvasFonts {
+    fn layout_expanded(
+        &mut self,
+        font: &pm_recorder::Font,
+        text: &[u16],
+        direction: pm_recorder::Direction,
+        expand: (f64, f64),
+    ) -> pm_recorder::Result<pm_recorder::TextLayout> {
+        if self.broker.generation() != self.generation {
+            *self = Self::new(self.broker.clone());
+        }
+        if let (Some(host), Some(doc_id)) =
+            (crate::text_host::project_fonts(), self.broker.project())
+            && let Some(family) = font.families.iter().find_map(|f| match f {
+                pm_text::blink::measure::Family::Named(name) => Some(name),
+                _ => None,
+            })
+        {
+            host.drew(doc_id, family, &font.desc, &String::from_utf16_lossy(text));
+        }
+        self.engine.layout_expanded(font, text, direction, expand)
+    }
 }
 /// The values entered for extensions' declared `vars` in `profile`, for a
 /// window's host and a pageless one alike: sealed ones only from this
@@ -1045,7 +1088,10 @@ impl Controller {
                 roots: roots(&self.profile),
                 cache: self.profile.join("extensions-build"),
                 owner: Some(Arc::new(Clock(clock_tx))),
-                text: self.font_broker.clone().map(canvas_text),
+                text: self
+                    .font_broker
+                    .clone()
+                    .map(|broker| canvas_text(broker, doc_id)),
                 wake: Arc::new(move || {
                     let _ = wake_tx.try_send(());
                 }),
@@ -3354,9 +3400,10 @@ impl Controller {
             .iter()
             .map(|(family, weight, italic)| format!("{family}|{weight}|{}", u8::from(*italic)))
             .collect();
+        let doc_id = self.extensions.doc_id;
         let resolved = cx
             .background_executor()
-            .spawn(async move { crate::text_host::page_faces(&wanted) });
+            .spawn(async move { crate::text_host::page_faces(doc_id, &wanted) });
         cx.spawn(async move |this, cx| {
             let faces = resolved.await;
             let _ = this.update(cx, |v, _| {

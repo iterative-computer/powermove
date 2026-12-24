@@ -1456,6 +1456,7 @@ impl Kernel {
             .prepare_portable_export(path)
             .map_err(failure)?;
         plan.workspace = Some(project.workspace().clone());
+        plan.carry_fonts(self.project_fonts(), document);
         Ok(plan)
     }
 
@@ -3037,6 +3038,20 @@ impl Kernel {
                 .map_err(failure)?;
             p.store_mut().finish_save(receipt).map_err(failure)?;
         }
+        // A file carries its fonts itself; the library entry of a project
+        // without one names them, and the profile's font cache has them.
+        let fonts = self.project_fonts();
+        let p = self.project_mut(id).unwrap();
+        if let Some(fonts) = fonts
+            && p.store().path().is_none()
+            && let Some(carried) = {
+                let store = p.store();
+                let undo = !store.history().is_empty();
+                fonts.0.carried(store.doc_id(), store.current(), undo)
+            }
+        {
+            p.store_mut().set_fonts_member(carried.member);
+        }
         let p = self.project(id).unwrap();
         let session = &self.sessions[id];
         let history = session
@@ -3081,6 +3096,13 @@ impl Kernel {
             };
         }
         if let Value::Object(m) = &mut meta {
+            let fonts = (p.store().path().is_none())
+                .then(|| p.store().file().envelope.extra.get(crate::project_fonts::MEMBER))
+                .flatten();
+            match fonts {
+                Some(fonts) => m.insert(crate::project_fonts::MEMBER, fonts.clone()),
+                None => m.remove(crate::project_fonts::MEMBER),
+            };
             if session.unsaved_new {
                 m.insert("unsavedNew", Value::Bool(true));
             } else {

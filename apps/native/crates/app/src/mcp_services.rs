@@ -504,6 +504,7 @@ impl AdaptiveSession {
             write_coordinator: Some(crate::file_coordination::system()),
             trash: Some(crate::file_coordination::trash()),
             text: Some(crate::text_host::text_host(&self.fonts)),
+            fonts: Some(crate::text_host::project_font_host(&self.fonts, &self.profile)),
             ..Default::default()
         });
         let init = (|| -> anyhow::Result<(Tools, pm_mcp::transport::LoopbackServer)> {
@@ -728,6 +729,7 @@ pub fn headless(
                 write_coordinator: Some(crate::file_coordination::system()),
                 trash: Some(crate::file_coordination::trash()),
                 text: Some(crate::text_host::text_host(&fonts)),
+                fonts: Some(crate::text_host::project_font_host(&fonts, &profile)),
                 ..Default::default()
             });
             let host = crate::mcp::Host::new(actor.handle(), profile.clone());
@@ -959,7 +961,10 @@ impl EngineJobs {
                         roots: crate::extensions::roots(&self.profile),
                         cache: self.profile.join("extensions-build"),
                         owner: None,
-                        text: Some(crate::extensions::canvas_text(fonts)),
+                        text: Some(crate::extensions::canvas_text(
+                            fonts,
+                            Some(published.snapshot.doc_id),
+                        )),
                         frames: None,
                         rasters: Some(overrides.hooks()),
                         clipboard: None,
@@ -972,7 +977,7 @@ impl EngineJobs {
                     },
                 ));
                 overrides.connect(host.raster_inbox());
-                crate::mcp_extensions::watch(&host);
+                crate::mcp_extensions::watch(&host, published.snapshot.doc_id);
                 ProjectExtensions {
                     v4: None,
                     surfaces: HashMap::new(),

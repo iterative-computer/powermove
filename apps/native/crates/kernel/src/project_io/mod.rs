@@ -148,6 +148,17 @@ impl MediaEntry {
         result
     }
 
+    /// The verified bytes, for a record small enough to hold.
+    pub(crate) fn read(&self) -> Result<Vec<u8>, ProjectIoError> {
+        let mut bytes = Vec::with_capacity(self.length() as usize);
+        let sink = |chunk: &[u8]| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        };
+        save::write_media(self, sink, &mut vec![0; 1 << 20], Path::new(""))?;
+        Ok(bytes)
+    }
+
     /// A new revision string for bytes without one (`crypto.randomUUID()`).
     pub fn fresh_revision() -> JsString {
         JsString::from(durable::random_uuid().as_str())

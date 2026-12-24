@@ -197,7 +197,7 @@ fn set(
 
 /// The values a stored property can take: an animated one's (`{v, kf}`)
 /// static value and every keyframe's, distinct; a plain one's value.
-fn candidates(v: &Node) -> Vec<serde_json::Value> {
+pub(crate) fn candidates(v: &Node) -> Vec<serde_json::Value> {
     let Some(keyframes) = array(member(Some(v), "kf")) else {
         let value = node_json(v);
         return if value.is_null() {
@@ -783,6 +783,7 @@ pub(crate) mod tests {
         fn generation(&self) -> u64 {
             0
         }
+        fn use_fonts(&mut self, _: Option<&Arc<pm_text::project_fonts::FontSet>>) {}
         fn answer(&mut self, queries: &[Query]) -> Result<Answers, String> {
             for q in queries {
                 if self.seen.insert(q.clone()) {

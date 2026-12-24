@@ -2,10 +2,12 @@
 //! kernel's own thread, so a command never waits on the main thread's turn.
 //! Viewer tools ask their text questions through [`query`], which keeps one
 //! mirror per project and feeds its engine the fonts a question lacks.
+use pm_engine_service::project_fonts::{JobFontSet, ProjectFontHost};
+use pm_kernel::project_fonts::{FontNotice, SharedProjectFonts};
 use pm_kernel::text_host::{SharedTextHost, TextHost};
 use pm_kernel::{Published, QueryContext, QueryError, QueryMirror};
 use pm_render::text::host::RenderFonts;
-use pm_text::host::BrokerResolver;
+use pm_text::host::{BrokerResolver, FontBroker};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -20,15 +22,74 @@ impl TextHost for RegistryText {
     fn take_failure(&self) -> Option<String> {
         self.0.health.take_failure()
     }
+    fn for_document(&self, doc_id: u64) -> Option<SharedTextHost> {
+        let mut fonts = self.0.sibling();
+        fonts.use_project(doc_id);
+        Some(SharedTextHost(Arc::new(RegistryText(fonts))))
+    }
 }
 /// The registry viewer queries ask; set once with the kernel's host.
 static FONTS: OnceLock<RenderFonts> = OnceLock::new();
 pub(crate) fn render_fonts() -> Option<RenderFonts> {
     FONTS.get().map(RenderFonts::sibling)
 }
+/// The open projects' own fonts; set once with the kernel's host.
+static PROJECT_FONTS: OnceLock<Arc<ProjectFontHost>> = OnceLock::new();
+pub(crate) fn project_fonts() -> Option<&'static Arc<ProjectFontHost>> {
+    PROJECT_FONTS.get()
+}
+/// The kernel's side of the fonts projects carry.
+pub fn project_font_host(fonts: &RenderFonts, profile: &std::path::Path) -> SharedProjectFonts {
+    let host = ProjectFontHost::new(fonts.broker.clone(), profile);
+    let _ = PROJECT_FONTS.set(host.clone());
+    host.for_kernel()
+}
+/// The fonts `snapshot` uses now, for a job that runs later.
+pub(crate) fn freeze_fonts(
+    snapshot: &pm_kernel::Snapshot,
+) -> Result<Option<JobFontSet>, String> {
+    project_fonts().map_or(Ok(None), |host| {
+        host.freeze(snapshot.doc_id, &snapshot.document)
+    })
+}
+/// What a portable copy carries: an open project's fonts, or those its
+/// queued export was frozen with.
+pub(crate) fn fonts_to_carry(
+    queued: bool,
+    frozen: &Option<JobFontSet>,
+) -> Option<SharedProjectFonts> {
+    if queued {
+        let fonts = frozen.clone()?;
+        return Some(SharedProjectFonts(Arc::new(fonts)));
+    }
+    Some(project_fonts()?.for_kernel())
+}
+/// Which fonts a project is missing, in one line.
+pub(crate) fn missing_fonts_line(news: &[FontNotice]) -> Option<String> {
+    let first = news.first()?;
+    let mut families: Vec<&str> = news.iter().map(|f| f.family.as_str()).collect();
+    families.dedup();
+    let drawn = &first.drawn;
+    Some(match families[..] {
+        [family] => match &first.layers[..] {
+            [layer] => {
+                format!("“{layer}” uses {family}, which isn’t on this Mac. It’s drawn in {drawn}.")
+            }
+            _ => format!("{family} isn’t on this Mac. Its text is drawn in {drawn}."),
+        },
+        _ => format!(
+            "{} aren’t on this Mac. Their text is drawn in {drawn}.",
+            families.join(", ")
+        ),
+    })
+}
 /// One query mirror per project: it follows publications incrementally and
-/// keeps the fonts it was given.
-static MIRRORS: Mutex<BTreeMap<String, QueryMirror>> = Mutex::new(BTreeMap::new());
+/// keeps the fonts it was given, while they are the ones the project has.
+static MIRRORS: Mutex<BTreeMap<String, Mirror>> = Mutex::new(BTreeMap::new());
+struct Mirror {
+    queries: QueryMirror,
+    fonts: Option<(FontBroker, u64)>,
+}
 #[cfg(debug_assertions)]
 pub fn mirror_count() -> Option<usize> {
     MIRRORS.try_lock().ok().map(|mirrors| mirrors.len())
@@ -60,14 +121,32 @@ pub fn query<T>(
     #[cfg(test)]
     QUERY_COUNT.set(QUERY_COUNT.get() + 1);
     let mut mirrors = MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let broker = FONTS
+        .get()
+        .map(|fonts| fonts.broker.for_project(published.snapshot.doc_id));
+    let fonts = broker.map(|broker| {
+        let generation = broker.generation();
+        (broker, generation)
+    });
     let mirror = mirrors
         .entry(published.project.clone())
-        .or_insert_with(|| QueryMirror::new(published));
-    mirror.sync(published);
-    let q = mirror.queries();
+        .and_modify(|mirror| {
+            let now = fonts.as_ref().map(|(_, generation)| *generation);
+            if mirror.fonts.as_ref().map(|(_, generation)| *generation) != now {
+                mirror.queries = QueryMirror::new(published);
+                mirror.fonts = fonts.clone();
+            }
+        })
+        .or_insert_with(|| Mirror {
+            queries: QueryMirror::new(published),
+            fonts,
+        });
+    mirror.queries.sync(published);
+    let broker = mirror.fonts.as_ref().map(|(broker, _)| broker);
+    let q = mirror.queries.queries();
     for _ in 0..6 {
         match f(q) {
-            Err(QueryError::NeedsFonts) if fill(q) => {}
+            Err(QueryError::NeedsFonts) if fill(q, broker) => {}
             // Ink bounds (picking text, tight boxes) read glyph outlines.
             Err(QueryError::NeedsInk) if q.enable_font_outlines() => {}
             other => return other,
@@ -76,8 +155,8 @@ pub fn query<T>(
     f(q)
 }
 /// Answers what the last text question lacked; `false` when nothing can.
-fn fill(q: &mut QueryContext) -> bool {
-    let Some(fonts) = FONTS.get() else {
+fn fill(q: &mut QueryContext, broker: Option<&FontBroker>) -> bool {
+    let Some(broker) = broker else {
         return false;
     };
     let Ok(report) = serde_json::from_str::<serde_json::Value>(&q.font_report()) else {
@@ -89,7 +168,7 @@ fn fill(q: &mut QueryContext) -> bool {
     if misses.is_empty() && pending.is_empty() {
         return false;
     }
-    let Ok(reply) = fonts.broker.ask(misses, pending, ASK) else {
+    let Ok(reply) = broker.ask(misses, pending, ASK) else {
         return false;
     };
     let Ok(answers) = serde_json::to_vec(&reply.answers) else {
@@ -106,7 +185,10 @@ fn fill(q: &mut QueryContext) -> bool {
 /// extension measuring in it measures what it always measured (a
 /// typewriter caret placed from such a measurement lands where it always
 /// landed). Off main only: it waits on the registry.
-pub fn page_faces(wanted: &[(String, u16, bool)]) -> Vec<pm_compat_host::PageFace> {
+pub fn page_faces(
+    doc_id: Option<u64>,
+    wanted: &[(String, u16, bool)],
+) -> Vec<pm_compat_host::PageFace> {
     use pm_compat_host::SharedBytes;
     use pm_text::font::{FontDesc, FontResolver};
     use std::collections::HashMap;
@@ -122,7 +204,11 @@ pub fn page_faces(wanted: &[(String, u16, bool)]) -> Vec<pm_compat_host::PageFac
     let Some(fonts) = FONTS.get() else {
         return vec![];
     };
-    let mut resolver = BrokerResolver::new(fonts.broker.clone(), fonts.health.clone());
+    let broker = match doc_id {
+        Some(doc_id) => fonts.broker.for_project(doc_id),
+        None => fonts.broker.clone(),
+    };
+    let mut resolver = BrokerResolver::new(broker, fonts.health.clone());
     let mut batch: HashMap<(u64, u32), SharedBytes> = HashMap::new();
     let faces = wanted
         .iter()

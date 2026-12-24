@@ -23,6 +23,9 @@ pub struct Properties {
     /// What each font family offers for variation, read once (CoreText
     /// enumerates every installed face); Refresh Fonts forgets it.
     fonts: BTreeMap<String, pm_panel_inspector::content::FontFacts>,
+    /// The fonts the project carries, and which are missing or different here.
+    pub project_fonts: Option<pm_kernel::project_fonts::SharedProjectFonts>,
+    font_report: pm_kernel::project_fonts::FontReport,
     /// The axes the Type Settings rows were built from, by row id.
     axes: BTreeMap<String, pm_panel_inspector::content::FontAxis>,
     collapsed: BTreeMap<String, bool>,
@@ -307,6 +310,9 @@ impl Properties {
             self.handles.clear();
             self.row_channels.clear();
             self.selection = model.selected_layers().to_vec();
+            if self.document != Some(model.document_id()) {
+                self.fonts.clear();
+            }
             self.document = Some(model.document_id());
             self.vector_stagger_open = false;
             self.vector_stagger_frames = 2;
@@ -317,6 +323,13 @@ impl Properties {
                 .checked_add(1)
                 .ok_or("Properties identity exhausted")?;
             self.key = format!("properties:{}:{}", model.document_id(), self.sequence);
+        }
+        let report = (self.project_fonts.as_ref())
+            .map(|fonts| fonts.0.report(model.document_id()))
+            .unwrap_or_default();
+        if self.font_report != report {
+            self.fonts.clear();
+            self.font_report = report;
         }
         self.part_names.clear();
         self.part_asset = None;
@@ -374,10 +387,12 @@ impl Properties {
         if let Some(layer) = model.primary().map(str::to_owned) {
             let kind = target["first"]["type"].as_str().unwrap_or_default();
             if kind == "text" {
+                let document = model.document_id();
+                let carried = self.project_fonts.as_ref().map(|f| (f, document));
                 model
                     .bind_text_weights(|family| {
                         let facts = self.fonts.entry(family.into())
-                            .or_insert_with(|| font_facts(family));
+                            .or_insert_with(|| font_facts(family, carried));
                         facts.axes.iter().find(|axis| axis.tag == "wght").cloned()
                     })
                     .map_err(|e| e.to_string())?;
@@ -900,11 +915,7 @@ impl Properties {
                     .and_then(node_string)
                     .unwrap_or_default()
                     .to_owned();
-                let font_facts = self
-                    .fonts
-                    .entry(font_family.clone())
-                    .or_insert_with(|| font_facts(&font_family))
-                    .clone();
+                let font_facts = self.font_facts(model, &font_family);
                 let font_axes = model
                     .font_axes(&layer, &font_facts, time)
                     .unwrap_or_default();
@@ -3085,6 +3096,16 @@ impl Properties {
         }
         Ok(out)
     }
+    fn font_facts(
+        &mut self,
+        model: &Inspector,
+        family: &str,
+    ) -> pm_panel_inspector::content::FontFacts {
+        let carried = self.project_fonts.as_ref().map(|f| (f, model.document_id()));
+        (self.fonts.entry(family.into()))
+            .or_insert_with(|| font_facts(family, carried))
+            .clone()
+    }
     /// The layers a row's handle edits.
     pub fn layers_of(&self, handle: &str) -> Option<std::sync::Arc<[String]>> {
         self.adapter.selection(handle)
@@ -3586,15 +3607,14 @@ impl Properties {
             .and_then(node_string)
             .unwrap_or_default()
             .to_owned();
-        let facts = self
-            .fonts
-            .entry(family.clone())
-            .or_insert_with(|| font_facts(&family))
-            .clone();
+        let facts = self.font_facts(model, &family);
         let axes = model
             .font_axes(layer, &facts, time)
             .map_err(|e| e.to_string())?;
-        if axes.is_empty() && facts.readable {
+        let notice = (self.font_report.fonts.iter())
+            .find(|f| f.family.eq_ignore_ascii_case(&family))
+            .cloned();
+        if axes.is_empty() && facts.readable && notice.is_none() {
             return Ok(None);
         }
         self.axes.clear();
@@ -3624,13 +3644,28 @@ impl Properties {
             rows.push(json!({"id":id,"label":axis_label(&state.axis.tag),"locked":!model.editable(layer),"animation":animation,"control":{"kind":"number","axes":[axis]}}));
             self.axes.insert(id, state.axis);
         }
-        if !facts.readable {
-            rows.push(json!({"id":"fontAxis.status","label":"Font","locked":false,"disabled":true,"animation":null,
-                "control":{"kind":"status","value":"Not installed"}}));
+        use pm_kernel::project_fonts::Problem;
+        let problem = notice.as_ref().map(|f| f.problem);
+        let status = match problem {
+            _ if !facts.readable => Some("Not installed"),
+            Some(Problem::Different) => Some("Different version"),
+            Some(Problem::Refused(_)) => Some("Project’s copy can’t be read"),
+            _ => None,
+        };
+        let drawn = (notice.as_ref())
+            .filter(|_| problem != Some(Problem::Different))
+            .map(|f| f.drawn.as_str());
+        for (id, label, value) in [("status", "Font", status), ("drawn", "Drawn In", drawn)] {
+            if let Some(value) = value {
+                rows.push(json!({"id":format!("fontAxis.{id}"),"label":label,"locked":false,"disabled":true,"animation":null,
+                    "control":{"kind":"status","value":value}}));
+            }
         }
         let mut section = json!({"id":"type","title":"Type Settings","collapsed":self.collapsed.get("type").copied().unwrap_or(false),"rows":rows});
         if !facts.readable {
             section["action"] = json!("refresh-fonts");
+        } else if problem == Some(Problem::Different) {
+            section["action"] = json!("use-this-font");
         }
         Ok(Some(section))
     }
@@ -4205,11 +4240,7 @@ impl Properties {
                         .and_then(node_string)
                         .unwrap_or_default()
                         .to_owned();
-                    let facts = self
-                        .fonts
-                        .entry(family.clone())
-                        .or_insert_with(|| font_facts(&family))
-                        .clone();
+                    let facts = self.font_facts(model, &family);
                     let current = model
                         .font_axes(&layer, &facts, time)
                         .ok()
@@ -4391,6 +4422,16 @@ impl Properties {
         if intent["type"] == "section-action" && intent["action"] == "refresh-fonts" {
             // Fonts installed since are read again on the next publication.
             self.fonts.clear();
+            return Ok(None);
+        }
+        if intent["type"] == "section-action" && intent["action"] == "use-this-font" {
+            // The project keeps this Mac's version from its next save on.
+            let layer = model.primary().ok_or("No selected layer")?.to_owned();
+            let layer = model.layer_node(&layer).map_err(|e| e.to_string())?;
+            let family = layer.get("d").and_then(|d| d.get("font")).and_then(node_string);
+            if let (Some(fonts), Some(family)) = (&self.project_fonts, family) {
+                fonts.0.accept(model.document_id(), family);
+            }
             return Ok(None);
         }
         if intent["type"] == "section-action" && intent["action"] == "release-precomp" {
@@ -4978,9 +5019,16 @@ fn apple_system_family(family: &str) -> bool {
         "sf pro" | "sf pro display" | "sf pro text"
     )
 }
-fn font_facts(family: &str) -> pm_panel_inspector::content::FontFacts {
+fn font_facts(
+    family: &str,
+    carried: Option<(&pm_kernel::project_fonts::SharedProjectFonts, u64)>,
+) -> pm_panel_inspector::content::FontFacts {
     let installed = (!family.is_empty())
-        .then(|| pm_text::registry::installed_family_axes(family))
+        .then(|| {
+            carried
+                .and_then(|(fonts, document)| fonts.0.axes(document, family))
+                .or_else(|| pm_text::registry::installed_family_axes(family))
+        })
         .flatten();
     pm_panel_inspector::content::FontFacts {
         readable: installed.is_some() || apple_system_family(family),

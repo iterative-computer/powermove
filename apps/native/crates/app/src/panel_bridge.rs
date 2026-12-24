@@ -3347,8 +3347,8 @@ pub(crate) fn dispatch_control_sync_inner(
         }
         "viewport.get" | "viewport.set" => dispatch_viewport_control(windows, c, args, cx),
         "timelineUi.get" => Ok(serde_json::to_value(read_timeline_ui(windows, c, cx)).unwrap_or(Value::Null)),
-        "fonts.list" => Ok(json!(list_live_fonts())),
-        "fonts.measure" => measure_live_font(args),
+        "fonts.list" => Ok(json!(list_live_fonts(c.read(cx)))),
+        "fonts.measure" => measure_live_font(c.read(cx), args),
         "panels.slots"
         | "panels.listRegistered"
         | "panels.replace"
@@ -4383,12 +4383,23 @@ async fn handle_timeline_ui_set(
     })
 }
 
-fn list_live_fonts() -> Vec<String> {
-    pm_mcp::control_plane::list_system_fonts()
+/// This Mac's fonts and the ones the project carries.
+fn list_live_fonts(c: &Controller) -> Vec<String> {
+    let mut names = pm_mcp::control_plane::list_system_fonts();
+    if let (Some(p), Some(fonts)) = (&c.published, crate::text_host::project_fonts()) {
+        names.extend(fonts.families(p.snapshot.doc_id));
+        names.sort();
+        names.dedup();
+    }
+    names
 }
 
-fn measure_live_font(args: &Value) -> Result<Value> {
-    pm_mcp::control_plane::measure_font_with_shaping(args, true)
+fn measure_live_font(c: &Controller, args: &Value) -> Result<Value> {
+    let own = c.published.as_ref().zip(crate::text_host::render_fonts());
+    let own = own.and_then(|(p, fonts)| {
+        (fonts.broker.for_project(p.snapshot.doc_id)).project_fonts()
+    });
+    pm_mcp::control_plane::measure_font_with_shaping(args, true, own.as_ref())
 }
 
 fn dispatch_panels_control(

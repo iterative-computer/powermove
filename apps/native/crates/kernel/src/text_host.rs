@@ -11,10 +11,19 @@ pub trait TextHost: Send + Sync {
     /// A registry failure met since the last call, so a command never writes
     /// geometry measured with fonts that did not answer.
     fn take_failure(&self) -> Option<String>;
+    /// The same with the fonts the open document `doc_id` carries.
+    fn for_document(&self, _doc_id: u64) -> Option<SharedTextHost> {
+        None
+    }
 }
 
 #[derive(Clone)]
 pub struct SharedTextHost(pub Arc<dyn TextHost>);
+impl SharedTextHost {
+    pub(crate) fn for_document(self, doc_id: u64) -> Self {
+        self.0.for_document(doc_id).unwrap_or(self)
+    }
+}
 impl fmt::Debug for SharedTextHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SharedTextHost")
