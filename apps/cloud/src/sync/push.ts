@@ -11,7 +11,7 @@ import { ancestry, closureOf, everything, locksOf, manifestsOf, mediaIn, missing
 import type { LockEntry } from '../objects/links';
 import { record } from '../people';
 import { syncError, V2Error } from '../v2-error';
-import { hasAudience, settle, ungrant } from './guests';
+import { settle, ungrant } from './guests';
 import { libraryOf, projectRef, refState, type Line, type RefState } from './refs';
 
 export type Asked = z.infer<typeof Sync.Push.Req>['body'];
@@ -31,9 +31,12 @@ export async function push(data: Data, caller: Caller, projectId: string, asked:
   return data.tx(async (tx) => {
     await pushLock(tx, (await projectAccess(tx, caller, projectId)).workspaceId);
     const access = await projectAccess(tx, caller, projectId, { hold: true });
-    if (await landed(tx, access, asked)) return refState(tx, access);
-    await requireHosting(tx, access.workspaceId);
-    await new Move(tx, access, caller.userId, asked).run();
+    if (access.as === 'guest' && asked.giveMedia.length) throw new V2Error(403, 'members_only');
+    if (!await landed(tx, access, asked)) {
+      await requireHosting(tx, access.workspaceId);
+      await new Move(tx, access, caller.userId, asked).run();
+    }
+    await give(tx, access, caller.userId, asked.giveMedia);
     return refState(tx, access);
   });
 }
@@ -44,6 +47,16 @@ async function landed(tx: Db, access: ProjectAccess, { to, extensions }: Asked):
       ${access.as === 'guest' ? sql`and exists (select 1 from project_objects o where o.project_id = c.project_id and o.sha = c.sha and o.leased_until is null)` : sql``})
     and not exists (select 1 from ${rows(extensions, 'id text, "to" text')} where not exists (select 1 from extension_commits x where x.workspace_id = ${access.workspaceId}::uuid and x.id = r.id and x.sha = r."to" and x.retired_at is null)) as all`));
   return there!.all;
+}
+
+/** Gives the project files it knew only as kept on a drive. A member says so for each: that a version names a hash, or
+    that the workspace has it for another project, never does it. */
+async function give(tx: Db, { projectId, workspaceId, as }: ProjectAccess, userId: string, media: string[]): Promise<void> {
+  if (!media.length) return;
+  await tx.execute(sql`update project_media m set state = 'stored', size = w.size, by = ${userId}, role = ${as}, at = now() from workspace_media w
+    where m.project_id = ${projectId}::uuid and m.state = 'drive' and m.sha256 in ${list(media)} and w.workspace_id = ${workspaceId}::uuid and w.sha256 = m.sha256 and w.removed_at is null`);
+  await tx.execute(sql`update workspace_media set leased_until = null where workspace_id = ${workspaceId}::uuid and leased_until is not null and sha256 in ${list(media)}
+    and exists (select 1 from project_media m where m.project_id = ${projectId}::uuid and m.sha256 = workspace_media.sha256 and m.state = 'stored' and m.leased_until is null)`);
 }
 
 /** Nothing worth calling a guest's: every folder may have an empty file. */
@@ -169,15 +182,16 @@ export class Move {
   }
 
   /** Records the media the new versions name. A member shares what their workspace has; a guest only what is the
-      project's already, or what they sent it. What stays on a drive is written down and gives nobody anything. */
+      project's already, or what they sent it. What stays on a drive is written down and gives nobody anything, and it
+      stays that way until someone gives it (`give`): a guest may have named it, for a member's next version to carry. */
   private async media(named: string[]): Promise<void> {
     const { tx, access: { projectId, workspaceId, as } } = this, held = list(named);
     await tx.execute(sql`update workspace_media set leased_until = null where workspace_id = ${workspaceId}::uuid and removed_at is null and leased_until is not null and sha256 in ${held}`);
     await tx.execute(sql`update project_media set leased_until = null where project_id = ${projectId}::uuid and leased_until is not null and sha256 in ${held}`);
     if (!this.guest) {
       await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role) select ${projectId}::uuid, w.sha256, w.size, 'stored', ${this.userId}, ${as} from workspace_media w
-        where w.workspace_id = ${workspaceId}::uuid and w.removed_at is null and w.sha256 in ${held}
-        on conflict (project_id, sha256) do update set state = 'stored', size = excluded.size where project_media.state <> 'stored'`);
+        where w.workspace_id = ${workspaceId}::uuid and w.removed_at is null and w.sha256 in ${held} and w.sha256 not in ${list(this.asked.driveMedia.map(({ sha256 }) => sha256))}
+        on conflict (project_id, sha256) do update set state = 'stored', size = excluded.size where project_media.state = 'removed'`);
     }
     const wanted = new Set(named);
     await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role) select ${projectId}::uuid, r.sha256, r.size, 'drive', ${this.userId}, ${as}
@@ -211,19 +225,24 @@ export class Move {
     const { tx, access: { projectId, workspaceId, as } } = this;
     const before = new Map(rowsOf<{ id: string; tree: string; marked: boolean; guest: string | null; at: string }>(await tx.execute(sql`select id, tree, guest_mark and accepted_at is null as marked, guest, guest_at::text as at from project_versions where project_id = ${projectId}::uuid`)).map((row) => [key(row), row]));
     const clean = new Set(rowsOf<{ id: string; tree: string }>(await tx.execute(sql`select id, tree from extension_commits where workspace_id = ${workspaceId}::uuid`)).map(key));
-    const wary = this.guest || rowsOf(await tx.execute(sql`select 1 from guest_content where workspace_id = ${workspaceId}::uuid and accepted_at is null limit 1`)).length > 0;
+    const elsewhere = new Map(rowsOf<Mark & { id: string; tree: string }>(await tx.execute(sql`select v.id, v.tree, v.guest, v.guest_at::text as at from project_versions v join projects p on p.id = v.project_id
+      where p.workspace_id = ${workspaceId}::uuid and v.guest_mark and v.accepted_at is null`)).map((row) => [key(row), row]));
     const marks = new Map<string, Mark | null>([...before].map(([name, row]) => [name, row.marked ? row : null]));
     const now = new Date().toISOString(), made: (LockEntry & { mark: Mark | null })[] = [], brought = new Map<string, Mark>();
     const mark = async (entry: { id: string; tree: string }, parents: LockEntry[][]): Promise<Mark | null> => {
       const name = key(entry);
       if (marks.has(name)) return marks.get(name)!;
       let found: Mark | null = null;
-      if (wary && !clean.has(name)) {
-        found = this.guest ? { guest: this.userId, at: now } : null;
+      if (!clean.has(name)) {
+        found = this.guest ? { guest: this.userId, at: now } : elsewhere.get(name) ?? null;
         for (const lock of parents) for (const parent of lock) if (!found && parent.id === entry.id) found = marks.get(key(parent)) ?? null;
         const inside = everything(await closureOf(tx, null, [entry.tree]));
         if (!found) [found = null] = rowsOf<Mark>(await tx.execute(sql`select guest, at::text as at from guest_content where workspace_id = ${workspaceId}::uuid and accepted_at is null and sha in ${list(inside)} limit 1`));
-        if (found) for (const sha of inside) if (fresh.has(sha) && !EMPTY.includes(sha)) brought.set(sha, brought.get(sha) ?? found);
+        if (found) {
+          // Theirs too when they sent it earlier, as another kind of file.
+          const sent = new Set(rowsOf<{ sha: string }>(await tx.execute(sql`select sha from workspace_objects where workspace_id = ${workspaceId}::uuid and by_guest and sha in ${list(inside)}`)).map(({ sha }) => sha));
+          for (const sha of inside) if ((fresh.has(sha) || sent.has(sha)) && !EMPTY.includes(sha)) brought.set(sha, brought.get(sha) ?? found);
+        }
       }
       marks.set(name, found);
       return found;
@@ -241,7 +260,7 @@ export class Move {
     const head = locks.get(this.asked.to) ?? (await locksOf(tx, null, [this.asked.to])).get(this.asked.to) ?? [];
     const carried: { id: string; tree: string }[] = [];
     for (const { id } of moves) {
-      for (const { tree } of lines.get(id)!) if (wary && await this.carries(id, tree!, clean)) carried.push({ id, tree: tree! });
+      for (const { tree } of lines.get(id)!) if (await this.carries(id, tree!, clean, elsewhere)) carried.push({ id, tree: tree! });
       // While a guest's version is held here, this project isn't where the line moves on from.
       const held = head.find((entry) => entry.id === id && entry.held);
       if (held && marks.get(key(held))) carried.push(held);
@@ -257,11 +276,11 @@ export class Move {
   }
 
   /** Whether a version for a line holds what a guest brought, here or in another project. */
-  private async carries(id: string, tree: string, clean: Set<string>): Promise<boolean> {
+  private async carries(id: string, tree: string, clean: Set<string>, marked: Map<string, unknown>): Promise<boolean> {
     if (clean.has(key({ id, tree }))) return false;
+    if (marked.has(key({ id, tree }))) return true;
     const { workspaceId } = this.access, inside = everything(await closureOf(this.tx, null, [tree]));
-    return rowsOf(await this.tx.execute(sql`select 1 from guest_content where workspace_id = ${workspaceId}::uuid and accepted_at is null and sha in ${list(inside)}
-      union all select 1 from project_versions v join projects p on p.id = v.project_id where p.workspace_id = ${workspaceId}::uuid and v.id = ${id} and v.tree = ${tree} and v.guest_mark and v.accepted_at is null limit 1`)).length > 0;
+    return rowsOf(await this.tx.execute(sql`select 1 from guest_content where workspace_id = ${workspaceId}::uuid and accepted_at is null and sha in ${list(inside)} limit 1`)).length > 0;
   }
 
   /** Ends the histories that start again. What they were stays on record, so nothing made from them comes back. */
@@ -293,9 +312,9 @@ export class Move {
       where p.workspace_id = ${workspaceId}::uuid and p.deleted_at is null and p.id <> ${projectId}::uuid and pe.used and pe.id in ${list(moves.map(({ id }) => id))} order by p.id`)).map(({ id }) => id);
     const exposures = [];
     for (const id of [projectId, ...others]) {
-      const { exposure } = await settle(tx, id, library);
+      const exposure = await settle(tx, id, library);
       // Not a guest's to answer, nor to hear of.
-      if (exposure && !this.guest && await hasAudience(tx, id)) exposures.push(exposure);
+      if (exposure && !this.guest) exposures.push(exposure);
     }
     if (exposures.length && !this.asked.withhold) throw syncError({ code: 'needs_yes', exposures });
   }
