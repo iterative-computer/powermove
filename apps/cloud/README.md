@@ -81,6 +81,15 @@ Everything under `/v2/workspaces`, `/v2/projects`, `/v2/invites`, `/v2/person`,
 - `src/person.ts` checks the signature that inviting, accepting and approving
   need on top of the sign-in, and says which keys count and why.
 - `src/billing/workspace-plan.ts` says what a workspace's plan allows.
+- Plans, credits and extra usage belong to a workspace; the ledger's `user_id`
+  is who spent. `/v2/billing`, `/v2/aero` and `/v2/transcribe` are about the
+  workspace named in `X-Powermove-Workspace`, or the caller's own without it
+  (`requestWorkspace`). Anyone in it reads its balance and spends it; only its
+  owners open Checkout and the Portal, and only the one whose card it is
+  (`src/billing/cardholder.ts`, 403 `not_cardholder`). A team buys a plan that
+  includes teams (Aero), once that is on sale.
+- `scripts/billing-check.ts` reads a database and says whether every billing
+  row has its workspace and still says what it said before.
 
 ## Local stack
 
@@ -261,7 +270,8 @@ while any development setting is present or a required one is missing
 1. **Secrets set** (`wrangler secret put`): `AERO_PRICING` (JSON, shape in
    `src/aero/pricing.ts`; without it Aero answers 503 `misconfigured`), `BETTER_AUTH_SECRET`,
    `TURNSTILE_SECRET_KEY` (live, not Cloudflare's `1x0000…` test key),
-   `STRIPE_SECRET_KEY` (`sk_live_` or a live restricted `rk_live_` key),
+   `STRIPE_SECRET_KEY` (`sk_live_` or a live restricted `rk_live_` key, which must also
+   be allowed to write customers and payment methods: an owner's card is taken off when they leave),
    `STRIPE_WEBHOOK_SECRET`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
    `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `DATABASE_URL`.
 2. **Vars set** (wrangler.jsonc or `--var`): `ENVIRONMENT=production`,
@@ -279,7 +289,7 @@ while any development setting is present or a required one is missing
    must show none of them.
 4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
    limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, `RL_STORE`, and the cron (it also
-   sweeps expired Aero holds into full-hold spends).
+   sweeps expired Aero holds into full-hold spends, and takes off the cards of people who are no longer owners).
 5. **Stripe dashboard** (live mode): business branding **Iterative Computer**;
    **Stripe Tax on** with the registrations in place; the **Customer Portal**
    limited to Aerolite (no switching to other prices, cancellation at period

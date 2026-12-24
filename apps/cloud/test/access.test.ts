@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
-import { memberOf, ownerOf, projectAccess, type Caller } from '../src/access';
+import { memberOf, ownerOf, ownWorkspace, projectAccess, type Caller } from '../src/access';
 import { canShare, canTeam, workspacePlan } from '../src/billing/workspace-plan';
 import type { Data } from '../src/db/client';
 import { user } from '../src/db/auth-schema';
@@ -66,8 +66,8 @@ test('deleted is gone for everyone; suspended is named only to those who had acc
 test("a workspace's plan is the one it pays for, never its people's own", () => withData(async (data) => {
   const { workspace } = await team(data), { db } = data;
   const day = 86400000, now = Date.now();
-  const row = (userId: string, plan: string, status: string, workspaceId?: string) => ({ id: `${userId}-${plan}-${workspaceId}`, userId, workspaceId, stripeCustomerId: `cus_${userId}`, stripePriceId: 'price', plan, status, currentPeriodStart: new Date(now - day), currentPeriodEnd: new Date(now + day), stripeUpdatedAt: new Date() });
-  await db.insert(subscriptions).values([row('member', 'aero', 'active'), row('owner', 'aerolite', 'active')]);
+  const row = (userId: string, plan: string, status: string, workspaceId: string) => ({ id: `${userId}-${plan}-${workspaceId}`, userId, workspaceId, stripeCustomerId: `cus_${userId}`, stripePriceId: 'price', plan, status, currentPeriodStart: new Date(now - day), currentPeriodEnd: new Date(now + day), stripeUpdatedAt: new Date() });
+  await db.insert(subscriptions).values([row('member', 'aero', 'active', await ownWorkspace(db, 'member')), row('owner', 'aerolite', 'active', await ownWorkspace(db, 'owner'))]);
   expect(await workspacePlan(db, workspace.id)).toBeNull();
   await db.insert(subscriptions).values(row('owner', 'aero', 'active', workspace.id));
   expect(await workspacePlan(db, workspace.id)).toBe('aero');

@@ -34,6 +34,9 @@ function usage(row: UsageRow | undefined, unit: number | null): AeroOverview['to
   };
 }
 
+/** Who a row came from: the person, or the workspace it belongs to once their account is deleted. */
+const who = (row: { id: string | null; workspaceId: string; email: string | null }) => ({ id: row.id ?? row.workspaceId, email: row.email });
+
 export async function aeroOverview(db: Db, env: CloudflareBindings, now = new Date()): Promise<AeroOverview> {
   // Costs are the ledger's nano-USD; credits use the pricing's unit.
   // Without a usable pricing the credit figures read zero; USD comes from the ledger regardless.
@@ -66,17 +69,17 @@ export async function aeroOverview(db: Db, env: CloudflareBindings, now = new Da
     .leftJoin(user, eq(user.id, creditLedger.userId)).where(and(isAi, gte(creditLedger.createdAt, since)))
     .groupBy(creditLedger.userId, creditLedger.workspaceId, user.email).orderBy(desc(sql`sum(${spent})`)).limit(10);
   const topAccounts = await Promise.all(top.map(async (row) => {
-    const current = await spendingPeriod(db, row.workspaceId!);
-    const left = current && unit !== null ? displayCredits(await periodBalance(db, row.workspaceId!, current.period, unit), unit).remaining : null;
-    return { user: { id: row.id, email: row.email }, costUsd: usd(Number(row.nano)), calls: row.calls, creditsLeft: left };
+    const current = await spendingPeriod(db, row.workspaceId);
+    const left = current && unit !== null ? displayCredits(await periodBalance(db, row.workspaceId, current.period, unit), unit).remaining : null;
+    return { user: who(row), costUsd: usd(Number(row.nano)), calls: row.calls, creditsLeft: left };
   }));
 
-  const estimated = await db.select({ id: creditLedger.userId, email: user.email, model: creditLedger.model, nano: spent, source: creditLedger.usageSource, createdAt: creditLedger.createdAt })
+  const estimated = await db.select({ id: creditLedger.userId, workspaceId: creditLedger.workspaceId, email: user.email, model: creditLedger.model, nano: spent, source: creditLedger.usageSource, createdAt: creditLedger.createdAt })
     .from(creditLedger).leftJoin(user, eq(user.id, creditLedger.userId))
     .where(and(isAi, eq(creditLedger.estimated, true), gte(creditLedger.createdAt, since))).orderBy(desc(creditLedger.createdAt)).limit(50);
   const blocked = await db.select({ id: aeroBlocks.userId, email: user.email, reason: aeroBlocks.reason, createdAt: aeroBlocks.createdAt })
     .from(aeroBlocks).leftJoin(user, eq(user.id, aeroBlocks.userId)).orderBy(desc(aeroBlocks.createdAt));
-  const reversals = await db.select({ id: billingReversals.userId, email: user.email, invoiceId: billingReversals.invoiceId, reason: billingReversals.reason, createdAt: billingReversals.createdAt })
+  const reversals = await db.select({ id: billingReversals.userId, workspaceId: billingReversals.workspaceId, email: user.email, invoiceId: billingReversals.invoiceId, reason: billingReversals.reason, createdAt: billingReversals.createdAt })
     .from(billingReversals).leftJoin(user, eq(user.id, billingReversals.userId)).orderBy(desc(billingReversals.createdAt)).limit(50);
 
   // Today against the global ceiling, the way admission counts it: spends and holds created today.
@@ -91,9 +94,9 @@ export async function aeroOverview(db: Db, env: CloudflareBindings, now = new Da
     daily,
     subscriptions: { active: subs?.active ?? 0, mrrCents: (subs?.active ?? 0) * planById('aerolite').priceCents, new30: subs?.new30 ?? 0, cancelling: subs?.cancelling ?? 0, pastDue: subs?.pastDue ?? 0 },
     topAccounts,
-    estimated: estimated.map(row => ({ user: { id: row.id, email: row.email }, model: row.model, costUsd: usd(Number(row.nano)), source: row.source, createdAt: row.createdAt.toISOString() })),
+    estimated: estimated.map(row => ({ user: who(row), model: row.model, costUsd: usd(Number(row.nano)), source: row.source, createdAt: row.createdAt.toISOString() })),
     blocked: blocked.map(row => ({ user: { id: row.id, email: row.email }, reason: row.reason, createdAt: row.createdAt.toISOString() })),
     ceiling: { todayUsd: usd(Number(ceilingRow?.nano ?? 0)), ceilingUsd: Number.isFinite(ceilingUsd) ? ceilingUsd : 50 },
-    reversals: reversals.map(row => ({ user: { id: row.id, email: row.email }, invoiceId: row.invoiceId, reason: row.reason, createdAt: row.createdAt.toISOString() })),
+    reversals: reversals.map(row => ({ user: who(row), invoiceId: row.invoiceId, reason: row.reason, createdAt: row.createdAt.toISOString() })),
   };
 }

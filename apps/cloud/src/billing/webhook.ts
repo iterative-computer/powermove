@@ -24,7 +24,7 @@ const LIVE = ['active', 'trialing', 'past_due', 'unpaid', 'paused'];
 type Apply = (tx: Db) => Promise<string | null | void>;
 
 /** Analytics events an event's changes produce, sent only once its transaction has committed. */
-type Pending = Array<{ event: string; userId: string; properties: Record<string, unknown> }>;
+type Pending = Array<{ event: string; who: string; properties: Record<string, unknown> }>;
 
 /** Processes a verified event once. Returns false for a replay of an event already processed. */
 export async function processEvent(data: Data, env: CloudflareBindings, event: Stripe.Event, emit?: Emit): Promise<boolean> {
@@ -36,17 +36,17 @@ export async function processEvent(data: Data, env: CloudflareBindings, event: S
     const workspaceId = apply ? await apply(tx) : null;
     return { processed: true, workspaceId: workspaceId ?? null };
   });
-  if (result.processed) for (const item of pending) emit?.(item.event, item.userId, item.properties);
+  if (result.processed) for (const item of pending) emit?.(item.event, item.who, item.properties);
   if (result.workspaceId) await reconcile(data, env, result.workspaceId);
   return result.processed;
 }
 
-/** The workspace a Stripe customer pays for, and the person whose it is, by the Worker's own mapping only. */
-interface Owner { workspaceId: string; userId: string }
+/** The workspace a Stripe customer pays for, and its cardholder if it has one, by the Worker's own mapping only. */
+interface Owner { workspaceId: string; userId: string | null }
 async function ownerOf(db: Db, customerId: string | null): Promise<Owner | null> {
   if (!customerId) return null;
   const [row] = await db.select({ workspaceId: stripeCustomers.workspaceId, userId: stripeCustomers.userId }).from(stripeCustomers).where(eq(stripeCustomers.stripeCustomerId, customerId)).limit(1);
-  return row ? { workspaceId: row.workspaceId!, userId: row.userId } : null;
+  return row ?? null;
 }
 
 /** The line of an invoice that pays for a plan on sale, for this subscription: by its exact price id, nothing else. */
@@ -151,7 +151,7 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
         const failing = fresh.status !== 'paid';
         if (failing && Number.isFinite(failedFrom) && await paidSince(tx, owner.workspaceId, new Date(failedFrom * 1000))) return owner.workspaceId;
         const stored = await upsertSubscription(tx, env, sub, at, pending);
-        if (stored && failing) pending.push({ event: 'payment_failed', userId: stored.userId, properties: { subscription_id: subscriptionId, amount_due_cents: invoice.amount_due ?? null } });
+        if (stored && failing) pending.push({ event: 'payment_failed', who: stored.userId ?? stored.workspaceId, properties: { subscription_id: subscriptionId, amount_due_cents: invoice.amount_due ?? null } });
         return stored?.workspaceId;
       };
     }
@@ -192,7 +192,7 @@ async function reverse(tx: Db, invoiceId: string, customerId: string | null, eve
   if (!owner) return null;
   const { workspaceId, userId } = owner;
   await lockBalance(tx, workspaceId);
-  if (await reverseInvoice(tx, { invoiceId, workspaceId, userId, reason: event.type, eventId: event.id })) pending.push({ event: 'credits_reversed', userId, properties: { reason: event.type, invoice_id: invoiceId } });
+  if (await reverseInvoice(tx, { invoiceId, workspaceId, userId, reason: event.type, eventId: event.id })) pending.push({ event: 'credits_reversed', who: userId ?? workspaceId, properties: { reason: event.type, invoice_id: invoiceId } });
   return null;
 }
 
@@ -217,7 +217,7 @@ async function preparePack(env: CloudflareBindings, session: Stripe.Checkout.Ses
     const credits = units * offer.creditsPerUnit;
     if (credits <= 0) return null;
     if (await grantExtra(tx, { workspaceId, userId, key: packKey(intent), credits })) {
-      pending.push({ event: 'extra_usage_purchased', userId, properties: { credits, amount_cents: session.amount_total ?? null } });
+      pending.push({ event: 'extra_usage_purchased', who: userId ?? workspaceId, properties: { credits, amount_cents: session.amount_total ?? null } });
       // Its payment was already refunded or disputed (and perhaps resumed before these credits existed): the
       // credits it brings wait for a teammate too.
       if (await everPaused(tx, workspaceId, intent)) await pauseExtra(tx, { eventId: event.id, workspaceId, userId, paymentIntentId: intent, reason: 'fulfilled_after_refund_or_dispute' });
@@ -234,7 +234,7 @@ async function pauseFor(tx: Db, intent: string, sessionId: string, customerId: s
   const [offer] = await tx.select({ id: extraUsageOffers.sessionId }).from(extraUsageOffers).where(and(eq(extraUsageOffers.sessionId, sessionId), eq(extraUsageOffers.workspaceId, workspaceId))).limit(1);
   if (!offer) return null;
   if (await pauseExtra(tx, { eventId: event.id, workspaceId, userId, paymentIntentId: intent, reason: event.type })) {
-    pending.push({ event: 'extra_usage_paused', userId, properties: { reason: event.type, payment_intent: intent } });
+    pending.push({ event: 'extra_usage_paused', who: userId ?? workspaceId, properties: { reason: event.type, payment_intent: intent } });
   }
   return null;
 }
@@ -296,9 +296,9 @@ async function upsertSubscription(tx: Db, env: CloudflareBindings, sub: Stripe.S
   if (!existing || existing.stripeUpdatedAt <= at) {
     const paid = (status: string | undefined) => status === 'active' || status === 'trialing';
     const props = { subscription_id: sub.id, plan: plan.id, status: sub.status };
-    if (paid(sub.status) && !paid(existing?.status)) pending.push({ event: 'subscription_started', userId, properties: { ...props, mrr_cents: plan.priceCents } });
-    if (sub.status === 'canceled' && existing && existing.status !== 'canceled') pending.push({ event: 'subscription_canceled', userId, properties: { ...props, when: 'ended' } });
-    else if (values.cancelAtPeriodEnd && existing && !existing.cancelAtPeriodEnd) pending.push({ event: 'subscription_canceled', userId, properties: { ...props, when: 'at_period_end' } });
+    if (paid(sub.status) && !paid(existing?.status)) pending.push({ event: 'subscription_started', who: userId ?? workspaceId, properties: { ...props, mrr_cents: plan.priceCents } });
+    if (sub.status === 'canceled' && existing && existing.status !== 'canceled') pending.push({ event: 'subscription_canceled', who: userId ?? workspaceId, properties: { ...props, when: 'ended' } });
+    else if (values.cancelAtPeriodEnd && existing && !existing.cancelAtPeriodEnd) pending.push({ event: 'subscription_canceled', who: userId ?? workspaceId, properties: { ...props, when: 'at_period_end' } });
   }
   await tx.insert(subscriptions).values(values).onConflictDoUpdate({
     target: subscriptions.id,

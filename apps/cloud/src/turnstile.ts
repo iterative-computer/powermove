@@ -5,28 +5,17 @@ import { eq, and, gt } from 'drizzle-orm';
 import { verification } from './db/auth-schema';
 import { clientIp, enforce } from './abuse';
 import { base64url } from './base64url';
+import { seal, unseal } from './sealed';
 import { icons, page } from './page';
 
 type Action = 'email_send' | 'first_publish';
 type Proof = { kind: 'challenge' | 'clearance'; action: Action; subject: string; expires: number; nonce: string };
 const encoder = new TextEncoder();
-const decode = (text: string) => Uint8Array.from(atob(text.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
-async function key(env: CloudflareBindings) {
-  return crypto.subtle.importKey('raw', encoder.encode(`turnstile:${env.BETTER_AUTH_SECRET}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
-}
-async function sign(env: CloudflareBindings, proof: Proof): Promise<string> {
-  const body = base64url(encoder.encode(JSON.stringify(proof)));
-  return `${body}.${base64url(new Uint8Array(await crypto.subtle.sign('HMAC', await key(env), encoder.encode(body))))}`;
-}
+const sign = (env: CloudflareBindings, proof: Proof) => seal(env, 'turnstile', proof);
 async function read(env: CloudflareBindings, token: string | undefined, kind: Proof['kind']): Promise<Proof | null> {
-  if (!token || token.length > 2048) return null;
-  try {
-    const [body, signature, extra] = token.split('.');
-    if (!body || !signature || extra || !await crypto.subtle.verify('HMAC', await key(env), decode(signature), encoder.encode(body))) return null;
-    const proof = JSON.parse(new TextDecoder().decode(decode(body))) as Proof;
-    return proof.kind === kind && ['email_send', 'first_publish'].includes(proof.action) && typeof proof.subject === 'string'
-      && typeof proof.expires === 'number' && proof.expires > Date.now() && typeof proof.nonce === 'string' ? proof : null;
-  } catch { return null; }
+  const proof = await unseal(env, 'turnstile', token) as Proof | null;
+  return proof?.kind === kind && ['email_send', 'first_publish'].includes(proof.action) && typeof proof.subject === 'string'
+    && typeof proof.expires === 'number' && proof.expires > Date.now() && typeof proof.nonce === 'string' ? proof : null;
 }
 async function hash(value: string): Promise<string> {
   return base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value))));

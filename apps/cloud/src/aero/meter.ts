@@ -434,7 +434,7 @@ async function writeSpend(data: Data, call: Call, s: Settlement, unit: number): 
       if (updated.length === 0) { console.info('aero spend already settled', call.key); return false; }
       const [row] = updated;
       if (row!.start && row!.end) {
-        const period = { start: row!.start, end: row!.end }, workspaceId = row!.workspaceId!;
+        const period = { start: row!.start, end: row!.end }, workspaceId = row!.workspaceId;
         await data.tx(async (tx) => { await lockBalance(tx, workspaceId); await repayExtra(tx, workspaceId, period, unit); })
           .catch(error => console.error('aero repay extra usage deferred', call.key, (error as Error)?.name));
       }

@@ -8,7 +8,8 @@ import { creditUnit } from '../aero/pricing';
 import { consume } from '../abuse';
 import { icons, page } from '../page';
 import { V2Error } from '../v2-error';
-import { ownWorkspace } from '../access';
+import { callerOf, requestWorkspace } from '../access';
+import { canTeam } from '../billing/workspace-plan';
 
 /** Reading the balance makes any repayment a settlement couldn't (plan credits free while extra usage paid for
     them), under the workspace's lock. Best effort: the read never fails for it. */
@@ -21,13 +22,13 @@ async function repayOnRead(data: Env['Variables']['data'], workspaceId: string, 
   }).catch(error => console.error('billing: repay on read', (error as Error)?.name));
 }
 
-function signedIn(c: Context<Env>): string {
-  const session = c.var.session;
-  if (!session) throw new V2Error(401, 'unauthorized');
-  return session.userId;
+/** The caller, as an owner of the workspace the request is about: only owners pay for it. */
+async function payer(c: Context<Env>, options?: { suspended: boolean }) {
+  await limited(c, callerOf(c).userId);
+  const member = await requestWorkspace(c, options);
+  if (member.role !== 'owner') throw new V2Error(403, 'owners_only');
+  return member;
 }
-
-const payer = async (c: Context<Env>, userId: string) => ({ workspaceId: await ownWorkspace(c.var.data.db, userId), userId });
 
 async function limited(c: Context<Env>, userId: string) {
   const result = await consume(c.var.data.db, 'billing_user', userId);
@@ -36,28 +37,26 @@ async function limited(c: Context<Env>, userId: string) {
 
 export const billing = new Hono<Env>()
   .get('/', async (c) => {
-    const { workspaceId } = await payer(c, signedIn(c));
+    const { workspaceId } = await requestWorkspace(c, { suspended: true });
     c.header('Cache-Control', 'no-store');
     await repayOnRead(c.var.data, workspaceId, creditUnit(c.env));
     return c.json({ ...await billingState(c.var.data.db, workspaceId, creditUnit(c.env)), extraUsagePack: packForSale(c.env) });
   })
   .post('/checkout', async (c) => {
-    const userId = signedIn(c);
+    callerOf(c);
     const body = await c.req.json().catch(() => null) as { plan?: unknown } | null;
     if (!isForSale(body?.plan)) throw new V2Error(400, 'invalid_plan');
-    await limited(c, userId);
-    const url = await checkoutUrl(c.var.data, c.env, await payer(c, userId), body.plan, new URL(c.req.url).origin);
+    const paying = await payer(c);
+    // A team needs a plan with teams in it.
+    if (!paying.personal && !canTeam(body.plan)) throw new V2Error(400, 'invalid_plan');
+    const url = await checkoutUrl(c.var.data, c.env, paying, body.plan, new URL(c.req.url).origin);
     return c.json({ url });
   })
   .post('/extra-usage/checkout', async (c) => {
-    const userId = signedIn(c);
-    await limited(c, userId);
-    return c.json({ url: await extraUsageCheckoutUrl(c.var.data, c.env, await payer(c, userId), new URL(c.req.url).origin) });
+    return c.json({ url: await extraUsageCheckoutUrl(c.var.data, c.env, await payer(c), new URL(c.req.url).origin) });
   })
   .post('/portal', async (c) => {
-    const userId = signedIn(c);
-    await limited(c, userId);
-    return c.json({ url: await portalUrl(c.var.data, c.env, await payer(c, userId), new URL(c.req.url).origin) });
+    return c.json({ url: await portalUrl(c.var.data, c.env, await payer(c, { suspended: true }), new URL(c.req.url).origin) });
   })
   .get('/return', (c) => {
     const raw = c.req.query('status');

@@ -7,6 +7,7 @@ import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import { each } from '../objects/ingest';
 import { admit, leaseEnd } from '../storage';
+import { refuseBytes } from '../sync/proxies';
 
 export interface MediaFile { sha256: string; bytes: Uint8Array }
 export type MediaRejection = 'hash_mismatch' | 'too_large' | 'try_again';
@@ -15,7 +16,7 @@ export type MediaRejection = 'hash_mismatch' | 'too_large' | 'try_again';
     What needn't be sent is kept for another day. */
 export async function missingMedia(db: Db, access: ProjectAccess, media: string[]): Promise<string[]> {
   const held = access.as === 'guest'
-    ? sql`select 1 from project_media p where p.project_id = ${access.projectId}::uuid and p.sha256 = m.value and p.state = 'stored'`
+    ? sql`select 1 from project_media p where p.project_id = ${access.projectId}::uuid and p.sha256 = m.value and p.state = 'stored' and p.guests`
     : sql`select 1 from workspace_media w where w.workspace_id = ${access.workspaceId}::uuid and w.sha256 = m.value and w.removed_at is null`;
   const missing = rowsOf<{ sha: string }>(await db.execute(sql`select distinct m.value as sha from jsonb_array_elements_text(${JSON.stringify(media)}::jsonb) m where not exists (${held})`)).map((row) => row.sha);
   const left = new Set(missing), kept = media.filter((sha) => !left.has(sha));
@@ -36,9 +37,9 @@ export async function giveMedia(tx: Db, access: ProjectAccess, userId: string, m
     on conflict (workspace_id, sha256) do update set removed_at = null,
       leased_until = case when workspace_media.leased_until is null and workspace_media.removed_at is null then null else excluded.leased_until end`);
   // One the project knew only as kept on a drive, or as removed, is here now.
-  await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role, leased_until)
-    select ${access.projectId}::uuid, r.sha256, r.size, 'stored', ${userId}, ${access.as}, ${leaseEnd} from ${rows(ready, 'sha256 text, size bigint')} order by r.sha256
-    on conflict (project_id, sha256) do update set state = 'stored', size = excluded.size,
+  await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role, guests, leased_until)
+    select ${access.projectId}::uuid, r.sha256, r.size, 'stored', ${userId}, ${access.as}, ${access.as === 'guest'}, ${leaseEnd} from ${rows(ready, 'sha256 text, size bigint')} order by r.sha256
+    on conflict (project_id, sha256) do update set state = 'stored', size = excluded.size, guests = project_media.guests or excluded.guests,
       by = case project_media.state when 'stored' then project_media.by else excluded.by end, role = case project_media.state when 'stored' then project_media.role else excluded.role end,
       leased_until = case when project_media.leased_until is null then null else excluded.leased_until end`);
   // The project still names it, so the workspace keeps it past the day.
@@ -61,6 +62,7 @@ export async function storeMedia(data: Data, bucket: R2Bucket, access: ProjectAc
     else rejected.push({ sha256: file.sha256, code: 'hash_mismatch' });
   }
   if (!good.length) return { stored: [], rejected };
+  await refuseBytes(data.db, access.projectId, access.workspaceId, good.map(({ sha256 }) => sha256));
   const sizes = good.map(({ sha256, bytes }) => ({ sha256, size: bytes.length }));
   await data.tx(async (tx) => admit(tx, access, userId, await newMediaBytes(tx, access.workspaceId, sizes)));
   const blobs = new Map(rowsOf<{ sha256: string; key: string; ready: boolean }>(await data.db.execute(sql`

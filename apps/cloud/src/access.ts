@@ -48,8 +48,16 @@ export async function ownWorkspace(db: Db, userId: string): Promise<string> {
   return row.id;
 }
 
+/** The workspace a request spends from or pays for: the one it names in `X-Powermove-Workspace`, if the caller is in it,
+    else their own (app versions that name none). `suspended` answers for a suspended one too: seeing what it pays for
+    and ending it is never stopped. */
+export async function requestWorkspace(c: Context<Env>, { suspended }: { suspended?: boolean } = {}): Promise<Member & { userId: string }> {
+  const caller = callerOf(c), { db } = c.var.data, named = c.req.header('X-Powermove-Workspace');
+  return { ...await memberOf(db, caller, named ?? await ownWorkspace(db, caller.userId), { suspended }), userId: caller.userId };
+}
+
 /** The caller's place in a workspace, or a 404. */
-export async function memberOf(tx: Db, caller: Caller, workspaceId: string, { hold }: Hold = {}): Promise<Member> {
+export async function memberOf(tx: Db, caller: Caller, workspaceId: string, { hold, suspended }: Hold & { suspended?: boolean } = {}): Promise<Member> {
   if (!UUID.test(workspaceId)) throw notFound();
   if (hold === 'change') await lockWorkspace(tx, workspaceId);
   else if (hold) await shareWorkspace(tx, workspaceId);
@@ -57,7 +65,7 @@ export async function memberOf(tx: Db, caller: Caller, workspaceId: string, { ho
     .from(workspaces).innerJoin(workspaceMembers, and(eq(workspaceMembers.workspaceId, workspaces.id), eq(workspaceMembers.userId, caller.userId)))
     .where(and(eq(workspaces.id, workspaceId), isNull(workspaces.deletedAt))).limit(1);
   if (!row) throw notFound();
-  if (row.suspendedAt) throw new V2Error(403, 'suspended');
+  if (row.suspendedAt && !suspended) throw new V2Error(403, 'suspended');
   return { workspaceId: row.id, role: row.role, personal: row.personalOf !== null };
 }
 

@@ -14,8 +14,11 @@ const BATCH = 5000;
 export async function sweepStorage(data: Data, bucket: R2Bucket): Promise<void> {
   const { db } = data;
   await purgeDeleted(data, bucket);
+  // Someone taken out can't go on with what they were sending.
+  await db.execute(sql`update uploads u set expires_at = now() - interval '1 second' where expires_at > now()
+    and not exists (select 1 from workspace_members m where m.workspace_id = u.workspace_id and m.user_id = u.user_id) and not exists (select 1 from project_guests g where g.project_id = u.project_id and g.user_id = u.user_id)`);
   const over = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where expires_at < now() order by expires_at limit 200`));
-  for (const { id, key, multipart_id } of over) await dropUpload(db, bucket, { id, key, multipartId: multipart_id });
+  for (const { id, key, multipart_id } of over) await dropUpload(data, bucket, { id, key, multipartId: multipart_id });
 
   await batches(() => db.execute(sql`delete from project_objects where leased_until < now() and ctid = any(array(select ctid from project_objects where leased_until < now() limit ${BATCH})) returning 1`));
   // A guest reads nothing their project's workspace doesn't keep.
@@ -56,7 +59,7 @@ async function purgeDeleted(data: Data, bucket: R2Bucket): Promise<void> {
     where (p.deleted_at < now() - ${held} or w.deleted_at < now() - ${held}) and p.suspended_at is null and w.suspended_at is null limit 50`));
   for (const { id, workspace_id } of gone) {
     const open = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where project_id = ${id}::uuid`));
-    for (const upload of open) await dropUpload(db, bucket, { id: upload.id, key: upload.key, multipartId: upload.multipart_id });
+    for (const upload of open) await dropUpload(data, bucket, { id: upload.id, key: upload.key, multipartId: upload.multipart_id });
     await data.tx(async (tx) => {
       await tx.execute(sql`select 1 from workspaces where id = ${workspace_id}::uuid for update`);
       await tx.execute(sql`delete from projects where id = ${id}::uuid and not exists (select 1 from uploads where project_id = ${id}::uuid)`);
@@ -78,7 +81,7 @@ export async function dropUnreached(tx: Db, workspaceId: string, at = sql`now()`
       union select sha from extension_commits where workspace_id = ${workspaceId}::uuid and retired_at is null
     ) c join object_links l on l.sha = c.sha`));
   const versions = rowsOf<{ tree: string }>(await tx.execute(sql`select distinct v.tree from project_versions v join projects p on p.id = v.project_id where p.workspace_id = ${workspaceId}::uuid`));
-  const kept = [...commits.map(({ sha }) => sha), ...everything(await closureOf(tx, [...commits, ...versions].map(({ tree }) => tree)))];
+  const kept = [...commits.map(({ sha }) => sha), ...everything(await closureOf(tx, null, [...commits, ...versions].map(({ tree }) => tree)))];
   await tx.execute(sql`update workspace_objects set dropped_at = ${at} where workspace_id = ${workspaceId}::uuid and dropped_at is null and leased_until is null and sha not in ${list(kept)}`);
   await tx.execute(sql`delete from project_objects po using projects p, workspace_objects w where p.id = po.project_id and p.workspace_id = ${workspaceId}::uuid and w.workspace_id = p.workspace_id and w.sha = po.sha and w.dropped_at is not null`);
   await tx.execute(sql`update workspace_media w set removed_at = ${at} where workspace_id = ${workspaceId}::uuid and removed_at is null and leased_until is null

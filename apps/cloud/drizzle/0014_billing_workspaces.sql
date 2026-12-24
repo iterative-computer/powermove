@@ -1,12 +1,16 @@
+-- Requests keep running while this does. It takes the tables in the order they do (the ledger late, accounts and
+-- workspaces last) and gives up before Postgres would break a deadlock by cancelling a request: then nothing has
+-- changed, and it is run again.
+SET LOCAL lock_timeout = '500ms';--> statement-breakpoint
 CREATE TYPE "public"."credit_usage" AS ENUM('inference', 'transcription', 'storage', 'render');--> statement-breakpoint
-ALTER TABLE "billing_reversals" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
+ALTER TABLE "stripe_customers" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
 ALTER TABLE "checkout_sessions" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
+ALTER TABLE "subscriptions" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
+ALTER TABLE "extra_usage_offers" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
 ALTER TABLE "credit_ledger" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
 ALTER TABLE "credit_ledger" ADD COLUMN "usage" "credit_usage";--> statement-breakpoint
-ALTER TABLE "extra_usage_offers" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
 ALTER TABLE "extra_usage_pauses" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
-ALTER TABLE "stripe_customers" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
-ALTER TABLE "subscriptions" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
+ALTER TABLE "billing_reversals" ADD COLUMN "workspace_id" uuid;--> statement-breakpoint
 ALTER TABLE "billing_reversals" ADD CONSTRAINT "billing_reversals_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "checkout_sessions" ADD CONSTRAINT "checkout_sessions_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "credit_ledger" ADD CONSTRAINT "credit_ledger_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
