@@ -552,17 +552,15 @@ impl Shown<'_> {
         if self.at.personal {
             return vec![];
         }
-        let mut rows = vec![];
         let owners = read.detail.people.iter().filter(|p| p.role == WorkspaceRole::Owner).count();
-        if !self.owner() || owners > 1 {
-            let leave = row("leave", "Leave Workspace", "Leave Workspace", "action");
-            rows.push(button(leave, "leave", "Leave Workspace…", self.at.id.as_str()));
-        }
-        if self.owner() {
-            let delete = row("delete", "Delete Workspace", "Delete Workspace", "action");
-            rows.push(button(delete, "delete", "Delete Workspace…", self.at.id.as_str()));
-        }
-        rows
+        let leave = (!self.owner() || owners > 1).then_some(("leave", "Leave Workspace", "Leave…"));
+        let delete = self.owner().then_some(("delete", "Delete Workspace", "Delete…"));
+        let both: Vec<_> = leave.into_iter().chain(delete).collect();
+        // One card, which needs no title over its first row.
+        let first = both.first().map_or("", |(_, label, _)| *label);
+        (both.iter())
+            .map(|(id, label, says)| button(row(id, first, label, "action"), id, says, self.at.id.as_str()))
+            .collect()
     }
     /// Settings › Account › Approved Macs.
     fn macs(&self) -> Vec<Value> {

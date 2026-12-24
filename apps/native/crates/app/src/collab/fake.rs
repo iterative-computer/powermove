@@ -141,7 +141,7 @@ fn of<'a>(state: &'a mut Value, id: &str, owners: bool) -> Result<&'a mut Value,
     Ok(one)
 }
 fn tree(n: u32) -> String {
-    format!("{n:040x}")
+    format!("{:08x}{n:032x}", n.wrapping_mul(0x9e37_79b1))
 }
 /// An extension of the library, as a project's refs name it.
 fn line(n: u32, extension: &str) -> Value {
