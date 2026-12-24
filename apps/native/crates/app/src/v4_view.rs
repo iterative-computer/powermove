@@ -434,7 +434,7 @@ pub(crate) fn number_reader() -> gpui_macos::native_text::NumberReader {
 /// A number field's value after an arrow key: the typed text (else the
 /// field's value) one step up or down, ten with Shift, within its limits.
 pub(crate) fn arrow_step(typed: &str, facts: crate::v4_compile::NumberFacts, key: &str) -> f64 {
-    let current = read_number(typed, "")
+    let current = read_number(typed, &facts.value.to_string())
         .and_then(|n| n.parse::<f64>().ok())
         .filter(|n| n.is_finite())
         .unwrap_or(facts.value);
@@ -560,6 +560,9 @@ pub struct SurfaceView {
     /// the frame (scrolled out of the rendered rows, deleted, another
     /// generation) is hovered by nothing.
     hovered_groups: BTreeSet<Id>,
+    /// The hover group the keyboard is in: Tab reaches the marks that show
+    /// only on hover.
+    keyed_group: Option<Id>,
     /// The pointer crossed a group that waits (`hover_waits`) while the panel
     /// scrolled: the groups are found again once the scroll rests.
     groups_crossed: bool,
@@ -866,6 +869,7 @@ impl SurfaceView {
         let mut this = Self {
             panel_build: None,
             hovered_groups: BTreeSet::new(),
+            keyed_group: None,
             groups_crossed: false,
             painted_groups: Rc::default(),
             build_painted: Cell::new(u64::MAX),
@@ -5367,23 +5371,27 @@ impl SurfaceView {
             .map(|h| f32::from(h.offset().x).abs() + f32::from(h.offset().y).abs())
             .sum()
     }
-    /// A `hoverOnly` node shows while the hover group holding it is hovered,
-    /// a `hoverHide` one until then; every other node always.
+    /// The hover group `id` stands in.
+    fn hover_group_of(&self, id: Id) -> Option<Id> {
+        let mut at = self.prepared.node(id)?.parent;
+        while let Some(node) = at.and_then(|id| self.prepared.node(id)) {
+            if node.hover_group {
+                return Some(node.id);
+            }
+            at = node.parent;
+        }
+        None
+    }
+    /// A `hoverOnly` node shows while the hover group holding it is hovered
+    /// or has the keyboard, a `hoverHide` one until then; every other node
+    /// always.
     fn hover_shown(&self, id: Id) -> bool {
         let Some(shows) = self.prepared.node(id).and_then(|n| n.hover_shows) else {
             return true;
         };
-        let mut at = self.prepared.node(id).and_then(|n| n.parent);
-        while let Some(parent) = at {
-            let Some(node) = self.prepared.node(parent) else {
-                break;
-            };
-            if node.hover_group {
-                return self.hovered_groups.contains(&parent) == shows;
-            }
-            at = node.parent;
-        }
-        !shows
+        self.hover_group_of(id).is_some_and(|group| {
+            self.hovered_groups.contains(&group) || self.keyed_group == Some(group)
+        }) == shows
     }
     /// Draw the published search field and kit switch when no AppKit slot exists.
     fn offscreen_control(
@@ -8268,6 +8276,11 @@ impl Render for SurfaceView {
             })
             .map(|(id, _)| id)
             .collect();
+        self.keyed_group = window
+            .last_input_was_keyboard()
+            .then(|| self.focused_node(window))
+            .flatten()
+            .and_then(|id| self.hover_group_of(id));
         if self.focus_requested.is_some() && pm_shell::typing::expecting() {
             self.typing_ready(cx);
         }
@@ -9206,6 +9219,9 @@ mod tests {
         assert_eq!(super::arrow_step("9.95", facts, "shiftUp"), 10.);
         let whole = crate::v4_compile::NumberFacts { step: 1., ..facts };
         assert_eq!(super::arrow_step("3", whole, "down"), 2.);
+        // A sum typed first is worked out from what the field holds.
+        let held = crate::v4_compile::NumberFacts { value: 4., ..whole };
+        assert_eq!(super::arrow_step("*2", held, "up"), 9.);
         let unstepped = crate::v4_compile::NumberFacts { step: 0., ..facts };
         assert_eq!(super::arrow_step("3", unstepped, "up"), 4.);
     }

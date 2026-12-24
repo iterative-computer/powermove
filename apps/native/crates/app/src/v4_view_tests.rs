@@ -2536,6 +2536,49 @@ fn a_marked_value_says_its_name_under_the_pointer(cx: &mut TestAppContext) {
         assert!(vcx.debug_bounds("v4-tooltip").is_some(), "at {x:?}");
     }
 }
+/// A mark that shows only on hover is there for the keyboard too: it shows
+/// while the keyboard is in its row, so Tab goes from the value to the mark.
+#[gpui::test]
+fn tab_reaches_a_mark_that_shows_on_hover(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":200,"height":200}}), &[]);
+    for row in 0..2u64 {
+        let id = 10 * (row + 1);
+        ops.extend(node_ops(
+            id,
+            1,
+            "div",
+            json!({"id": format!("row-{row}"), "metadata": {"hoverGroup": "rest"},
+                "style": {"width": 180, "height": 24}}),
+            &[],
+        ));
+        for (at, name, hover) in [(1, "value", false), (2, "mark", true)] {
+            ops.extend(node_ops(
+                id + at,
+                id,
+                "div",
+                json!({"id": format!("{name}-{row}"), "tabIndex": 0,
+                    "metadata": {"hoverOnly": hover}, "style": {"width": 40, "height": 24}}),
+                &["click"],
+            ));
+        }
+    }
+    let (_view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    vcx.simulate_mouse_move(point(px(190.), px(190.)), None, Modifiers::none());
+    vcx.run_until_parked();
+    let shown = |vcx: &mut VisualTestContext| {
+        ["mark-0", "mark-1"].map(|id| vcx.debug_bounds(id).is_some())
+    };
+    assert_eq!(shown(&mut vcx), [false, false]);
+    for expected in [[true, false], [true, false], [false, true], [false, true]] {
+        vcx.simulate_keystrokes("tab");
+        vcx.update(|window, cx| window.focus_next(cx));
+        vcx.run_until_parked();
+        assert_eq!(shown(&mut vcx), expected);
+    }
+}
 /// A section heading pressed closes its group in the next frame, before the
 /// panel's script has answered; the publication that agrees takes over, and
 /// expanding shows the open chevron at once while the content follows.
