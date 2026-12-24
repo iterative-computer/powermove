@@ -261,6 +261,12 @@ mod tests {
         }
     }
     #[test]
+    fn the_agent_is_told_where_a_password_is() {
+        let Some(Question::Secrets(found)) = question("secrets") else { unreachable!() };
+        let text = super::super::asking::take_out(&found);
+        assert!(text.ends_with("\nstock-search: src/api.ts, line 14 (OpenAI key)"), "{text}");
+    }
+    #[test]
     fn what_is_chosen_answers_its_own_clash() {
         use super::super::{asking, conflict_sheet::{Key, Side}};
         let Some(Question::Conflicts(conflicts)) = question("conflicts") else { unreachable!() };

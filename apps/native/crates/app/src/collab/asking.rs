@@ -157,6 +157,19 @@ fn secrets(found: &[Secret]) -> Words<Say> {
     }
     words
 }
+/// What the agent is asked to do about them: where each is, never what it is.
+pub fn take_out(found: &[Secret]) -> String {
+    let mut text = "Pushing this project stopped because something in it looks like a password or a key. Take each of these out. One an extension needs belongs in the extension’s saved settings, not in its code.\n".to_owned();
+    for s in found.iter().filter(|s| s.latest).take(AGENT_READS) {
+        let at = match &s.extension {
+            Some(id) => format!("{id}: {}, line {}", s.file, s.line),
+            None => s.file.clone(),
+        };
+        text.push_str(&format!("\n{at} ({})", kind(s.kind)));
+    }
+    text
+}
+const AGENT_READS: usize = 40;
 /// `scan_secrets`' kinds, as a person knows them.
 fn kind(kind: &str) -> &'static str {
     match kind {

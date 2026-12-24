@@ -503,15 +503,12 @@ impl Controller {
         self.again(ask, cx);
     }
     fn ask_about_push(&mut self, asked: &Asked, cx: &mut Context<Self>) {
-        if matches!(asked.question, Question::Secrets(_)) {
-            self.ask_later(
-                "Pushing this project stopped because an extension has something that looks like a password or a key in its code. Move it into the extension’s saved settings, so the code no longer has it.",
-                cx,
-            );
+        if let Question::Secrets(found) = &asked.question {
+            self.ask_later(&asking::take_out(found), cx);
         }
     }
     /// Asks the agent once this update is over.
-    fn ask_later(&mut self, prompt: &'static str, cx: &mut Context<Self>) {
+    fn ask_later(&mut self, prompt: &str, cx: &mut Context<Self>) {
         self.host.borrow().send_command("agent.ask", vec![prompt.into()]);
         cx.notify();
     }
