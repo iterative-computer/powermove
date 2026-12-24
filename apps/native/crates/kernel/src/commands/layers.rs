@@ -745,7 +745,7 @@ pub(crate) fn would_cycle(layers: &[Value], layer: &Value, parent_id: &str) -> b
 }
 
 /// `validMatteSource(layers, layer, id)`.
-fn valid_matte_source(layers: &[Value], layer: &Value, id: Option<&str>) -> bool {
+pub(crate) fn valid_matte_source(layers: &[Value], layer: &Value, id: Option<&str>) -> bool {
     let mut seen: Vec<String> = values::text(layer, "id")
         .map(str::to_owned)
         .into_iter()

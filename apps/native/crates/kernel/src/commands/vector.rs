@@ -240,22 +240,13 @@ impl VectorCommand {
                     {
                         return Err(invalid("Follow target path not found."));
                     }
-                    let mut next = Some(target_value);
-                    let mut visited = std::collections::HashSet::new();
-                    while let Some(candidate) = next {
-                        let candidate_id = node::string(node::member(Some(candidate), "id"))
-                            .and_then(JsString::as_str)
-                            .unwrap_or_default();
-                        if candidate_id == layer_id || !visited.insert(candidate_id) {
-                            return Err(invalid("Follow path would create a cycle."));
-                        }
-                        next = node::string(node::member(
-                            node::member(Some(candidate), "followPath"),
-                            "layerId",
-                        ))
-                        .and_then(JsString::as_str)
-                        .and_then(|id| model::find_layer(cx.root(), id))
-                        .and_then(|loc| model::layer_at(cx.root(), &loc));
+                    let follows = |id: &str| {
+                        let loc = model::find_layer(cx.root(), id)?;
+                        let binding = model::layer_at(cx.root(), &loc)?.get("followPath");
+                        node::string(node::member(binding, "layerId"))?.as_str()
+                    };
+                    if follow_cycles(layer_id, target, follows) {
+                        return Err(invalid("Follow path would create a cycle."));
                     }
                     let mut binding = binding.clone();
                     binding
@@ -276,6 +267,23 @@ impl VectorCommand {
         }
         cx.put_layer(&loc, layer)
     }
+}
+
+/// Whether following `target` leads back to `layer`, or round in a circle.
+pub(crate) fn follow_cycles<'a>(
+    layer: &str,
+    target: &'a str,
+    follows: impl Fn(&str) -> Option<&'a str>,
+) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut next = Some(target);
+    while let Some(id) = next {
+        if id == layer || !visited.insert(id) {
+            return true;
+        }
+        next = follows(id);
+    }
+    false
 }
 
 fn invalid(message: &str) -> CommandError {

@@ -3,6 +3,7 @@
 use crate::input::NumericSpec;
 use crate::view::{node_array, node_text, text};
 use crate::{Binding, Inspector, InspectorError, PropertyId};
+use pm_kernel::commands::properties::{content_label, layer_label};
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldType {
     Number(NumericSpec),
@@ -48,72 +49,67 @@ pub struct FieldDescriptor {
 }
 
 fn content_row(kind: &str, field: &str) -> Option<FieldRow> {
-    let (id, label, unit) = match field {
-        "text" => ("content.text", "Text", ""),
-        "font" => ("content.font", "Font", ""),
-        "weight" => ("content.weight", "Weight", ""),
-        "align" => ("content.align", "Align", ""),
-        "size" => ("content.size", "Size", "px"),
-        "tracking" => ("content.tracking", "Tracking", "px"),
-        "leading" => ("content.leading", "Leading", ""),
-        "color" => (
-            "content.color",
-            if kind == "text" || kind == "audio" {
-                "Color"
-            } else {
-                "Fill"
-            },
-            "",
-        ),
-        "w" => ("content.w", "Width", "px"),
-        "h" => ("content.h", "Height", "px"),
-        "shape" => ("content.shape", "Shape", ""),
-        "radius" => ("content.radius", "Corner Radius", "px"),
-        "radiusTL" => ("content.radiusTL", "Top Left", "px"),
-        "radiusTR" => ("content.radiusTR", "Top Right", "px"),
-        "radiusBL" => ("content.radiusBL", "Bottom Left", "px"),
-        "radiusBR" => ("content.radiusBR", "Bottom Right", "px"),
-        "smoothing" => ("content.smoothing", "Corner Smoothing", "%"),
-        "independentCorners" => ("content.independentCorners", "Independent Corners", ""),
-        "stroke" => ("content.stroke", "Stroke", "px"),
-        "strokeColor" => ("content.strokeColor", "Stroke Color", ""),
-        "points" => ("content.points", "Points", ""),
-        "fit" => ("content.fit", "Fit in Box", ""),
-        "trim" => ("content.trim", "Trim Start", "s"),
-        "speed" => ("content.speed", "Speed", ""),
-        "timeRemap" => ("content.timeRemap", "Time Remap", ""),
-        "sourceTime" => ("content.sourceTime", "Source Time", "s"),
-        "gain" => ("content.gain", "Gain", ""),
-        "fadeIn" => ("content.fadeIn", "Fade In", "s"),
-        "fadeOut" => ("content.fadeOut", "Fade Out", "s"),
-        "audioMuted" => ("content.audioMuted", "Mute Audio", ""),
-        "audioGain" => ("content.audioGain", "Gain", ""),
+    let (id, unit) = match field {
+        "text" => ("content.text", ""),
+        "font" => ("content.font", ""),
+        "weight" => ("content.weight", ""),
+        "align" => ("content.align", ""),
+        "size" => ("content.size", "px"),
+        "tracking" => ("content.tracking", "px"),
+        "leading" => ("content.leading", ""),
+        "color" => ("content.color", ""),
+        "w" => ("content.w", "px"),
+        "h" => ("content.h", "px"),
+        "shape" => ("content.shape", ""),
+        "radius" => ("content.radius", "px"),
+        "radiusTL" => ("content.radiusTL", "px"),
+        "radiusTR" => ("content.radiusTR", "px"),
+        "radiusBL" => ("content.radiusBL", "px"),
+        "radiusBR" => ("content.radiusBR", "px"),
+        "smoothing" => ("content.smoothing", "%"),
+        "independentCorners" => ("content.independentCorners", ""),
+        "stroke" => ("content.stroke", "px"),
+        "strokeColor" => ("content.strokeColor", ""),
+        "points" => ("content.points", ""),
+        "fit" => ("content.fit", ""),
+        "trim" => ("content.trim", "s"),
+        "speed" => ("content.speed", ""),
+        "timeRemap" => ("content.timeRemap", ""),
+        "sourceTime" => ("content.sourceTime", "s"),
+        "gain" => ("content.gain", ""),
+        "fadeIn" => ("content.fadeIn", "s"),
+        "fadeOut" => ("content.fadeOut", "s"),
+        "audioMuted" => ("content.audioMuted", ""),
+        "audioGain" => ("content.audioGain", ""),
         _ => return None,
     };
+    let label = content_label(kind, field)?;
     Some(FieldRow { id, label, unit })
 }
 
 fn layer_row(field: &str) -> Option<FieldRow> {
-    let (id, label) = match field {
-        "parent" => ("layer.parent", "Parent"),
-        "matteSource" => ("layer.matteSource", "Track Matte"),
-        "threeD" => ("layer.threeD", "3D"),
-        "continuousRaster" => ("layer.continuousRaster", "Rasterize"),
-        "solo" => ("layer.solo", "Solo"),
-        "visible" => ("layer.visible", "Visible"),
-        "color" => ("layer.color", "Label Color"),
+    let id = match field {
+        "parent" => "layer.parent",
+        "matteSource" => "layer.matteSource",
+        "threeD" => "layer.threeD",
+        "continuousRaster" => "layer.continuousRaster",
+        "solo" => "layer.solo",
+        "visible" => "layer.visible",
+        "color" => "layer.color",
         _ => return None,
     };
+    let label = layer_label(field)?;
     Some(FieldRow { id, label, unit: "" })
 }
 
 fn layer_property_row(field: &str) -> Option<FieldRow> {
-    let (id, label) = match field {
-        "blend" => ("layer.blend", "Blend Mode"),
-        "mblur" => ("layer.mblur", "Motion Blur"),
-        "matteMode" => ("layer.matteMode", "Matte Mode"),
+    let id = match field {
+        "blend" => "layer.blend",
+        "mblur" => "layer.mblur",
+        "matteMode" => "layer.matteMode",
         _ => return None,
     };
+    let label = layer_label(field)?;
     Some(FieldRow { id, label, unit: "" })
 }
 impl Inspector {
