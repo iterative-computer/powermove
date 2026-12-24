@@ -3142,6 +3142,7 @@ impl Backend {
                         queue,
                     )
                     .map_err(|e| format!("{e:?}"))?;
+                    crate::agent_host::prepare_provider(&link, &state.panel, &thread, action);
                     // A queued message sent now reaches the turn as a word
                     // mid-turn where its harness takes one (or, while it
                     // can't this instant, waits in the queue again); only a

@@ -873,6 +873,7 @@ fn main() -> Result<()> {
         drop_directory,
     );
     broker.close();
+    pm_agents::transport::warm::shutdown();
     std::thread::spawn(move || {
         drop(server.lock().map(|mut s| s.take()));
         drop(engine);

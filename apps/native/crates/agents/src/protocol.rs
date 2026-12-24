@@ -36,6 +36,9 @@ impl Lines {
             limit,
         }
     }
+    pub(crate) fn at_boundary(&self) -> bool {
+        self.pending.is_empty() && !self.dropping
+    }
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Result<Value, String>> {
         let mut out = vec![];
         for &b in bytes {

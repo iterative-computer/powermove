@@ -360,6 +360,26 @@ pub struct Client {
     watchdog: Watchdog,
 }
 impl Client {
+    pub(crate) fn sequence(&self) -> u64 {
+        self.next
+    }
+    /// The process already initialized and loaded this exact thread. Retain
+    /// its RPC sequence so a late response cannot answer a new request.
+    pub(crate) fn loaded(&mut self, thread: &str, next: u64) -> Effects {
+        self.ready = true;
+        self.pending.clear();
+        self.next = next;
+        let run = self.admission[0].clone();
+        self.turns.get_mut(&run).unwrap().thread = Some(thread.into());
+        let mut effects = Effects::default();
+        effects.events.push(Event::Ready);
+        effects.events.push(Event::Session {
+            run: run.clone(),
+            id: thread.into(),
+        });
+        self.start_turn(&run, 0, &mut effects);
+        effects
+    }
     pub(crate) fn is_idle(&self) -> bool {
         self.ready && self.turns.is_empty()
     }
@@ -459,7 +479,11 @@ impl Client {
         Ok(e)
     }
     fn start_thread(&mut self, id: &str, now: u64, e: &mut Effects) {
-        let run = &self.turns[id].run;
+        let (method, params) = Self::thread_request(&self.turns[id].run);
+        self.request(method, params, Purpose::Thread(id.into()), now, e);
+    }
+
+    pub(crate) fn thread_request(run: &Run) -> (&'static str, Value) {
         // A Project or Full access thread is kept for the panel thread's next
         // run to resume; Composition editor sessions stay ephemeral.
         let mut p = json!({"cwd":run.cwd,"approvalPolicy":"never","sandbox":"read-only","ephemeral":run.project.is_none(),"config":run.config,"serviceName":"powermove"});
@@ -484,7 +508,7 @@ impl Client {
         } else {
             "thread/start"
         };
-        self.request(method, p, Purpose::Thread(id.into()), now, e);
+        (method, p)
     }
     pub(crate) fn discard_resumes(&mut self) {
         for turn in self.turns.values_mut() {
