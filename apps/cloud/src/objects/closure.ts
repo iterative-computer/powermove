@@ -4,7 +4,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import type { ProjectAccess } from '../access';
 import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
-import type { ObjectFacts } from './links';
+import type { LockEntry } from './links';
 
 /** Whether the caller may read the object `sha`: a member what the workspace holds, a guest what their project gives. */
 export const readable = (access: ProjectAccess, sha: SQL): SQL => access.as === 'guest'
@@ -67,8 +67,14 @@ export function parentsFirst<T extends { sha: string; parents: string[] }>(commi
   return out;
 }
 
-/** What the root folders of `trees` say of themselves, and what the files named there say. */
-export async function rootFacts(db: Db, trees: Iterable<string>, file: 'lock' | 'manifest'): Promise<Map<string, { named: boolean; facts: ObjectFacts | null }>> {
-  return new Map(rowsOf<{ tree: string; named: string | null; facts: ObjectFacts | null }>(await db.execute(sql`select t.sha as tree, t.facts->>${file} as named, f.facts
-    from object_links t left join object_links f on f.sha = t.facts->>${file} where t.sha in ${list(trees)}`)).map(({ tree, named, facts }) => [tree, { named: named !== null, facts }]));
+/** Each commit's `extensions.lock`: none is an empty one, one that can't be read is null. */
+export async function locksOf(db: Db, commits: Iterable<string>): Promise<Map<string, LockEntry[] | null>> {
+  return new Map(rowsOf<{ sha: string; named: string | null; extensions: LockEntry[] | null }>(await db.execute(sql`select c.sha, t.facts->>'lock' as named, l.facts->'extensions' as extensions
+    from object_links c join object_links t on t.sha = c.tree left join object_links l on l.sha = t.facts->>'lock' where c.sha in ${list(commits)}`)).map(({ sha, named, extensions }) => [sha, named === null ? [] : extensions]));
+}
+
+/** What each extension folder's manifest says it is, where it says so. */
+export async function manifestsOf(db: Db, trees: Iterable<string>): Promise<Map<string, { id: string; dependsOn: string[] }>> {
+  return new Map(rowsOf<{ sha: string; extension: { id: string; dependsOn: string[] } }>(await db.execute(sql`select t.sha, m.facts->'extension' as extension
+    from object_links t join object_links m on m.sha = t.facts->>'manifest' where t.sha in ${list(trees)} and m.facts->'extension' is not null`)).map(({ sha, extension }) => [sha, extension]));
 }
