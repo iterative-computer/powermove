@@ -216,6 +216,8 @@ pub struct McpSession {
     /// While a script runs: Aero's Stop flag (if any), polled alongside
     /// `script_deadline` and `run_revoked()` during waits (pause, exports).
     script_halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// While a script runs that the model is still writing ([`crate::live`]).
+    script_live: Option<Arc<pm_runtime_v8::Live>>,
     /// Set by the transport when this connection's client is gone mid-call:
     /// its script halts and rolls back (w223).
     connection_lost: Arc<std::sync::atomic::AtomicBool>,
@@ -386,6 +388,11 @@ fn next_writer() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1000);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+/// The tools that edit the open project.
+const EDITS: [&str; 4] = ["apply_commands", "edit_layer_strips", "edit_video", "edit_3d"];
+/// What the kernel answers an edit planned on an older revision.
+const CHANGED: &str = "The project changed or has an open edit";
+
 impl McpSession {
     pub fn new(host: Arc<Mutex<Automation>>) -> Self {
         Self {
@@ -404,6 +411,7 @@ impl McpSession {
             rolled_back: false,
             script_deadline: None,
             script_halt: None,
+            script_live: None,
             connection_lost: Arc::default(),
             defer_reads: false,
             deferred: None,
@@ -741,7 +749,22 @@ impl McpSession {
         } else { None };
         let whole_window = name == "capture_panel"
             && verifies_window(args["panelId"].as_str().unwrap_or_default());
-        let mut result = match self.dispatch_inner(name, args) {
+        let mut ran = self.dispatch_inner(name, args);
+        // The person edited between an agent's edit being planned and landing:
+        // none of it applied, so it is planned again on what is there now.
+        for _ in 0..3 {
+            if self.agent_token.is_none()
+                || !EDITS.contains(&name)
+                || !ran.as_ref().is_err_and(|e| e.message.contains(CHANGED))
+            {
+                break;
+            }
+            if let Some(held) = self.defer_if_touched(name, args)? {
+                return Ok(held);
+            }
+            ran = self.dispatch_inner(name, args);
+        }
+        let mut result = match ran {
             Err(e) if whole_window && e.is_no_window() => {
                 // There is no picture this run may take, so none is owed.
                 self.note_ui_capture();

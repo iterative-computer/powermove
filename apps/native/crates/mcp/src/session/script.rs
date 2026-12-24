@@ -370,7 +370,7 @@ fn cached_script_input_schema() -> &'static Value {
     SCHEMA.get_or_init(|| script::spec()["inputSchema"].clone())
 }
 
-fn validate_script_args(args: &Value) -> Result<()> {
+pub(crate) fn validate_script_args(args: &Value) -> Result<()> {
     let Some(obj) = args.as_object() else {
         return catalog::validate_schema(cached_script_input_schema(), args);
     };
@@ -1278,18 +1278,54 @@ impl McpSession {
         args: &Value,
         mut call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Value {
+        self.before_script();
+        let ran = self.run_script(args, None, &mut call);
+        self.script_answer(args, ran, &mut call)
+    }
+
+    /// [`Self::call_script_with`] for a script the model is still writing:
+    /// it runs as it is written and ends as the call that adopts it. None
+    /// when no call did, and what it changed was taken back.
+    pub fn call_live_script(
+        &mut self,
+        live: &crate::live::Script,
+        mut call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
+    ) -> Option<Value> {
+        self.before_script();
+        let ran = self.run_script(&json!({}), Some(live), &mut call);
+        let args = match live.adopted() {
+            Some((args, _)) => args,
+            // Not all of it could be taken back: said as its failed result.
+            None if ran.as_ref().is_ok_and(|r| r["changed"] == true) => json!({}),
+            None => return None,
+        };
+        let answer = self.script_answer(&args, ran, &mut call);
+        self.progress_sink = None;
+        Some(answer)
+    }
+
+    pub(crate) fn before_script(&mut self) {
         self.follow_the_person();
         self.script_shown.clear();
         self.script_not_shown = 0;
         self.forget_watched();
         self.script_frames.lock().unwrap().clear();
-        match self.run_script(args, &mut call) {
+    }
+
+    /// A script's result as its call returns it, with the frames asked for.
+    fn script_answer(
+        &mut self,
+        args: &Value,
+        ran: Result<Value>,
+        call: &mut dyn FnMut(&mut Self, &str, Value) -> Result<Value>,
+    ) -> Value {
+        match ran {
             Ok(mut result) => {
                 let failed = result["ok"] == false;
                 let images = if failed {
                     vec![]
                 } else {
-                    self.frames_after(args, &mut result, &mut call)
+                    self.frames_after(args, &mut result, call)
                 };
                 let mut content = self.with_shown(&result);
                 content.extend(images);
@@ -1546,10 +1582,14 @@ impl McpSession {
         if held { self.hold_note.take() } else { None }
     }
 
-    /// The script's time is up.
+    /// The script's time is up, or it was given up while it was written.
     pub(crate) fn script_late(&self) -> bool {
-        self.script_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        let late = |deadline| Instant::now() >= deadline;
+        self.script_deadline.is_some_and(late)
+            || self
+                .script_live
+                .as_ref()
+                .is_some_and(|live| live.dropped() || live.deadline().is_some_and(late))
     }
 
     /// A speech call's arguments inside a script: it waits at most a few
@@ -1565,28 +1605,85 @@ impl McpSession {
         args
     }
 
-    /// Runs a script whose tool calls `call` answers.
+    /// Before a call of a script that is still being written: one that must
+    /// wait for the finished script does so here.
+    pub(crate) fn live_call(
+        &mut self,
+        live: Option<&crate::live::Script>,
+        name: &str,
+        args: &Value,
+    ) -> std::result::Result<(), String> {
+        let Some(live) = live else { return Ok(()) };
+        if !crate::live::runs_early(name, args) {
+            live.run
+                .wait_adopted(&|| self.run_revoked() || self.script_halted());
+        }
+        if live.run.dropped() {
+            return Err("The script was stopped.".into());
+        }
+        if let Some(deadline) = live.run.deadline() {
+            self.script_deadline = Some(deadline);
+        }
+        if let Some(progress) = live.progress() {
+            self.progress_sink = Some(progress);
+        }
+        Ok(())
+    }
+
+    /// Runs a script whose tool calls `call` answers: the one in `args`, or
+    /// one that is still being written.
     pub(crate) fn run_script(
         &mut self,
         args: &Value,
+        live: Option<&crate::live::Script>,
         mut call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Result<Value> {
         // A client gone mid-script halts it: it rolls back as a failed one.
         let lost = Some(self.connection_lost.clone());
-        let mut script = match self.plan_script(args, lost, &|_| true)? {
+        let plan = match live {
+            Some(live) => self.plan_live_script(live, lost, &|_| true)?,
+            None => self.plan_script(args, lost, &|_| true)?,
+        };
+        let mut script = match plan {
             Plan::Answer(value) => return Ok(value),
             Plan::Run(script) => *script,
         };
         let session = std::cell::RefCell::new(&mut *self);
         let run = script.run(
-            &mut |name, args| call(&mut session.borrow_mut(), name, args).map_err(|e| e.message),
             &mut |name, args| {
-                session
-                    .borrow_mut()
-                    .script_start(name, args)
-                    .map_err(|e| e.message)
+                let mut session = session.borrow_mut();
+                session.live_call(live, name, &args)?;
+                call(&mut session, name, args).map_err(|e| e.message)
+            },
+            &mut |name, args| {
+                let mut session = session.borrow_mut();
+                session.live_call(live, name, &args)?;
+                session.script_start(name, args).map_err(|e| e.message)
             },
         );
+        match live {
+            Some(live) => self.settle_live_script(live, script, run),
+            None => self.settle_script(script, run),
+        }
+    }
+
+    /// [`Self::settle_script`] as the call that adopted the script would, or
+    /// as if nothing had run.
+    pub(crate) fn settle_live_script(
+        &mut self,
+        live: &crate::live::Script,
+        mut script: Script,
+        run: ScriptRun,
+    ) -> Result<Value> {
+        let Some((args, checked_ms)) = live.adopted() else {
+            let (seen, failed) = (script.seen_comp.clone(), self.failed_script.take());
+            let result = self.settle_script(script, run);
+            (self.seen_comp, self.failed_script) = (seen, failed);
+            return result;
+        };
+        script.source = Source::Whole(args["script"].as_str().unwrap_or_default().to_owned());
+        script.label = label(&args);
+        script.checked_ms = checked_ms;
         self.settle_script(script, run)
     }
 
@@ -1666,6 +1763,32 @@ impl McpSession {
                 return Err(Error::invalid("Pass script, or types to read declarations."));
             }
         };
+        self.plan_run(Source::Whole(source), declarations, args, halt, allowed)
+    }
+
+    /// [`Self::plan_script`] for a script that is still being written: its
+    /// statements are type-checked as they come.
+    pub(crate) fn plan_live_script(
+        &mut self,
+        live: &crate::live::Script,
+        halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+        allowed: &dyn Fn(&str) -> bool,
+    ) -> Result<Plan> {
+        self.check_agent_grant()?;
+        if self.closed {
+            return Err(Error::invalid("This MCP connection is closed."));
+        }
+        self.plan_run(Source::Live(live.run.clone()), None, &json!({}), halt, allowed)
+    }
+
+    fn plan_run(
+        &mut self,
+        source: Source,
+        declarations: Option<Value>,
+        args: &Value,
+        halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+        allowed: &dyn Fn(&str) -> bool,
+    ) -> Result<Plan> {
         if self.implicit {
             self.retire_replaced_document()?;
         }
@@ -1680,7 +1803,7 @@ impl McpSession {
         let (project, document) = (session.project.clone(), session.document);
         let had_transaction = session.transaction.is_some();
         let before_tx_changed = session.transaction.as_ref().is_some_and(|t| t.changed);
-        let wall = Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_SECONDS));
+        let wall = wall(args);
         let deadline = Instant::now() + wall;
         // Build the Stop predicate BEFORE type-checking so Stop and
         // `timeoutSeconds` cancel the checker in flight (Sol #1).
@@ -1705,31 +1828,27 @@ impl McpSession {
                     .zip(grants.as_ref())
                     .is_some_and(|(token, grants)| grants(token).is_none())
         });
-        let wrapped = format!("async function __main() {{{source}\n}}");
+        let check = move |bundle: &CachedScriptBundle, source: &str, stop| {
+            let wrapped = format!("async function __main() {{{source}\n}}");
+            pm_runtime_v8::type_check_with(&bundle.declarations, &wrapped, wall, Some(stop))
+        };
         let started = Instant::now();
-        let found = pm_runtime_v8::type_check_with(
-            &bundle.declarations,
-            &wrapped,
-            wall,
-            Some(stop_check.clone()),
-        )
-        .map_err(Error::invalid)?;
-        let checked_ms = started.elapsed().as_millis() as u64;
-        let checked = (!found.is_empty())
-            .then(|| type_errors(&bundle.registry, &source, &found, checked_ms));
-        if let Some(mut errors) = checked.clone()
-            && !found.iter().all(only_loose)
-        {
-            add_types(&mut errors, declarations.as_ref());
-            self.failed_script = Some(source);
-            return Ok(Plan::Answer(errors));
+        let checked = Arc::new(Mutex::new(None));
+        if let Source::Whole(source) = &source {
+            let found = check(&bundle, source, stop_check.clone()).map_err(Error::invalid)?;
+            if !found.is_empty() {
+                let checked_ms = started.elapsed().as_millis() as u64;
+                let mut errors = type_errors(&bundle.registry, source, &found, checked_ms);
+                if !found.iter().all(only_loose) {
+                    add_types(&mut errors, declarations.as_ref());
+                    self.failed_script = Some(source.clone());
+                    return Ok(Plan::Answer(errors));
+                }
+                *checked.lock().unwrap() = Some(errors);
+            }
         }
-        let label = args["label"]
-            .as_str()
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .unwrap_or("Run script")
-            .to_owned();
+        let checked_ms = started.elapsed().as_millis() as u64;
+        let label = label(args);
         let keep_partial = args["keepPartial"] == true;
         let before_state = self.script_state.clone();
         self.script_ui = None;
@@ -1766,7 +1885,10 @@ impl McpSession {
             known_layers: active.known_layers.clone(),
             interface,
         });
-        let stop: Box<dyn Fn() -> bool + Send> = Box::new(move || stop_check());
+        let stop: Box<dyn Fn() -> bool + Send> = {
+            let stop_check = stop_check.clone();
+            Box::new(move || stop_check())
+        };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Error::invalid(
@@ -1774,6 +1896,22 @@ impl McpSession {
             ));
         }
         self.script_deadline = Some(deadline);
+        if let Source::Live(live) = &source {
+            let (bundle, stop, run) = (bundle.clone(), stop_check, Arc::downgrade(live));
+            let stop: pm_runtime_v8::StopCheck =
+                Arc::new(move || stop() || run.upgrade().is_none_or(|run| run.dropped()));
+            let loose = checked.clone();
+            live.set_check(Box::new(move |source| {
+                let mut found = check(&bundle, source, stop.clone())?;
+                *loose.lock().unwrap() =
+                    (!found.is_empty()).then(|| type_errors(&bundle.registry, source, &found, 0));
+                found.retain(|d| !only_loose(d));
+                Ok(found)
+            }));
+            // Its time starts when its call arrives.
+            self.script_deadline = Some(Instant::now() + LIVE);
+            self.script_live = Some(live.clone());
+        }
         self.script_halt = halt;
         Ok(Plan::Run(Box::new(Script {
             source,
@@ -1802,18 +1940,31 @@ impl McpSession {
         })))
     }
 
-    /// Attempts atomic rollback of a squashed script Undo step when no other
-    /// writer edited concurrently. Returns true if the project was restored.
+    /// Rolls back a script's changes: its one Undo step, or, `around` the
+    /// edits others made meanwhile, everything it wrote since it started
+    /// (once a drag of the person's ends). Returns true if they are gone.
     pub(crate) fn undo_script_step(
         &mut self,
         project: &str,
         document: Option<u64>,
+        around: Option<(&ActorHistoryMark, &str)>,
         before_tx_changed: bool,
         before_state: &std::collections::BTreeMap<String, Value>,
     ) -> Result<bool> {
-        let mut host = Automation::fenced(&self.host, document)?;
-        let ack = host.undo(project, Origin::Mcp, self.writer)?;
-        let revision = ack.revision;
+        let until = Instant::now() + DRAG_WAIT;
+        let (mut host, revision) = loop {
+            let mut host = Automation::fenced(&self.host, document)?;
+            let undone = match around {
+                None => host.undo(project, Origin::Mcp, self.writer),
+                Some((mark, label)) => host.undo_since(project, mark, label),
+            };
+            match undone {
+                Ok(ack) => break (host, ack.revision),
+                Err(e) if !e.message.contains(DRAGGING) || Instant::now() >= until => return Err(e),
+                Err(_) => drop(host),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         let mark = self.script_focus.take();
         // The selection rolls back with the script: none of its own layers
         // stays selected, or reads later as one the person deleted.
@@ -1880,7 +2031,10 @@ impl McpSession {
     /// Makes everything the script changed one Undo step (or rolls it back
     /// atomically on failure unless `keepPartial: true`), and reports.
     pub(crate) fn settle_script(&mut self, mut script: Script, mut run: ScriptRun) -> Result<Value> {
-        let source = std::mem::take(&mut script.source);
+        let source = match std::mem::replace(&mut script.source, Source::Whole(String::new())) {
+            Source::Whole(source) => source,
+            Source::Live(_) => String::new(),
+        };
         let overflow = run.overflow.take();
         // Every returned value is kept by id for later scripts (pm.result.get).
         let kept_value = overflow
@@ -1898,6 +2052,7 @@ impl McpSession {
         self.settle_hold();
         self.script_deadline = None;
         self.script_halt = None;
+        self.script_live = None;
         self.script_frames.lock().unwrap().clear();
         let before_ui = self.script_ui.take();
         self.control_plane.sub_transactions.clear();
@@ -1993,15 +2148,16 @@ impl McpSession {
                 }
                 if failed && !script.keep_partial {
                     drop(host);
-                    if grouping == Grouping::One
-                        && self
-                            .undo_script_step(
-                                id,
-                                script.document,
-                                script.before_tx_changed,
-                                &script.before_state,
-                            )
-                            .unwrap_or(false)
+                    let around = (grouping != Grouping::One).then_some((&mark, ROLL_BACK));
+                    if self
+                        .undo_script_step(
+                            id,
+                            script.document,
+                            around,
+                            script.before_tx_changed,
+                            &script.before_state,
+                        )
+                        .unwrap_or(false)
                     {
                         changed = false;
                         rolled_back = true;
@@ -2065,7 +2221,7 @@ impl McpSession {
             &script.label,
         );
         self.failed_script = (failed && !changed).then_some(source);
-        if failed && let Some(errors) = &script.checked {
+        if failed && let Some(errors) = script.checked.lock().unwrap().take() {
             result["typeErrors"] = errors["error"].clone();
             result["declarations"] = errors["declarations"].clone();
         }
@@ -2275,10 +2431,38 @@ pub(crate) struct FocusMark {
     interface: Option<Vec<String>>,
 }
 
+/// A script's text: whole, or still being written.
+enum Source {
+    Whole(String),
+    Live(Arc<pm_runtime_v8::Live>),
+}
+/// Past any limit of a script's own: it has none while it is written.
+const LIVE: Duration = Duration::from_secs(60 * 60);
+/// How long a rollback waits for the person to finish a drag, and what the
+/// kernel says until then.
+const DRAG_WAIT: Duration = Duration::from_secs(20);
+const DRAGGING: &str = "Finish the active edit";
+/// The Undo step a rollback around the person's own edits is.
+const ROLL_BACK: &str = "Roll back agent changes";
+
+/// The name a script's Undo step has.
+fn label(args: &Value) -> String {
+    args["label"]
+        .as_str()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or("Run script")
+        .to_owned()
+}
+/// How long a script may run.
+pub(crate) fn wall(args: &Value) -> Duration {
+    Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_SECONDS))
+}
+
 pub(crate) struct Script {
-    source: String,
+    source: Source,
     /// Its loose type errors (`only_loose`), said only if it fails.
-    checked: Option<Value>,
+    checked: Arc<Mutex<Option<Value>>>,
     declarations: Option<Value>,
     api: ScriptApi,
     checked_ms: u64,
@@ -2307,14 +2491,16 @@ impl Script {
         let mut data = |name: &str, args: Value| {
             call(name, args).map(|v| script_value_with_frames(v, &frames))
         };
-        pm_runtime_v8::run_script(
-            &self.source,
-            &self.api,
-            &self.limits,
-            &mut data,
-            Some(start),
-            self.stop.take(),
-        )
+        let (api, limits, stop) = (&self.api, &self.limits, self.stop.take());
+        match &self.source {
+            Source::Whole(source) => {
+                pm_runtime_v8::run_script(source, api, limits, &mut data, Some(start), stop)
+            }
+            Source::Live(live) => {
+                let live = live.clone();
+                pm_runtime_v8::run_live(live, api, limits, &mut data, Some(start), stop)
+            }
+        }
     }
 }
 
@@ -3048,6 +3234,7 @@ mod tests {
         let out = session
             .run_script(
                 &json!({"script":"await pm.layers.add('solid');\nawait pm.project.state();\nawait pm.layers.add('solid');","label":"Two"}),
+                None,
                 |session, name, args| {
                     let result = session.script_call(name, args);
                     calls += 1;

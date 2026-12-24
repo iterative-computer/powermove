@@ -297,6 +297,12 @@ pub enum HistoryCall {
         keep_mine: bool,
         label: String,
     },
+    /// Takes back what the mark's writer changed since it, around the edits
+    /// others made meanwhile; what they changed over it stays theirs.
+    UndoSince {
+        mark: ActorHistoryMark,
+        label: String,
+    },
     /// What a turn's writers changed, read from history: `{before, paths}`,
     /// the document as it was before the oldest step of theirs still applied
     /// (`null` when none is), and the paths their steps wrote, oldest first.
@@ -1902,6 +1908,13 @@ impl Project {
                 keep_mine,
                 label,
             } => self.undo_writers(caller, &writers, keep_mine, &label, None),
+            HistoryCall::UndoSince { mark, label } => {
+                if mark.document == self.store.doc_id() && mark.writer == writer {
+                    self.undo_writers(caller, &[writer], true, &label, Some(&mark.mark))
+                } else {
+                    Reply::Throw(KernelError::Guard("That history position is gone".into()))
+                }
+            }
             HistoryCall::TurnBefore { writers } => self.turn_before(&writers),
             HistoryCall::SquashSegments {
                 mark,
@@ -2078,14 +2091,19 @@ impl Project {
         targets: &[Writer],
         keep_mine: bool,
         label: &str,
-        only_entry: Option<u64>,
+        since: Option<&crate::HistoryMark>,
     ) -> Reply {
         if self.entry.is_some() {
             return Reply::Throw(KernelError::Guard(
                 "Finish the active edit before Undo Agent Turn".into(),
             ));
         }
-        let records = self.store.history().records()[..self.store.history().applied()].to_vec();
+        let history = self.store.history();
+        let Some(from) = since.map_or(Some(0), |mark| history.position(mark)) else {
+            return Reply::Throw(KernelError::Guard("That history position is gone".into()));
+        };
+        let records = history.records()[..history.applied()].to_vec();
+        let records = records.get(from..).unwrap_or_default();
         let revision = self.revision() + 1;
         let mut historical = self.store.current().root().cloned();
         let mut current = historical.clone();
@@ -2106,7 +2124,6 @@ impl Project {
                     .record_writers
                     .get(&record.id)
                     .is_some_and(|writer| targets.contains(writer))
-                    || only_entry.is_some_and(|id| id != record.id)
                 {
                     continue;
                 }
@@ -2181,11 +2198,9 @@ impl Project {
             true,
         ) {
             Ok((changed, _)) => {
-                if let Some(id) = only_entry {
-                    self.record_writers.remove(&id);
-                } else {
-                    self.record_writers.retain(|_, owner| !targets.contains(owner));
-                }
+                let undone: HashSet<u64> = records.iter().map(|r| r.id).collect();
+                self.record_writers
+                    .retain(|id, owner| !(targets.contains(owner) && undone.contains(id)));
                 Reply::Applied {
                     revision: self.revision(),
                     changed,
