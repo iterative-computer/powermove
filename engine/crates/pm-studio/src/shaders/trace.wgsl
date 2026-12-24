@@ -7496,19 +7496,23 @@ fn floor_detail(count: f32, coarser_count: f32) -> f32 {
   let delta = count - expected;
   return smoothstep(4., 16., delta * delta / max(expected, 1.));
 }
+// The stored light is cleaned after it is solved. Grain in it goes away then,
+// but a border blurred by the wider kernels stays blurred.
 fn floor_caustic(p: vec3f) -> vec3f {
   if (P.caustic.y <= 0.) { return vec3f(0.); }
+  let enough = select(400., 40., floor_solve);
+  let some = select(vec2f(32., 160.), vec2f(4., 24.), floor_solve);
   let fine = floor_gather(p, 0);
-  if (fine.w >= 400.) { return fine.xyz; }
+  if (fine.w >= enough) { return fine.xyz; }
   let medium = floor_gather(p, 1);
   var base = medium.xyz;
-  if (medium.w < 160.) {
+  if (medium.w < some.y) {
     let wide = floor_gather(p, 2);
     let detail = floor_detail(medium.w, wide.w);
-    base = mix(wide.xyz, medium.xyz, max(detail, smoothstep(32., 160., medium.w)));
+    base = mix(wide.xyz, medium.xyz, max(detail, smoothstep(some.x, some.y, medium.w)));
   }
   let detail = floor_detail(fine.w, medium.w);
-  return mix(base, fine.xyz, max(detail, smoothstep(0., 400., fine.w)));
+  return mix(base, fine.xyz, max(detail, smoothstep(0., enough, fine.w)));
 }
 
 // One photon per invocation. Only paths that pass through glass or bounce off
