@@ -81,7 +81,7 @@ function linksOfJson(body: Uint8Array): Links | null {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** Every `"sha256": "<hash>"`, and the hashes of a sequence's `frames`. */
+/** Every `"sha256": "<hash>"`: a file's, a comment's, each frame's of a sequence. */
 function collect(value: unknown, into: Set<string>): void {
   const waiting = [value];
   while (waiting.length) {
@@ -90,7 +90,6 @@ function collect(value: unknown, into: Set<string>): void {
     if (!isRecord(next)) continue;
     for (const [key, item] of Object.entries(next)) {
       if (key === 'sha256' && typeof item === 'string' && isSha256Hex(item)) into.add(item);
-      else if (key === 'frames' && Array.isArray(item)) for (const frame of item) { if (typeof frame === 'string' && isSha256Hex(frame)) into.add(frame); else waiting.push(frame); }
       else waiting.push(item);
     }
   }

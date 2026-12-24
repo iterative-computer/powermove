@@ -186,8 +186,9 @@ export const Sync = {
       what was shown. It covers later versions of the same extensions. */
   Expose: { Req: Req(Project, z.object({ guests: z.array(z.string()), extensions: z.array(z.object({ id: ExtensionCloudId, tree: Sha1 })).min(1).max(SYNC_LIMITS.lines) })), Res: RefState },
   /** POST /accept. A member's signed yes to a guest's change, for exactly this version: it leaves the sandbox and may go
-      on the library's line. Refused (`changed`) if the project holds another one by now. */
-  Accept: { Req: Req(Project, z.object({ id: ExtensionCloudId, tree: Sha1 })), Res: RefState },
+      on the library's line. `guests` are the project's, as shown. Refused (`changed`) if they are others by now, or the
+      project holds another version. */
+  Accept: { Req: Req(Project, z.object({ id: ExtensionCloudId, tree: Sha1, guests: z.array(z.string()) })), Res: RefState },
   /** POST /restart. An owner's signed "start the history again": the project and each line named get a new first commit
       with no parent. Everything before can't be read from then on, and is deleted after 30 days. */
   Restart: { Req: Req(Project, z.object({ from: Sha1, to: Sha1, extensions: z.array(LineMove.extend({ from: Sha1 })).max(SYNC_LIMITS.lines).default([]) })), Res: RefState },
@@ -204,7 +205,8 @@ export const Storage = {
   Remove: { Req: Req(Workspace, z.object({ media: z.array(Sha256).min(1).max(SYNC_LIMITS.missing) })), Res: z.object({ removed: z.array(Sha256), bytes: Size, freedAt: IsoDate }) },
   /** POST /storage/restore. Puts back what is still held. */
   Restore: { Req: Req(Workspace, z.object({ media: z.array(Sha256).min(1).max(SYNC_LIMITS.missing) })), Res: z.object({ restored: z.array(Sha256) }) },
-  /** PUT and DELETE /blocked/:id/:tree. An owner blocks an extension version for the whole workspace, or lifts it. 204. */
+  /** PUT and DELETE /blocked/:id/:tree. An owner blocks an extension version for the whole workspace, under whatever id
+      it comes, or with a signature lifts that. 204. */
   Block: { Req: Req(Workspace.extend({ id: ExtensionCloudId, tree: Sha1 })), Res: z.void() },
 } as const;
 
@@ -219,7 +221,8 @@ export const SyncError = z.discriminatedUnion('code', [
   z.object({ code: z.literal('not_forward'), reason: z.enum(['parents', 'restarted']), commits: z.array(Sha1) }),
   /** 422. Named by the push and not there for this caller: send them. At most 1,000 of each; there may be more. */
   z.object({ code: z.literal('objects_missing'), objects: z.array(Sha1), media: z.array(Sha256) }),
-  /** 409. Guests would read new source. A member says yes (`Expose`), or pushes with `withhold`. */
+  /** 409. Guests would read new source, listed as this push would leave it. Push again with `withhold`; if the member
+      said yes, `Expose` each project after. */
   z.object({ code: z.literal('needs_yes'), exposures: z.array(Exposure) }),
   /** 403. A guest's push that moves a line, or changes an extension without holding it. */
   z.object({ code: z.literal('guest_extension'), extensions: z.array(ExtensionCloudId) }),
