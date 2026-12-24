@@ -304,6 +304,29 @@ fn identical_trees_still_record_a_change_set_when_asked() {
     assert_eq!(history.log("local~alpha", 5).unwrap().len(), 2);
 }
 
+/// Killed while it moved a reference, the app leaves git's lock file.
+#[test]
+fn a_lock_a_kill_left_behind_stops_no_later_version() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = extension(&profile.path().join("extensions"), "alpha", "a\n");
+    let history = History::new(profile.path());
+    let tree = history
+        .store("local~alpha", &dir, &read_folder(&dir).unwrap())
+        .unwrap();
+    let refs = history.dir("local~alpha").join("refs");
+    let left = [refs.join("heads/main.lock"), refs.join("tags/1.0.0.lock")];
+    for lock in &left {
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        fs::write(lock, "").unwrap();
+    }
+    let id = history
+        .commit("local~alpha", &dir, tree, &Author::app(), "Started", false)
+        .unwrap()
+        .unwrap();
+    history.set_tag("local~alpha", "1.0.0", id).unwrap();
+    assert!(left.iter().all(|lock| !lock.exists()));
+}
+
 #[test]
 fn recording_never_creates_changes_or_deletes_a_file_in_an_extension_folder() {
     let profile = tempfile::tempdir().unwrap();

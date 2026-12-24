@@ -82,6 +82,7 @@ pub mod model;
 pub use media_versions::{MediaAdmission, MediaBinding};
 pub mod navigation;
 pub mod pro_editing;
+pub mod project_files;
 pub mod project_io;
 pub mod project_merge;
 pub mod queries;
