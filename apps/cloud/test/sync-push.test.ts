@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { sql } from 'drizzle-orm';
 import { encodeCommit, encodeTree, sha256Hex } from '@powermove/registry/git';
+import { user } from '../src/db/auth-schema';
 import { projectGuests, projects, workspaceMembers } from '../src/db/schema';
 import { runGc } from '../src/gc';
 import { versionOf } from '../src/sync/fetch';
@@ -41,6 +42,10 @@ test('a project goes up, comes down whole, and goes on from there', () => withDa
   expect((await s.member.ask('GET', `/v2/projects/${s.film}/history`)).body).toMatchObject({ commits: [{ commit: two.commit, by: { as: 'guest' } }, { commit: one.commit, by: { as: 'owner' } }], next: null });
   // The answer got lost: asked again it is the same, and nothing happens twice.
   expect(code(await s.guest.ask('POST', `/v2/projects/${s.film}/push`, { from: one.commit, to: two.commit }))).toEqual([200, undefined]);
+  // Someone who never gave a name is still called something.
+  await data.db.update(user).set({ name: '' });
+  expect((await refs(s.owner, s.film)).project.by.user).toEqual({ id: s.guest.id, name: 'guest' });
+  expect((await s.owner.ask('GET', `/v2/projects/${s.film}/exposure`)).body.guests).toEqual([{ id: s.guest.id, name: 'guest', invited: false }]);
   // Nobody else reads any of it.
   expect((await s.guest.ask('GET', `/v2/projects/${s.other}/refs`)).status).toBe(404);
   expect(code(await s.member.ask('POST', `/v2/projects/${s.other}/objects/list`, { want: ['a'.repeat(40)] }))).toEqual([422, 'objects_missing']);

@@ -7,6 +7,7 @@ import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
 import { locksOf, manifestsOf, readable } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
+import { calledSql } from '../people';
 import { blocksOf } from './blocks';
 import { takesOnlyProxies } from './proxies';
 
@@ -14,7 +15,7 @@ export type RefState = z.infer<typeof Sync.Refs.Res>;
 type Role = Stamp['as'];
 export const iso = (time: SQL) => sql`to_char(${time} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 /** The columns `stampOf` reads: who, from the server's own record. */
-export const stampColumns = (by: SQL, role: SQL, at: SQL) => sql`${by} as user_id, (select u.name from "user" u where u.id = ${by}) as user_name, ${role} as role, ${iso(at)} as at`;
+export const stampColumns = (by: SQL, role: SQL, at: SQL) => sql`${by} as user_id, ${calledSql(by)} as user_name, ${role} as role, ${iso(at)} as at`;
 export interface StampRow { user_id: string | null; user_name: string | null; role: Role; at: string }
 export const stampOf = (row: StampRow, known = true): Stamp => known && row.user_id !== null
   ? { user: { id: row.user_id, name: row.user_name ?? '' }, as: row.role, at: row.at }

@@ -10,7 +10,7 @@ import { list, rows, rowsOf } from '../db/list';
 import type { LockedExtension, LockedRelease } from '../db/schema';
 import { keepMedia, takeMedia } from '../media/store';
 import { closureOf, mediaIn } from '../objects/closure';
-import { named, record, tell, within, type NoticeKind } from '../people';
+import { calledSql, named, record, tell, within, type NoticeKind } from '../people';
 import { syncError, V2Error } from '../v2-error';
 import { assetsIn } from './proxies';
 import { blockedTrees } from './blocks';
@@ -59,7 +59,7 @@ async function toRequests(db: Db, access: ProjectAccess, found: Row[]): Promise<
   // Whose changes a version carries now, and carried when it was asked for: accepted since, it still runs as it was sent.
   const now = versions.length ? await marks(db, access.projectId, versions) : new Map<string, LockedExtension['guests']>();
   const guests = list(new Set([...versions.flatMap((one) => one.guests), ...[...now.values()].flat()].flatMap(({ id }) => id ?? [])));
-  const names = new Map(versions.length ? rowsOf<{ id: string; name: string; known: boolean }>(await db.execute(sql`select u.id, u.name, ${knownTo(access, sql`u.id`)} as known from "user" u where u.id in ${guests}`)).map((row) => [row.id, row]) : []);
+  const names = new Map(versions.length ? rowsOf<{ id: string; name: string; known: boolean }>(await db.execute(sql`select u.id, ${calledSql(sql`u.id`)} as name, ${knownTo(access, sql`u.id`)} as known from "user" u where u.id in ${guests}`)).map((row) => [row.id, row]) : []);
   const stamp = (guest: LockedExtension['guests'][number]): Stamp => stampOf({ user_id: guest.id, user_name: names.get(guest.id ?? '')?.name ?? null, role: 'guest', at: guest.at }, names.get(guest.id ?? '')?.known ?? false);
   const person = (id: string | null, name: string | null, known: boolean) => id !== null && known ? { id, name: name ?? '' } : null;
   return found.map((row) => ({
