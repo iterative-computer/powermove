@@ -507,7 +507,7 @@ impl Controller {
         }
     }
     /// Asks the agent once this update is over.
-    fn ask_later(&mut self, prompt: &str, cx: &mut Context<Self>) {
+    pub(super) fn ask_later(&mut self, prompt: &str, cx: &mut Context<Self>) {
         self.host.borrow().send_command("agent.ask", vec![prompt.into()]);
         cx.notify();
     }

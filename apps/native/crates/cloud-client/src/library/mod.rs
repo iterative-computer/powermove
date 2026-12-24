@@ -23,7 +23,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Uuid,
         library::{Library, LibraryReaders, StoreItem, shown},
-        sync::Exposure,
+        sync::{Exposure, ExtensionTree},
     },
 };
 use known::Known;
@@ -89,8 +89,8 @@ pub enum Kept {
     Secrets(Vec<Secret>),
     /// It holds a guest's change nobody accepted.
     GuestChange,
-    /// An owner blocked this very version.
-    Blocked,
+    /// An owner blocked this version, or one it was made from.
+    Blocked(ExtensionTree),
     /// The Store's extension of this name is here, and the Library's isn't.
     StoreHasName,
     /// In words for the person.
@@ -305,6 +305,18 @@ impl Syncing<'_> {
             let yes = self.signed(&action, "keep your extension and your team’s apart")?;
             self.cloud.keep_separate(own, yes)?;
         }
+        self.heed(&self.transfer.ask(|_| self.cloud.library())?)
+    }
+    /// Lets `version` of the person's own, which they blocked or made from
+    /// one they did, run and be sent again. They sign for it.
+    pub fn allow(&self, version: &ExtensionTree) -> Result<()> {
+        let library = self.transfer.ask(|_| self.cloud.library())?;
+        let action = Action::UnblockExtension {
+            workspace: library.workspace_id.clone(),
+            version: version.clone(),
+        };
+        let yes = self.signed(&action, "let this version of your extension run again")?;
+        self.cloud.unblock(&library.workspace_id, version, yes)?;
         self.heed(&self.transfer.ask(|_| self.cloud.library())?)
     }
     /// This Mac's id in the Library, if it is one of its Macs.

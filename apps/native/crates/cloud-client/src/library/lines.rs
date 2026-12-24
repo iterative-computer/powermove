@@ -12,7 +12,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Sha1, Uuid,
         library::{Library, LibraryLine, LibraryPush, Mover, RemovedLine, StoreItem, StoreMove},
-        sync::{LineMove, SyncRefusal},
+        sync::{ExtensionTree, LineMove, SyncRefusal},
     },
 };
 use pm_ext_history::{
@@ -390,7 +390,7 @@ impl Syncing<'_> {
         for here in mine {
             let library = out.library.clone().ok_or(Error::Unexpected)?;
             let line = library.extensions.iter().find(|line| line.id == here.id);
-            let sending = match self.outgoing(here, line, &library, workspace, out) {
+            let (sending, tree) = match self.outgoing(here, line, &library, workspace, out) {
                 Ok(Some(sending)) => sending,
                 Ok(None) => continue,
                 Err(Error::Here(why)) if why == LINE_SAVED => {
@@ -437,6 +437,7 @@ impl Syncing<'_> {
                 {
                     let why = match refusal.sync.as_deref() {
                         Some(SyncRefusal::GuestChange { .. }) => Kept::GuestChange,
+                        Some(SyncRefusal::BadExtension { .. }) => Kept::Blocked(ExtensionTree::new(&here.id, tree)),
                         _ => Kept::Because(Error::Refused(refusal).to_string()),
                     };
                     out.kept.insert(here.name.clone(), why);
@@ -454,7 +455,7 @@ impl Syncing<'_> {
         Ok(())
     }
     /// The move that gives the line this folder's files, if it needs one and
-    /// they may leave.
+    /// they may leave, and its files' tree.
     fn outgoing(
         &self,
         here: &Mine,
@@ -462,7 +463,7 @@ impl Syncing<'_> {
         library: &Library,
         workspace: &str,
         out: &mut Synced,
-    ) -> Result<Option<LineMove>> {
+    ) -> Result<Option<(LineMove, Sha1)>> {
         let history = self.history();
         let files = read_folder(&here.folder)?;
         let tree = tree_of(&files)?;
@@ -474,7 +475,7 @@ impl Syncing<'_> {
             return Ok(None);
         }
         if library.blocked.iter().any(|x| x.id == here.id && x.tree.0 == tree) {
-            out.kept.insert(here.name.clone(), Kept::Blocked);
+            out.kept.insert(here.name.clone(), Kept::Blocked(ExtensionTree::new(&here.id, Sha1(tree))));
             return Ok(None);
         }
         let secrets = in_extension(&here.name, &files, true);
@@ -498,12 +499,13 @@ impl Syncing<'_> {
                 *made.last().ok_or(Error::Unexpected)?
             }
         };
-        Ok(Some(LineMove {
+        let sending = LineMove {
             id: here.id.clone(),
             extension_id: here.name.clone(),
             from,
             to: Sha1(to),
-        }))
+        };
+        Ok(Some((sending, Sha1(tree))))
     }
     /// Uploads what a move needs.
     fn start(&self, here: &Mine, line: Option<&LibraryLine>, sending: &LineMove) -> Result<()> {

@@ -157,6 +157,10 @@ impl Controller {
     /// says of its extensions.
     pub(crate) fn workspaces_fact(&self, cx: &App) -> Value {
         let mut fact = super::settings::fact(cx);
+        if let Some(all) = fact["rows"].as_array_mut() {
+            // Over the Macs it is about.
+            all.splice(0..0, super::library::rows(cx));
+        }
         if self.sync.used.is_empty() {
             return fact;
         }

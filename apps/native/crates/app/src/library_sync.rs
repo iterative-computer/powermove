@@ -11,7 +11,7 @@ use pm_cloud_client::{
     library::{Answers, Asked, Standing, Synced, ThisMac, Turned},
     person::Key,
     transfer::Transfer,
-    wire::{ExtensionCloudId, ExtensionId, Uuid},
+    wire::{ExtensionCloudId, ExtensionId, Uuid, sync::ExtensionTree},
 };
 use pm_compat_runner::{
     library_mac::{self, OwnLibrary, Running, STILL},
@@ -22,7 +22,7 @@ use pm_ext_history::registry::LIBRARY;
 use pm_kernel::KernelHandle;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{
         Arc, Mutex, PoisonError,
@@ -50,6 +50,9 @@ pub enum Ask {
     Sync(Answers),
     /// Ends "Keep Together" for the person's own extension. They sign.
     KeepSeparate(ExtensionCloudId),
+    /// Lets a version of the person's own that they blocked run again. They
+    /// sign.
+    Allow(ExtensionTree),
     /// Undoes a removal another Mac made, for all of them.
     PutBack(ExtensionId),
 }
@@ -61,6 +64,7 @@ pub enum Done {
     Question(Asked),
     Off,
     Separate,
+    Allowed,
     Back,
 }
 type Then = Box<dyn FnOnce(Result<Done, Error>, &mut App)>;
@@ -80,8 +84,6 @@ pub struct Status {
     pub failed: Option<Error>,
     /// This Mac keeps the Library in step, by what it last heard.
     joined: bool,
-    /// What the window told of, once each.
-    pub told: BTreeSet<String>,
     /// What runs now, to stop it.
     running: Option<Transfer>,
     /// What the person asked for meanwhile.
@@ -188,6 +190,13 @@ fn sync(cx: &mut App) {
         start(Ask::Sync(Answers::default()), None, cx);
     }
 }
+/// Development review link `powermove://review/collab/library/<state>`.
+#[cfg(debug_assertions)]
+pub fn review(state: &str, cx: &mut App) {
+    fake::show(state);
+    cx.global_mut::<Syncs>().status = Status::default();
+    sync(cx);
+}
 pub fn status(cx: &App) -> Option<&Status> {
     cx.try_global::<Syncs>().map(|syncs| &syncs.status)
 }
@@ -243,6 +252,10 @@ fn start(ask: Ask, then: Option<Then>, cx: &mut App) {
                 Ask::KeepSeparate(own) => {
                     library.keep_separate(own)?;
                     Done::Separate
+                }
+                Ask::Allow(version) => {
+                    library.allow(version)?;
+                    Done::Allowed
                 }
                 Ask::PutBack(id) => {
                     library_mac::put_back(library.profile, id.as_str()).map_err(Error::Here)?;
@@ -329,7 +342,7 @@ fn ended(ask: Ask, then: Option<Then>, done: Result<Done, Error>, seen: Option<S
     }
     if let Some((ask, then)) = status.next.pop_front() {
         start(ask, Some(then), cx);
-    } else if matches!(ask, Ask::PutBack(_) | Ask::KeepSeparate(_)) {
+    } else if matches!(ask, Ask::PutBack(_) | Ask::KeepSeparate(_) | Ask::Allow(_)) {
         sync(cx);
     }
 }

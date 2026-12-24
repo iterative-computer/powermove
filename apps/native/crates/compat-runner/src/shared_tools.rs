@@ -147,7 +147,7 @@ pub fn library(library: &Syncing<'_>, args: &Value) -> pm_mcp::Result<Value> {
             json!({ "secrets": files })
         }
         Kept::GuestChange => json!("holds a guest’s change that the person adds or undoes"),
-        Kept::Blocked => json!("this version was blocked"),
+        Kept::Blocked(_) => json!("this version was blocked"),
         Kept::StoreHasName => json!("the Store’s extension of that name is on this Mac"),
         Kept::Because(why) => json!(why),
     };

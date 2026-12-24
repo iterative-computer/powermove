@@ -526,15 +526,18 @@ fn a_blocked_version_stops_on_every_mac() {
         mac.sync();
         assert!(blocked(mac) && mac.5.loaded.load(Ordering::Relaxed) > loads);
     }
-    // A repaired one runs again.
+    // One made from it waits for them too, and runs once they allow it.
     desk.change("glow", "// good");
+    let synced = desk.sync();
+    let Kept::Blocked(repaired) = &synced.kept[&line.extension_id] else { panic!("{:?}", synced.kept) };
+    desk.own().with(By::Person, |library| library.allow(repaired)).unwrap();
     desk.synced();
     laptop.synced();
     assert!(!blocked(&desk) && !blocked(&laptop));
     // The blocked one doesn't come back.
     laptop.change("glow", "// bad");
     let synced = laptop.sync();
-    assert_eq!(synced.kept[&line.extension_id], Kept::Blocked);
+    assert_eq!(synced.kept[&line.extension_id], Kept::Blocked(version));
 }
 
 #[test]

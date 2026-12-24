@@ -223,20 +223,20 @@ fn guest(project: &Uuid, user: &str, cx: &App) -> Option<(String, String)> {
 
 // ── What the rows say ───────────────────────────────────────────────────────
 
-fn row(id: &str, group: &str, label: &str, control: &str) -> Value {
+pub(super) fn row(id: &str, group: &str, label: &str, control: &str) -> Value {
     json!({"id": format!("workspaces.{id}"), "section": "workspaces", "group": group,
         "label": label, "control": control})
 }
 /// `row` with a button. Its target keeps a press on an older page from
 /// landing on something else.
-fn button(mut row: Value, action: &str, label: &str, target: impl Into<Value>) -> Value {
+pub(super) fn button(mut row: Value, action: &str, label: &str, target: impl Into<Value>) -> Value {
     row["control"] = json!("action");
     row["action"] = json!(format!("workspaces.{action}"));
     row["actionLabel"] = json!(label);
     row["target"] = target.into();
     row
 }
-fn said(mut row: Value, detail: impl Into<String>) -> Value {
+pub(super) fn said(mut row: Value, detail: impl Into<String>) -> Value {
     row["detail"] = json!(detail.into());
     row["reading"] = json!(true);
     row
@@ -679,6 +679,9 @@ fn confirm(
 }
 /// A row's button (`action`) or its new value (`value`).
 pub fn act(input: &Value, at: At, cx: &mut App) {
+    if super::library::act(input, &at, cx) {
+        return;
+    }
     let id = input["id"].as_str().unwrap_or_default().to_owned();
     let Some(workspace) = chosen(cx) else {
         // Nothing was read yet: the one button there is asks again.

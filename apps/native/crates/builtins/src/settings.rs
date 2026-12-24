@@ -124,7 +124,7 @@ impl Backend {
         let rows = self.native.facts["workspaces"]["rows"].as_array().cloned().unwrap_or_default();
         let mut rows: Vec<Value> = rows.into_iter().filter(|r| r["section"] == section).collect();
         for row in &mut rows {
-            if !matches!(row["control"].as_str(), Some("text" | "choice")) {
+            if !matches!(row["control"].as_str(), Some("text" | "choice" | "switch")) {
                 continue;
             }
             let id = row["id"].as_str().unwrap_or_default().to_owned();

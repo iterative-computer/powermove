@@ -35,6 +35,7 @@ mod held;
 mod history;
 pub mod history_sheet;
 pub mod invite_sheet;
+pub mod library;
 pub mod notices;
 pub mod person;
 pub mod report_sheet;
@@ -80,6 +81,8 @@ pub struct Collab {
     error: Option<Error>,
     profile: PathBuf,
     page: settings::Page,
+    /// The Library's part of Settings.
+    library: library::Page,
 }
 impl Global for Collab {}
 
@@ -96,6 +99,7 @@ pub fn init(profile: &std::path::Path, cx: &mut App) {
         error: None,
         profile: profile.to_owned(),
         page: Default::default(),
+        library: Default::default(),
     });
     crate::cloud::on_change(cx, account_changed);
     let who = crate::cloud::identity(cx);
@@ -119,6 +123,7 @@ fn account_changed(who: Option<String>, cx: &mut App) {
     collab.lists = None;
     collab.read_at = None;
     collab.error = None;
+    cx.global_mut::<Collab>().library = Default::default();
     settings::forget(cx);
     refresh(cx);
     changed(cx);
@@ -379,6 +384,9 @@ pub fn review(sheet: &str, cx: &mut App) {
         return;
     };
     let at = editor.read(cx).at();
+    if let Some(state) = sheet.strip_prefix("library/") {
+        return crate::library_sync::review(state, cx);
+    }
     if let Some(state) = sheet.strip_prefix("project/") {
         fake_project::show(state);
         return editor.update(cx, |v, cx| {
