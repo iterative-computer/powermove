@@ -142,7 +142,7 @@ fn a_teams_extension_and_yours_of_the_same_id_share_nothing() {
     until("yours is off", || !app.kernel().state().extensions["glow"].enabled);
     studio.set_enabled("glow", true);
     until("the team's is on again", || draws(&studio).as_deref() == Some("studio"));
-    assert_eq!(app.setting(&own)["before"], "studio");
+    until("it reads what it saved", || app.setting(&own)["before"] == "studio");
     until("yours stays off", || draws(&mine).is_none());
 }
 
@@ -237,6 +237,26 @@ fn a_held_copy_runs_in_the_sandbox_until_its_files_are_accepted() {
     app.change(|r| r.put_copy("held", &cloud_id, "glow", Some("c1")));
     until("sandboxed again", || record(&held, "glow")["confined"] == true);
     drop(plain);
+}
+
+/// What is this person's or this Mac's isn't in the project it is shown.
+#[test]
+fn a_sandboxed_copy_sees_what_the_project_shares() {
+    use crate::{StoreAuthority, store_kernel::ProjectStore};
+    let app = App::new();
+    let mut document = crate::initial()["document"].clone();
+    document["notes"] = json!("for my eyes");
+    document["name"] = json!("Synthetic film");
+    let document = pm_model::json::parse(&document.to_string()).unwrap();
+    app.kernel().open("held", OpenSource::Untitled(document)).wait().unwrap().unwrap();
+    let sees = |sandboxed| {
+        let store = ProjectStore::new(app.kernel(), sandboxed);
+        let (_, project) = store.project("held").unwrap();
+        pm_model::json::to_canonical_string(&project)
+    };
+    assert!(sees(false).contains("for my eyes"));
+    let shared = sees(true);
+    assert!(shared.contains("Synthetic film") && !shared.contains("for my eyes"), "{shared}");
 }
 
 #[test]

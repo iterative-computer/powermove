@@ -4,6 +4,7 @@ use pm_kernel::{
     Kernel, KernelHandle,
     state::{ExtensionEntry, StateOp, StateSnapshot, StateTransaction},
 };
+use pm_model::shared_tree;
 use pm_store_host::{
     Error, Result,
     identity::ExtensionId,
@@ -83,6 +84,8 @@ pub(crate) struct ProjectStore {
     kernel: KernelHandle,
     state: Mutex<StateSnapshot>,
     sandboxed: bool,
+    /// What a sandboxed copy last saw of the project, and its generation.
+    shared: Mutex<Option<(u64, pm_model::Value)>>,
 }
 impl ProjectStore {
     pub fn new(kernel: KernelHandle, sandboxed: bool) -> Self {
@@ -90,6 +93,7 @@ impl ProjectStore {
             kernel,
             state: Mutex::new(StateSnapshot::default()),
             sandboxed,
+            shared: Mutex::new(None),
         }
     }
 }
@@ -103,10 +107,21 @@ impl StoreAuthority for ProjectStore {
         *state = next;
         Ok(())
     }
-    /// A sandboxed copy may see the shared fields only; until those can be
-    /// told from the rest it sees no project.
+    /// A sandboxed copy sees what the project's people share, as they get it,
+    /// and nothing of what is this Mac's or this person's.
     fn project(&self, project: &str) -> Option<(u64, pm_model::Value)> {
-        (!self.sandboxed).then(|| StoreAuthority::project(&self.kernel, project))?
+        if !self.sandboxed {
+            return StoreAuthority::project(&self.kernel, project);
+        }
+        let published = self.kernel.published(project)?;
+        let generation = published.revision() + 1;
+        let mut shared = self.shared.lock().unwrap();
+        if shared.as_ref().is_none_or(|(at, _)| *at != generation) {
+            let files = shared_tree::split(&published.snapshot.document.to_value()?).ok()?.files;
+            let joined = shared_tree::join(&files, &pm_model::Value::Null).ok()?;
+            *shared = Some((generation, pm_model::canonical::realize_project(joined)));
+        }
+        shared.clone()
     }
     fn sandboxed(&self) -> bool {
         self.sandboxed
