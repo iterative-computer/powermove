@@ -2769,7 +2769,7 @@ fn a_group_made_away_from_its_layers_turns_around_their_middle() {
         run(
             &mut s,
             GroupCommand::Group {
-                layer_ids: vec!["clip".into()],
+                layer_ids: vec!["box".into()],
                 group_id: "g".into(),
                 name: None,
                 time,

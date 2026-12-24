@@ -673,6 +673,15 @@
       const r = call("edit_video", args);
       return r.clip ?? r;
     };
+    // A cut put back is cut again: ranges too short to take there are held,
+    // like any the gate holds, so the caller puts the first cut back.
+    const cutAgain = (args) => {
+      try { return video({ operation: "cut", ...args }); } catch (error) {
+        const why = String(error?.message ?? error);
+        if (!/nothing was cut/i.test(why)) throw error;
+        return { cut: [], cutIds: [], held: [{ range: args.ranges[0], note: why.slice(why.search(/nothing was cut/i)) }] };
+      }
+    };
     const waitFor = (tool, args) => {
       for (;;) {
         const r = call(tool, args);
@@ -3572,7 +3581,7 @@
           const host = strips().find((y) => y.assetId === strip.assetId && y.type === strip.type && typeof y.sourceIn === "number" && y.sourceIn <= k.a + 1e-6 && (y.sourceOut ?? y.sourceIn + y.duration * (y.speed ?? 1)) >= k.b - 1e-6);
           if (!host) { row.verdict = "held when cut again: no clip plays it now"; continue; }
           const sp = host.speed ?? 1, comp = (t) => host.from + (t - host.sourceIn) / sp;
-          const rr = video({ operation: "cut", layerId: host.id, ranges: [[comp(k.a), comp(k.b)]], words: it.words.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [it.noteFor(k, comp, sp)] });
+          const rr = cutAgain({ layerId: host.id, ranges: [[comp(k.a), comp(k.b)]], words: it.words.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [it.noteFor(k, comp, sp)] });
           if (!(rr.cut ?? []).length) { row.verdict = `held when cut again: ${String((rr.held ?? [])[0]?.note ?? "").replace(/\.+$/, "")}`; continue; }
           cutId = (rr.cutIds ?? [])[0] ?? null;
           c = cutsAt().find((x) => x.id === cutId);
@@ -3820,11 +3829,13 @@
       // The out edge not asked about stays on the media it cut at (w261:
       // the join's composition time sat a frame off it, and the edge moved).
       const keepOut = host.sourceIn <= wasA + 1e-6 ? comp(wasA) : Math.max(host.from, at);
-      const r = video({ operation: "cut", layerId: host.id, ranges: [[moved[0] ? comp(sa) : keepOut, comp(sb)]], words: holding.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [note] });
+      // Held or refused: the cut goes back where it was, exactly, with its id.
+      const asItWas = () => video({ operation: "cut", layerId: host.id, ranges: [[comp(wasA), comp(wasB)]], notes: [{ ...note, exact: true, pin: [true, true] }] });
+      let r;
+      try { r = cutAgain({ layerId: host.id, ranges: [[moved[0] ? comp(sa) : keepOut, comp(sb)]], words: holding.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [note] }); } catch (error) { asItWas(); throw error; }
       const toSrc = (t) => Number((host.sourceIn + (t - host.from) * speed).toFixed(3));
       if (!(r.cut ?? []).length) {
-        // Held: the cut goes back where it was, exactly, with its id.
-        video({ operation: "cut", layerId: host.id, ranges: [[comp(wasA), comp(wasB)]], notes: [{ ...note, exact: true, pin: [true, true] }] });
+        asItWas();
         return { adjusted: false, id, source: c.source, why: (r.held ?? [])[0]?.note ?? "The gate held the new edges.", held: r.held ?? [], stillClipped: true };
       }
       let [x, y] = r.cut[0];
@@ -6178,7 +6189,7 @@
             if (!host) return { held: { note: "no clip plays that part of the media now" } };
             const sp = host.speed ?? 1, comp = (t) => host.from + (t - host.sourceIn) / sp;
             const toSrc = (t) => Number((host.sourceIn + (t - host.from) * sp).toFixed(3));
-            const rr = video({ operation: "cut", layerId: host.id, ranges: [[comp(k.a), comp(k.b)]], words: words.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [candNote(p, k, comp, sp)] });
+            const rr = cutAgain({ layerId: host.id, ranges: [[comp(k.a), comp(k.b)]], words: words.map((w) => [w.text, comp(w.start), comp(w.end)]), notes: [candNote(p, k, comp, sp)] });
             if (!(rr.cut ?? []).length) return { held: (rr.held ?? [])[0] ?? { note: "the gate held it" } };
             return { id: (rr.cutIds ?? [])[0] ?? null, source: [toSrc(rr.cut[0][0]), toSrc(rr.cut[0][1])], sameWord: (rr.sameWord ?? [])[0] ?? null };
           };
