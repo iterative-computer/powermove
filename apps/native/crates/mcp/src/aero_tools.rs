@@ -1291,6 +1291,7 @@ pub(crate) const ROUTES: &[(&str, &str, &str)] = &[
     ("project", "history", "project_history"),
     ("project", "pull", "pull_project"),
     ("project", "push", "push_project"),
+    ("project", "library", "library_sync"),
     ("edit", "commands", "apply_commands"),
     ("edit", "strips", "edit_layer_strips"),
     ("edit", "video", "edit_video"),

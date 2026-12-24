@@ -3,6 +3,7 @@
 //! that isn't a conflict is handed back for the person.
 use pm_cloud_client::{
     Error,
+    library::{self, Kept, Standing, Syncing},
     shared::{Answers, Asked, Extension, Pull, Pulled, Push, Pushed, Question, Shared, Side},
 };
 use pm_ext_history::Choice as FileChoice;
@@ -10,6 +11,9 @@ use pm_kernel::project_merge::Choice;
 use pm_mcp::sharing::NOTE;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Why an agent gets no further.
+const PERSON: &str = "Only the person can do this, in the app, with Touch ID or their Mac’s password.";
 
 /// `shared` has no [`person`](Shared::person): it is refused with one.
 pub fn call(shared: &Shared<'_>, tool: &str, args: &Value) -> pm_mcp::Result<Value> {
@@ -127,6 +131,55 @@ fn push(shared: &Shared<'_>) -> Result<Value, Error> {
     })
 }
 
+/// The person's own Library: syncs it now, and says where it is.
+pub fn library(library: &Syncing<'_>, args: &Value) -> pm_mcp::Result<Value> {
+    if library.person.is_some() {
+        return Err(pm_mcp::Error::invalid("An agent can’t sign for the person."));
+    }
+    let answers = library::Answers {
+        extensions: sides(&args["extensions"], FileChoice::Ours, FileChoice::Theirs),
+        ..library::Answers::default()
+    };
+    let synced = library.sync(&answers).map_err(|e| pm_mcp::Error::invalid(e.to_string()))?;
+    let kept = |why: &Kept| match why {
+        Kept::Secrets(found) => {
+            let files: Vec<_> = found.iter().map(|secret| &secret.file).collect();
+            json!({ "secrets": files })
+        }
+        Kept::GuestChange => json!("holds a guest’s change that the person adds or undoes"),
+        Kept::Blocked => json!("this version was blocked"),
+        Kept::StoreHasName => json!("the Store’s extension of that name is on this Mac"),
+        Kept::Because(why) => json!(why),
+    };
+    let (conflicts, others): (Vec<_>, Vec<_>) = (synced.asks.iter())
+        .partition(|asked| matches!(asked.question, library::Question::Conflicts(_)));
+    let shown = |all: Vec<&library::Asked>| -> Vec<Value> {
+        all.into_iter().map(|asked| asked.question.show()).collect()
+    };
+    let mut said = json!({
+        "status": match synced.standing {
+            Standing::Off | Standing::Elsewhere => "off",
+            Standing::Paused => "paused",
+            Standing::On if !conflicts.is_empty() => "conflicts",
+            Standing::On if !others.is_empty() => "needsPerson",
+            Standing::On => "synced",
+        },
+        "sent": synced.sent,
+        "arrived": synced.arrived,
+        "removed": synced.removed,
+        "notSent": synced.kept.iter().map(|(id, why)| (id.to_string(), kept(why))).collect::<serde_json::Map<_, _>>(),
+        "fromStore": synced.install.len(),
+        "later": synced.later,
+        "conflicts": shown(conflicts),
+        "questions": shown(others),
+        "note": NOTE,
+    });
+    if said["status"] == "off" || synced.asks.iter().any(|asked| !matches!(asked.question, library::Question::Conflicts(_))) {
+        said["person"] = json!(PERSON);
+    }
+    Ok(said)
+}
+
 fn ids<'a>(extensions: impl Iterator<Item = &'a Extension>) -> Value {
     extensions.map(|extension| json!(extension.id)).collect()
 }
@@ -134,6 +187,6 @@ fn ask(asked: &Asked) -> Value {
     let shown = asked.question.show();
     match asked.question {
         Question::Conflicts(_) => json!({ "status": "conflicts", "conflicts": shown }),
-        _ => json!({ "status": "needsPerson", "question": shown }),
+        _ => json!({ "status": "needsPerson", "question": shown, "person": PERSON }),
     }
 }
