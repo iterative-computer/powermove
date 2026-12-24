@@ -32,7 +32,7 @@ fn summary(kind: &str, work: &LostWork) -> String {
 }
 
 /// Seconds since the epoch as UTC ISO 8601.
-fn utc(secs: u64) -> String {
+pub fn utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rest = secs % 86_400;
     // Civil date from days since 1970-01-01 (proleptic Gregorian).

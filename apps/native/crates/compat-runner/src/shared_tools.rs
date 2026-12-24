@@ -1,0 +1,139 @@
+//! What an agent gets of a shared project (`pm_mcp::sharing`): the same push
+//! and pull the person's buttons run, with nobody there to sign. A question
+//! that isn't a conflict is handed back for the person.
+use pm_cloud_client::{
+    Error,
+    shared::{Answers, Asked, Extension, Pull, Pulled, Push, Pushed, Question, Shared, Side},
+};
+use pm_ext_history::Choice as FileChoice;
+use pm_kernel::project_merge::Choice;
+use pm_mcp::sharing::NOTE;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// `shared` has no [`person`](Shared::person): it is refused with one.
+pub fn call(shared: &Shared<'_>, tool: &str, args: &Value) -> pm_mcp::Result<Value> {
+    if shared.person.is_some() {
+        return Err(pm_mcp::Error::invalid("An agent can’t sign for the person."));
+    }
+    let mut said = match (tool, args["op"].as_str()) {
+        ("project_history", Some("status")) => status(shared),
+        ("project_history", _) => versions(shared, args),
+        ("pull_project", _) => pull(shared, args),
+        ("push_project", _) => push(shared),
+        _ => return Err(pm_mcp::Error::invalid(format!("Unknown tool: {tool}"))),
+    }
+    .map_err(|e| pm_mcp::Error::invalid(e.to_string()))?;
+    said["note"] = json!(NOTE);
+    Ok(said)
+}
+
+fn status(shared: &Shared<'_>) -> Result<Value, Error> {
+    let Some(state) = shared.check()? else {
+        return Ok(json!({ "shared": false }));
+    };
+    Ok(json!({
+        "shared": true,
+        "role": format!("{:?}", state.role).to_lowercase(),
+        "arriving": state.arriving,
+        "ahead": state.ahead,
+        "behind": {
+            "changes": state.behind.changes,
+            "extensions": state.behind.extensions,
+            "by": state.behind.by,
+        },
+        "waiting": state.waiting,
+        "blocked": state.blocked,
+        "guestsChanges": state.guests_changes.iter().map(|change| &change.1).collect::<Vec<_>>(),
+    }))
+}
+
+fn versions(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
+    let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+    let log = shared.history.log(usize::MAX)?;
+    let from = match args["before"].as_str() {
+        None => 0,
+        Some(id) => (log.iter().position(|version| version.id.to_string() == id))
+            .map(|at| at + 1)
+            .ok_or_else(|| Error::Here("That version isn’t in the project’s history.".into()))?,
+    };
+    // Before it is shared, nothing was sent.
+    let unsent: Vec<_> = match shared.link()? {
+        Some(_) => shared.history.unsent_versions()?.iter().map(|version| version.id).collect(),
+        None => log.iter().map(|version| version.id).collect(),
+    };
+    let versions: Vec<Value> = (log[from..].iter().take(limit))
+        .map(|version| {
+            json!({
+                "id": version.id.to_string(),
+                "message": version.message.trim(),
+                "author": version.author,
+                "at": pm_mcp::utc(version.time.max(0) as u64),
+                "sent": !unsent.contains(&version.id),
+            })
+        })
+        .collect();
+    let more = log.len() > from + versions.len();
+    Ok(json!({ "versions": versions, "more": more }))
+}
+
+fn pull(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
+    let answers = Answers {
+        project: sides(&args["project"], Choice::Ours, Choice::Theirs),
+        extensions: sides(&args["extensions"], FileChoice::Ours, FileChoice::Theirs),
+        fonts: sides(&args["fonts"], Side::Ours, Side::Theirs),
+        ..Answers::default()
+    };
+    Ok(match shared.pull(Pull { answers: &answers })? {
+        Pulled::Nothing => json!({ "status": "nothing" }),
+        Pulled::Done(arrived) => json!({
+            "status": "pulled",
+            "undo": arrived.label,
+            "extensions": ids(arrived.extensions.iter().map(|(extension, _)| extension)),
+            "missing": arrived.missing,
+            "files": arrived.files.iter().map(|file| &file.name).collect::<Vec<_>>(),
+        }),
+        Pulled::Ask(asked) => ask(&asked),
+    })
+}
+fn sides<T: Clone>(choices: &Value, ours: T, theirs: T) -> BTreeMap<String, T> {
+    let choices = choices.as_object().into_iter().flatten();
+    choices
+        .map(|(id, side)| (id.clone(), if side == "ours" { ours.clone() } else { theirs.clone() }))
+        .collect()
+}
+
+fn push(shared: &Shared<'_>) -> Result<Value, Error> {
+    if shared.link()?.is_none() {
+        return Err(Error::Here(
+            "This project isn’t shared. Only the person can share it, in the app.".into(),
+        ));
+    }
+    let answers = Answers::default();
+    let push = Push {
+        answers: &answers,
+        workspace: None,
+    };
+    Ok(match shared.push(push)? {
+        Pushed::Nothing => json!({ "status": "nothing" }),
+        Pushed::PullFirst => json!({ "status": "pullFirst" }),
+        Pushed::Done(sent) => json!({
+            "status": "pushed",
+            "versions": sent.versions,
+            "extensions": ids(sent.brought.iter().map(|(extension, _)| extension)),
+            "withheld": sent.withheld.len(),
+        }),
+        Pushed::Ask(asked) => ask(&asked),
+    })
+}
+
+fn ids<'a>(extensions: impl Iterator<Item = &'a Extension>) -> Value {
+    extensions.map(|extension| json!(extension.id)).collect()
+}
+fn ask(asked: &Asked) -> Value {
+    let shown = asked.question.show();
+    match asked.question {
+        Question::Conflicts(_) => json!({ "status": "conflicts", "conflicts": shown }),
+        _ => json!({ "status": "needsPerson", "question": shown }),
+    }
+}

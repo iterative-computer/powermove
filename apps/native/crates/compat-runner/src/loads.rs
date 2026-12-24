@@ -37,6 +37,7 @@ enum Kept<'a> {
 /// Read again with every scan, as a pull changes it while the project is open.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Loads {
+    /// Empty where nothing below is, so nothing here goes by it.
     project: String,
     /// Extensions from outside the Library, by id.
     outside: BTreeMap<String, Outside>,
@@ -60,7 +61,6 @@ impl Loads {
             (library.iter()).any(|root| root.join(id).join("manifest.json").is_file())
         };
         let mut loads = Self {
-            project: project.into(),
             brought: scope.installed.iter().map(|id| (id.clone(), has(id))).collect(),
             ..Self::default()
         };
@@ -77,6 +77,9 @@ impl Loads {
         }
         loads.needed = registry.needs(project);
         loads.brought.retain(|id, _| !loads.outside.contains_key(id));
+        if !(loads.outside.is_empty() && loads.needed.is_empty() && loads.brought.is_empty()) {
+            loads.project = project.into();
+        }
         let mut found = discovery::scan(&roots);
         found.retain(|f| loads.outside.contains_key(&f.id) || !scope.excluded.contains(&f.id));
         for f in &mut found {

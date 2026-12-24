@@ -157,6 +157,7 @@ impl std::fmt::Display for Error {
                 "payment_failed" => "The last payment didn’t go through. Fix it in Settings first.",
                 "storage_full" => "The workspace’s storage is full.",
                 "guest_storage_full" => "Guests’ share of the workspace’s storage is full.",
+                "render_waiting" => "Someone was asked to render this project. Finish or cancel that first.",
                 "rate_limited" => "Too many requests just now. Try again in a minute.",
                 "changed" => "This changed since you looked. Check it and try again.",
                 "client_too_old" => "Update Powermove to use shared projects.",

@@ -1,0 +1,336 @@
+//! Small copies of footage: what the others play while the whole file is on
+//! its way to them, or stays on somebody's drive. One is made before a push
+//! names its original, never sent under the original's name, and never made
+//! where it wouldn't be smaller.
+use super::{
+    Link, Shared,
+    media::{self, Kind, Named, Places, named, retained},
+    pull::NotHere,
+};
+use crate::{
+    Error, FileError, Problem, Result,
+    transfer::{Fetched, FileProgress, Phase, Source, Wanted, fetch_files},
+    wire::Sha256,
+};
+use pm_model::{
+    Value,
+    shared_tree::{self, Files, Media},
+};
+use pm_project_history::known_as;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read as _, Seek as _, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+/// What a small copy is a file of ([`pm_proxy`]'s small format).
+const EXTENSION: &str = "mov";
+
+/// The length of an original, for a sequence of all its frames.
+fn length(media: &Media) -> u64 {
+    match media {
+        Media::Bytes { length, .. } => *length,
+        Media::Sequence(sequence) => sequence.frames.iter().map(|(.., length)| length).sum(),
+    }
+}
+fn originals(media: &Media) -> Vec<Sha256> {
+    let hashes: Vec<&String> = match media {
+        Media::Bytes { sha256, .. } => vec![sha256],
+        Media::Sequence(sequence) => sequence.frames.iter().map(|(_, sha256, _)| sha256).collect(),
+    };
+    hashes.into_iter().filter_map(|sha256| Sha256::new(sha256.as_str())).collect()
+}
+/// The originals `files` names a small copy of.
+pub(super) fn copied(files: &Files) -> Result<BTreeSet<Sha256>> {
+    let small = shared_tree::proxies(files).map_err(media::here)?;
+    let media = shared_tree::media(files).map_err(media::here)?;
+    let with = media.iter().filter(|(id, _)| small.contains_key(*id));
+    Ok(with.flat_map(|(_, media)| originals(media)).collect())
+}
+/// The footage of `files` that has none, each by a name for it.
+pub(super) fn without(files: &Files) -> Result<BTreeMap<Sha256, Named>> {
+    let copied = copied(files)?;
+    let media = shared_tree::media(files).map_err(media::here)?;
+    let used: BTreeSet<_> = media.values().flat_map(originals).collect();
+    let mut named = named(files)?;
+    named.retain(|sha256, file| {
+        file.kind == Kind::Footage && used.contains(sha256) && !copied.contains(sha256)
+    });
+    Ok(named)
+}
+
+impl Shared<'_> {
+    /// Makes the small copies the footage going out lacks. True when the
+    /// newest version now names one it didn't.
+    pub(super) fn make_small(&self) -> Result<bool> {
+        let Some(head) = self.history.head()? else {
+            return Ok(false);
+        };
+        let files = self.history.files(head)?;
+        let sent = match self.history.cloud_head()? {
+            Some(cloud) => shared_tree::media(&self.history.files(cloud)?).map_err(media::here)?,
+            None => BTreeMap::new(),
+        };
+        let sent: BTreeSet<_> = sent.values().map(known_as).collect();
+        let small = shared_tree::proxies(&files).map_err(media::here)?;
+        let known = self.history.small_copies();
+        let open = self.mac.open().map_err(Error::Here)?;
+        let video = |id: &str| {
+            let asset = open.project.get("assets").and_then(|assets| assets.get(id));
+            asset.and_then(|asset| asset.get("kind")?.as_str()) == Some("video")
+        };
+        let (mut named, mut make) = (false, vec![]);
+        for (id, media) in shared_tree::media(&files).map_err(media::here)? {
+            let of = known_as(&media);
+            if small.contains_key(&id) || sent.contains(&of) || !video(&id) {
+                continue;
+            }
+            match known.get(&of) {
+                Some(copy) => named |= copy.is_some(),
+                None => make.push((id, of, media)),
+            }
+        }
+        if !make.is_empty() {
+            let places = Places::look(self.profile, &self.history, &open.project)?;
+            self.transfer.phase(Phase::Copying);
+            let shown = make.iter().map(|(id, of, media)| {
+                Ok(FileProgress {
+                    sha256: Sha256::new(of.as_str()).ok_or(Error::Unexpected)?,
+                    name: crate::wire::shown(name(&open.project, id)),
+                    size: length(media),
+                    done: 0,
+                })
+            });
+            self.transfer.show(shown.collect::<Result<_>>()?);
+            for (n, (id, of, media)) in make.iter().enumerate() {
+                self.transfer.go()?;
+                let copy = self.small(&open.project, id, media, &places, n)?;
+                self.transfer.set_done(n, length(media));
+                if let Some(copy) = copy {
+                    self.history.note_small(of, copy.as_deref())?;
+                    named |= copy.is_some();
+                }
+            }
+        }
+        if named {
+            self.mac.save_again().map_err(Error::Here)?;
+        }
+        Ok(named)
+    }
+    /// The small copy of one. `None` when it can't be told now whether there
+    /// is one to be had: the push goes on without.
+    fn small(
+        &self,
+        project: &Value,
+        id: &str,
+        media: &Media,
+        places: &Places<'_>,
+        n: usize,
+    ) -> Result<Option<Option<PathBuf>>> {
+        let whole = length(media);
+        let going = |share: f64| {
+            self.transfer.set_done(n, (share.clamp(0., 1.) * whole as f64) as u64);
+            self.transfer.go().is_ok()
+        };
+        // One inside the project file is taken out of it for this.
+        let mut taken = None;
+        let source = match media {
+            Media::Sequence(_) => sequence_file(project, id, self.profile),
+            Media::Bytes { sha256, .. } => {
+                match Sha256::new(sha256.as_str()).and_then(|sha256| places.find(&sha256)) {
+                    Some((Source::File(path), _)) => Some(path),
+                    Some((Source::Within { path, offset }, size)) => {
+                        let to = media::incoming(self.profile).join(format!("{sha256}.whole"));
+                        take_out(&path, offset, size, &to).map_err(media::here)?;
+                        taken = Some(to.clone());
+                        Some(to)
+                    }
+                    // Nothing on a disk is ever only in memory.
+                    Some((Source::Bytes(_), _)) | None => None,
+                }
+            }
+        };
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let made = self.mac.small_copy(&source, &going);
+        if let Some(taken) = taken {
+            let _ = std::fs::remove_file(taken);
+        }
+        self.transfer.go()?;
+        match made {
+            Ok(copy) => Ok(Some(copy.filter(|path| {
+                path.metadata().is_ok_and(|meta| meta.len() > 0 && meta.len() < whole)
+            }))),
+            Err(error) => {
+                eprintln!("[cloud] no small copy of {source:?}: {error}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Fetches the small copies `files` names of the originals `lacks`: where
+    /// each that is here now is, by its original.
+    pub(super) fn bring_small(
+        &self,
+        link: &Link,
+        files: &Files,
+        places: &Places<'_>,
+        lacks: &BTreeSet<Sha256>,
+        not_ours: &mut BTreeSet<String>,
+    ) -> Result<BTreeMap<Sha256, PathBuf>> {
+        let unreadable = || Error::Here("The shared project can’t be read.".into());
+        let media = shared_tree::media(files).map_err(media::here)?;
+        let names = named(files)?;
+        let mut of = BTreeMap::new();
+        for (id, (small, _)) in shared_tree::proxies(files).map_err(media::here)? {
+            let small = Sha256::new(small.as_str()).ok_or_else(unreadable)?;
+            // A sequence comes frame by frame, and is only whole.
+            if let Some(Media::Bytes { sha256, .. }) = media.get(&id)
+                && let Some(original) = Sha256::new(sha256.as_str())
+                && lacks.contains(&original)
+            {
+                of.insert(small, original);
+            }
+        }
+        let downloaded = media::kept(self.history.dir());
+        media::keep(&self.history, of.keys())?;
+        let mut out = BTreeMap::new();
+        let mut wanted_now = vec![];
+        for (small, original) in of {
+            // One found by its hash alone may be another project's.
+            let came = downloaded.contains(small.as_str());
+            match came.then(|| places.own(&small)).flatten() {
+                Some(path) => _ = out.insert(original, path),
+                None => {
+                    not_ours.insert(small.to_string());
+                    wanted_now.push((small, original));
+                }
+            }
+        }
+        let ask: Vec<Wanted> = (wanted_now.iter())
+            .filter_map(|(small, _)| Some(wanted(small, names.get(small)?)))
+            .collect();
+        let incoming = media::incoming(self.profile);
+        let here = |sha256: &Sha256| places.whole(sha256);
+        let got = fetch_files(self.cloud, &link.project, &ask, &incoming, &here, self.transfer)?;
+        for ((small, original), got) in wanted_now.into_iter().zip(got) {
+            // Without it the whole file is waited for.
+            let Fetched::Here(path) = got else {
+                continue;
+            };
+            let to = media::object(self.profile, &small, Some(EXTENSION));
+            place(&path, &to, names.get(&small).map_or("", |file| &file.name))?;
+            if path.starts_with(&incoming) {
+                let _ = std::fs::remove_file(&path);
+            }
+            not_ours.remove(small.as_str());
+            out.insert(original, to);
+        }
+        Ok(out)
+    }
+
+    /// Brings the whole files the project so far only has small copies of,
+    /// and first has those played meanwhile. It takes as long as it takes: the
+    /// app has it go on beside everything else, and again when the project is
+    /// next opened.
+    pub fn fetch_rest(&self) -> Result<Vec<NotHere>> {
+        let (Some(link), Some(head)) = (self.link()?, self.history.head()?) else {
+            return Ok(vec![]);
+        };
+        if self.arriving()? {
+            return Ok(vec![]);
+        }
+        let files = self.history.files(head)?;
+        let copied = copied(&files)?;
+        let downloaded = media::kept(self.history.dir());
+        let open = self.mac.open().map_err(Error::Here)?;
+        let places = Places::look(self.profile, &self.history, &open.project)?;
+        let rest: Vec<(Sha256, Named)> = (named(&files)?.into_iter())
+            .filter(|(sha256, file)| {
+                copied.contains(sha256)
+                    && downloaded.contains(sha256.as_str())
+                    && places.outgoing(sha256, file).is_err()
+            })
+            .collect();
+        if rest.is_empty() {
+            return Ok(vec![]);
+        }
+        let lacks = rest.iter().map(|(sha256, _)| sha256.clone()).collect();
+        let mut not_ours = self.history.not_ours()?;
+        let small = self.bring_small(&link, &files, &places, &lacks, &mut not_ours)?;
+        self.history.set_not_ours(&not_ours)?;
+        let media = shared_tree::media(&files).map_err(media::here)?;
+        let play = media.iter().filter_map(|(id, media)| {
+            let Media::Bytes { sha256, .. } = media else {
+                return None;
+            };
+            Some((id.clone(), small.get(&Sha256::new(sha256.as_str())?)?.clone()))
+        });
+        self.mac.take_small(play.collect());
+        let ask: Vec<Wanted> = rest.iter().map(|(sha256, file)| wanted(sha256, file)).collect();
+        let incoming = media::incoming(self.profile);
+        let here = |sha256: &Sha256| places.whole(sha256);
+        let got = fetch_files(self.cloud, &link.project, &ask, &incoming, &here, self.transfer)?;
+        let versions = media::originals(&files);
+        let mut not_here = vec![];
+        for ((sha256, file), got) in rest.into_iter().zip(got) {
+            let Fetched::Here(path) = got else {
+                let name = file.name;
+                not_here.push(NotHere { sha256, name, why: got });
+                continue;
+            };
+            let to = media::footage(self.profile, &sha256, &file.name);
+            place(&path, &to, &file.name)?;
+            if versions.contains_key(sha256.as_str()) {
+                place(&path, &retained(self.profile, &sha256), &file.name)?;
+            }
+            if path.starts_with(&incoming) {
+                let _ = std::fs::remove_file(&path);
+            }
+            not_ours.remove(sha256.as_str());
+        }
+        self.history.set_not_ours(&not_ours)?;
+        self.mac.files_arrived().map_err(Error::Here)?;
+        Ok(not_here)
+    }
+}
+/// Puts the downloaded file `name` in its place.
+pub(super) fn place(from: &Path, to: &Path, name: &str) -> Result<()> {
+    media::put(from, to).map_err(|e| {
+        eprintln!("[cloud] a download can't be put in place: {e}");
+        Error::File(FileError {
+            name: name.to_owned(),
+            problem: Problem::Disk,
+        })
+    })
+}
+pub(super) fn wanted(sha256: &Sha256, file: &Named) -> Wanted {
+    Wanted {
+        sha256: sha256.clone(),
+        name: file.name.clone(),
+        size: file.size,
+    }
+}
+fn name<'a>(project: &'a Value, id: &'a str) -> &'a str {
+    let asset = project.get("assets").and_then(|assets| assets.get(id));
+    asset.and_then(|asset| asset.get("name")?.as_str()).unwrap_or(id)
+}
+/// The small file that says where the frames of sequence `asset` are.
+fn sequence_file(project: &Value, asset: &str, profile: &Path) -> Option<PathBuf> {
+    let path = match shared_tree::version_of(project, asset) {
+        Some(version) => {
+            let versions = project.get("nativeMediaVersions")?.get("originals")?;
+            retained(profile, &Sha256::new(versions.get(version)?.get("sha256")?.as_str()?)?)
+        }
+        None => project.get("assets")?.get(asset)?.get("sourcePath")?.as_str()?.into(),
+    };
+    path.is_file().then_some(path)
+}
+pub(super) fn take_out(from: &Path, offset: u64, size: u64, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to.parent().unwrap_or(to))?;
+    let mut file = std::fs::File::open(from)?;
+    file.seek(SeekFrom::Start(offset))?;
+    std::io::copy(&mut file.take(size), &mut std::fs::File::create(to)?)?;
+    Ok(())
+}

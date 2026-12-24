@@ -333,7 +333,7 @@ impl Controller {
     }
     /// Resolves the open document's media again without retiring what shows
     /// (a file that came down from the cloud joins the catalog).
-    fn resolve_media_again(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn resolve_media_again(&mut self, cx: &mut Context<Self>) {
         self.media_refresh.retry();
         self.refresh_media(cx);
     }

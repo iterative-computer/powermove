@@ -10,6 +10,7 @@
 mod api;
 mod http;
 pub mod person;
+pub mod shared;
 pub mod transfer;
 pub mod wire;
 

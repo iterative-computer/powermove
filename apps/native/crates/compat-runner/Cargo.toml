@@ -18,6 +18,8 @@ pm-kernel = { path = "../kernel" }
 pm-mcp = { path = "../mcp" }
 pm-ext-history = { path = "../ext-history" }
 pm-cloud-client = { path = "../cloud-client" }
+pm-project-history = { path = "../project-history" }
+pm-text = { path = "../../../../engine/crates/pm-text", default-features = false }
 pm-agents = { path = "../agents" }
 pm-scene3d = { path = "../scene3d" }
 pm-model = { path = "../../../../engine/crates/pm-model" }

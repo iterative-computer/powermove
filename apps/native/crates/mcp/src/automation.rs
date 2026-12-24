@@ -311,6 +311,7 @@ pub struct Automation {
     pub scene3d_assets: Option<Arc<dyn pm_scene3d::geometry::AssetGeometry>>,
     pub export_child: Arc<dyn crate::services::ExportChild>,
     pub store_reads: Option<Arc<dyn crate::store::StoreRead>>,
+    pub sharing: Option<Arc<dyn crate::sharing::Sharing>>,
     pub creative: Arc<dyn crate::creative::CreativeInspection>,
     /// Extension authoring: staging, publication, forks and rebases.
     pub extensions: Option<Arc<dyn crate::extensions::ExtensionHost>>,
@@ -388,6 +389,7 @@ impl Automation {
             scene3d_assets: None,
             export_child: Arc::new(crate::services::NativeExportChild),
             store_reads: None,
+            sharing: None,
             extensions: None,
             completions: Default::default(),
             completion_owners: Default::default(),
@@ -1640,6 +1642,13 @@ impl Automation {
             .app()
             .map(|host| host.project_extensions(plan.doc_id))
             .unwrap_or_default();
+        let project = match &self.backend {
+            Backend::Owned(kernel) => kernel.file_project(id).map(str::to_owned),
+            Backend::App(host) => {
+                host.kernel.published(id).and_then(|published| published.file_project.clone())
+            }
+        };
+        let project = project.unwrap_or_else(|| id.to_owned());
         let bundle = plan
             .root()
             .map(|root| {
@@ -1647,7 +1656,7 @@ impl Automation {
                     root,
                     &self.state().for_project(id),
                     &self.profile,
-                    id,
+                    &project,
                     &scope,
                 )
                 .bundle(true)

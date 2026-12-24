@@ -17,6 +17,7 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 #[cfg(target_os = "macos")]
 mod enclave;
@@ -130,6 +131,14 @@ pub enum Action {
         plan: String,
         cents: u64,
     },
+    /// Has this Mac render a version of a project for someone.
+    AcceptRender {
+        project: Uuid,
+        render: Uuid,
+        commit: Sha1,
+        /// The files of the person's own that will be in it, as shown.
+        drive: Vec<crate::wire::Sha256>,
+    },
     StartHistoryAgain {
         project: Uuid,
         /// The newest version of the old history.
@@ -156,6 +165,7 @@ impl Action {
             Self::KeepSeparate { .. } => "keep_separate",
             Self::RaiseStorageLimit { .. } => "raise_storage_limit",
             Self::ChangePlan { .. } => "change_plan",
+            Self::AcceptRender { .. } => "accept_render_request",
             Self::StartHistoryAgain { .. } => "start_history_again",
         }
     }
@@ -222,6 +232,18 @@ impl Action {
                 plan,
                 cents,
             } => json!({ "workspaceId": workspace, "plan": plan, "cents": cents.to_string() }),
+            Self::AcceptRender {
+                project,
+                render,
+                commit,
+                drive,
+            } => {
+                let drive: BTreeSet<&str> = drive.iter().map(|x| x.as_str()).collect();
+                let drive = drive.into_iter().collect::<Vec<_>>().join("\n");
+                let drive: String =
+                    Sha256::digest(drive).iter().map(|b| format!("{b:02x}")).collect();
+                json!({ "projectId": project, "renderId": render, "commit": commit, "drive": drive })
+            }
             Self::StartHistoryAgain {
                 project,
                 from,

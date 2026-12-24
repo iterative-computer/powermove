@@ -25,6 +25,8 @@ pub mod manifest;
 pub mod net;
 pub mod provenance;
 mod recorder;
+pub mod shared_mac;
+pub mod shared_tools;
 mod store_dispatch;
 pub mod store_host;
 pub mod store_install;

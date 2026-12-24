@@ -48,34 +48,50 @@ impl PendingMedia<'_> {
     pub fn pin(&self, sha256: &str, source: &Path) -> Result<Pinned> {
         self.keep(sha256, |to| bring(source, to))
     }
-    /// The SHA-256 and length of `source`, a linked original no version has
-    /// named yet, whose bytes are kept as [`PendingMedia::pin`] keeps them. A
-    /// file unchanged since it was last read here is not read again. `None`
-    /// when the project isn't shared.
-    pub fn pin_new(&self, source: &Path) -> Result<Option<(String, u64)>> {
+    /// The SHA-256 and length of each of `sources`, linked originals no
+    /// version has named yet, whose bytes are kept as [`PendingMedia::pin`]
+    /// keeps them. A file unchanged since it was last read here is not read
+    /// again. `None` when the project isn't shared.
+    pub fn pin_new(&self, sources: &[PathBuf]) -> Result<Option<Vec<(String, u64)>>> {
         if self.0.sidecar()?.cloud_project.is_none() {
             return Ok(None);
         }
-        let stamp = Stamp::of(source)?;
-        let list = self.0.dir().join("hashed.json");
-        let mut known: BTreeMap<PathBuf, (Stamp, String)> = fs::read(&list)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        if let Some((at, sha256)) = known.get(source)
-            && *at == stamp
-        {
-            let sha256 = sha256.clone();
-            self.pin(&sha256, source)?;
-            return Ok(Some((sha256, stamp.size)));
+        let mut known = self.hashed();
+        let mut out = vec![];
+        let mut read = false;
+        let pinned = sources.iter().try_for_each(|source| {
+            let stamp = Stamp::of(source)?;
+            let size = stamp.size;
+            let sha256 = match known.get(source).filter(|(at, _)| *at == stamp) {
+                Some((_, sha256)) => {
+                    self.pin(sha256, source)?;
+                    sha256.clone()
+                }
+                None => {
+                    let sha256 = self.bring_new(source, &stamp)?;
+                    known.insert(source.clone(), (stamp, sha256.clone()));
+                    read = true;
+                    sha256
+                }
+            };
+            out.push((sha256, size));
+            Ok(())
+        });
+        if read {
+            let list = serde_json::to_vec(&known).map_err(storage)?;
+            crate::write_whole(&self.hashed_list(), &list)?;
         }
+        pinned.map(|()| Some(out))
+    }
+    /// Copies `source`, still as `stamp` says, in under its hash.
+    fn bring_new(&self, source: &Path, stamp: &Stamp) -> Result<String> {
         fs::create_dir_all(self.dir())?;
         let bringing = self.bringing("new");
         let kept = (|| -> Result<String> {
             bring(source, &bringing)?;
             let sha256 = hash(&bringing)?;
             // Changed while it was read: these bytes are nobody's file.
-            if Stamp::of(source)? != stamp {
+            if Stamp::of(source)? != *stamp {
                 return Err(Error::MediaChanged);
             }
             fs::File::open(&bringing)?.sync_all()?;
@@ -85,11 +101,23 @@ impl PendingMedia<'_> {
         if kept.is_err() {
             let _ = fs::remove_file(&bringing);
         }
-        let sha256 = kept?;
-        let size = stamp.size;
-        known.insert(source.to_owned(), (stamp, sha256.clone()));
-        crate::write_whole(&list, &serde_json::to_vec(&known).map_err(storage)?)?;
-        Ok(Some((sha256, size)))
+        kept
+    }
+    fn hashed_list(&self) -> PathBuf {
+        self.0.dir().join("hashed.json")
+    }
+    /// The linked originals read here, as they were then.
+    fn hashed(&self) -> BTreeMap<PathBuf, (Stamp, String)> {
+        let bytes = fs::read(self.hashed_list()).unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+    /// The person's own files the project links to or did, by hash: those
+    /// still as they were when they were read.
+    pub fn linked(&self) -> BTreeMap<String, PathBuf> {
+        let unchanged = |(path, (stamp, sha256)): (PathBuf, (Stamp, String))| {
+            Stamp::of(&path).is_ok_and(|now| now == stamp).then_some((sha256, path))
+        };
+        self.hashed().into_iter().filter_map(unchanged).collect()
     }
     /// A name for a copy being made: one per process and thread, since two
     /// saves may keep the same clip.

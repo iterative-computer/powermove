@@ -400,9 +400,13 @@ impl Inventory {
                 ..Default::default()
             });
         unavailable.extend(scope.excluded.iter().cloned());
-        let project = (controller.session.as_ref())
-            .map(|session| session.project.clone())
-            .unwrap_or_default();
+        let project = controller.session.as_ref().map(|session| {
+            // Its file's id, as the registry has it (`Host::file_project`).
+            (controller.kernel.published(&session.project))
+                .and_then(|published| published.file_project.clone())
+                .unwrap_or_else(|| session.project.clone())
+        });
+        let project = project.unwrap_or_default();
         Self {
             owners,
             unavailable,

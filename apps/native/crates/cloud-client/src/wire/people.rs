@@ -70,6 +70,13 @@ pub struct Detail {
     #[serde(deserialize_with = "names")]
     pub reason: Option<String>,
     pub render: Option<NamedRender>,
+    pub footage: Option<NamedFootage>,
+}
+/// Footage that goes, or went: how much, and from when.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct NamedFootage {
+    pub bytes: Option<u64>,
+    pub at: Time,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct NamedRender {

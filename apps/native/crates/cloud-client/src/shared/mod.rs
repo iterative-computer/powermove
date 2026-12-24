@@ -1,0 +1,321 @@
+//! A shared project from this Mac's side: [`Shared::push`], [`Shared::pull`]
+//! and the look at who is ahead ([`Shared::check`]). It joins what each part
+//! already does: the project's local history (`pm-project-history`), the
+//! extensions' (`pm-ext-history`), the merge (`pm_kernel::project_merge`) and
+//! the cloud. What only the app can do, its open document and the folders of
+//! its extensions, it asks of a [`Mac`].
+//!
+//! Everything here blocks, on the network and the disk: call it from a
+//! worker. Nothing is remembered between two calls but what is on the disk,
+//! so one that stopped, for a question or because the app quit, is simply
+//! made again.
+mod ask;
+mod check;
+mod guest;
+mod lines;
+pub mod lock;
+pub mod media;
+mod pull;
+mod push;
+pub mod render;
+mod secrets;
+mod small;
+mod start;
+mod together;
+
+pub use ask::{
+    Answers, Asked, Conflicts, Extension, Joining, OldFile, Question, Reply, Secret, Side, font_clash,
+};
+pub use check::{Behind, State};
+pub use guest::Settled;
+pub use media::kept_files;
+pub use pull::{Arrived, NotHere, Pull, Pulled};
+pub use push::{Push, Pushed, Sent};
+pub use start::{Found, receive};
+
+use crate::{
+    Cloud, Error, Result,
+    person::{Action, NoYes, Person, Proof},
+    transfer::Transfer,
+    wire::{ExtensionCloudId, Uuid, sync::Refs},
+};
+use lock::{EXTENSIONS, Lock};
+use pm_ext_history::{Author, Choices, Clash, History, ObjectId, registry::Registry};
+use pm_model::shared_tree::Files;
+use pm_project_history::{ProjectHistory, SavedFile};
+use pm_text::project_fonts::FontsLock;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+/// The open document, and what is something else after any change to it.
+pub struct Open {
+    pub project: pm_model::Value,
+    pub at: (u64, u64),
+}
+/// An extension the project loads, with the folder's files as they are now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loaded {
+    pub cloud_id: String,
+    pub id: String,
+    pub folder: PathBuf,
+    /// The history its versions are kept in, which has `tree`.
+    pub key: String,
+    pub tree: ObjectId,
+}
+/// What the project uses now.
+#[derive(Clone, Debug, Default)]
+pub struct Uses {
+    /// The `extensions.lock` that says so.
+    pub lock: serde_json::Value,
+    pub loaded: Vec<Loaded>,
+    /// Used, and nowhere on this Mac.
+    pub missing: Vec<String>,
+    /// Those of `lock` the project's workspace gets under another id, with
+    /// the next push. No version names them before that.
+    pub joining: BTreeSet<ExtensionCloudId>,
+}
+/// A line to take into an extension's folder.
+#[derive(Clone, Debug)]
+pub struct Take<'a> {
+    /// The folder its folder is in.
+    pub root: &'a Path,
+    pub id: &'a str,
+    pub key: &'a str,
+    /// The line, as its history calls it.
+    pub line: &'a str,
+    pub choices: &'a Choices,
+    pub by: &'a Author,
+    pub message: &'a str,
+}
+#[derive(Clone, Debug)]
+pub enum Taken {
+    /// The folder already has all of it.
+    Nothing,
+    Clashed(Vec<Clash>),
+    Taken,
+}
+
+/// What only the app can do for a project, open in a window or not.
+pub trait Mac {
+    fn open(&self) -> std::result::Result<Open, String>;
+    /// Makes `project` the open one in one undo step called `label`, unless
+    /// it changed since `at`: then nothing happens and it is `false`.
+    fn replace(
+        &self,
+        project: pm_model::Value,
+        label: &str,
+        at: (u64, u64),
+    ) -> std::result::Result<bool, String>;
+    /// Saves what isn't, and waits until the file is a version in the
+    /// project's history (while a pull is being finished: only saves).
+    fn save(&self) -> std::result::Result<SavedFile, String>;
+    /// Writes the file as the app holds the project, also when nothing was
+    /// changed: opening it may have upgraded what an older file says.
+    fn write(&self) -> std::result::Result<(), String>;
+    /// Has the file it is saved in read again as a version, in place of the
+    /// newest while only this Mac has that: a project just shared names the
+    /// originals it links to, which it didn't before, and the small copies
+    /// made of them since; and a pull's save has what was edited meanwhile.
+    fn save_again(&self) -> std::result::Result<(), String>;
+    /// `before`: the newest version's `extensions.lock`.
+    fn uses(&self, before: &serde_json::Value) -> std::result::Result<Uses, String>;
+    /// The fonts the project's text is set in, their files in the profile's
+    /// font cache. `None` when they can't be asked for: the list stays.
+    fn fonts(&self) -> std::result::Result<Option<FontsLock>, String>;
+    /// Gives the open project the fonts `lock` names, now in the cache.
+    fn take_fonts(&self, lock: &FontsLock) -> std::result::Result<(), String>;
+    /// Takes a line into a folder, through the one writer of extension
+    /// folders. Finds nothing to do when it was done before.
+    fn take(&self, take: &Take<'_>) -> std::result::Result<Taken, String>;
+    /// Folders or the registry changed: what is loaded is looked at again.
+    fn extensions_changed(&self);
+    /// Makes the small copy of the video `source`, or finds the one made
+    /// before; `None` when it gets none. `going` is told how far it is, 0 to
+    /// 1, and says when to stop.
+    fn small_copy(
+        &self,
+        source: &Path,
+        going: &dyn Fn(f64) -> bool,
+    ) -> std::result::Result<Option<PathBuf>, String>;
+    /// The small copies of the open project's footage that came, by asset:
+    /// played where the original isn't here.
+    fn take_small(&self, copies: Vec<(String, PathBuf)>);
+    /// Originals the project names are where it says they are now.
+    fn files_arrived(&self) -> std::result::Result<(), String>;
+}
+
+/// Who is signed in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+}
+/// Where a shared project is in the cloud.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub project: Uuid,
+    pub workspace: Uuid,
+}
+
+/// One project on this Mac, for one account.
+pub struct Shared<'a> {
+    pub cloud: &'a Cloud,
+    pub profile: &'a Path,
+    pub account: &'a Account,
+    /// The person at this Mac. `None` where nobody is, as for an agent: what
+    /// needs them stays a question.
+    pub person: Option<Person<'a>>,
+    pub history: ProjectHistory,
+    pub mac: &'a dyn Mac,
+    pub transfer: &'a Transfer,
+}
+
+/// Why something is not done yet, without being an error.
+enum Stop {
+    Failed(Error),
+    Ask(Box<Asked>),
+}
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+impl From<Asked> for Stop {
+    fn from(asked: Asked) -> Self {
+        Self::Ask(Box::new(asked))
+    }
+}
+impl From<pm_project_history::Error> for Stop {
+    fn from(error: pm_project_history::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+impl From<pm_ext_history::Error> for Stop {
+    fn from(error: pm_ext_history::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+impl From<pm_project_history::Error> for Error {
+    fn from(error: pm_project_history::Error) -> Self {
+        Self::Here(error.to_string())
+    }
+}
+impl From<pm_ext_history::Error> for Error {
+    fn from(error: pm_ext_history::Error) -> Self {
+        Self::Here(error.0)
+    }
+}
+type Step<T> = std::result::Result<T, Stop>;
+
+impl<'a> Shared<'a> {
+    fn id(&self) -> &str {
+        self.history.id()
+    }
+    fn extensions(&self) -> History {
+        History::new(self.profile)
+    }
+    fn registry(&self) -> Result<Registry> {
+        Ok(Registry::read(self.profile)?)
+    }
+    fn change_registry<T>(
+        &self,
+        change: impl FnOnce(&mut Registry) -> pm_ext_history::Result<T>,
+    ) -> Result<T> {
+        let held = self.extensions().lock()?;
+        Ok(Registry::change(self.profile, &held, change)?)
+    }
+    /// Where the project is in the cloud; `None` while it is only here.
+    pub fn link(&self) -> Result<Option<Link>> {
+        let sidecar = self.history.sidecar()?;
+        let id = |text: Option<String>| text.and_then(Uuid::new);
+        Ok(id(sidecar.cloud_project)
+            .zip(id(sidecar.workspace))
+            .map(|(project, workspace)| Link { project, workspace }))
+    }
+    fn linked(&self) -> Result<Link> {
+        (self.link()?).ok_or_else(|| Error::Here("This project isn’t shared yet.".into()))
+    }
+    fn author(&self) -> Author {
+        Author::person(Some(&self.account.name))
+    }
+    /// The refs, and what they say to refuse from now on.
+    fn refs(&self, link: &Link) -> Result<Refs> {
+        let refs = self.transfer.ask(|_| self.cloud.refs(&link.project))?;
+        self.note_blocked(&refs)?;
+        Ok(refs)
+    }
+    fn lock_of(&self, version: Option<ObjectId>) -> Result<Lock> {
+        let Some(version) = version else {
+            return Ok(Lock::default());
+        };
+        Lock::read(self.history.file(version, EXTENSIONS)?.as_deref())
+    }
+    /// Whether this Mac's newest version has `cloud` in its past.
+    fn has(&self, cloud: ObjectId) -> Result<bool> {
+        let Some(head) = self.history.head()? else {
+            return Ok(false);
+        };
+        Ok(self.history.lacks(&[cloud])?.is_empty()
+            && self.history.merge_base(head, cloud)? == Some(cloud))
+    }
+    /// Saves, and makes the newest version say which extensions and fonts it
+    /// was saved with. An extension or font that changed by itself is a
+    /// change of the project's too.
+    fn save(&self, refs: &Refs) -> Result<Uses> {
+        self.mac.save().map_err(Error::Here)?;
+        let head = (self.history.head()?)
+            .ok_or_else(|| Error::Here("Save the project first.".into()))?;
+        let mut files = self.history.files(head)?;
+        let before = lock_value(&files);
+        let mut uses = self.mac.uses(&before).map_err(Error::Here)?;
+        let mut now = Lock::of(&uses.lock)?;
+        let link = self.link()?;
+        self.note_holds(&mut now, &Lock::of(&before)?, &uses, refs, link.as_ref())?;
+        uses.lock = now.value();
+        if let Some(link) = &link {
+            let new = self.newcomers(link, refs, &now, &uses)?;
+            let elsewhere = new.into_iter().filter(|new| new.elsewhere);
+            uses.joining = elsewhere.map(|new| new.extension.cloud_id).collect();
+            now.entries.retain(|id, _| !uses.joining.contains(id));
+        }
+        let mut write = |name: &str, bytes: Vec<u8>| {
+            let old = files.insert(name.to_owned(), bytes.clone());
+            old.as_ref() != Some(&bytes)
+        };
+        let mut changed = write(EXTENSIONS, now.bytes());
+        if let Some(fonts) = self.mac.fonts().map_err(Error::Here)? {
+            changed |= write(lock::FONTS, lock::canonical(&fonts.to_value()));
+        } else if !files.contains_key(lock::FONTS) {
+            files.insert(lock::FONTS.into(), lock::canonical(&FontsLock::default().to_value()));
+            changed = true;
+        }
+        if changed {
+            match self.history.commit(Some(head), files, &self.author(), "Extensions and fonts") {
+                // Another save got in between.
+                Err(pm_project_history::Error::Moved) => return self.save(refs),
+                made => _ = made?,
+            }
+        }
+        let trees = (uses.loaded.iter())
+            .map(|found| (found.cloud_id.clone(), found.tree.to_string()))
+            .collect();
+        self.change_registry(|registry| registry.set_trees(self.id(), trees))?;
+        Ok(uses)
+    }
+    /// The person's signature on exactly `action`, asked for now.
+    fn signed(&self, action: &Action, reason: &str) -> Result<Proof> {
+        let person = self.person.ok_or_else(|| {
+            Error::Here("Only a person at this Mac can approve this.".into())
+        })?;
+        person.yes(action, reason).map_err(|why| match why {
+            NoYes::Cloud(error) => error,
+            why => Error::Here(why.to_string()),
+        })
+    }
+}
+fn lock_value(files: &Files) -> serde_json::Value {
+    let bytes = files.get(EXTENSIONS);
+    bytes.and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_default()
+}

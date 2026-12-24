@@ -320,6 +320,23 @@ pub struct Storage {
     pub uploading: u64,
     /// An owner's to see.
     pub extra: Option<ExtraStorage>,
+    /// Footage starts to leave the cloud then, as it isn't all paid for.
+    /// Until then all of it can be downloaded.
+    #[serde(default)]
+    pub ending: Option<Ending>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Ending {
+    pub at: Time,
+    pub why: EndingWhy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EndingWhy {
+    /// More than the plan holds.
+    Plan,
+    /// What was paid for past the plan runs out.
+    Extra,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct OldMediaProject {
@@ -378,6 +395,17 @@ pub enum SyncRefusal {
     ProxiesOnly { files: Vec<RefusedFile> },
     /// A push that would go through once a person lets the team read these.
     PersonRequired { extensions: Vec<NewToTeam> },
+    /// A render that can't be asked for. `version`: they can't read the
+    /// project's version itself.
+    RenderRefused { version: bool, extensions: Vec<Trouble> },
+}
+/// An extension that stands in the way of a render: not known here, blocked,
+/// or not the other person's to read.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Trouble {
+    /// An [`ExtensionCloudId`], or `store:<repo>`.
+    pub id: String,
+    pub why: String,
 }
 /// An extension a push is the first to bring to a team, written `<id> <at>`.
 #[derive(Clone, Debug, PartialEq, Eq)]

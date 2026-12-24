@@ -844,8 +844,9 @@ fn from_container_with_history(
     Ok(opened)
 }
 
-/// Share the vector upgrade between file and library opens.
-pub(crate) fn canonical_with_vectors(project: Value) -> Value {
+/// `project` as the app holds it once open: what older files and other Macs
+/// say in an older way is upgraded.
+pub fn canonical_with_vectors(project: Value) -> Value {
     let mut canonical = crate::model::to_canonical_without_key_ids(project);
     let _ = pm_eval::vector::migrate_project(
         &mut canonical,

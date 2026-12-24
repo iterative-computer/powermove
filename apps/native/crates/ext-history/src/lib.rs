@@ -42,6 +42,7 @@ mod merge;
 mod pack;
 pub mod registry;
 pub mod repo;
+mod share;
 
 pub use lines::{Incoming, LINE_MOVED, LINE_SAVED, LineChange};
 
@@ -116,6 +117,7 @@ pub fn case_clashes<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String>
     out.into_iter().collect()
 }
 pub use merge::{Choice, Choices, Clash, Sides, files as merge_files};
+pub use share::no_files;
 
 #[derive(Debug)]
 pub struct Error(pub String);
@@ -213,7 +215,7 @@ impl Author {
 }
 
 /// One source file of an extension.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct File {
     pub data: Vec<u8>,
     pub executable: bool,

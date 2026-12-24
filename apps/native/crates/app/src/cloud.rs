@@ -1306,6 +1306,16 @@ pub fn shared_projects(cx: &App) -> Option<pm_cloud_client::Cloud> {
     );
     Some(pm_cloud_client::Cloud::new(std::sync::Arc::new(transport)))
 }
+/// The account shared projects belong to; `None` signed out, or while it
+/// isn't known yet.
+pub fn shared_account(cx: &App) -> Option<pm_cloud_client::shared::Account> {
+    let cloud = cx.try_global::<Cloud>()?;
+    let account = cloud.account.as_ref().filter(|a| cloud.signed_in && !a.id.is_empty())?;
+    Some(pm_cloud_client::shared::Account {
+        id: account.id.clone(),
+        name: account.identity(),
+    })
+}
 /// Settings › Account reads this through the built-in facts.
 pub fn fact(cx: &App) -> Value {
     let Some(cloud) = cx.try_global::<Cloud>() else {
@@ -2166,6 +2176,7 @@ fn follow_activation(cx: &mut App) {
     cx.spawn(async move |cx| {
         while rx.recv().await.is_ok() {
             cx.update(|cx| {
+                crate::sharing::look_at_all(cx);
                 let Some(cloud) = cx.try_global::<Cloud>() else {
                     return;
                 };
