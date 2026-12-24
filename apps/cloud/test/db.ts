@@ -4,12 +4,20 @@ import { PGlite } from '@electric-sql/pglite';
 import { drizzle } from 'drizzle-orm/pglite';
 import { sql } from 'drizzle-orm';
 import { localData, tables, type Data, type Db } from '../src/db/client';
-export async function pgliteData(queries?: string[]): Promise<Data> {
+/** The migrated, empty database, made once per process: every test starts from a copy of it. */
+let migrated: Promise<Blob> | undefined;
+async function migrate(): Promise<Blob> {
   const client = new PGlite();
   for (const name of readdirSync(resolve(import.meta.dir,'../drizzle')).filter(x=>x.endsWith('.sql')).sort()) {
     const migration = readFileSync(resolve(import.meta.dir,'../drizzle',name),'utf8');
     for (const statement of migration.split('--> statement-breakpoint').map(s=>s.trim()).filter(Boolean)) await client.exec(statement);
   }
+  const files = await client.dumpDataDir('none');
+  await client.close();
+  return files;
+}
+export async function pgliteData(queries?: string[]): Promise<Data> {
+  const client = new PGlite({ loadDataDir: await (migrated ??= migrate()) });
   const concrete = drizzle(client, { schema: tables, logger: queries && { logQuery: (query) => { queries.push(query); } } }); const db = concrete as unknown as Db;
   const data = { db, authDb:()=>db, tx: <T>(fn:(tx:Db)=>Promise<T>) => concrete.transaction(tx => fn(tx as unknown as Db)), end:async()=>{}, close:()=>client.close() };
   return data;

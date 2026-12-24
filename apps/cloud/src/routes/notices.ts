@@ -1,0 +1,35 @@
+import { Hono } from 'hono';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { Notices, Reports } from '@powermove/registry/wire';
+import { callerOf, memberOf, notFound, projectAccess } from '../access';
+import { notices, workspaceReports } from '../db/schema';
+import type { Env } from '../env';
+import { inviteFor } from '../invites';
+import { limited } from '../people';
+import { bodyOf } from './session';
+
+export const noticeRoutes = new Hono<Env>()
+  .get('/', async (c) => {
+    const { userId } = callerOf(c), { db } = c.var.data;
+    const [rows, [unread]] = await Promise.all([
+      db.select().from(notices).where(eq(notices.userId, userId)).orderBy(desc(notices.createdAt), desc(notices.id)).limit(200),
+      db.select({ count: sql<number>`count(*)::int` }).from(notices).where(and(eq(notices.userId, userId), isNull(notices.readAt))),
+    ]);
+    return c.json({ items: rows.map((row) => ({ id: row.id, kind: row.kind, detail: row.detail, createdAt: row.createdAt.toISOString(), readAt: row.readAt?.toISOString() ?? null })), unread: unread!.count });
+  })
+  .post('/read', async (c) => {
+    const { userId } = callerOf(c), { ids } = await bodyOf(c, Notices.Read.Req.shape.body);
+    await c.var.data.db.update(notices).set({ readAt: new Date() }).where(and(eq(notices.userId, userId), inArray(notices.id, ids), isNull(notices.readAt)));
+    return c.body(null, 204);
+  });
+
+export const reportRoutes = new Hono<Env>()
+  .post('/', async (c) => {
+    const caller = callerOf(c), { about, id, reason } = await bodyOf(c, Reports.Add.Req.shape.body), { db } = c.var.data;
+    const place = about === 'workspace' ? { workspaceId: (await memberOf(db, caller, id)).workspaceId, projectId: null }
+      : about === 'project' ? await projectAccess(db, caller, id) : await inviteFor(db, caller, id);
+    if (!place) throw notFound();
+    await limited(c, 'report_user', caller.userId);
+    await db.insert(workspaceReports).values({ workspaceId: place.workspaceId, projectId: place.projectId, reporterId: caller.userId, reason });
+    return c.body(null, 204);
+  });

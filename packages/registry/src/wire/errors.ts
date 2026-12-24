@@ -4,7 +4,7 @@ import type { ScanKind } from '../scan';
 import { Permission, Sha1 } from './common';
 
 export const API_ERROR_CODES = [
-  'human_verification_required', 'bad_request', 'manifest_invalid', 'tree_invalid', 'handle_invalid', 'handle_reserved', 'version_invalid', 'unauthorized', 'forbidden', 'not_owner', 'not_found', 'head_moved', 'version_exists', 'handle_taken', 'handle_already_set', 'object_conflict', 'id_collision', 'same_as_origin', 'self_origin', 'author_mismatch', 'gone', 'too_large', 'object_missing', 'commit_missing', 'scan_blocked', 'permission_undeclared', 'limit_exceeded', 'rate_limited', 'quota_exceeded', 'internal', 'client_too_old'
+  'human_verification_required', 'bad_request', 'manifest_invalid', 'tree_invalid', 'handle_invalid', 'handle_reserved', 'version_invalid', 'unauthorized', 'forbidden', 'not_owner', 'not_found', 'head_moved', 'version_exists', 'handle_taken', 'handle_already_set', 'object_conflict', 'id_collision', 'same_as_origin', 'self_origin', 'author_mismatch', 'gone', 'too_large', 'object_missing', 'commit_missing', 'scan_blocked', 'permission_undeclared', 'limit_exceeded', 'rate_limited', 'quota_exceeded', 'internal', 'client_too_old', 'sole_owner'
 ] as const;
 export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
 const limitCode = z.enum(['too_many_files', 'tree_too_large', 'file_too_large', 'path_too_long'] satisfies RegistryLimitCode[]);
@@ -27,7 +27,9 @@ export const ApiErrorBody = z.discriminatedUnion('error', [
   simple('scan_blocked').extend({ findings: z.array(z.object({ path: z.string(), line: z.number().int().positive(), kind: scanKind })) }),
   simple('permission_undeclared').extend({ findings: z.array(z.object({ path: z.string(), line: z.number().int().positive(), capability: Permission.extract(['network', 'clipboard', 'project:write', 'full-access']) })) }),
   simple('limit_exceeded').extend({ code: limitCode }),
-  simple('client_too_old').extend({ minimum: z.string() })
+  simple('client_too_old').extend({ minimum: z.string() }),
+  /** The account is the only owner of these teams: each needs another owner, or to be deleted, first. */
+  simple('sole_owner').extend({ workspaces: z.array(z.object({ id: z.string(), name: z.string() })) })
 ]);
 export type ApiErrorBody = z.infer<typeof ApiErrorBody>;
 export const API_ERROR_STATUS: Record<ApiErrorCode, number> = {
@@ -36,7 +38,7 @@ export const API_ERROR_STATUS: Record<ApiErrorCode, number> = {
   head_moved: 409, version_exists: 409, handle_taken: 409, handle_already_set: 409, object_conflict: 409,
   id_collision: 409, same_as_origin: 409, self_origin: 409, author_mismatch: 409,
   gone: 410, too_large: 413, object_missing: 422, commit_missing: 422, scan_blocked: 422, permission_undeclared: 422, limit_exceeded: 422,
-  rate_limited: 429, quota_exceeded: 429, internal: 500, client_too_old: 426
+  rate_limited: 429, quota_exceeded: 429, internal: 500, client_too_old: 426, sole_owner: 409
 } satisfies Record<ApiErrorCode, number>;
 export class ApiError extends Error {
   constructor(public readonly body: ApiErrorBody) { super(body.detail ?? body.error); this.name = 'ApiError'; }

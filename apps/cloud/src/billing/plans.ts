@@ -2,10 +2,14 @@
    `forSale`: offered and bought now. Aero isn't yet (owner, 2026-11-26); its subscriptions, if any, still resolve. */
 export type PlanId = 'aerolite' | 'aero';
 /** `lookupKey` is only what stripe-setup names the price it creates; the Worker never resolves a plan by it. */
-export interface Plan { id: PlanId; name: string; priceCents: number; credits: number; lookupKey: string; envPrice: 'STRIPE_PRICE_AEROLITE' | 'STRIPE_PRICE_AERO'; forSale: boolean }
+export interface Plan { id: PlanId; name: string; priceCents: number; credits: number; lookupKey: string; envPrice: 'STRIPE_PRICE_AEROLITE' | 'STRIPE_PRICE_AERO'; forSale: boolean; includes: Includes }
+/** What a plan lets a workspace do in the cloud: share its projects with guests, have members (a team), sync its
+    Library between Macs, and hold this many bytes. Joining someone's project as a guest needs no plan. */
+export interface Includes { guests: boolean; teams: boolean; librarySync: boolean; storageBytes: number }
+const GB = 1e9;
 export const PLANS: readonly Plan[] = [
-  { id: 'aerolite', name: 'Aerolite', priceCents: 999, credits: 1000, lookupKey: 'powermove_aerolite_monthly', envPrice: 'STRIPE_PRICE_AEROLITE', forSale: true },
-  { id: 'aero', name: 'Aero', priceCents: 1999, credits: 2500, lookupKey: 'powermove_aero_monthly', envPrice: 'STRIPE_PRICE_AERO', forSale: false },
+  { id: 'aerolite', name: 'Aerolite', priceCents: 999, credits: 1000, lookupKey: 'powermove_aerolite_monthly', envPrice: 'STRIPE_PRICE_AEROLITE', forSale: true, includes: { guests: true, teams: false, librarySync: true, storageBytes: 10 * GB } },
+  { id: 'aero', name: 'Aero', priceCents: 1999, credits: 2000, lookupKey: 'powermove_aero_monthly', envPrice: 'STRIPE_PRICE_AERO', forSale: false, includes: { guests: true, teams: true, librarySync: true, storageBytes: 250 * GB } },
 ];
 export const isPlanId = (value: unknown): value is PlanId => PLANS.some(plan => plan.id === value);
 export const isForSale = (value: unknown): value is PlanId => PLANS.some(plan => plan.id === value && plan.forSale);

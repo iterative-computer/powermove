@@ -17,13 +17,14 @@ import { endpointFor, languageModel } from './providers';
 import { ChatRequest, UnsupportedRequest, invalidRequest, prepare } from './translate';
 import { ChunkEncoder } from './sse';
 import { V2Error, v2Body } from '../v2-error';
+import { ownWorkspace } from '../access';
 import { productionProblems } from '../production';
 import { emitter } from '../telemetry';
 import { priced, pricingOf } from './pricing';
 import { providerFailure, Replay, streamHeaders } from './recovery';
 
 /** What the Worker hands the object: the client's request, already validated, and who it is for. */
-export interface CallStart { request: unknown; userId: string; requestId: string; key: string; cacheKey: string; recover?: boolean }
+export interface CallStart { request: unknown; /** Missing from a Worker older than this object. */ workspaceId?: string; userId: string; requestId: string; key: string; cacheKey: string; recover?: boolean }
 
 const refuse = (error: V2Error, recover = false) => Response.json({
   error: { ...v2Body(error).error, ...(recover && error.retryAfter && { retryAfter: error.retryAfter }) },
@@ -79,8 +80,9 @@ export class AeroCall {
     if (await this.ctx.storage.get('start')) throw new V2Error(409, 'duplicate_request');
     await this.ctx.storage.put({ start: owner.token });
     const data = this.data(this.env);
+    const workspaceId = start.workspaceId ?? await ownWorkspace(data.db, start.userId);
     const globalDailyUsd = Number(this.env.AERO_GLOBAL_DAILY_USD ?? 50);
-    const meter = new Meter({ data, store: this.ctx.storage, pricing: pricingOf(this.env), userId: start.userId, key: start.key, model, requestedMax: prepared.maxOutputTokens, globalDailyNano: Math.round((Number.isFinite(globalDailyUsd) && globalDailyUsd >= 0 ? globalDailyUsd : 50) * 1e9), emit: emitter(this.env, (promise) => this.ctx.waitUntil?.(promise)) });
+    const meter = new Meter({ data, store: this.ctx.storage, pricing: pricingOf(this.env), workspaceId, userId: start.userId, key: start.key, model, requestedMax: prepared.maxOutputTokens, globalDailyNano: Math.round((Number.isFinite(globalDailyUsd) && globalDailyUsd >= 0 ? globalDailyUsd : 50) * 1e9), emit: emitter(this.env, (promise) => this.ctx.waitUntil?.(promise)) });
     const encoder = new ChunkEncoder(`chatcmpl-${start.requestId}`, model.id, model.provider);
     const replay = start.recover ? new Replay() : undefined;
     let failure: string | undefined;
