@@ -436,6 +436,7 @@ impl Syncing<'_> {
                 {
                     let why = match refusal.sync.as_deref() {
                         Some(SyncRefusal::GuestChange { .. }) => Kept::GuestChange,
+                        Some(SyncRefusal::BadExtension { .. }) => Kept::Blocked,
                         _ => Kept::Because(Error::Refused(refusal).to_string()),
                     };
                     out.kept.insert(here.name.clone(), why);

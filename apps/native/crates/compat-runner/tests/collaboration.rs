@@ -820,6 +820,25 @@ fn an_edited_store_extension_is_said_to_be_and_never_sent() {
 fn nothing_secret_leaves() {
     let secret = format!("const key = 'sk_live_{}';\n", "a1B2".repeat(6));
     let p = pair("quiet", &[layer("a", None)], |_| {});
+    // Nor in what the project is made of.
+    let clip = p.sam.0.path().join("clip.bin");
+    fs::write(&clip, [b"\0\x01clip", secret.as_bytes()].concat()).unwrap();
+    let was = p.one.project();
+    p.one.edit(|project| {
+        let size = fs::metadata(&clip).unwrap().len();
+        project["assets"]["clip"] =
+            json!({ "id": "clip", "name": "clip.bin", "kind": "video", "path": clip, "size": size });
+    });
+    let Pushed::Ask(asked) = p.one.try_push(&Answers::default(), None) else {
+        panic!("sent")
+    };
+    let Question::Secrets(found) = asked.question else { panic!("{:?}", asked.question) };
+    assert_eq!((&*found[0].file, found[0].latest), ("clip.bin", true));
+    p.one.edit(|project| *project = was);
+    p.one.push_as(None, |question| {
+        matches!(question, Question::Secrets(_)).then_some(Reply::LatestOnly)
+    });
+
     p.sam.extension("glow", &[("index.js", &secret)]);
     p.one.edit(|project| layers(project)[0] = layer("a", Some("glow.look")));
     let Pushed::Ask(asked) = p.one.try_push(&Answers::default(), None) else {
@@ -1442,6 +1461,35 @@ fn a_lost_answer_a_long_absence_and_the_end_of_access() {
     let theirs = p.ada.cloud();
     assert!(theirs.refs(&project).is_err());
     assert!(theirs.shared_projects().unwrap().is_empty());
+}
+
+#[test]
+fn what_others_do_to_an_extension_a_guest_brought_stays_out_of_their_library() {
+    let p = pair("brought", &[layer("a", None)], |_| {});
+    let kit = MacAt::new(&p.world, &p.world.person("Kit", None));
+    p.one.share_with(&p.sam, &kit);
+    let three = kit.join("brought");
+    p.ada.extension("glow", &[("index.js", "// one\n\n\n\n// two\n")]);
+    let own = Registry::read(&p.ada.profile()).unwrap();
+    p.two.edit(|project| layers(project)[0]["fx"] = layer("a", Some("glow.look"))["fx"].clone());
+    p.two.push();
+    assert!(!p.two.confined("glow"));
+    // Ada's own goes by an id of its own there: hers names nothing of theirs.
+    let folder = p.ada.profile().join("extensions/glow");
+    let mine = own.find(&folder).map(|found| found.cloud_id);
+    let refs = p.ada.cloud().refs(&p.two.link()).unwrap();
+    assert_eq!(refs.held.len(), 1);
+    assert_ne!(Some(refs.held[0].id.to_string()), mine);
+
+    // Kit changes it, while Ada goes on in the project too.
+    three.pull();
+    three.change_extension("glow", "index.js", "// one, Kit's\n\n\n\n// two\n");
+    three.push();
+    p.two.change_extension("glow", "index.js", "// one\n\n\n\n// two, Ada's\n");
+    p.two.pull();
+    assert_eq!(p.two.extension("glow", "index.js"), "// one, Kit's\n\n\n\n// two, Ada's\n");
+    assert!(p.two.confined("glow"));
+    assert_eq!(p.ada.library("glow", "index.js"), "// one\n\n\n\n// two\n");
 }
 
 #[test]
