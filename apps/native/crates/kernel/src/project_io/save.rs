@@ -162,6 +162,8 @@ pub struct SaveOptions {
     /// project's volume cannot prove the save durable (see
     /// [`SaveReceipt::unproven`]).
     pub unconfirmed: Option<PathBuf>,
+    /// Says which fonts the project carries. `None`: the ones the file has.
+    pub fonts: Option<crate::project_fonts::FontsOf>,
 }
 
 /// The `history` member a plan writes.
@@ -173,6 +175,15 @@ pub(crate) enum HistoryToWrite {
     /// recorded since). Decoded by the writer, on the save's thread, and
     /// only when it writes.
     Raw(crate::history::CompactJson),
+}
+impl HistoryToWrite {
+    /// Whether there may be a step to go back or forward to.
+    pub(crate) fn has_steps(&self) -> bool {
+        match self {
+            HistoryToWrite::Session(snapshot) => !snapshot.is_empty(),
+            HistoryToWrite::Raw(_) => true,
+        }
+    }
 }
 
 /// A save frozen at one document revision. `Send + 'static`: build it on the
@@ -269,6 +280,8 @@ pub struct SaveReceipt {
     pub version: Arc<FileVersion>,
     /// Every record of the new file, as ranges of it.
     pub media: MediaTable,
+    /// The fonts the file now carries; `None` when nothing was written.
+    pub(crate) fonts: Option<crate::project_fonts::Written>,
     /// Bytes of media kept without being written again (append layout) or
     /// copied from the previous file's ranges (compaction).
     pub reused_media_bytes: u64,
@@ -644,6 +657,13 @@ impl SavePlan {
     /// [`ProjectIoError::Finalize`] and [`ProjectIoError::Conflict`] for the
     /// two cases that say otherwise).
     pub fn run(&self) -> Result<SaveReceipt, ProjectIoError> {
+        match self.with_fonts() {
+            Some(plan) => plan.write(),
+            None => self.write(),
+        }
+    }
+
+    fn write(&self) -> Result<SaveReceipt, ProjectIoError> {
         if let Some(receipt) = self.unchanged_receipt() {
             return Ok(receipt);
         }
@@ -682,7 +702,10 @@ impl SavePlan {
                 _ => Default::default(),
             })
             .unwrap_or_default();
-        self.media.iter().any(|entry| !assets.contains(&entry.id))
+        let font = |entry: &MediaEntry| {
+            (entry.id.as_str()).is_some_and(crate::project_fonts::is_font_record)
+        };
+        (self.media.iter()).any(|entry| !assets.contains(&entry.id) && !font(entry))
     }
 
     /// The receipt of a save that writes nothing: the destination is still
@@ -750,6 +773,7 @@ impl SavePlan {
             version: version.clone(),
             // The store keeps its media ranges as they are.
             media: MediaTable::default(),
+            fonts: None,
             reused_media_bytes: 0,
             backup: None,
             displaced: None,
@@ -1192,6 +1216,7 @@ impl SavePlan {
             file_hash,
             document_sha256: doc_sha,
             version,
+            fonts: Some(self.fonts_written(&table)),
             media: table,
             reused_media_bytes,
             backup,

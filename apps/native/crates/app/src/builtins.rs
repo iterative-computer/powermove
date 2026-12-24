@@ -1546,7 +1546,17 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let families = crate::colour_panel::font_families();
+        let mut families = crate::colour_panel::font_families();
+        // The project's own, which this Mac may not have.
+        if let (Some(p), Some(fonts)) = (&self.published, crate::text_host::project_fonts()) {
+            for family in fonts.families(p.snapshot.doc_id) {
+                if !families.iter().any(|f| f.eq_ignore_ascii_case(&family)) {
+                    let key = family.to_lowercase();
+                    let at = families.partition_point(|f| f.to_lowercase() < key);
+                    families.insert(at, family);
+                }
+            }
+        }
         let current = request.input["current"].as_str().unwrap_or_default();
         if let Some(previous) = self.builtins.font_pick.take() {
             previous.0.platform_reply(previous.1, Ok(Value::Null));

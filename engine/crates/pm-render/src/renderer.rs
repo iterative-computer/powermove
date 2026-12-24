@@ -1424,6 +1424,23 @@ impl Renderer {
         self.text_gpu.clear();
     }
 
+    /// Draws text with the fonts of `generation`, kept from before or made
+    /// now; see [`crate::text::TextContext::switch_fonts`].
+    #[cfg(target_os = "macos")]
+    pub(crate) fn switch_text_fonts(
+        &mut self,
+        generation: u64,
+        live: impl Fn(u64) -> bool,
+        make: impl FnOnce() -> Box<dyn crate::text::TextFonts>,
+    ) -> bool {
+        self.clear_draw_reuse();
+        let made = self.text.switch_fonts(generation, live, make);
+        if made {
+            self.text_gpu.clear();
+        }
+        made
+    }
+
     /// Text layout and rendering state (profiles, the captions switch).
     pub fn text(&mut self) -> &mut crate::text::TextContext {
         &mut self.text

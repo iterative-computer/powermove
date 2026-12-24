@@ -3,7 +3,8 @@ import { and, eq, sql } from 'drizzle-orm';
 import { medianSecret, medianSiteSigningKey, publicKeyFromMedianKey } from '@mediansh/agent-tools';
 import { withData } from './db';
 import { seedSession } from './helpers';
-import { type Stack, buyPack, checkout, invoiceOf, pay, selling, stack, subscribe, team } from './billing-helpers';
+import { type Stack, buyPack, checkout, invoiceOf, pay, selling, stack, subscribe, team, unheard } from './billing-helpers';
+import { storageBalance } from '../src/billing/storage';
 import { on } from './storage-fixture';
 import { session as sessionTable, user, verification } from '../src/db/auth-schema';
 import { aeroBlocks, moderationLog, workspaces } from '../src/db/schema';
@@ -483,3 +484,28 @@ test("a team's storage: what it holds and owes, the unused part of a payment bac
     expect([await leaves(), await t.fate(file)]).toEqual([9, 'stored']);
   } finally { error.mockRestore(); }
 }));
+
+test('support can give back what is left of storage once, whichever payments it is asked for, and however Stripe answers', on(async (t, data) => {
+  const { s } = t, tool = async (invoiceId: string, more: object = {}) => call(s, 'refundInvoice', { workspace: t.id, invoiceId }, as(s), { approvedBy: 'Jude', ...more });
+  s.env.MEDIAN_KEY = testKey(); s.env.MEDIAN_TOOLS_URL = 'https://cloud.trypowermove.com/v1/median';
+  s.stripe.state.tax = 10;
+  await t.limit(400, 1200); await t.upload(400); await t.upload(150); await data.db.execute(sql`delete from uploads`);
+  await t.footage(550);
+  await t.pass(10, { cron: false }); await t.run();
+  const paid = await t.payments(), left = async () => Math.round(await storageBalance(data.db, t.id) / 1e7);
+  expect(paid.length).toBeGreaterThan(1);
+  const had = await left(), charges = [...s.stripe.state.charges.values()].filter(({ payment_intent }) => paid.some(({ invoiceId }) => s.stripe.state.invoices.get(invoiceId!)!.payment_intent === payment_intent)), given = () => charges.reduce((sum, { amount_refunded }) => sum + amount_refunded, 0);
+  // Refused at first: nothing went, and nothing is lost.
+  s.stripe.failRequests(/POST \/v1\/refunds/);
+  const [first, ...rest] = paid.map(({ invoiceId }) => invoiceId!);
+  await tool(first!);
+  expect(given()).toBe(0);
+  s.stripe.failRequests(null);
+  // Nobody tells us of the refunds.
+  await unheard(s, async () => { for (const invoice of [first!, first!, ...rest, ...rest]) await tool(invoice); });
+  expect(Math.abs(given() - Math.round(had * 1.1))).toBeLessThanOrEqual(2);
+  // Less than a cent of it can't be given back.
+  expect(await left()).toBeLessThanOrEqual(1);
+  for (const event of [...s.stripe.state.events]) await s.stripe.redeliver(event.id);
+  expect(await left()).toBeLessThanOrEqual(1);
+}), 30_000);

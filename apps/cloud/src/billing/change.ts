@@ -90,18 +90,27 @@ export async function atPeriodEnd(data: Data, env: CloudflareBindings, payer: Pa
     if (to && isUp(sub.plan, to)) throw new V2Error(409, 'changed');
     if (to && to !== sub.plan && !isForSale(to)) throw new V2Error(400, 'invalid_plan');
     if (to && to !== sub.plan && publicStatus(sub.status) !== 'active') throw new V2Error(409, 'payment_failed');
-    const stripe = stripeClient(env), now = await stripe.subscriptions.retrieve(sub.id), schedule = idOf(now.schedule as string | { id: string } | null);
-    if (schedule) await stripe.subscriptionSchedules.release(schedule);
-    if (now.cancel_at_period_end !== (to === null)) await stripe.subscriptions.update(sub.id, { cancel_at_period_end: to === null });
-    if (to && to !== sub.plan) {
-      const made = await stripe.subscriptionSchedules.create({ from_subscription: sub.id }), [phase] = made.phases;
-      const discounts = (phase!.discounts ?? []).flatMap(({ coupon, discount, promotion_code }) => discount ? { discount: idOf(discount)! } : coupon ? { coupon: idOf(coupon)! } : promotion_code ? { promotion_code: idOf(promotion_code)! } : []);
-      const kept = { ...(discounts.length && { discounts }), proration_behavior: 'none' as const };
-      await stripe.subscriptionSchedules.update(made.id, {
-        end_behavior: 'release', proration_behavior: 'none',
-        phases: [{ ...kept, items: [{ price: idOf(phase!.items[0]!.price)!, quantity: 1 }], start_date: phase!.start_date, end_date: phase!.end_date }, { ...kept, items: [{ price: priceFor(env, planById(to)), quantity: 1 }], duration: { interval: 'month', interval_count: 1 } }],
-      });
+    const before = (await stripeClient(env).subscriptions.retrieve(sub.id)).cancel_at_period_end ? null : isPlanId(sub.nextPlan) ? sub.nextPlan : sub.plan;
+    try { await arrange(env, sub, to); } catch (error) {
+      // Half of it may be done. What they chose before stays, above all an end: nobody is charged for a plan they ended.
+      await arrange(env, sub, before).catch((again) => console.error('billing: the end of a plan is not as it was chosen', sub.id, (again as Error).name));
+      throw error;
     }
     await tx.update(subscriptions).set({ nextPlan: to && to !== sub.plan ? to : null }).where(eq(subscriptions.id, sub.id));
   });
+}
+/** Has Stripe do that when the period ends, whatever it was to do until now. */
+async function arrange(env: CloudflareBindings, sub: Sub, to: PlanId | null): Promise<void> {
+  const stripe = stripeClient(env), now = await stripe.subscriptions.retrieve(sub.id), schedule = idOf(now.schedule as string | { id: string } | null);
+  if (schedule) await stripe.subscriptionSchedules.release(schedule);
+  if (now.cancel_at_period_end !== (to === null)) await stripe.subscriptions.update(sub.id, { cancel_at_period_end: to === null });
+  if (to && to !== sub.plan) {
+    const made = await stripe.subscriptionSchedules.create({ from_subscription: sub.id }), [phase] = made.phases;
+    const discounts = (phase!.discounts ?? []).flatMap(({ coupon, discount, promotion_code }) => discount ? { discount: idOf(discount)! } : coupon ? { coupon: idOf(coupon)! } : promotion_code ? { promotion_code: idOf(promotion_code)! } : []);
+    const kept = { ...(discounts.length && { discounts }), proration_behavior: 'none' as const };
+    await stripe.subscriptionSchedules.update(made.id, {
+      end_behavior: 'release', proration_behavior: 'none',
+      phases: [{ ...kept, items: [{ price: idOf(phase!.items[0]!.price)!, quantity: 1 }], start_date: phase!.start_date, end_date: phase!.end_date }, { ...kept, items: [{ price: priceFor(env, planById(to)), quantity: 1 }], duration: { interval: 'month', interval_count: 1 } }],
+    });
+  }
 }

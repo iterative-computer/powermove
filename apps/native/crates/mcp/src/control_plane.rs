@@ -1349,7 +1349,12 @@ pub fn list_system_fonts() -> Vec<String> {
         .clone()
 }
 
-pub fn measure_font_with_shaping(args: &Value, shape: bool) -> Result<Value> {
+/// `own`: the fonts the open project carries.
+pub fn measure_font_with_shaping(
+    args: &Value,
+    shape: bool,
+    own: Option<&std::sync::Arc<pm_text::project_fonts::FontSet>>,
+) -> Result<Value> {
     let text = args["text"]
         .as_str()
         .ok_or_else(|| Error::invalid("fonts.measure requires text"))?;
@@ -1363,7 +1368,8 @@ pub fn measure_font_with_shaping(args: &Value, shape: bool) -> Result<Value> {
     let max_width = args["maxWidth"].as_f64().filter(|n| n.is_finite() && *n > 0.0);
 
     #[cfg(target_os = "macos")]
-    if shape && let Some(reg) = pm_text::registry::CoreTextRegistry::try_new() {
+    if shape && let Some(mut reg) = pm_text::registry::CoreTextRegistry::try_new() {
+        reg.use_fonts(own);
         let weight = args["weight"]
             .as_f64()
             .filter(|n| n.is_finite() && *n > 0.0);
@@ -1439,7 +1445,7 @@ pub fn measure_font_with_shaping(args: &Value, shape: bool) -> Result<Value> {
 }
 
 fn measure_font(args: &Value) -> Result<Value> {
-    measure_font_with_shaping(args, false)
+    measure_font_with_shaping(args, false, None)
 }
 
 fn req_str(v: &Value, key: &str) -> Result<String> {

@@ -3982,6 +3982,7 @@ impl Controller {
                         v.load_recent(cx);
                         v.offer_stranded_copies(cx);
                         v.tell_kept_beside(cx);
+                        v.tell_missing_fonts(cx);
                         if !extension_failures.is_empty() {
                             v.message = extension_failures.join(" ");
                             v.errors.borrow_mut().push("Project extensions", &v.message);
@@ -4125,6 +4126,40 @@ impl Controller {
             restored,
             other,
         })
+    }
+    /// Says once which of the project's fonts neither it nor this Mac has,
+    /// and what is drawn meanwhile; the inspector says so for as long.
+    fn tell_missing_fonts(&mut self, cx: &mut Context<Self>) {
+        let (Some(session), Some(published), Some(host)) = (
+            self.session.clone(),
+            self.published.clone(),
+            crate::text_host::project_fonts().cloned(),
+        ) else {
+            return;
+        };
+        let news = cx.background_executor().spawn(async move {
+            let snapshot = &published.snapshot;
+            if let Err(why) = host.look(snapshot.doc_id, &snapshot.document) {
+                eprintln!("the project's fonts could not be looked at: {why}");
+                return Vec::new();
+            }
+            host.news(snapshot.doc_id, &published.project)
+        });
+        cx.spawn(async move |this, cx| {
+            let news = news.await;
+            let Some(text) = crate::text_host::missing_fonts_line(&news) else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                // The window shows another project by now: not its notice.
+                if v.session.as_ref() == Some(&session) {
+                    v.errors.borrow_mut().push("Fonts", &text);
+                    v.message = text;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     /// Files kept beside this project's file that nobody was told about: a
     /// version that arrived during a save no window showed the end of (at

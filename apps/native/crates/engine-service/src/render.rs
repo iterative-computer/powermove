@@ -1272,6 +1272,12 @@ impl Engine {
             self.studio_resources = Default::default();
             self.studio_presence = None;
         }
+        // The closed project's own fonts go with everything laid out in them.
+        for fonts in [&mut self.fonts, &mut self.settle_fonts].into_iter().flatten() {
+            fonts.leave_project();
+        }
+        self.renderer.set_text_fonts(None);
+        self.font_warm = Default::default();
         self.font_generation = None;
         self.hdr = None;
         self.missing_effects.clear();
@@ -1836,8 +1842,12 @@ impl Engine {
         self.compat_document = None;
         self.renderer.set_compat_rasters(None);
     }
-    /// The next frames are `doc_id`'s: they ask that document's store.
-    pub(crate) fn use_compat_document(&mut self, doc_id: u64) {
+    /// The next frames are `doc_id`'s: they ask that document's store, and
+    /// draw with the fonts it carries.
+    pub(crate) fn use_document(&mut self, doc_id: u64) {
+        for fonts in [&mut self.fonts, &mut self.settle_fonts].into_iter().flatten() {
+            fonts.use_project(doc_id);
+        }
         let store = self.compat.as_ref().map(|stores| stores.document(doc_id));
         if store.as_ref().map(Arc::as_ptr) != self.compat_document.as_ref().map(Arc::as_ptr) {
             self.renderer.set_compat_rasters(
@@ -2285,7 +2295,7 @@ impl Engine {
         self.point_edit_layer = look.point_edit_layer.clone();
         self.mastering = look.mastering;
         self.set_resources(look.resources.clone());
-        self.use_compat_document(look.doc_id);
+        self.use_document(look.doc_id);
     }
     /// Each viewer supplies its tier before rendering on this shared worker.
     /// Frame cache identities include the tier, independently for each view.

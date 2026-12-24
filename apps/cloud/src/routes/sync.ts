@@ -195,7 +195,10 @@ export const storageRoutes = new Hono<Env>()
     return c.json({ media: await oldMedia(db, workspaceId) });
   })
   .post('/:workspaceId/storage/remove', async (c) => c.json(await removeMedia(c.var.data, callerOf(c), workspaceOf(c), (await body(c, Storage.Remove.Req)).media)))
-  .post('/:workspaceId/storage/restore', async (c) => c.json(await restoreMedia(c.var.data, callerOf(c), workspaceOf(c), (await body(c, Storage.Restore.Req)).media)))
+  .post('/:workspaceId/storage/restore', async (c) => {
+    const { media } = await body(c, Storage.Restore.Req);
+    return c.json(await funded(c.var.data, c.env, () => restoreMedia(c.var.data, callerOf(c), workspaceOf(c), media)));
+  })
   .put('/:workspaceId/blocked/:id/:tree', async (c) => {
     const caller = callerOf(c), { workspaceId, id, tree } = Storage.Block.Req.shape.params.parse(c.req.param());
     await c.var.data.tx(async (tx) => {

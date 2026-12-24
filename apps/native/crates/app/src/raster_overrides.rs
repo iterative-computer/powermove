@@ -238,6 +238,7 @@ impl Overrides {
     }
     pub(crate) fn hooks(&self) -> RasterHooks {
         let rasters = self.rasters.clone();
+        let doc_id = self.jobs.doc_id;
         // An export realm's layers paint from its frozen document.
         let base = Arc::new(move |request: BaseRasterRequest| {
             let rasters = rasters
@@ -245,6 +246,7 @@ impl Overrides {
                 .ok_or("This window has no layer raster worker")?;
             let started = std::time::Instant::now();
             let painted = rasters.raster(BaseRequest {
+                doc_id,
                 document: request.document,
                 composition: request.composition,
                 layer: request.layer,
