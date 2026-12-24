@@ -1,0 +1,74 @@
+/* Who may do what in a workspace and a project. Every route asks here, with the transaction it reads or writes in, and
+   nothing else decides it: knowing an id, a document id or a hash is never access.
+
+   The answers are a role or a refusal. Someone with no access gets `not_found` whether or not the thing exists, or was
+   deleted; only those who had access learn that it is suspended. */
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import type { Context } from 'hono';
+import type { Db } from './db/client';
+import { projectGuests, projects, workspaceMembers, workspaces } from './db/schema';
+import type { Env } from './env';
+import { V2Error } from './v2-error';
+
+/** Who is asking. A signed-in person for now; anything else that may read a project (a render job) is a kind of its
+    own, never a person's sign-in handed over. */
+export type Caller = { kind: 'person'; userId: string };
+export type Role = 'owner' | 'member';
+export interface Member { workspaceId: string; role: Role; /** The person's own workspace, which only ever has them. */ personal: boolean }
+export interface ProjectAccess { projectId: string; workspaceId: string; as: Role | 'guest' }
+export interface Hold {
+  /** For a transaction that writes on the strength of the answer: nobody's access here changes until it ends, and one
+      that waited for a removal sees the person gone. */
+  hold?: boolean;
+}
+
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const notFound = () => new V2Error(404, 'not_found');
+
+/** The signed-in person, or a 401. */
+export function callerOf(c: Context<Env>): Caller {
+  const session = c.var.session;
+  if (!session) throw new V2Error(401, 'unauthorized');
+  return { kind: 'person', userId: session.userId };
+}
+
+/** Locks a workspace's row against everything that changes who is in it (those take it `for update`). */
+export const holdWorkspace = (tx: Db, workspaceId: string, how: 'share' | 'update') =>
+  tx.execute(how === 'share' ? sql`select 1 from workspaces where id = ${workspaceId}::uuid for share` : sql`select 1 from workspaces where id = ${workspaceId}::uuid for update`);
+
+/** The caller's place in a workspace, or a 404. */
+export async function memberOf(tx: Db, caller: Caller, workspaceId: string, { hold }: Hold = {}): Promise<Member> {
+  if (!UUID.test(workspaceId)) throw notFound();
+  if (hold) await holdWorkspace(tx, workspaceId, 'share');
+  const [row] = await tx.select({ id: workspaces.id, role: workspaceMembers.role, personalOf: workspaces.personalOf, suspendedAt: workspaces.suspendedAt })
+    .from(workspaces).innerJoin(workspaceMembers, and(eq(workspaceMembers.workspaceId, workspaces.id), eq(workspaceMembers.userId, caller.userId)))
+    .where(and(eq(workspaces.id, workspaceId), isNull(workspaces.deletedAt))).limit(1);
+  if (!row) throw notFound();
+  if (row.suspendedAt) throw new V2Error(403, 'suspended');
+  return { workspaceId: row.id, role: row.role, personal: row.personalOf !== null };
+}
+
+/** As `memberOf`, for what only an owner does: a member is told so. */
+export async function ownerOf(tx: Db, caller: Caller, workspaceId: string, hold?: Hold): Promise<Member> {
+  const member = await memberOf(tx, caller, workspaceId, hold);
+  if (member.role !== 'owner') throw new V2Error(403, 'owners_only');
+  return member;
+}
+
+/** What the caller is to a project: an owner or member of its workspace, a guest of the project, or a 404. */
+export async function projectAccess(tx: Db, caller: Caller, projectId: string, { hold }: Hold = {}): Promise<ProjectAccess> {
+  if (!UUID.test(projectId)) throw notFound();
+  // Locked first and read after, in two statements: one that waited for the lock would still read the old members.
+  if (hold) await tx.execute(sql`select 1 from projects p join workspaces w on w.id = p.workspace_id where p.id = ${projectId}::uuid for share`);
+  const [row] = await tx.select({
+    id: projects.id, workspaceId: projects.workspaceId, role: workspaceMembers.role, guest: projectGuests.userId,
+    suspended: sql<boolean>`${projects.suspendedAt} is not null or ${workspaces.suspendedAt} is not null`,
+  }).from(projects).innerJoin(workspaces, eq(workspaces.id, projects.workspaceId))
+    .leftJoin(workspaceMembers, and(eq(workspaceMembers.workspaceId, projects.workspaceId), eq(workspaceMembers.userId, caller.userId)))
+    .leftJoin(projectGuests, and(eq(projectGuests.projectId, projects.id), eq(projectGuests.userId, caller.userId)))
+    .where(and(eq(projects.id, projectId), isNull(projects.deletedAt), isNull(workspaces.deletedAt))).limit(1);
+  const as = row?.role ?? (row?.guest ? 'guest' : null);
+  if (!row || !as) throw notFound();
+  if (row.suspended) throw new V2Error(403, 'suspended');
+  return { projectId: row.id, workspaceId: row.workspaceId, as };
+}
