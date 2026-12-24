@@ -135,12 +135,12 @@ fn measure_scene(host: &Automation, id: &str, doc: &Value, time: f64) -> Result<
         if layer["on"] == false
             || pm_scene3d::contract::GROUPS
                 .iter()
-                .any(|&k| k != "materialOptions" && object.get(k).is_some())
+                .any(|&k| !matches!(k, "materialOptions" | "code") && object.get(k).is_some())
         {
             continue;
         }
         let local_time = time - layer["from"].as_f64().unwrap_or(0.);
-        let b = geometry::local_bounds(&object["source"], &*assets, &doc["assets"], local_time)
+        let b = geometry::object_bounds(object, &*assets, &doc["assets"], local_time)
             .and_then(|b| geometry::transform(b, *world))
             .map_err(|e| Error::invalid(format!("{key}: {e}")))?;
         let mut rect = [
@@ -190,6 +190,21 @@ pub fn scene(host: &Automation, id: &str, args: &Value) -> Result<Value> {
     if args["measure"] == true {
         let time = args["time"].as_f64().unwrap_or_else(|| host.playhead(id));
         return measure_scene(host, id, &p, time);
+    }
+    if args["written"] == true {
+        // What pm.make3d needs to know, without materials or meshes.
+        let mut layers = vec![];
+        for layer in p["layers"].as_array().into_iter().flatten() {
+            let Some(role) = pm_scene3d::schema::role(layer) else { continue };
+            let data = &layer["d"]["data"];
+            let object = &data["object"];
+            layers.push(json!({"id":layer["id"],"name":layer["name"],"role":role.key(),"on":layer["on"],
+                "code":pm_scene3d::code::current(object),"from":layer["from"],"dur":layer["dur"],
+                "world":object.get("world").is_some(),
+                "shape":role == pm_scene3d::schema::Role::Object && !["world", "fog", "terrain", "scatter"].iter().any(|k| object.get(*k).is_some()),
+                "imported":object["useSourceMaterials"] == true,"studio":data["light"]["studioSlot"]}));
+        }
+        return Ok(json!({"layers":layers,"w":p["w"],"h":p["h"],"dur":p["dur"]}));
     }
     if args["recipes"] == true {
         // Keep large baked meshes out of the script heap on readback.

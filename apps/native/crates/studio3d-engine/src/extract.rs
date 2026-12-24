@@ -26,6 +26,10 @@ pub trait SceneSource: Send + Sync {
     /// True when rendering a multi-frame video export sequence so Frame 0 uses
     /// the exact same video pipeline as Frames 1+.
     fn is_video_sequence(&self) -> bool { false }
+    /// True for a small picture someone waits for, such as an agent's look at
+    /// its edit. Haze, skin and fibers then take a video frame's paths, which
+    /// resolve them as well several times faster.
+    fn is_glance(&self) -> bool { false }
     /// False across a cut to another camera: neither the picture of the frame
     /// before nor the blur of this one reaches over it.
     fn same_shot(&self, _one: &SceneRequest, _other: &SceneRequest) -> bool { true }
@@ -993,7 +997,8 @@ impl Extractor {
     ) -> (Vec<u8>, Option<&'a Arc<[Vec3]>>, &'a [u8]) {
         let world = &input.scene.world;
         let mut key = format!(
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            world.volume_grids.iter().map(|g| g.as_ref().map(|g| g.id)).collect::<Vec<_>>(),
             world.sky,
             world.atmosphere,
             world.volumes,

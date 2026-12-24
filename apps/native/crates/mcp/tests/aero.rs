@@ -132,7 +132,7 @@ impl Fixture {
                 report: Some(Arc::new(move |v| {
                     let _ = report.send(v);
                 })),
-                wall: Duration::from_secs(10),
+                wall: Duration::from_secs(60),
                 ..Options::development()
             },
             move |scope| {

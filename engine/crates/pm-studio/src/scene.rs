@@ -306,6 +306,12 @@ impl GpuLight {
         self
     }
 
+    /// A distant light that is itself never seen.
+    pub fn unseen(mut self) -> Self {
+        debug_assert_eq!(self.pos[3], 3.);
+        self.u[1] = 1.;
+        self
+    }
     /// A distant light from `toward` (the direction to the sun), its disc
     /// `angular_radius` radians across.
     pub fn sun(toward: Vec3, angular_radius: f32, radiance: Vec3) -> GpuLight {
