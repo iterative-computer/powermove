@@ -33,6 +33,7 @@ mod video;
 pub mod workspace_line;
 pub use store_dispatch::KernelStoreDispatch;
 pub mod transport;
+pub use pm_text::host::FontsFor;
 pub use recorder::{CanvasText, NativeHost, NoEvents, RealmEvents};
 pub use store_kernel::{KernelStoreAdapter, StoreArchive, StoreAuthority};
 pub use store_runtime::{
@@ -180,6 +181,8 @@ pub struct FrameRequest<'a> {
     /// window realm's last received): the frame is of it, so the realm can
     /// answer its overrides while it waits (`None`: the kernel's project now).
     pub published: Option<Arc<pm_kernel::Published>>,
+    /// An export realm's fonts (`None`: the open project's).
+    pub fonts: Option<FontsFor>,
 }
 /// A layer's base raster (`render.raster`, today's `PM.raster` before any
 /// override): the layer by id, or the object an override passed.
@@ -195,6 +198,8 @@ pub struct BaseRasterRequest {
     pub crop: Option<[u32; 4]>,
     /// For an uncropped base, return geometry and defer painting the canvas.
     pub geometry_only: bool,
+    /// An export realm's fonts (`None`: the open project's).
+    pub fonts: Option<FontsFor>,
 }
 /// A base raster's straight RGBA8 canvas and today's geometry.
 pub struct BaseRasterReply {
@@ -248,10 +253,20 @@ pub struct RasterHooks {
     >,
     /// The answers to one batch of needs, in the batch's order.
     pub answers: Arc<dyn Fn(u64, Vec<RasterAnswer>) + Send + Sync>,
-    /// Whether a `raster` override is registered, the generation of
-    /// wrappers answering (it changes whenever they do), and the identity of
-    /// the compiled code they run ([`code_identity`]; 0 while unknown).
-    pub producing: Arc<dyn Fn(bool, u64, u64) + Send + Sync>,
+    pub producing: Arc<dyn Fn(Producing) + Send + Sync>,
+}
+/// What a realm answers raster overrides with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Producing {
+    /// Whether a `raster` override is registered.
+    pub on: bool,
+    /// The generation of the wrappers answering.
+    pub wrappers: u64,
+    /// Another number whenever earlier answers are stale: other wrappers, or
+    /// other fonts in the page they measure text in.
+    pub epoch: u64,
+    /// The compiled code the wrappers run ([`code_identity`]; 0 while unknown).
+    pub code: u64,
 }
 
 /// Identity of the compiled extension code in a realm's records (each
@@ -1187,7 +1202,7 @@ mod tests {
                     });
                 }
             }),
-            producing: Arc::new(move |on, epoch, _| o.lock().unwrap().push((on, epoch))),
+            producing: Arc::new(move |p| o.lock().unwrap().push((p.on, p.epoch))),
         }));
         (runner, painted, answered, producing)
     }
@@ -1465,7 +1480,7 @@ mod tests {
                     });
                 }
             }),
-            producing: Arc::new(|_, _, _| {}),
+            producing: Arc::new(|_| {}),
         }));
         (runner, painted, answered)
     }

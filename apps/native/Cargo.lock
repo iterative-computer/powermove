@@ -5925,6 +5925,7 @@ dependencies = [
  "pm-runtime-v8",
  "pm-scene3d",
  "pm-store-host",
+ "pm-text",
  "png",
  "regex",
  "resvg",

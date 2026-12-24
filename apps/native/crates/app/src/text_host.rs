@@ -7,7 +7,7 @@ use pm_kernel::project_fonts::{FontNotice, SharedProjectFonts};
 use pm_kernel::text_host::{SharedTextHost, TextHost};
 use pm_kernel::{Published, QueryContext, QueryError, QueryMirror};
 use pm_render::text::host::RenderFonts;
-use pm_text::host::{BrokerResolver, FontBroker};
+use pm_text::host::{BrokerResolver, FontBroker, FontsFor};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -32,6 +32,10 @@ impl TextHost for RegistryText {
 static FONTS: OnceLock<RenderFonts> = OnceLock::new();
 pub(crate) fn render_fonts() -> Option<RenderFonts> {
     FONTS.get().map(RenderFonts::sibling)
+}
+/// What text drawn with `fonts` is of: another number once they are others.
+pub(crate) fn generation(fonts: &FontsFor) -> u64 {
+    (FONTS.get()).map_or(0, |app| app.broker.with(fonts).generation())
 }
 /// The open projects' own fonts; set once with the kernel's host.
 static PROJECT_FONTS: OnceLock<Arc<ProjectFontHost>> = OnceLock::new();
@@ -186,7 +190,7 @@ fn fill(q: &mut QueryContext, broker: Option<&FontBroker>) -> bool {
 /// typewriter caret placed from such a measurement lands where it always
 /// landed). Off main only: it waits on the registry.
 pub fn page_faces(
-    doc_id: Option<u64>,
+    whose: &FontsFor,
     wanted: &[(String, u16, bool)],
 ) -> Vec<pm_compat_host::PageFace> {
     use pm_compat_host::SharedBytes;
@@ -204,11 +208,7 @@ pub fn page_faces(
     let Some(fonts) = FONTS.get() else {
         return vec![];
     };
-    let broker = match doc_id {
-        Some(doc_id) => fonts.broker.for_project(doc_id),
-        None => fonts.broker.clone(),
-    };
-    let mut resolver = BrokerResolver::new(broker, fonts.health.clone());
+    let mut resolver = BrokerResolver::new(fonts.broker.with(whose), fonts.health.clone());
     let mut batch: HashMap<(u64, u32), SharedBytes> = HashMap::new();
     let faces = wanted
         .iter()

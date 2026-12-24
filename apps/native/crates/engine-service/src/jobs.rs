@@ -683,6 +683,11 @@ impl ExportRequest {
             still_times: None,
         })
     }
+    /// What the job draws with, for whatever else draws for it.
+    pub fn fonts_for(&self) -> pm_text::host::FontsFor {
+        let set = self.project_fonts.as_ref().and_then(|fonts| fonts.set());
+        pm_text::host::FontsFor::Job(set.cloned())
+    }
     /// The project's fonts as they were frozen, instead of the open ones.
     pub fn use_fonts(&mut self, fonts: Option<crate::project_fonts::JobFontSet>) {
         self.faces_of = font_broker_with(fonts.as_ref()).map(|b| b.generation());

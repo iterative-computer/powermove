@@ -7,11 +7,13 @@ use pm_compat_host::{
     Trust,
 };
 use pm_compat_runner::host::ExtensionHost;
+use crate::extension_fonts::{Ask, PageFonts, Resolved};
 use pm_render::text::host::RenderFonts;
+use pm_text::host::FontsFor;
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     rc::Rc,
     sync::{
         Arc, Mutex, Weak,
@@ -115,63 +117,58 @@ impl Drop for Page {
     }
 }
 
-struct Faces {
-    keys: Vec<String>,
-    faces: Vec<pm_compat_host::PageFace>,
-}
 struct Owner {
     host: Weak<ExtensionHost>,
-    doc_id: u64,
     pages: BTreeMap<String, Page>,
     stores: StoreDataStores,
-    wanted: BTreeSet<(String, u16, bool)>,
-    faces: Vec<pm_compat_host::PageFace>,
-    unavailable: BTreeSet<String>,
-    fonts: mpsc::Sender<Faces>,
-    resolved: mpsc::Receiver<Faces>,
+    /// The faces of each page, by its key.
+    fonts: BTreeMap<String, PageFonts>,
+    answers: mpsc::Sender<(String, Resolved)>,
+    resolved: mpsc::Receiver<(String, Resolved)>,
 }
 impl Owner {
     fn new((host, doc_id): (Weak<ExtensionHost>, u64)) -> Self {
-        let (fonts, resolved) = mpsc::channel();
+        let (answers, resolved) = mpsc::channel();
+        let fonts = PageFonts::new(FontsFor::Project(doc_id));
         Self {
             host,
-            doc_id,
             pages: BTreeMap::new(),
             stores: StoreDataStores::default(),
-            wanted: BTreeSet::new(),
-            faces: vec![],
-            unavailable: BTreeSet::new(),
-            fonts,
+            fonts: BTreeMap::from([(String::new(), fonts)]),
+            answers,
             resolved,
         }
+    }
+    fn resolve(&self, key: String, ask: Ask) {
+        let answers = self.answers.clone();
+        std::thread::spawn(move || {
+            let _ = answers.send((key, ask.resolve()));
+        });
     }
     fn tick(&mut self) -> bool {
         let Some(host) = self.host.upgrade() else {
             return false;
         };
-        let mut running: BTreeMap<String, u64> = host
-            .export_pages()
-            .into_iter()
-            .map(|(job, view)| (format!("{EXPORT}{job}"), view))
-            .collect();
+        let mut running: BTreeMap<String, u64> = BTreeMap::new();
+        for (job, view, fonts) in host.export_pages() {
+            let key = format!("{EXPORT}{job}");
+            (self.fonts.entry(key.clone())).or_insert_with(|| PageFonts::new(fonts));
+            running.insert(key, view);
+        }
         if host.view() != 0 {
             running.insert(String::new(), host.view());
         }
         self.pages
             .retain(|key, page| running.get(key) == Some(&page.view));
+        self.fonts
+            .retain(|key, _| key.is_empty() || running.contains_key(key));
         for (key, view) in running {
             if !self.pages.contains_key(&key) {
                 match Page::new(&host, &key, view, &mut self.stores) {
                     Ok(mut page) => {
-                        let _ = page.web.add_fonts(&self.faces);
-                        host.fonts_loaded(
-                            &key,
-                            self.unavailable
-                                .iter()
-                                .cloned()
-                                .map(Value::String)
-                                .collect(),
-                        );
+                        let fonts = &self.fonts[&key];
+                        let _ = page.web.set_fonts(&fonts.faces);
+                        host.fonts_loaded(&key, fonts.unavailable());
                         self.pages.insert(key, page);
                     }
                     Err(error) => eprintln!("MCP extension layout page: {error}"),
@@ -180,59 +177,34 @@ impl Owner {
         }
         // Font resolution can ask CoreText on main. Resolve on a worker while
         // the main loop continues serving that same broker and WebKit.
+        let mut asks: Vec<(String, Ask)> = (self.fonts.iter_mut())
+            .filter_map(|(key, fonts)| Some((key.clone(), fonts.changed()?)))
+            .collect();
         for request in host.take_requests() {
             if request["kind"] != "fonts" {
                 continue;
             }
-            let wanted: Vec<_> = request["faces"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|face| {
-                    let family = face["family"].as_str()?.trim();
-                    (!family.is_empty() && family.len() <= 256).then(|| {
-                        (
-                            family.to_owned(),
-                            face["weight"].as_f64().unwrap_or(400.).clamp(1., 1000.) as u16,
-                            face["italic"] == true,
-                        )
-                    })
-                })
-                .filter(|key| self.wanted.insert(key.clone()))
-                .take(256)
-                .collect();
-            if !wanted.is_empty() {
-                let (tx, doc_id) = (self.fonts.clone(), self.doc_id);
-                std::thread::spawn(move || {
-                    let keys = wanted
-                        .iter()
-                        .map(|(f, w, i)| format!("{f}|{w}|{}", u8::from(*i)))
-                        .collect();
-                    let _ = tx.send(Faces {
-                        keys,
-                        faces: crate::text_host::page_faces(Some(doc_id), &wanted),
-                    });
-                });
+            let key = request["job"].as_str().map_or(String::new(), |job| format!("{EXPORT}{job}"));
+            if let Some(fonts) = self.fonts.get_mut(&key)
+                && fonts.want(&request["faces"])
+            {
+                asks.extend(fonts.missing().map(|ask| (key, ask)));
             }
         }
-        for resolved in self.resolved.try_iter() {
-            let unavailable: Vec<Value> = resolved
-                .keys
-                .iter()
-                .filter(|key| !resolved.faces.iter().any(|f| f.key() == **key))
-                .map(|key| key.clone().into())
-                .collect();
-            self.unavailable.extend(
-                unavailable
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned),
-            );
-            for (key, page) in &mut self.pages {
-                let _ = page.web.add_fonts(&resolved.faces);
-                host.fonts_loaded(key, unavailable.clone().into());
+        for (key, ask) in asks {
+            self.resolve(key, ask);
+        }
+        for (key, resolved) in self.resolved.try_iter() {
+            let Some(fonts) = self.fonts.get_mut(&key) else {
+                continue;
+            };
+            let settled = fonts.take(resolved);
+            if let Some(page) = self.pages.get_mut(&key) {
+                let _ = page.web.set_fonts(&fonts.faces);
             }
-            self.faces.extend(resolved.faces);
+            if let Some(settled) = settled {
+                host.fonts_loaded(&key, settled);
+            }
         }
         for (key, page) in &mut self.pages {
             for event in page.feedback.events.borrow_mut().drain(..) {

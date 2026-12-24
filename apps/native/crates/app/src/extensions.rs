@@ -15,7 +15,8 @@ use pm_compat_runner::{
 use pm_engine_service::resources::ResourceSnapshot;
 use pm_protocol::{clock::TransportCommand, common::PlaybackRate};
 use pm_shell::{Command as ShellCommand, MenuEntry, keyboard::Binding, layout, transient::Choice};
-use pm_text::host::BrokerResolver;
+use crate::extension_fonts::{PageFonts, canvas_text};
+use pm_text::host::FontsFor;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -352,14 +353,9 @@ pub struct Extensions {
     /// Quit stopped this window's extensions (a hung one); a cancelled quit
     /// starts them again.
     pub stopped_for_quit: bool,
-    /// The engine's faces for the project's text, given to every page.
-    faces: Vec<pm_compat_host::PageFace>,
-    /// Faces asked for, resolved or not: each is resolved once.
-    face_keys: BTreeSet<(String, u16, bool)>,
-    /// Faces queued while no WebKit compat page is open; resolved on demand
-    /// when `open_page` creates a page (avoids copying 25+ MB system fonts
-    /// into memory when no compat page exists).
-    pending_faces: Vec<(String, u16, bool)>,
+    /// The faces pages lay text out in: under the empty key those of every
+    /// page of the window, then each running export's, by its page.
+    page_fonts: BTreeMap<String, PageFonts>,
     /// When the window's page was last made again after it stopped.
     page_rebuilds: Vec<std::time::Instant>,
     /// Contributed definitions, pinned per generation for viewers and exports.
@@ -455,9 +451,7 @@ impl Default for Extensions {
             effective: None,
             v4_themes: vec![],
             v4_themes_seen: 0,
-            faces: vec![],
-            face_keys: BTreeSet::new(),
-            pending_faces: Vec::new(),
+            page_fonts: BTreeMap::new(),
             page_rebuilds: Vec::new(),
             surfaces: BTreeMap::new(),
             deferred_surfaces: BTreeMap::new(),
@@ -738,59 +732,6 @@ fn document_has_missing_flags(document: &pm_model::Document) -> bool {
     }
     false
 }
-/// Canvas text for an extension realm, from the fonts `broker` knows: a
-/// window's host and a pageless one measure and draw text alike.
-pub(crate) fn canvas_text(
-    broker: pm_text::host::FontBroker,
-    doc_id: Option<u64>,
-) -> Box<dyn Fn() -> pm_compat_runner::CanvasText + Send> {
-    let broker = match doc_id {
-        Some(doc_id) => broker.for_project(doc_id),
-        None => broker,
-    };
-    Box::new(move || Box::new(CanvasFonts::new(broker.clone())) as pm_compat_runner::CanvasText)
-}
-/// A canvas's text in the fonts of the project it draws for. The fonts it
-/// has met are dropped when the project's change; what an extension draws
-/// with is told to the project, whose document does not name it.
-struct CanvasFonts {
-    broker: pm_text::host::FontBroker,
-    generation: u64,
-    engine: pm_recorder::TextEngine<BrokerResolver>,
-}
-impl CanvasFonts {
-    fn new(broker: pm_text::host::FontBroker) -> Self {
-        let resolver = BrokerResolver::new(broker.clone(), Default::default());
-        Self {
-            generation: resolver.generation(),
-            engine: pm_recorder::TextEngine::new(resolver),
-            broker,
-        }
-    }
-}
-impl pm_recorder::TextProvider for CanvasFonts {
-    fn layout_expanded(
-        &mut self,
-        font: &pm_recorder::Font,
-        text: &[u16],
-        direction: pm_recorder::Direction,
-        expand: (f64, f64),
-    ) -> pm_recorder::Result<pm_recorder::TextLayout> {
-        if self.broker.generation() != self.generation {
-            *self = Self::new(self.broker.clone());
-        }
-        if let (Some(host), Some(doc_id)) =
-            (crate::text_host::project_fonts(), self.broker.project())
-            && let Some(family) = font.families.iter().find_map(|f| match f {
-                pm_text::blink::measure::Family::Named(name) => Some(name),
-                _ => None,
-            })
-        {
-            host.drew(doc_id, family, &font.desc, &String::from_utf16_lossy(text));
-        }
-        self.engine.layout_expanded(font, text, direction, expand)
-    }
-}
 /// The values entered for extensions' declared `vars` in `profile`, for a
 /// window's host and a pageless one alike: sealed ones only from this
 /// build's own Keychain service, read off the main thread.
@@ -1032,11 +973,15 @@ impl Controller {
         if self.extensions.doc_id.is_some() {
             return;
         }
-        let Some(doc_id) = self.kernel.published(project).map(|p| p.snapshot.doc_id) else {
+        let Some(published) = self.kernel.published(project) else {
             return;
         };
+        let doc_id = published.snapshot.doc_id;
         self.extensions.doc_id = Some(doc_id);
         crate::mcp_services::set_resources(doc_id, Some(self.extensions.resources.clone()));
+        if let Some(overrides) = &mut self.extensions.overrides {
+            overrides.opened(&self.engine, &published);
+        }
     }
     /// Starts the extensions of `project`, even before its open finished
     /// (the realm waits for the project's first publication to stage it).
@@ -1068,6 +1013,15 @@ impl Controller {
             crate::mcp_services::Capture::ExtensionSnapshot,
         )
         .ok();
+        // Fonts change without a publication: the pages and canvases that
+        // drew with the earlier ones do so again.
+        let fonts_changed = wake_tx.downgrade();
+        pm_text::system_fonts::on_change(move || {
+            fonts_changed.upgrade().is_some_and(|wake| {
+                let _ = wake.try_send(());
+                true
+            })
+        });
         let scope = self
             .project_extension_scope
             .as_ref()
@@ -1084,14 +1038,14 @@ impl Controller {
                 kernel: self.kernel.clone(),
                 frames,
                 rasters: Some(rasters.hooks()),
-                project,
+                project: project.clone(),
                 roots: roots(&self.profile),
                 cache: self.profile.join("extensions-build"),
                 owner: Some(Arc::new(Clock(clock_tx))),
                 text: self
                     .font_broker
                     .clone()
-                    .map(|broker| canvas_text(broker, doc_id)),
+                    .map(|broker| canvas_text(broker, self.kernel.clone(), project)),
                 wake: Arc::new(move || {
                     let _ = wake_tx.try_send(());
                 }),
@@ -1180,6 +1134,7 @@ impl Controller {
             self.ensure_page("", cx);
         }
         self.sync_export_pages(cx);
+        self.refresh_page_fonts(cx);
         self.mount_surfaces(cx);
         if revision != self.extensions.seen {
             self.extensions.seen = revision;
@@ -1398,7 +1353,7 @@ impl Controller {
                     self.message = error.to_string();
                 }
             }
-            Some("fonts") => self.ensure_page_fonts(&request["faces"], cx),
+            Some("fonts") => self.ensure_page_fonts(&request, cx),
             Some("download") => {
                 let url = request["url"].as_str().unwrap_or_default().to_owned();
                 self.download_for_extension(token, url, cx);
@@ -3360,65 +3315,66 @@ impl Controller {
         self.open_page(key, view, cx);
     }
     /// A realm's project text uses these faces (`PM.Fonts.ensure` too): the
-    /// engine's own face for each goes to every page of the window.
-    fn ensure_page_fonts(&mut self, faces: &Value, cx: &mut Context<Self>) {
-        let wanted: Vec<(String, u16, bool)> = faces
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|face| {
-                let family = face["family"].as_str()?.trim();
-                let weight = face["weight"].as_f64().unwrap_or(400.).clamp(1., 1000.) as u16;
-                (!family.is_empty() && family.len() <= 256)
-                    .then(|| (family.to_owned(), weight, face["italic"] == true))
-            })
-            .filter(|key| self.extensions.face_keys.insert(key.clone()))
-            .take(256)
-            .collect();
-
-        if wanted.is_empty() {
+    /// engine's own face for each goes to every page of the window, or, asked
+    /// by an export's realm, its job's to its page.
+    fn ensure_page_fonts(&mut self, request: &Value, cx: &mut Context<Self>) {
+        let key = request["job"].as_str().map_or(String::new(), |job| format!("{EXPORT_PAGE}{job}"));
+        let Some(fonts) = self.extensions.page_fonts.get_mut(&key) else {
             return;
-        }
+        };
         // Defer resolving full sfnt font blobs until a WebKit compat page
         // actually opens; otherwise system variable fonts (25+ MB each) sit in
         // RAM unused while only native GPUI/v4 panels are open.
-        if self.extensions.views.borrow().is_empty() {
-            self.extensions.pending_faces.extend(wanted);
-            return;
+        if fonts.want(&request["faces"]) && !self.extensions.views.borrow().is_empty() {
+            let missing = fonts.missing();
+            self.resolve_page_fonts(key, missing, cx);
         }
-        self.load_page_fonts(wanted, cx);
     }
-    fn load_page_fonts(&mut self, wanted: Vec<(String, u16, bool)>, cx: &mut Context<Self>) {
-        if wanted.is_empty() {
-            return;
+    /// The faces of every page again once the fonts they came from are
+    /// others: a project's change when a pull brings some, or the person
+    /// takes this Mac's version.
+    fn refresh_page_fonts(&mut self, cx: &mut Context<Self>) {
+        if let (Some(project), true) = (
+            self.extensions.project.as_deref(),
+            !self.extensions.page_fonts.contains_key(""),
+        ) && let Some(open) = self.kernel.published(project)
+        {
+            let fonts = PageFonts::new(FontsFor::Project(open.snapshot.doc_id));
+            self.extensions.page_fonts.insert(String::new(), fonts);
         }
-        let keys: Vec<String> = wanted
-            .iter()
-            .map(|(family, weight, italic)| format!("{family}|{weight}|{}", u8::from(*italic)))
+        let changed: Vec<_> = (self.extensions.page_fonts.iter_mut())
+            .filter_map(|(key, fonts)| Some((key.clone(), fonts.changed()?)))
             .collect();
-        let doc_id = self.extensions.doc_id;
-        let resolved = cx
-            .background_executor()
-            .spawn(async move { crate::text_host::page_faces(doc_id, &wanted) });
+        for (key, ask) in changed {
+            self.resolve_page_fonts(key, Some(ask), cx);
+        }
+    }
+    fn resolve_page_fonts(
+        &mut self,
+        key: String,
+        ask: Option<crate::extension_fonts::Ask>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ask) = ask else {
+            return;
+        };
+        let resolved = cx.background_executor().spawn(async move { ask.resolve() });
         cx.spawn(async move |this, cx| {
-            let faces = resolved.await;
+            let resolved = resolved.await;
             let _ = this.update(cx, |v, _| {
-                for page in v.extensions.views.borrow().values() {
-                    let _ = page.borrow_mut().add_fonts(&faces);
-                }
-                // A face the registry could not give is settled now: no page
-                // will load it, and whoever waits for it stops waiting.
-                let unresolved: Vec<Value> = keys
-                    .iter()
-                    .filter(|key| !faces.iter().any(|f| &f.key() == *key))
-                    .map(|key| json!(key))
-                    .collect();
-                if let (false, Some(host)) = (unresolved.is_empty(), &v.extensions.host) {
-                    for key in v.extensions.pages.keys() {
-                        host.fonts_loaded(key, Value::Array(unresolved.clone()));
+                let Some(fonts) = v.extensions.page_fonts.get_mut(&key) else {
+                    return;
+                };
+                let settled = fonts.take(resolved);
+                for (page, view) in v.extensions.views.borrow().iter() {
+                    let export = page.starts_with(EXPORT_PAGE);
+                    if *page == key || (key.is_empty() && !export) {
+                        let _ = view.borrow_mut().set_fonts(&fonts.faces);
                     }
                 }
-                v.extensions.faces.extend(faces);
+                if let (Some(settled), Some(host)) = (settled, &v.extensions.host) {
+                    host.fonts_loaded(&key, settled);
+                }
             });
         })
         .detach();
@@ -3429,10 +3385,10 @@ impl Controller {
         let Some(host) = &self.extensions.host else {
             return;
         };
-        let running: BTreeMap<String, u64> = host
+        let running: BTreeMap<String, (u64, FontsFor)> = host
             .export_pages()
             .into_iter()
-            .map(|(job, view)| (format!("{EXPORT_PAGE}{job}"), view))
+            .map(|(job, view, fonts)| (format!("{EXPORT_PAGE}{job}"), (view, fonts)))
             .collect();
         let ended: Vec<String> = self
             .extensions
@@ -3443,12 +3399,17 @@ impl Controller {
             .collect();
         for key in ended {
             self.extensions.pages.remove(&key);
+            self.extensions.page_fonts.remove(&key);
             if let Some(view) = self.extensions.views.borrow_mut().remove(&key) {
                 view.borrow_mut().end_background_job();
             }
         }
-        for (key, view) in running {
+        for (key, (view, fonts)) in running {
             if !self.extensions.pages.contains_key(&key) {
+                self.extensions
+                    .page_fonts
+                    .entry(key.clone())
+                    .or_insert_with(|| PageFonts::new(fonts));
                 self.open_page(key, view, cx);
             }
         }
@@ -3551,17 +3512,19 @@ impl Controller {
         let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, &controls);
         host.update_renderer_style(&css, tokens.scheme);
         host.set_custom_css(pm_shell::theme::current_override().custom_css.as_deref());
-        let _ = host.add_fonts(&self.extensions.faces);
+        let fonts = if key.starts_with(EXPORT_PAGE) { key.as_str() } else { "" };
+        if let Some(fonts) = self.extensions.page_fonts.get(fonts) {
+            let _ = host.set_fonts(&fonts.faces);
+        }
         drop(page_span);
         let page = Rc::new(RefCell::new(host));
         self.extensions
             .views
             .borrow_mut()
             .insert(key.clone(), page.clone());
-        if !self.extensions.pending_faces.is_empty() {
-            let pending = std::mem::take(&mut self.extensions.pending_faces);
-            self.load_page_fonts(pending, cx);
-        }
+        // Those asked for while the window had no page.
+        let missing = self.extensions.page_fonts.get("").and_then(PageFonts::missing);
+        self.resolve_page_fonts(String::new(), missing, cx);
         let views = self.extensions.views.clone();
         let owners = self.extensions.owners.clone();
         let mut shell = self.host.borrow_mut();
@@ -4003,7 +3966,12 @@ impl Controller {
                             stopped = Some(page.view);
                         }
                     }
-                    HostEvent::FontsLoaded(keys) => host.fonts_loaded(key, keys.into()),
+                    // The window's realm measures in its own page alone.
+                    HostEvent::FontsLoaded(keys) => {
+                        if key.is_empty() || key.starts_with(EXPORT_PAGE) {
+                            host.fonts_loaded(key, keys.into());
+                        }
+                    }
                 }
             }
             if !page.ready {

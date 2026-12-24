@@ -143,7 +143,9 @@ impl std::fmt::Debug for SharedBytes {
 }
 impl PartialEq for SharedBytes {
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        let (a, b) = (self.as_slice(), other.as_slice());
+        // One face is shared by every page that lays text out in it.
+        std::ptr::eq(a, b) || a == b
     }
 }
 
@@ -186,7 +188,7 @@ pub enum HostEvent {
     ProcessTerminated,
     Failure(&'static str),
     /// The page settled these faces (`PageFace::key`), loaded or failed, after
-    /// `MacDomHost::add_fonts`.
+    /// `MacDomHost::set_fonts`.
     FontsLoaded(Vec<String>),
 }
 /// Narrow boundary for pm-remote-dom. Invoke only on the AppKit main thread.

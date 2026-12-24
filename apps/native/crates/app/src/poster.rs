@@ -294,6 +294,7 @@ pub(crate) fn write(
             motion_blur: false,
             stop: &never,
             published: published.clone(),
+            fonts: None,
         }) {
             Ok(png) => png,
             Err(error) => {

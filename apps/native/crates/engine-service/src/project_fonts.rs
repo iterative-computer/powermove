@@ -1108,7 +1108,7 @@ impl JobFontSet {
             .transpose()
     }
 
-    pub(crate) fn of(set: Arc<FontSet>) -> std::io::Result<Self> {
+    pub fn of(set: Arc<FontSet>) -> std::io::Result<Self> {
         let cache = guard(&CACHE).clone().unwrap_or_else(|| FontCache {
             dir: std::env::temp_dir().join("powermove-font-cache"),
         });
@@ -1127,7 +1127,7 @@ impl JobFontSet {
         })
     }
 
-    pub(crate) fn set(&self) -> Option<&Arc<FontSet>> {
+    pub fn set(&self) -> Option<&Arc<FontSet>> {
         self.set.as_ref()
     }
 

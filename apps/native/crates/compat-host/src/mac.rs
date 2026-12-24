@@ -188,7 +188,7 @@ struct Shared {
     overscan: RefCell<Option<Overscan>>,
     canvases: RefCell<crate::canvas::CanvasResources>,
     /// Faces the page may load by key (`font` route).
-    fonts: RefCell<BTreeMap<String, crate::SharedBytes>>,
+    fonts: RefCell<BTreeMap<String, PageFace>>,
 }
 impl Shared {
     fn slot_paint_changed(&self) {
@@ -606,7 +606,7 @@ define_class!(
                 },
                 Ok((route,Some(q))) if route=="font"=>{
                     let bytes=s.fonts.borrow().get(&q).cloned();
-                    match bytes {Some(bytes)=>reply_bytes(task,&bytes,"font/sfnt"),None=>fail_task(task)}
+                    match bytes {Some(face)=>reply_bytes(task,&face.bytes,"font/sfnt"),None=>fail_task(task)}
                 },
                 Ok((route,Some(q))) if route=="call"=>{
                     let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||s.handle(&q))).unwrap_or(Err(Error::InvalidRequest));
@@ -1232,7 +1232,7 @@ impl PanelMirror {
         theme: Option<&(String, pm_design::Scheme)>,
         theme_revision: u64,
         custom_css: Option<&str>,
-        fonts: &[PageFace],
+        fonts: &BTreeMap<String, PageFace>,
     ) {
         if !self.theme_applied
             && let Some((css, scheme)) = theme
@@ -1245,9 +1245,7 @@ impl PanelMirror {
                 let _ = self.page.send_custom_css(Some(custom));
             }
         }
-        if !fonts.is_empty() {
-            let _ = self.page.add_fonts(fonts);
-        }
+        let _ = self.page.set_fonts(fonts);
         while let Some((batch, source)) = self.batches.front() {
             let mut batch = batch.clone();
             batch.seq = self.sequence + 1;
@@ -2024,37 +2022,37 @@ impl MacDomHost {
         }
         Ok(ticket)
     }
-    /// Nonblocking main-thread admission. Pixels were encoded on the realm worker.
-    /// Faces for the page's text layout: each new one is served by the `font`
-    /// route and loaded as a `FontFace` before any later batch applies; the
-    /// page answers `HostEvent::FontsLoaded` once they are.
-    pub fn add_fonts(&mut self, faces: &[PageFace]) -> Result<()> {
-        if let Some(renderers) = self.renderers.as_mut() {
-            renderers
-                .fonts
-                .extend(faces.iter().map(|face| (face.key(), face.clone())));
-        }
-        let mut added = vec![];
-        for face in faces {
-            let key = face.key();
-            if self.shared.fonts.borrow().contains_key(&key) {
-                continue;
-            }
-            self.shared
-                .fonts
-                .borrow_mut()
-                .insert(key.clone(), face.bytes.clone());
-            added.push(json!({"family":face.family,"weight":face.weight,
-                "style":if face.italic {"italic"} else {"normal"},"key":key}));
-        }
-        if added.is_empty() {
+    /// The faces the page lays text out in, by [`PageFace::key`]: each it had
+    /// not, or had with other bytes, is served by the `font` route and loaded
+    /// as a `FontFace` before any later batch applies, in place of the one
+    /// before; the page answers `HostEvent::FontsLoaded` once they are. One no
+    /// longer given is dropped.
+    pub fn set_fonts(&mut self, faces: &BTreeMap<String, PageFace>) -> Result<()> {
+        let had = self.shared.fonts.borrow();
+        let added: Vec<Value> = (faces.iter())
+            .filter(|(key, face)| had.get(*key) != Some(*face))
+            .map(|(key, face)| {
+                json!({"family":face.family,"weight":face.weight,
+                    "style":if face.italic {"italic"} else {"normal"},"key":key})
+            })
+            .collect();
+        let gone: Vec<String> = (had.iter())
+            .filter(|(key, face)| faces.get(*key) != Some(*face))
+            .map(|(key, _)| key.clone())
+            .collect();
+        drop(had);
+        if added.is_empty() && gone.is_empty() {
             return Ok(());
         }
-        if let Some(renderers) = &self.renderers {
+        self.shared.fonts.replace(faces.clone());
+        if let Some(renderers) = self.renderers.as_mut() {
+            renderers.fonts = faces.clone();
             renderers.snapshots.invalidate();
         }
-        self.shared.send(json!({"kind":"fonts","faces":added}))
+        self.shared
+            .send(json!({"kind":"fonts","faces":added,"gone":gone}))
     }
+    /// Nonblocking main-thread admission. Pixels were encoded on the realm worker.
     /// Keep the caller's frame on Backpressure; the page releases resources only
     /// after decoding and replacing its bitmap. No V8 call occurs here.
     pub fn present_canvas(&mut self, panel: PanelId, frame: &CanvasFrame) -> Result<()> {
@@ -2317,7 +2315,6 @@ impl MacDomHost {
         renderers.warm.expire(std::time::Instant::now());
         let mtm = MainThreadMarker::from(&*self.web);
         let mut seed = None;
-        let fonts: Vec<_> = renderers.fonts.values().cloned().collect();
         for (id, body, clip) in &renderers.requested {
             if clip.w <= 0. || clip.h <= 0. || renderers.views.contains_key(id) {
                 continue;
@@ -2432,7 +2429,7 @@ impl MacDomHost {
                 renderers.theme.as_ref(),
                 renderers.snapshots.theme,
                 renderers.custom_css.as_deref(),
-                &fonts,
+                &renderers.fonts,
             );
             mirror.page.load();
             renderers.views.insert(id.clone(), mirror);
@@ -2452,7 +2449,7 @@ impl MacDomHost {
                 renderers.theme.as_ref(),
                 renderers.snapshots.theme,
                 renderers.custom_css.as_deref(),
-                &fonts,
+                &renderers.fonts,
             );
             if mirror.batches.is_empty() {
                 mirror.canvases.retain(|_, frame| {
