@@ -26,10 +26,10 @@ export interface Stack {
 /** The Worker on PGlite, with the fake Stripe delivering its webhooks straight to it, the AI simulator behind the AI
     SDK, and the Aero calls' Durable Objects in process. `callData` is the connection the call objects get (a test
     can make it fail). */
-export async function stack(data: Data, email = 'jude@example.com', options: { callData?: (env: CloudflareBindings) => Data } = {}): Promise<Stack> {
+export async function stack(data: Data, email = 'jude@example.com', options: { callData?: (env: CloudflareBindings) => Data; /** Stripe's post: whether, when and how often each webhook arrives. */ post?: (send: () => Promise<number>) => Promise<number> } = {}): Promise<Stack> {
   const app = createApp({ data: () => data });
   let deliver: (payload: string, signature: string) => Promise<number> = async () => 0;
-  const stripe = startFakeStripe({ seedPrices: true, deliver: (payload, signature) => deliver(payload, signature) });
+  const stripe = startFakeStripe({ seedPrices: true, deliver: (payload, signature) => (options.post ?? ((send) => send()))(() => deliver(payload, signature)) });
   const ai = startAiSimulator();
   let env: CloudflareBindings;
   const calls = new FakeCalls(() => env, options.callData ?? (() => data));

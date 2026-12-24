@@ -59,11 +59,11 @@ export const guestsIn = async (db: Db, workspaceId: string) =>
 
 export type NoticeKind = 'guest_joined' | 'member_joined' | 'guest_left' | 'member_left' | 'removed_from_workspace' | 'removed_from_project' | 'role_changed'
   | 'project_deleted' | 'project_restored' | 'workspace_deleted' | 'workspace_restored' | 'owner_closed_account' | 'suspended' | 'unsuspended'
-  | 'guest_change_accepted' | 'extension_blocked' | 'render_asked' | 'render_accepted' | 'render_declined' | 'render_cancelled' | 'render_failed' | 'render_finished' | 'mac_asking' | 'mac_approved' | 'mac_recovering' | 'mac_removed' | 'signed_in';
+  | 'guest_change_accepted' | 'extension_blocked' | 'render_asked' | 'render_accepted' | 'render_declined' | 'render_cancelled' | 'render_failed' | 'render_finished' | 'mac_asking' | 'mac_approved' | 'mac_recovering' | 'mac_removed' | 'signed_in' | 'footage_ending' | 'footage_removed' | 'footage_back' | 'project_finished';
 export type ActivityAction = 'workspace_created' | 'workspace_renamed' | 'workspace_deleted' | 'workspace_restored' | 'member_invited' | 'member_joined' | 'member_left'
   | 'member_removed' | 'role_changed' | 'invite_cancelled' | 'invite_declined' | 'project_created' | 'project_renamed' | 'project_deleted' | 'project_restored'
   | 'guest_invited' | 'guest_joined' | 'guest_left' | 'guest_removed' | 'guest_change_accepted' | 'guests_may_read'
-  | 'extension_blocked' | 'extension_unblocked' | 'extension_updated' | 'history_started_again' | 'media_removed' | 'media_restored' | 'proxies_only' | 'originals_too' | 'render_asked' | 'render_finished' | 'suspended' | 'unsuspended';
+  | 'extension_blocked' | 'extension_unblocked' | 'extension_updated' | 'history_started_again' | 'media_removed' | 'media_restored' | 'footage_removed' | 'footage_back' | 'project_finished' | 'proxies_only' | 'originals_too' | 'render_asked' | 'render_finished' | 'suspended' | 'unsuspended';
 
 /** Leaves a notice for each of `people` but the one whose doing it was. */
 export async function tell(tx: Db, people: Iterable<string>, kind: NoticeKind, detail: Detail, except?: string): Promise<void> {
@@ -82,9 +82,11 @@ export async function limited(c: Context<Env>, scope: Scope, key: string): Promi
 /** Sends a mail to one person from the day's one mail budget. Invites and news may take two fifths of it, so sign-in
     codes always have the rest; mail about who can speak for an account (`security`) isn't held to that part. False
     when it didn't go out: whatever it was about waits in the app too. */
-export async function mail(c: Context<Env>, to: string, message: Mail, security = false): Promise<boolean> {
-  const { db } = c.var.data, total = limitOf(c.env, 'email_send_global'), now = new Date();
+export const mail = (c: Context<Env>, to: string, message: Mail, security = false) => mailFrom(c.var.data.db, c.env, to, message, security);
+/** As `mail`, for the scheduled run. */
+export async function mailFrom(db: Db, env: CloudflareBindings, to: string, message: Mail, security = false): Promise<boolean> {
+  const total = limitOf(env, 'email_send_global'), now = new Date();
   if (!security && !(await consume(db, 'email_send_global', 'people', now, Math.floor(total * 2 / 5))).ok) return false;
   if (!(await consume(db, 'email_send_global', '*', now, total)).ok) { console.error('email ceiling reached'); return false; }
-  return deliver(c.env, to, message);
+  return deliver(env, to, message);
 }

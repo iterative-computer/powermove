@@ -192,6 +192,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     if (status === 'paid') charged(invoice);
     invoice.hosted_invoice_url = `${base}/invoice/${invoice.id}`;
     state.invoices.set(invoice.id, invoice);
+    sub.latest_invoice = invoice.id;
     return invoice;
   }
   /** Gives an invoice the payment that paid it. */
@@ -592,8 +593,9 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         const charge = [...state.charges.values()].find(entry => entry.payment_intent === form.payment_intent || entry.id === form.charge);
         if (!charge) return error(400, 'no such payment');
         if (charge.refunded) return error(400, 'already refunded', 'charge_already_refunded');
-        inBackground(refundCharge(charge));
-        return Response.json({ id: id('re'), object: 'refund', amount: charge.amount, charge: charge.id, payment_intent: charge.payment_intent, status: 'succeeded' });
+        const amount = Number(form.amount ?? charge.amount - charge.amount_refunded);
+        inBackground(refundCharge(charge, amount));
+        return Response.json({ id: id('re'), object: 'refund', amount, charge: charge.id, payment_intent: charge.payment_intent, status: 'succeeded' });
       }
       if ((match = path.match(/^\/v1\/checkout\/sessions\/(cs_\w+)\/expire$/)) && method === 'POST') {
         const session = state.sessions.get(match[1]!);
