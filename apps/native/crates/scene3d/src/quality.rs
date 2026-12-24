@@ -21,8 +21,21 @@ pub fn get(comp: &Value) -> Result<Value> {
         None => preset("production"),
     }
 }
+/// Samples past which a small denoised still gains nothing one can see.
+const LOOK_SAMPLES: f64 = 32.;
+/// `update` is a preset's name, a patch, or "look": the current quality for a
+/// small still, never finer than it needs.
 pub fn resolve(current: &Value, update: &Value) -> Result<Value> {
     if let Some(name) = update.as_str() {
+        if name == "look" {
+            let mut out = current.clone();
+            // Without the denoiser fewer samples would show as grain.
+            let keys: &[&str] = if out["denoise"] == true { &["minSamples", "maxSamples"] } else { &[] };
+            for &key in keys {
+                out[key] = json!(out[key].as_f64().unwrap_or(LOOK_SAMPLES).min(LOOK_SAMPLES) as u32);
+            }
+            return validate(out);
+        }
         return preset(name);
     }
     let patch = update
@@ -96,4 +109,25 @@ pub fn validate(v: Value) -> Result<Value> {
         }
     }
     Ok(v)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_look_takes_fewer_samples_and_keeps_everything_else() {
+        let full = preset("production").unwrap();
+        let look = resolve(&full, &json!("look")).unwrap();
+        assert_eq!(look["maxSamples"], 32);
+        let mut back = look.clone();
+        back["minSamples"] = full["minSamples"].clone();
+        back["maxSamples"] = full["maxSamples"].clone();
+        assert_eq!(back, full);
+        // A quality already below it is left alone, and so is one that
+        // would show its grain.
+        let draft = preset("draft").unwrap();
+        assert!(resolve(&draft, &json!("look")).unwrap()["maxSamples"].as_f64() <= draft["maxSamples"].as_f64());
+        let mut raw = full;
+        raw["denoise"] = json!(false);
+        assert_eq!(resolve(&raw, &json!("look")).unwrap(), raw);
+    }
 }

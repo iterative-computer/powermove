@@ -1384,7 +1384,7 @@ fn collect_layer_channels(layer: &Node) -> LayerChannels {
             );
         }
         if let Some(object) = data.get("object") {
-            for kind in ["world", "fog", "terrain", "scatter", "materialOptions"] {
+            for kind in ["world", "fog", "terrain", "scatter", "materialOptions", "code"] {
                 collect_direct(
                     object.get(kind).and_then(|n| n.get("p")),
                     kind,

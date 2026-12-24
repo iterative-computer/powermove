@@ -15,6 +15,10 @@
             "type": "boolean",
             "description": "Return layer identities, inert modeling recipes and transform channels only. Excludes mesh arrays."
           },
+          "written": {
+            "type": "boolean",
+            "description": "Return only the layers in brief, with the code of models written as code."
+          },
           "measure": {
             "type": "boolean",
             "description": "Return only active Studio models' world bounds and conservative camera framing in composition pixels. No occlusion test."

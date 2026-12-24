@@ -1518,6 +1518,68 @@ fn environment_document(visible: bool, model: bool) -> Arc<pm_model::Document> {
         .document
 }
 
+fn code_document(code: &str, sliders: serde_json::Value, props: serde_json::Value, old: Arc<pm_model::Document>) -> Arc<pm_model::Document> {
+    let mut project = pm_scene3d::from_model(&old.to_value().unwrap()).unwrap();
+    let comp = &project["comps"]["test"];
+    let mut made = pm_scene3d::service::new_layer(comp, "made", "Made", pm_scene3d::schema::Role::Object,
+        json!({"object":{"source":{"code":code}}}), props, true, None, 0.).unwrap();
+    for (name, channel) in sliders.as_object().unwrap() {
+        made["d"]["data"]["object"]["code"]["p"][name] = channel.clone();
+    }
+    let layers = project["comps"]["test"]["layers"].as_array_mut().unwrap();
+    layers.retain(|l| l["id"] != "mirror" && l["id"] != "light");
+    layers.push(made);
+    pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&project)).snapshot().document
+}
+
+fn code_scene(code: &str, sliders: serde_json::Value, props: serde_json::Value) -> impl Fn(i64) -> studio::SceneInput {
+    use studio::SceneSource;
+    let doc = code_document(code, sliders, props, document(false, 100.));
+    let revision = doc.revision();
+    let source = studio::DocumentSource::new(doc, Default::default());
+    move |ticks| {
+        source.scene(&studio::SceneRequest { composition: "test".into(), revision, ticks, width: 64, height: 64, still: None }).unwrap()
+    }
+}
+
+#[test]
+fn a_model_written_as_code_becomes_meshes_that_follow_its_sliders_and_time() {
+    let at = code_scene(
+        "size=1\nbox(size,size,size,{color:#f00})\ncopies(sphere(0.1),i=>({at:[i,t,0]}),{n:5})",
+        json!({"size":{"v":1,"kf":[{"t":0,"v":1,"ease":"linear"},{"t":2,"v":3,"ease":"linear"}],"expr":null}}),
+        json!({}),
+    );
+    let made = |ticks| at(ticks).instances.iter().filter(|i| i.layer == "made").cloned().collect::<Vec<_>>();
+    let high = |i: &studio::MeshInstance| i.mesh.positions.iter().fold(f32::MIN, |m, p| m.max(p.y));
+    let first = made(0);
+    assert_eq!(first.len(), 2);
+    assert!((high(&first[0]) - 0.5).abs() < 1e-3 && (high(&first[1]) - 0.1).abs() < 1e-2);
+    let second = pm_protocol::common::TICKS_PER_SECOND as i64;
+    let later = made(second);
+    assert!((high(&later[0]) - 1.).abs() < 1e-3, "{}", high(&later[0]));
+    assert!((high(&later[1]) - 1.1).abs() < 1e-2, "{}", high(&later[1]));
+    // Going back gives the same picture.
+    assert_eq!(made(0)[1].mesh.positions, first[1].mesh.positions);
+}
+
+#[test]
+fn a_volume_written_as_code_reaches_the_renderer_upright() {
+    let code = "volume(p=>p.y>0?4:0,{box:[[-1,-1,-1],[1,1,1]],n:16,color:#fff,glow:2})";
+    let straight = code_scene(code, json!({}), json!({"scale.x":200,"scale.y":200,"scale.z":200}))(0);
+    let world = &straight.scene.world;
+    assert_eq!(world.volumes.len(), 1);
+    assert!((world.volumes[0].size.x - 2.).abs() < 1e-3 && (world.volumes[0].density - 2.).abs() < 1e-3);
+    assert_eq!(world.volume_noise[0].emission, 2.);
+    let grid = world.volume_grids[0].as_ref().unwrap();
+    assert_eq!((grid.dims, grid.density[0], *grid.density.last().unwrap()), ([16; 3], 0., 1.));
+    // Turned on its side, what was up is to the left.
+    let turned = code_scene(code, json!({}), json!({"rotation":90}))(0);
+    let grid = turned.scene.world.volume_grids[0].as_ref().unwrap();
+    let [x, y, z] = grid.dims.map(|d| d as usize);
+    let row = x * (y / 2 + y * (z / 2));
+    assert!(grid.density[row + 1] > 0.9 && grid.density[row + x - 2] < 0.1);
+}
+
 #[test]
 fn world_and_transformed_fog_reach_transport_without_proxy_surfaces() {
     use studio::SceneSource;
@@ -1547,6 +1609,25 @@ fn world_and_transformed_fog_reach_transport_without_proxy_surfaces() {
     let outputs = source.auxiliary_layers(&req).unwrap();
     assert!(outputs.iter().any(|o| o.id == "world" && o.include_void));
     assert!(outputs.iter().any(|o| o.id == "fog" && !o.include_void));
+}
+
+#[test]
+fn a_painted_sky_takes_the_place_of_the_world() {
+    // It lights the scene too, so the app adds no sun of its own, only what
+    // a sky dark above its horizon falls short of, which throws no shadow.
+    let lamps = |code: &str| {
+        let made = code_scene(code, json!({}), json!({}))(0);
+        let lamps: Vec<_> = made.scene.extra_lights.iter().map(|l| (l.u[3] < 0., l.radiance[0] > 0.1)).collect();
+        (lamps, made.view.ambient.x > 0.02)
+    };
+    assert_eq!(lamps("box(1,1,1)"), (vec![(false, true)], false));
+    assert_eq!(lamps("sky(d=>#fff)\nbox(1,1,1)"), (vec![], false));
+    assert_eq!(lamps("sky(d=>d.y<.4?#f80:#000)\nbox(1,1,1)"), (vec![(true, true)], true));
+    let mut renderer = Renderer::headless().unwrap();
+    let doc = code_document("sky(d=>#ff0000)", json!({}), json!({}), environment_document(true, false));
+    let pixels = draw(&mut renderer, doc);
+    let red = pixels.chunks_exact(4).filter(|p| p[3] > 0.9 && p[0] > 0.8 && p[2] < 0.3).count();
+    assert!(red > 4000, "{red} pixels show the painted sky, one is {:?}", &pixels[..4]);
 }
 
 #[test]

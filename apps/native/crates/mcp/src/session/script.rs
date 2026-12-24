@@ -30,6 +30,8 @@ pub const SKILLS: &str = "script.skills";
 pub const CARD: &str = "script.card";
 /// Pure modeling kernel. All document writes still go through edit_3d.
 pub const MODEL: &str = "script.model";
+/// Reads and measures code for a 3D model before it reaches the project.
+pub const CODE3D: &str = "script.code3d";
 /// The pseudo-call `pm.progress` makes: a line on the call's progress
 /// channel while the script runs (dropped when nothing listens).
 pub const PROGRESS: &str = "script.progress";
@@ -467,7 +469,70 @@ fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
     tools.push(CARD.to_owned());
     tools.push(WATCH.to_owned());
     tools.push(MODEL.to_owned());
+    tools.push(CODE3D.to_owned());
     tools
+}
+
+/// How long new code may take before it is sent back to be made lighter: its
+/// frames, and an export's, take it again.
+const CODE3D_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Build a written 3D model at a few moments: its size, triangles, controls
+/// and notes, or the line that is wrong.
+fn measure_code3d(args: &Value) -> Result<Value> {
+    pm_scene3d::letters::install();
+    let code = args["code"].as_str().unwrap_or_default();
+    let started = std::time::Instant::now();
+    let mut inputs = pm_code3d::Inputs {
+        duration: args["duration"].as_f64().unwrap_or(5.),
+        until: Some(started + CODE3D_PATIENCE),
+        ..Default::default()
+    };
+    // The renderer supplies the named layers' real shapes; a unit box stands
+    // in for them here.
+    let known = args["layers"].as_array().cloned().unwrap_or_default();
+    for name in pm_code3d::layers(code) {
+        if !known.iter().any(|k| *k == name) {
+            return Err(Error::invalid(format!("No 3D model layer is named {name}")));
+        }
+        let shape = pm_code3d::build("box(1, {n: 8})", &pm_code3d::Inputs::default()).map_err(|e| Error::invalid(e.0))?;
+        inputs.layers.insert(name, shape.parts[0].geo.clone());
+    }
+    let mut out = json!({"triangles":0,"notes":[]});
+    let mut bounds: Option<([f32; 3], [f32; 3])> = None;
+    for time in args["times"].as_array().into_iter().flatten().filter_map(Value::as_f64) {
+        inputs.time = time;
+        let scene = pm_code3d::build(code, &inputs).map_err(|e| Error::invalid(format!("3D code, {}", e.0)))?;
+        out["triangles"] = json!(out["triangles"].as_u64().unwrap_or(0).max(scene.triangles() as u64));
+        out["moves"] = json!(scene.moves);
+        out["volumes"] = json!(scene.volumes.len());
+        out["sliders"] = json!(scene.knobs.iter().map(|(name, _)| name).collect::<Vec<_>>());
+        for line in scene.log.iter().map(|l| if scene.moves { format!("at {time}s: {l}") } else { l.clone() }) {
+            if out["notes"].as_array().is_some_and(|n| n.len() < 12) {
+                out["notes"].as_array_mut().unwrap().push(json!(line));
+            }
+        }
+        if scene.sky.is_some() {
+            out["sky"] = json!(true);
+        }
+        if let Some(field) = scene.field() {
+            out["field"] = json!(field);
+        }
+        if let Some((lo, hi)) = scene.subject() {
+            bounds = Some(bounds.map_or((lo, hi), |(a, b)| {
+                (std::array::from_fn(|i| a[i].min(lo[i])), std::array::from_fn(|i| b[i].max(hi[i])))
+            }));
+        }
+        if !scene.moves {
+            break;
+        }
+    }
+    if let Some((lo, hi)) = bounds {
+        out["min"] = json!(lo);
+        out["max"] = json!(hi);
+    }
+    out["ms"] = json!(started.elapsed().as_millis() as u64);
+    Ok(out)
 }
 
 /// Transcripts for a watch: a kept read when there is one (of its window,
@@ -1400,6 +1465,9 @@ impl McpSession {
                 value["__images"] = json!([{"id":id,"mimeType":"image/png"}]);
             }
             return Ok(Ok(value));
+        }
+        if name == CODE3D {
+            return measure_code3d(args).map(Ok);
         }
         if name == CARD {
             let png = crate::join_card::render(args).map_err(|e| Error::invalid(format!("join card: {e}")))?;
@@ -2828,7 +2896,12 @@ mod tests {
         )
         .unwrap();
         assert!(found.is_empty(), "{found:#?}");
-        assert!(pm_agents::AGENT_CALLS.len() < 4_000);
+        // The 3D page is half of it: reading it apart costs a whole request.
+        assert!(pm_agents::AGENT_CALLS.len() < 8_500);
+        for line in pm_code3d::GUIDE.lines() {
+            assert!(pm_agents::AGENT_CALLS.contains(line), "calls.ts and guide.txt differ: {line}");
+            assert!(crate::script::API_DTS.contains(line), "api.d.ts and guide.txt differ: {line}");
+        }
     }
 
     /// An id is the string the outline showed; an id of another kind still

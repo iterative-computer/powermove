@@ -21,7 +21,7 @@ use std::fmt::Write;
 pub use registry::{Registry, entries as visible};
 
 pub const TOOL: &str = "run_script";
-const API_DTS: &str = include_str!("api.d.ts");
+pub(crate) const API_DTS: &str = include_str!("api.d.ts");
 const API_JS: &str = concat!(include_str!("geometry.js"), "\n", include_str!("api.js"));
 
 /// Everything a run lists besides `run_script`: the seeing tools a script
@@ -74,6 +74,7 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     tools.push(crate::session::SCRIPT_SKILLS.to_owned());
     tools.push(crate::session::SCRIPT_CARD.to_owned());
     tools.push(crate::session::SCRIPT_MODEL.to_owned());
+    tools.push(crate::session::SCRIPT_CODE3D.to_owned());
     tools.push(crate::session::SCRIPT_PROGRESS.to_owned());
     tools.push(crate::session::SCRIPT_WATCH.to_owned());
     tools
@@ -287,6 +288,13 @@ pub fn roadmap() -> String {
 /// `Review`; a test keeps the two together).
 pub const REVIEW_FIELDS: &str = "→ { ok, verdict, findings, joins, loudness: { integratedLufs, deliveryLufs, truePeakDb, loudnessRangeLu, peakDb, target } }";
 
+/// How `pm.make3d` is called; the language's own page follows it, so a 3D
+/// request needs no other read.
+const MAKE3D: &str = r##"pm.make3d(name, code | [["old", "new"]], { cam?: [around°, up°, zoom] | { from, to, fov } | a list of { t, angle, from, to }, light?: "studio"|"dark"|"night"|"noon"|"sunset"|"overcast"|"dusk", bg?, at?, start?, duration? }): any 3D model, effect or simulation, with its camera and lights; no reading first. pm.read3d(name) reads its code.
+  await pm.make3d("Fox", `b = solid(p => smin(length(p) - 1, length(p - [0, .9, .5]) - .55, .3))
+  fur(b, { len: .3, color: #a5521f, tip: #f0c090 })`, { cam: [30, 12] })
+"##;
+
 /// The option interfaces of the editing calls, whose fields the overview
 /// lists.
 const OPTION_SHAPES: [&str; 7] = ["TightenOptions", "CutChange", "CutOptions", "ReviewOptions", "WatchOptions", "WordsOptions", "WaveformOptions"];
@@ -365,9 +373,13 @@ pub fn overview(registry: &Registry) -> String {
             break;
         }
         if trimmed.starts_with("// #topic ") {
-            in_modeling = matches!(trimmed, "// #topic model" | "// #topic scene");
+            in_modeling = matches!(trimmed, "// #topic model" | "// #topic scene" | "// #topic make3d");
+            if trimmed == "// #topic make3d" {
+                out.push_str(MAKE3D);
+                pm_code3d::GUIDE.lines().for_each(|line| out.extend(["  ", line, "\n"]));
+            }
             if trimmed == "// #topic model" {
-                out.push_str("pm.model: box, cylinder, sphere, revolve, loft, sweep, tube + modifiers\npm.scene: parts, inspect, preview, build, studio, measure, pick (types [\"model\",\"scene\"])\n");
+                out.push_str("Exact solid parts: pm.model, pm.scene (types [\"model\",\"scene\"])\n");
             }
         }
         if in_modeling { continue; }

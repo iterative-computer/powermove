@@ -613,6 +613,7 @@ pub fn layer3d_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
                 ("terrain", "Terrain"),
                 ("scatter", "Scatter"),
                 ("materialOptions", "Material Options"),
+                ("code", "Controls"),
             ] {
                 collect_kf(
                     &mut out,

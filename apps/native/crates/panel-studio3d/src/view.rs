@@ -1250,6 +1250,7 @@ pub const SKIES: &[(&str, &str, &str)] = &[
     ("overcast", "Overcast", "Soft light with no hard shadows."),
     ("blue-hour", "Blue Hour", "Cool light just after sunset."),
     ("night", "Night", "Dark sky; your own lights lead."),
+    ("studio", "Studio", "Soft boxes for metal and glass."),
 ];
 /// Per-composition render presets: id, name, and what each one trades.
 pub const QUALITY: &[(&str, &str, &str)] = &[

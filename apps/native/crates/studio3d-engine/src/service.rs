@@ -941,7 +941,7 @@ impl StudioService {
             quality.is_some_and(|q| q.fast_denoise),
             instant_cycles,
             instant_export,
-            source.is_video_sequence() && quality.is_some_and(|q| !q.strict_custom()),
+            (source.is_video_sequence() || source.is_glance()) && quality.is_some_and(|q| !q.strict_custom()),
         );
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         {

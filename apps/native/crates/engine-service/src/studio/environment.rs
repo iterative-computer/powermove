@@ -1,6 +1,42 @@
 //! Evaluated Studio World and fog transport. No authored state or UI work.
 use super::*;
-use pm_studio3d_engine::environment::{AdaptiveSampling, Atmosphere, Sky, Volume, VolumeShape};
+use pm_studio3d_engine::environment::{AdaptiveSampling, Atmosphere, EnvironmentMap, Sky, Volume, VolumeShape};
+
+/// A photo studio: soft boxes overhead and to the left, a strip on the right
+/// and a wall that falls off across the front, so metal and glass have
+/// edges and gradients to reflect. Its mean is near 0.5.
+fn soft_boxes() -> EnvironmentMap {
+    static MAP: std::sync::OnceLock<EnvironmentMap> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let (width, height) = (512u32, 256u32);
+        let step = |a: f32, b: f32, x: f32| {
+            let t = ((x - a) / (b - a)).clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        };
+        // Degrees around from the front and up, with soft edges.
+        let lamp = |around: f32, up: f32, at: [f32; 2], half: [f32; 2], soft: f32| {
+            let side = ((around - at[0] + 540.).rem_euclid(360.) - 180.).abs();
+            step(half[0] + soft, half[0] - soft, side) * step(half[1] + soft, half[1] - soft, (up - at[1]).abs())
+        };
+        let pixels = (0..width * height)
+            .map(|i| {
+                let around = (((i % width) as f32 + 0.5) / width as f32) * 360.;
+                let up = 90. - ((i / width) as f32 + 0.5) / height as f32 * 180.;
+                let across = ((around + 540.).rem_euclid(360.) - 180.).clamp(-90., 90.);
+                let front = step(130., 60., ((around + 540.).rem_euclid(360.) - 180.).abs()) * step(-75., -25., up) * step(50., 5., up);
+                let v = 0.16 + 0.12 * step(-20., 60., up)
+                    + 2.4 * step(58., 70., up)
+                    + 2.6 * lamp(around, up, [-58., 26.], [24., 20.], 5.)
+                    + 1.8 * lamp(around, up, [72., 18.], [9., 34.], 3.)
+                    + 1.2 * lamp(around, up, [165., 30.], [40., 8.], 4.)
+                    + front * (0.42 - across * 0.005);
+                v3(v, v, v * 1.02)
+            })
+            .collect();
+        EnvironmentMap { width, height, pixels, ..EnvironmentMap::default() }.into_shared().expect("a finite map")
+    })
+    .clone()
+}
 
 pub(super) fn apply(
     r: &pm_scene3d::service::ResolvedScene,
@@ -35,6 +71,14 @@ pub(super) fn apply(
             let p = &node["p"];
             meters_per_unit = n(p, "metersPerUnit", 0.1);
             match node["mode"].as_str().unwrap_or("sky") {
+                "sky" if node["preset"] == "studio" => {
+                    candidate.hdri = Some(EnvironmentMap {
+                        intensity: n(p, "intensity", 1.) * multiplier,
+                        rotation: n(p, "rotation", 0.),
+                        visible: val(&p["visible"]) != false,
+                        ..soft_boxes()
+                    });
+                }
                 "sky" => {
                     candidate.sky = Some(Sky {
                         elevation: n(p, "elevation", 45.),

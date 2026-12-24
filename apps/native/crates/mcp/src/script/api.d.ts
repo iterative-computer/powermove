@@ -671,6 +671,41 @@ declare namespace pm {
     function studio(target?: string): Promise<JsonObject>;
   }
 
+  // #topic make3d
+  /** [degrees around, degrees up, distance 1 = fits the model], or places in scene units. */
+  type Cam3 = readonly [number, number, number?] | { from?: Point3; to?: Point3; fov?: number };
+  interface Make3dOptions {
+    at?: Point3; start?: Seconds; duration?: Seconds;
+    /** A list of { t: seconds, … } is a camera move. A new scene gets a camera that fits the model. */
+    cam?: Cam3 | readonly { t: Seconds; angle?: readonly [number, number, number?]; from?: Point3; to?: Point3; fov?: number; ease?: "linear" }[];
+    /** A new scene gets "studio". */
+    light?: "studio" | "dark" | "noon" | "sunset" | "overcast" | "dusk" | "night";
+    bg?: string;
+  }
+  /**
+   * Make or change a 3D model from code: a shape, material, crowd, fur, water, weather, smoke, fire or simulation, animated over time. The same name again changes that model (or gives any 3D layer of that name a new shape, in its place); [["old text", "new text"]] in place of the code edits it. pm.read3d(name) returns the code. Mistakes come back with their line and change nothing.
+   * Maths of t (seconds), JS-like, no loops over time: write where things are at t. A person is ~1.8 high; +y up; radians.
+   * Values: numbers, [x,y,z] with + - * / and .x .xz, #hex, {fields}. for(i of 0..n), if, ?:, helpers (a)=>…
+   * Every shape made is drawn. name=5 or name=#f80 at the top is a slider (path code.name).
+   * Shapes: box(w,h,d,{r}) sphere(r) cyl(r,h,{top}) cone(r,h) torus(R,r) capsule(r,h) plane(w,d) (2000 wide = ground to the horizon) lathe([[r,y]…]) prism([[x,y]…],depth) layer("Name") = another 3D layer
+   *  text("HI",{size,depth,bevel,font,weight,spacing}) solid letters: size = capital height, centred, on y 0; i in looks = which letter
+   *  surf((u,v)=>[x,y,z],{n:[200,200]}) any sheet
+   *  solid(p=>distance,{n:96}) any blob, inside < 0. smin(a,b,k) melts; sdBox(p,[w,h,d],r) sdTorus sdCapsule(p,a,b,r)
+   *  lines((s,i)=>[x,y,z],{n,seg,r}) n strands, s 0..1 along; r may be (s,i)=>
+   *  copies(shape,i=>({at,rot,dir,size,color,glow}),{n}) thousands
+   *  volume(p=>density,{box:[lo,hi],color,glow}) (also p=>) smoke, cloud, fire, god rays
+   *  warp(shape,(p,n,uv,i)=>p) bends anything
+   *  sim(n,i=>({p,v}),(me,i,all,dt)=>({p,v}),{dt:1/60}) steps, then copies(ball,i=>s(i).p); all(j) reads others, sum(n,j=>…) adds over j
+   *  on(shape,i) → {p,n,uv} an even spot on it, inside lines/copies
+   *  sky(d=>color) paints and lights the world by direction; sky(skies({top,low,sun:[around°,up°],power,warm,cover:0..1,cloud,shade,stars,speed})) clouds, storms, sunsets, nights
+   * Options on any shape: at rot size hide; color rough metal glass ior coat sheen glow soft film wet hair opacity bump (0..1 relief, grain its size, flow:t*.2 drifts it: ripples, rock, leather, snow), each a value or (p,n,uv,i)=>value; mat:"gold|chrome|steel|copper|glass|frosted|water|ice|rubber|plastic|lacquer|ceramic|wax|skin|velvet|pearl|matte". No look = the layer's own material. A flat metal face mirrors one spot of the sky, so bevel deep and film it at an angle.
+   * Maths: sin…, mix clamp smoothstep(a,b,x) noise(p) and fbm(p) -1..1, curl(p) cell(p) 0..1, rnd(i,k) 0..1, rnd3(i,k) rotX/Y/Z(p,a) length normalize dot cross hsv(h,s,v)
+   * Ready, all options optional: fur(shape,{n,len,color,tip,curl,droop,wind}) grass({n,w,d,len,wind}) pine({h,n,color}) tree({h,n,color}) = one tree, n twigs/leaves (500 to copy into a forest); sea({w,d,height,len,speed,foam}) swell(x,z,{same}) = its point, to float things; rain({n,w,h,d,wind}) splashes({w,d}) snow({n,w,h,d,size,wind}) fall around the origin to y 0; smoke({at,h,r,density,color,wind}) fire({at,h,r}) cloud({at,size,density}) bolt(a,b,{seed}) cloth({w,h,wind,color}) hangs from its left edge at x 0
+   */
+  function make3d(name: string, code: string | readonly (readonly [string, string])[], options?: Make3dOptions): Promise<{ id: LayerId; box?: [number[], number[]]; triangles: number; ms: number; sliders?: string[]; notes?: string[]; warning?: string }>;
+  /** The code of a model made with pm.make3d, with its sliders' present values. */
+  function read3d(name: string): Promise<string>;
+
   // #topic scene3d
   namespace scene3d {
     /** 3D model, light and camera layers with geometry and materials. */
