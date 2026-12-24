@@ -21,6 +21,7 @@ Good: one idea the viewer can say back, and every move serves it. The words act 
 
 ## Look
 - Big type, real contrast in size (3 to 1 between a headline and its detail), space around it. Tighten large type (`tracking` −1 to −4 % of its size), open small capitals (+10 %).
+- Words over a busy picture take an outline (`stroke: 10, strokeColor: "#000000"`); hollow type is a see-through `color` with a `stroke`.
 - Depth comes from light: a gradient instead of a flat fill, a soft shadow, a glow on what is lit, a little grain over the whole frame on an adjustment layer.
 - Turn on `motionBlur` for layers that travel fast.
 
