@@ -169,7 +169,7 @@ fn likely_mistakes_come_with_a_warning() {
 
 #[test]
 fn exported_triangles_enclose_the_same_volume() {
-    let src = "u cm\nB(4,2,3)-C(1,0)\nP([0,0,3,0,0,1],1)@5,,rx(30)mir(x)scale(2)";
+    let src = "u cm\nB(4,2,3)-C(1,0)\nP([0,0,3,0,0,1],1)@5,,rx(30)mir(x)scale(2)\nB(1)scale(-2,1,1)@20";
     let (scene, glb) = build(src, false, Some(true), true).unwrap_or_else(|e| panic!("{}", e.describe(src)));
     assert_eq!(&glb.unwrap().to_vec()[..4], b"glTF");
     let stl = pm_modeling_core::export::stl(&scene);
@@ -180,7 +180,7 @@ fn exported_triangles_enclose_the_same_volume() {
         let f = |i: usize| f32::from_le_bytes(t[12 + i * 4..16 + i * 4].try_into().unwrap()) as f64;
         six += f(0) * (f(4) * f(8) - f(5) * f(7)) - f(1) * (f(3) * f(8) - f(5) * f(6)) + f(2) * (f(3) * f(7) - f(4) * f(6));
     }
-    let want = 24.0 - 2.0 * disc(1.0, 32.0) + 2.0 * 1.5 * 8.0;
+    let want = 24.0 - 2.0 * disc(1.0, 32.0) + 2.0 * 1.5 * 8.0 + 2.0;
     assert!((six / 6.0 / 1000.0 - want).abs() < 1e-4, "{} cm3, not {want}", six / 6000.0);
     let obj = String::from_utf8(pm_modeling_core::export::obj(&scene)).unwrap();
     assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), count);

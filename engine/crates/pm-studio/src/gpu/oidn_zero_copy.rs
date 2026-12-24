@@ -338,6 +338,14 @@ fn cover_v(@builtin(global_invocation_id) g: vec3u) {
   if (abs(gbuf[i].w) >= MIXED) { ebuf[i].w = cover_sum(vec2i(g.xy), false); }
 }
 
+// Leaves the plain blur to the passes that follow.
+@compute @workgroup_size(8, 8)
+fn cover_unmark(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  gbuf[i].w = blur_of(gbuf[i].w);
+}
+
 // The tracer leaves the floor in the film as the backdrop's light times its
 // shade (floor_apart() in trace.wgsl), and beside it how much floor that is.
 // On screen a shadow is darker than that. Dim it by what its wide surroundings
@@ -447,7 +455,7 @@ fn dof_aux_radius(blur: f32) -> i32 { return clamp(i32(blur * 1.5), 1, 12); }
 // apart: hold it level over the gaps, or a dot of the guide marks each hit.
 const DOF_FAR: i32 = 12;
 fn dof_in_front(i: u32) -> f32 {
-  let blur = blur_of(gbuf[i].w);
+  let blur = gbuf[i].w;
   if (blur <= 1.25 || Q.exposure.z <= 0.) { return blur; }
   let depth = bgsum[i].w;
   return select(blur, -blur, depth > 0. && depth < Q.exposure.z);
@@ -540,7 +548,7 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_
   let b0 = dof_spread(center.w, lid, true);
   if (abs(b0) <= 1.25) {
     if (is_normal) {
-      gbuf[idx] = vec4f(center.xyz, blur_of(gbuf[idx].w));
+      gbuf[idx] = vec4f(center.xyz, gbuf[idx].w);
     } else {
       bgsum[idx] = vec4f(center.xyz, bgsum[idx].w);
     }
@@ -875,8 +883,8 @@ pub(super) struct ZeroCopyOidn {
     prepare: wgpu::ComputePipeline,
     smooth_dof_aux_h: wgpu::ComputePipeline,
     smooth_dof_aux_v: wgpu::ComputePipeline,
-    /// `cover_tiles`, `cover_empty`, `cover_h`, `cover_v`, in this order.
-    cover: [wgpu::ComputePipeline; 4],
+    /// `cover_tiles`, `cover_empty`, `cover_h`, `cover_v`, `cover_unmark`, in this order.
+    cover: [wgpu::ComputePipeline; 5],
     /// `floor_h`, `floor_v` before the filter, `floor_even_h`, `floor_even_v` after.
     floor: [wgpu::ComputePipeline; 4],
     prepare_layout: wgpu::BindGroupLayout,
@@ -1099,7 +1107,7 @@ impl ZeroCopyOidn {
                 cache: None,
             })
         };
-        let cover = ["cover_tiles", "cover_empty", "cover_h", "cover_v"].map(film_pipeline);
+        let cover = ["cover_tiles", "cover_empty", "cover_h", "cover_v", "cover_unmark"].map(film_pipeline);
         let floor = ["floor_h", "floor_v", "floor_even_h", "floor_even_v"].map(film_pipeline);
         let refine_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("refine"),
@@ -3414,6 +3422,9 @@ fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
             assert!((cover - 0.4).abs() < 0.06, "grain left at ({x},{y}): {cover}");
         }
     }
+    // The temporal filter reads the blur next, in pixels.
+    let blur = r.read_f32(&r.gbuf, u64::from(w * h) * 16);
+    assert!(blur.chunks(4).all(|p| p[3].abs() <= 16.), "a mark was left in the blur");
 }
 
 #[cfg(test)]
