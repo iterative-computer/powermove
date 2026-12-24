@@ -496,6 +496,7 @@ pub struct GuestChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     #[test]
     fn a_push_says_what_a_team_would_newly_read() {

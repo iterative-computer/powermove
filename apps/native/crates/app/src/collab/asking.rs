@@ -8,7 +8,7 @@ use super::{
 use pm_cloud_client::{
     shared::{self, Answers, Asked, Conflicts, Joining, NotHere, Question, Reply, Secret, font_clash},
     transfer::Fetched,
-    wire::{library::LibraryReaders, sync::{Exposure, Reader, Stamp}},
+    wire::{library::LibraryReaders, sync::{Exposure, Guests, Reader, Stamp}},
 };
 use pm_kernel::project_merge::{self, ConflictKind};
 use pm_text::project_fonts::LockedFace;
@@ -24,9 +24,16 @@ pub enum Say {
     /// The project uses the library's version instead of a guest's.
     UndoChange,
 }
-/// Who made something, when the cloud says.
-pub fn person_named(by: Option<&Stamp>) -> Option<&str> {
-    Some(by?.user.as_ref()?.name.as_str())
+/// Everyone whose change is in a version, by name.
+pub fn guests_named(guests: &Guests) -> String {
+    let name = |by: &Stamp| by.user.as_ref().map_or("a Guest", |who| &who.name).to_owned();
+    let mut names: Vec<_> = guests.named().iter().map(name).collect();
+    names.dedup();
+    match names.split_last() {
+        None => "a Guest".into(),
+        Some((one, [])) => one.clone(),
+        Some((last, others)) => format!("{} and {last}", others.join(", ")),
+    }
 }
 /// Whether `say` is something the person signs for.
 pub fn signs(question: &Question, say: Say) -> bool {
@@ -117,7 +124,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
         }
         Question::GuestsRead(exposures) => guests_read(exposures),
         Question::GuestChange { extension, by, guests } => {
-            let who = person_named(by.as_ref()).unwrap_or("A guest");
+            let who = guests_named(by);
             let mut words = Words::new(
                 format!("Add {who}’s Change to “{}”?", extension.id),
                 "It goes into the library, and from then on it runs like any other extension: it can read files and run programs on the Mac of everyone who uses it. Undo it, and the project uses the library’s version again.",
