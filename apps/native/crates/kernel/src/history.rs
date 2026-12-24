@@ -22,6 +22,7 @@
 //! | Nested `begin`/`commit` depth | The kernel's open entry (`crate::tx`); [`transact`](crate::DocumentStore::transact) takes the whole command list |
 //! | `packHistory` (`projectHistory.<id>` dictionary) | [`HistorySnapshot::to_saved_packed`] (content-interned records) |
 
+use crate::project_fonts::FontStep;
 use std::{collections::BTreeMap, sync::Arc};
 
 use pm_model::canonical::canonicalize_patches;
@@ -475,6 +476,8 @@ pub struct HistoryRecord {
     pub external: Option<ExternalRef>,
     /// Interface-owned selection; agent/MCP navigation never creates these entries.
     pub selection: Option<Arc<(crate::selection::Selection, crate::selection::Selection)>>,
+    /// The project's fonts on either side, for a step that changed them.
+    pub(crate) fonts: Option<Arc<FontStep>>,
     /// Optional Interface selection belonging to a document command. Runtime only.
     pub document_selection: Option<Arc<(crate::selection::Selection, crate::selection::Selection)>>,
     /// The digest of the form the file stores for this step, computed once
@@ -567,7 +570,9 @@ impl HistoryRecord {
                 ),
                 None => (self.forward.value(), self.inverse.value()),
             };
-            let form = Value::Array(vec![forward, backward]);
+            let mut form = vec![forward, backward];
+            form.extend(self.fonts.as_ref().map(|fonts| fonts.to_value()));
+            let form = Value::Array(form);
             pm_model::hash::sha256_hex(pm_model::json::to_canonical_string(&form).as_bytes())
         })
     }
@@ -656,7 +661,15 @@ impl HistoryRecord {
         self.packed_text
             .get_or_init(|| packed_form(&forward, &backward));
         self.saved_text
-            .get_or_init(|| saved_form_text(&self.label, forward, backward));
+            .get_or_init(|| saved_form_text(&self.label, self.fonts_text(), forward, backward));
+    }
+    /// The entry's `fonts` member with the comma before it, or nothing.
+    fn fonts_text(&self) -> String {
+        self.fonts.as_ref().map_or_else(String::new, |fonts| {
+            let mut text = String::from(",\"fonts\":");
+            pm_model::json::write::write_canonical(&fonts.to_value(), &mut text);
+            text
+        })
     }
     /// The forward and backward lists `to_saved` stores for this step.
     fn saved_sides(&self) -> (Value, Value) {
@@ -699,7 +712,7 @@ impl HistoryRecord {
 }
 
 /// A step's saved entry as text (less its label) and what importing it finds.
-fn saved_form_text(label: &str, forward: Value, backward: Value) -> SavedText {
+fn saved_form_text(label: &str, fonts: String, forward: Value, backward: Value) -> SavedText {
     use pm_model::json::write::write_canonical;
     let mut entry = Map::new();
     entry.insert("label", Value::from(label));
@@ -721,6 +734,7 @@ fn saved_form_text(label: &str, forward: Value, backward: Value) -> SavedText {
     let import = import_entry_bytes(&entry, None).map(|bytes| ImportFacts { bytes, operations });
     let mut text = String::from("{\"backward\":");
     write_canonical(entry.get("backward").expect("backward"), &mut text);
+    text.push_str(&fonts);
     text.push_str(",\"forward\":");
     write_canonical(entry.get("forward").expect("forward"), &mut text);
     let len = text.len();
@@ -1066,6 +1080,7 @@ impl History {
             external: None,
             selection: None,
             document_selection: None,
+            fonts: None,
             digest: Default::default(),
             assets: Default::default(),
             saved_text: Default::default(),
@@ -1075,6 +1090,29 @@ impl History {
         self.cursor = self.entries.len();
         self.trim();
         id
+    }
+
+    /// The step just pushed changed the project's fonts too.
+    pub(crate) fn step_fonts(&mut self, fonts: Option<Arc<FontStep>>) {
+        if let Some(record) = self.entries.last_mut() {
+            record.fonts = fonts;
+        }
+    }
+    /// The steps that changed the project's fonts, and how many are applied.
+    pub(crate) fn font_steps(&self) -> (Vec<&FontStep>, usize) {
+        let steps = |records: &[HistoryRecord]| records.iter().filter(|r| r.fonts.is_some()).count();
+        (
+            self.entries.iter().filter_map(|r| r.fonts.as_deref()).collect(),
+            steps(&self.entries[..self.cursor]),
+        )
+    }
+    /// The fonts the nearest of those steps left the project with.
+    pub(crate) fn fonts_now(&self) -> Option<&Option<Value>> {
+        let (steps, applied) = self.font_steps();
+        match applied.checked_sub(1) {
+            Some(last) => Some(&steps[last].after),
+            None => steps.first().map(|next| &next.before),
+        }
     }
 
     /// `history.external(label, undo, redo, options)`: pushes a closure entry
@@ -1102,6 +1140,7 @@ impl History {
             external: Some(external),
             selection: None,
             document_selection: None,
+            fonts: None,
             digest: Default::default(),
             assets: Default::default(),
             saved_text: Default::default(),
@@ -1171,6 +1210,7 @@ impl History {
             external: None,
             selection: Some(Arc::new((before, after))),
             document_selection: None,
+            fonts: None,
             digest: Default::default(),
             assets: Default::default(),
             saved_text: Default::default(),
@@ -1263,14 +1303,16 @@ impl History {
             None
         };
         let revision = tail.last().map_or(0, |r| r.revision);
-        Some(self.push(
+        let id = self.push(
             label.to_owned(),
             tail[0].origin,
             forward,
             inverse,
             saved,
             revision,
-        ))
+        );
+        self.step_fonts(FontStep::joined(tail.iter().filter_map(|r| r.fonts.as_ref())));
+        Some(id)
     }
 
     /// Squash only contiguous records owned by a turn, preserving every
@@ -1354,6 +1396,7 @@ impl History {
                 .zip(documents(&other.entries))
                 .all(|(a, b)| {
                     a.label == b.label
+                        && a.fonts == b.fonts
                         && ((a.forward == b.forward && a.inverse == b.inverse)
                             || a.saved_form() == b.saved_form())
                 })
@@ -1367,6 +1410,9 @@ impl History {
             records.iter().filter(|r| r.is_document()).collect()
         }
         fn merged(run: &[&HistoryRecord], step: &HistoryRecord) -> bool {
+            if step.fonts != FontStep::joined(run.iter().filter_map(|r| r.fonts.as_ref())) {
+                return false;
+            }
             let forward: Vec<Op> = run.iter().flat_map(|r| r.forward.iter()).collect();
             let inverse: Vec<Op> = run.iter().rev().flat_map(|r| r.inverse.iter()).collect();
             if step.forward.to_vec() == forward && step.inverse.to_vec() == inverse {
@@ -1635,7 +1681,7 @@ impl History {
     ) -> Result<Self, String> {
         let mut history = History::new();
         for entry in parsed {
-            let (label, forward, backward, bytes) = entry?;
+            let (label, forward, backward, bytes, fonts) = entry?;
             history.entries.push(HistoryRecord {
                 id: next_token(),
                 label,
@@ -1648,6 +1694,7 @@ impl History {
                 external: None,
                 selection: None,
                 document_selection: None,
+                fonts,
                 digest: Default::default(),
                 assets: Default::default(),
                 saved_text: Default::default(),
@@ -1666,7 +1713,7 @@ impl History {
     }
 }
 
-type ImportedEntry = (String, StoredOps, StoredOps, usize);
+type ImportedEntry = (String, StoredOps, StoredOps, usize, Option<Arc<FontStep>>);
 type SavedMembers<'a> = BTreeMap<JsString, JsonSlice<'a>>;
 
 struct SavedImport {
@@ -1890,7 +1937,7 @@ fn import_entry_bytes(entry: &Value, open_comp: Option<&str>) -> Result<usize, S
         .and_then(Value::as_str)
         .ok_or("a history entry has no label")?;
     if needs_exact(entry) {
-        return import_entry(entry, false, open_comp).map(|(_, _, _, bytes)| bytes);
+        return import_entry(entry, false, open_comp).map(|(_, _, _, bytes, _)| bytes);
     }
     Ok(entry_operations_text(e, "forward")?.len() + entry_operations_text(e, "backward")?.len())
 }
@@ -1908,6 +1955,7 @@ fn import_entry(
         .and_then(Value::as_str)
         .ok_or("a history entry has no label")?
         .to_owned();
+    let fonts = e.get("fonts").map(|f| Arc::new(FontStep::from_value(f)));
     if !root_relative && !needs_exact(entry) {
         let operations = |side: &str| -> Result<StoredOps, String> {
             Ok(StoredOps(CompactJson::text(entry_operations_text(
@@ -1916,7 +1964,7 @@ fn import_entry(
         };
         let (forward, backward) = (operations("forward")?, operations("backward")?);
         let bytes = forward.0.len + backward.0.len;
-        return Ok((label, forward, backward, bytes));
+        return Ok((label, forward, backward, bytes, fonts));
     }
     let operations = |side: &str| -> Result<Vec<Op>, String> {
         e.get(side)
@@ -1958,7 +2006,7 @@ fn import_entry(
     let forward = StoredOps::from(forward);
     let backward = StoredOps::from(backward);
     let bytes = forward.0.len + backward.0.len;
-    Ok((label, forward, backward, bytes))
+    Ok((label, forward, backward, bytes, fonts))
 }
 
 impl HistorySnapshot {
@@ -1989,6 +2037,9 @@ impl HistorySnapshot {
                 e.insert("label", Value::from(r.label.as_str()));
                 e.insert("forward", forward);
                 e.insert("backward", backward);
+                if let Some(fonts) = &r.fonts {
+                    e.insert("fonts", fonts.to_value());
+                }
                 Value::Object(e)
             })
             .collect();
@@ -2115,6 +2166,9 @@ impl HistorySnapshot {
                     }
                 }
                 sink.push_str("]");
+                if n == 0 {
+                    sink.push_str(&r.fonts_text());
+                }
             }
             sink.push_str(",\"label\":");
             write_canonical(&Value::from(r.label.as_str()), sink);

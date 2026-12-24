@@ -61,6 +61,7 @@ use crate::commands::Origin;
 use crate::document::{Applied, ChangeCause, DocumentStore, Snapshot, Step, WriteBody};
 use crate::error::TransactionError;
 use crate::history::ExternalRef;
+use crate::project_fonts::RestoredFonts;
 use crate::selection::Selection;
 
 /// The native realm (shell, native UI, MCP and agents running in Rust).
@@ -164,6 +165,9 @@ pub enum Call {
     Restore {
         project: Value,
         label: String,
+        /// The fonts it was set in, for a version of the project itself;
+        /// `None` leaves the project's as they are.
+        fonts: Option<RestoredFonts>,
         expected_revision: u64,
         expected_document: u64,
     },
@@ -173,6 +177,7 @@ pub enum Call {
     TakeShared {
         project: Value,
         label: String,
+        fonts: Option<RestoredFonts>,
         expected_revision: u64,
         expected_document: u64,
     },
@@ -1059,21 +1064,23 @@ impl Project {
             Call::Restore {
                 project,
                 label,
+                fonts,
                 expected_revision,
                 expected_document,
             } => {
                 let expected = (expected_document, expected_revision);
-                let reply = self.replace(project, &label, expected, caller.origin, false);
+                let reply = self.replace((project, fonts), &label, expected, caller.origin, false);
                 Handled::reply(self.ack(txid, None, None, reply))
             }
             Call::TakeShared {
                 project,
                 label,
+                fonts,
                 expected_revision,
                 expected_document,
             } => {
                 let expected = (expected_document, expected_revision);
-                let reply = self.replace(project, &label, expected, caller.origin, true);
+                let reply = self.replace((project, fonts), &label, expected, caller.origin, true);
                 Handled::reply(self.ack(txid, None, None, reply))
             }
             Call::History(h) => self.history(caller, txid, h),
@@ -2762,7 +2769,7 @@ impl Project {
     /// originals its versions of media are.
     fn replace(
         &mut self,
-        project: Value,
+        (project, fonts): (Value, Option<RestoredFonts>),
         label: &str,
         expected: (u64, u64),
         origin: Origin,
@@ -2776,7 +2783,7 @@ impl Project {
         if shared && let Err(error) = self.store.take_versions(&project) {
             return Reply::Throw(error.into());
         }
-        match self.store.restore_project(project, label, origin) {
+        match self.store.restore_project(project, label, origin, fonts) {
             Ok(commit) => Reply::Applied {
                 revision: self.revision(),
                 changed: commit.is_some(),

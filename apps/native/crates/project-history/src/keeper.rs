@@ -13,7 +13,7 @@
 //! are made leaves the last of them. What a person reads is grouped further
 //! ([`ProjectHistory::sessions`]).
 use crate::{
-    Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
+    fonts, Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
     SAVED_OUTSIDE, SavedFile, new_project_id, place, storage, usable_id,
 };
 use pm_ext_history::{History, registry::Registry};
@@ -33,6 +33,7 @@ const WAIT_FOR_PULL: Duration = Duration::from_secs(2);
 /// How long a quit waits for the last saves' versions. What isn't done by
 /// then is made when the project is next opened.
 const AT_QUIT: Duration = Duration::from_secs(2);
+const EXTENSIONS: &str = "extensions.lock";
 
 /// Keeps the history of a profile's project files. Give it to the kernel as
 /// `KernelConfig::project_files`.
@@ -238,21 +239,28 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         history.update_sidecar(|s| s.file = Some(file))?;
         return Err(Error::Arriving);
     }
+    // The same bytes are a version of their own only where the save found
+    // other fonts than the newest one names: one of Apple's isn't in the file.
     if look == Look::New
         && let Some(head) = head
         && known.file.as_ref().is_some_and(|f| f.sha256 == file.sha256)
+        && match &seen.fonts {
+            Some(found) => {
+                let before = history.file(head, fonts::LOCK)?;
+                fonts::as_file(found, before.is_some()) == before
+            }
+            None => true,
+        }
     {
         return Ok(Committed::Already(head));
     }
     let (mut files, local) = read(&history, seen, head)?;
-    // Who writes the lists of extensions and fonts replaces them; a save by
-    // itself keeps what the newest version, or a pull, said.
-    for lock in shared_tree::LOCKS {
-        if let Some(head) = head
-            && let Some(list) = history.file(head, lock)?
-        {
-            files.insert(lock.into(), list);
-        }
+    // Who writes the list of extensions replaces it; a save by itself keeps
+    // what the newest version, or a pull, said.
+    if let Some(head) = head
+        && let Some(list) = history.file(head, EXTENSIONS)?
+    {
+        files.insert(EXTENSIONS.into(), list);
     }
     history.remember_local(&local)?;
     let (author, message) = match &seen.why {
@@ -307,6 +315,11 @@ fn read(
     };
     let read = container::read_container(&file, options).map_err(storage)?;
     let mut document = read.document;
+    let carried = document.get(pm_kernel::project_fonts::MEMBER);
+    // No older version of the app knows a font's record, so the container
+    // lists it apart.
+    let records: Vec<_> = read.media.iter().chain(&read.archived_media).collect();
+    let fonts = fonts::of_file(history, head, seen.fonts.as_ref(), carried, &file, &records)?;
     let whole = document.get("proj").is_some_and(Value::is_truthy);
     let project = match document.as_object_mut() {
         Some(members) if whole => members.get_mut("proj").unwrap(),
@@ -353,6 +366,9 @@ fn read(
     if shared {
         let embedded = read.media.iter().filter_map(|m| m.sha256.as_deref());
         keep_left_out(history, &embedded.collect())?;
+    }
+    if let Some(fonts) = fonts {
+        split.files.insert(fonts::LOCK.into(), fonts);
     }
     Ok((split.files, split.local))
 }

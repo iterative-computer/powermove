@@ -925,6 +925,7 @@ mod tests {
                 project(r#"{"id":"L","type":"shape"}"#),
                 "Replace",
                 Origin::Interface,
+                None,
             )
             .unwrap();
         let retained = store
@@ -995,6 +996,7 @@ mod tests {
                 project(r#"{"id":"L","type":"future-layer"}"#),
                 "Replace",
                 Origin::Interface,
+                None,
             )
             .unwrap();
         run(&mut store, frozen);

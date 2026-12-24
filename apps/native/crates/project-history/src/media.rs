@@ -29,7 +29,7 @@ pub enum Pinned {
     NotShared,
 }
 
-fn is_hash(name: &str) -> bool {
+pub(crate) fn is_hash(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -86,7 +86,7 @@ impl PendingMedia<'_> {
     /// Copies `source`, still as `stamp` says, in under its hash.
     fn bring_new(&self, source: &Path, stamp: &Stamp) -> Result<String> {
         fs::create_dir_all(self.dir())?;
-        let bringing = self.bringing("new");
+        let bringing = bringing(&self.dir(), "new");
         let kept = (|| -> Result<String> {
             bring(source, &bringing)?;
             let sha256 = hash(&bringing)?;
@@ -119,13 +119,6 @@ impl PendingMedia<'_> {
         };
         self.hashed().into_iter().filter_map(unchanged).collect()
     }
-    /// A name for a copy being made: one per process and thread, since two
-    /// saves may keep the same clip.
-    fn bringing(&self, of: &str) -> PathBuf {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.dir().join(format!(".{of}.{}-{n}", std::process::id()))
-    }
     /// Keeps `length` bytes at `offset` of the project file `source`: media
     /// inside it that its next save may leave out.
     pub fn pin_embedded(
@@ -135,19 +128,7 @@ impl PendingMedia<'_> {
         offset: u64,
         length: u64,
     ) -> Result<Pinned> {
-        self.keep(sha256, |to| {
-            use std::os::unix::fs::FileExt;
-            let mut out = fs::File::create(to)?;
-            let mut buffer = vec![0; 1 << 20];
-            let mut done = 0;
-            while done < length {
-                let n = buffer.len().min((length - done) as usize);
-                source.read_exact_at(&mut buffer[..n], offset + done)?;
-                std::io::Write::write_all(&mut out, &buffer[..n])?;
-                done += n as u64;
-            }
-            Ok(false)
-        })
+        self.keep(sha256, |to| cut_out(source, offset, length, to))
     }
     fn keep(
         &self,
@@ -160,25 +141,7 @@ impl PendingMedia<'_> {
         if self.0.sidecar()?.cloud_project.is_none() {
             return Ok(Pinned::NotShared);
         }
-        let to = self.dir().join(sha256);
-        if to.is_file() {
-            return Ok(Pinned::Already);
-        }
-        fs::create_dir_all(self.dir())?;
-        let bringing = self.bringing(sha256);
-        let kept = (|| {
-            let shared = bring(&bringing)?;
-            if hash(&bringing)? != sha256 {
-                return Err(Error::MediaChanged);
-            }
-            fs::File::open(&bringing)?.sync_all()?;
-            fs::rename(&bringing, &to)?;
-            Ok(Pinned::Kept { shared })
-        })();
-        if kept.is_err() {
-            let _ = fs::remove_file(&bringing);
-        }
-        kept
+        keep_in(&self.dir(), sha256, bring)
     }
     /// Lets go of every original the cloud has: what no version since the
     /// cloud's newest names. Call it after a push is confirmed
@@ -279,9 +242,63 @@ impl Stamp {
     }
 }
 
+/// A name in `dir` for a copy being made: one per process and thread, since
+/// two saves may keep the same file.
+fn bringing(dir: &Path, of: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!(".{of}.{}-{n}", std::process::id()))
+}
+/// Keeps in `dir`, under its hash, the file `bring` writes where it is told:
+/// whole and hashing to `sha256`, or not at all.
+pub(crate) fn keep_in(
+    dir: &Path,
+    sha256: &str,
+    bring: impl FnOnce(&Path) -> std::io::Result<bool>,
+) -> Result<Pinned> {
+    let to = dir.join(sha256);
+    if to.is_file() {
+        return Ok(Pinned::Already);
+    }
+    fs::create_dir_all(dir)?;
+    let bringing = bringing(dir, sha256);
+    let kept = (|| {
+        let shared = bring(&bringing)?;
+        if hash(&bringing)? != sha256 {
+            return Err(Error::MediaChanged);
+        }
+        fs::File::open(&bringing)?.sync_all()?;
+        fs::rename(&bringing, &to)?;
+        Ok(Pinned::Kept { shared })
+    })();
+    if kept.is_err() {
+        let _ = fs::remove_file(&bringing);
+    }
+    kept
+}
+/// Writes `length` bytes at `offset` of `source` to `to`. Never shared.
+pub(crate) fn cut_out(
+    source: &fs::File,
+    offset: u64,
+    length: u64,
+    to: &Path,
+) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let mut out = fs::File::create(to)?;
+    let mut buffer = vec![0; 1 << 20];
+    let mut done = 0;
+    while done < length {
+        let n = buffer.len().min((length - done) as usize);
+        source.read_exact_at(&mut buffer[..n], offset + done)?;
+        std::io::Write::write_all(&mut out, &buffer[..n])?;
+        done += n as u64;
+    }
+    Ok(false)
+}
+
 /// Copies `from` to `to`, sharing the bytes where the disk can. Whether it
 /// did.
-fn bring(from: &Path, to: &Path) -> std::io::Result<bool> {
+pub(crate) fn bring(from: &Path, to: &Path) -> std::io::Result<bool> {
     let shared = clone(from, to)?;
     if !shared {
         fs::copy(from, to)?;

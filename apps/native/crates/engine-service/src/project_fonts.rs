@@ -1166,10 +1166,7 @@ impl pm_kernel::project_fonts::ProjectFonts for Shared {
             .unwrap_or_default();
         let (lock, _) = FontsLock::from_value(&member);
         let (undo, _) = FontsLock::from_value(&member["undo"]);
-        guard(&self.0.projects).insert(doc_id, Project::default());
-        if !lock.is_empty() || !undo.is_empty() {
-            self.0.install(doc_id, lock, undo, file);
-        }
+        self.0.install(doc_id, lock, undo, file);
     }
 
     fn carried(
@@ -1186,6 +1183,16 @@ impl pm_kernel::project_fonts::ProjectFonts for Shared {
             }
         };
         Some(self.0.carry(doc_id, locked, undo))
+    }
+
+    fn now(&self, doc_id: u64) -> Option<pm_model::json::Value> {
+        let projects = guard(&self.0.projects);
+        let project = projects.get(&doc_id)?;
+        Some(whole_member(&project.lock, &project.undo))
+    }
+
+    fn file(&self, sha256: &str) -> Option<Vec<u8>> {
+        self.0.cache.read(sha256)
     }
 
     fn closed(&self, doc_id: u64) {
@@ -1236,10 +1243,19 @@ impl pm_kernel::project_fonts::ProjectFonts for JobFontSet {
         let set = self.set.as_ref()?;
         Some(pm_kernel::project_fonts::CarriedFonts {
             member: Some(as_member(&self.lock.to_value())),
+            lock: Some(as_member(&self.lock.to_value())),
             files: (set.faces().iter())
                 .map(|f| (f.file.sha256.clone(), f.data.as_slice().into()))
                 .collect(),
         })
+    }
+
+    fn now(&self, _: u64) -> Option<pm_model::json::Value> {
+        Some(as_member(&self.lock.to_value()))
+    }
+
+    fn file(&self, _: &str) -> Option<Vec<u8>> {
+        None
     }
 
     fn closed(&self, _: u64) {}
@@ -1266,6 +1282,15 @@ impl pm_kernel::project_fonts::ProjectFonts for JobFontSet {
 #[cfg(feature = "kernel")]
 fn as_member(lock: &Value) -> pm_model::json::Value {
     pm_model::json::parse(&lock.to_string()).expect("a lock is JSON")
+}
+
+#[cfg(feature = "kernel")]
+fn whole_member(lock: &FontsLock, undo: &FontsLock) -> pm_model::json::Value {
+    let mut whole = lock.to_value();
+    if undo.has_files() {
+        whole["undo"] = undo.to_value();
+    }
+    as_member(&whole)
 }
 
 /// The host as the kernel holds it.
@@ -1340,16 +1365,11 @@ impl ProjectFontHost {
         }
         // Apple's fonts alone are nothing to carry: such a file stays as it
         // would be without any of this.
-        let member = (lock.has_files() || undo.has_files()).then(|| {
-            let mut whole = lock.to_value();
-            if undo.has_files() {
-                whole["undo"] = undo.to_value();
-            }
-            as_member(&whole)
-        });
+        let member = (lock.has_files() || undo.has_files()).then(|| whole_member(&lock, &undo));
         pm_kernel::project_fonts::CarriedFonts {
             files: if member.is_some() { bytes } else { BTreeMap::new() },
             member,
+            lock: Some(as_member(&lock.to_value())),
         }
     }
 }

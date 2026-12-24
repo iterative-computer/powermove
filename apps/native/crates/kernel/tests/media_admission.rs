@@ -330,6 +330,7 @@ fn note_metadata_written_during_retention_survives_admission_and_composition_res
     f.call(Call::Restore {
         project: parse(SOURCE).unwrap(),
         label: "Restore".into(),
+        fonts: None,
         expected_revision: revision,
         expected_document: doc,
     });

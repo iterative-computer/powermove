@@ -496,6 +496,7 @@ impl Kernel {
             extension_bundle,
         };
         if let Some(fonts) = &self.config.fonts {
+            project.store_mut().set_fonts(Some(fonts.clone()));
             let store = project.store();
             let file = store.file();
             fonts.0.opened(

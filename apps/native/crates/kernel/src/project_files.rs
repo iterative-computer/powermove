@@ -57,6 +57,10 @@ pub struct ProjectFileSeen {
     /// after a later save replaced it.
     pub version: Arc<FileVersion>,
     pub why: Seen,
+    /// Every font a save found the project set in, Apple's too, which its
+    /// file names only beside fonts it carries. `None` for an open, and when
+    /// nobody could say.
+    pub fonts: Option<Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seen {
@@ -141,6 +145,7 @@ impl Kernel {
             project,
             version,
             why: Seen::Opened { ours },
+            fonts: None,
         });
     }
     /// Before a save to a project file: the document takes the id of the
@@ -207,11 +212,13 @@ impl Kernel {
             .file_project
             .clone()
             .unwrap_or_else(|| id.clone());
+        let fonts = self.project(session).and_then(|p| p.store().saved_fonts());
         files.0.seen(ProjectFileSeen {
             copy_of: (project != id).then_some(id),
             project,
             version,
             why,
+            fonts: fonts.cloned(),
         });
     }
     /// The takes of project `was` belong to `now` as well: the same project,

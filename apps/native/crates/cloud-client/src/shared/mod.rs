@@ -100,11 +100,14 @@ pub enum Taken {
 /// What only the app can do for a project, open in a window or not.
 pub trait Mac {
     fn open(&self) -> std::result::Result<Open, String>;
-    /// Makes `project` the open one in one undo step called `label`, unless
-    /// it changed since `at`: then nothing happens and it is `false`.
+    /// Makes `project` the open one, set in `fonts`, whose files are in the
+    /// profile's font cache: in one undo step called `label`, or none where
+    /// it is all that already. Unless it changed since `at`: then nothing
+    /// happens and it is `false`.
     fn replace(
         &self,
         project: pm_model::Value,
+        fonts: &FontsLock,
         label: &str,
         at: (u64, u64),
     ) -> std::result::Result<bool, String>;
@@ -124,8 +127,6 @@ pub trait Mac {
     /// The fonts the project's text is set in, their files in the profile's
     /// font cache. `None` when they can't be asked for: the list stays.
     fn fonts(&self) -> std::result::Result<Option<FontsLock>, String>;
-    /// Gives the open project the fonts `lock` names, now in the cache.
-    fn take_fonts(&self, lock: &FontsLock) -> std::result::Result<(), String>;
     /// Takes a line into a folder, through the one writer of extension
     /// folders. Finds nothing to do when it was done before.
     fn take(&self, take: &Take<'_>) -> std::result::Result<Taken, String>;

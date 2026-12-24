@@ -8,8 +8,10 @@
 
 use pm_engine_service::project_fonts::ProjectFontHost;
 use pm_engine_service::*;
+use pm_kernel::project_files::SharedProjectFiles;
 use pm_kernel::project_fonts::Problem;
 use pm_kernel::{persistence::DiskFormat, session::*, *};
+use pm_project_history::{Keeper, ProjectHistory};
 use pm_protocol::common::TICKS_PER_SECOND;
 use pm_text::host::FontBroker;
 use pm_text::system_fonts::{register_for_process, unregister_for_process};
@@ -26,7 +28,12 @@ fn main() {
     let mut fonts = pm_text::host::FontService::new().expect("the main thread's font service");
     let scenario = std::thread::spawn({
         let broker = broker.clone();
-        move || a_projects_fonts_travel_with_it(broker)
+        move || {
+            a_projects_fonts_travel_with_it(broker.clone());
+            println!("test a_projects_fonts_travel_with_it ... ok");
+            a_restored_version_is_drawn_in_its_fonts(broker);
+            println!("test a_restored_version_is_drawn_in_its_fonts ... ok");
+        }
     });
     while !scenario.is_finished() {
         let until = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.005);
@@ -35,11 +42,10 @@ fn main() {
         std::thread::sleep(Duration::from_millis(1));
     }
     if scenario.join().is_err() {
-        println!("test a_projects_fonts_travel_with_it ... FAILED");
+        println!("\ntest result: FAILED");
         std::process::exit(101);
     }
-    println!("test a_projects_fonts_travel_with_it ... ok");
-    println!("\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+    println!("\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
 }
 
 fn document(id: &str, font: &str) -> pm_model::Value {
@@ -72,6 +78,36 @@ struct App {
 }
 
 impl App {
+    fn start(dir: &Path, broker: &FontBroker, project_files: Option<SharedProjectFiles>) -> App {
+        let profile = dir.join("profile");
+        let fonts = ProjectFontHost::new(broker.clone(), &profile);
+        let mut kernel = Kernel::new(KernelConfig {
+            journal_root: Some(profile.join("journals")),
+            fonts: Some(fonts.for_kernel()),
+            project_files,
+            ..Default::default()
+        });
+        kernel
+            .shell(ShellCall::AttachLibrary {
+                profile,
+                format: DiskFormat::V1_2,
+                electron_profile: None,
+            })
+            .unwrap();
+        let engine = EngineService::start_with_fonts(
+            pm_gpu::Gpu::new("project-fonts-test").unwrap(),
+            pm_render::text::host::RenderFonts::new(broker.clone()),
+            None,
+        )
+        .unwrap();
+        App {
+            kernel,
+            engine,
+            fonts,
+            dir: dir.into(),
+        }
+    }
+
     fn open(&mut self, id: &str, source: SessionSource) -> (SessionHandle, Snapshot) {
         let reply = self.kernel.shell(ShellCall::Open {
             id: id.into(),
@@ -220,42 +256,76 @@ fn carried(path: &Path) -> (Option<String>, Vec<String>) {
     (member.map(pm_model::json::to_canonical_string), records)
 }
 
-fn a_projects_fonts_travel_with_it(broker: FontBroker) {
-    let dir = tempfile::tempdir().unwrap();
-    let (font, other) = (dir.path().join("one.ttf"), dir.path().join("two.ttf"));
+/// Two files of one family, the second half as large.
+fn two_fonts(dir: &Path) -> (PathBuf, PathBuf) {
+    let (font, other) = (dir.join("one.ttf"), dir.join("two.ttf"));
     let bytes = std::fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../recorder/tests/fixtures/recorder-test.ttf"),
     )
     .unwrap();
     std::fs::write(&font, &bytes).unwrap();
     std::fs::write(&other, halved(&bytes)).unwrap();
+    (font, other)
+}
 
+fn a_restored_version_is_drawn_in_its_fonts(broker: FontBroker) {
+    let dir = tempfile::tempdir().unwrap();
+    let (font, other) = two_fonts(dir.path());
     let profile = dir.path().join("profile");
-    let fonts = ProjectFontHost::new(broker.clone(), &profile);
-    let mut kernel = Kernel::new(KernelConfig {
-        journal_root: Some(profile.join("journals")),
-        fonts: Some(fonts.for_kernel()),
-        ..Default::default()
-    });
-    kernel
-        .shell(ShellCall::AttachLibrary {
-            profile: profile.clone(),
-            format: DiskFormat::V1_2,
-            electron_profile: None,
-        })
-        .unwrap();
-    let engine = EngineService::start_with_fonts(
-        pm_gpu::Gpu::new("project-fonts-test").unwrap(),
-        pm_render::text::host::RenderFonts::new(broker.clone()),
-        None,
-    )
-    .unwrap();
-    let mut app = App {
-        kernel,
-        engine,
-        fonts,
-        dir: dir.path().into(),
+    let keeper = Keeper::start(&profile);
+    let files = SharedProjectFiles(keeper.clone());
+    let mut app = App::start(dir.path(), &broker, Some(files));
+    let history = ProjectHistory::open(&profile, "p").unwrap();
+    let versions = || {
+        assert!(keeper.settle(Duration::from_secs(20)));
+        history.log(9).unwrap()
     };
+
+    register_for_process(&font).unwrap();
+    let (session, snapshot) = app.open("p", SessionSource::New(document("p", FAMILY)));
+    let viewer = app.viewer(&snapshot);
+    let path = dir.path().join("p.pmv");
+    app.save(&session, &path);
+    let first = versions()[0].id;
+    let before = picture(&viewer);
+
+    // The person takes the family as this Mac has it now.
+    unregister_for_process(&font).unwrap();
+    register_for_process(&other).unwrap();
+    app.fonts.accept(snapshot.doc_id, FAMILY);
+    eventually("this Mac's font", || picture(&viewer) != before);
+    let after = picture(&viewer);
+    let reply = app.kernel.shell(ShellCall::Save(session.clone())).unwrap();
+    assert!(matches!(reply, ShellReply::Saved { .. }));
+    assert_eq!(versions().len(), 2, "the font alone makes a version");
+
+    // The profile's cache is gone; the history has the file.
+    std::fs::remove_dir_all(profile.join("font-cache")).unwrap();
+    let now = app.snapshot("p");
+    let project = now.document.root().unwrap().to_value();
+    let restore = history.restore(first, &project, &path, &Default::default());
+    let restore = restore.unwrap();
+    assert_eq!(restore.inexact, []);
+    let restore = restore.call(now.document.revision(), now.doc_id);
+    let steps = [
+        (restore, &before),
+        (Call::History(HistoryCall::Undo), &after),
+        (Call::History(HistoryCall::Redo), &before),
+    ];
+    for (step, drawn) in steps {
+        let request = Request::new(Caller::native(), step);
+        let reply = app.kernel.handle(&session.project, request).unwrap();
+        assert!(!matches!(reply.reply.unwrap().reply, Reply::Throw(_)));
+        eventually("the fonts of the version", || picture(&viewer) == *drawn);
+    }
+    unregister_for_process(&other).unwrap();
+}
+
+fn a_projects_fonts_travel_with_it(broker: FontBroker) {
+    let dir = tempfile::tempdir().unwrap();
+    let (font, other) = two_fonts(dir.path());
+    let profile = dir.path().join("profile");
+    let mut app = App::start(dir.path(), &broker, None);
 
     // Apple's fonts are nothing to carry.
     let plain = dir.path().join("plain.pmv");

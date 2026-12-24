@@ -9,6 +9,7 @@
 //!                  read from, its workspace and cloud project
 //! local.json       values that never leave this Mac, such as paths
 //! small.json       the small copies of its footage made here for the others
+//! fonts/           the font files its versions name ([`KeptFonts`])
 //! pending-media/   verified copies of originals no push has confirmed yet
 //! pull.json, pull/ a pull being finished ([`pull`])
 //! ```
@@ -35,6 +36,7 @@ use std::{
 };
 
 mod copies;
+mod fonts;
 mod keeper;
 mod media;
 pub mod pull;
@@ -45,6 +47,7 @@ mod small;
 mod tests;
 
 pub use copies::{Placed, new_project_id, place};
+pub use fonts::KeptFonts;
 pub use keeper::Keeper;
 pub use media::{PendingMedia, Pinned};
 pub use restore::{Inexact, Restore};
