@@ -1,0 +1,277 @@
+//! A shared project for tests and review launches: it stands as it is told
+//! to, takes a moment to push or pull, and asks the question it is told to
+//! ask. `powermove://review/collab/project/<state>` sets it.
+use super::extensions::Used;
+use crate::sharing::{Ask, Done};
+use pm_cloud_client::{
+    Error, Result,
+    shared::{
+        Answers, Arrived, Asked, Behind, Conflicts, Extension, NotHere, OldFile, Joining, Question, Secret, Sent, State,
+    },
+    transfer::{Fetched, Transfer},
+    wire::{
+        ExtensionCloudId, ExtensionId, Sha1,
+        library::LibraryReaders,
+        people::Role,
+        sync::{Exposure, Stamp},
+    },
+};
+use pm_ext_history::diff;
+use pm_kernel::project_merge::{Conflict, ConflictKind};
+use serde_json::json;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+static SHOWN: Mutex<Option<Arc<Made>>> = Mutex::new(None);
+
+/// `state` until the next one; unknown ones are a project that isn't shared.
+pub fn show(state: &str) {
+    *SHOWN.lock().unwrap() = Some(Arc::new(Made { state: state.into(), done: Mutex::new(false) }));
+}
+pub fn project() -> Option<Arc<Made>> {
+    SHOWN.lock().unwrap().clone()
+}
+
+/// The states with a question, and what each asks.
+const ASKS: [&str; 11] = [
+    "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "joins", "keep-together", "exists", "guests-read",
+    "guest-change", "conflicts",
+];
+
+pub struct Made {
+    state: String,
+    done: Mutex<bool>,
+}
+fn stamp(name: &str) -> Stamp {
+    let user = json!({"id": name.to_lowercase(), "name": name});
+    serde_json::from_value(json!({"user": user, "as": "member", "at": "2026-12-23T09:30:00.000Z"})).expect("a stamp")
+}
+fn extension(n: u32, id: &str) -> Extension {
+    Extension {
+        cloud_id: ExtensionCloudId::new(&format!("ext_{}", super::fake::id(n))).expect("an id"),
+        id: ExtensionId::new(id).expect("an id"),
+        tree: Sha1(pm_ext_history::ObjectId::from_hex(format!("{n:040x}").as_bytes()).expect("a hash")),
+    }
+}
+fn conflict(id: &str, object: &str, property: &str, ours: f64, theirs: f64) -> Conflict {
+    Conflict {
+        id: id.into(),
+        kind: ConflictKind::Changed,
+        file: "project.json".into(),
+        path: vec![],
+        base: None,
+        ours: Some(ours.into()),
+        theirs: Some(theirs.into()),
+        composition: Some("Main".into()),
+        object: Some(object.into()),
+        property: Some(property.into()),
+    }
+}
+fn question(state: &str) -> Option<Question> {
+    let secret = |latest| Secret {
+        extension: ExtensionId::new("stock-search"),
+        file: "src/api.ts".into(),
+        line: 14,
+        kind: "openai_key",
+        latest,
+    };
+    let file = |n: u8, name: &str, size| OldFile {
+        sha256: pm_cloud_client::wire::Sha256::new(&format!("{n:064x}")).expect("a hash"),
+        name: name.into(),
+        size,
+    };
+    Some(match state {
+        "secrets" => Question::Secrets(vec![secret(true)]),
+        "old-secrets" => Question::Secrets(vec![secret(false)]),
+        "old-files" => Question::OldFiles(vec![
+            file(1, "Interview Take 2.mov", 3_200_000_000),
+            file(2, "Room Tone.wav", 48_000_000),
+        ]),
+        "no-small-copy" => Question::NoSmallCopy(vec![file(3, "Scan 0142.dpx", 212_000_000)]),
+        "stays-here" => Question::StaysHere(vec!["Rig on “Camera 2”".into()]),
+        "joins" => Question::Joins {
+            workspace: "Studio".into(),
+            extensions: vec![
+                Joining { extension: extension(71, "kinetic-type"), can_keep_together: true },
+                Joining { extension: extension(72, "soft-glow"), can_keep_together: false },
+            ],
+        },
+        "keep-together" => {
+            let readers: LibraryReaders = serde_json::from_value(json!({
+                "projectId": super::fake::id(21), "name": "Spring Campaign",
+                "guests": [{"id": "kit", "name": "Kit Lindqvist", "invited": false}],
+                "workspaceId": super::fake::id(1), "extensions": [], "told": false,
+            }))
+            .expect("readers");
+            Question::KeepTogether { extension: "kinetic-type".into(), readers: vec![readers] }
+        }
+        "exists" => Question::Exists {
+            extension: extension(72, "soft-glow"),
+            existing: extension(74, "soft-glow").cloud_id,
+        },
+        "guests-read" => {
+            let exposure: Exposure = serde_json::from_value(json!({
+                "projectId": super::fake::id(21), "name": "Spring Campaign",
+                "guests": [{"id": "kit", "name": "Kit Lindqvist", "invited": false}],
+                "extensions": [{"id": extension(72, "soft-glow").cloud_id.to_string(), "extensionId": "soft-glow",
+                    "tree": format!("{:040x}", 72)}],
+                "open": [],
+            }))
+            .expect("an exposure");
+            Question::GuestsRead(vec![exposure])
+        }
+        "guest-change" | "extensions" => Question::GuestChange {
+            extension: extension(72, "soft-glow"),
+            by: Some(stamp("Kit Lindqvist")),
+            guests: vec![],
+        },
+        "conflicts" => Question::Conflicts(Conflicts {
+            project: vec![
+                conflict("a", "Headline", "Opacity", 80., 45.),
+                conflict("b", "Headline", "Position", 960., 1040.),
+                conflict("c", "Logo", "Scale", 100., 120.),
+                conflict("d", "Logo", "Rotation", 0., 12.),
+            ],
+            ..Default::default()
+        }),
+        _ => return None,
+    })
+}
+impl Made {
+    /// A transfer's time, stopped when it is.
+    fn wait(&self, transfer: &Transfer) -> Result<()> {
+        let time = Duration::from_secs(if cfg!(test) { 0 } else { 3 });
+        transfer.rehearse("Drone Over Harbour.mov", 1_800_000_000, time)
+    }
+    /// The state's question, until something is said to it.
+    fn asks(&self, answers: &Answers) -> Option<Asked> {
+        let said = !(answers.replies.is_empty() && answers.project.is_empty());
+        (!said).then(|| question(&self.state).map(Question::ask)).flatten()
+    }
+}
+/// What the project uses from elsewhere, in the states about extensions. The
+/// rows need folders of these names in the profile's Library.
+pub fn used() -> Option<Vec<Used>> {
+    project().filter(|made| matches!(made.state.as_str(), "extensions" | "guest-change"))?;
+    let used = |n, id: &str, team, shadows| Used {
+        cloud_id: extension(n, id).cloud_id.to_string(),
+        id: id.into(),
+        own_copy: !team,
+        shadows,
+        team,
+    };
+    Some(vec![
+        used(71, "kinetic-type", true, false),
+        used(72, "soft-glow", false, false),
+        used(73, "film-grain", false, false),
+        used(74, "light-leaks", true, true),
+    ])
+}
+/// What a guest changed in "soft-glow".
+pub fn changed() -> Vec<diff::Changed> {
+    let files = |radius| {
+        let text = format!(
+            "export default effect({{\n  name: \"Soft Glow\",\n  params: {{\n    radius: {radius},\n    amount: 0.6,\n  }},\n}});\n"
+        );
+        let file = pm_ext_history::File { data: text.into_bytes(), executable: false };
+        [("src/index.ts".to_owned(), file)].into_iter().collect()
+    };
+    diff::changes(&files(12), &files(24))
+}
+fn change() -> (ExtensionCloudId, ExtensionId, Sha1, Option<Stamp>) {
+    let Extension { cloud_id, id, tree } = extension(72, "soft-glow");
+    (cloud_id, id, tree, Some(stamp("Kit Lindqvist")))
+}
+impl Made {
+    pub fn check(&self) -> Result<Option<State>> {
+        let made = |ahead, changes, by: &[&str]| State {
+            role: Role::Owner,
+            arriving: false,
+            ahead,
+            behind: Behind { changes, extensions: vec![], by: by.iter().map(|s| (*s).to_owned()).collect() },
+            waiting: false,
+            guests_changes: match used().is_some() {
+                true => vec![change()],
+                false => vec![],
+            },
+            blocked: vec![],
+        };
+        if *self.done.lock().unwrap() {
+            return Ok(Some(made(0, 0, &[])));
+        }
+        Ok(Some(match self.state.as_str() {
+            "offline" => return Err(Error::Offline),
+            "pull" | "conflicts" | "missing" => made(0, 3, &["Ana Reyes"]),
+            "both" => made(2, 1, &["Ana Reyes", "Sam Okafor"]),
+            "push" => made(2, 0, &[]),
+            state if ASKS.contains(&state) => made(2, 0, &[]),
+            "up-to-date" | "extensions" => made(0, 0, &[]),
+            _ => return Ok(None),
+        }))
+    }
+    /// What comes of `ask`, a moment later.
+    pub fn run(&self, ask: &Ask, transfer: &Transfer) -> Result<Done> {
+        let answers = match ask {
+            Ask::Find => return Ok(Done::Found(vec![])),
+            Ask::Push { answers, .. } | Ask::Pull(answers) | Ask::AddGuestChange(_, answers) => answers,
+            _ => return Ok(Done::Settled),
+        };
+        self.wait(transfer)?;
+        if let Some(asked) = self.asks(answers) {
+            return Ok(Done::Question(asked));
+        }
+        *self.done.lock().unwrap() = true;
+        if matches!(ask, Ask::Push { .. }) {
+            return Ok(Done::Pushed(Sent { versions: 2, ..Default::default() }));
+        }
+        let mut arrived = Arrived { label: "Pulled 3 changes from Ana Reyes".into(), ..Default::default() };
+        if self.state == "missing" {
+            let sha256 = pm_cloud_client::wire::Sha256::new(&"b".repeat(64)).expect("a hash");
+            arrived.files.push(NotHere {
+                sha256,
+                name: "Drone Over Harbour.mov".into(),
+                why: Fetched::Drive(stamp("Ana Reyes")),
+            });
+            arrived.missing.push(ExtensionId::new("paper-tear").expect("an id"));
+        }
+        Ok(Done::Pulled(arrived))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    /// Every question has a sheet that names what it is about and a way on or
+    /// out of it.
+    #[test]
+    fn every_question_can_be_read_and_answered() {
+        let mut titles = BTreeSet::new();
+        for state in ASKS {
+            let question = question(state).expect(state);
+            let Some(words) = super::super::asking::words(&question) else {
+                assert_eq!(state, "conflicts");
+                continue;
+            };
+            assert!(titles.insert(words.title.clone()) || state == "old-secrets", "{state}");
+            assert!(words.yes.is_some() || words.agent, "{state}");
+            assert!(!words.text.is_empty() && !words.parts.iter().any(|p| p.rows.is_empty()), "{state}");
+        }
+    }
+    #[test]
+    fn what_is_chosen_answers_its_own_clash() {
+        use super::super::{asking, conflict_sheet::{Key, Side}};
+        let Some(Question::Conflicts(conflicts)) = question("conflicts") else { unreachable!() };
+        let clashes = asking::clashes(&conflicts);
+        assert_eq!((clashes[0].mine.as_str(), clashes[0].theirs.as_str()), ("80", "45"));
+        let mut answers = Answers::default();
+        let sides = [Side::Mine, Side::Theirs, Side::Mine, Side::Theirs];
+        asking::answer(&mut answers, clashes.iter().map(|c| c.key.clone()).zip(sides).collect());
+        use pm_kernel::project_merge::Choice;
+        let chosen: Vec<_> = answers.project.values().cloned().collect();
+        assert_eq!(chosen, [Choice::Ours, Choice::Theirs, Choice::Ours, Choice::Theirs]);
+        assert_eq!(clashes[1].key, Key::Project("b".into()));
+    }
+}

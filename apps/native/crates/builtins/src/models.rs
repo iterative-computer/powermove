@@ -1182,6 +1182,20 @@ impl Backend {
             e["history"] = history["versions"].clone();
             e["waiting"] = history["waiting"].clone();
         }
+        // What a shared project says of the extensions it uses: whose they
+        // are, and what can be done about it there.
+        let shared = &self.native.facts["workspaces"];
+        let rows = shared["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for e in &mut extensions {
+            let Some(id) = e["id"].as_str().map(str::to_owned) else { continue };
+            if let Some(from) = shared["from"][&id].as_str() {
+                e["source"] = json!(format!("From {from}"));
+            }
+            let own: Vec<Value> = rows.iter().filter(|r| r["extension"] == id).cloned().collect();
+            if !own.is_empty() {
+                e["project"] = json!(own);
+            }
+        }
         for e in &mut extensions {
             let name = format!("extension.{}", e["id"].as_str().unwrap_or(""));
             let lease = self.fields(&json!([name]))?;

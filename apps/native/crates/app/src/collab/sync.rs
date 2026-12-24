@@ -1,0 +1,614 @@
+//! What a window says of its shared project: the titlebar's button, and what
+//! follows a push or a pull. The work and its state are [`crate::sharing`]'s;
+//! this shows them, and asks the person what they stop at.
+use super::{
+    ask_sheet::{self, Row, Said, Words},
+    asking::{self, Say},
+    conflict_sheet::{self, Settled},
+    invite_sheet::refused,
+    settings::bytes,
+    share_sheet::listed,
+};
+use crate::{
+    session::Controller,
+    sharing::{Ask, Done, Status},
+};
+use gpui::{App, Context};
+use pm_cloud_client::{
+    Error,
+    shared::{Answers, Arrived, Asked, Found, Question, Sent, State},
+    transfer::{Phase, Progress},
+    wire::Uuid,
+};
+use pm_kernel::project_fonts::FontNotice;
+use pm_shell::SyncStatus;
+
+/// What the person said so far, and what they put off, about one project.
+#[derive(Default)]
+pub struct Sync {
+    /// The project the rest is about, as the kernel names it.
+    project: Option<String>,
+    /// Clashes of a pull the person put off.
+    conflicts: Option<Asked>,
+    /// Said to the push or pull that is still going on.
+    answers: Answers,
+    /// The extensions it loads that aren't the person's own.
+    pub(super) used: Vec<super::extensions::Used>,
+    /// Which of those the window said stand in for the person's.
+    pub(super) told: super::extensions::Told,
+}
+
+/// " from Chike", " from Sam and Ada", " from 3 people"; nothing for nobody.
+fn from(by: &[String]) -> String {
+    match by {
+        [] => String::new(),
+        [one] => format!(" from {one}"),
+        [one, two] => format!(" from {one} and {two}"),
+        all => format!(" from {} people", all.len()),
+    }
+}
+fn counted(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
+    let (done, total) = (progress.done(), progress.total());
+    let share = (total > 0).then(|| (done.min(total) * 100 / total) as u8);
+    let verb = match ask {
+        Ask::Push { .. } => "Pushing",
+        Ask::Pull(_) | Ask::Receive(..) => "Pulling",
+        _ => "Working",
+    };
+    let title = match share {
+        _ if progress.paused => "Paused".into(),
+        Some(share) => format!("{verb} {share}%"),
+        None => format!("{verb}…"),
+    };
+    let files = || format!("{}, {} of {}", counted(progress.files.len(), "file"), bytes(done), bytes(total));
+    let tooltip = match progress.phase {
+        Phase::Sending | Phase::Fetching if total > 0 => files(),
+        Phase::Copying => "Making small copies of footage".into(),
+        Phase::Finishing => "Almost done".into(),
+        _ => "Getting ready".into(),
+    };
+    SyncStatus { title, tooltip, symbol: "sync.done", moving: Some(share) }
+}
+/// What the titlebar shows, `None` for a project that isn't shared. `edited`:
+/// it has changes no version holds yet, which a push would save and send.
+pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: bool) -> Option<SyncStatus> {
+    let shown = |title: String, tooltip: String, symbol| {
+        Some(SyncStatus { title, tooltip, symbol, moving: None })
+    };
+    let unreached = || shown("Offline".into(), "The cloud can’t be reached. Your work is safe on this Mac.".into(), "sync.offline");
+    let Some(state) = state else {
+        // Only looking at a shared project needs the cloud.
+        return if offline { unreached() } else { None };
+    };
+    let (behind, ahead) = (state.behind.count(), state.ahead + usize::from(edited));
+    let changes = |n| counted(n, "change");
+    if conflicts {
+        return shown(
+            "Conflicts".into(),
+            "Choose what to keep to finish pulling".into(),
+            "exclamationmark.triangle.fill",
+        );
+    }
+    if offline {
+        return unreached();
+    }
+    if behind > 0 {
+        let from = from(&state.behind.by);
+        let then = if ahead > 0 { format!(". You have {} to push after", changes(ahead)) } else { String::new() };
+        return shown(
+            // Two names would take the titlebar; the tooltip has them.
+            match state.behind.by.len() {
+                0 | 1 => format!("Pull {behind}{from}"),
+                people => format!("Pull {behind} from {people} People"),
+            },
+            format!("Bring in {}{from}{then}", changes(behind)),
+            "sync.pull",
+        );
+    }
+    if ahead > 0 {
+        return shown(format!("Push {ahead}"), format!("Send {} to everyone in the project", changes(ahead)), "sync.push");
+    }
+    let waiting = if state.waiting { "There is a newer version. A member has to let guests read it first" } else { "Everyone has the same version" };
+    shown("Up to Date".into(), waiting.into(), "sync.done")
+}
+
+/// The same for what is known of a project and what runs on it.
+fn shown(status: &Status, conflicts: bool, edited: bool) -> Option<SyncStatus> {
+    if let (Some((ask, _)), Some(progress)) = (&status.running, status.progress())
+        // Looking whose project it is comes and goes.
+        && !matches!(ask, Ask::Find)
+    {
+        return Some(moving(ask, &progress));
+    }
+    if stuck(status).is_some() {
+        return Some(SyncStatus {
+            title: "Pull Unfinished".into(),
+            tooltip: "The last pull stopped halfway. Finish it, or leave it out".into(),
+            symbol: "exclamationmark.triangle.fill",
+            moving: None,
+        });
+    }
+    let mut said = self::status(status.state.as_ref(), status.offline, conflicts, edited)?;
+    // Small copies play meanwhile, so it is no more than a line.
+    if let Some(files) = status.rest.as_ref().and_then(|rest| coming(&rest.progress())) {
+        said.tooltip = format!("{}. {files}", said.tooltip);
+    }
+    Some(said)
+}
+fn coming(rest: &Progress) -> Option<String> {
+    let (done, total) = (rest.done(), rest.total());
+    (total > done).then(|| format!("Full-size files are still coming, {} of {}", bytes(done), bytes(total)))
+}
+/// Why a pull that stopped halfway couldn’t be finished either.
+fn stuck(status: &Status) -> Option<&Error> {
+    match &status.last {
+        Some((Ask::Finish, Err(why))) => Some(why),
+        _ => None,
+    }
+}
+
+impl Controller {
+    fn sharing_status<'a>(&self, cx: &'a App) -> Option<&'a Status> {
+        crate::sharing::status(&self.session.as_ref()?.project, cx)
+    }
+    fn edited(&self) -> bool {
+        self.published.as_ref().is_some_and(|p| p.dirty)
+    }
+    /// Puts how the project stands on the titlebar.
+    pub(crate) fn show_sync(&mut self, cx: &App) {
+        let project = self.session.as_ref().map(|s| s.project.clone());
+        if self.sync.project != project {
+            let told = std::mem::take(&mut self.sync.told);
+            self.sync = Sync { project, told, ..Default::default() };
+        }
+        let status = self.sharing_status(cx);
+        let status = status.and_then(|status| shown(status, self.sync.conflicts.is_some(), self.edited()));
+        self.host.borrow_mut().set_sync(status);
+    }
+    /// The project's sharing was looked at, or something was done to it.
+    pub(crate) fn sharing_changed(&mut self, cx: &mut Context<Self>) {
+        self.show_sync(cx);
+        if self.sharing_status(cx).is_none_or(|s| s.running.is_none()) {
+            self.read_used(cx);
+        }
+    }
+    /// File ▸ Share…: who has the project, or which workspace it goes to.
+    pub(crate) fn share_project(&mut self, cx: &mut Context<Self>) {
+        let Some(published) = &self.published else { return };
+        if super::cloud(cx).is_none() {
+            self.host.borrow().send_command("cloudSignIn", vec![]);
+            return;
+        }
+        let kept = super::history::of(&self.profile, published).and_then(|h| h.sidecar().ok()).unwrap_or_default();
+        if let Some(project) = kept.cloud_project {
+            return self.share_sheet(&project, cx);
+        }
+        // Someone may have shared it already, from another Mac.
+        if !self.share(Ask::Find, cx) {
+            let window = self.host.borrow().window.clone();
+            refused("This project can’t be shared yet.", "Save it as a file first, then share it.", &window);
+        }
+    }
+    /// A project nobody shared: which workspace it goes to.
+    fn share_first(&mut self, cx: &mut Context<Self>) {
+        let Some(published) = &self.published else { return };
+        let kept = super::history::of(&self.profile, published).and_then(|h| h.sidecar().ok()).unwrap_or_default();
+        let name = published.snapshot.root().and_then(|r| Some(crate::node_string(r.get("name")?)?.to_owned()));
+        let name = name.unwrap_or_else(|| "Untitled".into());
+        let listed = super::lists(cx).map(|l| l.workspaces.clone()).unwrap_or_default();
+        let mut can: Vec<_> = listed.into_iter().filter(|w| w.hosts && w.deleted_at.is_none() && !w.suspended).collect();
+        // The one it is listed in comes first, then the person's own.
+        can.sort_by_key(|w| (kept.workspace.as_deref() != Some(w.id.as_str()), !w.personal));
+        let (at, this) = (self.at(), cx.entity().downgrade());
+        if can.is_empty() {
+            return refused(
+                "Sharing your own projects needs a plan.",
+                "You can still join the ones others share with you. Settings › Account shows what there is.",
+                &at.window,
+            );
+        }
+        cx.defer(move |cx| {
+            super::share_sheet::first(&name, &can, &at, cx, move |workspace, cx| {
+                let _ = this.update(cx, |v, cx| v.push_project(Some(workspace), cx));
+            });
+        });
+    }
+    /// This file is one of a shared project: opens it there, if they say so.
+    fn found(&mut self, mut found: Vec<Found>, cx: &mut Context<Self>) {
+        if found.is_empty() {
+            return self.share_first(cx);
+        }
+        // Two workspaces with the same project: the one that has this version.
+        found.sort_by_key(|f| f.same.is_none());
+        let found = found.remove(0);
+        let project = &found.project.project;
+        let mut words = Words::new(
+            format!("This Project Is Shared in {}", project.workspace.name),
+            match found.same {
+                Some(_) => "Connect this file to it, and it pulls what is newer.".to_owned(),
+                None => "Connect this file to it, and it becomes what the others have now. What is different here stays in Project History and in Undo.".into(),
+            },
+        );
+        words.yes = Some(("Connect", Some(())));
+        let (at, this) = (self.at(), cx.entity().downgrade());
+        cx.defer(move |cx| {
+            ask_sheet::open(words, &at, cx, move |said, cx| {
+                if said == Said::Answer(()) {
+                    let _ = this.update(cx, |v, cx| v.share(Ask::Reconnect(found), cx));
+                }
+            });
+        });
+    }
+    fn push_project(&mut self, workspace: Option<Uuid>, cx: &mut Context<Self>) {
+        let answers = self.sync.answers.clone();
+        self.share(Ask::Push { answers, workspace }, cx);
+        self.show_sync(cx);
+    }
+    fn pull_project(&mut self, cx: &mut Context<Self>) {
+        self.share(Ask::Pull(self.sync.answers.clone()), cx);
+        self.show_sync(cx);
+    }
+    /// The titlebar's button: what it says.
+    pub(crate) fn sync_clicked(&mut self, cx: &mut Context<Self>) {
+        let Some(status) = self.sharing_status(cx) else {
+            return self.share_project(cx);
+        };
+        if status.running.is_some() {
+            return self.moving_menu(cx);
+        }
+        if let Some(why) = stuck(status) {
+            let why = super::why(why);
+            return self.ask_to_finish(why, cx);
+        }
+        let state = status.state.as_ref().map(|s| (s.behind.count(), s.ahead));
+        if let Some(asked) = self.sync.conflicts.clone() {
+            return self.asked(Ask::Pull(Answers::default()), asked, cx);
+        }
+        match state {
+            None if !status.offline => self.share_project(cx),
+            Some((behind, _)) if behind > 0 => self.pull_project(cx),
+            Some((_, ahead)) if ahead > 0 || self.edited() => self.push_project(None, cx),
+            // Nothing to send, but it asks again about what guests can't read.
+            Some(_) if !status.offline => self.push_project(None, cx),
+            _ => self.look_at_sharing(cx),
+        }
+    }
+    /// Pause, Resume and Stop for what is moving, at the pointer.
+    fn moving_menu(&self, cx: &App) {
+        use pm_shell::MenuEntry;
+        let Some((ask, transfer)) = self.sharing_status(cx).and_then(|s| s.running.as_ref()) else {
+            return;
+        };
+        let progress = transfer.progress();
+        let mut rows = vec![MenuEntry::header(moving(ask, &progress).tooltip)];
+        rows.push(match progress.paused {
+            true => MenuEntry::item("Resume", "sync.resume"),
+            false => MenuEntry::item("Pause", "sync.pause"),
+        });
+        rows.push(MenuEntry::item("Stop", "sync.stop"));
+        let host = self.host.borrow();
+        let (x, y) = host.pointer();
+        host.context_menu(&rows, x, y);
+    }
+    pub(crate) fn sync_transfer(&mut self, command: &str, cx: &mut Context<Self>) {
+        if let Some((_, transfer)) = self.sharing_status(cx).and_then(|s| s.running.as_ref()) {
+            match command {
+                "sync.pause" => transfer.pause(),
+                "sync.resume" => transfer.resume(),
+                _ => transfer.cancel(),
+            }
+        }
+        self.show_sync(cx);
+    }
+    /// A pull stopped halfway and couldn't be finished either.
+    fn ask_to_finish(&mut self, why: String, cx: &mut Context<Self>) {
+        let mut words = Words::new(
+            "The Last Pull Didn’t Finish",
+            format!("{why} Try again, or leave it out: the project stays as it was before it."),
+        );
+        words.yes = Some(("Try Again", Some(true)));
+        words.other = Some(("Leave It Out", false));
+        let (at, this) = (self.at(), cx.entity().downgrade());
+        cx.defer(move |cx| {
+            ask_sheet::open(words, &at, cx, move |said, cx| {
+                let ask = match said {
+                    Said::Answer(true) => Ask::Finish,
+                    Said::Answer(false) => Ask::SetAside,
+                    _ => return,
+                };
+                let _ = this.update(cx, |v, cx| v.share(ask, cx));
+            });
+        });
+    }
+    /// What came of something asked of the project.
+    pub(crate) fn shared_done(&mut self, ask: Ask, done: Result<Done, Error>, cx: &mut Context<Self>) {
+        self.sharing_changed(cx);
+        let text = match done {
+            Ok(Done::Question(asked)) => return self.asked(ask, asked, cx),
+            Ok(Done::PullFirst) => return self.pull_first(cx),
+            Ok(Done::Found(found)) => return self.found(found, cx),
+            Ok(Done::Reconnected) => return self.pull_project(cx),
+            Ok(Done::Settled) if matches!(ask, Ask::AddToMine(..)) => Some("It’s in your Library now.".to_owned()),
+            Ok(Done::Settled) => None,
+            // Nothing in the window asks for a render yet.
+            Ok(Done::PushFirst | Done::Asked(_)) => None,
+            Ok(Done::UpToDate) => Some("Everyone has the same version.".to_owned()),
+            Ok(Done::Pushed(sent)) => {
+                // What the person chose to keep together and has yet to sign.
+                if let Some(team) = sent.apart.first() {
+                    let ask = Ask::KeepTogether(team.clone(), Answers::default());
+                    let this = cx.entity().downgrade();
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, |v, cx| v.share(ask, cx));
+                    });
+                }
+                Some(pushed(&sent))
+            }
+            Ok(Done::Pulled(arrived)) => {
+                let text = pulled(&arrived);
+                self.show_arrived(arrived, cx);
+                Some(text)
+            }
+            Err(Error::Stopped) => None,
+            // The button says so for as long.
+            Err(_) if matches!(ask, Ask::Finish) => None,
+            Err(error) => {
+                self.sync.answers = Answers::default();
+                let not = match ask {
+                    Ask::Push { .. } => "Nothing was pushed.",
+                    Ask::Pull(_) | Ask::Receive(..) => "Nothing was pulled.",
+                    _ => "Nothing was changed.",
+                };
+                let window = self.host.borrow().window.clone();
+                return refused(not, &super::why(&error), &window);
+            }
+        };
+        self.sync.answers = Answers::default();
+        self.sync.conflicts = None;
+        self.show_sync(cx);
+        if let Some(text) = text {
+            self.say(text, cx);
+        }
+    }
+    pub(super) fn say(&mut self, text: String, cx: &mut Context<Self>) {
+        use gpui::AppContext as _;
+        crate::v4_native::announce(&self.host.borrow().window, &text);
+        self.action_toast = Some(cx.new(|cx| crate::action_toast::ToastView::notice(None, text, cx)));
+        cx.notify();
+    }
+    fn pull_first(&mut self, cx: &mut Context<Self>) {
+        let by = self.sharing_status(cx).and_then(|s| s.state.as_ref()).map(|s| from(&s.behind.by));
+        let mut words = Words::new(
+            "Pull First",
+            format!("There are newer changes{}. Pull them, then push yours.", by.unwrap_or_default()),
+        );
+        words.yes = Some(("Pull", Some(())));
+        let (at, this) = (self.at(), cx.entity().downgrade());
+        cx.defer(move |cx| {
+            ask_sheet::open(words, &at, cx, move |said, cx| {
+                if said == Said::Answer(()) {
+                    let _ = this.update(cx, |v, cx| v.pull_project(cx));
+                }
+            });
+        });
+    }
+    /// Puts `asked` to the person, and goes on with what they say.
+    fn asked(&mut self, ask: Ask, asked: Asked, cx: &mut Context<Self>) {
+        let (at, this) = (self.at(), cx.entity().downgrade());
+        if let Question::Conflicts(conflicts) = &asked.question {
+            let by = self.sharing_status(cx).and_then(|s| s.state.as_ref()).map(|s| s.behind.by.clone());
+            let who = match by.unwrap_or_default().as_slice() {
+                [one] => one.clone(),
+                _ => String::new(),
+            };
+            let clashes = asking::clashes(conflicts);
+            // Only a pull waits for them; anything else is asked for again.
+            if matches!(ask, Ask::Pull(_) | Ask::Receive(..)) {
+                self.sync.conflicts = Some(asked.clone());
+            }
+            cx.defer(move |cx| {
+                conflict_sheet::open(clashes, &who, &at, cx, move |settled, cx| {
+                    let _ = this.update(cx, |v, cx| v.conflicts_settled(ask, settled, cx));
+                });
+            });
+            return;
+        }
+        let Some(words) = asking::words(&asked.question) else {
+            return;
+        };
+        let mut at = at;
+        let change = match &asked.question {
+            Question::GuestChange { extension, .. } => {
+                // Asked for on the extension's page.
+                at.window = self.settings_window(cx);
+                Some(extension.clone())
+            }
+            _ => None,
+        };
+        let open = move |words: Words<Say>, cx: &mut App| {
+            let asks = at.clone();
+            ask_sheet::open(words, &at, cx, move |said, cx| {
+                let say = match said {
+                    Said::Answer(say) => say,
+                    said => {
+                        let _ = this.update(cx, |v, cx| {
+                            v.sync.answers = Answers::default();
+                            if said == Said::AskTheAgent {
+                                v.ask_about_push(&asked, cx);
+                            }
+                        });
+                        return;
+                    }
+                };
+                if say == Say::UndoChange {
+                    if let Ask::AddGuestChange(id, _) = ask {
+                        let _ = this.update(cx, |v, cx| v.share(Ask::UseNewest(id), cx));
+                    }
+                    return;
+                }
+                let signs = asking::signs(&asked.question, say);
+                let go = move |cx: &mut App| {
+                    let _ = this.update(cx, |v, cx| {
+                        asking::reply(&mut v.sync.answers, &asked, say);
+                        v.again(ask, cx);
+                    });
+                };
+                if !signs {
+                    return go(cx);
+                }
+                // The push asks for the yes itself, from a Mac that may.
+                let window = asks.window.clone();
+                super::person::ready(asks, cx, move |ready, cx| match ready {
+                    Ok(()) => go(cx),
+                    Err(why) => refused("Nothing was changed.", &why, &window),
+                });
+            });
+        };
+        match change {
+            Some(extension) => self.review_change(words, extension, cx, open),
+            None => cx.defer(move |cx| open(words, cx)),
+        }
+    }
+    /// `ask` once more, with everything the person said to it so far.
+    fn again(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        let answers = self.sync.answers.clone();
+        let ask = match ask {
+            Ask::Push { workspace, .. } => Ask::Push { answers, workspace },
+            Ask::Pull(_) => Ask::Pull(answers),
+            Ask::Receive(project, _) => Ask::Receive(project, answers),
+            Ask::AddGuestChange(id, _) => Ask::AddGuestChange(id, answers),
+            Ask::KeepTogether(id, _) => Ask::KeepTogether(id, answers),
+            Ask::AddToMine(id, together, _) => Ask::AddToMine(id, together, answers),
+            other => other,
+        };
+        self.share(ask, cx);
+        self.show_sync(cx);
+    }
+    fn conflicts_settled(&mut self, ask: Ask, settled: Settled, cx: &mut Context<Self>) {
+        let choices = match settled {
+            Settled::Choices(choices) => choices,
+            Settled::NotNow => return self.show_sync(cx),
+            Settled::AskTheAgent => {
+                self.show_sync(cx);
+                return self.ask_later(
+                    "The last pull of this project stopped at conflicts. Read them, and keep whichever side fits the edit best. Ask me when it isn’t clear.",
+                    cx,
+                );
+            }
+        };
+        asking::answer(&mut self.sync.answers, choices);
+        self.again(ask, cx);
+    }
+    fn ask_about_push(&mut self, asked: &Asked, cx: &mut Context<Self>) {
+        if matches!(asked.question, Question::Secrets(_)) {
+            self.ask_later(
+                "Pushing this project stopped because an extension has something that looks like a password or a key in its code. Move it into the extension’s saved settings, so the code no longer has it.",
+                cx,
+            );
+        }
+    }
+    /// Asks the agent once this update is over.
+    fn ask_later(&mut self, prompt: &'static str, cx: &mut Context<Self>) {
+        self.host.borrow().send_command("agent.ask", vec![prompt.into()]);
+        cx.notify();
+    }
+    /// What the pull couldn't bring, once.
+    fn show_arrived(&mut self, arrived: Arrived, cx: &mut Context<Self>) {
+        // What the pull wrote names its own fonts.
+        self.refresh(cx);
+        let session = self.session.clone();
+        let fonts = self.new_missing_fonts(cx);
+        cx.spawn(async move |this, cx| {
+            let fonts = fonts.await;
+            let Some(words) = missing(&arrived, &fonts) else { return };
+            let _ = this.update(cx, |v, cx| {
+                // The window shows another project by now: not its report.
+                if v.session == session {
+                    let at = v.at();
+                    cx.defer(move |cx| ask_sheet::open::<()>(words, &at, cx, |_, _| {}));
+                }
+            });
+        })
+        .detach();
+    }
+}
+fn pushed(sent: &Sent) -> String {
+    let mut text = match sent.versions {
+        0 => "Pushed.".to_owned(),
+        n => format!("Pushed {}.", counted(n, "change")),
+    };
+    for (extension, by) in &sent.brought {
+        let who = by.user.as_ref().map_or("someone", |who| who.name.as_str());
+        text.push_str(&format!(" Also brought in {who}’s change to {}.", extension.id));
+    }
+    if !sent.withheld.is_empty() {
+        text.push_str(" Guests stay on the last version they could read.");
+    }
+    text
+}
+fn pulled(arrived: &Arrived) -> String {
+    let mut names: Vec<&str> = arrived.extensions.iter().map(|(e, _)| e.id.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    match names.as_slice() {
+        [] => format!("{}.", arrived.label),
+        names if names.len() <= 3 => format!("{}, with {}.", arrived.label, listed(names)),
+        names => format!("{}, with {} extensions.", arrived.label, names.len()),
+    }
+}
+/// The report after a pull: what this Mac can't draw yet, `fonts` with it.
+fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
+    let files: Vec<Row> = arrived.files.iter().map(|f| Row::new(&f.name, "", asking::not_here(f))).collect();
+    let extensions: Vec<Row> = arrived.missing.iter().map(|id| Row::new(id.as_str(), "", "")).collect();
+    let store: Vec<Row> = arrived.store.iter().map(|s| Row::new(&s.id, "Store", "")).collect();
+    let fonts: Vec<Row> =
+        fonts.iter().map(|f| Row::new(&f.family, "", format!("Drawn in {}", f.drawn))).collect();
+    if [&files, &fonts, &extensions, &store].iter().all(|rows| rows.is_empty()) {
+        return None;
+    }
+    let words = Words::new(
+        "Some of This Can’t Be Drawn Here",
+        "Everything else is up to date. Until these are here, the picture on this Mac differs from what the others see.",
+    );
+    Some(words.rows("Files", files).rows("Fonts", fonts).rows("Extensions", extensions).rows("From the Store", store))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_cloud_client::{shared::Behind, wire::people::Role};
+    fn state(ahead: usize, changes: usize, by: &[&str]) -> State {
+        State {
+            role: Role::Member,
+            arriving: false,
+            ahead,
+            behind: Behind { changes, extensions: vec![], by: by.iter().map(|s| (*s).to_owned()).collect() },
+            waiting: false,
+            guests_changes: vec![],
+            blocked: vec![],
+        }
+    }
+    #[test]
+    fn the_titlebar_says_what_a_press_does() {
+        let title = |state: &State, offline, conflicts, edited| {
+            status(Some(state), offline, conflicts, edited).unwrap().title
+        };
+        assert_eq!(title(&state(2, 0, &[]), false, false, false), "Push 2");
+        // What isn't saved yet is one more.
+        assert_eq!(title(&state(2, 0, &[]), false, false, true), "Push 3");
+        assert_eq!(title(&state(0, 3, &["Chike"]), false, false, false), "Pull 3 from Chike");
+        // Pull comes first.
+        assert_eq!(title(&state(2, 3, &["Chike", "Sam"]), false, false, true), "Pull 3 from 2 People");
+        assert_eq!(title(&state(0, 4, &["A", "B", "C"]), false, false, false), "Pull 4 from 3 People");
+        assert_eq!(title(&state(0, 1, &[]), false, false, false), "Pull 1");
+        assert_eq!(title(&state(0, 0, &[]), false, false, false), "Up to Date");
+        assert_eq!(title(&state(2, 3, &["Chike"]), true, false, true), "Offline");
+        assert_eq!(title(&state(0, 3, &["Chike"]), true, true, false), "Conflicts");
+        assert_eq!(status(None, false, false, true), None);
+        // Opened without the cloud: only a shared project needs it.
+        assert_eq!(status(None, true, false, true).unwrap().title, "Offline");
+    }
+}
