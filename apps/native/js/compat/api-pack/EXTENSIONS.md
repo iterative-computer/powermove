@@ -34,8 +34,8 @@ are appropriate when requested or needed for a separate workflow; the panel
 examples and style rules below do not imply that every extension needs one.
 
 For an effect request, check installed effects in the staging copy and search
-the Store with `store_search` (category `effects`). Ask for
-`includeExtensionStaging: true` in `start_session` to get the staging folder.
+the Store with `store_search` (category `effects`). Call
+`pm.extensions.staging()` in `run_script` to get the staging folder.
 Reuse or adapt a matching effect.
 
 For effect work, iterate with `render_effect_lab` from the first draft.
@@ -61,7 +61,7 @@ out of reach, tell the user instead of building a stand-in renderer.
 ## Built-in effect reference
 
 Open [builtin-effects.json](../builtin-effects.json) in the API pack to read the
-43 built-in definitions. Each entry includes its id, parameters, pass count
+built-in definitions. Each entry includes its id, parameters, pass count
 (default 1), shader body (`frag`), and any historical revisions.
 
 - For multiple passes, see `blur` and `glow`.

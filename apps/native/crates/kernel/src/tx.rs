@@ -297,6 +297,12 @@ pub enum HistoryCall {
         keep_mine: bool,
         label: String,
     },
+    /// Takes back what the mark's writer changed since it, around the edits
+    /// others made meanwhile; what they changed over it stays theirs.
+    UndoSince {
+        mark: ActorHistoryMark,
+        label: String,
+    },
     /// What a turn's writers changed, read from history: `{before, paths}`,
     /// the document as it was before the oldest step of theirs still applied
     /// (`null` when none is), and the paths their steps wrote, oldest first.
@@ -768,6 +774,8 @@ pub struct Project {
     outbox: Vec<RealmMessage>,
     notices: Vec<Notice>,
     extensions: crate::extensions::Extensions,
+    /// The notes `MemoryCall::Clear` deleted, and from which document.
+    cleared_notes: Option<(u64, Value)>,
 }
 
 /// How long Undo, Redo and Seal wait for another writer's structural edit
@@ -830,6 +838,7 @@ impl Project {
             outbox: Vec::new(),
             notices: Vec::new(),
             extensions: Default::default(),
+            cleared_notes: None,
         }
     }
 
@@ -1331,6 +1340,9 @@ impl Project {
         let Some(root) = self.store.root() else {
             return Reply::Throw(TransactionError::NoDocument.into());
         };
+        if matches!(call, MemoryCall::Clear | MemoryCall::RestoreCleared) {
+            return self.clear_notes(caller, matches!(call, MemoryCall::Clear));
+        }
         let fields = crate::memory_metadata::fields(root);
         let planned: Result<(Value, Option<Value>), String> = (|| match call {
             MemoryCall::Mutate {
@@ -1371,6 +1383,7 @@ impl Project {
                 }
                 Ok((next, None))
             }
+            MemoryCall::Clear | MemoryCall::RestoreCleared => unreachable!("handled above"),
         })();
         match planned {
             Err(message) => Reply::Throw(KernelError::Guard(message)),
@@ -1388,6 +1401,43 @@ impl Project {
                     Err(error) => Reply::Throw(error.into()),
                 }
             }
+        }
+    }
+
+    /// Deletes the project's notes, or puts back the ones just deleted. Not an
+    /// Undo step: the file keeps those, and the text would stay in it.
+    fn clear_notes(&mut self, caller: Caller, clear: bool) -> Reply {
+        use crate::memory_metadata::{fields, has_notes, without_notes};
+        let refuse = |why: &str| Reply::Throw(KernelError::Guard(why.into()));
+        if caller.origin != Origin::Interface {
+            return refuse("Only the user can delete project notes");
+        }
+        let document = self.store.doc_id();
+        let Some(root) = self.store.root() else {
+            return Reply::Throw(TransactionError::NoDocument.into());
+        };
+        let (present, current) = (has_notes(root), fields(root));
+        let next = if clear {
+            if !present {
+                return refuse("This project has no notes");
+            }
+            without_notes(&current)
+        } else {
+            match &self.cleared_notes {
+                Some((from, notes)) if *from == document && !present => notes.clone(),
+                _ => return refuse("There are no deleted notes to put back"),
+            }
+        };
+        if let Err(error) = self.store.publish_memory(next) {
+            return Reply::Throw(error.into());
+        }
+        self.cleared_notes = clear.then_some((document, current));
+        // Unlike a kept note, this has to reach the file: the project is edited.
+        self.store.note_outside_write();
+        Reply::Memory {
+            entry: None,
+            total: 0,
+            sequence: self.store.metadata_revision(),
         }
     }
 
@@ -1858,6 +1908,13 @@ impl Project {
                 keep_mine,
                 label,
             } => self.undo_writers(caller, &writers, keep_mine, &label, None),
+            HistoryCall::UndoSince { mark, label } => {
+                if mark.document == self.store.doc_id() && mark.writer == writer {
+                    self.undo_writers(caller, &[writer], true, &label, Some(&mark.mark))
+                } else {
+                    Reply::Throw(KernelError::Guard("That history position is gone".into()))
+                }
+            }
             HistoryCall::TurnBefore { writers } => self.turn_before(&writers),
             HistoryCall::SquashSegments {
                 mark,
@@ -2034,14 +2091,19 @@ impl Project {
         targets: &[Writer],
         keep_mine: bool,
         label: &str,
-        only_entry: Option<u64>,
+        since: Option<&crate::HistoryMark>,
     ) -> Reply {
         if self.entry.is_some() {
             return Reply::Throw(KernelError::Guard(
                 "Finish the active edit before Undo Agent Turn".into(),
             ));
         }
-        let records = self.store.history().records()[..self.store.history().applied()].to_vec();
+        let history = self.store.history();
+        let Some(from) = since.map_or(Some(0), |mark| history.position(mark)) else {
+            return Reply::Throw(KernelError::Guard("That history position is gone".into()));
+        };
+        let records = history.records()[..history.applied()].to_vec();
+        let records = records.get(from..).unwrap_or_default();
         let revision = self.revision() + 1;
         let mut historical = self.store.current().root().cloned();
         let mut current = historical.clone();
@@ -2062,7 +2124,6 @@ impl Project {
                     .record_writers
                     .get(&record.id)
                     .is_some_and(|writer| targets.contains(writer))
-                    || only_entry.is_some_and(|id| id != record.id)
                 {
                     continue;
                 }
@@ -2137,11 +2198,9 @@ impl Project {
             true,
         ) {
             Ok((changed, _)) => {
-                if let Some(id) = only_entry {
-                    self.record_writers.remove(&id);
-                } else {
-                    self.record_writers.retain(|_, owner| !targets.contains(owner));
-                }
+                let undone: HashSet<u64> = records.iter().map(|r| r.id).collect();
+                self.record_writers
+                    .retain(|id, owner| !(targets.contains(owner) && undone.contains(id)));
                 Reply::Applied {
                     revision: self.revision(),
                     changed,

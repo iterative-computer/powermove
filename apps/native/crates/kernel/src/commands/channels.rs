@@ -39,6 +39,8 @@ pub(crate) fn content_fields(layer_type: &str) -> &'static [&'static str] {
             "italic",
             "boxWidth",
             "boxHeight",
+            "stroke",
+            "strokeColor",
         ],
         "solid" => &["color", "w", "h", "radius"],
         "shape" => &[
@@ -156,13 +158,13 @@ pub(crate) fn materialize(layer: &mut Value, channel: &str) -> Option<Vec<Step>>
         let d = layer.get("d");
         let present = d.and_then(|d| d.get(k)).is_some_and(|v| !v.is_null());
         if !present
-            && k == "audioGain"
+            && let Some(default) = super::layers::content_default(k)
             && let Some(m) = layer
                 .as_object_mut()
                 .and_then(|l| l.get_mut("d"))
                 .and_then(Value::as_object_mut)
         {
-            m.insert("audioGain", Value::Number(1.0));
+            m.insert(k, default);
         }
         let present = layer
             .get("d")

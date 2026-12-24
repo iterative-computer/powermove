@@ -785,12 +785,23 @@ impl Resampler {
         encoder: &mut wgpu::CommandEncoder,
         texture: &wgpu::Texture,
     ) {
-        let views: Vec<_> = (0..texture.mip_level_count())
-            .map(|level| mip_view(texture, level))
-            .collect();
+        self.fill_mips_from(device, encoder, texture, texture, texture.mip_level_count());
+    }
+
+    /// Fills levels 1 to `count - 1` of `texture` from level 0 of `source`,
+    /// which may be a texture of its own.
+    pub(crate) fn fill_mips_from(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Texture,
+        texture: &wgpu::Texture,
+        count: u32,
+    ) {
+        let views: Vec<_> = (1..count).map(|level| mip_view(texture, level)).collect();
         // Keep hardware UNORM quantization between levels.
         let batch = self.down[format_index(texture.format())].len();
-        self.write_levels(device, encoder, &views[0], &views[1..], 1, batch);
+        self.write_levels(device, encoder, &mip_view(source, 0), &views, 1, batch);
     }
 
     pub fn pipeline(&self, format: wgpu::TextureFormat, blend: PassBlend) -> &wgpu::RenderPipeline {
@@ -1403,6 +1414,212 @@ mod tests {
     }
 
     use super::*;
+
+    /// `lanczos_axes` is the general kernel bit for bit: the shader as it
+    /// ships against the same shader kept off that path, for scaled,
+    /// mirrored, quarter-turned and unevenly scaled mappings, at every
+    /// level, inside the source and over its edges.
+    #[test]
+    fn the_kernel_by_columns_and_rows_is_the_general_kernel() {
+        const POINTS: usize = 4096;
+        const AXES: &str = "(u1.x == 1.0 || u1.y == 1.0)";
+        let gpu = pm_gpu::Gpu::new("lanczos axes").expect("GPU device");
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        let mut texture = |width: u32, height: u32, levels: u32| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            for level in 0..levels {
+                let (w, h) = (width >> level, height >> level);
+                let texels: Vec<f32> = (0..w * h * 4).map(|_| noise()).collect();
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: level,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &bytes(&texels),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 16),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            texture.create_view(&Default::default())
+        };
+        let (source, tail) = (texture(96, 64, 1), texture(48, 32, 3));
+        let shipped = format!(
+            "{}\n{}\n{}",
+            crate::nearest_half::NEAREST_HALF_WGSL,
+            include_str!("../shaders/resample.wgsl"),
+            "@group(2) @binding(0) var<storage, read> points: array<array<vec2<f32>, 3>>;
+            @group(2) @binding(1) var<storage, read_write> colors: array<vec4<f32>>;
+            @compute @workgroup_size(64)
+            fn sample_points(@builtin(global_invocation_id) id: vec3<u32>) {
+                let p = points[id.x];
+                colors[id.x] = lanczos(p[0], p[1], p[2]);
+            }"
+        );
+        assert_eq!(shipped.matches(AXES).count(), 1);
+        let general = shipped.replace(AXES, "false");
+
+        // Texels per output pixel along x and y; the last is skewed, which
+        // both shaders send to the general loop.
+        let mappings: [[f32; 4]; 12] = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.31, 0.0, 0.0, 0.31],
+            [1.14, 0.0, 0.0, 1.14],
+            [-1.9, 0.0, 0.0, 1.9],
+            [0.0, 1.7, -1.7, 0.0],
+            [2.6, 0.0, 0.0, 1.2],
+            [1.2, 0.0, 0.0, 3.4],
+            [0.0, 3.3, 1.1, 0.0],
+            [4.0, 0.0, 0.0, 4.0],
+            [7.3, 0.0, 0.0, 7.3],
+            [16.0, 0.0, 0.0, 5.0],
+            [1.2, 0.4, -0.1, 1.9],
+        ];
+        for [xx, xy, yx, yy] in mappings {
+            let points: Vec<f32> = (0..POINTS)
+                .flat_map(|_| [noise() * 104.0 - 4.0, noise() * 72.0 - 4.0, xx, xy, yx, yy])
+                .collect();
+            let [shipped, general] = [&shipped, &general]
+                .map(|source_text| sampled(&gpu, source_text, [&source, &tail], &points));
+            assert!(shipped.iter().any(|c| *c != 0.0));
+            let first = shipped
+                .iter()
+                .zip(&general)
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(first, None, "mapping {:?}", [xx, xy, yx, yy]);
+        }
+    }
+
+    /// `sample_points` of `source_text` at `points`: RGBA per point.
+    fn sampled(
+        gpu: &pm_gpu::Gpu,
+        source_text: &str,
+        [source, tail]: [&wgpu::TextureView; 2],
+        points: &[f32],
+    ) -> Vec<f32> {
+        use wgpu::util::DeviceExt as _;
+        let device = &gpu.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(source_text.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("sample_points"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        // `Resample`: only `tex` (source size, levels) is read here.
+        let mut uniform = [0f32; DRAW_UNIFORM_SIZE as usize / 4];
+        uniform[24..27].copy_from_slice(&[96.0, 64.0, 4.0]);
+        let buffer = |contents: &[f32], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: &bytes(contents),
+                usage,
+            })
+        };
+        let uniform = buffer(&uniform, wgpu::BufferUsages::UNIFORM);
+        let points_buffer = buffer(points, wgpu::BufferUsages::STORAGE);
+        let size = points.len() as u64 / 6 * 16;
+        let storage = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let colors = storage(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let read = storage(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let group = |index, entries: &[wgpu::BindingResource<'_>], bindings: &[u32]| {
+            let entries: Vec<_> = entries
+                .iter()
+                .zip(bindings)
+                .map(|(resource, binding)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: resource.clone(),
+                })
+                .collect();
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(index),
+                entries: &entries,
+            })
+        };
+        let groups = [
+            group(0, &[uniform.as_entire_binding()], &[0]),
+            group(
+                1,
+                &[
+                    wgpu::BindingResource::TextureView(source),
+                    wgpu::BindingResource::TextureView(tail),
+                ],
+                &[0, 2],
+            ),
+            group(
+                2,
+                &[
+                    points_buffer.as_entire_binding(),
+                    colors.as_entire_binding(),
+                ],
+                &[0, 1],
+            ),
+        ];
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            for (i, group) in groups.iter().enumerate() {
+                pass.set_bind_group(i as u32, group, &[]);
+            }
+            pass.dispatch_workgroups(points.len() as u32 / 6 / 64, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&colors, 0, &read, 0, size);
+        gpu.queue.submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.expect("mapped"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("polled");
+        let read = read.slice(..).get_mapped_range().expect("mapped");
+        read.chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().expect("four bytes")))
+            .collect()
+    }
+
+    fn bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
 
     #[test]
     fn an_axis_aligned_quad_has_four_edges_inward() {

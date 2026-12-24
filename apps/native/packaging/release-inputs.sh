@@ -3,11 +3,12 @@
 # them as NAME=value lines (append to $GITHUB_ENV in CI, or `export` locally):
 #   SPARKLE_DIR             Sparkle 2.10.1 (sparkle-pin.json), digest-checked, unpacked
 #   PM_TRANSCRIBE_RUNTIME   transcribe.cpp contract.json + dylibs (release-inputs.json)
+#   OIDN_DIR                Intel OpenImageDenoise 2.5.1 Metal+CPU+TBB (release-inputs.json)
 #   Optional (only when PM_BUNDLE_AGENT_RUNTIMES=1; normally downloaded on demand):
 #   PM_CODEX_VENDOR         Codex native vendor tree (runtime-pins.json)
 #   PM_CLAUDE_RUNTIME       Claude Code native binary (runtime-pins.json)
 # Downloads only public archives; never signs, installs or runs what it fetches.
-#   apps/native/packaging/release-inputs.sh <new-folder> [sparkle]   (sparkle: only SPARKLE_DIR)
+#   apps/native/packaging/release-inputs.sh <new-folder> [sparkle|oidn]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 native=$(dirname "$here")
@@ -39,7 +40,22 @@ sparkle() {
   tar -xJf "$out/Sparkle.tar.xz" -C "$out/sparkle"
   echo "SPARKLE_DIR=$out/sparkle"
 }
+oidn() {
+  local inputs="$here/release-inputs.json"
+  local url expected actual root
+  url=$(pin "$inputs" oidn.archiveURL)
+  expected=$(pin "$inputs" oidn.sha256)
+  curl -fsSL --proto =https -o "$out/oidn.tar.gz" "$url"
+  actual=$(shasum -a 256 "$out/oidn.tar.gz" | awk '{print $1}')
+  [ "$actual" = "$expected" ] || { echo "release-inputs: OIDN archive does not match its pinned sha256" >&2; exit 1; }
+  mkdir -p "$out/oidn"
+  tar -xzf "$out/oidn.tar.gz" -C "$out/oidn"
+  root=$(find "$out/oidn" -mindepth 1 -maxdepth 1 -type d -name 'oidn-*' | head -1)
+  [ -n "$root" ] && [ -f "$root/lib/libOpenImageDenoise.dylib" ] || { echo "release-inputs: OIDN archive missing libOpenImageDenoise.dylib" >&2; exit 1; }
+  echo "OIDN_DIR=$root"
+}
 if [ "${2:-}" = sparkle ]; then sparkle; exit 0; fi
+if [ "${2:-}" = oidn ]; then oidn; exit 0; fi
 
 inputs="$here/release-inputs.json"
 npm_input transcribe "$(pin "$inputs" transcribe.spec)" "$(pin "$inputs" transcribe.integrity)"
@@ -47,6 +63,7 @@ contract=$(find "$out/transcribe/package" -name contract.json -print -quit)
 [ -n "$contract" ] || { echo "release-inputs: transcribe runtime has no contract.json" >&2; exit 1; }
 
 sparkle
+oidn
 echo "PM_TRANSCRIBE_RUNTIME=$(dirname "$contract")"
 
 # Agent runtimes download on demand on first sign-in (`pm-agents::account`).

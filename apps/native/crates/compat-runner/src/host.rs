@@ -836,10 +836,19 @@ impl RealmEvents for Arc<Events> {
         let _ = self.inbox.send(Input::Enabled(id.to_owned(), enabled));
     }
     fn contributions(&self, mut value: Value) {
-        drop(self.kernel.state_transaction(StateTransaction {
+        let registered = self.kernel.state_transaction(StateTransaction {
             expected_revision: None,
             ops: registrations(&value, self.writer, &self.project),
-        }));
+        });
+        // Whoever waits for "settled" may look an effect up in the kernel
+        // next, so the kernel has this list, and every earlier one, by then.
+        // It never waits for an extension; once it has stopped it answers
+        // `None` at once.
+        if value["settled"] != false
+            && let Some(Err(error)) = registered.wait()
+        {
+            eprintln!("extension registrations refused: {error}");
+        }
         merge_store(&mut value, &self.shared.store.lock().unwrap());
         self.shared
             .update(|p| p.contributions = Some(Arc::new(value)));
@@ -2262,6 +2271,10 @@ impl Owner {
                         .ok()
                     })
                     .map(|mut item| {
+                        // The app sorts a Store extension's keys behind its own.
+                        if kind == "keybindings" {
+                            item["store"] = json!(extension.id);
+                        }
                         // Panels name the helper whose page draws them, and which run of it.
                         if kind == "panels" {
                             item["store"] = json!(extension.id);
@@ -2626,8 +2639,7 @@ impl Owner {
                         } else if !replaces.is_empty() {
                             contributes.push("panels".to_owned());
                         } else if is_surface {
-                            let entry = record["manifest"]["entry"].as_str().unwrap_or("");
-                            if entry.ends_with(".tsx") || entry.ends_with(".jsx") {
+                            if record["hasPanel"] == true {
                                 contributes.push("panels".to_owned());
                             } else {
                                 contributes.push("commands".to_owned());
@@ -2635,16 +2647,21 @@ impl Owner {
                         }
                     }
                     // Who made it, as a person reads it: the Store publisher
-                    // it came from, You for your own, the agent for its own.
+                    // it came from (what its files say doesn't count), You for
+                    // your own, the agent for its own. Nobody is named for one
+                    // that came in a project.
                     let author = match (record["trust"].as_str(), record["manifest"]["author"].as_str()) {
                         (_, Some("agent")) => json!("agent"),
-                        (Some("local"), _) => json!("You"),
+                        (Some("local"), _) => match self.folders.get(id) {
+                            Some(folder) if discovery::project_origin(folder).is_some() => Value::Null,
+                            _ => json!("You"),
+                        },
                         _ => self
                             .folders
                             .get(id)
                             .and_then(|folder| folder.parent()?.parent().map(crate::provenance::read))
                             .and_then(|record| crate::provenance::author(&record, id))
-                            .map_or(record["manifest"]["author"].clone(), Value::String),
+                            .map_or(Value::Null, Value::String),
                     };
                     let mut summary = json!({"name":record["manifest"]["name"],"about":record["manifest"]["description"],"author":author,
                     "health":record["health"],"trust":record["trust"],"contributes":contributes});
@@ -2839,6 +2856,9 @@ impl Owner {
             graph.as_ref().map(|g| g.to_json()).map_err(Clone::clone),
         );
         let surface = record["manifest"]["apiVersion"].as_u64() >= Some(4);
+        if surface {
+            record["hasPanel"] = record["graph"]["hasPanel"].clone();
+        }
         // The kernel's record follows the files that run (a version restored
         // from History, edits made here) before anything reads its grants.
         if record["trust"] == "store"
@@ -4507,6 +4527,96 @@ mod tests {
             "After"
         );
     }
+    /// "Settled" comes after the kernel has the effects, however much other
+    /// work it has queued.
+    #[test]
+    fn a_settled_reload_is_in_the_kernel_while_it_is_busy() {
+        let root = tempfile::tempdir().unwrap();
+        let source = |label: &str| {
+            format!(
+                "export default function(api){{api.effects.register({{id:'busy.fx',label:'{label}',group:'Test',params:[],frag:'o=src(v_uv);'}})}}"
+            )
+        };
+        extension(
+            &root.path().join("extensions"),
+            "busy",
+            &[("index.ts", &source("Tint 0"))],
+        );
+        let fixture = Fixture::start(root);
+        let doc = fixture.kernel.published("window").unwrap().snapshot.doc_id;
+        let settle = || settle_document(doc, Duration::from_secs(20), &|| false).unwrap();
+        settle();
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            // Always a few hundred calls ahead of the extension's own. The
+            // deadline ends it when the checks below fail first.
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut queued = VecDeque::new();
+                while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    queued.push_back(fixture.kernel.state_transaction(StateTransaction {
+                        expected_revision: None,
+                        ops: vec![],
+                    }));
+                    if queued.len() > 400 {
+                        queued.pop_front().unwrap().wait();
+                    }
+                }
+            });
+            let labels: Vec<_> = (1..=4)
+                .map(|round| {
+                    let label = format!("Tint {round}");
+                    let file = fixture._root.path().join("extensions/busy/index.ts");
+                    fs::write(file, source(&label)).unwrap();
+                    fixture.host.inbox.send(Input::Rescan).unwrap();
+                    assert!(settle().unwrap().settled);
+                    let state = fixture.kernel.state();
+                    let known = state.provider("effects", "busy.fx").and_then(|entry| {
+                        Some(entry.definition.get("label")?.as_str()?.to_owned())
+                    });
+                    (label, known)
+                })
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            for (label, known) in labels {
+                assert_eq!(known, Some(label));
+            }
+        });
+    }
+    /// A refused list is reported and the load still settles; so does one
+    /// whose kernel has stopped.
+    #[test]
+    fn a_refused_list_or_a_stopped_kernel_does_not_hold_the_load() {
+        let root = tempfile::tempdir().unwrap();
+        // The host adds a panel of this id for the section: two entries with
+        // one token, which the kernel refuses as a whole.
+        let source = |label: &str| {
+            format!(
+                "export default function(api){{api.effects.register({{id:'refused.fx',label:'{label}',group:'Test',params:[],frag:'o=src(v_uv);'}});api.inspector.registerSection({{id:'refused.section',title:'S',build(){{}}}});api.panels.register({{id:'extension-properties',title:'P',build(){{}}}})}}"
+            )
+        };
+        extension(
+            &root.path().join("extensions"),
+            "refused",
+            &[("index.ts", &source("Before"))],
+        );
+        let mut fixture = Fixture::start(root);
+        let doc = fixture.kernel.published("window").unwrap().snapshot.doc_id;
+        let settle = || settle_document(doc, Duration::from_secs(20), &|| false);
+        let publication = settle().unwrap().unwrap();
+        assert!(publication.settled);
+        let contributions = publication.contributions.unwrap();
+        assert_eq!(contributions["effects"][0]["label"], "Before");
+        assert_eq!(contributions["panels"].as_array().unwrap().len(), 2);
+        let state = fixture.kernel.state();
+        assert!(state.provider("effects", "refused.fx").is_none());
+
+        fixture.actor.take().unwrap().shutdown();
+        let file = fixture._root.path().join("extensions/refused/index.ts");
+        fs::write(file, source("After")).unwrap();
+        fixture.host.inbox.send(Input::Rescan).unwrap();
+        assert!(settle().unwrap().unwrap().settled);
+    }
     #[test]
     fn contributed_effects_reach_kernel_registries_and_engine_definitions() {
         let root = tempfile::tempdir().unwrap();
@@ -5122,6 +5232,47 @@ mod tests {
             Err("The Store wouldn’t install it: its manifest or files aren’t valid.".into())
         );
     }
+    /// An extension's own files never name Powermove as its author: a Store
+    /// install is by its publisher, or by nobody this Mac knows.
+    #[test]
+    fn who_made_an_extension_is_its_publisher_never_what_its_files_say() {
+        let root = tempfile::tempdir().unwrap();
+        let extensions = root.path().join("extensions");
+        let says = |id: &str| {
+            json!({"id":id,"name":id,"version":"1.0.0","apiVersion":3,"author":"powermove"}).to_string()
+        };
+        let store = (".powermove-store.json", r#"{"repoId":"r","releaseId":"synthetic"}"#);
+        let carried = (".powermove-project-origin.json", r#"{"project":"Synthetic"}"#);
+        let run = ("index.ts", "export default function(){}");
+        for (id, extra) in [
+            ("by-mara", vec![store]),
+            ("by-store", vec![store]),
+            ("by-nobody", vec![store]),
+            ("carried", vec![carried]),
+            ("own-fork", vec![]),
+        ] {
+            let manifest = says(id);
+            let files: Vec<_> = extra.into_iter().chain([run, ("manifest.json", &manifest)]).collect();
+            extension(&extensions, id, &files);
+        }
+        crate::provenance::change(root.path(), |record| {
+            record["by-mara"]["publisherHandle"] = json!("mara");
+            record["by-store"]["publisherHandle"] = json!("powermove");
+        })
+        .unwrap();
+        let fixture = Fixture::start(root);
+        let ids = ["by-mara", "by-store", "by-nobody", "carried", "own-fork"];
+        let author = |id: &str| {
+            let state = fixture.kernel.state();
+            let record = state.extensions.get(id)?.source.get("hostRecord")?;
+            Some(record.get("author").and_then(pm_model::Value::as_str).map(str::to_owned))
+        };
+        fixture.until("records", |_| ids.iter().all(|id| author(id).is_some()));
+        assert_eq!(
+            ids.map(|id| author(id).unwrap()),
+            [Some("@mara"), Some("@powermove"), None, None, Some("You")].map(|a| a.map(str::to_owned))
+        );
+    }
     #[test]
     fn a_store_install_runs_confined_and_contributes_like_a_local_one() {
         let root = tempfile::tempdir().unwrap();
@@ -5174,10 +5325,10 @@ mod tests {
             .as_array()
             .and_then(|all| all.iter().find(|b| b["chord"] == "alt+shift+m"))
             .cloned();
-        assert_eq!(
-            binding.map(|b| b["command"].clone()),
-            Some(json!("synthetic-store.mark"))
-        );
+        let binding = binding.unwrap();
+        assert_eq!(binding["command"], "synthetic-store.mark");
+        // It says whose it is, so the app keeps its own keys ahead of it.
+        assert_eq!(binding["store"], "synthetic-store");
         // A listener in the helper hears a project change and writes through its
         // own storage, proving the delivery end to end.
         fixture
@@ -5703,6 +5854,31 @@ mod tests {
         });
     }
     #[test]
+    fn v4_entry_exports_determine_panel_ownership_even_for_tsx_effects() {
+        let root = tempfile::tempdir().unwrap();
+        for (id, entry) in [
+            ("synthetic-effect", "import { view } from './helper'; export function activate(api) { api.effects.register(view()); }"),
+            ("synthetic-mixed", "export function activate() {} export * from './helper';"),
+            ("synthetic-alias", "export { view as mount } from './helper';"),
+        ] {
+            let dir = root.path().join("extensions").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("manifest.json"),
+                json!({"id":id,"name":id,"version":"1.0.0","apiVersion":4,"entry":"index.tsx"}).to_string()
+            ).unwrap();
+            fs::write(dir.join("index.tsx"), entry).unwrap();
+            fs::write(dir.join("helper.ts"), "export const view = () => null;").unwrap();
+        }
+        let fixture = Fixture::start(root);
+        fixture.until("activation", |host| host.is_ready());
+        let surfaces = fixture.host.surfaces();
+        assert_eq!(surfaces.len(), 3);
+        for surface in &surfaces {
+            assert_eq!(surface["hasPanel"], surface["id"] != "synthetic-effect", "{surface}");
+        }
+    }
+
+    #[test]
     fn a_v4_extension_compiles_as_a_surface_and_stays_out_of_the_trusted_realm() {
         let root = tempfile::tempdir().unwrap();
         let extensions = root.path().join("extensions");
@@ -5761,6 +5937,7 @@ mod tests {
         let surfaces = fixture.host.surfaces();
         let ids: Vec<_> = surfaces.iter().map(|s| s["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["synthetic-v4", "synthetic-v4-store"]);
+        assert!(surfaces.iter().all(|surface| surface["hasPanel"] == true));
         assert_eq!(surfaces[0]["graph"].get("confined"), None);
         assert_eq!(surfaces[1]["graph"]["confined"], true);
         let admission = fixture.host.store_admission();

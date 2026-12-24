@@ -339,7 +339,7 @@
         "itemId": "mcp",
         "toolName": "mcp__powermove__sample_media_frames",
         "label": "Sample media frames",
-        "detail": "mcp__powermove__sample_media_frames",
+        "detail": "asset-1",
         "subject": {
           "assetId": "asset-1",
           "frames": 2,
@@ -415,8 +415,7 @@
         "kind": "tool-start",
         "itemId": "dynamic",
         "toolName": "read_file",
-        "label": "Read",
-        "detail": "read_file"
+        "label": "Read"
       }
     },
     {

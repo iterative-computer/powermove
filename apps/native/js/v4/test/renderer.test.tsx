@@ -1,6 +1,7 @@
 import { describe, test, expect } from "bun:test";
 import { h, createRoot, type Commit } from "../src";
 import { useState } from "../src/hooks";
+import { holdUpdates } from "../src/renderer";
 import { recorder } from "./helpers";
 import * as Refresh from "../src/refresh";
 
@@ -34,6 +35,47 @@ describe("Preact native host", () => {
     expect(
       commits[1].ops.some((o) => o.op === "setProps" && o.patch.id === null),
     ).toBe(true);
+  });
+  test("updates held together show as one commit, and an explicit flush still goes through", async () => {
+    const { root, commits } = recorder();
+    const set: ((v: string) => void)[] = [];
+    function Part({ at }: { at: number }) {
+      const [value, change] = useState("old");
+      set[at] = change;
+      return <text>{value}</text>;
+    }
+    await root.render(
+      <div>
+        <Part at={0} />
+        <Part at={1} />
+      </div>,
+    );
+    const turns = async () => {
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    };
+    // An update already on its way when the hold starts waits too.
+    set[0]("new");
+    const outer = holdUpdates();
+    const inner = holdUpdates();
+    await turns();
+    set[1]("new");
+    await turns();
+    inner();
+    inner();
+    await turns();
+    expect(commits).toHaveLength(1);
+    outer();
+    await turns();
+    expect(commits).toHaveLength(2);
+    expect(root.host.root.textContent).toBe("newnew");
+    const release = holdUpdates();
+    set[0]("now");
+    await root.flush();
+    expect(commits).toHaveLength(3);
+    expect(root.host.root.textContent).toBe("nownew");
+    release();
+    await turns();
+    expect(commits).toHaveLength(3);
   });
   test("values inside words render as React does: 0 shows, null, false, true and undefined don't", async () => {
     const { root, commits } = recorder();

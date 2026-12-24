@@ -45,10 +45,36 @@ impl Drop for Owned {
         self.release();
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Committed {
+    Guide {
+        src: Buffer,
+        dst: Buffer,
+        dims: (usize, usize),
+        stride: usize,
+        quality: i32,
+    },
+    Beauty {
+        color: Buffer,
+        albedo: Buffer,
+        normal: Buffer,
+        output: Buffer,
+        dims: (usize, usize),
+        offset: usize,
+        stride: usize,
+        w: usize,
+        quality: i32,
+    },
+}
+
 pub(super) struct Metal {
     device: Device,
     filters: Vec<Filter>,
-    buffers: [Owned; 6],
+    committed: Vec<Option<Committed>>,
+    // Filters execute serially. The next input can overwrite the
+    // previous one only after execute() returns. Keep the cleaned guides
+    // independent until the last beauty layer has consumed them.
+    buffers: [Owned; 4],
 }
 impl Drop for Metal {
     fn drop(&mut self) {
@@ -74,6 +100,7 @@ impl Metal {
         let mut this = Self {
             device,
             filters: Vec::new(),
+            committed: Vec::new(),
             buffers: Default::default(),
         };
         unsafe { oidnCommitDevice(device) };
@@ -89,6 +116,7 @@ impl Metal {
     fn add_filter(&mut self) -> Result<(), String> {
         let filter = unsafe { oidnNewFilter(self.device, name("RT").as_ptr()) };
         self.filters.push(filter);
+        self.committed.push(None);
         self.check()?;
         if filter.is_null() {
             return Err("Open Image Denoise Metal filter unavailable".into());
@@ -135,6 +163,7 @@ impl Metal {
             }
             self.buffers[slot].release();
             self.buffers[slot] = owned;
+            self.committed.fill(None);
         }
         Ok(())
     }
@@ -190,11 +219,126 @@ impl Metal {
             )
         };
     }
+    fn bind_guide(
+        &self,
+        filter: usize,
+        param: &str,
+        clean: usize,
+        dims: (usize, usize),
+        stride: usize,
+        quality: i32,
+    ) {
+        self.bind(filter, param, 0, dims, 0, stride, dims.0);
+        self.bind(filter, "output", clean, dims, 0, 3, dims.0);
+        unsafe { oidnSetFilterInt(self.filters[filter], name("quality").as_ptr(), quality) };
+    }
+
+    fn bind_beauty(
+        &self,
+        filter: usize,
+        quality: i32,
+        dims: (usize, usize),
+        offset: usize,
+        stride: usize,
+        w: usize,
+    ) {
+        self.bind(filter, "color", 0, dims, offset * stride, stride, w);
+        self.bind(filter, "albedo", 1, dims, offset * 3, 3, w);
+        self.bind(filter, "normal", 2, dims, offset * 3, 3, w);
+        self.bind(filter, "output", 3, dims, 0, 3, dims.0);
+        unsafe {
+            oidnSetFilterBool(self.filters[filter], name("hdr").as_ptr(), true);
+            oidnSetFilterBool(self.filters[filter], name("cleanAux").as_ptr(), true);
+            oidnSetFilterInt(self.filters[filter], name("quality").as_ptr(), quality);
+            oidnSetFilterFloat(self.filters[filter], name("inputScale").as_ptr(), f32::NAN);
+        }
+    }
+
+    fn commit_guide(
+        &mut self,
+        filter: usize,
+        param: &str,
+        clean: usize,
+        dims: (usize, usize),
+        stride: usize,
+        quality: i32,
+    ) -> Result<(), String> {
+        let state = Committed::Guide {
+            src: self.buffers[0].raw,
+            dst: self.buffers[clean].raw,
+            dims,
+            stride,
+            quality,
+        };
+        if self.committed[filter] == Some(state) {
+            return Ok(());
+        }
+        self.committed[filter] = None;
+        self.bind_guide(filter, param, clean, dims, stride, quality);
+        unsafe { oidnCommitFilter(self.filters[filter]) };
+        self.check()?;
+        self.committed[filter] = Some(state);
+        Ok(())
+    }
+
+    fn commit_beauty(
+        &mut self,
+        filter: usize,
+        quality: i32,
+        dims: (usize, usize),
+        offset: usize,
+        stride: usize,
+        w: usize,
+    ) -> Result<(), String> {
+        let state = Committed::Beauty {
+            color: self.buffers[0].raw,
+            albedo: self.buffers[1].raw,
+            normal: self.buffers[2].raw,
+            output: self.buffers[3].raw,
+            dims,
+            offset,
+            stride,
+            w,
+            quality,
+        };
+        if self.committed[filter] == Some(state) {
+            return Ok(());
+        }
+        self.committed[filter] = None;
+        self.bind_beauty(filter, quality, dims, offset, stride, w);
+        unsafe { oidnCommitFilter(self.filters[filter]) };
+        self.check()?;
+        self.committed[filter] = Some(state);
+        Ok(())
+    }
+
+    // Committing the neural graphs can take longer than executing them.
+    // Bind the same owned buffers as run(), without uploading dummy inputs
+    // or scheduling any inference. Only the full-size High path is fixed.
+    pub(super) fn prepare_full(
+        &mut self,
+        width: usize,
+        height: usize,
+    ) -> Result<(), String> {
+        let pixels = width.checked_mul(height).ok_or("OIDN image overflow")?;
+        let dims = (width, height);
+        for slot in 0..self.buffers.len() {
+            self.ensure(
+                slot,
+                pixels
+                    .checked_mul(if slot == 0 { 4 } else { 3 })
+                    .ok_or("OIDN image overflow")?,
+            )?;
+        }
+        for (filter, param, clean) in [(1, "albedo", 1), (2, "normal", 2)] {
+            self.commit_guide(filter, param, clean, dims, 4, QUALITY_HIGH)?;
+        }
+        self.commit_beauty(0, QUALITY_HIGH, dims, 0, 4, width)
+    }
+
     fn execute(&self, index: usize, cancel: Option<(&AtomicU64, u64)>) -> Result<(), String> {
         let filter = self.filters[index];
         let mut monitor = cancel;
-        unsafe { oidnCommitFilter(filter) };
-        self.check()?;
         unsafe {
             if let Some(state) = monitor.as_mut() {
                 oidnSetFilterProgressMonitorFunction(
@@ -257,17 +401,15 @@ impl Metal {
             |(a, n)| (a.as_slice(), n.as_slice()),
         );
         let guide_stride = if half { 3 } else { stride };
-        for (filter, param, raw, clean, input, is_normal) in
-            [(1, "albedo", 1, 3, a, false), (2, "normal", 2, 4, n, true)]
+        for (filter, param, clean, input, is_normal) in
+            [(1, "albedo", 1, a, false), (2, "normal", 2, n, true)]
         {
             let t = std::time::Instant::now();
-            self.upload(raw, input)?;
+            self.upload(0, input)?;
             times.upload_ms += t.elapsed().as_secs_f64() * 1000.;
             self.ensure(clean, pixels * 3)?;
-            self.bind(filter, param, raw, dims, 0, guide_stride, dims.0);
-            self.bind(filter, "output", clean, dims, 0, 3, dims.0);
-            unsafe { oidnSetFilterInt(self.filters[filter], name("quality").as_ptr(), quality) };
             let t = std::time::Instant::now();
+            self.commit_guide(filter, param, clean, dims, guide_stride, quality)?;
             self.execute(filter, cancel)?;
             let elapsed = t.elapsed().as_secs_f64() * 1000.;
             if is_normal {
@@ -297,28 +439,21 @@ impl Metal {
             } else {
                 (0, 0, w, h)
             };
-            let filter = self.beauty_filter(index)?;
-            unsafe {
-                oidnSetFilterBool(self.filters[filter], name("hdr").as_ptr(), true);
-                oidnSetFilterBool(self.filters[filter], name("cleanAux").as_ptr(), true);
-                oidnSetFilterInt(self.filters[filter], name("quality").as_ptr(), quality);
-                oidnSetFilterFloat(self.filters[filter], name("inputScale").as_ptr(), f32::NAN);
-            }
+            // High runs every layer sequentially at identical dimensions
+            // and strides. Reuse the graph after downloading each result.
+            let filter = if quality == QUALITY_HIGH { 0 } else { self.beauty_filter(index)? };
             let offset = y * w + x;
             let t = std::time::Instant::now();
             self.upload(0, &color[..pixels * stride])?;
             times.upload_ms += t.elapsed().as_secs_f64() * 1000.;
-            self.ensure(5, rw * rh * 3)?;
-            self.bind(filter, "color", 0, (rw, rh), offset * stride, stride, w);
-            self.bind(filter, "albedo", 3, (rw, rh), offset * 3, 3, w);
-            self.bind(filter, "normal", 4, (rw, rh), offset * 3, 3, w);
-            self.bind(filter, "output", 5, (rw, rh), 0, 3, rw);
+            self.ensure(3, rw * rh * 3)?;
             let t = std::time::Instant::now();
+            self.commit_beauty(filter, quality, (rw, rh), offset, stride, w)?;
             self.execute(filter, cancel)?;
             times.beauty_ms += t.elapsed().as_secs_f64() * 1000.;
             times.beauty_pixels += (rw * rh) as u64;
             let t = std::time::Instant::now();
-            let output = self.download(5, rw * rh * 3)?;
+            let output = self.download(3, rw * rh * 3)?;
             times.download_ms += t.elapsed().as_secs_f64() * 1000.;
             pending.push((index, (x, y, rw, rh), output));
         }

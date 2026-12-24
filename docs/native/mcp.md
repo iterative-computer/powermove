@@ -58,14 +58,15 @@ window still shows. A windowless host uses slot 0.
   `thread_read` adds a live run's trace (`activity`, last 20,000 units) and open
   questions from the window's Agent panel (`Builtins::agent_thread_live`).
 
-Of the 68 tools, 52 have bodies in the app. The other 16 refuse with
-`not_available_in_this_build` and a reason. `mcp_transport.rs` holds this table to
+The tools below refuse with `not_available_in_this_build` and a reason; every
+other tool has a body in the app. `list_commands` answers without a window too,
+with the commands a script can run. `mcp_transport.rs` holds this table to
 the running binary in both directions.
 
 <!-- refused-tools -->
 | Tools | What is missing |
 |---|---|
-| `capture_panel`, `computer_use_panel`, `get_panel_state`, `get_workspace_state`, `interact_panel`, `list_commands`, `open_panel`, `run_command`, `set_panel_layout` | A window: only the headless `--powermove-mcp` host refuses these. The running app answers them on its main thread (`app/src/panel_bridge.rs`). |
+| `capture_panel`, `computer_use_panel`, `get_panel_state`, `get_workspace_state`, `interact_panel`, `open_panel`, `run_command`, `set_panel_layout` | A window: only the headless `--powermove-mcp` host refuses these. The running app answers them on its main thread (`app/src/panel_bridge.rs`). |
 | `store_install`, `store_library`, `store_publish`, `store_publish_prepare`, `store_uninstall`, `store_update` | Install and update: the Store serves no release signature yet (`GET /v1/store/releases/<id>/signature`, [store-host.md](store-host.md)), and public hashes come over the same channel as the bytes, so nothing can be verified. Library, uninstall and publish: main's provenance, update checks and publish confirmation aren't ported. |
 | `thread_launch`, `thread_send`, `thread_cancel` | A window: only the headless host refuses these. The app runs them on the window's Agent panel (`Builtins::agent_thread_control`). |
 | `orchestrator_capabilities`, `delegate_task`, `task_status`, `task_send`, `task_cancel`, `thread_watch`, `thread_unwatch`, `publish_visual_reply` | A window: only the headless host refuses these. The app runs them for the calling provider run (`--agent-run`) on its window's Agent panel (`builtins/src/agent_tasks.rs`). |
@@ -209,8 +210,8 @@ and run squash; ordinary composition rollback cannot restore media bytes.
 `edit_video` supports insert, split, trim, move, speed, remove, separate_audio,
 audio and slip. Scratch planning preserves complete layer metadata, masks,
 effects, transitions and keyframe timing. Source-handle limits, embedded-audio
-retiming refusal, animated/remapped timing refusal, inherited group locks and
-protected hand edits are checked before publication. Errors apply no partial
+retiming refusal, animated/remapped timing refusal, and inherited group locks
+are checked before publication. Agents can change previously hand-edited values. Errors apply no partial
 work. The existing document identity, revision, rollback and history-group guards
 also cover these edits.
 
@@ -382,17 +383,21 @@ returns the full ShellReply so app callers can present recovery-copy decisions.
    timeline read refreshes that observation. If newer work arrived after this
    run edited, the run becomes interleaved; reading never makes foreign work
    eligible for rollback or grouping. No-op batches do not mark the run changed.
-5. `finish_session(commit:true)` groups an uninterrupted run using actor-bound
+5. A client that never calls `start_session` gets a session on its first tool
+   call. Each script is then kept as its own Undo step, also after a disconnect,
+   and leaving takes nothing back. Steps 6 and 7 describe a session the client
+   opened itself.
+6. `finish_session(commit:true)` groups an uninterrupted run using actor-bound
    `HistoryCall::Squash`. Interleaved/folded runs keep normal history entries.
    Kernel::handle owns the journal/publication boundary before acknowledgement;
    MCP does not keep a second history store.
-6. `rollback_changes`, a false finish and disconnect attempt guarded snapshot
+7. `rollback_changes`, a false finish and disconnect attempt guarded snapshot
    restore. The document identity and revision must still match, no foreign
    edits may have been observed, and no kernel entry may be open. Restore uses
    validated `Call::Restore`, adds an undoable restore entry and publishes
    through the kernel's journal boundary. Refusal preserves all work. Disconnect logs a
    refusal; the client is already gone. Undo can recover a successful rollback.
-7. Finish archives extension staging under `mcp-archives/<runId>/extensions`;
+8. Finish archives extension staging under `mcp-archives/<runId>/extensions`;
    false finish/disconnect archives the whole run under
    `mcp-archives/<runId>/workspace`. Committed artifacts/API/input files stay
    in the original run directory. No authored workspace file is deleted.

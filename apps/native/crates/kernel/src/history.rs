@@ -1224,15 +1224,20 @@ impl History {
         }
     }
 
+    /// How many records are below `mark`, while it is still in the stack.
+    pub(crate) fn position(&self, mark: &HistoryMark) -> Option<usize> {
+        match mark.top_id {
+            None => Some(0),
+            Some(id) => Some(self.entries.iter().position(|r| r.id == id)? + 1),
+        }
+    }
+
     /// `squash(mark, label)`: combines every record pushed since `mark` into
     /// one. `None` unless the mark is still in the stack and nothing is
     /// undone. Returns the new record id (or the single record's id when
     /// there was only one).
     pub(crate) fn squash_since(&mut self, mark: &HistoryMark, label: &str) -> Option<u64> {
-        let base = match mark.top_id {
-            None => 0,
-            Some(id) => self.entries.iter().position(|r| r.id == id)? + 1,
-        };
+        let base = self.position(mark)?;
         if base > self.cursor || self.cursor != self.entries.len() || base == self.entries.len() {
             return None;
         }
@@ -1246,8 +1251,11 @@ impl History {
         self.cursor = self.entries.len();
         let forward: Vec<Op> = tail.iter().flat_map(|r| r.forward.iter()).collect();
         let inverse: Vec<Op> = tail.iter().rev().flat_map(|r| r.inverse.iter()).collect();
-        // Whole-value forms join only when every step has one.
-        let saved = if tail.iter().any(|r| r.saved.is_some()) {
+        // Whole-value forms join only when every step has one and together
+        // they stay as small as one step's may be: an agent's hundred added
+        // layers would otherwise hold a hundred copies of the layer list.
+        let whole: usize = tail.iter().filter_map(|r| r.saved.as_ref()).map(|s| s.len).sum();
+        let saved = if whole > 0 && whole <= crate::document::SAVED_FORM_BYTES {
             tail.iter()
                 .map(HistoryRecord::saved_form)
                 .collect::<Option<Vec<_>>>()
@@ -1281,10 +1289,7 @@ impl History {
         owned: &std::collections::HashSet<u64>,
         label: &str,
     ) -> Option<Vec<u64>> {
-        let base = match mark.top_id {
-            None => 0,
-            Some(id) => self.entries.iter().position(|r| r.id == id)? + 1,
-        };
+        let base = self.position(mark)?;
         if self.cursor != self.entries.len() || base > self.cursor {
             return None;
         }

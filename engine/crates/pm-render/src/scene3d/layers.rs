@@ -43,6 +43,8 @@ pub(crate) struct Pass3d {
     /// ([`Pass3d::at_time`]).
     ordered: Vec<usize>,
     root_comp: bool,
+    /// Studio draws the objects, so this pass only orders them.
+    placement_only: bool,
 }
 
 /// The view override as the 3D pass applies it.
@@ -230,10 +232,15 @@ pub(crate) fn composition_scene<'d>(
     assets: &dyn AssetResolver,
     view: Option<&View3d>,
     root_comp: bool,
+    placement_only: bool,
 ) -> JsResult<Result<Scene3d, String>> {
     // Recipe parts of an animated model group carry the recipe's geometry
     // and base offset (`animatedPart`, `pm_eval::recipe`).
-    let evaluated = match scope.composition_scene(time) {
+    let evaluated = match if placement_only {
+        scope.composition_placement(time)
+    } else {
+        scope.composition_scene(time)
+    } {
         Ok(scene) => scene,
         Err(error) if error.kind == "ZodError" => return Ok(Err(error.message)),
         Err(error) => return Err(error),
@@ -330,6 +337,29 @@ pub(crate) fn composition_scene<'d>(
     Ok(Ok(scene))
 }
 
+// Studio handles a wider set of objects than the legacy scene builder.
+// composition_scene copies each active object's keys before validation.
+// An unsupported key always makes that builder fall back to stack order.
+// Keep ordering the intervening plane runs, but avoid evaluating a second
+// scene just to discard it. Studio still evaluates and validates the frame.
+fn needs_studio_order(scope: &mut Scope<'_, '_>, time: f64) -> JsResult<bool> {
+    for layer in scope.layers() {
+        if Role3d::of(layer) != Some(Role3d::Object) {
+            continue;
+        }
+        let object = layer.get("d").and_then(|d| d.get("data")).and_then(|d| d.get("object"));
+        if let Some(NodeKind::Object(fields)) = object.map(Node::kind)
+            && fields.keys().any(|k| k.as_str().is_none_or(|name| {
+                !pm_geom3d::scene_validation::OBJECT_FIELDS.contains(&name)
+            }))
+            && scope.active(layer, time)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `compositionOrderedLayers` and the depth sets of a compositing pass:
 /// returns the pass in drawing order (top first) and the 3D state the
 /// pass's object layers draw from. `pass` is in stack order (top first).
@@ -346,6 +376,7 @@ pub(crate) fn order_pass<'d>(
     root_comp: bool,
     skip_inactive_planes: bool,
     has_3d: bool,
+    studio: bool,
     mut geometry: Option<&mut crate::reuse::FrameGeometry>,
 ) -> JsResult<(Vec<&'d Node>, Pass3d)> {
     let mut ctx = Pass3d::default();
@@ -378,7 +409,9 @@ pub(crate) fn order_pass<'d>(
     }
     // Camera and light layers split runs, but do not need a Studio scene
     // unless this pass actually draws objects.
-    if !roles.contains(&Some(Role3d::Object)) {
+    if !roles.contains(&Some(Role3d::Object))
+        || (studio && needs_studio_order(scope, time)?)
+    {
         let flags: Vec<_> = roles.iter().map(Option::is_some).collect();
         let mut ordered = Vec::with_capacity(pass.len());
         for (range, studio) in layering::runs(&flags) {
@@ -402,7 +435,8 @@ pub(crate) fn order_pass<'d>(
     let scene = match shared {
         Some(s) => s,
         None => {
-            composition_scene(scope, time, width, height, assets, view, root_comp)?.map(Arc::new)
+            composition_scene(scope, time, width, height, assets, view, root_comp, studio)?
+                .map(Arc::new)
         }
     };
     ctx.key = Some(key);
@@ -446,6 +480,7 @@ pub(crate) fn order_pass<'d>(
         .filter_map(|l| scope.comp.layer_position(l))
         .collect();
     ctx.root_comp = root_comp;
+    ctx.placement_only = studio;
     ctx.scene = Some(scene);
     Ok((ordered, ctx))
 }
@@ -532,6 +567,7 @@ impl Pass3d {
         let mut ctx = Pass3d {
             ordered: self.ordered.clone(),
             root_comp: self.root_comp,
+            placement_only: self.placement_only,
             ..Pass3d::default()
         };
         if self.scene.is_none() {
@@ -539,8 +575,10 @@ impl Pass3d {
         }
         let comp_id = scope.comp.id().to_string_lossy();
         ctx.key = Some((comp_id, time.to_bits(), width, height));
-        let scene = composition_scene(scope, time, width, height, assets, view, self.root_comp)?
-            .map(Arc::new);
+        let scene = composition_scene(
+            scope, time, width, height, assets, view, self.root_comp, self.placement_only,
+        )?
+        .map(Arc::new);
         let layers = scope.layers();
         let ordered: Vec<&'d Node> = self.ordered.iter().filter_map(|&i| layers.get(i)).collect();
         if let Ok(sc) = &scene {
@@ -849,4 +887,46 @@ pub fn scene_from_json(
         &NoTextures,
         &super::model::NoModels,
     )
+}
+
+#[cfg(test)]
+mod studio_order_tests {
+    use super::*;
+    use pm_eval::{Comp, Evaluator};
+
+    #[test]
+    fn native_object_keys_keep_stack_order_only_while_active() {
+        let root = pm_model::json::parse(r#"{
+            "id":"project","compId":"c","w":320,"h":180,"fps":30,"dur":3,"comps":{},
+            "layers":[
+                {"id":"world","type":"extension","from":1,"dur":1,"on":true,
+                 "d":{"definition":"powermove.3d.object","data":{"object":{"world":{}}}}},
+                {"id":"plane","type":"solid","from":0,"dur":3,"on":true},
+                {"id":"model","type":"extension","from":0,"dur":3,"on":true,
+                 "d":{"definition":"powermove.3d.object","data":{"object":{"source":{"primitive":"box"}}}}},
+                {"id":"hidden","type":"extension","from":0,"dur":3,"on":false,
+                 "d":{"definition":"powermove.3d.object","data":{"object":{"fog":{}}}}}
+            ]}"#).unwrap();
+        let doc = pm_model::Document::new(Some(pm_model::canonical::canonical_project(root)), 1);
+        let comp = Comp::resolve(&doc, "c").unwrap();
+        let mut ev = Evaluator::new();
+        let mut scope = Scope::new(&mut ev, &comp, &comp);
+        assert!(!needs_studio_order(&mut scope, 0.5).unwrap());
+        assert!(needs_studio_order(&mut scope, 1.5).unwrap());
+        assert!(!needs_studio_order(&mut scope, 2.5).unwrap());
+        let layers = scope.layers().iter().collect::<Vec<_>>();
+        for studio in [false, true] {
+            let (ordered, ctx) = order_pass(
+                &mut scope, &[], layers.clone(), 1.5, 320, 180, &crate::assets::MapResolver::default(),
+                None, true, true, true, studio, None,
+            ).unwrap();
+            assert!(ordered.iter().zip(&layers).all(|(a, b)| std::ptr::eq(*a, *b)));
+            assert_eq!(ordered.len(), layers.len());
+            if studio {
+                assert!(ctx.scene.is_none());
+            } else {
+                assert!(matches!(ctx.scene, Some(Err(_))));
+            }
+        }
+    }
 }

@@ -15,6 +15,16 @@ pub use pm_studio3d_engine::service::{
 pub use pm_studio3d_engine::status::{Failure, LightKind, Progress, RefineProgress, RefineStage};
 /// Called on the engine worker; must not perform UI work or wait for the worker.
 pub type RefineObserver = std::sync::Arc<dyn Fn(&SceneRequest, RefineProgress) -> bool + Send + Sync>;
+/// What a Studio render needs to know about the viewer frame it draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewerFrame {
+    /// An Auto or reduced preview. False for Full Quality.
+    pub fast: bool,
+    /// Newer viewer input has replaced this frame.
+    pub superseded: bool,
+}
+/// The viewer frame being drawn now, or `None` for captures and exports.
+pub type ViewerFrameProbe = std::sync::Arc<dyn Fn() -> Option<ViewerFrame> + Send + Sync>;
 
 mod views;
 pub use views::{Axis, Pane, ViewCamera, ViewCommand, Views};
@@ -103,16 +113,15 @@ pub(crate) fn plane_camera(
     }
     let pose = view.pose()?;
     let (width, height) = scope.comp_size();
-    let fov = scope.active_camera_3d(time).ok().flatten().map_or_else(
-        || {
-            if uses_default_25d_camera(scope.layers()) {
-                default_camera_25d(width, height).fov
-            } else {
-                45.
-            }
-        },
-        |camera| camera.fov,
-    );
+    // Match the gizmos and the traced viewport. A plane-only composition
+    // without a shot still needs its legacy pixel-for-pixel framing.
+    let fov = if uses_default_25d_camera(scope.layers())
+        && scope.active_camera_3d(time).ok().flatten().is_none()
+    {
+        default_camera_25d(width, height).fov
+    } else {
+        pm_eval::space3d::EDITOR_FOV
+    };
     let distance = (0..3)
         .map(|i| (pose.eye[i] - pose.target[i]).powi(2))
         .sum::<f64>()
@@ -140,7 +149,12 @@ pub enum Preview {
     Fast,
     #[default]
     Live,
+    /// Internal transport state, never stored as a user preference.
+    Playback,
     Refine,
+    /// Internal: a paused viewer in Auto, once it rests. It looks finished, but
+    /// never holds up input: see `settled` in the Studio service.
+    Settled,
     Final,
 }
 impl Preview {
@@ -150,9 +164,9 @@ impl Preview {
         if let Ok(value) = std::env::var("PM_NATIVE_STUDIO_TIER") {
             return Self::parse(&value);
         }
-        // The viewer previews with the Fast raster until someone picks Full
-        // or Quality; exports never read this (always Full).
-        Ok(Self::Fast)
+        // Quality follows camera motion and playback automatically. Explicit
+        // view overrides and export settings remain independent.
+        Ok(Self::Refine)
     }
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
@@ -273,14 +287,33 @@ fn preview_tier(
     preview: Preview,
 ) -> Result<Tier, String> {
     use pm_studio3d_engine::compositor::Source;
+    // At rest, use the composition's accelerated production renderer. Keep
+    // progressive, interruptible refinement for manual offline settings and
+    // small views that cannot use the Metal reconstruction path.
+    #[cfg(target_os = "macos")]
+    let preview = if preview == Preview::Refine
+        && request.width >= 128
+        && request.height >= 72
+        && source.final_quality(request)?.is_some_and(|q| q.denoise && q.half_resolution_guides)
+    {
+        Preview::Final
+    } else {
+        preview
+    };
     Ok(match preview {
         Preview::Fast => Tier::Fast,
         Preview::Live => Tier::QualityLive,
+        Preview::Playback => Tier::QualityPlayback,
         Preview::Refine => Tier::QualityRefine { samples: 32 },
         Preview::Final => Tier::Final {
             samples: source.final_samples(request)?,
             salt: 1,
             denoise: Denoise::Oidn,
+        },
+        Preview::Settled => Tier::Final {
+            samples: source.final_samples(request)?,
+            salt: 1,
+            denoise: Denoise::Guided,
         },
     })
 }
@@ -292,7 +325,7 @@ fn preview_tier(
 pub(crate) struct ViewerSource {
     document: std::sync::RwLock<Option<DocumentSource>>,
     revision: u64,
-    tier: Tier,
+    tier: std::sync::RwLock<Tier>,
 }
 
 #[cfg(feature = "kernel")]
@@ -307,6 +340,7 @@ impl ViewerSource {
         camera: ViewCamera,
         fonts: Option<&pm_render::text::host::RenderFonts>,
         observer: Option<RefineObserver>,
+        viewer_frame: Option<ViewerFrameProbe>,
         cache: StudioResourceCache,
     ) -> Result<Option<std::sync::Arc<Self>>, String> {
         if pm_eval::node::is_str(pm_eval::node::member(doc.root(), "render3d"), "electron") {
@@ -317,13 +351,14 @@ impl ViewerSource {
             .with_native_fonts(fonts)
             .with_camera_for(&request.composition, camera)
             .with_refine_observer(observer)
+            .with_viewer_frame(viewer_frame)
             .with_resource_cache(cache)
             .with_capture_definitions(renderer.definitions());
         let tier = preview_tier(&document, request, preview)?;
         Ok(Some(std::sync::Arc::new(Self {
             revision: document.revision(),
             document: std::sync::RwLock::new(Some(document)),
-            tier,
+            tier: std::sync::RwLock::new(tier),
         })))
     }
 
@@ -339,8 +374,27 @@ impl ViewerSource {
         Ok(())
     }
 
+    pub(crate) fn set_preview(
+        &self,
+        request: &SceneRequest,
+        preview: Preview,
+    ) -> Result<bool, String> {
+        let next = self.read(|source| preview_tier(source, request, preview))?;
+        let mut tier = self
+            .tier
+            .write()
+            .map_err(|_| "Studio tier lock poisoned")?;
+        let changed = *tier != next;
+        *tier = next;
+        Ok(changed)
+    }
+
     pub(crate) fn attach(self: &std::sync::Arc<Self>, renderer: &mut pm_render::Renderer) {
-        attach_provider(renderer, self.clone(), self.revision, self.tier);
+        let tier = *self
+            .tier
+            .read()
+            .expect("Studio tier lock poisoned");
+        attach_provider(renderer, self.clone(), self.revision, tier);
     }
 
     fn read<T>(&self, f: impl FnOnce(&DocumentSource) -> Result<T, String>) -> Result<T, String> {
@@ -356,6 +410,15 @@ impl ViewerSource {
 
 #[cfg(feature = "kernel")]
 impl SceneSource for ViewerSource {
+    fn layer_motion_hints(&self, request: &SceneRequest, layers: &[String]) -> Vec<Option<[f64; 16]>> {
+        self.read(|s| Ok(s.layer_motion_hints(request, layers))).unwrap_or_default()
+    }
+
+    fn timeline_cap_hints(&self, request: &SceneRequest) -> u32 {
+        self.read(|s| Ok(s.timeline_cap_hints(request)))
+            .unwrap_or(0)
+    }
+
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
         self.read(|s| s.scene(request))
     }
@@ -363,6 +426,30 @@ impl SceneSource for ViewerSource {
     fn refine_progress(&self, request: &SceneRequest, progress: RefineProgress) -> bool {
         self.read(|s| Ok(s.refine_progress(request, progress)))
             .unwrap_or(false)
+    }
+
+    fn through_shot(&self, request: &SceneRequest) -> bool {
+        self.read(|s| Ok(s.through_shot(request))).unwrap_or(true)
+    }
+
+    fn is_interactive_preview(&self) -> bool {
+        self.read(|s| Ok(s.is_interactive_preview())).unwrap_or(false)
+    }
+
+    fn is_cancellable_preview(&self) -> bool {
+        self.read(|s| Ok(s.is_cancellable_preview())).unwrap_or(false)
+    }
+
+    fn preview_cancelled(&self, request: &SceneRequest) -> bool {
+        self.read(|s| Ok(s.preview_cancelled(request))).unwrap_or(true)
+    }
+
+    fn is_video_sequence(&self) -> bool {
+        self.read(|s| Ok(s.is_video_sequence())).unwrap_or(false)
+    }
+
+    fn same_shot(&self, one: &SceneRequest, other: &SceneRequest) -> bool {
+        self.read(|s| Ok(s.same_shot(one, other))).unwrap_or(true)
     }
 
     fn layer_failures(
@@ -389,6 +476,10 @@ impl SceneSource for ViewerSource {
 
 #[cfg(feature = "kernel")]
 impl pm_studio3d_engine::compositor::Source for ViewerSource {
+    fn within_shot(&self, request: &SceneRequest) -> Result<SceneRequest, String> {
+        self.read(|s| s.within_shot(request))
+    }
+
     fn final_samples(&self, request: &SceneRequest) -> Result<u32, String> {
         self.read(|s| s.final_samples(request))
     }
@@ -431,18 +522,24 @@ pub fn attach_with_quality(
     composition: &str,
     quality: serde_json::Value,
 ) -> Result<(), String> {
-    attach_with_export_options_fonts(renderer, doc, media, composition, Some(quality), 1., None)
+    attach_with_export_options(renderer, doc, media, composition, Some(quality), 1., None, false)
 }
 /// Frozen export options; neither quality nor scale writes the document.
+/// `video_sequence` draws the first frame with the same pipeline as the rest.
 #[cfg(feature="kernel")]
-pub fn attach_with_export_options_fonts(
+#[allow(clippy::too_many_arguments)]
+pub fn attach_with_export_options(
     renderer:&mut pm_render::Renderer, doc:std::sync::Arc<pm_model::Document>,
     media:&pm_export::render::MediaPaths, composition:&str,
     quality:Option<serde_json::Value>, scale:f32,
     fonts:Option<&pm_render::text::host::RenderFonts>,
+    video_sequence: bool,
 )->Result<(),String>{
     if keep_electron_renderer(renderer, &doc) { return Ok(()); }
-    let mut source=DocumentSource::new(doc,media.clone()).with_native_fonts(fonts).with_export_render_scale(scale)?;
+    let mut source=DocumentSource::new(doc,media.clone())
+        .with_native_fonts(fonts)
+        .with_export_render_scale(scale)?
+        .with_video_sequence(video_sequence);
     if let Some(quality)=quality {source=source.with_quality_override(composition,quality)?;}
     attach_source(renderer,source,Tier::QualityLive);Ok(())
 }

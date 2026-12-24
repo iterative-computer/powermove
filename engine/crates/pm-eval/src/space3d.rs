@@ -68,6 +68,10 @@ pub fn pixel_to_scene(width: f64, height: f64) -> Mat4 {
     ]
 }
 
+/// Vertical field of view in degrees for perspective navigation in the 3D editor.
+/// The lens belongs to the viewport and stays fixed across camera cuts.
+pub const EDITOR_FOV: f64 = 45.;
+
 /// The inverse of [`pixel_to_scene`].
 pub fn scene_to_pixel(width: f64, height: f64) -> Mat4 {
     let u = scene_units_per_pixel(height);

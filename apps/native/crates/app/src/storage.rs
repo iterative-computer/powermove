@@ -643,7 +643,7 @@ impl crate::session::Controller {
         );
     }
     /// The Settings window, for sheets about rows pressed there.
-    fn settings_window(
+    pub(crate) fn settings_window(
         &self,
         cx: &mut gpui::Context<Self>,
     ) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {

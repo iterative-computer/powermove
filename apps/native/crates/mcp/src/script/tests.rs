@@ -36,6 +36,8 @@ fn the_declarations_type_check_in_strict_mode_with_no_any() {
     let declarations = declarations(&builtin());
     let errors = pm_runtime_v8::check_declarations(&declarations).unwrap();
     assert!(errors.is_empty(), "{errors:#?}");
+    // The one exception: `pm.state.x` gives back whatever was put there.
+    let declarations = declarations.replacen("[key: string]: any;", "", 1);
     for any in [
         ": any", "<any>", "any[]", " any;", "any |", "| any", "(any)",
     ] {
@@ -243,8 +245,10 @@ fn the_overview_is_short_and_names_the_catalog() {
     // ljCut, audio.crossfade and the graphics templates (w263), and under
     // 23k before contrast protection, title retiming and effect parameters
     // (w260), and under 23.5k before pm.audio.effects / enhance / presets
-    // (w264).
-    assert!(text.len() < 24_500, "{}", text.len());
+    // (w264), and under 24.5k before pm.scene3d.extrude, and under 25k
+    // before pm.shapes, and under 25.5k before pm.media.cutout, and under
+    // 25.7k before pm.make3d, whose page spares a 3D scene every other read.
+    assert!(text.len() < 29_000, "{}", text.len());
     for shape in ["TightenOptions: voice?, transcript?, cuts?", "CutChange: outEdge?, inEdge?, outAt?, inAt?, snap?, leave?, exact?", "WordsOptions: start?, end?, dialogue?"] {
         assert!(text.contains(shape), "{shape}\n{text}");
     }
@@ -274,11 +278,16 @@ fn the_overview_is_short_and_names_the_catalog() {
         assert!(text.contains(built), "{built}\n{text}");
     }
     assert!(!roadmap_text.contains("pm.timeline.ljCut"), "{roadmap_text}");
-    // The tool listing carries a short pointer, not the full effect catalog.
-    let listed = spec()["description"].as_str().unwrap().to_owned();
+    // The tool listing carries the usual calls and the installed ids, not the
+    // full catalog. Claude Code cuts a description at 2 KB.
+    let spec = spec();
+    let listed = spec["description"].as_str().unwrap();
     assert!(listed.len() < 1500, "description too long: {}", listed.len());
-    assert!(listed.contains("types: [\"overview\"]"), "{listed}");
-    assert!(!listed.contains("colorCurves (RGB"), "{listed}");
+    let script = spec["inputSchema"]["properties"]["script"]["description"].as_str().unwrap();
+    assert!(script.len() < 10_200, "script description too long: {}", script.len());
+    assert!(script.contains(pm_agents::AGENT_CALLS), "{script}");
+    assert!(script.contains("colorCurves") && script.contains("crossfade"), "{script}");
+    assert!(!script.contains("colorCurves (RGB"), "{script}");
     for name in topics() {
         assert!(topic(&builtin(), name).is_ok(), "{name}");
     }
@@ -471,4 +480,23 @@ fn the_library_and_the_tool_state_the_runtime_output_limit() {
     let description = spec["description"].as_str().unwrap();
     assert!(description.contains(&format!("{kb} KB of output")), "{description}");
     assert!(!API_JS.contains("16 KB a script returns holds"));
+}
+
+/// A function asked for by its path is that one, with the shapes it takes,
+/// and a type written over several lines comes whole.
+#[test]
+fn a_named_topic_is_what_was_asked_and_whole() {
+    let registry = registry(&StateSnapshot::seeded(), None);
+    let set = topic(&registry, "text.set").unwrap();
+    assert!(set.contains("tracking"), "{set}");
+    assert_eq!(set.matches("function set(").count(), 1, "{set}");
+    assert_eq!(set, topic(&registry, "pm.text.set").unwrap());
+    let patch = topic(&registry, "TextPatch").unwrap();
+    assert!(patch.trim_end().ends_with('}') && patch.contains("boxWidth"), "{patch}");
+    let command = topic(&registry, "Command").unwrap();
+    assert!(command.contains("edit_timing") && command.contains("set_property"), "{command}");
+    let bar = topic(&registry, "chrome.statusBar.set").unwrap();
+    assert_eq!(bar.matches("function set(").count(), 1, "{bar}");
+    let effects = topic(&registry, "effects").unwrap();
+    assert!(effects.len() < 9_000 && effects.contains("vignette"), "{}", effects.len());
 }

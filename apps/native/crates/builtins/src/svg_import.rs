@@ -44,7 +44,10 @@ pub(crate) struct Svg {
 pub(crate) struct Node {
     pub name: String,
     pub id: Option<String>,
-    pub properties: Value,
+    pub transform: Transform,
+    pub opacity: f64,
+    /// The middle of what it draws, in its own coordinates.
+    pub center: (f32, f32),
     pub item: Item,
     pub masks: Vec<Value>,
     pub shadow: Option<Value>,
@@ -373,7 +376,8 @@ impl Import<'_> {
         let mut node = if group.id().is_empty()
             && let [child] = children.as_slice()
             && matches!(child.item, Item::Shape(_))
-            && child.properties == transform(Transform::identity(), 1.)
+            && child.transform.is_identity()
+            && child.opacity == 1.
             && child.masks.is_empty()
             && child.shadow.is_none()
         {
@@ -382,14 +386,17 @@ impl Import<'_> {
             Node {
                 name,
                 id,
-                properties: Value::Null,
+                transform: Transform::identity(),
+                opacity: 1.,
+                center: middle(group.bounding_box()),
                 item: Item::Group(children),
                 masks: vec![],
                 shadow: None,
                 visible: self.displayed(group.id()),
             }
         };
-        node.properties = transform(group.transform(), group.opacity().get().into());
+        node.transform = group.transform();
+        node.opacity = group.opacity().get().into();
         if group.blend_mode() != usvg::BlendMode::Normal || group.isolate() {
             self.note(format!(
                 "Compositing mode on {} could not be kept.",
@@ -423,13 +430,25 @@ impl Import<'_> {
     fn shape(&mut self, path: &usvg::Path, scope: &str) -> Option<Node> {
         self.mapped.insert(path.id().to_owned());
         let name = self.name(path.id(), "Path");
-        let contours = extract_subpaths(path.data(), Transform::identity(), 0., 0.);
+        let mut contours = extract_subpaths(path.data(), Transform::identity(), 0., 0.);
         if contours.is_empty() {
             self.note(format!("Geometry on {name} could not be converted."));
             return None;
         }
         let fill = path.fill();
         let stroke = path.stroke();
+        // SVG fills an open outline as if it were closed; a layer fills
+        // closed ones only.
+        let straight = |p: &SvgVertex| [p.in_x, p.in_y, p.out_x, p.out_y] == [0.; 4];
+        if fill.is_some()
+            && contours.iter().any(|(points, closed)| !closed && (points.len() > 2 || !points.iter().all(straight)))
+        {
+            if stroke.is_none() {
+                contours.iter_mut().for_each(|(_, closed)| *closed = true);
+            } else {
+                self.note(format!("{name} is an open path with a stroke, so its fill is left out. End it with Z, or fill a second path without a stroke."));
+            }
+        }
         let (fill_color, fill_paint) = fill.map_or(("#ffffff".into(), None), |fill| {
             self.paint(fill.paint(), &name)
         });
@@ -480,7 +499,9 @@ impl Import<'_> {
         Some(Node {
             name,
             id: self.id(path.id(), scope),
-            properties: transform(Transform::identity(), 1.),
+            transform: Transform::identity(),
+            opacity: 1.,
+            center: middle(path.bounding_box()),
             item: Item::Shape(path_record),
             visible: path.is_visible() && self.displayed(path.id()),
             masks: vec![],
@@ -626,7 +647,15 @@ fn geometry(contours: impl IntoIterator<Item = (Vec<SvgVertex>, bool)>) -> Value
     json!({"contours": contours})
 }
 
-fn transform(t: Transform, opacity: f64) -> Value {
+fn middle(bounds: usvg::Rect) -> (f32, f32) {
+    (
+        (bounds.left() + bounds.right()) / 2.,
+        (bounds.top() + bounds.bottom()) / 2.,
+    )
+}
+
+/// `t` as layer properties about `anchor`, which stays where `t` puts it.
+fn transform(t: Transform, opacity: f64, anchor: (f32, f32)) -> Value {
     let (a, b, c, d) = (
         f64::from(t.sx),
         f64::from(t.ky),
@@ -645,8 +674,10 @@ fn transform(t: Transform, opacity: f64) -> Value {
         0.
     };
     let angle = if sx > 0. { b.atan2(a) } else { (-c).atan2(d) };
+    let mut position = pm_media::image::svg::tiny_skia::Point::from(anchor);
+    t.map_point(&mut position);
     json!({
-        "position.x": t.tx, "position.y": t.ty, "anchor.x": 0., "anchor.y": 0.,
+        "position.x": position.x, "position.y": position.y, "anchor.x": anchor.0, "anchor.y": anchor.1,
         "scale.x": sx * 100., "scale.y": sy * 100., "rotation": angle.to_degrees(),
         "skew": skew, "opacity": opacity * 100.,
     })
@@ -726,7 +757,9 @@ pub struct ImportedSvg {
 pub struct Placement<'a> {
     pub file: &'a str,
     pub source: Option<&'a Path>,
-    pub asset: &'a str,
+    /// The imported file. None: markup a script wrote ([`draw`]), whose parts
+    /// each turn and scale about their own middle.
+    pub asset: Option<&'a str>,
     pub at: f64,
     pub duration: f64,
     pub center: (f64, f64),
@@ -739,7 +772,7 @@ pub struct Placement<'a> {
 pub fn plan(bytes: &[u8], place: Placement<'_>) -> Result<(ImportedSvg, Command), String> {
     let svg = match parse(bytes) {
         Ok(svg) => svg,
-        Err(reason) if place.update.is_none() => {
+        Err(reason) if place.update.is_none() && place.asset.is_some() => {
             let original = SvgDocument::from_data(bytes).map_err(|err| err.to_string())?;
             Svg {
                 size: original.size(),
@@ -753,6 +786,7 @@ pub fn plan(bytes: &[u8], place: Placement<'_>) -> Result<(ImportedSvg, Command)
     };
     let name = Path::new(place.file)
         .file_stem()
+        .filter(|_| place.asset.is_some())
         .and_then(|s| s.to_str())
         .unwrap_or(place.file)
         .to_owned();
@@ -764,8 +798,10 @@ pub fn plan(bytes: &[u8], place: Placement<'_>) -> Result<(ImportedSvg, Command)
             "contentHash": content_hash(bytes),
         })
     });
-    let mut content = json!({"svgSourceAsset": place.asset, "svgWidth": w, "svgHeight": h,
-        "importNotes": svg.notes});
+    let mut content = json!({"svgWidth": w, "svgHeight": h, "importNotes": svg.notes});
+    if let Some(asset) = place.asset {
+        content["svgSourceAsset"] = json!(asset);
+    }
     if let Some(source) = source {
         content["svgSource"] = source;
     }
@@ -801,7 +837,8 @@ pub fn plan(bytes: &[u8], place: Placement<'_>) -> Result<(ImportedSvg, Command)
         masks: vec![],
         shadow: None,
     }];
-    append(svg.layers, &id, &root, svg.size, &mut layers)?;
+    let drawn = place.asset.is_none();
+    append(svg.layers, &id, &root, svg.size, drawn, &mut layers)?;
     let command = LayerCommand::Svg(Box::new(SvgBlock {
         layers,
         comp: place.comp,
@@ -820,11 +857,58 @@ pub fn plan(bytes: &[u8], place: Placement<'_>) -> Result<(ImportedSvg, Command)
     ))
 }
 
+/// The one path of each layer [`draw`] makes, so `g.path.stroke` and the rest
+/// name a part's paint without a read.
+pub const PATH_ID: &str = "path";
+
+/// Markup a script wrote (or a path's `d` alone, filled like a new shape
+/// layer) as editable layers.
+pub fn draw(markup: &str, place: Placement<'_>) -> Result<(ImportedSvg, Command), String> {
+    let bare = !markup.trim_start().starts_with('<');
+    let wrapped = if bare { Some(path_markup(markup)?) } else { None };
+    let (svg, mut command) = plan(wrapped.as_deref().unwrap_or(markup).as_bytes(), place)?;
+    if svg.shapes == 0 {
+        return Err(format!("The SVG draws no shapes. {}", svg.notes.join(" ")));
+    }
+    // A bare path has no artboard: its group sits on the path's own middle.
+    if bare && let Command::Layer(LayerCommand::Svg(block)) = &mut command {
+        for key in ["anchor.x", "anchor.y"] {
+            let middle = block.layers[1].layer.add.properties.get(key).cloned();
+            let root = &mut block.layers[0].layer.add.properties;
+            root.insert(key, middle.unwrap_or_default());
+        }
+    }
+    Ok((svg, command))
+}
+
+fn path_markup(d: &str) -> Result<String, String> {
+    if !d.trim_start().starts_with(['M', 'm']) || d.contains(['"', '<', '&']) {
+        return Err(
+            "Write SVG markup (\"<svg viewBox=…>…</svg>\") or a path's d (\"M0 0 L100 50\").".into(),
+        );
+    }
+    Ok(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><path fill="#E8E2CF" d="{d}"/></svg>"##
+    ))
+}
+
+/// A path's `d` as the geometry of a Path property (a morph's target).
+pub fn path_geometry(d: &str) -> Result<pm_model::schema::PathGeometry, String> {
+    use pm_model::schema::Codec;
+    let svg = parse(path_markup(d)?.as_bytes())?;
+    let Some(Item::Shape(path)) = svg.layers.first().map(|node| &node.item) else {
+        return Err(format!("The path's d could not be read: {d}"));
+    };
+    pm_model::schema::PathGeometry::decode(model(&path["p"]["path"]["v"])?)
+        .map_err(|_| "The path's geometry could not be read.".into())
+}
+
 fn append(
     nodes: Vec<Node>,
     group: &str,
     root: &AddLayer,
     size: (f64, f64),
+    drawn: bool,
     layers: &mut Vec<SvgLayer>,
 ) -> Result<(), String> {
     for node in nodes {
@@ -832,7 +916,8 @@ fn append(
         let mut add = root.clone();
         add.id = id.clone();
         add.name = Some(node.name);
-        add.properties = map(&node.properties)?;
+        let anchor = if drawn { node.center } else { (0., 0.) };
+        add.properties = map(&transform(node.transform, node.opacity, anchor))?;
         add.track = None;
         add.visible = Some(node.visible);
         let mut content = json!({});
@@ -841,7 +926,10 @@ fn append(
         }
         let children = match node.item {
             Item::Group(children) => children,
-            Item::Shape(path) => {
+            Item::Shape(mut path) => {
+                if drawn {
+                    path["id"] = json!(PATH_ID);
+                }
                 add.layer_type = "shape".into();
                 content["w"] = json!(size.0);
                 content["h"] = json!(size.1);
@@ -864,7 +952,7 @@ fn append(
             masks: node.masks.iter().map(model).collect::<Result<_, _>>()?,
             shadow,
         });
-        append(children, &id, root, size, layers)?;
+        append(children, &id, root, size, drawn, layers)?;
     }
     Ok(())
 }
@@ -1011,7 +1099,7 @@ pub fn update_from_file(
         Placement {
             file,
             source: Some(path),
-            asset: &asset,
+            asset: Some(&asset),
             at: number("from", 0.),
             duration: number("dur", 1.),
             center: (0., 0.),
@@ -1112,7 +1200,7 @@ mod tests {
         assert!(svg.gradients);
         assert_eq!(svg.notes, Vec::<String>::new());
         let rect = &svg.layers[0];
-        assert_eq!(rect.properties["opacity"], 75.);
+        assert_eq!(rect.opacity, 0.75);
         let Item::Shape(path) = &rect.item else {
             panic!("expected editable path")
         };
@@ -1214,7 +1302,7 @@ mod tests {
         .unwrap();
         let outer = &svg.layers[0];
         assert_eq!(outer.id.as_deref(), Some("outer"));
-        assert_eq!(outer.properties["position.x"], 5.);
+        assert_eq!(outer.transform.tx, 5.);
         let Item::Group(children) = &outer.item else {
             panic!("expected outer group")
         };

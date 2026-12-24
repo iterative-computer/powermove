@@ -25,11 +25,12 @@ This applies to both native generated panels and extension/webview panels.
 
 ## The loop
 
-1. Call `start_session` with `includeExtensionStaging: true` to get
+1. Call `pm.extensions.staging()` in `run_script` to get
    `stagingDirectory`, a private copy of the user's extensions, and
    `apiPackDirectory`, the authoring guides and types. Nothing in the staging
    folder runs until you publish.
-2. Write or edit one folder per extension in `stagingDirectory`. The folder name
+2. Write or edit one folder per extension in `stagingDirectory`, with your own
+   file tools or `pm.extensions.write`. The folder name
    is the manifest `id`.
 3. Call `pm.extensions.publish` in `run_script` with every folder you changed:
    `{ extensions: [{ id: "hello-panel", action: "created", summary: "..." }] }`.
@@ -81,7 +82,7 @@ zoom and selection stay theirs: act on them only on an explicit ask, with
 
 ## Built-in effects
 
-The read-only [builtin-effects.json](builtin-effects.json) lists the 43 built-in
+The read-only [builtin-effects.json](builtin-effects.json) lists the built-in
 effects, with their ids, parameters, passes, and GLSL. See
 [v3/EXTENSIONS.md](v3/EXTENSIONS.md#built-in-effect-reference) for examples and
 the shader authoring contract. The Effects browser panel's fork id is `fxbrowser`.
@@ -99,7 +100,8 @@ the shader authoring contract. The Effects browser panel's fork id is `fxbrowser
   (Svelte panels, effects, transitions, layer types, commands, keybindings,
   menus, themes, status items). They load and publish the same way. Use them
   for legacy effects, or register the same EffectDefinition with
-  `effects.register(definition)` in v4 `mount({ effects })`. Registration
+  `effects.register(definition)` in v4 `activate({ effects })`. Export `view` or
+  `mount` only when the extension also needs a dockable panel. Registration
   returns a disposer and parameters use the native keyframe controls.
   Effect definitions can declare `viewerHandles` for points, lines, angles,
   radii and rectangles. See **Viewer handles** in `v3/EXTENSIONS.md` for
@@ -331,7 +333,10 @@ the extension's contributions when its realm closes.
   to adjust timeline appearance (it lasts while your extension runs and is
   never saved into the workspace; the workspace's own values show again
   when it stops) and `timeline.paint((clips) => shapes)` to
-  draw clip decorations.
+  draw clip decorations. `timeline.chrome({ beatGrid: { beats, downbeats } })`
+  draws beat and bar lines (seconds, at most 4000 of each) through the
+  tracks; `beatGrid: null` withdraws your grid, so any grid under it (the
+  workspace's own, or another extension's) shows again.
 
 The v4 broker accepts and discovers these contributions. A contribution
 appears when the native renderer for its surface supports it.
@@ -390,7 +395,9 @@ An extension installed from the Store runs confined. Its code runs in a
 separate sandboxed process, and each call it makes is checked against the
 `permissions` in its manifest (`"permissions": ["network"]`), which the person
 allows when they install it. When you publish, the Store reads your code and
-tells you which permissions to declare.
+tells you which permissions to declare. Give each effect, transition and layer
+it registers your extension's id, or an id that starts with it and a dot: `tally`
+or `tally.glow` for the extension `tally`. Any other id is refused.
 
 - No permission: drawing, `commands`, `themes`, `menus`, `toolbar`,
   `statusBar`, `panelHeader`, `menuBar`, `tools`, `slots`, `overlays`,

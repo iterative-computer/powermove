@@ -17,12 +17,14 @@ fn a_pen_path_lists_its_trim_paths_in_properties() {
         f = channel(0.),
         w = channel(2.),
     );
+    // Opened from its file, as an older project is.
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("synthetic.pmv");
+    std::fs::write(&path, format!(r#"{{"proj":{project},"v":1}}"#)).unwrap();
+    let opened = pm_kernel::open_project(&path, Default::default()).unwrap();
     actor
         .handle()
-        .open(
-            "synthetic",
-            OpenSource::Untitled(pm_model::json::parse(&project).unwrap()),
-        )
+        .open("synthetic", OpenSource::File(opened))
         .wait()
         .unwrap()
         .unwrap();
@@ -34,17 +36,20 @@ fn a_pen_path_lists_its_trim_paths_in_properties() {
     };
     let mut backend = data::Backend::new(actor.handle(), identity, "inspector", false).unwrap();
     let snapshot = backend.inspector_snapshot().unwrap();
+    // An older path's trim opens as the first of its Animators
+    // (docs/native/vector-model.md, "Older projects").
     let section = snapshot["sections"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["id"] == "trim")
-        .unwrap_or_else(|| panic!("no Trim Paths: {}", snapshot["sections"]))
+        .find(|s| s["id"] == "vector-animators")
+        .unwrap_or_else(|| panic!("no Animators: {}", snapshot["sections"]))
         .clone();
-    assert_eq!(section["title"], "Trim Paths");
-    let rows: Vec<(String, f64, String)> = section["rows"]
-        .as_array()
-        .unwrap()
+    let animators = section["vectorAnimators"].as_array().unwrap();
+    assert_eq!(animators.len(), 1, "{animators:?}");
+    assert_eq!(animators[0]["name"], "Trim path");
+    let rows = &animators[0]["rows"].as_array().unwrap()[..3];
+    let shown: Vec<(String, f64, String)> = rows
         .iter()
         .map(|r| {
             let axis = &r["control"]["axes"][0];
@@ -56,20 +61,13 @@ fn a_pen_path_lists_its_trim_paths_in_properties() {
         })
         .collect();
     assert_eq!(
-        rows,
+        shown,
         [
             ("Start".into(), 10., "%".into()),
             ("End".into(), 90., "%".into()),
             ("Offset".into(), 0., "°".into()),
         ]
     );
-    assert!(
-        section["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["animation"] == "static"),
-        "keyable"
-    );
+    assert!(rows.iter().all(|r| r["animation"] == "static"), "keyable");
     actor.shutdown();
 }

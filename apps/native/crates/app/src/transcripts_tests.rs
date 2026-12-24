@@ -393,6 +393,38 @@ fn a_persons_job_of_another_clip_goes_first_and_the_queue_resumes() {
     assert_eq!(runs, [long.clone(), short, long]);
 }
 
+/// The export's check of its own file waits on the worker, and the export
+/// counts as busy until the check is done: a clip held on the worker would
+/// never let either finish (#360).
+#[test]
+fn a_clip_held_by_an_export_frees_the_worker_for_the_exports_check() {
+    let fake = Arc::new(Fake::default());
+    let (profile, service) = service(&fake);
+    let long = media(profile.path(), "voiceover.wav", b"half an hour");
+    let (go, wait) = mpsc::channel();
+    *fake.hold.lock().unwrap() = Some(wait);
+    service.observe("p", vec![]);
+    service.observe("p", vec![clip("v", "audio", &long)]);
+    let until = Instant::now() + Duration::from_secs(5);
+    while fake.blocks.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fake.busy.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(matches!(service.status("p", "v"), Some(Status::Transcribing(_))), "held");
+    // Off the worker while the export still runs, and queued again (once,
+    // however often it is asked).
+    service.yield_background();
+    service.yield_background();
+    settle(&service, "v", Status::Waiting);
+    assert_eq!(fake.runs.lock().unwrap().len(), 1);
+    drop(go);
+    fake.busy.store(false, Ordering::Release);
+    settle(&service, "v", Status::Ready);
+    assert_eq!(fake.runs.lock().unwrap().len(), 2);
+}
+
 #[test]
 fn a_span_is_served_from_the_whole_clips_transcript() {
     let fake = Arc::new(Fake::default());

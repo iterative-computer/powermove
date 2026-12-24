@@ -47,6 +47,7 @@ const STOCK: &[(&str, &str)] = &[
         "titles-lower-thirds",
         include_str!("../skills/titles-lower-thirds/SKILL.md"),
     ),
+    ("motion", include_str!("../skills/motion/SKILL.md")),
     (
         "split-edits",
         include_str!("../skills/split-edits/SKILL.md"),
@@ -54,6 +55,10 @@ const STOCK: &[(&str, &str)] = &[
     (
         "customize-editor",
         include_str!("../skills/customize-editor/SKILL.md"),
+    ),
+    (
+        "build-extensions",
+        include_str!("../skills/build-extensions/SKILL.md"),
     ),
     (
         "mash-editors",
@@ -329,20 +334,13 @@ mod tests {
         fs::write(mine.join("SKILL.md"), guide).unwrap();
         let question = "What is on the timeline?";
         let pinned = pin_in(Some(&profile), &format!("/dialogue-pass {question}")).unwrap();
-        let memory = "\n\nPROJECT MEMORY (kept)\n- Quiet introduction";
         let prefix = "THREAD CONTEXT\nEarlier";
         let prompt = format!("{prefix}\n\nUSER REQUEST\n{pinned}");
-        let sent = crate::context::with_memory(&prompt, memory);
-        let brief = crate::continuation_guard::user_brief(&sent);
+        let brief = crate::continuation_guard::user_brief(&prompt);
         assert_eq!(brief, question);
         assert!(crate::continuation_guard::is_pure_question_prompt(brief));
-        assert_eq!(sent, format!("{prefix}{memory}\n\nUSER REQUEST\n{pinned}"));
-        assert!(sent.contains(guide));
+        assert!(prompt.contains(guide));
         assert_eq!(crate::continuation_guard::user_brief(&pinned), question);
-        assert_eq!(
-            crate::context::with_memory(&pinned, memory),
-            format!("{memory}\n\nUSER REQUEST\n{pinned}")
-        );
         fs::remove_dir_all(profile).unwrap();
     }
 
@@ -378,6 +376,10 @@ mod tests {
                 // Behaviour per editor (keys, timeline, pages, workflows)
                 // and its checks, not only a look.
                 "mash-editors" => 10 * 1024,
+                // Every route to an interface change, once in every prompt.
+                "customize-editor" => 5 * 1024,
+                // Timing, look and the calls; and every kind of extension.
+                "motion" | "build-extensions" => 4608,
                 _ => 2560,
             };
             assert!(

@@ -187,7 +187,7 @@ fn all_schemas_equal_executed_tag_source() {
         "{}",
         String::from_utf8_lossy(&current.stderr)
     );
-    assert_eq!(catalog::tools().len(), 68);
+    assert_eq!(catalog::tools().len(), 67);
     assert_eq!(
         catalog::legacy_catalog()["tools"].as_array().unwrap().len(),
         67
@@ -309,6 +309,11 @@ fn source_bodies_match_state_and_timeline_pages() {
             // a read names the open composition.
             assert_eq!(actual["composition"]["id"], project["compId"]);
             assert_eq!(actual["composition"]["name"], project["compName"]);
+            // The legacy reference still returns the retired agent notes index.
+            assert!(actual.get("memory").is_none());
+            expected.as_object_mut().unwrap().remove("memory");
+            // Composition markers left the editor.
+            assert_eq!(expected.as_object_mut().unwrap().remove("markers"), Some(json!([])));
             expected["composition"]["id"] = project["compId"].clone();
             expected["composition"]["name"] = project["compName"].clone();
             let operations = expected["availableOperations"].as_array_mut().unwrap();
@@ -319,6 +324,17 @@ fn source_bodies_match_state_and_timeline_pages() {
             operations.insert(index + 1, json!("edit_vector"));
             operations.insert(index + 2, json!("edit_mask"));
             operations.insert(index + 3, json!("edit_timing"));
+            // Smart controls and stretching came with Agent Groups; composition
+            // markers left the editor.
+            let index = operations
+                .iter()
+                .position(|operation| operation == "group_layers")
+                .unwrap();
+            operations.insert(index + 1, json!("set_smart_controls"));
+            operations.insert(index + 2, json!("stretch_smart_group"));
+            operations.retain(|operation| {
+                operation != "add_marker" && operation != "remove_marker"
+            });
             let index = operations
                 .iter()
                 .position(|operation| operation == "set_composition")
@@ -328,6 +344,7 @@ fn source_bodies_match_state_and_timeline_pages() {
                 "duplicate_composition",
                 "rename_composition",
                 "delete_composition",
+                "open_composition",
             ]
             .iter()
             .enumerate()
@@ -1363,7 +1380,7 @@ fn internal_editor_authority_cannot_be_forged_widened_or_used_after_revocation()
             .is_err()
     );
     for result in [
-        s.call("project_memory", json!({"action":"read"})),
+        s.call("get_project_state", json!({})),
         s.call("finish_session", json!({"commit":true})),
     ] {
         assert_eq!(result["isError"], true);
@@ -1430,21 +1447,21 @@ fn served_catalog_output_is_pinned_for_every_client_kind() {
         "app_permits": app_permits,
         "inspection_permits": insp_permits,
     });
+    let hash = |value: Vec<u8>| pm_model::hash::sha256_hex(&value);
+    // Together, so one run shows every value a catalog change moves.
     assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(catalog::catalog()).unwrap()),
-        "ce95b600d3fe53055f797e49014106befb84734f95a527e71ce970f1941749f2"
-    );
-    assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(&catalog::served_tools()).unwrap()),
-        "b69119dc921afdf7329cc118b1529fae3db912b5975569b1b15de4d076b93713"
-    );
-    assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(&agent_list).unwrap()),
-        "090d023d44b034c8aef5f81e8353d0d609dc6251014cacf50529a4a4c73973ea"
-    );
-    assert_eq!(
-        pm_model::hash::sha256_hex(&serde_json::to_vec(&bundle).unwrap()),
-        "9b52c3aa6949f9cce886774649b0ccce6f75937dd11e304c86e8cbee0c967a5f"
+        [
+            hash(serde_json::to_vec(catalog::catalog()).unwrap()),
+            hash(serde_json::to_vec(&catalog::served_tools()).unwrap()),
+            hash(serde_json::to_vec(&agent_list).unwrap()),
+            hash(serde_json::to_vec(&bundle).unwrap()),
+        ],
+        [
+            "a60af10e61ca249226b24b67c8bb1c32257d2b34bb5d7ae183800a03ad843d34",
+            "9892869094ec2cac866b6b28a11d41e28a29d2c2426705ad8ea02e23f00a14c6",
+            "9e4ea5abf191bb83b7200ecbefe2d9d8306bdf52ad1ead2a3a56d84217873381",
+            "4069ab56bf853f227f3d20bd87ef5ab69709158fa74d8bdb438abb97f5294e95",
+        ]
     );
 }
 

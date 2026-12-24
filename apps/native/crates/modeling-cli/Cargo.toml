@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "pm-modeling-cli"
+description = "Ultra-compact zero-dependency standalone Powermove 3D agent modeling CLI"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "pm-forge"
+path = "src/main.rs"
+# The binary owns its panic handler and allocator. Test it as a subprocess.
+test = false
+
+[dependencies]
+pm-modeling-core = { path = "../modeling-core", default-features = false }
+
+[profile.release]
+# As fast as 3 here, and smaller.
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -150,11 +150,25 @@ swap remain unverified after the session locked. Exact runnable checks and the
 
 ## Shell 2 (2026-11-01, lane `feat/na-shell2`)
 
-**Docking.** Drag any panel tab: the shell shows an accent-tinted drop preview and a
-ghost label. Targets (`Layout::drop_target`): a header joins that tab group at the
-pointer's slot (same group = reorder); a body's upper/lower half inserts a group
-before/after; a 16-point zone at the left/right/bottom edge docks there, creating the
-dock if it does not exist and reopening it if collapsed. Escape restores the layout
+**Docking.** Drag any panel tab: the panel lifts off and stays under the pointer
+(`panel_stage`, a Core Animation layer over the editor with pictures of its own
+panels). Nothing else moves but the one panel under the hand, which opens the place a
+release would give; the rest of the workspace glides on release. Under the stage the
+live workspace is already laid out as that release would leave it, so the panel lands
+in what is there. Targets (`Layout::drag_zone`):
+
+- the tabs of a header, and room for one more: joins at the pointer's slot (the same
+  strip: reorder);
+- the rest of a header and the top 30 % of a body: above; the bottom 30 %: below; the
+  middle: joins, last (over its own stack: back to its place; in the viewer, which takes
+  no tabs: nothing). A target holds until the pointer is 12 points past its edge;
+- a window edge no dock stands at (`edge_strip`): a dock of its own there.
+
+A hand on its way (`PASSING`, 400 points a second) opens nothing in the panels it crosses,
+and the one it leaves closes at once; the place opens as the hand slows.
+Joining looks the same from the tabs and from the middle: the strip shows the tab where
+it will be. A split takes half of its target and leaves every other height alone
+(`Layout::drop_in`). Escape restores the layout
 from before the drag. Moves are validated on a copy (`move_panel_to`). Tabs have a
 hover close button (not the viewer), a right-click menu (Close, Dock Left/Right/Bottom,
 Save Layout…, Reset Workspace) and a header **+** menu that adds a closed panel to that

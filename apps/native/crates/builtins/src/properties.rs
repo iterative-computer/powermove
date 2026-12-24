@@ -9,7 +9,9 @@ use pm_panel_inspector::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+mod colour;
 mod vector;
+mod smart_groups;
 #[cfg(test)]
 mod text_weight_tests;
 
@@ -55,6 +57,9 @@ pub struct Properties {
     slots: BTreeMap<String, Vec<Value>>,
     model_parts: BTreeMap<String, Vec<pm_scene3d::geometry::ModelPart>>,
     part_names: BTreeMap<String, String>,
+    pub(crate) part_profile: Option<std::path::PathBuf>,
+    part_layouts: BTreeMap<String, crate::part_organizer::Presentation>,
+    part_asset: Option<String>,
     /// The model part a viewer double-click requested, tracked by request
     /// number so each request expands its section once.
     part_request: u64,
@@ -82,6 +87,23 @@ const PART_TRANSFORMS: &[(&str, &str, &[&str], &str, f64)] = &[
     ("rotation", "Rotation", &["rx", "ry", "rz"], "°", 1.),
     ("scale", "Scale", &["scale"], "%", 1.),
 ];
+// Part offsets are normalized to the imported model. A landscape layer can
+// magnify a single scrub step enough to send a small prop out of the viewer.
+fn part_position_step(step: f64, scale_percent: f64) -> (f64, u32) {
+    let magnification = (scale_percent.abs() / 100.).clamp(1., 10000.);
+    (step / magnification, 2 + magnification.log10().ceil() as u32)
+}
+
+#[test]
+fn part_scrub_compensates_for_large_and_mirrored_models() {
+    assert_eq!(part_position_step(0.01, 100.), (0.01, 2));
+    assert_eq!(part_position_step(0.01, 0.), (0.01, 2));
+    for scale in [3400., -3400.] {
+        let (step, precision) = part_position_step(0.01, scale);
+        assert!((step * 34. - 0.01).abs() < 1e-12);
+        assert_eq!(precision, 4);
+    }
+}
 const PART_MATERIAL_FIELDS: &[(&str, &str, Option<(f64, f64, f64)>, &str)] = &[
     ("color", "Color", None, ""),
     ("metallic", "Metalness", Some((0., 1., 0.01)), ""),
@@ -243,14 +265,22 @@ impl Properties {
         let handle = if let Some(handle) = self.handles.get(id) {
             handle.clone()
         } else {
-            let handle = self
-                .adapter
-                .register(model, vec![binding])
-                .map_err(|e| e.to_string())?;
+            let handle = if id.starts_with("smart:") {
+                self.adapter.register_control(model, binding)
+            } else {
+                self.adapter.register(model, vec![binding])
+            }.map_err(|e| e.to_string())?;
             self.handles.insert(id.into(), handle.clone());
             handle
         };
         Ok(json!({"handle":handle,"channels":[id]}))
+    }
+    pub(crate) fn replace_originals(&mut self, originals: &BTreeMap<String, std::path::PathBuf>) {
+        let keep = |id: &String| originals.contains_key(id) && originals.get(id) == self.originals.get(id);
+        self.model_parts.retain(|id, _| keep(id));
+        self.part_layouts.retain(|id, _| keep(id));
+        self.slots.retain(|id, _| keep(id));
+        self.originals.clone_from(originals);
     }
     /// The viewer's `focusPart` fact: a new request opens that slot's section.
     pub fn focus_part(&mut self, fact: &Value) {
@@ -289,6 +319,7 @@ impl Properties {
             self.key = format!("properties:{}:{}", model.document_id(), self.sequence);
         }
         self.part_names.clear();
+        self.part_asset = None;
         self.vector_defaults.clear();
         let target = if let Some(id) = model.primary() {
             let layer = model.layer_node(id).map_err(|e| e.to_string())?;
@@ -440,8 +471,18 @@ impl Properties {
                     // The swatch and its hex beside it, both editable (v1).
                     (FieldType::Color, Value::String(_)) => {
                         let hex = self.lease(model, &format!("{id}#hex"), field.binding.clone())?;
-                        json!({"kind":"colour","binding":lease,"value":value,"mixed":state.mixed,
-                            "hexBinding":hex,"hex":value})
+                        let mut control = json!({"kind":"colour","binding":lease,"value":value,
+                            "mixed":state.mixed,"hexBinding":hex,"hex":value});
+                        // What the picture is drawn with can be seen through;
+                        // a label cannot.
+                        if matches!(id, "content.color" | "content.strokeColor") {
+                            let (rgb, alpha) = colour::split(value.as_str().unwrap_or_default());
+                            control["hex"] = json!(rgb);
+                            control["opacityBinding"] =
+                                self.lease(model, &format!("{id}#opacity"), field.binding.clone())?;
+                            control["opacity"] = json!(alpha);
+                        }
+                        control
                     }
                     (FieldType::Font, Value::String(_)) => {
                         json!({"kind":"font","binding":lease,"value":value,"options":[],"mixed":state.mixed})
@@ -458,9 +499,9 @@ impl Properties {
                     (FieldType::Choice, _) => {
                         let options = match id {
                             "content.shape" => {
-                                json!(["rect", "ellipse", "polygon", "star", "line"])
+                                titled(&["rect", "ellipse", "polygon", "star", "line"])
                             }
-                            "content.fit" => json!(["cover", "contain", "stretch"]),
+                            "content.fit" => titled(&["cover", "contain", "stretch"]),
                             "content.weight" => {
                                 let mut options = vec![
                                     json!({"v":100,"label":"Thin"}),
@@ -528,8 +569,8 @@ impl Properties {
                                 ]
                                 .map(|(v, label)| json!({"v": v, "label": label}))
                             ),
-                            // The registry/spec owns choice labels and order.
-                            // DESIGN-TODO(opus): supply blend menu descriptors.
+                            // The kernel's modes, in its order.
+                            "layer.blend" => titled(&pm_kernel::commands::layers::BLEND_MODES),
                             _ => continue,
                         };
                         let mut choice = json!({"kind":"choice","binding":lease,"value":value,"options":options,"mixed":state.mixed});
@@ -566,6 +607,10 @@ impl Properties {
                     )?
                 {
                     row["expression"] = expression;
+                }
+                if id == "layer.blend" && matches!(kind, "camera" | "light" | "null") {
+                    // Nothing it draws to blend.
+                    continue;
                 }
                 if id.starts_with("layer.") {
                     layer_rows.push(row);
@@ -1445,7 +1490,11 @@ impl Properties {
             }
             let bg_binding = Binding::Composition("bg".into());
             if let Ok(state) = model.binding_state(&bg_binding, time) {
-                let value = super::data::wire(&state.value);
+                // No `bg` renders black (the engine's `normalize_fill`).
+                let value = match super::data::wire(&state.value) {
+                    Value::Null => json!("#000000"),
+                    value => value,
+                };
                 if value.is_string() {
                     let lease = self.lease(model, "bg", bg_binding.clone())?;
                     let hex = self.lease(model, "bg#hex", bg_binding)?;
@@ -1470,6 +1519,7 @@ impl Properties {
                 sections.push(section);
             }
         }
+        self.smart_groups(model, time, &mut target, &mut sections)?;
         self.labels = sections
             .iter()
             .flat_map(|section| {
@@ -1742,9 +1792,17 @@ impl Properties {
                     .and_then(|s| s.value.as_f64())
                     .or_else(|| channel["v"].as_f64())
                     .unwrap_or_else(|| defaults[field]["v"].as_f64().unwrap_or(0.));
+                let (step, precision) = if group == "position" {
+                    let scale = Binding::Property(PropertyId::new(layer, format!("scale.{field}")));
+                    let percent = model.binding_state(&scale, time).ok()
+                        .and_then(|state| state.value.as_f64()).unwrap_or(100.);
+                    part_position_step(step, percent)
+                } else {
+                    (step, 2)
+                };
                 let mut axis = json!({
                     "binding":self.control_lease(&id), "value":value, "unit":unit,
-                    "step":step, "precision":2,
+                    "step":step, "precision":precision,
                 });
                 if fields.len() > 1 {
                     axis["axis"] = json!(["X", "Y", "Z"][index]);
@@ -1786,6 +1844,8 @@ impl Properties {
                 let name = path.file_name()?.to_str()?;
                 let bytes = std::fs::read(path).ok()?;
                 let source = pm_scene3d::import::load(name, &bytes).ok()?;
+                self.part_layouts.insert(asset.to_owned(),
+                    crate::part_organizer::Presentation::new(self.part_profile.as_deref(), &bytes));
                 Some(pm_scene3d::geometry::model_parts(&source))
             });
             if let Some(parts) = parts {
@@ -1818,6 +1878,11 @@ impl Properties {
         let selected = active
             .as_deref()
             .and_then(|key| parts.iter().find(|part| part.key == key));
+        self.part_asset = Some(asset.into());
+        let layout = self.part_layouts.entry(asset.into()).or_default();
+        layout.refresh(&parts);
+        let editable = layout.editable();
+        let can_undo = layout.can_undo();
         let saved = &object["parts"];
         let defaults =
             pm_scene3d::schema::properties("part", None).map_err(|error| error.to_string())?;
@@ -1833,6 +1898,7 @@ impl Properties {
         let items: Vec<Value> = parts
             .iter()
             .map(|part| {
+                let presentation = layout.labels.get(&part.key);
                 let channel = &saved[&part.key]["p"]["visible"];
                 let visibility = if channel["kf"]
                     .as_array()
@@ -1854,6 +1920,8 @@ impl Properties {
                 };
                 json!({
                     "v":part.key, "label":part.name, "parent":part.parent, "depth":part.depth,
+                    "alias":presentation.map(|(_,label)|label), "group":presentation.map(|(group,_)|group),
+                    "raw":part.raw_name, "material":part.material_name, "swatch":part.swatch,
                     "children":children.get(part.key.as_str()).copied().unwrap_or(0),
                     "visible":visibility.or_else(|| channel["v"].as_bool()).unwrap_or(true),
                     "edited":pm_scene3d::part_material::edited(&saved[&part.key], &defaults),
@@ -1877,6 +1945,7 @@ impl Properties {
             "parts":{
                 "layer":layer, "active":selected.map(|p| &p.key), "activeName":selected.map(|p| &p.name),
                 "activeEdited":selected.is_some_and(|p| pm_scene3d::part_material::edited(&saved[&p.key], &defaults)),
+                "editableLabels":editable, "canUndoLabels":can_undo,
                 "items":items,
             },
             "rows":rows,
@@ -2414,6 +2483,8 @@ impl Properties {
                         _ => "Mesh",
                     }
                     .into()
+                } else if source["code"].is_string() {
+                    "Written as Code".into()
                 } else {
                     "Mesh".into()
                 };
@@ -2578,10 +2649,25 @@ impl Properties {
                 }
                 ("number", Value::Number(_)) => {
                     let fine = field.max.is_some_and(|max| max <= 2.);
-                    let step = if matches!(field.id.as_str(), "camera.fStop" | "camera.focusDistance") {
+                    let step = if field.id == "camera.focusDistance" {
+                        // Keep nearby subjects adjustable with the same gesture as a wide shot.
+                        match value.as_f64().unwrap_or_default() {
+                            d if d > 0. && d < 1. => 0.001,
+                            d if d > 0. && d < 10. => 0.01,
+                            _ => 0.1,
+                        }
+                    } else if field.id == "camera.fStop" {
                         0.1
                     } else if field.id == "camera.irisAspect" {
                         0.05
+                    } else if field.group == "Controls" {
+                        // A slider made in code has no range: step by its size.
+                        match value.as_f64().unwrap_or_default().abs() {
+                            v if v < 0.1 => 0.001,
+                            v if v < 5. => 0.01,
+                            v if v < 50. => 0.1,
+                            _ => 1.,
+                        }
                     } else if fine {
                         0.01
                     } else {
@@ -2595,7 +2681,7 @@ impl Properties {
                     } else {
                         0
                     };
-                    let floor = if field.min.is_some_and(|m| m > 0. && m < 0.01) {
+                    let floor = if step < 0.01 || field.min.is_some_and(|m| m > 0. && m < 0.01) {
                         3
                     } else {
                         2
@@ -2853,10 +2939,10 @@ impl Properties {
                 let value = super::data::wire(&state.value);
                 let control = match (key, &value) {
                     ("shape", Value::String(_)) => {
-                        json!({"kind":"choice","binding":lease,"value":value,"options":["rect","ellipse"],"mixed":state.mixed})
+                        json!({"kind":"choice","binding":lease,"value":value,"options":titled(&["rect","ellipse"]),"mixed":state.mixed})
                     }
                     ("mode", Value::String(_)) => {
-                        json!({"kind":"choice","binding":lease,"value":value,"options":["add","subtract"],"mixed":state.mixed})
+                        json!({"kind":"choice","binding":lease,"value":value,"options":titled(&["add","subtract"]),"mixed":state.mixed})
                     }
                     (_, Value::Bool(_)) => {
                         json!({"kind":"toggle","binding":lease,"value":value,"mixed":state.mixed})
@@ -3732,6 +3818,44 @@ impl Properties {
                 },
             ));
         }
+        // A colour's hex and opacity are two halves of one value: writing one
+        // keeps the other, on every selected layer.
+        if let Some((address, _)) = self.handles.iter().find(|(_, h)| *h == handle) {
+            if address.ends_with("#opacity") {
+                let percent = value.as_f64().ok_or("Expected a number")?;
+                return self
+                    .adapter
+                    .set_each(
+                        model,
+                        caller,
+                        handle,
+                        |old| match old.as_str().and_then(|old| colour::with_opacity(old, percent)) {
+                            Some(next) => next.as_str().into(),
+                            None => old.clone(),
+                        },
+                        time,
+                    )
+                    .map_err(|e| e.to_string());
+            }
+            if address.ends_with("#hex")
+                && let Some(typed) = value.as_str().and_then(colour::typed)
+            {
+                return self
+                    .adapter
+                    .set_each(
+                        model,
+                        caller,
+                        handle,
+                        |old| {
+                            colour::keeping_opacity(&typed, old.as_str().unwrap_or_default())
+                                .as_str()
+                                .into()
+                        },
+                        time,
+                    )
+                    .map_err(|e| e.to_string());
+            }
+        }
         // A variation axis may not be stored yet: set_axis creates it first.
         if let Some((id, _)) = self
             .handles
@@ -3984,6 +4108,9 @@ impl Properties {
         intent: &Value,
         time: f64,
     ) -> Result<Option<Request>, String> {
+        if intent["type"] == "row-action" && intent["action"] == "toggle-smart-control" {
+            return self.toggle_control(model, caller, intent).map(Some);
+        }
         if intent["type"] == "stagger-curve" {
             return self.stagger_curve(model, caller, intent, time);
         }
@@ -4338,6 +4465,41 @@ impl Properties {
                 },
             )));
         }
+        if intent["type"] == "flip" {
+            // The picture mirrored about its anchor: only that axis's scale
+            // changes, whether or not the two are locked together.
+            let (path, label) = match intent["axis"].as_str() {
+                Some("horizontal") => ("scale.x", "Flip Horizontal"),
+                Some("vertical") => ("scale.y", "Flip Vertical"),
+                _ => return Err("Unknown flip".into()),
+            };
+            let mut commands: Vec<pm_kernel::Command> = vec![];
+            for layer in model.selected_layers().to_vec() {
+                if !model.editable(&layer) {
+                    continue;
+                }
+                let binding = Binding::Property(PropertyId::new(&layer, path));
+                let Ok(state) = model.binding_state(&binding, time) else {
+                    continue;
+                };
+                let Some(scale) = state.value.as_f64() else {
+                    continue;
+                };
+                let set = pm_kernel::commands::properties::SetProperty::new(&layer, path, pm_model::Value::Number(-scale), time);
+                commands.push(pm_kernel::PropertyCommand::Set(set).into());
+            }
+            if commands.is_empty() {
+                return Err("Locked layers can’t be edited.".into());
+            }
+            return Ok(Some(Request::new(
+                caller,
+                pm_kernel::Call::Transact {
+                    label: Some(label.into()),
+                    expected_revision: Some(model.revision()),
+                    body: pm_kernel::WriteBody::Commands(commands),
+                },
+            )));
+        }
         if intent["type"] == "distribute" {
             use pm_kernel::commands::transform::{Spread, TransformCommand};
             let spread = match intent["axis"].as_str() {
@@ -4381,6 +4543,20 @@ impl Properties {
                 intent["section"].as_str().ok_or("section")?.into(),
                 intent["collapsed"].as_bool().ok_or("collapsed")?,
             );
+            return Ok(None);
+        }
+        if intent["type"] == "set-value"
+            && let Some((key, field)) = row.strip_prefix("3d.organize.").and_then(|p| p.split_once('.'))
+        {
+            let layer = self.parts_layer(model)?;
+            if !pm_panel_studio3d::properties::active_part(&model.published().selection)
+                .is_some_and(|(id, selected)| id == layer && selected == key)
+            {
+                return Err("Choose the selected part".into());
+            }
+            let layout = self.part_asset.as_ref().and_then(|id| self.part_layouts.get_mut(id))
+                .ok_or("Choose a model")?;
+            layout.edit(key, field, &intent["value"])?;
             return Ok(None);
         }
         if intent["type"] == "set-value" && row == "3d.part.select" {
@@ -4436,8 +4612,6 @@ impl Properties {
                 if !model.editable(&layer) || !active {
                     return Err("Choose an editable model part".into());
                 }
-                let record = super::data::wire(&model.layer(&layer).map_err(|e| e.to_string())?);
-                let saved = &record["d"]["data"]["object"]["parts"][key]["p"];
                 let states: Vec<_> = fields
                     .iter()
                     .map(|field| {
@@ -4490,12 +4664,6 @@ impl Properties {
                             value: None,
                         }
                     } else {
-                        // The first edit installs all channels. Its first key is at or after layer start.
-                        let time = if saved.get(field).is_none() {
-                            time.max(record["from"].as_f64().unwrap_or(0.))
-                        } else {
-                            time
-                        };
                         pm_kernel::KeyframeCommand::Add {
                             layer_id,
                             channel,
@@ -4612,6 +4780,19 @@ impl Properties {
                     .map(|(surf, prop)| format!("ms.{surf}.{prop}"))
             });
         let handle = self.handles.get(path).ok_or("Unknown property row")?;
+        if intent["type"] == "row-action" && intent["action"] == "pick-focus" {
+            let targets = self.adapter.targets(model, handle).map_err(|e| e.to_string())?;
+            let [target] = targets.as_slice() else {
+                return Err("Select one unlocked camera to pick focus.".into());
+            };
+            if row != "camera.focusDistance" || target.path != row
+                || model.selected_layers().len() != 1 || model.primary() != Some(target.layer.as_str())
+            {
+                return Err("Select one camera to pick focus.".into());
+            }
+            self.commands.push(("properties.pickFocus".into(), vec![json!(target.layer)]));
+            return Ok(None);
+        }
         if intent["type"] == "set-value" {
             let value =
                 pm_model::json::parse(&intent["value"].to_string()).map_err(|e| e.to_string())?;
@@ -4715,7 +4896,20 @@ impl Properties {
         // back to the layer's first animated property, often Opacity).
         let keyed = matches!(action, V4Action::Diamond | V4Action::AddKey);
         let result = self.adapter.action(model, caller, handle, action, time);
-        if keyed
+        if keyed && result.is_ok() && row.starts_with("smart:") {
+            // Focus the actual child channel without selecting or expanding it.
+            if let Some(target) = self
+                .adapter
+                .targets(model, handle)
+                .map_err(|e| e.to_string())?
+                .first()
+            {
+                self.commands.push((
+                    "timeline.focusGraph".into(),
+                    vec![json!(target.layer), json!(target.path)],
+                ));
+            }
+        } else if keyed
             && result.is_ok()
             && let Some(layer) = model.primary()
         {
@@ -4813,6 +5007,22 @@ fn font_facts(family: &str) -> pm_panel_inspector::content::FontFacts {
         faces: vec![],
     }
 }
+/// The model's names for a choice, as its menu says them.
+fn titled(names: &[&str]) -> Value {
+    json!(
+        names
+            .iter()
+            .map(|name| {
+                let label = match *name {
+                    "rect" => "Rectangle".into(),
+                    "softlight" => "Soft Light".into(),
+                    _ => name[..1].to_uppercase() + &name[1..],
+                };
+                json!({"v": name, "label": label})
+            })
+            .collect::<Vec<_>>()
+    )
+}
 /// The registered axes by name (OpenType); custom axes keep their tag.
 fn axis_label(tag: &str) -> String {
     match tag {
@@ -4839,7 +5049,9 @@ fn studio_label(
         (_, Some("terrain")) => "Terrain",
         (_, Some("scatter")) => "Scatter",
         (Role::Object, _) => {
-            if data["object"]["source"].get("nature").is_some() {
+            if data["object"]["source"].get("code").is_some() {
+                "3D Code"
+            } else if data["object"]["source"].get("nature").is_some() {
                 "Nature"
             } else if data["object"]["source"].get("assetId").is_some() {
                 "3D Model"

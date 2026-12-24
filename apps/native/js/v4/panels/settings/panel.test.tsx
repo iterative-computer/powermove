@@ -88,6 +88,29 @@ test("Providers: a sign-in waiting on the browser takes its code, reopens its pa
   ).toEqual(['Button "Enter Code…"', 'Button "Open Sign-In Page"', 'Button "Cancel"']);
 });
 
+test("Project: old notes can be shown or deleted, and say where they may remain", async () => {
+  const project = { id: "P", name: "Launch Film" };
+  const notes: Row = {
+    id: "project.notes",
+    section: "project",
+    group: "Project Notes",
+    label: "Old Notes",
+    detail: "Save backups and earlier undo history may still contain them after you delete them.",
+    control: "action",
+    action: "notes.delete",
+    actionLabel: "Delete Notes…",
+    secondaryAction: "notes.show",
+    secondaryActionLabel: "Show…",
+  };
+  const lines = async (rows: Row[]) =>
+    (await show("project", { project, rows })).lines.filter((line) => /Notes|Show…|backups/.test(line));
+  expect(await lines([])).toEqual([]);
+  const shown = await lines([notes]);
+  expect(shown).toContain('Button "Show…"');
+  expect(shown).toContain('Button "Delete Notes…"');
+  expect(shown.join("\n")).toContain("backups");
+});
+
 test("General: each choice with its value, in groups", async () => {
   const general = await show("general");
   // The sections and the search field are AppKit's, beside the page.
@@ -1027,4 +1050,42 @@ test("opening Shortcuts with 260 commands sends one commit, not five", async () 
   ).toHaveLength(260);
   root.dispose();
   model.dispose();
+});
+
+test("General lets the user choose GPT Sol on Aero for imported parts", async () => {
+  const f = fixture({
+    rows: [
+      {
+        id: "modelPartOrganizer",
+        section: "general",
+        group: "3D Models",
+        label: "Organize Parts on Import",
+        binding: "builtin:settings:1:modelPartOrganizer",
+        control: "choice",
+        value: "auto",
+        options: [
+          { v: "auto", label: "Automatic" },
+          { v: "claude", label: "Sonnet · Claude" },
+          { v: "chatgpt", label: "GPT Terra · ChatGPT" },
+          { v: "aero-sol", label: "GPT Sol · Aero" },
+          { v: "aero-sonnet", label: "Sonnet · Aero" },
+          { v: "local", label: "Local only" },
+        ],
+      },
+    ],
+  });
+  f.model.show();
+  const { root, commits } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const picker = root.inspect().nodes.find(
+    (n) => n.props.binding === "builtin:settings:1:modelPartOrganizer",
+  )!;
+  expect(picker.props.label).toBe("Organize Parts on Import");
+  await event(root, picker.id, "change", { value: "aero-sol" });
+  expect(f.actions).toEqual([
+    { type: "write", id: "modelPartOrganizer", value: "aero-sol" },
+  ]);
+  read(commits);
+  root.dispose();
+  f.model.dispose();
 });

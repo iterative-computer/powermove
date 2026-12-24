@@ -1739,20 +1739,6 @@ fn flexible_space(mtm: objc2::MainThreadMarker) -> Retained<NSView> {
     space
 }
 
-fn extension_badge_colors(category: &str) -> (u32, u32) {
-    match category {
-        "Effects" => (0x1f92d3, 0xbde3f8),
-        "Panels" => (0x5b6268, 0xd4d8dc),
-        "Tools" => (0x9a7b12, 0xeee0a8),
-        "Built-in Forks" => (0x1c8a60, 0xb6e0c8),
-        "Transitions" => (0x5c8a2a, 0xd0e4a8),
-        "Themes" => (0xb0339d, 0xefc3e6),
-        "Commands" => (0x2f4558, 0xc2d0dc),
-        "Layers" => (0xc23a18, 0xf8c8b8),
-        _ => (0x5b6268, 0xd4d8dc),
-    }
-}
-
 /// A Store extension's tile: the Store's own generated picture for it
 /// (`store_window::art` of its id), a diagonal ramp of two hues.
 fn store_art_tile(mtm: objc2::MainThreadMarker, seed: &str, radius: f64) -> Retained<NSView> {
@@ -1785,7 +1771,7 @@ fn extension_badge_container(
     body: &NSView,
     inset: f64,
 ) -> Retained<NSView> {
-    let (bg, fg) = extension_badge_colors(category);
+    let (bg, fg) = pm_design::settings::extension_badge(category);
     let side = if hero { 32. } else { agent_app_icons::size() };
     // A mark's corner is the lit tiles' (6 of 22 points), as the tiles of
     // the kinds above it and the Agents page's marks.
@@ -2848,7 +2834,7 @@ impl DisclosureRow {
                 // The rows' details chevron's own (`detailChevron`).
                 img.imageWithSymbolConfiguration(
                     &NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
-                        11.,
+                        text_size().xs as f64,
                         unsafe { NSFontWeightSemibold },
                         NSImageSymbolScale::Small,
                     ),
@@ -3629,7 +3615,7 @@ impl Render<'_, '_> {
             ) {
                 let cfg = unsafe {
                     NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
-                        11.,
+                        text_size().xs as f64,
                         NSFontWeightSemibold,
                         NSImageSymbolScale::Small,
                     )
@@ -3894,7 +3880,7 @@ fn settings_image(
     let configured = image.and_then(|img| {
         let cfg = unsafe {
             NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
-                18.,
+                st().poster_symbol as f64,
                 NSFontWeightRegular,
                 NSImageSymbolScale::Medium,
             )

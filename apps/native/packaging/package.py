@@ -156,6 +156,11 @@ def rpaths(binary):
     return sorted(set(re.findall(r"^\s*path (.+?) \(offset \d+\)$", text, re.M)))
 
 
+def links_oidn(binary):
+    text = subprocess.run(["otool", "-L", str(binary)], check=True, capture_output=True, text=True).stdout
+    return "libOpenImageDenoise" in text
+
+
 def new_destination(path):
     path = Path(path).absolute()
     if path.exists() or path.is_symlink():
@@ -201,7 +206,7 @@ RESOURCES = {
 def bundle(executable, destination, channel, version, build,
            sparkle_framework=None, sparkle_feed=None, sparkle_key=None, compile_assets=True,
            glsl_compiler=None, claude_runtime=None, codex_vendor=None, transcribe_runtime=None,
-           bundle_id=None):
+           bundle_id=None, oidn_dir=None):
     metadata = info(channel, version, build, sparkle_feed, sparkle_key, bundle_id)
     if bool(sparkle_framework) != bool(sparkle_feed):
         raise ValueError("Sparkle needs its framework, feed and key together")
@@ -295,6 +300,26 @@ def bundle(executable, destination, channel, version, build,
     with (contents / "Info.plist").open("wb") as file:
         plistlib.dump(metadata, file, sort_keys=True)
     (contents / "PkgInfo").write_bytes(b"APPL????")
+    # Bundle Metal + CPU OpenImageDenoise + TBB + license notices whenever the
+    # executable links OIDN (or --oidn-dir is explicitly supplied). Defer signing
+    # to sign() so inside-out Developer ID + hardened runtime seals every dylib.
+    if compile_assets:
+        exe_path = contents / "MacOS" / EXECUTABLE
+        if oidn_dir is not None or links_oidn(exe_path):
+            oidn_dir = oidn_dir or os.environ.get("OIDN_DIR")
+            if not oidn_dir:
+                raise ValueError("executable links libOpenImageDenoise; pass --oidn-dir or set OIDN_DIR")
+            run([
+                sys.executable,
+                str(NATIVE / "scripts" / "bundle-oidn.py"),
+                str(destination),
+                "--oidn-dir",
+                str(oidn_dir),
+                "--no-sign",
+            ])
+            for rpath in rpaths(exe_path):
+                if not rpath.startswith(("@executable_path", "@loader_path")):
+                    run(["install_name_tool", "-delete_rpath", rpath, exe_path])
     if channel != "preview":
         for name in ("icon.icns", "document.icns"):
             shutil.copy2(NATIVE / "bundle" / name, resources / name)
@@ -427,6 +452,25 @@ def verify_helpers(app):
     result = subprocess.run([str(store_helper)], input=frame, capture_output=True, timeout=15)
     if len(result.stdout) < 4:
         raise ValueError(f"pm-store-helper failed to start (rc={result.returncode})")
+    exe = app / "Contents/MacOS" / EXECUTABLE
+    if links_oidn(exe):
+        frameworks = app / "Contents/Frameworks"
+        if "@executable_path/../Frameworks" not in rpaths(exe):
+            raise ValueError("executable missing @executable_path/../Frameworks rpath for OIDN")
+        for rpath in rpaths(exe):
+            if rpath.startswith("/"):
+                raise ValueError(f"executable retains build-machine rpath: {rpath}")
+        for required in (
+            "libOpenImageDenoise",
+            "libOpenImageDenoise_core",
+            "libOpenImageDenoise_device_metal",
+            "libOpenImageDenoise_device_cpu",
+            "libtbb",
+        ):
+            if not any(p.name.startswith(required + ".") for p in frameworks.glob("*.dylib")):
+                raise ValueError(f"bundled OIDN library missing: {required}")
+        if not (app / "Contents/Resources/oidn-notices").is_dir():
+            raise ValueError("bundled OIDN notices missing from Contents/Resources/oidn-notices")
     length = struct.unpack("<I", result.stdout[:4])[0]
     if len(result.stdout) < 4 + length:
         raise ValueError("pm-store-helper returned a truncated ready frame")
@@ -708,6 +752,7 @@ def main():
     create.add_argument("--claude-runtime", type=Path, help="The pinned native claude binary")
     create.add_argument("--codex-vendor", type=Path, help="The pinned vendor/<triple> tree")
     create.add_argument("--transcribe-runtime", type=Path, help="transcribe.cpp contract.json + dylibs")
+    create.add_argument("--oidn-dir", type=Path, help="Pinned Metal+CPU OpenImageDenoise install")
     create.add_argument("--bundle-id", help="dev bundles only: com.powermove.native.dev.<name>")
     create.add_argument("--layout-only", action="store_true", help="Linux proof only; output cannot be distribution-signed")
     symbol_set = commands.add_parser("symbols")
@@ -749,7 +794,7 @@ def main():
         bundle(args.executable, args.destination, args.channel, args.version, args.build,
                args.sparkle_framework, args.sparkle_feed, args.sparkle_key,
                not args.layout_only, args.glsl_compiler, args.claude_runtime, args.codex_vendor,
-               args.transcribe_runtime, args.bundle_id)
+               args.transcribe_runtime, args.bundle_id, args.oidn_dir)
     elif args.command == "feeds":
         feeds(args.zip, args.destination, args.version, args.build, args.tag, args.repo,
               args.sign_update, args.ed_key_file, args.public_key, notes=args.notes,

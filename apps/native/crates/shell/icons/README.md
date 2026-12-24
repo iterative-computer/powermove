@@ -55,6 +55,15 @@ bars, knockouts by mask, no thinner strokes or outlines.
   small beside the search glass.
 - `plus-thin.svg`: the Agent composer's "+", the same plus in Pierre's 1.5 px line, drawn
   large and light beside the draft.
+- `angle.svg`, `skew.svg`, `opacity.svg`, `corner.svg`, `text-size.svg`, `leading.svg`,
+  `tracking.svg`: what a Properties value is, in its well's leading square instead of a
+  label. Drawn a size down inside the grid so they sit beside an axis letter as an equal;
+  the four corners are one glyph turned.
+- `flip.svg`, `stroke-width.svg`, `corners-all.svg`, `corners-each.svg`, `fade.svg`, `speed.svg`,
+  `feather.svg`: Properties' other values and small actions in the same grammar; flip vertical and
+  fade out are the same drawings turned and mirrored.
+- `scale-across.svg` (turned for height), `scale-deep.svg`: scale by axis, in the same line.
+- `eyedropper.svg`: the colour picker's eyedropper, in the 1.5 px line of `IconPencil`.
 - `stop.svg`: the composer's Stop inside its circle, a 10 px square with 1.5 px corners.
 - `powermove.svg`: the Powermove harness's mark in the Agent model menu, the brand mark
   (`assets/brand`) filled in one ink, on its own 141 × 116 box.

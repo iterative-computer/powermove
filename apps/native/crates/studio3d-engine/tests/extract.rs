@@ -312,3 +312,24 @@ fn distinct_vertex_attributes_never_alias_an_existing_geometry_binding() {
     );
     assert!(extractor.extract(&input).is_err());
 }
+
+#[test]
+fn an_authored_sample_count_raises_video_sampling() {
+    let passes = |max_samples, custom| {
+        pm_studio3d_engine::extract::FinalQuality {
+            sampling: Default::default(),
+            min_samples: 8,
+            max_samples,
+            noise_threshold: 0.12,
+            max_bounces: 8,
+            caustics: true,
+            denoise: true,
+            fast_denoise: false,
+            half_resolution_guides: true,
+            custom,
+        }
+        .video_passes()
+    };
+    assert_eq!(passes(128, false), 1);
+    assert_eq!([64, 128, 256, 1024, 4096].map(|n| passes(n, true)), [1, 1, 2, 8, 16]);
+}

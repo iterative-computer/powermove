@@ -51,6 +51,30 @@ impl<K: Copy + Eq + Hash> Hovers<K> {
     pub fn current(&self) -> Option<K> {
         self.current
     }
+    /// As [`Self::hover`], at once: a hover that a scroll moved (AppKit
+    /// moves no hover while a view scrolls; the view's next full draw shows
+    /// where it is, with no wash animating every frame meanwhile).
+    pub fn set(&mut self, key: K, hovered: bool) {
+        if hovered {
+            if let Some(previous) = self.current.replace(key).filter(|p| *p != key) {
+                self.washes.remove(&previous);
+            }
+            self.washes.insert(key, Animated::unit(1.));
+        } else {
+            if self.current == Some(key) {
+                self.current = None;
+            }
+            self.washes.remove(&key);
+        }
+    }
+    /// Every wash where it is heading, at once (a scroll began: no wash
+    /// animates while a view scrolls, and none is left fading over it).
+    pub fn finish(&mut self) {
+        self.washes.retain(|_, w| w.target[0] > 0.);
+        for w in self.washes.values_mut() {
+            *w = Animated::unit(w.target[0]);
+        }
+    }
     /// Wash amount, 0–1.
     pub fn amount(&self, key: K) -> f32 {
         self.washes.get(&key).map_or(0., |w| w.get().clamp(0., 1.))
@@ -62,6 +86,86 @@ impl<K: Copy + Eq + Hash> Hovers<K> {
             w.moving() || w.get() > 0.
         });
         moving
+    }
+}
+
+/// Hover washes a view paints as live fills
+/// ([`gpui::Window::paint_live_quad`]): each frame of one fills its quads
+/// again and draws no view, so a pointer crossing a panel costs the panel
+/// nothing.
+pub struct Washes<K>(Rc<RefCell<Washing<K>>>);
+struct Washing<K> {
+    hovers: Hovers<K>,
+    clock: Clock,
+    /// When the frames that step the washes last ran (a window that closed
+    /// or is covered runs no more of them).
+    stepped: Option<Instant>,
+}
+impl<K> Clone for Washes<K> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+impl<K> Default for Washes<K> {
+    fn default() -> Self {
+        Self(Rc::new(RefCell::new(Washing {
+            hovers: Hovers::default(),
+            clock: Clock::default(),
+            stepped: None,
+        })))
+    }
+}
+impl<K: Copy + Eq + Hash + 'static> Washes<K> {
+    /// [`Hovers::hover`], animated in `window`.
+    pub fn hover(&self, key: K, hovered: bool, t: &Tokens, window: &Window) {
+        let now = Instant::now();
+        let running = {
+            let mut w = self.0.borrow_mut();
+            w.hovers.hover(key, hovered, t);
+            let running = w
+                .stepped
+                .is_some_and(|at| now.saturating_duration_since(at).as_millis() < 250);
+            if !running {
+                w.clock.rest();
+                w.clock.tick(now);
+                w.stepped = Some(now);
+            }
+            running
+        };
+        if !running {
+            self.clone().step(window);
+        }
+    }
+    /// [`Hovers::set`], shown in the next frame.
+    pub fn set(&self, key: K, hovered: bool, window: &Window) {
+        self.0.borrow_mut().hovers.set(key, hovered);
+        window.refresh_live_fills();
+    }
+    /// [`Hovers::finish`]; the frame that scrolls shows it.
+    pub fn finish(&self) {
+        self.0.borrow_mut().hovers.finish();
+    }
+    pub fn current(&self) -> Option<K> {
+        self.0.borrow().hovers.current()
+    }
+    pub fn amount(&self, key: K) -> f32 {
+        self.0.borrow().hovers.amount(key)
+    }
+    fn step(self, window: &Window) {
+        window.on_next_frame(move |window, _| {
+            let moving = {
+                let mut w = self.0.borrow_mut();
+                let now = Instant::now();
+                let dt = w.clock.tick(now);
+                let moving = w.hovers.step(dt);
+                w.stepped = moving.then_some(now);
+                moving
+            };
+            window.refresh_live_fills();
+            if moving {
+                self.step(window);
+            }
+        });
     }
 }
 
@@ -221,5 +325,22 @@ mod tests {
         m.presence(7, false, &t);
         settle(&mut m, 0.4);
         assert!(m.presence(7, false, &t) < 0.01);
+    }
+    /// PM-732: while a view scrolls its washes do not animate: a scroll
+    /// finishes them where they head, and a hover it moves is set at once.
+    #[test]
+    fn a_scroll_leaves_no_wash_animating() {
+        let t = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let mut h = Hovers::<u32>::default();
+        h.hover(1, true, &t);
+        h.step(0.02);
+        h.hover(2, true, &t);
+        assert!(h.step(0.01), "a wash in, another fading out");
+        h.finish();
+        assert!(!h.step(0.01), "nothing moves after the scroll began");
+        assert_eq!((h.amount(1), h.amount(2)), (0., 1.));
+        h.set(3, true);
+        assert!(!h.step(0.01), "a hover the scroll moved is set at once");
+        assert_eq!((h.amount(2), h.amount(3)), (0., 1.));
     }
 }

@@ -314,3 +314,25 @@ fn the_session_folder_and_its_files_are_owner_only() {
     drop(folder);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_checked_prefix_still_detects_same_length_corruption_under_a_checkpoint() {
+    let dir = torn_folder("prefix", b"");
+    let folder = SessionFolder::open_for_replay(&dir).unwrap();
+    assert!(folder.save_checkpoint(5, b"new snapshot").unwrap());
+    drop(folder);
+    let folder = SessionFolder::open_for_replay(&dir).unwrap();
+    assert_eq!(folder.take_stored().last_seq, 5);
+    folder.append(6, 6, &events(6, 6, "tail")).unwrap();
+    drop(folder);
+    let stored = SessionFolder::open_for_replay(&dir).unwrap().take_stored();
+    assert_eq!(seqs(&stored.journal_json), [6]);
+    let path = dir.join("events");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, text.replacen("\"seq\":1", "\"seq\":2", 1)).unwrap();
+    assert!(matches!(
+        SessionFolder::open_for_replay(&dir),
+        Err(pm_aero_core::journal::StoreError::Corrupt(_))
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -675,7 +675,7 @@ pub(crate) fn import_folder(profile: &Path, selected: &Path) -> Result<String, S
             }
             std::fs::write(path, input.bytes)?;
         }
-        crate::project_extensions::rename_install(&folder, &library.join(id), false)
+        crate::project_extensions::rename_install(&folder, &library.join(id))
     };
     install().map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {

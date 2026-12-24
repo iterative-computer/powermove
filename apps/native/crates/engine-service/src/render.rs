@@ -30,6 +30,17 @@ pub struct Scene {
 /// The viewer's rendered-frame cache (RGBA16F surfaces).
 const FRAME_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const CACHED_OUTPUT_FRAMES: u64 = 8;
+/// Playing frames wait finished for this long, beside the one on screen: what
+/// a frame dearer than its time (a scene cut in, a still decoded) may take
+/// before one is dropped.
+const PLAYING_AHEAD_SECONDS: f64 = 0.15;
+/// The frames that may wait drawn ahead when each shows for `frame` seconds:
+/// none while they are drawn at their turn only, or while memory is short.
+fn playing_ahead(frame: Option<f64>, pressure: crate::memory::Pressure) -> usize {
+    frame
+        .filter(|_| pressure == crate::memory::Pressure::Normal)
+        .map_or(0, |frame| (PLAYING_AHEAD_SECONDS / frame).ceil() as usize)
+}
 fn focus_group_key(group: Option<&str>) -> u64 {
     let Some(group) = group else {
         return 0;
@@ -64,9 +75,26 @@ fn playback_cache_parts(reads_video: bool) -> (u64, u64, u64, u64, u64, u64) {
     }
 }
 
+/// What a playing viewer's working targets and pyramids may keep: their part
+/// of the grant, or two thirds of `spare` ([`crate::memory::playback_allowance`]).
+/// The last third is left for the stills of the next cut, which may take half
+/// of the grant. Finished frames `waiting` for their turn come out of theirs.
+fn playback_target_budget(part: u64, spare: u64, waiting: u64) -> u64 {
+    part.max((spare / 3 * 2).saturating_sub(waiting))
+}
+
+/// What of the output `surfaces` is not charged to the grant: past the frame
+/// cache's own bytes and a frame in flight, those waiting take up to a third
+/// of `spare`.
+fn waiting_bytes(surfaces: u64, frame: u64, spare: u64) -> u64 {
+    surfaces
+        .saturating_sub(FRAME_CACHE_BYTES + frame)
+        .min(spare / 3)
+}
+
 /// The pool can borrow unused pyramid space within the target allowance.
-fn playback_pool_budget(targets: u64) -> u64 {
-    targets.min(96 << 20)
+fn playback_pool_budget(targets: u64, spare: u64) -> u64 {
+    targets.min((96 << 20).max(spare / 3 * 2))
 }
 
 /// One viewer frame's request. The renderer's playback path, never an export.
@@ -252,6 +280,20 @@ impl FrameSpec {
     pub(crate) fn render_size(&self) -> Size {
         let px = |v: u32| ((f64::from(v) * self.scale).round() as u32).max(1);
         Size::new(px(self.output.width), px(self.output.height))
+    }
+    /// The 3D camera always fills its target. Draw the layers together at
+    /// the composition aspect, then crop once in the viewer. Magnifying
+    /// the view never allocates a magnified render target.
+    fn studio_canvas(&self, comp: Size) -> Size {
+        let Some(crop) = self.output.crop else { return comp };
+        let w = f64::from(comp.width);
+        let h = f64::from(comp.height);
+        let canvas_scale = (f64::from(crop.canvas_width) / w)
+            .min(f64::from(crop.canvas_height) / h);
+        let budget_scale = (PAUSED_FULL_BYTES as f64 / (8. * w * h)).sqrt();
+        let scale = (canvas_scale * self.scale).min(1.).min(budget_scale);
+        let side = |v: f64| ((v * scale).floor() as u32).max(1);
+        Size::new(side(w), side(h))
     }
     /// The composition's own size, when this frame is the whole composition
     /// at its own size: a frame at the paused Full scale above 1
@@ -561,6 +603,10 @@ enum Presenter {
 pub(crate) struct Look {
     pub doc_id: u64,
     pub studio_preview: crate::studio::Preview,
+    /// Whether 3D is drawn at the composition's own quality rather than its
+    /// fast preview. Resting pictures of the two differ in `studio_preview`
+    /// too, which is how the frame cache tells them apart.
+    pub studio_full_quality: bool,
     pub studio_view: crate::studio::ViewCamera,
     pub camera_motion: bool,
     pub focus_group: Option<String>,
@@ -578,6 +624,10 @@ struct CachedFrame {
     /// zoomed/panned viewer `Output` can sample its crop directly in the
     /// display pass (`params.whole = 1`) without re-rendering.
     whole: bool,
+    /// Drawn ahead of its turn and not shown yet ([`Readback::Ahead`]).
+    ahead: bool,
+    /// Its count in `Engine::draws`, when this engine drew it.
+    drawn: Option<u64>,
 }
 /// What a settled picture's renderer may keep of the cache remainder of the
 /// engine's grant (`cache`): an eighth, the worker's caches the rest.
@@ -596,6 +646,23 @@ fn tone_id(tone: Option<pm_render::OutputTone>) -> u64 {
     format!("{tone:?}").hash(&mut hash);
     hash.finish()
 }
+/// Calls `note` once the GPU is done with everything before `marker` on its
+/// queue, with when it was done with what came before that and when it was
+/// done with this (host seconds).
+fn on_gpu_done(
+    marker: &metal::CommandBufferRef,
+    gpu_free: Arc<std::sync::atomic::AtomicU64>,
+    note: impl Fn(f64, f64) + 'static,
+) {
+    marker.add_completed_handler(
+        &block::ConcreteBlock::new(move |_: &metal::CommandBufferRef| {
+            let done = now();
+            let free = gpu_free.swap(done.to_bits(), std::sync::atomic::Ordering::AcqRel);
+            note(f64::from_bits(free), done);
+        })
+        .copy(),
+    );
+}
 pub fn metal_device(gpu: &Gpu) -> metal::Device {
     // HAL owns +1; to_owned retains a separate +1 for metal 0.33 and GPUI.
     unsafe {
@@ -612,6 +679,18 @@ pub struct Engine {
     renderer: Renderer,
     metal: metal::Device,
     queue: metal::CommandQueue,
+    /// Presents run on a queue of their own, in order, each once its picture
+    /// is drawn (`drawn`): a frame drawn ahead of its turn never waits for
+    /// the heavier ones queued after it.
+    present_queue: metal::CommandQueue,
+    /// Signalled with each count of `draws` when the GPU has drawn it.
+    drawn: metal::Event,
+    draws: u64,
+    /// When the queue's last drawn frame left the GPU (seconds, bits).
+    gpu_free: Arc<std::sync::atomic::AtomicU64>,
+    /// How long a playing frame shows (seconds), while frames are drawn ahead
+    /// of their turn.
+    pub(crate) playing_frame: Option<f64>,
     pipeline: metal::RenderPipelineState,
     pool: Vec<Arc<ExportedSurface>>,
     pub(crate) fonts: Option<pm_render::text::host::RenderFonts>,
@@ -646,6 +725,8 @@ pub struct Engine {
     studio_source: Option<Arc<crate::studio::ViewerSource>>,
     #[cfg(feature = "kernel")]
     studio_source_view: crate::studio::ViewCamera,
+    #[cfg(feature = "kernel")]
+    studio_source_preview: Option<crate::studio::Preview>,
     studio_presence: Option<((u64, u64, String), crate::frame_inputs::StudioActivity)>,
     frame_interrupt: Option<pm_render::media::Interrupt>,
     studio_content: Option<(
@@ -653,7 +734,6 @@ pub struct Engine {
         u64,
         u64,
         String,
-        crate::studio::Preview,
         u64,
         Option<u64>,
         u64,
@@ -678,12 +758,15 @@ pub struct Engine {
     #[cfg(test)]
     effects_registered: u64,
     pub(crate) studio_progress: Option<crate::studio::RefineObserver>,
+    pub(crate) studio_viewer_frame: Option<crate::studio::ViewerFrameProbe>,
     studio_preview: crate::studio::Preview,
     studio_view: crate::studio::ViewCamera,
     focus_group: Option<String>,
     point_edit_layer: Option<String>,
     #[cfg(feature = "kernel")]
     studio_resources: crate::studio::StudioResourceCache,
+    #[cfg(feature = "kernel")]
+    studio_lookahead: Option<std::thread::JoinHandle<()>>,
     /// Set by the device's lost callback or an internal GPU error: the
     /// worker rebuilds the engine on a new device.
     lost: Arc<AtomicBool>,
@@ -732,6 +815,8 @@ pub struct Engine {
     pub(crate) keep_playback_loop: bool,
     budgeted_playback: bool,
     budgeted_video: bool,
+    /// The memory past the grant playback may keep ([`playback_target_budget`]).
+    budgeted_spare: u64,
     /// The settling renderer's part of the grant ([`split_for_settling`]).
     settle_budget: u64,
     /// PM_SCRUB_EXTRA_MIB: the borrowed scrub allowance in force (bytes).
@@ -756,6 +841,9 @@ pub enum Readback {
     Capture,
     /// The picture presented, as presented (the trace's picture hash).
     Presented,
+    /// Nothing is presented: a playing frame drawn ahead of its turn, kept in
+    /// the output cache for it ([`Engine::frames_ahead`]).
+    Ahead,
 }
 impl From<bool> for Readback {
     fn from(capture: bool) -> Self {
@@ -796,6 +884,203 @@ pub struct Maintained {
     pub idle: bool,
 }
 
+/// A drawn picture, as it is presented.
+struct Drawn {
+    surface: Arc<ExportedSurface>,
+    failures: Arc<[LayerFailure]>,
+    size: Size,
+    /// The whole composition, presented as the output's window of it.
+    whole: bool,
+    /// Its count in `Engine::draws`, when that engine drew it.
+    at: Option<u64>,
+    stand_ins: bool,
+    compat_late: Vec<CompatNeed>,
+}
+/// All it takes to put a drawn picture on a layer, on any thread.
+pub(crate) struct Present {
+    picture: Drawn,
+    drawn: metal::Event,
+    drawn_at: u64,
+    metal: metal::Device,
+    queue: metal::CommandQueue,
+    pipeline: metal::RenderPipelineState,
+    layer: Option<metal::MetalLayer>,
+    offscreen: Option<metal::Texture>,
+    params: crate::OverlayParams,
+    output: Output,
+    read: Readback,
+    pub(crate) trace: Arc<std::sync::Mutex<Trace>>,
+}
+/// A private texture an output's picture is presented in.
+fn picture_texture(device: &metal::Device, output: Output) -> metal::Texture {
+    let desc = metal::TextureDescriptor::new();
+    desc.set_texture_type(metal::MTLTextureType::D2);
+    desc.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
+    desc.set_width(output.width as u64);
+    desc.set_height(output.height as u64);
+    desc.set_storage_mode(metal::MTLStorageMode::Private);
+    desc.set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+    device.new_texture(&desc)
+}
+impl Present {
+    /// Takes a drawable and encodes the present pass. `None`: no drawable.
+    pub(crate) fn encode(self, capture_target: &mut Option<metal::Texture>) -> Option<Submission> {
+        let Self {
+            picture,
+            mut params,
+            output,
+            read,
+            trace,
+            ..
+        } = self;
+        let source = unsafe {
+            let hal = picture
+                .surface
+                .texture
+                .as_hal::<wgpu_hal::api::Metal>()
+                .unwrap();
+            metal::TextureRef::from_ptr(
+                (hal.raw_handle() as *const _ as *mut metal::MTLTexture).cast(),
+            )
+            .to_owned()
+        };
+        trace.lock().unwrap().drawable_asked = now();
+        let drawable = if let Some(layer) = &self.layer {
+            // A rebuilt engine has a new device; the layer follows it.
+            if layer.device().as_ptr() != self.metal.as_ptr() {
+                layer.set_device(&self.metal);
+            }
+            Some(layer.next_drawable()?.to_owned())
+        } else {
+            None
+        };
+        trace.lock().unwrap().drawable_acquired = now();
+        // The drawable is what is shown. A layer resized after the last
+        // configure (its size publication can lag or be refused) is drawn at
+        // its real size: dropping the drawable would retry this frame forever
+        // and never show another.
+        let output = match &drawable {
+            Some(d) => output.resized(d.texture().width() as u32, d.texture().height() as u32),
+            None => output,
+        };
+        let destination = drawable.as_ref().map_or_else(
+            || self.offscreen.as_ref().unwrap().as_ref(),
+            |d| d.texture(),
+        );
+        let command = self.queue.new_command_buffer().to_owned();
+        command.encode_wait_for_event(&self.drawn, self.drawn_at);
+        params.reduced = u32::from(picture.size != Size::new(output.width, output.height));
+        params.drawable = [output.width as f32, output.height as f32];
+        params.canvas = match output.crop {
+            Some(c) => [
+                c.x as f32,
+                c.y as f32,
+                c.canvas_width as f32,
+                c.canvas_height as f32,
+            ],
+            None => [0., 0., output.width as f32, output.height as f32],
+        };
+        // A capture reads the engine's frame, not the display's picture: the
+        // SDR delivery clip (mode 3) and the channel view are presentation
+        // only, so a capture of such a view is drawn again without them.
+        let unclipped_capture =
+            read == Readback::Capture && (params.output[0] == 3. || params.channels != 0);
+        if unclipped_capture
+            && capture_target.as_ref().is_none_or(|t| {
+                t.width() != output.width as u64 || t.height() != output.height as u64
+            })
+        {
+            *capture_target = Some(picture_texture(&self.metal, output));
+        }
+        let present = |target: &metal::TextureRef, params: &crate::OverlayParams| {
+            let desc = metal::RenderPassDescriptor::new();
+            let color = desc.color_attachments().object_at(0).unwrap();
+            color.set_texture(Some(target));
+            color.set_load_action(metal::MTLLoadAction::Clear);
+            color.set_store_action(metal::MTLStoreAction::Store);
+            let pass = command.new_render_command_encoder(desc);
+            pass.set_render_pipeline_state(&self.pipeline);
+            pass.set_fragment_texture(0, Some(&source));
+            pass.set_fragment_bytes(
+                0,
+                size_of_val(params) as u64,
+                (params as *const crate::OverlayParams).cast(),
+            );
+            pass.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+            pass.end_encoding();
+        };
+        present(destination, &params);
+        let read_texture = |texture: &metal::TextureRef| {
+            let b = self.metal.new_buffer(
+                output.width as u64 * output.height as u64 * 8,
+                metal::MTLResourceOptions::StorageModeShared,
+            );
+            let blit = command.new_blit_command_encoder();
+            blit.copy_from_texture_to_buffer(
+                texture,
+                0,
+                0,
+                metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                metal::MTLSize {
+                    width: output.width as u64,
+                    height: output.height as u64,
+                    depth: 1,
+                },
+                &b,
+                0,
+                output.width as u64 * 8,
+                output.width as u64 * output.height as u64 * 8,
+                metal::MTLBlitOption::None,
+            );
+            blit.end_encoding();
+            b
+        };
+        #[cfg(test)]
+        let mut presented = None;
+        let readback = if unclipped_capture {
+            let target = capture_target.as_ref().unwrap();
+            present(
+                target,
+                &crate::OverlayParams {
+                    output: if params.output[0] == 3. {
+                        [0.; 4]
+                    } else {
+                        params.output
+                    },
+                    channels: 0,
+                    ..params
+                },
+            );
+            #[cfg(test)]
+            {
+                presented = Some(read_texture(destination));
+            }
+            Some(read_texture(target))
+        } else if read != Readback::None {
+            // What was presented, exactly: the drawable itself.
+            Some(read_texture(destination))
+        } else {
+            None
+        };
+        trace.lock().unwrap().encode_end = now();
+        Some(Submission {
+            drawable,
+            trace,
+            command,
+            surface: picture.surface,
+            readback,
+            #[cfg(test)]
+            presented,
+            #[cfg(test)]
+            before_completed: None,
+            width: output.width,
+            height: output.height,
+            failures: picture.failures,
+            stand_ins: picture.stand_ins,
+            compat_late: picture.compat_late,
+        })
+    }
+}
 pub struct Submission {
     pub drawable: Option<metal::MetalDrawable>,
     pub trace: Arc<std::sync::Mutex<Trace>>,
@@ -981,7 +1266,11 @@ impl Engine {
         #[cfg(feature = "kernel")]
         {
             self.studio_source = None;
-            self.studio_resources.clear();
+            self.studio_source_preview = None;
+            // A previous project's worker may still finish an import. Its
+            // results must never repopulate the next project's cache.
+            self.studio_resources = Default::default();
+            self.studio_presence = None;
         }
         self.font_generation = None;
         self.hdr = None;
@@ -1052,6 +1341,18 @@ impl Engine {
             && extra == 0
             && std::env::var_os("PM_PLAYBACK_RETENTION").is_none_or(|v| v != "0");
         let reads_video = playback && self.renderer.reads_video();
+        // An export draws in a process of its own and needs the memory more.
+        let spare = if playback && !crate::jobs::exports_running() {
+            crate::memory::playback_allowance()
+        } else {
+            0
+        };
+        let frame = self
+            .pool
+            .iter()
+            .map(|s| u64::from(s.size.width) * u64::from(s.size.height) * 8)
+            .max()
+            .unwrap_or(0);
         // A completed submission can return a surface for a turn before the
         // next needs it. Give that capacity back to the caches only after
         // playback has lived without it for two seconds so surface counts
@@ -1064,15 +1365,7 @@ impl Engine {
             if surfaces >= self.budgeted_surfaces {
                 self.surface_budget_peak_at = Instant::now();
             } else if self.surface_budget_peak_at.elapsed() < Duration::from_millis(2000) {
-                let headroom = self
-                    .pool
-                    .iter()
-                    .map(|s| u64::from(s.size.width) * u64::from(s.size.height) * 8)
-                    .max()
-                    .unwrap_or(0);
-                surfaces = self
-                    .budgeted_surfaces
-                    .min(surfaces.saturating_add(headroom));
+                surfaces = self.budgeted_surfaces.min(surfaces.saturating_add(frame));
             }
         } else {
             self.surface_budget_peak_at = Instant::now();
@@ -1084,12 +1377,14 @@ impl Engine {
             || pressure != self.budgeted_pressure
             || playback != self.budgeted_playback
             || reads_video != self.budgeted_video
+            || spare != self.budgeted_spare
         {
             self.budgeted_extra = extra;
             self.budgeted_grant = share;
             self.budgeted_pressure = pressure;
             self.budgeted_playback = playback;
             self.budgeted_video = reads_video;
+            self.budgeted_spare = spare;
             // A traced viewer logs why its caches are trimmed (diagnostics).
             if crate::trace::enabled() {
                 eprintln!(
@@ -1110,10 +1405,11 @@ impl Engine {
             // In-flight surfaces are pinned. Divide only the remainder,
             // so every independently reusable cache shares the same allowance.
             let knob = pm_media::decode::diag::knob;
+            let waiting = waiting_bytes(surfaces, frame, spare);
             let cache = if knob("PM_ABL_SURFACES") == Some(0) {
                 share
             } else {
-                share.saturating_sub(surfaces)
+                share.saturating_sub(surfaces - waiting)
             };
             // The settling renderer's kept caches have their part of the
             // same grant ([`crate::settle`]); while playing, the live worker
@@ -1156,6 +1452,11 @@ impl Engine {
                 }
             };
             self.renderer.set_image_cache_budget(images);
+            // The stills of the next cut are decoded before it, however large,
+            // while memory allows.
+            let ahead = playback && pressure == crate::memory::Pressure::Normal;
+            self.renderer
+                .set_still_room(if ahead { share / 2 } else { 0 });
             self.renderer
                 .apply_media_lease(pm_media::decode::service::MediaLease {
                     frame_cache: (frames + extra * 55 / 100) as usize,
@@ -1170,9 +1471,10 @@ impl Engine {
                     + extra * 20 / 100,
             );
             if playback {
+                let targets = playback_target_budget(targets, spare, waiting);
                 self.renderer.set_playback_target_budget(
                     targets,
-                    playback_pool_budget(targets),
+                    playback_pool_budget(targets, spare),
                     shader_limit,
                 );
             } else {
@@ -1225,11 +1527,17 @@ impl Engine {
                     }
                 }
             }
-            if request != u64::MAX || crate::memory::pressure() == crate::memory::Pressure::Critical
-            {
-                // The settled picture being drawn gives way (it is asked
-                // again once its viewer rests), and the settler lets go of
-                // what it keeps.
+            // Another engine that starts or ends only moves the grant, and the
+            // settler's budget above follows it.
+            let short = match pressure {
+                crate::memory::Pressure::Normal => request == 0,
+                crate::memory::Pressure::Warning => request != u64::MAX,
+                crate::memory::Pressure::Critical => true,
+            };
+            if short {
+                // Memory is short: the settled picture being drawn gives way
+                // (it is asked again once its viewer rests), and the settler
+                // lets go of what it keeps.
                 if let Some(settler) = &self.settler {
                     settler.release();
                 }
@@ -1271,6 +1579,7 @@ impl Engine {
         next.cache_enabled = self.cache_enabled;
         next.studio_preview = self.studio_preview;
         next.studio_progress = self.studio_progress.clone();
+        next.studio_viewer_frame = self.studio_viewer_frame.clone();
         next.studio_view = self.studio_view.clone();
         next.focus_group = self.focus_group.clone();
         next.point_edit_layer = self.point_edit_layer.clone();
@@ -1427,9 +1736,13 @@ impl Engine {
         renderer.set_program_cache_dir(shader_cache.clone());
         Ok(Self {
             mastering: Default::default(),
-            // Use the producer's actual queue. Metal tracks the shared source
-            // texture between producer and consumer command buffers. No CPU
-            // completion wait or cross-queue race is needed (§3.3 / N8).
+            gpu_free: Default::default(),
+            present_queue: metal.new_command_queue(),
+            drawn: metal.new_event(),
+            draws: 0,
+            playing_frame: None,
+            // The producer's actual queue: `drawn` is signalled on it after
+            // each frame, so presents need no CPU completion wait (N8).
             queue: unsafe {
                 let hal = gpu.queue.as_hal::<wgpu_hal::api::Metal>().unwrap();
                 metal::CommandQueueRef::from_ptr(
@@ -1461,6 +1774,8 @@ impl Engine {
             studio_source: None,
             #[cfg(feature = "kernel")]
             studio_source_view: Default::default(),
+            #[cfg(feature = "kernel")]
+            studio_source_preview: None,
             studio_presence: None,
             frame_interrupt: None,
             studio_content: None,
@@ -1473,12 +1788,15 @@ impl Engine {
             #[cfg(test)]
             effects_registered: 0,
             studio_progress: None,
+            studio_viewer_frame: None,
             studio_preview: crate::studio::Preview::debug_default().map_err(anyhow::Error::msg)?,
             studio_view: crate::studio::ViewCamera::Active,
             focus_group: None,
             point_edit_layer: None,
             #[cfg(feature = "kernel")]
             studio_resources: crate::studio::StudioResourceCache::default(),
+            #[cfg(feature = "kernel")]
+            studio_lookahead: None,
             lost,
             failed,
             waker,
@@ -1507,6 +1825,7 @@ impl Engine {
             keep_playback_loop: true,
             budgeted_playback: false,
             budgeted_video: false,
+            budgeted_spare: 0,
             settle_budget: split_for_settling(DEFAULT_GRANT).1,
             budgeted_extra: 0,
         })
@@ -1631,7 +1950,7 @@ impl Engine {
             .filter(|(edition, _)| *edition == current)
             .map_or(current, |(_, reused)| reused)
     }
-    fn studio_activity(&mut self, scene: &Scene) -> &crate::frame_inputs::StudioActivity {
+    fn studio_activity(&mut self, scene: &Scene) -> &mut crate::frame_inputs::StudioActivity {
         let edition = self.setup_edition(scene);
         if self.studio_presence.as_ref().is_none_or(|((known, content, comp), _)| {
             *known != edition || *content != scene.content || *comp != scene.comp
@@ -1639,11 +1958,54 @@ impl Engine {
             let activity = crate::frame_inputs::StudioActivity::new(&scene.doc, &scene.comp);
             self.studio_presence = Some(((edition, scene.content, scene.comp.clone()), activity));
         }
-        &self.studio_presence.as_ref().unwrap().1
+        &mut self.studio_presence.as_mut().unwrap().1
+    }
+
+    #[cfg(feature = "kernel")]
+    pub(crate) fn prepare_studio_ahead(&mut self, scene: &Scene, now: Ticks, ahead: Ticks) {
+        if self.studio_lookahead.as_ref().is_some_and(|job| !job.is_finished()) {
+            return;
+        }
+        let activity = self.studio_activity(scene);
+        let Some(ids) = activity.upcoming_models(now.get(), ahead.get()) else {
+            return;
+        };
+        let lifetime = activity.lifetime();
+        let doc = scene.doc.clone();
+        let media = scene.media.clone();
+        let cache = self.studio_resources.clone();
+        self.studio_lookahead = std::thread::Builder::new()
+            .name("pm-studio-ahead".into())
+            .spawn(move || {
+                let _ = crate::qos::set_job_qos(crate::qos::JobQos::Utility);
+                let mut paths = pm_export::render::MediaPaths::default();
+                for id in &ids {
+                    if let Some(path) = media.paths.get(id) {
+                        paths.insert(id, path.clone());
+                    }
+                }
+                drop(media);
+                let pending = ids.into_iter().take_while(|_| lifetime.strong_count() != 0);
+                crate::studio::DocumentSource::new(doc, paths)
+                    .with_resource_cache(cache)
+                    .warm_models(pending, 64 * 1024 * 1024);
+            })
+            .ok();
     }
 
     pub(crate) fn draws_studio(&mut self, scene: &Scene, time: Ticks) -> bool {
         self.studio_activity(scene).may_draw(time.get())
+    }
+
+    /// The next moving 3D frame is likely one of `spec`: has its scaler made on
+    /// another thread. Whether it is there. (A zoomed view's 3D has another
+    /// size: its first frame makes it.)
+    pub(crate) fn expect_studio_motion(&mut self, spec: &FrameSpec, moving: bool) -> bool {
+        if self.studio_source.is_none() || spec.output.is_zoomed() {
+            return true;
+        }
+        let size = spec.render_size();
+        self.renderer.expect_studio_motion(size.width, size.height, moving)
     }
 
     /// What a frame of `scene` reads besides its document, as observed: its
@@ -1890,6 +2252,10 @@ impl Engine {
         .map(|prepared| prepared.videos)
         .unwrap_or_default()
     }
+    /// Drops the stills [`Self::prepare`] last asked for before `at`.
+    pub(crate) fn keep_stills_since(&mut self, at: Instant) {
+        self.renderer.keep_stills_since(at);
+    }
     /// The definitions this engine draws with (the render cache's fingerprint).
     pub(crate) fn definitions(&self) -> &[pm_protocol::definitions::DefinitionSnapshot] {
         &self.resources.definitions
@@ -1946,6 +2312,12 @@ impl Engine {
             self.renderer.definitions(), self.fonts.as_ref(),wake,
         ).map_err(anyhow::Error::msg)
     }
+    pub(crate) fn focus_grid(&mut self, request: &crate::studio::SceneRequest, view: &crate::studio::ViewCamera)
+        -> Option<pm_render::scene3d::provider::FocusGrid>
+    {
+        if &self.studio_view != view { return None; }
+        self.renderer.studio_focus_grid(request)
+    }
     pub(crate) fn pick_surface(
         &mut self,
         scene: &Scene,
@@ -1985,9 +2357,9 @@ impl Engine {
             if studio { scene.doc.edition() } else { edition },
             scene.content,
             scene.comp.clone(),
-            if studio { self.studio_preview } else { crate::studio::Preview::Fast },
             // Selecting a named camera changes document evaluation. Free View
-            // and orthographic poses only change projection.
+            // and orthographic poses only change projection. Preview tier
+            // transitions keep the same DocumentSource and its asset caches.
             if studio && matches!(self.studio_view, crate::studio::ViewCamera::Layer { .. }) {
                 self.studio_view.key()
             } else {
@@ -2064,6 +2436,9 @@ impl Engine {
             #[cfg(feature = "kernel")]
             {
                 if studio {
+                    // Select a stable preview policy for this composition. The
+                    // compositor provides the actual drawable size per frame.
+                    let size = composition_size(scene).unwrap_or(Size::new(1, 1));
                     self.studio_source = crate::studio::ViewerSource::new(
                         &self.renderer,
                         scene.doc.clone(),
@@ -2072,13 +2447,15 @@ impl Engine {
                             composition: scene.comp.clone(),
                             revision: scene.doc.revision(),
                             ticks: time.get(),
-                            width: 1,
-                            height: 1,
+                            width: size.width,
+                            height: size.height,
+                            still: None,
                         },
                         self.studio_preview,
                         self.studio_view.clone(),
                         self.fonts.as_ref(),
                         self.studio_progress.clone(),
+                        self.studio_viewer_frame.clone(),
                         self.studio_resources.clone(),
                     )
                     .map_err(anyhow::Error::msg)?;
@@ -2089,6 +2466,7 @@ impl Engine {
                     self.renderer.set_studio_source(None, Default::default());
                 }
                 self.studio_source_view = self.studio_view.clone();
+                self.studio_source_preview = self.studio_source.as_ref().map(|_| self.studio_preview);
             }
             if need_prewarm && !self.drag_frame {
                 // Background program compilation (effects + custom GLSL shader
@@ -2105,14 +2483,36 @@ impl Engine {
             self.studio_content = Some(key);
         }
         #[cfg(feature = "kernel")]
-        if self.studio_source_view != self.studio_view
-            && let Some(source) = &self.studio_source
-        {
-            source
-                .set_camera(&scene.comp, self.studio_view.clone())
-                .map_err(anyhow::Error::msg)?;
-            source.attach(&mut self.renderer);
-            self.studio_source_view = self.studio_view.clone();
+        if let Some(source) = &self.studio_source {
+            let mut reattach = false;
+            if self.studio_source_view != self.studio_view {
+                source
+                    .set_camera(&scene.comp, self.studio_view.clone())
+                    .map_err(anyhow::Error::msg)?;
+                self.studio_source_view = self.studio_view.clone();
+                reattach = true;
+            }
+            if self.studio_source_preview != Some(self.studio_preview) {
+                let size = composition_size(scene).unwrap_or(Size::new(1, 1));
+                let tier_changed = source
+                    .set_preview(
+                        &crate::studio::SceneRequest {
+                            composition: scene.comp.clone(),
+                            revision: scene.doc.revision(),
+                            ticks: time.get(),
+                            width: size.width,
+                            height: size.height,
+                            still: None,
+                        },
+                        self.studio_preview,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                self.studio_source_preview = Some(self.studio_preview);
+                reattach |= tier_changed;
+            }
+            if reattach {
+                source.attach(&mut self.renderer);
+            }
         }
         Ok(())
     }
@@ -2261,7 +2661,7 @@ impl Engine {
             && spec.moment == Moment::Paused
             && spec.scale >= 1.
             && output.crop.is_some()
-            && !self.draws_studio(scene, time))
+            && (output.is_zoomed() || !self.draws_studio(scene, time)))
         .then_some(comp_size)
         .flatten()
         .filter(|cs| {
@@ -2270,13 +2670,21 @@ impl Engine {
                 .saturating_mul(8)
                 <= PAUSED_FULL_BYTES
         });
-        let size = zoom_whole_size.unwrap_or_else(|| spec.size_in(scene));
-        let drawn_whole = spec.whole_composition(scene).is_some() || zoom_whole_size.is_some();
+        let studio_canvas = if zoom_whole_size.is_none() && output.is_zoomed()
+            && self.draws_studio(scene, time)
+        {
+            comp_size.map(|cs| spec.studio_canvas(cs))
+        } else {
+            None
+        };
+        let whole_size = zoom_whole_size.or(studio_canvas);
+        let size = whole_size.unwrap_or_else(|| spec.size_in(scene));
+        let drawn_whole = spec.whole_composition(scene).is_some() || whole_size.is_some();
         let hdr = self.sync_hdr(scene);
-        let key = if let Some(cs) = zoom_whole_size {
+        let key = if let Some(cs) = whole_size {
             let mut k = self.cache_key(scene, &spec, cs);
             k.crop = None;
-            k.finished = true;
+            k.finished |= zoom_whole_size.is_some();
             k
         } else {
             self.cache_key(scene, &spec, size)
@@ -2289,7 +2697,8 @@ impl Engine {
         let current = |c: &CachedFrame| {
             c.key.content != key.content
                 || c.key.same_content(key)
-                || (c.whole && c.key.same_scene_content(key))
+                // Drawn ahead, perhaps before Auto changed the resolution.
+                || ((c.whole || c.ahead) && c.key.same_scene_content(key))
         };
         // A frame is of its key and its composition.
         let of = |c: &CachedFrame| c.key == key && c.composition == scene.comp;
@@ -2382,7 +2791,9 @@ impl Engine {
             && self.setup_edition(scene) == scene.doc.edition()
             && self.focus_group.is_none()
             && self.point_edit_layer.is_none()
-            && self.studio_view == crate::studio::ViewCamera::Active;
+            && self.studio_view == crate::studio::ViewCamera::Active
+            // Its own read-ahead uploads the next frame on disk.
+            && read != Readback::Ahead;
         // A playing or paused frame waits a moment for its frame on disk
         // rather than drawing what was rendered because it can't be drawn
         // in time (a dragged one never waits).
@@ -2456,6 +2867,7 @@ impl Engine {
             (true, false) => 1,
             (true, true) => 2,
         };
+        let mut drawn = None;
         let mut size = disk.as_ref().map_or(size, |(size, _)| *size);
         size = uploaded.as_ref().map_or(size, |next| next.size);
         let (surface, failures) = if let Some(next) = uploaded {
@@ -2466,7 +2878,9 @@ impl Engine {
             size = shown.0.size;
             shown
         } else if let Some(index) = hit {
-            let entry = self.cache.remove(index).unwrap();
+            let mut entry = self.cache.remove(index).unwrap();
+            entry.ahead = false;
+            drawn = entry.drawn;
             let found = (entry.surface.clone(), entry.failures.clone());
             size = entry.surface.size;
             self.cache.push_back(entry);
@@ -2474,15 +2888,8 @@ impl Engine {
             found
         } else {
             let uploading = std::time::Instant::now();
-            // Keep the long output queue only for a loop that can fit in it.
-            // Linear playback gives those bytes back to working targets and
-            // video decode as the playhead moves through the composition.
-            let surface = self.cache_surface_for(
-                size,
-                spec.moment == Moment::Playing
-                    && !spec.exact
-                    && (!self.keep_playback_loop || self.renderer.reads_video()),
-            )?;
+            let playing = spec.moment == Moment::Playing && !spec.exact;
+            let surface = self.cache_surface_for(size, playing)?;
             if let Some((_, pixels)) = disk {
                 self.upload(&surface, size, &pixels);
                 if let Some(error) = self.failed.lock().unwrap().take() {
@@ -2521,7 +2928,13 @@ impl Engine {
                     req.viewer = true;
                     req
                 } else {
-                    spec.request(scene)?
+                    let mut req = spec.request(scene)?;
+                    if let Some(canvas) = studio_canvas {
+                        req.output_size = canvas;
+                        req.scale = None;
+                        req.origin = None;
+                    }
+                    req
                 };
                 if !spec.exact && (self.camera_motion || spec.moment == Moment::Scrub) {
                     request.output_kind = pm_render::OutputKind::Preview;
@@ -2564,6 +2977,8 @@ impl Engine {
                 let work = count_work.then(pm_perf::snapshot);
                 pm_render::media::note_reads();
                 pm_perf::stall::stall(pm_perf::stall::Stage::Render);
+                let time_pieces = self.time_pieces(&trace);
+                self.renderer.set_on_piece(Some(time_pieces));
                 let rendered = self.renderer.render_into(
                     &scene.doc,
                     &scene.comp,
@@ -2573,6 +2988,7 @@ impl Engine {
                     &target,
                     None,
                 );
+                self.renderer.set_on_piece(None);
                 let reads = pm_render::media::take_reads();
                 {
                     let mut t = trace.lock().unwrap();
@@ -2586,6 +3002,7 @@ impl Engine {
                     }
                     t.images_over = self.renderer.image_over_budget();
                 }
+                drawn = Some(self.mark_drawn(Some(&trace)));
                 let effect_program_us = self.renderer.take_effect_program_build_us();
                 if count_work && effect_program_us > 0 {
                     eprintln!(
@@ -2627,11 +3044,31 @@ impl Engine {
                         surface: surface.clone(),
                         failures: failures.clone(),
                         whole: is_whole,
+                        ahead: read == Readback::Ahead,
+                        drawn,
                     });
                 }
                 (surface, failures)
             }
         };
+        if read == Readback::Ahead {
+            return Ok(Some(Submission {
+                drawable: None,
+                trace,
+                command: self.queue.new_command_buffer().to_owned(),
+                surface,
+                readback: None,
+                #[cfg(test)]
+                presented: None,
+                #[cfg(test)]
+                before_completed: None,
+                width: output.width,
+                height: output.height,
+                failures,
+                stand_ins,
+                compat_late,
+            }));
+        }
         // Keep every viewer's current good surface, including frames drawn
         // directly rather than by the settler. Idle/cache eviction must not
         // return visible storage to the reusable pool.
@@ -2659,6 +3096,8 @@ impl Engine {
                     surface: surface.clone(),
                     failures: failures.clone(),
                     whole: is_whole,
+                    ahead: false,
+                    drawn: None,
                 },
             ));
         }
@@ -2681,56 +3120,37 @@ impl Engine {
                 .get_or_insert_with(|| crate::scopes::Tap::new(self.gpu.device.clone()))
                 .frame(&self.gpu.device, &self.gpu.queue, &surface, config, frames);
         }
-        let source = unsafe {
-            let hal = surface.texture.as_hal::<wgpu_hal::api::Metal>().unwrap();
-            metal::TextureRef::from_ptr(
-                (hal.raw_handle() as *const _ as *mut metal::MTLTexture).cast(),
-            )
-            .to_owned()
+        let picture = Drawn {
+            surface,
+            failures,
+            size,
+            whole,
+            at: drawn,
+            stand_ins,
+            compat_late,
         };
-        trace.lock().unwrap().drawable_asked = now();
-        let drawable = if let Some(layer) = layer {
-            // A rebuilt engine has a new device; the layer follows it.
-            if layer.device().as_ptr() != self.metal.as_ptr() {
-                layer.set_device(&self.metal);
-            }
-            let Some(d) = layer.next_drawable() else {
-                return Ok(None);
-            };
-            Some(d.to_owned())
-        } else {
-            None
-        };
-        trace.lock().unwrap().drawable_acquired = now();
-        // The drawable is what is shown. A layer resized after the last
-        // configure (its size publication can lag or be refused) is drawn at
-        // its real size: dropping the drawable would retry this frame forever
-        // and never show another.
-        let output = match &drawable {
-            Some(d) => output.resized(d.texture().width() as u32, d.texture().height() as u32),
-            None => output,
-        };
-        if drawable.is_none()
+        let present = self.present(picture, output, layer, overlays, hdr, read, trace)?;
+        Ok(present.encode(&mut self.capture_target))
+    }
+    /// The present of `picture` in `output` on `layer` (or offscreen).
+    #[allow(clippy::too_many_arguments)]
+    fn present(
+        &mut self,
+        picture: Drawn,
+        output: Output,
+        layer: Option<&metal::MetalLayer>,
+        overlays: &crate::OverlayGeometry,
+        hdr: Option<crate::color::HdrView>,
+        read: Readback,
+        trace: Arc<std::sync::Mutex<Trace>>,
+    ) -> Result<Present> {
+        if layer.is_none()
             && self.offscreen.as_ref().is_none_or(|t| {
                 t.width() != output.width as u64 || t.height() != output.height as u64
             })
         {
-            let desc = metal::TextureDescriptor::new();
-            desc.set_texture_type(metal::MTLTextureType::D2);
-            desc.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
-            desc.set_width(output.width as u64);
-            desc.set_height(output.height as u64);
-            desc.set_storage_mode(metal::MTLStorageMode::Private);
-            desc.set_usage(
-                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
-            );
-            self.offscreen = Some(self.metal.new_texture(&desc));
+            self.offscreen = Some(picture_texture(&self.metal, output));
         }
-        let destination = drawable.as_ref().map_or_else(
-            || self.offscreen.as_ref().unwrap().as_ref(),
-            |d| d.texture(),
-        );
-        let command = self.queue.new_command_buffer().to_owned();
         let mut params = overlays.params();
         params.output = hdr
             .map_or(self.mastering, |v| v.mastering(self.mastering))
@@ -2742,125 +3162,92 @@ impl Engine {
             Some(v) if params.output[0] != 3. => [v.mastering_peak / 203., 1.],
             _ => [1., 0.],
         };
-        params.reduced = u32::from(size != Size::new(output.width, output.height));
-        params.whole = u32::from(whole);
-        params.drawable = [output.width as f32, output.height as f32];
-        params.canvas = match output.crop {
-            Some(c) => [
-                c.x as f32,
-                c.y as f32,
-                c.canvas_width as f32,
-                c.canvas_height as f32,
-            ],
-            None => [0., 0., output.width as f32, output.height as f32],
-        };
-        // A capture reads the engine's frame, not the display's picture: the
-        // SDR delivery clip (mode 3) and the channel view are presentation
-        // only, so a capture of such a view is drawn again without them.
-        let unclipped_capture = capture && (params.output[0] == 3. || params.channels != 0);
-        if unclipped_capture
-            && self.capture_target.as_ref().is_none_or(|t| {
-                t.width() != output.width as u64 || t.height() != output.height as u64
-            })
-        {
-            let desc = metal::TextureDescriptor::new();
-            desc.set_texture_type(metal::MTLTextureType::D2);
-            desc.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
-            desc.set_width(output.width as u64);
-            desc.set_height(output.height as u64);
-            desc.set_storage_mode(metal::MTLStorageMode::Private);
-            desc.set_usage(
-                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
-            );
-            self.capture_target = Some(self.metal.new_texture(&desc));
-        }
-        let present = |target: &metal::TextureRef, params: &crate::OverlayParams| {
-            let desc = metal::RenderPassDescriptor::new();
-            let color = desc.color_attachments().object_at(0).unwrap();
-            color.set_texture(Some(target));
-            color.set_load_action(metal::MTLLoadAction::Clear);
-            color.set_store_action(metal::MTLStoreAction::Store);
-            let pass = command.new_render_command_encoder(desc);
-            pass.set_render_pipeline_state(&self.pipeline);
-            pass.set_fragment_texture(0, Some(&source));
-            pass.set_fragment_bytes(
-                0,
-                size_of_val(params) as u64,
-                (params as *const crate::OverlayParams).cast(),
-            );
-            pass.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
-            pass.end_encoding();
-        };
-        present(destination, &params);
-        let read_texture = |texture: &metal::TextureRef| {
-            let b = self.metal.new_buffer(
-                output.width as u64 * output.height as u64 * 8,
-                metal::MTLResourceOptions::StorageModeShared,
-            );
-            let blit = command.new_blit_command_encoder();
-            blit.copy_from_texture_to_buffer(
-                texture,
-                0,
-                0,
-                metal::MTLOrigin { x: 0, y: 0, z: 0 },
-                metal::MTLSize {
-                    width: output.width as u64,
-                    height: output.height as u64,
-                    depth: 1,
-                },
-                &b,
-                0,
-                output.width as u64 * 8,
-                output.width as u64 * output.height as u64 * 8,
-                metal::MTLBlitOption::None,
-            );
-            blit.end_encoding();
-            b
-        };
-        #[cfg(test)]
-        let mut presented = None;
-        let readback = if unclipped_capture {
-            let target = self.capture_target.as_ref().unwrap();
-            present(
-                target,
-                &crate::OverlayParams {
-                    output: if params.output[0] == 3. {
-                        [0.; 4]
-                    } else {
-                        params.output
-                    },
-                    channels: 0,
-                    ..params
-                },
-            );
-            #[cfg(test)]
-            {
-                presented = Some(read_texture(destination));
-            }
-            Some(read_texture(target))
-        } else if read != Readback::None {
-            // What was presented, exactly: the drawable itself.
-            Some(read_texture(destination))
-        } else {
-            None
-        };
-        trace.lock().unwrap().encode_end = now();
-        Ok(Some(Submission {
-            drawable,
+        params.whole = u32::from(picture.whole);
+        Ok(Present {
+            // One not drawn here (settled or uploaded) follows all work so far.
+            drawn_at: picture.at.unwrap_or_else(|| self.mark_drawn(None)),
+            drawn: self.drawn.clone(),
+            metal: self.metal.clone(),
+            queue: self.present_queue.clone(),
+            pipeline: self.pipeline.clone(),
+            offscreen: self.offscreen.clone().filter(|_| layer.is_none()),
+            layer: layer.cloned(),
+            picture,
+            params,
+            output,
+            read,
             trace,
-            command,
-            surface,
-            readback,
-            #[cfg(test)]
-            presented,
-            #[cfg(test)]
-            before_completed: None,
-            width: output.width,
-            height: output.height,
-            failures,
-            stand_ins,
-            compat_late,
-        }))
+        })
+    }
+    /// The present, at its turn, of the playing frame of `spec` that waits
+    /// drawn ahead; it goes on waiting until [`Self::shown`].
+    pub(crate) fn present_ahead(
+        &mut self,
+        scene: &Scene,
+        spec: &FrameSpec,
+        layer: Option<&metal::MetalLayer>,
+        overlays: &crate::OverlayGeometry,
+        read: Readback,
+        trace: Arc<std::sync::Mutex<Trace>>,
+    ) -> Option<Present> {
+        let hdr = self.sync_hdr(scene);
+        let size = spec.size_in(scene);
+        let key = self.cache_key(scene, spec, size);
+        let c = self
+            .cache
+            .iter()
+            .find(|c| c.ahead && c.key == key && c.composition == scene.comp)?;
+        let picture = Drawn {
+            surface: c.surface.clone(),
+            failures: c.failures.clone(),
+            size: c.surface.size,
+            whole: spec.whole_composition(scene).is_some(),
+            at: c.drawn,
+            stand_ins: false,
+            compat_late: Vec::new(),
+        };
+        trace.lock().unwrap().cache_hit = true;
+        self.present(picture, spec.output, layer, overlays, hdr, read, trace)
+            .ok()
+    }
+    /// A frame drawn ahead was shown from its [`Present`].
+    pub(crate) fn shown(&mut self, surface: &Arc<ExportedSurface>) {
+        for c in &mut self.cache {
+            c.ahead &= !Arc::ptr_eq(&c.surface, surface);
+        }
+    }
+    /// Counts a frame drawn, signalling `drawn` when the GPU has drawn it
+    /// (and all submitted before it), and notes in `trace` its own GPU time.
+    fn mark_drawn(&mut self, trace: Option<&Arc<std::sync::Mutex<Trace>>>) -> u64 {
+        self.draws += 1;
+        let marker = self.queue.new_command_buffer();
+        marker.encode_signal_event(&self.drawn, self.draws);
+        let trace = trace.cloned();
+        on_gpu_done(marker, self.gpu_free.clone(), move |free, done| {
+            if let Some(trace) = &trace {
+                let mut t = trace.lock().unwrap();
+                let ms = ((done - t.render_submitted.max(free)) * 1e3).max(0.);
+                t.render_gpu_ms = Some(t.render_gpu_pieces_ms + ms);
+            }
+        });
+        marker.commit();
+        self.draws
+    }
+    /// Notes in `trace` the GPU time of each piece of a frame the renderer
+    /// submits in several: the GPU is drawing the first long before the
+    /// frame's last submission.
+    fn time_pieces(&self, trace: &Arc<std::sync::Mutex<Trace>>) -> pm_render::slices::OnPiece {
+        let (queue, gpu_free, trace) = (self.queue.clone(), self.gpu_free.clone(), trace.clone());
+        Box::new(move |took| {
+            let submitted = now() - took.as_secs_f64();
+            let marker = queue.new_command_buffer();
+            let trace = trace.clone();
+            on_gpu_done(marker, gpu_free.clone(), move |free, done| {
+                trace.lock().unwrap().render_gpu_pieces_ms +=
+                    ((done - submitted.max(free)) * 1e3).max(0.);
+            });
+            marker.commit();
+        })
     }
     #[cfg(test)]
     pub(crate) fn invalidate_submission(&self, submission: &mut Submission) {
@@ -2869,7 +3256,9 @@ impl Engine {
         // Releasing its buffer before commit gives a real Invalid Resource
         // completion, without executing a faulting shader.
         submission.command = objc2::rc::autoreleasepool(|_| {
-            let command = self.queue.new_command_buffer_with_unretained_references();
+            let command = self
+                .present_queue
+                .new_command_buffer_with_unretained_references();
             let buffer = self.metal.new_buffer(4096, metal::MTLResourceOptions::StorageModePrivate);
             let blit = command.new_blit_command_encoder();
             blit.fill_buffer(&buffer, metal::NSRange::new(0, 4096), 0);
@@ -2885,12 +3274,30 @@ impl Engine {
             .then(|| FrameSpec::text_grid_scale(scene, output, self.memory_client.grant()))
             .flatten()
     }
-    /// A pooled surface of `size` for a frame the cache will hold, making
-    /// room in the cache first.
-    fn cache_surface(&mut self, size: Size) -> Result<Arc<ExportedSurface>> {
-        self.cache_surface_for(size, false)
+    /// How many playing frames of `spec`'s size may wait finished in the
+    /// output cache beside the one on screen: none when memory is short.
+    pub(crate) fn frames_ahead(&self, spec: &FrameSpec) -> usize {
+        let most = playing_ahead(self.playing_frame, crate::memory::pressure());
+        let size = spec.render_size();
+        most.min(self.output_capacity(size, true, self.ahead_room()) - 1)
     }
-    fn cache_surface_for(&mut self, size: Size, playing: bool) -> Result<Arc<ExportedSurface>> {
+    /// What frames waiting their turn may take past the cache's own bytes,
+    /// out of what playback gets beside the grant: a 4K frame is 63 MiB, and
+    /// one of them waiting does not cover a scene cut in.
+    fn ahead_room(&self) -> u64 {
+        if playing_ahead(self.playing_frame, crate::memory::pressure()) == 0 {
+            return 0;
+        }
+        self.budgeted_spare / 3
+    }
+    /// Lets go of the oldest cached frame that is not waiting for its turn.
+    fn drop_shown(&mut self) -> bool {
+        let shown = self.cache.iter().position(|c| !c.ahead);
+        shown.and_then(|at| self.cache.remove(at)).is_some()
+    }
+    /// How many output surfaces of `size` the cache holds, with `room` for
+    /// frames ahead.
+    fn output_capacity(&self, size: Size, playing: bool, room: u64) -> usize {
         let bytes = u64::from(size.width) * u64::from(size.height) * 8;
         // PM_FIX_OUT_HALF: the output frame cache keeps within half the
         // engine's grant, leaving the rest to decode and conversion.
@@ -2906,10 +3313,36 @@ impl Engine {
         // A linear playback run needs its current and upcoming surfaces,
         // not a long cache of frames it has already passed. Returning those
         // bytes lets the same grant retain the live video working set.
-        let capacity =
-            ((limit / bytes).clamp(1, if playing { 3 } else { CACHED_OUTPUT_FRAMES })) as usize;
+        let most = if playing {
+            let ahead = playing_ahead(self.playing_frame, crate::memory::pressure());
+            (ahead as u64 + 1).clamp(3, CACHED_OUTPUT_FRAMES)
+        } else {
+            CACHED_OUTPUT_FRAMES
+        };
+        ((limit + room) / bytes.max(1)).clamp(1, most) as usize
+    }
+    /// A pooled surface of `size` for a frame the cache will hold, making
+    /// room in the cache first.
+    fn cache_surface(&mut self, size: Size) -> Result<Arc<ExportedSurface>> {
+        self.cache_surface_for(size, false)
+    }
+    fn cache_surface_for(&mut self, size: Size, playing: bool) -> Result<Arc<ExportedSurface>> {
+        // Keep the long output queue only for a loop that can fit in it.
+        // Linear playback gives those bytes back to working targets and
+        // video decode as the playhead moves through the composition.
+        let linear = playing && (!self.keep_playback_loop || self.renderer.reads_video());
+        let mut capacity = self.output_capacity(size, linear, 0);
+        if playing {
+            // The room for frames ahead is for those waiting, this one and
+            // the one on screen, not for frames already shown.
+            let waiting = self.cache.iter().filter(|c| c.ahead).count();
+            let most = self.output_capacity(size, true, self.ahead_room());
+            capacity = capacity.max(most.min(waiting + 2));
+        }
         while self.cache.len() >= capacity {
-            self.cache.pop_front();
+            if !self.drop_shown() {
+                self.cache.pop_front();
+            }
         }
         self.pool
             .retain(|s| s.size == size || Arc::strong_count(s) > 1);
@@ -2942,9 +3375,10 @@ impl Engine {
                 .iter()
                 .any(|s| s.size == size && Arc::strong_count(s) == 1)
         {
-            if self.cache.pop_front().is_none() {
-                // Only pinned surfaces remain. A frame in flight cannot be
-                // reclaimed; the existing eleven-surface bound still applies.
+            if !self.drop_shown() {
+                // Only pinned surfaces and frames waiting for their turn
+                // remain. A frame in flight cannot be reclaimed; the
+                // existing eleven-surface bound still applies.
                 break;
             }
         }
@@ -3140,6 +3574,8 @@ impl Engine {
                         surface: done.surface,
                         failures: failures.into(),
                         whole: is_whole,
+                        ahead: false,
+                        drawn: None,
                     });
                     Settled::Kept
                 } else {
@@ -3691,12 +4127,23 @@ mod lifetime_tests {
         };
         assert!(engine.settle_now(&scene, spec, || false).unwrap());
         let held = |engine: &Engine| engine.settler_held().unwrap();
+        // The grant moves with the engines that share it: no picture being
+        // drawn gives way for that.
+        engine.memory_client = crate::memory::Registration::alone(256 << 20);
+        engine
+            .memory_request
+            .store(256 << 20, std::sync::atomic::Ordering::Release);
+        engine.govern_memory();
+        if engine.budgeted_pressure == crate::memory::Pressure::Normal {
+            assert!(!engine.settler.as_ref().unwrap().gives_way());
+        }
         // The grant as governed now: an eighth of what the output surfaces
         // leave goes to the settler, whose next turn takes it.
         engine
             .memory_request
-            .store(1, std::sync::atomic::Ordering::Release);
+            .store(0, std::sync::atomic::Ordering::Release);
         engine.govern_memory();
+        assert!(engine.settler.as_ref().unwrap().gives_way());
         let share = engine.memory_client.grant();
         let surfaces = engine.memory_usage().surface_bytes;
         let expected = split_for_settling(share.saturating_sub(surfaces)).1;
@@ -4506,6 +4953,117 @@ mod lifetime_tests {
 }
 
 #[cfg(test)]
+mod gpu_time_tests {
+    use super::*;
+    use serde_json::json;
+    const SIZE: (u32, u32) = (1920, 1080);
+    /// `count` solids over most of the canvas, each with a blend mode, so
+    /// each is drawn in passes of its own.
+    fn blended(count: usize) -> Scene {
+        let ch = |v: f64| json!({"v": v, "kf": [], "expr": null});
+        let layers: Vec<_> = (0..count)
+            .map(|i| {
+                json!({
+                    "id": format!("s{i}"), "type": "solid", "name": "s", "from": 0, "dur": 1,
+                    "on": true, "solo": false, "mblur": false, "blend": "add", "fx": [], "masks": [],
+                    "p": {
+                        "position.x": ch((i % 16) as f64), "position.y": ch((i % 9) as f64),
+                        "anchor.x": ch(0.), "anchor.y": ch(0.), "scale.x": ch(100.),
+                        "scale.y": ch(100.), "rotation": ch(0.), "opacity": ch(1.)
+                    },
+                    "d": {"color": "#FF6B1A", "w": 1800, "h": 1000}
+                })
+            })
+            .collect();
+        let project = json!({
+            "id": "P", "name": "P", "compId": "C", "compName": "C", "w": SIZE.0, "h": SIZE.1,
+            "fps": 30, "dur": 1, "bg": "#000000", "layers": layers, "comps": {}, "assets": {},
+            "markers": [], "work": [0, 1], "params": {}
+        });
+        Scene {
+            doc: Arc::new(pm_model::Document::new(
+                Some(pm_model::canonical::canonical_project(
+                    pm_model::json::parse(&project.to_string()).unwrap(),
+                )),
+                1,
+            )),
+            comp: "C".into(),
+            media: Arc::default(),
+            content: 1,
+        }
+    }
+    /// Draws `scene` and returns the GPU time its trace reports, its passes
+    /// and, `held`, how long the GPU took over all of the frame: it is kept
+    /// from starting until the frame is submitted whole.
+    fn draw(engine: &mut Engine, scene: &Scene, held: bool) -> (f64, u64, f64) {
+        engine.cache.clear();
+        let spec = FrameSpec::exact(
+            Ticks::ZERO,
+            Output {
+                width: SIZE.0,
+                height: SIZE.1,
+                display: 0,
+                headroom: 1.,
+                crop: None,
+            },
+        );
+        let gate = engine.metal.new_shared_event();
+        if held {
+            let wait = engine.queue.new_command_buffer();
+            wait.encode_wait_for_event(&gate, 1);
+            wait.commit();
+        }
+        let trace = Arc::new(std::sync::Mutex::new(Trace {
+            count_work: true,
+            ..Default::default()
+        }));
+        let sub = engine
+            .frame(scene, spec, None, &Default::default(), false, trace.clone())
+            .unwrap()
+            .unwrap();
+        assert!(sub.failures.is_empty(), "{:?}", sub.failures);
+        sub.commit();
+        let started = now();
+        gate.set_signaled_value(1);
+        sub.complete().unwrap();
+        let took = (now() - started) * 1e3;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let t = trace.lock().unwrap();
+            if let Some(ms) = t.render_gpu_ms {
+                let passes = t.work.get(pm_perf::Counter::RenderPasses)
+                    + t.work.get(pm_perf::Counter::ComputePasses);
+                return (ms, passes, took);
+            }
+            drop(t);
+            assert!(Instant::now() < deadline, "no GPU time was noted");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    /// A frame of a thousand passes is submitted in pieces, and the GPU is
+    /// well into it when the last one is submitted: the time reported is
+    /// what the GPU takes over all of them.
+    #[test]
+    fn a_frame_submitted_in_pieces_reports_the_time_of_all_of_them() {
+        let mut engine = Engine::new(Gpu::new("frame-pieces-time").unwrap()).unwrap();
+        let scene = blended(700);
+        draw(&mut engine, &scene, false);
+        let (mut reported, mut real) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..5 {
+            let (ms, passes, _) = draw(&mut engine, &scene, false);
+            assert!((800..4000).contains(&passes), "{passes} passes");
+            reported = reported.min(ms);
+            real = real.min(draw(&mut engine, &scene, true).2);
+        }
+        println!("reported {reported:.1} ms, real {real:.1} ms");
+        assert!(
+            reported > real * 0.7 && reported < real * 1.5,
+            "{reported:.1} ms reported of a frame the GPU takes {real:.1} ms over"
+        );
+    }
+}
+
+#[cfg(test)]
 mod playback_pool_tests {
     use super::*;
 
@@ -4550,6 +5108,8 @@ mod playback_pool_tests {
                 surface: surface.clone(),
                 failures: Arc::default(),
                 whole: true,
+                ahead: false,
+                drawn: None,
             });
         };
         // Paused pictures cached, and the settled picture shown and the
@@ -4616,13 +5176,15 @@ mod playback_pool_tests {
             None,
         )
         .unwrap();
+        let grant = 256 << 20;
+        engine.memory_client = crate::memory::Registration::alone(grant);
         let size = Size::new(1612, 850);
-        let grant = engine.memory_client.grant();
         let held: Vec<_> = (0..6)
             .map(|_| engine.cache_surface(size).unwrap())
             .collect();
         assert_eq!(engine.pool.len(), 6);
         drop(held);
+        engine.keep_playback_loop = false;
         let mut flights = VecDeque::new();
         for _ in 0..32 {
             if flights.len() == 3 {
@@ -4642,10 +5204,99 @@ mod playback_pool_tests {
         );
     }
 
+    /// Enough 4K frames wait for a scene cut in where memory is spared for
+    /// them; a project that never gets ahead holds no more than before.
+    #[test]
+    fn four_k_frames_wait_in_spared_memory_only() {
+        let mut engine =
+            Engine::without_definitions(Gpu::new("four-k-ahead").unwrap(), None).unwrap();
+        engine.playing_frame = Some(1. / 60.);
+        let size = Size::new(3840, 2160);
+        let mut ahead = |spare| {
+            engine.budgeted_spare = spare;
+            // Another test may simulate pressure meanwhile: none wait then.
+            loop {
+                let room = engine.ahead_room();
+                let frames = engine.output_capacity(size, true, room) - 1;
+                if crate::memory::pressure() == crate::memory::Pressure::Normal && room == spare / 3
+                {
+                    return frames;
+                }
+                std::thread::yield_now();
+            }
+        };
+        // The cache's own bytes follow the grant, which engines share: one
+        // frame waits in them at most.
+        assert!(ahead(0) <= 1);
+        assert!((1..=3).contains(&ahead(384 << 20)));
+        assert!((3..=5).contains(&ahead(768 << 20)));
+        let mut flights = VecDeque::new();
+        for _ in 0..16 {
+            if flights.len() == 3 {
+                flights.pop_front();
+            }
+            flights.push_back(engine.cache_surface_for(size, true).unwrap());
+            assert!(
+                engine.pool.len() <= 3,
+                "nothing waits, nothing more is held"
+            );
+        }
+    }
+
+    /// A short loop keeps every 4K frame it draws ahead until its turn.
+    #[test]
+    fn a_short_loop_keeps_the_frames_it_draws_ahead() {
+        let mut engine =
+            Engine::without_definitions(Gpu::new("loop-ahead").unwrap(), None).unwrap();
+        let project = pm_model::json::parse(r##"{"id":"P","compId":"C","w":3840,"h":2160,"fps":30,"dur":2,"layers":[],"comps":{},"assets":{}}"##).unwrap();
+        let scene = Scene {
+            doc: Arc::new(pm_model::Document::new(
+                Some(pm_model::canonical::canonical_project(project)),
+                1,
+            )),
+            comp: "C".into(),
+            media: Arc::default(),
+            content: 1,
+        };
+        let size = Size::new(3840, 2160);
+        let output = Output { width: 3840, height: 2160, display: 0, headroom: 1., crop: None };
+        let key = engine.cache_key(&scene, &FrameSpec::exact(Ticks::ZERO, output), size);
+        engine.playing_frame = Some(1. / 30.);
+        engine.budgeted_spare = 768 << 20;
+        assert!(engine.keep_playback_loop);
+        // Another test may simulate pressure meanwhile: none wait then.
+        let kept = loop {
+            engine.cache.clear();
+            let normal = || crate::memory::pressure() == crate::memory::Pressure::Normal;
+            let before = normal();
+            let depth = engine.output_capacity(size, true, engine.ahead_room()) - 1;
+            // The one on screen, then those ahead of their turn.
+            for n in 0..=depth {
+                let surface = engine.cache_surface_for(size, true).unwrap();
+                engine.cache.push_back(CachedFrame {
+                    key: key.clone(),
+                    composition: "C".into(),
+                    surface,
+                    failures: Arc::default(),
+                    whole: true,
+                    ahead: n > 0,
+                    drawn: None,
+                });
+            }
+            let waiting = engine.cache.iter().filter(|c| c.ahead).count();
+            if before && normal() && depth >= 3 {
+                break (waiting, depth);
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(kept.0, kept.1, "a frame was dropped before its turn");
+    }
+
     #[test]
     fn in_flight_stand_ins_share_the_output_cache_allowance() {
         let mut engine =
             Engine::without_definitions(Gpu::new("playback-output-pool").unwrap(), None).unwrap();
+        engine.memory_client = crate::memory::Registration::alone(256 << 20);
         let size = Size::new(1920, 1080);
         let bytes = u64::from(size.width) * u64::from(size.height) * 8;
         let capacity =
@@ -4685,6 +5336,8 @@ mod playback_pool_tests {
                     surface: surface.clone(),
                     failures: Arc::default(),
                     whole: true,
+                    ahead: false,
+                    drawn: None,
                 });
             }
             // Alternate exact cached pictures and uncached stand-ins, with
@@ -4757,6 +5410,94 @@ mod paused_media_tests {
             assert!(Instant::now() < deadline, "the clip's frame never landed");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    #[test]
+    fn frames_wait_ahead_only_while_memory_allows() {
+        use crate::memory::Pressure::{Critical, Normal, Warning};
+        assert_eq!(playing_ahead(Some(1. / 30.), Normal), 5);
+        assert_eq!(playing_ahead(Some(1. / 60.), Normal), 9);
+        for (frame, pressure) in [
+            (None, Normal),
+            (Some(1. / 30.), Warning),
+            (Some(1. / 30.), Critical),
+        ] {
+            assert_eq!(playing_ahead(frame, pressure), 0);
+        }
+    }
+    /// A playing frame drawn ahead is shown at its turn without being drawn
+    /// again, and is the picture its turn would have drawn. It waits through
+    /// a change of resolution, and an edit retires it.
+    #[test]
+    fn a_frame_drawn_ahead_is_the_picture_of_its_turn() {
+        let mut engine = Engine::new(Gpu::new("ahead-test").unwrap()).unwrap();
+        engine.keep_playback_loop = false;
+        let mut scene = stripes();
+        let output = Output {
+            width: 64,
+            height: 64,
+            display: 0,
+            headroom: 1.,
+            crop: None,
+        };
+        let at = |frame: i64, scale: f64| FrameSpec {
+            exact: false,
+            moment: Moment::Playing,
+            scale,
+            ..FrameSpec::exact(
+                Ticks::new(frame * pm_protocol::common::TICKS_PER_SECOND / 30).unwrap(),
+                output,
+            )
+        };
+        let ahead = |engine: &mut Engine, scene: &Scene, spec: FrameSpec| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let none = Default::default();
+                let sub = engine
+                    .frame(scene, spec, None, &none, Readback::Ahead, Arc::default())
+                    .unwrap()
+                    .unwrap();
+                sub.commit();
+                sub.complete().unwrap();
+                if !sub.stand_ins {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "the clip's frame never landed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let hit = |engine: &mut Engine, scene: &Scene, spec: FrameSpec| {
+            let trace = Arc::new(std::sync::Mutex::new(Trace::default()));
+            let none = Default::default();
+            let sub = engine
+                .frame(scene, spec, None, &none, true, trace.clone())
+                .unwrap()
+                .unwrap();
+            sub.commit();
+            sub.complete().unwrap();
+            let hit = trace.lock().unwrap().cache_hit;
+            (hit, sub.pixels())
+        };
+        let shown = drawn(&mut engine, &scene, at(0, 1.));
+        assert!(!shown.is_empty());
+        for (frame, scale) in [(1, 1.), (2, 0.5), (3, 1.)] {
+            ahead(&mut engine, &scene, at(frame, scale));
+        }
+        let mut apart = Engine::new(Gpu::new("at-its-turn-test").unwrap()).unwrap();
+        for (frame, scale) in [(1, 1.), (2, 0.5), (3, 1.)] {
+            let (cached, pixels) = hit(&mut engine, &scene, at(frame, scale));
+            assert!(cached, "frame {frame} was drawn again");
+            assert!(
+                pixels == drawn(&mut apart, &scene, at(frame, scale)),
+                "frame {frame}"
+            );
+        }
+        ahead(&mut engine, &scene, at(4, 1.));
+        scene.content += 1;
+        assert!(
+            !hit(&mut engine, &scene, at(4, 1.)).0,
+            "an edit draws it again"
+        );
+        assert!(engine.cache.len() <= 6 && engine.pool.len() <= POOL_BOUND);
     }
     /// A paused frame shows a large clip drawn small exactly as an export
     /// (a capture) draws it: the source read through the export's path, not
@@ -6584,6 +7325,79 @@ mod layer_drag_profile {
     }
 
     #[test]
+    fn studio_zoom_and_pan_crop_the_same_picture_as_fit() {
+        use pm_scene3d::{schema::Role, service::new_layer};
+        use serde_json::json;
+
+        let mut comp = json!({"id":"test","w":128,"h":72,"fps":30,"dur":1,"layers":[]});
+        let object = new_layer(
+            &comp, "sphere", "Sphere", Role::Object,
+            json!({"object":{"source":{"primitive":"sphere"}}}), json!({}), true, None, 0.,
+        ).unwrap();
+        comp["layers"] = json!([object]);
+        let project = json!({"id":"studio-zoom","compId":"test","comps":{"test":comp},"assets":{}});
+        let scene = Scene {
+            doc: pm_kernel::DocumentStore::new_untitled(
+                pm_model::json::parse(&project.to_string()).unwrap(),
+            ).snapshot().document,
+            comp: "test".into(),
+            media: Default::default(),
+            content: 1,
+        };
+        let mut engine = Engine::new(Gpu::new("studio-zoom").unwrap()).unwrap();
+        engine.studio_preview(crate::studio::Preview::Fast);
+        let draw = |engine: &mut Engine, output, moment| {
+            let spec = FrameSpec { exact: false, moment, ..FrameSpec::exact(Ticks::ZERO, output) };
+            let trace = Arc::new(Mutex::new(Trace::default()));
+            let frame = engine.frame(&scene, spec, None, &Default::default(), true, trace.clone())
+                .unwrap().unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            frame.commit();
+            frame.complete().unwrap();
+            let cached = trace.lock().unwrap().cache_hit;
+            (frame.pixels(), cached)
+        };
+        let fit = Output { width: 128, height: 72, display: 0, headroom: 1., crop: None };
+        let (reference, _) = draw(&mut engine, fit, Moment::Paused);
+        assert!(reference.windows(2).any(|p| p[0] != p[1]));
+        for moment in [Moment::Paused, Moment::Scrub, Moment::Playing] {
+            // A cold zoom cannot rely on an already cached Fit surface.
+            engine.clear_cache();
+            for (x, y) in [(0, 0), (45, 18), (64, 36)] {
+                let output = Output {
+                    width: 64, height: 36,
+                    crop: Some(crate::policy::Crop { x, y, canvas_width: 128, canvas_height: 72 }),
+                    ..fit
+                };
+                let (pixels, cached) = draw(&mut engine, output, moment);
+                let error = pixels.iter().enumerate().map(|(i, pixel)| {
+                    let index = (y as usize + i / 64) * 128 + x as usize + i % 64;
+                    (pixel[0] - reference[index][0]).abs()
+                }).fold(0.0_f64, f64::max);
+                assert!(error < 0.005, "{moment:?} crop ({x},{y}) error {error}");
+                if x != 0 && moment == Moment::Paused {
+                    assert!(cached, "panning should reuse the full 3D frame");
+                }
+            }
+            // At 400%, a fresh render into a non-16:9 viewport must agree
+            // with a crop of the full frame already held by the viewer.
+            let zoom = Output {
+                width: 80, height: 64,
+                crop: Some(crate::policy::Crop {
+                    x: 156, y: 110, canvas_width: 512, canvas_height: 288,
+                }),
+                ..fit
+            };
+            let (warm, cached) = draw(&mut engine, zoom, moment);
+            assert!(cached, "{moment:?} should reuse the same canvas at 400%");
+            engine.clear_cache();
+            let (cold, cached) = draw(&mut engine, zoom, moment);
+            assert!(!cached);
+            assert!(cold.iter().zip(&warm).all(|(a, b)| (a[0] - b[0]).abs() < 0.005));
+        }
+    }
+
+    #[test]
     fn studio_camera_motion_keeps_the_document_source() {
         use crate::studio::SceneSource;
         use pm_scene3d::{schema::Role, service::new_layer};
@@ -6612,6 +7426,7 @@ mod layer_drag_profile {
         let request = crate::studio::SceneRequest {
             composition: scene.comp.clone(), revision: scene.doc.revision(),
             ticks: 0, width: 64, height: 64,
+            still: None,
         };
 
         for x in [1., 2.] {
@@ -6624,6 +7439,24 @@ mod layer_drag_profile {
             let input = source.scene(&request).unwrap();
             assert_eq!(input.scene.camera.position.x, x as f32);
             assert!(!input.instances.is_empty());
+        }
+
+        // Preview-tier transitions (Paused Refine <-> Playing Playback <-> Scrub Live)
+        // must reuse the same ViewerSource/DocumentSource and never re-register effects.
+        for preview in [
+            crate::studio::Preview::Refine,
+            crate::studio::Preview::Playback,
+            crate::studio::Preview::Live,
+            crate::studio::Preview::Refine,
+            crate::studio::Preview::Final,
+        ] {
+            engine.studio_preview(preview);
+            engine.sync_studio(&scene, Ticks::ZERO).unwrap();
+            assert!(
+                Arc::ptr_eq(engine.studio_source.as_ref().unwrap(), &source),
+                "preview transition to {preview:?} rebuilt ViewerSource"
+            );
+            assert_eq!(engine.effects_registered, effects_registered);
         }
     }
 
@@ -6988,13 +7821,41 @@ mod playback_prepare_tests {
         let cache = (224 << 20) - 2 * 1920 * 1080 * 8;
         let (_, image, _, _, pool, _) = playback_cache_parts(false);
         let allowance = cache * pool / 100;
-        assert!(playback_pool_budget(allowance) >= 60 << 20);
-        assert!(playback_pool_budget(allowance) <= allowance);
+        assert!(playback_pool_budget(allowance, 0) >= 60 << 20);
+        assert!(playback_pool_budget(allowance, 0) <= allowance);
         assert!(cache * image / 100 >= 25_000_000);
 
         let (_, video_image, _, _, video_pool, _) = playback_cache_parts(true);
         assert!(cache * video_image / 100 >= 25_000_000);
-        assert!(playback_pool_budget(cache * video_pool / 100) >= 60_000_000);
+        assert!(playback_pool_budget(cache * video_pool / 100, 0) >= 60_000_000);
+    }
+
+    /// Targets, pyramids and the stills of the next cut stay within what the
+    /// governor spares, and the stills' room is never the pool's.
+    #[test]
+    fn playback_targets_leave_the_next_cuts_stills_their_room() {
+        // The engine's 12 parts of 14 of each budget (`pm_memory`).
+        for (budget, spare) in [(224u64 << 20, 384u64 << 20), (384 << 20, 768 << 20)] {
+            let stills = budget * 12 / 14 / 2;
+            let targets = playback_target_budget(40 << 20, spare, 0);
+            assert_eq!(targets, spare / 3 * 2);
+            assert!(playback_pool_budget(targets, spare) <= targets);
+            assert!(targets + stills <= spare);
+        }
+        assert_eq!(playback_target_budget(40 << 20, 0, 0), 40 << 20);
+        // Frames waiting for their turn take from the targets, byte for byte.
+        let (spare, uhd) = (768 << 20, 3840 * 2160 * 8);
+        let waiting = waiting_bytes(6 * uhd, uhd, spare);
+        assert_eq!(waiting, 5 * uhd - FRAME_CACHE_BYTES);
+        assert_eq!(
+            playback_target_budget(0, spare, waiting) + waiting,
+            512 << 20
+        );
+        assert_eq!(waiting_bytes(12 * uhd, uhd, spare), spare / 3);
+        // None waiting, no memory to spare: the grant pays, as for any frame.
+        assert_eq!(waiting_bytes(3 * uhd, uhd, spare), 0);
+        assert_eq!(waiting_bytes(6 * uhd, uhd, 0), 0);
+        assert_eq!(playback_pool_budget(200 << 20, 0), 96 << 20);
     }
 
     #[test]

@@ -1952,6 +1952,82 @@ impl Scene3dRenderer {
         }
     }
 
+    /// Whether the first sample of an [`super::exposure::expose`]d stack is
+    /// one picture of the scene.
+    pub(crate) fn joins_studio_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        exposed: &crate::plan::Draw,
+    ) -> bool {
+        let Some((layers, kinds)) = super::exposure::samples(exposed) else {
+            return false;
+        };
+        let super::Render3d::Studio { request, settings, final_output, shutter_samples } = kinds[0] else {
+            return false;
+        };
+        self.provider.as_mut().is_some_and(|provider| {
+            provider.joins(device, queue, &layers, request, *settings, *final_output, *shutter_samples)
+        })
+    }
+
+    /// An exposed stack traced into one film, or `None` to draw its samples.
+    pub(crate) fn render_exposed_studio(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &mut TargetPool,
+        exposed: &crate::plan::Draw,
+    ) -> Result<Option<Rendered3d>, Error3d> {
+        let Some((layers, kinds)) = super::exposure::samples(exposed) else {
+            return Ok(None);
+        };
+        let requests: Option<Vec<_>> = kinds
+            .iter()
+            .map(|kind| match kind {
+                super::Render3d::Studio { request, final_output: true, .. } => Some(request.clone()),
+                _ => None,
+            })
+            .collect();
+        let (Some(requests), super::Render3d::Studio { settings, .. }) = (requests, kinds[0]) else {
+            return Ok(None);
+        };
+        self.provider
+            .as_mut()
+            .ok_or("Studio scene provider is not attached")?
+            .render_exposure(device, queue, encoder, pool, &layers, &requests, *settings)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_studio_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &mut TargetPool,
+        layers: &[&str],
+        request: &super::provider::SceneRequest,
+        settings: super::provider::Settings,
+        final_output: bool,
+        shutters: u32,
+    ) -> Result<Option<Rendered3d>, Error3d> {
+        self.provider
+            .as_mut()
+            .ok_or("Studio scene provider is not attached")?
+            .render_layers(
+                device,
+                queue,
+                encoder,
+                pool,
+                layers,
+                request,
+                settings,
+                final_output,
+                shutters,
+            )
+    }
+
     /// Keeps only the shadow maps `scene`'s casting lights use (at most 4).
     fn keep_shadows(&mut self, scene: &Scene3d) {
         self.shadows.retain(|&i, _| {

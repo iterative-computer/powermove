@@ -63,6 +63,7 @@ export type StudioQuality =
   | "composition"
   | "draft"
   | "preview"
+  /** Only in settings saved before Final replaced it. */
   | "production"
   | "final";
 /** Presets saved before profile, codec and depth existed keep today's output. */
@@ -141,7 +142,7 @@ export interface ExportSnapshot {
     /** The composition has 3D layers; `saved` names its own quality preset. */
     studio?: {
       saved: string;
-      /** The resolved preset of this export (draft, preview, production, final, custom). */
+      /** The resolved preset of this export (draft, preview, final, custom). */
       preset?: string;
       /** The render time for the Render Time row ("12–60 min", "measuring…"). */
       estimate?: string;

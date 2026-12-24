@@ -158,6 +158,8 @@ pub struct AnimatedRaster {
     pub y0: f64,
     pub x1: f64,
     pub y1: f64,
+    /// The box of the letters alone, without their outline.
+    pub letters: [f64; 4],
 }
 
 /// The `TextContent` the layout reads from resolved content.
@@ -197,13 +199,25 @@ fn is_align(d: &Content, name: &str) -> bool {
     matches!(get(d, "align"), JsValue::String(s) if s.as_str() == Some(name))
 }
 
-/// `textGeometry(d)`.
+/// How far a text layer's outline reaches past its letters, in layer pixels
+/// (`d.stroke`); 0 for none.
+pub fn text_outline(d: &Content) -> f64 {
+    let width = get(d, "stroke").to_number();
+    if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// `textGeometry(d)`, with room for the outline.
 pub fn text_geometry(d: &Content, measure: &mut dyn TextMeasure) -> TextGeometry {
     let size = {
         let s = crate::scope::or0(get(d, "size").to_number());
         js_max(1.0, if s == 0.0 { 16.0 } else { s })
     };
-    let pad = (size * 0.6).ceil() + 24.0;
+    let outline = text_outline(d);
+    let pad = (size * 0.6).ceil() + 24.0 + outline.ceil();
     let center = is_align(d, "center");
     let right = is_align(d, "right");
     let leading = get(d, "leading");
@@ -242,7 +256,7 @@ pub fn text_geometry(d: &Content, measure: &mut dyn TextMeasure) -> TextGeometry
     };
     let anchor_x = x;
     let anchor_y = pad;
-    let selection = |ink_of: fn(&MeasuredLine) -> [f64; 4]| {
+    let selection = |ink_of: fn(&MeasuredLine) -> [f64; 4], outline: f64| {
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (
             f64::INFINITY,
             f64::INFINITY,
@@ -311,11 +325,12 @@ pub fn text_geometry(d: &Content, measure: &mut dyn TextMeasure) -> TextGeometry
             max_y = pad + size;
         }
         let ip = clamp(size * 0.055, 3.0, 12.0);
+        let reach = ip + outline;
         let mut sel = Selection {
-            x0: min_x - anchor_x - ip,
-            y0: min_y - anchor_y - ip,
-            x1: max_x - anchor_x + ip,
-            y1: max_y - anchor_y + ip,
+            x0: min_x - anchor_x - reach,
+            y0: min_y - anchor_y - reach,
+            x1: max_x - anchor_x + reach,
+            y1: max_y - anchor_y + reach,
             w: 0.0,
             h: 0.0,
         };
@@ -334,8 +349,9 @@ pub fn text_geometry(d: &Content, measure: &mut dyn TextMeasure) -> TextGeometry
         sel.h = sel.y1 - sel.y0;
         sel
     };
-    let sel = selection(|m| m.ink);
-    let anchor_box = selection(|m| m.anchor_ink);
+    let sel = selection(|m| m.ink, outline);
+    // An outline never moves the letters: anchoring measures without it.
+    let anchor_box = selection(|m| m.anchor_ink, 0.0);
     TextGeometry {
         w,
         h: hh,
@@ -475,7 +491,14 @@ impl<'d> Scope<'_, 'd> {
                 anchor_box: g.anchor_box,
             };
         };
-        let AnimatedRaster { x0, y0, x1, y1, .. } = raster;
+        let AnimatedRaster {
+            x0,
+            y0,
+            x1,
+            y1,
+            letters,
+            ..
+        } = raster;
         let w = js_max(1.0, x1 - x0);
         let h = js_max(1.0, y1 - y0);
         let (selection, anchor_box) = if !state.styles.is_empty() {
@@ -487,7 +510,16 @@ impl<'d> Scope<'_, 'd> {
                 w,
                 h,
             };
-            (s, s)
+            let [x0, y0, x1, y1] = letters;
+            let anchor_box = Selection {
+                x0,
+                y0,
+                x1,
+                y1,
+                w: js_max(1.0, x1 - x0),
+                h: js_max(1.0, y1 - y0),
+            };
+            (s, anchor_box)
         } else {
             let g = text_geometry(d, measure);
             (g.selection, g.anchor_box)
@@ -547,7 +579,9 @@ impl<'d> Scope<'_, 'd> {
             }
         }
         let d_size = get(d, "size").to_number();
-        let (mut x0, mut y0, mut x1, mut y1) = (0.0f64, 0.0f64, 1.0f64, js_max(1.0, d_size));
+        let outline = text_outline(d);
+        let mut letters = [0.0f64, 0.0f64, 1.0f64, js_max(1.0, d_size)];
+        let mut outlined = letters;
         let mut baselines = Vec::with_capacity(glyphs.len());
         for g in &glyphs {
             let baseline = g.unit.y + d_size * 0.82;
@@ -565,22 +599,28 @@ impl<'d> Scope<'_, 'd> {
             };
             let m = g.matrix;
             let pad = 4.0 + g.blur * 2.0;
-            for (x, y) in [(0.0, -h), (w, -h), (0.0, h * 0.3), (w, h * 0.3)] {
-                let xx = g.unit.x + m[0] * x + m[2] * y + m[4];
-                let yy = baseline + m[1] * x + m[3] * y + m[5];
-                x0 = js_min(x0, xx - pad);
-                y0 = js_min(y0, yy - pad);
-                x1 = js_max(x1, xx + pad);
-                y1 = js_max(y1, yy + pad);
+            for (b, o) in [(&mut letters, 0.0), (&mut outlined, outline)] {
+                let (left, top, right, bottom) = (-o, -h - o, w + o, h * 0.3 + o);
+                for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+                    let xx = g.unit.x + m[0] * x + m[2] * y + m[4];
+                    let yy = baseline + m[1] * x + m[3] * y + m[5];
+                    b[0] = js_min(b[0], xx - pad);
+                    b[1] = js_min(b[1], yy - pad);
+                    b[2] = js_max(b[2], xx + pad);
+                    b[3] = js_max(b[3], yy + pad);
+                }
             }
         }
+        // Whole pixels of room, so the letters keep their place in the pixel grid.
+        let room = |i: usize| (outlined[i] - letters[i]).abs().ceil();
         Some(AnimatedRaster {
             glyphs,
             baselines,
-            x0,
-            y0,
-            x1,
-            y1,
+            x0: letters[0] - room(0),
+            y0: letters[1] - room(1),
+            x1: letters[2] + room(2),
+            y1: letters[3] + room(3),
+            letters,
         })
     }
 

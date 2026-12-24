@@ -100,6 +100,23 @@ fn white_furnace_and_absorbing_fog_match_energy() {
         (mean - (-0.4f32).exp()).abs() < 0.03,
         "Beer local sphere expected exp(-.4), got {mean}"
     );
+    // Cells that hold everything in every other slice, plain and tinted.
+    s.world.volumes[0].shape = VolumeShape::Box;
+    s.world.volumes[0].density = 0.4;
+    for tinted in [false, true] {
+        let density: Vec<f32> = (0..3 * 5 * 8).map(|k| (k / 15 % 2) as f32).collect();
+        s.world.volume_grids = vec![Some(std::sync::Arc::new(pm_studio::environment::VolumeGrid {
+            dims: [3, 5, 8],
+            color: if tinted { vec![Vec3::ZERO; density.len()] } else { vec![] },
+            density,
+            id: tinted.into(),
+        }))];
+        s.world.validate().unwrap();
+        r.set_scene(&s, &s.prepare());
+        r.trace(1024, 4, true, 1000000);
+        let mean = center_mean(&mut r);
+        assert!((mean - (-0.4f32).exp()).abs() < 0.03, "Beer grid expected exp(-.4), got {mean}");
+    }
 }
 #[test]
 fn adaptive_stops_constant_pixels_and_resets() {
@@ -144,12 +161,13 @@ fn shared_blas_and_displacement_render_in_both_traversal_paths() {
             ..Default::default()
         },
     ];
-    r.set_scene(&s, &s.prepare());
+    let prepared = s.prepare();
+    r.set_scene(&s, &prepared);
     r.hardware_rt = true;
-    r.trace(64, 3, true, 1000000);
+    r.trace(256, 3, true, 1000000);
     let native = r.radiance();
     r.hardware_rt = false;
-    r.trace(64, 3, true, 1000000);
+    r.trace(256, 3, true, 1000000);
     let portable = r.radiance();
     let max = native
         .iter()
@@ -282,4 +300,125 @@ fn instance_layer_override_does_not_hide_the_geometry() {
             .expect("layer override must remain visible");
         assert_eq!(pick.layer, 7);
     }
+}
+
+#[test]
+fn catcher_responds_to_analytic_sky_intensity() {
+    // The overhead panel is completely hidden at the center of the floor.
+    // Only light from the rest of the hemisphere can fill this shadow.
+    let mut s = world_scene();
+    s.world = World::default();
+    // Black occluder isolates direct analytic sky fill from real floor-to-sphere bounce.
+    s.materials[0].base = Vec3::ZERO;
+    s.shadow_catcher = true;
+    s.backdrop = Vec3::splat(0.8);
+    s.camera = Camera::lens(v3(0., 2., 5.), Vec3::ZERO, 60., 0.);
+    s.objects.push(Object {
+        mesh: mesh::sphere(v3(0., 1., 0.), 0.5, 24, 48),
+        material: 0,
+    });
+    s.lights.push(pm_studio::scene::Softbox::aimed(
+        Vec3::ZERO, 0., 89., 4., 0.5, 0.5, Vec3::splat(20.),
+    ));
+    let mut r = Renderer::new(64, 48).expect("GPU");
+    r.set_scene(&s, &s.prepare());
+    for sky in [0., 1.] {
+        s.environment = (Vec3::splat(sky), Vec3::splat(sky));
+        r.set_camera(&s);
+        r.trace(32, 3, true, 64);
+        let center = r.finish(0).0[4 * (24 * 64 + 32)];
+        if sky == 0. {
+            assert!(center < 4, "unlit shadow retained artificial fill {center}");
+        } else {
+            assert!(center > 60, "missing sky illumination {center}");
+        }
+    }
+}
+
+#[test]
+fn overlapping_colored_smoke_preserves_each_phase_function() {
+    // A camera at the centre sees the same optical thickness in every
+    // direction. Green scatters without absorption in a constant white
+    // channel, so it must remain white regardless of the phase functions.
+    let mut s = world_scene();
+    s.camera = Camera::lens(Vec3::ZERO, v3(0., 0., -1.), 2400., 0.);
+    let slope = 0.8_f32;
+    let g = 0.75_f32;
+    let tau = 0.04_f32;
+    let map = s.world.hdri.as_mut().unwrap();
+    let (width, height) = (128, 64);
+    map.width = width;
+    map.height = height;
+    map.pixels = (0..height)
+        .flat_map(|j| {
+            let sin_theta = (std::f32::consts::PI * (j as f32 + 0.5) / height as f32).sin();
+            (0..width).map(move |i| {
+                let phi = std::f32::consts::TAU * (i as f32 + 0.5) / width as f32;
+                let radiance = 1. - slope * sin_theta * phi.cos();
+                v3(radiance, 1., radiance)
+            })
+        })
+        .collect();
+    let cloud = |anisotropy, color| Volume {
+        shape: VolumeShape::Sphere,
+        center: Vec3::ZERO,
+        size: Vec3::splat(1.),
+        density: tau * 0.5,
+        color,
+        anisotropy,
+    };
+    s.world.volumes = vec![cloud(g, v3(1., 1., 0.)), cloud(-g, v3(0., 1., 1.))];
+
+    // For a linear environment L = 1 + slope * cos(theta), the first
+    // angular moment of Henyey-Greenstein is g. Each medium accounts for
+    // half the collisions. Averaging their two g values would lose all
+    // red-blue contrast. Secondary encounters cost O(tau²).
+    let expected = (1. - (-tau).exp()) * slope * g;
+    let mut renderer = Renderer::new(16, 16).unwrap();
+    for _ in 0..2 {
+        renderer.set_scene(&s, &s.prepare());
+        renderer.trace(1024, 8, true, 1_000_000);
+        let pixels = renderer.linear_beauty();
+        assert_eq!(pixels.len(), 16 * 16 * 4);
+        let mut rgb = [0_f64; 3];
+        for pixel in pixels.chunks_exact(4) {
+            for i in 0..3 {
+                rgb[i] += f64::from(pixel[i]) / 256.;
+            }
+        }
+        let contrast = rgb[0] - rgb[2];
+        eprintln!("smoke {rgb:?}, red-blue {contrast}, thin limit {expected}");
+        assert!((rgb[1] - 1.).abs() < 0.004, "green channel {rgb:?}");
+        assert!(
+            (contrast - f64::from(expected)).abs() < 0.007,
+            "phase response {rgb:?}"
+        );
+        s.world.volumes.reverse();
+    }
+}
+
+#[test]
+fn measured_cells_are_found_from_the_volumes_own_rows() {
+    let mut s = world_scene();
+    s.world.sky = Some(Default::default());
+    s.world.volumes = vec![pm_studio::environment::Volume {
+        shape: pm_studio::environment::VolumeShape::Box,
+        center: Vec3::ZERO,
+        size: v3(1., 1., 1.),
+        density: 1.,
+        color: Vec3::ZERO,
+        anisotropy: 0.,
+    }; 2];
+    s.world.volume_noise = vec![Default::default(); 2];
+    s.world.volume_grids = vec![None, Some(std::sync::Arc::new(pm_studio::environment::VolumeGrid { dims: [2, 2, 1], density: vec![0.25, 0.5, 0.75, 1.], color: vec![], id: 9 }))];
+    let packed = s.world.pack(&[]);
+    // An upload may leave room before them, so a place counted from the
+    // start of the world would be wrong.
+    let volumes = packed[4][0] as usize;
+    let first = volumes + packed[volumes + 7][0] as usize;
+    // The most of each block comes before the cells.
+    let cells = first + 12 * 12 * 12 / 4;
+    assert_eq!(packed[cells], [0.25, 0.5, 0.75, 1.]);
+    assert_eq!((packed[first][0], packed[first + 1][1], packed[cells - 1][3]), (0.25, 0.5, 1.));
+    pm_studio::environment::validate_packed(&packed, 0).unwrap();
 }

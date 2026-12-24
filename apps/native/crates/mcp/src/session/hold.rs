@@ -1,23 +1,18 @@
 //! A suspended MCP write owns its session on a worker until release. The
 //! provider gets a held acknowledgement after four seconds, never a retry.
 use super::*;
-use pm_model::patch::PathPart;
 use std::{
     sync::{atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
+/// Whether the project still has `id`: a layer, or one of its compositions.
+fn in_project(root: &pm_model::Node, id: &str) -> bool {
+    pm_kernel::model::find_layer(root, id).is_some()
+        || root.get("comps").is_some_and(|comps| comps.get(id).is_some())
+}
 pub(super) struct PendingHold {
     receive: mpsc::Receiver<(Option<Active>, Result<Value>)>,
     cancel: Arc<AtomicBool>,
-}
-fn overlaps(a: &[PathPart], b: &[PathPart]) -> bool {
-    a.starts_with(b) || b.starts_with(a)
-}
-fn changed(before: &pm_kernel::Snapshot, after: &pm_kernel::Snapshot) -> Vec<Vec<PathPart>> {
-    pm_model::ops::diff_node_ops(before.root(), after.root())
-        .iter()
-        .map(|op| op.path().to_vec())
-        .collect()
 }
 fn order() -> &'static Mutex<std::collections::VecDeque<(String, u64)>> {
     static ORDER: std::sync::OnceLock<Mutex<std::collections::VecDeque<(String, u64)>>> =
@@ -109,13 +104,7 @@ impl McpSession {
         // contract. Co-edit admission belongs to an explicitly bound run.
         if self.agent_token.is_none()
             || self.bypass_hold
-            || ![
-                "apply_commands",
-                "edit_layer_strips",
-                "edit_video",
-                "edit_3d",
-            ]
-            .contains(&name)
+            || !super::EDITS.contains(&name)
         {
             return Ok(None);
         }
@@ -125,7 +114,7 @@ impl McpSession {
         let Some(project) = active.project.clone() else {
             return Ok(None);
         };
-        let (host, baseline, scopes) = {
+        let (host, baseline, yours_from) = {
             let mut automation = Automation::fenced(&self.host, active.document)?;
             let original = automation.original_view(&project)?;
             let target = args["compositionId"]
@@ -149,14 +138,6 @@ impl McpSession {
             // gesture advances the revision, so refresh before the no-hold
             // fast return. Unbound MCP retains its original revision guard.
             refresh(active, &mut automation, &project, self.writer)?;
-            let touching = !non_open
-                && (automation.coedit_host().is_some_and(|h| {
-                    h.kernel
-                        .published(&project)
-                        .is_some_and(|p| p.entry.is_some())
-                }) || crate::coedit::typing(&project)
-                    || Ticket::queued(&project, view.snapshot.doc_id));
-
             for command in args["commands"].as_array().into_iter().flatten() {
                 let target = command["target"]
                     .as_str()
@@ -164,10 +145,7 @@ impl McpSession {
                     .or_else(|| active.focus.first().map(String::as_str));
                 if let Some(target) = target {
                     if active.known_layers.contains(target)
-                        && view
-                            .snapshot
-                            .root()
-                            .is_none_or(|r| pm_kernel::model::find_layer(r, target).is_none())
+                        && view.snapshot.root().is_none_or(|r| !in_project(r, target))
                     {
                         return Err(Error {
                             code: "target_removed".into(),
@@ -179,83 +157,6 @@ impl McpSession {
                     }
                 }
             }
-            if !touching && active.owned_scopes.is_empty() {
-                return Ok(None);
-            }
-
-            let scopes = if name == "apply_commands" {
-                let cleaned = commands::clean_commands(
-                    args["commands"]
-                        .as_array()
-                        .map(Vec::as_slice)
-                        .unwrap_or_default(),
-                )?;
-                let batch = commands::plan_snapshot(
-                    &view.snapshot,
-                    &active.focus,
-                    &cleaned,
-                    active.time,
-                    Some(&automation.state()),
-                )?;
-                let mut scratch = pm_kernel::DocumentStore::scratch(&view.snapshot);
-                scratch
-                    .transact("Held write", Origin::Mcp, &batch.commands)
-                    .map_err(Error::kernel)?;
-                scratch
-                    .history()
-                    .peek_undo()
-                    .map(|r| r.forward.iter().map(|op| op.path().to_vec()).collect())
-                    .unwrap_or_default()
-            } else if name == "edit_layer_strips" || name == "edit_video" {
-                catalog::validate(name, args)?;
-                let p = automation.read_document(&project)?;
-                let body = if name == "edit_layer_strips" {
-                    crate::strips::plan(&p, args, active.time)?.body
-                } else {
-                    crate::video::plan(&p, &project, args, automation.media_registry.as_deref())?
-                        .body
-                };
-                match body {
-                    pm_kernel::WriteBody::Commands(commands) => {
-                        let mut scratch = pm_kernel::DocumentStore::scratch(&view.snapshot);
-                        scratch
-                            .transact("Held write", Origin::Mcp, &commands)
-                            .map_err(Error::kernel)?;
-                        scratch
-                            .history()
-                            .peek_undo()
-                            .map(|r| r.forward.iter().map(|op| op.path().to_vec()).collect())
-                            .unwrap_or_default()
-                    }
-                    pm_kernel::WriteBody::Ops(ops) => {
-                        ops.iter().map(|op| op.path().to_vec()).collect()
-                    }
-                }
-            } else {
-                vec![Vec::new()]
-            };
-            let epoch = crate::coedit::steer_epoch(&project);
-            let explicit_batch = args["commands"].as_array().is_some_and(|commands| {
-                !commands.is_empty() && commands.iter().all(|c| c["preserveHandEdits"] == false)
-            });
-            if epoch > active.steer_epoch && explicit_batch {
-                active
-                    .owned_scopes
-                    .retain(|owned| !scopes.iter().any(|path| overlaps(path, owned)));
-                active.steer_epoch = epoch;
-            }
-            if scopes.iter().any(|path| {
-                active
-                    .owned_scopes
-                    .iter()
-                    .any(|owned| overlaps(path, owned))
-            }) {
-                return Ok(Some(
-                    json!({"error":"user_owned","status":"dropped","reason":"The user owns this value for this turn. A fresh human steer must explicitly ask to change it; then send only those requested values with preserveHandEdits:false."}),
-                ));
-            }
-            // A different composition bypasses the user's hold, but never
-            // the ownership check above.
             if non_open {
                 return Ok(None);
             }
@@ -271,12 +172,16 @@ impl McpSession {
             if !touching {
                 return Ok(None);
             }
-            let baseline = host
-                .kernel
-                .published(&project)
+            let published = host.kernel.published(&project);
+            let baseline = published
+                .as_ref()
                 .and_then(|p| p.entry_before.clone())
                 .unwrap_or(view.snapshot);
-            (host, baseline, scopes)
+            // The document as it was before the person's edit, in the
+            // kernel's own form, to tell what they change while this waits.
+            let yours_from =
+                published.map(|p| p.entry_before.clone().unwrap_or(p.snapshot.clone()));
+            (host, baseline, yours_from)
         };
         let mut worker = McpSession {
             host: self.host.clone(),
@@ -296,9 +201,11 @@ impl McpSession {
             rolled_back: false,
             script_deadline: None,
             script_halt: None,
+            script_live: None,
             connection_lost: Arc::default(),
             defer_reads: false,
             deferred: None,
+            failed_script: None,
             script_shown: Vec::new(),
             script_not_shown: 0,
             script_watched: Vec::new(),
@@ -307,6 +214,7 @@ impl McpSession {
             heard_held: 0.,
             heard_in: None,
             client: self.client.clone(),
+            implicit: self.implicit,
             progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
@@ -389,7 +297,6 @@ impl McpSession {
                     .lock()
                     .map_err(|_| Error::unavailable("MCP host stopped"))?;
                 let current = automation.view(&project)?.snapshot;
-                let user = changed(&baseline, &current);
                 let active = worker.active.as_mut().unwrap();
                 for target in active.focus.iter().map(String::as_str).chain(
                     args["commands"]
@@ -414,73 +321,36 @@ impl McpSession {
                         });
                     }
                 }
-                active.owned_scopes.extend(user);
+                // Plan the complete operation on the released document. In
+                // particular, never replay patches from a provisional drag.
                 refresh(active, &mut automation, &project, worker.writer)?;
-                // Committed user edits own the path even if two edits return
-                // its value to the pre-hold value. A net snapshot diff alone
-                // loses that intent; cancelled provisional edits own nothing.
-                let contested: Vec<_> = scopes
-                    .iter()
-                    .filter(|path| {
-                        active
-                            .owned_scopes
-                            .iter()
-                            .any(|owned| overlaps(path, owned))
-                    })
-                    .cloned()
-                    .collect();
-                let mut landing_args = args.clone();
-                let dropped = !contested.is_empty();
-                if dropped {
-                    if name != "apply_commands" {
-                        return Ok(
-                            json!({"status":"dropped","reason":"The user changed a value while this transaction waited. Their value is kept."}),
-                        );
-                    }
-                    let mut remaining = Vec::new();
-                    for command in args["commands"].as_array().into_iter().flatten() {
-                        let cleaned = commands::clean_commands(std::slice::from_ref(command))?;
-                        let planned = commands::plan_snapshot(
-                            &baseline,
-                            &active.focus,
-                            &cleaned,
-                            active.time,
-                            Some(&automation.state()),
-                        );
-                        let Ok(planned) = planned else {
-                            return Ok(
-                                json!({"status":"dropped","reason":"A dependent write cannot safely land by itself after the user's change."}),
-                            );
-                        };
-                        let mut scratch = pm_kernel::DocumentStore::scratch(&baseline);
-                        scratch
-                            .transact("Held command", Origin::Mcp, &planned.commands)
-                            .map_err(Error::kernel)?;
-                        let paths: Vec<_> = scratch
-                            .history()
-                            .peek_undo()
-                            .map(|r| r.forward.iter().map(|op| op.path().to_vec()).collect())
-                            .unwrap_or_default();
-                        if !paths
-                            .iter()
-                            .any(|path| contested.iter().any(|owned| overlaps(path, owned)))
-                        {
-                            remaining.push(command.clone());
-                        }
-                    }
-                    if remaining.is_empty() {
-                        return Ok(
-                            json!({"status":"dropped","reason":"The user changed this value while it waited. Their value is kept and user-owned for this turn."}),
-                        );
-                    }
-                    landing_args["commands"] = json!(remaining);
-                }
                 drop(automation);
-                let mut result = worker.dispatch_inner(&name, &landing_args)?;
-                result["status"] = json!(if dropped { "dropped" } else { "applied" });
-                if dropped {
-                    result["appliedRemainder"] = json!(true);
-                    result["reason"] = json!("Kept the user's values; independent writes landed.");
+                let landing_on = host
+                    .kernel
+                    .published(&project)
+                    .map(|p| (p.snapshot.clone(), p.changes.clone()));
+                let mut result = worker.dispatch_inner(&name, &args)?;
+                result["status"] = json!("applied");
+                // The write lands on the latest document. If it replaced
+                // values the person changed while it waited, say so to them
+                // (with Undo) and to the agent.
+                let landed = host.kernel.published(&project).map(|p| p.snapshot.clone());
+                if let (Some(before), Some((current, changes)), Some(after)) =
+                    (yours_from.as_ref(), landing_on.as_ref(), landed.as_ref())
+                    && let Some(overwrite) = crate::overwrite::Overwrite::between(
+                        &project,
+                        super::agent_name(worker.agent_token.as_deref()),
+                        before,
+                        current,
+                        after,
+                        changes,
+                    )
+                {
+                    result["overwrote"] = overwrite.described();
+                    result["note"] = json!(
+                        "This replaced values the person changed while the write waited. They were told and can undo it. Mention it in your reply; don't reapply it if they undo."
+                    );
+                    host.publish_overwrite(overwrite);
                 }
                 Ok(result)
             })();

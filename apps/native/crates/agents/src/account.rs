@@ -872,7 +872,9 @@ impl Accounts {
             match installed {
                 Err(why) if !crate::approved::never_answered(&why) && !cancel.load(Ordering::Acquire) => {
                     eprintln!("powermove: {} {} didn't install: {why}", runtime.title(), pin.version);
-                    self.environment.approvals(runtime).refuse(&pin.version);
+                    if crate::runtime::is_unfit(&why) {
+                        self.environment.approvals(runtime).refuse(&pin.version);
+                    }
                     // Nothing here to fall back on: this build's own.
                     if self.environment.older_binary(runtime).is_some() {
                         return Err(why);
@@ -891,9 +893,8 @@ impl Accounts {
     /// Asks which version of `runtime` is approved now, about once a day at
     /// most, in an app that may.
     fn check_approval(&self, runtime: Runtime, registry: &crate::runtime::NpmRegistry) {
-        if self.environment.runtime_updates.load(Ordering::Acquire) {
-            self.environment.approvals(runtime).check(|| registry.approval(runtime));
-        }
+        let updates = self.environment.runtime_updates.get();
+        self.environment.approvals(runtime).check(updates, || registry.approval(runtime));
     }
     /// After an older pin's runtime answered a refresh, the current one comes
     /// quietly: the row keeps saying who is signed in meanwhile, and a
@@ -910,7 +911,7 @@ impl Accounts {
                 slot.upgrading = on;
             }
         };
-        if self.environment.runtime_updates.load(Ordering::Acquire) {
+        if self.environment.approvals(runtime).asks(self.environment.runtime_updates.get()) {
             // What the person asks for next ends this request too.
             let stop = self.slots.lock().unwrap().get(provider.name()).map(|s| s.cancel.clone());
             let registry = crate::runtime::NpmRegistry::for_vars(&self.environment.vars);
@@ -2101,6 +2102,7 @@ mod tests {
         assert!(!claude_key_fallback(&Err("Claude Code did not return an account status.".into())));
     }
     use super::*;
+    use crate::approved::Updates;
     #[test]
     fn a_plan_reads_as_words() {
         assert_eq!(plan_name("plus"), "Plus");
@@ -2892,7 +2894,7 @@ for line in sys.stdin:
                 )
                 .unwrap();
                 let environment = profile.environment(&npm, &[(var.as_str(), key.clone())]);
-                environment.runtime_updates.store(may, Ordering::Release);
+                environment.runtime_updates.set(if may { Updates::On } else { Updates::Never });
                 let accounts = quiet(environment);
                 accounts.refresh(provider);
                 let named = if may { new } else { old };
@@ -2923,7 +2925,7 @@ for line in sys.stdin:
             let (npm, asked) = serve(files);
             let profile = Profile::new("account-refused");
             let environment = profile.environment(&npm, &[(var.as_str(), key)]);
-            environment.runtime_updates.store(true, Ordering::Release);
+            environment.runtime_updates.set(Updates::On);
             let own = crate::runtime::bundled_pin(runtime, crate::runtime::current_arch());
             let accounts = quiet(environment);
             // This stand-in npm hasn't the build's own either; that it was asked is the point.
@@ -2932,6 +2934,58 @@ for line in sys.stdin:
             assert!(asked.iter().any(|p| p.starts_with("999.0.0") && p.ends_with(".tgz")), "{asked:?}");
             assert!(asked.last().unwrap().ends_with(&format!("/{}", own.package_version())), "{asked:?}");
             assert_eq!(accounts.environment.pin(runtime).version, own.version);
+        }
+    }
+    /// With updates off, a withdrawal still reaches an app on an approved
+    /// version: it goes back to the build's own.
+    #[test]
+    fn a_withdrawal_arrives_with_updates_off() {
+        for (runtime, _) in RUNTIMES {
+            let file = format!("{}-runtime/approved.json", runtime.name());
+            let (var, key, mut files) = approved(runtime, "#!/bin/sh\necho 999.0.0\n");
+            let approval = files.remove(&file).unwrap();
+            let withdrawn = json!({"sequence":2,(runtime.name()):null});
+            let withdrawn = crate::approved::tests::signed(runtime, &withdrawn).1;
+            let (npm, asked) = serve(BTreeMap::from([(file, withdrawn)]));
+            let profile = Profile::new("account-withdrawn");
+            let environment = profile.environment(&npm, &[(var.as_str(), key)]);
+            let root = environment.runtimes_root();
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(format!("{}-approved.json", runtime.name())), approval).unwrap();
+            environment.runtime_updates.set(Updates::Withdrawals);
+            assert_eq!(environment.pin(runtime).version, "999.0.0");
+            let accounts = quiet(environment);
+            // This stand-in npm hasn't the build's own; which one it is asked for is the point.
+            assert!(accounts.install(runtime, &AtomicBool::default(), &mut |_| true).is_err());
+            let own = crate::runtime::bundled_pin(runtime, crate::runtime::current_arch());
+            assert_eq!(accounts.environment.pin(runtime).version, own.version);
+            let asked = asked.lock().unwrap().clone();
+            assert!(asked.last().unwrap().ends_with(&format!("/{}", own.package_version())), "{asked:?}");
+            assert!(!asked.iter().any(|p| p.contains("999.0.0")), "{asked:?}");
+        }
+    }
+    /// What goes wrong on this Mac says nothing about the version: it is
+    /// tried again next time, not set aside for a week.
+    #[test]
+    fn a_local_failure_doesnt_set_an_approved_version_aside() {
+        for (runtime, _) in RUNTIMES {
+            let (var, key, files) = approved(runtime, "#!/bin/sh\necho 999.0.0\n");
+            let (npm, _) = serve(files);
+            let profile = Profile::new("account-local-failure");
+            let environment = profile.environment(&npm, &[(var.as_str(), key)]);
+            environment.runtime_updates.set(Updates::On);
+            // Nothing can be written where versions go.
+            let versions = environment.runtimes_root().join(".versions");
+            std::fs::create_dir_all(&versions).unwrap();
+            let mode = |mode| std::fs::set_permissions(&versions, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+            mode(0o500);
+            let accounts = quiet(environment);
+            let install = || accounts.install(runtime, &AtomicBool::default(), &mut |_| true);
+            let failed = install();
+            mode(0o700);
+            assert!(failed.is_err());
+            assert_eq!(accounts.environment.pin(runtime).version, "999.0.0");
+            install().expect("installs once there is room");
         }
     }
     /// Sign In Again after a pin moved runs on the runtime signed in with,

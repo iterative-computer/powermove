@@ -9,6 +9,7 @@ pub use pm_render::scene3d::provider::SurfaceHit;
 pub enum SurfaceQueryKind {
     Hover,
     Click,
+    FocusGuide,
 }
 
 #[derive(Clone, Debug)]
@@ -16,6 +17,7 @@ pub struct SurfaceReply {
     pub stamp: Stamp,
     pub time: Ticks,
     pub hit: Option<SurfaceHit>,
+    pub grid: Option<pm_render::scene3d::provider::FocusGrid>,
 }
 pub type Reply = Result<SurfaceReply, String>;
 pub(crate) struct Pending {
@@ -121,6 +123,7 @@ pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
                 ticks: p.time.get(),
                 width: side(w),
                 height: side(h),
+                still: None,
             };
             Some((
                 *id,
@@ -137,8 +140,12 @@ pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
     let Some((id, p, scene, request, resources, preview, current, view)) = work else {
         return;
     };
+    let mut grid = None;
     let result = if current != p.stamp {
         Err("surface query frame is stale".into())
+    } else if p.kind == SurfaceQueryKind::FocusGuide {
+        grid = engine.focus_grid(&request, &view);
+        Ok(None)
     } else {
         engine.set_resources(resources);
         engine.studio_preview(preview);
@@ -157,6 +164,7 @@ pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
             stamp: p.stamp,
             time: p.time,
             hit,
+            grid,
         })
     };
     let _ = p.reply.try_send(result);

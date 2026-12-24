@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = ["kernel"]
-kernel = ["dep:pm-kernel", "dep:pm-scene3d"]
+kernel = ["dep:pm-kernel", "dep:pm-scene3d", "dep:pm-code3d"]
 studio-oidn = ["pm-studio3d-engine/oidn"]
 native-cad-tests = ["kernel", "pm-scene3d/native-cad-tests"]
 
@@ -17,6 +17,7 @@ pm-studio3d-engine = { path = "../studio3d-engine" }
 anyhow = "1"
 async-channel = "2"
 pm-scene3d = { path = "../scene3d", optional = true }
+pm-code3d = { path = "../code3d", optional = true }
 pm-kernel = { path = "../kernel", optional = true }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
 pm-audio = { path = "../../../../engine/crates/pm-audio" }
@@ -73,6 +74,12 @@ harness = false
 [[test]]
 name = "playback_start"
 harness = false
+
+# Manual 3D export noise survey (PM_NOISE_PROJECT); a no-op without it.
+[[test]]
+name = "studio_export_noise"
+harness = false
+required-features = ["kernel"]
 
 # The screen artwork contains text. The headless font service runs on main.
 [[test]]

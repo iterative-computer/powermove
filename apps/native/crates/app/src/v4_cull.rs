@@ -17,8 +17,8 @@
 use super::SurfaceView;
 use crate::v4_control::Kind;
 use gpui::{
-    AnyElement, Display, FlexDirection, IntoElement, ParentElement, Position, ScrollHandle,
-    Styled, Window, canvas, div, px,
+    AbsoluteLength, AnyElement, DefiniteLength, Display, FlexDirection, IntoElement, Length,
+    ParentElement, Position, ScrollHandle, Styled, Window, canvas, div, px,
 };
 use pm_surface::Id;
 use std::{
@@ -63,10 +63,18 @@ pub(super) struct Cull {
     /// panel), and its offset when the panel was last laid out: a wheel step
     /// moves the panel before it is drawn again, by the difference.
     outer: Option<(ScrollHandle, Rc<std::cell::Cell<f32>>)>,
+    /// Where the dock put the panel's top, now and when the panel was last
+    /// laid out: its column moves the panel without drawing it (P-MOVED-VIEW).
+    placed: (f32, Rc<std::cell::Cell<f32>>),
+    /// How far past what shows this frame builds every row, while it leaves
+    /// some out.
+    margin: f32,
     /// That body is being scrolled: rows are kept a viewport past each
     /// edge, as its layer records, until the steps stop (counted, so only
     /// the last step's rest ends it).
     wheeling: Option<u64>,
+    /// Where the panel's own scrollers were when that scroll began.
+    wheeled_from: f32,
 }
 
 impl Cull {
@@ -74,9 +82,13 @@ impl Cull {
     /// out (with [`SurfaceView::scrolls_in`]).
     pub(super) fn outer_mark(&self) -> Option<AnyElement> {
         let (handle, then) = self.outer.clone()?;
+        let (top, placed) = self.placed.clone();
         Some(
             canvas(
-                move |_, _, _| then.set(clamped(&handle)),
+                move |_, _, _| {
+                    then.set(clamped(&handle));
+                    placed.set(top);
+                },
                 |_, _, _, _| {},
             )
             .absolute()
@@ -94,16 +106,6 @@ impl Cull {
         for extent in self.extents.borrow_mut().values_mut() {
             extent.0 = f32::NAN;
         }
-    }
-    /// What stands in for a node left out: a box of its height, keeping its
-    /// place recorded when it was measured.
-    pub(super) fn stand_in(&self, id: Id) -> Option<AnyElement> {
-        let height = *self.culled.get(&id)?;
-        let mut stand_in = div().flex_none().w_full().h(px(height));
-        if let Some(record) = self.record(id) {
-            stand_in = stand_in.relative().child(record);
-        }
-        Some(stand_in.into_any_element())
     }
     /// Records where a built node sits, when it is one whose place is kept.
     pub(super) fn record(&self, id: Id) -> Option<AnyElement> {
@@ -138,6 +140,7 @@ impl SurfaceView {
         self.cull.culled_in.clear();
         self.cull.measured.clear();
         self.cull.pending = false;
+        self.cull.margin = f32::MAX;
         if !voiceover_running() {
             let focused = self
                 .focus
@@ -185,7 +188,8 @@ impl SurfaceView {
                 // past its end (or above the top) until the next layout.
                 let moved = self.cull.outer.as_ref().map_or(0., |(outer, then)| {
                     clamped(outer) - then.get()
-                });
+                }) + self.cull.placed.0
+                    - self.cull.placed.1.get();
                 let (top, offset) = (f32::from(bounds.origin.y) + moved, clamped(&handle));
                 let from = top.max(0.) - top - offset;
                 let to = (top + f32::from(bounds.size.height)).min(window_height) - top - offset;
@@ -195,6 +199,7 @@ impl SurfaceView {
                 // on each step and only need spare rows around the edges
                 // for content still being measured.
                 let margin = if self.layered() { shown } else { shown * NEAR };
+                self.cull.margin = self.cull.margin.min(margin);
                 let near = (from - margin, to + margin);
                 let mut budget = MEASURE_PER_FRAME;
                 let before = self.cull.culled.len();
@@ -248,6 +253,36 @@ impl SurfaceView {
                 "ms": started.elapsed().as_secs_f64() * 1000.}));
         }
     }
+    /// What stands in for a node left out: a box of its height with the
+    /// space the node keeps above and below it (the rows of a list stand
+    /// apart by theirs), so the rows after it stay where they are. Its place
+    /// stays recorded when it was measured.
+    pub(super) fn stand_in(&self, id: Id) -> Option<AnyElement> {
+        let height = *self.cull.culled.get(&id)?;
+        let mut stand_in = div().flex_none().w_full().h(px(height));
+        if let Some(node) = self.prepared.node(id).filter(|_| self.keeps_margins(id)) {
+            stand_in.style().margin.top = node.style.margin.top;
+            stand_in.style().margin.bottom = node.style.margin.bottom;
+        }
+        if let Some(record) = self.cull.record(id) {
+            stand_in = stand_in.relative().child(record);
+        }
+        Some(stand_in.into_any_element())
+    }
+    /// Whether node `id` is drawn with its style's margins: a native control
+    /// or a text field stands in a slot of its own, which has none.
+    fn keeps_margins(&self, id: Id) -> bool {
+        !self.controls.contains_key(&id)
+            && !self.fields.contains_key(&id)
+            && !self.cull.deferred.contains_key(&id)
+    }
+    /// The space node `id` keeps above and below it in a stack.
+    fn margins(&self, id: Id) -> (f32, f32) {
+        self.prepared
+            .node(id)
+            .filter(|_| self.keeps_margins(id))
+            .map_or((0., 0.), |n| (points(n.style.margin.top), points(n.style.margin.bottom)))
+    }
     /// Lays out the children of node `id` (at `top` in its scroller's
     /// content) as far as deciding which are left out, and returns the
     /// node's height.
@@ -291,13 +326,19 @@ impl SurfaceView {
             }
             return known.map_or_else(|| tallest.max(self.estimate(id, extents)), |(_, h)| h);
         }
+        // Where the next child goes, when its own place is not known.
         let mut cursor = known.map_or(top, |(t, _)| t);
+        let gap = gap(&node.style);
+        let mut first = true;
         for &child in &node.children {
             let Some(c) = prepared.node(child) else {
                 continue;
             };
             if c.hidden {
                 continue;
+            }
+            if c.style.position != Some(Position::Absolute) && !std::mem::take(&mut first) {
+                cursor += gap;
             }
             // A virtual list places its own rows; a native view draws itself.
             if c.virtual_window.is_some() || c.native.is_some() {
@@ -310,6 +351,8 @@ impl SurfaceView {
                 cursor += if c.is_plain_text { self.leaf() } else { 0. };
                 continue;
             }
+            let (above, below) = self.margins(child);
+            cursor += above;
             self.cull.measured.insert(child, handle.clone());
             let measured = extents.get(&child).copied();
             let (child_top, height) = match measured {
@@ -330,10 +373,10 @@ impl SurfaceView {
                     self.cull.pending = true;
                 }
                 self.cull.culled.insert(child, height);
-                cursor = child_top + height;
+                cursor = child_top + height + below;
             } else {
                 let built = self.flow(child, scroller, child_top, near, extents, budget);
-                cursor = child_top + built;
+                cursor = child_top + built + below;
             }
         }
         known.map_or(cursor - top, |(_, h)| h)
@@ -351,11 +394,16 @@ impl SurfaceView {
             return self.leaf();
         }
         if stacks(&node.style) {
-            node.children
+            let heights: Vec<f32> = node
+                .children
                 .iter()
                 .filter(|c| self.prepared.node(**c).is_some_and(|c| !c.hidden))
-                .map(|c| self.estimate(*c, extents))
-                .sum()
+                .map(|c| {
+                    let (above, below) = self.margins(*c);
+                    above + self.estimate(*c, extents) + below
+                })
+                .collect();
+            heights.iter().sum::<f32>() + gap(&node.style) * heights.len().saturating_sub(1) as f32
         } else {
             self.table.tokens.metrics.form_row
         }
@@ -370,6 +418,14 @@ impl SurfaceView {
         if self.cull.outer.is_none() {
             self.cull.outer = Some((body.clone(), Default::default()));
         }
+    }
+    /// Where the dock puts the panel's top, before the panel is drawn there.
+    pub(crate) fn placed_at(&mut self, top: f32) {
+        self.cull.placed.0 = top;
+    }
+    /// How far above and below what shows every row was built.
+    pub(crate) fn built_past(&self) -> gpui::Pixels {
+        px(if self.culls() { self.cull.margin } else { f32::MAX })
     }
     /// Whether this frame leaves rows of scroller `id` out.
     pub(super) fn culls_in(&self, id: Id) -> bool {
@@ -393,25 +449,59 @@ impl SurfaceView {
             || (self.cull.outer.is_some() && self.cull.wheeling.is_some())
     }
     /// A wheel step over the panel in a body that scrolls: the first of a
-    /// scroll draws the panel again with rows past each edge, for the body's
-    /// layer to replay the steps after; the panel rests once they stop.
+    /// scroll draws the panel again with rows past each edge (when it left
+    /// rows out), for the body's layer to replay the steps after; the panel
+    /// rests once they stop.
     pub(super) fn body_wheeled(&mut self, cx: &mut gpui::Context<Self>) {
         if self.cull.outer.is_none() {
             return;
         }
         let step = self.cull.wheeling.map_or(0, |n| n + 1);
-        if self.cull.wheeling.replace(step).is_none() {
+        if self.cull.wheeling.is_none() {
+            // The scroll moves the rows under the pointer: washes stop where
+            // they head (PM-732: one fading out drew the panel every frame).
+            self.washes.finish();
+            self.cull.wheeled_from = self.scroll_offsets();
+        }
+        // A panel that left no row out has every row built already: wider
+        // margins would build nothing more (PM-710).
+        if self.cull.wheeling.replace(step).is_none() && self.culls() {
             cx.notify();
         }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(WHEEL_REST).await;
-            let _ = this.update(cx, |v, _| {
+            let _ = this.update(cx, |v, cx| {
                 if v.cull.wheeling == Some(step) {
-                    v.cull.wheeling = None;
+                    v.end_scroll(cx);
                 }
             });
         })
         .detach();
+    }
+    /// Wheel steps over the panel, seen before any of its own scrollers
+    /// takes them (one that scrolls stops the event there, PM-732: the
+    /// panel never knew it was being scrolled, so its scrollers never became
+    /// layers and Properties drew again on every step).
+    pub(super) fn body_wheel_watch(&self, cx: &mut gpui::Context<Self>) -> Option<AnyElement> {
+        self.cull.outer.as_ref()?;
+        let view = cx.entity().downgrade();
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let shown = window.content_mask().bounds.intersect(&bounds);
+                    let view = view.clone();
+                    window.on_mouse_event(move |e: &gpui::ScrollWheelEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Capture && shown.contains(&e.position) {
+                            let _ = view.update(cx, |v, cx| v.body_wheeled(cx));
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element(),
+        )
     }
     /// While its body is being scrolled: the pointer moving anywhere in the
     /// window ends the scroll for the panel (a person scrolls, then moves on),
@@ -427,7 +517,7 @@ impl SurfaceView {
                     let view = view.clone();
                     window.on_mouse_event(move |_: &gpui::MouseMoveEvent, phase, _, cx| {
                         if phase == gpui::DispatchPhase::Bubble {
-                            let _ = view.update(cx, |v, _| v.cull.wheeling = None);
+                            let _ = view.update(cx, |v, cx| v.end_scroll(cx));
                         }
                     });
                 },
@@ -435,6 +525,34 @@ impl SurfaceView {
             .absolute()
             .into_any_element(),
         )
+    }
+    /// The scroll ended (its steps rested, or the pointer moved).
+    fn end_scroll(&mut self, cx: &mut gpui::Context<Self>) {
+        self.cull.wheeling = None;
+        let crossed = std::mem::take(&mut self.groups_crossed);
+        if self.heading.settle() || crossed {
+            cx.notify();
+        }
+    }
+    /// Whether the panel is being scrolled (its body or its own scrollers),
+    /// until the steps rest or the pointer moves.
+    pub(crate) fn scrolling(&self) -> bool {
+        self.cull.wheeling.is_some()
+    }
+    /// Whether the scroll under way moves a list of the panel's own, which
+    /// records its rows to replay them, and not the body around the panel.
+    pub(crate) fn scrolls_itself(&self) -> bool {
+        self.scrolling() && self.scroll_offsets() != self.cull.wheeled_from
+    }
+    /// Whether the last frame left rows out: a body that scrolls around the
+    /// panel draws it again on each step, so rows come back as they near.
+    pub(crate) fn culls(&self) -> bool {
+        !self.cull.culled.is_empty()
+    }
+    /// How many rows the last frame left out.
+    #[cfg(test)]
+    pub(crate) fn rows_left_out(&self) -> usize {
+        self.cull.culled.len()
     }
     /// Whether node `id` or one of its ancestors is left out this frame.
     pub(super) fn left_out(&self, mut id: Id) -> bool {
@@ -483,6 +601,19 @@ fn stacks(style: &gpui::StyleRefinement) -> bool {
         ),
         Some(Display::Block) | None => true,
         _ => false,
+    }
+}
+
+/// The space a stack keeps between its children.
+fn gap(style: &gpui::StyleRefinement) -> f32 {
+    points(style.gap.height.map(Length::Definite))
+}
+
+/// A length in points; the compiler gives every space of a panel in them.
+pub(super) fn points(length: Option<Length>) -> f32 {
+    match length {
+        Some(Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(p)))) => p.into(),
+        _ => 0.,
     }
 }
 

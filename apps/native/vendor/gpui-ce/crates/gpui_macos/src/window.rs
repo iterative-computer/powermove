@@ -1225,6 +1225,9 @@ impl MacWindowState {
         let Some(moved) = self.direct_moved else {
             return;
         };
+        if crate::composition::never_waits(self.native_view.as_ptr() as usize) {
+            return;
+        }
         let idle = self.direct_source.as_mut().is_none_or(|source| source.idle());
         let waiting = self.force_render_pending || self.present_pending;
         if !crate::composition::leaves_direct(moved.elapsed(), waiting, idle) {
@@ -2617,7 +2620,12 @@ impl PlatformWindow for MacWindow {
                     (link, pending, false)
                 }
             };
-            match crate::composition::step(pace, link, pending, in_hand) {
+            let step = if pace == Pace::Link && crate::composition::never_waits(view) {
+                Step::EnterDirect
+            } else {
+                crate::composition::step(pace, link, pending, in_hand)
+            };
+            match step {
                 Step::Link => {}
                 Step::Direct => path = "direct",
                 Step::Defer => {

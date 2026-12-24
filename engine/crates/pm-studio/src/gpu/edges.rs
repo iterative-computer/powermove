@@ -7,6 +7,7 @@ pub(super) struct Classifier {
 }
 impl Renderer {
     pub(super) fn classify_edges(&mut self) {
+        self.ensure_full_ebuf();
         let device = &self.device;
         let classifier = self.edge_classifier.get_or_insert_with(|| {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -93,6 +94,7 @@ mod tests {
     fn stochastic_first_batch_variation_is_not_a_deterministic_detail_edge() {
         let (w,h)=(9u32,7u32);let pixels=(w*h) as usize;
         let mut r=super::Renderer::new(w,h).unwrap();
+        r.ensure_full_ebuf();
         let guide=vec![[0f32,1.,1.,1.];pixels];r.queue.write_buffer(&r.gbuf,0,bytemuck::cast_slice(&guide));
         for noisy in [true,false] {
             let mut a=vec![[0f32;4];pixels];let mut e=vec![[0f32;4];pixels*2];

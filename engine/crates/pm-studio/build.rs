@@ -25,6 +25,12 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_OIDN").is_none() {
         return;
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        for framework in ["Foundation", "Metal"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-lib=c++");
+    }
     let dir = std::env::var("OIDN_DIR").unwrap_or_else(|_| "/opt/homebrew/opt/open-image-denoise".into());
     println!("cargo:rustc-link-search=native={dir}/lib");
     println!("cargo:rustc-link-lib=dylib=OpenImageDenoise");

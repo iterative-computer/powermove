@@ -297,7 +297,7 @@ fn project(
     let weighted = |get: fn(&Measurement) -> f64| {
         (get(&measurements[0]) + 4. * get(&measurements[1]) + get(&measurements[2])) / 6.
     };
-    let correction = if preset == "production" { 0.695 } else { 1. }; // Fit product + hero; chrome is held out. See studio3d-port.md.
+    let correction = if preset == "final" { 0.695 } else { 1. }; // Fit product + hero; chrome is held out. See studio3d-port.md.
     let trace = weighted(|m| m.trace_ms) * area * correction;
     // Static maps bootstrap once; moving geometry/light sets rebuild each frame.
     let warm_photons = (measurements[1].photon_ms + measurements[2].photon_ms) * 0.5;
@@ -395,7 +395,7 @@ pub(crate) struct Calibration {
     pair: Vec<Measurement>,
     probe: Option<Probe>,
     denoise_probe: Option<DenoiseProbe>,
-    denoise_models: [Option<DenoiseModel>; 2],
+    denoise_model: Option<DenoiseModel>,
     sample_times: [i64; 3],
     presets: Vec<PresetEstimate>,
     warnings: Vec<String>,
@@ -427,6 +427,7 @@ impl Calibration {
                 ticks: time.get(),
                 width: size.width,
                 height: size.height,
+                still: None,
             },
             render_scale,
         )?;
@@ -470,15 +471,16 @@ impl Calibration {
                 ticks: time.get(),
                 width: small.width,
                 height: small.height,
+                still: None,
             },
             target: size,
             render_target,
             render_scale,
             frames,
             stage: 0,
-            pair: Vec::new(),probe:None,denoise_probe:None,denoise_models:[None,None],sample_times,
+            pair: Vec::new(),probe:None,denoise_probe:None,denoise_model:None,sample_times,
             presets: Vec::new(),
-            warnings: vec!["Production trace correction is fitted on product and hero; other presets and unseen scene classes remain extrapolations".into()],
+            warnings: vec!["Final trace correction is fitted on product and hero; other presets and unseen scene classes remain extrapolations".into()],
         })
     }
     /// Exactly one bounded render; the main loop services input before the next.
@@ -560,15 +562,14 @@ impl Calibration {
                 Ok(Some(self.1))
             }
         }
-        let name = ["draft", "preview", "production", "final"][self.stage / 3];
+        let name = ["draft", "preview", "final"][self.stage / 3];
         let q = pm_scene3d::quality::preset(name).map_err(|e| e.to_string())?;
-        let half = name != "final";
-        if name != "draft" && self.denoise_models[usize::from(half)].is_none() {
+        if name != "draft" && self.denoise_model.is_none() {
             let probe = self
                 .denoise_probe
-                .get_or_insert_with(|| DenoiseProbe::new(half));
+                .get_or_insert_with(|| DenoiseProbe::new(true));
             if let Some(model) = probe.advance(cancel, epoch)? {
-                self.denoise_models[usize::from(half)] = Some(model);
+                self.denoise_model = Some(model);
                 self.denoise_probe = None;
             }
             return Ok(None);
@@ -596,7 +597,8 @@ impl Calibration {
                 caustics: q["caustics"] == true,
                 denoise: true,
                 fast_denoise: name == "draft",
-                half_resolution_guides: half,
+                half_resolution_guides: true,
+                custom: false,
             },
         );
         if self.probe.is_none() {
@@ -647,14 +649,14 @@ impl Calibration {
                 q["minSamples"].as_u64().unwrap() as u32,
                 spp,
                 &self.pair,
-                self.denoise_models[usize::from(half)].unwrap_or_default(),
+                self.denoise_model.unwrap_or_default(),
                 area,
                 pixels,
                 self.frames,
             )?);
             self.pair.clear();
         }
-        Ok((self.stage == 12).then(|| ExportEstimate {
+        Ok((self.stage == 9).then(|| ExportEstimate {
             composition: self.request.composition.clone(),
             revision: self.request.revision,
             ticks: self.sample_times[0],
@@ -790,7 +792,7 @@ pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
             {
                 v.status.export_estimate = ExportEstimateState::Measuring {
                     completed: p.calibration.as_ref().unwrap().stage,
-                    total: 12,
+                    total: 9,
                 };
             }
             v.export_estimate = Some(p);
@@ -843,29 +845,29 @@ mod tests {
             beauty_fixed: 5.,
             beauty_pixel: 0.02,
         };
-        let p = project("production", 8, 128, &m, model, 4., 400., 30).unwrap();
+        let p = project("final", 8, 128, &m, model, 4., 400., 30).unwrap();
         assert_eq!(p.photon_setup_ms, 1.);
         assert_eq!(p.oidn_ms, 27.);
         assert_eq!(p.calibration.average_samples, 20.);
         assert_eq!(p.calibration.denoise_backend, "cpu");
         m[1].backend = "metal";
-        assert!(project("production", 8, 128, &m, model, 4., 400., 30).is_err(),
+        assert!(project("final", 8, 128, &m, model, 4., 400., 30).is_err(),
             "a CPU cost model must not project measurements from Metal");
         m[1].backend = "cpu";
-        assert!(project("production", 8, 128, &m, model, 4., 400., 30).is_ok());
+        assert!(project("final", 8, 128, &m, model, 4., 400., 30).is_ok());
         m[1].photon_ms = 30.;
         m[2].photon_ms = 30.;
         assert_eq!(
-            project("production", 8, 128, &m, model, 4., 400., 30)
+            project("final", 8, 128, &m, model, 4., 400., 30)
                 .unwrap()
                 .photon_setup_ms,
             30.
         );
         m[0].trace_ms = f64::NAN;
-        assert!(project("production", 8, 128, &m, model, 4., 400., 30).is_err());
+        assert!(project("final", 8, 128, &m, model, 4., 400., 30).is_err());
         m[0].trace_ms = 10.;
         m[0].samples = 0;
-        assert!(project("production", 8, 128, &m, model, 4., 400., 30).is_err());
+        assert!(project("final", 8, 128, &m, model, 4., 400., 30).is_err());
     }
     #[cfg(feature = "kernel")]
     #[test]

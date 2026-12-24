@@ -21,11 +21,44 @@ pub enum MemoryCall {
         expected: Option<Value>,
         enabled: bool,
     },
+    /// Deletes every note, the archive of removed ones included. Carries no
+    /// notes, so it can only clear them, and only for the person.
+    Clear,
+    /// Puts back what the last `Clear` deleted. The kernel holds it in memory
+    /// while the same document stays open, and nowhere else.
+    RestoreCleared,
 }
 impl From<MemoryCall> for crate::Call {
     fn from(value: MemoryCall) -> Self {
         Self::Memory(value)
     }
+}
+/// The fields that hold what notes say (`memoryEnabled` is only a switch).
+const NOTES: &[&str] = &["memory", "nativeMemoryArchive"];
+/// The project's notes and the archive of removed ones, as stored: `None`
+/// for a field that says nothing.
+pub fn notes(root: &Node) -> [Option<Value>; 2] {
+    [NOTES[0], NOTES[1]].map(|key| {
+        root.get(key).map(Node::to_value).filter(|value| match value {
+            Value::Null => false,
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(map) => !map.is_empty(),
+            _ => true,
+        })
+    })
+}
+pub fn has_notes(root: &Node) -> bool {
+    notes(root).iter().any(Option::is_some)
+}
+/// `fields` without any notes.
+pub(crate) fn without_notes(fields: &Value) -> Value {
+    let mut next = fields.clone();
+    if let Some(map) = next.as_object_mut() {
+        for key in NOTES {
+            map.remove(key);
+        }
+    }
+    next
 }
 pub(crate) fn fields(root: &Node) -> Value {
     let mut fields = Map::new();

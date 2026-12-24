@@ -98,6 +98,9 @@ export interface Snapshot {
     armed: string | null;
     /** Advances when the host consumes this thread’s composer draft. */
     sent?: number;
+    /** Advances when words are put in the draft for the person: the open
+     * composer takes them mid-edit. */
+    put?: number;
   };
   attachments: {
     id: string;
@@ -189,6 +192,9 @@ export interface NativeFacts {
   reason: string;
   presentation: "popover" | "docked";
   atMinimumDockWidth: boolean;
+  /** The viewer's Comment tool is on: the composer's Comment button shows
+   *  it, and pressed again puts the tool down. */
+  commenting?: boolean;
   visible: boolean;
   extensionContext: boolean;
   loadingHistory: boolean;
@@ -237,6 +243,9 @@ export type Action =
       /** The draft the person saw when they typed (from the publication). */
       base?: string;
       composerEpoch?: number;
+      /** Words the panel puts there (a name chosen after "@", the last
+       * message), which the person has not typed. */
+      put?: true;
     }
   | { type: "focus"; focused: boolean }
   | { type: "key"; key: EventDetail; composerEpoch?: number }
@@ -244,7 +253,7 @@ export type Action =
   | {
       type:
         | "attach"
-        | "pickRegion"
+        | "comment"
         | "stop"
         | "keepWaiting"
         | "restartTurn"
@@ -260,12 +269,10 @@ export type Action =
     }
   /** Sign In Again: the provider's sign-in even while it reports the old one. */
   | { type: "connect"; again: true }
-  /** Settings › Providers (default), Account, Transcription (from a step that needs a speech model), or the project's memory notes. */
+  /** Settings › Providers (default), Account or Transcription. */
   | {
       type: "openSettings";
-      section?: "providers" | "account" | "transcription" | "memory";
-      /** With "memory": the notes the pressed turn kept, for Settings to mark. */
-      keptNotes?: string[];
+      section?: "providers" | "account" | "transcription";
     }
   /** Try Again: the request before this failed turn (or the last one). */
   | { type: "retry"; id?: string }

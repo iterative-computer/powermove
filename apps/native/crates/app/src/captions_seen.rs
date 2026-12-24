@@ -275,8 +275,8 @@ fn judge(cue: &Expected, lines: &[(String, [f64; 4])]) -> Option<Value> {
 
 /// The lines of text in the written file at `path` (`size` its frame) at
 /// each of `times` (seconds into the file); empty where a frame can't be
-/// read.
-pub(crate) fn read_frames(path: &std::path::Path, times: &[f64], size: (u32, u32)) -> Vec<Vec<(String, [f64; 4])>> {
+/// read. Once `cancel` is set the rest are left out.
+pub(crate) fn read_frames(path: &std::path::Path, times: &[f64], size: (u32, u32), cancel: &std::sync::atomic::AtomicBool) -> Vec<Vec<(String, [f64; 4])>> {
     if times.is_empty() || size.0 == 0 || size.1 == 0 {
         return vec![];
     }
@@ -288,6 +288,7 @@ pub(crate) fn read_frames(path: &std::path::Path, times: &[f64], size: (u32, u32
     };
     times
         .iter()
+        .take_while(|_| !cancel.load(std::sync::atomic::Ordering::Acquire))
         .map(|&at| {
             let time = pm_protocol::common::Ticks::saturating_from_i128(
                 (at * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i128,

@@ -65,6 +65,10 @@ mod first_run_stage;
 #[cfg(debug_assertions)]
 mod stage_capture;
 mod generated_panel;
+mod comment_attach;
+mod comment_controls;
+mod comment_recording;
+mod comments;
 mod gizmo;
 mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
@@ -126,6 +130,8 @@ mod panel_bridge;
 #[cfg(all(test, target_os = "macos"))]
 mod panel_capture_tests;
 #[cfg(all(test, target_os = "macos"))]
+mod panel_thumb_tests;
+#[cfg(all(test, target_os = "macos"))]
 mod project_capture_tests;
 mod project_extensions;
 mod panel_library;
@@ -146,6 +152,7 @@ mod playhead;
 mod pro_edit_tests;
 mod pro_media;
 mod project_library;
+mod project_notes;
 mod provider_keys;
 mod providers;
 mod publish;
@@ -156,7 +163,6 @@ mod recent_work;
 mod rows;
 mod session;
 mod speed_sheet;
-mod region_attach;
 mod settings_window;
 mod shader_panel;
 mod shape_tool;
@@ -693,7 +699,7 @@ fn main() -> Result<()> {
             fonts: jobs_broker,
         });
         mcp_services::connect_engine(&tools, engine.export_activity(), agent_overrides)?;
-        tools.keep_for_stills();
+        tools.keep();
         {
             let mut automation = tools.automation.lock().unwrap();
             automation.surfaces = Some(Arc::new(bridge));
@@ -867,6 +873,7 @@ fn main() -> Result<()> {
         drop_directory,
     );
     broker.close();
+    pm_agents::transport::warm::shutdown();
     std::thread::spawn(move || {
         drop(server.lock().map(|mut s| s.take()));
         drop(engine);

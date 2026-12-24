@@ -276,6 +276,23 @@ impl Inspector {
     pub fn layer(&self, id: &str) -> Result<Value, InspectorError> {
         Ok(self.layer_node(id)?.to_value())
     }
+    pub fn inside_group(&self, id: &str, group: &str) -> bool {
+        let mut current = id;
+        let mut seen = HashSet::new();
+        while seen.insert(current) {
+            let Ok(node) = self.layer_node(current) else {
+                break;
+            };
+            current = node_text(node, "group");
+            if current.is_empty() {
+                break;
+            }
+            if current == group {
+                return true;
+            }
+        }
+        false
+    }
     pub fn editable(&self, id: &str) -> bool {
         if let Some(locked) = self.layer_locks.borrow().get(id) {
             return !locked;
@@ -442,8 +459,14 @@ impl Inspector {
         {
             return self.initial_weight(&id.layer, &axis, time);
         }
+        // Text saved without an outline still offers one.
+        let unset = matches!(id.path.as_str(), "c.stroke" | "c.strokeColor")
+            && node_text(layer, "type") == "text";
         value
             .map(Node::to_value)
+            .or_else(|| {
+                unset.then(|| pm_kernel::commands::layers::content_default(&id.path[2..])).flatten()
+            })
             .ok_or_else(|| InspectorError::MissingProperty(id.clone()))
     }
     pub(crate) fn key_at(

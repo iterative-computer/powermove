@@ -98,8 +98,9 @@ const SURFACE_LOOKS: &[&str] = &[
     "window", "editor", "toolbar", "home", "recents", "trash", "store", "panel",
 ];
 
-/// [`wants_view`] with the per-tool default: surface captures open unless
-/// the model passed `args.view: false`.
+/// [`wants_view`] with the per-tool default: surface captures, and the frames
+/// a script was asked to finish with, open unless the model passed
+/// `args.view: false`.
 pub fn view_choice(tool: &str, input: &str) -> (bool, String) {
     let explicit = serde_json::from_str::<Value>(input)
         .ok()
@@ -114,7 +115,10 @@ pub fn view_choice(tool: &str, input: &str) -> (bool, String) {
                 .as_str()
                 .is_some_and(|op| SURFACE_LOOKS.contains(&op))
         });
-    (surface, input)
+    let frames = tool == "script"
+        && serde_json::from_str::<Value>(&input)
+            .is_ok_and(|value| value["args"]["frames"].as_array().is_some_and(|f| !f.is_empty()));
+    (surface || frames, input)
 }
 
 /// Stores a call's images and names each in its text. Unless the model asked

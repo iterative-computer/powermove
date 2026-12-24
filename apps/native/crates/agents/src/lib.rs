@@ -5,6 +5,22 @@
 /// in-app Claude Code and Codex launch prompts, and Aero's prompt (followed
 /// by its marked addendum, `aero/addendum.md`).
 pub const AGENT_INSTRUCTIONS: &str = include_str!("agent/instructions.md");
+/// The calls most requests need, written out: every agent has them in its
+/// script tool's `script` parameter, so a common edit needs no lookup. It is
+/// a script itself, and a test type-checks it.
+pub const AGENT_CALLS: &str = include_str!("agent/calls.ts");
+/// Codex reaches MCP tools from code, without their descriptions: it spent a
+/// request listing them before each run's first call. This is that call.
+const CODEX_CALL: &str = "CALLING RUN_SCRIPT
+From exec, call it directly, without listing or searching the tools first:
+const r = await tools.mcp__powermove__run_script({ script: `...`, frames: [1] }); for (const c of r.content) c.type === \"image\" ? image(c) : text(c.text);
+Its arguments: script (the body of an async TypeScript function, up to 64 KB), frames (up to 5 composition seconds to get back as pictures), types (names of declarations to read instead of running), label (the Undo step's name), keepPartial. The usual calls in a script:
+";
+/// What Codex is told beside [`AGENT_INSTRUCTIONS`]: how to call the script
+/// tool, and [`AGENT_CALLS`].
+pub fn codex_calls() -> String {
+    format!("{CODEX_CALL}{AGENT_CALLS}")
+}
 pub mod account;
 pub mod agent_surface;
 pub mod aero;
@@ -28,10 +44,12 @@ pub mod history;
 pub mod inference;
 pub mod keys;
 pub mod launch;
+pub mod live;
 pub mod media;
 pub mod monitor;
 pub mod stats;
 pub mod orchestration;
+pub mod part_labels;
 pub mod persistence;
 pub mod protocol;
 pub mod refresh_broker;

@@ -34,7 +34,9 @@ pub struct Material {
     pub anisotropy: f32,
     /// Subsurface mean free path in scene units (0: opaque).
     pub subsurface: f32,
-    /// Procedural surface: 0 plain, 1 ground, 2 stone, 3 bark, 4 thin leaf, 5 grass, 6 birch bark.
+    /// Procedural surface: 0 plain, 1 ground, 2 stone, 3 bark, 4 thin leaf,
+    /// 5 grass, 6 birch bark, 7 Principled Hair (Chiang 2016),
+    /// 8 bead-blasted anodized aluminum micro-grain.
     #[serde(default)]
     pub procedural: u32,
 }
@@ -49,6 +51,21 @@ impl Material {
     /// Anodised aluminium: a slightly rough metal (bead-blasted finish).
     pub fn anodized(hex: &str) -> Self {
         Self::metal(srgb_hex(hex), 0.34)
+    }
+    /// Bead-blasted anodized aluminum with band-limited micro-bead normal,
+    /// roughness, and albedo variation that resolves cleanly in macro close-ups
+    /// and prefilters to GGX roughness at distance without shimmering.
+    pub fn anodized_bead_blasted(hex: &str) -> Self {
+        Material { procedural: 8, ..Self::anodized(hex) }
+    }
+    /// Physically based Principled Hair BSDF (Chiang et al. 2016: R, TT, TRT,
+    /// and TRRT+ multiple-scattering lobes with keratin IOR 1.55).
+    pub fn hair(color: Vec3, roughness: f32) -> Self {
+        Material {
+            ior: 1.55,
+            procedural: 7,
+            ..Self::dielectric(color, roughness.clamp(0.05, 1.0))
+        }
     }
     /// Cover glass over a black display: a dark dielectric with a mirror coat.
     pub fn cover_glass() -> Self {
@@ -129,6 +146,12 @@ impl Camera {
         let right=if side.length()<1e-6 {v3(1.,0.,0.)}else{side.normalize()};
         (forward,right,right.cross(forward).normalize())
     }
+    /// Diagnostic turntable shared by the timing and Cycles comparison tools.
+    pub fn orbit_frame(&self, frame: u32) -> Self {
+        let angle = frame as f32 * (std::f32::consts::TAU / 180.);
+        Self { position: self.target + (self.position - self.target).rotate_y(-angle), ..*self }
+    }
+
     pub fn lens(position: Vec3, target: Vec3, focal_mm: f32, f_stop: f32) -> Self {
         Camera { position, target, fov: 2.0 * (12.0f32 / focal_mm).atan().to_degrees(), f_stop, focus: None, focal_mm }
     }
@@ -231,6 +254,28 @@ pub struct GpuMaterial {
     pub physical_maps: [GpuTextureMap;18],
 }
 
+impl GpuMaterial {
+    /// Bound transmission across all texels for shader and export selection.
+    /// Even a metallic factor of one can reveal glass when a texture reduces
+    /// it. As in surface(), separate roughness or metalness disables legacy ORM.
+    pub(crate) fn max_transmission(&self) -> f32 {
+        let mapped = if self.imported[5][3] > 0.5 {
+            self.physical_maps[3].info[0] >= 0.
+        } else {
+            self.maps2[1] >= 0. || (self.maps[2] >= 0. && self.maps2[0] < 0.)
+        };
+        if mapped || self.policy[3] as u32 == 1 {
+            self.spec[3]
+        } else {
+            self.spec[3] * (1. - self.base[3])
+        }
+    }
+
+    pub(crate) fn can_cast_caustics(&self) -> bool {
+        self.max_transmission() > 0.5 || (self.base[3] > 0.5 && self.spec[0] < 0.25)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable, serde::Serialize, serde::Deserialize)]
 pub struct GpuLight {
@@ -240,9 +285,33 @@ pub struct GpuLight {
     pub radiance: [f32; 4],
 }
 
+impl From<&Softbox> for GpuLight {
+    fn from(l: &Softbox) -> Self {
+        Self {
+            pos: l.center.to4(0.),
+            u: l.u.to4(4. * l.u.cross(l.v).length()),
+            v: l.v.to4(0.),
+            radiance: l.radiance.to4(0.),
+        }
+    }
+}
+
 /// The other light kinds, encoded as trace.wgsl reads them (and as the app's
 /// `extract.ts` writes them).
 impl GpuLight {
+    /// The sign of u.w controls direct shadows. Panels also store their
+    /// emitting area in its magnitude. Other lights need a nonzero sentinel.
+    pub fn without_shadows(mut self) -> Self {
+        self.u[3] = if self.pos[3] == 0. { -self.u[3].abs() } else { -1. };
+        self
+    }
+
+    /// A distant light that is itself never seen.
+    pub fn unseen(mut self) -> Self {
+        debug_assert_eq!(self.pos[3], 3.);
+        self.u[1] = 1.;
+        self
+    }
     /// A distant light from `toward` (the direction to the sun), its disc
     /// `angular_radius` radians across.
     pub fn sun(toward: Vec3, angular_radius: f32, radiance: Vec3) -> GpuLight {
@@ -263,18 +332,36 @@ impl GpuLight {
 
 impl Scene {
     pub fn prepare(&self) -> Prepared {
-        if !self.terrains.is_empty() || !self.scatters.is_empty() || !self.displacements.is_empty() {return self.expanded().expect("validated environment geometry").prepare();}
+        self.prepare_impl(true)
+    }
+
+    /// Prepare geometry for hardware ray tracing without building the software
+    /// CPU BVH (which hardware RT acceleration structures never read).
+    pub fn prepare_for_rt(&self) -> Prepared {
+        self.prepare_impl(false)
+    }
+
+    fn prepare_impl(&self, build_bvh: bool) -> Prepared {
+        if !self.terrains.is_empty() || !self.scatters.is_empty() || !self.displacements.is_empty() {return self.expanded().expect("validated environment geometry").prepare_impl(build_bvh);}
         if !self.instances.is_empty() {return crate::geometry::prepare(self);}
-        let mut corners = Vec::new();
-        let mut raw = Vec::new();
-        let mut positions_raw = Vec::new();
+        let total_tris = self.triangle_count();
+        let mut corners = if build_bvh { Vec::with_capacity(total_tris) } else { Vec::new() };
+        let mut raw = Vec::with_capacity(total_tris);
+        let mut positions_raw = Vec::with_capacity(total_tris);
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for (object, o) in self.objects.iter().enumerate() {
             let m = &o.mesh;
             let layer = self.layers.as_ref().and_then(|l| l.get(object).copied()).unwrap_or(object as u32);
             for (face, t) in m.indices.iter().enumerate() {
                 let [a, b, c] = t.map(|i| i as usize);
-                corners.push([m.positions[a], m.positions[b], m.positions[c]]);
-                positions_raw.push([m.positions[a].to4(0.0), m.positions[b].to4(0.0), m.positions[c].to4(0.0)]);
+                let (pa, pb, pc) = (m.positions[a], m.positions[b], m.positions[c]);
+                lo = lo.min(pa).min(pb).min(pc);
+                hi = hi.max(pa).max(pb).max(pc);
+                if build_bvh {
+                    corners.push([pa, pb, pc]);
+                }
+                positions_raw.push([pa.to4(0.0), pb.to4(0.0), pc.to4(0.0)]);
+                let tg = tangent([pa, pb, pc], [m.uvs[a], m.uvs[b], m.uvs[c]]);
                 raw.push(GpuTri {
                     n: [a,b,c].map(|i| m.normals[i].to4(m.colors.get(i).map_or(f32::from_bits(0xffffffff), |c| {
                         let b=c.to_array().map(|v|(v.clamp(0.,1.)*255.).round() as u32);
@@ -282,29 +369,37 @@ impl Scene {
                     }))),
                     uv01: [m.uvs[a][0], m.uvs[a][1], m.uvs[b][0], m.uvs[b][1]],
                     uv2m: [m.uvs[c][0], m.uvs[c][1], m.triangle_materials.get(face).copied().unwrap_or(o.material) as f32, layer as f32],
-                    tangent: tangent([m.positions[a], m.positions[b], m.positions[c]], [m.uvs[a], m.uvs[b], m.uvs[c]]),
+                    tangent: tg,
                     uv01_secondary:[m.uvs[a][0],m.uvs[a][1],m.uvs[b][0],m.uvs[b][1]],
                     uv2_secondary:[m.uvs[c][0],m.uvs[c][1],0.,0.],
-                    tangent_secondary:tangent([m.positions[a],m.positions[b],m.positions[c]],[m.uvs[a],m.uvs[b],m.uvs[c]]),
+                    tangent_secondary: tg,
                 });
             }
         }
-        let (nodes, order) = bvh::build(&corners);
-        let tris: Vec<GpuTri> = order.iter().map(|&i| raw[i as usize]).collect();
-        let positions = order.iter().flat_map(|&i| positions_raw[i as usize]).collect();
-        // Two levels, as the app builds them: a top-level node (0) over one
-        // identity instance whose own BVH starts at node 1.
-        let blas = bvh::widen(&nodes);
-        let (lo, hi) = corners.iter().flatten().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), &p| (a.min(p), b.max(p)));
-        let mut nodes = vec![bvh::WideNode {
-            lmin: [lo.x, lo.y, lo.z], left: 0, lmax: [hi.x, hi.y, hi.z], lcount: 1,
-            rmin: [f32::MAX; 3], right: 0, rmax: [f32::MIN; 3], rcount: u32::MAX,
-        }];
-        nodes.extend(blas.into_iter().map(|mut n| {
-            if n.lcount == 0 { n.left += 1; }
-            if n.rcount == 0 { n.right += 1; }
-            n
-        }));
+        let (tris, positions, nodes) = if build_bvh {
+            let (nodes, order) = bvh::build(&corners);
+            let tris: Vec<GpuTri> = order.iter().map(|&i| raw[i as usize]).collect();
+            let positions = order.iter().flat_map(|&i| positions_raw[i as usize]).collect();
+            // Two levels, as the app builds them: a top-level node (0) over one
+            // identity instance whose own BVH starts at node 1.
+            let blas = bvh::widen(&nodes);
+            let mut nodes = vec![bvh::WideNode {
+                lmin: [lo.x, lo.y, lo.z], left: 0, lmax: [hi.x, hi.y, hi.z], lcount: 1,
+                rmin: [f32::MAX; 3], right: 0, rmax: [f32::MIN; 3], rcount: u32::MAX,
+            }];
+            nodes.extend(blas.into_iter().map(|mut n| {
+                if n.lcount == 0 { n.left += 1; }
+                if n.rcount == 0 { n.right += 1; }
+                n
+            }));
+            (tris, positions, nodes)
+        } else {
+            let nodes = vec![bvh::WideNode {
+                lmin: [lo.x, lo.y, lo.z], left: 0, lmax: [hi.x, hi.y, hi.z], lcount: 1,
+                rmin: [f32::MAX; 3], right: 0, rmax: [f32::MIN; 3], rcount: u32::MAX,
+            }];
+            (raw, positions_raw.into_flattened(), nodes)
+        };
         let materials = self
             .materials
             .iter()
@@ -319,14 +414,14 @@ impl Scene {
                 policy: [1.0, if self.objects.iter().any(|o| !o.mesh.colors.is_empty() &&
                     (o.material==index || o.mesh.triangle_materials.contains(&index))) {23.0} else {7.0}, 0.0, m.procedural as f32],
                 maps2: [-1.0, -1.0, -1.0, 1.0],
-                imported:[[0.;4];6],
+                imported: [[0.; 4]; 6],
                 physical_maps:[GpuTextureMap::default();18],
             })
             .collect();
         let lights: Vec<GpuLight> = self
             .lights
             .iter()
-            .map(|l| GpuLight { pos: l.center.to4(0.0), u: l.u.to4(4.0 * l.u.cross(l.v).length()), v: l.v.to4(0.0), radiance: l.radiance.to4(0.0) })
+            .map(GpuLight::from)
             .chain(self.extra_lights.iter().copied())
             .chain(self.world.sun())
             .collect();
@@ -473,6 +568,54 @@ pub fn preset(name: &str, finish: &str, t: f32) -> Option<Scene> {
             let target = v3(0.0, 30.0, 0.0);
             (objects, Camera::lens(v3(0.0, 260.0, 470.0), v3(0.0, 0.0, 30.0), 60.0, 0.0), target)
         }
+        // 14-inch MacBook Pro in Space Black anodized aluminum, hero 3/4 view.
+        "macbook" => {
+            let mbp = mesh::macbook_pro();
+            let turn = -0.38 + turntable;
+            let space_black = Material {
+                metallic: 0.63,
+                anisotropy: 0.08,
+                ..Material::dielectric(srgb_hex("#65666A"), 0.48)
+            };
+            let rubber = Material::dielectric(srgb_hex("#141517"), 0.72);
+            let dark_trim = Material::dielectric(srgb_hex("#101114"), 0.60);
+            // Preserve the 1.28% normal-incidence reflectance of the matte
+            // keys, allowing the Fresnel response to rise at grazing angles.
+            let root_f0 = 0.0128_f32.sqrt();
+            let keycap = Material {
+                ior: (1. + root_f0) / (1. - root_f0),
+                ..Material::dielectric(srgb_hex("#232428"), 0.60)
+            };
+            let trackpad = Material {
+                metallic: 0.42,
+                specular: 0.72,
+                ..Material::dielectric(srgb_hex("#57585D"), 0.49)
+            };
+            let display = Material { base: Vec3::ZERO, ..Material::display(1.4) };
+            materials.push(space_black); // 6
+            materials.push(rubber);      // 7
+            materials.push(dark_trim);   // 8
+            materials.push(keycap);      // 9
+            materials.push(trackpad);    // 10
+            materials.push(display);     // 11
+            materials.push(Material {
+                emission: Vec3::splat(0.12),
+                ..Material::dielectric(srgb_hex("#969AA2"), 0.65)
+            }); // 12 backlit legends
+            let objects = vec![
+                Object { mesh: mbp.legends.placed(0.0, turn, Vec3::ZERO), material: 12 },
+                Object { mesh: mbp.chassis.placed(0.0, turn, Vec3::ZERO), material: 6 },
+                Object { mesh: mbp.rubber.placed(0.0, turn, Vec3::ZERO), material: 7 },
+                Object { mesh: mbp.dark_trim.placed(0.0, turn, Vec3::ZERO), material: 8 },
+                Object { mesh: mbp.keycaps.placed(0.0, turn, Vec3::ZERO), material: 9 },
+                Object { mesh: mbp.trackpad.placed(0.0, turn, Vec3::ZERO), material: 10 },
+                Object { mesh: mbp.glass.placed(0.0, turn, Vec3::ZERO), material: 1 },
+                Object { mesh: mbp.display.placed(0.0, turn, Vec3::ZERO), material: 11 },
+                Object { mesh: mbp.lens.placed(0.0, turn, Vec3::ZERO), material: 4 },
+            ];
+            let target = v3(0.0, 85.0, -26.0);
+            (objects, Camera::lens(v3(317.0, 357.0, 941.0), target, 72.0, 0.0), target)
+        }
         // The water shot: droplets beading on the display glass.
         "wet" => {
             materials[2].droplets = 0.55;
@@ -485,7 +628,7 @@ pub fn preset(name: &str, finish: &str, t: f32) -> Option<Scene> {
         }
         _ => return None,
     };
-    let (mut lights, environment) = studio(target);
+    let (mut lights, mut environment) = studio(target);
     // Caustics: one small key light low on the left and back, so focused
     // light falls on the floor toward the camera; a dim overhead fill.
     if name == "caustics" {
@@ -499,7 +642,60 @@ pub fn preset(name: &str, finish: &str, t: f32) -> Option<Scene> {
         let up = v3(0.0, 1.0, 0.0);
         lights.push(Softbox::for_highlight(target + v3(-30.0, 0.0, 20.0), up, camera.position, 600.0, 700.0, 380.0, Vec3::splat(3.0)));
     }
+    // Light the deck from above. A low rear reflection card is blocked by the
+    // open display and makes the palm rest flash white as the camera orbits.
+    if name == "macbook" {
+        environment = (Vec3::splat(0.22), Vec3::splat(0.45));
+        lights = vec![
+            Softbox::aimed(target, -55.0, 64.0, 850.0, 1180.0, 820.0, v3(4.5, 4.6, 4.8)),
+            Softbox::aimed(target, 66.0, 26.0, 760.0, 360.0, 680.0, v3(2.1, 2.05, 2.0)),
+            Softbox::aimed(target, -120.0, 24.0, 680.0, 110.0, 660.0, v3(5.6, 5.9, 6.4)),
+            Softbox::aimed(target, 156.0, 55.0, 800.0, 850.0, 140.0, Vec3::splat(3.2)),
+        ];
+    }
     Some(Scene { meters_per_unit:0.001, instances:vec![], scatters:vec![], terrains:vec![], displacements:vec![], world: Default::default(), objects, materials, lights, camera, backdrop: v3(0xF6 as f32 / 255.0, 0xF5 as f32 / 255.0, 0xF8 as f32 / 255.0), environment, exposure: 1.0, shadow_catcher: true, extra_lights: Vec::new(), layers: None })
+}
+
+/// Use identical emissive textures for timed shots and reference exports.
+pub fn preset_screen(name: &str) -> (Vec<u8>, u32, u32) {
+    if name == "macbook" {
+        (laptop_wallpaper(2048, 1332), 2048, 1332)
+    } else {
+        (screen_wallpaper(512, 744, 0.), 512, 744)
+    }
+}
+
+/// Screen art for the wide product shot. The texture follows the same UVs as
+/// any user-supplied screen and participates in reflections and indirect light.
+pub fn laptop_wallpaper(w: u32, h: u32) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        let v = (y as f32 + 0.5) / h as f32;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let mut rgb = v3(5., 9., 19.);
+            // Sweeping layers of glass. Each face has a broad internal
+            // reflection and a narrow polished lip lit from the opposite side.
+            for layer in 0..9 {
+                let k = layer as f32;
+                let a = (u - 0.5) * 1.54;
+                let bend = (a * 3.45 - 0.47 * k + 0.4).sin();
+                let d = 1.26 - 0.148 * k + a * (0.54 - k * 0.10) + 0.225 * bend - v;
+                if d < 0. { continue; }
+                let light = 0.5 + 0.5 * (a * 5.0 - k * 1.34).cos();
+                let sky = v3(49., 120., 255.) * (1. - u) + v3(120., 85., 240.) * u;
+                let rim = v3(182., 224., 255.) * (1. - u) + v3(224., 204., 255.) * u;
+                let highlight = (-d * (7. + light * 7.)).exp();
+                let lip = (-d * 190.).exp();
+                let band = (-((d - 0.075) * 22.).powi(2)).exp();
+                rgb = v3(4., 7., 16.) + sky * (highlight * (0.4 + light * 0.73) + band * light * 0.23)
+                    + rim * (lip * 0.44 + highlight.powi(3) * light * 0.62);
+            }
+            pixels.extend(rgb.to_array().map(|c| c.round() as u8));
+            pixels.push(255);
+        }
+    }
+    pixels
 }
 
 /// An original abstract wallpaper for the display: soft ribbons of blue and
@@ -538,6 +734,32 @@ pub fn screen_wallpaper(w: u32, h: u32, t: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_preparation_preserves_triangle_attributes_and_bounds() {
+        let scene = preset("hero", "blue", 0.).unwrap();
+        let software = scene.prepare();
+        let hardware = scene.prepare_for_rt();
+        assert_eq!(hardware.nodes.len(), 1);
+        assert_eq!(hardware.nodes[0].lmin, software.nodes[0].lmin);
+        assert_eq!(hardware.nodes[0].lmax, software.nodes[0].lmax);
+        // The software BVH permutes faces. Match each triangle to its positions
+        // and compare the packed attributes, including bit-encoded colors.
+        let faces = |p: &Prepared| {
+            assert_eq!(p.positions.len(), 3 * scene.triangle_count());
+            assert_eq!(p.tris.len(), scene.triangle_count());
+            let mut faces: Vec<_> = p.positions.chunks_exact(3).zip(&p.tris)
+                .map(|(xyz, tri)| {
+                    let mut bytes = bytemuck::cast_slice::<_, u8>(xyz).to_vec();
+                    bytes.extend_from_slice(bytemuck::bytes_of(tri));
+                    bytes
+                })
+                .collect();
+            faces.sort_unstable();
+            faces
+        };
+        assert!(faces(&hardware) == faces(&software));
+    }
 
     #[test]
     fn physical_aperture_respects_scene_scale_and_old_files(){

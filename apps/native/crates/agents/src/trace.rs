@@ -191,14 +191,8 @@ const SCRIPT_STEPS: usize = 24;
 /// from its whole reply. A script's: whether it succeeded and changed the
 /// project, its first calls as its trace says them ("Watched IMG_6475.MOV
 /// 0:00–0:10 · 31 frames · with sound") and how many it made, its Undo, its
-/// error and failing call, and the project memory notes it added, updated
-/// or removed, in order, by note id. A script that failed still counts the
-/// notes it committed first, since a rollback leaves memory alone. A
-/// project_memory call's: the note it changed; a removal's reply names no
-/// note, so its id comes from the call. None for any other call: only
-/// Powermove's own script and memory tools say what they did, and any
-/// other output (a command that prints JSON) is no more than words.
-pub fn effects(tool: &str, input: &Value, output: &Value) -> Option<Value> {
+/// error and failing call. Only Powermove scripts supply these fields.
+pub fn effects(tool: &str, _input: &Value, output: &Value) -> Option<Value> {
     // Claude Code and compatible clients name Powermove's tools
     // mcp__powermove__…, exactly, Codex by the tool's own name; Aero's are
     // its own. Another server's goes by its server's name, whatever its case.
@@ -209,28 +203,18 @@ pub fn effects(tool: &str, input: &Value, output: &Value) -> Option<Value> {
         None => tool.to_lowercase(),
     };
     let short = lower.as_str();
-    // Aero asks for project memory as `project` with op `memory`.
-    let memory_args = match short {
-        "run_script" | "script" => None,
-        "project_memory" => Some(input),
-        "project" if input["op"] == "memory" => Some(&input["args"]),
-        _ => return None,
-    };
+    if !matches!(short, "run_script" | "script") {
+        return None;
+    }
     let reply = reply_of(output)?;
-    if memory_args.is_none() && reply["declarations"].is_string() {
+    // A script that didn't type-check has declarations too, beside its trace.
+    if reply["declarations"].is_string() && reply["trace"].is_null() {
         return Some(
-            json!({"ok": true, "changed": false, "memory": [], "trace": [],
+            json!({"ok": true, "changed": false, "trace": [],
             "count": 0, "lookup": true}),
         );
     }
-    if memory_args.is_none()
-        && let Some(calls) = reply["trace"].as_array()
-    {
-        let memory: Vec<Value> = calls
-            .iter()
-            .filter(|call| call["ok"] != false)
-            .filter_map(|call| memory_change(call.get("memory")?))
-            .collect();
+    if let Some(calls) = reply["trace"].as_array() {
         let words = |v: &Value, limit: usize| v.as_str().map(|s| json!(truncate(s, limit)));
         let steps: Vec<Value> = calls
             .iter()
@@ -242,14 +226,18 @@ pub fn effects(tool: &str, input: &Value, output: &Value) -> Option<Value> {
                         step[key] = text;
                     }
                 }
-                if call["durationMs"].is_number() {
-                    step["durationMs"] = call["durationMs"].clone();
+                for key in ["durationMs", "times"] {
+                    if call[key].is_number() {
+                        step[key] = call[key].clone();
+                    }
                 }
                 step
             })
             .collect();
+        // Runs of the same step come as one row with its `times`.
+        let count: u64 = calls.iter().map(|call| call["times"].as_u64().unwrap_or(1)).sum();
         let mut done = json!({"ok": reply["ok"] == true, "changed": reply["changed"] == true,
-            "memory": memory, "trace": steps, "count": calls.len()});
+            "trace": steps, "count": count});
         for key in ["undo", "error"] {
             if let Some(text) = words(&reply[key], 600) {
                 done[key] = text;
@@ -269,19 +257,7 @@ pub fn effects(tool: &str, input: &Value, output: &Value) -> Option<Value> {
         }
         return Some(done);
     }
-    let args = memory_args?;
-    if reply["ok"] != true {
-        return None;
-    }
-    let change = memory_change(&match args["operation"].as_str()? {
-        "remove" => json!({"operation": "remove", "id": args["id"]}),
-        operation => json!({
-            "operation": operation,
-            "id": reply["entry"]["id"],
-            "text": reply["entry"]["text"],
-        }),
-    })?;
-    Some(json!({"memory": [change]}))
+    None
 }
 /// A tool's reply as an object. A script that watched answers in several
 /// blocks (its reply, then what it saw: a line per frame, the frames, the
@@ -322,23 +298,6 @@ fn block_reply(output: &Value) -> Option<Value> {
         .find_map(|block| parse(&output_text(block)))
         .or_else(|| parse(&output_text(output)))
 }
-/// A memory change as the Remembered row reads it, and nothing else: an
-/// add or update with its note's id and text, or a removal's id, each
-/// within what project memory keeps.
-fn memory_change(change: &Value) -> Option<Value> {
-    let id = change["id"]
-        .as_str()
-        .filter(|id| !id.is_empty() && id.len() <= 120)?;
-    match change["operation"].as_str()? {
-        "remove" => Some(json!({"operation": "remove", "id": id})),
-        operation @ ("add" | "update") => Some(json!({
-            "operation": operation,
-            "id": id,
-            "text": truncate(change["text"].as_str()?, 600),
-        })),
-        _ => None,
-    }
-}
 pub fn excerpt(v: &Value) -> String {
     let raw = output_text(v)
         .replace("\r\n", "\n")
@@ -353,10 +312,7 @@ pub fn excerpt(v: &Value) -> String {
         600,
     )
 }
-/// What a Powermove script still running is doing, read from its source:
-/// `watch` when it watches footage, `note` when its only calls keep project
-/// notes. Its row says so before the script answers. Another server's
-/// script is never Powermove's (`effects`).
+/// Label a running watch before the script returns its trace.
 pub fn script_intent(tool: &str, input: &Value) -> Option<&'static str> {
     let tool = tool.trim();
     let short = match tool.strip_prefix("mcp__powermove__") {
@@ -371,20 +327,7 @@ pub fn script_intent(tool: &str, input: &Value) -> Option<&'static str> {
             .or(input["args"]["script"].as_str())?,
         _ => return None,
     };
-    if script.contains("pm.watch(") {
-        return Some("watch");
-    }
-    let mut calls = script
-        .match_indices("pm.")
-        .filter(|(at, _)| !script[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
-        .map(|(at, _)| &script[at..])
-        .peekable();
-    calls.peek()?;
-    calls
-        .all(|call| {
-            call.starts_with("pm.project.remember(") || call.starts_with("pm.project.memory")
-        })
-        .then_some("note")
+    script.contains("pm.watch(").then_some("watch")
 }
 pub fn subject(tool: &str, input: &Value) -> Option<Value> {
     let tool = tool.trim().to_lowercase();
@@ -467,7 +410,7 @@ mod effects_tests {
 
     /// Design review: a watch still running read "Editing the composition".
     #[test]
-    fn a_running_script_says_whether_it_watches_or_keeps_a_note() {
+    fn a_running_script_says_whether_it_watches() {
         let script = |s: &str| json!({ "script": s });
         let watch = script("const seen = await pm.watch({ clip: 'c1' }); return seen;");
         let note = script("await pm.project.remember({ kind: 'fact', text: 'Acme' });");
@@ -476,7 +419,7 @@ mod effects_tests {
         );
         for own in ["run_script", "mcp__powermove__run_script"] {
             assert_eq!(script_intent(own, &watch), Some("watch"), "{own}");
-            assert_eq!(script_intent(own, &note), Some("note"), "{own}");
+            assert_eq!(script_intent(own, &note), None, "{own}");
             assert_eq!(script_intent(own, &edit), None, "{own}");
         }
         let aero =
@@ -535,12 +478,20 @@ mod effects_tests {
         assert_eq!(done["trace"], json!([]));
         assert_eq!(effects("mcp__other__run_script", &json!({}), &lookup), None);
     }
-    /// Subagent 3: the Remembered row needed the whole reply, and the
-    /// excerpt cuts any script that returns much (a watch's frames, a long
-    /// value), so its row read as "Edited the composition". What it did is
-    /// read before the cut, and a direct call says which note it changed.
+    /// A script that didn't type-check answers with the declarations it needs:
+    /// that is a failure to show, not a lookup.
     #[test]
-    fn a_calls_memory_and_change_survive_the_excerpt() {
+    fn a_type_error_with_declarations_is_still_a_failure() {
+        let reply = json!({"ok": false, "error": "The script did not type-check:\nLine 1:1: x",
+            "calls": "none", "trace": [], "changed": false, "declarations": "pm.text.set(…)"});
+        let output = json!([{"type": "text", "text": reply.to_string()}]);
+        let done = effects("run_script", &json!({}), &output).expect("the reply is read");
+        assert_eq!(done["ok"], false);
+        assert!(done["lookup"].is_null());
+        assert!(done["error"].as_str().unwrap().contains("did not type-check"));
+    }
+    #[test]
+    fn a_scripts_changes_survive_the_excerpt_but_legacy_notes_are_ignored() {
         let script =
             |output: &serde_json::Value| effects("mcp__powermove__run_script", &json!({}), output);
         let reply = json!({
@@ -562,7 +513,6 @@ mod effects_tests {
         assert_eq!(
             script(&output),
             Some(json!({"ok": true, "changed": false, "count": 3,
-            "memory": [{"operation": "add", "id": "n1", "text": "Acme"}],
             "trace": [
                 {"ok": true, "label": "Remember: Acme", "op": "project_memory.add",
                  "tool": "project_memory", "durationMs": 4},
@@ -582,47 +532,7 @@ mod effects_tests {
             (&json!(30), &json!(true))
         );
         assert_eq!(long["undo"], "One Undo step: Agent · Grade.");
-        // A direct call says which note it added, updated or removed, in
-        // Aero's `project` tool too.
-        let kept =
-            json!({"ok": true, "entry": {"id": "n2", "kind": "fact", "text": "Bed"}, "total": 2});
-        let kept = json!([{"type": "text", "text": kept.to_string()}]);
-        let removed = json!(json!({"ok": true, "entry": null, "total": 1}).to_string());
-        assert_eq!(
-            effects(
-                "mcp__powermove__project_memory",
-                &json!({"operation": "update", "id": "n2", "text": "Bed"}),
-                &kept
-            ),
-            Some(json!({"memory": [{"operation": "update", "id": "n2", "text": "Bed"}]}))
-        );
-        assert_eq!(
-            effects(
-                "project_memory",
-                &json!({"operation": "remove", "id": "n2"}),
-                &removed
-            ),
-            Some(json!({"memory": [{"operation": "remove", "id": "n2"}]}))
-        );
-        assert_eq!(
-            effects(
-                "project",
-                &json!({"op": "memory", "args": {"operation": "add", "kind": "fact", "text": "Bed"}}),
-                &kept
-            ),
-            Some(json!({"memory": [{"operation": "add", "id": "n2", "text": "Bed"}]}))
-        );
-        for (tool, input) in [
-            ("project_memory", json!({"operation": "list"})),
-            (
-                "project",
-                json!({"op": "layer", "args": {"operation": "add"}}),
-            ),
-            ("bash", json!({"operation": "add"})),
-        ] {
-            assert_eq!(effects(tool, &input, &kept), None, "{tool}");
-        }
-        // A script that failed says why and where, and still kept the note.
+        // A failed script still identifies the failing call.
         let failed = json!({"ok": false, "changed": false, "error": "Line 2: boom", "trace": [
             {"op": "project_memory.add", "ok": true, "memory": {"operation": "add", "id": "n3", "text": "Cue"}},
             {"op": "edit_video", "ok": false}
@@ -638,10 +548,7 @@ mod effects_tests {
             json!({"tool": "edit_video", "op": "edit_video", "label": "Cut",
                 "argsShape": {"layerId": "l1"}, "error": "No such layer"})
         );
-        assert_eq!(
-            failed["memory"],
-            json!([{"operation": "add", "id": "n3", "text": "Cue"}])
-        );
+        assert!(failed.get("memory").is_none());
         // Anything else says nothing.
         for other in [
             json!("ls -la\nproject.pmv"),
@@ -690,9 +597,6 @@ mod effects_tests {
         }
     }
 
-    /// Subagent 3: a command that printed a script's reply showed a note
-    /// as remembered when no memory call ran. Only Powermove's own script
-    /// and memory tools say what they did, and only in memory's shape.
     #[test]
     fn only_powermoves_own_tools_say_what_they_did() {
         let printed = json!({"ok": true, "trace": [{"ok": true,
@@ -718,24 +622,9 @@ mod effects_tests {
         );
         // Codex names a tool by itself, Aero's script tool is its own.
         for tool in ["run_script", "script", "mcp__powermove__run_script"] {
-            assert_eq!(
-                effects(tool, &json!({}), &json!(printed)).unwrap()["memory"],
-                json!([{"operation": "add", "id": "n1", "text": "Fake"}]),
-                "{tool}"
-            );
+            let effects = effects(tool, &json!({}), &json!(printed)).unwrap();
+            assert!(effects.get("memory").is_none());
+            assert!(effects["trace"].is_array());
         }
-        // A change in any other shape says nothing; a long note is cut.
-        let odd = json!({"ok": true, "trace": [
-            {"ok": true, "memory": {"operation": "add", "id": "x".repeat(121), "text": "Long id"}},
-            {"ok": true, "memory": {"operation": "add", "id": "n3", "text": 7}},
-            {"ok": true, "memory": {"operation": "list", "id": "n4"}},
-            {"ok": true, "memory": {"operation": "update", "id": "n5", "text": "y".repeat(900), "extra": true}}
-        ]});
-        let memory =
-            effects("run_script", &json!({}), &json!(odd.to_string())).unwrap()["memory"].clone();
-        assert_eq!(memory.as_array().unwrap().len(), 1);
-        assert_eq!(memory[0]["id"], "n5");
-        assert!(memory[0].get("extra").is_none());
-        assert!(memory[0]["text"].as_str().unwrap().chars().count() <= 600);
     }
 }

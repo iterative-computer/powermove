@@ -56,8 +56,8 @@ pub struct SetProperty {
     pub ease: Option<EaseSpec>,
     /// Hold flag of the written key.
     pub hold: Option<bool>,
-    /// `preserveHandEdits` (default true): refuse a channel with a
-    /// hand-edit marker. Agents can always key an unlocked channel.
+    /// Interface callers may opt out of preserving prior hand edits.
+    /// Agent and MCP commands always apply regardless of this legacy flag.
     pub preserve_hand_edits: bool,
     /// `markIntent`: record a hand-edit marker (`locked_intent[channel]`)
     /// to protect static values from accidental changes.
@@ -96,8 +96,8 @@ pub enum PropertyCommand {
     /// duration. Label "Change <Channel label>" (e.g. "Change Opacity").
     Set(SetProperty),
     /// `set_expression` (`setExpression`): `None` or empty removes it.
-    /// Refuses an expression the expression engine rejects. Generated
-    /// origins may not overwrite a hand-edited 3D channel. Label "Set
+    /// Refuses an expression the expression engine rejects. Extensions
+    /// may not overwrite a hand-edited 3D channel. Label "Set
     /// Expression" / "Remove Expression".
     SetExpression {
         layer_id: String,
@@ -169,7 +169,7 @@ fn reset(
     default: Option<&Value>,
     time: f64,
 ) -> Result<(), CommandError> {
-    let (loc, layer, key, _) = resolve(cx, layer_id, channel, KeyMode::Static)?;
+    let (loc, layer, key, _) = resolve(cx, layer_id, channel)?;
     let value = default.cloned().or_else(|| {
         if let Some((_, field)) = key.strip_prefix("ta.").and_then(|s| s.split_once('.'))
             && let Some(spec) = pm_eval::text_anim::stagger_control(field)
@@ -210,7 +210,6 @@ pub(crate) fn resolve(
     cx: &Cx<'_>,
     layer_id: &str,
     channel: &str,
-    mode: KeyMode,
 ) -> Result<(LayerLoc, Value, String, Vec<Step>), CommandError> {
     let (loc, mut layer) = cx.layer_mut_checked(layer_id)?;
     let key = values::channel_key(channel).to_owned();
@@ -220,13 +219,9 @@ pub(crate) fn resolve(
             name: values::layer_name(&layer, layer_id),
             channel: key.clone(),
         })?;
-    if cx.origin().is_generated()
+    if cx.origin().preserves_hand_edits(false)
         && (locked_intent(&layer, &key) || locked_intent(&layer, "3d"))
         && super::scene3d::is_scene3d_layer(cx.layer_node(&loc)?)
-        && !agent_keyframe(
-            cx,
-            mode.writes_key(channels::get(&layer, &path).expect("resolved")),
-        )
     {
         return Err(hand_edit(layer_id, &key));
     }
@@ -241,8 +236,7 @@ pub(crate) fn locked_intent(layer: &Value, channel: &str) -> bool {
 }
 
 /// Whether the person set a timed layer's timing by hand: its timing as a
-/// whole, or its trim, speed or time remap. Only these refuse an agent's
-/// timing edit; the layer's other hand-edited values ride along (w199).
+/// whole, or its trim, speed or time remap.
 pub(crate) fn timing_locked(layer: &Value) -> bool {
     layer.get("locked_intent").is_some_and(|intent| {
         intent.get("timing").is_some_and(Value::is_truthy)
@@ -256,16 +250,6 @@ fn has_locked_intent(intent: &Value, channel: &str) -> bool {
     let root = channel.split('.').next().unwrap_or(channel);
     intent.get(channel).is_some_and(Value::is_truthy)
         || intent.get(root).is_some_and(Value::is_truthy)
-}
-
-/// A prior manual adjustment is not a lock on animation. Explicit layer
-/// locks are checked separately, before any channel is resolved.
-pub(super) fn agent_keyframe(cx: &Cx<'_>, keyed: bool) -> bool {
-    keyed && matches!(cx.origin(), super::Origin::Agent | super::Origin::Mcp)
-}
-
-pub(super) fn preserves(cx: &Cx<'_>, requested: bool, keyed: bool) -> bool {
-    !agent_keyframe(cx, keyed) && (requested || cx.origin() == super::Origin::Extension)
 }
 
 fn hand_edit(layer_id: &str, channel: &str) -> CommandError {
@@ -453,11 +437,11 @@ fn set_property_inner(
     let direct_channel = direct.is_some();
     let (loc, mut layer, channel, path) = match direct {
         Some(property) => property,
-        None => resolve(cx, &c.layer_id, &c.channel, c.mode)?,
+        None => resolve(cx, &c.layer_id, &c.channel)?,
     };
     let prop = channels::get(&layer, &path).cloned().unwrap_or_default();
     let keyed = c.mode.writes_key(&prop);
-    if preserves(cx, c.preserve_hand_edits, keyed) && locked_intent(&layer, &channel) {
+    if cx.origin().preserves_hand_edits(c.preserve_hand_edits) && locked_intent(&layer, &channel) {
         return Err(hand_edit(&c.layer_id, &channel));
     }
     let time = values::finite(c.time, "time")?;
@@ -497,7 +481,7 @@ fn set_property_inner(
     } else {
         Vec::new()
     };
-    let snapped = values::snap(local, fps).max(0.0);
+    let snapped = track::playhead_key_time(&layer, time, fps);
     let multi = selected.len() > 1
         && track::keys_of(&prop).iter().any(|key| {
             key.get("t")
@@ -521,17 +505,15 @@ fn set_property_inner(
         }
     } else if keyed {
         let prop = channels::get_mut(&mut layer, &path).expect("resolved");
-        let before = track::keys_of(prop).len();
-        let (id, _) = track::set_key_on(
+        let (id, created) = track::set_snapped_key(
             prop,
-            local,
+            snapped,
             value,
             c.ease.as_ref().map_or("linear", EaseSpec::initial_preset),
             fps,
             true,
             || new_id("k"),
         );
-        let created = track::keys_of(prop).len() != before;
         let keys = track::keys_mut(prop);
         if let Some(hold) = c.hold
             && let Some(i) = track::index_of(keys, &id)
@@ -562,7 +544,7 @@ fn set_property_inner(
     if channel == "c.size" && cx.origin().is_human() && values::text(&layer, "type") == Some("text")
     {
         let size = channels::get(&layer, &path).expect("resolved").clone();
-        resize_text_anchor(&mut layer, Some(&prop), &size, local, fps);
+        resize_text_anchor(&mut layer, Some(&prop), &size, time, fps);
     }
     if c.mark_intent {
         mark_intent(&mut layer, &channel, local);
@@ -593,7 +575,7 @@ pub(super) fn resize_text_anchor(
     layer: &mut Value,
     previous: Option<&Value>,
     size: &Value,
-    local: f64,
+    time: f64,
     fps: f64,
 ) {
     let has_expression = |prop: &Value| prop.get("expr").is_some_and(Value::is_truthy);
@@ -601,8 +583,12 @@ pub(super) fn resize_text_anchor(
         return;
     }
     let size_keys = track::keys_of(size);
-    let snapped = values::snap(local, fps).max(0.);
-    let at = if size_keys.is_empty() { local } else { snapped };
+    let snapped = track::playhead_key_time(layer, time, fps);
+    let at = if size_keys.is_empty() {
+        track::local_time(layer, time)
+    } else {
+        snapped
+    };
     let font_size = |value: &Value| {
         let value = if values::is_property(value) {
             keyframes::value_at(value, at, "c.size")
@@ -678,7 +664,7 @@ pub(super) fn resize_text_anchor(
         let value = Value::Number(next_anchor);
         if animated {
             let (id, created) =
-                track::set_key_on(prop, snapped, value, "linear", fps, true, || new_id("k"));
+                track::set_snapped_key(prop, snapped, value, "linear", fps, true, || new_id("k"));
             if created && let Some(i) = track::index_of(track::keys_of(prop), &id) {
                 track::apply_preset(track::keys_mut(prop), i, "linear");
             }
@@ -715,13 +701,11 @@ fn direct_property(
             fields.insert(field, value.to_value());
         }
     }
-    let keyed = c.mode.writes_key(&track);
     let mut props = Map::new();
     props.insert(channel, track);
     fields.insert("p", Value::Object(props));
     let layer = Value::Object(fields);
-    if cx.origin().is_generated()
-        && !agent_keyframe(cx, keyed)
+    if cx.origin().preserves_hand_edits(false)
         && super::scene3d::is_scene3d_layer(node)
         && (locked_intent(&layer, channel) || locked_intent(&layer, "3d"))
     {
@@ -820,7 +804,7 @@ fn set_expression(
     channel: &str,
     expression: Option<&str>,
 ) -> Result<(), CommandError> {
-    let (loc, mut layer, _, path) = resolve(cx, layer_id, channel, KeyMode::Static)?;
+    let (loc, mut layer, _, path) = resolve(cx, layer_id, channel)?;
     let expression = expression.filter(|e| !e.is_empty());
     if let Some(e) = expression {
         check_expression(e)?;
@@ -838,13 +822,15 @@ fn toggle_stopwatch(
     channel: &str,
     time: f64,
 ) -> Result<(), CommandError> {
-    let (loc, mut layer, _, path) = resolve(cx, layer_id, channel, KeyMode::Keyframe)?;
+    let (loc, mut layer, _, path) = resolve(cx, layer_id, channel)?;
     let fps = cx.fps(loc.comp_id.as_deref());
-    let local = track::local_time(&layer, values::finite(time, "time")?);
+    let time = values::finite(time, "time")?;
+    let local = track::local_time(&layer, time);
+    let snapped = track::playhead_key_time(&layer, time, fps);
     let prop = channels::get_mut(&mut layer, &path).expect("resolved");
     if track::keys_of(prop).is_empty() {
         let v = prop.get("v").cloned().unwrap_or(Value::Null);
-        track::set_key_on(prop, local, v, "linear", fps, true, || new_id("k"));
+        track::set_snapped_key(prop, snapped, v, "linear", fps, true, || new_id("k"));
     } else {
         let v = super::keyframes::value_at(prop, local, channel);
         let m = values::obj(prop);

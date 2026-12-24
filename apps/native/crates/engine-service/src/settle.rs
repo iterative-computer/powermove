@@ -342,6 +342,10 @@ impl Settler {
         self.shared.abort.store(true, Ordering::Release);
         let _ = self.jobs.send(Message::Release);
     }
+    #[cfg(test)]
+    pub(crate) fn gives_way(&self) -> bool {
+        self.shared.abort.load(Ordering::Acquire)
+    }
     pub(crate) fn held(&self) -> Held {
         *self.shared.held.lock().unwrap()
     }

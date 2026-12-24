@@ -5,7 +5,7 @@ import type { Json } from "../../src/protocol";
 
 function settingsSection(value?: string) {
   const page =
-    value === "accounts" ? "account" : value === "memory" ? "project" : value;
+    value === "accounts" ? "account" : value;
   return sections.find((section) => section === page);
 }
 
@@ -132,7 +132,7 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     // leads to its History).
     const extension = target?.startsWith("extension:") ? target.slice("extension:".length) : undefined;
     if (extension) model.openExtension(extension);
-    else model.show(settingsSection(target), target === "memory" ? "memory" : undefined);
+    else model.show(settingsSection(target));
     await r.flush();
   };
   // The window's sidebar and search field are AppKit's: they act on the

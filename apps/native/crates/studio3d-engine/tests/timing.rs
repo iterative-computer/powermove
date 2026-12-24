@@ -76,6 +76,7 @@ impl SceneSource for Product {
             denoise: true,
             fast_denoise: false,
             half_resolution_guides: true,
+            custom: false,
         }))
     }
 }
@@ -89,6 +90,7 @@ fn native_worker_live_timing_split() {
         let mut request = SceneRequest {
             composition: "live-timing".into(), revision: 1, ticks: 0,
             width: 1920, height: 1080,
+            still: None,
         };
         for animated in [false, true] {
             product.animate = animated;
@@ -127,6 +129,7 @@ fn native_worker_product_timing_split() {
             ticks: 0,
             width: 1920,
             height: 1080,
+            still: None,
         };
         service
             .render(&product, request.clone(), Tier::QualityLive)
@@ -178,11 +181,11 @@ fn draft_spatial_denoise_keeps_targets_and_reuses_geometry() {
     struct Draft(Product);
     impl SceneSource for Draft {
         fn scene(&self,r:&SceneRequest)->Result<SceneInput,String>{self.0.scene(r)}
-        fn final_quality(&self,_:&SceneRequest)->Result<Option<FinalQuality>,String>{Ok(Some(FinalQuality{sampling:Default::default(),min_samples:4,max_samples:16,noise_threshold:0.12,max_bounces:4,caustics:false,denoise:true,fast_denoise:true,half_resolution_guides:true}))}
+        fn final_quality(&self,_:&SceneRequest)->Result<Option<FinalQuality>,String>{Ok(Some(FinalQuality{sampling:Default::default(),min_samples:4,max_samples:16,noise_threshold:0.12,max_bounces:4,caustics:false,denoise:true,fast_denoise:true,half_resolution_guides:true,custom:false}))}
     }
     let source=Draft(Product::new("hero"));let mut service=StudioService::default();
     for ticks in [0,1] {
-        let request=SceneRequest{composition:"draft-filter".into(),revision:1,ticks,width:96,height:64};
+        let request=SceneRequest{composition:"draft-filter".into(),revision:1,ticks,width:96,height:64, still: None};
         let frame=service.render(&source,request,Tier::Final{samples:16,salt:0,denoise:Denoise::Oidn}).unwrap();
         service.device().unwrap().poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert_eq!(frame.timings.oidn.total_ms,0.);assert_eq!(frame.timings.pipeline.guide_readback_ms,0.);

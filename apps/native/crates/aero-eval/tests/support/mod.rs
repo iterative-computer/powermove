@@ -43,12 +43,15 @@ impl Toy {
         }
     }
 
+    /// Fields are in alphabetical order, as the recording has them: built with
+    /// the whole workspace, serde_json keeps the order written here
+    /// (`preserve_order`, which other crates turn on).
     fn tool(&self, name: &str, args: &Value) -> String {
         match name {
-            "project" => json!({"revision": 7, "layers": ["Take 1", "Take 2", "Take 3"],
-                "file": format!("{}/work/interview.pmv", self.folder)})
+            "project" => json!({"file": format!("{}/work/interview.pmv", self.folder),
+                "layers": ["Take 1", "Take 2", "Take 3"], "revision": 7})
             .to_string(),
-            "edit" => json!({"revision": 8, "removed": args["layer"], "check": "ok"}).to_string(),
+            "edit" => json!({"check": "ok", "removed": args["layer"], "revision": 8}).to_string(),
             _ => json!({"error": format!("unknown tool {name}")}).to_string(),
         }
     }

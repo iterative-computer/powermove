@@ -1043,15 +1043,20 @@ async function mountExtension(
     return JSON.stringify(hot.data);
   },
   async publish(refresh = false) {
-    for (const p of native("host.publications") as HostPublication[])
-      host.publish(p);
+    const release = mounted?.whole ? renderer.holdUpdates() : undefined;
     try {
-      mounted?.publish?.();
-      if (refresh) await mounted?.refresh?.();
-      await settle();
-    } catch (error) {
-      report(error);
-      throw error;
+      for (const p of native("host.publications") as HostPublication[])
+        host.publish(p);
+      try {
+        mounted?.publish?.();
+        if (refresh) await mounted?.refresh?.();
+        await settle();
+      } catch (error) {
+        report(error);
+        throw error;
+      }
+    } finally {
+      release?.();
     }
     return true;
   },

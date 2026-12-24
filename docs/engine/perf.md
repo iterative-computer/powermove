@@ -450,7 +450,11 @@ target are exact.
   those; no compositing nodes, video, text, shaders, 3D, Blender, or motion-blur
   samples) that resolved without a failure, and is invalid once a still it read
   has another size or modification time (the media cache reads it again then).
-  It is made only above 8 unchanged draws and moved up only for 32 more.
+  It is made above 8 unchanged draws and moved up for 32 more, or in either
+  case when the stills and nested compositions resampled among them cover a
+  quarter of the target: each of their pixels reads 36 texels and more, a
+  copied one a single one. Stills it holds count as read, and one drawn from a
+  stand-in is not kept.
 - Never with the depth and id surface, exports, or compositing nodes at the
   top level; the key holds the composition, the target's size and format, the
   region of interest, precision, working encoding, blend domain, background,

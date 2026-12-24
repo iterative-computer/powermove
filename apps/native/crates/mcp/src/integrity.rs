@@ -248,6 +248,30 @@ pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64)
     out
 }
 
+/// Whether an edit can change when a clip plays. The check reads the whole
+/// project twice, so an edit that can't (a colour, a keyframe, a new title)
+/// goes without it: a script of 400 of them spent most of its time here.
+pub fn may_move_clips(tool: &str, args: &Value) -> bool {
+    let still = |c: &Value| match c["type"].as_str().unwrap_or("") {
+        "set_property" | "replace_keyframes" | "simplify_keyframes" | "set_easing"
+        | "set_expression" => c["path"].as_str().is_some_and(|path| {
+            path.strip_prefix("c.").is_none_or(|own| {
+                ["w", "h", "color", "size", "text", "radius", "tracking", "leading", "points", "stroke", "strokeColor"].contains(&own)
+            })
+        }),
+        "add_layer" => !matches!(c["layerType"].as_str(), Some("video" | "audio") | None),
+        "set_layer" => c["patch"].as_object().is_some_and(|patch| {
+            patch.keys().all(|key| ["name", "parent", "locked", "visible", "blend", "threeD"].contains(&key.as_str()))
+        }),
+        "add_effect" | "remove_effect" | "set_effect" | "edit_mask" | "edit_vector" | "reorder_layer"
+        | "set_smart_controls" | "set_scene_parameter" | "rename_composition" | "reply_comment"
+        | "set_comment_status" | "add_captions" | "edit_captions" | "add_svg" => true,
+        _ => false,
+    };
+    tool != "apply_commands"
+        || !args["commands"].as_array().is_some_and(|commands| commands.iter().all(still))
+}
+
 /// The layers an agent edit places on purpose: every layer raw commands or
 /// a strip edit name or add, and the clip of a move, trim, retime, remove,
 /// insert or audio split (with any layer it adds). A cut, restore, split or
@@ -309,6 +333,19 @@ mod tests {
 
     fn clip(id: &str, from: f64, dur: f64) -> Value {
         json!({"id": id, "type": "video", "from": from, "dur": dur, "d": {"asset": "a", "embeddedAudio": true}})
+    }
+
+    #[test]
+    fn only_an_edit_that_can_move_a_clip_is_checked() {
+        let one = |command: Value| may_move_clips("apply_commands", &json!({ "commands": [command] }));
+        assert!(!one(json!({"type":"set_property","target":"a","path":"opacity","value":1})));
+        assert!(!one(json!({"type":"add_layer","layerType":"text"})));
+        assert!(!one(json!({"type":"set_layer","target":"a","patch":{"name":"A"}})));
+        assert!(one(json!({"type":"set_property","target":"a","path":"c.speed","value":2})));
+        assert!(one(json!({"type":"set_layer","target":"a","patch":{"from":2}})));
+        assert!(one(json!({"type":"add_layer","layerType":"video"})));
+        assert!(one(json!({"type":"delete_layers","targets":["a"]})));
+        assert!(may_move_clips("edit_video", &json!({"operation":"cut"})));
     }
 
     #[test]

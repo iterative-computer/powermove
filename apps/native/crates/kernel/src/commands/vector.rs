@@ -1,5 +1,6 @@
 //! Undoable edits for shape and mask paths, shape styles, and animators.
 
+use super::keyframes::EaseSpec;
 use pm_model::schema::{
     FollowPath, PathGeometry, PathMorph, PathPoint, ShapeAnimator, VectorFillRule, VectorPaint,
     VectorStroke,
@@ -48,8 +49,10 @@ pub enum PathEdit {
     Reverse,
     OutlineStroke,
     Key,
+    /// How the pair starting at this key morphs, and its ease.
     SetMorph {
         morph: PathMorph,
+        ease: Option<EaseSpec>,
     },
     SetMorphGeometry {
         geometry: PathGeometry,
@@ -479,9 +482,9 @@ fn edit_path(
 ) -> Result<(), CommandError> {
     let time = values::finite(time, "time")?;
     let fps = cx.fps(loc.comp_id.as_deref());
-    let local = track::local_time(layer, time);
+    let frame = track::playhead_key_time(layer, time, fps);
     let (steps, prefix) = locate_path(layer, path_id)?;
-    if cx.origin().is_generated() && properties::locked_intent(layer, &format!("{prefix}.path")) {
+    if cx.origin().preserves_hand_edits(false) && properties::locked_intent(layer, &format!("{prefix}.path")) {
         return Err(invalid("This Path has protected hand edits."));
     }
     let (comp, project, source_layer) = source_scope(cx.root(), loc)?;
@@ -505,7 +508,6 @@ fn edit_path(
     let was_legacy = channel_fields.remove("legacyVertices").is_some()
         | channel_fields.remove("legacyShape").is_some();
     let selected_key = || {
-        let frame = values::snap(local, fps).max(0.0);
         track::keys_of(&channel).iter().position(|key| {
             key.get("t")
                 .and_then(Value::as_f64)
@@ -525,7 +527,7 @@ fn edit_path(
             | PathEdit::Reverse
     );
     match edit {
-        PathEdit::SetMorph { morph } => {
+        PathEdit::SetMorph { morph, ease } => {
             let i = key_index
                 .filter(|i| i + 1 < track::keys_of(&channel).len())
                 .ok_or_else(|| invalid("Choose the earlier key of a pair."))?;
@@ -539,19 +541,23 @@ fn edit_path(
                 settings.insert(k.clone(), v.clone());
             }
             values::obj(keyframe).insert("morph", Value::Object(settings));
+            if let Some(ease) = ease {
+                let id = track::key_id(keyframe);
+                track::apply_easing(track::keys_mut(&mut channel), &[(id, ease.clone(), None)])?;
+            }
         }
         PathEdit::SetMorphTarget {
             source_layer_id,
             source_path_id,
         } => {
             let target = morph_source(cx, loc, source_layer_id, source_path_id.as_deref(), time)?;
-            set_key(&mut channel, local, target, fps);
+            set_key(&mut channel, frame, target, fps);
         }
         PathEdit::SetMorphGeometry { geometry } => {
             let mut target = geometry.clone();
             validate_geometry(&target)?;
             ensure_ids(&mut target, "morph");
-            set_key(&mut channel, local, target, fps);
+            set_key(&mut channel, frame, target, fps);
         }
         PathEdit::OutlineStroke => {
             let mut style_at = |t: f64| {
@@ -631,7 +637,7 @@ fn edit_path(
         _ => {
             change_geometry(&mut at_time, edit, None)?;
             if keyed || matches!(edit, PathEdit::Key) {
-                set_key(&mut channel, local, at_time, fps);
+                set_key(&mut channel, frame, at_time, fps);
             } else {
                 values::obj(&mut channel).insert("v", at_time.encode());
             }
@@ -643,7 +649,7 @@ fn edit_path(
 }
 
 fn set_key(channel: &mut Value, time: f64, geometry: PathGeometry, fps: f64) {
-    track::set_key_on(
+    track::set_snapped_key(
         channel,
         time,
         geometry.encode(),

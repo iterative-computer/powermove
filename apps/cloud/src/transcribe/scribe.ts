@@ -30,8 +30,9 @@ export interface Upload {
   /** The client's whole body length (head + rest). */
   length: number;
   language: string | null;
-  /** Called with each chunk as it passes (the route keeps the tail). */
-  observe(chunk: Uint8Array): void;
+  /** Asked about each chunk of `rest` before it goes on, and with null once the body has ended, before the request
+      is closed. False stops the upload there: the provider never gets a whole request. */
+  accept(chunk: Uint8Array | null): boolean;
 }
 
 const encoder = new TextEncoder();
@@ -63,17 +64,18 @@ export async function sendToScribe(env: CloudflareBindings, upload: Upload, sign
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
       if (stage === 'before') { controller.enqueue(before); stage = 'head'; return; }
-      if (stage === 'head') { upload.observe(upload.head); controller.enqueue(upload.head); stage = 'rest'; return; }
+      if (stage === 'head') { controller.enqueue(upload.head); stage = 'rest'; return; }
       if (stage === 'rest') {
         const { value, done } = await upload.rest.read();
         if (done) {
           // A body shorter than its declared length would make the multipart a lie.
           if (received !== upload.length) { controller.error(new Error('upload length mismatch')); return; }
+          if (!upload.accept(null)) { controller.error(new Error('upload refused')); return; }
           stage = 'after';
         } else {
           received += value.byteLength;
           if (received > upload.length) { controller.error(new Error('upload length mismatch')); return; }
-          upload.observe(value);
+          if (!upload.accept(value)) { controller.error(new Error('upload refused')); return; }
           controller.enqueue(value);
           return;
         }

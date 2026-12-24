@@ -8,12 +8,14 @@ pub mod aero_rpc;
 pub mod automation;
 pub mod catalog;
 pub mod commands;
+mod comments;
 mod vector_commands;
 pub mod coedit;
 pub mod color_measure;
 pub mod completion;
 pub mod control_plane;
 pub mod interface_tree;
+pub mod live;
 pub mod creative;
 pub mod cut_review;
 pub mod effect;
@@ -26,8 +28,8 @@ pub mod join_card;
 pub mod media;
 pub mod media_tools;
 pub mod memory;
-pub mod memory_admission;
 mod pages;
+pub mod overwrite;
 pub mod panel_lease;
 pub mod pro_edit;
 pub mod project_extensions;
@@ -80,6 +82,18 @@ impl Error {
             message: format!("Not available in this build: {backing}"),
             backing: Some(backing),
         }
+    }
+    /// A run without a project has no window it may use or capture: every
+    /// open one has a project.
+    pub fn no_window(message: impl Into<String>) -> Self {
+        Self {
+            code: "no_window".into(),
+            message: message.into(),
+            backing: None,
+        }
+    }
+    pub fn is_no_window(&self) -> bool {
+        self.code == "no_window"
     }
     pub fn kernel(e: impl std::fmt::Debug) -> Self {
         Self {

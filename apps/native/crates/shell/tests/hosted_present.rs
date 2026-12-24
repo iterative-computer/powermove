@@ -18,6 +18,7 @@ fn main() {
     macos::rows();
     macos::host_rows();
     macos::viewer_slot(mtm);
+    macos::held_picture();
     macos::hidden_moves(mtm);
     macos::hidden_in_region_no_transaction(mtm);
     macos::regions(mtm);
@@ -1345,6 +1346,38 @@ mod macos {
         window.close();
     }
 
+    /// Studio 3D's Camera and Viewport shape the picture differently, and the
+    /// layer takes the new shape before the new view is drawn: the picture it
+    /// still shows keeps its size and its place, where a resized panel's fills.
+    pub fn held_picture() {
+        use pm_shell::viewer_slot;
+        let rect =
+            |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let layer = metal::MetalLayer::new();
+        let gravity = || -> String {
+            let g: Retained<objc2_foundation::NSString> =
+                unsafe { msg_send![layer.as_ptr() as *mut AnyObject, contentsGravity] };
+            g.to_string()
+        };
+        let (shot, all) = (rect(100., 20., 400., 225.), rect(0., 0., 600., 265.));
+        viewer_slot::place(&layer, shot, false);
+        assert_eq!(gravity(), "resize");
+        // To the Viewport: held about the middle, which both shapes share.
+        viewer_slot::place(&layer, all, true);
+        assert_eq!(gravity(), "center");
+        let middle = |r: NSRect| (r.origin.x + r.size.width / 2., r.origin.y + r.size.height / 2.);
+        assert_eq!(middle(shot), middle(all));
+        // Placed again before the picture arrives: still held.
+        viewer_slot::place(&layer, all, false);
+        assert_eq!(gravity(), "center");
+        // A panel resized meanwhile fills as ever.
+        viewer_slot::place(&layer, rect(0., 0., 700., 265.), false);
+        assert_eq!(gravity(), "resize");
+        viewer_slot::place(&layer, shot, true);
+        viewer_slot::fit_picture(&layer, false);
+        assert_eq!(gravity(), "resize", "the new view's picture is in");
+    }
+
     /// An opaque GPUI popover (such as Inspector's color picker) hides native
     /// controls beneath it whether those controls are staged before or after
     /// `occlude_below` (including via `keep()` on another panel), and they
@@ -1399,6 +1432,22 @@ mod macos {
         probe::painted(&gpui);
         assert!(probe::place(&gpui));
         assert!(!slot.wrapper().isHidden(), "control must reappear after overlay closes");
+
+        // A frame that replays the whole workspace keeps what is on screen,
+        // and only that.
+        let away = NativeControlSlot::new(&gpui, Retained::into_super(Retained::into_super(
+            NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::ZERO),
+        )));
+        away.stage(rect(100., 400., 80., 24.), clip);
+        gpui_macos::native_control::keep_shown(&gpui);
+        probe::painted(&gpui);
+        probe::place(&gpui);
+        gpui_macos::native_control::keep_shown(&gpui);
+        probe::painted(&gpui);
+        probe::place(&gpui);
+        assert!(!slot.wrapper().isHidden(), "a replayed frame keeps its controls");
+        assert!(away.wrapper().isHidden());
+        drop(away);
 
         drop(slot);
         probe::forget(&gpui);

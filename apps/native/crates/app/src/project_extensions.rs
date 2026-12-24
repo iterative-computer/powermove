@@ -1,4 +1,9 @@
 //! Consent and installation for the inert packages in a portable project.
+//!
+//! What a project carries runs with full access unless it is from the Store,
+//! so it runs only once the person trusted exactly these files on this Mac,
+//! or this Mac put them in the project. The sheet is the only place that
+//! asks. No tool can open or answer it.
 use gpui::{
     AppContext, AsyncApp, Bounds, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
@@ -24,6 +29,9 @@ pub enum Choice {
 
 pub struct Open {
     bundle: Bundle,
+    /// Needed here and trusted before: used without asking.
+    trusted: Vec<Entry>,
+    /// Needed here and new to this Mac: the sheet asks.
     required: Vec<Entry>,
     excluded: std::collections::BTreeSet<String>,
     warnings: Vec<String>,
@@ -50,7 +58,7 @@ impl Open {
                     .all(|item| item.definition.starts_with("powermove.")))
         });
         let excluded = bundle.exclusions(&library);
-        let mut required = vec![];
+        let (mut trusted, mut required) = (vec![], vec![]);
         for entry in &bundle.entries {
             let installed = available_locally(entry, &library);
             match entry.status {
@@ -76,7 +84,9 @@ impl Open {
                     .and_then(|raw| serde_json::from_slice(raw).ok())
                     .and_then(|raw| pm_compat_runner::manifest::parse(&raw).ok())
                     .is_some();
-                if valid {
+                if valid && bundle.trusted(&entry.id, profile) {
+                    trusted.push(entry.clone());
+                } else if valid {
                     required.push(entry.clone());
                 } else {
                     warnings.push(format!("{} has an invalid extension manifest.", entry.name));
@@ -85,6 +95,7 @@ impl Open {
         }
         Self {
             bundle,
+            trusted,
             required,
             excluded,
             warnings,
@@ -105,7 +116,8 @@ impl Open {
                 text: format!("{} {}", entry.name, entry.version),
                 detail: Some(format!(
                     "{} · {}",
-                    if entry.author.is_empty() {
+                    // What the files say is no proof that Powermove made it.
+                    if matches!(entry.author.as_str(), "" | "powermove" | "user") {
                         "Unknown author"
                     } else {
                         &entry.author
@@ -124,27 +136,30 @@ impl Open {
                 detail: None,
             }))
             .collect();
-        let (title, line, buttons, default) = if count > 0 {
+        let full_access = self.required.iter().any(|entry| entry.source != "store");
+        let (title, line, buttons) = if count > 0 {
             (
                 if count == 1 {
                     "This project uses 1 extension to render correctly.".into()
                 } else {
                     format!("This project uses {count} extensions to render correctly.")
                 },
-                "Choose where to install the bundled extensions. You can keep editing if you open without them.",
+                if full_access {
+                    "Extensions in a project can read your files and run programs on this Mac. Trust them only if you know who sent it."
+                } else {
+                    "You can keep editing if you open without them."
+                },
                 vec![
-                    Button::new("without", "Open without").leading(),
-                    Button::new("library", "Install to Library"),
-                    Button::new("project", "Install for this project"),
+                    Button::new("library", "Install to Library").leading(),
+                    Button::new("project", "Trust and Open"),
+                    Button::new("without", "Open Without"),
                 ],
-                "project",
             )
         } else {
             (
                 "Some project extensions are unavailable".into(),
                 "You can open the project and keep editing.",
-                vec![Button::new("without", "Open without")],
-                "without",
+                vec![Button::new("without", "Open Without")],
             )
         };
         Some(Frame {
@@ -154,7 +169,7 @@ impl Open {
             line: line.into(),
             rows,
             buttons,
-            default: Some(default.into()),
+            default: Some("without".into()),
             ..Frame::default()
         })
     }
@@ -170,14 +185,27 @@ impl Open {
             ..Default::default()
         };
         let mut failures = vec![];
-        if choice == Choice::Without {
-            return (scope, failures);
-        }
         let mut library_changed = false;
-        for entry in self.required {
+        let asked = match choice {
+            Choice::Without => vec![],
+            _ => self.required,
+        };
+        let accepted = asked.into_iter().map(|entry| (entry, true));
+        for (entry, asked) in self.trusted.into_iter().map(|entry| (entry, false)).chain(accepted) {
             let result = (|| -> std::io::Result<()> {
                 let files = self.bundle.files(&entry.id).expect("verified package");
-                if choice == Choice::Project {
+                let in_library = asked
+                    && choice == Choice::Library
+                    && install_library(profile, name, &entry.id, files)?;
+                if in_library {
+                    library_changed = true;
+                } else {
+                    if asked && choice == Choice::Library {
+                        failures.push(format!(
+                            "Your Library has a different {}. It stays, and this project uses its own.",
+                            entry.name
+                        ));
+                    }
                     let root = if let Some(root) = &scope.root {
                         root.clone()
                     } else {
@@ -195,11 +223,12 @@ impl Open {
                         return Err(error);
                     }
                     scope.installed.insert(entry.id.clone());
-                } else {
-                    install_library(profile, name, &entry.id, files)?;
-                    library_changed = true;
                 }
                 scope.excluded.remove(&entry.id);
+                if asked {
+                    // Not kept: the project works now and asks next time.
+                    let _ = self.bundle.trust(&entry.id, profile);
+                }
                 Ok(())
             })();
             if let Err(error) = result {
@@ -234,12 +263,18 @@ fn unpack(
     Ok(())
 }
 
+/// Whether it is in the Library now. An extension that is there already
+/// under this id is another one, and stays as it is.
 fn install_library(
     profile: &Path,
     project: &str,
     id: &str,
     files: &std::collections::BTreeMap<String, Vec<u8>>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
+    let taken = |root: PathBuf| root.join(id).symlink_metadata().is_ok();
+    if crate::extensions::roots(profile).into_iter().any(taken) {
+        return Ok(false);
+    }
     let library = profile.join("extensions");
     fs::create_dir_all(&library)?;
     let stage = tempfile::Builder::new()
@@ -248,33 +283,12 @@ fn install_library(
     let incoming = stage.path().join(id);
     unpack(&incoming, files)?;
     origin(&incoming, project)?;
-    let destination = library.join(id);
-    let archive = profile.join("project-extension-replacements");
-    let replace = match destination.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => true,
-        Ok(_) => {
-            return Err(std::io::Error::other(
-                "The Library destination is occupied.",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
-    if replace {
-        fs::create_dir_all(&archive)?;
+    match rename_install(&incoming, &library.join(id)) {
+        Ok(()) => Ok(true),
+        // One arrived in the meantime.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
     }
-    // Swap folders atomically, so running readers either see the old install
-    // or the verified replacement. An intervening new install is refused.
-    rename_install(&incoming, &destination, replace)?;
-    if replace {
-        let previous = archive.join(pm_kernel::new_id(id));
-        if fs::rename(&incoming, &previous).is_err() {
-            // The installed copy is already complete. Keep its predecessor
-            // in the hidden staging folder if archiving it fails.
-            let _ = stage.keep();
-        }
-    }
-    Ok(())
 }
 
 fn origin(directory: &Path, project: &str) -> std::io::Result<()> {
@@ -282,15 +296,11 @@ fn origin(directory: &Path, project: &str) -> std::io::Result<()> {
     fs::write(directory.join(ORIGIN), marker)
 }
 
-pub(crate) fn rename_install(source: &Path, destination: &Path, replace: bool) -> std::io::Result<()> {
+/// Moves a complete folder into place at once, never over another.
+pub(crate) fn rename_install(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes())?;
     let destination = CString::new(destination.as_os_str().as_bytes())?;
-    let flags = if replace {
-        libc::RENAME_SWAP
-    } else {
-        libc::RENAME_EXCL
-    };
     // Paths are NUL-terminated, and the verified source is a private
     // directory on the same volume as the Library.
     let result = unsafe {
@@ -299,7 +309,7 @@ pub(crate) fn rename_install(source: &Path, destination: &Path, replace: bool) -
             source.as_ptr(),
             libc::AT_FDCWD,
             destination.as_ptr(),
-            flags,
+            libc::RENAME_EXCL,
         )
     };
     if result == 0 {

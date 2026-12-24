@@ -379,7 +379,7 @@ impl std::fmt::Debug for Picture {
     }
 }
 /// Maximum width stored in a retained settled [`Picture`]. Every consumer
-/// (`poster`, `region_attach`) requests 8-bit sRGB at `<= 1280` pixels wide;
+/// (`poster`, `comment_attach`) requests 8-bit sRGB at `<= 1280` pixels wide;
 /// storing compact 8-bit sRGB instead of the raw full-res `Rgba16Float`
 /// `IOSurface` drops retained memory from 16–66 MB to 2–3.7 MB.
 const PICTURE_MAX_STORED_WIDTH: usize = 1280;
@@ -519,8 +519,18 @@ pub struct PlaybackTick {
     pub running: bool,
 }
 
+/// A paused 3D preview being drawn. Accelerated frames can finish without
+/// reporting any samples, so this lifetime is independent of RefineProgress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct StudioRender {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ViewerStatus {
+    pub studio_render: Option<StudioRender>,
     pub refine_progress: Option<studio::RefineProgress>,
     /// Explicit Studio calibration for the current immutable viewer scene.
     pub export_estimate: ExportEstimateState,
@@ -574,6 +584,16 @@ pub struct ViewerStatus {
     pub proxied: usize,
 }
 impl ViewerStatus {
+    // An older submission may complete after the same pose has been
+    // requested again. Never dismiss its replacement.
+    fn finish_studio_render(&mut self, id: u64) -> bool {
+        if self.studio_render.is_some_and(|job| job.id == id) {
+            self.studio_render = None;
+            return true;
+        }
+        false
+    }
+
     /// What the frame on screen leaves out, for the viewer's status line:
     /// the commonest reason and how many layers it hides. `None`: nothing.
     pub fn notice(&self) -> Option<String> {
@@ -703,6 +723,9 @@ struct View {
     studio_preview: studio::Preview,
     studio_view: studio::ViewCamera,
     camera_rest_at: Option<f64>,
+    /// The camera at `camera_rest_at` is a view just opened on the shot, not
+    /// one on the move.
+    view_opened: bool,
     focus_group: Option<String>,
     point_edit_layer: Option<String>,
     /// Auto draws dragged frames of a slow project reduced (an editor's
@@ -831,6 +854,7 @@ impl View {
     fn current_status(&self) -> ViewerStatus {
         let mut status = self.status.clone();
         if self.refine_progress_stamp != Some(self.stamp) {
+            status.studio_render = None;
             status.refine_progress = None;
         }
         if self.export_estimate_stamp != Some(self.stamp) {
@@ -854,19 +878,27 @@ impl View {
     }
     /// How the renderer draws this viewer's next picture: a `capture` is the
     /// export's, and one that moves keeps 3D interactive.
-    fn look(&self, capture: bool, moving: bool) -> render::Look {
+    fn look(&self, capture: bool, playing: bool, scrubbing: bool) -> render::Look {
+        use studio::Preview;
         let camera_motion = !capture && self.camera_rest_at.is_some();
         render::Look {
             doc_id: self.stamp.doc_id,
             studio_preview: if capture {
-                studio::Preview::Final
-            } else if (moving || camera_motion)
-                && matches!(self.studio_preview, studio::Preview::Refine | studio::Preview::Final)
+                Preview::Final
+            } else if (playing || scrubbing)
+                && !camera_motion
+                && self.studio_preview == Preview::Refine
             {
-                studio::Preview::Live
+                Preview::Playback
+            } else if (playing || scrubbing || camera_motion)
+                && matches!(self.studio_preview, Preview::Refine | Preview::Final)
+            {
+                Preview::Live
             } else {
                 self.studio_preview
             },
+            studio_full_quality: self.quality == Quality::Full
+                || self.studio_preview == Preview::Final,
             studio_view: if capture { Default::default() } else { self.studio_view.clone() },
             camera_motion,
             focus_group: self.focus_group.clone().filter(|_| !capture),
@@ -1057,6 +1089,12 @@ struct Shared {
     /// How each of them ended, in order.
     #[cfg(test)]
     settle_ends: Mutex<Vec<&'static str>>,
+    /// Test hook: runs before the next frame drawn ahead (one that takes long).
+    #[cfg(test)]
+    ahead_hold: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The ready frames shown while another was drawn ahead.
+    #[cfg(test)]
+    shown_ready: Mutex<Vec<(Stamp, Ticks)>>,
     /// Test hook: runs on the settling thread before the next settled
     /// picture prepares anything (an original that takes long to decode).
     #[cfg(test)]
@@ -1362,7 +1400,12 @@ impl Viewer {
                     v.retry_now = true;
                 }
                 v.camera_rest_at =
-                    interactive.then(|| trace::now() + policy::SETTLE_IDLE_SECONDS);
+                    interactive.then(|| trace::now() + policy::CAMERA_SETTLE_IDLE_SECONDS);
+                v.view_opened = interactive
+                    && matches!(
+                        v.studio_view,
+                        studio::ViewCamera::Active | studio::ViewCamera::Layer { .. },
+                    );
                 v.studio_view = camera;
                 v.stamp.sequence += 1;
                 if interactive {
@@ -2076,6 +2119,10 @@ impl EngineService {
             #[cfg(test)]
             settle_ends: Mutex::new(Vec::new()),
             #[cfg(test)]
+            ahead_hold: Mutex::new(None),
+            #[cfg(test)]
+            shown_ready: Mutex::new(Vec::new()),
+            #[cfg(test)]
             settle_hold: Mutex::new(None),
             #[cfg(test)]
             lose_device: Default::default(),
@@ -2144,6 +2191,9 @@ impl EngineService {
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name("pm-engine-service".into())
+            // The engine's state passes through the stack by value here. An
+            // unoptimised build needs more than the usual 2 MB for that.
+            .stack_size(8 << 20)
             .spawn(move || {
                 // The frames this thread draws are what the person is looking
                 // at: it runs at the UI's class. At the default class a busy
@@ -2328,6 +2378,7 @@ impl EngineService {
                 studio_preview: studio::Preview::debug_default().map_err(anyhow::Error::msg)?,
                 studio_view: studio::ViewCamera::Active,
                 camera_rest_at: None,
+                view_opened: false,
                 focus_group: None,
                 point_edit_layer: None,
                 adapt_drags: false,
@@ -2392,6 +2443,9 @@ struct Runtime {
     /// compositor delay the picture cannot avoid. Media time is chosen for
     /// requested + this lag, so a frame lands when its audio plays.
     lag: present::PresentLag,
+    late: present::Lateness,
+    /// When the last playing frame was asked for: the next is for later.
+    asked: f64,
     /// Most recent known vsync (host s) and refresh interval.
     grid: Option<(f64, f64)>,
     /// Refreshes ahead of the target at which a playing frame is encoded.
@@ -2423,6 +2477,9 @@ struct Runtime {
     /// preview's, taken when it was handed over. Any newer picture (a seek,
     /// an edit, play) is a preview again.
     full_for: Option<Stamp>,
+    /// The quick picture of a paused 3D scene was drawn for this stamp: the
+    /// settled one after it is the finished one.
+    quick_for: Option<Stamp>,
     /// A wide preview for this stamp fell back to the live renderer.
     preview_fallback: Option<Stamp>,
     /// First time a wide preview of this stamp needed override answers.
@@ -2430,6 +2487,9 @@ struct Runtime {
     /// A clock that stops on its own still owes the exact stopped frame.
     was_playing: bool,
     auto: policy::AutoQuality,
+    studio_auto: policy::StudioAuto,
+    /// The scale of the moving 3D frame before this one.
+    studio_scale: Option<f64>,
     /// A transient refusal: draw again no earlier than this.
     not_before: f64,
     /// Frames in a row the layer gave no drawable (`nextDrawable` returned
@@ -2444,7 +2504,375 @@ struct Runtime {
     /// When the capture asked for started waiting for its exact frame.
     capture_waiting: Option<f64>,
     prepared: f64,
+    /// The state media was last prepared ahead for.
+    prepared_for: Option<Stamp>,
     lookahead: Lookahead,
+    ready: ReadyFrames,
+}
+/// Playing frames drawn ahead of their turn: while one is on the GPU the next
+/// is encoded, so playback keeps the pace of its slowest stage and not of
+/// their sum, and a frame dearer than its time is absorbed by the finished
+/// ones before it. The engine's output cache holds the pictures (keyed by
+/// everything they were drawn from, so an edit retires them there).
+#[derive(Default)]
+struct ReadyFrames {
+    stamp: Option<Stamp>,
+    /// Each frame's time and the scale it was drawn at.
+    frames: VecDeque<(Ticks, f64)>,
+    /// A frame that could not be drawn whole ahead (its video or override
+    /// layers have not landed): it is drawn at its turn, and none before it.
+    unready: Option<Ticks>,
+}
+impl ReadyFrames {
+    /// The scale of the picture ready for `time` under `stamp`.
+    fn scale(&self, stamp: Stamp, time: Ticks) -> Option<f64> {
+        (self.stamp == Some(stamp))
+            .then(|| self.frames.iter().find(|f| f.0 == time).map(|f| f.1))
+            .flatten()
+    }
+    /// The picture of a turn: the one on time if it was drawn ahead, else
+    /// `picture(true)`, the one of when this frame finishes. Also while the
+    /// last one still shows: waiting until it is no longer on time would start
+    /// each frame a refresh late.
+    fn at_turn<P>(&self, stamp: Stamp, picture: impl Fn(bool) -> (P, Ticks)) -> (P, Ticks) {
+        let on_time = picture(false);
+        if self.scale(stamp, on_time.1).is_some() { on_time } else { picture(true) }
+    }
+    /// The next of `coming` (the times playback will show, in order) to draw
+    /// ahead, keeping at most `depth` ready.
+    fn next(&mut self, stamp: Stamp, coming: &[Ticks], depth: usize) -> Option<Ticks> {
+        if self.stamp != Some(stamp) {
+            *self = Self {
+                stamp: Some(stamp),
+                ..Self::default()
+            };
+        }
+        self.frames.retain(|f| coming.contains(&f.0));
+        let ready = |time: &Ticks| self.frames.iter().any(|f| f.0 == *time);
+        let next = *coming.iter().find(|time| !ready(time))?;
+        (self.frames.len() < depth && self.unready != Some(next)).then_some(next)
+    }
+}
+/// A frame drawn ahead, on the GPU.
+struct AheadFlight {
+    id: u64,
+    time: Ticks,
+    scale: f64,
+    submission: render::Submission,
+}
+/// Unfinished frames the GPU may have when another is drawn ahead: the one it
+/// draws and one waiting, so it never idles and an edit waits for little.
+const AHEAD_UNFINISHED: usize = 2;
+impl Runtime {
+    /// Judges Auto's playback by a frame drawn at `scale`. Its waits are not
+    /// work: for a drawable (the display's pace) and, on the GPU, for the
+    /// frame before.
+    fn judge_play(&mut self, t: &trace::Trace, scale: f64) {
+        // Not said yet (its handler can run after the present's).
+        let Some(gpu_ms) = t.render_gpu_ms else {
+            return;
+        };
+        let cpu = t.commit - t.worker_start - (t.drawable_acquired - t.drawable_asked);
+        let cost = policy::PlayCost {
+            cpu_ms: cpu * 1000.,
+            gpu_ms,
+        };
+        self.auto
+            .record_play(cost, self.content_frame * 1000., scale, t.completed);
+    }
+}
+/// When a frame drawn ahead is shown.
+struct Turn {
+    time: Ticks,
+    scale: f64,
+    /// The refresh it is for, and when to ask for it.
+    due: f64,
+    at: f64,
+    plan: present::Plan,
+    audio_host: Option<f64>,
+}
+/// The frames ready while another is drawn ahead, and how they are shown.
+struct Coming {
+    turns: Vec<Turn>,
+    moves: u64,
+    layer: Option<metal::MetalLayer>,
+    overlays: OverlayGeometry,
+    camera_motion: bool,
+    pipeline: trace::Pipeline,
+    read: render::Readback,
+    count_work: bool,
+}
+/// Frames submitted for one display at most, the one it shows included.
+const MOST_FLIGHTS: usize = 3;
+/// Shows ready frames at their turns while the worker draws another ahead,
+/// however long that takes, until `stop` or a command to their viewer.
+fn show_ready(
+    shared: &Arc<Shared>,
+    id: u64,
+    stamp: Stamp,
+    turns: Vec<(Turn, render::Present)>,
+    mut flying: Vec<(Arc<Mutex<trace::Trace>>, bool)>,
+    interrupt: &pm_render::media::Interrupt,
+    stop: &(Mutex<bool>, std::sync::Condvar),
+) -> Vec<(Turn, render::Submission)> {
+    qos::set_interactive_qos();
+    let mut shown = Vec::new();
+    for (turn, present) in turns {
+        let mut stopped = stop.0.lock().unwrap();
+        loop {
+            if *stopped {
+                return shown;
+            }
+            let now = trace::now();
+            flying.retain(|(trace, layer)| {
+                let t = trace.lock().unwrap();
+                t.completed == 0. || (*layer && t.display.is_none() && now - t.commit < 0.25)
+            });
+            if now >= turn.at && flying.len() < MOST_FLIGHTS {
+                break;
+            }
+            let wait = Duration::from_secs_f64((turn.at - now).clamp(0.001, 1.));
+            stopped = stop.1.wait_timeout(stopped, wait).unwrap().0;
+        }
+        drop(stopped);
+        present.trace.lock().unwrap().worker_start = trace::now();
+        let Some(submission) = objc2::rc::autoreleasepool(|_| present.encode(&mut None)) else {
+            return shown;
+        };
+        let state = shared.state.lock().unwrap();
+        let current = state
+            .views
+            .get(&id)
+            .is_some_and(|v| v.stamp == stamp && v.commands.is_empty() && !v.hidden && !v.capture);
+        if !current || interrupt.0.load(std::sync::atomic::Ordering::Acquire) != interrupt.1 {
+            return shown;
+        }
+        submission.submit_notifying(Some(turn.plan.requested), Some(waker(shared)));
+        #[cfg(test)]
+        shared.shown_ready.lock().unwrap().push((stamp, turn.time));
+        drop(state);
+        flying.push((submission.trace.clone(), submission.drawable.is_some()));
+        shown.push((turn, submission));
+    }
+    shown
+}
+/// Wakes the worker (from a Metal callback). Bounded tokens cannot lose a
+/// wake; callbacks never acquire the service state lock.
+fn waker(shared: &Arc<Shared>) -> Arc<dyn Fn() + Send + Sync> {
+    let service = Arc::downgrade(shared);
+    Arc::new(move || {
+        if let Some(shared) = service.upgrade() {
+            shared.wake.try_send(()).ok();
+        }
+    })
+}
+/// Draws the playing frame `spec` ahead of its turn into the output cache,
+/// while the ready ones before it are shown at theirs.
+#[allow(clippy::too_many_arguments)]
+fn draw_ahead(
+    engine: &mut render::Engine,
+    shared: &Arc<Shared>,
+    r: &mut Runtime,
+    flights: &mut VecDeque<Flight>,
+    id: u64,
+    stamp: Stamp,
+    scene: &Scene,
+    spec: FrameSpec,
+    trace: Arc<Mutex<trace::Trace>>,
+    interrupt: pm_render::media::Interrupt,
+    coming: Coming,
+) -> Option<AheadFlight> {
+    // One rendered on disk is read at its turn, not drawn.
+    if shared.disk.rendered(scene, spec.time) {
+        r.ready.unready = Some(spec.time);
+        return None;
+    }
+    let spec_at = |turn: &Turn| FrameSpec {
+        time: turn.time,
+        scale: turn.scale,
+        ..spec
+    };
+    let mut turns = Vec::new();
+    for turn in coming.turns {
+        let trace = Arc::new(Mutex::new(trace::Trace {
+            target: turn.due,
+            requested: turn.plan.requested,
+            predicted: turn.plan.shown,
+            count_work: coming.count_work,
+            ..Default::default()
+        }));
+        let layer = coming.layer.as_ref();
+        let Some(present) = engine.present_ahead(
+            scene,
+            &spec_at(&turn),
+            layer,
+            &coming.overlays,
+            coming.read,
+            trace,
+        ) else {
+            break;
+        };
+        turns.push((turn, present));
+    }
+    let flying = flights
+        .iter()
+        .map(|f| (f.submission.trace.clone(), f.submission.drawable.is_some()))
+        .collect();
+    let stop = (Mutex::new(false), std::sync::Condvar::new());
+    let (drawn, shown) = std::thread::scope(|scope| {
+        let showing = (!turns.is_empty()).then(|| {
+            scope.spawn(|| show_ready(shared, id, stamp, turns, flying, &interrupt, &stop))
+        });
+        let drawn = draw_one_ahead(engine, shared, r, id, stamp, scene, spec, trace, &interrupt);
+        *stop.0.lock().unwrap() = true;
+        stop.1.notify_all();
+        let shown = showing.map(|thread| thread.join().unwrap_or_default());
+        (drawn, shown.unwrap_or_default())
+    });
+    for (turn, submission) in shown {
+        engine.shown(&submission.surface);
+        r.last = Some((stamp, turn.time));
+        r.next = turn.due + r.interval;
+        r.asked = turn.plan.requested;
+        let spec = spec_at(&turn);
+        flights.push_back(Flight {
+            studio_epoch: None,
+            studio_still: None,
+            id,
+            studio_render_id: None,
+            stamp,
+            moves: coming.moves,
+            spec,
+            camera_motion: coming.camera_motion,
+            settled: spec.final_picture(scene),
+            submission,
+            gpu_done: false,
+            drag_bytes: None,
+            input: None,
+            audio_host: turn.audio_host,
+            pipeline: coming.pipeline,
+            played: shared.disk.frame_id(scene, turn.time),
+            late_layers: 0,
+            picture_only: true,
+        });
+    }
+    drawn
+}
+#[allow(clippy::too_many_arguments)]
+fn draw_one_ahead(
+    engine: &mut render::Engine,
+    shared: &Arc<Shared>,
+    r: &mut Runtime,
+    id: u64,
+    stamp: Stamp,
+    scene: &Scene,
+    spec: FrameSpec,
+    trace: Arc<Mutex<trace::Trace>>,
+    interrupt: &pm_render::media::Interrupt,
+) -> Option<AheadFlight> {
+    #[cfg(test)]
+    if let Some(hold) = shared.ahead_hold.lock().unwrap().take() {
+        hold();
+    }
+    engine.set_playback_interrupt(Some(interrupt.clone()));
+    MATERIAL_PLAYBACK.replace(Some(interrupt.clone()));
+    let overlays = OverlayGeometry::default();
+    let frame = engine.frame(scene, spec, None, &overlays, render::Readback::Ahead, trace);
+    MATERIAL_PLAYBACK.replace(None);
+    engine.set_playback_interrupt(None);
+    // Override layers it still waits for are asked for now: by its turn they
+    // may have landed.
+    let ask = |engine: &render::Engine, needs: Vec<_>| {
+        if render::large_scene(scene)
+            && !needs.is_empty()
+            && let Some(store) = engine.compat()
+        {
+            store.request(needs);
+        }
+    };
+    let mut submission = match frame {
+        Ok(Some(frame)) => frame,
+        Ok(None) => {
+            r.ready.unready = Some(spec.time);
+            return None;
+        }
+        Err(error) => {
+            match error.downcast_ref::<pm_render::RenderError>() {
+                // Superseded: what comes next is decided anew.
+                Some(pm_render::RenderError::Abandoned) => return None,
+                Some(pm_render::RenderError::CompatPending(needs)) => ask(engine, needs.clone()),
+                // Reported if it fails at its turn too.
+                _ => {}
+            }
+            r.ready.unready = Some(spec.time);
+            return None;
+        }
+    };
+    ask(engine, std::mem::take(&mut submission.compat_late));
+    if submission.stand_ins {
+        r.ready.unready = Some(spec.time);
+    } else if r.ready.stamp == Some(stamp) {
+        r.ready.frames.push_back((spec.time, spec.scale));
+    }
+    submission.submit_notifying(None, Some(waker(shared)));
+    if !render::large_scene(scene) {
+        ask_ahead(engine, &shared.disk, scene, spec, Some(r.transport.rate()));
+    }
+    Some(AheadFlight {
+        id,
+        time: spec.time,
+        scale: spec.scale,
+        submission,
+    })
+}
+/// The refresh a playing frame is for, and the media time shown then.
+///
+/// A timed present reaches glass `lag` after its request (measured from
+/// presentedTime). Pick the picture for that instant, and for forward play
+/// show each frame from the vsync nearest its onset, so picture onsets
+/// straddle their audio instead of trailing it. The request itself never
+/// depends on the estimate (see `present`). A frame still to be drawn is one
+/// that can be `ready` by then.
+fn playing_picture(
+    r: &Runtime,
+    sample: &pm_protocol::clock::ClockSample,
+    due: f64,
+    ready: f64,
+    legacy: bool,
+) -> (present::Plan, Ticks) {
+    let interval = r.interval;
+    let plan = if legacy {
+        present::Plan {
+            requested: due,
+            shown: due,
+        }
+    } else {
+        present::plan(due, interval, &r.lag, ready)
+    };
+    let at = |s: f64| {
+        let host = (s.max(0.) * 1e6) as u64;
+        if pm_media::decode::diag::knob("PM_ABL_PLAY_START_FENCE") == Some(0) {
+            // The old projection, for a controlled latency A/B.
+            sample.media_time_at(pm_protocol::common::HostMicros::new(host).unwrap())
+        } else {
+            Ticks::new(r.transport.clock.picture_at(host as i64)).unwrap_or(Ticks::ZERO)
+        }
+    };
+    let plain = at(plan.shown);
+    let lead = at(plan.shown + interval / 2.);
+    // A lead that wrapped to the loop start is the correct frame.
+    let inside =
+        lead.get() < plain.get() || r.transport.clock.end().is_none_or(|end| lead.get() < end);
+    let media = if sample.rate.num > 0 && inside && !legacy {
+        lead
+    } else {
+        plain
+    };
+    (plan, frame_at(r, media))
+}
+/// The start of the content frame showing at `media`.
+fn frame_at(r: &Runtime, media: Ticks) -> Ticks {
+    Ticks::new(r.transport.clock.snap(media.get()).max(0)).unwrap_or(Ticks::ZERO)
 }
 /// Where media was last prepared ahead of the playhead, and the frames a
 /// video entering since then still needs prepared.
@@ -2520,8 +2948,104 @@ mod lookahead_tests {
         );
     }
 }
+#[cfg(test)]
+mod ready_frames_tests {
+    use super::*;
+
+    /// Frames are drawn ahead in the order they show, up to the depth; one
+    /// that could not be drawn whole waits for its turn, and holds the ones
+    /// after it; passed ones and those of another stamp are forgotten.
+    #[test]
+    fn the_next_frame_not_ready_is_drawn_ahead() {
+        let t = |n: i64| Ticks::new(n).unwrap();
+        let stamp = |sequence| Stamp {
+            generation: 1,
+            doc_id: 1,
+            revision: 1,
+            sequence,
+        };
+        let mut ready = ReadyFrames::default();
+        let mut drawn = Vec::new();
+        while let Some(time) = ready.next(stamp(1), &[t(1), t(2), t(3), t(4)], 3) {
+            ready.frames.push_back((time, 1.));
+            drawn.push(time.get());
+        }
+        assert_eq!(drawn, [1, 2, 3]);
+        assert_eq!(ready.scale(stamp(1), t(2)), Some(1.));
+        assert_eq!(ready.scale(stamp(2), t(2)), None);
+        // 1 and 2 have shown (one was dropped): 4 is next, and not whole.
+        let coming = [t(3), t(4), t(5), t(6)];
+        assert_eq!(ready.next(stamp(1), &coming, 3), Some(t(4)));
+        assert_eq!(ready.frames.len(), 1);
+        ready.unready = Some(t(4));
+        assert_eq!(ready.next(stamp(1), &coming, 3), None);
+        assert_eq!(ready.next(stamp(1), &coming[2..], 3), Some(t(5)));
+        // An edit: nothing is ready.
+        assert_eq!(ready.next(stamp(2), &coming, 3), Some(t(3)));
+        assert_eq!(ready.next(stamp(2), &coming, 0), None);
+    }
+
+    /// Nothing drawn ahead (3D, little memory): as long as each frame is done
+    /// within its time every picture is drawn, and shows within a refresh of
+    /// its sound, however little of that time is left.
+    #[test]
+    fn frames_drawn_at_their_turn_keep_the_pace_and_the_sound() {
+        let stamp = Stamp { generation: 1, doc_id: 1, revision: 1, sequence: 1 };
+        let ready = ReadyFrames::default();
+        for (hz, fps) in [(60, 24), (60, 30), (60, 60), (120, 24), (120, 30), (120, 60)] {
+            for share in [0.3, 0.6, 0.8, 0.92] {
+                let (interval, frame) = (1. / f64::from(hz), 1. / f64::from(fps));
+                let lead = if frame >= 1.99 * interval { 2. } else { 1. };
+                let (lag, mut late) = (present::PresentLag::default(), present::Lateness::default());
+                let (mut asked, mut busy, mut last) = (0_f64, 0_f64, None);
+                let mut flights = VecDeque::<(f64, f64)>::new();
+                let mut shown = Vec::new();
+                for turn in 1..hz * 4 {
+                    let now = f64::from(turn) * interval;
+                    while flights.front().is_some_and(|f| f.0 <= now) {
+                        late.record(flights.pop_front().unwrap().1);
+                    }
+                    let (plan, time) = ready.at_turn(stamp, |drawn| {
+                        let ready = if drawn { late.ready(now) } else { now };
+                        let due = now + lead * interval;
+                        let plan = present::plan(due, interval, &lag, ready.max(asked));
+                        let at = (plan.shown + interval / 2.) * f64::from(fps) + 1e-6;
+                        (plan, Ticks::new(at as i64).unwrap())
+                    });
+                    if last == Some(time) {
+                        continue;
+                    }
+                    (asked, last) = (plan.requested, Some(time));
+                    busy = busy.max(now) + share * frame;
+                    flights.push_back((busy, busy - now));
+                    // On glass at the refresh after it is asked for and done.
+                    let glass = ((asked.max(busy) / interval - 1e-6).ceil() + 1.) * interval;
+                    shown.push((time.get(), glass));
+                }
+                let case = format!("{fps} fps at {hz} Hz, {share} of a frame");
+                let steady = &shown[shown.len() / 3..];
+                assert!(steady.windows(2).all(|w| w[1].0 == w[0].0 + 1), "{case}: lost a picture");
+                for (picture, glass) in steady {
+                    let off = glass - *picture as f64 * frame;
+                    assert!(off.abs() < 1.01 * interval, "{case}: {:.1} ms off", off * 1e3);
+                }
+            }
+        }
+    }
+}
+/// The two pictures of a paused 3D scene in Auto.
+#[derive(Clone, Copy, PartialEq)]
+enum StudioStill {
+    /// Drawn at once on the grid it moves on, with a few samples: a preview.
+    Quick,
+    /// The finished one, once the viewer has rested on the quick one.
+    Final,
+}
 struct Flight {
+    studio_epoch: Option<u64>,
+    studio_still: Option<StudioStill>,
     id: u64,
+    studio_render_id: Option<u64>,
     stamp: Stamp,
     moves: u64,
     spec: FrameSpec,
@@ -2603,7 +3127,7 @@ fn has_render_slot(
     playing: bool,
     next_drag_bytes: Option<u64>,
 ) -> bool {
-    if flights.len() >= 3 {
+    if flights.len() >= MOST_FLIGHTS {
         return false;
     }
     if playing {
@@ -2650,6 +3174,8 @@ thread_local! {
 
 /// One frame taken from the shared state, drawn without its lock.
 struct Work {
+    studio_epoch: Option<u64>,
+    studio_still: Option<StudioStill>,
     transient: bool,
     id: u64,
     stamp: Stamp,
@@ -2673,6 +3199,10 @@ struct Work {
     plan: Option<present::Plan>,
     /// The composition's frame duration (0: not a whole number of ticks).
     frame_ticks: i64,
+    /// A playing frame drawn before its turn: kept, not presented.
+    ahead: bool,
+    /// Meanwhile, the turns of the ready ones.
+    turns: Vec<Turn>,
 }
 /// How much of a frame's budget a video may wait for its exact frame.
 const DECODE_SHARE: f64 = 0.35;
@@ -3014,11 +3544,22 @@ impl Drop for LoopPool {
 
 fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc::Receiver<()>) {
     // A stable observer survives cached sources; its work identity changes per frame.
-    let progress_work = Arc::new(Mutex::new(None::<(u64, Stamp)>));
+    let mut studio_render_id = 0u64;
+    /// Whose frame is being drawn. `viewer` is `None` for a capture, else
+    /// whether it is a fast preview.
+    #[derive(Clone, Copy)]
+    struct Drawing {
+        id: u64,
+        stamp: Stamp,
+        viewer: Option<bool>,
+        /// A resting viewer's: whatever another viewer wants comes first.
+        gives_way: bool,
+    }
+    let progress_work = Arc::new(Mutex::new(None::<Drawing>));
     let progress_context = progress_work.clone();
     let weak = Arc::downgrade(&shared);
     engine.studio_progress = Some(Arc::new(move |_request, progress| {
-        let Some((id, stamp)) = *progress_context.lock().unwrap() else { return true; };
+        let Some(Drawing { id, stamp, .. }) = *progress_context.lock().unwrap() else { return true; };
         let Some(shared) = weak.upgrade() else { return false; };
         let mut state = shared.state.lock().unwrap();
         if state.stop || state.halted.is_some() { return false; }
@@ -3031,12 +3572,34 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         }
         true
     }));
+    let cancel_context = progress_work.clone();
+    let cancel_weak = Arc::downgrade(&shared);
+    engine.studio_viewer_frame = Some(Arc::new(move || {
+        let Drawing { id, stamp, viewer, gives_way } = (*cancel_context.lock().unwrap())?;
+        let fast = viewer?;
+        let superseded = cancel_weak.upgrade().is_none_or(|shared| {
+            let state = shared.state.lock().unwrap();
+            state.stop
+                || state.halted.is_some()
+                || state
+                    .views
+                    .get(&id)
+                    .is_none_or(|v| v.stamp != stamp || !v.commands.is_empty())
+                || (gives_way
+                    && state.views.iter().any(|(other, v)| {
+                        *other != id && ((v.dirty && !v.hidden) || !v.commands.is_empty())
+                    }))
+        });
+        Some(studio::ViewerFrame { fast, superseded })
+    }));
     engine.set_waker(Some(shared.wake.clone()));
     engine.disk = Some(shared.disk.clone());
     shared.disk.set_wake(shared.wake.clone());
     shared.disk.set_activity(shared.interactive.clone());
     let mut runtime = BTreeMap::<u64, Runtime>::new();
     let mut flights = VecDeque::<Flight>::new();
+    // Playing frames drawn ahead of their turn, still on the GPU.
+    let mut drawing = VecDeque::<AheadFlight>::new();
     let mut project_gpu_peak = 0;
     // Each view's last played frame (disk render cache index).
     let mut played: std::collections::HashMap<u64, i64> = Default::default();
@@ -3058,8 +3621,6 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
     // tick, picture for the target vsync, unaligned audio start).
     let legacy = std::env::var("PM_ENGINE_PRESENT").as_deref() == Ok("legacy");
     let mut cursor = 0;
-    // Traced viewers: when the last retired frame's present pass left the GPU.
-    let mut gpu_free = 0f64;
     let mut last_was_surface_query = false;
     let (mut rebuilt_at, mut backoff) = (None::<std::time::Instant>, Duration::ZERO);
     // The settled picture being drawn off this thread, if one is.
@@ -3112,6 +3673,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // and draw every viewer again on the new device. A device lost
             // again soon after a rebuild waits longer each time, and says so.
             flights.clear();
+            drawing.clear();
+            {
+                let mut state = shared.state.lock().unwrap();
+                for view in state.views.values_mut() {
+                    view.status.studio_render = None;
+                }
+                state.notify();
+            }
             backoff = if rebuilt_at.is_some_and(|t| t.elapsed() < LOSS_WINDOW) {
                 (backoff * 2).clamp(LOSS_BACKOFF.0, LOSS_BACKOFF.1)
             } else {
@@ -3177,6 +3746,29 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 engine.forget_presenter(retired);
             }
         }
+        while drawing
+            .front()
+            .is_some_and(|f| f.submission.trace.lock().unwrap().completed != 0.)
+        {
+            let f = drawing.pop_front().unwrap();
+            let t = f.submission.trace.lock().unwrap();
+            if !t.gpu_ok {
+                engine.clear_cache();
+            } else if let Some(r) = runtime.get_mut(&f.id) {
+                r.judge_play(&t, f.scale);
+            }
+            if let Some(recorder) = &recorder {
+                recorder.record(serde_json::json!({
+                    "drawn_ahead": true, "viewer_id": f.id, "time": f.time.get(), "scale": f.scale,
+                    "worker": t.worker_start, "render_start": t.render_start,
+                    "render_submitted": t.render_submitted, "commit": t.commit,
+                    "completed": t.completed, "render_cpu_ms": t.render_cpu_ms,
+                    "render_gpu_ms": t.render_gpu_ms, "stand_ins": f.submission.stand_ins,
+                    "gpu_ok": t.gpu_ok,
+                    "work": serde_json::from_str::<serde_json::Value>(&t.work.to_json()).unwrap_or_default(),
+                }));
+            }
+        }
         // Completion is distinct from display. Never synthesize presentedTime.
         let mut scrub_present_retry = f64::INFINITY;
         // Settled IOSurface readbacks (full 4K/5K RGBA16F copies) run after
@@ -3202,6 +3794,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 trace.gpu_ok
             };
+            // Stop at GPU completion, even when a hidden or locked display
+            // cannot give us a presentation timestamp.
+            if let Some(job) = flights[i].studio_render_id.take()
+                && let Some(view) = state.views.get_mut(&flights[i].id)
+                && view.status.finish_studio_render(job)
+            {
+                state.notify();
+            }
             flights[i].gpu_done = true;
             if gpu_ok && flights[i].submission.drawable.is_some() {
                 let flight = &flights[i];
@@ -3274,7 +3874,36 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 if !t.gpu_ok && r.last == Some((f.stamp, f.spec.time)) {
                     r.last = None;
                 }
-                if t.gpu_ok && !t.cache_hit && f.spec.moment != Moment::Playing {
+                if let Some(epoch) = f.studio_epoch {
+                    if t.gpu_ok && !t.cache_hit && t.disk != 2 {
+                        r.studio_auto.completed(epoch, t.render_submitted.max(t.worker_start), t.completed);
+                    }
+                } else if f.studio_still == Some(StudioStill::Final) {
+                    // The finished picture says nothing about a moving one,
+                    // but only the scaler for that is needed from here.
+                    r.studio_auto.note_busy_until(t.completed);
+                    if t.gpu_ok && !r.transport.running() {
+                        let spec = FrameSpec { scale: r.studio_auto.scale(), ..f.spec };
+                        engine.expect_studio_motion(&spec, false);
+                    }
+                } else if t.gpu_ok && !t.cache_hit && f.spec.moment != Moment::Playing {
+                    r.studio_auto.note_busy_until(t.completed);
+                    // The picture at rest is done. What it took says where 3D
+                    // can start moving, and the scaler for that size is made
+                    // now: at 4K it would hold up the first frame of a play.
+                    if f.spec.settled
+                        && let Some(ms) = t.render_gpu_ms
+                        && !r.transport.running()
+                        && state.views.get(&f.id).is_some_and(|v| {
+                            v.quality == Quality::Auto && v.stamp == f.stamp
+                        })
+                    {
+                        r.studio_auto.rested(f.stamp.doc_id, ms, f.spec.scale);
+                        let spec = FrameSpec { scale: r.studio_auto.scale(), ..f.spec };
+                        // The final picture may still want this one's scaler.
+                        let more = f.studio_still == Some(StudioStill::Quick);
+                        engine.expect_studio_motion(&spec, more);
+                    }
                     let cost = (t.completed - t.worker_start) * 1000.;
                     #[cfg(test)]
                     let cost = if shared
@@ -3287,19 +3916,20 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     };
                     r.auto.record_still(cost, r.interval * 1000., f.spec.scale);
                 }
+                if t.gpu_ok && f.spec.moment == Moment::Playing {
+                    // Not its wait for a drawable: that is for earlier frames
+                    // to show, which this puts off.
+                    let waited = t.drawable_acquired - t.drawable_asked;
+                    r.late.record(t.completed - t.worker_start - waited);
+                }
                 // A playing frame drawn here (not read from either cache).
-                if t.gpu_ok && !t.cache_hit && t.disk != 2 && f.spec.moment == Moment::Playing {
-                    let cost = (t.completed - t.worker_start) * 1000.;
-                    // The GPU's own work: from the render's submission to the
-                    // present pass (any wait for the frame before is in it).
-                    let gpu = ((t.gpu_start - t.render_submitted) * 1000.).max(0.);
-                    r.auto.record_play(
-                        cost,
-                        gpu,
-                        r.content_frame * 1000.,
-                        f.spec.scale,
-                        t.completed,
-                    );
+                if f.studio_epoch.is_none()
+                    && t.gpu_ok
+                    && !t.cache_hit
+                    && t.disk != 2
+                    && f.spec.moment == Moment::Playing
+                {
+                    r.judge_play(&t, f.spec.scale);
                 }
                 // Frames skipped between two played ones at normal speed
                 // didn't play in real time: background rendering renders
@@ -3334,12 +3964,6 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         "bumps":bumps_snapshot(),"present_requested":t.present_requested,"render_start":t.render_start,"render_submitted":t.render_submitted,"render_cpu_ms":t.render_cpu_ms,"work":serde_json::from_str::<serde_json::Value>(&t.work.to_json()).unwrap_or_default(),"drawable_asked":t.drawable_asked,"drawable_acquired":t.drawable_acquired,
                         "encode_end":t.encode_end,"scheduled":t.scheduled,"gpu_start":t.gpu_start,"gpu_done":t.gpu_done,"callback":t.display_callback,"target":t.target,"requested":t.requested,"predicted":t.predicted,
                         "images_over":t.images_over});
-                    // The render's own GPU time: from when the GPU was free
-                    // for it (its submission, or the frame before leaving
-                    // the GPU: one queue, in order) to the present pass.
-                    let render_gpu_ms = (t.render_submitted > 0. && t.gpu_start > 0.)
-                        .then(|| (t.gpu_start - t.render_submitted.max(gpu_free)) * 1e3);
-                    gpu_free = gpu_free.max(t.gpu_done);
                     let r = runtime.get(&f.id);
                     if let (Some(row), serde_json::Value::Object(more)) = (
                         row.as_object_mut(),
@@ -3348,7 +3972,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             "stand_ins": f.submission.stand_ins, "late_layers": f.late_layers,
                             "source_stand_ins": t.source_stand_ins,
                             "skipped_targets": v.status.skipped_targets, "held_frames": v.status.held_frames,
-                            "render_gpu_ms": render_gpu_ms,
+                            "render_gpu_ms": t.render_gpu_ms,
                             "render_size": f.spec.render_size(),
                             "drawable_size": [f.submission.width, f.submission.height],
                             "picture": traced_picture
@@ -3782,6 +4406,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         let mut ids: Vec<_> = state.views.keys().copied().collect();
         ids.sort_by_key(|id| (*id <= cursor, *id));
         let mut ask = None::<SettleAsk>;
+        let mut ahead = None::<Work>;
+        let running: Vec<u64> = runtime
+            .iter()
+            .filter(|(_, r)| r.transport.running())
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             let v = state.views.get_mut(&id).unwrap();
             let r = runtime.entry(id).or_insert_with(|| {
@@ -3820,6 +4450,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     interval: 1. / 60.,
                     next: now,
                     lag: present::PresentLag::default(),
+                    late: present::Lateness::default(),
+                    asked: 0.,
                     grid: None,
                     last: None,
                     represented: None,
@@ -3831,17 +4463,22 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     full_owed: None,
                     settle_at: None,
                     full_for: None,
+                    quick_for: None,
                     preview_fallback: None,
                     preview_pending: None,
                     was_playing: false,
                     auto: Default::default(),
+                    studio_auto: Default::default(),
+                    studio_scale: None,
                     not_before: 0.,
                     drawable_misses: 0,
                     refusals: 0,
                     waiting_since: None,
                     capture_waiting: None,
                     prepared: 0.,
+                    prepared_for: None,
                     lookahead: Lookahead::default(),
+                    ready: ReadyFrames::default(),
                 }
             });
             changed |= !v.commands.is_empty() || v.status.clock.is_none();
@@ -3993,6 +4630,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 Some(due)
             } else {
+                r.late = present::Lateness::default();
+                r.asked = 0.;
                 None
             };
             let playing = r.transport.clock.is_playing();
@@ -4001,12 +4640,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             }) {
                 continue;
             }
-            if !has_render_slot(
+            let slot = has_render_slot(
                 flights.iter().map(Flight::slot),
                 id,
                 playing,
                 layer_drag_bytes(v, r, now),
-            ) {
+            );
+            if !slot && !playing {
                 continue;
             }
             // A playing frame starts a whole content frame before its vsync
@@ -4020,9 +4660,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // at most one content frame, which three drawables absorb at
             // one picture per content frame but not at the refresh rate.
             let speed = sample.rate.num.unsigned_abs() as f64 / sample.rate.den.max(1) as f64;
-            let frame = v.config.rate.exact_frame_ticks().unwrap_or(1) as f64
-                / pm_protocol::common::TICKS_PER_SECOND as f64
-                / speed.max(1e-6);
+            let project_frame = v.config.rate.exact_frame_ticks().unwrap_or(1) as f64
+                / pm_protocol::common::TICKS_PER_SECOND as f64;
+            let frame = project_frame / speed.max(1e-6);
             r.content_frame = frame;
             r.ahead = if !legacy && frame >= 1.99 * interval {
                 (frame / interval + 1e-3).floor().clamp(2., MAX_LEAD_REFRESHES)
@@ -4094,6 +4734,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 } else if v.dirty {
                     // Its preview is being drawn again first.
                     r.settle_at = Some((owed, now + policy::SETTLE_IDLE_SECONDS));
+                } else if r.quick_for == Some(owed)
+                    && running.iter().any(|other| *other != id)
+                {
+                    // The finished 3D picture is traced on this thread: it
+                    // waits while another viewer plays.
+                    r.settle_at = Some((owed, now + policy::SETTLE_IDLE_SECONDS));
                 } else if settling.is_some() || ask.is_some() {
                     // One settled picture at a time: this one is next.
                     r.settle_at = Some((owed, now + SETTLE_NEXT_SECONDS));
@@ -4124,70 +4770,104 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         stamp: v.stamp,
                         scene,
                         spec,
-                        look: v.look(false, false),
+                        look: v.look(false, false, false),
                     });
                 }
             }
+            // A view opened while playing goes on as playback draws it. As a
+            // move, its first half second would be drawn another way.
+            if std::mem::take(&mut v.view_opened) && playing {
+                v.camera_rest_at = None;
+            }
             if v.camera_rest_at.is_some_and(|at| now >= at) {
                 v.camera_rest_at = None;
+                // The camera has already been idle for the settle interval.
+                // Replace the last live pose directly, without a second timer.
+                if !v.capture && !r.transport.running() && !r.scrub
+                    && v.studio_preview == studio::Preview::Refine
+                {
+                    (r.full_owed, r.settle_at, r.full_for) = (None, None, Some(v.stamp));
+                }
                 v.dirty = true;
             }
-            if !v.dirty && (!playing || now < r.next - r.ahead * interval) {
+            let turn = slot && (v.dirty || (playing && now >= r.next - r.ahead * interval));
+            if now < r.not_before || !(turn || playing) {
                 continue;
             }
-            if now < r.not_before {
-                continue;
-            }
-            // A timed present reaches glass `lag` after its request (measured
-            // from presentedTime). Pick the picture for that instant, and for
-            // forward play show each frame from the vsync nearest its onset,
-            // so picture onsets straddle their audio instead of trailing it.
-            // The request itself never depends on the estimate (see present).
-            let plan = due.map(|due| {
-                if legacy {
-                    present::Plan {
-                        requested: due,
-                        shown: due,
-                    }
-                } else {
-                    present::plan(due, interval, &r.lag, now)
+            let mut turns = Vec::new();
+            let (plan, time) = if turn {
+                let plan = due.map(|due| {
+                    r.ready.at_turn(v.stamp, |drawn| {
+                        let ready = if drawn { r.late.ready(now) } else { now };
+                        playing_picture(r, &sample, due, ready.max(r.asked), legacy)
+                    })
+                });
+                let (plan, time) = plan.map_or_else(
+                    // Paused under the skimmer: its time, not the playhead's.
+                    || (None, frame_at(r, v.skim.unwrap_or(sample.media_time))),
+                    |(plan, time)| (Some(plan), time),
+                );
+                r.next = due.unwrap_or(now) + interval;
+                if !legacy
+                    && due.is_some()
+                    && !v.dirty
+                    && !v.capture
+                    && r.last == Some((v.stamp, time))
+                {
+                    // Held content frame: the layer already shows these pixels.
+                    v.status.held_frames += 1;
+                    continue;
                 }
-            });
-            let shown = plan.map(|p| p.shown);
-            let media = if let Some(shown) = shown {
-                let at = |s: f64| {
-                    let host = (s.max(0.) * 1e6) as u64;
-                    if pm_media::decode::diag::knob("PM_ABL_PLAY_START_FENCE") == Some(0) {
-                        // The old projection, for a controlled latency A/B.
-                        sample.media_time_at(pm_protocol::common::HostMicros::new(host).unwrap())
-                    } else {
-                        Ticks::new(r.transport.clock.picture_at(host as i64)).unwrap_or(Ticks::ZERO)
-                    }
-                };
-                let plain = at(shown);
-                let lead = at(shown + interval / 2.);
-                // A lead that wrapped to the loop start is the correct frame.
-                let forward = sample.rate.num > 0;
-                let inside = lead.get() < plain.get()
-                    || r.transport.clock.end().is_none_or(|end| lead.get() < end);
-                if forward && inside && !legacy {
-                    lead
-                } else {
-                    plain
-                }
+                r.asked = plan.map_or(0., |p| p.requested);
+                (plan, time)
             } else {
-                // Paused under the skimmer: its time, not the playhead's.
-                v.skim.filter(|_| !playing).unwrap_or(sample.media_time)
+                let unfinished = flights.iter().filter(|f| !f.gpu_done).count() + drawing.len();
+                if ahead.is_some() || v.capture || legacy || unfinished >= AHEAD_UNFINISHED {
+                    continue;
+                }
+                let spec = FrameSpec {
+                    moment: Moment::Playing,
+                    exact: false,
+                    scale: v.quality.scale(&r.auto, Moment::Playing),
+                    ..FrameSpec::exact(Ticks::ZERO, v.config.output)
+                };
+                engine.playing_frame = Some(frame);
+                let depth = engine.frames_ahead(&spec);
+                // The times shown at the coming refreshes.
+                let mut coming = Vec::with_capacity(depth + 1);
+                let refreshes = ((depth + 1) as f64 * (frame / interval).max(1.)).ceil() as u32;
+                for k in 0..refreshes {
+                    let due = due.unwrap_or(now) + f64::from(k) * interval;
+                    let (plan, time) = playing_picture(r, &sample, due, now.max(r.asked), legacy);
+                    if r.last != Some((v.stamp, time)) && !coming.contains(&time) {
+                        coming.push(time);
+                        // Those ready show meanwhile. A host that draws the
+                        // overlays of each frame does so on the worker.
+                        if let Some(scale) = r.ready.scale(v.stamp, time)
+                            && v.overlay_time.is_none()
+                            && v.locked_provider.is_none()
+                        {
+                            turns.push(Turn {
+                                time,
+                                scale,
+                                due,
+                                at: due - r.ahead * interval,
+                                plan,
+                                audio_host: r
+                                    .transport
+                                    .audio_host_for(time, (plan.shown * 1e6) as i64)
+                                    .map(|t| t / 1e6),
+                            });
+                        }
+                    }
+                }
+                let Some(time) = r.ready.next(v.stamp, &coming, depth) else {
+                    continue;
+                };
+                (None, time)
             };
-            let time =
-                Ticks::new(r.transport.clock.snap(media.get()).max(0)).unwrap_or(Ticks::ZERO);
-            r.next = due.unwrap_or(now) + interval;
+            let shown = plan.map(|p| p.shown);
             let capture = v.capture;
-            if !legacy && due.is_some() && !v.dirty && !capture && r.last == Some((v.stamp, time)) {
-                // Held content frame: the layer already shows these pixels.
-                v.status.held_frames += 1;
-                continue;
-            }
             let moment = if playing {
                 Moment::Playing
             } else if r.scrub || (v.editing && !v.edit_rested) || v.recent_edit {
@@ -4212,13 +4892,56 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 },
                 content: v.transient_content.unwrap_or(v.content),
             };
+            // A 3D scene's frame builds on the one shown before it and is
+            // timed as a whole: it is drawn at its turn.
+            if !turn && engine.draws_studio(&scene, time) {
+                r.ready.unready = Some(time);
+                continue;
+            }
             cursor = id;
             let budget = frame.max(interval);
             let camera_motion = !capture && v.camera_rest_at.is_some();
             let full = FrameSpec::paused_full_scale(&scene, &v.config.output);
             let settling = r.full_for == Some(v.stamp);
+            let studio_scene = !capture && v.studio_preview == studio::Preview::Refine
+                && engine.draws_studio(&scene, time);
+            let full_studio = studio_scene && v.quality == Quality::Full;
+            let adaptive = studio_scene && v.quality == Quality::Auto;
+            let transport_running = playing || r.transport.running();
+            let motion = adaptive && (camera_motion || moment != Moment::Paused || transport_running);
+            let opening = adaptive && !motion && !transport_running && v.status.frame.is_none()
+                && FrameSpec::exact(time, v.config.output).settles(&scene);
+            if adaptive {
+                r.studio_auto.content = scene.doc.edition();
+                r.studio_auto.transport = transport_running;
+                // Also while it rests: the picture timed then is of this view.
+                let output = v.config.output;
+                r.studio_auto.shows(
+                    v.stamp.doc_id, &scene.comp, (output.width, output.height), project_frame * 1000.,
+                );
+            }
+            let mut grid = (motion || opening).then(|| r.studio_auto.motion());
+            if studio_scene && !motion {
+                r.studio_auto.rest();
+            }
+            let before = r.studio_scale.take();
+            if motion && let Some((scale, epoch)) = &mut grid {
+                // A moving picture keeps its size until the scaler for the next
+                // one is made. Those frames say nothing about the next size.
+                if let Some(before) = before.filter(|before| before != scale) {
+                    let output = v.config.output;
+                    let next = FrameSpec { scale: *scale, ..FrameSpec::exact(time, output) };
+                    if !engine.expect_studio_motion(&next, true) {
+                        (*scale, *epoch) = (before, epoch.wrapping_sub(1));
+                    }
+                }
+                r.studio_scale = Some(*scale);
+            }
+            let studio_epoch = grid.filter(|_| motion).map(|(_, epoch)| epoch);
             let quality = if capture {
                 1.
+            } else if let Some((scale, _)) = grid.filter(|_| motion) {
+                scale
             } else {
                 v.quality.scale(
                     &r.auto,
@@ -4240,13 +4963,41 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // mode and auto-settles via `camera_rest_at`.
             let resting =
                 !camera_motion && quality == 1. && moment == Moment::Paused && !r.transport.running();
-            let text_grid = (!camera_motion
+            // Prime the actual interactive MetalFX grid on open. Returning
+            // to it after the first full frame can reuse the parked scaler.
+            let warm_grid = grid.filter(|(scale, _)| opening && *scale < full);
+            let studio_still = (adaptive && resting && warm_grid.is_none()).then(|| {
+                if settling && r.quick_for == Some(v.stamp) {
+                    StudioStill::Final
+                } else {
+                    StudioStill::Quick
+                }
+            });
+            let text_grid = (!studio_scene && !camera_motion
                 && quality == 1.
                 && (moment != Moment::Scrub || v.editing || v.recent_edit))
                 .then(|| engine.text_grid_scale(&scene, &v.config.output))
                 .flatten();
+            let ready = r
+                .ready
+                .scale(v.stamp, time)
+                .filter(|_| turn && playing && !capture);
             let (scale, settled) = if capture {
                 (full, false)
+            } else if let Some(scale) = ready {
+                // Drawn already, at the resolution playing then.
+                (scale, false)
+            } else if let Some((scale, _)) = warm_grid {
+                r.full_owed = Some(v.stamp);
+                (scale, false)
+            } else if full_studio || (studio_scene && resting) {
+                // Go straight from motion to the production grid. Keep the
+                // displayed frame until its replacement finishes on the GPU.
+                if studio_still == Some(StudioStill::Quick) {
+                    r.quick_for = Some(v.stamp);
+                    (r.full_owed, r.full_for) = (Some(v.stamp), None);
+                }
+                (full, resting)
             } else if let Some(scale) = text_grid {
                 // Keep the native glyph grid at Play and at Stop; the
                 // paused worker can settle directly without flashing a
@@ -4273,13 +5024,48 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             {
                 continue;
             }
-            v.dirty = false;
+            let spec = FrameSpec {
+                time,
+                output: v.config.output,
+                // A capture reads the exact picture: a paused frame at full
+                // resolution whatever the moment and quality, drawn only
+                // from exact answers (no stand-in, cache or disk frame of
+                // another moment).
+                moment: if capture { Moment::Paused } else { moment },
+                scale,
+                decode_deadline: (playing && !capture).then(|| {
+                    std::time::Instant::now() + Duration::from_secs_f64(budget * DECODE_SHARE)
+                }),
+                exact: capture,
+                settled,
+            };
+            if turn {
+                v.dirty = false;
+            } else if r.ready.frames.len() >= engine.frames_ahead(&spec) {
+                // The native text grid draws larger pictures.
+                continue;
+            }
+            let mut look = v.look(capture, transport_running, moment == Moment::Scrub);
+            if full_studio && resting {
+                look.studio_preview = studio::Preview::Final;
+            } else if studio_still == Some(StudioStill::Final) {
+                look.studio_preview = studio::Preview::Settled;
+                look.studio_full_quality = true;
+            } else if warm_grid.is_some() {
+                // The first transient frame primes the interactive scaler
+                // before idle refinement creates the full-size one.
+                look.studio_preview = studio::Preview::Live;
+            }
             let frame_ticks = v.config.rate.exact_frame_ticks().unwrap_or(0);
             let keep_playback_loop = sample.loop_range.is_some_and(|range| {
                 range.end.get().saturating_sub(range.start.get())
                     <= frame_ticks.saturating_mul(render::CACHED_OUTPUT_FRAMES as i64)
             });
-            work = Some(Work {
+            let next = Work {
+                ahead: !turn,
+                turns,
+                studio_epoch,
+                studio_still,
                 transient: v.transient_snapshot.is_some(),
                 id,
                 stamp: v.stamp,
@@ -4292,23 +5078,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 .then_some(v.setup_edition)
                 .flatten(),
                 rendered_media: v.paused_paths.clone(),
-                spec: FrameSpec {
-                    time,
-                    output: v.config.output,
-                    // A capture reads the exact picture: a paused frame at full
-                    // resolution whatever the moment and quality, drawn only
-                    // from exact answers (no stand-in, cache or disk frame of
-                    // another moment).
-                    moment: if capture { Moment::Paused } else { moment },
-                    scale,
-                    decode_deadline: (playing && !capture).then(|| {
-                        std::time::Instant::now() + Duration::from_secs_f64(budget * DECODE_SHARE)
-                    }),
-                    exact: capture,
-                    settled,
-                },
+                spec,
                 keep_playback_loop,
-                look: v.look(capture, playing || moment == Moment::Scrub),
+                look,
                 layer: v.config.layer.clone(),
                 overlays: if v.overlay_time.is_none_or(|t| t == time) {
                     v.overlays.clone()
@@ -4320,7 +5092,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     v.capture_owed |= v.capture;
                     std::mem::take(&mut v.capture)
                 },
-                due,
+                due: due.filter(|_| turn),
                 input: v.input,
                 pipeline: v.pipeline,
                 audio_host: r
@@ -4329,9 +5101,16 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     .map(|t| t / 1e6),
                 plan,
                 frame_ticks,
-            });
-            break;
+            };
+            if turn {
+                work = Some(next);
+                break;
+            }
+            // Only when no viewer has a frame due.
+            ahead = Some(next);
         }
+        // A settled picture due goes first too.
+        let work = work.or(ahead.filter(|_| ask.is_none()));
         // Only visible, running transport keeps the playback grant. Check
         // every viewer even when the scheduler picked one and stopped scanning.
         let visible_playback = state.views.iter().any(|(id, view)| {
@@ -4346,7 +5125,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         let now = trace::now();
         // A picture wanted and not submitted yet: a viewer to draw, a
         // command to take, a play about to start.
-        let wanted = work.is_some()
+        let wanted = work.as_ref().is_some_and(|work| !work.ahead)
             || state.views.iter().any(|(id, v)| {
                 (v.dirty && !v.hidden && runtime.get(id).is_none_or(|r| r.not_before <= now))
                     || !v.commands.is_empty()
@@ -4402,6 +5181,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             {
                 v.dirty = true;
                 (r.full_owed, r.settle_at, r.full_for) = (None, None, Some(v.stamp));
+                // The scan that picks work already ran. Wake it even if
+                // there is no further mouse event or GPU completion due.
+                shared.wake.try_send(()).ok();
             }
             false
         });
@@ -4431,6 +5213,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             continue;
         }
         if let Some(Work {
+            studio_epoch,
+            studio_still,
             transient,
             id,
             stamp,
@@ -4451,6 +5235,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             audio_host,
             plan,
             frame_ticks,
+            ahead,
+            turns,
         }) = work
         {
             let superseded = &shared.superseded;
@@ -4466,6 +5252,24 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
                 });
             let started = trace::now();
+            // Live playback, scrubbing and captures never publish per-frame UI.
+            let studio_job = if matches!(look.studio_preview, studio::Preview::Refine | studio::Preview::Settled | studio::Preview::Final)
+                && !look.camera_motion
+                && spec.moment == Moment::Paused && !capture
+                && engine.draws_studio(&scene, spec.time)
+                && let Some(view) = state.views.get_mut(&id)
+            {
+                studio_render_id += 1;
+                let size = spec.render_size();
+                let job = StudioRender { id: studio_render_id, width: size.width, height: size.height };
+                view.refine_progress_stamp = Some(stamp);
+                view.status.refine_progress = None;
+                view.status.studio_render = Some(job);
+                state.notify();
+                Some(job)
+            } else {
+                None
+            };
             drop(state);
             let trace = Arc::new(Mutex::new(trace::Trace {
                 worker_start: now,
@@ -4481,13 +5285,53 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 .compat()
                 .filter(|store| store.producing_now())
                 .map(|store| store.cache_identity());
-            shared.disk.viewing(spec.render_size());
+            if !ahead {
+                shared.disk.viewing(spec.render_size());
+            }
             // Fonts sync before the cache observes: a font change is seen
             // before this frame looks for a disk frame.
             let fonts = engine.font_generation();
             // And the output tone of this frame's media as they are now,
             // before the cache's identity takes it.
             engine.sync_tone(&scene);
+            if !ahead && engine.draws_studio(&scene, spec.time) {
+                // Drawn at its turn: it needs no room for frames ahead.
+                engine.playing_frame = None;
+            }
+            if ahead {
+                let interrupt = (superseded.clone(), armed);
+                let coming = Coming {
+                    turns,
+                    moves,
+                    layer,
+                    overlays,
+                    camera_motion: look.camera_motion,
+                    pipeline,
+                    read: if trace_pictures {
+                        render::Readback::Presented
+                    } else {
+                        render::Readback::None
+                    },
+                    count_work: recorder.is_some(),
+                };
+                if let Some(r) = runtime.get_mut(&id) {
+                    drawing.extend(draw_ahead(
+                        &mut engine,
+                        &shared,
+                        r,
+                        &mut flights,
+                        id,
+                        stamp,
+                        &scene,
+                        spec,
+                        trace,
+                        interrupt,
+                        coming,
+                    ));
+                }
+                pass.mark("ahead");
+                continue;
+            }
             // Rendered frames are a paused frame's picture: observed (and
             // so fingerprinted and filled) with its media even while a
             // playing frame reads an HD proxy, or they would be drawn from
@@ -4588,8 +5432,15 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 panic!("injected frame failure");
             }
             let picture_only = trace_pictures && spec.moment == Moment::Playing && !capture;
-            // Whose frame a 3D refinement's progress belongs to.
-            *progress_work.lock().unwrap() = Some((id, stamp));
+            // Whose frame a 3D refinement's progress and preview cancellation belong to.
+            // Full Quality viewer frames stay cancellable if the user moves, but run
+            // the full native adaptive Metal OIDN path instead of fast MetalFX preview.
+            *progress_work.lock().unwrap() = Some(Drawing {
+                id,
+                stamp,
+                viewer: (!capture).then_some(!look.studio_full_quality),
+                gives_way: studio_still == Some(StudioStill::Final),
+            });
             let result = if !drag_commit && interrupted() {
                 Err(pm_render::RenderError::Abandoned.into())
             } else {
@@ -4666,6 +5517,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // A picture presented with other layers: run after the lock.
             let mut present_after = None;
             let mut state = shared.state.lock().unwrap();
+            // Withdraw on every rejection or error, including early continues.
+            // A successful submission keeps the job under this same lock.
+            if let Some(job) = studio_job
+                && let Some(view) = state.views.get_mut(&id)
+                && view.status.finish_studio_render(job.id)
+            {
+                state.notify();
+            }
             if let Some(v) = state.views.get_mut(&id) {
                 // Input and the Metal handoff share this lock. No obsolete
                 // result can reach the drawable after newer input takes it.
@@ -4701,7 +5560,19 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     }
                     v.capture |= capture;
                     v.dirty = true;
-                    if spec.moment != Moment::Playing
+                    if studio_still == Some(StudioStill::Final) {
+                        // The quick picture is still up. Given way to another
+                        // viewer, the finished one is asked for again after it.
+                        if v.stamp == stamp
+                            && v.commands.is_empty()
+                            && let Some(r) = runtime.get_mut(&id)
+                        {
+                            v.dirty = false;
+                            r.full_for = None;
+                            r.settle_at =
+                                Some((stamp, trace::now() + policy::SETTLE_IDLE_SECONDS));
+                        }
+                    } else if studio_epoch.is_none() && spec.moment != Moment::Playing
                         && let Some(r) = runtime.get_mut(&id)
                     {
                         r.auto.record_interrupted(
@@ -4814,7 +5685,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         }
                         #[cfg(test)]
                         {
-                            s.before_completed = shared.before_completed.lock().unwrap().take();
+                            let mut held = shared.before_completed.lock().unwrap();
+                            s.before_completed = held.take();
                             if shared
                                 .invalidate_next_submission
                                 .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -4822,20 +5694,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                                 engine.invalidate_submission(&mut s);
                             }
                         }
-                        let completed = Arc::downgrade(&shared);
                         let sync = v
                             .present_sync
                             .clone()
                             .filter(|_| spec.moment != Moment::Playing);
                         s.submit_synced(
                             plan.map(|p| p.requested),
-                            Some(Arc::new(move || {
-                                // Bounded tokens cannot lose a wake; callbacks
-                                // never acquire the service state lock.
-                                if let Some(completed) = completed.upgrade() {
-                                    completed.wake.try_send(()).ok();
-                                }
-                            })),
+                            Some(waker(&shared)),
                             sync.is_some(),
                         );
                         present_after = sync;
@@ -4845,13 +5710,19 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         let played = (spec.moment == Moment::Playing)
                             .then(|| shared.disk.frame_id(&scene, spec.time))
                             .flatten();
+                        v.status.studio_render = studio_job;
                         flights.push_back(Flight {
+                            studio_epoch,
+                            studio_still,
                             id,
+                            studio_render_id: studio_job.map(|job| job.id),
                             stamp,
                             moves,
                             spec,
                             camera_motion: look.camera_motion,
-                            settled: spec.final_picture(&scene),
+                            settled: !look.camera_motion
+                                && studio_still != Some(StudioStill::Quick)
+                                && spec.final_picture(&scene),
                             submission: s,
                             gpu_done: false,
                             drag_bytes: (spec.moment == Moment::Scrub && !spec.exact)
@@ -5048,9 +5919,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let mut prepared = None;
             if slack() {
                 if let Some(at) = prepare_at {
-                    if let Some(r) = runtime.get_mut(&id) {
+                    let began = std::time::Instant::now();
+                    let moved = runtime.get_mut(&id).is_some_and(|r| {
                         r.prepared = now;
-                    }
+                        r.prepared_for.replace(stamp) != Some(stamp)
+                    });
+                    #[cfg(feature = "kernel")]
+                    engine.prepare_studio_ahead(&scene, spec.time, at);
                     if (large_scene || engine.has_visual_media(&scene))
                         && !shared.disk.rendered(&scene, at)
                     {
@@ -5059,6 +5934,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             r.lookahead.planned(at, videos, frame_ticks);
                         }
                         prepared = Some("ahead");
+                    }
+                    // A seek or an edit: what it left behind is not coming.
+                    if moved {
+                        engine.keep_stills_since(began);
                     }
                 } else if let Some(at) = refine_at {
                     if let Some(r) = runtime.get_mut(&id) {
@@ -5130,7 +6009,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 let next = runtime
                     .values()
                     .filter_map(|r| {
-                        if r.transport.clock.is_playing() && flights.len() < 3 {
+                        if r.transport.clock.is_playing() && flights.len() < MOST_FLIGHTS {
                             Some((r.next - r.ahead * r.interval - now).max(0.0001))
                         } else if r.transport.running() && !r.transport.clock.is_playing() {
                             Some(0.001) // waiting for the first audio epoch
@@ -5940,7 +6819,7 @@ mod worker_tests {
         v.scrub_at(Ticks::from_whole_seconds(1), input).unwrap();
         signal.recv_timeout(Duration::from_secs(10)).unwrap();
         // Like a UI publication arriving while its first frame encodes.
-        v.studio_preview(studio::Preview::Refine).unwrap();
+        v.studio_preview(studio::Preview::Fast).unwrap();
         release.send(()).unwrap();
         let status = drawn(&v);
         assert!(status.stale_rejections > 0);
@@ -6044,6 +6923,38 @@ mod worker_tests {
         }
         v.studio_view(None).unwrap();
         assert!(shown(&v).frame.unwrap().scale >= 1.);
+        v.retire();
+    }
+
+    /// Camera / Viewport while playing: the picture goes on, drawn as playback
+    /// is, and only a view being moved counts as a camera on the move.
+    #[test]
+    fn a_view_opened_while_playing_is_drawn_as_playback() {
+        let service = EngineService::start(pm_gpu::Gpu::new("view-while-playing").unwrap()).unwrap();
+        let v = shapes_viewer(&service, None);
+        v.studio_preview(studio::Preview::Refine).unwrap();
+        v.command(TransportCommand::Play { rate: pm_protocol::common::PlaybackRate::NORMAL }).unwrap();
+        wait_for(&v, "playback", |s| {
+            s.frame.as_ref().is_some_and(|f| f.gpu_ok && f.moment == Moment::Playing)
+        });
+        let mut camera =
+            studio::FreeView { ortho: false, roll: 0., eye: [0., 0., 5.], target: [0.; 3], zoom: 1. };
+        let tier = |v: &Viewer| {
+            service.shared.state.lock().unwrap().views[&v.id].look(false, true, false).studio_preview
+        };
+        for view in [Some(camera), None, Some(camera)] {
+            v.studio_view_at(view, trace::now()).unwrap();
+            let stamp = v.stamp();
+            wait_for(&v, "a playing frame of the new view", |s| {
+                s.frame.as_ref().is_some_and(|f| {
+                    f.gpu_ok && Some(f.stamp) == stamp && f.moment == Moment::Playing
+                })
+            });
+            assert_eq!(tier(&v), studio::Preview::Playback);
+        }
+        camera.eye[0] = 1.;
+        v.studio_view_at(Some(camera), trace::now()).unwrap();
+        assert_eq!(tier(&v), studio::Preview::Live, "a view being moved answers at once");
         v.retire();
     }
 
@@ -6930,14 +7841,71 @@ mod worker_tests {
         std::sync::mpsc::Receiver<metal::MTLCommandBufferStatus>,
         std::sync::mpsc::Sender<()>,
     ) {
+        hold_next(service, false)
+    }
+
+    /// The next frame's completion waits, and fails when `invalid`: both of the
+    /// same frame, also when one is drawn just now.
+    fn hold_next(
+        service: &EngineService,
+        invalid: bool,
+    ) -> (
+        std::sync::mpsc::Receiver<metal::MTLCommandBufferStatus>,
+        std::sync::mpsc::Sender<()>,
+    ) {
         let (entered, hold) = std::sync::mpsc::channel();
         let (resume, release) = std::sync::mpsc::channel();
         let release = Mutex::new(release);
-        *service.shared.before_completed.lock().unwrap() = Some(Arc::new(move |status| {
+        let mut next = service.shared.before_completed.lock().unwrap();
+        *next = Some(Arc::new(move |status| {
             let _ = entered.send(status);
             let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(5));
         }));
+        let failing = &service.shared.invalidate_next_submission;
+        failing.store(invalid, std::sync::atomic::Ordering::Relaxed);
+        drop(next);
         (hold, resume)
+    }
+
+    #[test]
+    fn studio_render_completion_cannot_dismiss_a_new_frame() {
+        let job = StudioRender { id: 2, width: 1920, height: 1080 };
+        let mut status = ViewerStatus { studio_render: Some(job), ..Default::default() };
+        assert!(!status.finish_studio_render(1));
+        assert_eq!(status.studio_render, Some(job));
+        assert!(status.finish_studio_render(2));
+        assert_eq!(status.studio_render, None);
+    }
+
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn studio_render_lasts_until_gpu_completion_without_sample_reports() {
+        use pm_scene3d::{schema::Role, service::new_layer};
+        use serde_json::json;
+        let mut comp = json!({"id":"test","w":160,"h":90,"fps":30,"dur":1,"layers":[]});
+        let sphere = new_layer(
+            &comp, "sphere", "Sphere", Role::Object,
+            json!({"object":{"source":{"primitive":"sphere","parameters":{"radius":1}}}}),
+            json!({}), true, None, 0.,
+        ).unwrap();
+        comp["layers"] = json!([sphere]);
+        let project = json!({"id":"project","compId":"test","comps":{"test":comp},"assets":{}});
+        let mut config = shapes_config(None);
+        config.snapshot = pm_kernel::DocumentStore::new_untitled(
+            pm_model::json::parse(&project.to_string()).unwrap(),
+        ).snapshot();
+        config.composition = "test".into();
+        let service = EngineService::start(pm_gpu::Gpu::new("studio-render").unwrap()).unwrap();
+        let (hold, resume) = hold_next_completion(&service);
+        let v = service.viewer(config).unwrap();
+        hold.recv_timeout(Duration::from_secs(20)).unwrap();
+        let status = v.status();
+        resume.send(()).unwrap();
+        let job = status.studio_render.expect("submitted 3D frame still on the GPU");
+        assert_eq!((job.width, job.height), (160, 90));
+        assert!(status.refine_progress.is_none(), "the production path reports no samples");
+        wait_for(&v, "3D preview ready", |s| s.presented > 0 && s.studio_render.is_none());
+        v.retire();
     }
 
     fn wait_for_pose(v: &Viewer, at: Ticks) {
@@ -6993,11 +7961,7 @@ mod worker_tests {
         let service = EngineService::start(pm_gpu::Gpu::new("failed-flight").unwrap()).unwrap();
         let v = shapes_viewer(&service, None);
         wait_for_pose(&v, seconds(0.));
-        let (hold, resume) = hold_next_completion(&service);
-        service
-            .shared
-            .invalidate_next_submission
-            .store(true, Ordering::Relaxed);
+        let (hold, resume) = hold_next(&service, true);
         v.scrub(seconds(0.2)).unwrap();
         assert_eq!(
             hold.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -7446,6 +8410,130 @@ mod worker_tests {
             .expect("stopping the service waited for a settled picture");
         release.send(()).unwrap();
         stop.join().unwrap();
+    }
+
+    /// Holds the worker before the next frame it draws ahead, while others are
+    /// ready, until the sender returned is used.
+    fn hold_ahead(service: &EngineService, v: &Viewer) -> std::sync::mpsc::Sender<()> {
+        wait_for(v, "frames shown from ahead", |s| {
+            s.frame.as_ref().is_some_and(|f| {
+                f.moment == Moment::Playing && f.cache_hit && Some(f.stamp) == v.stamp()
+            })
+        });
+        let (entered, began) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel::<()>();
+        *service.shared.ahead_hold.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        began.recv_timeout(Duration::from_secs(10)).unwrap();
+        release
+    }
+
+    /// A seek while playing drops the frames drawn ahead at once, wherever it
+    /// goes: also to one of them, and while the worker is held by the next.
+    #[test]
+    fn a_seek_while_playing_shows_none_of_the_frames_ready_before_it() {
+        use pm_protocol::clock::SeekMode;
+        let service = EngineService::start(pm_gpu::Gpu::new("seek-ready").unwrap()).unwrap();
+        let v = shapes_viewer(&service, None);
+        wait_for(&v, "the first picture", |s| s.frame.is_some());
+        v.command(TransportCommand::Play {
+            rate: pm_protocol::common::PlaybackRate::NORMAL,
+        })
+        .unwrap();
+        let ready = || service.shared.shown_ready.lock().unwrap().clone();
+        let drawn = || service.shared.drawn.lock().unwrap().clone();
+        let frame = seconds(1. / 30.).get();
+        for mode in [SeekMode::Exact, SeekMode::Scrub] {
+            for to in ["forward", "queued", "backward"] {
+                let release = hold_ahead(&service, &v);
+                let held = ready().len();
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while ready().len() == held {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{mode:?} {to}: none ready"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let last = ready().last().unwrap().1.get();
+                let time = Ticks::new(match to {
+                    "forward" => seconds(1.5).get(),
+                    "queued" => last + 2 * frame,
+                    _ => seconds(0.3).get(),
+                })
+                .unwrap();
+                v.command(TransportCommand::Seek { time, mode }).unwrap();
+                let at = std::time::Instant::now();
+                let (stamp, before) = (v.stamp().unwrap(), (ready().len(), drawn().len()));
+                // The turns of those that were ready pass.
+                std::thread::sleep(Duration::from_millis(150));
+                assert_eq!(
+                    ready().len(),
+                    before.0,
+                    "{mode:?} {to}: shown after the seek"
+                );
+                release.send(()).unwrap();
+                let shown = || {
+                    let mut shown = ready().split_off(before.0);
+                    shown.extend(drawn().split_off(before.1).iter().map(|d| (d.0, d.1)));
+                    shown
+                };
+                while shown().len() < 6 {
+                    assert!(
+                        at.elapsed() < Duration::from_secs(10),
+                        "{mode:?} {to}: {:?}",
+                        shown()
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // A late picture is chosen at most a quarter second ahead.
+                let most = time.get() + seconds(at.elapsed().as_secs_f64() + 0.3).get();
+                for (of, t) in shown() {
+                    assert_eq!(of, stamp, "{mode:?} {to}");
+                    assert!(
+                        (time.get()..=most).contains(&t.get()),
+                        "{mode:?} {to} to {time:?}: {t:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The frames ready show at their turns while the worker is held by one
+    /// that takes long, and none shows once the viewer took a command.
+    #[test]
+    fn ready_frames_show_while_the_next_is_drawn() {
+        let service = EngineService::start(pm_gpu::Gpu::new("ready-frames").unwrap()).unwrap();
+        let v = shapes_viewer(&service, None);
+        wait_for(&v, "the first picture", |s| s.frame.is_some());
+        v.command(TransportCommand::Play {
+            rate: pm_protocol::common::PlaybackRate::NORMAL,
+        })
+        .unwrap();
+        let shown = || service.shared.shown_ready.lock().unwrap().clone();
+        let hold = || hold_ahead(&service, &v);
+        let release = hold();
+        let before = shown().len();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while shown().len() < before + 2 {
+            assert!(std::time::Instant::now() < deadline, "{:?}", shown());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(shown().is_sorted_by_key(|s| s.1), "in order: {:?}", shown());
+        release.send(()).unwrap();
+        let release = hold();
+        v.command(TransportCommand::Pause).unwrap();
+        let after = shown().len();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(shown().len(), after, "none after the pause");
+        release.send(()).unwrap();
+        wait_for(&v, "the exact stopped frame", |s| {
+            s.frame
+                .as_ref()
+                .is_some_and(|f| f.moment == Moment::Paused && f.scale >= 1.)
+        });
     }
 
     #[test]
@@ -8001,8 +9089,8 @@ mod worker_tests {
             .unwrap()
             .iter()
             .rev()
-            .find(|(exact, m, _)| !exact && *m == Moment::Paused)
-            .and_then(|(_, _, paths)| paths.paths.get("large-clip").cloned());
+            .filter(|(exact, m, _)| !exact && *m == Moment::Paused)
+            .find_map(|(_, _, paths)| paths.paths.get("large-clip").cloned());
         assert_eq!(last, Some(optimized));
         v.retire();
     }

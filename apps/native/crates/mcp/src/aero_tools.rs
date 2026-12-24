@@ -27,6 +27,13 @@ const KEPT_WITH_PROBLEMS: &str = "This edit introduced the problems listed in pr
 
 #[path = "aero_tools/files.rs"]
 mod files;
+/// A read, write or list of a session's staged extension files.
+pub(crate) fn staged_file(stage: &crate::extensions::Stage, op: &str, args: &Value) -> Result<Value> {
+    match op {
+        "read" | "write" | "list" => files::call(stage, op, args),
+        _ => Err(Error::invalid("Choose write, read or files.")),
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -290,7 +297,7 @@ impl Tools {
     /// revision its data belongs to. Only reads: anything else is refused.
     pub fn script_read(&mut self, name: &str, args: Value) -> Result<Value> {
         match script_route(name) {
-            Some(("project", op)) if op != "memory" => self.run(
+            Some(("project", op)) => self.run(
                 "project",
                 Input {
                     op,
@@ -347,14 +354,6 @@ impl Tools {
     }
 
     fn project(&mut self, op: &str, args: &Value) -> Result<Value> {
-        if op == "memory"
-            && args["operation"].as_str().unwrap_or("list") != "list"
-            && self.access == pm_agents::Access::Editor
-        {
-            return Err(Error::invalid(
-                "This tool is outside this run's Access. Ask the user to change Access and start a new turn.",
-            ));
-        }
         let backing = route("project", op)?;
         // A view reads the document in several steps while the editor may
         // write. Its data belongs to a revision only when the revision is
@@ -609,11 +608,6 @@ impl Tools {
         if !matches!(op, "run" | "types") {
             return Err(Error::invalid("Choose script op run or types."));
         }
-        if op == "run" && args.get("types").is_some()
-            || op == "types" && args.get("script").is_some()
-        {
-            return Err(Error::invalid("op run takes script; op types takes types."));
-        }
         // Like a direct edit, a script's edits name the revision they were
         // planned on: the one the model read before writing the script,
         // then whatever the script itself reads or writes.
@@ -628,12 +622,48 @@ impl Tools {
             }
             (_, revision) => revision,
         };
-        let reachable = |name: &str| script_route(name).is_some();
+        let plan = self
+            .session
+            .plan_script(args, Some(self.halt.clone()), &reachable)?;
+        self.run_script(plan, args, None, &mut planned, approve)
+    }
+
+    /// The script the model is writing, run as it is written and ended as
+    /// the call that adopts it. None when no call did, and what it changed
+    /// was taken back.
+    pub(crate) fn live_script(&mut self, live: &crate::live::Script) -> Option<Result<Value>> {
+        let halt = self.halt.clone();
+        let mut approve =
+            |title: &str| live.approve(title, &|| halt.load(std::sync::atomic::Ordering::Acquire));
+        self.session.follow_the_person();
+        let planned = self.bound().and_then(|()| {
+            let document = self.active()?.document;
+            let host = Automation::fenced(&self.session.host, document)?;
+            host.revision(&self.project)
+        });
+        let ran = planned.and_then(|revision| {
+            let halt = Some(self.halt.clone());
+            let plan = self.session.plan_live_script(live, halt, &reachable)?;
+            self.run_script(plan, &json!({}), Some(live), &mut Some(revision), &mut approve)
+        });
+        // One whose changes could not all be taken back says so.
+        let left = |ran: &Result<Value>| {
+            ran.as_ref()
+                .is_err_and(|e| e.message.contains("\"changed\":true"))
+        };
+        (live.adopted().is_some() || left(&ran)).then_some(ran)
+    }
+
+    fn run_script(
+        &mut self,
+        plan: super::script::Plan,
+        args: &Value,
+        live: Option<&crate::live::Script>,
+        planned: &mut Option<u64>,
+        approve: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Value> {
         let mut script =
-            match self
-                .session
-                .plan_script(args, Some(self.halt.clone()), &reachable)?
-            {
+            match plan {
                 // A script that did not type-check is a failed call; nothing ran.
                 super::script::Plan::Answer(value) if value["ok"] == false => {
                     return Err(Error::invalid(value.to_string()));
@@ -641,7 +671,6 @@ impl Tools {
                 super::script::Plan::Answer(value) => return Ok(value),
                 super::script::Plan::Run(script) => *script,
             };
-        let keep_partial = script.keep_partial;
         let before_tx_changed = script.before_tx_changed;
         let before_state = script.before_state.clone();
         let script_doc = script.document;
@@ -652,11 +681,12 @@ impl Tools {
         self.script_written = None;
         self.script_interleaved = false;
         self.in_script = true;
-        let shared = std::cell::RefCell::new((&mut *self, &mut planned, approve));
+        let shared = std::cell::RefCell::new((&mut *self, planned, approve));
         let run = script.run(
             &mut |name, args| {
                 let mut held = shared.borrow_mut();
                 let (tools, planned, approve) = &mut *held;
+                tools.session.live_call(live, name, &args)?;
                 tools
                     .script_call(name, args, planned, &mut **approve)
                     .map_err(|error| error.message)
@@ -664,6 +694,7 @@ impl Tools {
             &mut |name, args| {
                 let mut held = shared.borrow_mut();
                 let (tools, _, approve) = &mut *held;
+                tools.session.live_call(live, name, &args)?;
                 tools
                     .script_start(name, args, &mut **approve)
                     .map_err(|error| error.message)
@@ -671,7 +702,13 @@ impl Tools {
         );
         self.in_script = false;
         let baselines = std::mem::take(&mut self.script_baselines);
-        let mut result = self.session.settle_script(script, run)?;
+        let mut result = match live {
+            Some(live) => self.session.settle_live_script(live, script, run)?,
+            None => self.session.settle_script(script, run)?,
+        };
+        let finished = live.and_then(|live| live.adopted()).map(|(args, _)| args);
+        let args = finished.as_ref().unwrap_or(args);
+        let keep_partial = args["keepPartial"] == true;
         if let Ok(host) = Automation::fenced(&self.session.host, script_doc)
             && let Ok(rev) = host.revision(&self.project)
         {
@@ -758,6 +795,7 @@ impl Tools {
                 let _ = self.session.undo_script_step(
                     &self.project,
                     script_doc,
+                    None,
                     before_tx_changed,
                     &before_state,
                 );
@@ -783,10 +821,18 @@ impl Tools {
                 result[key] = value;
             }
         }
-        // Images the script showed or watched come back as images (Aero
-        // stores each as a handle the model views).
-        if !self.session.script_shown.is_empty() || !self.session.script_watched.is_empty() {
-            return Ok(Value::Array(self.session.with_shown(&result)));
+        // Images the script showed or watched, and the frames it was asked to
+        // finish with, come back as images (Aero stores each as a handle).
+        let frames = self.session.frames_after(args, &mut result, &mut |session, name, args| {
+            session.dispatch(name, &args)
+        });
+        if !frames.is_empty()
+            || !self.session.script_shown.is_empty()
+            || !self.session.script_watched.is_empty()
+        {
+            let mut content = self.session.with_shown(&result);
+            content.extend(frames);
+            return Ok(Value::Array(content));
         }
         Ok(result)
     }
@@ -1230,7 +1276,7 @@ impl Tools {
         // Interface work is checked in the real window, not by the model's
         // say-so: a change after the last whole-window capture fails.
         let ui = self.session.ui_verification();
-        if ui.revision > self.ui_turn_base && ui.unverified() {
+        if ui.revision > self.ui_turn_base && self.session.owes_ui_capture() {
             failures.push(failure(
                 Failing::UiUnverified,
                 format!(
@@ -1280,7 +1326,6 @@ pub(crate) const ROUTES: &[(&str, &str, &str)] = &[
     ("project", "media", "list_media"),
     ("project", "check", "check_project"),
     ("project", "scene", "get_3d_scene"),
-    ("project", "memory", "project_memory"),
     ("project", "commands", "list_commands"),
     ("edit", "commands", "apply_commands"),
     ("edit", "strips", "edit_layer_strips"),
@@ -1720,13 +1765,130 @@ const TOPICS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Whether Aero's scripts can call the host tool `name`.
+fn reachable(name: &str) -> bool {
+    script_route(name).is_some()
+}
+fn routed(tool: &str, input: &str) -> Option<String> {
+    let input: Input<'_> = serde_json::from_str(input).ok()?;
+    route(tool, input.op)
+        .ok()
+        .or_else(|| own_name(tool, input.op))
+        .map(str::to_owned)
+}
+/// A tool's value as Aero's model gets it.
+fn answer(value: Result<Value>) -> std::result::Result<pm_agents::aero::ToolResult, String> {
+    use base64::Engine;
+    let value = value.map_err(|e| e.to_string())?;
+    let mut result = pm_agents::aero::ToolResult::text(value.to_string());
+    if let Some(parts) = value.as_array()
+        && parts.iter().any(|part| part["type"] == "image" || part["type"] == "audio")
+    {
+        let mut text = Vec::new();
+        for part in parts {
+            if let Some(data) = part["data"].as_str().filter(|_| part["type"] == "image") {
+                let mime = part["mimeType"].as_str().unwrap_or("image/png");
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|e| format!("The renderer returned an unreadable image: {e}"))?;
+                result.images.push((mime.into(), bytes));
+            } else if part["type"] == "audio" {
+                // Aero's models take no sound (pm_agents::hearing::AERO_SOUND).
+                text.push(json!({"type":"text","text":"(sound left out: Aero passes no sound to its models yet)"}));
+            } else {
+                text.push(part.clone());
+            }
+        }
+        result.text = json!(text).to_string();
+    }
+    Ok(result)
+}
+
+/// Aero's tools as the running app hands them out: a script starts while the
+/// model writes it, and every script holds what `during` returns.
+pub struct LiveTools {
+    tools: Arc<Mutex<Tools>>,
+    slot: crate::live::Slot,
+    during: fn() -> Box<dyn std::any::Any>,
+    _listening: Option<pm_agents::live::Listening>,
+}
+impl LiveTools {
+    pub fn new(tools: Tools, token: &str, during: fn() -> Box<dyn std::any::Any>) -> Self {
+        let edits = tools.access != pm_agents::Access::Editor;
+        let tools = Arc::new(Mutex::new(tools));
+        let slot = crate::live::Slot::default();
+        let _listening = edits.then(|| {
+            let (tools, slot) = (Arc::downgrade(&tools), slot.clone());
+            pm_agents::live::listen(token, Arc::new(move |call, json| {
+                let Some(tools) = tools.upgrade() else { return };
+                slot.written(call, json, move |script| {
+                    let mut tools = tools.lock().unwrap();
+                    let _during = during();
+                    tools.live_script(script)
+                });
+            }))
+        });
+        Self { tools, slot, during, _listening }
+    }
+    /// The tools, once no script the model is writing holds them.
+    fn tools(&self) -> std::sync::MutexGuard<'_, Tools> {
+        self.slot.stop();
+        self.tools.lock().unwrap()
+    }
+}
+impl pm_agents::aero::Session for LiveTools {
+    fn context(&mut self) -> std::result::Result<Value, String> {
+        pm_agents::aero::Session::context(&mut *self.tools())
+    }
+    fn call(
+        &mut self,
+        tool: &str,
+        input: &str,
+        approve: &mut dyn FnMut(&str) -> bool,
+    ) -> std::result::Result<pm_agents::aero::ToolResult, String> {
+        let script = serde_json::from_str::<Input<'_>>(input)
+            .ok()
+            .filter(|input| (tool, input.op) == ("script", "run"));
+        // One planned on a revision runs as its own call, which checks it.
+        if let Some(input) = script.as_ref().filter(|input| input.revision.is_none())
+            && let Some(result) = self.slot.adopt(&input.args, &mut None, approve)
+        {
+            return answer(result);
+        }
+        let mut tools = self.tools();
+        let _during = script.map(|_| (self.during)());
+        pm_agents::aero::Session::call(&mut *tools, tool, input, approve)
+    }
+    fn failures(&mut self) -> Vec<Failure> {
+        Tools::failures(&mut self.tools())
+    }
+    fn ui_changed(&self) -> bool {
+        pm_agents::aero::Session::ui_changed(&*self.tools())
+    }
+    fn finish(&mut self) -> std::result::Result<(), String> {
+        pm_agents::aero::Session::finish(&mut *self.tools())
+    }
+    fn halt(&mut self, flag: Arc<AtomicBool>) {
+        self.tools().halt_flag(flag);
+    }
+    fn is_paused(&self) -> bool {
+        self.tools().session.is_paused()
+    }
+    fn begin(&mut self) {
+        pm_agents::aero::Session::begin(&mut *self.tools());
+    }
+    fn routed(&self, tool: &str, input: &str) -> Option<String> {
+        routed(tool, input)
+    }
+    fn label(&self, tool: &str, input: &str) -> Option<String> {
+        // Only a look has one; a script that runs already is left alone.
+        (tool == "look").then(|| pm_agents::aero::Session::label(&*self.tools(), tool, input))?
+    }
+}
+
 impl pm_agents::aero::Session for Tools {
     fn routed(&self, tool: &str, input: &str) -> Option<String> {
-        let input: Input<'_> = serde_json::from_str(input).ok()?;
-        route(tool, input.op)
-            .ok()
-            .or_else(|| own_name(tool, input.op))
-            .map(str::to_owned)
+        routed(tool, input)
     }
     fn label(&self, tool: &str, input: &str) -> Option<String> {
         let input: Input<'_> = serde_json::from_str(input).ok()?;
@@ -1761,30 +1923,7 @@ impl pm_agents::aero::Session for Tools {
         input: &str,
         approve: &mut dyn FnMut(&str) -> bool,
     ) -> std::result::Result<pm_agents::aero::ToolResult, String> {
-        use base64::Engine;
-        let value = Tools::call(self, tool, input, approve).map_err(|e| e.to_string())?;
-        let mut result = pm_agents::aero::ToolResult::text(value.to_string());
-        if let Some(parts) = value.as_array()
-            && parts.iter().any(|part| part["type"] == "image" || part["type"] == "audio")
-        {
-            let mut text = Vec::new();
-            for part in parts {
-                if let Some(data) = part["data"].as_str().filter(|_| part["type"] == "image") {
-                    let mime = part["mimeType"].as_str().unwrap_or("image/png");
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(data)
-                        .map_err(|e| format!("The renderer returned an unreadable image: {e}"))?;
-                    result.images.push((mime.into(), bytes));
-                } else if part["type"] == "audio" {
-                    // Aero's models take no sound (pm_agents::hearing::AERO_SOUND).
-                    text.push(json!({"type":"text","text":"(sound left out: Aero passes no sound to its models yet)"}));
-                } else {
-                    text.push(part.clone());
-                }
-            }
-            result.text = json!(text).to_string();
-        }
-        Ok(result)
+        answer(Tools::call(self, tool, input, approve))
     }
 
     fn failures(&mut self) -> Vec<Failure> {
@@ -2117,6 +2256,19 @@ mod tests {
         );
     }
 
+    /// The project's name reaches a script from its own project's state: Aero
+    /// has no library list, where it was looked up before.
+    #[test]
+    fn an_aero_script_reads_and_sets_the_projects_name() {
+        let fixture = fixture();
+        let mut tools = tools(&fixture);
+        let script = json!({"op":"run","args":{"script":
+            "const before = (await pm.project.settings.get()).name;\nconst after = (await pm.project.settings.set({ name: 'Renamed' })).name;\nreturn [before, after];"}}).to_string();
+        let ran = tools.call("script", &script, &mut |_| true).unwrap();
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert_eq!(ran["value"], json!(["Synthetic", "Renamed"]), "{ran}");
+    }
+
     /// Aero's script runs each call as the op it names (permission,
     /// revision and project checks), and the whole script is one Undo step.
     #[test]
@@ -2146,12 +2298,8 @@ mod tests {
             .undo(&fixture.project, pm_kernel::Origin::Interface, 7)
             .unwrap();
         assert_eq!(name(&fixture.host), "Keep");
-        // Every `pm` call that type-checks is reachable from Aero (e.g.
-        // pm.project.memory), while a name pm doesn't have is a type error
-        // and nothing runs.
-        let mem_script = json!({"op":"run","args":{"script":"return await pm.project.memory()"}});
-        let mem = tools.call("script", &mem_script.to_string(), &mut |_| false).unwrap();
-        assert_eq!(mem["ok"], true, "{mem}");
+        let retired = json!({"op":"run","args":{"script":"return await pm.project.memory()"}});
+        assert!(tools.call("script", &retired.to_string(), &mut |_| false).is_err());
         let blocked = json!({"op":"run","args":{"script":"await pm.export_video({})"}});
         let error = tools
             .call("script", &blocked.to_string(), &mut |_| false)
@@ -2187,7 +2335,7 @@ mod tests {
         );
         assert_eq!(script_route("apply_commands"), Some(("edit", "commands")));
         assert_eq!(script_route("edit_video"), Some(("edit", "video")));
-        assert_eq!(script_route("project_memory"), Some(("project", "memory")));
+        assert_eq!(script_route("project_memory"), None);
         assert_eq!(script_route("import_media"), Some(("edit", "import_asset")));
         assert_eq!(script_route("manage_media"), Some(("edit", "manage_media")));
         assert_eq!(
@@ -2306,8 +2454,9 @@ mod tests {
         );
         let host = fixture.host.lock().unwrap();
         let layers = host.view(&fixture.project).unwrap().snapshot.layers(None);
-        assert!(layers.iter().any(|l| l.name == "One"));
-        assert!(!layers.iter().any(|l| l.name == "Two"));
+        // What it had done is taken back around the person's own edit.
+        assert!(!layers.iter().any(|l| l.name == "One" || l.name == "Two"));
+        assert!(layers.iter().any(|l| l.name == "Theirs"));
         // A script without a revision plans on the project as it starts.
         drop(host);
         let unplanned = json!({"op":"run","args":{"script":"return 1"}});

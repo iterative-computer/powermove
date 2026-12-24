@@ -16,10 +16,16 @@ pub struct Options {
     pub session: Option<String>,
     pub image_paths: Vec<String>,
     pub shell_network: bool,
-    /// Generated MCP `--config` pairs from the Rust MCP host; never a JS shim.
+    /// `--config` pairs for Powermove's own MCP server. The person's servers
+    /// can hold keys and tokens, so Codex reads those from its home instead.
     pub mcp_config: Vec<String>,
 }
 impl Options {
+    /// The turn's instructions and request, which exec reads from standard
+    /// input: another account on this Mac can read a process's arguments.
+    pub fn input(&self) -> String {
+        format!("{}\n\nUSER REQUEST\n{}", self.instructions, self.prompt)
+    }
     pub fn argv(&self) -> Result<Vec<String>, String> {
         if self.authority.access == Access::Editor {
             return Err("Use App Server for editor runs".into());
@@ -65,6 +71,9 @@ impl Options {
             "--config".into(),
             format!("tool_output_token_limit={}", crate::launch::MCP_OUTPUT_TOKENS),
         ]);
+        for feature in crate::codex::unused_features(self.authority.computer_allowed()) {
+            a.extend(["--config".into(), format!("features.{feature}=false")]);
+        }
         a.extend([
             "--output-schema".into(),
             self.schema_path.clone(),
@@ -88,16 +97,15 @@ impl Options {
         if let Some(s) = &self.session {
             a.push(s.clone());
         }
-        a.push(format!(
-            "{}\n\nUSER REQUEST\n{}",
-            self.instructions, self.prompt
-        ));
+        // The prompt is read from standard input.
+        a.push("-".into());
         Ok(a)
     }
 }
 pub struct Client {
     run: String,
     access: Access,
+    input: String,
     session: Option<String>,
     final_text: String,
     has_answered: bool,
@@ -114,6 +122,7 @@ impl Client {
         Self {
             run,
             access: authority.access,
+            input: String::new(),
             session: None,
             final_text: String::new(),
             has_answered: false,
@@ -121,6 +130,14 @@ impl Client {
             done: false,
             deadline: now.saturating_add(3_600_000),
         }
+    }
+    /// What exec reads from standard input as it starts (`Options::input`).
+    pub fn with_input(mut self, input: String) -> Self {
+        self.input = input;
+        self
+    }
+    pub(crate) fn take_input(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.input).into_bytes()
     }
     pub fn receive(&mut self, v: Value) -> Effects {
         let mut e = Effects::default();
@@ -300,4 +317,32 @@ fn multiple_agent_messages_emit_answer_end_between_blocks() {
             json!({"kind":"answer","text":"Next step."}),
         ]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn instructions_and_the_request_are_standard_input_never_arguments() {
+    for session in [None, Some("saved-thread".to_owned())] {
+        let options = Options {
+            authority: Authority::new(Access::Project, ApprovalMode::Auto, false).unwrap(),
+            extensions: "/workspace/ext".into(),
+            schema_path: "/state/schema".into(),
+            output_path: "/state/output".into(),
+            prompt: "fixture-request".into(),
+            instructions: "fixture-instructions".into(),
+            model: None,
+            effort: None,
+            session,
+            image_paths: vec!["/state/still.png".into()],
+            shell_network: true,
+            mcp_config: vec![],
+        };
+        let argv = options.argv().unwrap();
+        assert!(!argv.iter().any(|a| a.contains("fixture-")), "{argv:?}");
+        assert_eq!(argv.last().map(String::as_str), Some("-"));
+        assert_eq!(
+            options.input(),
+            "fixture-instructions\n\nUSER REQUEST\nfixture-request"
+        );
+    }
 }

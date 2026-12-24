@@ -47,10 +47,10 @@ test("the Text row can grow and centers its controls with compact insets", async
     );
     expect(textRow?.props.style).toMatchObject({
       height: null,
-      minHeight: { token: "metrics.row" },
+      minHeight: { token: "metrics.inspector_row" },
       alignItems: "center",
-      paddingTop: { token: "metrics.pill_inset" },
-      paddingBottom: { token: "metrics.pill_inset" },
+      paddingTop: { token: "space.xs" },
+      paddingBottom: { token: "space.xs" },
     });
   } finally {
     await root.dispose();

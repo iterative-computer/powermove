@@ -191,6 +191,7 @@ pub fn tools() -> Vec<Item> {
         ("Bend", "toolBend"),
         ("Cut Path", "toolCut"),
         ("Text", "toolText"),
+        ("Comment", "toolComment"),
     ]
     .iter()
     .map(|(l, c)| Item::registered(&keymap, l, c, json!([])))
@@ -258,7 +259,7 @@ pub fn view3d() -> Vec<Item> {
     let keymap = crate::keymap::current();
     [
         ("Camera", "look", "camera"),
-        ("Free View", "look", "free"),
+        ("Viewport", "look", "free"),
         ("", "", ""),
         // Blender's numpad views (the number row stands in, as Emulate
         // Numpad), Frame Selected (numpad .) and Align Camera to View.
@@ -698,7 +699,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 k("Fit Selected Curves", "graph.fit", ""),
                 sep(),
                 Item::command("Tools", "tools", ""),
-                r_args("2D / 3D", "studio.view", json!(["look", "toggle"])),
+                r_args("Camera / Viewport", "studio.view", json!(["look", "toggle"])),
                 Item::command("3D", "view3d", ""),
                 sep(),
                 // Suppresses every extension look, under any look (§5).
@@ -788,6 +789,7 @@ pub fn extras() -> Vec<(&'static str, Item)> {
         view("Toggle Viewer Snapping", "viewer.snapping"),
         view("Show Safe Areas", "viewer.safeAreas"),
         view("Show Guides", "viewer.guides"),
+        view("Show Comments", "viewer.comments"),
         view("Show RGB", "viewer.showRGB"),
         view("Show Red Channel", "viewer.showRed"),
         view("Show Green Channel", "viewer.showGreen"),

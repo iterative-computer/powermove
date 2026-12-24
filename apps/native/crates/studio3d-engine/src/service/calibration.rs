@@ -37,7 +37,10 @@ impl StudioService {
         projected_size: (u32, u32),
     ) -> Result<Probe, String> {
         let start = std::time::Instant::now();
-        let prepared = self.prepare_scene(
+        self.last_instant_export = None;
+        self.last_preview_camera = None;
+        self.held_frame = None;
+        let prepared = match self.prepare_scene(
             source,
             request.clone(),
             Tier::Final {
@@ -45,7 +48,12 @@ impl StudioService {
                 salt: 0,
                 denoise: Denoise::Oidn,
             },
-        )?;
+            None,
+            None,
+        )? {
+            PrepareOutcome::Ready(prepared) => *prepared,
+            PrepareOutcome::Held(_) => unreachable!("calibration never reuses held frames"),
+        };
         if prepared.outputs.is_empty() {
             return Err("composition has no Studio contribution to estimate".into());
         }
@@ -428,6 +436,7 @@ mod tests {
                 denoise: false,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
     }
@@ -439,6 +448,7 @@ mod tests {
             ticks: 0,
             width: 64,
             height: 48,
+            still: None,
         };
         let mut full = StudioService::default();
         full.render(

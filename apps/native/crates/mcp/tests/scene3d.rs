@@ -70,7 +70,7 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
     let viewer: Value =
         serde_json::from_str(include_str!("../fixtures/viewer-handles-native-catalog.json"))
             .unwrap();
-    assert_eq!(catalog::tools().len(), 68);
+    assert_eq!(catalog::tools().len(), 67);
     for tool in catalog::tools() {
         let name = tool["name"].as_str().unwrap();
         // The composition tools add only an optional `compositionId`
@@ -88,12 +88,61 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                 .unwrap_or_default();
             assert!(!required.contains(&Value::from("compositionId")), "{name}");
         }
-        if name == "generate_captions" {
-            // Reels' cue length and misheard-word fixes (w221, additive).
-            for key in ["maxWords", "replace"] {
-                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
-                assert!(properties.remove(key).is_some(), "generate_captions.{key}");
+        if name == "get_project_state" {
+            let prefix = "Honor the project memory index (goal, rules, open items and latest decisions); use project_memory for details. ";
+            tool["description"] = json!(format!("{prefix}{}", tool["description"].as_str().unwrap()));
+        }
+        if name == "edit_layer_strips" {
+            tool["description"] = json!(tool["description"].as_str().unwrap().replace(
+                "To unlock a layer, first send a state patch containing only locked: false.",
+                "Locks and protected hand edits are respected; locked layers must be unlocked in the editor.",
+            ));
+        }
+        if name == "apply_commands" {
+            // The composition commands' note, after the frozen description.
+            let text = tool["description"].as_str().unwrap();
+            let (frozen, _) = text.split_once(" add_composition {id?").expect("composition commands");
+            tool["description"] = json!(frozen);
+        }
+        if name == "computer_use_panel" {
+            let text = tool["description"].as_str().unwrap();
+            let (frozen, _) = text.split_once("\n\npanelId \"toolbar\"").expect("the toolbar note");
+            tool["description"] = json!(frozen);
+            let actions = tool["inputSchema"]["properties"]["action"]["enum"].as_array_mut().unwrap();
+            assert_eq!(actions.remove(1), "doubleClick");
+        }
+        // Inputs added since, and only those.
+        let added: &[&str] = match name {
+            "get_project_state" => &["comments"],
+            "generate_captions" => &["maxWords", "replace", "fromEdit", "into"],
+            "sample_media_frames" => {
+                &["compare", "faces", "insets", "layout", "luma", "structure", "path", "measure"]
             }
+            "render_frames" => &["measure"],
+            "probe_media" | "media_contact_sheet" => &["path"],
+            "media_waveform" => &["path", "spans", "beats", "align"],
+            "export_video" => &["stems", "bitrateKbps", "targetMegabytes", "at"],
+            "export_captions" => &["sentences", "translate", "rules", "path", "replace", "returnCues"],
+            _ => &[],
+        };
+        for key in added {
+            let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+            assert!(properties.remove(*key).is_some(), "{name}.{key}");
+        }
+        // Choices added to an input keep every frozen one.
+        let widened = match name {
+            "generate_captions" => Some(("style", &original)),
+            "export_video" => Some(("format", &source)),
+            _ => None,
+        };
+        if let Some((key, frozen)) = widened {
+            let frozen = frozen["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+            let frozen = &frozen["inputSchema"]["properties"][key];
+            let served = &mut tool["inputSchema"]["properties"][key];
+            for choice in frozen["enum"].as_array().unwrap() {
+                assert!(served["enum"].as_array().unwrap().contains(choice), "{name}.{key}: {choice}");
+            }
+            *served = frozen.clone();
         }
         if name == "render_frames" {
             assert_eq!(tool["inputSchema"]["properties"]["width"]["maximum"], json!(8192));
@@ -112,6 +161,18 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                     tool["inputSchema"]["properties"].as_object_mut().unwrap().remove(key).as_ref(),
                     Some(schema), "{name}.{key}"
                 );
+                // A frozen input that gained choices keeps every one it had.
+                let frozen = original["tools"].as_array().unwrap().iter()
+                    .find(|t| t["name"] == name)
+                    .and_then(|t| t["inputSchema"]["properties"].get(key))
+                    .filter(|_| (name, key.as_str()) == ("edit_video", "operation"));
+                if let Some(frozen) = frozen {
+                    for choice in frozen["enum"].as_array().unwrap() {
+                        assert!(schema["enum"].as_array().unwrap().contains(choice), "{name}.{key}: {choice}");
+                    }
+                    tool["inputSchema"]["properties"][key] = frozen.clone();
+                    continue;
+                }
                 assert!(!required.contains(&json!(key)), "{name}.{key}");
             }
         }
@@ -126,8 +187,13 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                     .find(|t| t["name"] == name)
                     .unwrap()
             );
-        } else if name == "open_project" {
-            assert_eq!(tool, &projects["tools"][0]);
+        } else if let Some(project) = projects["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+        {
+            assert_eq!(tool, project);
         } else if let Some(extension) = extensions["tools"]
             .as_array()
             .unwrap()
@@ -143,21 +209,6 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
             assert_eq!(
                 tool,
                 media["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|t| t["name"] == name)
-                    .unwrap()
-            );
-        } else if name == "project_memory" {
-            // Project memory keeps facts too (what footage shows, names,
-            // brand values): the native overlay replaces main's description.
-            let memory: Value =
-                serde_json::from_str(include_str!("../fixtures/memory-native-catalog.json"))
-                    .unwrap();
-            assert_eq!(
-                tool,
-                memory["tools"]
                     .as_array()
                     .unwrap()
                     .iter()
@@ -186,7 +237,7 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
 
 #[test]
 fn export_quality_is_a_separate_validated_job_option() {
-    let args = json!({"studioQuality":{"preset":"production","maxSamples":512}});
+    let args = json!({"studioQuality":{"preset":"final","maxSamples":512}});
     catalog::validate("export_video", &args).unwrap();
     assert_eq!(
         pm_mcp::services::VideoOptions::parse(&args)
@@ -196,6 +247,7 @@ fn export_quality_is_a_separate_validated_job_option() {
     );
     for quality in [
         json!("unknown"),
+        json!("production"),
         json!({"maxSamples":4097}),
         json!({"denoise":7}),
         json!({"unknown":true}),
@@ -625,4 +677,233 @@ fn get_3d_scene_picks_the_imported_part_under_a_pixel() {
             .dispatch("get_3d_scene", &json!({"pick":[1.]}))
             .is_err()
     );
+}
+
+#[test]
+fn procedural_models_are_editable_across_scripts_and_studio_reuses_its_lights() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let make = ok(s.call("run_script",json!({"script":r##"
+        const parts: pm.ModelPart[] = [
+          {id:"cap", on:"body", solid:{shape:pm.model.cylinder(0.23,0.24)}, material:{preset:"gold"}},
+          {id:"body", floor:true, solid:{shape:pm.model.box(1,1.5,1),
+            ops:[{op:"bevel",edges:"vertical",width:0.1}]}}
+        ];
+        const inspection = await pm.scene.inspect(parts,{pairs:[["body","cap"]]});
+        pm.show(await pm.scene.preview(parts));
+        const built = await pm.scene.build(parts);
+        await pm.scene.studio();
+        return [inspection.clearances[0].distance,built.changed];
+    "##})));
+    assert_eq!(make["value"], json!([0, ["body", "cap"]]), "{make}");
+    let before = f.read();
+    assert_eq!(before["layers"].as_array().unwrap().len(), 6);
+    let update = ok(s.call("run_script",json!({"script":r#"
+        const parts = await pm.scene.parts();
+        const body = parts.find(p=>p.id==="body")!;
+        body.solid.shape = pm.model.box(1,1.95,1);
+        const report = await pm.scene.build([body]);
+        await pm.scene.studio();
+        const shot = await pm.scene.measure(0);
+        if (shot.objects.length !== 2 || shot.objects.some(p=>p.framing !== "inside")) throw Error(JSON.stringify(shot));
+        return report.changed;
+    "#})));
+    assert_eq!(update["value"], json!(["body", "cap"]), "{update}");
+    let after = f.read();
+    let layers = after["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 6);
+    for old in before["layers"].as_array().unwrap() {
+        assert!(layers.iter().any(|l| l["id"] == old["id"]));
+    }
+    let cap = layers.iter().find(|l| l["id"] == "cap").unwrap();
+    assert!((cap["p"]["position.y"]["v"].as_f64().unwrap() - 2.07).abs() < 1e-6);
+    assert_eq!(cap["d"]["data"]["object"]["modeling"]["on"], "body");
+    let rejected = s.call(
+        "run_script",
+        json!({"script":r#"
+        await pm.scene.build([{id:"body",on:"cap",solid:{shape:pm.model.box(1,1,1)}}]);
+    "#}),
+    );
+    assert!(rejected.to_string().contains("cycle"), "{rejected}");
+    assert_eq!(f.read()["layers"], after["layers"]);
+}
+
+#[test]
+fn rejected_assembly_rolls_back_and_ordinary_models_are_protected() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("edit_3d", json!({"operation":"add_object","id":"existing"})));
+    let before = f.read();
+    let attempt = ok(s.call(
+        "run_script",
+        json!({"script":r#"
+        const solid = {shape:pm.model.box(1,1,1)};
+        const errors: string[] = [];
+        try { await pm.scene.build([{id:"existing",solid}]); }
+        catch(e) { errors.push(String(e)); }
+        try {
+          await pm.scene.build([
+            {id:"first",solid},
+            {id:"second",solid,on:"first",material:{preset:"ceramic",p:{roughness:99}}}
+          ]);
+        } catch(e) { errors.push(String(e)); }
+        return errors;
+    "#}),
+    ));
+    assert_eq!(attempt["value"].as_array().unwrap().len(), 2, "{attempt}");
+    assert!(
+        attempt["value"][0]
+            .as_str()
+            .unwrap()
+            .contains("not a procedural model")
+    );
+    assert_eq!(f.read()["layers"], before["layers"]);
+}
+
+#[test]
+fn setup_never_adopts_a_hand_light_with_the_same_name() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("edit_3d", json!({"operation":"add_object","id":"model"})));
+    ok(s.call(
+        "edit_3d",
+        json!({"operation":"add_light","id":"custom","name":"Key softbox",
+        "light":{"type":"area","p":{"intensity":17}}}),
+    ));
+    for _ in 0..2 {
+        ok(s.call("edit_3d", json!({"operation":"auto_studio"})));
+    }
+    let doc = f.read();
+    let layers = doc["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 6);
+    let custom = layers.iter().find(|l| l["id"] == "custom").unwrap();
+    assert_eq!(custom["d"]["data"]["light"]["p"]["intensity"]["v"], 17);
+    assert_eq!(
+        layers
+            .iter()
+            .filter(|l| l["d"]["data"]["light"]["studioSlot"].is_string())
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn documented_bottle_script_returns_a_geometry_preview_and_measured_shot() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let script = include_str!("../../../../../docs/native/agent-modeling.md")
+        .split_once("```ts\n").unwrap().1.split_once("```").unwrap().0;
+    let reply = s.call("run_script", json!({"script":script}));
+    let output = ok(reply.clone());
+    assert_eq!(output["value"]["changed"], json!(["body","cap"]), "{output}");
+    assert_eq!(output["value"]["shot"]["objects"].as_array().unwrap().len(), 2);
+    assert!(reply["content"].as_array().unwrap().iter().any(|part|
+        part["type"] == "image" && part["mimeType"] == "image/png"
+    ), "{output}");
+}
+
+#[test]
+fn modeling_is_discoverable_through_script_types_and_scene_reads() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let reply = s.call("run_script", json!({"types":["model","scene"]}));
+    assert_eq!(reply["isError"], false, "{reply}");
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    for name in ["function revolve(", "function build(", "function measure("] {
+        assert!(text.contains(name), "missing {name} in {text}");
+    }
+    let scene = catalog::tools().iter().find(|t| t["name"] == "get_3d_scene").unwrap();
+    let properties = &scene["inputSchema"]["properties"];
+    for field in ["recipes", "measure", "time", "pick"] {
+        assert!(properties.get(field).is_some(), "{field}");
+    }
+    let empty = ok(s.call("get_3d_scene", json!({"recipes":true})));
+    assert_eq!(empty["layers"], json!([]));
+}
+
+#[test]
+fn procedural_geometry_script_builds_editable_instances_and_replaces_only_the_mesh() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let help = ok(s.call("run_script", json!({"types":["geometry"]})));
+    assert!(
+        help["declarations"]
+            .as_str()
+            .unwrap()
+            .contains("function sweep")
+    );
+    let script = r##"
+        const g = pm.geometry;
+        const field = g.subtract(g.box([2,2,2],0.1), g.cylinder(0.45,3),0.06);
+        const solid = g.surface(field,[2.5,2.5,2.5],12);
+        const mesh = g.pattern(g.subdivide(solid,1,0.2),"wood",{seed:4});
+        const poses = g.radial(2,3);
+        const ids = await g.instances(mesh,2,i=>({
+          id:"leaf"+i, p:{...poses[i],y:g.track([0,1],t=>t+i)},
+          material:{p:{color:"#FFDDBB"}}
+        }));
+        const wire = g.sweep(g.curve([[0,0,0],[1,1,0],[0,2,1]],4),0.2);
+        await g.replace(ids[0],g.bend(g.twist(g.taper(wire,0.1),0.4),0.3));
+        return ids;
+    "##;
+    let result = ok(s.call("run_script", json!({"script":script})));
+    assert_eq!(result["value"], json!(["leaf0", "leaf1"]));
+    for id in ["leaf0", "leaf1"] {
+        let scene = ok(s.call("get_3d_scene", json!({"target":id})));
+        let obj = scene["scene"]["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == id)
+            .unwrap();
+        let mesh = &obj["source"]["mesh"];
+        assert_eq!(obj["material"]["p"]["color"]["v"], "#FFDDBB");
+        assert_eq!(
+            mesh["positions"].as_array().unwrap().len(),
+            mesh["normals"].as_array().unwrap().len()
+        );
+        assert_eq!(mesh["colors"].is_array(), id == "leaf1");
+    }
+}
+
+#[test]
+fn procedural_geometry_invalid_color_or_track_cannot_partially_edit_a_scene() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    // A failed script is undone: the project is as it was, its revision later.
+    let content = || {
+        let mut project = f.read();
+        project.as_object_mut().unwrap().remove("revision");
+        project
+    };
+    let before = content();
+    for failure in [
+        "g.track([1,1], t=>t)",
+        "g.surface(g.sphere(5), [1,1,1])",
+        "g.paint(m,()=>[1,2,0])",
+        "g.subdivide(m,7)",
+    ] {
+        let script = format!(
+            r#"
+            const g = pm.geometry;
+            const m = g.surface(g.sphere(1),[3,3,3],8);
+            await g.create(m);
+            {failure};
+        "#
+        );
+        let result = s.call("run_script", json!({"script":script}));
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("pm.geometry:"),
+            "{result}"
+        );
+        assert_eq!(content(), before);
+    }
+    let bad = json!({"operation":"add_object","object":{"source":{"mesh":{
+        "positions":[0,0,0,1,0,0,0,1,0],"colors":[1,0,0]
+    }}}});
+    assert_eq!(s.call("edit_3d", bad)["isError"], true);
 }

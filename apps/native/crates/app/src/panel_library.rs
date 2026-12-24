@@ -1503,7 +1503,7 @@ impl Controller {
             })
             .collect();
         if let Some(host) = &self.extensions.host {
-            for surface in host.surfaces() {
+            for surface in host.surfaces().into_iter().filter(|s| s["hasPanel"] == true) {
                 let Some(id) = surface["id"].as_str() else {
                     continue;
                 };
@@ -1550,7 +1550,7 @@ impl Controller {
             .and_then(|host| {
                 host.surfaces()
                     .into_iter()
-                    .find(|s| s["id"].as_str() == Some(replacement_id))
+                    .find(|s| s["hasPanel"] == true && s["id"].as_str() == Some(replacement_id))
             });
         let registered = v4_surface.is_some()
             || cards(self, None)
@@ -1774,6 +1774,7 @@ impl Controller {
             .map(|host| {
                 host.surfaces()
                     .into_iter()
+                    .filter(|s| s["hasPanel"] == true)
                     .filter_map(|s| s["id"].as_str().map(str::to_owned))
                     .collect()
             })

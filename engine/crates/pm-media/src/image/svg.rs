@@ -13,11 +13,43 @@ use crate::error::{MediaError, Result};
 use crate::pool::FramePool;
 use pm_protocol::color::{AlphaMode, Transfer};
 pub use resvg::{tiny_skia, usvg};
+use std::mem::ManuallyDrop;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// The largest raster side (today's limit, `svgRasterDimensions`).
 pub const MAX_DIMENSION: u32 = 8192;
+
+/// The stack of the threads that read, draw, walk and free a tree. usvg and
+/// resvg recurse once per nested element (about 1.5 KiB a level measured
+/// reading, less drawing) and usvg reads 1,024 levels in a document, so
+/// this holds a document and the [`EMBEDDED_DEPTH`] it may embed one inside
+/// the other several times over. A caller's own stack may be far smaller.
+const STACK: usize = 64 << 20;
+
+/// More stack for each level the XML parser may nest: it recurses once per
+/// element (about 0.7 KiB measured) and has no limit of its own.
+const STACK_PER_LEVEL: usize = 4 << 10;
+
+/// The parser levels every reading thread has stack for: an embedded SVG as
+/// deep as usvg reads, with entities, is read whatever its parent's depth.
+const EMBEDDED_LEVELS: usize = 11 * 1026;
+
+/// How many SVG images may be embedded one inside the other.
+const EMBEDDED_DEPTH: usize = 8;
+
+/// Runs `f` on a thread with `stack` bytes of stack and waits for it.
+fn on_stack<T: Send>(stack: usize, f: impl FnOnce() -> T + Send) -> Result<T> {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("svg".into())
+            .stack_size(stack)
+            .spawn_scoped(s, f)?
+            .join()
+            .map_err(|_| MediaError::Image("SVG: the reader panicked".into()))
+    })
+}
 
 fn fonts() -> Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
@@ -29,10 +61,29 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
     .clone()
 }
 
-fn options() -> usvg::Options<'static> {
+/// Options for a reading thread with stack for `levels` parser levels.
+fn options(levels: usize) -> usvg::Options<'static> {
+    let resolve = usvg::ImageHrefResolver::default_data_resolver();
+    let embedded = AtomicUsize::new(0);
     usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            // usvg reads an embedded SVG on the stack of the document that
+            // embeds it, so one is drawn only when it is at most
+            // `EMBEDDED_DEPTH` images deep and nests no deeper than the
+            // stack has room for. Data that is not UTF-8 is not parsed.
+            resolve_data: Box::new(move |mime, data, options| {
+                if matches!(mime, "image/svg+xml" | "text/plain")
+                    && let Ok(text) = std::str::from_utf8(&data)
+                    && (embedded.load(Ordering::Relaxed) == EMBEDDED_DEPTH
+                        || parser_levels(text).is_none_or(|n| n > levels))
+                {
+                    return None;
+                }
+                embedded.fetch_add(1, Ordering::Relaxed);
+                let image = resolve(mime, data, options);
+                embedded.fetch_sub(1, Ordering::Relaxed);
+                image
+            }),
             // No external files or URLs.
             resolve_string: Box::new(|_, _| None),
         },
@@ -43,7 +94,17 @@ fn options() -> usvg::Options<'static> {
 
 /// A parsed SVG document.
 pub struct SvgDocument {
-    tree: usvg::Tree,
+    /// Dropped on a thread with a deep stack, as it is read and drawn.
+    tree: ManuallyDrop<usvg::Tree>,
+}
+
+impl Drop for SvgDocument {
+    fn drop(&mut self) {
+        // SAFETY: the tree is taken once, here, and not used afterwards.
+        let tree = unsafe { ManuallyDrop::take(&mut self.tree) };
+        // Without the thread the tree drops on this one.
+        let _ = on_stack(STACK, move || drop(tree));
+    }
 }
 
 /// One cubic Bezier vertex extracted from an SVG path, with tangents relative
@@ -340,11 +401,28 @@ impl SvgDocument {
 
     /// Resolve an additional stylesheet through the same restricted SVG parser.
     pub fn from_data_with_stylesheet(data: &[u8], stylesheet: Option<String>) -> Result<Self> {
-        let mut options = options();
-        options.style_sheet = stylesheet;
-        let tree = usvg::Tree::from_data(&utf8_source(data), &options)
-            .map_err(|e| MediaError::Image(format!("SVG: {e}")))?;
-        Ok(SvgDocument { tree })
+        let error = |e: usvg::Error| MediaError::Image(format!("SVG: {e}"));
+        // Only gzipped data is not text here, and this usvg does not inflate.
+        let source = utf8_source(data);
+        let text =
+            std::str::from_utf8(&source).map_err(|_| error(usvg::Error::SvgzFeatureNotEnabled))?;
+        // Chromium shows a deeper document as a broken image.
+        let levels = parser_levels(text)
+            .ok_or_else(|| {
+                MediaError::Image(format!(
+                    "SVG: elements nest deeper than {MAX_ELEMENT_DEPTH}"
+                ))
+            })?
+            .max(EMBEDDED_LEVELS);
+        let tree = on_stack(STACK + levels * STACK_PER_LEVEL, || {
+            let mut options = options(levels);
+            options.style_sheet = stylesheet;
+            usvg::Tree::from_str(text, &options)
+        })?
+        .map_err(error)?;
+        Ok(SvgDocument {
+            tree: ManuallyDrop::new(tree),
+        })
     }
 
     /// The resolved tree for clients that need hierarchy and authored paint.
@@ -363,18 +441,23 @@ impl SvgDocument {
     pub fn extract_vector(&self) -> SvgVector {
         let (width, height) = self.size();
         let (cx, cy) = (width / 2.0, height / 2.0);
-        let mut paths = Vec::new();
-        let mut next_group = 0usize;
-        let mut compound = false;
-        collect_group(
-            self.tree.root(),
-            1.0,
-            cx,
-            cy,
-            &mut next_group,
-            &mut compound,
-            &mut paths,
-        );
+        let collect = || {
+            let mut paths = Vec::new();
+            let mut next_group = 0usize;
+            let mut compound = false;
+            collect_group(
+                self.tree.root(),
+                1.0,
+                cx,
+                cy,
+                &mut next_group,
+                &mut compound,
+                &mut paths,
+            );
+            (compound, paths)
+        };
+        // Without the thread the groups are walked on this one.
+        let (compound, paths) = on_stack(STACK, collect).unwrap_or_else(|_| collect());
         SvgVector {
             width,
             height,
@@ -397,7 +480,9 @@ impl SvgDocument {
             (f64::from(width) / sw) as f32,
             (f64::from(height) / sh) as f32,
         );
-        resvg::render(&self.tree, transform, &mut pixmap.as_mut());
+        on_stack(STACK, || {
+            resvg::render(&self.tree, transform, &mut pixmap.as_mut())
+        })?;
         let frame = pool_rgba(
             pool,
             width as usize,
@@ -506,6 +591,7 @@ pub fn sniff(head: &[u8]) -> bool {
             && lower.contains("<svg"))
 }
 
+use super::svg_broken::parser_levels;
 pub use super::svg_broken::{MAX_ELEMENT_DEPTH, broken_image, broken_image_file};
 
 /// Rasterizes an SVG file at its intrinsic size (rounded up), the still
@@ -557,6 +643,78 @@ mod tests {
             "{b:?}"
         );
         assert!(doc.render(0, 10, &pool).is_err());
+    }
+
+    /// `content` inside `depth` nested groups.
+    fn nested(depth: usize, content: &str) -> String {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}{content}{}</svg>"#,
+            "<g>".repeat(depth),
+            "</g>".repeat(depth)
+        )
+    }
+
+    const RECT: &str = r#"<rect width="8" height="8" fill="red"/>"#;
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    /// An element that draws `svg` as an embedded image.
+    fn image(svg: &str) -> String {
+        let href = svg
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;");
+        format!(r#"<image width="8" height="8" href="data:image/svg+xml;utf8,{href}"/>"#)
+    }
+
+    /// What `svg` draws at its top left corner.
+    fn drawn(svg: &str) -> [u8; 4] {
+        let doc = SvgDocument::from_data(svg.as_bytes()).unwrap();
+        px(&doc.render(8, 8, &FramePool::new(0)).unwrap(), 1, 1)
+    }
+
+    /// Nesting costs the caller no stack: documents as deep as usvg reads
+    /// are read, drawn, walked and freed from a thread with a small stack,
+    /// embedded one inside the other too, and a deeper one is an error or
+    /// an image left out.
+    #[test]
+    fn deep_documents_are_safe_on_a_small_caller_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(|| {
+                let doc = SvgDocument::from_data(nested(1000, RECT).as_bytes()).unwrap();
+                let s = doc.render(8, 8, &FramePool::new(0)).unwrap();
+                assert_eq!(px(&s, 1, 1), RED);
+                assert_eq!(doc.extract_vector().paths.len(), 1);
+                drop(doc);
+
+                // Deeper than usvg reads, and deeper than is parsed at all.
+                assert!(
+                    SvgDocument::from_data(nested(MAX_ELEMENT_DEPTH - 2, RECT).as_bytes()).is_err()
+                );
+                for depth in [MAX_ELEMENT_DEPTH - 1, 200_000] {
+                    let e = SvgDocument::from_data(nested(depth, RECT).as_bytes()).err();
+                    assert!(
+                        matches!(&e, Some(MediaError::Image(m)) if m.contains("nest deeper")),
+                        "{depth}: {e:?}"
+                    );
+                }
+
+                // An entity's elements nest inside the elements around it.
+                let entity = nested(1000, &format!("&e;{RECT}"))
+                    .replace("<svg", r#"<!DOCTYPE svg [<!ENTITY e "<g><g/></g>">]><svg"#);
+                assert_eq!(drawn(&entity), RED);
+
+                // An embedded SVG is read inside the one that embeds it.
+                let embedded = |levels| {
+                    (0..levels).fold(nested(1000, RECT), |svg, _| nested(1000, &image(&svg)))
+                };
+                assert_eq!(drawn(&embedded(EMBEDDED_DEPTH)), RED);
+                assert_eq!(drawn(&embedded(EMBEDDED_DEPTH + 1)), [0; 4]);
+                assert_eq!(drawn(&nested(1, &image(&nested(200_000, RECT)))), [0; 4]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

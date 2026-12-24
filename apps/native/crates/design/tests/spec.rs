@@ -64,6 +64,7 @@ const ROLES: &[(&str, &str)] = &[
     ("settings.credits_today", "Today's marker under the daily credits chart"),
     ("settings.credits_bar_gap", "Least space between the daily credits chart's bars"),
     ("settings.credits_air", "Air above the credits meter and the daily chart"),
+    ("settings.poster_symbol", "Placeholder glyph in a project's picture"),
     ("settings.app_icon", "Settings › Agents app mark side"),
     ("settings.app_icon_gap", "Space after a Settings › Agents app mark"),
     ("settings.dark_veil", "Dark Settings sidebar veil over the system material"),
@@ -320,6 +321,7 @@ const ROLES: &[(&str, &str)] = &[
         "metrics.label_column",
         "Most an inspector row's label takes before its value",
     ),
+    ("metrics.inspector_row", "Inspector row height"),
     ("metrics.keyframe", "Keyframe diamond size"),
     (
         "metrics.border",
@@ -333,6 +335,10 @@ const ROLES: &[(&str, &str)] = &[
     ("metrics.panel_least", "Least height of a docked panel"),
     ("metrics.column_least", "Narrowest side column"),
     ("metrics.column_most", "Widest side column"),
+    (
+        "metrics.percent_field",
+        "A percentage beside what it qualifies (a colour's opacity)",
+    ),
     ("metrics.band_least", "Least height of the timeline's dock"),
     (
         "metrics.band_room",

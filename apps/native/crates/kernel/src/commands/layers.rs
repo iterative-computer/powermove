@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use pm_model::patch::PathPart;
 use pm_model::{Map, Op, Value};
 
+use super::hierarchy::Hierarchy;
 use super::properties::{self, SetProperty};
 use super::values::{self, property};
 use super::{Cx, channels, new_id};
@@ -414,6 +415,17 @@ fn obj(pairs: &[(&str, Value)]) -> Value {
     Value::Object(m)
 }
 
+/// What a content channel a layer does not store stands at: a clip's own
+/// sound is at unity, and text has no outline until it is given one.
+pub fn content_default(field: &str) -> Option<Value> {
+    match field {
+        "audioGain" => Some(n(1.0)),
+        "stroke" => Some(n(0.0)),
+        "strokeColor" => Some(values::s("#000000")),
+        _ => None,
+    }
+}
+
 /// `PM.mkLayer(type, opts, comp)` for the types the core can build without
 /// a registry (extension and shader layers need their owning definitions).
 pub(crate) fn make_layer(
@@ -619,49 +631,6 @@ pub(crate) fn safe_patch(m: &Map, label: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// `groupAncestors(layer, layers)` by id over values.
-pub(crate) fn ancestors<'v>(layers: &'v [Value], layer: &'v Value) -> Vec<&'v Value> {
-    let mut out = Vec::new();
-    let mut seen: Vec<&str> = values::text(layer, "id").into_iter().collect();
-    let mut next = values::text(layer, "group").filter(|g| !g.is_empty());
-    while let Some(id) = next {
-        if seen.contains(&id) {
-            break;
-        }
-        seen.push(id);
-        let Some(group) = layers.iter().find(|l| {
-            values::text(l, "id") == Some(id) && values::text(l, "type") == Some("group")
-        }) else {
-            break;
-        };
-        out.push(group);
-        next = values::text(group, "group").filter(|g| !g.is_empty());
-    }
-    out
-}
-
-fn is_locked_in(layers: &[Value], layer: &Value) -> bool {
-    values::flag(layer, "lock")
-        || ancestors(layers, layer)
-            .iter()
-            .any(|g| values::flag(g, "lock"))
-}
-
-/// `PM.expandGroups(ids)`: the layers and every member of the groups among
-/// them, in stack order.
-pub(crate) fn expand_groups(layers: &[Value], ids: &HashSet<&str>) -> Vec<String> {
-    layers
-        .iter()
-        .filter(|l| {
-            values::text(l, "id").is_some_and(|i| ids.contains(i))
-                || ancestors(layers, l)
-                    .iter()
-                    .any(|g| values::text(g, "id").is_some_and(|i| ids.contains(i)))
-        })
-        .filter_map(|l| values::text(l, "id").map(str::to_owned))
-        .collect()
-}
-
 /// `PM.normalizeGroupStack()`: every group directly above its members.
 pub(crate) fn normalize_group_stack(layers: Vec<Value>) -> Vec<Value> {
     let mut children: std::collections::HashMap<Option<String>, Vec<usize>> =
@@ -755,13 +724,16 @@ pub(crate) fn would_cycle(layers: &[Value], layer: &Value, parent_id: &str) -> b
     if parent_id == id {
         return true;
     }
-    if ancestors(layers, layer)
-        .iter()
-        .any(|g| values::text(g, "id") == Some(parent_id))
-    {
+    let tree = Hierarchy::of_values(layers);
+    let inside = |l: &Value, group: &str| {
+        tree.ancestors_of(l)
+            .into_iter()
+            .any(|g| tree.id(g) == Some(group))
+    };
+    if inside(layer, parent_id) {
         return true;
     }
-    let find = |pid: &str| layers.iter().find(|l| values::text(l, "id") == Some(pid));
+    let find = |pid: &str| tree.index_of(pid).map(|i| &layers[i]);
     let mut cur = find(parent_id);
     let mut guard = 0;
     let is_group = values::text(layer, "type") == Some("group");
@@ -773,11 +745,7 @@ pub(crate) fn would_cycle(layers: &[Value], layer: &Value, parent_id: &str) -> b
         if values::text(c, "id") == Some(id) {
             return true;
         }
-        if is_group
-            && ancestors(layers, c)
-                .iter()
-                .any(|g| values::text(g, "id") == Some(id))
-        {
+        if is_group && inside(c, id) {
             return true;
         }
         cur = values::text(c, "parent")
@@ -979,7 +947,7 @@ pub(super) fn plan_start(
 /// `setLayer(command)` with `policyCommand`'s lock rule.
 fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), CommandError> {
     let (loc, layer) = cx.layer(layer_id)?;
-    let unlock_only = cx.origin().is_human()
+    let unlock_only = cx.origin().can_unlock()
         && p.locked == Some(false)
         && *p
             == LayerPatch {
@@ -1164,13 +1132,7 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
                 && static_eq(&layer, "orientation.y", 0.0)
                 && static_eq(&layer, "scale.z", 100.0);
             if untouched_z {
-                let now = cx.layer_stack(comp.as_deref());
-                let members: HashSet<&str> = [layer_id].into_iter().collect();
-                let has_text = expand_groups(&now, &members).iter().any(|id| {
-                    now.iter()
-                        .find(|l| values::text(l, "id") == Some(id.as_str()))
-                        .is_some_and(|l| values::text(l, "type") == Some("text"))
-                });
+                let has_text = super::groups::holds_text(cx, comp.as_deref(), layer_id);
                 if (!has_text || cx.text.is_some())
                     && let Ok((loc_now, _)) = cx.layer(layer_id)
                 {
@@ -1722,25 +1684,20 @@ fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(),
     }
     for (comp, ids) in by_comp {
         let layers = cx.layer_stack(comp.as_deref());
+        let tree = cx.hierarchy(comp.as_deref());
         let base: HashSet<&str> = ids.iter().map(String::as_str).collect();
         // Normalize overlapping selections first. A protected selected group
         // protects its entire subtree, including separately selected children.
-        let roots = layers.iter().filter(|l| {
-            values::text(l, "id").is_some_and(|id| base.contains(id))
-                && !ancestors(&layers, l)
-                    .iter()
-                    .any(|g| values::text(g, "id").is_some_and(|id| base.contains(id)))
+        let roots = (0..layers.len()).filter_map(|l| {
+            tree.id(l)
+                .filter(|id| base.contains(id) && !tree.inside(l, &base))
         });
         let mut gone = HashSet::new();
-        for root in roots {
-            let id = values::text(root, "id").unwrap();
-            let subtree = expand_groups(&layers, &HashSet::from([id]));
-            let protected = subtree.iter().any(|id| {
-                layers
-                    .iter()
-                    .find(|l| values::text(l, "id") == Some(id.as_str()))
-                    .is_some_and(|l| is_locked_in(&layers, l))
-            });
+        for id in roots {
+            let subtree = tree.expand_groups(&HashSet::from([id]));
+            let protected = subtree
+                .iter()
+                .any(|id| tree.index_of(id).is_some_and(|l| tree.locked(l)));
             if !protected {
                 gone.extend(subtree);
             }
@@ -1788,6 +1745,7 @@ fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(),
                 })?;
             }
         }
+        super::groups::prune_controls(cx, comp.as_deref())?;
     }
     Ok(())
 }
@@ -1870,38 +1828,29 @@ fn duplicate(
         return Ok(());
     };
     let comp = cx.find(first)?.comp_id;
-    let layers = cx.layers(comp.as_deref());
+    let layers = cx.layer_nodes(comp.as_deref());
+    let tree = cx.hierarchy(comp.as_deref());
     let mut explicit = std::collections::HashMap::with_capacity(layer_ids.len());
     let mut requested = HashSet::with_capacity(layer_ids.len());
-    let mut used: HashSet<String> = layers
-        .iter()
-        .filter_map(|l| values::text(l, "id").map(str::to_owned))
+    let mut used: HashSet<String> = (0..layers.len())
+        .filter_map(|l| tree.id(l).map(str::to_owned))
         .collect();
     for (id, nid) in layer_ids.iter().zip(new_ids) {
-        let l = layers
-            .iter()
-            .find(|l| values::text(l, "id") == Some(id.as_str()))
+        let l = tree
+            .index_of(id)
             .ok_or_else(|| CommandError::LayerNotFound(id.clone()))?;
-        if is_locked_in(&layers, l) {
-            return Err(CommandError::Locked {
-                layer_id: id.clone(),
-                name: values::layer_name(l, id),
-            });
-        }
+        super::spine::check_layer_lock(&layers[l], id, tree.locked(l))?;
         explicit.insert(id.as_str(), nid.as_str());
         requested.insert(id.as_str());
         used.insert(nid.clone());
     }
     // Expanding groups brings every descendant along in stack order, so
     // duplicating a group copies its entire subtree with remapped links.
-    let expanded = expand_groups(&layers, &requested);
+    let expanded = tree.expand_groups(&requested);
     let mut selected = Vec::with_capacity(expanded.len());
     let mut ids = Vec::with_capacity(expanded.len());
     for id in &expanded {
-        let Some(l) = layers
-            .iter()
-            .find(|l| values::text(l, "id") == Some(id.as_str()))
-        else {
+        let Some(l) = tree.index_of(id) else {
             continue;
         };
         let next_id = if let Some(&nid) = explicit.get(id.as_str()) {
@@ -1914,12 +1863,11 @@ fn duplicate(
                 }
             }
         };
-        selected.push(l.clone());
+        selected.push(layers[l].to_value());
         ids.push(next_id);
     }
-    let index = layers
-        .iter()
-        .position(|l| values::text(l, "id").is_some_and(|i| expanded.iter().any(|x| x == i)));
+    // The topmost layer with one of the copied ids.
+    let index = expanded.iter().filter_map(|id| tree.index_of(id)).min();
     paste(cx, comp.as_deref(), &selected, &ids, index, None, false)
 }
 
@@ -1992,6 +1940,7 @@ fn paste(
     let mut pasted = Vec::with_capacity(clipboard.len());
     for (source, id) in clipboard.iter().zip(new_ids) {
         let mut clone = clone_layer(source, id, &layers);
+        super::groups::remap_controls(&mut clone, |target| mapped(Some(target)));
         let from = values::num(source, "from").unwrap_or(0.0) + offset;
         let parent = values::text(source, "parent").filter(|p| !p.is_empty());
         let group = values::text(source, "group").filter(|g| !g.is_empty());
@@ -2063,14 +2012,15 @@ fn reorder(cx: &mut Cx<'_>, layer_id: &str, index: usize, time: f64) -> Result<(
     if from == to {
         return Ok(());
     }
+    let tree = cx.hierarchy(comp.as_deref());
     let ids: HashSet<&str> = [layer_id].into_iter().collect();
-    let block_ids: HashSet<String> = expand_groups(&layers, &ids).into_iter().collect();
+    let block_ids: HashSet<String> = tree.expand_groups(&ids).into_iter().collect();
     let target = &layers[to];
     let target_id = values::text(target, "id").unwrap_or_default().to_owned();
     if block_ids.contains(&target_id) {
         return Ok(());
     }
-    if is_locked_in(&layers, target) {
+    if tree.locked(to) {
         return Err(CommandError::Invalid(
             "Unlock the destination before moving layers".into(),
         ));
@@ -2135,7 +2085,8 @@ pub(crate) fn move_into_group(
     let roots = roots.to_vec();
     cx.kernel(comp, |edit| {
         pm_edit::groups::move_to_group(edit, &roots, target, time)
-    })
+    })?;
+    super::groups::prune_controls(cx, comp)
 }
 
 /// `orderLayers(PM, mode)`.

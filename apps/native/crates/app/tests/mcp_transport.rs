@@ -391,7 +391,7 @@ fn app_stdio_conformance_on_a_corpus_copy_commit_and_rollback() {
         let init=client.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
         assert_eq!(init["serverInfo"]["name"], "powermove");
         let tools = client.rpc("tools/list", json!({}));
-        assert_eq!(tools["tools"], json!(pm_mcp::catalog::served_tools()));
+        assert_eq!(tools["tools"], pm_mcp::script::listing());
         client.tool(
             "start_session",
             json!({"prompt":"Synthetic corpus transport test"}),
@@ -1171,7 +1171,7 @@ fn idle_mcp_does_not_lock_library_and_proxies_when_app_starts() {
         json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
     );
     let tools = client.rpc("tools/list", json!({}));
-    assert_eq!(tools["tools"], json!(pm_mcp::catalog::served_tools()));
+    assert_eq!(tools["tools"], pm_mcp::script::listing());
 
     // Idle MCP must hold neither store/library.lock nor mcp/connection.json.
     assert!(
@@ -1232,8 +1232,13 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
         "initialize",
         json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
     );
+    // Clients keep the first list they get (listChanged is false), so it must
+    // not change when a host attaches or hands off.
+    let idle = client.rpc("tools/list", json!({}));
+    assert_eq!(idle["tools"][0]["name"], "run_script");
     let created = client.tool("create_project", json!({"name": "Before GUI handoff"}));
     assert!(created["projectId"].is_string(), "{created}");
+    assert_eq!(client.rpc("tools/list", json!({})), idle);
 
     // Active headless MCP holds library.lock and advertises role = "mcp-headless".
     assert!(profile.join("store/library.lock").exists());
@@ -1270,6 +1275,7 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
         !profile.join("mcp/connection.json").exists(),
         "headless descriptor should be removed on handoff"
     );
+    assert_eq!(client.rpc("tools/list", json!({})), idle);
 
     let attached = probe
         .handle()

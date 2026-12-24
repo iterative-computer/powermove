@@ -2333,7 +2333,7 @@ impl Driver {
                 pm_mcp::catalog::names(),
                 pm_mcp::catalog::composition_names(),
             );
-            environment.runtime_updates = Arc::new(crate::updates::runtime_updates_allowed().into());
+            environment.runtime_updates = Arc::new(crate::updates::runtime_updates_switch(true));
             let tx = self.tx.clone();
             let connecting = self.connecting.clone();
             let accounts = Arc::new(std::sync::OnceLock::<std::sync::Weak<pm_agents::account::Accounts>>::new());

@@ -555,6 +555,7 @@ impl OpenJob {
                         &dir,
                         Some(&hash),
                         Some(crate::journal::Base {
+                            stored: &hash,
                             document: &opened.document,
                             history: opened.history.as_ref(),
                             workspace: Some(&ws),
@@ -793,16 +794,37 @@ fn with_identity(mut v: Value, id: &str, name: Option<&str>) -> Value {
     }
     v
 }
-/// The opened project's canonical document (the base recovery replays onto).
-/// A file's is shared, not copied.
+/// What recovery replays onto: the opened project's document, history and
+/// workspace. A library project's is the state its open begins from (its
+/// journals name the stored one); a file's journals name the exact state
+/// they began from, so its document is the file's.
+fn opened_state(source: &mut OpenSource) -> (pm_model::Document, Option<(crate::History, Value)>) {
+    let document = source_document(source);
+    let saved = saved_state(source);
+    let library = matches!(
+        source,
+        OpenSource::Library(_) | OpenSource::LibraryWithFile { .. }
+    );
+    match saved {
+        Some((history, workspace)) if library => {
+            let (document, history) =
+                crate::commands::scene3d::upgrade_document_history(document, history);
+            (document, Some((history, workspace)))
+        }
+        saved => (document, saved),
+    }
+}
+/// The opened project's canonical document. A file's is shared, not copied.
 fn source_document(source: &OpenSource) -> pm_model::Document {
     let value = match source {
         OpenSource::File(opened) => return opened.document.clone(),
-        OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => lib.project.clone(),
-        OpenSource::Untitled(value) => value.clone(),
-        _ => Value::Null,
+        OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
+            project_io::canonical_with_vectors(lib.project.clone())
+        }
+        OpenSource::Untitled(value) => crate::model::to_canonical(value.clone()),
+        _ => crate::model::to_canonical(Value::Null),
     };
-    pm_model::Document::new(Some(crate::model::to_canonical(value)), 1)
+    pm_model::Document::new(Some(value), 1)
 }
 // A durable rebase checkpoint after a clean close contains no unsaved work.
 // Compare history and workspace too; document equality alone would hide edits.
@@ -2263,8 +2285,7 @@ impl Kernel {
             .is_some_and(|dir| !crate::journal::sessions(dir).is_empty());
         let mut recovered = Recovery::Nothing;
         if journaled {
-            let document = source_document(&source);
-            let saved = saved_state(&mut source);
+            let (document, saved) = opened_state(&mut source);
             let cached = pre_recovered.filter(|pre| {
                 journals.as_ref() == Some(&pre.dir)
                     && saved
@@ -2278,6 +2299,7 @@ impl Kernel {
                         recovery_id,
                         Some(&base),
                         Some(crate::journal::Base {
+                            stored: &base,
                             document: &document,
                             history: saved.as_ref().map(|(h, _)| h),
                             workspace: saved.as_ref().map(|(_, w)| w),
@@ -2311,12 +2333,12 @@ impl Kernel {
             && !matches!(mode, RecoveryMode::Legacy)
             && let Some((entry, name)) = maybe_left
         {
-            let document = source_document(&source);
-            let saved = saved_state(&mut source);
+            let (document, saved) = opened_state(&mut source);
             let found = self.recover_from(
                 &entry,
                 Some(&base),
                 Some(crate::journal::Base {
+                    stored: &base,
                     document: &document,
                     history: saved.as_ref().map(|(h, _)| h),
                     workspace: saved.as_ref().map(|(_, w)| w),
@@ -2552,7 +2574,7 @@ impl Kernel {
                 // the undo history it holds now. A start base alone matches any
                 // history, so another writer's same document with its own
                 // history would be adopted in place and its history replaced.
-                let history = saved_state(&mut source).map(|(h, _)| h.identity());
+                let history = opened_state(&mut source).1.map(|(h, _)| h.identity());
                 let ancestors: Vec<crate::journal::Ancestor> = recovered
                     .bases
                     .iter()

@@ -283,7 +283,10 @@ fn quads_of(draw: &plan::Draw, out: &mut Vec<LayerQuad>) {
 
 /// Commands recorded around each frame's own commands, in the frame's
 /// command buffer: the job engine's GPU timestamps (contract 13), which must
-/// not count the time the GPU waits for the frame to be encoded.
+/// not count the time the GPU waits for the frame to be encoded. A frame of
+/// more passes than one submission holds is submitted in pieces
+/// (`slices::relieve`): `begin` is in its first piece and `end` in its last,
+/// so what lies between them then includes any wait for the later pieces.
 pub trait CommandBracket: Send + Sync {
     /// Recorded first.
     fn begin(&self, encoder: &mut wgpu::CommandEncoder);
@@ -555,16 +558,18 @@ impl Renderer {
         let media = MediaCache::new(&device);
         let text_gpu = crate::text::gpu::TextGpu::new(&device);
         let effects = Effects::new(format!("{}; wgpu 30", std::env::consts::OS));
+        let pool = TargetPool::new();
+        let vector = crate::vector::cache::VectorCache::new().with_blocks(pool.blocks());
         Renderer {
             text: crate::text::TextContext::default(),
             text_gpu,
             pipelines,
             prewarmed_formats: Default::default(),
             media,
-            pool: TargetPool::new(),
+            pool,
             scene3d: Scene3dRenderer::default(),
             options3d: crate::scene3d::Options3d::default(),
-            vector: crate::vector::cache::VectorCache::new(),
+            vector,
             vector_batching: true,
             pyramids: crate::sampling::gpu::PyramidCache::new(),
             playback_targets: None,
@@ -866,6 +871,16 @@ impl Renderer {
             .as_ref()
             .map_or_else(Default::default, |p| p.counters())
     }
+    /// See [`crate::scene3d::provider::Backend::expect_motion`].
+    pub fn expect_studio_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
+        self.scene3d.provider.as_mut().is_none_or(|p| p.expect_motion(width, height, moving))
+    }
+    pub fn studio_focus_grid(
+        &mut self, request: &crate::scene3d::provider::SceneRequest,
+    ) -> Option<crate::scene3d::provider::FocusGrid> {
+        self.scene3d.provider.as_mut()?.focus_grid(request)
+    }
+
     /// Worker-only query against the attached Studio scene. No frame render,
     /// path-tracing samples or image readback is needed.
     pub fn pick_studio_surface(
@@ -1059,6 +1074,7 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        self.effects.recorded.reset();
         let mut taken = Vec::new();
         let mut unsupported = Vec::new();
         let out = {
@@ -1354,6 +1370,14 @@ impl Renderer {
         self.effects.slices = slices;
     }
 
+    /// Calls `on_piece` on the rendering thread after each submission of a
+    /// frame that takes several: one of many passes does
+    /// (`crate::slices`), and the GPU starts on the first while the rest is
+    /// recorded. A frame of one submission calls nothing.
+    pub fn set_on_piece(&mut self, on_piece: Option<crate::slices::OnPiece>) {
+        self.effects.recorded.on_piece = on_piece;
+    }
+
     /// The slices of the frames drawn since they were set.
     pub fn slices_mut(&mut self) -> Option<&mut crate::slices::Slices> {
         self.effects.slices.as_mut()
@@ -1495,6 +1519,30 @@ impl Renderer {
         self.pyramids
             .retain_own(|texture| media.holds_image(texture));
     }
+    /// Defer still-image cache eviction across a batch of sibling renders
+    /// (such as capturing multiple live material sources for one Studio frame)
+    /// so an earlier capture never evicts a later sibling's stills.
+    pub fn begin_material_capture_batch(&mut self) {
+        self.media.begin_image_batch();
+    }
+    /// Finish a batch started by [`Self::begin_material_capture_batch`] and
+    /// evict only stills unused by the batch.
+    pub fn end_material_capture_batch(&mut self) {
+        self.media.end_image_batch();
+        let media = &self.media;
+        self.pyramids
+            .retain_own(|texture| media.holds_image(texture));
+    }
+    /// What the stills of a cut coming up may take past their part of the
+    /// decoded frame allowance: none unless the host has memory to spare.
+    pub fn set_still_room(&mut self, bytes: u64) {
+        self.media.set_still_room(bytes as usize);
+    }
+    /// Drops the stills decoded ahead and not asked for since `at`: the
+    /// playhead was moved, or an edit took them from what is coming.
+    pub fn keep_stills_since(&mut self, at: std::time::Instant) {
+        self.media.keep_stills_since(at);
+    }
     /// Critical memory pressure: after each frame is submitted, its stills
     /// too go down to the image budget.
     pub fn set_memory_pressure(&mut self, critical: bool) {
@@ -1536,15 +1584,16 @@ impl Renderer {
             // instead of allocating and immediately evicting textures each frame.
             let pyramids = self.pyramids.playback_demand().min(remaining / 3);
             self.pyramids.set_budget(pyramids);
-            let pool = pool.min(remaining - pyramids).min(96 << 20);
+            let pool = pool.min(remaining - pyramids);
             if self.pool.playback_budget().unwrap_or(0) != pool {
                 self.pool.set_playback_budget(pool);
             }
         }
     }
 
-    /// Visible play shares a 128 MiB ceiling across both kinds of retention.
-    /// Charge the whole playback pool, even if the ordinary pool was empty.
+    /// What visible play keeps between frames: working targets, and the
+    /// output of shader layers. `pool` is all of the pool's, not only what
+    /// playing adds to it.
     pub fn set_playback_retention(&mut self, pool: u64, shader: u64) {
         self.playback_targets = None;
         if (pool > 0) != self.pool.playback_retention() {
@@ -1557,7 +1606,7 @@ impl Renderer {
         self.shaders.output.set_budget(shader);
         // Reserve all 32 MiB for shader generations, including retired ones
         // after a grant change. Pool generations have their own fence ledger.
-        self.pool.set_playback_budget(pool.min(96 << 20));
+        self.pool.set_playback_budget(pool);
     }
 
     pub fn shader_output_cache_bytes(&self) -> u64 {
@@ -1865,6 +1914,9 @@ impl Renderer {
     /// Targets in use, such as the kept bottom of the last frame
     /// (`crate::frame_prefix`), stay valid.
     pub fn release_idle_targets(&mut self) -> u64 {
+        if let Some(studio) = &mut self.scene3d.provider {
+            studio.release_at_rest();
+        }
         self.text.forget_glyphs();
         self.media.retire_cold_sessions();
         let before = self.pool.bytes() + self.pyramids.bytes();
@@ -1911,7 +1963,7 @@ impl Renderer {
         self.clear_draw_reuse();
         self.trim(0);
         self.media = MediaCache::new(&self.device);
-        self.vector = crate::vector::cache::VectorCache::new();
+        self.vector = crate::vector::cache::VectorCache::new().with_blocks(self.pool.blocks());
         self.vector.set_batching(self.vector_batching);
         self.scene3d = Scene3dRenderer::default();
         self.options3d.studio = None;
@@ -1947,7 +1999,7 @@ impl Renderer {
     /// Bytes of cached vector textures (shape rasters and level 2 scenes):
     /// the render cache category of the lease.
     pub fn vector_cache_bytes(&self) -> u64 {
-        self.vector.bytes()
+        self.vector.bytes() + self.vector.kept_bytes()
     }
 
     fn supports_precision(&self, precision: Precision) -> bool {
@@ -2507,6 +2559,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pm frame"),
             });
+        self.effects.recorded.begin_frame();
         if let Some(bracket) = &self.bracket {
             bracket.begin(&mut encoder);
         }
@@ -2580,6 +2633,7 @@ impl Renderer {
                 shaders: &mut self.shaders,
                 fallback_pending: Vec::new(),
                 text: &mut self.text_gpu,
+                texts: crate::exec::text_plans(&plan),
                 precision,
                 working: color.working,
                 blend_domain: color.blend_domain,
@@ -2716,6 +2770,7 @@ impl Renderer {
                 (pending, held),
             )
         };
+        self.effects.reduced = None;
         let (pending, held) = pending;
         if let Some(timer) = timer {
             self.effects.watchdog.finish(&mut encoder, timer);
@@ -2732,7 +2787,10 @@ impl Renderer {
         if let Some(slices) = &mut self.effects.slices {
             slices.admit();
         }
-        let last = self.queue.submit([encoder.finish()]);
+        let last = encoder.finish();
+        let started = std::time::Instant::now();
+        let last = self.queue.submit([last]);
+        self.effects.recorded.frame_submitted(started);
         self.effects.watchdog.submitted(&self.queue);
         let abandoned = if let Some(slices) = &mut self.effects.slices {
             let (device, queue, watchdog) = (&self.device, &self.queue, &mut self.effects.watchdog);
@@ -3289,6 +3347,63 @@ mod vector_trim_tests {
         assert!(after.get(Counter::VectorScratchClears) > before.get(Counter::VectorScratchClears));
         assert!(before.get(Counter::VectorBatchedScenes) >= 2);
         assert_eq!(before.get(Counter::VectorCacheMisses), after.get(Counter::VectorCacheMisses));
+    }
+
+    /// The frames of playback draw large rasters, coverage and targets into
+    /// memory the frames before them left as it was.
+    #[test]
+    fn playback_in_reused_memory_keeps_every_bit() {
+        let gpu = pm_gpu::Gpu::new("reused playback memory").unwrap();
+        let (w, h) = (1280, 720);
+        let document = |frame: u32| {
+            let star = |id, x, y, w: u32, h: u32, color| {
+                let star = json!({
+                    "shape": "star", "color": color, "w": w, "h": h, "points": 7, "stroke": 0,
+                });
+                layer(id, "shape", star, x, y, 2.)
+            };
+            let mut soft = star("soft", 650., 350., 1070 + 7 * frame, 650, "#de8832a0");
+            soft["fx"] = json!([{
+                "id": "soften", "type": "blur", "version": 1, "on": true,
+                "p": { "amount": ch(json!(18.)) },
+            }]);
+            let front = star("front", 610., 370., 905 - 11 * frame, 640 - 3 * frame, "#407db5a0");
+            let mut p = project(w, h, 2., solid_fill("#434c54"), vec![front, soft]);
+            p["colorDepth"] = json!(32);
+            load(&p)
+        };
+        let request = RenderRequest::at_scale(Size::new(2 * w, 2 * h), 1., Precision::Float32);
+        let draw = |renderer: &mut Renderer, frame| {
+            let doc = document(frame);
+            renderer.set_main_effects_for_document(&doc).unwrap();
+            let frame = renderer
+                .render(&doc, "Ptest-root", Ticks::ZERO, &request, &crate::MapResolver::default())
+                .unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            pm_gpu::readback::read_raw(renderer.device(), renderer.queue(), &frame.color.texture)
+                .unwrap()
+        };
+        let renderer = || Renderer::new(gpu.device.clone(), gpu.queue.clone());
+        let mut playing = renderer();
+        playing.set_playback_retention(256 << 20, 0);
+        // Each frame's rasters are gone once the next is drawn.
+        playing.set_vector_cache_budget(1 << 20, 4096);
+        for frame in 0..6 {
+            let kept = playing.pool.blocks().idle_bytes();
+            assert!(frame < 2 || kept > 0, "frame {frame} reuses memory");
+            assert!(draw(&mut playing, frame) == draw(&mut renderer(), frame), "frame {frame}");
+        }
+        // Counted with the pool's targets, and freed with them.
+        let idle = |r: &Renderer| r.pool.blocks().idle_bytes();
+        let (kept, total) = (idle(&playing), playing.target_pool_bytes());
+        assert!(kept > 0 && total >= kept);
+        playing.pool.blocks().trim(kept / 2);
+        assert!(idle(&playing) <= kept / 2);
+        assert_eq!(playing.target_pool_bytes(), total - kept + idle(&playing));
+        playing.set_playback_target_budget(24 << 20, 24 << 20, 0);
+        assert!(idle(&playing) <= 36 << 20, "a smaller grant");
+        playing.trim(0);
+        assert_eq!(idle(&playing), 0, "memory pressure, or playback stopped");
     }
 }
 

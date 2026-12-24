@@ -33,6 +33,18 @@ pub trait EngineHook: Send + Sync {
         Ok(())
     }
     fn capture(&self, request: &CaptureRequest) -> Result<Value>;
+    /// The box each layer draws in at its time (composition pixels, as
+    /// placed): `[left, top, right, bottom]`, or null when it draws nothing.
+    fn layer_boxes(
+        &self,
+        _project: &str,
+        _document: u64,
+        _revision: u64,
+        _comp: &str,
+        _layers: &[(String, f64)],
+    ) -> Result<Vec<Option<[f64; 4]>>> {
+        Err(Error::unavailable("native layer bounds"))
+    }
     fn extension_probe(
         &self, _project: &str, _document: u64, _revision: u64, _ids: &[String],
     ) -> Result<Value> {
@@ -82,6 +94,20 @@ pub trait EngineHook: Send + Sync {
         Err(Error::unavailable(
             "engine original media resolver and evaluated source timing",
         ))
+    }
+    /// Writes a movie to `out` with only the subject of the source left, from
+    /// `range.0` to `range.1` seconds of it, at the source's own times.
+    /// `subject`: "person", "object" or "auto".
+    fn cut_out(
+        &self,
+        _: &crate::services::MediaRequest,
+        _out: &std::path::Path,
+        _range: (f64, f64),
+        _subject: &str,
+        _progress: &dyn Fn(f64),
+        _stop: &crate::media_tools::Stop,
+    ) -> Result<crate::services::Cutout> {
+        Err(Error::unavailable("engine subject cutout"))
     }
     fn probe(
         &self,
@@ -685,33 +711,6 @@ impl Automation {
         }
         Ok(identity)
     }
-    pub fn project_memory(
-        &mut self,
-        id: &str,
-        args: &Value,
-        writer: u32,
-    ) -> Result<pm_model::Value> {
-        let view = self.view(id)?;
-        let document = view.document;
-        let prepared = crate::memory_admission::prepare(
-            view.snapshot
-                .root()
-                .ok_or_else(|| Error::invalid("Missing document"))?,
-            args,
-        )?;
-        match prepared {
-            crate::memory_admission::Prepared::Read(value) => Ok(value),
-            crate::memory_admission::Prepared::Write(call) => {
-                let ack = self.call(
-                    id,
-                    Request::new(Caller::realm(writer, 1, Origin::Mcp), call)
-                        .with_document(document),
-                )?;
-                crate::memory_admission::result(ack)
-            }
-        }
-    }
-
     pub fn read_document(&self, id: &str) -> Result<Value> {
         document_json(&self.view(id)?.snapshot)
     }
@@ -1127,6 +1126,21 @@ impl Automation {
             Request::new(
                 Caller::realm(writer, 1, origin),
                 pm_kernel::HistoryCall::Undo,
+            ),
+        )
+    }
+    /// Takes back what `mark`'s writer changed since it, around the edits
+    /// others made meanwhile.
+    pub fn undo_since(&mut self, id: &str, mark: &ActorHistoryMark, label: &str) -> Result<Ack> {
+        let writer = mark.writer();
+        self.call(
+            id,
+            Request::new(
+                Caller::realm(writer.realm, writer.generation, Origin::Mcp),
+                pm_kernel::HistoryCall::UndoSince {
+                    mark: mark.clone(),
+                    label: label.into(),
+                },
             ),
         )
     }
@@ -1685,6 +1699,7 @@ impl Automation {
                 "original media unavailable for complete portable project export",
             ));
         }
+        bundle.trust_all(&self.profile);
         let mut result = json!({"path":path,"projectId":id});
         if !bundle.entries.is_empty() {
             result["requiredExtensions"] = json!(bundle.entries);
@@ -1735,7 +1750,7 @@ mod tests {
                 .unwrap();
             }
         }
-        let mut writer = crate::Automation::new(source, exports.clone()).unwrap();
+        let mut writer = crate::Automation::new(source.clone(), exports.clone()).unwrap();
         let reply = writer
             .library_action(pm_kernel::session::ShellCall::PrepareOpen {
                 id: "demo".into(),
@@ -1768,12 +1783,23 @@ mod tests {
         );
         assert!(bundle.files("store-demo").is_none());
         assert!(bundle.files("toy").unwrap().contains_key("index.ts"));
+        assert!(bundle.trusted("toy", &source), "one's own project asks");
 
         let mut reader = crate::Automation::new(recipient.clone(), exports).unwrap();
         let opened = reader.open_file("received", path).unwrap();
         assert_eq!(opened["extensionConsentRequired"], true);
         assert_eq!(opened["missingExtensions"].as_array().unwrap().len(), 2);
         assert!(!recipient.join("extensions").exists());
+        // No tool answers for the person: not opening it, not exporting it.
+        let again = reader.export_project("received").unwrap();
+        let again = pm_kernel::project_io::open_project(
+            &PathBuf::from(again["path"].as_str().unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+        let again = Bundle::read(&again.file.envelope.extra).unwrap();
+        assert!(again.files("toy").is_none());
+        assert!(!bundle.trusted("toy", &recipient));
         let document = reader.read_document("received").unwrap();
         assert_eq!(document["layers"][0]["fx"][0]["type"], "toy.tint");
     }

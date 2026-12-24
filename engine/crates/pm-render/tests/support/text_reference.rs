@@ -72,7 +72,7 @@ pub fn render_with_samples(
                 let mut mask = vec![0.0; ew * eh];
                 for p in paths {
                     let local = match &p.style {
-                        PathStyle::Fill => p.path.as_ref().clone(),
+                        PathStyle::Fill | PathStyle::Outline => p.path.as_ref().clone(),
                         PathStyle::Stroke(stroke) => {
                             let c = p.transform.as_coeffs();
                             let scale = c[0].hypot(c[1]).max(c[2].hypot(c[3])).max(1e-9);

@@ -20,7 +20,11 @@ pub mod nature;
 pub mod scene;
 pub mod validation;
 pub mod sampling;
+pub mod strategy;
 #[cfg(feature = "oidn")]
 pub mod oidn;
 
 mod parallel;
+
+/// The error of every render that stopped because its caller asked it to.
+pub const SUPERSEDED: &str = "Studio refinement superseded";

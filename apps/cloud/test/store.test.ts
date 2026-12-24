@@ -1,10 +1,10 @@
 import { expect, test } from 'bun:test';
-import { eq } from 'drizzle-orm';
+import { eq, ne } from 'drizzle-orm';
 import { type ListingDto, Store } from '@powermove/registry/wire';
 import { createApp } from '../src/app';
 import { neonData } from '../src/db/client';
 import { extensions, featured, releases, repos } from '../src/db/schema';
-import { withData } from './db';
+import { withData, withQueries } from './db';
 import { makeEnv } from './env';
 import { files, publisher, publishRequest, uploadTree, v4Files } from './publish-fixture';
 const enc = new TextEncoder();
@@ -136,14 +136,18 @@ test('release and detail routes follow lifecycle and yanked releases fall back',
         await app.request('/v1/store/versions', post({ items: [{ repoId, releaseId }] }, headers), env),
       );
       expect(versions.items[0].state).toBe(expected.state);
-      expect(versions.items[0].ownerPublisherId).toBe(alice.publisher.id);
+      // Who owns it, and where it is, only to a viewer who may open it.
+      const open = expected.detail === 200;
+      expect([versions.items[0].ownerPublisherId, versions.items[0].handle, versions.items[0].slug]).toEqual(
+        open ? [alice.publisher.id, 'alice', 'demo'] : [null, null, null],
+      );
       expect(versions.items[0].latest?.releaseId ?? null).toBe(expected.latest);
     };
     await check({ browse: true, detail: 200, content: 200, state: 'ok', latest: releaseId });
     await data.db.update(repos).set({ visibility: 'unlisted' }).where(eq(repos.id, repoId));
     await check({ browse: false, detail: 200, content: 200, state: 'ok', latest: releaseId });
     await data.db.update(repos).set({ visibility: 'public', moderation: 'hidden' }).where(eq(repos.id, repoId));
-    await check({ browse: false, detail: 404, content: 404, state: 'hidden', latest: null }, bob.headers);
+    await check({ browse: false, detail: 404, content: 404, state: 'removed', latest: null }, bob.headers);
     await check({ browse: false, detail: 200, content: 200, state: 'hidden', latest: null }, alice.headers);
     expect(
       (await app.request('/v1/store/x/alice/demo/r/2.0.0/tar', { headers: alice.headers }, env)).headers.get(
@@ -336,7 +340,7 @@ test('every Store list and owner view takes the newest compatible release, its p
     expect(await json(removed)).toEqual({ changed: false, installCount: 1 });
     expect((await get('/v1/installs?api=4', alice.headers)).items.map((i: any) => i.releaseId).sort()).toEqual([next.release.id, panel.release.id].sort());
   }));
-test('the owner reads every release and the head, kept by no cache; public metadata is revalidated on every use', () =>
+test('the owner reads withdrawn and too-new releases and the head, kept by no cache; public metadata is revalidated on every use', () =>
   withData(async (data) => {
     const env = makeEnv(data), alice = await publisher(data, env, 'alice'), app = createApp({ data: () => data });
     const v3 = await uploadTree(data, env, alice, files('demo'));
@@ -395,4 +399,159 @@ test('cursors carry UTF-8 names', () =>
       if (cursor) expect(cursor).toMatch(/^[A-Za-z0-9_-]+$/);
     } while (cursor);
     expect(names).toEqual(['エフェクト', 'ツール', '日本語の拡張']);
+  }));
+test('catalog reads load no manifest or file inventory, and every fork lineage in one query', () =>
+  withQueries(async (data, queries) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), app = createApp({ data: () => data });
+    const built = await uploadTree(data, env, alice, files('demo'));
+    const origin = await json(await publishRequest(data, env, alice, 'demo', built.commitSha));
+    const forks: string[] = [], bob = await publisher(data, env, 'bob');
+    for (const forker of [bob, await publisher(data, env, 'carol'), await publisher(data, env, 'dave')]) {
+      const forked = await uploadTree(data, env, forker, [
+        { path: 'manifest.json', bytes: enc.encode(JSON.stringify({ id: 'fork', name: 'Fork', version: '1.0.0', apiVersion: 1, forkedFrom: 'alice/demo@1.0.0' })) },
+        { path: 'index.ts', bytes: enc.encode(`export default '${forker.publisher.handle}'`) },
+      ], { parents: [built.commitSha] });
+      forks.push((await json(await publishRequest(data, env, forker, 'fork', forked.commitSha, { originReleaseId: origin.release.id }))).repo.repoId);
+    }
+    const lineage = { repoId: origin.repo.repoId, handle: 'alice', slug: 'demo', releaseId: origin.release.id, version: '1.0.0' };
+    const read = async (path: string, init: RequestInit = {}) => {
+      queries.length = 0;
+      const response = await app.request(path, init, env);
+      expect([path, response.status]).toEqual([path, 200]);
+      return { body: await json(response), sent: [...queries] };
+    };
+    const versions = post({ items: [origin.repo.repoId, ...forks].map((repoId) => ({ repoId, releaseId: origin.release.id })) });
+    const lists = [await read('/v1/store/browse'), await read('/v1/store/extensions'), await read('/v1/store/versions', versions)];
+    for (const { sent } of lists) {
+      expect(sent.filter((query) => /"files"|"manifest"|"scan_waivers"/.test(query))).toEqual([]);
+    }
+    const [browse, listed] = lists;
+    for (const items of [browse!.body.sections.find((s: any) => s.id === 'new').items, listed!.body.items]) {
+      expect(items.filter((item: any) => forks.includes(item.repoId)).map((item: any) => item.forkedFrom)).toEqual([lineage, lineage, lineage]);
+      expect(items.find((item: any) => item.repoId === origin.repo.repoId).forkedFrom).toBeNull();
+    }
+    // Three forks on the page, one lineage read; the page itself is a fixed number of statements.
+    expect([browse!.sent.length, listed!.sent.length]).toEqual([3, 2]);
+    const detail = await read('/v1/store/x/bob/fork');
+    Store.Detail.Res.parse(detail.body);
+    expect([detail.body.forkedFrom, detail.body.releases[0].manifest.forkedFrom]).toEqual([lineage, 'alice/demo@1.0.0']);
+    expect(detail.sent.filter((query) => /"files"|"scan_waivers"/.test(query))).toEqual([]);
+    const mine = await read('/v1/me/repos', { headers: bob.headers });
+    expect(mine.body.items.map((item: any) => item.forkedFrom)).toEqual([lineage]);
+    expect(mine.sent.filter((query) => /"files"|"manifest"/.test(query))).toEqual([]);
+  }));
+/** `count` more public listings of `owner`, each with one release copied from `from`, a minute apart, newest last. */
+async function seedListings(data: Parameters<Parameters<typeof withData>[0]>[0], owner: { publisher: { id: string; handle: string } }, from: string, count: number, category: string, start: number) {
+  const [release] = await data.db.select().from(releases).where(eq(releases.id, from));
+  const ids: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const slug = `${category}-${i}`, at = new Date(start + i * 60_000);
+    const [repo] = await data.db.insert(repos).values({ ownerId: owner.publisher.id, slug, createdAt: at, updatedAt: at }).returning();
+    const [copy] = await data.db.insert(releases).values({ ...release!, id: crypto.randomUUID(), repoId: repo!.id, tarKey: `tars/${slug}`, publishedAt: at }).returning();
+    await data.db.insert(extensions).values({ repoId: repo!.id, handle: owner.publisher.handle, slug, name: slug, tagline: 'Seeded', category, latestReleaseId: copy!.id });
+    ids.push(repo!.id);
+  }
+  return ids;
+}
+test('the front page is cut to twelve a shelf in the database, pinned listings kept', () =>
+  withQueries(async (data, queries) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), app = createApp({ data: () => data });
+    const built = await uploadTree(data, env, alice, files('demo'));
+    const pinned = await json(await publishRequest(data, env, alice, 'demo', built.commitSha, { listing: { name: 'Pinned', tagline: 'Oldest', category: 'themes' } }));
+    await data.db.update(repos).set({ updatedAt: new Date(Date.UTC(2020, 0, 1)) }).where(eq(repos.id, pinned.repo.repoId));
+    await data.db.insert(featured).values({ repoId: pinned.repo.repoId, section: 'featured', position: 0 });
+    const start = Date.UTC(2026, 0, 1);
+    const effects = await seedListings(data, alice, pinned.release.id, 15, 'effects', start);
+    const tools = await seedListings(data, alice, pinned.release.id, 14, 'tools', start + 3_600_000);
+    // Unlisted, hidden and withdrawn listings take no place on a shelf.
+    const [unlisted, hidden, yanked] = await seedListings(data, alice, pinned.release.id, 3, 'panels', start + 7_200_000);
+    await data.db.update(repos).set({ visibility: 'unlisted' }).where(eq(repos.id, unlisted!));
+    await data.db.update(repos).set({ moderation: 'hidden' }).where(eq(repos.id, hidden!));
+    await data.db.update(releases).set({ yankedAt: new Date() }).where(eq(releases.repoId, yanked!));
+    queries.length = 0;
+    const browse = Store.Browse.Res.parse(await json(await app.request('/v1/store/browse', {}, env)));
+    const shelves = Object.fromEntries(browse.sections.map((section) => [section.id, section.items.map((item) => item.repoId)]));
+    const newest = (ids: string[]) => [...ids].reverse().slice(0, 12);
+    expect(shelves).toEqual({
+      featured: [pinned.repo.repoId],
+      picks: [],
+      new: newest(tools),
+      effects: newest(effects),
+      themes: [pinned.repo.repoId],
+      tools: newest(tools),
+    });
+    // 33 listings can be browsed; the page's one listing read is cut to its shelves before it leaves the database.
+    const listing = queries.filter((query) => query.includes('"extensions"."name"'));
+    expect([listing.length, /row_number\(\) over/.test(listing[0]!)]).toEqual([1, true]);
+  }));
+test('the detail page lists the newest 200 releases', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), app = createApp({ data: () => data });
+    const built = await uploadTree(data, env, alice, files('demo'));
+    const first = await json(await publishRequest(data, env, alice, 'demo', built.commitSha));
+    const [release] = await data.db.select().from(releases).where(eq(releases.id, first.release.id));
+    const start = Date.now() + 60_000;
+    await data.db.insert(releases).values(Array.from({ length: 204 }, (_, i) => ({
+      ...release!, id: crypto.randomUUID(), version: `2.0.${i}`, tarKey: `tars/later-${i}`, publishedAt: new Date(start + i * 1000),
+    })));
+    for (const headers of [{}, alice.headers]) {
+      const detail = Store.Detail.Res.parse(await json(await app.request('/v1/store/x/alice/demo', { headers }, env)));
+      expect([detail.releases.length, detail.releases[0]!.version, detail.releases.at(-1)!.version, detail.latest?.version]).toEqual([200, '2.0.203', '2.0.4', '2.0.203']);
+    }
+    // With all of those withdrawn, the first one is on offer again, and in the list.
+    await data.db.update(releases).set({ yankedAt: new Date() }).where(ne(releases.id, first.release.id));
+    for (const headers of [{}, alice.headers]) {
+      const detail = Store.Detail.Res.parse(await json(await app.request('/v1/store/x/alice/demo', { headers }, env)));
+      expect([detail.releases.length, detail.releases[0]!.version, detail.releases.at(-1)!.version, detail.latest?.version]).toEqual([200, '2.0.203', '1.0.0', '1.0.0']);
+    }
+  }));
+test('Store reads past the per-address pace are refused before they read anything', () =>
+  withQueries(async (data, queries) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice');
+    const built = await uploadTree(data, env, alice, files('demo'));
+    const published = await json(await publishRequest(data, env, alice, 'demo', built.commitSha));
+    const keys: string[] = [];
+    const limited = { ...env, RL_STORE: { limit: async ({ key }: { key: string }) => { keys.push(key); return { success: false }; } } as RateLimit };
+    const app = createApp({ data: () => data }), from = { 'cf-connecting-ip': '203.0.113.7' };
+    queries.length = 0;
+    const reads: [string, RequestInit][] = [['/v1/store/browse', {}], ['/v1/store/extensions?q=demo', {}], ['/v1/store/x/alice/demo', {}],
+      ['/v1/store/x/alice/demo/r/1.0.0/tree', {}], [`/v1/store/releases/${published.release.id}`, {}],
+      ['/v1/store/versions', post({ items: [{ repoId: published.repo.repoId, releaseId: published.release.id }] })]];
+    for (const [path, init] of reads) {
+      const response = await app.request(path, { ...init, headers: { ...init.headers, ...from } }, limited);
+      expect([path, response.status, response.headers.get('Retry-After'), await json(response)]).toEqual([path, 429, '60', { error: 'rate_limited' }]);
+    }
+    expect([keys, queries]).toEqual([reads.map(() => '203.0.113.7'), []]);
+    expect((await app.request('/v1/store/browse', { headers: from }, env)).status).toBe(200);
+  }));
+test('an update check answers a hidden or removed listing like an id that was never one', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice'), bob = await publisher(data, env, 'bob');
+    const app = createApp({ data: () => data });
+    const built = await uploadTree(data, env, alice, files('demo'));
+    const published = await json(await publishRequest(data, env, alice, 'demo', built.commitSha));
+    const repoId = published.repo.repoId, releaseId = published.release.id, unknown = crypto.randomUUID();
+    await data.db.update(releases).set({ yankedAt: new Date() }).where(eq(releases.id, releaseId));
+    const check = async (headers: Record<string, string> = {}) => {
+      const body = await json(await app.request('/v1/store/versions', post({ items: [{ repoId, releaseId }, { repoId: unknown, releaseId }] }, headers), env));
+      Store.Versions.Res.parse(body);
+      return { listing: body.items[0], never: body.items[1] };
+    };
+    const nothing = (id: string) => ({ repoId: id, state: 'removed', ownerPublisherId: null, current: { yanked: false }, latest: null, handle: null, slug: null });
+    const mine = (state: string) => ({ repoId, state, ownerPublisherId: alice.publisher.id, current: { yanked: true }, latest: null, handle: 'alice', slug: 'demo' });
+    expect(await check()).toEqual({ listing: mine('ok'), never: nothing(unknown) });
+    await data.db.update(repos).set({ moderation: 'hidden' }).where(eq(repos.id, repoId));
+    for (const headers of [{}, bob.headers]) {
+      expect(await check(headers)).toEqual({ listing: nothing(repoId), never: nothing(unknown) });
+    }
+    expect((await check(alice.headers)).listing).toEqual(mine('hidden'));
+    await data.db.update(repos).set({ moderation: 'removed' }).where(eq(repos.id, repoId));
+    for (const headers of [{}, bob.headers, alice.headers]) {
+      expect((await check(headers)).listing).toEqual(nothing(repoId));
+    }
+    await data.db.update(repos).set({ moderation: 'none', tombstonedAt: new Date() }).where(eq(repos.id, repoId));
+    expect((await check()).listing).toEqual({ ...nothing(repoId), state: 'tombstoned' });
+    // Deleted and hidden: the deletion is all it says.
+    await data.db.update(repos).set({ moderation: 'hidden' }).where(eq(repos.id, repoId));
+    expect((await check()).listing).toEqual({ ...nothing(repoId), state: 'tombstoned' });
   }));

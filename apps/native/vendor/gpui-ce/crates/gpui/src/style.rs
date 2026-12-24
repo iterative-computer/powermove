@@ -665,6 +665,9 @@ pub enum TextOverflow {
     /// of the string (e.g., "long fi…name.rs"). Useful for filenames where both the prefix
     /// and the extension are important context.
     TruncateMiddle(SharedString),
+    /// Keep one unwrapped line whole and let it fade out over its last points where its room
+    /// ends. Text that wraps ends in an ellipsis instead.
+    Fade(Pixels),
 }
 
 /// How to align text within the element
@@ -802,6 +805,14 @@ impl Default for TextStyle {
 }
 
 impl TextStyle {
+    /// How far one unwrapped line fades where its room ends, if it does.
+    pub(crate) fn fade(&self) -> Option<Pixels> {
+        match (&self.text_overflow, self.white_space) {
+            (Some(TextOverflow::Fade(depth)), WhiteSpace::Nowrap) => Some(*depth),
+            _ => None,
+        }
+    }
+
     /// Create a new text style with the given highlighting applied.
     pub fn highlight(mut self, style: impl Into<HighlightStyle>) -> Self {
         let style = style.into();
