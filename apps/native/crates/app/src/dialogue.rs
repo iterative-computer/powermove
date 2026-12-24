@@ -205,6 +205,8 @@ pub fn reading(
         return Ok(r);
     }
     let started = std::time::Instant::now();
+    // Someone waits: its second looks don't queue behind another clip's import.
+    let _ahead = background.is_none().then(crate::transcripts::get).flatten().map(|t| t.ahead());
     let pcm = transcription::listen(path, &[])?.ok_or("This file has no audio.")?;
     let sound = Arc::new(Sound::of(Levels::from_pcm(&pcm, RATE)));
     let (levels, room) = (&sound.levels, &sound.room);

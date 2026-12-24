@@ -568,21 +568,22 @@ pub type Retime = Box<dyn FnOnce(&mut [Word]) -> Option<Vec<Word>> + Send>;
 /// The aligner beside the speech model, on its own thread: one is on the CPU
 /// and the other on the GPU, so a file takes as long as the slower of them.
 struct Refiner<'s> {
-    audio: SyncSender<(Vec<f32>, libc::qos_class_t)>,
+    audio: SyncSender<Vec<f32>>,
     thread: ScopedJoinHandle<'s, Option<Retime>>,
 }
 /// Reads (half a second each) that wait for the aligner at most.
 const READS_AHEAD: usize = 240;
 impl<'s> Refiner<'s> {
     fn start<'e>(threads: &'s Scope<'s, 'e>, refine: &'e dyn Refine, cancel: &'e AtomicBool) -> Self {
-        let (audio, reads) = sync_channel::<(Vec<f32>, _)>(READS_AHEAD);
+        let (audio, reads) = sync_channel::<Vec<f32>>(READS_AHEAD);
+        let here = crate::priority::here();
         let thread = threads.spawn(move || {
+            let _in = here.enter();
             let mut refining = refine.begin();
-            while let Ok((samples, priority)) = reads.recv() {
+            while let Ok(samples) = reads.recv() {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                crate::priority::adopt(priority);
                 refining.push(&samples);
             }
             (!cancel.load(Ordering::Relaxed)).then(|| refining.finish())
@@ -590,7 +591,7 @@ impl<'s> Refiner<'s> {
         Self { audio, thread }
     }
     fn push(&self, samples: &[f32]) {
-        let _ = self.audio.send((samples.to_vec(), crate::priority::current()));
+        let _ = self.audio.send(samples.to_vec());
     }
     fn finish(self) -> Option<Retime> {
         drop(self.audio);
@@ -779,6 +780,9 @@ pub struct Resampler {
     history: Vec<f32>,
     /// Source index (into `history`) of the next output sample.
     position: f64,
+    /// The filter at each place between two source samples an output can
+    /// fall on, worked out when one first does: 48 kHz has one, 44.1 kHz 160.
+    filters: Vec<Option<Box<[f64; TAPS]>>>,
 }
 const TAPS: usize = 32;
 impl Resampler {
@@ -789,7 +793,33 @@ impl Resampler {
             cutoff: if ratio > 1. { 0.95 / ratio } else { 0.95 },
             history: vec![0.; TAPS / 2],
             position: (TAPS / 2) as f64,
+            filters: {
+                let (mut a, mut b) = (SAMPLE_RATE, source_rate.max(1) as usize);
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                vec![None; SAMPLE_RATE / a]
+            },
         }
+    }
+    /// The taps for an output `frac` of a sample past a source one, summing to 1.
+    fn filter(cutoff: f64, frac: f64) -> Box<[f64; TAPS]> {
+        let half = TAPS as f64 / 2.;
+        let taps: [f64; TAPS] = std::array::from_fn(|k| {
+            let x = k as f64 - (TAPS / 2 - 1) as f64 - frac;
+            let sinc = if x.abs() < 1e-9 {
+                1.
+            } else {
+                let a = std::f64::consts::PI * x * cutoff;
+                a.sin() / a
+            };
+            let n = (x + half) / TAPS as f64;
+            let window = 0.42 - 0.5 * (2. * std::f64::consts::PI * n).cos()
+                + 0.08 * (4. * std::f64::consts::PI * n).cos();
+            sinc * window.max(0.)
+        });
+        let weight = taps.iter().sum::<f64>().max(1e-9);
+        Box::new(taps.map(|t| t / weight))
     }
     /// Downmixes `channels` (planar) and appends the resampled block.
     pub fn push(&mut self, channels: &[Vec<f32>], out: &mut Vec<f32>) {
@@ -802,34 +832,18 @@ impl Resampler {
                 .sum::<f32>()
                 * scale
         }));
-        let half = TAPS as f64 / 2.;
-        while self.position + half < self.history.len() as f64 {
-            let centre = self.position.floor();
-            let frac = self.position - centre;
-            let mut sum = 0.;
-            let mut weight = 0.;
-            for k in 0..TAPS {
-                let index = centre as isize + k as isize - (TAPS / 2 - 1) as isize;
-                let x = (index as f64 - centre) - frac;
-                let sinc = if x.abs() < 1e-9 {
-                    1.
-                } else {
-                    let a = std::f64::consts::PI * x * self.cutoff;
-                    a.sin() / a
-                };
-                let n = (x + half) / TAPS as f64;
-                let window = 0.42 - 0.5 * (2. * std::f64::consts::PI * n).cos()
-                    + 0.08 * (4. * std::f64::consts::PI * n).cos();
-                let tap = sinc * window.max(0.);
-                if let Some(v) = usize::try_from(index)
-                    .ok()
-                    .and_then(|i| self.history.get(i))
-                {
-                    sum += *v as f64 * tap;
-                }
-                weight += tap;
-            }
-            out.push((sum / weight.max(1e-9)) as f32);
+        while self.position + TAPS as f64 / 2. < self.history.len() as f64 {
+            let places = self.filters.len();
+            let at = (self.position * places as f64).round() as usize;
+            let (centre, place) = (at / places, at % places);
+            let filter = self.filters[place]
+                .get_or_insert_with(|| Self::filter(self.cutoff, place as f64 / places as f64));
+            // The first tap reads this far in (before the start: silence).
+            let first = centre as isize - (TAPS / 2 - 1) as isize;
+            let skip = first.min(0).unsigned_abs();
+            let read = &self.history[(first.max(0) as usize).min(self.history.len())..];
+            let sum: f64 = filter[skip.min(TAPS)..].iter().zip(read).map(|(tap, v)| tap * f64::from(*v)).sum();
+            out.push(sum as f32);
             self.position += self.ratio;
         }
         // Keep what the next outputs still read. Past 48 source samples an

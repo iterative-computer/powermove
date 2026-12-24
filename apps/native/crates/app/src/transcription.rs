@@ -6,6 +6,7 @@
 //! call [`transcribe`] off the main thread.
 use pm_transcribe::{
     pipeline::{self, Audio, Recognizer, Segment, Timing},
+    priority::{self, Class, adopt},
     runtime::{Model, RunResult, Runtime},
     store::{Source, Store, catalog_with_aligner},
 };
@@ -78,10 +79,11 @@ pub struct Request {
     pub background: Option<Gate>,
 }
 /// Holds a background job between audio blocks for as long as it should
-/// wait (playback, an export, a person's job first); it returns when the job
+/// may go on or the cancel flag it is given is set. With it, the job whose
+/// threads rise while a call waits on it.
 /// may go on or the cancel flag it is given is set.
 #[derive(Clone)]
-pub struct Gate(pub Arc<dyn Fn(&AtomicBool) + Send + Sync>);
+pub struct Gate(pub Arc<dyn Fn(&AtomicBool) + Send + Sync>, pub Arc<priority::Job>);
 impl std::fmt::Debug for Gate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Gate")
@@ -232,12 +234,13 @@ extern "C" fn release_at_exit() {
         let _ = freed.recv_timeout(std::time::Duration::from_secs(2));
     }
 }
+/// The model runs on the GPU here, and its helper threads only spin beside
+/// it: with six, a 90 s clip took up to 13 s on a busy Mac, with one 2.4 s.
 fn threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .saturating_sub(2)
-        .clamp(1, 6)
+    if cfg!(target_os = "macos") {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 6)
 }
 fn run(
     runtime: &mut Option<&'static Runtime>,
@@ -275,7 +278,7 @@ fn run(
             language: tag,
             cancel: job.cancel.clone(),
         };
-        set_qos(false);
+        adopt(Class::Waited);
         return pipeline::transcribe_aligned(
             &mut recognizer,
             &mut Samples(Some(samples)),
@@ -299,7 +302,13 @@ fn run(
         .background
         .clone()
         .map(|gate| (gate, job.cancel.clone()));
-    set_qos(job.request.background.is_some());
+    let _in = match &job.request.background {
+        Some(gate) => Some(gate.1.enter()),
+        None => {
+            adopt(Class::Waited);
+            None
+        }
+    };
     let seconds = audio
         .duration
         .map(|d| span.end.unwrap_or(d).min(d) - span.start)
@@ -691,23 +700,6 @@ fn resolve_local(
 fn fell_back(why: &str) {
     eprintln!("[transcription] cloud fell back to this Mac: {why}");
     pm_builtins::speech::set_note(Some(format!("{why} The last transcription ran on this Mac.")));
-}
-/// The calling thread's QoS class for a transcription: utility for a
-/// background job, background class on battery (efficiency cores), and a
-/// person's class while someone waits for it.
-pub(crate) fn set_qos(background: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        use libc::qos_class_t::*;
-        let class = match (background, background && crate::transcripts::on_battery()) {
-            (false, _) => QOS_CLASS_USER_INITIATED,
-            (true, false) => QOS_CLASS_UTILITY,
-            (true, true) => QOS_CLASS_BACKGROUND,
-        };
-        pm_transcribe::priority::adopt(class);
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = background;
 }
 /// A file's audio as 16 kHz mono: `spans` of source seconds (all of it when
 /// empty), one after another. `None`: the file has no audio stream.

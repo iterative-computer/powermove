@@ -15,6 +15,7 @@ use pm_mcp::{
 use pm_media::interpret::Interpretation;
 use pm_protocol::snapshot::SourceFit;
 use pm_protocol::common::{Size, Ticks};
+use pm_transcribe::priority::{Class, Job};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -197,7 +198,7 @@ pub fn read(profile: &Path, footage: &Footage, start: f64, end: f64) -> Result<S
     let key = content(profile, footage);
     if let (Some(duration), Some(key)) = (duration, &key) {
         let all = start < 0.05 && end > duration - 0.05;
-        let kept = if all { Some(once(profile, footage, key, duration, &|| {})?) } else { load(profile, key) };
+        let kept = if all { Some(once(profile, footage, key, duration, None)?) } else { load(profile, key) };
         if let Some(kept) = kept
             && kept.step <= step(end - start) * 1.5
         {
@@ -243,8 +244,9 @@ fn store(profile: &Path, key: &str, shots: &Structure) {
     }
 }
 
-/// Clips being read now: a second call for one waits for the first.
-type Jobs = Mutex<HashMap<String, Arc<Mutex<()>>>>;
+/// Clips being read now: a second call for one waits for the first, and a
+/// background read rises while one does.
+type Jobs = Mutex<HashMap<String, Arc<(Mutex<()>, Arc<Job>)>>>;
 fn jobs() -> &'static Jobs {
     static JOBS: OnceLock<Jobs> = OnceLock::new();
     JOBS.get_or_init(Jobs::default)
@@ -253,15 +255,20 @@ fn jobs() -> &'static Jobs {
 fn wanted(key: &str) -> bool {
     jobs().lock().is_ok_and(|j| j.get(key).is_some_and(|j| Arc::strong_count(j) > 2))
 }
-/// The whole clip's shots: kept, or read now and kept.
-fn once(profile: &Path, footage: &Footage, key: &str, duration: f64, pause: &dyn Fn()) -> Result<Structure, String> {
-    let job = jobs().lock().map_err(|e| e.to_string())?.entry(key.to_owned()).or_default().clone();
-    let turn = job.lock().unwrap_or_else(|e| e.into_inner());
+/// The whole clip's shots: kept, or read now and kept. `pause` holds a
+/// background read.
+fn once(profile: &Path, footage: &Footage, key: &str, duration: f64, pause: Option<&dyn Fn()>) -> Result<Structure, String> {
+    let job = jobs().lock().map_err(|e| e.to_string())?.entry(key.to_owned()).or_insert_with(|| Arc::new((Mutex::new(()), Job::new(Class::Utility)))).clone();
+    if pause.is_none() {
+        job.1.set(Class::Waited);
+    }
+    let turn = job.0.lock().unwrap_or_else(|e| e.into_inner());
+    let rising = pause.map(|_| job.1.enter());
     let out = match load(profile, key) {
         Some(kept) => Ok(kept),
-        None => scan(footage, 0., duration, pause).inspect(|shots| store(profile, key, shots)),
+        None => scan(footage, 0., duration, pause.unwrap_or(&|| {})).inspect(|shots| store(profile, key, shots)),
     };
-    drop(turn);
+    drop((rising, turn));
     if let Ok(mut jobs) = jobs().lock()
         && Arc::strong_count(&job) == 2
     {
@@ -288,7 +295,7 @@ pub fn prepare(profile: &Path, clips: Vec<Footage>) {
                             std::thread::sleep(Duration::from_millis(100));
                         }
                     };
-                    let _ = once(&profile, &footage, &key, duration, &pause);
+                    let _ = once(&profile, &footage, &key, duration, Some(&pause));
                 }
             }
         });

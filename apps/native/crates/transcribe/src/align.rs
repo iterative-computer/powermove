@@ -566,13 +566,13 @@ impl Stream<'_> {
             })
             .collect();
         let (aligner, samples, base) = (self.aligner, &self.samples, self.base);
-        let priority = crate::priority::current();
+        let here = &crate::priority::here();
         let rows: Vec<Vec<f32>> = std::thread::scope(|s| {
             let runs: Vec<_> = spans
                 .iter()
                 .map(|&(_, from, to)| {
                     s.spawn(move || {
-                        crate::priority::adopt(priority);
+                        let _in = here.enter();
                         aligner.forward(&samples[from - base..to - base])
                     })
                 })
