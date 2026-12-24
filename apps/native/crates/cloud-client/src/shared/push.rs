@@ -160,6 +160,7 @@ impl Shared<'_> {
             return Ok(Round::Again);
         }
         self.make_small()?;
+        self.transfer.phase(Phase::Preparing);
         if refs.project.is_none() {
             // The others never see what came before it was shared, nor what
             // was saved since a first push that didn't get there.

@@ -539,7 +539,7 @@ fn pushed(sent: &Sent) -> String {
     };
     for (extension, by) in &sent.brought {
         let who = by.user.as_ref().map_or("someone", |who| who.name.as_str());
-        text.push_str(&format!(" Also brought in {who}’s change to {}.", called(extension.id.as_str())));
+        text.push_str(&format!(" Also brought in {} change to {}.", super::whose(who), called(extension.id.as_str())));
     }
     if !sent.withheld.is_empty() {
         text.push_str(" Guests stay on the last version they could read.");

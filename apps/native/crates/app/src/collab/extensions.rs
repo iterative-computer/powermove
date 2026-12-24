@@ -133,11 +133,11 @@ pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Va
             rows.push(button(row, "use-newest", "Use the Newest…", &used.cloud_id));
         }
         if used.team && !used.shadows && !guest {
-            let row = row(used, "add", "Your Library".into(), &format!("{whose}’s library has it. Yours doesn’t."));
+            let row = row(used, "add", "Your Library".into(), &format!("{} library has it. Yours doesn’t.", super::whose(whose)));
             rows.push(button(row, "add-to-mine", "Add to My Library…", &used.cloud_id));
         }
         if used.shadows && workspace.is_some() {
-            let detail = format!("You have another “{}” in your Library. This project uses {whose}’s.", self::called(&used.id));
+            let detail = format!("You have another “{}” in your Library. This project uses {}.", self::called(&used.id), super::whose(whose));
             rows.push(row(used, "shadows", "Same Name as Yours".into(), &detail));
         }
     }
@@ -183,7 +183,7 @@ impl Controller {
             return;
         };
         let names: Vec<String> = new.iter().map(|id| self::called(id)).collect();
-        self.say(format!("This project uses {whose}’s {}, not yours.", super::share_sheet::listed(&names)), cx);
+        self.say(format!("This project uses {} {}, not yours.", super::whose(&whose), super::share_sheet::listed(&names)), cx);
     }
     /// The name of the workspace the open project is shared in, if it is.
     fn shared_workspace(&self, cx: &App) -> Option<String> {

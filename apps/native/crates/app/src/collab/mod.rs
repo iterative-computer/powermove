@@ -175,15 +175,9 @@ pub fn run<T: Send + 'static>(
     let Some(cloud) = cloud(cx) else {
         return done(Err(Error::SignedOut), cx);
     };
-    let (tx, rx) = async_channel::bounded(1);
-    let spawned = std::thread::Builder::new().name("pm-shared".into()).spawn(move || {
-        let _ = tx.send_blocking(call(&cloud));
-    });
-    if let Err(e) = spawned {
-        return done(Err(Error::Here(e.to_string())), cx);
-    }
+    let answer = crate::sharing::aside(move || call(&cloud));
     cx.spawn(async move |cx| {
-        let answer = rx.recv().await.unwrap_or(Err(Error::Unexpected));
+        let answer = answer.await.and_then(|answer| answer);
         cx.update(|cx| done(answer, cx));
     })
     .detach();
@@ -360,6 +354,11 @@ pub fn can_make_team(cx: &App) -> bool {
     let account = crate::cloud::fact(cx);
     let plans = account["billing"]["plans"].as_array();
     plans.is_some_and(|plans| plans.iter().any(|plan| plan["id"] == TEAM_PLAN))
+}
+/// “Kit’s”, and “Harbour Films’”.
+pub fn whose(name: &str) -> String {
+    let s = if name.ends_with(['s', 'S']) { "" } else { "s" };
+    format!("{name}’{s}")
 }
 /// The plan teams are part of.
 const TEAM_PLAN: &str = "aero";

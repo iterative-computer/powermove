@@ -1,5 +1,6 @@
 //! What each question of a push or a pull reads, and what can be said to it.
 use super::{
+    whose,
     ask_sheet::{Part, Pick, Row, Words},
     extensions::called,
     conflict_sheet::{Choices, Clash, Key, Side, said},
@@ -128,7 +129,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
         Question::GuestChange { extension, by, guests } => {
             let who = guests_named(by);
             let mut words = Words::new(
-                format!("Add {who}’s Change to “{}”?", called(extension.id.as_str())),
+                format!("Add {} Change to “{}”?", whose(&who), called(extension.id.as_str())),
                 "It goes into the library, and from then on it runs like any other extension: it can read files and run programs on the Mac of everyone who uses it. Undo it, and the project uses the library’s version again.",
             )
             .rows("Guests Who Can Read It", people(guests));
@@ -210,7 +211,7 @@ fn joins(workspace: &str, extensions: &[Joining]) -> Words<Say> {
     let one = extensions.len() == 1;
     let (these, them) = if one { ("this extension", "it") } else { ("these extensions", "them") };
     let mut words = Words::new(
-        format!("Add to {workspace}’s Library?"),
+        format!("Add to {} Library?", whose(workspace)),
         format!("The project uses {these}. Everyone in {workspace} will be able to read the code and use {them}."),
     );
     if extensions.iter().any(|x| x.can_keep_together) {
@@ -234,7 +235,8 @@ pub fn together_or_not<A>(workspace: &str, together: A, separate: A) -> Vec<Pick
             answer: together,
             title: "Keep Together".into(),
             note: format!(
-                "A change to yours or {workspace}’s reaches the other, and any guests who can read either one."
+                "A change to yours or {} reaches the other, and any guests who can read either one.",
+                whose(workspace)
             ),
         },
         Pick {
@@ -406,7 +408,7 @@ pub fn answer(answers: &mut Answers, choices: Choices) {
 pub fn not_here(file: &NotHere) -> String {
     match &file.why {
         Fetched::Drive(by) => match &by.user {
-            Some(who) => format!("On {}’s drive", who.name),
+            Some(who) => format!("On {} drive", whose(&who.name)),
             None => "On someone else’s drive".into(),
         },
         Fetched::Removed => "Taken out of the cloud".into(),

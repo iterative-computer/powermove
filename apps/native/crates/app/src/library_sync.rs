@@ -196,11 +196,12 @@ fn start(ask: Ask, asked: bool, cx: &mut App) -> bool {
     status.running = Some((ask.clone(), here.transfer.clone()));
     status.looked = Some(Instant::now());
     cx.refresh_windows();
-    let work = cx.background_spawn(async move {
+    let asking = ask.clone();
+    let work = crate::sharing::aside(move || {
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let folders = folders(&here.profile);
         let done = here.with(By::Person, |library| -> Result<Done, Error> {
-            Ok(match &ask {
+            Ok(match &asking {
                 Ask::TurnOn(answers) => match library.turn_on(answers)? {
                     Turned::Ask(question) => Done::Question(question),
                     Turned::On => Done::Synced(Box::new(library.sync(&Answers::default())?)),
@@ -216,10 +217,10 @@ fn start(ask: Ask, asked: bool, cx: &mut App) -> bool {
                 }
             })
         });
-        (ask, done, folders)
+        (done, folders)
     });
     cx.spawn(async move |cx| {
-        let (ask, done, folders) = work.await;
+        let (done, folders) = work.await.unwrap_or_else(|error| (Err(error), 0));
         cx.update(|cx| {
             // Someone else signed in meanwhile.
             if crate::cloud::shared_account(cx).is_none_or(|now| now.id != account) {

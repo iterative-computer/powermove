@@ -150,7 +150,7 @@ pub fn ask_limit(id: String, extra: ExtraStorage, workspace: Workspace, at: At, 
 fn plan_words(billing: &Billing, workspace: &Workspace, next: Option<&str>) -> Words<Option<String>> {
     let now = billing.plan.as_ref();
     let on = |id: &str| now.is_some_and(|plan| plan.id == id);
-    let title = if workspace.personal { "Change Plan".to_owned() } else { format!("Change {}’s Plan", workspace.name) };
+    let title = if workspace.personal { "Change Plan".to_owned() } else { format!("Change {} Plan", super::whose(&workspace.name)) };
     let mut words = Words::new(title, "You see what it costs before anything changes.");
     let mut plans: Vec<(String, String, u64)> = (billing.plans.iter())
         .filter(|plan| workspace.personal || plan.id == super::TEAM_PLAN)

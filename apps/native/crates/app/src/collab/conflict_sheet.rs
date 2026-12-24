@@ -120,7 +120,7 @@ fn sheet(clashes: &[Clash], who: &[String], tokens: &pm_design::Tokens) -> Sheet
     sheet.scroll_from_here();
     // "Kit’s", but never "Sam and Ada’s".
     let theirs = match who {
-        [one] => format!("{one}’s"),
+        [one] => super::whose(one),
         _ => "Theirs".to_owned(),
     };
     let mut place = "";

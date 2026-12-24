@@ -558,3 +558,42 @@ fn a_save_names_the_extensions_as_they_are_right_now() {
     drop(busy);
     forget_inventory(DOC);
 }
+
+/// A push gives the project a team's copy of the person's extension, then
+/// asks again what the project uses: the copy, or it would make another.
+#[test]
+fn an_inventory_follows_the_project_to_a_teams_copy() {
+    const TEAMS: &str = "ext_00000000-0000-4000-8000-000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path();
+    write_extension(profile, "1.0.0", 0.5);
+    let project = pm_model::json::parse(SYNTHETIC).unwrap();
+    let document = pm_model::Document::new(Some(project), 0);
+    let owners = [(("effect".into(), "toy.tint".into()), "toy".into())].into();
+    let inventory =
+        Inventory { owners, profile: profile.into(), project: "film".into(), ..Default::default() };
+    let history = pm_ext_history::History::new(profile);
+    let used = || {
+        let held = history.lock().unwrap();
+        let lock = inventory.lock_under(&held, document.root(), &json!({})).unwrap();
+        let ids: Vec<_> = lock.json["extensions"].as_object().unwrap().keys().cloned().collect();
+        ids
+    };
+    let own = used();
+    assert_eq!(own.len(), 1);
+    assert_ne!(own, [TEAMS]);
+    {
+        let held = history.lock().unwrap();
+        pm_ext_history::registry::Registry::change(profile, &held, |registry| {
+            let team = registry.put_team(TEAMS, "toy", "studio")?;
+            fs::create_dir_all(&team)?;
+            for file in ["manifest.json", "index.ts"] {
+                fs::copy(profile.join("extensions/toy").join(file), team.join(file))?;
+            }
+            registry.set_uses("film", [(TEAMS.into(), "toy".into())].into())?;
+            registry.set_workspace("film", "studio")
+        })
+        .unwrap();
+    }
+    assert_eq!(used(), [TEAMS]);
+}
