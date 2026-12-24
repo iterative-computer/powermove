@@ -5,7 +5,7 @@
 #![cfg(all(feature = "oidn", target_os = "macos"))]
 
 use pm_studio::{
-    environment::World,
+    environment::{EnvironmentMap, World},
     gpu::{AdaptiveConfig, Renderer},
     math::{Vec3, v3},
     mesh::{Mesh, sphere},
@@ -251,6 +251,33 @@ fn thin_rods() {
     let at = (0..60u32).map(|i| v3(-3. + 0.1 * i as f32, 0., 0.35 * ((i * 7) % 5) as f32));
     let scene = studio(vec![(rods(at, 0.045, 16), Material::dielectric(v3(0.55, 0.25, 0.12), 0.3)), (ball(3.8, 0., 0.8), glass())]);
     check("thin rods", scene, Faults { drift: 0.3, tile: 2., route: 3., strays: 100, flicker: 1. });
+}
+
+#[test]
+fn a_lens_leaves_the_light_alone() {
+    // Blur has nothing to blur on an even matte wall, so opening the lens must
+    // not change how light it is. A dim room with a few small bright windows
+    // makes single rays differ widely, which must not steer how many are drawn.
+    let shade = |f_stop: f32| {
+        let wall = Mesh { positions: vec![v3(-90., -90., 0.), v3(90., -90., 0.), v3(90., 90., 0.), v3(-90., 90., 0.)], normals: vec![v3(0., 0., 1.); 4], uvs: vec![[0.; 2]; 4], indices: vec![[0, 1, 2], [0, 2, 3]], ..Default::default() };
+        let mut scene = studio(vec![(wall, Material::dielectric(v3(0.6, 0.6, 0.6), 1.))]);
+        let (width, height) = (64u32, 32u32);
+        let pixels = (0..width * height)
+            .map(|i| Vec3::splat(if i / width % 8 == 5 && i % width % 9 == 4 { 60. } else { 0.25 })).collect();
+        scene.world = World { hdri: Some(EnvironmentMap { width, height, pixels, shared_pixels: None, rotation: 0., intensity: 0.5, visible: false }), ..World::default() };
+        scene.lights.clear();
+        scene.shadow_catcher = false;
+        scene.camera.f_stop = f_stop;
+        let mut r = renderer()?;
+        r.set_scene(&scene, &scene.prepare());
+        let shots = [1, 2, 3].map(|seed| render(&mut r, 1, seed));
+        keep(&format!("wall at f {f_stop}"), &shots[0]);
+        Some(shots.iter().flatten().map(|p| mean(*p)).sum::<f32>() / (3 * W * H) as f32)
+    };
+    let (Some(pinhole), Some(open)) = (shade(0.), shade(4.)) else { return };
+    println!("wall: {pinhole:.2} through a pinhole, {open:.2} through a lens");
+    assert!(pinhole > 60. && pinhole < 220., "the wall should be mid grey: {pinhole:.2}");
+    assert!((open - pinhole).abs() < 0.6, "the lens changes the light: {open:.2}, not {pinhole:.2}");
 }
 
 #[test]
