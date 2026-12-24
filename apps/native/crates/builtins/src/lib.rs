@@ -974,7 +974,7 @@ impl Builtins {
     /// where the panel shows how to connect. Answers whether it was sent.
     /// Call it off the main thread.
     pub fn bring_workspace(&self) -> std::result::Result<bool, String> {
-        let closed = || "Open the Agent panel to bring your workspace.".to_owned();
+        let closed = || "Open the Agent panel to bring your After Effects workspace.".to_owned();
         let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
         let (agent, link) = {
             let backend = self.backend("agent").map_err(|_| closed())?;

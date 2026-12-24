@@ -223,7 +223,7 @@ fn every_surface_reads_acts_places_and_forks_or_says_why_not() {
         assert_eq!(surface["can"]["read"], true, "{surface}");
         assert_eq!(list.iter().filter(|x| x["id"] == *id).count(), 1, "{id}");
     }
-    for id in ["workspace", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions"] {
+    for id in ["layout", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions"] {
         assert!(list.iter().any(|x| x["id"] == id), "{id}");
     }
     // Every capability is there, or a note says why and what to do instead.
@@ -279,7 +279,7 @@ fn place_docks_closes_and_writes_the_whole_layout() {
     // The whole layout as one object, read, changed and written back.
     script(
         &mut s,
-        "const layout = await pm.ui.read('workspace') as unknown as WorkspaceLayout;\n\
+        "const layout = await pm.ui.read('layout') as unknown as WorkspaceLayout;\n\
          layout.name = 'Edit';\n\
          layout.docks = layout.docks.filter((d) => d.id !== 'right');\n\
          return await pm.ui.place('workspace', layout);",
@@ -410,7 +410,7 @@ fn the_six_requests_succeed_through_pm() {
         &mut s,
         "const panels = (await pm.ui.surfaces()).filter((x) => x.kind === 'panel').map((x) => x.id);\n\
          const has = (id: string) => panels.includes(id);\n\
-         return await pm.ui.place('workspace', { name: 'Colour', docks: [\n\
+         return await pm.ui.place('layout', { name: 'Colour', docks: [\n\
            { id: 'left', size: 300, panels: [{ id: 'scopes' }] },\n\
            { id: 'center', panels: [{ id: 'viewer' }] },\n\
            { id: 'right', size: 360, panels: [{ id: has('color') ? 'color' : 'inspector' }, { id: 'inspector', size: 260 }] },\n\

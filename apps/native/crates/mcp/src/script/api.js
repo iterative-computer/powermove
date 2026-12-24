@@ -449,7 +449,7 @@
     easing: "slots easing.top|bottom",
     agent: "slots agent.toolbar|top|bottom",
     export: "slots export.top|bottom",
-    workspace: "workspace.openPanel|closePanel|focusPanel|setLayout in an extension; or pm.ui.place",
+    layout: "workspace.openPanel|closePanel|focusPanel|setLayout in an extension; or pm.ui.place",
     keymap: "commands.register({ id, title, key }) binds an extension command's key; or pm.ui.bind",
     commands: "commands.register (palette and keys), menuBar.contribute (menu bar)",
     menus: "menuBar.contribute(menu, items), menus.contribute(location, ctx => items) for panel, layer, timeline, viewer, assets, inspector, effects, home, toolbar and statusBar context menus",
@@ -468,7 +468,7 @@
           : c === "shortcuts" ? "keymap"
             : null;
   const UI_CHROME = [
-    ["workspace", "workspace", "Workspace (dock layout)", { read: true, act: false, place: true, fork: false, extend: true }, ["The layout is data, not code: write it whole with pm.ui.place(\"workspace\", layout)."]],
+    ["layout", "layout", "Layout (docks and panels)", { read: true, act: false, place: true, fork: false, extend: true }, ["The layout is data, not code: write it whole with pm.ui.place(\"layout\", layout)."]],
     ["keymap", "keymap", "Keyboard Shortcuts", { read: true, act: true, place: false, fork: false, extend: true }, ["Keys are data: pm.ui.bind(keys, command). Not a panel to place."]],
     ["commands", "commands", "Commands (menu bar, palette, keys)", { read: true, act: true, place: false, fork: false, extend: true }, ["Commands on the person's view and transport answer ran:false (pm.ui.present on an explicit ask). Add new ones with commands.register in an extension."]],
     ["menus", "menus", "Menu bar and context menus", { read: true, act: true, place: false, fork: false, extend: true }, ["The shipped menus are native: add items with menuBar.contribute / menus.contribute; run any item through pm.ui.act(\"commands\", id)."]],
@@ -10030,7 +10030,7 @@
         popout: async (id, rect) => control("layout.popout", { id, ...(rect ? { rect } : {}) }),
         dockFloating: async (id, dockId) => control("layout.dockFloating", { id, ...(dockId ? { dockId } : {}) }),
       },
-      workspace: {
+      layouts: {
         list: async () => control("workspace.list", {}),
         get: async (id) => control("workspace.get", id ? { id } : {}),
         activate: async (id) => control("workspace.activate", { id }),
@@ -10221,9 +10221,9 @@
           })),
         });
         const place = async (id, placement) => {
-          if (id === "workspace") {
-            if (!isObj(placement) || !Array.isArray(placement.docks)) fail("pm.ui.place(\"workspace\", layout): pass { name?, docks } as pm.ui.read(\"workspace\") returns it.");
-            return write(placement.name ?? `${placement.workspace?.name ?? "Workspace"} (agent)`, placement.docks, placement.extensions);
+          if (id === "layout" || id === "workspace") {
+            if (!isObj(placement) || !Array.isArray(placement.docks)) fail("pm.ui.place(\"layout\", layout): pass { name?, docks } as pm.ui.read(\"layout\") returns it.");
+            return write(placement.name ?? `${placement.workspace?.name ?? "Layout"} (agent)`, placement.docks, placement.extensions);
           }
           if (placement === "open" || placement === "focus") return call("open_panel", { panelId: id });
           const l = layout();
@@ -10231,7 +10231,7 @@
             const d = (l.docks ?? []).find((x) => x.id === dock);
             return { id: dock, size: d?.size ?? null, panels: (d?.panels ?? []).filter((p) => p.id !== id).map((p) => ({ id: p.id, size: p.size, flex: p.flex })) };
           });
-          const name = l.workspace?.name ?? "Workspace";
+          const name = l.workspace?.name ?? "Layout";
           if (placement === "close") {
             if (!(l.docks ?? []).some((d) => (d.panels ?? []).some((p) => p.id === id))) return { panelId: id, closed: true, note: "It was not docked." };
             return write(`${name} (agent)`, docks);
@@ -10245,6 +10245,7 @@
         };
         const read = async (id) => {
           switch (id) {
+            case "layout":
             case "workspace": return layout();
             case "keymap": return keymap();
             case "commands":
@@ -10281,6 +10282,8 @@
         return (r.results ?? []).map((x) => ({ ok: x.ok !== false, data: x.data ?? {} }));
       },
     };
+    // Its earlier name, in scripts written before saved layouts were called that.
+    pm.workspace = pm.layouts;
     // Blurred fills follow their pieces after any timeline or cut edit,
     // and before an export renders them (w263: a cut split a fitted piece
     // and its fill kept the old range; restore and adjust were refused).
