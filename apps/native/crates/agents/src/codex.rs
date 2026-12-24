@@ -116,13 +116,13 @@ impl Project {
 }
 /// Codex features a Powermove run has no use for. Each is described to the
 /// model with every request, and their catalogs load while the run waits:
-/// connectors, plugins and Codex's own subagents, goals and skills, which
-/// Powermove's tools stand in for. Browser and computer use stay for a run
-/// the person gave the whole Mac.
+/// Codex's own subagents, goals and skills, which Powermove's tools stand in
+/// for. Nothing stands in for connectors, plugins, browser and computer use:
+/// those stay for a run the person gave the whole Mac.
 pub(crate) fn unused_features(computer: bool) -> Vec<&'static str> {
-    let mut out = vec!["apps", "plugins", "multi_agent", "skill_search", "goals", "tool_suggest"];
+    let mut out = vec!["multi_agent", "skill_search", "goals", "tool_suggest"];
     if !computer {
-        out.extend(["browser_use", "computer_use"]);
+        out.extend(["apps", "plugins", "browser_use", "computer_use"]);
     }
     out
 }

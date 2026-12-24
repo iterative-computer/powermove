@@ -207,7 +207,8 @@ pub fn effects(tool: &str, _input: &Value, output: &Value) -> Option<Value> {
         return None;
     }
     let reply = reply_of(output)?;
-    if reply["declarations"].is_string() {
+    // A script that didn't type-check has declarations too, beside its trace.
+    if reply["declarations"].is_string() && reply["trace"].is_null() {
         return Some(
             json!({"ok": true, "changed": false, "trace": [],
             "count": 0, "lookup": true}),
@@ -476,6 +477,18 @@ mod effects_tests {
         assert_eq!(done["lookup"], true);
         assert_eq!(done["trace"], json!([]));
         assert_eq!(effects("mcp__other__run_script", &json!({}), &lookup), None);
+    }
+    /// A script that didn't type-check answers with the declarations it needs:
+    /// that is a failure to show, not a lookup.
+    #[test]
+    fn a_type_error_with_declarations_is_still_a_failure() {
+        let reply = json!({"ok": false, "error": "The script did not type-check:\nLine 1:1: x",
+            "calls": "none", "trace": [], "changed": false, "declarations": "pm.text.set(…)"});
+        let output = json!([{"type": "text", "text": reply.to_string()}]);
+        let done = effects("run_script", &json!({}), &output).expect("the reply is read");
+        assert_eq!(done["ok"], false);
+        assert!(done["lookup"].is_null());
+        assert!(done["error"].as_str().unwrap().contains("did not type-check"));
     }
     #[test]
     fn a_scripts_changes_survive_the_excerpt_but_legacy_notes_are_ignored() {
