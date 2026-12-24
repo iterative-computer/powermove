@@ -449,6 +449,14 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 if status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| f.stamp.doc_id == p.snapshot.doc_id) && f.gpu_ok && f.completion_host_seconds.is_some()) { v.pro_media.first_frame_ready(); }
                 if status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && !frame.stand_ins && viewer_stamp.is_some_and(|stamp| frame.stamp.generation == stamp.generation && frame.stamp.revision == stamp.revision && frame.stamp.doc_id == stamp.doc_id)) {
                     host.borrow_mut().reveal_viewer_raster();
+                    if host.borrow_mut().viewer_picture_ready() {
+                        let host = host.clone();
+                        cx.spawn(async move |_, cx| {
+                            // Complete, not yet shown: a few refreshes later it is.
+                            cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                            host.borrow_mut().settle_viewer_picture();
+                        }).detach();
+                    }
                 }
                 // Shown only once the viewer's ghost is gone: while the panel
                 // shows its ghost (with the same picture, at its own size),

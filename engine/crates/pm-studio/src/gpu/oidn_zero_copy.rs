@@ -111,6 +111,8 @@ struct Pack {
     flip_y: u32,
     film_mode: u32,
     backdrop: [f32; 4],
+    glow_rays: f32,
+    pad: [f32; 3],
 }
 
 #[repr(C)]
@@ -159,6 +161,8 @@ const OIDN_ADAPTIVE_PREPARE_WGSL: &str = r#"
 struct AdaptivePrepare {
   dims: vec4u,
   backdrop: vec4f,
+  // y: blur at infinity in pixels, z: focus distance, negative without
+  // perspective.
   exposure: vec4f,
 }
 @group(0) @binding(0) var<uniform> Q: AdaptivePrepare;
@@ -167,29 +171,6 @@ struct AdaptivePrepare {
 @group(0) @binding(3) var<storage, read_write> gbuf: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> ebuf: array<vec4f>;
 @group(0) @binding(5) var<storage, read> aov: array<vec4f>;
-
-fn decode_srgb(c: vec3f) -> vec3f {
-  return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
-}
-
-fn inv_neutral(y0: vec3f) -> vec3f {
-  let y = max(y0, vec3f(0.0));
-  let np_raw = max(y.x, max(y.y, y.z));
-  let np = min(np_raw, 0.975);
-  let y_clamped = y * (np / max(np_raw, 1e-6));
-  var c1 = y_clamped;
-  if (np >= 0.76) {
-    let peak = 0.52 + 0.0576 / max(1.0 - np, 1e-4);
-    let d = 1.0 - 1.0 / (0.15 * (peak - np) + 1.0);
-    c1 = max(vec3f(0.0), (y_clamped - vec3f(np) * d) / max(1.0 - d, 1e-5)) * (peak / np);
-  }
-  if (np_raw > 0.975) {
-    c1 += vec3f((np_raw - 0.975) * 80.0);
-  }
-  let m1 = min(c1.x, min(c1.y, c1.z));
-  let x = select(m1 + 0.04, sqrt(max(m1, 0.0) / 6.25), m1 < 0.04);
-  return c1 + vec3f(x - m1);
-}
 
 fn safe_normalize(v: vec3f) -> vec3f {
   let s = max(max(abs(v.x), abs(v.y)), abs(v.z));
@@ -204,6 +185,7 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
   let a = accum[idx];
   let b = bgsum[idx];
   let e = ebuf[idx];
+  let first = gbuf[idx];
   let n = max(a.w, 1.0);
   let inv_n = 1.0 / n;
   let nbg = b.w;
@@ -239,25 +221,282 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
       nrm = vec3f(0.0, 1.0, 0.0);
     }
     bgsum[idx] = vec4f(clamp(alb, vec3f(0.0), vec3f(1.0)), 0.0);
-    gbuf[idx] = vec4f(safe_normalize(nrm), 0.0);
+    // How blurred the nearest surface is, as blur_radius_pixels() has it.
+    var blur = 0.0;
+    if (first.z > 0.5 && first.w > 0.0) {
+      blur = Q.exposure.y * abs(1.0 - first.w / abs(Q.exposure.z)) / select(first.w, 1.0, Q.exposure.z < 0.0);
+    }
+    gbuf[idx] = vec4f(safe_normalize(nrm), blur);
   }
+}
+
+// A shot over other layers keeps how much of each pixel it covers beside the
+// filter, and out of focus that is a count of the few lens samples that met
+// something: grain in what should be a smooth edge. Nothing there is finer
+// than the blur, so average it, over less than the blur so that the edge
+// stays as wide as its colour. Sharp edges are left alone.
+// First note by tile how blurred its surfaces are, and whether what they cover
+// is even. Only where it is not, marked by MIXED in the blur, is there more to do.
+const MIXED: f32 = 1024.;
+fn blur_of(mark: f32) -> f32 { return mark - sign(mark) * select(0., MIXED, abs(mark) >= MIXED); }
+@compute @workgroup_size(8, 8)
+fn cover_tiles(@builtin(global_invocation_id) g: vec3u) {
+  let tiles = (Q.dims.xy + 7u) / 8u;
+  if (any(g.xy >= tiles)) { return; }
+  var most = 0.;
+  var low = 1.;
+  var high = 0.;
+  for (var i = 0u; i < 64u; i++) {
+    let p = g.xy * 8u + vec2u(i % 8u, i / 8u);
+    if (any(p >= Q.dims.xy)) { continue; }
+    let k = p.y * Q.dims.x + p.x;
+    most = max(most, gbuf[k].w);
+    low = min(low, ebuf[k].w);
+    high = max(high, ebuf[k].w);
+  }
+  accum[g.y * tiles.x + g.x] = vec4f(most, low, high, 0.);
+}
+
+// Give an empty pixel the blur around it, as a negative number. Reads the
+// tiles as aov.
+@compute @workgroup_size(8, 8)
+fn cover_empty(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u, @builtin(local_invocation_index) lid: u32) {
+  let tiles = vec2i((Q.dims.xy + 7u) / 8u);
+  if (lid < 49u) {
+    let to = vec2i(vec2u(lid % 7u, lid / 7u)) - 3;
+    let q = clamp(vec2i(here.xy) + to, vec2i(0), tiles - 1);
+    around[lid] = aov[u32(q.y * tiles.x + q.x)].xyz;
+  }
+  workgroupBarrier();
+  // An average reaches 12 pixels, and what it reads needs a blur as well.
+  if (lid == 0u) {
+    var most = 0.;
+    var range = vec2f(1., 0.);
+    var wide = vec2f(1., 0.);
+    for (var t = 0u; t < 49u; t++) {
+      let tile = around[t];
+      let off = max(abs(i32(t % 7u) - 3), abs(i32(t / 7u) - 3));
+      if (off <= 1) { most = max(most, tile.x); }
+      if (off <= 2) { range = vec2f(min(range.x, tile.y), max(range.y, tile.z)); }
+      wide = vec2f(min(wide.x, tile.y), max(wide.y, tile.z));
+    }
+    around[0] = vec3f(most, range.y - range.x, wide.y - wide.x);
+  }
+  let near = workgroupUniformLoad(&around)[0];
+  if (near.z < .002 || g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  var blur = gbuf[i].w;
+  if (ebuf[i].w <= 0.) { blur = -near.x; }
+  if (near.y >= .002) { blur += select(MIXED, -MIXED, blur < 0.); }
+  gbuf[i].w = blur;
+}
+var<workgroup> around: array<vec3f, 49>;
+
+fn cover_at(i: u32, across: bool) -> f32 {
+  if (across || abs(gbuf[i].w) < MIXED) { return ebuf[i].w; }
+  return accum[i].w;
+}
+
+fn cover_sum(p: vec2i, across: bool) -> f32 {
+  let i = u32(p.y) * Q.dims.x + u32(p.x);
+  let own = cover_at(i, across);
+  let blur = abs(gbuf[i].w) - MIXED;
+  let soft = smoothstep(1., 2., blur);
+  if (soft <= 0.) { return own; }
+  let sigma = clamp(0.3 * blur, 0.5, 6.);
+  let axis = select(vec2i(0, 1), vec2i(1, 0), across);
+  var sum = own;
+  var total = 1.;
+  for (var d = 1; d <= i32(ceil(2. * sigma)); d++) {
+    let near = exp(-f32(d * d) / (2. * sigma * sigma));
+    for (var side = -1; side <= 1; side += 2) {
+      let q = p + axis * d * side;
+      if (any(q < vec2i(0)) || any(q >= vec2i(Q.dims.xy))) { continue; }
+      let k = u32(q.y) * Q.dims.x + u32(q.x);
+      // What is in focus has an edge of its own.
+      let a = near * smoothstep(0.6, 1.5, abs(blur_of(gbuf[k].w)));
+      sum += cover_at(k, across) * a;
+      total += a;
+    }
+  }
+  return mix(own, sum / total, soft);
+}
+
+// Reads ebuf, writes the spare channel of accum.
+@compute @workgroup_size(8, 8)
+fn cover_h(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  if (abs(gbuf[i].w) >= MIXED) { accum[i].w = cover_sum(vec2i(g.xy), true); }
+}
+
+// Reads that, writes ebuf.
+@compute @workgroup_size(8, 8)
+fn cover_v(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  if (abs(gbuf[i].w) >= MIXED) { ebuf[i].w = cover_sum(vec2i(g.xy), false); }
+}
+
+// Leaves the plain blur to the passes that follow.
+@compute @workgroup_size(8, 8)
+fn cover_unmark(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  gbuf[i].w = blur_of(gbuf[i].w);
+}
+
+// The tracer leaves the floor in the film as the backdrop's light times its
+// shade (floor_apart() in trace.wgsl), and beside it how much floor that is.
+// On screen a shadow is darker than that. Dim it by what its wide surroundings
+// call for: near enough to its final light for the filter to weigh it rightly
+// against what stands on it, and too smooth for noise to show. The rest is up to
+// finish_floor() in oidn-pack.wgsl, which finds the dimming beside the film: at
+// .49, as the bits of a larger one may not be those of a number.
+const FLOOR_MOST = 4.;
+fn floor_around() -> i32 { return clamp(i32(Q.dims.y) / 27, 16, 40); }
+// Reads the film as aov.
+@compute @workgroup_size(8, 8)
+fn floor_h(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  var sum = vec2f(0.);
+  let reach = floor_around();
+  for (var d = -reach; d <= reach; d++) {
+    let x = u32(clamp(i32(g.x) + d, 0, i32(Q.dims.x) - 1));
+    let k = g.y * Q.dims.x + x;
+    sum += f32(reach + 1 - abs(d)) * vec2f(FLOOR_MOST * aov[k].w, 1. - clamp(ebuf[k].w, 0., 1.));
+  }
+  accum[g.y * Q.dims.x + g.x] = vec4f(sum, 0., 0.);
+}
+
+// Reads those sums as aov, writes the film.
+@compute @workgroup_size(8, 8)
+fn floor_v(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  var sum = vec2f(0.);
+  let reach = floor_around();
+  for (var d = -reach; d <= reach; d++) {
+    let y = u32(clamp(i32(g.y) + d, 0, i32(Q.dims.y) - 1));
+    sum += f32(reach + 1 - abs(d)) * aov[y * Q.dims.x + g.x].xy;
+  }
+  // About the display curve, without its steep end near white, which would
+  // turn the noise left in this average into creases.
+  let around = select(1., sum.x / max(sum.y, 1e-6), sum.y > 0.);
+  let dim = .2 + .8 * pow(max(around, 0.) / pow(1. + pow(max(around, 0.), 8.), .125), 1.5);
+  let film = accum[i];
+  let whole = inv_neutral(decode_srgb(clamp(Q.backdrop.xyz, vec3f(0.), vec3f(1.))));
+  let hdr = film.xyz + (dim - 1.) * whole * FLOOR_MOST * film.w;
+  accum[i] = vec4f(clamp(hdr, vec3f(0.), vec3f(60000.)), bitcast<f32>(pack2x16unorm(vec2f(film.w, .49 * dim))));
+}
+
+// The clean floor still has a trace of cloudiness, a level or so. Even out what
+// is that faint, along each row and then each column. A step of the shade is a
+// step on screen, so the edge of a shadow stands out by the same measure all over.
+const FLOOR_EVEN = 12;
+const FLOOR_FAINT = .012;
+fn floor_shade(at: vec2i) -> f32 {
+  // The filter sees nothing past the frame and errs on its last two pixels.
+  let inside = min(clamp(at, vec2i(2), max(vec2i(Q.dims.xy) - 3, vec2i(2))), vec2i(Q.dims.xy) - 1);
+  let k = u32(inside.y) * Q.dims.x + u32(inside.x);
+  let own = u32(at.y) * Q.dims.x + u32(at.x);
+  let i = select(own, k, ebuf[k].w <= 0.);
+  let dim = unpack2x16unorm(bitcast<u32>(accum[i].w)).y / .49;
+  let whole = inv_neutral(decode_srgb(clamp(Q.backdrop.xyz, vec3f(0.), vec3f(1.))));
+  return dot(aov[i].xyz, vec3f(1.)) / max(dot(whole, vec3f(1.)) * dim, 1e-6);
+}
+fn floor_step(p: vec2i, across: bool) -> f32 {
+  let i = u32(p.y) * Q.dims.x + u32(p.x);
+  var own = accum[i].x;
+  if (across) { own = floor_shade(p); }
+  var sum = own;
+  var total = 1.;
+  let axis = select(vec2i(0, 1), vec2i(1, 0), across);
+  for (var side = -1; side <= 1; side += 2) {
+    for (var d = 1; d <= FLOOR_EVEN; d++) {
+      let q = p + axis * d * side;
+      if (any(q < vec2i(0)) || any(q >= vec2i(Q.dims.xy))) { break; }
+      let k = u32(q.y) * Q.dims.x + u32(q.x);
+      if (ebuf[k].w > 0.) { break; }
+      var there = accum[k].x;
+      if (across) { there = floor_shade(q); }
+      let apart = (min(there, 1.) - min(own, 1.)) / FLOOR_FAINT;
+      let weight = f32(FLOOR_EVEN + 1 - d) / f32(FLOOR_EVEN + 1) * exp(-.5 * apart * apart);
+      sum += weight * there;
+      total += weight;
+    }
+  }
+  return sum / total;
+}
+
+// Both read the filter's output as aov, and keep the shade beside the film's
+// spare channel, in place of a film that is no longer needed.
+@compute @workgroup_size(8, 8)
+fn floor_even_h(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  if (ebuf[i].w <= 0.) { accum[i].x = floor_step(vec2i(g.xy), true); }
+}
+
+@compute @workgroup_size(8, 8)
+fn floor_even_v(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  if (ebuf[i].w <= 0.) { accum[i].y = floor_step(vec2i(g.xy), false); }
 }
 
 // The filter copies its guides, so what a handful of lens samples leaves in
 // them shows as mottling and dotted edges. Nothing here is finer than the blur.
 fn dof_aux_radius(blur: f32) -> i32 { return clamp(i32(blur * 1.5), 1, 12); }
+// Blur in front of the focus also covers sharp pixels that happened to meet
+// none of it. Leave those out, and the guide ends in a ragged step where its
+// colour fades. So let that blur run out over as many pixels as it is wide.
+// It is kept as a negative number. Where it fades, its few hits lie pixels
+// apart: hold it level over the gaps, or a dot of the guide marks each hit.
+const DOF_FAR: i32 = 12;
+fn dof_in_front(i: u32) -> f32 {
+  let blur = gbuf[i].w;
+  if (blur <= 1.25 || Q.exposure.z <= 0.) { return blur; }
+  let depth = bgsum[i].w;
+  return select(blur, -blur, depth > 0. && depth < Q.exposure.z);
+}
+// The blurs of a workgroup's 8 rows (or columns), and of DOF_FAR to each side.
+var<workgroup> row: array<f32, 256>;
+var<workgroup> row_front: atomic<u32>;
+fn dof_near(lid: vec3u, vertical: bool, d: i32) -> f32 {
+  let along = select(lid.x, lid.y, vertical);
+  let line = select(lid.y, lid.x, vertical);
+  return row[line * 32u + u32(i32(along) + DOF_FAR + d)];
+}
+fn dof_spread(own: f32, lid: vec3u, vertical: bool) -> f32 {
+  if (atomicLoad(&row_front) == 0u) { return own; }
+  var front = -abs(own);
+  for (var d = -DOF_FAR; d <= DOF_FAR; d++) {
+    // More than 8 smooths no wider, and has run out DOF_FAR away.
+    let there = max(dof_near(lid, vertical, d), -8.);
+    if (there < -1.25) { front = min(front, there + max(f32(abs(d)) - min(-.75 * there, 4.), 0.)); }
+  }
+  return select(own, front, front < -abs(own));
+}
 
 // Horizontal separable DoF-aware aux smooth: reads ONLY bgsum/gbuf, writes ONLY accum (scratch).
 @compute @workgroup_size(8, 8)
-fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
+fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u,
+                    @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  for (var k = lane; k < 256u; k += 64u) {
+    let at = clamp(vec2i(here.xy * 8u + vec2u(k % 32u, k / 32u)) - vec2i(DOF_FAR, 0), vec2i(0), vec2i(Q.dims.xy) - 1);
+    row[k] = dof_in_front(u32(at.y) * Q.dims.x + u32(at.x));
+    if (row[k] < -1.25) { atomicStore(&row_front, 1u); }
+  }
+  workgroupBarrier();
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let w = i32(Q.dims.x);
   let x = i32(g.x);
   let y = i32(g.y);
   let idx = u32(y * w + x);
   let is_normal = (Q.dims.z & 1u) != 0u;
-  let b0 = gbuf[idx].w;
-  if (b0 <= 1.25) {
+  let b0 = dof_spread(dof_near(lid, false, 0), lid, false);
+  if (abs(b0) <= 1.25) {
     if (is_normal) {
       accum[idx] = vec4f(gbuf[idx].xyz, b0);
     } else {
@@ -265,16 +504,16 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
     }
     return;
   }
-  let radius = dof_aux_radius(b0);
+  let radius = dof_aux_radius(abs(b0));
   let inv_2s2 = 1.0 / (2.0 * f32(radius) * f32(radius) * 0.25);
   var sum = vec3f(0.0);
   var wsum = 0.0;
   for (var d = -radius; d <= radius; d++) {
     let nx = clamp(x + d, 0, w - 1);
     let nidx = u32(y * w + nx);
-    let nb = gbuf[nidx].w;
+    let nb = abs(dof_near(lid, false, d));
     let ws = exp(-f32(d * d) * inv_2s2);
-    let wd = select(smoothstep(0.6, 1.5, nb), 1.0, d == 0);
+    let wd = select(smoothstep(0.6, 1.5, nb), 1.0, d == 0 || b0 < 0.);
     let wt = ws * wd;
     var val = vec3f(0.0);
     if (is_normal) {
@@ -290,7 +529,14 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
 
 // Vertical separable DoF-aware aux smooth: reads ONLY accum (scratch), writes ONLY bgsum or gbuf.
 @compute @workgroup_size(8, 8)
-fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
+fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u,
+                    @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) lane: u32) {
+  for (var k = lane; k < 256u; k += 64u) {
+    let at = clamp(vec2i(here.xy * 8u + vec2u(k / 32u, k % 32u)) - vec2i(0, DOF_FAR), vec2i(0), vec2i(Q.dims.xy) - 1);
+    row[k] = accum[u32(at.y) * Q.dims.x + u32(at.x)].w;
+    if (row[k] < -1.25) { atomicStore(&row_front, 1u); }
+  }
+  workgroupBarrier();
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let w = i32(Q.dims.x);
   let h = i32(Q.dims.y);
@@ -299,16 +545,16 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
   let idx = u32(y * w + x);
   let is_normal = (Q.dims.z & 1u) != 0u;
   let center = accum[idx];
-  let b0 = center.w;
-  if (b0 <= 1.25) {
+  let b0 = dof_spread(center.w, lid, true);
+  if (abs(b0) <= 1.25) {
     if (is_normal) {
-      gbuf[idx] = vec4f(center.xyz, b0);
+      gbuf[idx] = vec4f(center.xyz, gbuf[idx].w);
     } else {
       bgsum[idx] = vec4f(center.xyz, bgsum[idx].w);
     }
     return;
   }
-  let radius = dof_aux_radius(b0);
+  let radius = dof_aux_radius(abs(b0));
   let inv_2s2 = 1.0 / (2.0 * f32(radius) * f32(radius) * 0.25);
   var sum = vec3f(0.0);
   var wsum = 0.0;
@@ -317,14 +563,14 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
     let nidx = u32(ny * w + x);
     let tap = accum[nidx];
     let ws = exp(-f32(d * d) * inv_2s2);
-    let wd = select(smoothstep(0.6, 1.5, tap.w), 1.0, d == 0);
+    let wd = select(smoothstep(0.6, 1.5, abs(dof_near(lid, true, d))), 1.0, d == 0 || b0 < 0.);
     let wt = ws * wd;
     sum += tap.xyz * wt;
     wsum += wt;
   }
   let avg = sum / max(wsum, 1e-6);
   if (is_normal) {
-    gbuf[idx] = vec4f(safe_normalize(avg), b0);
+    gbuf[idx] = vec4f(safe_normalize(avg), gbuf[idx].w);
   } else {
     bgsum[idx] = vec4f(clamp(avg, vec3f(0.0), vec3f(1.0)), bgsum[idx].w);
   }
@@ -632,10 +878,15 @@ pub(super) struct ZeroCopyOidn {
     bound_quality: i32,
     bound_clean_aux: Option<bool>,
     horizontal: wgpu::ComputePipeline,
+    steady_glow: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
     prepare: wgpu::ComputePipeline,
     smooth_dof_aux_h: wgpu::ComputePipeline,
     smooth_dof_aux_v: wgpu::ComputePipeline,
+    /// `cover_tiles`, `cover_empty`, `cover_h`, `cover_v`, `cover_unmark`, in this order.
+    cover: [wgpu::ComputePipeline; 5],
+    /// `floor_h`, `floor_v` before the filter, `floor_even_h`, `floor_even_v` after.
+    floor: [wgpu::ComputePipeline; 4],
     prepare_layout: wgpu::BindGroupLayout,
     /// refine.wgsl: `gather`, `choose`, `finish`, `mark`, and the tiles counted.
     refine: [wgpu::ComputePipeline; 4],
@@ -753,11 +1004,16 @@ impl ZeroCopyOidn {
                     count: None,
                 },
                 storage(5, false),
+                storage(6, true),
+                storage(7, true),
             ],
         });
         let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oidn-pack"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/oidn-pack.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(
+                include_str!("../shaders/oidn-pack.wgsl"),
+                include_str!("../shaders/inverse-tone.wgsl"),
+            ).into()),
         });
         let pipeline_layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("oidn-pack layout"),
@@ -769,6 +1025,14 @@ impl ZeroCopyOidn {
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: Some("receiver_horizontal"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let steady_glow = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("steady glow"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("steady_glow"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -799,7 +1063,10 @@ impl ZeroCopyOidn {
         });
         let prepare_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oidn-adaptive-prepare"),
-            source: wgpu::ShaderSource::Wgsl(OIDN_ADAPTIVE_PREPARE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl([
+                OIDN_ADAPTIVE_PREPARE_WGSL,
+                include_str!("../shaders/inverse-tone.wgsl"),
+            ].concat().into()),
         });
         let prepare_pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("oidn adaptive prepare layout"),
@@ -830,6 +1097,18 @@ impl ZeroCopyOidn {
             compilation_options: Default::default(),
             cache: None,
         });
+        let film_pipeline = |entry| {
+            r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&prepare_pl),
+                module: &prepare_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let cover = ["cover_tiles", "cover_empty", "cover_h", "cover_v", "cover_unmark"].map(film_pipeline);
+        let floor = ["floor_h", "floor_v", "floor_even_h", "floor_even_v"].map(film_pipeline);
         let refine_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("refine"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/refine.wgsl").into()),
@@ -973,10 +1252,13 @@ impl ZeroCopyOidn {
             bound_quality: -1,
             bound_clean_aux: None,
             horizontal,
+            steady_glow,
             pack,
             prepare,
             smooth_dof_aux_h,
             smooth_dof_aux_v,
+            cover,
+            floor,
             prepare_layout,
             refine,
             refine_layout,
@@ -1335,6 +1617,15 @@ impl ZeroCopyOidn {
         self.pack_groups = std::array::from_fn(|_| None);
     }
 
+    /// Even out the light seen directly along the edges of what glows, into the
+    /// spent albedo guide. The pack parameters must be written.
+    fn even_glow(&self, enc: &mut wgpu::CommandEncoder, slot: usize, w: u32, h: u32) {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&self.steady_glow);
+        pass.set_bind_group(0, self.pack_groups[slot].as_ref().unwrap(), &[]);
+        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+    }
+
     fn ensure_pack_slot(
         &mut self,
         device: &wgpu::Device,
@@ -1343,7 +1634,7 @@ impl ZeroCopyOidn {
         h: u32,
         emission: &wgpu::Buffer,
         packed: &wgpu::Buffer,
-        scratch: &wgpu::Buffer,
+        [scratch, film, normals]: [&wgpu::Buffer; 3],
     ) {
         if self.frame_images[slot].as_ref().is_none_or(|t| t.width() < w || t.height() < h) {
             self.frame_images[slot] = Some(Self::make_frame_image(device, w, h));
@@ -1382,6 +1673,8 @@ impl ZeroCopyOidn {
                         binding: 5,
                         resource: scratch.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry { binding: 6, resource: film.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: normals.as_entire_binding() },
                 ],
             }));
         }
@@ -1487,6 +1780,36 @@ impl Renderer {
         }
         let (bytes, _, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, false, false, None, None, Stage::Whole)?;
         Ok((bytes, ms))
+    }
+
+    /// The product still of [`Self::render_instant_cycles`], filtered by a
+    /// denoiser the caller supplies once the trace has finished. A program that
+    /// renders one picture can compile that denoiser on another thread meanwhile.
+    /// Returns `None`, having traced nothing, when this frame is no product still.
+    pub fn render_product_still(
+        &mut self, sample_scale: u32, bounces: u32,
+        denoiser: impl FnOnce() -> Result<crate::oidn::Denoiser, String>,
+    ) -> Option<Result<(Vec<u8>, f64), String>> {
+        if !self.product_still(crate::oidn::Quality::High) || self.adaptive_enabled
+            || !(1..=self.detail_samples.min(128)).contains(&sample_scale)
+        {
+            return None;
+        }
+        let start = Instant::now();
+        let previous = (self.live, self.instant_neural, self.instant_cycles);
+        (self.live, self.instant_neural, self.instant_cycles) = (false, false, false);
+        self.trace_batches(
+            self.detail_samples.min(128), bounces, true, 64, sample_scale, 0,
+            &|| false, false, None, true,
+        );
+        self.ensure_post();
+        self.ensure_aovs(true);
+        self.wait();
+        self.timings.trace_deferred = false;
+        self.timings.trace_ms = start.elapsed().as_secs_f64() * 1000.;
+        let pixels = denoiser().and_then(|d| self.resolve_product(&d, &|| false, true));
+        (self.live, self.instant_neural, self.instant_cycles) = previous;
+        Some(pixels.map(|p| (p, start.elapsed().as_secs_f64() * 1000.)))
     }
 
     fn product_still(&self, quality: crate::oidn::Quality) -> bool {
@@ -2113,6 +2436,120 @@ impl Renderer {
         self.live = live;
     }
 
+    /// Whether a film traced in one pass has the backdrop behind the scene, and
+    /// so covers every pixel. The kernel adds it with the floor that catches
+    /// the scene's shadows; without one the coverage says where it goes.
+    fn film_holds_backdrop(&self) -> bool { self.base.backdrop[3] >= 0.5 }
+
+    /// Bring a floor the tracer left as its plain shade near the light it is to
+    /// have: see `floor_h`.
+    fn dim_floor(&self) {
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let scratch = zc.output.as_ref().unwrap();
+        self.set_floor();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (pipeline, [written, read]) in zc.floor.iter().zip([[scratch, &self.accum], [&self.accum, scratch]]) {
+            self.floor_pass(&mut enc, pipeline, [written, read]);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    fn set_floor(&self) {
+        let params = AdaptivePrepare { dims: [self.width, self.height, 0, 0], backdrop: self.base.backdrop, exposure: [0.0; 4] };
+        self.queue.write_buffer(&self.oidn_zc.as_ref().unwrap().prepare_params, 0, bytemuck::bytes_of(&params));
+    }
+
+    fn floor_pass(&self, enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, [written, read]: [&wgpu::Buffer; 2]) {
+        let group = self.prepare_group(written, read);
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+    }
+
+    /// Read the floor's shade from the filtered film and even it out, for
+    /// `finish_floor` in oidn-pack.wgsl.
+    fn even_floor(&self, enc: &mut wgpu::CommandEncoder) {
+        let zc = self.oidn_zc.as_ref().unwrap();
+        self.set_floor();
+        for pipeline in &zc.floor[2..] {
+            self.floor_pass(enc, pipeline, [&self.accum, zc.output.as_ref().unwrap()]);
+        }
+    }
+
+    /// The film's planes for a pass that writes one buffer and reads another.
+    fn prepare_group(&self, written: &wgpu::Buffer, read: &wgpu::Buffer) -> wgpu::BindGroup {
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let buffers = [&zc.prepare_params, written, &self.bgsum, &self.gbuf, &self.ebuf, read];
+        let entries = std::array::from_fn::<_, 6, _>(|i| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: buffers[i].as_entire_binding(),
+        });
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("oidn film"),
+            layout: &zc.prepare_layout,
+            entries: &entries,
+        })
+    }
+
+    /// Average the grain out of a blurred shot's coverage: see `cover_tiles`.
+    /// With `floor` the film's spare channel is taken (see `floor_v`), so that the
+    /// filter's output stands in for it.
+    fn smooth_coverage(&self, w: u32, h: u32, floor: bool) {
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let scratch = zc.output.as_ref().unwrap();
+        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.0; 4], exposure: [0.0; 4] };
+        self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
+        let [tiles, pixels] = [[scratch, &self.aov], [&self.accum, scratch]].map(|[written, read]| self.prepare_group(written, read));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (step, pipeline) in zc.cover.iter().enumerate() {
+            let group = if step == 0 || floor && step > 1 { &tiles } else { &pixels };
+            let unit = if step == 0 { 64 } else { 8 };
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(unit), h.div_ceil(unit), 1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    /// Average the lens grain out of a blurred shot's guides: see `smooth_dof_aux_h`.
+    fn smooth_guides(&self, w: u32, h: u32, focus: f32) {
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let output_buf = zc.output.as_ref().unwrap();
+        let smooth_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("oidn smooth dof aux"),
+            layout: &zc.prepare_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: output_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.bgsum.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.gbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.ebuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.aov.as_entire_binding() },
+            ],
+        });
+        // Separable dense H + V Gaussian smooth on defocused pixels (blur_px > 1.25)
+        // using distinct H (reads src, writes scratch) and V (reads scratch, writes src)
+        // entry points so no buffer is both read and written in the same dispatch.
+        for (is_normal, is_vert) in [(0u32, false), (0u32, true), (1u32, false), (1u32, true)] {
+            let prep = AdaptivePrepare {
+                dims: [w, h, is_normal, 0],
+                backdrop: [0.0; 4],
+                exposure: [0.0, 0.0, focus, 0.0],
+            };
+            self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(if is_vert { &zc.smooth_dof_aux_v } else { &zc.smooth_dof_aux_h });
+                pass.set_bind_group(0, &smooth_group, &[]);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+            self.queue.submit([enc.finish()]);
+        }
+    }
+
     /// `before`: prepare the filter's input. Otherwise finish its output.
     fn encode_export_temporal(&mut self, w: u32, h: u32, before: bool) {
         let camera = [self.base.cam_pos, self.base.cam_fwd, self.base.cam_right, self.base.cam_up];
@@ -2407,6 +2844,14 @@ impl Renderer {
             self.finish_glow_aim();
         }
 
+        // See floor_apart() in trace.wgsl.
+        let floor_apart = !use_adaptive && !use_guides && self.film_holds_backdrop();
+        if floor_apart {
+            self.dim_floor();
+            // The floor's share of the film is spent: more rays cannot join it.
+            self.film_reset = true;
+        }
+
         let t_guides = Instant::now();
         if use_adaptive {
             if !use_guides {
@@ -2417,7 +2862,12 @@ impl Renderer {
             let prep = AdaptivePrepare {
                 dims: [w, h, u32::from(!use_guides), 0],
                 backdrop: self.backdrop,
-                exposure: [self.exposure, 0.0, 0.0, 0.0],
+                exposure: [
+                    self.exposure,
+                    self.base.cam_pos[3] * self.base.iris[3].max(1.0) * h as f32 / (2.0 * self.base.cam_up[3]).max(1e-6),
+                    self.base.cam_fwd[3].max(1e-5) * if self.base.opts[3] & 1 != 0 { -1.0 } else { 1.0 },
+                    0.0,
+                ],
             };
             let zc = self.oidn_zc.as_ref().unwrap();
             self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
@@ -2441,51 +2891,24 @@ impl Renderer {
                 pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
             if use_guides {
-                self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 });
+                self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 }, true);
             }
             self.queue.submit([enc.finish()]);
         } else if use_guides {
             let mut enc = self.device.create_command_encoder(&Default::default());
             // Only the densest tiles use this ceiling. Keep lower tiers
             // unchanged for flat surfaces, textures and ordinary edges.
-            self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 });
+            self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 }, false);
             self.queue.submit([enc.finish()]);
+        }
+        if !use_guides && self.base.cam_pos[3] > 0.0
+            && (floor_apart || self.backdrop[3] < 0.5 || !use_adaptive && !self.film_holds_backdrop())
+        {
+            self.smooth_coverage(w, h, floor_apart);
         }
         let use_neural_aux = !use_guides && q_int >= 6;
         if !use_adaptive && !use_guides && !use_neural_aux && self.base.cam_pos[3] > 0.0 {
-            let zc = self.oidn_zc.as_ref().unwrap();
-            let output_buf = zc.output.as_ref().unwrap();
-            let smooth_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("oidn smooth dof aux"),
-                layout: &zc.prepare_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: output_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.bgsum.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: self.gbuf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: self.ebuf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: self.aov.as_entire_binding() },
-                ],
-            });
-            // Separable dense H + V Gaussian smooth on defocused pixels (blur_px > 1.25)
-            // using distinct H (reads src, writes scratch) and V (reads scratch, writes src)
-            // entry points so no buffer is both read and written in the same dispatch.
-            for (is_normal, is_vert) in [(0u32, false), (0u32, true), (1u32, false), (1u32, true)] {
-                let prep = AdaptivePrepare {
-                    dims: [w, h, is_normal, 0],
-                    backdrop: [0.0; 4],
-                    exposure: [0.0; 4],
-                };
-                self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
-                let mut enc = self.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = enc.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(if is_vert { &zc.smooth_dof_aux_v } else { &zc.smooth_dof_aux_h });
-                    pass.set_bind_group(0, &smooth_group, &[]);
-                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-                }
-                self.queue.submit([enc.finish()]);
-            }
+            self.smooth_guides(w, h, self.base.cam_fwd[3]);
         }
         if ic_timings { self.wait(); }
         if cancelled.is_some_and(|c| c()) {
@@ -2502,9 +2925,18 @@ impl Renderer {
         //    always surfaced rather than silently packing stale output buffers.
         let zc = self.oidn_zc.as_ref().unwrap();
         if use_neural_aux && !zc.albedo_filter.is_null() && !zc.normal_filter.is_null() {
-            unsafe {
-                oidnExecuteFilterAsync(zc.albedo_filter);
-                oidnExecuteFilterAsync(zc.normal_filter);
+            // Half of the denoiser's time: a picture that can be dropped is
+            // asked about again before the rest.
+            for filter in [zc.albedo_filter, zc.normal_filter] {
+                unsafe {
+                    oidnExecuteFilterAsync(filter);
+                    if cancelled.is_some() {
+                        oidnSyncDevice(zc.device);
+                    }
+                }
+                if cancelled.is_some_and(|c| c()) {
+                    return Err(crate::SUPERSEDED.into());
+                }
             }
         }
         unsafe {
@@ -2556,6 +2988,17 @@ impl Renderer {
         } else if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }
+        // One pass adds the backdrop itself only where it also draws its floor.
+        let mut backdrop = self.backdrop;
+        if !use_adaptive && !self.film_holds_backdrop() && backdrop[3] > 0.5 {
+            backdrop[3] = 2.0;
+        }
+        if floor_apart {
+            backdrop[3] = 3.0;
+        }
+        // Where the guide pass draws the light seen directly it has rays of its
+        // own, and stills have many more. This path spends about 16 a pixel.
+        let glow_rays = if use_adaptive || use_guides { 0.0 } else { 16.0 * sample_scale.max(1) as f32 };
         let pack_params = Pack {
             dims: [w, h, contact_radius, shadow_radius],
             film_weight: if use_adaptive || use_guides { 0.0 } else { self.pixel_filter.neighbour_weight() },
@@ -2568,7 +3011,9 @@ impl Renderer {
             } else {
                 u32::from(directional_film)
             },
-            backdrop: self.backdrop,
+            backdrop,
+            glow_rays,
+            pad: [0.0; 3],
         };
         let slot = {
             let zc_mut = self.oidn_zc.as_mut().unwrap();
@@ -2580,7 +3025,7 @@ impl Renderer {
             } else {
                 (0, 1, 1)
             };
-            zc_mut.ensure_pack_slot(&self.device, s, tw, th, &self.ebuf, &self.packed, &self.bgsum);
+            zc_mut.ensure_pack_slot(&self.device, s, tw, th, &self.ebuf, &self.packed, [&self.bgsum, &self.accum, &self.gbuf]);
             s
         };
         self.oidn_zc.as_mut().unwrap().guide_spent = shadow_radius != 0;
@@ -2595,6 +3040,12 @@ impl Renderer {
             pass.set_pipeline(&zc.horizontal);
             pass.set_bind_group(0, pack_group, &[]);
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        if floor_apart {
+            self.even_floor(&mut enc);
+        }
+        if glow_rays > 0.0 {
+            zc.even_glow(&mut enc, slot, w, h);
         }
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -2670,7 +3121,7 @@ fn native_guides_match_mapped_normals_and_instance_tint() {
     r.set_maps(&[255, 128, 255, 255], 1, 1, 1);
     assert!(r.use_native_guides());
     let mut encoder = r.device.create_command_encoder(&Default::default());
-    r.encode_guides_native(&mut encoder, 64);
+    r.encode_guides_native(&mut encoder, 64, false);
     r.queue.submit([encoder.finish()]);
     let center = (16 * 32 + 16) * 4;
     let diagonal = std::f32::consts::FRAC_1_SQRT_2;
@@ -2756,7 +3207,7 @@ fn reflected_instances_preserve_normal_map_axes() {
             if !imported {
                 assert!(r.use_native_guides());
                 let mut enc = r.device.create_command_encoder(&Default::default());
-                r.encode_guides_native(&mut enc, 64);
+                r.encode_guides_native(&mut enc, 64, false);
                 r.queue.submit([enc.finish()]);
                 let guide = r.read_f32(&r.gbuf, 32 * 32 * 16);
                 let n = &guide[center..center + 3];
@@ -2801,10 +3252,14 @@ fn native_planes_survive_resize_and_texture_output_without_changing_raw_samples(
     let original = render(&mut r);
     assert!(mixed == original, "stale packed buffer after conventional resolve");
     assert!(original.chunks_exact(4).any(|p| p[0] > 0 && p[0] != p[2]));
-    assert!(
-        raw == r.read_f32(&r.accum, u64::from(w * h) * 16),
-        "OIDN changed raw samples"
-    );
+    // The floor is finished in place, so only what hides it all stays as traced.
+    assert!(r.film_reset);
+    let covered = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+    let after = r.read_f32(&r.accum, u64::from(w * h) * 16);
+    let kept = |film: &[f32]| -> Vec<[f32; 3]> {
+        film.chunks_exact(4).zip(covered.chunks_exact(4)).filter(|(_, c)| c[3] == 1.).map(|(p, _)| [p[0], p[1], p[2]]).collect()
+    };
+    assert!(kept(&raw).len() > 1000 && kept(&raw) == kept(&after), "OIDN changed raw samples");
     let zc = r.oidn_zc.as_ref().unwrap();
     assert!(zc.frame_images.iter().flatten().all(|t| t.width() == 1));
     for i in 0..5 {
@@ -2860,36 +3315,7 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
     }
     r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&alb));
     r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&nrm));
-    let zc = r.oidn_zc.as_ref().unwrap();
-    let output_buf = zc.output.as_ref().unwrap();
-    let smooth_group = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("test smooth dof aux"),
-        layout: &zc.prepare_layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: output_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: r.bgsum.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: r.gbuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: r.ebuf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: r.aov.as_entire_binding() },
-        ],
-    });
-    for (is_normal, is_vert) in [(0u32, false), (0u32, true), (1u32, false), (1u32, true)] {
-        let prep = AdaptivePrepare {
-            dims: [w, h, is_normal, 0],
-            backdrop: [0.0; 4],
-            exposure: [0.0; 4],
-        };
-        r.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
-        let mut enc = r.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(if is_vert { &zc.smooth_dof_aux_v } else { &zc.smooth_dof_aux_h });
-            pass.set_bind_group(0, &smooth_group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-        }
-        r.queue.submit([enc.finish()]);
-    }
+    r.smooth_guides(w, h, 0.);
     let out_alb = r.read_f32(&r.bgsum, (pixels * 16) as u64);
     let out_nrm = r.read_f32(&r.gbuf, (pixels * 16) as u64);
     // In-focus left half must remain bit-exact untouched.
@@ -2909,6 +3335,334 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
             assert!((out_nrm[idx]).abs() < 0.08 && out_nrm[idx + 2] > 0.99, "defocused normal not smoothed at ({x},{y}): {:?}", &out_nrm[idx..idx + 3]);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_blurred_edge_met_by_few_lens_samples_leaves_no_dots_in_the_guide() {
+    let (w, h) = (96u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    let mut albedo = vec![0.0f32; (w * h) as usize * 4];
+    let mut guide = albedo.clone();
+    for y in 0..h {
+        for x in 0..w {
+            // A white shape in front of the focus fades over a dark wall
+            // behind it: fewer and fewer pixels meet it towards the top.
+            let cover = ((y as f32 - 24.) / 14.).clamp(0., 1.);
+            let hits = (0..16u32).filter(|k| {
+                let u = ((x * 73 + y * 151 + k * 97).wrapping_mul(2654435761) >> 16) as f32 / 65536.;
+                u < cover * cover
+            });
+            let part = hits.count() as f32 / 16.;
+            let (blur, depth) = if part > 0. { (6., 0.33) } else { (2.5, 0.36) };
+            let light = 0.1 + 0.9 * part;
+            albedo[at(x, y)..at(x, y) + 4].copy_from_slice(&[light, light, light, depth]);
+            guide[at(x, y)..at(x, y) + 4].copy_from_slice(&[0., 0., 1., blur]);
+        }
+    }
+    r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&albedo));
+    r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
+    r.smooth_guides(w, h, 0.35);
+    let out = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+    let mut worst = 0f32;
+    for y in 14..h - 14 {
+        for x in 14..w - 14 {
+            let dot = out[at(x, y)] - 0.5 * (out[at(x - 1, y)] + out[at(x + 1, y)]);
+            worst = worst.max(dot.abs());
+        }
+    }
+    assert!(worst < 0.012, "a dot of {worst} on the edge");
+    // The shape still ends where it did.
+    assert!(out[at(48, 14)] < 0.12 && out[at(48, 48)] > 0.95);
+}
+
+#[cfg(test)]
+#[test]
+fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
+    let (w, h) = (160u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    let grain = |x: u32, y: u32| f32::from((x * 7 + y * 13) % 5 < 2);
+    let mut emission = vec![0.0f32; (w * h) as usize * 4];
+    let mut guide = emission.clone();
+    for y in 0..h {
+        for x in 0..w {
+            // In focus on the left, out of it on the right.
+            emission[at(x, y) + 3] = if x < 80 { f32::from(x < 16) } else { grain(x, y) };
+            guide[at(x, y) + 3] = if x < 80 { 0. } else { 16. };
+        }
+    }
+    r.queue.write_buffer(&r.ebuf, 0, bytemuck::cast_slice(&emission));
+    r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
+    r.smooth_coverage(w, h, false);
+    let out = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+    for y in 14..h - 14 {
+        for x in 0..40 {
+            assert_eq!(out[at(x, y) + 3], emission[at(x, y) + 3], "sharp coverage changed at ({x},{y})");
+        }
+        for x in 104..w - 14 {
+            let cover = out[at(x, y) + 3];
+            assert!((cover - 0.4).abs() < 0.06, "grain left at ({x},{y}): {cover}");
+        }
+    }
+    // The temporal filter reads the blur next, in pixels.
+    let blur = r.read_f32(&r.gbuf, u64::from(w * h) * 16);
+    assert!(blur.chunks(4).all(|p| p[3].abs() <= 16.), "a mark was left in the blur");
+}
+
+#[cfg(test)]
+#[test]
+fn the_edge_of_a_glow_is_even_and_lettering_in_it_stays_sharp() {
+    let (w, h) = (160u32, 96u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    // How many of 16 rays meet something that covers this share of a pixel.
+    let mut seed = 1u32;
+    let mut met = |share: f32| {
+        let rays = (0..16).filter(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0 < share
+        });
+        rays.count() as f32 / 16.0
+    };
+    // A glowing sheet from row 40 down, whose edge covers 15% of row 39, and
+    // black strokes on it from row 60: one and two pixels wide, and dots.
+    // From row 80 it shows a grainy picture, which is one surface.
+    let picture = 80;
+    let mut light = vec![0.0f32; (w * h) as usize * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let stroke = y >= 60 && match x / 40 {
+                0 => false,
+                1 => x % 5 == 0,
+                2 => y % 6 < 2,
+                _ => x % 4 == 0 && y % 4 == 0,
+            };
+            let lit = match y {
+                39 => met(0.15),
+                _ if y >= picture => met(0.5),
+                _ => f32::from(y >= 40 && !stroke),
+            };
+            light[at(x, y)..at(x, y) + 4].copy_from_slice(&[0.7 * lit, 0.7 * lit, 0.7 * lit, 1.0]);
+        }
+    }
+    r.queue.write_buffer(&r.ebuf, 0, bytemuck::cast_slice(&light));
+    // The tracer marks where surfaces share a pixel in the distance's last bit.
+    let distance = |y: u32| f32::from_bits(7.0f32.to_bits() | u32::from(y + 10 < picture));
+    let depth: Vec<f32> = (0..w * h).flat_map(|i| [distance(i / w); 4]).collect();
+    r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&depth));
+    let params = Pack {
+        dims: [w, h, 0, 0],
+        film_weight: 0.0,
+        texture_only: 0,
+        flip_y: 0,
+        film_mode: 0,
+        backdrop: [0.0; 4],
+        glow_rays: 16.0,
+        pad: [0.0; 3],
+    };
+    r.oidn_zc.as_mut().unwrap().ensure_pack_slot(&r.device, 0, 1, 1, &r.ebuf, &r.packed, [&r.bgsum, &r.accum, &r.gbuf]);
+    let zc = r.oidn_zc.as_ref().unwrap();
+    r.queue.write_buffer(&zc.pack_params, 0, bytemuck::bytes_of(&params));
+    let mut enc = r.device.create_command_encoder(&Default::default());
+    zc.even_glow(&mut enc, 0, w, h);
+    r.queue.submit([enc.finish()]);
+    let out = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+    let spread = |row: &[f32]| {
+        let edge = (8..w - 8).map(|x| row[at(x, 39)]);
+        let mean = edge.clone().sum::<f32>() / edge.len() as f32;
+        (edge.map(|v| (v - mean).powi(2)).sum::<f32>() / (w - 16) as f32).sqrt()
+    };
+    let (before, after) = (spread(&light), spread(&out));
+    assert!(after < 0.4 * before, "the edge is still dotted: {before} became {after}");
+    for y in 0..h {
+        for x in 0..w {
+            assert_eq!(out[at(x, y) + 3], distance(y), "the first-hit distance changed at ({x},{y})");
+            let (was, now) = (light[at(x, y)], out[at(x, y)]);
+            assert!(y < picture || now == was, "the picture changed at ({x},{y})");
+            assert!(y == 39 || (now - was).abs() < 0.02, "({x},{y}) went from {was} to {now}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_slightly_blurred_glowing_edge_is_even_in_video() {
+    use crate::{
+        environment::World,
+        math::{Vec3, v3},
+        mesh::Mesh,
+        oidn::Quality,
+        scene::{Camera, Material, Object, Scene},
+    };
+    let (w, h) = (128u32, 128u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    // A glowing sheet whose straight edge covers a fifth of one column, a
+    // little behind the focus.
+    let mut camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 50., 1.);
+    camera.focus = Some(v3(0., 0., -5.));
+    let edge = 0.2 * 10. * (0.5 * camera.fov.to_radians()).tan() / h as f32;
+    let sheet = |right: f32, z: f32| Mesh {
+        positions: vec![v3(-10., -10., z), v3(right, -10., z), v3(right, 10., z), v3(-10., 10., z)],
+        normals: vec![v3(0., 0., 1.); 4],
+        uvs: vec![[0., 0.]; 4],
+        indices: vec![[0, 1, 2], [0, 2, 3]],
+        ..Default::default()
+    };
+    let scene = Scene {
+        meters_per_unit: 1.,
+        world: World::default(),
+        // Glass, here behind the camera, keeps the light seen directly out of
+        // the guide pass, which has rays of its own to spend on it.
+        objects: vec![
+            Object { mesh: sheet(edge, 0.), material: 0 },
+            Object { mesh: sheet(10., 20.), material: 1 },
+        ],
+        materials: vec![
+            Material {
+                emission: Vec3::splat(0.7),
+                specular: 0.,
+                ..Material::dielectric(Vec3::ZERO, 0.7)
+            },
+            Material { transmission: 1., ..Material::dielectric(Vec3::splat(1.), 0.) },
+        ],
+        camera,
+        lights: vec![],
+        extra_lights: vec![],
+        backdrop: Vec3::ZERO,
+        environment: (Vec3::ZERO, Vec3::ZERO),
+        exposure: 1.,
+        shadow_catcher: false,
+        layers: None,
+        instances: vec![],
+        scatters: vec![],
+        terrains: vec![],
+        displacements: vec![],
+    };
+    r.set_scene(&scene, &scene.prepare());
+    r.set_void(Some([0.; 3]));
+    r.caustics_enabled = false;
+    r.instant_cycles = true;
+    let (pixels, _) = r.render_instant_cycles(1, 4, Quality::Balanced).unwrap();
+    assert_eq!(r.last_trace_mode, 3);
+    assert!(!r.use_native_guides());
+    let film = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+    let marked = |x: u32| (0..h).filter(|y| film[((y * w + x) * 4 + 3) as usize].to_bits() & 1 != 0).count();
+    assert!(marked(64) > h as usize * 4 / 5, "{} marked", marked(64));
+    assert_eq!((marked(40), marked(90)), (0, 0));
+    let spread = |at: &dyn Fn(u32) -> f32| {
+        let mean = (0..h).map(at).sum::<f32>() / h as f32;
+        ((0..h).map(|y| (at(y) - mean).powi(2)).sum::<f32>() / h as f32).sqrt()
+    };
+    let light = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+    let before = spread(&|y| light[((y * w + 64) * 4) as usize]);
+    let after = spread(&|y| film[((y * w + 64) * 4) as usize]);
+    assert!(after < 0.5 * before, "the edge is dotted: {before} became {after}");
+    let shown = spread(&|y| f32::from(pixels[((y * w + 64) * 4) as usize]));
+    let uneven = spread(&|y| 255. * light[((y * w + 64) * 4) as usize].powf(1. / 2.2));
+    assert!(shown < 0.5 * uneven, "the picture's edge is dotted: {uneven} became {shown}");
+}
+
+#[cfg(test)]
+#[test]
+fn video_without_a_floor_keeps_its_backdrop() {
+    use crate::{oidn::Quality, scene};
+    let (w, h) = (128u32, 72u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    let mut scene = scene::preset("hero", "blue", 0.).unwrap();
+    scene.shadow_catcher = false;
+    for f_stop in [0., 2.8] {
+        scene.camera.f_stop = f_stop;
+        r.set_scene(&scene, &scene.prepare());
+        r.set_void(Some([0.9, 0.8, 0.7]));
+        r.caustics_enabled = false;
+        r.instant_cycles = true;
+        let (pixels, _) = r.render_instant_cycles(1, 4, Quality::Balanced).unwrap();
+        assert_eq!(r.last_trace_mode, 3);
+        for x in [1, w - 2] {
+            let corner = &pixels[((w + x) * 4) as usize..][..4];
+            for (got, want) in corner.iter().zip([230u8, 204, 179, 255]) {
+                assert!(got.abs_diff(want) <= 2, "f/{f_stop}: {corner:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_blurred_lamp_is_as_bright_in_a_still_as_in_video() {
+    use crate::{math::{Vec3, v3}, mesh::Mesh, oidn::Quality, scene::{Camera, Material, Object, Scene}};
+    let (w, h) = (128u32, 72u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    let lamp = Mesh {
+        positions: vec![v3(-1., 0., 0.), v3(1., 0., 0.), v3(1., 1., 0.), v3(-1., 1., 0.)],
+        normals: vec![v3(0., 0., 1.); 4],
+        uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+        indices: vec![[0, 1, 2], [0, 2, 3]],
+        ..Default::default()
+    };
+    let scene = Scene {
+        meters_per_unit: 0.1,
+        world: Default::default(),
+        objects: vec![Object { mesh: lamp, material: 0 }],
+        materials: vec![Material { emission: Vec3::splat(0.5), specular: 0., ..Material::dielectric(Vec3::ZERO, 0.7) }],
+        camera: Camera { focus: Some(v3(0., 0.5, 4.)), ..Camera::lens(v3(0., 0.5, 8.), v3(0., 0.5, 0.), 50., 0.4) },
+        lights: vec![],
+        extra_lights: vec![],
+        backdrop: Vec3::ZERO,
+        environment: (Vec3::ZERO, Vec3::ZERO),
+        exposure: 1.,
+        shadow_catcher: false,
+        layers: None,
+        instances: vec![],
+        scatters: vec![],
+        terrains: vec![],
+        displacements: vec![],
+    };
+    r.set_scene(&scene, &scene.prepare());
+    r.caustics_enabled = false;
+    assert!(r.use_native_guides());
+    let light = |r: &Renderer| r.read_f32(&r.accum, u64::from(w * h) * 16).chunks_exact(4).map(|p| p[0]).sum::<f32>();
+    r.render_instant_cycles(8, 4, Quality::Balanced).unwrap();
+    let video = light(&r);
+    let cfg = AdaptiveConfig { min_samples: 64, max_samples: 64, ..Default::default() };
+    r.render_instant_cycles_adaptive_texture_interruptible(1, 4, Quality::High, false, cfg, None).unwrap();
+    let still = light(&r);
+    assert!((still / video - 1.).abs() < 0.05, "{still} in a still, {video} in video");
 }
 
 #[cfg(test)]

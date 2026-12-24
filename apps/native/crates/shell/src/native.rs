@@ -8528,6 +8528,8 @@ pub struct Host {
     /// Target geometry and view transform that the hidden staging layer is
     /// rendering while `viewer_cover` slides at 120Hz.
     viewer_staged: Option<(SlotGeometry, f64, [f64; 2])>,
+    /// The picture on the glass is another view's (`hold_viewer_picture`).
+    viewer_held: Option<HeldPicture>,
     /// The drawable's window onto the zoomed canvas ([`viewer_window`]), set
     /// before the drawable size so its observers read the matching window.
     pub viewer_crop: Rc<Cell<Option<[u32; 4]>>>,
@@ -8807,6 +8809,7 @@ impl Host {
             viewer_raster: None,
             viewer_cover: None,
             viewer_staged: None,
+            viewer_held: None,
             viewer_crop: Rc::new(Cell::new(None)),
             last_geometry: None,
             _toolbar: toolbar,
@@ -11222,9 +11225,37 @@ impl Host {
         }
         self.viewer_transform = Some((dimensions, zoom, pan));
     }
+    /// The next placement is for another view (Studio 3D's Camera and
+    /// Viewport fill the slot differently). The picture on the glass is still
+    /// the old view's: it keeps its own size where it stands, and is never
+    /// stretched into the new shape, until the new view's first picture.
+    pub fn hold_viewer_picture(&mut self) {
+        self.viewer_held = Some(HeldPicture::Asked);
+    }
+    /// A picture drawn for the current output is complete. True once for a
+    /// held picture: `settle_viewer_picture` follows when it is on the glass.
+    pub fn viewer_picture_ready(&mut self) -> bool {
+        let placed = self.viewer_held == Some(HeldPicture::Placed);
+        if placed {
+            self.viewer_held = Some(HeldPicture::Ready);
+        }
+        placed
+    }
+    /// The new view's picture is on the glass: placement is as usual again.
+    /// Nothing happens if another view was asked for meanwhile.
+    pub fn settle_viewer_picture(&mut self) {
+        if self.viewer_held == Some(HeldPicture::Ready) {
+            self.viewer_held = None;
+            viewer_slot::fit_picture(&self.layer, false);
+        }
+    }
     /// Keep the current drawable while pointer navigation scales/pans its cached pixels.
     pub fn defer_viewer_raster(&mut self, active: bool) {
         if active {
+            // Navigation scales the cached picture with its frame.
+            if self.viewer_held.take().is_some() {
+                viewer_slot::fit_picture(&self.layer, false);
+            }
             if self.viewer_raster.is_none() {
                 if let Some((_, cached, old_zoom, old_pan)) = &self.viewer_cover {
                     self.viewer_raster = Some((*cached, *old_zoom, *old_pan));
@@ -11558,25 +11589,8 @@ impl Host {
             || self.staged_native_panels.borrow().is_some()
             || self.native_pending.as_ref().is_some_and(|pending| pending())
     }
-    fn present(&mut self) -> gpui_macos::composition::SlotChange {
-        let geometry = self.viewer_geometry();
-        if let (Some((cover, cached, old_zoom, old_pan)), Some((_, Some(zoom), pan)), Some(r)) = (
-            &self.viewer_cover,
-            self.viewer_transform,
-            self.viewer_rect.get(),
-        ) {
-            let cached = *cached;
-            let frame = cached_zoom_frame(
-                cached.layer,
-                [r.w as f64, r.h as f64],
-                zoom / old_zoom,
-                *old_pan,
-                pan,
-            );
-            unsafe {
-                let _: () = msg_send![cover.as_ptr() as *mut AnyObject, setFrame:frame];
-            }
-        }
+    /// Places the viewer slot and its picture's layer; whether they moved.
+    fn apply_geometry(&mut self, geometry: Option<SlotGeometry>) -> bool {
         let moved = self.last_geometry != Some(geometry);
         if moved {
             if let Some(g) = geometry {
@@ -11611,8 +11625,10 @@ impl Host {
                         } else {
                             g.layer
                         };
-                        unsafe {
-                            let _: () = msg_send![self.layer.as_ptr() as *mut AnyObject,setFrame:layer_frame];
+                        let held = self.viewer_held.is_some();
+                        viewer_slot::place(&self.layer, layer_frame, held);
+                        if held {
+                            self.viewer_held = Some(HeldPicture::Placed);
                         }
                     }
                     self.layer.set_contents_scale(g.scale);
@@ -11640,6 +11656,43 @@ impl Host {
             }
             self.last_geometry = Some(geometry);
         }
+        moved
+    }
+    /// Takes the shape set by `viewer_transform` now, ahead of the next
+    /// composition frame, so a picture asked for next is drawn in it. Not
+    /// while a zoom's cached picture shows: that has its own hand-over.
+    pub fn place_viewer(&mut self) {
+        if self.viewer_raster.is_some() || self.viewer_cover.is_some() {
+            return;
+        }
+        let geometry = self.viewer_geometry();
+        if geometry.is_some() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            self.apply_geometry(geometry);
+            CATransaction::commit();
+        }
+    }
+    fn present(&mut self) -> gpui_macos::composition::SlotChange {
+        let geometry = self.viewer_geometry();
+        if let (Some((cover, cached, old_zoom, old_pan)), Some((_, Some(zoom), pan)), Some(r)) = (
+            &self.viewer_cover,
+            self.viewer_transform,
+            self.viewer_rect.get(),
+        ) {
+            let cached = *cached;
+            let frame = cached_zoom_frame(
+                cached.layer,
+                [r.w as f64, r.h as f64],
+                zoom / old_zoom,
+                *old_pan,
+                pan,
+            );
+            unsafe {
+                let _: () = msg_send![cover.as_ptr() as *mut AnyObject, setFrame:frame];
+            }
+        }
+        let moved = self.apply_geometry(geometry);
         let native_changed = self.sync_native_panels();
         let mut order = vec![
             gpui_macos::composition::AccessibilityItem::RemainingGpui,
@@ -16627,6 +16680,17 @@ fn append_menu(menu: &NSMenu, items: &[MenuEntry], target: &AnyObject, mtm: Main
 /// The viewer slot's AppKit side: a view whose picture is the engine's Metal
 /// layer, first as the view's own backing layer, then (once the app gives it
 /// a transform) under a clipping root that pans and zooms it.
+/// How far a change of view has come while the old view's picture shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldPicture {
+    /// The next placement is the new view's.
+    Asked,
+    /// The layer has the new view's frame; its picture is being drawn.
+    Placed,
+    /// That picture is drawn and on its way to the glass.
+    Ready,
+}
+
 pub mod viewer_slot {
     use objc2::{msg_send, runtime::AnyObject};
     use objc2_app_kit::NSView;
@@ -16667,6 +16731,32 @@ pub mod viewer_slot {
             let _: () = msg_send![picture, setMasksToBounds: false];
             let _: () = msg_send![&*root, addSublayer: picture];
             objc2_quartz_core::CATransaction::commit();
+        }
+    }
+    /// Frames the picture's layer. A layer that changes size stretches the
+    /// picture it still shows to fill it, until the next is drawn: right
+    /// while a panel is resized, but a `held` picture (another view's) keeps
+    /// its size about the layer's middle.
+    pub fn place(content: &metal::MetalLayerRef, frame: objc2_foundation::NSRect, held: bool) {
+        let layer = foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject;
+        let was: objc2_foundation::NSRect = unsafe { msg_send![layer, frame] };
+        if was.size != frame.size {
+            fit_picture(content, held);
+        }
+        unsafe {
+            let _: () = msg_send![layer, setFrame: frame];
+        }
+    }
+    /// Whether the picture keeps its own size in its layer or fills it.
+    pub fn fit_picture(content: &metal::MetalLayerRef, held: bool) {
+        use objc2_quartz_core::{kCAGravityCenter, kCAGravityResize, CATransaction};
+        let layer = foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject;
+        unsafe {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            let gravity = if held { kCAGravityCenter } else { kCAGravityResize };
+            let _: () = msg_send![layer, setContentsGravity: gravity];
+            CATransaction::commit();
         }
     }
     /// Masks the slot's layer (the Metal layer, or the clipping root over it)

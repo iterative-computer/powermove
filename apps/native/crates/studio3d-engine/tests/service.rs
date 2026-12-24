@@ -2663,6 +2663,60 @@ fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
     assert_eq!(err, pm_studio::SUPERSEDED);
 }
 
+/// Auto's picture at rest asks for the guided cleanup. Up to 1440p it is Full's
+/// picture; larger ones must not hold input up in Open Image Denoise.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_viewer_at_rest_in_auto_gets_the_picture_of_full_within_a_time_limit() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    use pm_studio::strategy::Path;
+    struct Resting(Source, FinalQuality);
+    impl SceneSource for Resting {
+        fn is_cancellable_preview(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(req)?;
+            input.scene.camera.f_stop = 2.;
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(self.1))
+        }
+    }
+    let preset = FinalQuality {
+        sampling: Default::default(),
+        min_samples: 4,
+        max_samples: 16,
+        noise_threshold: 0.1,
+        max_bounces: 4,
+        caustics: false,
+        denoise: true,
+        fast_denoise: false,
+        half_resolution_guides: true,
+        custom: false,
+    };
+    let mut service = StudioService::for_image_comparison();
+    let mut revision = 0;
+    let mut draw = |quality: FinalQuality, denoise, width, height| {
+        revision += 1;
+        let source = Resting(Source::new(), quality);
+        let req = SceneRequest { revision, width, height, ..request() };
+        let tier = Tier::Final { samples: quality.max_samples, salt: 1, denoise };
+        let frame = service.render_bottom_up_combined(&source, req, tier, &["left", "right"]).unwrap();
+        (frame.timings.export_path, frame.samples, pixels(&service, &frame))
+    };
+    let full = draw(preset, Denoise::Oidn, 160, 90);
+    if full.0 != Some(Path::Native) { return; } // no hardware ray tracing
+    assert!(draw(preset, Denoise::Guided, 160, 90) == full);
+    let large = draw(preset, Denoise::Guided, 2720, 1530);
+    assert_ne!(large.0, Some(Path::Native));
+
+    // An authored sample count is no reason to keep the viewer drawing.
+    let custom = FinalQuality { min_samples: 1024, max_samples: 4096, noise_threshold: 0., custom: true, ..preset };
+    let began = std::time::Instant::now();
+    let (_, samples, _) = draw(custom, Denoise::Guided, 160, 90);
+    assert!((32..=1024).contains(&samples), "{samples} samples in {:?}", began.elapsed());
+}
+
 #[cfg(all(feature = "oidn", target_os = "macos"))]
 #[test]
 fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_service() {
@@ -3112,6 +3166,63 @@ fn a_scene_released_at_rest_draws_the_same_frames() {
         let refined = draw(size, &[refine(8), refine(16)], true).unwrap();
         assert!(refined[1] == draw(size, &[refine(16)], false).unwrap()[0], "{size:?} refined");
     }
+}
+
+/// Camera / Viewport switched in play: the first frame of the other view looks
+/// like one of a shot that has played for a while, not like a flash of grain.
+/// A cut inside the composition is not held up for that.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_view_switched_in_play_shows_no_grain() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    /// From frame 10 on, another eye: a view of the viewer's own, or a cut.
+    struct Viewer { scene: Source, moves: bool, own: bool }
+    impl Viewer {
+        fn moved(&self, req: &SceneRequest) -> bool { self.moves && req.ticks >= 10 * FRAME_30 }
+    }
+    impl SceneSource for Viewer {
+        fn is_interactive_preview(&self) -> bool { true }
+        fn through_shot(&self, req: &SceneRequest) -> bool { !(self.own && self.moved(req)) }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.scene.scene(req)?;
+            input.scene.materials[0] = Material::glass(Vec3::splat(1.), 0.35);
+            let side = if self.moves && !self.moved(req) { -3. } else { 0. };
+            let x = side + req.ticks as f32 / FRAME_30 as f32 * 0.005;
+            input.scene.camera = Camera::lens(v3(x, 0., 5.), Vec3::ZERO, 35., 0.);
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 16, noise_threshold: 0.12, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let play = |moves, own| {
+        let source = Viewer { scene: Source::new(), moves, own };
+        let mut service = StudioService::for_image_comparison();
+        let mut drawn = Vec::new();
+        for frame in 0..20 {
+            let at = SceneRequest { ticks: frame * FRAME_30, width: 960, height: 540, ..request() };
+            let picture = service.render(&source, at, Tier::QualityPlayback).unwrap();
+            if !picture.hardware_rt || picture.timings.export_path.is_none() { return None; }
+            drawn.push(pixels(&service, &picture));
+        }
+        Some(drawn)
+    };
+    let Some(steady) = play(false, false) else { return };
+    let off = |drawn: &[Vec<Vec<u8>>], frame: usize| {
+        let pairs = drawn[frame].iter().flatten().zip(steady[frame].iter().flatten());
+        let (sum, n) = pairs.fold((0., 0.), |(sum, n), (a, b)| (sum + (f64::from(*a) - f64::from(*b)).powi(2), n + 1.));
+        f64::sqrt(sum / n)
+    };
+    let (view, cut) = (play(true, true).unwrap(), play(true, false).unwrap());
+    let (view, settled, cut) = (off(&view, 10), off(&view, 19), off(&cut, 10));
+    eprintln!("view {view:.3} settled {settled:.3} cut {cut:.3}");
+    assert!(view < 1.6 * settled, "{view} against {settled}");
+    assert!(view < 0.8 * cut, "{view} against {cut} after a cut");
 }
 
 /// Auto may change the size of a playing scene. The first frame at the other

@@ -2585,6 +2585,11 @@ pub struct Renderer {
     /// Supersample what glows in plain sight: lamps, signs, lit windows. For
     /// delivery. At preview sizes it costs a third of a frame.
     pub resolve_emissive_maps: bool,
+    /// A playing viewer, which may switch between a view with a lens and one
+    /// without: have the pipelines of both.
+    pub other_lens_ahead: bool,
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
+    other_lens: metalfx::OtherLens,
     pub last_surface:Option<u64>,
     /// See [`Renderer::release_at_rest`].
     film_released: bool,
@@ -2942,6 +2947,9 @@ impl Renderer {
             query:None,
             resampling, resampled_lighting: std::env::var_os("STUDIO_NO_RIS").is_none(),
             resolve_emissive_maps: false,
+            other_lens_ahead: false,
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
+            other_lens: Default::default(),
             resampled_gi: std::env::var_os("STUDIO_NO_RESTIR_GI").is_none(),
             has_gi_surfaces: false,
             photons_emitted: 0.0,
@@ -5412,7 +5420,9 @@ impl Renderer {
     }
 
     #[cfg(all(feature = "oidn", target_os = "macos"))]
-    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32) {
+    /// `has_glow`: the traced film already holds the light of blurred lamps, as
+    /// adaptive tracing leaves it, so only the sharp part is taken from here.
+    pub(super) fn encode_guides_native(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32, has_glow: bool) {
         if self.rt.is_none() { return; }
         {
             let rt = self.rt.as_mut().unwrap();
@@ -5438,7 +5448,7 @@ impl Renderer {
         let (w, h) = (self.width, self.height);
         let mut p = self.base;
         p.dims = [w, h, self.frame, samples];
-        p.counts = [self.light_count, 0, 1, 0];
+        p.counts = [self.light_count, 0, 1, u32::from(has_glow)];
         p.opts = [3, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let group = self.trace_group().clone();
@@ -5499,17 +5509,26 @@ impl Renderer {
         let (ris_module, ris_layout) = rt.resampled_src.as_ref().unwrap();
         // Use the same material specialization for reused and fresh lighting.
         // Otherwise every live bounce still runs the full general shader.
-        let (opaque_native, mask, caps2, mode_opt, flags) = key;
         if rt.resampled.contains_key(&key) {
             return;
         }
         if rt.resampled.len() >= 16 {
             rt.resampled.clear();
         }
-        let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipe = Self::compile_resampled(&self.device, ris_layout, ris_module, key);
+        rt.resampled.insert(key, pipe);
+    }
+
+    fn compile_resampled(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        (opaque_native, mask, caps2, mode_opt, flags): (bool, u32, u32, u32, u32),
+    ) -> wgpu::ComputePipeline {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("trace reservoirs"),
-            layout: Some(ris_layout),
-            module: ris_module,
+            layout: Some(layout),
+            module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &[
@@ -5522,8 +5541,7 @@ impl Renderer {
                 ..Default::default()
             },
             cache: None,
-        });
-        rt.resampled.insert(key, pipe);
+        })
     }
 
     fn ensure_aovs(&mut self, use_rt: bool) {
@@ -5767,6 +5785,10 @@ impl Renderer {
     /// Choose how to trace the current scene and compile what that needs.
     fn prepare_trace(&mut self, mode_opt: u32, photons: bool, bounces: u32, path_guiding: bool) -> TraceKernel {
         let use_rt = self.uses_hardware_rt();
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        if mode_opt == 2 {
+            self.take_other_lens();
+        }
         if mode_opt == 2 && use_rt {
             self.prepare_glow();
         } else if use_rt && self.samples_glow_inline(mode_opt) {
@@ -5835,6 +5857,10 @@ impl Renderer {
             }
         }
         kernel.glow_add = self.ensure_glow_add(mask.filter(|_| use_rt));
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
+        if mode_opt == 2 {
+            self.build_other_lens(&kernel, photons);
+        }
         kernel
     }
 

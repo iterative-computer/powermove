@@ -139,6 +139,8 @@ pub struct ViewPlacement {
     pub scale: Cell<f64>,
     /// The viewer body the composition fits in, points.
     pub stage: [f64; 2],
+    /// The room left around a composition that fits it, points.
+    pub margin: f32,
     /// Looking through a 3D composition's Free View: the image covers the
     /// whole viewer body, centred, whatever the zoom and pan (3d-studio.md §4).
     pub fill: Cell<bool>,
@@ -151,6 +153,7 @@ impl Default for ViewPlacement {
             pan: [0., 0.],
             scale: Cell::new(1.),
             stage: [640., 360.],
+            margin: 0.,
             fill: Cell::new(false),
             local: false,
         }
@@ -182,6 +185,17 @@ impl ViewPlacement {
     }
     pub fn written(&mut self) {
         self.local = false;
+    }
+    /// The scale a composition of `size` is shown at: the zoom, or its fit;
+    /// the editor view covers the body.
+    pub fn shown_scale(&self, size: [f64; 2], limit: f64) -> f64 {
+        let [w, h] = self.stage.map(|v| v as f32);
+        if self.fill.get() {
+            return crate::panels::cover_scale(w, h, size);
+        }
+        self.zoom
+            .unwrap_or_else(|| crate::panels::fit_scale(w, h, size, self.margin))
+            .min(limit)
     }
     /// The pan as shown: none while the editor view fills the body.
     pub fn shown_pan(&self) -> [f64; 2] {
@@ -370,6 +384,10 @@ pub trait Host: 'static {
     fn focus_part(&self, _: &str, _: Option<u64>, _: &mut App) {}
     /// The viewer's Free View for Studio 3D layers; `None` is the shot.
     fn studio_view(&self, _: Option<pm_engine_service::studio::FreeView>, _: &mut App) {}
+    /// Whether the view about to be sent (`studio_view`) fills the viewer's
+    /// body. The viewer takes that shape first, so the view is not drawn once
+    /// in the old shape and again in its own.
+    fn studio_shape(&self, _free: bool, _: &mut App) {}
     /// The engine's surface pick at normalized composition coordinates, on
     /// the frame on screen. `None` when there's no viewer frame to ask.
     fn pick_surface(
@@ -1595,16 +1613,25 @@ impl GizmoSurface {
     /// background pool at a time; newer triggers coalesce into one follow-up.
     fn reread(&mut self, cx: &mut Context<Self>) {
         self.reread.bump();
+        // Before the publication is taken, which then has every finished write.
+        let settled = self.studio.settled();
+        // Use the same publication for the scene, poses, and part selection.
+        let published = self.kernel.published(&self.project);
         if self.host.playing(cx) {
             self.poses = Default::default();
             self.host.overlay(vec![], None, cx);
-            return;
+            // The picture still follows Camera / Viewport.
+            let look = published.as_ref().is_some_and(|p| {
+                p.ui_state.viewer.get("studioLook").and_then(pm_model::Value::as_str) == Some("free")
+            });
+            let look = self.studio.look_pending.filter(|_| settled.is_none()).unwrap_or(look);
+            if !self.studio.active() || self.studio.busy() || look == self.studio.free_look {
+                return;
+            }
         }
         let Some(ticket) = self.reread.start(()) else {
             return;
         };
-        // Use the same publication for the scene, poses, and part selection.
-        let published = self.kernel.published(&self.project);
         let assets = published
             .as_ref()
             .filter(|p| pm_panel_studio3d::properties::active_part(&p.selection).is_some())
@@ -1786,7 +1813,8 @@ impl GizmoSurface {
                         .as_ref()
                         .is_some_and(|d| d.active && d.draws_own_outline())
                     {
-                        s.poses = Arc::new(poses);
+                        // Read for Camera / Viewport alone while playing.
+                        s.poses = if s.host.playing(cx) { Arc::default() } else { Arc::new(poses) };
                         s.drawn_step = None;
                         s.depicts = read_revision;
                     }
@@ -1797,14 +1825,12 @@ impl GizmoSurface {
                         s.studio_fly_end(false, cx);
                     }
                     let published = look.as_deref() == Some("free");
-                    // A look this viewer wrote holds until it is published.
-                    let mut free_look = match s.studio.look_pending {
-                        Some(mine) if mine != published => mine,
-                        _ => {
-                            s.studio.look_pending = None;
-                            published
-                        }
-                    };
+                    // A look this viewer chose holds until its write is over.
+                    // Every publication before that may be of an earlier choice.
+                    if settled.is_some() && settled == s.studio.settled() {
+                        s.studio.look_pending = None;
+                    }
+                    let mut free_look = s.studio.look_pending.unwrap_or(published);
                     // Another composition: its own 2D/3D choice (2D unless it
                     // was left in 3D), from its own shot.
                     let mut adopt = None;
@@ -1943,7 +1969,9 @@ impl GizmoSurface {
                 }
             }
         }
-        if self.controls && !editing {
+        // Playing, the handles are where they were at the start: only a move
+        // under way shows any.
+        if self.controls && !editing && (self.studio.busy() || !self.host.playing(cx)) {
             let (studio, studio_marks) = self.studio_lines(frame);
             lines.extend(studio);
             marks.extend(studio_marks);

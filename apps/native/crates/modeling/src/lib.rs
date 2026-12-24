@@ -1,6 +1,8 @@
 //! Studio modeling kernel wrapper over `pm-modeling-core`.
 //! Supports both the typed JSON assembly schema (used by `pm.scene.build/inspect/preview`)
 //! and the ultra-compact `.pmm` parametric DSL (`{"script": "..."}`).
+pub mod round;
+
 use pm_modeling_core::{
     boolean::{self, BoolMode},
     dsl, edit,

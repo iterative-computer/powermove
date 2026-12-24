@@ -1,5 +1,5 @@
 //! Direct-indexed watertight analytical geometry generators, including
-//! 2D polygon-with-holes extrusion (Eberly hole bridging + reflex-accelerated ear clipping).
+//! extrusion of 2D polygons with holes.
 use alloc::vec;
 use alloc::vec::Vec;
 use crate::math::{FRAC_PI_2, PI, Quat, TAU, V3, fcos, fsin, fsqrt};
@@ -255,7 +255,7 @@ pub fn frustum(r_bot: f64, r_top: f64, height: f64, segs: usize) -> Result<Mesh>
     if height <= 0.0 || r_bot < 0.0 || r_top < 0.0 || (r_bot <= 0.0 && r_top <= 0.0) {
         return Err("invalid cylinder/cone dimensions");
     }
-    let n = segs.clamp(3, 128);
+    let n = segs.clamp(3, 512);
     let hy = height * 0.5;
     let mut prof = Vec::with_capacity(4);
     if r_bot > 0.0 {
@@ -273,11 +273,15 @@ pub fn frustum(r_bot: f64, r_top: f64, height: f64, segs: usize) -> Result<Mesh>
 
 /// Direct-indexed sphere (ZERO HashMap!).
 pub fn sphere(r: f64, segs: usize) -> Result<Mesh> {
+    sphere_rings(r, segs, segs.clamp(6, 512) / 2)
+}
+
+pub fn sphere_rings(r: f64, segs: usize, rings: usize) -> Result<Mesh> {
     if r <= 0.0 {
         return Err("sphere requires positive radius");
     }
-    let n = segs.clamp(6, 128);
-    let rows = (n / 2).max(4);
+    let n = segs.clamp(3, 512);
+    let rows = rings.clamp(2, 256);
     let mut prof = Vec::with_capacity(rows + 1);
     for i in 0..=rows {
         let a = PI * (i as f64) / (rows as f64);
@@ -292,7 +296,7 @@ pub fn capsule(r: f64, height: f64, segs: usize) -> Result<Mesh> {
     if r <= 0.0 || height <= 2.0 * r {
         return sphere(r.max(height * 0.5), segs);
     }
-    let n = segs.clamp(6, 128);
+    let n = segs.clamp(6, 512);
     let half_cyl = height * 0.5 - r;
     let hemi = (n / 4).max(3);
     let mut prof = Vec::with_capacity(2 * hemi + 2);
@@ -314,7 +318,7 @@ pub fn torus(major_r: f64, minor_r: f64, segs: usize, tube_segs: usize) -> Resul
     if major_r <= minor_r || minor_r <= 0.0 {
         return Err("torus requires major_r > minor_r > 0");
     }
-    let n = segs.clamp(6, 128);
+    let n = segs.clamp(6, 512);
     let m = tube_segs.clamp(4, 64);
     let mut prof = Vec::with_capacity(m + 1);
     for j in 0..=m {
@@ -352,16 +356,16 @@ pub fn ring(outer_r: f64, inner_r: f64, height: f64, segs: usize, bevel: f64) ->
             (inner_r, -hy),
         ]
     };
-    revolve(&prof, segs.clamp(6, 128))
+    revolve(&prof, segs.clamp(6, 512))
 }
 
 /// Direct-indexed revolution around Y axis! ZERO HashMap welding!
 /// Handles poles (r == 0) cleanly with shared pole vertex and fan triangles.
 pub fn revolve(profile: &Profile, segs: usize) -> Result<Mesh> {
-    if !(2..=256).contains(&profile.len()) || profile.iter().any(|&(r, _)| r < -1e-12) {
-        return Err("revolve expects 2..256 nonnegative radii");
+    if !(2..=4096).contains(&profile.len()) || profile.iter().any(|&(r, _)| r < -1e-12) {
+        return Err("revolve expects 2..4096 points with radii of 0 or more");
     }
-    let n = segs.clamp(3, 128);
+    let n = segs.clamp(3, 512);
     let closed = profile.len() >= 3
         && (profile[0].0 - profile[profile.len() - 1].0).abs() < 1e-11
         && (profile[0].1 - profile[profile.len() - 1].1).abs() < 1e-11;
@@ -473,13 +477,13 @@ fn winding_2d(p: &Profile, limit: usize) -> Result<f64> {
 
 /// Direct-indexed loft across increasing Y heights.
 pub fn loft(sections: &[(f64, Profile)]) -> Result<Mesh> {
-    if !(2..=64).contains(&sections.len()) || sections.windows(2).any(|w| w[0].0 >= w[1].0) {
-        return Err("loft requires 2..64 increasing section heights");
+    if !(2..=1024).contains(&sections.len()) || sections.windows(2).any(|w| w[0].0 >= w[1].0) {
+        return Err("loft requires 2..1024 increasing section heights");
     }
     let n = sections.iter().map(|(_, p)| p.len()).max().unwrap();
     let mut rings = Vec::with_capacity(sections.len());
     for (y, p) in sections {
-        let sign = winding_2d(p, 128)?;
+        let sign = winding_2d(p, 4096)?;
         let mut ring = Vec::with_capacity(n);
         for i in 0..p.len() {
             let (a, b) = p[i];
@@ -503,8 +507,13 @@ pub fn loft(sections: &[(f64, Profile)]) -> Result<Mesh> {
 
 /// Direct-indexed sweep of a 2D profile along a 3D path using parallel transport frames.
 pub fn sweep(profile: &Profile, path: &[V3], limit: usize, closed_path: bool) -> Result<Mesh> {
-    if !(2..=256).contains(&path.len()) {
-        return Err("sweep needs 2..256 path points");
+    sweep_scaled(profile, path, &[], 0.0, limit, closed_path)
+}
+
+/// `sweep` with the profile scaled by a factor per path point (all 1 when empty).
+fn sweep_scaled(profile: &Profile, path: &[V3], scale: &[f64], twist: f64, limit: usize, closed_path: bool) -> Result<Mesh> {
+    if !(2..=4096).contains(&path.len()) {
+        return Err("sweep needs 2..4096 path points");
     }
     let signed = winding_2d(profile, limit)?;
     let mut dirs = Vec::with_capacity(path.len());
@@ -542,8 +551,11 @@ pub fn sweep(profile: &Profile, path: &[V3], limit: usize, closed_path: bool) ->
         u = (u - tangent * u.dot(tangent)).normalize();
         let v = tangent.cross(u) * signed;
         let mut ring = Vec::with_capacity(profile.len());
+        let turn = (twist * i as f64 / (path.len() - 1) as f64).to_radians();
+        let (s, c) = if twist == 0.0 { (0.0, 1.0) } else { (fsin(turn), fcos(turn)) };
         for &(x, y) in profile {
-            ring.push(point + u * x + v * y);
+            let (x, y) = (x * c - y * s, x * s + y * c);
+            ring.push(point + (u * x + v * y) * scale.get(i).copied().unwrap_or(1.0));
         }
         rings.push(ring);
         prev = tangent;
@@ -560,6 +572,141 @@ pub fn tube(path: &[V3], radius: f64, segs: usize, closed_path: bool) -> Result<
     }
     let prof = circle_2d(radius, segs.clamp(3, 96));
     sweep(&prof, path, 128, closed_path)
+}
+
+/// `values` spread evenly over `n` places, with straight lines between them.
+fn spread(values: &[f64], n: usize) -> Vec<f64> {
+    let spans = values.len() - 1;
+    (0..n).map(|i| {
+        let t = i as f64 / (n.max(2) - 1) as f64 * spans as f64;
+        let k = (t as usize).min(spans.max(1) - 1);
+        if spans == 0 { values[0] } else { values[k] + (values[k + 1] - values[k]) * (t - k as f64) }
+    }).collect()
+}
+
+/// A sweep whose outline is scaled through `scale` and turned by `twist`
+/// degrees along the way.
+pub fn sweep_shaped(profile: &Profile, path: &[V3], scale: &[f64], twist: f64, closed: bool) -> Result<Mesh> {
+    if scale.iter().any(|&s| s <= 0.0) {
+        return Err("sweep scales must be above 0");
+    }
+    let scale = if scale.is_empty() { Vec::new() } else { spread(scale, path.len()) };
+    sweep_scaled(profile, path, &scale, twist, 4096, closed)
+}
+
+/// A tube whose radius runs through `radii`, spread evenly over the path.
+pub fn tapered_tube(path: &[V3], radii: &[f64], segs: usize, closed_path: bool) -> Result<Mesh> {
+    match radii {
+        [] => Err("tube needs a radius"),
+        [r] => tube(path, *r, segs, closed_path),
+        _ if radii.iter().any(|&r| r <= 0.0) => Err("tube requires positive radius"),
+        _ => sweep_scaled(&circle_2d(1.0, segs.clamp(3, 256)), path, &spread(radii, path.len()), 0.0, 256, closed_path),
+    }
+}
+
+/// An oval between an ellipse (`power` 1) and a rectangle (towards 0).
+pub fn superellipse_2d(w: f64, d: f64, power: f64, segs: usize) -> Result<Profile> {
+    if w <= 0.0 || d <= 0.0 || !(0.05..=4.0).contains(&power) {
+        return Err("superellipse needs a width and depth above 0 and a power of 0.05..4");
+    }
+    let bend = |v: f64| if v.abs() < 1e-12 { 0.0 } else { v.signum() * crate::math::fpow(v.abs(), power) };
+    let n = segs.clamp(8, 512);
+    Ok((0..n).map(|i| {
+        let a = TAU * i as f64 / n as f64;
+        (w * 0.5 * bend(fcos(a)), d * 0.5 * bend(fsin(a)))
+    }).collect())
+}
+
+/// Outline of a spur gear with involute teeth of module `m`.
+pub fn gear_2d(teeth: usize, m: f64, pressure_deg: f64) -> Result<Profile> {
+    if teeth < 4 || m <= 0.0 || !(5.0..=35.0).contains(&pressure_deg) {
+        return Err("gear needs 4 or more teeth, a module above 0 and a pressure angle of 5..35");
+    }
+    const STEPS: usize = 6;
+    let pa = pressure_deg.to_radians();
+    let z = teeth as f64;
+    let (pitch, base) = (m * z * 0.5, m * z * 0.5 * fcos(pa));
+    let (tip, root) = (pitch + m, pitch - 1.25 * m);
+    let inv = crate::math::ftan(pa) - pa;
+    let half = PI / (2.0 * z) + inv;
+    // The involute runs from the base circle, or from the root when that is
+    // further out, to the tip. Below the base circle flanks are radial.
+    let at = |r: f64| fsqrt(((r / base) * (r / base) - 1.0).max(0.0));
+    let (from, to) = (at(root), at(tip));
+    let mut out = Vec::with_capacity(teeth * (2 * STEPS + 4));
+    let mut push = |r: f64, a: f64| out.push((r * fcos(a), r * fsin(a)));
+    for k in 0..teeth {
+        let mid = TAU * k as f64 / z;
+        let foot = half - (from - crate::math::fatan2(from, 1.0));
+        if root < base {
+            push(root, mid - foot);
+        }
+        for side in [-1.0, 1.0] {
+            for j in 0..=STEPS {
+                let u = from + (to - from) * if side < 0.0 { j } else { STEPS - j } as f64 / STEPS as f64;
+                push(base * fsqrt(1.0 + u * u), mid + side * (half - (u - crate::math::fatan2(u, 1.0))));
+            }
+        }
+        if root < base {
+            push(root, mid + foot);
+        }
+    }
+    Ok(out)
+}
+
+/// A rod of outer radius `r` with a triangular thread cut into it.
+pub fn thread(r: f64, pitch: f64, height: f64, depth: f64, segs: usize) -> Result<Mesh> {
+    let depth = if depth > 0.0 { depth } else { 0.6134 * pitch };
+    if pitch <= 0.0 || depth >= r || height <= 0.0 {
+        return Err("thread needs a radius above its depth, and a pitch and length above 0");
+    }
+    let turns = crate::math::fceil(height / pitch) as usize + 3;
+    if turns > 1000 {
+        return Err("thread has more than 1000 turns");
+    }
+    // Rows follow the helix: going round once climbs one pitch, or 4 rows.
+    let n = segs.clamp(8, 256);
+    let rows = turns * 4 + 1;
+    let radius = [r - depth, r - depth, r, r];
+    let level = [-0.0625, 0.0625, 0.4375, 0.5625];
+    let low = -height * 0.5 - 1.5 * pitch;
+    let mut m = Mesh::with_capacity(rows * n + 2, rows * n, rows * n * 4);
+    for k in 0..rows {
+        for i in 0..n {
+            let t = i as f64 / n as f64;
+            let y = low + pitch * ((k / 4) as f64 + level[k % 4] + t);
+            let a = TAU * t;
+            m.p.push(V3::new(radius[k % 4] * fcos(a), y, -radius[k % 4] * fsin(a)));
+        }
+    }
+    let at = |k: usize, i: usize| (k * n + i) as u32;
+    // Past the last column, row k goes on as row k + 4.
+    for k in 0..rows - 1 {
+        for i in 0..n {
+            if i + 1 < n {
+                m.push_quad(at(k, i), at(k, i + 1), at(k + 1, i + 1), at(k + 1, i));
+            } else if k + 5 < rows {
+                m.push_quad(at(k, i), at(k + 4, 0), at(k + 5, 0), at(k + 1, i));
+            }
+        }
+    }
+    let mut bottom: Vec<u32> = (0..n).map(|i| at(0, i)).collect();
+    bottom.extend([at(4, 0), at(3, 0), at(2, 0), at(1, 0)]);
+    let mut top: Vec<u32> = (0..n).map(|i| at(rows - 1, i)).collect();
+    top.extend((2..6).map(|k| at(rows - k, n - 1)));
+    for (ring, y, up) in [(bottom, low - pitch, false), (top, low + pitch * (turns as f64 + 2.0), true)] {
+        let c = m.p.len() as u32;
+        m.p.push(V3::new(0.0, y, 0.0));
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            if up { m.push_tri(a, b, c) } else { m.push_tri(b, a, c) }
+        }
+    }
+    m.verify_manifold()?;
+    let slab = sharp_box(V3::new(4.0 * r, height, 4.0 * r))?;
+    let mut out = crate::boolean::combine(&m, &slab, crate::boolean::BoolMode::Intersect)?;
+    out.analytic_clean = true;
+    Ok(out)
 }
 
 fn join_rings_direct(rings: &[Vec<V3>], closed: bool) -> Mesh {
@@ -628,342 +775,124 @@ fn area2(poly: &[(f64, f64)]) -> f64 {
     s * 0.5
 }
 
-#[inline]
-fn point_in_tri2(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
-    let c1 = cross2(a, b, p);
-    let c2 = cross2(b, c, p);
-    let c3 = cross2(c, a, p);
-    c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
-}
-
-/// Triangulate a 2D CCW outer polygon with 0..N disjoint holes using Eberly's
-/// rightmost-vertex +X ray bridging and reflex-accelerated ear clipping.
-/// Returns `(all_2d_points, triangles_in_all_2d_points, outer_len, hole_ranges)`.
+/// Triangulates an outline with separate holes in it.
+/// Returns `(points, triangles, outer_len, hole_ranges)`: the outline's points come
+/// first, then each hole's.
 pub fn triangulate_polygon_with_holes(
-    outer_in: &[(f64, f64)],
-    holes_in: &[Profile],
+    outer: &[(f64, f64)],
+    holes: &[Profile],
 ) -> Result<(Vec<(f64, f64)>, Vec<[u32; 3]>, usize, Vec<(usize, usize)>)> {
-    if outer_in.len() < 3 {
+    if outer.len() < 3 {
         return Err("plate outer contour needs >= 3 points");
     }
-    // Normalize outer to CCW
-    let mut outer: Vec<(f64, f64)> = outer_in.to_vec();
-    if area2(&outer) < 0.0 {
-        outer.reverse();
+    let total = outer.len() + holes.iter().map(Vec::len).sum::<usize>();
+    let mut pts = Vec::with_capacity(total);
+    let mut lens = Vec::with_capacity(holes.len() + 1);
+    let mut ranges = Vec::with_capacity(holes.len());
+    pts.extend_from_slice(outer);
+    lens.push(outer.len() as u32);
+    // The outline runs counter-clockwise and holes the other way.
+    if area2(outer) < 0.0 {
+        pts.reverse();
     }
-    // Build unified vertex array: outer[0..outer_len], then each hole (normalized to CW)
-    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(
-        outer.len() + holes_in.iter().map(|h| h.len()).sum::<usize>(),
-    );
-    let outer_len = outer.len();
-    pts.extend_from_slice(&outer);
-
-    let mut hole_ranges = Vec::with_capacity(holes_in.len());
-    // Store (max_x, hole_index, local_max_vertex_idx)
-    let mut hole_order: Vec<(f64, usize, usize)> = Vec::with_capacity(holes_in.len());
-    for (hi, h_raw) in holes_in.iter().enumerate() {
-        if h_raw.len() < 3 {
+    for h in holes {
+        if h.len() < 3 {
             return Err("hole contour needs >= 3 points");
         }
-        let mut h = h_raw.clone();
-        // Holes must be CW (area < 0)
-        if area2(&h) > 0.0 {
-            h.reverse();
-        }
         let start = pts.len();
-        let mut best_local = 0usize;
-        let mut best_x = f64::NEG_INFINITY;
-        for (k, &q) in h.iter().enumerate() {
-            if q.0 > best_x {
-                best_x = q.0;
-                best_local = k;
-            }
+        pts.extend_from_slice(h);
+        if area2(h) > 0.0 {
+            pts[start..].reverse();
         }
-        pts.extend_from_slice(&h);
-        hole_ranges.push((start, h.len()));
-        hole_order.push((best_x, hi, best_local));
+        lens.push(h.len() as u32);
+        ranges.push((start, h.len()));
     }
-
-    // Sort holes by rightmost X descending (Eberly's invariant: no unprocessed hole lies to the right!)
-    crate::math::sort_by(&mut hole_order, |a, b| a.0 > b.0);
-
-    // Active polygon ring of vertex indices into `pts` (reusing 2 preallocated buffers -> zero per-hole realloc churn!)
-    let max_poly_len = outer_len + hole_ranges.iter().map(|r| r.1 + 2).sum::<usize>();
-    let mut poly: Vec<u32> = Vec::with_capacity(max_poly_len);
-    let mut next_poly: Vec<u32> = Vec::with_capacity(max_poly_len);
-    for i in 0..outer_len as u32 {
-        poly.push(i);
-    }
-
-    for &(_, hi, local_m) in &hole_order {
-        let (h_start, h_len) = hole_ranges[hi];
-        let m_idx = (h_start + local_m) as u32;
-        let m = pts[m_idx as usize];
-
-        // 1. Cast ray +X from M against all edges of `poly` to find closest intersection I
-        let mut best_ix = f64::INFINITY;
-        let mut best_edge = 0usize;
-        let mut hit_vertex: Option<usize> = None;
-        let pn = poly.len();
-        for i in 0..pn {
-            let a_id = poly[i];
-            let b_id = poly[(i + 1) % pn];
-            let a = pts[a_id as usize];
-            let b = pts[b_id as usize];
-            // Check exact horizontal vertex hit at M.y
-            if (a.1 - m.1).abs() < 1e-11 && a.0 > m.0 - 1e-11 && a.0 < best_ix {
-                // Only valid if M is inside the interior angle at `a`
-                let prev = pts[poly[(i + pn - 1) % pn] as usize];
-                let next = b;
-                if vertex_sees_point(prev, a, next, m) {
-                    best_ix = a.0;
-                    best_edge = i;
-                    hit_vertex = Some(i);
-                }
-            }
-            // Ray +X crosses edge a->b when y straddles m.1 (a.1 <= m.1 < b.1 or b.1 <= m.1 < a.1)
-            // Note: for CCW outer polygon, exterior is to the right of directed edge, so a ray from
-            // inside going +X hits edges going UP (a.1 < b.1)!
-            if a.1 < m.1 && b.1 > m.1 {
-                let t = (m.1 - a.1) / (b.1 - a.1);
-                let ix = a.0 + t * (b.0 - a.0);
-                if ix >= m.0 - 1e-11 && ix < best_ix {
-                    best_ix = ix;
-                    best_edge = i;
-                    hit_vertex = None;
-                }
-            }
-        }
-
-        // 2. Choose mutually visible vertex `vis_pos` in `poly`
-        let vis_pos = if let Some(vi) = hit_vertex {
-            vi
-        } else {
-            let a_id = poly[best_edge];
-            let b_id = poly[(best_edge + 1) % pn];
-            let a = pts[a_id as usize];
-            let b = pts[b_id as usize];
-            let p_pos = if a.0 >= b.0 { best_edge } else { (best_edge + 1) % pn };
-            let p = pts[poly[p_pos] as usize];
-            let i_pt = (best_ix, m.1);
-
-            // Check if any reflex vertex of `poly` lies inside triangle (M, I, P)
-            let mut best_reflex: Option<(usize, f64, f64)> = None; // (pos, angle_cos, dist_sq)
-            for k in 0..pn {
-                if k == p_pos {
-                    continue;
-                }
-                let r_id = poly[k];
-                if r_id == poly[p_pos] {
-                    continue;
-                }
-                let r = pts[r_id as usize];
-                let prev = pts[poly[(k + pn - 1) % pn] as usize];
-                let next = pts[poly[(k + 1) % pn] as usize];
-                // Must be reflex (cross < 0 for CCW) and inside triangle (M, I, P)
-                if cross2(prev, r, next) >= 1e-12 {
-                    continue;
-                }
-                // Check triangle (M, I, P) regardless of whether P is above or below M
-                let inside = if p.1 >= m.1 {
-                    point_in_tri2(r, m, i_pt, p)
-                } else {
-                    point_in_tri2(r, m, p, i_pt)
-                };
-                if inside && vertex_sees_point(prev, r, next, m) {
-                    let dx = r.0 - m.0;
-                    let dy = r.1 - m.1;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 > 1e-18 {
-                        let cos_a = dx / fsqrt(d2); // maximize cos_a (smallest angle to +X)
-                        let better = match best_reflex {
-                            None => true,
-                            Some((_, bc, bd)) => cos_a > bc + 1e-12 || ((cos_a - bc).abs() <= 1e-12 && d2 < bd),
-                        };
-                        if better {
-                            best_reflex = Some((k, cos_a, d2));
-                        }
-                    }
-                }
-            }
-            best_reflex.map(|x| x.0).unwrap_or(p_pos)
-        };
-
-        // 3. Splice hole into `poly` right after `vis_pos` reusing `next_poly`:
-        next_poly.clear();
-        next_poly.extend_from_slice(&poly[..=vis_pos]);
-        for step in 0..=h_len {
-            let v = (h_start + (local_m + step) % h_len) as u32;
-            next_poly.push(v);
-        }
-        next_poly.push(poly[vis_pos]);
-        next_poly.extend_from_slice(&poly[vis_pos + 1..]);
-        core::mem::swap(&mut poly, &mut next_poly);
-    }
-    drop(next_poly);
-
-    // 4. Fast ear clipping with doubly-linked ring & reflex vertex tracking (u32 -> half RAM!)
-    let m = poly.len();
-    let mut prev = vec![0u32; m];
-    let mut next = vec![0u32; m];
-    let mut active = vec![true; m];
-    for i in 0..m {
-        prev[i] = (if i == 0 { m - 1 } else { i - 1 }) as u32;
-        next[i] = (if i + 1 == m { 0 } else { i + 1 }) as u32;
-    }
-
-    // Track reflex vertices in 16 X-sorted spatial buckets -> O(1) ear checks even with 91+ holes!
-    let mut min_px = f64::INFINITY;
-    let mut max_px = f64::NEG_INFINITY;
-    for &(px, _) in &pts {
-        if px < min_px { min_px = px; }
-        if px > max_px { max_px = px; }
-    }
-    let inv_span_x = if max_px > min_px { 16.0 / (max_px - min_px) } else { 0.0 };
-    let bucket_of = |x: f64| -> usize {
-        (((x - min_px) * inv_span_x) as isize).clamp(0, 15) as usize
-    };
-    let mut is_reflex = vec![false; m];
-    let mut buckets: [Vec<u32>; 16] = Default::default();
-    for i in 0..m {
-        let a = pts[poly[prev[i] as usize] as usize];
-        let b = pts[poly[i] as usize];
-        let c = pts[poly[next[i] as usize] as usize];
-        if cross2(a, b, c) <= 1e-13 {
-            is_reflex[i] = true;
-            buckets[bucket_of(b.0)].push(i as u32);
-        }
-    }
-
-    let mut tris = Vec::with_capacity(m.saturating_sub(2));
-    let mut remaining = m;
-    let mut cur = 0usize;
-    let mut guard = 0usize;
-    let max_guard = m * 6 + 100;
-
-    while remaining > 3 {
-        if guard > max_guard {
-            let mut clipped_any = false;
-            let mut scan = cur;
-            for _ in 0..remaining {
-                let p_i = prev[scan] as usize;
-                let n_i = next[scan] as usize;
-                let va = poly[p_i];
-                let vb = poly[scan];
-                let vc = poly[n_i];
-                if va != vb && vb != vc && va != vc && cross2(pts[va as usize], pts[vb as usize], pts[vc as usize]) >= -1e-11 {
-                    tris.push([va, vb, vc]);
-                    next[p_i] = n_i as u32;
-                    prev[n_i] = p_i as u32;
-                    active[scan] = false;
-                    remaining -= 1;
-                    cur = n_i;
-                    clipped_any = true;
-                    break;
-                }
-                scan = n_i;
-            }
-            if !clipped_any {
-                return Err("plate hole triangulation failed; check overlapping holes");
-            }
-            guard = 0;
-            continue;
-        }
-        let p_i = prev[cur] as usize;
-        let n_i = next[cur] as usize;
-        let va = poly[p_i];
-        let vb = poly[cur];
-        let vc = poly[n_i];
-        let pa = pts[va as usize];
-        let pb = pts[vb as usize];
-        let pc = pts[vc as usize];
-        let area = cross2(pa, pb, pc);
-
-        let is_ear = if area > 1e-13 && va != vb && vb != vc && va != vc {
-            let min_x = pa.0.min(pb.0).min(pc.0) - 1e-11;
-            let max_x = pa.0.max(pb.0).max(pc.0) + 1e-11;
-            let min_y = pa.1.min(pb.1).min(pc.1) - 1e-11;
-            let max_y = pa.1.max(pb.1).max(pc.1) + 1e-11;
-            let b0 = bucket_of(min_x);
-            let b1 = bucket_of(max_x);
-            let mut blocked = false;
-            'bk: for bk in b0..=b1 {
-                for &rk_u32 in &buckets[bk] {
-                    let rk = rk_u32 as usize;
-                    if !active[rk] || !is_reflex[rk] {
-                        continue;
-                    }
-                    let vr = poly[rk];
-                    if vr == va || vr == vb || vr == vc {
-                        continue;
-                    }
-                    let pr = pts[vr as usize];
-                    if pr.0 < min_x || pr.0 > max_x || pr.1 < min_y || pr.1 > max_y {
-                        continue;
-                    }
-                    if point_in_tri2(pr, pa, pb, pc) {
-                        blocked = true;
-                        break 'bk;
-                    }
-                }
-            }
-            !blocked
-        } else {
-            false
-        };
-
-        if is_ear {
-            tris.push([va, vb, vc]);
-            next[p_i] = n_i as u32;
-            prev[n_i] = p_i as u32;
-            active[cur] = false;
-            remaining -= 1;
-            for &nb in &[p_i, n_i] {
-                let was = is_reflex[nb];
-                let pb_nb = pts[poly[nb] as usize];
-                let now = cross2(
-                    pts[poly[prev[nb] as usize] as usize],
-                    pb_nb,
-                    pts[poly[next[nb] as usize] as usize],
-                ) <= 1e-13;
-                is_reflex[nb] = now;
-                if now && !was {
-                    buckets[bucket_of(pb_nb.0)].push(nb as u32);
-                }
-            }
-            cur = n_i;
-            guard = 0;
-        } else {
-            cur = n_i;
-            guard += 1;
-        }
-    }
-
-    if remaining == 3 {
-        let p_i = prev[cur] as usize;
-        let n_i = next[cur] as usize;
-        let (va, vb, vc) = (poly[p_i], poly[cur], poly[n_i]);
-        if va != vb && vb != vc && va != vc && cross2(pts[va as usize], pts[vb as usize], pts[vc as usize]).abs() > 1e-14 {
-            tris.push([va, vb, vc]);
-        }
-    }
-
-    Ok((pts, tris, outer_len, hole_ranges))
+    let ids: Vec<u32> = (0..total as u32).collect();
+    let mut tris = Vec::with_capacity(total + 2 * holes.len());
+    crate::tri2d::triangulate(&ids, &lens, |i| pts[i as usize], &mut tris)?;
+    Ok((pts, tris, outer.len(), ranges))
 }
 
-#[inline]
-fn vertex_sees_point(prev: (f64, f64), v: (f64, f64), next: (f64, f64), q: (f64, f64)) -> bool {
-    let left_turn = cross2(prev, v, next) >= 0.0;
-    if left_turn {
-        cross2(prev, v, q) >= -1e-11 && cross2(v, next, q) >= -1e-11
-    } else {
-        !(cross2(v, prev, q) > 1e-11 && cross2(next, v, q) > 1e-11)
+
+fn ring_box(ring: &[(f64, f64)]) -> [f64; 4] {
+    ring.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, q| {
+        [b[0].min(q.0), b[1].min(q.1), b[2].max(q.0), b[3].max(q.1)]
+    })
+}
+
+fn in_ring(ring: &[(f64, f64)], q: (f64, f64)) -> bool {
+    let mut inside = false;
+    let mut a = ring[ring.len() - 1];
+    for &b in ring {
+        if (a.1 > q.1) != (b.1 > q.1) && q.0 < a.0 + (b.0 - a.0) * (q.1 - a.1) / (b.1 - a.1) {
+            inside = !inside;
+        }
+        a = b;
     }
+    inside
+}
+
+/// Whether edge `a b` meets or touches the ring.
+fn edge_meets(a: (f64, f64), b: (f64, f64), ring: &[(f64, f64)], slack: f64) -> bool {
+    let mut c = ring[ring.len() - 1];
+    ring.iter().any(|&d| {
+        let e = core::mem::replace(&mut c, d);
+        if e.0.max(d.0) + slack < a.0.min(b.0) || a.0.max(b.0) + slack < e.0.min(d.0)
+            || e.1.max(d.1) + slack < a.1.min(b.1) || a.1.max(b.1) + slack < e.1.min(d.1)
+        {
+            return false;
+        }
+        let len = |u: (f64, f64), v: (f64, f64)| (u.0 - v.0).abs() + (u.1 - v.1).abs();
+        let (s, t) = (slack * len(a, b), slack * len(e, d));
+        let (p, q) = (cross2(a, b, e), cross2(a, b, d));
+        let (u, v) = (cross2(e, d, a), cross2(e, d, b));
+        !(p > s && q > s || p < -s && q < -s || u > t && v > t || u < -t && v < -t)
+    })
+}
+
+/// Whether every hole lies inside the outline without touching it or another hole.
+/// Only such plates can be extruded directly; others need cutting.
+pub fn holes_apart(outer: &[(f64, f64)], holes: &[Profile]) -> bool {
+    if outer.len() < 3 || holes.iter().any(|h| h.len() < 3) {
+        return true; // reported by the extrusion
+    }
+    let all = ring_box(outer);
+    let slack = 1e-9 * (all[2] - all[0]).max(all[3] - all[1]);
+    let mut boxes: Vec<([f64; 4], usize)> = holes.iter().map(|h| ring_box(h)).zip(0..).collect();
+    crate::math::sort_by(&mut boxes, |a, b| a.0[0] < b.0[0]);
+    let widest = boxes.iter().fold(0.0f64, |w, (b, _)| w.max(b[2] - b[0])) + slack;
+    let near = |a: &[f64; 4], b: &[f64; 4]| a[1] <= b[3] + slack && b[1] <= a[3] + slack && a[0] <= b[2] + slack && b[0] <= a[2] + slack;
+    for (k, (bb, i)) in boxes.iter().enumerate() {
+        let h = &holes[*i];
+        if !in_ring(outer, h[0]) {
+            return false;
+        }
+        for (other, j) in boxes[k + 1..].iter().take_while(|o| o.0[0] <= bb[2] + slack) {
+            let g = &holes[*j];
+            if near(bb, other)
+                && (in_ring(h, g[0]) || in_ring(g, h[0])
+                    || (0..h.len()).any(|e| edge_meets(h[e], h[(e + 1) % h.len()], g, slack)))
+            {
+                return false;
+            }
+        }
+    }
+    let mut a = outer[outer.len() - 1];
+    outer.iter().all(|&b| {
+        let edge = ring_box(&[a, b]);
+        let from = boxes.partition_point(|o| o.0[0] < edge[0] - widest);
+        let clear = boxes[from..]
+            .iter()
+            .take_while(|o| o.0[0] <= edge[2] + slack)
+            .all(|o| !near(&edge, &o.0) || !edge_meets(a, b, &holes[o.1], slack));
+        a = b;
+        clear
+    })
 }
 
 /// Extrude a 2D polygon with 0..N holes along Y (centered at Y = 0, thickness = `height`).
 /// 2D `(x, y)` maps to 3D `(x, ±height/2, -y)` so CCW in 2D faces +Y in Y-up Studio space!
-/// Mathematically guaranteed watertight 2-manifold with genus = holes.len()!
+/// Holes that overlap or run off the edge are cut one after another.
 pub fn extrude_plate(
     outer: &[(f64, f64)],
     holes: &[Profile],
@@ -971,6 +900,13 @@ pub fn extrude_plate(
 ) -> Result<Mesh> {
     if height <= 0.0 {
         return Err("plate thickness must be positive");
+    }
+    if !holes_apart(outer, holes) {
+        let mut solid = crate::csg::Solid::new(extrude_plate(outer, &[], height)?);
+        for h in holes {
+            solid.apply(&extrude_plate(h, &[], height * 1.5)?, crate::boolean::BoolMode::Cut)?;
+        }
+        return solid.finish();
     }
     let (pts, cap_tris, outer_len, hole_ranges) = triangulate_polygon_with_holes(outer, holes)?;
     let n_pts = pts.len();

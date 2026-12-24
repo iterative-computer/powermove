@@ -259,6 +259,8 @@ var<private> exposure_moment: u32 = 0u;
 var<private> exposure_moments: u32 = 1u;
 fn sequence_index() -> u32 { return cur_sample_idx * exposure_moments + exposure_moment; }
 var<private> sample_material: u32;
+// The instance and material this path sees directly, plus one; 0: nothing.
+var<private> seen_surface: vec2u;
 var<private> sample_albedo:vec3f=vec3f(0.);
 var<private> sample_normal:vec3f=vec3f(0.);
 var<private> glass_guide_pending:bool=false;
@@ -366,6 +368,14 @@ fn inv_neutral_trace(y0: vec3f) -> vec3f {
   let x = select(m1 + 0.04, sqrt(max(m1, 0.0) / 6.25), m1 < 0.04);
   return c1 + vec3f(x - m1);
 }
+
+// The floor's shade is a share of a finished colour, and the film holds light.
+// The curve between them bends upward, so noise in one pixel's shade would come
+// out as a lighter shadow. Keep the shade as plain light, up to FLOOR_MOST times
+// the backdrop, and let finish_floor() in oidn-pack.wgsl bend the clean result.
+// The other films resolve the floor themselves or have rays enough.
+const FLOOR_MOST = 4.;
+fn floor_apart() -> bool { return mode() == 3u && P.backdrop.w >= 0.5 && !native_guides(); }
 
 // Older WebGPU hosts keep the original 16-byte emission allocation. Rust
 // additionally keeps RGB second moments/edge flags and a 1024-entry film CDF.
@@ -2543,6 +2553,9 @@ fn lobe_probs(m: Material, nv: f32, coat_nv:f32) -> Lobes {
     w.spec -= moved;
     w.diff += moved;
   }
+  // With a path or two a pixel, one in a hundred spent on an almost black base
+  // is a pixel in a hundred without its reflection.
+  if (mode() == 2u && w.diff < 0.03 * w.spec) { w.diff = 0.; }
   let fit = fabric_fit(m);
   // Sample even on a black base, where the diffuse probability is zero.
   if (fit.z > 0.) {
@@ -4090,6 +4103,24 @@ fn ensure_valid_reflection(ng: vec3f, v: vec3f, n: vec3f) -> vec3f {
   return select(ng, safe_normalize(fixed), dot(fixed, fixed) > 1e-12);
 }
 
+// Cycles' own form of the same limit, for fabric: a strand has few sides, so
+// much of it turns away from the eye well before its edge. The tilt from the
+// real face shrinks in its own plane until the mirror ray clears that face:
+// with t the tilt, a*cos(2t) + b*sin(2t) = limit. This never jumps.
+fn strand_normal(ng: vec3f, v: vec3f, n: vec3f) -> vec3f {
+  let a = dot(ng, v);
+  if (a <= 1e-6) { return select(n, ng, dot(n, v) <= 0.); }
+  let limit = min(.01, .9 * a);
+  if (dot(n, v) > 0. && 2. * dot(n, v) * dot(n, ng) - a >= limit) { return n; }
+  let across = n - ng * dot(n, ng);
+  if (dot(across, across) <= 1e-12) { return ng; }
+  let tangent = normalize(across);
+  let b = dot(tangent, v);
+  let root = sqrt(max(0., b * b + (a - limit) * (a + limit)));
+  let slope = select((a - limit) / max(root - b, 1e-8), (root + b) / (a + limit), b >= 0.);
+  return normalize(ng + slope * tangent);
+}
+
 struct Surface { p: vec3f, n: vec3f, ng: vec3f, uv: vec2f, m: Material, object: u32 }
 
 fn smooth_normal(h: Hit) -> vec3f {
@@ -4398,7 +4429,11 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   // makes every reflective BSDF return zero. Fall back to the real face normal
   // only for that invalid frame; retain authored smooth/bump normals elsewhere.
   let facing = select(-1., 1., dot(ng, -rd) >= 0.);
-  if (dot(n, -rd) * facing <= 0.) { n = ng; }
+  if (cap_on(2048u) && m.layers.x > 0. && !is_imported) {
+    // Settled before the sheen's strength is worked out below: that depends
+    // steeply on this angle, and the wrong one gives strands silver outlines.
+    n = strand_normal(ng, -rd * facing, n);
+  } else if (dot(n, -rd) * facing <= 0.) { n = ng; }
   if (spec_on(134217728u) && dot(coat_normal, -rd) * facing <= 0.) { coat_normal = ng; }
   m.spec.x = max(m.spec.x, 0.002);
   if(!is_imported){spec_color.w=m.spec.x;}
@@ -4702,15 +4737,24 @@ fn motion_iris_sample(u: vec2f) -> vec3f {
   return vec3f(polar.x * vec2f(cos(a), sin(a)), 1.);
 }
 
-// Rotate the disk pattern per frame with a separate shift per pixel. Opposite
+// Where on the lens a pixel starts. Neighbours step evenly over it, so any few
+// of them next to each other cover it well, and averaging them leaves half the
+// grain or less that chance would. Of all such lattices, this one had the
+// least left over edges in every direction.
+fn lens_shift() -> vec2f {
+  let pixel = vec2u(cur_pixel_idx % P.dims.x, cur_pixel_idx / P.dims.x);
+  // This stride keeps successive frames about an eighth-turn apart
+  // instead of nearly swapping the two sides of the same diameter.
+  let frame = qmc_point(pcg(12301u), 37u, P.dims.z * 9u);
+  return frame + vec2f(vec2u(pixel.x * 2732672943u + pixel.y * 4099503335u, pixel.x * 3181539975u + pixel.y * 1812647999u) >> vec2u(8u)) / 16777216.;
+}
+
+// Rotate the disk pattern per frame with a shift for each pixel. Opposite
 // angles straddle a silhouette, and the first four paths cover one point
 // in each quadrant and each equal-area annulus. A final pair for dispersion
 // sits halfway between the first two axes. Keep the bounce RNG independent.
 fn motion_disk_sample() -> vec2f {
-  let key = cur_pixel_idx ^ pcg(12301u);
-  // This stride keeps successive frames about an eighth-turn apart
-  // instead of nearly swapping the two sides of the same diameter.
-  let offset = qmc_point(key, 37u, P.dims.z * 9u);
+  let offset = lens_shift();
   let pair = cur_sample_idx / 2u;
   let turn = select(0.25 * f32(pair), 0.125, pair == 2u);
   let point = fract(offset + vec2f(turn + 0.5 * f32(cur_sample_idx & 1u)));
@@ -4719,8 +4763,8 @@ fn motion_disk_sample() -> vec2f {
 }
 
 fn camera_ray(px: vec2f) -> array<vec3f, 2> {
-  // Live uses a pinhole. The temporal path keeps its original random
-  // sequence while native and progressive paths share the lens lattice.
+  // Live uses a pinhole. The temporal path spreads a pattern over
+  // neighbours while native and progressive paths share the lens lattice.
   let use_lens = spec_on(32768u) && P.cam_pos.w > 0. && mode() != 1u;
   var aperture = vec2f(0.);
   if (use_lens) {
@@ -4730,10 +4774,11 @@ fn camera_ray(px: vec2f) -> array<vec3f, 2> {
     } else if (round(P.iris.x) < 3. || P.iris.z >= 1.) {
       aperture = motion_disk_sample();
     } else {
+      u = lens_shift() + f32(cur_sample_idx) * vec2f(.75487767, .56984029);
       for (var attempt = 0u; attempt < 64u; attempt++) {
-        let point = motion_iris_sample(u);
+        let point = motion_iris_sample(fract(u));
         if (point.z > 0.) { aperture = point.xy; break; }
-        u = rnd2();
+        u += vec2f(.38196601, .27639320);
       }
     }
   }
@@ -4906,6 +4951,7 @@ fn path_core(px: vec2f)->Sample {
   }
   var gi_open = false;
   sample_albedo=vec3f(0.);
+  seen_surface=vec2u(0u);
   sample_normal=vec3f(0.);
   glass_guide_pending=false;
   primary_unshadowed=0.;
@@ -4968,7 +5014,7 @@ fn path_core(px: vec2f)->Sample {
   // Looking through several panes uses up bounces before the view begins.
   var clear_bounces = 0u;
   var frosted = false; // this path has met frosted glass
-  let leg_count = select(select(1u, 2u, (mode() == 2u || mode() == 3u) && (spec_on(134217728u) || spec_on(131072u))),
+  let leg_count = select(select(1u, 2u, ((mode() == 2u || mode() == 3u) && spec_on(134217728u)) || (mode() != 1u && !opaque_native && spec_on(131072u))),
       3u, mode() == 3u && cap_on(8u));
   for (var leg = 0u; leg < leg_count; leg++) {
     if (leg >= 1u) {
@@ -5017,8 +5063,9 @@ fn path_core(px: vec2f)->Sample {
         chain = select(3, 0, map_count() > 0u);
       }
     }
-    let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() == 3u), split_leg);
+    let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() != 2u), split_leg);
     var hair_exits = 0u;
+    var clear_passes = 0u;
   for (var b = 0u; b <= leg_max + 2u + clear_bounces; b++) {
     path_depth = b;
     if (b > leg_max + clear_bounces && !primary) { break; }
@@ -5298,6 +5345,12 @@ fn path_core(px: vec2f)->Sample {
       if (!front && is_hair(m) && b > 0u && hair_exits < 8u) {
         b -= 1u;
         hair_exits += 1u;
+      } else if (view_blur < 0.1 && b >= leg_max && clear_passes < 64u) {
+        // The crown of a tree holds dozens of leaf cards in a row. A view
+        // through their empty parts must not run out of bounces and end in
+        // black before it meets something.
+        b -= 1u; // from 0 it wraps, and the loop's own step brings it back
+        clear_passes += 1u;
       }
       minimum = coverage_minimum(sf.p, h.t);
       ro = sf.p;
@@ -5314,6 +5367,7 @@ fn path_core(px: vec2f)->Sample {
     }
     if (primary) {
       glow_see(h);
+      seen_surface = vec2u(u32(h.inst), u32(tris[u32(h.tri)].uv2m.z)) + 1u;
       if (spec_on(67108864u) && m.extra.z < 0.999) { glow_see_through(m.extra.z < 0.5); }
       s.object=hit_object(h)+1u;s.normal=n;
       let product_instant = (u32(P.ambient.w) & (1u << 23u)) != 0u;
@@ -5600,8 +5654,11 @@ fn path_core(px: vec2f)->Sample {
     // native and GI candidate paths, or the first in neural frames.
     let rr_start = select(select(3u, 2u, mode() == 3u || (mode() == 0u && (P.opts.y & 131072u) != 0u) || gi_fast_rr()), 1u, mode() == 2u);
     // Neural frames mostly decide at the end of this loop, knowing what the
-    // next bounce will bring.
-    if (b >= rr_start && (mode() != 2u || w.trans > 0. || thin_leaf(m) || m.emit.w > 0.)) {
+    // next bounce will bring. What still shows sharply is not left to luck:
+    // the faint reflection of a bright sky in a panel behind glass would be
+    // darkness with a few white dots.
+    let in_view = mode() == 2u && view_blur < 0.1 && b <= 3u;
+    if (b >= rr_start && !in_view && (mode() != 2u || w.trans > 0. || thin_leaf(m) || m.emit.w > 0.)) {
       let q = clamp(max(tp.x, max(tp.y, tp.z)) * select(1., .5, mode() == 2u), select(0.10, 0.05, mode() == 2u), 0.95);
       if (select(rnd(), tile_rnd(b * 4u + 2u), mode() == 2u) > q) { break; }
       tp /= q;
@@ -5678,14 +5735,17 @@ fn path_core(px: vec2f)->Sample {
       var F = fresnel_dielectric(cos_h, eta);
       if (full_color) { F = dot(reflectance, vec3f(1. / 3.)); }
       let refr_d = select(refract(-v, hm, 1.0 / eta), -v, thin_glass(m));
-      // In Instant modes, deterministically split the primary dielectric
-      // entry into reflection + refraction to eliminate binary grazing Fresnel noise.
+      // Deterministically split the primary dielectric entry into reflection +
+      // refraction to eliminate binary grazing Fresnel noise. A faint highlight
+      // left to chance is also what adaptive sampling stops too early on: some
+      // pixels have yet to meet it, and look finished.
       var trans_pdf = 0.0;
-      if (!opaque_native && was_primary && front && (mode() == 2u || mode() == 3u) && all(split_tp <= vec3f(0.0)) && dot(refr_d, refr_d) >= 0.5 && F > 0.001 && F < 0.999) {
+      if (!opaque_native && was_primary && front && mode() != 1u && all(split_tp <= vec3f(0.0)) && dot(refr_d, refr_d) >= 0.5 && F > 0.001 && F < 0.999) {
         if (sampling_lobes.y > 0.0) {
           shading.prev_light_group = shading.light_group;
           split_tp = tp * F;
-          if (parting) { split_tp = whole * glass_spectrum(m.extra.x, m.layers.z, cos_h, entering); }
+          if (full_color) { split_tp = whole * reflectance; }
+          else if (parting) { split_tp = whole * glass_spectrum(m.extra.x, m.layers.z, cos_h, entering); }
           split_ro = sf.p + ng * ray_epsilon();
           split_rd = reflect(-v, hm);
           split_lg = shading.light_group;
@@ -5693,6 +5753,7 @@ fn path_core(px: vec2f)->Sample {
         if (limits.z > 0u && used.z >= limits.z) { break; }
         used.z++;
         rd = refr_d; ro = sf.p - ng * ray_epsilon(); tp *= (1.0 - F) * m.base.xyz;
+        if (full_color) { tp *= transmitted_band(reflectance, F, band); }
         if (volume.w > 0.0) {
           volume_absorption = glass_absorption(volume);
         }
@@ -5723,7 +5784,7 @@ fn path_core(px: vec2f)->Sample {
           }else if(!entering){volume_absorption=vec3f(0.);}
         }
       }
-      if (mode() == 3u && plain_sight && m.spec.x < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
+      if (mode() >= 2u && plain_sight && m.spec.x < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
       let photon_glass = m.spec.w * (1.0 - m.base.w) > 0.5;
       if (chain == 1 || chain == 2) { chain = select(0, 2, photon_glass); } else if (chain == 3) { chain = 0; }
       if (chain == 2) { lamp_share = vec3f(0.); }
@@ -5898,7 +5959,8 @@ fn path_core(px: vec2f)->Sample {
     if (pdf <= 1e-8) { break; }
     if (mirror_aiming() && mirrors_met == 0u) { gloss.pdf = pdf; }
     tp *= f / pdf;
-    if (mode() == 2u && b >= 1u) {
+    if (mode() == 2u && b >= 1u && view_blur < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
+    if (mode() == 2u && b >= 1u && (view_blur >= 0.1 || b > 3u)) {
       let reach = max(tp.x, max(tp.y, tp.z));
       let q = clamp(reach, .20, .95);
       if (q < 1.) {
@@ -6059,6 +6121,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var footprint = vec4f(0.);
   var footprint_light = 0.;
   var first_material = 0u;
+  var first_seen = vec2u(0u);
+  var outline = false;
   var first_sample = 0u;
   if (mode() == 0u && P.counts.z == 0u) { first_sample = u32(accum[idx].w); }
   // Go on where the steps before stopped: the same points on the lens again
@@ -6218,6 +6282,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       if (refine > 0u) { total_samples = select(refine, max(16u, refine), opaque_native); }
       albedo_sum += sample_albedo;
       normal_sum += sample_normal;
+      if (i == 0u) { first_seen = seen_surface; }
+      outline = outline || any(seen_surface != first_seen);
     }
     specular_pixel=max(specular_pixel,specular_observation);
     if (watches_caustics()) { caustic_sum += dot(caustic_light, vec3f(0.2126, 0.7152, 0.0722)); }
@@ -6346,12 +6412,16 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       let measured = vec4f(caustic_sum * gain, seen * gain, luck_sum * gain * gain, noise);
       ebuf[w*h+idx] = select(mix(ebuf[w*h+idx], measured, blend), measured, prev_steps <= 0.0);
     }
-    let cur_ebuf = vec4f(em * inv_n * P.env_zenith.w, select(coverage, 1., P.backdrop.w >= 0.5));
+    let cur_ebuf = vec4f(em * inv_n * P.env_zenith.w, select(coverage, 1., P.backdrop.w >= 0.5 && !floor_apart()));
     var cur_accum: vec4f;
     if (separate_receiver()) {
       let cur_recv = vec4f(receiver * inv_n, 0., 0.);
       ebuf[w*h+idx] = select(mix(ebuf[w*h+idx], cur_recv, blend), cur_recv, prev_steps <= 0.0);
       cur_accum = vec4f(clamp(scene_lin, vec3f(0.), vec3f(60000.)), coverage);
+    } else if (floor_apart()) {
+      let open = min(max(shade, 0.), FLOOR_MOST) * (1. - coverage);
+      let hdr = scene_lin + inv_neutral_trace(decode_srgb(clamp(P.backdrop.xyz, vec3f(0.), vec3f(1.)))) * open;
+      cur_accum = vec4f(min(max(hdr, vec3f(0.0)), vec3f(60000.0)), open / FLOOR_MOST);
     } else if (P.backdrop.w >= 0.5) {
       let bg_target = decode_srgb(clamp(P.backdrop.xyz * min(shade, 1.), vec3f(0.0), vec3f(1.0)));
       let hdr = scene_lin + inv_neutral_trace(bg_target) * (1.0 - coverage);
@@ -6364,7 +6434,13 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
         blur_radius_pixels(nd.w) * max(1., P.iris.w), blur_n > 0.0 && object != 0u && nd.w > 0.);
     // The albedo guide's spare channel carries the nearest first-hit
     // distance for export history (oidn-temporal.wgsl). OIDN reads RGB only.
-    let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), select(-1.0, nd.w, object != 0u));
+    // Its lowest bit marks a pixel shared by two surfaces of which one glows,
+    // in any moment so far, for steady_glow() in oidn-pack.wgsl. Edges in
+    // perfect focus need no help: rays spread evenly over a pixel, not a lens.
+    var marked = bitcast<u32>(select(-1.0, nd.w, object != 0u)) & ~1u;
+    if (outline && mean_blur_px > 0.1 && any(em > vec3f(0.))) { marked |= 1u; }
+    if (prev_steps > 0.) { marked |= bitcast<u32>(bgsum[idx].w) & 1u; }
+    let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), bitcast<f32>(marked));
     let cur_nrm = vec4f(safe_normalize(normal_sum), mean_blur_px);
     if (shutter.doubt) {
       // How far this pixel may still be from its answer, as the eye sees it.
