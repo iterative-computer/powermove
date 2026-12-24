@@ -781,9 +781,9 @@ async fn handle(
                 let (docks, name) = layout_plan(args, |id| registered(editor, id, cx)).map_err(|error| Error::invalid(error.to_string()))?;
                 let studio = studio_extensions(args, &c.read(cx).kernel.state())?;
                 let note = if studio.is_empty() {
-                    "Saved as a new workspace and shown in this window. New projects use this workspace. Previous workspaces remain available in Window ▸ Workspace."
+                    "Saved as a new layout and shown in this window. New projects use this layout. Previous layouts remain available in Window ▸ Layout."
                 } else {
-                    "Saved as a new studio and shown in this window: its extensions are on while it is active. Choosing another workspace in Window ▸ Workspace turns off the ones it turned on."
+                    "Saved as a new studio and shown in this window: its extensions are on while it is active. Choosing another layout in Window ▸ Layout turns off the ones it turned on."
                 };
                 c.update(cx, |ctrl, cx| begin_interface_mod(ctrl, cx));
                 let (id, name) = editor
@@ -1689,7 +1689,7 @@ pub(crate) fn extension_layout_plan(
         }
     }
     validate_workspace_docks(&next.docks)?;
-    let name = args["name"].as_str().unwrap_or("Extension Workspace");
+    let name = args["name"].as_str().unwrap_or("Extension Layout");
     Ok((next.docks, name.to_owned()))
 }
 
@@ -1753,7 +1753,7 @@ pub(crate) fn layout_plan(
         .as_str()
         .map(str::trim)
         .filter(|n| !n.is_empty() && n.chars().count() <= 80)
-        .ok_or_else(|| anyhow::anyhow!("Name the new workspace (up to 80 characters)."))?;
+        .ok_or_else(|| anyhow::anyhow!("Name the new layout (up to 80 characters)."))?;
     let mut seen_docks = Vec::new();
     let mut seen_panels: Vec<String> = Vec::new();
     let mut docks = Vec::new();
@@ -1998,7 +1998,7 @@ fn composite_web_png(png: &[u8], ground: u32) -> Result<(Vec<u8>, u32, u32)> {
     let (w, h) = image.dimensions();
     if w == 0 || h == 0 {
         return Err(Error::invalid(
-            "Panel capture is empty. Read workspace state and try again.",
+            "Panel capture is empty. Read the window's state and try again.",
         ));
     }
     let bg = [
@@ -2146,7 +2146,7 @@ fn encode_window_capture(
 ) -> Result<Value> {
     if image.width() == 0 || image.height() == 0 {
         return Err(Error::invalid(
-            "Window capture is empty. Read workspace state and try again.",
+            "Window capture is empty. Read the window's state and try again.",
         ));
     }
     let actual_scale = if viewport_w > 0.0 {
@@ -2292,7 +2292,7 @@ fn grab(
     let h = px(&b["height"]).min(frame.height() - y0);
     if w == 0 || h == 0 {
         return Err(Error::invalid(
-            "Panel capture is empty. Read workspace state and try again.",
+            "Panel capture is empty. Read the window's state and try again.",
         ));
     }
     let stride = frame.width();
@@ -4805,7 +4805,7 @@ fn legacy_stock_state(
 ) -> (pm_shell::interface_mod::InterfaceBaseline, InterfaceAppState) {
     let mut plane = pm_shell::control_plane::EditorControlPlane::default();
     plane.chrome.toolbar.hide_extension_items = Some(true);
-    let mut record = pm_shell::workspace::preset(pm_shell::workspace::FALLBACK).expect("stock workspace");
+    let mut record = pm_shell::workspace::preset(pm_shell::workspace::FALLBACK).expect("stock layout");
     // A saved workspace may have deliberately closed extension panels. If
     // we discard that metadata, the host's re-registration after disabling
     // a fork auto-docks them (for example Anchor Point) into the stock layout.
@@ -5706,13 +5706,13 @@ mod lease_tests {
 #[cfg(test)]
 #[::core::prelude::v1::test]
 fn extension_workspace_layout_validates_docks_and_reserved_panels() {
-    let mut request = json!({"name":"Extension Workspace", "docks":[
+    let mut request = json!({"name":"Extension Layout", "docks":[
         {"id":"center","panels":[{"id":"viewer"}]},
         {"id":"bottom","panels":[{"id":"timeline"}]}
     ]});
     let registered = |id: &str| matches!(id, "viewer" | "timeline" | "inspector");
     let (docks, name) = layout_plan(&request, registered).unwrap();
-    assert_eq!(name, "Extension Workspace");
+    assert_eq!(name, "Extension Layout");
     assert_eq!(docks[0].groups[0].active(), "viewer");
     request["docks"][1]["panels"]
         .as_array_mut()

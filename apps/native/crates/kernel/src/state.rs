@@ -699,7 +699,7 @@ impl StateSnapshot {
                     if (key == "workspaces" || key == "workspaceTrash")
                         && value.as_ref().is_some_and(|v| v.as_array().is_none())
                     {
-                        return Err("Workspaces must be an array".into());
+                        return Err("Layouts must be an array".into());
                     }
                     match value {
                         Some(v) => {
@@ -794,7 +794,7 @@ impl StateSnapshot {
                     let settings = Arc::make_mut(&mut next.settings);
                     let mut all = workspace_list(settings, "workspaces");
                     let Some(at) = all.iter().position(|w| workspace_id(w) == Some(&id)) else {
-                        return Err("No such workspace".into());
+                        return Err("No such layout".into());
                     };
                     let mut record = all.remove(at);
                     if let Some(o) = record.as_object_mut() {
@@ -881,7 +881,7 @@ pub(crate) fn upsert_workspace(
     base: Option<&Value>,
 ) -> Result<(), String> {
     let id = workspace_id(&record)
-        .ok_or("A workspace needs an id")?
+        .ok_or("A layout needs an id")?
         .to_owned();
     let mut all = workspace_list(settings, "workspaces");
     match all.iter_mut().find(|w| workspace_id(w) == Some(&id)) {
@@ -910,7 +910,7 @@ fn apply_workspace_catalog(
     let mut stored = workspace_list(settings, "workspaces");
     let mut trash = workspace_list(settings, "workspaceTrash");
     for old in before {
-        let id = workspace_id(old).ok_or("A workspace needs an id")?;
+        let id = workspace_id(old).ok_or("A layout needs an id")?;
         if after.iter().any(|record| workspace_id(record) == Some(id)) { continue; }
         if let Some(at) = stored.iter().position(|record| workspace_id(record) == Some(id)) {
             // Do not remove a record changed by another writer after the checkpoint.
@@ -928,7 +928,7 @@ fn apply_workspace_catalog(
     settings.insert("workspaces".into(), Value::Array(stored));
     settings.insert("workspaceTrash".into(), Value::Array(trash));
     for record in after {
-        let id = workspace_id(record).ok_or("A workspace needs an id")?;
+        let id = workspace_id(record).ok_or("A layout needs an id")?;
         let old = before.iter().find(|old| workspace_id(old) == Some(id));
         if old == Some(record) { continue; }
         if old.is_none() {
@@ -1494,7 +1494,7 @@ mod extension_switch_tests {
             ..StateSnapshot::default()
         };
         let studio = ids(&["pages", "theme", "mine", "missing"]);
-        assert!(switch_studio(&state, &[], &[]).is_none(), "ordinary workspaces");
+        assert!(switch_studio(&state, &[], &[]).is_none(), "ordinary layouts");
         let on = switch_studio(&state, &[], &studio).unwrap();
         assert_eq!(on.expected_revision, Some(7));
         let (state, _) = state.stage(on).unwrap();
