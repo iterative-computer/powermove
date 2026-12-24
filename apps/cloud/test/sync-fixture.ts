@@ -65,7 +65,7 @@ export async function studio(data: Data) {
   const [workspace] = await db.insert(workspaces).values({ name: 'Studio' }).returning();
   await db.insert(workspaceMembers).values([{ workspaceId: workspace!.id, userId: owner.id, role: 'owner' }, { workspaceId: workspace!.id, userId: member.id, role: 'member' }]);
   const day = 86_400_000, now = Date.now();
-  await db.insert(subscriptions).values({ id: 'sub', userId: owner.id, stripeCustomerId: 'cus', stripePriceId: 'price', plan: 'aero', status: 'active', currentPeriodStart: new Date(now - day), currentPeriodEnd: new Date(now + day), stripeUpdatedAt: new Date() });
+  await db.insert(subscriptions).values({ id: 'sub', userId: owner.id, workspaceId: workspace!.id, stripeCustomerId: 'cus', stripePriceId: 'price', plan: 'aero', status: 'active', currentPeriodStart: new Date(now - day), currentPeriodEnd: new Date(now + day), stripeUpdatedAt: new Date() });
   const [film, other] = await db.insert(projects).values(['film', 'other'].map((name) => ({ documentId: name, name, workspaceId: workspace!.id, createdBy: owner.id }))).returning();
   await db.insert(projectGuests).values({ projectId: film!.id, userId: guest.id });
   return { env, app, owner, member, guest, stranger, workspace: workspace!.id, film: film!.id, other: other!.id, person };
