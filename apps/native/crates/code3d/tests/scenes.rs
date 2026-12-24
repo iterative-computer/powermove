@@ -348,3 +348,18 @@ fn a_tree_is_light_enough_to_copy_into_a_forest() {
     let (lo, hi) = s.parts[1].geo.positions.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p[1]), b.max(p[1])));
     assert!(lo > -0.2 && (4.5..6.).contains(&hi), "{lo} {hi}");
 }
+
+/// A full HD picture shows each texel of the sky some pixels wide, so a sun
+/// that ends within one is a stack of blocks.
+#[test]
+fn the_sun_fades_over_several_texels() {
+    let s = at("sky(skies({sun: [0, 0]}))\nsphere(1)", 0.);
+    let sky = s.sky.unwrap();
+    // Straight ahead is column 0, halfway down; the row above the horizon.
+    let row = (sky.height / 2 - 1) * sky.width;
+    let light: Vec<f32> = (0..24).map(|x| sky.pixels[row + x][1]).collect();
+    assert!(light[0] > 20., "{light:?}");
+    for pair in light.windows(2) {
+        assert!(pair[0] / pair[1] < 8., "{light:?}");
+    }
+}

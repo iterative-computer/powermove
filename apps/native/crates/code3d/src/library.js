@@ -182,7 +182,8 @@ skies = ({top = #2a62a8, low = #c3d8e6, ground = #55544f, sun = [-40, 30], power
     thick = smoothstep(edge, edge + 0.42, f)
     seen = smoothstep(edge - 0.04, edge + 0.16, f) * smoothstep(0, 0.05, d.y)
     lit = clamp(0.55 + (f - toward) * 1.5 - 0.5 * thick) + 0.7 * pow(near, 12) * (1 - thick) * min(power, 1)
-    disc = 30 * power * smoothstep(0.99975, 0.9999, dot(d, s)) * (1 - seen)
+    // Fades over a few of the sky's texels, or its edge shows them as blocks.
+    disc = 48 * power * exp((dot(d, s) - 1) * 10000) * (1 - seen)
     night = stars * smoothstep(0.13, 0.02, cell(d * 60)) * (0.3 + 0.9 * clamp(noise(d * 31) + 0.4)) * smoothstep(0, 0.15, d.y)
     return mix(mix(air + night, mix(shade, cloud, lit) * mix(1, low * 0.5 + 0.5, 0.5), seen), mix(air * 0.75, ground, smoothstep(0, -0.35, d.y)), smoothstep(0.004, -0.004, d.y)) + disc
   }
