@@ -678,6 +678,30 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     assert!(!p.one.confined("glow"));
 }
 
+/// What a guest brings from their own Library is the project's copy of it,
+/// whatever else they do with theirs.
+#[test]
+fn an_extension_a_guest_brings_is_the_projects_and_waits_for_a_member() {
+    let p = pair("brought", &[layer("a", None)], |_| {});
+    p.ada.extension("rig", &[("index.js", "// Ada's")]);
+    p.two.edit(|project| layers(project)[0] = layer("a", Some("rig.look")));
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.extension("rig", "index.js"), "// Ada's");
+    assert!(p.one.confined("rig") && !p.two.confined("rig"));
+    let held = p.sam.cloud().refs(&p.one.link()).unwrap().held;
+    let registry = Registry::read(&p.ada.profile()).unwrap();
+    let own = registry.find(&p.ada.profile().join("extensions/rig")).unwrap().cloud_id;
+    assert!(matches!(&held[..], [rig] if rig.guests.named().len() == 1 && rig.id.as_str() != own), "{held:?}");
+    // Changed there, it goes on from the project's.
+    p.two.change_extension("rig", "index.js", "// Ada's, better");
+    p.two.push();
+    p.one.pull();
+    assert_eq!(p.one.extension("rig", "index.js"), "// Ada's, better");
+    assert!(p.one.confined("rig"));
+    assert_eq!(fs::read_to_string(p.ada.profile().join("extensions/rig/index.js")).unwrap(), "// Ada's");
+}
+
 /// Kit's version has Ada's change in it: Kit's own Macs trust Kit, not Ada.
 #[test]
 fn a_version_with_another_guests_change_in_it_is_confined_on_its_authors_macs_too() {
