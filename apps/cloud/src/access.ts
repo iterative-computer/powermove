@@ -36,6 +36,13 @@ export function callerOf(c: Context<Env>): Caller {
 export const holdWorkspace = (tx: Db, workspaceId: string, how: 'share' | 'update') =>
   tx.execute(how === 'share' ? sql`select 1 from workspaces where id = ${workspaceId}::uuid for share` : sql`select 1 from workspaces where id = ${workspaceId}::uuid for update`);
 
+/** The person's own workspace: what a request that names no workspace is about. */
+export async function ownWorkspace(db: Db, userId: string): Promise<string> {
+  const [row] = await db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.personalOf, userId)).limit(1);
+  if (!row) throw new V2Error(401, 'unauthorized');
+  return row.id;
+}
+
 /** The caller's place in a workspace, or a 404. */
 export async function memberOf(tx: Db, caller: Caller, workspaceId: string, { hold }: Hold = {}): Promise<Member> {
   if (!UUID.test(workspaceId)) throw notFound();

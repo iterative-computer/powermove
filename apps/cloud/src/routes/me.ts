@@ -12,6 +12,7 @@ import { canViewDetail } from '../lifecycle';
 import { requireSession } from './session';
 import { enforce } from '../abuse';
 import { cancelSubscriptionsNow } from '../billing/checkout';
+import { ownWorkspace } from '../access';
 export const me = new Hono<Env>()
   .get('/', async (c) => {
     const s = requireSession(c);
@@ -113,7 +114,7 @@ export const me = new Hono<Env>()
   .delete('/', async (c) => {
     const s = requireSession(c);
     // Aerolite ends with the account: a Stripe failure refuses the delete (503 billing_unavailable).
-    await cancelSubscriptionsNow(c.var.data, c.env, s.userId);
+    await cancelSubscriptionsNow(c.var.data, c.env, await ownWorkspace(c.var.data.db, s.userId));
     await c.var.data.tx(async (tx) => {
       // The account's own workspace goes with it.
       await tx.update(workspaces).set({ deletedAt: new Date() }).where(eq(workspaces.personalOf, s.userId));

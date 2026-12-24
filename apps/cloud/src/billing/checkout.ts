@@ -14,22 +14,24 @@ import { V2Error } from '../v2-error';
 export const returnUrl = (env: CloudflareBindings, fallbackOrigin: string, status: 'success' | 'cancel' | 'portal' | 'extra') =>
   `${env.APP_ORIGIN ?? fallbackOrigin}/v2/billing/return?status=${status}`;
 
-/** The account's Stripe customer, created once and keyed to the user. */
-export async function customerFor(data: Data, stripe: Stripe, userId: string): Promise<string> {
+/** Who pays for what: the workspace whose plan and credits they are, and the person at the page. */
+export interface Payer { workspaceId: string; userId: string }
+
+/** The workspace's Stripe customer, created once and keyed to it. */
+export async function customerFor(data: Data, stripe: Stripe, { workspaceId, userId }: Payer): Promise<string> {
   const db = data.db;
-  const [existing] = await db.select().from(stripeCustomers).where(eq(stripeCustomers.userId, userId)).limit(1);
-  if (existing) return existing.stripeCustomerId;
+  const existing = await existingCustomer(data, workspaceId);
+  if (existing) return existing;
   const [account] = await db.select({ email: user.email, name: user.name }).from(user).where(eq(user.id, userId)).limit(1);
   if (!account) throw new V2Error(401, 'unauthorized');
-  const customer = await stripe.customers.create({ email: account.email, name: account.name, metadata: { userId } }, { idempotencyKey: `customer:${userId}` });
-  await db.insert(stripeCustomers).values({ userId, stripeCustomerId: customer.id }).onConflictDoNothing();
-  const [winner] = await db.select().from(stripeCustomers).where(eq(stripeCustomers.userId, userId)).limit(1);
-  return winner!.stripeCustomerId;
+  const customer = await stripe.customers.create({ email: account.email, name: account.name, metadata: { userId, workspaceId } }, { idempotencyKey: `customer:ws:${workspaceId}` });
+  await db.insert(stripeCustomers).values({ workspaceId, userId, stripeCustomerId: customer.id }).onConflictDoNothing();
+  return (await existingCustomer(data, workspaceId))!;
 }
 
-/** The account's Stripe customer id if the Worker ever created one. */
-export async function existingCustomer(data: Data, userId: string): Promise<string | null> {
-  const [row] = await data.db.select().from(stripeCustomers).where(eq(stripeCustomers.userId, userId)).limit(1);
+/** The workspace's Stripe customer id if the Worker ever created one. */
+export async function existingCustomer(data: Data, workspaceId: string): Promise<string | null> {
+  const [row] = await data.db.select().from(stripeCustomers).where(eq(stripeCustomers.workspaceId, workspaceId)).limit(1);
   return row?.stripeCustomerId ?? null;
 }
 
@@ -43,19 +45,20 @@ function priceFor(env: CloudflareBindings, plan: Plan): string {
 /** Checkout sessions created before this carry older settings (no promotion codes) and are not handed back. */
 const CHECKOUT_SETTINGS_SINCE = new Date('2026-11-28T04:28:00Z');
 
-/** A Checkout for `planId`: refused with `has_plan` while a plan is live; one open Checkout per account, handed back
-    again under the account's lock instead of a second (two paid Checkouts would be two subscriptions). */
-export async function checkoutUrl(data: Data, env: CloudflareBindings, userId: string, planId: PlanId, fallbackOrigin: string): Promise<string> {
+/** A Checkout for `planId`: refused with `has_plan` while a plan is live; one open Checkout per workspace, handed
+    back again under its lock instead of a second (two paid Checkouts would be two subscriptions). */
+export async function checkoutUrl(data: Data, env: CloudflareBindings, payer: Payer, planId: PlanId, fallbackOrigin: string): Promise<string> {
+  const { workspaceId, userId } = payer;
   const sub = await currentSubscription(data.db, userId);
   const status = sub ? publicStatus(sub.status) : null;
   if (status === 'active' || status === 'past_due') throw new V2Error(409, 'has_plan');
   const plan = planById(planId);
   const stripe = stripeClient(env);
-  const customer = await customerFor(data, stripe, userId);
+  const customer = await customerFor(data, stripe, payer);
   const price = priceFor(env, plan);
   return data.tx(async (tx) => {
     await lockBalance(tx, userId);
-    const [open] = await tx.select().from(checkoutSessions).where(and(eq(checkoutSessions.userId, userId), sql`${checkoutSessions.expiresAt} > now() + interval '5 minutes'`)).limit(1);
+    const [open] = await tx.select().from(checkoutSessions).where(and(eq(checkoutSessions.workspaceId, workspaceId), sql`${checkoutSessions.expiresAt} > now() + interval '5 minutes'`)).limit(1);
     // A session made before Checkout's current settings (promotion codes, 2026-11-28) is replaced, not reused.
     if (open && open.createdAt >= CHECKOUT_SETTINGS_SINCE) return open.url;
     if (open) await stripe.checkout.sessions.expire(open.sessionId).catch(() => null);
@@ -70,11 +73,11 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, userId: s
       customer_update: { address: 'auto', name: 'auto' },
       success_url: returnUrl(env, fallbackOrigin, 'success'),
       cancel_url: returnUrl(env, fallbackOrigin, 'cancel'),
-    }, { idempotencyKey: `checkout:${userId}:${crypto.randomUUID()}` });
+    }, { idempotencyKey: `checkout:${workspaceId}:${crypto.randomUUID()}` });
     if (!session.url) throw new V2Error(502, 'billing_unavailable');
     const expiresAt = new Date((session.expires_at ?? Math.floor(Date.now() / 1000) + 86_400) * 1000);
-    await tx.insert(checkoutSessions).values({ userId, sessionId: session.id, url: session.url, expiresAt })
-      .onConflictDoUpdate({ target: checkoutSessions.userId, set: { sessionId: session.id, url: session.url, expiresAt, createdAt: new Date() } });
+    await tx.insert(checkoutSessions).values({ workspaceId, userId, sessionId: session.id, url: session.url, expiresAt })
+      .onConflictDoUpdate({ target: checkoutSessions.workspaceId, set: { userId, sessionId: session.id, url: session.url, expiresAt, createdAt: new Date() } });
     return session.url;
   });
 }
@@ -84,7 +87,8 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, userId: s
     and not while its extra usage is paused (`extra_usage_paused`). Every paid Checkout is its own purchase, so none
     is reused; the offer (price, credits per unit) is recorded with the session, and the credits come only from the
     verified webhook. */
-export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings, userId: string, fallbackOrigin: string): Promise<string> {
+export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings, payer: Payer, fallbackOrigin: string): Promise<string> {
+  const { workspaceId, userId } = payer;
   // The same check as spending: a period live now by the database clock, active, and paid.
   const current = await spendingPeriod(data.db, userId);
   if (!current || !await periodPaid(data.db, userId, current.period)) throw new V2Error(409, 'plan_required');
@@ -92,7 +96,7 @@ export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings,
   const price = packPrice(env);
   if (!price) throw new V2Error(503, 'billing_unavailable');
   const stripe = stripeClient(env);
-  const customer = await customerFor(data, stripe, userId);
+  const customer = await customerFor(data, stripe, payer);
   const session = await stripe.checkout.sessions.create({
     mode: 'payment',
     customer,
@@ -105,26 +109,26 @@ export async function extraUsageCheckoutUrl(data: Data, env: CloudflareBindings,
     metadata: { extra_usage_credits_per_unit: String(PACK.credits) },
     success_url: returnUrl(env, fallbackOrigin, 'extra'),
     cancel_url: returnUrl(env, fallbackOrigin, 'cancel'),
-  }, { idempotencyKey: `extra-checkout:${userId}:${crypto.randomUUID()}` });
+  }, { idempotencyKey: `extra-checkout:${workspaceId}:${crypto.randomUUID()}` });
   if (!session.url) throw new V2Error(502, 'billing_unavailable');
-  await data.db.insert(extraUsageOffers).values({ sessionId: session.id, userId, priceId: price, creditsPerUnit: PACK.credits }).onConflictDoNothing();
+  await data.db.insert(extraUsageOffers).values({ sessionId: session.id, workspaceId, userId, priceId: price, creditsPerUnit: PACK.credits }).onConflictDoNothing();
   return session.url;
 }
 
-/** A Stripe Customer Portal session for the account's own customer, or `no_billing_account`. */
-export async function portalUrl(data: Data, env: CloudflareBindings, userId: string, fallbackOrigin: string): Promise<string> {
-  const customer = await existingCustomer(data, userId);
+/** A Stripe Customer Portal session for the workspace's customer, or `no_billing_account`. */
+export async function portalUrl(data: Data, env: CloudflareBindings, { workspaceId }: Payer, fallbackOrigin: string): Promise<string> {
+  const customer = await existingCustomer(data, workspaceId);
   if (!customer) throw new V2Error(409, 'no_billing_account');
   const session = await stripeClient(env).billingPortal.sessions.create({ customer, return_url: returnUrl(env, fallbackOrigin, 'portal') });
   return session.url;
 }
 
-/** Ends every Stripe subscription of an account that is being deleted, now: no proration and no refund (refunds
+/** Ends every Stripe subscription of a workspace that is being deleted (an account's own goes with it), now: no proration and no refund (refunds
     stay a teammate's call). Stripe stops collecting a cancelled subscription's open invoices. Safe to repeat: ended
     subscriptions are skipped and each cancel carries its own idempotency key. Any Stripe failure throws 503
-    `billing_unavailable`, so the account is never deleted while a charge keeps running. */
-export async function cancelSubscriptionsNow(data: Data, env: CloudflareBindings, userId: string): Promise<number> {
-  const customer = await existingCustomer(data, userId);
+    `billing_unavailable`, so nothing is deleted while a charge keeps running. */
+export async function cancelSubscriptionsNow(data: Data, env: CloudflareBindings, workspaceId: string): Promise<number> {
+  const customer = await existingCustomer(data, workspaceId);
   if (!customer) return 0;
   const stripe = stripeClient(env);
   try {
@@ -134,8 +138,8 @@ export async function cancelSubscriptionsNow(data: Data, env: CloudflareBindings
     for (const sub of live) {
       await stripe.subscriptions.cancel(sub.id, { prorate: false, invoice_now: false, cancellation_details: { comment: 'account deleted' } }, { idempotencyKey: `account-delete:${sub.id}` });
     }
-    // An open Checkout could still start a new subscription for the deleted account.
-    const [open] = await data.db.select().from(checkoutSessions).where(eq(checkoutSessions.userId, userId)).limit(1);
+    // An open Checkout could still start a new subscription for what is deleted.
+    const [open] = await data.db.select().from(checkoutSessions).where(eq(checkoutSessions.workspaceId, workspaceId)).limit(1);
     if (open) await stripe.checkout.sessions.expire(open.sessionId).catch(() => null);
     return live.length;
   } catch (error) {
