@@ -10,6 +10,7 @@ import { ownersOf, record, tell } from '../people';
 import { aeroOverview } from '../billing/analytics';
 import { user, session, account as authAccount } from '../db/auth-schema';
 import { listing } from './repo-management';
+import { outer } from '../db/list';
 import { requireAdmin, requireSession } from './session';
 import { enforce, rateLimited } from '../abuse';
 
@@ -31,7 +32,7 @@ function toPublisher(p: Publisher, account: Account, extensionCount: number): Ad
     tombstonedAt: p.tombstonedAt?.toISOString() ?? null, extensionCount,
   };
 }
-const extensionCount = sql<number>`(select count(*)::int from ${repos} where ${repos.ownerId} = ${publishers.id})`;
+const extensionCount = sql<number>`(select count(*)::int from repos r where r.owner_id = ${outer(publishers.id)})`;
 const account = { id: user.id, email: user.email, name: user.name };
 
 async function publisherRows(c: Context<Env>, where: SQL | undefined, limit?: number): Promise<AdminPublisher[]> {
@@ -61,9 +62,9 @@ async function publisherById(c: Context<Env>, id: string): Promise<AdminPublishe
 const userColumns = {
   user: { ...account, emailVerified: user.emailVerified, createdAt: user.createdAt, updatedAt: user.updatedAt },
   publisher: publishers, adminGrantedAt: admins.grantedAt, extensionCount,
-  installCount: sql<number>`(select count(*)::int from ${installs} where ${installs.userId} = ${user.id} and ${installs.removedAt} is null)`,
-  activeSessions: sql<number>`(select count(*)::int from ${session} where ${session.userId} = ${user.id} and ${session.expiresAt} > now())`,
-  lastSessionAt: sql<string | null>`(select max(${session.createdAt})::text from ${session} where ${session.userId} = ${user.id})`,
+  installCount: sql<number>`(select count(*)::int from installs i where i.user_id = ${outer(user.id)} and i.removed_at is null)`,
+  activeSessions: sql<number>`(select count(*)::int from session s where s.user_id = ${outer(user.id)} and s.expires_at > now())`,
+  lastSessionAt: sql<string | null>`(select max(s.created_at)::text from session s where s.user_id = ${outer(user.id)})`,
 };
 async function userRows(c: Context<Env>, where?: SQL, limit = 50, offset = 0): Promise<AdminAccount[]> {
   const rows = await c.var.data.db.select(userColumns).from(user)

@@ -1,20 +1,26 @@
 /* The plan a workspace is on, and what it lets the workspace do. Everything that depends on a plan asks here. */
-import { and, eq } from 'drizzle-orm';
+import { and, eq, gte, max } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { billingReversals } from '../db/schema';
-import { currentSubscription, periodPaid, publicStatus } from './ledger';
+import { currentSubscription, paidSince, publicStatus } from './ledger';
 import { isPlanId, planById, type PlanId } from './plans';
 
-/** A workspace's paid plan, or null: none, one that lapsed or ended, or one whose payment for this period was refunded
-    or disputed (which stops it as it stops the period's credits). It decides only what may be added; what is there
-    stays readable. */
+/** How long a plan goes on without word of the payment for its period, from the day that period began: Stripe sends a
+    webhook we missed again for three days. */
+export const LATE_MS = 3 * 86_400_000;
+
+/** A workspace's paid plan, or null: none, one that lapsed or ended, one whose payment for this period was refunded or
+    disputed (which stops it as it stops the period's credits), or one whose payment hasn't been heard of for `LATE_MS`.
+    It decides only what may be added; what is there stays readable. */
 export async function workspacePlan(db: Db, workspaceId: string): Promise<PlanId | null> {
   const sub = await currentSubscription(db, workspaceId);
   if (!sub || publicStatus(sub.status) !== 'active' || !isPlanId(sub.plan)) return null;
-  const [reversed] = await db.select({ id: billingReversals.invoiceId }).from(billingReversals)
-    .where(and(eq(billingReversals.workspaceId, workspaceId), eq(billingReversals.periodStart, sub.currentPeriodStart))).limit(1);
-  if (reversed && !await periodPaid(db, workspaceId, { start: sub.currentPeriodStart, end: sub.currentPeriodEnd })) return null;
-  return sub.plan;
+  // The latest payment taken back that is for this period or, if we haven't heard of the renewal, the next.
+  const [{ reversed }] = await db.select({ reversed: max(billingReversals.periodStart) }).from(billingReversals)
+    .where(and(eq(billingReversals.workspaceId, workspaceId), gte(billingReversals.periodStart, sub.currentPeriodStart))) as [{ reversed: Date | null }];
+  if (reversed && !await paidSince(db, workspaceId, reversed)) return null;
+  const until = await paidSince(db, workspaceId, sub.currentPeriodStart) ? sub.currentPeriodEnd : sub.currentPeriodStart;
+  return Date.now() < until.getTime() + LATE_MS ? sub.plan : null;
 }
 
 /** Share its projects with guests. Joining one as a guest needs no plan. */

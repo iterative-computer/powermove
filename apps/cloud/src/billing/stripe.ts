@@ -42,3 +42,26 @@ export function invoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
 }
 
 export const idOf = (value: string | { id: string } | null | undefined): string | null => typeof value === 'string' ? value : value?.id ?? null;
+
+const ENDED = ['canceled', 'incomplete_expired'];
+/** Closes a Checkout so that nobody can pay it from now on. True when it was paid first and its subscription is live;
+    throws when Stripe can't say. */
+export async function closeCheckout(stripe: Stripe, sessionId: string): Promise<boolean> {
+  try {
+    await stripe.checkout.sessions.expire(sessionId);
+    return false;
+  } catch (error) {
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    if (session.status === 'open') throw error;
+    const subscriptionId = session.status === 'complete' ? idOf(session.subscription) : null;
+    return subscriptionId !== null && !ENDED.includes((await stripe.subscriptions.retrieve(subscriptionId)).status);
+  }
+}
+/** As `closeCheckout`, for every Checkout a customer has open: true when any was paid first. */
+export async function closeCheckouts(stripe: Stripe, customer: string): Promise<boolean> {
+  let paid = false;
+  for (const { id } of await stripe.checkout.sessions.list({ customer, status: 'open', limit: 100 }).autoPagingToArray({ limit: 1000 })) paid = await closeCheckout(stripe, id) || paid;
+  return paid;
+}
+export const liveSubscriptions = async (stripe: Stripe, customer: string) =>
+  (await stripe.subscriptions.list({ customer, status: 'all', limit: 100 }).autoPagingToArray({ limit: 1000 })).filter(sub => !ENDED.includes(sub.status));

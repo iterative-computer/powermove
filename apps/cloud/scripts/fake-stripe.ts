@@ -49,8 +49,11 @@ export interface FakeStripe {
   emit(type: string, object: Obj): Promise<void>;
   /** REST calls whose `METHOD /path` matches answer 500 (Stripe down), until called with null. */
   failRequests(pattern: RegExp | null): void;
-  /** Runs once, just before the next REST call that matches is answered: what someone does at that moment. */
+  /** Runs once, just before the next REST call that matches is answered: what someone does at that moment. The call
+      waits for it, so one made inside a transaction can't have its webhooks waited for (`void stripe.pay(…)`). */
   before(pattern: RegExp, act: () => Promise<unknown>): void;
+  /** Resolves once every webhook a REST call caused is delivered: Stripe answers a call before it sends them. */
+  settled(): Promise<void>;
   /** Every REST call made, as `METHOD /path`. */
   calls: string[];
   /** Sends an already-delivered event again (a Stripe retry). */
@@ -140,6 +143,12 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   }
   const priceByLookup = (key: string) => [...state.prices.values()].find(price => price.lookup_key === key && price.active);
 
+  const sending = new Set<Promise<unknown>>();
+  const settled = async () => { while (sending.size) await Promise.all(sending); };
+  /** What a REST call sets off: it answers without waiting for it. */
+  const inBackground = (work: Promise<unknown>) => { const done = work.then(() => {}, () => {}).finally(() => sending.delete(done)); sending.add(done); };
+  /** What someone does: over once everything it sets off is delivered. */
+  const action = <A extends unknown[], T>(act: (...args: A) => Promise<T>) => async (...args: A): Promise<T> => { const work = act(...args); inBackground(work); const result = await work; await settled(); return result; };
   async function emit(type: string, object: Obj) {
     const event = { id: id('evt'), object: 'event', api_version: API_VERSION, created: now(), type, livemode: false, pending_webhooks: 1, request: { id: null, idempotency_key: null }, data: { object: structuredClone(object) } };
     state.events.push(event);
@@ -405,13 +414,13 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         // Stripe refuses to cancel an ended subscription.
         if (sub.status === 'canceled') return error(400, 'subscription already canceled');
         Object.assign(sub, { status: 'canceled', canceled_at: now(), ended_at: now() });
-        await emit('customer.subscription.deleted', sub);
+        inBackground(emit('customer.subscription.deleted', sub));
         return Response.json(sub);
       }
       if ((match = path.match(/^\/v1\/subscriptions\/(sub_\w+)$/)) && method === 'POST') {
         const sub = state.subscriptions.get(match[1]!);
         if (!sub) return error(404, 'no such subscription');
-        if (form.cancel_at_period_end !== undefined) await setCancelAtPeriodEnd(sub.id, form.cancel_at_period_end === 'true');
+        if (form.cancel_at_period_end !== undefined) inBackground(setCancelAtPeriodEnd(sub.id, form.cancel_at_period_end === 'true'));
         return Response.json(sub);
       }
       if (path === '/v1/charges' && method === 'GET') return Response.json(list([...state.charges.values()].filter(charge => charge.payment_intent === url.searchParams.get('payment_intent')), path));
@@ -439,7 +448,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         const charge = [...state.charges.values()].find(entry => entry.payment_intent === form.payment_intent || entry.id === form.charge);
         if (!charge) return error(400, 'no such payment');
         if (charge.refunded) return error(400, 'already refunded', 'charge_already_refunded');
-        await refundCharge(charge);
+        inBackground(refundCharge(charge));
         return Response.json({ id: id('re'), object: 'refund', amount: charge.amount, charge: charge.id, payment_intent: charge.payment_intent, status: 'succeeded' });
       }
       if ((match = path.match(/^\/v1\/checkout\/sessions\/(cs_\w+)\/expire$/)) && method === 'POST') {
@@ -447,7 +456,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         if (!session) return error(404, 'no such session');
         if (session.status !== 'open') return error(400, 'session is not open');
         session.status = 'expired';
-        await emit('checkout.session.expired', session);
+        inBackground(emit('checkout.session.expired', session));
         return Response.json(session);
       }
       if (path === '/v1/checkout/sessions' && method === 'GET') {
@@ -501,17 +510,18 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   base = `http://localhost:${server.port}`;
 
   return {
-    url: base, deliveries, calls, failRequests: (pattern) => { failing = pattern; }, before: (pattern, act) => { next = { pattern, act }; }, state, pay, renew, failRenewal, setCancelAtPeriodEnd, switchPlan, end, refund, dispute,
+    url: base, deliveries, calls, failRequests: (pattern) => { failing = pattern; }, before: (pattern, act) => { next = { pattern, act }; }, state,
+    pay: action(pay), renew: action(renew), failRenewal: action(failRenewal), setCancelAtPeriodEnd: action(setCancelAtPeriodEnd), switchPlan: action(switchPlan), end: action(end), refund: action(refund), dispute: action(dispute),
     setQuantity: (sessionId, quantity) => {
       const item = state.sessions.get(sessionId)?.line_items?.[0];
       const range = item?.adjustable_quantity;
       if (!item || range?.enabled !== 'true' || quantity < Number(range.minimum ?? 1) || quantity > Number(range.maximum ?? 99)) throw new Error('quantity not adjustable to that');
       item.quantity = String(quantity);
     },
-    refundPayment: (sessionId, amount) => refundCharge(paymentOf(sessionId), amount), disputePayment: (sessionId) => disputeCharge(paymentOf(sessionId)),
-    voidInvoice: (invoiceId) => closeInvoice(invoiceId, 'void'), markUncollectible: (invoiceId) => closeInvoice(invoiceId, 'uncollectible'), emit,
-    redeliver: async (eventId) => { const event = state.events.find(entry => entry.id === eventId); if (!event) throw new Error('no such event'); return send(event); },
-    stop: async () => { await server.stop(true); },
+    refundPayment: action(async (sessionId, amount) => refundCharge(paymentOf(sessionId), amount)), disputePayment: action(async (sessionId) => disputeCharge(paymentOf(sessionId))),
+    voidInvoice: action((invoiceId) => closeInvoice(invoiceId, 'void')), markUncollectible: action((invoiceId) => closeInvoice(invoiceId, 'uncollectible')), emit: action(emit),
+    redeliver: action(async (eventId) => { const event = state.events.find(entry => entry.id === eventId); if (!event) throw new Error('no such event'); return send(event); }),
+    settled, stop: async () => { await settled(); await server.stop(true); },
   };
 }
 

@@ -36,8 +36,10 @@ export function callerOf(c: Context<Env>): Caller {
 }
 
 /** The lock behind `hold: 'change'`. The workspace before the project, everywhere, so no two writers wait for each
-    other; and always in a statement of its own, since one that waited for a lock still reads what was there before. */
-export const lockWorkspace = (tx: Db, workspaceId: string) => tx.execute(sql`select 1 from workspaces where id = ${workspaceId}::uuid for update`);
+    other; and always in a statement of its own, since one that waited for a lock still reads what was there before.
+    A row that only names the workspace can still be written ("no key"): a payment being recorded has the workspace's
+    balance, and whoever has the workspace may be about to ask for that. */
+export const lockWorkspace = (tx: Db, workspaceId: string) => tx.execute(sql`select 1 from workspaces where id = ${workspaceId}::uuid for no key update`);
 export const shareWorkspace = (tx: Db, workspaceId: string) => tx.execute(sql`select 1 from workspaces where id = ${workspaceId}::uuid for share`);
 export const lockProject = (tx: Db, projectId: string) => tx.execute(sql`select 1 from projects where id = ${projectId}::uuid for update`);
 

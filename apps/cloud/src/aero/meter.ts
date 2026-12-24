@@ -23,7 +23,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import type { LanguageModelUsage, TextStreamPart, ToolSet } from 'ai';
 import type { Data } from '../db/client';
 import { aeroBlocks, creditLedger } from '../db/schema';
-import { available, exhausted, isAi, lockBalance, refusal, repayExtra, spendingPeriod } from '../billing/ledger';
+import { available, exhausted, isAi, lockBalance, lockSpender, refusal, repayExtra, spendingPeriod } from '../billing/ledger';
 import { type AeroModel, type Metered, modelById } from './catalogue';
 import { type Pricing, ceilingRates, cost, priced } from './pricing';
 import type { Emit } from '../telemetry';
@@ -265,7 +265,7 @@ export class Meter {
     const rates = ceilingRates(this.options.pricing, model, bound);
     await data.tx(async (tx) => {
       // Under the workspace's lock (which period changes take too), the period by the database clock.
-      await lockBalance(tx, workspaceId);
+      await lockSpender(tx, workspaceId, userId);
       const now = await spendingPeriod(tx, workspaceId);
       if (!now) throw new V2Error(402, await refusal(tx, workspaceId));
       // An account under review (a settled cost once passed its hold) gets nothing until someone clears it.

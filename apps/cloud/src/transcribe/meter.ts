@@ -15,7 +15,7 @@
 import { and, eq, sql } from 'drizzle-orm';
 import type { Data } from '../db/client';
 import { aeroBlocks, creditLedger } from '../db/schema';
-import { available, exhausted, isAi, lockBalance, repayExtra, spendingPeriod, currentSubscription } from '../billing/ledger';
+import { available, exhausted, isAi, lockBalance, lockSpender, repayExtra, spendingPeriod, currentSubscription } from '../billing/ledger';
 import { HOLD_TTL_MS } from '../aero/meter';
 import { V2Error } from '../v2-error';
 
@@ -45,7 +45,7 @@ export async function reserve(data: Data, options: { workspaceId: string; userId
   const { workspaceId, userId, key, seconds } = options;
   const hold = costNano(seconds);
   const refusal = await data.tx(async (tx) => {
-    await lockBalance(tx, workspaceId);
+    await lockSpender(tx, workspaceId, userId);
     const now = await spendingPeriod(tx, workspaceId);
     if (!now) return null;
     const [blocked] = await tx.select({ userId: aeroBlocks.userId }).from(aeroBlocks).where(eq(aeroBlocks.userId, userId)).limit(1);

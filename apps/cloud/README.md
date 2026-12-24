@@ -304,7 +304,7 @@ while any development setting is present or a required one is missing
    on the logs `aero global daily ceiling reached`, `aero spend over its hold`
    (an account blocked for review in `aero_blocks`), `billing: duplicate
    subscription` (`… left for the next sweep` on one: Stripe refused to undo it, and the cron tries again),
-   `billing: a paid plan of a customer the Worker did not make` and `email ceiling reached`; a Stripe alert on disputes.
+   `billing: a payment of a customer the Worker did not make` and `email ceiling reached`; a Stripe alert on disputes.
    `scripts/lost-payments.ts` lists, reading only, money that was taken for a plan nobody has. A restricted Stripe key
    must also be allowed to read customers and Checkout Sessions, and to write refunds.
 7. **Migrations** applied to the production database before the Worker deploy.

@@ -3,6 +3,7 @@ import type { Data } from './db/client';
 import { abuseCounters, desktopAuth, notices, objectLeases, objects, personChallenges, personKeys } from './db/schema';
 import { hasReference } from './objects/references';
 import { dataFor } from './db/client';
+import { outer } from './db/list';
 import { releaseCards } from './billing/cardholder';
 import { sweepHolds } from './billing/ledger';
 import { sweepStorage } from './sweep';
@@ -32,8 +33,8 @@ export async function claimGcCandidates(data: Data, limit = 500): Promise<string
  */
 export async function markDeleting(data: Data, sha: string): Promise<boolean> {
   return data.tx(async tx => {
-    const [row] = await tx.select({gcState:objects.gcState,referenced:sql<boolean>`${hasReference(sql`${objects.sha}`)}`,
-      leased:sql<boolean>`exists (select 1 from object_leases l where l.sha = ${objects.sha} and l.expires_at > now())`})
+    const [row] = await tx.select({gcState:objects.gcState,referenced:sql<boolean>`${hasReference(outer(objects.sha))}`,
+      leased:sql<boolean>`not ${noLease(outer(objects.sha))}`})
       .from(objects).where(eq(objects.sha,sha)).for('update').limit(1);
     if (!row) return false;
     if (row.gcState === 'deleting') return true;

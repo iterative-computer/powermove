@@ -2,7 +2,7 @@
 import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { withData } from './db';
-import { priceId, stack, subscribe, type Stack } from './billing-helpers';
+import { buyPack, priceId, stack, subscribe, type Stack } from './billing-helpers';
 import { user } from '../src/db/auth-schema';
 import { checkoutSessions, stripeCustomers, subscriptions, workspaces } from '../src/db/schema';
 import { forgetBilling } from '../src/billing/checkout';
@@ -28,7 +28,7 @@ test('a Checkout paid while its account is being deleted leaves no subscription 
   const s = await stack(data);
   try {
     const { session } = await open(s);
-    s.stripe.before(/^POST \/v1\/checkout\/sessions\/\w+\/expire/, () => s.stripe.pay(session!));
+    s.stripe.before(/^POST \/v1\/checkout\/sessions\/\w+\/expire/, async () => { void s.stripe.pay(session!); });
     expect((await s.request('/v1/me', { method: 'DELETE' })).status).toBe(204);
     expect(subs(s).map(sub => sub.status)).toEqual(['canceled']);
   } finally { await s.stop(); }
@@ -71,6 +71,23 @@ test('a plan paid for an account that is gone is refunded and canceled, however 
     expect(await s.stripe.redeliver(paid.id)).toBe(200);
     expect([lost.status, refunded(s, lost.id)]).toEqual(['canceled', [true]]);
     expect(refunded(s, old!.id)).toEqual([false]);
+  } finally { await s.stop(); }
+}));
+
+test('credits paid for as their account closes are refunded, once, and those it had already are not', async () => withData(async (data) => {
+  const s = await stack(data);
+  try {
+    await subscribe(s);
+    const had = await buyPack(s);
+    const { url } = await (await s.request('/v2/billing/extra-usage/checkout', { method: 'POST' })).json() as { url: string }, late = url.split('/').at(-1)!;
+    s.stripe.failRequests(/checkout\/sessions$/);
+    expect((await s.request('/v1/me', { method: 'DELETE' })).status).toBe(503);
+    s.stripe.failRequests(null);
+    s.stripe.before(/expire/, async () => { void s.stripe.pay(late); });
+    expect((await s.request('/v1/me', { method: 'DELETE' })).status).toBe(204);
+    for (const event of [...s.stripe.state.events]) expect(await s.stripe.redeliver(event.id)).toBe(200);
+    const back = (intent: string) => [...s.stripe.state.charges.values()].find(charge => charge.payment_intent === intent)!.refunded;
+    expect([back(had.paymentIntent), back(s.stripe.state.sessions.get(late)!.payment_intent)]).toEqual([false, true]);
   } finally { await s.stop(); }
 }));
 

@@ -1,11 +1,9 @@
 import { expect, test } from 'bun:test';
 import { and, eq } from 'drizzle-orm';
 import { withData } from './db';
-import { billing, periodOf, priceId, stack, subscribe, type Stack } from './billing-helpers';
+import { answer, billing, cards, chat, checkout, invoiceOf, later, pay, periodOf, portal, priceId, selling, stack, state, subscribe, team, type Stack } from './billing-helpers';
 import { seedSession } from './helpers';
 import { releaseCards } from '../src/billing/cardholder';
-import { planById } from '../src/billing/plans';
-import type { Data } from '../src/db/client';
 import { creditLedger, stripeCustomers, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
 import { CREDIT_NANO_USD } from './pricing';
 
@@ -32,13 +30,6 @@ test('what is not AI is paid from the same credits, and is neither AI in the bre
   } finally { await s.stop(); }
 }));
 
-/** Aero as it will be once it is sold. */
-async function selling(run: () => Promise<void>) {
-  const aero = planById('aero');
-  aero.forSale = true;
-  try { await run(); } finally { aero.forSale = false; }
-}
-
 test('once Aero is sold its paid period grants its 2,000 credits, and switching to it tops the period up to them', () => withData(async (data) => {
   await selling(async () => {
     const s = await stack(data);
@@ -53,29 +44,6 @@ test('once Aero is sold its paid period grants its 2,000 credits, and switching 
     } finally { await s.stop(); }
   });
 }));
-
-type Person = Awaited<ReturnType<typeof seedSession>>;
-const later = () => new Promise(resolve => setTimeout(resolve, 1100)); // Stripe's times are whole seconds
-/** A team with these people, and requests as each of them that name it. */
-async function team(data: Data, people: [Person, 'owner' | 'member'][]) {
-  const [row] = await data.db.insert(workspaces).values({ name: 'Studio' }).returning();
-  await data.db.insert(workspaceMembers).values(people.map(([person, role], i) => ({ workspaceId: row!.id, userId: person.id, role, createdAt: new Date(Date.now() + i) })));
-  return { id: row!.id, as: (person: Person) => ({ ...person.headers, 'X-Powermove-Workspace': row!.id }) };
-}
-const answer = async (r: Response) => [r.status, (await r.json() as any).error?.code];
-const checkout = (s: Stack, headers: Record<string, string>, plan = 'aero') => s.request('/v2/billing/checkout', { json: { plan } }, headers);
-const portal = (s: Stack, headers: Record<string, string>) => s.request('/v2/billing/portal', { method: 'POST' }, headers);
-const state = async (s: Stack, headers: Record<string, string>) => (await s.request('/v2/billing', {}, headers)).json() as any;
-const chat = (s: Stack, headers: Record<string, string>, content = 'hi') => s.request('/v2/aero/chat/completions', { json: { model: 'openai/gpt-6-luna', stream: true, messages: [{ role: 'user', content }] } }, headers);
-async function pay(s: Stack, r: Response) {
-  if (r.status !== 200) throw new Error(`${r.status} ${await r.text()}`);
-  const session = ((await r.json()) as { url: string }).url.split('/').at(-1)!;
-  await s.stripe.pay(session);
-  const { subscription, customer } = s.stripe.state.sessions.get(session)!;
-  return { session, subscription: subscription as string, customer: customer as string };
-}
-const cards = (s: Stack, customer: string) => [...s.stripe.state.paymentMethods.values()].filter(card => card.customer === customer).length;
-const invoiceOf = (s: Stack, subscription: string) => [...s.stripe.state.invoices.values()].filter(invoice => invoice.parent.subscription_details.subscription === subscription).at(-1)!.id as string;
 
 test('one person keeps two paid workspaces through every webhook, and nothing that happens to one touches the other', () => withData(async (data) => {
   await selling(async () => {
