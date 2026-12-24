@@ -156,10 +156,10 @@ export async function collect(data: Data, env: CloudflareBindings, payment: Stor
   let trouble: StoragePayment['trouble'] = 'card';
   try {
     const paid = await stripe.invoices.pay(invoiceId, { off_session: true, payment_method: await cardOf(stripe, data.db, workspaceId) });
-    return await data.tx((tx) => recordPaid(tx, paid));
+    return Boolean(await data.tx((tx) => recordPaid(tx, paid)));
   } catch (error) {
     const { code, type } = error as Stripe.errors.StripeError;
-    if (code === 'invoice_already_paid') { const paid = await stripe.invoices.retrieve(invoiceId); return data.tx((tx) => recordPaid(tx, paid)); }
+    if (code === 'invoice_already_paid') { const paid = await stripe.invoices.retrieve(invoiceId); return Boolean(await data.tx((tx) => recordPaid(tx, paid))); }
     if (type !== 'StripeCardError' && type !== 'StripeInvalidRequestError') throw error;
     if (code === 'invoice_payment_intent_requires_action' || code === 'authentication_required') trouble = 'bank';
   }
@@ -192,14 +192,15 @@ const byInvoice = async (tx: Db, invoiceId: string | null | undefined) => {
   return row ?? null;
 };
 
-/** A payment's invoice is paid: it counts from now on. By its own invoice only, and once. */
-export async function recordPaid(tx: Db, invoice: Stripe.Invoice): Promise<boolean> {
+/** A payment's invoice is paid: it counts from now on. By its own invoice only, and once (`known`: it did already). Null when
+    it isn't one of ours. */
+export async function recordPaid(tx: Db, invoice: Stripe.Invoice): Promise<'paid' | 'known' | null> {
   const row = await byInvoice(tx, invoice.id);
-  if (!row || invoice.status !== 'paid' || invoice.subtotal !== row.cents) return false;
-  if (row.state === 'paid') return true;
+  if (!row || invoice.status !== 'paid' || invoice.subtotal !== row.cents) return null;
+  if (row.state === 'paid') return 'known';
   // Paid while it was being given up: Stripe has the last word.
   await tx.update(storagePayments).set({ state: 'paid', trouble: null, url: null, paidAt: new Date(), totalCents: invoice.total }).where(eq(storagePayments.id, row.id));
-  return true;
+  return 'paid';
 }
 /** Its invoice wasn't paid, or can't be any more. False when it isn't one of ours. */
 export async function recordUnpaid(tx: Db, invoiceId: string, what: 'bank' | 'card' | 'void'): Promise<boolean> {

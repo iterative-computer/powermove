@@ -259,6 +259,10 @@ pub(crate) struct PendingSave {
     path: Option<PathBuf>,
     lock: Option<FileLock>,
     revision: u64,
+    /// What it writes, for the keeper of its history.
+    why: crate::project_files::Seen,
+    /// The project this was before the save.
+    was: Option<crate::project_files::Was>,
 }
 /// Run on a worker, then send the completion to KernelHandle::finish_save.
 /// Dropping a handoff requires AbortSave after its plan has been dropped.
@@ -400,6 +404,11 @@ pub(crate) struct Session {
     /// True when this session originated from `SessionSource::New` and has not
     /// been explicitly saved yet (so Home Recents hides the blank stub).
     pub unsaved_new: bool,
+    /// The project whose history the session's file belongs to
+    /// ([`Kernel::file_project`]).
+    pub file_project: Option<String>,
+    /// The document revision last read from or written to its file.
+    pub saved_revision: u64,
     /// The journal folder of a session saving to a library slot, chosen at
     /// open and kept: the slot when that slot is what opened, otherwise the
     /// id it opened under (a copy made by the open), where the next open of
@@ -1094,10 +1103,15 @@ impl Kernel {
                 {
                     return Err(failure("Save is still in flight or ticket expired"));
                 }
-                self.sessions
+                let pending = self
+                    .sessions
                     .get_mut(&session.project)
                     .unwrap()
-                    .pending_save = None;
+                    .pending_save
+                    .take();
+                if let Some(pending) = pending {
+                    self.file_save_failed(&session.project, pending.was);
+                }
                 Ok(ShellReply::Changed(true))
             }
             ShellCall::DeferClose(handle) => {
@@ -1522,12 +1536,41 @@ impl Kernel {
                 "Library saves use ShellCall::Save; file handoff needs SaveAs",
             ));
         }
-        let target = path
-            .clone()
-            .map_or(SaveTarget::InPlace, |path| SaveTarget::SaveAs {
-                path,
-                replace,
-            });
+        let why = self.unsaved_edits(&session.project);
+        let was = self.identify_for_save(&session.project, path.as_deref())?;
+        let frozen = self.freeze_file_save(&session, path.clone(), replace);
+        if frozen.is_err() {
+            self.file_save_failed(&session.project, was.clone());
+        }
+        let plan = frozen?;
+        let ticket = crate::new_id("save");
+        self.sessions
+            .get_mut(&session.project)
+            .unwrap()
+            .pending_save = Some(PendingSave {
+            ticket: ticket.clone(),
+            path,
+            lock,
+            revision: plan.revision,
+            why,
+            was,
+        });
+        Ok(SessionSave {
+            session,
+            ticket,
+            plan,
+        })
+    }
+    fn freeze_file_save(
+        &mut self,
+        session: &SessionHandle,
+        path: Option<PathBuf>,
+        replace: bool,
+    ) -> Result<crate::SavePlan, KernelFailure> {
+        let target = path.map_or(SaveTarget::InPlace, |path| SaveTarget::SaveAs {
+            path,
+            replace,
+        });
         let options = self.save_options(&session.project);
         let stripped = self
             .save_prelude
@@ -1547,21 +1590,7 @@ impl Kernel {
         // based on; edits while it runs are journalled after this point.
         // Without it the save does not start (the plan and lock drop here).
         self.mark_save_point(&session.project, &plan.document, plan.revision)?;
-        let ticket = crate::new_id("save");
-        self.sessions
-            .get_mut(&session.project)
-            .unwrap()
-            .pending_save = Some(PendingSave {
-            ticket: ticket.clone(),
-            path,
-            lock,
-            revision: plan.revision,
-        });
-        Ok(SessionSave {
-            session,
-            ticket,
-            plan,
-        })
+        Ok(plan)
     }
     pub fn finish_session_save(
         &mut self,
@@ -1617,6 +1646,7 @@ impl Kernel {
             }
             Err(e) => {
                 self.adopt_put_back(&session.project, &e, put_back);
+                self.file_save_failed(&session.project, pending.was);
                 return Err(failure(e));
             }
         };
@@ -1637,7 +1667,10 @@ impl Kernel {
             s.destination = Destination::File(path);
             s.lock = pending.lock;
         }
-        self.sessions.get_mut(&session.project).unwrap().unsaved_new = false;
+        let saved = self.sessions.get_mut(&session.project).unwrap();
+        saved.unsaved_new = false;
+        saved.saved_revision = pending.revision;
+        self.file_saved(&session.project, pending.why, pending.was);
         if self.library.is_some() {
             self.save_library_slot(&session.project, &session.project, false)?;
         }
@@ -2702,16 +2735,25 @@ impl Kernel {
                 journal_id,
                 kept_file,
                 unsaved_new,
+                file_project: None,
+                saved_revision: 0,
             },
         );
+        let opened = self.project(&handle.project).unwrap().store().revision();
+        self.sessions
+            .get_mut(&handle.project)
+            .unwrap()
+            .saved_revision = opened;
         // What an open writes to the library (view state, a format upgrade,
         // a file's entry) is not an edit: the row keeps its edit time.
         let kept = self.library.as_ref().map(|w| w.keep_time(true));
+        let ours = self.last_save_was_here(&handle.project);
         let written = self.write_opened_entry(&handle, slot_current, &mut info);
         if let (Some(w), Some(was)) = (&self.library, kept) {
             w.keep_time(was);
         }
         written?;
+        self.file_opened(&handle.project, ours);
         Ok(ShellReply::Opened {
             session: handle,
             info,
@@ -2892,6 +2934,9 @@ impl Kernel {
             }
         });
         if let Some(path) = file_path {
+            let why = self.unsaved_edits(id);
+            let was = self.identify_for_save(id, save_as.as_ref().map(|(path, _)| path.as_path()))?;
+            let revision = self.project(id).unwrap().store().revision();
             let ws = self.project(id).unwrap().workspace().clone();
             let options = self.save_options(id);
             let p = self.project_mut(id).unwrap();
@@ -2906,7 +2951,10 @@ impl Kernel {
             let plan = p.store_mut().prepare_save(target, options);
             if let Ok(plan) = &plan {
                 // No save point, no save: the file stays as it is.
-                self.mark_save_point(id, &plan.document, plan.revision)?;
+                if let Err(e) = self.mark_save_point(id, &plan.document, plan.revision) {
+                    self.file_save_failed(id, was);
+                    return Err(e);
+                }
             }
             let p = self.project_mut(id).unwrap();
             let mut changed = Vec::new();
@@ -2927,6 +2975,7 @@ impl Kernel {
                 self.save_published(id);
             }
             if let Err(e) = result {
+                self.file_save_failed(id, was.clone());
                 if save_as.is_some() {
                     return Err(failure(e));
                 }
@@ -2939,6 +2988,10 @@ impl Kernel {
                 let s = self.sessions.get_mut(id).unwrap();
                 s.destination = Destination::File(path);
                 s.lock = new_lock;
+            }
+            if recovery_copy.is_none() {
+                self.sessions.get_mut(id).unwrap().saved_revision = revision;
+                self.file_saved(id, why, was);
             }
         } else {
             let Destination::Library(slot) = &self.sessions[id].destination else {

@@ -297,6 +297,13 @@ impl FileVersion {
         fine_timestamps(&self.stat) && self.stat_taken as i128 - newest > FINE_TICK_NS
     }
 
+    /// This version's file, whatever its path names by now, to be read at
+    /// offsets (`read_at`): its position is shared with whoever holds it.
+    /// `None` when the file isn't held open.
+    pub fn reader(&self) -> Option<io::Result<File>> {
+        Some(self.held.as_ref()?.file.try_clone())
+    }
+
     /// `fileVersion`: stats and hashes `path`, refusing a file that changes
     /// while it is being hashed. `Ok(None)` when nothing is there.
     pub fn read(path: &Path) -> Result<Option<FileVersion>, ProjectIoError> {

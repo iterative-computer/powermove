@@ -304,11 +304,12 @@ while any development setting is present or a required one is missing
 6. **Spend alerts**: provider budget alerts on the OpenAI and Anthropic accounts
    (hard limits where offered) at or under `AERO_GLOBAL_DAILY_USD` × 30; alerts
    on the logs `aero global daily ceiling reached`, `aero spend over its hold`
-   (an account blocked for review in `aero_blocks`), `billing: duplicate
-   subscription` (`… left for the next sweep` on one: Stripe refused to undo it, and the cron tries again),
+   (an account blocked for review in `aero_blocks`), `billing: to be undone`
+   (a second plan, or a payment for a workspace that is gone: it is refunded and ended by itself), `billing: not undone yet`
+   (Stripe refused, and the cron tries again; look when it goes on for a day),
    `billing: a payment of a customer the Worker did not make` and `email ceiling reached`; a Stripe alert on disputes.
-   `scripts/lost-payments.ts` lists, reading only, money that was taken for a plan nobody has. A restricted Stripe key
-   must also be allowed to read customers and Checkout Sessions, and to write refunds, invoices and invoice items.
+   `scripts/lost-payments.ts` lists, reading only, money that was taken for something nobody has. A restricted Stripe key
+   must also be allowed to read customers, Checkout Sessions and disputes, and to write refunds, invoices and invoice items.
 7. **Migrations** applied to the production database (`bun run db:migrate`) before the Worker deploy.
 8. **Support (Median) after every deploy**: `MEDIAN_KEY` (`median_key_…`) is a Worker secret and
    `MEDIAN_TOOLS_URL` a var. Right after the deploy run `MEDIAN_KEY=… bun run median:check`: it re-syncs Mallo's
