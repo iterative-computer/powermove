@@ -63,14 +63,17 @@ pub fn called(id: &str) -> String {
         None => id.to_owned(),
     }
 }
-/// When version `tree` of an extension was made, if its history here has it.
-/// Blocking.
-pub fn made(cloud_id: &str, tree: &str) -> Option<Time> {
+/// When version `tree` of what `workspace` calls `cloud_id` was made, if its
+/// history here has it. Blocking.
+pub fn made(workspace: &str, cloud_id: &str, tree: &str) -> Option<Time> {
     let profile = NAMES.lock().unwrap().0.clone()?;
     let registry = Registry::read(&profile).ok()?;
-    let theirs = pm_ext_history::registry::outside_folders(&profile).into_iter().map(|(_, folder)| folder);
-    let mut folders = registry.library_folder(cloud_id).into_iter().chain(theirs);
-    let key = folders.find_map(|folder| registry.find(&folder).filter(|found| found.cloud_id == cloud_id))?.key;
+    let own = registry.library_folder(Some(workspace), cloud_id).and_then(|folder| registry.find(&folder));
+    let theirs = || {
+        let mut folders = pm_ext_history::registry::outside_folders(&profile).into_iter();
+        folders.find_map(|(_, folder)| registry.find(&folder).filter(|found| found.cloud_id == cloud_id))
+    };
+    let key = own.or_else(theirs)?.key;
     let log = History::new(&profile).log(&key, usize::MAX).ok()?;
     let version = log.iter().find(|version| version.tree.to_string() == tree)?;
     Some(Time(version.time * 1000))
