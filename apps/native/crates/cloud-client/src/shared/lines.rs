@@ -8,15 +8,15 @@ use super::{
     lock::{Hold, Lock},
 };
 use crate::{
-    Result,
-    transfer::fetch_objects,
+    Cloud, Objects, Result,
+    transfer::{Transfer, fetch_objects},
     wire::{
         ExtensionCloudId, ExtensionId, Sha1,
         sync::{HeldExtension, LineMove, Refs, Stamp},
     },
 };
 use pm_ext_history::{
-    Author, Choices, Clash, LineChange, ObjectId,
+    Author, Choices, Clash, History, LineChange, ObjectId,
     registry::{self, Place},
 };
 use pm_project_history::Unsent;
@@ -55,10 +55,11 @@ impl Shared<'_> {
         for version in &refs.blocked {
             blocked.entry(version.id.to_string()).or_default().insert(version.tree.to_string());
         }
-        self.change_registry(|registry| {
-            registry.note_blocked(blocked);
-            Ok(())
-        })
+        if self.change_registry(|registry| Ok(registry.note_blocked(blocked)))? {
+            // A version blocked just now stops, one let go of starts.
+            self.mac.extensions_changed();
+        }
+        Ok(())
     }
     /// Marks the versions this project holds in place of a line's: a member's
     /// own copy for it, and whatever a guest changed or brought.
@@ -117,21 +118,8 @@ impl Shared<'_> {
     /// Brings what history `key` lacks of the workspace's line up to `commit`
     /// here. Nothing takes it in yet.
     pub(super) fn fetch_line(&self, link: &Link, key: &str, commit: ObjectId) -> Result<()> {
-        let (history, workspace) = (self.extensions(), link.workspace.as_str());
-        let have = history.line(key, workspace)?;
-        if have == Some(commit) {
-            return Ok(());
-        }
-        let frames = self.fetch_frames(link, key, commit, have.as_slice())?;
-        let held = history.lock()?;
-        let without = history.without_files(key, &frames)?;
-        if !history.import_line(&held, key, workspace, &frames, commit, &without)?
-            && let Some(have) = have
-            && !history.contains(key, have, commit)?
-        {
-            history.line_restarted(&held, key, workspace, &frames, commit)?;
-        }
-        Ok(())
+        let (whose, workspace) = ((&link.project).into(), link.workspace.as_str());
+        fetch_line(self.cloud, whose, workspace, &self.extensions(), key, commit, self.transfer)
     }
     /// Brings a version held in this project here, as the newest of `line`.
     pub(super) fn fetch_held(
@@ -141,39 +129,8 @@ impl Shared<'_> {
         line: &str,
         version: &HeldExtension,
     ) -> Result<()> {
-        let history = self.extensions();
-        let tree = version.tree.0;
-        let frames = match history.lacks(key, &[tree])?[..] {
-            [] => vec![],
-            _ => self.fetch_frames(link, key, tree, &[])?,
-        };
-        let held = history.lock()?;
-        let base = version.base.map(|base| base.0);
-        history.follow_tree(&held, key, line, &frames, tree, base)?;
-        Ok(())
-    }
-    fn fetch_frames(
-        &self,
-        link: &Link,
-        key: &str,
-        want: ObjectId,
-        have: &[ObjectId],
-    ) -> Result<Vec<u8>> {
-        let history = self.extensions();
-        let mut frames = vec![];
-        fetch_objects(
-            self.cloud,
-            &link.project,
-            &[want],
-            have,
-            &|ids| Ok(history.lacks(key, ids)?),
-            &mut |more| {
-                frames.extend_from_slice(more);
-                Ok(())
-            },
-            self.transfer,
-        )?;
-        Ok(frames)
+        let (whose, base) = ((&link.project).into(), version.base.map(|base| base.0));
+        fetch_tree(self.cloud, whose, &self.extensions(), key, line, version.tree.0, base, self.transfer)
     }
     /// Takes what is new on a line into `loaded`'s folder. The project's lock
     /// changes for it only if the folder has more than the line does.
@@ -328,6 +285,69 @@ impl Shared<'_> {
             .or_else(|| registry.library_folder(id.as_str()));
         Ok(folder.and_then(|folder| registry.find(&folder)).map(|found| found.key))
     }
+}
+/// Brings what history `key` lacks of `workspace`'s line up to `commit` here.
+/// Nothing takes it in yet.
+pub(crate) fn fetch_line(
+    cloud: &Cloud,
+    whose: Objects<'_>,
+    workspace: &str,
+    history: &History,
+    key: &str,
+    commit: ObjectId,
+    transfer: &Transfer,
+) -> Result<()> {
+    let have = history.line(key, workspace)?;
+    if have == Some(commit) {
+        return Ok(());
+    }
+    let frames = fetch_frames(cloud, whose, history, key, commit, have.as_slice(), transfer)?;
+    let held = history.lock()?;
+    let without = history.without_files(key, &frames)?;
+    if !history.import_line(&held, key, workspace, &frames, commit, &without)?
+        && let Some(have) = have
+        && !history.contains(key, have, commit)?
+    {
+        history.line_restarted(&held, key, workspace, &frames, commit)?;
+    }
+    Ok(())
+}
+/// Brings the files `tree` here, as the newest of `line`; made from `base`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fetch_tree(
+    cloud: &Cloud,
+    whose: Objects<'_>,
+    history: &History,
+    key: &str,
+    line: &str,
+    tree: ObjectId,
+    base: Option<ObjectId>,
+    transfer: &Transfer,
+) -> Result<()> {
+    let frames = match history.lacks(key, &[tree])?[..] {
+        [] => vec![],
+        _ => fetch_frames(cloud, whose, history, key, tree, &[], transfer)?,
+    };
+    history.follow_tree(&history.lock()?, key, line, &frames, tree, base)?;
+    Ok(())
+}
+fn fetch_frames(
+    cloud: &Cloud,
+    whose: Objects<'_>,
+    history: &History,
+    key: &str,
+    want: ObjectId,
+    have: &[ObjectId],
+    transfer: &Transfer,
+) -> Result<Vec<u8>> {
+    let mut frames = vec![];
+    let lacks = |ids: &[ObjectId]| Ok(history.lacks(key, ids)?);
+    let mut keep = |more: &[u8]| {
+        frames.extend_from_slice(more);
+        Ok(())
+    };
+    fetch_objects(cloud, whose, &[want], have, &lacks, &mut keep, transfer)?;
+    Ok(frames)
 }
 /// The files `id` went through: one for each version that has others than
 /// every version it follows.

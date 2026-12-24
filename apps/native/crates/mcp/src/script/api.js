@@ -9961,6 +9961,7 @@
         versions: (o) => run("project_history", { op: "versions", ...(o ?? {}) }),
         pull: (o) => run("pull_project", o ?? {}),
         push: () => run("push_project", {}),
+        library: (o) => run("library_sync", o ?? {}),
       },
       commands: {
         list: async (query) => {

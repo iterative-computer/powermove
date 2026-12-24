@@ -292,14 +292,17 @@ impl Registry {
             together.remove(team);
         }
     }
-    /// The teams' extensions of `workspace` this account keeps together with
-    /// its own, by the team's id.
-    pub fn together<'a>(&'a self, workspace: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    /// Every team's extension this account keeps together with its own, by
+    /// the team's id.
+    pub fn all_together(&self) -> impl Iterator<Item = (&str, &str)> {
         let all = self.saved.together.get(&self.saved.account).into_iter().flatten();
-        all.filter(move |(team, _)| {
+        all.map(|(team, own)| (team.as_str(), own.as_str()))
+    }
+    /// Those of `workspace`.
+    pub fn together<'a>(&'a self, workspace: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.all_together().filter(move |(team, _)| {
             self.saved.team.get(*team).is_some_and(|team| team.workspace == workspace)
         })
-        .map(|(team, own)| (team.as_str(), own.as_str()))
     }
     /// The workspace `project` is shared in.
     pub fn set_workspace(&mut self, project: &str, workspace: &str) -> Result<()> {
@@ -503,8 +506,9 @@ impl Registry {
     }
 
     /// `cloud ids` the server just told all blocked versions of, each with
-    /// them; what is known of others stays.
-    pub fn note_blocked(&mut self, blocked: BTreeMap<String, BTreeSet<String>>) {
+    /// them; what is known of others stays. True when that is news.
+    pub fn note_blocked(&mut self, blocked: BTreeMap<String, BTreeSet<String>>) -> bool {
+        let before = self.saved.blocked.clone();
         for (cloud_id, trees) in blocked {
             if trees.is_empty() {
                 self.saved.blocked.remove(&cloud_id);
@@ -512,6 +516,7 @@ impl Registry {
                 self.saved.blocked.insert(cloud_id, trees);
             }
         }
+        self.saved.blocked != before
     }
     /// The Library folder `folder` is `cloud_id` from now on: the person
     /// said the two are one extension.
@@ -520,7 +525,15 @@ impl Registry {
         let id = folder.file_name().and_then(|id| id.to_str()).unwrap_or_default();
         safe(cloud_id, id)?;
         let account = self.saved.account.clone();
-        self.saved.library.entry(account).or_default().insert(name, cloud_id.into());
+        let library = self.saved.library.entry(account.clone()).or_default();
+        // A team's that is kept together with it still is.
+        if let Some(before) = library.insert(name, cloud_id.into())
+            && let Some(together) = self.saved.together.get_mut(&account)
+        {
+            for own in together.values_mut().filter(|own| **own == before) {
+                *own = cloud_id.into();
+            }
+        }
         Ok(())
     }
     /// The versions the server says are blocked, all of them.
@@ -811,7 +824,7 @@ mod tests {
         assert_eq!(registry.together("other").count(), 0);
         // Blocked by the team, it is blocked in the Library too.
         let tree = tree_of(&read_folder(&glow).unwrap()).unwrap().to_string();
-        change(profile, |r| Ok(r.note_blocked([(TEAMS.into(), [tree].into())].into())));
+        change(profile, |r| Ok(assert!(r.note_blocked([(TEAMS.into(), [tree].into())].into()))));
         assert!(Registry::read(profile).unwrap().is_blocked(&glow));
         // Another account on this Mac never chose it.
         change(profile, |r| Ok(r.sign_in("ada")));

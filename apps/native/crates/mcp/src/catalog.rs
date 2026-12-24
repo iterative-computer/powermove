@@ -594,6 +594,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "manage_project",
     "save_project",
     "export_project",
+    "library_sync",
     "project_history",
     "pull_project",
     "push_project",
@@ -684,7 +685,7 @@ pub fn backing(name: &str) -> &'static str {
         "open_panel" | "get_panel_state" | "interact_panel" => {
             "macOS shell/remote-DOM panel host, fresh semantic refs and stable element IDs"
         }
-        "project_history" | "pull_project" | "push_project" => {
+        "library_sync" | "project_history" | "pull_project" | "push_project" => {
             "the app's project history and the signed-in account's cloud"
         }
         "store_search" | "store_extension" | "store_source" => {

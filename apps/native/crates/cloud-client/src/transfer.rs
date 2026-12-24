@@ -4,6 +4,7 @@
 //! download keeps the stretches it got beside the file.
 use crate::{
     Cloud, Error, FileError, Moved, Problem, Result,
+    api::Objects,
     wire::{
         Sha1, Sha256, Uuid,
         sync::{
@@ -476,14 +477,14 @@ pub fn send_files(
                 sha: file.sha256.clone(),
                 size: file.size,
             };
-            match transfer.ask(|_| cloud.start_upload(project, &of))? {
+            match transfer.ask(|_| cloud.start_upload(project.into(), &of))? {
                 Upload::Stored => {
                     transfer.set_done(i, file.size);
                     Ok(vec![])
                 }
                 Upload::Checking { id, .. } => {
                     transfer.set_done(i, file.size);
-                    finish(cloud, project, &id, transfer).map(|()| vec![])
+                    finish(cloud, project.into(), &id, transfer).map(|()| vec![])
                 }
                 Upload::Open {
                     id,
@@ -523,7 +524,7 @@ pub fn send_files(
                 transfer.move_bytes(large.file, |m| m.sent, length, |_| Ok(()))?;
             } else {
                 transfer.move_bytes(large.file, |m| m.sent, length, |watch| {
-                    cloud.send_part(project, &large.upload, part, bytes.clone(), watch)
+                    cloud.send_part(project.into(), &large.upload, part, bytes.clone(), watch)
                 })?;
             }
             let left = {
@@ -539,7 +540,7 @@ pub fn send_files(
                 reading.0.is(&file.sha256)
             };
             let sent = if same {
-                finish(cloud, project, &large.upload, transfer)
+                finish(cloud, project.into(), &large.upload, transfer)
             } else {
                 Err(trouble(&file.name, Problem::Changed))
             };
@@ -547,15 +548,15 @@ pub fn send_files(
             if sent.as_ref().is_err_and(|e| {
                 matches!(e, Error::File(_)) || e.code() == Some("hash_mismatch")
             }) {
-                let _ = cloud.abort_upload(project, &large.upload);
+                let _ = cloud.abort_upload(project.into(), &large.upload);
                 return Err(trouble(&file.name, Problem::Changed));
             }
             sent.map(|()| vec![])
         }
     })
 }
-fn finish(cloud: &Cloud, project: &Uuid, upload: &Uuid, transfer: &Transfer) -> Result<()> {
-    while transfer.ask(|_| cloud.finish_upload(project, upload))? != Finish::Stored {}
+fn finish(cloud: &Cloud, whose: Objects<'_>, upload: &Uuid, transfer: &Transfer) -> Result<()> {
+    while transfer.ask(|_| cloud.finish_upload(whose, upload))? != Finish::Stored {}
     Ok(())
 }
 
@@ -563,7 +564,7 @@ fn finish(cloud: &Cloud, project: &Uuid, upload: &Uuid, transfer: &Transfer) -> 
 /// loose object.
 pub fn send_objects(
     cloud: &Cloud,
-    project: &Uuid,
+    whose: Objects<'_>,
     ids: &[ObjectId],
     load: &dyn Fn(ObjectId) -> Result<Vec<u8>>,
     transfer: &Transfer,
@@ -575,7 +576,7 @@ pub fn send_objects(
             objects: ids.iter().map(|id| Sha1(*id)).collect(),
             media: vec![],
         };
-        lacking.extend(transfer.ask(|_| cloud.missing(project, &named))?.objects);
+        lacking.extend(transfer.ask(|_| cloud.missing(whose, &named))?.objects);
     }
     let mut lacking = VecDeque::from(lacking);
     let mut tries = 0;
@@ -586,7 +587,7 @@ pub fn send_objects(
             let size = loose_size(&loose).map_err(|e| Error::Here(e.to_string()))? as usize;
             if loose.len().max(size) > OBJECT_BYTES {
                 lacking.pop_front();
-                send_large(cloud, project, sha, loose, transfer)?;
+                send_large(cloud, whose, sha, loose, transfer)?;
                 continue;
             }
             let takes = loose.len() + 400;
@@ -604,7 +605,7 @@ pub fn send_objects(
         if batch.is_empty() {
             continue;
         }
-        let answer = transfer.ask(|watch| cloud.send_objects(project, &batch, watch))?;
+        let answer = transfer.ask(|watch| cloud.send_objects(whose, &batch, watch))?;
         let stored: HashSet<_> = answer.stored.into_iter().collect();
         let again: Vec<_> = batch.into_iter().map(|(sha, _)| sha).filter(|s| !stored.contains(s)).collect();
         if !again.is_empty() {
@@ -623,7 +624,7 @@ pub fn send_objects(
 }
 fn send_large(
     cloud: &Cloud,
-    project: &Uuid,
+    whose: Objects<'_>,
     sha: Sha1,
     loose: Vec<u8>,
     transfer: &Transfer,
@@ -632,9 +633,9 @@ fn send_large(
         sha,
         size: loose.len() as u64,
     };
-    match transfer.ask(|_| cloud.start_upload(project, &of))? {
+    match transfer.ask(|_| cloud.start_upload(whose, &of))? {
         Upload::Stored => Ok(()),
-        Upload::Checking { id, .. } => finish(cloud, project, &id, transfer),
+        Upload::Checking { id, .. } => finish(cloud, whose, &id, transfer),
         Upload::Open {
             id,
             part_bytes,
@@ -644,10 +645,10 @@ fn send_large(
             for (i, bytes) in loose.chunks((part_bytes as usize).max(1)).enumerate() {
                 let part = i as u32 + 1;
                 if !parts.contains(&part) {
-                    transfer.ask(|watch| cloud.send_part(project, &id, part, bytes.to_vec(), watch))?;
+                    transfer.ask(|watch| cloud.send_part(whose, &id, part, bytes.to_vec(), watch))?;
                 }
             }
-            finish(cloud, project, &id, transfer)
+            finish(cloud, whose, &id, transfer)
         }
     }
 }
@@ -656,7 +657,7 @@ fn send_large(
 /// `lacks` says aren't here, handing each answer to `keep`, which checks it.
 pub fn fetch_objects(
     cloud: &Cloud,
-    project: &Uuid,
+    whose: Objects<'_>,
     want: &[ObjectId],
     have: &[ObjectId],
     lacks: &dyn Fn(&[ObjectId]) -> Result<Vec<ObjectId>>,
@@ -668,7 +669,7 @@ pub fn fetch_objects(
     let mut listed = vec![];
     for want in want.chunks(WANTS) {
         let have = &have[..have.len().min(WANTS)];
-        listed.extend(transfer.ask(|_| cloud.list_objects(project, &shas(want), &shas(have)))?);
+        listed.extend(transfer.ask(|_| cloud.list_objects(whose, &shas(want), &shas(have)))?);
     }
     let sizes: HashMap<_, _> = listed.iter().map(|o| (o.sha.0, o.size)).collect();
     let ids: Vec<_> = listed.iter().map(|o| o.sha.0).collect();
@@ -690,7 +691,7 @@ pub fn fetch_objects(
     for (batch, _) in batches {
         // The size listed is the server's word: what it may send is ours.
         let limit = LARGE_OBJECT_BYTES + REQUEST_BYTES + (2 << 20);
-        let frames = transfer.ask(|watch| cloud.fetch_objects(project, &batch, limit, watch))?;
+        let frames = transfer.ask(|watch| cloud.fetch_objects(whose, &batch, limit, watch))?;
         keep(&frames)?;
     }
     Ok(ids)

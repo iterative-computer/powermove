@@ -4,6 +4,7 @@
 use crate::{
     Body, Error, Moved, Reply, Request, Result, Transport,
     http::refusal,
+    library::ThisMac,
     person::Proof,
     wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, library::*, people::*, renders::*, sync::*},
 };
@@ -22,6 +23,28 @@ const ANSWER: usize = 32 << 20;
 #[derive(Clone)]
 pub struct Cloud {
     transport: Arc<dyn Transport>,
+    /// Signs for this Mac while it keeps the person's Library in step.
+    mac: Option<Arc<ThisMac>>,
+}
+/// Whose objects a request moves: a shared project's or the person's own
+/// Library's.
+#[derive(Clone, Copy, Debug)]
+pub enum Objects<'a> {
+    Project(&'a Uuid),
+    Library,
+}
+impl<'a> From<&'a Uuid> for Objects<'a> {
+    fn from(project: &'a Uuid) -> Self {
+        Self::Project(project)
+    }
+}
+impl Objects<'_> {
+    fn path(self, what: &str) -> String {
+        match self {
+            Self::Project(project) => sync(project, what),
+            Self::Library => format!("/v2/library/{what}"),
+        }
+    }
 }
 impl std::fmt::Debug for Cloud {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,7 +58,12 @@ struct Items<T> {
 
 impl Cloud {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
-        Self { transport }
+        Self { transport, mac: None }
+    }
+    /// The same, with what this Mac sends signed for the Library it keeps in
+    /// step: the cloud takes no line of a synced Library from another.
+    pub fn from_mac(self, mac: Arc<ThisMac>) -> Self {
+        Self { mac: Some(mac), ..self }
     }
 
     // ── Workspaces ──────────────────────────────────────────────────────────
@@ -234,19 +262,19 @@ impl Cloud {
         self.get(&paged(path, before))
     }
     /// What must be sent of what is named, at most [`MISSING`] of each.
-    pub fn missing(&self, project: &Uuid, named: &Missing) -> Result<Missing> {
-        self.post(&sync(project, "missing"), json!(named))
+    pub fn missing(&self, of: Objects<'_>, named: &Missing) -> Result<Missing> {
+        self.post(&of.path("missing"), json!(named))
     }
     /// Git objects as loose objects, at most [`OBJECTS`] and
     /// [`REQUEST_BYTES`].
     pub fn send_objects(
         &self,
-        project: &Uuid,
+        of: Objects<'_>,
         objects: &[(Sha1, Vec<u8>)],
         watch: &mut dyn FnMut(Moved) -> bool,
     ) -> Result<StoredObjects> {
         let parts = objects.iter().map(|(sha, bytes)| (sha.to_string(), bytes.as_slice()));
-        self.form(&sync(project, "objects"), "application/x-git-loose-object", parts, watch)
+        self.form(&of.path("objects"), "application/x-git-loose-object", parts, watch)
     }
     /// Files whole, at most [`MEDIA_BYTES`] each.
     pub fn send_media(
@@ -259,18 +287,18 @@ impl Cloud {
         self.form(&sync(project, "media"), "application/octet-stream", parts, watch)
     }
     /// Starts a large file, or finds this account's unfinished upload of it.
-    pub fn start_upload(&self, project: &Uuid, of: &UploadOf) -> Result<Upload> {
-        self.post(&sync(project, "uploads"), json!(of))
+    pub fn start_upload(&self, whose: Objects<'_>, of: &UploadOf) -> Result<Upload> {
+        self.post(&whose.path("uploads"), json!(of))
     }
     pub fn send_part(
         &self,
-        project: &Uuid,
+        of: Objects<'_>,
         upload: &Uuid,
         part: u32,
         bytes: Vec<u8>,
         watch: &mut dyn FnMut(Moved) -> bool,
     ) -> Result<()> {
-        let path = sync(project, &format!("uploads/{upload}/parts/{part}"));
+        let path = of.path(&format!("uploads/{upload}/parts/{part}"));
         let kind = Some("application/octet-stream".into());
         let request = Request {
             body: Body { kind, bytes },
@@ -280,8 +308,8 @@ impl Cloud {
         self.ask(request, watch).map(drop)
     }
     /// On [`Finish::Checking`], ask again at once.
-    pub fn finish_upload(&self, project: &Uuid, upload: &Uuid) -> Result<Finish> {
-        let path = sync(project, &format!("uploads/{upload}/finish"));
+    pub fn finish_upload(&self, of: Objects<'_>, upload: &Uuid) -> Result<Finish> {
+        let path = of.path(&format!("uploads/{upload}/finish"));
         let request = Request {
             body: json_body(&json!({})),
             timeout: LARGE,
@@ -289,8 +317,8 @@ impl Cloud {
         };
         read(&self.ask(request, &mut |_| true)?)
     }
-    pub fn abort_upload(&self, project: &Uuid, upload: &Uuid) -> Result<()> {
-        self.delete(&sync(project, &format!("uploads/{upload}")))
+    pub fn abort_upload(&self, of: Objects<'_>, upload: &Uuid) -> Result<()> {
+        self.delete(&of.path(&format!("uploads/{upload}")))
     }
     /// Moves the project and every line it touches together, or nothing. One
     /// that already landed answers the same again. One that brings extensions
@@ -298,19 +326,13 @@ impl Cloud {
     /// everything else about it is right: ask for
     /// [`crate::person::Action::ShareExtensions`] and send it again.
     pub fn push(&self, project: &Uuid, push: &Push, yes: Option<Proof>) -> Result<Refs> {
-        let request = Request {
-            body: json_body(&json!(push)),
-            headers: yes.into_iter().map(Proof::header).collect(),
-            timeout: LARGE,
-            ..request("POST", sync(project, "push"))
-        };
-        read(&self.ask(request, &mut |_| true)?)
+        self.move_lines(sync(project, "push"), json!(push), yes)
     }
     /// Every object of `want` and its history that `have` doesn't cover:
     /// commits, then trees, then files.
     pub fn list_objects(
         &self,
-        project: &Uuid,
+        of: Objects<'_>,
         want: &[Sha1],
         have: &[Sha1],
     ) -> Result<Vec<ListedObject>> {
@@ -319,14 +341,14 @@ impl Cloud {
             objects: Vec<ListedObject>,
         }
         let body = json!({ "want": want, "have": have });
-        self.post::<Listed>(&sync(project, "objects/list"), body)
+        self.post::<Listed>(&of.path("objects/list"), body)
             .map(|r| r.objects)
     }
     /// Those objects in the order asked, as `History::import_line` and
     /// `ProjectHistory::receive` read them. At most `limit` bytes.
     pub fn fetch_objects(
         &self,
-        project: &Uuid,
+        of: Objects<'_>,
         objects: &[Sha1],
         limit: usize,
         watch: &mut dyn FnMut(Moved) -> bool,
@@ -335,7 +357,7 @@ impl Cloud {
             body: json_body(&json!({ "objects": objects })),
             limit,
             timeout: LARGE,
-            ..request("POST", sync(project, "objects/fetch"))
+            ..request("POST", of.path("objects/fetch"))
         };
         Ok(self.ask(request, watch)?.body)
     }
@@ -459,7 +481,7 @@ impl Cloud {
     }
     /// Needs [`crate::person::Action::StartHistoryAgain`].
     pub fn restart(&self, project: &Uuid, restart: &Restart, yes: Proof) -> Result<Refs> {
-        self.json("POST", &sync(project, "restart"), json!(restart), Some(yes))
+        self.move_lines(sync(project, "restart"), json!(restart), Some(yes))
     }
 
     // ── What a workspace pays for: an owner's, whose card it is ─────────────
@@ -621,8 +643,39 @@ impl Cloud {
         self.done("DELETE", &format!("/v2/library/links/{own}"), Value::Null, Some(yes))
     }
 
+    /// Has the Mac with this key keep the Library in step. `readers`: as in
+    /// [`Library::readers`], [`shown`]; `changed` when they are others by now.
+    /// Needs [`crate::person::Action::SyncLibrary`].
+    pub fn join_library(&self, public_key: &str, readers: &[String], yes: Proof) -> Result<Joined> {
+        let body = json!({ "publicKey": public_key, "readers": readers });
+        self.json("POST", "/v2/library/macs", body, Some(yes))
+    }
+    /// Every Mac leaves. What was synced stays. Needs
+    /// [`crate::person::Action::StopLibrarySync`].
+    pub fn stop_library(&self, yes: Proof) -> Result<Library> {
+        self.json("POST", "/v2/library/stop", json!({}), Some(yes))
+    }
+    /// From a Mac that joined ([`Cloud::from_mac`]). One that already landed
+    /// answers the same again.
+    pub fn push_library(&self, push: &LibraryPush) -> Result<Library> {
+        self.move_lines("/v2/library/push".into(), json!(push), None)
+    }
+
     // ── Sending ─────────────────────────────────────────────────────────────
 
+    /// A request that can move a line of the person's Library, which the
+    /// cloud takes only from a Mac that keeps it in step while any does.
+    fn move_lines<T: DeserializeOwned>(&self, path: String, body: Value, yes: Option<Proof>) -> Result<T> {
+        let body = json_body(&body);
+        let mac = self.mac.as_ref().and_then(|mac| mac.signs("POST", &path, &body.bytes));
+        let request = Request {
+            headers: yes.into_iter().map(Proof::header).chain(mac).collect(),
+            body,
+            timeout: LARGE,
+            ..request("POST", path)
+        };
+        read(&self.ask(request, &mut |_| true)?)
+    }
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.json("GET", path, Value::Null, None)
     }

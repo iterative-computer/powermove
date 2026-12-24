@@ -159,6 +159,7 @@ impl std::fmt::Display for Error {
                 "guest_storage_full" => "Guests’ share of the workspace’s storage is full.",
                 "render_waiting" => "Someone was asked to render this project. Finish or cancel that first.",
                 "rate_limited" => "Too many requests just now. Try again in a minute.",
+                "mac_required" => "Your Library is kept the same on your Macs, and the cloud doesn’t take changes to it from this one. Turn that on here in Settings. If it is on, check this Mac’s date and time.",
                 "changed" => "This changed since you looked. Check it and try again.",
                 "client_too_old" => "Update Powermove to use shared projects.",
                 _ => "The cloud couldn’t do that. Try again.",

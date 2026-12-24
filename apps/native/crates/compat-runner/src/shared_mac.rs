@@ -207,24 +207,8 @@ impl Mac for OpenProject {
         self.window.take_fonts(self.published()?.snapshot.doc_id, lock);
         Ok(())
     }
-    fn take(&self, take: &Take<'_>) -> Said<Taken> {
-        let history = History::new(&self.profile);
-        let held = ext_write::hold(&history).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(take.root).map_err(|e| ext_write::unchanged(e).to_string())?;
-        let pull = workspace_line::Pull {
-            root: take.root,
-            id: take.id,
-            key: take.key,
-            workspace: take.line,
-            choices: take.choices,
-            by: take.by,
-            message: take.message,
-        };
-        Ok(match workspace_line::pull(&history, &held, &pull).map_err(|e| e.to_string())? {
-            Pulled::Nothing => Taken::Nothing,
-            Pulled::Clashed(clashes) => Taken::Clashed(clashes),
-            Pulled::Taken(_) => Taken::Taken,
-        })
+    fn take(&self, wanted: &Take<'_>) -> Said<Taken> {
+        take(&self.profile, wanted)
     }
     fn extensions_changed(&self) {
         self.window.extensions_changed();
@@ -242,6 +226,28 @@ impl Mac for OpenProject {
         self.window.files_arrived();
         Ok(())
     }
+}
+
+/// Takes what is new on a line into an extension's folder, through the app's
+/// one writer.
+pub(crate) fn take(profile: &Path, take: &Take<'_>) -> Said<Taken> {
+    let history = History::new(profile);
+    let held = ext_write::hold(&history).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(take.root).map_err(|e| ext_write::unchanged(e).to_string())?;
+    let pull = workspace_line::Pull {
+        root: take.root,
+        id: take.id,
+        key: take.key,
+        workspace: take.line,
+        choices: take.choices,
+        by: take.by,
+        message: take.message,
+    };
+    Ok(match workspace_line::pull(&history, &held, &pull).map_err(|e| e.to_string())? {
+        Pulled::Nothing => Taken::Nothing,
+        Pulled::Clashed(clashes) => Taken::Clashed(clashes),
+        Pulled::Taken(_) => Taken::Taken,
+    })
 }
 
 /// Who asked for what is done to a shared project.

@@ -1289,7 +1289,7 @@ fn apply_composition(
 /// The kernel keeps an archived extension's entry (its saved values live
 /// there); `archived` keeps it out of Settings until a reinstall republishes
 /// a fresh host record.
-fn mark_archived(kernel: &pm_kernel::KernelHandle, id: &str) {
+pub(crate) fn mark_archived(kernel: &pm_kernel::KernelHandle, id: &str) {
     let Some(mut entry) = kernel.state().extensions.get(id).cloned() else {
         return;
     };

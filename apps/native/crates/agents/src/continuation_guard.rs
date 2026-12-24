@@ -327,6 +327,7 @@ pub fn classify_tool_call(
         | "open_project"
         | "panel_begin"
         | "panel_build"
+        | "library_sync"
         | "pull_project"
         | "push_project"
         | "replace_media"

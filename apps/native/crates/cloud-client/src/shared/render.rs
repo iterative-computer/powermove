@@ -153,7 +153,7 @@ impl Renderer<'_> {
         let commit = request.commit.0;
         fetch_objects(
             self.cloud,
-            &self.project.id,
+            (&self.project.id).into(),
             &[commit],
             &[],
             &|ids| Ok(history.lacks(ids)?),
@@ -211,7 +211,7 @@ impl Renderer<'_> {
             let mut frames = vec![];
             fetch_objects(
                 self.cloud,
-                &self.project.id,
+                (&self.project.id).into(),
                 &[tree.0],
                 &[],
                 &|ids| Ok(history.lacks(&key, ids)?),
