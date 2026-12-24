@@ -254,6 +254,32 @@ fn thin_rods() {
 }
 
 #[test]
+fn strands_catch_light_from_behind() {
+    // Cloth and hair are drawn with few sides. Light that grazes past them must
+    // reach the rim, as it does in Cycles, rather than stop at the flat side it
+    // falls behind. Starting from the round surface errs on the bright side with
+    // very few sides, and must settle on a truly round strand with more.
+    let rim = |sides: u32| {
+        let at = [-2.4, -0.8, 0.8, 2.4].into_iter().map(|x| v3(x, 0., 0.));
+        let cloth = Material { sheen: 0.8, ..Material::dielectric(v3(0.3, 0.12, 0.07), 0.45) };
+        let mut scene = studio(vec![(rods(at, 0.45, sides), cloth)]);
+        scene.lights = vec![Softbox::aimed(v3(0., 1.4, 0.), 180., 25., 9., 4., 4., Vec3::splat(20.))];
+        scene.shadow_catcher = false;
+        scene.environment = (Vec3::ZERO, Vec3::ZERO);
+        scene.backdrop = Vec3::ZERO;
+        let mut r = renderer()?;
+        r.set_scene(&scene, &scene.prepare());
+        let shown = render(&mut r, 1, 1);
+        keep(&format!("strands of {sides} sides"), &shown);
+        Some((90..170).flat_map(|y| (0..W).map(move |x| y * W + x)).map(|i| mean(shown[i])).sum::<f32>() / (80 * W) as f32)
+    };
+    let (Some(few), Some(more), Some(round)) = (rim(8), rim(24), rim(96)) else { return };
+    println!("rims: {few:.2} with 8 sides, {more:.2} with 24, {round:.2} when round");
+    assert!(few > 0.9 * round, "8 sides lose the light: {few:.2}, not {round:.2}");
+    assert!((more / round - 1.).abs() < 0.15, "24 sides give {more:.2}, a round strand {round:.2}");
+}
+
+#[test]
 fn colour_splitting_droplets() {
     let mut wet = Material { dispersion: 1., ..glass() };
     wet.droplets = 0.8;
