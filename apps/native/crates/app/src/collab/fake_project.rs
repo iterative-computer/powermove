@@ -171,7 +171,7 @@ pub fn used() -> Option<Vec<Used>> {
 }
 /// What a guest changed in "soft-glow".
 pub fn changed() -> Vec<diff::Changed> {
-    let files = |radius| {
+    let files = |radius: u32| -> pm_ext_history::Files {
         let text = format!(
             "export default effect({{\n  name: \"Soft Glow\",\n  params: {{\n    radius: {radius},\n    amount: 0.6,\n  }},\n}});\n"
         );
