@@ -28,6 +28,8 @@ interface CloudflareBindings {
   /** The extra usage pack's exact price id (src/billing/packs.ts); without one, extra usage isn't sold. */
   STRIPE_PRICE_EXTRA_USAGE?: string;
   STRIPE_PRICE_STORAGE?: string;
+  /** `1` lets a lapse take footage out of the cloud (lapse.ts). Anything else: it only says what it would take. */
+  STORAGE_REMOVAL?: string;
   /** Development only: the local fake Stripe (loopback hosts only). */
   STRIPE_API_BASE?: string;
   /* Aero inference. Secrets: OPENAI_API_KEY, ANTHROPIC_API_KEY. Base URLs point at the local simulator. */

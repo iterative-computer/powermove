@@ -1,0 +1,951 @@
+//! Sending and fetching a project's files: several at once, each hashed as it
+//! is read, never whole in memory. What was cut short by a quit goes on from
+//! where it was: the cloud knows the parts it has of an upload, and a
+//! download keeps the stretches it got beside the file.
+use crate::{
+    Cloud, Error, FileError, Moved, Problem, Result,
+    wire::{
+        Sha1, Sha256, Uuid,
+        sync::{
+            self, DOWNLOADS, Download, FRAMES, Finish, INFLATED_BYTES, LARGE_OBJECT_BYTES,
+            MEDIA_BYTES, MISSING, Missing, OBJECT_BYTES, OBJECTS, REQUEST_BYTES, Upload, UploadOf,
+            WANTS,
+        },
+    },
+};
+use pm_ext_history::{ObjectId, repo::loose_size};
+use sha2::Digest as _;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, File},
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
+    os::unix::fs::{FileExt as _, MetadataExt as _},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// Requests at once; one, with rests between, while the person plays or
+/// exports.
+const AT_ONCE: usize = 3;
+/// What one download request asks for.
+const STRETCH: u64 = 8 << 20;
+
+/// What an operation is doing, for its sheet and the titlebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Preparing,
+    Sending,
+    Fetching,
+    Finishing,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileProgress {
+    pub sha256: Sha256,
+    pub name: String,
+    pub size: u64,
+    pub done: u64,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub phase: Phase,
+    /// The project's files, in the order they were asked for.
+    pub files: Vec<FileProgress>,
+    pub paused: bool,
+}
+impl Progress {
+    pub fn done(&self) -> u64 {
+        self.files.iter().map(|f| f.done).sum()
+    }
+    pub fn total(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    cancelled: bool,
+    progress: Progress,
+}
+/// One push or pull as the person sees it: how far it is, and pausing and
+/// stopping it. Clones are the same one.
+#[derive(Clone, Default)]
+pub struct Transfer {
+    state: Arc<(Mutex<State>, Condvar)>,
+    busy: Arc<AtomicBool>,
+}
+impl std::fmt::Debug for Transfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Transfer")
+    }
+}
+impl Transfer {
+    /// `busy`: whether the person plays or exports, as the app says while it
+    /// goes on.
+    pub fn new(busy: Arc<AtomicBool>) -> Self {
+        Self {
+            busy,
+            ..Default::default()
+        }
+    }
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn change(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.state());
+        self.state.1.notify_all();
+    }
+    pub fn progress(&self) -> Progress {
+        self.state().progress.clone()
+    }
+    pub fn pause(&self) {
+        self.change(|s| s.progress.paused = true);
+    }
+    pub fn resume(&self) {
+        self.change(|s| s.progress.paused = false);
+    }
+    /// Stops it for good. What was moved so far is found again next time.
+    pub fn cancel(&self) {
+        self.change(|s| s.cancelled = true);
+    }
+    pub(crate) fn phase(&self, phase: Phase) {
+        self.change(|s| s.progress.phase = phase);
+    }
+    /// Waits while it is paused. An error once it is cancelled.
+    pub(crate) fn go(&self) -> Result<()> {
+        let mut state = self.state();
+        while state.progress.paused && !state.cancelled {
+            state = self.state.1.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.cancelled {
+            Err(Error::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+    fn going(&self) -> bool {
+        let state = self.state();
+        !state.cancelled && !state.progress.paused
+    }
+    /// Waits for `time`, or until it is cancelled.
+    fn rest(&self, time: Duration) -> Result<()> {
+        let until = Instant::now() + time;
+        let mut state = self.state();
+        loop {
+            if state.cancelled {
+                return Err(Error::Stopped);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            state = self
+                .state
+                .1
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+    fn busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed)
+    }
+    /// Makes a request until it is answered: one the pause cut short is made
+    /// again after it, one that may pass is after a rest.
+    pub(crate) fn ask<T>(
+        &self,
+        mut request: impl FnMut(&mut dyn FnMut(Moved) -> bool) -> Result<T>,
+    ) -> Result<T> {
+        let mut tries = 0;
+        loop {
+            self.go()?;
+            match request(&mut |_| self.going()) {
+                Err(Error::Stopped) => {}
+                Err(e) if e.passes() && tries < 6 => {
+                    let after = match &e {
+                        Error::Refused(r) => r.retry_after,
+                        _ => None,
+                    };
+                    let rest = after.map_or(Duration::from_millis(500 << tries), Duration::from_secs);
+                    tries += 1;
+                    self.rest(rest.min(Duration::from_secs(120)))?;
+                }
+                done => return done,
+            }
+        }
+    }
+    fn show(&self, files: Vec<FileProgress>) {
+        self.change(|s| s.progress.files = files);
+    }
+    fn set_done(&self, file: usize, done: u64) {
+        self.change(|s| s.progress.files[file].done = done);
+    }
+    /// [`Transfer::ask`] for bytes of `file`, counted as they move.
+    fn move_bytes<T>(
+        &self,
+        file: usize,
+        of: fn(Moved) -> u64,
+        most: u64,
+        mut request: impl FnMut(&mut dyn FnMut(Moved) -> bool) -> Result<T>,
+    ) -> Result<T> {
+        self.ask(|_| {
+            let mut counted = 0;
+            let done = request(&mut |moved| {
+                let now = of(moved).min(most);
+                let mut state = self.state();
+                let done = &mut state.progress.files[file].done;
+                *done = *done - counted + now;
+                counted = now;
+                !state.cancelled && !state.progress.paused
+            });
+            let end = if done.is_ok() { most } else { 0 };
+            self.change(|s| {
+                let done = &mut s.progress.files[file].done;
+                *done = *done - counted + end;
+            });
+            done
+        })
+    }
+}
+
+/// Does what is in `queue` and what that adds to it, a few at a time. The
+/// first failure stops the rest.
+fn work<W: Send>(
+    transfer: &Transfer,
+    queue: VecDeque<W>,
+    run: impl Fn(W) -> Result<Vec<W>> + Sync,
+) -> Result<()> {
+    struct Shared<W> {
+        queue: VecDeque<W>,
+        running: usize,
+        failed: Option<Error>,
+    }
+    let shared = Mutex::new(Shared {
+        queue,
+        running: 0,
+        failed: None,
+    });
+    let changed = Condvar::new();
+    let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
+    std::thread::scope(|scope| {
+        for worker in 0..AT_ONCE {
+            let (lock, changed, run) = (&lock, &changed, &run);
+            scope.spawn(move || {
+                loop {
+                    let mut state = lock();
+                    let next = loop {
+                        if state.failed.is_some() || (state.queue.is_empty() && state.running == 0) {
+                            return;
+                        }
+                        if (worker == 0 || !transfer.busy())
+                            && let Some(next) = state.queue.pop_front()
+                        {
+                            break next;
+                        }
+                        // Looked at again now and then: `busy` tells nobody.
+                        state = changed
+                            .wait_timeout(state, Duration::from_millis(250))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    };
+                    state.running += 1;
+                    drop(state);
+                    let started = Instant::now();
+                    let done = run(next);
+                    let mut state = lock();
+                    state.running -= 1;
+                    match done {
+                        Ok(more) => {
+                            for work in more.into_iter().rev() {
+                                state.queue.push_front(work);
+                            }
+                        }
+                        Err(e) => {
+                            state.failed.get_or_insert(e);
+                        }
+                    }
+                    drop(state);
+                    changed.notify_all();
+                    if transfer.busy() {
+                        let _ = transfer.rest(started.elapsed().min(Duration::from_secs(5)));
+                    }
+                }
+            });
+        }
+    });
+    match shared.into_inner().unwrap_or_else(|e| e.into_inner()).failed {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+// ── Sending ─────────────────────────────────────────────────────────────────
+
+/// Where the bytes of something to send are.
+#[derive(Clone, Debug)]
+pub enum Source {
+    File(PathBuf),
+    /// Inside another file: media in a project file.
+    Within { path: PathBuf, offset: u64 },
+    Bytes(Arc<Vec<u8>>),
+}
+#[derive(Clone, Debug)]
+pub struct Outgoing {
+    pub sha256: Sha256,
+    pub size: u64,
+    /// As the person knows it.
+    pub name: String,
+    pub source: Source,
+}
+fn trouble(name: &str, problem: Problem) -> Error {
+    Error::File(FileError {
+        name: name.to_owned(),
+        problem,
+    })
+}
+
+/// One read of a source from its start to its end, hashed on the way.
+struct Reading {
+    file: Option<(File, Stamp)>,
+    bytes: Arc<Vec<u8>>,
+    at: u64,
+    size: u64,
+    hasher: sha2::Sha256,
+}
+/// What tells that a file wasn't changed since it was opened.
+#[derive(PartialEq)]
+struct Stamp(u64, u64, i64, i64, i64);
+impl Stamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self(meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec(), meta.ctime_nsec())
+    }
+}
+impl Reading {
+    fn start(source: &Source, size: u64) -> std::io::Result<Self> {
+        let (file, bytes) = match source {
+            Source::Bytes(bytes) => (None, bytes.clone()),
+            Source::File(path) => (Some((path, 0)), Arc::default()),
+            Source::Within { path, offset } => (Some((path, *offset)), Arc::default()),
+        };
+        let file = file
+            .map(|(path, offset)| {
+                let mut file = File::open(path)?;
+                let stamp = Stamp::of(&file.metadata()?);
+                file.seek(SeekFrom::Start(offset))?;
+                std::io::Result::Ok((file, stamp))
+            })
+            .transpose()?;
+        Ok(Self {
+            file,
+            bytes,
+            at: 0,
+            size,
+            hasher: sha2::Sha256::new(),
+        })
+    }
+    /// The next `length` bytes, fewer only at the end.
+    fn next(&mut self, length: u64) -> std::io::Result<Vec<u8>> {
+        let n = length.min(self.size - self.at) as usize;
+        let mut out = vec![0; n];
+        match &mut self.file {
+            Some((file, _)) => file.read_exact(&mut out)?,
+            None => {
+                let from = self.bytes.get(self.at as usize..self.at as usize + n);
+                out.copy_from_slice(from.ok_or(std::io::ErrorKind::UnexpectedEof)?);
+            }
+        }
+        self.at += n as u64;
+        self.hasher.update(&out);
+        Ok(out)
+    }
+    /// Whether what was read, whole, is `sha256` and still what the file has.
+    fn is(&self, sha256: &Sha256) -> bool {
+        let same = self.file.as_ref().is_none_or(|(file, stamp)| {
+            file.metadata().is_ok_and(|now| Stamp::of(&now) == *stamp)
+        });
+        self.at == self.size && same && hex(self.hasher.clone()) == sha256.as_str()
+    }
+}
+fn hex(hasher: sha2::Sha256) -> String {
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A large file on its way.
+struct Large<R> {
+    file: usize,
+    upload: Uuid,
+    part_bytes: u64,
+    /// Parts the cloud has already.
+    there: HashSet<u32>,
+    reading: Mutex<(R, u32)>,
+    left: Mutex<u32>,
+}
+enum Sending {
+    Small(Vec<usize>),
+    Start(usize),
+    Part(Arc<Large<Reading>>),
+}
+/// Sends files the cloud said it lacks.
+pub fn send_files(
+    cloud: &Cloud,
+    project: &Uuid,
+    files: &[Outgoing],
+    transfer: &Transfer,
+) -> Result<()> {
+    transfer.show(
+        files
+            .iter()
+            .map(|f| FileProgress {
+                sha256: f.sha256.clone(),
+                name: f.name.clone(),
+                size: f.size,
+                done: 0,
+            })
+            .collect(),
+    );
+    transfer.phase(Phase::Sending);
+    let mut queue = VecDeque::new();
+    let (mut batch, mut bytes) = (vec![], 0);
+    for (i, file) in files.iter().enumerate() {
+        if file.size > MEDIA_BYTES {
+            queue.push_back(Sending::Start(i));
+            continue;
+        }
+        // Room for the names around each part.
+        let takes = file.size as usize + 400;
+        if bytes + takes > REQUEST_BYTES - 1000 || batch.len() == OBJECTS {
+            queue.push_back(Sending::Small(std::mem::take(&mut batch)));
+            bytes = 0;
+        }
+        batch.push(i);
+        bytes += takes;
+    }
+    if !batch.is_empty() {
+        queue.push_back(Sending::Small(batch));
+    }
+    let unread = |file: &Outgoing| {
+        let name = file.name.clone();
+        move |e: std::io::Error| {
+            eprintln!("[cloud] a file to send can't be read: {}", e.kind());
+            let cut = e.kind() == std::io::ErrorKind::UnexpectedEof;
+            trouble(&name, if cut { Problem::Changed } else { Problem::Missing })
+        }
+    };
+    work(transfer, queue, |next| match next {
+        Sending::Small(batch) => {
+            transfer.go()?;
+            let mut whole = vec![];
+            for &i in &batch {
+                let file = &files[i];
+                let mut reading = Reading::start(&file.source, file.size).map_err(unread(file))?;
+                let bytes = reading.next(file.size).map_err(unread(file))?;
+                if !reading.is(&file.sha256) {
+                    return Err(trouble(&file.name, Problem::Changed));
+                }
+                whole.push((file.sha256.clone(), bytes));
+            }
+            // Said to be cleaned up just now: sent again.
+            for _ in 0..5 {
+                let answer = transfer.ask(|watch| cloud.send_media(project, &whole, watch))?;
+                whole.retain(|(sha, _)| !answer.stored.contains(sha));
+                if whole.is_empty() {
+                    for &i in &batch {
+                        transfer.set_done(i, files[i].size);
+                    }
+                    return Ok(vec![]);
+                }
+                if answer.rejected.iter().any(|r| r.code != "try_again") {
+                    return Err(Error::Unexpected);
+                }
+                transfer.rest(Duration::from_secs(2))?;
+            }
+            Err(Error::Unexpected)
+        }
+        Sending::Start(i) => {
+            let file = &files[i];
+            let of = UploadOf::Media {
+                sha: file.sha256.clone(),
+                size: file.size,
+            };
+            match transfer.ask(|_| cloud.start_upload(project, &of))? {
+                Upload::Stored => {
+                    transfer.set_done(i, file.size);
+                    Ok(vec![])
+                }
+                Upload::Checking { id, .. } => {
+                    transfer.set_done(i, file.size);
+                    finish(cloud, project, &id, transfer).map(|()| vec![])
+                }
+                Upload::Open {
+                    id,
+                    part_bytes,
+                    part_count,
+                    parts,
+                    ..
+                } => {
+                    if part_bytes == 0 || file.size.div_ceil(part_bytes) != u64::from(part_count) {
+                        return Err(Error::Unexpected);
+                    }
+                    let reading = Reading::start(&file.source, file.size).map_err(unread(file))?;
+                    let large = Arc::new(Large {
+                        file: i,
+                        upload: id,
+                        part_bytes,
+                        there: parts.into_iter().collect(),
+                        reading: Mutex::new((reading, 1)),
+                        left: Mutex::new(part_count),
+                    });
+                    Ok((0..part_count).map(|_| Sending::Part(large.clone())).collect())
+                }
+            }
+        }
+        Sending::Part(large) => {
+            transfer.go()?;
+            let file = &files[large.file];
+            let (part, bytes) = {
+                let mut reading = large.reading.lock().unwrap_or_else(|e| e.into_inner());
+                let part = reading.1;
+                reading.1 += 1;
+                let bytes = reading.0.next(large.part_bytes).map_err(unread(file))?;
+                (part, bytes)
+            };
+            let length = bytes.len() as u64;
+            if large.there.contains(&part) {
+                transfer.move_bytes(large.file, |m| m.sent, length, |_| Ok(()))?;
+            } else {
+                transfer.move_bytes(large.file, |m| m.sent, length, |watch| {
+                    cloud.send_part(project, &large.upload, part, bytes.clone(), watch)
+                })?;
+            }
+            let left = {
+                let mut left = large.left.lock().unwrap_or_else(|e| e.into_inner());
+                *left -= 1;
+                *left
+            };
+            if left > 0 {
+                return Ok(vec![]);
+            }
+            let same = {
+                let reading = large.reading.lock().unwrap_or_else(|e| e.into_inner());
+                reading.0.is(&file.sha256)
+            };
+            let sent = if same {
+                finish(cloud, project, &large.upload, transfer)
+            } else {
+                Err(trouble(&file.name, Problem::Changed))
+            };
+            // Parts of another file are of no use to the next try.
+            if sent.as_ref().is_err_and(|e| {
+                matches!(e, Error::File(_)) || e.code() == Some("hash_mismatch")
+            }) {
+                let _ = cloud.abort_upload(project, &large.upload);
+                return Err(trouble(&file.name, Problem::Changed));
+            }
+            sent.map(|()| vec![])
+        }
+    })
+}
+fn finish(cloud: &Cloud, project: &Uuid, upload: &Uuid, transfer: &Transfer) -> Result<()> {
+    while transfer.ask(|_| cloud.finish_upload(project, upload))? != Finish::Stored {}
+    Ok(())
+}
+
+/// Sends the Git objects of `ids` the cloud lacks; `load` gives one as a
+/// loose object.
+pub fn send_objects(
+    cloud: &Cloud,
+    project: &Uuid,
+    ids: &[ObjectId],
+    load: &dyn Fn(ObjectId) -> Result<Vec<u8>>,
+    transfer: &Transfer,
+) -> Result<()> {
+    transfer.phase(Phase::Sending);
+    let mut lacking = vec![];
+    for ids in ids.chunks(MISSING) {
+        let named = Missing {
+            objects: ids.iter().map(|id| Sha1(*id)).collect(),
+            media: vec![],
+        };
+        lacking.extend(transfer.ask(|_| cloud.missing(project, &named))?.objects);
+    }
+    let mut lacking = VecDeque::from(lacking);
+    let mut tries = 0;
+    while !lacking.is_empty() {
+        let (mut batch, mut sent, mut inflated) = (vec![], 0, 0);
+        while let Some(&sha) = lacking.front() {
+            let loose = load(sha.0)?;
+            let size = loose_size(&loose).map_err(|e| Error::Here(e.to_string()))? as usize;
+            if loose.len().max(size) > OBJECT_BYTES {
+                lacking.pop_front();
+                send_large(cloud, project, sha, loose, transfer)?;
+                continue;
+            }
+            let takes = loose.len() + 400;
+            if batch.len() == OBJECTS
+                || sent + takes > REQUEST_BYTES - 1000
+                || inflated + size > INFLATED_BYTES
+            {
+                break;
+            }
+            lacking.pop_front();
+            sent += takes;
+            inflated += size;
+            batch.push((sha, loose));
+        }
+        if batch.is_empty() {
+            continue;
+        }
+        let answer = transfer.ask(|watch| cloud.send_objects(project, &batch, watch))?;
+        let stored: HashSet<_> = answer.stored.into_iter().collect();
+        let again: Vec<_> = batch.into_iter().map(|(sha, _)| sha).filter(|s| !stored.contains(s)).collect();
+        if !again.is_empty() {
+            for rejected in &answer.rejected {
+                eprintln!("[cloud] {} was refused: {}", rejected.sha, rejected.code);
+            }
+            tries += 1;
+            if tries > 5 || answer.rejected.iter().any(|r| r.code != "try_again") {
+                return Err(Error::Unexpected);
+            }
+            lacking.extend(again);
+            transfer.rest(Duration::from_secs(2))?;
+        }
+    }
+    Ok(())
+}
+fn send_large(
+    cloud: &Cloud,
+    project: &Uuid,
+    sha: Sha1,
+    loose: Vec<u8>,
+    transfer: &Transfer,
+) -> Result<()> {
+    let of = UploadOf::Object {
+        sha,
+        size: loose.len() as u64,
+    };
+    match transfer.ask(|_| cloud.start_upload(project, &of))? {
+        Upload::Stored => Ok(()),
+        Upload::Checking { id, .. } => finish(cloud, project, &id, transfer),
+        Upload::Open {
+            id,
+            part_bytes,
+            parts,
+            ..
+        } => {
+            for (i, bytes) in loose.chunks((part_bytes as usize).max(1)).enumerate() {
+                let part = i as u32 + 1;
+                if !parts.contains(&part) {
+                    transfer.ask(|watch| cloud.send_part(project, &id, part, bytes.to_vec(), watch))?;
+                }
+            }
+            finish(cloud, project, &id, transfer)
+        }
+    }
+}
+
+/// Fetches the objects of `want` and their past that `have` doesn't cover and
+/// `lacks` says aren't here, handing each answer to `keep`, which checks it.
+pub fn fetch_objects(
+    cloud: &Cloud,
+    project: &Uuid,
+    want: &[ObjectId],
+    have: &[ObjectId],
+    lacks: &dyn Fn(&[ObjectId]) -> Result<Vec<ObjectId>>,
+    keep: &mut dyn FnMut(&[u8]) -> Result<()>,
+    transfer: &Transfer,
+) -> Result<Vec<ObjectId>> {
+    transfer.phase(Phase::Fetching);
+    let shas = |ids: &[ObjectId]| ids.iter().map(|id| Sha1(*id)).collect::<Vec<_>>();
+    let mut listed = vec![];
+    for want in want.chunks(WANTS) {
+        let have = &have[..have.len().min(WANTS)];
+        listed.extend(transfer.ask(|_| cloud.list_objects(project, &shas(want), &shas(have)))?);
+    }
+    let sizes: HashMap<_, _> = listed.iter().map(|o| (o.sha.0, o.size)).collect();
+    let ids: Vec<_> = listed.iter().map(|o| o.sha.0).collect();
+    let needed = lacks(&ids)?;
+    let mut batches: Vec<(Vec<Sha1>, u64)> = vec![];
+    for id in &needed {
+        let size = sizes.get(id).copied().unwrap_or(0);
+        if size > LARGE_OBJECT_BYTES as u64 + (1 << 20) {
+            return Err(Error::Unexpected);
+        }
+        match batches.last_mut() {
+            Some((batch, bytes)) if batch.len() < FRAMES && *bytes + size < REQUEST_BYTES as u64 => {
+                batch.push(Sha1(*id));
+                *bytes += size + 24;
+            }
+            _ => batches.push((vec![Sha1(*id)], size + 24)),
+        }
+    }
+    for (batch, _) in batches {
+        // The size listed is the server's word: what it may send is ours.
+        let limit = LARGE_OBJECT_BYTES + REQUEST_BYTES + (2 << 20);
+        let frames = transfer.ask(|watch| cloud.fetch_objects(project, &batch, limit, watch))?;
+        keep(&frames)?;
+    }
+    Ok(ids)
+}
+
+// ── Fetching ────────────────────────────────────────────────────────────────
+
+/// A file the project names.
+#[derive(Clone, Debug)]
+pub struct Wanted {
+    pub sha256: Sha256,
+    /// As the person knows it.
+    pub name: String,
+    /// What the project says it is; the cloud must agree.
+    pub size: Option<u64>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fetched {
+    /// Here, checked, in the folder given.
+    Here(PathBuf),
+    /// Kept on the drive of whoever pushed it.
+    Drive(sync::Stamp),
+    /// Taken out of the cloud.
+    Removed,
+    /// Not this project's: never found by its hash, even if this Mac has it.
+    NotShared,
+}
+/// A download under way: `<sha256>.part` and, beside it, which stretches it
+/// has.
+struct Incoming {
+    file: usize,
+    sha256: Sha256,
+    size: u64,
+    url: Mutex<String>,
+    part: File,
+    got: Mutex<File>,
+    left: Mutex<u64>,
+}
+fn got_path(folder: &Path, sha: &Sha256) -> PathBuf {
+    folder.join(format!("{sha}.got"))
+}
+fn part_path(folder: &Path, sha: &Sha256) -> PathBuf {
+    folder.join(format!("{sha}.part"))
+}
+/// Fetches files into `folder`, each under its hash. `here` may say where
+/// this Mac has one already; it is only asked about files the cloud says are
+/// this project's. In the order asked.
+pub fn fetch_files(
+    cloud: &Cloud,
+    project: &Uuid,
+    files: &[Wanted],
+    folder: &Path,
+    here: &dyn Fn(&Sha256) -> Option<PathBuf>,
+    transfer: &Transfer,
+) -> Result<Vec<Fetched>> {
+    if files.is_empty() {
+        return Ok(vec![]);
+    }
+    let disk = |name: &str| {
+        let name = name.to_owned();
+        move |e: std::io::Error| {
+            eprintln!("[cloud] a download can't be kept: {e}");
+            trouble(&name, Problem::Disk)
+        }
+    };
+    fs::create_dir_all(folder).map_err(disk(&files[0].name))?;
+    let mut answers = HashMap::new();
+    let hashes: Vec<_> = files.iter().map(|f| f.sha256.clone()).collect();
+    for hashes in hashes.chunks(DOWNLOADS) {
+        for answer in transfer.ask(|_| cloud.downloads(project, hashes))? {
+            answers.insert(answer.sha256().clone(), answer);
+        }
+    }
+    let mut out = vec![];
+    let mut fetch: Vec<(usize, u64, String)> = vec![];
+    let mut shown = vec![];
+    for (i, file) in files.iter().enumerate() {
+        let known = |size: u64| file.size.is_none_or(|said| said == size);
+        out.push(match answers.get(&file.sha256) {
+            Some(Download::Stored { size, url, .. }) if known(*size) => {
+                let whole = folder.join(file.sha256.as_str());
+                match here(&file.sha256).or_else(|| whole.is_file().then(|| whole.clone())) {
+                    Some(path) => Fetched::Here(path),
+                    None => {
+                        fetch.push((i, *size, url.clone()));
+                        shown.push(FileProgress {
+                            sha256: file.sha256.clone(),
+                            name: file.name.clone(),
+                            size: *size,
+                            done: 0,
+                        });
+                        Fetched::Here(whole)
+                    }
+                }
+            }
+            Some(Download::Stored { .. }) => return Err(Error::Unexpected),
+            Some(Download::Drive { by, .. }) => match here(&file.sha256) {
+                Some(path) => Fetched::Here(path),
+                None => Fetched::Drive(by.clone()),
+            },
+            Some(Download::Removed { .. }) => match here(&file.sha256) {
+                Some(path) => Fetched::Here(path),
+                None => Fetched::Removed,
+            },
+            Some(Download::Unknown { .. }) => Fetched::NotShared,
+            None => return Err(Error::Unexpected),
+        });
+    }
+    transfer.show(shown);
+    transfer.phase(Phase::Fetching);
+    // Room for all of it, less what is there from last time.
+    let needs: u64 = fetch
+        .iter()
+        .map(|(i, size, _)| {
+            let there = fs::metadata(part_path(folder, &files[*i].sha256));
+            size.saturating_sub(there.map_or(0, |m| m.blocks() * 512))
+        })
+        .sum();
+    if let Some((i, ..)) = fetch.iter().max_by_key(|f| f.1)
+        && free(folder).is_some_and(|free| free < needs + (1 << 30))
+    {
+        return Err(trouble(&files[*i].name, Problem::Disk));
+    }
+    enum Get {
+        Start(usize, u64, String),
+        Stretch(Arc<Incoming>, u64),
+    }
+    let queue = fetch
+        .into_iter()
+        .enumerate()
+        .map(|(shown, (_, size, url))| Get::Start(shown, size, url))
+        .collect();
+    let names = transfer.progress().files;
+    let once = Mutex::new(HashSet::new());
+    work(transfer, queue, |next| match next {
+        Get::Start(file, size, url) => {
+            transfer.go()?;
+            let FileProgress { sha256, name, .. } = &names[file];
+            let failed = disk(name);
+            let (part, got, have) =
+                (|| {
+                    let open = |path: PathBuf| {
+                        File::options().read(true).write(true).create(true).truncate(false).open(path)
+                    };
+                    let part = open(part_path(folder, sha256))?;
+                    let mut got = open(got_path(folder, sha256))?;
+                    let mut noted = vec![];
+                    if part.metadata()?.len() == size {
+                        got.read_to_end(&mut noted)?;
+                    } else {
+                        got.set_len(0)?;
+                        part.set_len(size)?;
+                    }
+                    let have: HashSet<u64> = noted
+                        .chunks_exact(8)
+                        .map(|n| u64::from_le_bytes(n.try_into().expect("eight bytes")))
+                        .filter(|at| *at < size && at % STRETCH == 0)
+                        .collect();
+                    std::io::Result::Ok((part, got, have))
+                })()
+                .map_err(failed)?;
+            let left: Vec<u64> = (0..size.div_ceil(STRETCH).max(1))
+                .map(|n| n * STRETCH)
+                .filter(|at| !have.contains(at))
+                .collect();
+            let there: u64 = have.iter().map(|at| STRETCH.min(size - at)).sum();
+            transfer.set_done(file, there);
+            let incoming = Arc::new(Incoming {
+                file,
+                sha256: sha256.clone(),
+                size,
+                url: Mutex::new(url),
+                part,
+                got: Mutex::new(got),
+                left: Mutex::new(left.len().max(1) as u64),
+            });
+            // One that has it all still has to be looked at.
+            let left = if left.is_empty() { vec![size] } else { left };
+            Ok(left.into_iter().map(|at| Get::Stretch(incoming.clone(), at)).collect())
+        }
+        Get::Stretch(incoming, at) => {
+            let name = &names[incoming.file].name;
+            let length = STRETCH.min(incoming.size - at);
+            if length > 0 {
+                let mut asked = 0;
+                let bytes = loop {
+                    let url = incoming.url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let got = transfer.move_bytes(incoming.file, |m| m.received, length, |watch| {
+                        cloud.download(&url, at, length, watch)
+                    });
+                    match got {
+                        // Its address stopped working: asked for again.
+                        Err(Error::Refused(r)) if matches!(r.status, 403 | 404 | 410) && asked < 3 => {
+                            asked += 1;
+                            let sha = std::slice::from_ref(&incoming.sha256);
+                            match transfer.ask(|_| cloud.downloads(project, sha))?.pop() {
+                                Some(Download::Stored { url, size, .. }) if size == incoming.size => {
+                                    *incoming.url.lock().unwrap_or_else(|e| e.into_inner()) = url;
+                                }
+                                _ => return Err(Error::Refused(r)),
+                            }
+                        }
+                        got => break got?,
+                    }
+                };
+                incoming.part.write_all_at(&bytes, at).map_err(disk(name))?;
+                let mut got = incoming.got.lock().unwrap_or_else(|e| e.into_inner());
+                got.write_all(&at.to_le_bytes()).map_err(disk(name))?;
+            }
+            let left = {
+                let mut left = incoming.left.lock().unwrap_or_else(|e| e.into_inner());
+                *left -= 1;
+                *left
+            };
+            if left > 0 {
+                return Ok(vec![]);
+            }
+            let mut reading = Reading::start(
+                &Source::File(part_path(folder, &incoming.sha256)),
+                incoming.size,
+            )
+            .map_err(disk(name))?;
+            while reading.at < incoming.size {
+                transfer.go()?;
+                reading.next(1 << 20).map_err(disk(name))?;
+            }
+            let _ = fs::remove_file(got_path(folder, &incoming.sha256));
+            if reading.is(&incoming.sha256) {
+                incoming
+                    .part
+                    .sync_all()
+                    .and_then(|()| {
+                        let whole = folder.join(incoming.sha256.as_str());
+                        fs::rename(part_path(folder, &incoming.sha256), whole)
+                    })
+                    .map_err(disk(name))?;
+                return Ok(vec![]);
+            }
+            // A stretch the disk lost or the way changed: from the start, once.
+            let _ = fs::remove_file(part_path(folder, &incoming.sha256));
+            if once.lock().unwrap_or_else(|e| e.into_inner()).insert(incoming.file) {
+                let url = incoming.url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                return Ok(vec![Get::Start(incoming.file, incoming.size, url)]);
+            }
+            Err(Error::Unexpected)
+        }
+    })?;
+    Ok(out)
+}
+/// Bytes this disk has room for.
+fn free(folder: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a NUL-terminated path and a zeroed struct this call fills.
+    unsafe {
+        let mut stat: libc::statfs = std::mem::zeroed();
+        (libc::statfs(path.as_ptr(), &mut stat) == 0)
+            .then(|| stat.f_bavail * u64::from(stat.f_bsize))
+    }
+}
+
+#[cfg(test)]
+mod tests;

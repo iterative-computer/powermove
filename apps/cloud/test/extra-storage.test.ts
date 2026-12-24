@@ -1,36 +1,11 @@
 import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
-import type { Data } from '../src/db/client';
 import { rowsOf } from '../src/db/list';
-import { creditLedger, projectGuests, projects, storageAccounts, storagePayments } from '../src/db/schema';
-import { renewStorage, storageBalance } from '../src/billing/storage';
+import { creditLedger, storageAccounts } from '../src/db/schema';
+import { storageBalance } from '../src/billing/storage';
 import { runGc } from '../src/gc';
-import { withData } from './db';
-import { seedSession } from './helpers';
-import { answer, checkout, pay, selling, signer, stack, state, team, type Person, type Stack } from './billing-helpers';
-
-const GB = 1e9;
-/** A studio on Aero, whose owner pays, with a film to put footage in. */
-async function studio(data: Data) {
-  const s = await stack(data), other = await seedSession(data, s.env, 'other@example.com'), guest = await seedSession(data, s.env, 'guest@example.com');
-  const made = await team(data, [[s.user, 'owner'], [other, 'owner']]), paid = await pay(s, await checkout(s, made.as(s.user))), sign = await signer(s, data, s.user);
-  const [film] = await data.db.insert(projects).values({ documentId: 'film', name: 'Film', workspaceId: made.id, createdBy: s.user.id }).returning();
-  await data.db.insert(projectGuests).values({ projectId: film!.id, userId: guest.id });
-  let n = 0;
-  const upload = (gb: number, who: Person = s.user) => s.request(`/v2/projects/${film!.id}/uploads`, { json: { kind: 'media', sha: (++n).toString(16).padStart(64, '0'), size: gb * GB } }, who.headers);
-  const limit = async (gb: number, cents = gb * 3, who = s.user) => s.request('/v2/billing/storage', { json: { limitBytes: gb * GB } }, { ...made.as(who), ...await sign('raise_storage_limit', { workspaceId: made.id, bytes: String(gb * GB), cents: String(cents) }) });
-  const storage = async (who: Person = s.user) => (await s.request(`/v2/workspaces/${made.id}/storage`, {}, who.headers)).json() as any;
-  /** So many days go by; `run` is the scheduled run. */
-  const days = (by: number) => data.db.execute(sql.raw(`do $$ begin update storage_accounts set metered_at = metered_at - interval '${by} days'; update storage_payments set created_at = created_at - interval '${by} days', tried_at = tried_at - interval '${by} days', paid_at = paid_at - interval '${by} days'; end $$`));
-  const run = async () => { await renewStorage(data, s.env); await s.stripe.settled(); };
-  const payments = () => data.db.select().from(storagePayments).orderBy(storagePayments.createdAt);
-  /** What the workspace holds whose file was sent whole, so that it can be taken out. */
-  const hold = (gb: number, held = false) => data.db.execute(sql`with b as (insert into media_blobs (sha256, key, size, ready) values (${(++n).toString(16).padStart(64, 'f')}, ${`k${n}`}, ${gb * GB}, true) returning sha256, size)
-    insert into workspace_media (workspace_id, sha256, size, added_by, by_guest, removed_at) select ${made.id}::uuid, sha256, size, ${s.user.id}, false, ${held ? sql`now()` : null} from b`);
-  return { s, other, guest, id: made.id, as: made.as, ...paid, upload, limit, storage, days, run, payments, hold, sign, film: film!.id };
-}
-type Studio = Awaited<ReturnType<typeof studio>>;
-const on = (run: (t: Studio, data: Data) => Promise<void>) => () => withData(async (data) => selling(async () => { const t = await studio(data); try { await run(t, data); } finally { await t.s.stop(); } }));
+import { answer, pay, portal, state } from './billing-helpers';
+import { GB, on } from './storage-fixture';
 
 test('nothing past the plan is stored, or paid for, until its cardholder says how much, and signs for it', on(async ({ s, other, upload, limit, storage, as, id, payments }) => {
   expect((await upload(250)).status).toBe(200);

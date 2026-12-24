@@ -30,6 +30,7 @@ pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
 pm-mcp = { path = "../mcp" }
 pm-ext-history = { path = "../ext-history" }
 pm-project-history = { path = "../project-history" }
+pm-cloud-client = { path = "../cloud-client" }
 pm-export = { path = "../../../../engine/crates/pm-export" }
 pulldown-cmark = { version = "0.13", default-features = false }
 url = "2.5"

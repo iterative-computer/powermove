@@ -38,6 +38,7 @@ mod keeper;
 mod media;
 pub mod pull;
 mod restore;
+mod share;
 #[cfg(test)]
 mod tests;
 
@@ -356,7 +357,7 @@ impl ProjectHistory {
         let Some(head) = repo.named(MAIN)? else {
             return Ok(vec![]);
         };
-        let mut log = repo.log(Some(head), limit)?;
+        let mut log = share::with_squashed(&repo, repo.log(Some(head), limit)?, limit)?;
         if log.len() < limit
             && let Some(before) = repo.named(BEFORE_SHARE)?
             && !repo.contains(head, before)?

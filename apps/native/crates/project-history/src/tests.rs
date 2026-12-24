@@ -587,3 +587,59 @@ fn a_journal_that_cannot_be_read_can_still_be_set_aside() {
     p.s.history.set_aside().unwrap();
     p.untouched();
 }
+
+/// Every object of `of` that `to` lacks, as a pull fetches them.
+fn fetch(of: &ProjectHistory, to: &ProjectHistory) {
+    for id in to.lacks(&of.unsent_objects().unwrap()).unwrap() {
+        let loose = of.object(id).unwrap();
+        let mut frame = id.as_bytes().to_vec();
+        frame.extend((loose.len() as u32).to_be_bytes());
+        frame.extend(loose);
+        to.receive(&frame).unwrap();
+    }
+}
+#[test]
+fn versions_go_from_one_mac_to_another_whole_or_not_at_all() {
+    let s = setup();
+    s.save("before sharing");
+    let first = s.history.start_shared(&me(), "Shared").unwrap();
+    let second = s.save("two");
+    let there = ProjectHistory::open(s.profile.path(), "there").unwrap();
+    fetch(&s.history, &there);
+    there.received(second).unwrap();
+    assert_eq!(there.files(second).unwrap(), project("two"));
+    assert!(there.set_cloud_head(second).unwrap());
+    // What came before sharing stays here.
+    let sent: Vec<_> = s.history.unsent_versions().unwrap().iter().map(|v| v.id).collect();
+    assert_eq!(sent, [first, second]);
+    // A fetch cut short, and one whose bytes aren't what they say.
+    let half = ProjectHistory::open(s.profile.path(), "half").unwrap();
+    let loose = s.history.object(second).unwrap();
+    let mut frame = second.as_bytes().to_vec();
+    frame.extend((loose.len() as u32).to_be_bytes());
+    frame.extend(&loose);
+    half.receive(&frame).unwrap();
+    assert!(half.received(second).is_err());
+    frame[..20].copy_from_slice(first.as_bytes());
+    assert!(half.receive(&frame).is_err());
+    // Only what is new goes the next time.
+    s.history.set_cloud_head(second).unwrap();
+    s.save("three");
+    assert_eq!(s.history.unsent_objects().unwrap().len(), 3, "a file, its folder, a version");
+}
+#[test]
+fn only_the_newest_version_can_be_sent_and_the_rest_stay_listed() {
+    let s = setup();
+    let cloud = s.save("one");
+    s.history.set_cloud_head(cloud).unwrap();
+    let secret = s.save("a key");
+    let clean = s.save("no key");
+    let sent = s.history.send_latest_only(&me(), "Saved").unwrap();
+    let ids = |v: Vec<Version>| v.into_iter().map(|v| v.id).collect::<Vec<_>>();
+    assert_eq!(ids(s.history.unsent_versions().unwrap()), [sent]);
+    let objects = s.history.unsent_objects().unwrap();
+    assert!(!objects.contains(&s.history.version(secret).unwrap().tree));
+    assert_eq!(s.history.files(sent).unwrap(), project("no key"));
+    assert_eq!(ids(s.history.log(9).unwrap()), [sent, clean, secret, cloud]);
+    assert_eq!(s.history.send_latest_only(&me(), "Saved").unwrap(), sent, "once");
+}

@@ -38,6 +38,8 @@ export const monthlyCents = (bytes: number) => Math.ceil(bytes * EXTRA_STORAGE.c
 /** How much further than 30 days a renewal pays, so that a large workspace is charged twice a month and not each day. */
 const AHEAD_DAYS = 15;
 
+/** When a balance is used up, with so much stored past the plan. */
+export const untilEmpty = (balance: number, past: number) => new Date(Date.now() + balance / (past * DAY) * 86_400_000);
 /** What is left of what was paid, in nano-USD. */
 export async function storageBalance(db: Db, workspaceId: string): Promise<number> {
   const [row] = rowsOf<{ paid: string; spent: string }>(await db.execute(sql`select
@@ -234,6 +236,17 @@ export async function takeBack(tx: Db, invoiceId: string, back: { refundedCents:
   return true;
 }
 
+/** What of a paid invoice for storage no day has used yet, in cents with its tax; null when it isn't this workspace's. */
+export async function unspentOf(data: Data, workspaceId: string, invoiceId: string): Promise<number | null> {
+  return data.tx(async (tx) => {
+    await lockStorage(tx, workspaceId);
+    const [row] = await tx.select().from(storagePayments).where(and(eq(storagePayments.invoiceId, invoiceId), eq(storagePayments.workspaceId, workspaceId), eq(storagePayments.state, 'paid'))).limit(1);
+    if (!row) return null;
+    const left = Math.floor(await settleStorage(tx, workspaceId, (await usage(tx, workspaceId)).used) / NANO);
+    return row.dispute || row.refundedCents ? 0 : Math.floor(Math.max(0, Math.min(row.cents, left)) * (row.totalCents ?? row.cents) / row.cents);
+  });
+}
+
 /** The scheduled run: charges every balance for the days gone by, and tops up those that no longer cover 30 more. */
 export async function renewStorage(data: Data, env: CloudflareBindings): Promise<void> {
   for (const { workspaceId } of await data.db.select({ workspaceId: storageAccounts.workspaceId }).from(storageAccounts)) {
@@ -280,7 +293,7 @@ export async function extraStorage(db: Db, env: CloudflareBindings, workspaceId:
   const past = pastPlan(used), left = Math.max(0, balance - (account ? Math.floor(past * DAY * Math.max(0, Date.now() - account.meteredAt.getTime()) / 86_400_000) : 0));
   return {
     limit, limitCents: monthlyCents(limit), stored: past, storedCents: monthlyCents(past), balanceCents: Math.round(left / NANO), most, centsPerGb: env.STRIPE_PRICE_STORAGE ? EXTRA_STORAGE.centsPerGb : null,
-    paidUntil: past ? new Date(Date.now() + left / (past * DAY) * 86_400_000).toISOString() : null, disputed,
+    paidUntil: past ? untilEmpty(left, past).toISOString() : null, disputed,
     payment: open?.state === 'open' && open.trouble ? { trouble: open.trouble, cents: open.cents, url: open.userId === userId ? open.url : null } : null,
   };
 }
