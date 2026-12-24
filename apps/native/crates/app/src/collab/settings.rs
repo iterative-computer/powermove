@@ -42,9 +42,17 @@ pub struct Read {
     pub billing: Option<Billing>,
     /// The plan it moves to when this month ends.
     pub next_plan: Option<String>,
-    /// What an owner blocked: the extension's name, and when that version was
-    /// made, where they are known.
-    pub blocked: Vec<(ExtensionTree, String, Option<Time>)>,
+    pub blocked: Vec<Blocked>,
+}
+/// A version that isn't loaded for anyone in the workspace.
+#[derive(Clone, Debug)]
+pub struct Blocked {
+    version: ExtensionTree,
+    name: String,
+    /// When it was made, where that is known.
+    made: Option<Time>,
+    /// No owner blocked it, but one it was made from.
+    derived: bool,
 }
 /// What the page shows and what it waits for.
 #[derive(Default)]
@@ -195,7 +203,12 @@ fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
                 let name = line.map(|line| called(line.extension_id.as_str()));
                 let newest = line.filter(|line| line.tree == version.tree).and_then(|line| line.by.at);
                 let made = newest.or_else(|| made(version.id.as_str(), &version.tree.to_string()));
-                (ExtensionTree::new(&version.id, version.tree), name.unwrap_or_else(|| "An extension".into()), made)
+                Blocked {
+                    version: ExtensionTree::new(&version.id, version.tree),
+                    name: name.unwrap_or_else(|| "An extension".into()),
+                    made,
+                    derived: version.derived,
+                }
             })
             .collect();
     }
@@ -551,14 +564,15 @@ impl Shown<'_> {
     }
     fn blocked(&self, read: &Read) -> Vec<Value> {
         (read.blocked.iter())
-            .map(|(version, name, made)| {
+            .map(|Blocked { version, name, made, derived }| {
                 let tree = version.tree.to_string();
                 let id = format!("blocked.{}.{tree}", version.id);
                 let which = match made {
                     Some(at) => format!("The version from {}", (self.day)(*at)),
                     None => "One of its versions".into(),
                 };
-                let line = format!("{which} doesn’t run for anyone in {}.", self.at.name);
+                let why = if *derived { " was made from a blocked one, so it" } else { "" };
+                let line = format!("{which}{why} doesn’t run for anyone in {}.", self.at.name);
                 let one = said(row(&id, "Blocked Extensions", name, "status"), line);
                 if !self.owner() {
                     return one;
@@ -838,7 +852,7 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
             let read = cx.global::<super::Collab>().page.read.as_ref();
             let all = read.map(|r| r.blocked.as_slice()).unwrap_or_default();
             let named = |v: &ExtensionTree| v.id.to_string() == part(0) && v.tree.to_string() == part(1);
-            let Some((version, name, _)) = all.iter().find(|(v, ..)| named(v)).cloned() else {
+            let Some(Blocked { version, name, .. }) = all.iter().find(|b| named(&b.version)).cloned() else {
                 return;
             };
             let action = Action::UnblockExtension { workspace: workspace.id.clone(), version: version.clone() };
@@ -1087,7 +1101,9 @@ mod tests {
         let rows = rows(OWN, |_, _, _| {});
         assert!(rows.iter().all(|r| r["group"] != "People"));
         assert!(find(&rows, "leave").is_none() && find(&rows, "delete").is_none());
-        assert_eq!(find(&rows, "plan").unwrap()["actionLabel"], "Show Plan");
+        let plan = find(&rows, "plan").unwrap();
+        assert_eq!((&plan["actionLabel"], &plan["secondaryActionLabel"]), (&json!("Change…"), &json!("Show Plan")));
+        assert_eq!(find(&rows, "extra").unwrap()["actionLabel"], "Change…");
     }
     #[test]
     fn a_deleted_team_only_says_so() {

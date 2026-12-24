@@ -105,7 +105,8 @@ impl Fake {
                  "createdAt": at(23), "usableAt": null, "lastUsedAt": null, "recovered": false},
             ],
             "extensions": [line(71, "kinetic-type"), line(72, "soft-glow"), line(73, "paper-tear")],
-            "blocked": [{"id": format!("ext_{}", id(73)), "tree": tree(73)}],
+            "blocked": [{"id": format!("ext_{}", id(73)), "tree": tree(73), "derived": false},
+                {"id": format!("ext_{}", id(72)), "tree": tree(90), "derived": true}],
             "extra": match std::env::var("PM_NATIVE_REVIEW_STORAGE") {
                 Ok(_) => 500_000_000_000u64,
                 Err(_) => 0,
@@ -386,10 +387,10 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         ("GET", ["projects", id, "refs"]) => {
             let role = find(state, "projects", id)?["as"].clone();
             Ok(json!({"as": role, "proxiesOnly": false, "project": null, "extensions": state["extensions"], "held": [],
-                "blocked": state["blocked"]}))
+                "blocked": state["blocked"], "cleared": []}))
         }
         ("PUT", ["workspaces", _, "blocked", ext, tree]) => {
-            state["blocked"].as_array_mut().unwrap().push(json!({"id": ext, "tree": tree}));
+            state["blocked"].as_array_mut().unwrap().push(json!({"id": ext, "tree": tree, "derived": false}));
             Ok(DONE)
         }
         ("DELETE", ["workspaces", _, "blocked", ext, tree]) => {

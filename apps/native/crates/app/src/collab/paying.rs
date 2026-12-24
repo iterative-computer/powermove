@@ -12,7 +12,7 @@ use pm_cloud_client::{
     wire::{
         Time,
         billing::{ExtraStorage, PlanChange, PlanQuote, Trouble, When},
-        people::Workspace,
+        people::{Workspace, WorkspaceRole},
         sync::{EndingWhy, Storage},
     },
 };
@@ -50,7 +50,10 @@ pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> Str
             None => said(one, "Only the owner whose card it is can do that."),
         });
     }
-    let sold = extra.cents_per_gb.is_some() && at.plan.as_deref() == Some(super::TEAM_PLAN);
+    // Only an owner chooses how much, and pays for it.
+    let sold = at.role == WorkspaceRole::Owner
+        && extra.cents_per_gb.is_some()
+        && at.plan.as_deref() == Some(super::TEAM_PLAN);
     if !sold && extra.limit == 0 && extra.stored == 0 {
         return rows;
     }
