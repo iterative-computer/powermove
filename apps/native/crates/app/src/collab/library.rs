@@ -519,13 +519,20 @@ fn show_secrets(found: &[pm_cloud_client::shared::Secret], at: &At, cx: &mut App
 // ── What it tells by itself ─────────────────────────────────────────────────
 
 /// Says, once each, what another Mac removed here and what waits for an
-/// answer. `asked`: the person looks at it already.
+/// answer. What went wrong before is over once a sync gets through. `asked`:
+/// the person looks at it already.
 pub fn synced(asked: bool, cx: &mut App) {
     if let Some(profile) = crate::cloud::profile(cx) {
         super::extensions::read_names(&profile);
     }
+    if !cx.has_global::<super::Collab>() {
+        return;
+    }
+    if library_sync::status(cx).is_some_and(|status| !status.offline && status.failed.is_none()) {
+        page(cx).failed = None;
+    }
     changed(cx);
-    if asked || !cx.has_global::<super::Collab>() {
+    if asked {
         return;
     }
     let Some((message, says, act, key)) = news(cx) else {
