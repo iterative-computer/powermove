@@ -1710,6 +1710,7 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
                 let name = p["name"].as_str().unwrap_or_default();
                 let note = match p["id"].as_str() {
                     Some("aerolite") => "Your editing agent, with inference included.",
+                    Some("aero") => "More inference, and more room for shared projects.",
                     _ => "",
                 };
                 let lines = [
