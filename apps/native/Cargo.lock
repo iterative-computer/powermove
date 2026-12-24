@@ -6330,6 +6330,7 @@ dependencies = [
  "pm-panel-studio3d",
  "pm-panel-timeline",
  "pm-panel-viewerchrome",
+ "pm-project-history",
  "pm-promedia",
  "pm-protocol",
  "pm-proxy",

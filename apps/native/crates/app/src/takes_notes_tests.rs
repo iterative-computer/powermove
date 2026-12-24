@@ -132,13 +132,14 @@ fn a_project_sees_its_own_takes_including_v1_ones() {
     let all: Vec<serde_json::Value> = serde_json::from_str(
         r#"[{"id":"t2","label":"Take 2","at":2,"json":"{}","project":"a"},
             {"id":"t1","label":"Take 1","at":1,"json":"{\"id\":\"a\"}"},
+            {"id":"t3","label":"Before Save As","at":3,"json":"{}","project":"c","alsoIn":["a"]},
             {"id":"t0","label":"Other","at":0,"json":"{\"id\":\"b\"}"}]"#,
     )
     .unwrap();
     let rows = takes_panel::rows_for(&all, "a");
     assert_eq!(
         rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-        ["t2", "t1"]
+        ["t2", "t1", "t3"]
     );
 }
 
