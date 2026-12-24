@@ -97,8 +97,10 @@ fn helper_finishes_cached_spirv_and_preserves_msl_exactly() {
     assert_eq!(failure.stage, FailureStage::Deadline);
     assert_eq!(pool.active(), 0);
 }
+/// More requests than slots, as many effects opened at once ask: each waits
+/// its turn, none is refused, and the wait is no part of its own deadline.
 #[test]
-fn timeouts_reap_workers_and_admission_never_queues() {
+fn requests_past_the_slots_wait_their_turn_and_timeouts_reap_workers() {
     // A deliberately non-reading process makes saturation deterministic,
     // independent of compiler optimization. /bin/sleep rejects the worker
     // argument, so use a private executable shell script that execs sleep.
@@ -107,86 +109,47 @@ fn timeouts_reap_workers_and_admission_never_queues() {
     std::fs::write(&file, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
     let pool = Arc::new(Pool::new(file.clone(), 2));
-    for _ in 0..3 {
-        let jobs: Vec<_> = (0..2)
-            .map(|_| {
-                let pool = pool.clone();
-                std::thread::spawn(move || {
-                    pool.run(request(SRC), Duration::from_millis(300))
-                        .err()
-                        .unwrap()
-                        .stage
-                })
+    let began = Instant::now();
+    let jobs: Vec<_> = (0..6)
+        .map(|_| {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                let failure = pool.run(request(SRC), Duration::from_millis(300));
+                (failure.err().unwrap().stage, Instant::now())
             })
-            .collect();
-        let start = Instant::now();
-        while pool.active() != 2 {
-            assert!(start.elapsed() < Duration::from_secs(2));
-            std::thread::yield_now();
-        }
-        assert_eq!(
-            pool.run(request(SRC), Duration::from_secs(5))
-                .err()
-                .unwrap()
-                .stage,
-            FailureStage::CompilerBusy
-        );
-        for job in jobs {
-            assert_eq!(job.join().unwrap(), FailureStage::Deadline);
-        }
-        assert_eq!(pool.active(), 0);
-    }
-    std::fs::remove_file(file).unwrap();
-}
-#[test]
-fn test_admission_waits_for_a_slot_within_the_deadline() {
-    use std::os::unix::fs::PermissionsExt;
-    let file = std::env::temp_dir().join(format!("pm-glsl-wait-{}", std::process::id()));
-    std::fs::write(&file, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let pool = Arc::new(Pool::new(file.clone(), 1).with_test_admission());
-    let holder = {
-        let pool = pool.clone();
-        std::thread::spawn(move || {
-            pool.run(request(SRC), Duration::from_millis(300))
-                .err()
-                .unwrap()
-                .stage
         })
-    };
-    let start = Instant::now();
-    while pool.active() != 1 {
-        assert!(start.elapsed() < Duration::from_secs(2));
-        std::thread::yield_now();
-    }
-    // Admitted once the holder is reaped, then stopped by its own deadline.
-    let waited = Instant::now();
-    let stage = pool
-        .run(request(SRC), Duration::from_secs(2))
-        .err()
-        .unwrap()
-        .stage;
-    assert_eq!(stage, FailureStage::Deadline);
-    assert!(waited.elapsed() >= Duration::from_millis(150));
-    assert_eq!(holder.join().unwrap(), FailureStage::Deadline);
-    // A deadline that ends while waiting is still a busy compiler.
-    let holder = {
-        let pool = pool.clone();
-        std::thread::spawn(move || pool.run(request(SRC), Duration::from_millis(500)))
-    };
-    while pool.active() != 1 {
-        std::thread::yield_now();
-    }
-    assert_eq!(
-        pool.run(request(SRC), Duration::from_millis(50))
-            .err()
-            .unwrap()
-            .stage,
-        FailureStage::CompilerBusy
-    );
-    holder.join().unwrap().err().unwrap();
+        .collect();
+    let mut ends: Vec<_> = jobs
+        .into_iter()
+        .map(|job| {
+            let (stage, end) = job.join().unwrap();
+            // Its own deadline, once it had a slot: never "busy".
+            assert_eq!(stage, FailureStage::Deadline);
+            end.duration_since(began)
+        })
+        .collect();
+    ends.sort();
+    // Three rounds of two, each a full deadline long.
+    assert!(ends[2] >= Duration::from_millis(600), "{ends:?}");
+    assert!(ends[4] >= Duration::from_millis(900), "{ends:?}");
     assert_eq!(pool.active(), 0);
     std::fs::remove_file(file).unwrap();
+}
+/// A burst of real programs through fewer slots than programs: every one is
+/// translated.
+#[test]
+fn a_burst_of_programs_is_translated_whole() {
+    let pool = Arc::new(pool(2));
+    let jobs: Vec<_> = (0..8)
+        .map(|_| {
+            let pool = pool.clone();
+            std::thread::spawn(move || pool.run(request(SRC), Duration::from_secs(20)).map(drop))
+        })
+        .collect();
+    for job in jobs {
+        job.join().unwrap().unwrap();
+    }
+    assert_eq!(pool.active(), 0);
 }
 #[test]
 fn adversarial_compilation_is_killable_and_next_request_recovers() {
@@ -229,7 +192,7 @@ fn adversarial_compilation_is_killable_and_next_request_recovers() {
     assert!(pool.run(request(SRC), Duration::from_secs(20)).is_ok());
 }
 /// A helper killed by a signal mid-request frees its slot: the next
-/// request is admitted (it fails by name again), never refused as busy.
+/// request is admitted (it fails by name again).
 #[test]
 fn a_crashed_helper_frees_its_slot() {
     use std::os::unix::fs::PermissionsExt;
@@ -242,7 +205,6 @@ fn a_crashed_helper_frees_its_slot() {
             .run(request(SRC), Duration::from_secs(5))
             .err()
             .unwrap();
-        assert_ne!(failure.stage, FailureStage::CompilerBusy, "{failure:?}");
         assert!(failure.stage.retryable(), "{failure:?}");
         assert_eq!(pool.active(), 0);
     }

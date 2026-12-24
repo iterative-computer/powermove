@@ -26,7 +26,7 @@ const FIRST: Duration = Duration::from_millis(100);
 /// The longest wait.
 const LONGEST: Duration = Duration::from_secs(4);
 
-/// A build that failed because of the compiler (busy, crashed, timed out):
+/// A build that failed because of the compiler (crashed, timed out):
 /// never remembered as the source's failure, retried, but no sooner than
 /// its backoff, so a compiler that keeps failing is not started again by
 /// every draw. A changed source has its own entry and starts afresh.
@@ -64,9 +64,9 @@ mod tests {
 
     #[test]
     fn the_backoff_doubles_to_its_cap() {
-        let busy = || Failure::new(pm_glsl::FailureStage::CompilerBusy, "busy");
+        let died = || Failure::new(pm_glsl::FailureStage::CompilerProcess, "died");
         advance(Duration::ZERO);
-        let mut retry = Retry::after(None, busy());
+        let mut retry = Retry::after(None, died());
         let mut waits = vec![];
         for _ in 0..8 {
             let wait = retry.after.duration_since(now());
@@ -75,7 +75,7 @@ mod tests {
             assert!(retry.waiting().is_some());
             advance(Duration::from_millis(1));
             assert!(retry.waiting().is_none());
-            retry = Retry::after(Some(&retry), busy());
+            retry = Retry::after(Some(&retry), died());
         }
         assert_eq!(waits, [100, 200, 400, 800, 1600, 3200, 4000, 4000]);
     }
