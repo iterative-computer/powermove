@@ -7,7 +7,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Sha1,
         people::Role,
-        sync::{Refs, Stamp},
+        sync::Stamp,
     },
 };
 use pm_ext_history::ObjectId;
@@ -69,7 +69,7 @@ impl Shared<'_> {
             let at = if refs.role.is_guest() {
                 self.own_copy(&line.id, &line.extension_id)?
             } else {
-                self.library(&line.id, &line.extension_id)?
+                self.library(Some(&link.workspace), &line.id, &line.extension_id)?
             };
             let has = match history.head(&at.key)? {
                 Some(head) => {
@@ -99,18 +99,18 @@ impl Shared<'_> {
                 .filter(|held| held.guest.is_some())
                 .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guest.clone()))
                 .collect(),
-            blocked: self.blocked(&refs, &lock)?,
+            blocked: self.blocked(&link, &lock)?,
         }))
     }
-    fn blocked(&self, refs: &Refs, lock: &Lock) -> Result<Vec<ExtensionId>> {
+    fn blocked(&self, link: &Link, lock: &Lock) -> Result<Vec<ExtensionId>> {
         let registry = self.registry()?;
         let mut out = vec![];
         for (id, entry) in &lock.entries {
             let at = match registry.copy(self.id(), id.as_str()) {
                 Some(_) => self.own_copy(id, &entry.id)?,
-                None => self.library(id, &entry.id)?,
+                None => self.library(Some(&link.workspace), id, &entry.id)?,
             };
-            if refs.blocked.iter().any(|x| x.id == *id) && registry.is_blocked(&at.folder) {
+            if registry.is_blocked(&at.folder) {
                 out.push(entry.id.clone());
             }
         }

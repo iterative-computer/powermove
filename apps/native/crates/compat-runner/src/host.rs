@@ -18,10 +18,15 @@ use crate::{
     store_runtime::StoreViews,
 };
 use pm_compat_host::{AdmittedDomBatch, CanvasFrame, RemoteDomPanel};
+use pm_ext_history::{
+    origin::{Refused, Runs},
+    registry::Registry,
+};
 use pm_kernel::{
     KernelEvent, KernelHandle, RealmEnvelope, RealmMessage, Writer,
     state::{Registration, StateOp, StateTransaction},
 };
+use pm_protocol::definitions::{DefinitionKind, DefinitionSnapshot};
 use pm_remote_dom::{TrySink, protocol::Session};
 use pm_runtime_v8::*;
 use pm_store_host::adapter::StoreSession;
@@ -53,9 +58,6 @@ const MAX_RESTARTS: usize = 2;
 /// Admitted batches waiting for a page. Past this, batches wait in the realm,
 /// whose document coalesces them, so memory stays bounded with no page at all.
 const PAGE_QUEUE: usize = 256;
-/// Why a version an owner blocked doesn't run.
-const BLOCKED: &str =
-    "An owner of its workspace blocked this version. Update the extension to use it again.";
 /// Why files a guest may have changed don't run when they ask for full access.
 const UNACCEPTED: &str =
     "A guest changed this extension and it asks for full access. It runs once a member adds it.";
@@ -488,6 +490,81 @@ pub fn trial_confined(
     within: Duration,
     mount: &dyn Fn(&pm_kernel::KernelHandle, &ExtensionHost, &Value) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
+    trial(
+        id,
+        within,
+        // Installed as the Store installs a release, admission and all.
+        &|kernel, root| crate::store_install::trial(kernel, root, "native", id, files),
+        &|kernel, host, record| record.map_or(Ok(()), |record| mount(kernel, host, record)),
+    )
+}
+/// Starts the files in `folder`, which may not run freely (`runs`), the way
+/// their project or a Store install runs them, in a throwaway kernel and
+/// host of their own: the definitions they register, or why they didn't
+/// start. `mount` as in [`trial_confined`], and says what a v4 surface
+/// registers.
+pub fn confined_definitions(
+    id: &str,
+    folder: &Path,
+    runs: Runs,
+    within: Duration,
+    mount: &dyn Fn(
+        &pm_kernel::KernelHandle,
+        &ExtensionHost,
+        &Value,
+    ) -> std::result::Result<Vec<DefinitionSnapshot>, String>,
+) -> std::result::Result<Vec<DefinitionSnapshot>, String> {
+    let files = pm_ext_history::read_folder(folder).map_err(|e| e.0)?;
+    let copied = |kernel: &pm_kernel::KernelHandle, root: &Path| -> pm_ext_history::Result<()> {
+        let published = kernel.published(TRIAL).and_then(|p| p.file_project.clone());
+        let project = published.unwrap_or_else(|| TRIAL.into());
+        let held = pm_ext_history::Lock::take(root)?;
+        let to = Registry::change(root, &held, |registry| {
+            registry.put_copy(&project, &pm_ext_history::registry::new_id()?, id, None)
+        })?;
+        for (path, file) in &files {
+            let path = to.join(path);
+            std::fs::create_dir_all(path.parent().unwrap_or(&to))?;
+            std::fs::write(path, &file.data)?;
+        }
+        Ok(())
+    };
+    trial(
+        id,
+        within,
+        &|kernel, root| match runs {
+            Runs::AsStore => {
+                let files: Vec<_> =
+                    files.iter().map(|(path, file)| (path.clone(), file.data.clone())).collect();
+                crate::store_install::trial(kernel, root, "native", id, &files)
+            }
+            _ => copied(kernel, root).map_err(|e| e.0),
+        },
+        &|kernel, host, record| match record {
+            Some(record) => mount(kernel, host, record),
+            None => {
+                // Nothing else is in this host's sandboxes.
+                let registered = host.publication().contributions.unwrap_or_default();
+                let all = registered["definitions"].as_array().into_iter().flatten();
+                let all = all.filter_map(|d| serde_json::from_value::<DefinitionSnapshot>(d.clone()).ok());
+                Ok(all.filter(|d| d.kind == DefinitionKind::Effect && d.origin.sandboxed()).collect())
+            }
+        },
+    )
+}
+const TRIAL: &str = "trial";
+/// `read` hears of the extension once it started, with its record if it is a
+/// v4 surface.
+fn trial<T>(
+    id: &str,
+    within: Duration,
+    put: &dyn Fn(&pm_kernel::KernelHandle, &Path) -> std::result::Result<(), String>,
+    read: &dyn Fn(
+        &pm_kernel::KernelHandle,
+        &ExtensionHost,
+        Option<&Value>,
+    ) -> std::result::Result<T, String>,
+) -> std::result::Result<T, String> {
     use pm_kernel::{KernelActor, KernelConfig, OpenSource};
     let couldnt = "Powermove couldn’t try it in the sandbox. Try again.";
     let root = tempfile::tempdir().map_err(|_| couldnt.to_owned())?;
@@ -495,19 +572,18 @@ pub fn trial_confined(
     let kernel = actor.handle();
     let document = pm_model::json::parse(&crate::initial()["document"].to_string())
         .map_err(|_| couldnt.to_owned())?;
-    let opened = kernel.open("trial", OpenSource::Untitled(document)).wait();
+    let opened = kernel.open(TRIAL, OpenSource::Untitled(document)).wait();
     if !matches!(opened, Some(Ok(_))) {
         actor.shutdown();
         return Err(couldnt.into());
     }
-    // Installed as the Store installs a release, admission and all.
-    if let Err(why) = crate::store_install::trial(&kernel, root.path(), "native", id, files) {
+    if let Err(why) = put(&kernel, root.path()) {
         actor.shutdown();
         return Err(why);
     }
     let mut host = ExtensionHost::start(HostConfig {
         kernel: kernel.clone(),
-        project: "trial".into(),
+        project: TRIAL.into(),
         roots: vec![root.path().join("extensions")],
         cache: root.path().join("cache"),
         owner: None,
@@ -534,14 +610,10 @@ pub fn trial_confined(
         }
         thread::sleep(Duration::from_millis(20));
     };
-    let mounted = match &health {
-        Some(health) if health["state"] == "ok" => host
-            .surfaces()
-            .into_iter()
-            .find(|record| record["id"] == id)
-            .map_or(Ok(()), |record| mount(&kernel, &host, &record)),
-        _ => Ok(()),
-    };
+    let started = (health.as_ref()).filter(|health| health["state"] == "ok").map(|_| {
+        let surface = host.surfaces().into_iter().find(|record| record["id"] == id);
+        read(&kernel, &host, surface.as_ref())
+    });
     // Its owner thread (and the helper it drove) end before the kernel does.
     let worker = host.worker.take();
     host.close();
@@ -552,13 +624,10 @@ pub fn trial_confined(
     let Some(health) = health else {
         return Err("It didn’t finish starting in the sandbox.".into());
     };
-    match health["state"].as_str().unwrap_or_default() {
-        "ok" => mounted,
-        state => Err(health["error"]
-            .as_str()
-            .map(plain_error)
-            .unwrap_or_else(|| plain_error(state))),
-    }
+    started.unwrap_or_else(|| {
+        let state = health["state"].as_str().unwrap_or_default();
+        Err(plain_error(health["error"].as_str().unwrap_or(state)))
+    })
 }
 /// An installed extension that provides nothing now, as (id, name, why),
 /// with `why` read after its name; `None` while it runs or loads.
@@ -2870,12 +2939,11 @@ impl Owner {
     }
     /// The record alone. Whether a Store extension's helper runs is `sync_stores`.
     fn compile(&mut self, compiler: &compile::LazySvelte, found: &Discovered) -> Value {
-        let loads = self.loads().clone();
-        let enabled = loads.enabled(&self.config.kernel.state(), &found.id);
-        let graph = match &found.manifest {
-            Ok(_) if loads.blocked(&found.id) => Err(BLOCKED.to_owned()),
+        let mut loads = self.loads().clone();
+        let mut found = found.clone();
+        let mut graph = match &found.manifest {
             Ok(manifest) => compile::compile(
-                &found.directory,
+                &loads.origin(&found),
                 manifest["entry"].as_str().unwrap_or("index.ts"),
                 manifest["apiVersion"].as_u64().unwrap_or(1),
                 compiler,
@@ -2883,6 +2951,20 @@ impl Owner {
             ),
             Err(error) => Err(error.clone()),
         };
+        if let Ok(graph) = &graph
+            && graph.runs() == Runs::Unaccepted
+            && !loads.sandboxed(&found.id)
+        {
+            loads.sandbox(&mut found);
+            *self.loads() = loads.clone();
+        }
+        // The files it was found by and those it was compiled from are the
+        // same folder's, or it waits for the next look.
+        if graph.as_ref().is_ok_and(|g| (g.runs() == Runs::Freely) != found.store.is_none()) {
+            graph = Err(Refused::Changed.to_string());
+        }
+        let found = &found;
+        let enabled = loads.enabled(&self.config.kernel.state(), &found.id);
         let mut record = discovery::record(
             found,
             enabled,
@@ -2910,9 +2992,11 @@ impl Owner {
         // never in a project's own scope.
         if record["trust"] == "store"
             && !loads.brought(&found.id)
-            && crate::store_install::full_access(&self.config.kernel, found)
+            && let Ok(graph) = &mut graph
+            && graph.allow_full_access(&self.config.kernel, found)
         {
             record["trust"] = json!("store-trusted");
+            record["graph"] = graph.to_json();
         }
         if record["trust"] != "store" {
             // Surface extensions get their own realm from the panel host.
@@ -2939,7 +3023,6 @@ impl Owner {
                 // The panel host draws it as any v4 surface; its JavaScript
                 // runs in a confined helper, checked by its gate (`sync_gates`).
                 record["surface"] = json!(true);
-                record["graph"]["confined"] = json!(true);
             }
             self.confined
                 .insert(found.id.clone(), (found.clone(), graph));
@@ -3385,7 +3468,9 @@ impl Owner {
         let mut records: Vec<Value> = self
             .records
             .iter()
-            .filter(|record| record["confined"] != true && record["surface"] != true)
+            .filter(|record| record["surface"] != true)
+            // A record without a graph starts nothing.
+            .filter(|record| record["confined"] != true && record["graph"]["confined"] != true)
             .cloned()
             .collect();
         records.sort_by_key(|record| {
@@ -5981,7 +6066,7 @@ mod tests {
         let ids: Vec<_> = surfaces.iter().map(|s| s["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["synthetic-v4", "synthetic-v4-store"]);
         assert!(surfaces.iter().all(|surface| surface["hasPanel"] == true));
-        assert_eq!(surfaces[0]["graph"].get("confined"), None);
+        assert_eq!(surfaces[0]["graph"]["confined"], false);
         assert_eq!(surfaces[1]["graph"]["confined"], true);
         let admission = fixture.host.store_admission();
         assert!(admission("synthetic-v4").is_none(), "a local surface has no gate");
@@ -6039,7 +6124,7 @@ mod tests {
         fixture.until("full access reaches the host", |host| {
             host.surfaces()
                 .iter()
-                .any(|s| s["id"] == "synthetic-v4-full" && s["graph"].get("confined").is_none())
+                .any(|s| s["id"] == "synthetic-v4-full" && s["graph"]["confined"] == false)
         });
         assert_eq!(fixture.health("synthetic-v4-full"), "ok");
     }

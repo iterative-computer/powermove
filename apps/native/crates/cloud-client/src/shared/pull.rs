@@ -5,7 +5,7 @@
 use super::{
     Answers, Asked, Link, Loaded, Shared, Step, Stop, Uses,
     ask::{Conflicts, Extension, Question, Side, font_clash},
-    lines::{HELD, author},
+    lines::author,
     lock::{EXTENSIONS, FONTS, FromStore, Lock, canonical},
     media::{self, Kind, Named, Places, named},
     small,
@@ -14,11 +14,11 @@ use crate::{
     Error, Result,
     transfer::{Fetched, Phase, Wanted, fetch_files},
     wire::{
-        ExtensionCloudId, ExtensionId, Sha1, Sha256,
+        ExtensionCloudId, ExtensionId, Sha1, Sha256, Uuid,
         sync::{Refs, Stamp},
     },
 };
-use pm_ext_history::{Author, Choices, ObjectId};
+use pm_ext_history::{Author, Choices, HELD, ObjectId};
 use pm_kernel::project_merge;
 use pm_model::{
     Value,
@@ -332,7 +332,7 @@ impl Shared<'_> {
             let (at, place) = if guest {
                 (self.own_copy(&line.id, &line.extension_id)?, Where::Copy { held: None })
             } else {
-                let at = self.library(&line.id, &line.extension_id)?;
+                let at = self.library(Some(&link.workspace), &line.id, &line.extension_id)?;
                 let place = if self.is_library(&at)? {
                     Where::Library
                 } else {
@@ -377,7 +377,7 @@ impl Shared<'_> {
             .collect();
         Ok((out, missing))
     }
-    fn is_library(&self, at: &Loaded) -> Result<bool> {
+    pub(super) fn is_library(&self, at: &Loaded) -> Result<bool> {
         Ok(self.registry()?.library_roots().iter().any(|root| at.folder.starts_with(root)))
     }
     /// The files `at` will have once it takes `write`'s line in; `None` when
@@ -607,19 +607,31 @@ impl Finish<'_, '_> {
     }
     fn extension(&self, write: &Write, choices: &Choices) -> Result<()> {
         let shared = self.shared;
-        let at = match write.place {
-            Where::Library | Where::Team { .. } => shared.library(&write.cloud_id, &write.id)?,
+        let (cloud_id, id) = (write.cloud_id.as_str(), write.id.as_str());
+        let at = match &write.place {
+            // What this account brought to another's project.
+            Where::Library if write.line == HELD => {
+                if shared.registry()?.library_folder(None, cloud_id).is_none() {
+                    // They removed theirs since.
+                    return Ok(());
+                }
+                shared.library(None, &write.cloud_id, &write.id)?
+            }
+            Where::Library | Where::Team { .. } => {
+                let workspace = Uuid::new(&write.line).ok_or(Error::Unexpected)?;
+                shared.library(Some(&workspace), &write.cloud_id, &write.id)?
+            }
             Where::Copy { .. } => shared.own_copy(&write.cloud_id, &write.id)?,
         };
-        let (cloud_id, id) = (write.cloud_id.as_str(), write.id.as_str());
+        let library = shared.is_library(&at)?;
         let before = at.folder.is_dir();
         let trusted = !before
             || shared.registry()?.copy(shared.id(), cloud_id).is_some_and(|copy| copy.trusted);
         shared.change_registry(|registry| {
             match &write.place {
-                Where::Library => {}
-                Where::Team { workspace } => {
-                    registry.put_team(cloud_id, id, workspace)?;
+                Where::Library | Where::Team { .. } if library => {}
+                Where::Library | Where::Team { .. } => {
+                    registry.put_team(&write.line, cloud_id, id)?;
                 }
                 Where::Copy { held } => {
                     let held = held.map(|held| held.to_string());
@@ -639,10 +651,18 @@ impl Finish<'_, '_> {
             Err(Stop::Ask(_)) => return Err(Error::Unexpected),
         }
         let now = shared.extensions().head(&at.key)?.map(|head| head.tree);
-        if let (Where::Copy { .. }, Some(now), true) = (&write.place, now, write.trust)
-            && (trusted || now == write.tree.0)
-        {
-            shared.change_registry(|registry| registry.trust_copy(shared.id(), cloud_id, now))?;
+        if let (Where::Copy { .. }, Some(now)) = (&write.place, now) {
+            shared.change_registry(|registry| {
+                if write.trust && (trusted || now == write.tree.0) {
+                    registry.trust_copy(shared.id(), cloud_id, now)?;
+                } else {
+                    registry.doubt_copy(shared.id(), cloud_id, now)?;
+                }
+                if !write.trust {
+                    registry.doubt_copy(shared.id(), cloud_id, write.tree.0)?;
+                }
+                Ok(())
+            })?;
         }
         if let Some(now) = now {
             shared.settled(cloud_id, now)?;
@@ -659,10 +679,14 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
             self.extension(write, &choices).map_err(said)?;
         }
         let shared = self.shared;
+        let link = shared.link().map_err(said)?;
         shared
             .change_registry(|registry| {
                 for id in &writes.ends {
                     registry.end_copy(shared.id(), id.as_str());
+                }
+                if let Some(link) = &link {
+                    registry.set_workspace(shared.id(), link.workspace.as_str())?;
                 }
                 registry.set_uses(shared.id(), writes.uses.clone())
             })

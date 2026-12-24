@@ -103,6 +103,8 @@ pub struct Library {
     pub macs: Vec<LibraryMac>,
     pub extensions: Vec<LibraryLine>,
     pub blocked: Vec<BlockedVersion>,
+    #[serde(default)]
+    pub cleared: Vec<BlockedVersion>,
     pub store: StoreList,
     /// Projects of the person's own workspace whose guests read something in
     /// the Library.

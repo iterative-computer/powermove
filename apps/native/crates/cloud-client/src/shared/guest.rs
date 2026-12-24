@@ -57,7 +57,10 @@ impl Shared<'_> {
             let folder = tempfile::tempdir().map_err(|e| Error::Here(e.to_string()))?;
             let (history, key) = (History::new(folder.path()), format!("local~{}", held.extension_id));
             let whose = (&link.project).into();
-            let (mine, library) = (self.extensions(), self.library(&held.id, &held.extension_id)?);
+            let (mine, library) = (
+                self.extensions(),
+                self.library(Some(&link.workspace), &held.id, &held.extension_id)?,
+            );
             let before = match held.base {
                 Some(base) if mine.lacks(&library.key, &[base.0])?.is_empty() => {
                     mine.files(&library.key, mine.version(&library.key, base.0)?.tree)?
@@ -149,8 +152,11 @@ impl Shared<'_> {
             && refs.extensions.iter().any(|line| line.id == *id)
         {
             self.library_with_line(&refs, link, id, &name)?;
-        } else if !self.library(id, &name)?.folder.is_dir() {
-            return Err(Error::Here("The library doesn’t have this extension.".into()).into());
+        } else {
+            let workspace = link.as_ref().map(|link| &link.workspace);
+            if !self.library(workspace, id, &name)?.folder.is_dir() {
+                return Err(Error::Here("The library doesn’t have this extension.".into()).into());
+            }
         }
         Ok(self.let_go(id, &name)?)
     }
@@ -163,11 +169,11 @@ impl Shared<'_> {
         id: &ExtensionCloudId,
         name: &ExtensionId,
     ) -> Step<Loaded> {
-        let library = self.library(id, name)?;
-        if !(self.registry()?.library_roots().iter()).any(|root| library.folder.starts_with(root)) {
+        let library = self.library(Some(&link.workspace), id, name)?;
+        if !self.is_library(&library)? {
             let workspace = link.workspace.as_str();
             self.change_registry(|registry| {
-                registry.put_team(id.as_str(), name.as_str(), workspace)
+                registry.put_team(workspace, id.as_str(), name.as_str())
             })?;
         }
         if let Some(line) = refs.extensions.iter().find(|line| line.id == *id) {

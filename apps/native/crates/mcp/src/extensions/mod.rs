@@ -10,7 +10,7 @@ pub use merge::merge_text;
 pub use scan::{scan_extension, scan_text};
 
 use crate::{Error, Result};
-use pm_ext_history::{History, Lock};
+use pm_ext_history::{History, Lock, origin::Origin};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -51,8 +51,9 @@ pub trait ExtensionHost: Send + Sync {
     }
     /// The frozen manifest parser (apiVersion 1–4), normalized.
     fn manifest(&self, raw: &Value) -> std::result::Result<Value, String>;
-    /// Compile with the app's own toolchain and activate in a throwaway runtime.
-    fn check(&self, dir: &Path, manifest: &Value) -> std::result::Result<(), String>;
+    /// Compile with the app's own toolchain and activate in a throwaway
+    /// runtime, confined when the draft may not run freely ([`origin`]).
+    fn check(&self, draft: &Origin, manifest: &Value) -> std::result::Result<(), String>;
     /// Published: every open window reloads these extensions now.
     fn reload(&self, ids: &[String]);
     /// Activation records for installed extensions in each settled owner.
@@ -438,6 +439,17 @@ pub fn is_draft(stage: &Stage, id: &str) -> bool {
         && tree_hash(&source).is_ok_and(|hash| stage.baseline.get(id) != Some(&hash))
 }
 
+/// Where `files`, the draft of `id` in `stage` or a copy of it, came from:
+/// the extension that is here. When that isn't the one the stage started
+/// from any more, nothing says who had accepted that.
+pub fn origin(stage: &Stage, id: &str, files: &Path) -> Origin {
+    let live = folders(&stage.roots.all).remove(id);
+    let live = live.unwrap_or_else(|| stage.roots.live.join(id));
+    let started = stage.baseline.get(id);
+    let same = started.is_none_or(|hash| tree_hash(&live).is_ok_and(|now| now == *hash));
+    Origin::of(&live).drafted(files, !same)
+}
+
 /// Freeze just the selected staged package into host-owned temporary storage
 /// before compiling it, using the same source checks as publication.
 pub fn preview_source(
@@ -599,7 +611,7 @@ pub fn publish(
             }
             copy_tree(&dir, &copy.join(&id))?;
         }
-        validate(host, &copy, declared)?;
+        validate(host, stage, &copy, declared)?;
         promote(host, stage, &copy, &unchanged, declared, agent)
     })();
     let _ = fs::remove_dir_all(&snapshot);
@@ -610,7 +622,12 @@ pub fn publish(
     }
     result
 }
-fn validate(host: &dyn ExtensionHost, copy: &Path, declared: &[Value]) -> Result<()> {
+fn validate(
+    host: &dyn ExtensionHost,
+    stage: &Stage,
+    copy: &Path,
+    declared: &[Value],
+) -> Result<()> {
     for change in declared {
         let id = change["id"].as_str().unwrap_or_default();
         if !extension_id(id) {
@@ -638,7 +655,7 @@ fn validate(host: &dyn ExtensionHost, copy: &Path, declared: &[Value]) -> Result
         if !blocked.is_empty() {
             return Err(invalid(blocked.join("\n")));
         }
-        host.check(&dir, &manifest).map_err(|e| {
+        host.check(&origin(stage, id, &dir), &manifest).map_err(|e| {
             invalid(format!(
                 "{id} failed compilation: {e}. Repair its staged source. Nothing was published."
             ))

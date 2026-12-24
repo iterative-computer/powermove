@@ -23,7 +23,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Uuid,
         library::{Library, LibraryReaders, StoreItem, shown},
-        sync::Exposure,
+        sync::{Exposure, judged},
     },
 };
 use known::Known;
@@ -380,21 +380,23 @@ impl Syncing<'_> {
     /// a blocked version stops at once, and a link ended on another Mac ends
     /// here.
     fn heed(&self, library: &Library) -> Result<()> {
-        let mut blocked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for line in &library.extensions {
-            blocked.entry(line.id.to_string()).or_default();
-        }
-        for version in &library.blocked {
-            blocked.entry(version.id.to_string()).or_default().insert(version.tree.to_string());
-        }
+        let covered = library.extensions.iter().map(|line| &line.id);
+        let said = judged(covered, &library.blocked, &library.cleared);
         let changed = self.change_registry(|registry| {
             registry.sign_in(&self.account.id);
-            let ended: Vec<String> = (registry.all_together())
-                .filter(|(team, _)| !library.links.iter().any(|link| link.team.id.as_str() == *team))
-                .map(|(team, _)| team.to_owned())
+            registry.set_own_workspace(library.workspace_id.as_str());
+            let linked = |workspace: &str, team: &str| {
+                let teams = library.links.iter().map(|link| &link.team);
+                teams.into_iter().any(|x| x.workspace_id.as_str() == workspace && x.id.as_str() == team)
+            };
+            let ended: Vec<_> = (registry.all_together())
+                .filter(|(workspace, team, _)| !linked(workspace, team))
+                .map(|(workspace, team, _)| (workspace.to_owned(), team.to_owned()))
                 .collect();
-            ended.iter().for_each(|team| registry.keep_separate(team));
-            Ok(registry.note_blocked(blocked) || !ended.is_empty())
+            for (workspace, team) in &ended {
+                registry.keep_separate(workspace, team);
+            }
+            Ok(registry.judge(library.workspace_id.as_str(), said) || !ended.is_empty())
         })?;
         if changed {
             self.folders.changed();

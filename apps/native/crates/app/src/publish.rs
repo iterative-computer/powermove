@@ -51,17 +51,18 @@ pub type Trial<'a> = &'a dyn Fn(&str, &[(String, Vec<u8>)]) -> Result<(), String
 pub fn trial(id: &str, files: &[(String, Vec<u8>)]) -> Result<(), String> {
     let within = std::time::Duration::from_secs(20);
     pm_compat_runner::host::trial_confined(id, files, within, &|kernel, host, record| {
-        mount_trial(kernel, host, record, within)
+        mount_trial(kernel, host, record, within).map(drop)
     })
 }
 /// A v4 surface starts in a throwaway panel host, confined as the app
-/// mounts a Store install: its `activate` runs, and a throw is the answer.
-fn mount_trial(
+/// mounts a Store install: its `activate` runs, and what it registered or a
+/// throw is the answer.
+pub(crate) fn mount_trial(
     kernel: &pm_kernel::KernelHandle,
     host: &pm_compat_runner::host::ExtensionHost,
     record: &Value,
     within: std::time::Duration,
-) -> Result<(), String> {
+) -> Result<Vec<pm_protocol::definitions::DefinitionSnapshot>, String> {
     use pm_compat_runner::host::plain_error;
     let couldnt = "Powermove couldn’t try it in the sandbox. Try again.";
     let id = record["id"].as_str().unwrap_or_default();
@@ -74,7 +75,8 @@ fn mount_trial(
     let deadline = std::time::Instant::now() + within;
     let result = loop {
         if let Some(result) = ticket.try_take() {
-            break result.map(|_| ()).map_err(|error| plain_error(&format!("{error:?}")));
+            let started = result.map_err(|error| plain_error(&format!("{error:?}")));
+            break started.and_then(|_| crate::extension_authoring::registered(&kernel.state()));
         }
         if std::time::Instant::now() >= deadline {
             break Err("It didn’t finish starting in the sandbox.".into());

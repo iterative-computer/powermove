@@ -9130,6 +9130,7 @@ mod tests {
         rig.runtime.take_publications();
         let panel = "synthetic-range";
         let graph = json!({
+            "confined": false,
             "sources": {
                 "powermove:bundle": "export * from './index.tsx';",
                 "index.tsx": "import { jsx } from 'powermove/jsx-runtime';

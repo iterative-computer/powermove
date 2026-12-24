@@ -1,6 +1,6 @@
 //! The extensions a project uses, between the folders here and the
 //! workspace's lines. A version a project holds in place of its line's is on
-//! no line of the workspace's; here it follows one called [`HELD`], so that
+//! no line of the workspace's; here it follows one called `HELD`, so that
 //! what two people do to it merges as on any other.
 use super::{
     Loaded, Link, Shared, Step, Take, Taken, Uses,
@@ -8,11 +8,11 @@ use super::{
     lock::{Hold, Lock},
 };
 use crate::{
-    Cloud, Objects, Result,
+    Cloud, Error, Objects, Result,
     transfer::{Transfer, fetch_objects},
     wire::{
-        ExtensionCloudId, ExtensionId, Sha1,
-        sync::{HeldExtension, LineMove, Refs, Stamp},
+        ExtensionCloudId, ExtensionId, Sha1, Uuid,
+        sync::{HeldExtension, LineMove, Refs, Stamp, judged},
     },
 };
 use pm_ext_history::{
@@ -24,9 +24,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
-
-/// The line of the versions a project holds.
-pub(super) const HELD: &str = "held";
 
 /// What a push adds to one line.
 pub(super) struct Outgoing {
@@ -44,18 +41,12 @@ pub(super) fn author(by: &Stamp) -> Author {
 }
 
 impl Shared<'_> {
-    /// Remembers what the workspace blocked, for whatever loads extensions.
-    pub(super) fn note_blocked(&self, refs: &Refs) -> Result<()> {
-        let mut blocked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        // What the answer covers: an extension it names no version of has
-        // none blocked any more.
-        for id in (refs.extensions.iter().map(|x| &x.id)).chain(refs.held.iter().map(|x| &x.id)) {
-            blocked.entry(id.to_string()).or_default();
-        }
-        for version in &refs.blocked {
-            blocked.entry(version.id.to_string()).or_default().insert(version.tree.to_string());
-        }
-        if self.change_registry(|registry| Ok(registry.note_blocked(blocked)))? {
+    /// Remembers what the workspace blocked and cleared, for whatever loads
+    /// extensions.
+    pub(super) fn note_judged(&self, link: &Link, refs: &Refs) -> Result<()> {
+        let covered = refs.extensions.iter().map(|x| &x.id).chain(refs.held.iter().map(|x| &x.id));
+        let said = judged(covered, &refs.blocked, &refs.cleared);
+        if self.change_registry(|registry| Ok(registry.judge(link.workspace.as_str(), said)))? {
             // A version blocked just now stops, one let go of starts.
             self.mac.extensions_changed();
         }
@@ -246,12 +237,23 @@ impl Shared<'_> {
         let before = versions.iter().flat_map(|(v, _)| &v.parents).filter(|id| !ours.contains(*id));
         before.map(|id| Ok((*id, self.lock_of(Some(*id))?))).collect()
     }
-    /// Where the library's extension is on this Mac, or will be: the person's
-    /// own folder of it, or the workspace's shelf.
-    pub(super) fn library(&self, id: &ExtensionCloudId, name: &ExtensionId) -> Result<Loaded> {
-        let folder = (self.registry()?.library_folder(id.as_str())).unwrap_or_else(|| {
-            self.profile.join(registry::TEAM).join(id.as_str()).join(name.as_str())
-        });
+    /// Where what `workspace` calls `id` is on this Mac, or will be: the
+    /// person's own folder of it, or the workspace's shelf. `None`: one of
+    /// the person's own.
+    pub(super) fn library(
+        &self,
+        workspace: Option<&Uuid>,
+        id: &ExtensionCloudId,
+        name: &ExtensionId,
+    ) -> Result<Loaded> {
+        let (registry, workspace) = (self.registry()?, workspace.map(Uuid::as_str));
+        let folder = match (registry.library_folder(workspace, id.as_str()), workspace) {
+            (Some(folder), _) => folder,
+            (None, Some(workspace)) => registry.shelf(workspace, id.as_str(), name.as_str())?,
+            (None, None) => {
+                return Err(Error::Here("The library doesn’t have this extension.".into()));
+            }
+        };
         self.at(id, name, folder)
     }
     /// Where this project's own copy is, or will be.
@@ -282,7 +284,7 @@ impl Shared<'_> {
         let registry = self.registry()?;
         let outside = registry.outside(self.id());
         let folder = (outside.into_iter().find(|x| x.cloud_id == id.as_str()).map(|x| x.folder))
-            .or_else(|| registry.library_folder(id.as_str()));
+            .or_else(|| registry.library_folder(registry.workspace(self.id()), id.as_str()));
         Ok(folder.and_then(|folder| registry.find(&folder)).map(|found| found.key))
     }
 }

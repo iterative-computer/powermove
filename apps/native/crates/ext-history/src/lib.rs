@@ -39,12 +39,13 @@ use std::{
 
 mod lines;
 mod merge;
+pub mod origin;
 mod pack;
 pub mod registry;
 pub mod repo;
 mod share;
 
-pub use lines::{Incoming, LINE_MOVED, LINE_SAVED, LineChange};
+pub use lines::{HELD, Incoming, LINE_MOVED, LINE_SAVED, LineChange};
 
 /// The profile folder that holds every extension's history.
 pub const FOLDER: &str = "extension-history";

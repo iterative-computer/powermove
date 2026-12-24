@@ -1,7 +1,9 @@
 //! Push and pull of a shared project: `wire/sync.ts`, whose comments say how
 //! the calls go together.
 use super::{ExtensionCloudId, ExtensionId, Sha1, Sha256, Time, Uuid, billing::ExtraStorage, name, people::Role};
+use pm_ext_history::registry::Judged;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// `SYNC_LIMITS`: hashes one Missing, ObjectFrames or Downloads may name…
 pub const MISSING: usize = 5000;
@@ -64,11 +66,29 @@ pub struct ExtensionLine {
     pub by: Stamp,
     pub waiting: bool,
 }
-/// A version an owner blocked: never loaded, wherever its tree is named from.
+/// A version an owner blocked, or one made from it: never loaded, wherever
+/// its tree is named from. Or one an owner cleared since.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct BlockedVersion {
     pub id: ExtensionCloudId,
     pub tree: Sha1,
+}
+/// What an answer says of the versions of the extensions `covered`: one it
+/// names no version of has none blocked any more.
+pub(crate) fn judged<'a>(
+    covered: impl Iterator<Item = &'a ExtensionCloudId>,
+    blocked: &[BlockedVersion],
+    cleared: &[BlockedVersion],
+) -> BTreeMap<String, Judged> {
+    let mut out: BTreeMap<String, Judged> =
+        covered.map(|id| (id.to_string(), Judged::default())).collect();
+    for version in blocked {
+        out.entry(version.id.to_string()).or_default().blocked.insert(version.tree.to_string());
+    }
+    for version in cleared {
+        out.entry(version.id.to_string()).or_default().cleared.insert(version.tree.to_string());
+    }
+    out
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +146,8 @@ pub struct Refs {
     pub extensions: Vec<ExtensionLine>,
     pub held: Vec<HeldExtension>,
     pub blocked: Vec<BlockedVersion>,
+    #[serde(default)]
+    pub cleared: Vec<BlockedVersion>,
 }
 impl Refs {
     /// Those of a project that isn't shared yet, to its owner.
@@ -137,6 +159,7 @@ impl Refs {
             extensions: vec![],
             held: vec![],
             blocked: vec![],
+            cleared: vec![],
         }
     }
 }

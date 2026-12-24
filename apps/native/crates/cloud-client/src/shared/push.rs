@@ -5,7 +5,7 @@
 use super::{
     Answers, Link, Loaded, Shared, Step, Stop, Uses,
     ask::{Conflicts, Extension, OldFile, Question, Reply},
-    lines::{HELD, Outgoing, author},
+    lines::{Outgoing, author},
     lock::Lock,
     media::{Kind, Named, Places, named},
     secrets, small,
@@ -19,7 +19,7 @@ use crate::{
         sync::{self, DriveMedia, Exposure, ExtensionTree, MISSING, Missing, NewToTeam, Newest, Refs, SyncRefusal},
     },
 };
-use pm_ext_history::{Choices, ObjectId, registry::Place};
+use pm_ext_history::{Choices, HELD, ObjectId, registry::{Place, Registry}};
 use pm_model::shared_tree;
 use pm_project_history::Unsent;
 use std::collections::{BTreeMap, BTreeSet};
@@ -523,14 +523,18 @@ impl Shared<'_> {
             let Some(found) = registry.find(&new.loaded.folder) else {
                 continue;
             };
+            let workspace = link.workspace.as_str();
             new.elsewhere = match found.place {
                 // Kept together with this team's, it is this team's.
-                Place::Library => found.cloud_id == new.loaded.cloud_id && !own,
-                Place::Team { workspace } => workspace != link.workspace.as_str(),
+                Place::Library => match in_team(&registry, workspace, &found.cloud_id) {
+                    Some(team) => team != new.loaded.cloud_id,
+                    None => found.cloud_id != new.loaded.cloud_id || !own,
+                },
+                Place::Team { workspace: of } => of != workspace,
                 // A copy held here goes by the id of what it is a copy of.
-                Place::Project { .. } => match registry.team(&found.cloud_id) {
-                    Some((_, workspace)) => workspace != link.workspace.as_str(),
-                    None => registry.library_folder(&found.cloud_id).is_some() && !own,
+                Place::Project { .. } => match registry.workspace(self.id()) {
+                    Some(of) if registry.team(of, &found.cloud_id).is_some() => of != workspace,
+                    _ => registry.library_folder(None, &found.cloud_id).is_some() && !own,
                 },
             };
         }
@@ -542,23 +546,40 @@ impl Shared<'_> {
     /// project's alone. True when anything did.
     fn joins(&self, link: &Link, refs: &Refs, uses: &Uses, push: Push<'_>) -> Step<bool> {
         if uses.joining.is_empty() {
+            self.use_instead(link, &[])?;
             return Ok(false);
         }
-        let new = self.newcomers(link, refs, &Lock::of(&uses.lock)?, uses)?;
+        let registry = self.registry()?;
+        let mut new = self.newcomers(link, refs, &Lock::of(&uses.lock)?, uses)?;
+        // One of the person's own that is in this library already only gets
+        // the id it has there.
+        let there = |loaded: &Loaded| {
+            registry.find(&loaded.folder).is_some_and(|found| {
+                found.place == Place::Library
+                    && in_team(&registry, link.workspace.as_str(), &found.cloud_id).is_some()
+            })
+        };
+        new.retain(|new| !new.elsewhere || !there(new.loaded));
         let own = self.is_own(link)?;
-        if !own {
+        if !own && !new.is_empty() {
             let all = new.iter().map(|new| new.extension.clone()).collect();
             push.answers.reply(self.joining(link, all)?)?;
         }
-        let registry = self.registry()?;
+        let mut instead = vec![];
         for Newcomer { extension, loaded, .. } in new.into_iter().filter(|new| new.elsewhere) {
-            if own || registry.copy(self.id(), &loaded.cloud_id).is_some() {
-                self.hold_here(loaded)?;
+            // Under an id of its own it would pass for another version.
+            if registry.is_blocked(&loaded.folder) {
+                let why = format!("“{}” is a version its owner blocked. Update it first.", loaded.id);
+                return Err(Error::Here(why).into());
+            }
+            instead.push(if own || registry.copy(self.id(), &loaded.cloud_id).is_some() {
+                self.hold_here(loaded)?
             } else {
                 let together = push.answers.together.contains(&extension.id);
-                self.copy_to_team(link, loaded, together)?;
-            }
+                self.copy_to_team(link, loaded, together)?
+            });
         }
+        self.use_instead(link, &instead)?;
         self.mac.extensions_changed();
         Ok(true)
     }
@@ -837,7 +858,7 @@ impl Shared<'_> {
         drop(held);
         self.history.pending_media().release_sent()?;
         self.note_uses(uses)?;
-        self.note_blocked(refs)?;
+        self.note_judged(link, refs)?;
         Ok(())
     }
     /// A shared project loads what it uses by what it is, not by name.
@@ -875,4 +896,10 @@ impl Shared<'_> {
         }
         .ask())
     }
+}
+/// What the team in `workspace` calls the person's own extension `own`, where
+/// the two are kept together.
+fn in_team<'a>(registry: &'a Registry, workspace: &'a str, own: &str) -> Option<&'a str> {
+    let mut together = registry.together(workspace);
+    together.find(|(_, with)| *with == own).map(|(team, _)| team)
 }

@@ -1,11 +1,11 @@
 //! The v1–3 extension runtime: discovery, native compilation, the V8 realm and
 //! its production kernel channel. `CompatRunner` wraps the same realm around a
 //! disposable project for tests and the comparison harness.
+use pm_ext_history::origin::{Origin, Runs};
 use pm_kernel::{KernelActor, KernelConfig, OpenSource};
 use pm_runtime_v8::*;
 use serde_json::{Value, json};
 use std::{
-    path::Path,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -351,19 +351,26 @@ impl CompatRunner {
             ),
         });
         let edges = json!({compile::BUNDLE: {format!("./{entry}"): entry}, entry: {}});
-        self.install(manifest, &json!({"sources":sources,"edges":edges}))
+        self.install_graph(manifest, &json!({"sources":sources,"edges":edges}))
     }
     /// A compiled extension directory, through the production compiler.
     pub fn compile(
         &self,
-        directory: &Path,
+        origin: &Origin,
         entry: &str,
         api_version: u64,
     ) -> Result<compile::ModuleGraph> {
         let compiler = compile::LazySvelte::new(&self._pool);
-        compile::compile(directory, entry, api_version, &compiler, None).map_err(Error::Host)
+        compile::compile(origin, entry, api_version, &compiler, None).map_err(Error::Host)
     }
-    pub fn install(&self, manifest: &Value, graph: &Value) -> Result<Value> {
+    /// Runs a compiled extension with full access, if it may.
+    pub fn install(&self, manifest: &Value, graph: &compile::ModuleGraph) -> Result<Value> {
+        if graph.runs() != Runs::Freely {
+            return Err(Error::Invalid("an extension that only runs confined"));
+        }
+        self.install_graph(manifest, &graph.to_json())
+    }
+    fn install_graph(&self, manifest: &Value, graph: &Value) -> Result<Value> {
         let record = json!({"id":manifest["id"],"scope":"user","manifest":manifest,"enabled":true,
             "trust":"local","health":{"state":"ok"},"graph":graph});
         self.json(&format!("__compat.install({record})"))
@@ -1074,7 +1081,7 @@ mod tests {
         std::fs::write(panel.join("Panel.svelte"), "<p>panel</p>").unwrap();
         let compiled = |directory: &std::path::Path| {
             let svelte = compile::LazySvelte::new(&runner._pool);
-            compile::compile(directory, "index.ts", 3, &svelte, Some(&cache)).unwrap();
+            compile::compile(&Origin::of(directory), "index.ts", 3, &svelte, Some(&cache)).unwrap();
             svelte.started()
         };
         assert!(!compiled(&script), "TypeScript alone started it");
@@ -1103,7 +1110,7 @@ mod tests {
             drop(held);
         });
         let svelte = compile::LazySvelte::new(&runner._pool).with_deadline(Duration::from_secs(10));
-        let compiled = compile::compile(&panel, "index.ts", 3, &svelte, None);
+        let compiled = compile::compile(&Origin::of(&panel), "index.ts", 3, &svelte, None);
         release.join().unwrap();
         assert!(compiled.is_ok(), "{:?}", compiled.err());
     }

@@ -4,7 +4,6 @@
 //! are never in the picture, and theirs go on as they were.
 use super::{
     Shared,
-    lines::HELD,
     lock::{Lock, canonical},
     media::{self, Kind, Places, named},
     small,
@@ -19,7 +18,7 @@ use crate::{
         renders::{AskRender, RenderDetail, RenderRequest, RenderState, Running, asked},
     },
 };
-use pm_ext_history::{History, registry::Registry};
+use pm_ext_history::{HELD, History, registry::Registry};
 use pm_model::{
     Value,
     json::{Map, to_canonical_string},
