@@ -162,6 +162,13 @@
       "when": 1798121202412,
       "tag": "0022_plan_changes_and_storage",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1798121828053,
+      "tag": "0023_storage_lapses",
+      "breakpoints": true
     }
   ]
 }

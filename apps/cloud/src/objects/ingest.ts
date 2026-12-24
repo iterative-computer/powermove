@@ -10,6 +10,7 @@ import type { Place } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import { admit, coming, leaseEnd } from '../storage';
+import { syncError } from '../v2-error';
 import { readable } from './closure';
 import { linksOf, UnsafeName, type Links } from './links';
 
@@ -100,6 +101,8 @@ export async function missingObjects(db: Db, access: Place, shas: string[]): Pro
   return missing;
 }
 
+/** The most a workspace's edits, history and extensions may come to. */
+const OBJECT_BYTES = 5e9;
 /** At most this many bucket writes at once: a Worker has six connections. */
 const AT_ONCE = 6;
 /** Runs `work` on every item, a few at a time. The first failure stops it. */
@@ -144,7 +147,11 @@ export async function storeObjects(data: Data, bucket: R2Bucket, access: Place, 
   if (!good.length) return { stored: [], rejected };
   const stored = await data.tx(async (tx) => {
     if (upload) await tx.execute(sql`update uploads set size = 0 where id = ${upload.id}::uuid`);
-    await admit(tx, access, userId, await added(tx, good));
+    const more = await added(tx, good);
+    await admit(tx, access, userId, more);
+    // They stay when a plan ends, so there is an end to them: far past what edits and extensions come to.
+    const [{ kept: all }] = rowsOf<{ kept: string }>(await tx.execute(sql`select coalesce(sum(size), 0) as kept from workspace_objects where workspace_id = ${access.workspaceId}::uuid`)) as [{ kept: string }];
+    if (more.bytes > 0 && Number(all) + more.bytes > OBJECT_BYTES) throw syncError({ code: 'storage_full', used: access.as === 'guest' ? 0 : Number(all), limit: access.as === 'guest' ? 0 : OBJECT_BYTES, needed: more.bytes });
     // Locked: cleanup can't take one between here and the row that keeps it.
     const live = new Set(rowsOf<{ sha: string }>(await tx.execute(sql`select sha from objects where sha in ${list(good.map((o) => o.sha))} and gc_state <> 'deleting' order by sha for share`)).map((row) => row.sha));
     const kept = good.filter((object) => live.has(object.sha));

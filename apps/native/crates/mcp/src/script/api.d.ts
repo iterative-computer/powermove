@@ -844,13 +844,13 @@ declare namespace pm {
   }
 
   // #topic ui
-  /** The whole editor as data. Every surface (panels, viewer, timeline, toolbar, status bar, menus, keymap, workspace, themes) is an extension: read it, run its commands, place it, change its code (pm.extensions.fork → edit → publish) or add a new one beside it. Workspace, panels, keys, looks and extensions are yours to change; the person's playhead, playback, viewer zoom and selection stay theirs (pm.ui.present acts on them only on their explicit ask). Use it to build a panel for a repetitive task, arrange the workspace for the job (colour, edit, audio), add the toolbar button, menu item or key the person asked for, restyle a surface (themes, timeline.chrome), and open the panel that shows them the result. pm.panels.* remain as the raw tools. */
+  /** The whole editor as data. Every surface (panels, viewer, timeline, toolbar, status bar, menus, keymap, layout, themes) is an extension: read it, run its commands, place it, change its code (pm.extensions.fork → edit → publish) or add a new one beside it. Layout, panels, keys, looks and extensions are yours to change; the person's playhead, playback, viewer zoom and selection stay theirs (pm.ui.present acts on them only on their explicit ask). Use it to build a panel for a repetitive task, arrange the layout for the job (colour, edit, audio), add the toolbar button, menu item or key the person asked for, restyle a surface (themes, timeline.chrome), and open the panel that shows them the result. pm.panels.* remain as the raw tools. */
   namespace ui {
     /** Read the active window as a bounded tree, including each node's concrete change routes, active sources and known geometry. Null bounds mean unavailable. limit is per list (1–64). */
     function tree(opts?: { limit?: number }): Promise<InterfaceTree>;
     /** Every surface with its id, kind, state, commands and what you can do to it (can.read/act/place/fork/extend), the extension API that reaches it, and notes saying why a capability is missing. */
     function surfaces(): Promise<Surface[]>;
-    /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it, with `fit`: shown panels' sizes and the `problems` to fix, here and on `otherPages`), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" (where extensions reach and how), "themes" (the selected window's active theme, registered themes, each scope's effective control values with the recipe that set them, and diagnostics), "extensions" (installed and forkable built-ins). */
+    /** One surface's live state: a panel's text and controls (ids from surfaces()), "layout" (the docks and their panels, as place("layout") takes it, with `fit`: shown panels' sizes and the `problems` to fix, here and on `otherPages`), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" (where extensions reach and how), "themes" (the selected window's active theme, registered themes, each scope's effective control values with the recipe that set them, and diagnostics), "extensions" (installed and forkable built-ins). */
     function read(id: "commands" | "menus"): Promise<{ commands: AppCommand[]; extend: string }>;
     function read(id: SurfaceId): Promise<JsonObject>;
     /** Give a command keys, kept with the person's other keys: pm.ui.act("keymap", "bind", { keys: "shift+b", command: "timeline.tool:split" }). */
@@ -859,10 +859,10 @@ declare namespace pm {
     function act(id: SurfaceId, command: PanelAction, args: PanelInput): Promise<JsonObject>;
     /** Run an app command (an id from pm.ui.read("commands")) as its menu row runs it. View and transport commands answer ran:false: they are the person's (present them on an explicit ask). */
     function act(id: SurfaceId, command: string, args?: readonly Json[]): Promise<JsonObject>;
-    /** Open, focus or close a panel, or dock it ({ dock, index?, size?, dockSize? }). Changing the docks saves and shows a new named workspace (earlier ones stay in Window ▸ Workspace), so change several panels at once with place("workspace", layout). */
+    /** Open, focus or close a panel, or dock it ({ dock, index?, size?, dockSize? }). Changing the docks saves and shows a new named layout (earlier ones stay in Window ▸ Layout), so change several panels at once with place("layout", layout). */
     function place(id: SurfaceId, placement: Placement): Promise<JsonObject>;
-    /** Write the whole dock layout as one object (read it with pm.ui.read("workspace"), change it, write it back). The viewer stays in the center dock and the timeline stays in. */
-    function place(id: "workspace", layout: WorkspaceLayout): Promise<JsonObject>;
+    /** Write the whole dock layout as one object (read it with pm.ui.read("layout"), change it, write it back). The viewer stays in the center dock and the timeline stays in. */
+    function place(id: "layout" | "workspace", layout: WorkspaceLayout): Promise<JsonObject>;
     /** Shorthand for act("keymap", "bind"): keys like "shift+b", "cmd+alt+k"; [] removes the command's keys. */
     function bind(keys: Keys, command: string, args?: readonly Json[]): Promise<KeyBinding>;
     /** Act in the person's own view on their explicit ask ("play it from the top", "zoom the timeline to the cut"), quoting it in `ask`: play, pause, gotoStart, transport.seek [seconds], transport.play, viewer.*, timeline.* commands. In-app runs only; every use is logged in the run. Open a panel for them with place(id, "open"). */
@@ -899,8 +899,9 @@ declare namespace pm {
     function dockFloating(id: string, dockId?: string): Promise<JsonObject>;
   }
 
-  // #topic workspace
-  const workspace: {
+  // #topic layouts
+  /** The saved layouts (Window ▸ Layout); `pm.workspace` is their earlier name. */
+  const layouts: {
     list(): Promise<JsonObject[]>;
     get(id?: string): Promise<JsonObject>;
     activate(id: string): Promise<JsonObject>;
@@ -917,6 +918,7 @@ declare namespace pm {
     import(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
     applyPreset(id: string): Promise<JsonObject>;
   };
+  const workspace: typeof layouts;
 
   // #topic theme
   namespace theme {
@@ -2068,9 +2070,9 @@ type InterfaceTree = InterfaceNode & {
     protected: InterfaceNode[];
   };
 };
-/** A surface id from pm.ui.surfaces(): a panel id ("timeline", "viewer", "color", an extension's panel…) or "workspace", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions". */
+/** A surface id from pm.ui.surfaces(): a panel id ("timeline", "viewer", "color", an extension's panel…) or "layout", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions". */
 type SurfaceId = string;
-type SurfaceKind = "panel" | "workspace" | "keymap" | "commands" | "menus" | "toolbar" | "statusBar" | "themes" | "settings" | "extensions";
+type SurfaceKind = "panel" | "layout" | "keymap" | "commands" | "menus" | "toolbar" | "statusBar" | "themes" | "settings" | "extensions";
 interface Surface {
   id: SurfaceId;
   kind: SurfaceKind;
@@ -2094,7 +2096,7 @@ type PanelKey = "Enter" | "Escape" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "Ar
 type DockId = "left" | "center" | "right" | "bottom";
 /** Dock a panel: which dock, its position there (default last), its size in px (height in a column, width in the bottom dock), and the dock's own size. */
 interface PanelPlacement { dock: DockId; index?: number; size?: number; dockSize?: number }
-/** The dock layout as pm.ui.read("workspace") returns it. `name` names the new workspace this writes; `extensions` (installed ids) makes it a studio that turns them on while it is active, only when the person asks for one. */
+/** The dock layout as pm.ui.read("layout") returns it. `name` names the new layout this writes; `extensions` (installed ids) makes it a studio that turns them on while it is active, only when the person asks for one. */
 interface WorkspaceLayout { name?: string; extensions?: readonly string[]; workspace?: { id: string; name: string; extensions?: readonly string[] }; docks: readonly { id: DockId; size?: number | null; panels: readonly { id: string; size?: number | null; flex?: boolean; collapsed?: boolean; title?: string }[] }[] }
 type Keys = string | readonly string[];
 interface KeyBind { keys: Keys; command: string; args?: readonly Json[] }

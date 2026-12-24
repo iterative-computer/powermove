@@ -128,7 +128,7 @@ fn tab_menu_checks_the_current_dock_and_says_workspace() {
             assert!(labels.contains(&"Add Panel as Tab"));
             assert!(labels.contains(&"Close Panel"));
             assert_eq!(dock_checked(&entries), ["Right Edge"]);
-            assert!(entries.iter().all(|e| !e.label.contains("Workspace")));
+            assert!(entries.iter().all(|e| !e.label.contains("Layout")));
             // Moving the panel moves the checkmark.
             assert!(v.run_shell_command("panel:dock:inspector:left", cx));
             let entries = v.tab_menu_entries("inspector", cx);
@@ -187,12 +187,12 @@ fn one_workspace_vocabulary_in_menus_and_errors() {
         .flat_map(|(_, items)| items)
         .map(|i| i.label)
         .collect();
-    assert!(labels.iter().any(|l| l == "Workspace"));
-    assert!(labels.iter().all(|l| !l.contains("Layout")), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "Layout"));
+    assert!(labels.iter().all(|l| !l.contains("Workspace")), "{labels:?}");
     assert!(!menu::SUBMENUS.contains(&"layouts"));
     for bad in ["", "   ", &"x".repeat(LAYOUT_NAME_MAX + 1), "a\u{7}b"] {
         let e = layout_name(bad).unwrap_err().to_string();
-        assert!(e.contains("orkspace"), "{e}");
+        assert!(e.contains("ayout"), "{e}");
     }
 }
 

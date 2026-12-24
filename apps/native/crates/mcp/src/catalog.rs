@@ -51,6 +51,10 @@ pub fn catalog() -> &'static Value {
                     "Locks and protected hand edits are respected; locked layers must be unlocked in the editor.",
                     "To unlock a layer, first send a state patch containing only locked: false.",
                 ),
+                // Saved panel arrangements are layouts; the contract is older.
+                Some("set_panel_layout") => description
+                    .replace("NEW named Powermove workspace", "NEW named Powermove layout")
+                    .replace("previous workspaces", "previous layouts"),
                 _ => continue,
             };
             tool["description"] = json!(guidance);

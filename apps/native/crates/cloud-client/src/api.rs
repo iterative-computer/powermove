@@ -1,0 +1,674 @@
+//! One typed call for every `/v2` route the app uses. Each sends one request
+//! and says what came back; waiting, trying again and the order of things
+//! are the caller's.
+use crate::{
+    Body, Error, Moved, Reply, Request, Result, Transport,
+    http::refusal,
+    person::Proof,
+    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, library::*, people::*, sync::*},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+
+/// Longer than a phone's connection takes for a request of this size…
+const SMALL: Duration = Duration::from_secs(30);
+/// …and for one that carries up to 24 MB, or has the server hash half a GB.
+const LARGE: Duration = Duration::from_secs(600);
+/// The largest answer in JSON: the refs and lists of the largest projects.
+const ANSWER: usize = 32 << 20;
+
+/// The account's cloud.
+#[derive(Clone)]
+pub struct Cloud {
+    transport: Arc<dyn Transport>,
+}
+impl std::fmt::Debug for Cloud {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cloud")
+    }
+}
+#[derive(Deserialize)]
+struct Items<T> {
+    items: Vec<T>,
+}
+
+impl Cloud {
+    pub fn new(transport: Arc<dyn Transport>) -> Self {
+        Self { transport }
+    }
+
+    // ── Workspaces ──────────────────────────────────────────────────────────
+
+    /// The account's own first, then teams by name.
+    pub fn workspaces(&self) -> Result<Vec<Workspace>> {
+        self.get::<Items<_>>("/v2/workspaces").map(|r| r.items)
+    }
+    pub fn create_workspace(&self, name: &str) -> Result<Workspace> {
+        self.post("/v2/workspaces", json!({ "name": name }))
+    }
+    pub fn workspace(&self, id: &Uuid) -> Result<WorkspaceDetail> {
+        self.get(&format!("/v2/workspaces/{id}"))
+    }
+    /// Whether its projects take only small proxies, from the next push on.
+    pub fn set_proxies_only(&self, id: &Uuid, only: bool) -> Result<Workspace> {
+        let body = json!({ "proxiesOnly": only });
+        self.json("PATCH", &format!("/v2/workspaces/{id}"), body, None)
+    }
+    pub fn rename_workspace(&self, id: &Uuid, name: &str) -> Result<Workspace> {
+        self.json("PATCH", &format!("/v2/workspaces/{id}"), json!({ "name": name }), None)
+    }
+    pub fn delete_workspace(&self, id: &Uuid) -> Result<()> {
+        self.delete(&format!("/v2/workspaces/{id}"))
+    }
+    pub fn restore_workspace(&self, id: &Uuid) -> Result<Workspace> {
+        self.post(&format!("/v2/workspaces/{id}/restore"), json!({}))
+    }
+    pub fn leave_workspace(&self, id: &Uuid) -> Result<()> {
+        self.done("POST", &format!("/v2/workspaces/{id}/leave"), json!({}), None)
+    }
+    /// `yes` ([`crate::person::Action::MakeOwner`]) when `role` is owner.
+    pub fn set_member_role(
+        &self,
+        id: &Uuid,
+        user: &str,
+        role: WorkspaceRole,
+        yes: Option<Proof>,
+    ) -> Result<()> {
+        let path = format!("/v2/workspaces/{id}/members/{}", encoded(user));
+        self.done("PATCH", &path, json!({ "role": role }), yes)
+    }
+    pub fn remove_member(&self, id: &Uuid, user: &str) -> Result<()> {
+        self.delete(&format!("/v2/workspaces/{id}/members/{}", encoded(user)))
+    }
+    /// `deleted`: those still held, for owners.
+    pub fn workspace_projects(&self, id: &Uuid, deleted: bool) -> Result<Vec<Project>> {
+        let which = if deleted { "?deleted=1" } else { "" };
+        self.get::<Items<_>>(&format!("/v2/workspaces/{id}/projects{which}"))
+            .map(|r| r.items)
+    }
+    /// Newest first, 100 at a time, for owners.
+    pub fn activity(&self, id: &Uuid, before: Option<&str>) -> Result<ActivityPage> {
+        let before = before.map(|b| format!("?before={}", encoded(b)));
+        self.get(&format!("/v2/workspaces/{id}/activity{}", before.unwrap_or_default()))
+    }
+
+    // ── Projects ────────────────────────────────────────────────────────────
+
+    /// The same document again answers with the project that is there.
+    pub fn create_project(&self, workspace: &Uuid, document: &str, name: &str) -> Result<Project> {
+        let body = json!({ "workspaceId": workspace, "documentId": document, "name": name });
+        self.post("/v2/projects", body)
+    }
+    /// Every project the account is a guest of.
+    pub fn shared_projects(&self) -> Result<Vec<FoundProject>> {
+        self.get::<Items<_>>("/v2/projects/shared").map(|r| r.items)
+    }
+    /// Those the account can open that hold this document.
+    pub fn find_projects(&self, document: &str) -> Result<Vec<FoundProject>> {
+        self.get::<Items<_>>(&format!("/v2/projects/find?documentId={}", encoded(document)))
+            .map(|r| r.items)
+    }
+    pub fn project(&self, id: &Uuid) -> Result<Project> {
+        self.get(&format!("/v2/projects/{id}"))
+    }
+    pub fn project_people(&self, id: &Uuid) -> Result<ProjectPeople> {
+        self.get(&format!("/v2/projects/{id}/people"))
+    }
+    pub fn rename_project(&self, id: &Uuid, name: &str) -> Result<Project> {
+        self.json("PATCH", &format!("/v2/projects/{id}"), json!({ "name": name }), None)
+    }
+    pub fn delete_project(&self, id: &Uuid) -> Result<()> {
+        self.delete(&format!("/v2/projects/{id}"))
+    }
+    pub fn restore_project(&self, id: &Uuid) -> Result<Project> {
+        self.post(&format!("/v2/projects/{id}/restore"), json!({}))
+    }
+    pub fn leave_project(&self, id: &Uuid) -> Result<()> {
+        self.done("POST", &format!("/v2/projects/{id}/leave"), json!({}), None)
+    }
+    pub fn remove_guest(&self, id: &Uuid, user: &str) -> Result<()> {
+        self.delete(&format!("/v2/projects/{id}/guests/{}", encoded(user)))
+    }
+
+    // ── Invites ─────────────────────────────────────────────────────────────
+
+    /// `to`: a `@handle` or an address. Each needs
+    /// [`crate::person::Action::InviteToWorkspace`] or `InviteToProject`.
+    pub fn invite_to_workspace(
+        &self,
+        id: &Uuid,
+        to: &str,
+        role: WorkspaceRole,
+        yes: Proof,
+    ) -> Result<Sent> {
+        let body = json!({ "to": to, "role": role });
+        self.json("POST", &format!("/v2/workspaces/{id}/invites"), body, Some(yes))
+    }
+    /// `extensions`: those the person will read, as the owner was shown.
+    pub fn invite_to_project(
+        &self,
+        id: &Uuid,
+        to: &str,
+        extensions: &[ExtensionCloudId],
+        yes: Proof,
+    ) -> Result<Sent> {
+        let path = format!("/v2/projects/{id}/invites");
+        self.json("POST", &path, json!({ "to": to, "extensions": extensions }), Some(yes))
+    }
+    /// Those open for this account.
+    pub fn invites(&self) -> Result<Vec<ReceivedInvite>> {
+        self.get::<Items<_>>("/v2/invites").map(|r| r.items)
+    }
+    /// Needs [`crate::person::Action::AcceptInvite`].
+    pub fn accept_invite(&self, id: &Uuid, yes: Proof) -> Result<Accepted> {
+        self.json("POST", &format!("/v2/invites/{id}/accept"), json!({}), Some(yes))
+    }
+    pub fn decline_invite(&self, id: &Uuid) -> Result<()> {
+        self.done("POST", &format!("/v2/invites/{id}/decline"), json!({}), None)
+    }
+    pub fn cancel_invite(&self, id: &Uuid) -> Result<()> {
+        self.delete(&format!("/v2/invites/{id}"))
+    }
+
+    // ── The account's Macs, notices, reports ────────────────────────────────
+
+    pub fn macs(&self) -> Result<Macs> {
+        self.get("/v2/person/keys")
+    }
+    /// `public_key`: the uncompressed point. The same key again answers with
+    /// the one that is there.
+    pub fn add_mac(&self, name: &str, public_key: &[u8; 65]) -> Result<Mac> {
+        let key = crate::person::base64url(public_key);
+        self.post("/v2/person/keys", json!({ "name": name, "publicKey": key }))
+    }
+    /// Emails a code to the account's address, for this Mac only.
+    pub fn send_mac_code(&self, id: &Uuid) -> Result<()> {
+        self.done("POST", &format!("/v2/person/keys/{id}/code"), json!({}), None)
+    }
+    pub fn confirm_mac(&self, id: &Uuid, code: &str) -> Result<Mac> {
+        self.post(&format!("/v2/person/keys/{id}/confirm"), json!({ "code": code }))
+    }
+    /// Needs [`crate::person::Action::ApproveMac`].
+    pub fn approve_mac(&self, id: &Uuid, yes: Proof) -> Result<Mac> {
+        self.json("POST", &format!("/v2/person/keys/{id}/approve"), json!({}), Some(yes))
+    }
+    /// Removes a Mac, or refuses one that is asking. Needs
+    /// [`crate::person::Action::RemoveMac`].
+    pub fn remove_mac(&self, id: &Uuid, yes: Proof) -> Result<()> {
+        self.done("DELETE", &format!("/v2/person/keys/{id}"), Value::Null, Some(yes))
+    }
+    pub(crate) fn challenge(&self, action: &str, subject: &Value) -> Result<Challenge> {
+        let body = json!({ "action": action, "subject": subject });
+        self.post("/v2/person/challenges", body)
+    }
+    pub fn notices(&self) -> Result<Notices> {
+        self.get("/v2/notices")
+    }
+    pub fn read_notices(&self, ids: &[Uuid]) -> Result<()> {
+        for ids in ids.chunks(200) {
+            self.done("POST", "/v2/notices/read", json!({ "ids": ids }), None)?;
+        }
+        Ok(())
+    }
+    pub fn report(&self, about: About, id: &Uuid, reason: &str) -> Result<()> {
+        let body = json!({ "about": about.as_str(), "id": id, "reason": reason });
+        self.done("POST", "/v2/reports", body, None)
+    }
+
+    // ── Push and pull ───────────────────────────────────────────────────────
+
+    pub fn refs(&self, project: &Uuid) -> Result<Refs> {
+        self.get(&sync(project, "refs"))
+    }
+    pub fn history(&self, project: &Uuid, before: Option<Sha1>) -> Result<Page<ProjectVersion>> {
+        self.get(&paged(sync(project, "history"), before))
+    }
+    pub fn extension_history(
+        &self,
+        project: &Uuid,
+        extension: &ExtensionCloudId,
+        before: Option<Sha1>,
+    ) -> Result<Page<ExtensionVersion>> {
+        let path = sync(project, &format!("extensions/{extension}/history"));
+        self.get(&paged(path, before))
+    }
+    /// What must be sent of what is named, at most [`MISSING`] of each.
+    pub fn missing(&self, project: &Uuid, named: &Missing) -> Result<Missing> {
+        self.post(&sync(project, "missing"), json!(named))
+    }
+    /// Git objects as loose objects, at most [`OBJECTS`] and
+    /// [`REQUEST_BYTES`].
+    pub fn send_objects(
+        &self,
+        project: &Uuid,
+        objects: &[(Sha1, Vec<u8>)],
+        watch: &mut dyn FnMut(Moved) -> bool,
+    ) -> Result<StoredObjects> {
+        let parts = objects.iter().map(|(sha, bytes)| (sha.to_string(), bytes.as_slice()));
+        self.form(&sync(project, "objects"), "application/x-git-loose-object", parts, watch)
+    }
+    /// Files whole, at most [`MEDIA_BYTES`] each.
+    pub fn send_media(
+        &self,
+        project: &Uuid,
+        files: &[(Sha256, Vec<u8>)],
+        watch: &mut dyn FnMut(Moved) -> bool,
+    ) -> Result<StoredMedia> {
+        let parts = files.iter().map(|(sha, bytes)| (sha.to_string(), bytes.as_slice()));
+        self.form(&sync(project, "media"), "application/octet-stream", parts, watch)
+    }
+    /// Starts a large file, or finds this account's unfinished upload of it.
+    pub fn start_upload(&self, project: &Uuid, of: &UploadOf) -> Result<Upload> {
+        self.post(&sync(project, "uploads"), json!(of))
+    }
+    pub fn send_part(
+        &self,
+        project: &Uuid,
+        upload: &Uuid,
+        part: u32,
+        bytes: Vec<u8>,
+        watch: &mut dyn FnMut(Moved) -> bool,
+    ) -> Result<()> {
+        let path = sync(project, &format!("uploads/{upload}/parts/{part}"));
+        let kind = Some("application/octet-stream".into());
+        let request = Request {
+            body: Body { kind, bytes },
+            timeout: LARGE,
+            ..request("PUT", path)
+        };
+        self.ask(request, watch).map(drop)
+    }
+    /// On [`Finish::Checking`], ask again at once.
+    pub fn finish_upload(&self, project: &Uuid, upload: &Uuid) -> Result<Finish> {
+        let path = sync(project, &format!("uploads/{upload}/finish"));
+        let request = Request {
+            body: json_body(&json!({})),
+            timeout: LARGE,
+            ..request("POST", path)
+        };
+        read(&self.ask(request, &mut |_| true)?)
+    }
+    pub fn abort_upload(&self, project: &Uuid, upload: &Uuid) -> Result<()> {
+        self.delete(&sync(project, &format!("uploads/{upload}")))
+    }
+    /// Moves the project and every line it touches together, or nothing. One
+    /// that already landed answers the same again. One that brings extensions
+    /// to a team is refused with `SyncRefusal::PersonRequired`, once
+    /// everything else about it is right: ask for
+    /// [`crate::person::Action::ShareExtensions`] and send it again.
+    pub fn push(&self, project: &Uuid, push: &Push, yes: Option<Proof>) -> Result<Refs> {
+        let request = Request {
+            body: json_body(&json!(push)),
+            headers: yes.into_iter().map(Proof::header).collect(),
+            timeout: LARGE,
+            ..request("POST", sync(project, "push"))
+        };
+        read(&self.ask(request, &mut |_| true)?)
+    }
+    /// Every object of `want` and its history that `have` doesn't cover:
+    /// commits, then trees, then files.
+    pub fn list_objects(
+        &self,
+        project: &Uuid,
+        want: &[Sha1],
+        have: &[Sha1],
+    ) -> Result<Vec<ListedObject>> {
+        #[derive(Deserialize)]
+        struct Listed {
+            objects: Vec<ListedObject>,
+        }
+        let body = json!({ "want": want, "have": have });
+        self.post::<Listed>(&sync(project, "objects/list"), body)
+            .map(|r| r.objects)
+    }
+    /// Those objects in the order asked, as `History::import_line` and
+    /// `ProjectHistory::receive` read them. At most `limit` bytes.
+    pub fn fetch_objects(
+        &self,
+        project: &Uuid,
+        objects: &[Sha1],
+        limit: usize,
+        watch: &mut dyn FnMut(Moved) -> bool,
+    ) -> Result<Vec<u8>> {
+        let request = Request {
+            body: json_body(&json!({ "objects": objects })),
+            limit,
+            timeout: LARGE,
+            ..request("POST", sync(project, "objects/fetch"))
+        };
+        Ok(self.ask(request, watch)?.body)
+    }
+    /// Where to get each file, at most [`DOWNLOADS`].
+    pub fn downloads(&self, project: &Uuid, media: &[Sha256]) -> Result<Vec<Download>> {
+        #[derive(Deserialize)]
+        struct Media {
+            media: Vec<Download>,
+        }
+        self.post::<Media>(&sync(project, "downloads"), json!({ "media": media }))
+            .map(|r| r.media)
+    }
+    /// `length` bytes at `offset` of the file a [`Download::Stored`] says is
+    /// at `url`.
+    pub fn download(
+        &self,
+        url: &str,
+        offset: u64,
+        length: u64,
+        watch: &mut dyn FnMut(Moved) -> bool,
+    ) -> Result<Vec<u8>> {
+        // A path on the cloud's own origin, whatever the answer said.
+        if !url.starts_with('/') || url.starts_with("//") || length == 0 {
+            return Err(Error::Unexpected);
+        }
+        let request = Request {
+            headers: vec![("Range", format!("bytes={offset}-{}", offset + length - 1))],
+            signed_in: false,
+            limit: length as usize,
+            timeout: LARGE,
+            ..request("GET", url.to_owned())
+        };
+        let reply = self.ask(request, watch)?;
+        // The whole file is only the stretch asked for when it starts there.
+        let whole = reply.status == 200 && offset == 0;
+        if (reply.status == 206 || whole) && reply.body.len() as u64 == length {
+            Ok(reply.body)
+        } else {
+            Err(Error::Unexpected)
+        }
+    }
+
+    // ── Who reads what ──────────────────────────────────────────────────────
+
+    /// What this project's guests can't read yet.
+    pub fn exposure(&self, project: &Uuid) -> Result<Exposure> {
+        self.get(&sync(project, "exposure"))
+    }
+    /// Needs [`crate::person::Action::WidenGuestReading`] naming the same.
+    pub fn expose(
+        &self,
+        project: &Uuid,
+        guests: &[String],
+        extensions: &[ExtensionTree],
+        yes: Proof,
+    ) -> Result<Refs> {
+        let body = json!({ "guests": guests, "extensions": extensions });
+        self.json("POST", &sync(project, "exposure"), body, Some(yes))
+    }
+    /// Needs [`crate::person::Action::AcceptGuestChange`].
+    pub fn accept_change(
+        &self,
+        project: &Uuid,
+        ExtensionTree { id, tree }: &ExtensionTree,
+        guests: &[String],
+        yes: Proof,
+    ) -> Result<Refs> {
+        let body = json!({ "id": id, "tree": tree, "guests": guests });
+        self.json("POST", &sync(project, "accept"), body, Some(yes))
+    }
+    /// Needs [`crate::person::Action::StartHistoryAgain`].
+    pub fn restart(&self, project: &Uuid, restart: &Restart, yes: Proof) -> Result<Refs> {
+        self.json("POST", &sync(project, "restart"), json!(restart), Some(yes))
+    }
+
+    // ── What a workspace pays for: an owner's, whose card it is ─────────────
+
+    /// How much the workspace may store past its plan. Raising it needs
+    /// [`crate::person::Action::RaiseStorageLimit`]; `limit_too_high` past
+    /// [`ExtraStorage::most`].
+    pub fn set_storage_limit(
+        &self,
+        workspace: &Uuid,
+        bytes: u64,
+        yes: Option<Proof>,
+    ) -> Result<ExtraStorage> {
+        self.billing(workspace, "storage", json!({ "limitBytes": bytes }), yes)
+    }
+    /// What moving to `plan` costs, and when it happens. `None` ends it.
+    pub fn plan_quote(&self, workspace: &Uuid, plan: Option<&str>) -> Result<PlanQuote> {
+        self.billing(workspace, "plan/quote", json!({ "plan": plan }), None)
+    }
+    /// Moves up now, for what `quote` said and the person signed
+    /// ([`crate::person::Action::ChangePlan`]). Without a quote nothing is
+    /// charged and the plan changes when its month ends.
+    pub fn change_plan(
+        &self,
+        workspace: &Uuid,
+        plan: Option<&str>,
+        quote: Option<(&str, Proof)>,
+    ) -> Result<PlanChange> {
+        let mut body = json!({ "plan": plan });
+        let yes = quote.map(|(quote, yes)| {
+            body["quote"] = quote.into();
+            yes
+        });
+        self.billing(workspace, "plan", body, yes)
+    }
+    fn billing<T: DeserializeOwned>(
+        &self,
+        workspace: &Uuid,
+        what: &str,
+        body: Value,
+        yes: Option<Proof>,
+    ) -> Result<T> {
+        let mut headers = vec![("X-Powermove-Workspace", workspace.to_string())];
+        headers.extend(yes.map(Proof::header));
+        let request = Request {
+            body: json_body(&body),
+            headers,
+            ..request("POST", format!("/v2/billing/{what}"))
+        };
+        read(&self.ask(request, &mut |_| true)?)
+    }
+
+    // ── What a workspace holds ──────────────────────────────────────────────
+
+    pub fn storage(&self, workspace: &Uuid) -> Result<Storage> {
+        self.get(&format!("/v2/workspaces/{workspace}/storage"))
+    }
+    /// Files only old versions use, biggest first, for owners.
+    pub fn old_media(&self, workspace: &Uuid) -> Result<Vec<OldMedia>> {
+        #[derive(Deserialize)]
+        struct Media {
+            media: Vec<OldMedia>,
+        }
+        self.get::<Media>(&format!("/v2/workspaces/{workspace}/storage/old"))
+            .map(|r| r.media)
+    }
+    pub fn remove_media(&self, workspace: &Uuid, media: &[Sha256]) -> Result<RemovedMedia> {
+        let path = format!("/v2/workspaces/{workspace}/storage/remove");
+        self.post(&path, json!({ "media": media }))
+    }
+    pub fn restore_media(&self, workspace: &Uuid, media: &[Sha256]) -> Result<Vec<Sha256>> {
+        #[derive(Deserialize)]
+        struct Restored {
+            restored: Vec<Sha256>,
+        }
+        let path = format!("/v2/workspaces/{workspace}/storage/restore");
+        self.post::<Restored>(&path, json!({ "media": media }))
+            .map(|r| r.restored)
+    }
+    /// Stops a version for the whole workspace. An owner's.
+    pub fn block(&self, workspace: &Uuid, version: &ExtensionTree) -> Result<()> {
+        self.done("PUT", &blocked(workspace, version), json!({}), None)
+    }
+    /// Needs [`crate::person::Action::UnblockExtension`].
+    pub fn unblock(&self, workspace: &Uuid, version: &ExtensionTree, yes: Proof) -> Result<()> {
+        self.done("DELETE", &blocked(workspace, version), Value::Null, Some(yes))
+    }
+
+    // ── The person's own Library ────────────────────────────────────────────
+
+    pub fn library(&self) -> Result<Library> {
+        self.get("/v2/library")
+    }
+    pub fn library_history(
+        &self,
+        extension: &ExtensionCloudId,
+        before: Option<Sha1>,
+    ) -> Result<Page<LibraryVersion>> {
+        self.get(&paged(format!("/v2/library/extensions/{extension}/history"), before))
+    }
+    /// Whose guests keeping the person's copy `own` together with a team's
+    /// would reach, on both sides.
+    pub fn link_readers(
+        &self,
+        own: &ExtensionCloudId,
+        workspace: &Uuid,
+        team: &ExtensionCloudId,
+    ) -> Result<Vec<LibraryReaders>> {
+        #[derive(Deserialize)]
+        struct Readers {
+            readers: Vec<LibraryReaders>,
+        }
+        let of = format!("workspaceId={workspace}&teamId={team}");
+        self.get::<Readers>(&format!("/v2/library/links/{own}/readers?{of}"))
+            .map(|r| r.readers)
+    }
+    /// Remembers that the two are kept together. A change goes to each side
+    /// by a push of its own. Needs [`crate::person::Action::KeepTogether`]
+    /// with the same `readers` ([`shown`]).
+    pub fn keep_together(
+        &self,
+        own: &ExtensionCloudId,
+        workspace: &Uuid,
+        team: &ExtensionCloudId,
+        readers: &[String],
+        yes: Proof,
+    ) -> Result<Library> {
+        let body = json!({ "workspaceId": workspace, "teamId": team, "readers": readers });
+        self.json("PUT", &format!("/v2/library/links/{own}"), body, Some(yes))
+    }
+    /// Needs [`crate::person::Action::KeepSeparate`].
+    pub fn keep_separate(&self, own: &ExtensionCloudId, yes: Proof) -> Result<()> {
+        self.done("DELETE", &format!("/v2/library/links/{own}"), Value::Null, Some(yes))
+    }
+
+    // ── Sending ─────────────────────────────────────────────────────────────
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.json("GET", path, Value::Null, None)
+    }
+    fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
+        self.json("POST", path, body, None)
+    }
+    fn delete(&self, path: &str) -> Result<()> {
+        self.done("DELETE", path, Value::Null, None)
+    }
+    fn json<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Value,
+        yes: Option<Proof>,
+    ) -> Result<T> {
+        read(&self.plain(method, path, body, yes)?)
+    }
+    /// A call whose answer says nothing but that it was done.
+    fn done(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Value,
+        yes: Option<Proof>,
+    ) -> Result<()> {
+        self.plain(method, path, body, yes).map(drop)
+    }
+    fn plain(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Value,
+        yes: Option<Proof>,
+    ) -> Result<Reply> {
+        let request = Request {
+            body: json_body(&body),
+            headers: yes.into_iter().map(Proof::header).collect(),
+            ..request(method, path.to_owned())
+        };
+        self.ask(request, &mut |_| true)
+    }
+    fn form<'a, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        kind: &str,
+        parts: impl Iterator<Item = (String, &'a [u8])>,
+        watch: &mut dyn FnMut(Moved) -> bool,
+    ) -> Result<T> {
+        let boundary = format!("powermove-{}", pm_project_history::new_project_id());
+        let mut bytes = Vec::new();
+        for (name, data) in parts {
+            bytes.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{name}\"\r\nContent-Type: {kind}\r\n\r\n").as_bytes());
+            bytes.extend_from_slice(data);
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let request = Request {
+            body: Body {
+                kind: Some(format!("multipart/form-data; boundary={boundary}")),
+                bytes,
+            },
+            timeout: LARGE,
+            ..request("POST", path.to_owned())
+        };
+        read(&self.ask(request, watch)?)
+    }
+    fn ask(&self, request: Request, watch: &mut dyn FnMut(Moved) -> bool) -> Result<Reply> {
+        let reply = self.transport.send(request, watch)?;
+        match reply.status {
+            200..=299 => Ok(reply),
+            401 => Err(Error::SignedOut),
+            _ => Err(Error::Refused(refusal(&reply))),
+        }
+    }
+}
+fn request(method: &'static str, path: String) -> Request {
+    Request {
+        method,
+        path,
+        body: Body::default(),
+        headers: vec![],
+        signed_in: true,
+        limit: ANSWER,
+        timeout: SMALL,
+    }
+}
+fn json_body(body: &Value) -> Body {
+    if body.is_null() {
+        return Body::default();
+    }
+    Body {
+        kind: Some("application/json".into()),
+        bytes: body.to_string().into_bytes(),
+    }
+}
+fn read<T: DeserializeOwned>(reply: &Reply) -> Result<T> {
+    serde_json::from_slice(&reply.body).map_err(|e| {
+        eprintln!("[cloud] an answer that can't be read: {e}");
+        Error::Unexpected
+    })
+}
+fn sync(project: &Uuid, what: &str) -> String {
+    format!("/v2/projects/{project}/{what}")
+}
+fn blocked(workspace: &Uuid, version: &ExtensionTree) -> String {
+    format!("/v2/workspaces/{workspace}/blocked/{}/{}", version.id, version.tree)
+}
+fn paged(path: String, before: Option<Sha1>) -> String {
+    match before {
+        Some(before) => format!("{path}?before={before}"),
+        None => path,
+    }
+}
+/// `text` as one part of an address.
+fn encoded(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}

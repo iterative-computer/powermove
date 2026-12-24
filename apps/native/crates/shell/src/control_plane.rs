@@ -1577,9 +1577,9 @@ impl EditorControlPlane {
     pub fn activate_workspace(&mut self, id: &str) -> Result<Value, String> {
         let mut record = self
             .get_workspace(id)
-            .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+            .ok_or_else(|| format!("Unknown layout: {id}"))?;
         if !workspace::usable(&record) {
-            return Err(format!("Workspace {id} has no usable docks"));
+            return Err(format!("Layout {id} has no usable docks"));
         }
         let resolved_id = workspace::record_id(&record).unwrap_or(id).to_owned();
         if let Some(mod_val) = record.get("interfaceMod").filter(|v| !v.is_null()) {
@@ -1744,11 +1744,11 @@ impl EditorControlPlane {
     pub fn update_workspace(&mut self, id: &str, patch: &Value) -> Result<Value, String> {
         let mut record = self
             .get_workspace(id)
-            .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+            .ok_or_else(|| format!("Unknown layout: {id}"))?;
         if patch.get("captureInterface").and_then(Value::as_bool) == Some(true) {
             if record.get("builtin").and_then(Value::as_bool) == Some(true) {
                 return Err(format!(
-                    "{} is built in and keeps Powermove's interface: create a workspace for the page",
+                    "{} is built in and keeps Powermove's interface: create a layout for the page",
                     workspace::record_name(&record)
                 ));
             }
@@ -1761,7 +1761,7 @@ impl EditorControlPlane {
         if let Some(starters) = patch.get("agentStarters") {
             if record.get("builtin").and_then(Value::as_bool) == Some(true) {
                 return Err(format!(
-                    "{} is built in and keeps Powermove's Agent suggestions: create a workspace for the page",
+                    "{} is built in and keeps Powermove's Agent suggestions: create a layout for the page",
                     workspace::record_name(&record)
                 ));
             }
@@ -1780,7 +1780,7 @@ impl EditorControlPlane {
             record = workspace::write(&l, &record);
         }
         if !workspace::usable(&record) {
-            return Err("Updated workspace has no usable docks".into());
+            return Err("Updated layout has no usable docks".into());
         }
         self.upsert_record(record.clone());
         if self.active_workspace_id == id {
@@ -1794,7 +1794,7 @@ impl EditorControlPlane {
         let valid = crate::layout::layout_name(new_name).map_err(|e| e.to_string())?;
         let mut record = self
             .get_workspace(id)
-            .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+            .ok_or_else(|| format!("Unknown layout: {id}"))?;
         record["name"] = json!(valid);
         self.upsert_record(record.clone());
         Ok(record)
@@ -1808,7 +1808,7 @@ impl EditorControlPlane {
     ) -> Result<Value, String> {
         let src = self
             .get_workspace(id)
-            .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+            .ok_or_else(|| format!("Unknown layout: {id}"))?;
         let taken: Vec<String> = self
             .workspaces
             .iter()
@@ -1834,9 +1834,9 @@ impl EditorControlPlane {
     pub fn delete_workspace(&mut self, id: &str) -> Result<(), String> {
         let record = self
             .get_workspace(id)
-            .ok_or_else(|| format!("Unknown workspace: {id}"))?;
+            .ok_or_else(|| format!("Unknown layout: {id}"))?;
         if workspace::is_builtin(&record) {
-            return Err("Built-in workspaces cannot be deleted".into());
+            return Err("Built-in layouts cannot be deleted".into());
         }
         self.workspaces
             .retain(|r| workspace::record_id(r) != Some(id));
@@ -1853,7 +1853,7 @@ impl EditorControlPlane {
     pub fn reset_workspace(&mut self, id: &str) -> Result<Value, String> {
         let shipped = workspace::preset(id)
             .or_else(|| workspace::named_preset_record(id))
-            .ok_or_else(|| format!("Workspace {id} is not a built-in preset"))?;
+            .ok_or_else(|| format!("Layout {id} is not a built-in preset"))?;
         self.upsert_record(shipped.clone());
         if self.active_workspace_id == id {
             self.layout = workspace::layout(&shipped);
@@ -1872,7 +1872,7 @@ impl EditorControlPlane {
             .get_workspace(target)
             .or_else(|| workspace::preset(target))
             .or_else(|| workspace::named_preset_record(target))
-            .ok_or_else(|| format!("Unknown workspace: {target}"))?;
+            .ok_or_else(|| format!("Unknown layout: {target}"))?;
         if target == self.active_workspace_id {
             let mut out = workspace::write(&self.layout, &record);
             workspace::write_floating_panels(&mut out, &self.chrome.floating_panels);
@@ -1917,7 +1917,7 @@ impl EditorControlPlane {
         parsed["id"] = json!(id);
         parsed["builtin"] = json!(false);
         if parsed.get("name").and_then(Value::as_str).is_none() {
-            parsed["name"] = json!("Imported Workspace");
+            parsed["name"] = json!("Imported Layout");
         }
         let layout = workspace::layout(&parsed);
         layout.validate().map_err(|e| e.to_string())?;
@@ -3177,7 +3177,7 @@ impl EditorControlPlane {
                     rec
                 } else {
                     self.get_workspace(&id)
-                        .ok_or_else(|| format!("Unknown workspace: {id}"))?
+                        .ok_or_else(|| format!("Unknown layout: {id}"))?
                 };
                 Ok(ExecuteOutput::read_only(val))
             }
@@ -3202,7 +3202,7 @@ impl EditorControlPlane {
                     None if !host.workspace_return_id => {
                         return Err("Missing required string field: name".into());
                     }
-                    None => "Workspace",
+                    None => "Layout",
                 };
                 let activate = spec
                     .get("activate")
@@ -3904,7 +3904,7 @@ mod tests {
         assert_eq!(
             created["chrome"]["timeline"]["magneticStyle"],
             json!(true),
-            "the record the project's workspace becomes carries the timeline's chrome"
+            "the record the project's layout becomes carries the timeline's chrome"
         );
         plane.activate_workspace(&id).unwrap();
         assert_eq!(plane.chrome.timeline.to_camel_json(), timeline.to_camel_json());
@@ -4484,13 +4484,13 @@ mod tests {
         let active_ws = list
             .iter()
             .find(|w| w.id == "davinci-resolve")
-            .expect("davinci-resolve must appear in workspace list");
+            .expect("davinci-resolve must appear in layout list");
         assert!(active_ws.active);
         assert_eq!(active_ws.name, "DaVinci Resolve");
         assert!(active_ws.builtin);
         assert!(
             list.iter().filter(|w| w.active).count() == 1,
-            "exactly one workspace must be active: {list:?}"
+            "exactly one layout must be active: {list:?}"
         );
 
         let mode = plane.controls_get(Some("timeline:mode"));
@@ -4512,7 +4512,7 @@ mod tests {
             .list_workspaces()
             .into_iter()
             .find(|w| w.id == "premiere-pro")
-            .expect("premiere-pro in workspace list");
+            .expect("premiere-pro in layout list");
         assert!(pr_ws.active);
         assert_eq!(pr_ws.name, "Premiere Pro");
         let pr_tools = plane.controls_get(Some("toolbar.tools"));

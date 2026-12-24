@@ -466,11 +466,21 @@ fn contains_pm_call(normalized_script: &str, prefix: &str) -> bool {
 }
 
 /// Returns true when a TypeScript `run_script` body calls mutating methods on
-/// live editor UI namespaces (`pm.workspace.`, `pm.layout.`, `pm.theme.`,
+/// live editor UI namespaces (`pm.layouts.`, `pm.workspace.`, `pm.layout.`, `pm.theme.`,
 /// `pm.chrome.`, `pm.controls.`, `pm.ui.`, `pm.keymap.`, `pm.viewport.set`,
 /// `pm.timelineUi.set`, `pm.panels.`, `pm.extensions.`, `pm.tools.`).
 pub fn script_mutates_ui(script: &str) -> bool {
     const UI_MUTATIONS: &[&str] = &[
+        "pm.layouts.activate",
+        "pm.layouts.create",
+        "pm.layouts.update",
+        "pm.layouts.rename",
+        "pm.layouts.duplicate",
+        "pm.layouts.delete",
+        "pm.layouts.reset",
+        "pm.layouts.importJson",
+        "pm.layouts.import",
+        "pm.layouts.applyPreset",
         "pm.workspace.activate",
         "pm.workspace.create",
         "pm.workspace.update",

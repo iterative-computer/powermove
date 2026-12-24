@@ -73,7 +73,7 @@ To open the library in Finder, use Settings › Storage › Folder › Show in F
 
 There is no safe mode. You can:
 
-- reset your panels with Reset Workspace (in the workspace menu),
+- reset your panels with Window › Layout › Reset Layout,
 - reset shortcuts in Settings › Shortcuts (Reset All),
 - turn off extensions in Settings › Extensions, one at a time, to find one causing trouble,
 - clear what Powermove can make again in Settings › Storage.

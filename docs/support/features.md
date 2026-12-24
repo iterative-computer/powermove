@@ -74,9 +74,9 @@ The agent panel works with Aero (with Aerolite), Claude Code or Codex. It can ed
 
 Panels, effects, transitions, themes and keymaps are extensions. Install more from the Store, make your own, or turn any off in Settings › Extensions. See "Extensions and the Store".
 
-## Your workspace
+## Your layout
 
-- Rearrange panels, open more from Window › Panel Library, and save workspaces.
+- Rearrange panels, open more from Window › Panel Library, and save layouts.
 - Keyboard shortcuts with presets for After Effects, Premiere Pro, Final Cut Pro and DaVinci Resolve. Change any of them in Settings › Shortcuts, and import or export them.
 - Light, dark, or match your system.
 - Open projects in tabs or in separate windows.

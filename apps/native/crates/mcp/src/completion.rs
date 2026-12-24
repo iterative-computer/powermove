@@ -452,7 +452,7 @@ impl Automation {
                 }
                 if !receipt.changed && receipt.extensions.is_empty() && receipt.ui_revision > 0 {
                     return Err(Error::conflict(
-                        "Interface changes are not part of document recovery. Revert them with Window ▸ Workspace or Undo Extension Change.",
+                        "Interface changes are not part of document recovery. Revert them with Window ▸ Layout or Undo Extension Change.",
                     ));
                 }
                 if receipt.unsafe_undo || receipt.expected != revision {

@@ -3590,7 +3590,7 @@ impl Controller {
     /// Agent panel, where a new thread asks for the After Effects workspace.
     pub(crate) fn bring_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_none() {
-            self.message = "Open a project to bring your workspace into".into();
+            self.message = "Open a project to bring your After Effects workspace into".into();
             cx.notify();
             return;
         }
@@ -3613,7 +3613,7 @@ impl Controller {
                     Ok(false) => {
                         "Connect an agent, then send the request in the Agent panel".into()
                     }
-                    Err(_) => "Could not start the workspace transfer. Try again.".into(),
+                    Err(_) => "Could not bring your After Effects workspace. Try again.".into(),
                 };
                 v.drain_builtins(cx);
                 cx.notify();
@@ -5395,7 +5395,7 @@ impl Controller {
                                             editor, &layout, cx,
                                         )
                                     }
-                                    None => Err(anyhow::anyhow!("No editor workspace is open.")),
+                                    None => Err(anyhow::anyhow!("No editor window is open.")),
                                 };
                                 runtime.platform_reply(
                                     request.id,

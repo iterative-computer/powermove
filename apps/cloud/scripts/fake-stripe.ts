@@ -192,6 +192,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
     if (status === 'paid') charged(invoice);
     invoice.hosted_invoice_url = `${base}/invoice/${invoice.id}`;
     state.invoices.set(invoice.id, invoice);
+    sub.latest_invoice = invoice.id;
     return invoice;
   }
   /** Gives an invoice the payment that paid it. */
@@ -361,6 +362,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   async function closeDispute(invoiceId: string, status: 'won' | 'lost') {
     const charge = chargeOf(invoiceId), made = [...disputes.values()].find(entry => entry.charge === charge.id);
     if (!made) throw new Error('no dispute of that payment');
+    if (status === 'won') charge.disputed = false;
     await emit('charge.dispute.closed', Object.assign(made, { status }));
   }
   const paymentOf = (sessionId: string) => {
@@ -393,7 +395,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       const url = new URL(request.url);
       const path = url.pathname;
       const method = request.method;
-      const form = method === 'POST' ? parseForm(await request.text()) : {};
+      const form = method !== 'GET' ? parseForm(await request.text()) : {};
       let match: RegExpMatchArray | null;
 
       // Hosted pages (what the browser sees).
@@ -493,7 +495,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         if (!sub) return error(404, 'no such subscription');
         // Stripe refuses to cancel an ended subscription.
         if (sub.status === 'canceled') return error(400, 'subscription already canceled');
-        Object.assign(sub, { status: 'canceled', canceled_at: now(), ended_at: now() });
+        Object.assign(sub, { status: 'canceled', canceled_at: now(), ended_at: now(), cancellation_details: { comment: form.cancellation_details?.comment ?? url.searchParams.get('cancellation_details[comment]') } });
         inBackground(emit('customer.subscription.deleted', sub));
         return Response.json(sub);
       }
@@ -556,7 +558,7 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
           totalled(invoice); Object.assign(invoice, { status: 'open', hosted_invoice_url: `${base}/invoice/${invoice.id}` });
           return Response.json(invoice);
         }
-        if (invoice.status !== 'open') return error(400, `Invoice is ${invoice.status}`, invoice.status === 'paid' ? 'invoice_already_paid' : 'invoice_not_open');
+        if (invoice.status !== 'open' && !(match[2] === 'void' && invoice.status === 'uncollectible')) return error(400, `Invoice is ${invoice.status}`, invoice.status === 'paid' ? 'invoice_already_paid' : 'invoice_not_open');
         if (match[2] === 'void') { inBackground(closeInvoice(invoice.id, 'void')); return Response.json(invoice); }
         const failed = charge(invoice, form.payment_method);
         if (failed) { inBackground(emit(failedEvent(failed), invoice)); return Response.json({ error: { type: 'card_error', ...failed } }, { status: 402 }); }
@@ -588,12 +590,16 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
           .map(invoice => ({ id: id('inpay'), object: 'invoice_payment', invoice: invoice.id, status: 'paid', is_default: true, payment: { type: 'payment_intent', payment_intent: invoice.payment_intent } }));
         return Response.json(list(data, path));
       }
+      if (path === '/v1/disputes' && method === 'GET') return Response.json(list([...disputes.values()].filter(dispute => dispute.payment_intent === url.searchParams.get('payment_intent')), path));
+      if (path === '/v1/refunds' && method === 'GET') return Response.json(list([...state.charges.values()].filter(charge => charge.payment_intent === url.searchParams.get('payment_intent') && charge.amount_refunded).map(charge => ({ id: `re_${charge.id}`, object: 'refund', amount: charge.amount_refunded, status: 'succeeded' })), path));
       if (path === '/v1/refunds' && method === 'POST') {
         const charge = [...state.charges.values()].find(entry => entry.payment_intent === form.payment_intent || entry.id === form.charge);
         if (!charge) return error(400, 'no such payment');
         if (charge.refunded) return error(400, 'already refunded', 'charge_already_refunded');
-        inBackground(refundCharge(charge));
-        return Response.json({ id: id('re'), object: 'refund', amount: charge.amount, charge: charge.id, payment_intent: charge.payment_intent, status: 'succeeded' });
+        if (charge.disputed) return error(400, 'disputed', 'charge_disputed');
+        const amount = Number(form.amount ?? charge.amount - charge.amount_refunded);
+        inBackground(refundCharge(charge, amount));
+        return Response.json({ id: id('re'), object: 'refund', amount, charge: charge.id, payment_intent: charge.payment_intent, status: 'succeeded' });
       }
       if ((match = path.match(/^\/v1\/checkout\/sessions\/(cs_\w+)\/expire$/)) && method === 'POST') {
         const session = state.sessions.get(match[1]!);

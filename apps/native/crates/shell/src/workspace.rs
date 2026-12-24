@@ -302,7 +302,7 @@ pub fn free_name(wanted: &str, taken: &[String]) -> String {
         .find(|name| !taken.iter().any(|t| t == name))
         .expect("a free number")
 }
-/// What Save Workspace offers (v1's): the current name, without v1's
+/// What Save Layout offers (v1's): the current name, without v1's
 /// " (edited)", and " copy", free among the workspaces there are.
 pub fn save_name(current: &str, taken: &[String]) -> String {
     let base = current.strip_suffix(" (edited)").unwrap_or(current);
@@ -315,7 +315,7 @@ pub fn record_name(record: &Value) -> &str {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| record_id(record))
-        .unwrap_or("Workspace")
+        .unwrap_or("Layout")
 }
 pub fn is_builtin(record: &Value) -> bool {
     record.get("builtin") == Some(&Value::Bool(true))
@@ -768,9 +768,9 @@ pub fn write(layout: &Layout, record: &Value) -> Value {
 pub fn check_definition(text: &str) -> Result<Value, String> {
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("This isn’t valid JSON. {e}"))?;
-    let bad = |why: &str| Err(format!("This workspace can’t be used. {why}"));
+    let bad = |why: &str| Err(format!("This layout can’t be used. {why}"));
     if !value.is_object() {
-        return bad("A workspace is an object in braces.");
+        return bad("A layout is an object in braces.");
     }
     if let Some(layout) = value.get("layout") {
         let Some(docks) = layout.get("docks") else {

@@ -57,7 +57,7 @@ impl Page {
             Page::Panels(Some(Origin::BuiltIn)) | Page::Workspaces(Some(true)) => "Built In",
             Page::Panels(Some(Origin::Yours)) => "Made by You",
             Page::Panels(Some(Origin::Store)) => "From the Store",
-            Page::Workspaces(None) => "All Workspaces",
+            Page::Workspaces(None) => "All Layouts",
             Page::Workspaces(Some(false)) => "Saved by You",
         }
     }
@@ -1027,7 +1027,7 @@ impl PanelLibrary {
         let keyboard_delete = (!card.builtin).then(|| (card.id.clone(), card.name.clone()));
         let element = self
             .card(kit, &card.id, width, map.into_any_element(), card.name.clone(), detail, action, delete, false)
-            .track_focus(self.focus.get(&card.id).expect("workspace focus"))
+            .track_focus(self.focus.get(&card.id).expect("layout focus"))
             .role(Role::Group)
             .aria_label(card.name.clone())
             .tab_index(0)
@@ -1113,7 +1113,7 @@ impl Render for PanelLibrary {
         for page in Page::ALL {
             let heading = match page {
                 Page::Panels(None) => Some("Panels"),
-                Page::Workspaces(None) => Some("Workspaces"),
+                Page::Workspaces(None) => Some("Layouts"),
                 _ => None,
             };
             let count = match page {
@@ -1231,7 +1231,7 @@ impl Render for PanelLibrary {
                     ),
                     Page::Workspaces(Some(false)) => (
                         "rectangle.3.group",
-                        "No Saved Workspaces",
+                        "No Saved Layouts",
                         "Save the current layout to keep it here.".into(),
                     ),
                     _ => ("square.grid.2x2", "No Panels", String::new()),
@@ -1411,7 +1411,7 @@ impl Controller {
             .unwrap_or_else(|| id.clone());
         let answer = Alert::new(
             format!("Delete {title}?"),
-            "This removes the panel from its workspace. Your project and its layers will not be deleted.",
+            "This removes the panel from its layout. Your project and its layers will not be deleted.",
             vec![
                 Button::new("Cancel", false).default().cancel(),
                 Button::new("Delete Panel", true).destructive(),
@@ -2408,7 +2408,7 @@ mod scrolling_tests {
         let workspaces = (0..46)
             .map(|i| WorkspaceCard {
                 id: format!("workspace-{i}"),
-                name: format!("Workspace {i}"),
+                name: format!("Layout {i}"),
                 builtin: true,
                 panels: 4,
                 active: i == 0,
