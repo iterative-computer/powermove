@@ -2434,9 +2434,13 @@ impl DocumentStore {
             crate::library_media::hydrate(&root, &self.history, &mut self.file.media, store);
         }
     }
-    pub(crate) fn hydrate_originals(&mut self, archive: &crate::media_archive::Archive) {
+    pub(crate) fn hydrate_originals(
+        &mut self,
+        archive: &crate::media_archive::Archive,
+        finds: &crate::project_files::Finds,
+    ) {
         if let Some(root) = self.root().cloned() {
-            crate::media_versions::hydrate_archive(&root, &mut self.file.media, archive);
+            crate::media_versions::hydrate_archive(&root, &mut self.file.media, archive, finds);
         }
     }
 

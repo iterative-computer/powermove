@@ -265,6 +265,8 @@ pub struct Published {
     pub session: Option<crate::session::SessionMetadata>,
     pub media: crate::project_io::MediaTable,
     pub path: Option<std::path::PathBuf>,
+    /// [`Kernel::file_project`].
+    pub file_project: Option<String>,
     /// Set when an internal error stopped this project
     /// ([`Kernel::quarantine`]): this publication is the last one before
     /// the error, and the project takes no edits or saves until reopened.
@@ -1163,6 +1165,7 @@ fn publish_timed(
         session: kernel.session_metadata(project),
         media: store.media().clone(),
         path: store.path().map(std::path::Path::to_path_buf),
+        file_project: kernel.file_project(project).map(str::to_owned),
         fault: None,
     };
     published.publication_work = publication_started.elapsed();
@@ -2170,6 +2173,7 @@ pub fn detached_publication(project: &str, stored: Value) -> Published {
         session: None,
         media: store.media().clone(),
         path: None,
+        file_project: None,
         fault: None,
     }
 }

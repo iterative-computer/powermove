@@ -2,6 +2,7 @@
 //! inside the attached native archive, or already verified embedded media.
 use crate::{
     media_archive::Original,
+    project_files::Finds,
     project_io::{MediaEntry, MediaSource, MediaTable},
 };
 use pm_model::shared_tree::descriptor;
@@ -542,6 +543,7 @@ pub(crate) fn hydrate_archive(
     root: &Node,
     media: &mut MediaTable,
     archive: &crate::media_archive::Archive,
+    finds: &Finds,
 ) {
     hydrate_embedded(root, media, None);
     let Some(manifest) = root.get(FIELD).map(Node::to_value) else {
@@ -559,6 +561,12 @@ pub(crate) fn hydrate_archive(
             || media
                 .get(id)
                 .is_some_and(|entry| matches_record(entry, record))
+        {
+            continue;
+        }
+        if let (Finds::OriginalsBut(not), Some(sha256)) =
+            (finds, record.get("sha256").and_then(Value::as_str))
+            && not.contains(sha256)
         {
             continue;
         }

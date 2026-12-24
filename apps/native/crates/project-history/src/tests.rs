@@ -331,13 +331,13 @@ fn originals_are_kept_only_for_shared_projects_until_they_are_sent() {
     // One no version has named yet: hashed as it is kept, and once.
     let other = s.write("other.mov", "other");
     let hash = media::hash(&other).unwrap();
-    let kept = media.pin_new(&other).unwrap();
-    assert_eq!(kept, Some((hash.clone(), 5)));
+    let kept = media.pin_new(std::slice::from_ref(&other)).unwrap();
+    assert_eq!(kept, Some(vec![(hash.clone(), 5)]));
     fs::remove_file(media.path(&hash).unwrap()).unwrap();
-    assert_eq!(media.pin_new(&other).unwrap(), kept);
+    assert_eq!(media.pin_new(std::slice::from_ref(&other)).unwrap(), kept);
     assert!(media.path(&hash).is_some());
     fs::write(&other, "OTHER").unwrap();
-    assert_ne!(media.pin_new(&other).unwrap(), kept, "changed since");
+    assert_ne!(media.pin_new(std::slice::from_ref(&other)).unwrap(), kept, "changed since");
 
     // Media inside the project file.
     let file = s.write("p.pmv", "headBYTEStail");
@@ -590,7 +590,7 @@ fn a_journal_that_cannot_be_read_can_still_be_set_aside() {
 
 /// Every object of `of` that `to` lacks, as a pull fetches them.
 fn fetch(of: &ProjectHistory, to: &ProjectHistory) {
-    for id in to.lacks(&of.unsent_objects().unwrap()).unwrap() {
+    for id in to.lacks(&of.unsent_objects(of.head().unwrap().unwrap()).unwrap()).unwrap() {
         let loose = of.object(id).unwrap();
         let mut frame = id.as_bytes().to_vec();
         frame.extend((loose.len() as u32).to_be_bytes());
@@ -624,8 +624,10 @@ fn versions_go_from_one_mac_to_another_whole_or_not_at_all() {
     assert!(half.receive(&frame).is_err());
     // Only what is new goes the next time.
     s.history.set_cloud_head(second).unwrap();
-    s.save("three");
-    assert_eq!(s.history.unsent_objects().unwrap().len(), 3, "a file, its folder, a version");
+    let third = s.save("three");
+    s.save("saved while the third is sent");
+    let sent = s.history.unsent_objects(third).unwrap();
+    assert_eq!(sent.len(), 3, "a file, its folder, a version");
 }
 #[test]
 fn only_the_newest_version_can_be_sent_and_the_rest_stay_listed() {
@@ -637,7 +639,7 @@ fn only_the_newest_version_can_be_sent_and_the_rest_stay_listed() {
     let sent = s.history.send_latest_only(&me(), "Saved").unwrap();
     let ids = |v: Vec<Version>| v.into_iter().map(|v| v.id).collect::<Vec<_>>();
     assert_eq!(ids(s.history.unsent_versions().unwrap()), [sent]);
-    let objects = s.history.unsent_objects().unwrap();
+    let objects = s.history.unsent_objects(sent).unwrap();
     assert!(!objects.contains(&s.history.version(secret).unwrap().tree));
     assert_eq!(s.history.files(sent).unwrap(), project("no key"));
     assert_eq!(ids(s.history.log(9).unwrap()), [sent, clean, secret, cloud]);

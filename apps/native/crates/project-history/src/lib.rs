@@ -46,6 +46,7 @@ pub use copies::{Placed, new_project_id, place};
 pub use keeper::Keeper;
 pub use media::{PendingMedia, Pinned};
 pub use restore::{Inexact, Restore};
+pub use share::Unsent;
 
 /// The profile folder that holds every project's history.
 pub const FOLDER: &str = "project-history";
@@ -83,6 +84,8 @@ pub enum Error {
     Moved,
     /// A pull is being finished: nothing else may move the history.
     PullUnfinished,
+    /// A shared project whose first version is still on its way here.
+    Arriving,
     /// An original's bytes are not the ones the project names.
     MediaChanged,
     /// A step of a pull failed, in the words of whoever ran it.
@@ -95,6 +98,7 @@ impl std::fmt::Display for Error {
             Self::Storage => "The project’s history couldn’t be read or saved.",
             Self::Moved => "The project changed in the meantime. Nothing was changed.",
             Self::PullUnfinished => "A pull of this project isn’t finished yet.",
+            Self::Arriving => "This project is still arriving.",
             Self::MediaChanged => "The file on disk isn’t the one this project uses any more.",
             Self::Step(why) => why,
         })
@@ -297,20 +301,22 @@ impl ProjectHistory {
         Ok(done)
     }
     /// Stores the merge of two versions kept here, `parents` being this
-    /// Mac's and the cloud's. It is not the newest version yet: finishing the
-    /// pull that made it moves the history there ([`pull`]).
+    /// Mac's and the cloud's, or only the cloud's when its history was started
+    /// again. It is not the newest version yet: finishing the pull that made
+    /// it moves the history there ([`pull`]).
     pub fn commit_merge(
         &self,
         files: Files,
-        parents: [ObjectId; 2],
+        parents: impl AsRef<[ObjectId]>,
         author: &Author,
         message: &str,
     ) -> Result<ObjectId> {
         let _held = self.lock()?;
         let repo = self.existing()?;
         let tree = repo.store(&plain(files))?;
-        let commit = repo.commit(tree, &parents, author, message)?;
-        repo.flush(tree, Some(parents[0]), commit)?;
+        let parents = parents.as_ref();
+        let commit = repo.commit(tree, parents, author, message)?;
+        repo.flush(tree, parents.first().copied(), commit)?;
         Ok(commit)
     }
     /// Starts the history other people will read: one version, with nothing

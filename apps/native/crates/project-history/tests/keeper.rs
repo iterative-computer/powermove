@@ -412,6 +412,57 @@ fn a_shared_project_keeps_the_originals_its_versions_name() {
     assert_eq!(std::fs::read(kept).unwrap(), b"frames");
 }
 
+/// The document doesn't hold what small copy an asset has, so a save takes it
+/// from the version before.
+#[test]
+fn a_shared_project_keeps_a_small_copy_until_its_original_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mov");
+    std::fs::write(&clip, "frames").unwrap();
+    let with = PROJECT.replace(
+        r#""assets":{}"#,
+        &format!(
+            r#""assets":{{"a":{{"id":"a","name":"clip","kind":"video","size":6,"sourcePath":{:?}}}}}"#,
+            clip.to_str().unwrap()
+        ),
+    );
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(&with).unwrap()));
+    save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
+    app.log("p");
+    let history = history(dir.path(), "p");
+    history
+        .update_sidecar(|s| s.cloud_project = Some("cloud".into()))
+        .unwrap();
+    rename(app.kernel(), &s, "Shared", Caller::native());
+    save(app.kernel(), &s);
+    let mut files = history.files(app.log("p")[0].id).unwrap();
+    let small = ("d".repeat(64), 2);
+    let facts = shared_tree::Facts {
+        assets: shared_tree::media(&files).unwrap(),
+        proxies: [("a".to_owned(), small.clone())].into(),
+        ..Default::default()
+    };
+    let made = shared_tree::split_with(&parse(&with).unwrap(), &facts).unwrap();
+    let asset = "assets/a.json".to_owned();
+    files.insert(asset.clone(), made.files[&asset].clone());
+    let you = pm_project_history::Author::person(None);
+    history.commit(files, &you, SAVED, None).unwrap();
+
+    let proxies = |app: &App| {
+        let newest = app.log("p")[0].id;
+        shared_tree::proxies(&history.files(newest).unwrap()).unwrap()
+    };
+    rename(app.kernel(), &s, "Next", Caller::native());
+    save(app.kernel(), &s);
+    assert_eq!(proxies(&app), [("a".to_owned(), small)].into());
+
+    std::fs::write(&clip, "other frames").unwrap();
+    rename(app.kernel(), &s, "Replaced", Caller::native());
+    save(app.kernel(), &s);
+    assert!(proxies(&app).is_empty());
+}
+
 /// Not a test on its own: saves until it is killed.
 #[test]
 fn saving_child() {

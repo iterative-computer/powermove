@@ -810,7 +810,7 @@ struct Versions {
 }
 
 /// The MIME type of a file that names an image sequence's folder.
-const SEQUENCE_MIME: &str = "application/x-powermove-image-sequence";
+pub const SEQUENCE_MIME: &str = "application/x-powermove-image-sequence";
 
 impl Versions {
     /// `None` when there is nothing to share or keep, or the record is one
@@ -892,6 +892,18 @@ pub(crate) fn used_versions(versions: &Value, assets: &Map) -> Used {
     used
 }
 
+/// The version of its original that asset `id` of `project` uses, as the app
+/// selects it.
+pub fn version_of<'a>(project: &'a Value, id: &str) -> Option<&'a str> {
+    let asset = project.get("assets")?.get(id)?;
+    if let Some(version) = asset.get("originalVersion") {
+        return version.as_str();
+    }
+    let baseline = project.get(VERSIONS_FIELD)?.get("baselines")?.get(id)?;
+    let same = baseline.get("descriptor")?.identical(&descriptor(asset));
+    same.then(|| baseline.get("original")?.as_str())?
+}
+
 /// What an asset's record says about its bytes: a name or a folder doesn't.
 pub fn descriptor(asset: &Value) -> Value {
     let mut value = asset.clone();
@@ -948,6 +960,44 @@ impl Context<'_> {
         let mut thread = thread.clone();
         thread.as_object_mut()?.insert("files", Value::Array(files));
         Some(thread)
+    }
+}
+
+impl Sequence {
+    /// The name of the file numbered `number`.
+    pub fn file_name(&self, number: i64) -> String {
+        let width = self.padding as usize;
+        format!("{}{number:0width$}{}", self.prefix, self.suffix)
+    }
+    /// What the file of a sequence read in place says: the folder, and the
+    /// sequence with no frames looked for yet. `None` when `bytes` are not
+    /// such a file.
+    pub fn from_local(bytes: &[u8]) -> Option<(String, Sequence)> {
+        let value = parse_bytes(bytes).ok()?;
+        (whole(&value, "powermoveImageSequence")? == 1.).then_some(())?;
+        let folder = value.get("dir")?.as_str()?.to_owned();
+        let mut sequence = value;
+        sequence.as_object_mut()?.insert("frames", Value::Array(Vec::new()));
+        match Media::from_value(&object([("sequence", sequence)]))? {
+            Media::Sequence(sequence) => Some((folder, sequence)),
+            Media::Bytes { .. } => None,
+        }
+    }
+    /// The file that reads this sequence in place from `folder`. Its first
+    /// member is what it is known by.
+    pub fn to_local(&self, folder: &str) -> Vec<u8> {
+        let quoted = |text: &str| to_canonical_string(&Value::from(text));
+        let [num, den] = self.rate;
+        format!(
+            r#"{{"powermoveImageSequence":1,"dir":{},"prefix":{},"suffix":{},"padding":{},"first":{},"last":{},"rate":[{num},{den}]}}"#,
+            quoted(folder),
+            quoted(&self.prefix),
+            quoted(&self.suffix),
+            self.padding,
+            self.first,
+            self.last,
+        )
+        .into_bytes()
     }
 }
 

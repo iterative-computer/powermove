@@ -18,7 +18,8 @@
 //! A step may be run again after a crash in it, or after it was done, so each
 //! must come out the same when it finds its work done already.
 use crate::{
-    Error, Fault, ProjectHistory, Result, SavedFile, all, fault, storage, write_whole,
+    CLOUD, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, share::squashed, storage,
+    write_whole,
 };
 use pm_ext_history::{Lock, ObjectId};
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,10 @@ impl Pull {
     /// Why the last try failed (`None`: it was cut short, or never tried).
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
+    }
+    /// It isn't tried again by itself.
+    pub fn stuck(&self) -> bool {
+        self.tries >= TRIES
     }
 }
 
@@ -218,7 +223,18 @@ impl ProjectHistory {
         fault(Fault::BeforeRefs);
         let _held = self.lock()?;
         let repo = self.existing()?;
-        self.move_cloud(&repo, pull.cloud)?;
+        if !self.move_cloud(&repo, pull.cloud)?
+            && let Some(old) = repo.named(CLOUD)?
+            && !repo.contains(pull.to, old)?
+        {
+            // The cloud's history was started again. What this Mac had stays
+            // here, and the log still lists it.
+            if let Some(from) = pull.from {
+                let kept = squashed(pull.cloud);
+                repo.point(&kept, from, repo.named(&kept)?)?;
+            }
+            repo.point(CLOUD, pull.cloud, Some(old))?;
+        }
         fault(Fault::BetweenRefs);
         // Moved already when a crash came after this.
         if self.head()? != Some(pull.to) {

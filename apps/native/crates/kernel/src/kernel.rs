@@ -23,6 +23,7 @@ use crate::journal::{
 use crate::library::LibraryProject;
 use crate::model;
 use crate::project_io::OpenedProject;
+use crate::project_files::Finds;
 use crate::tx::{Call, Handled, Notice, Project, Request, WorkspaceCall};
 
 /// Kernel knobs.
@@ -429,22 +430,13 @@ impl Kernel {
                 .map(pm_model::hash::canonical_hash)
                 .unwrap_or_default(),
         };
-        if store
-            .root()
-            .is_some_and(|root| root.get(crate::media_versions::FIELD).is_some())
-            && let Some(profile) = self
-                .library
-                .as_ref()
-                .and_then(|writer| writer.store().dir().parent())
-        {
-            let archive = crate::media_archive::Archive::open(profile)
-                .map_err(|e| KernelFailure::Storage(e.to_string()))?;
-            store.hydrate_originals(&archive);
-        }
+        let profile = self.library.as_ref().and_then(|x| x.store().dir().parent());
+        let finds = Self::hydrate_originals(&self.config, profile, &mut store)?;
         if let Some(profile) = self
             .library
             .as_ref()
             .and_then(|writer| writer.store().dir().parent())
+            .filter(|_| finds == Finds::All)
         {
             store.hydrate_library_media(&profile.join(crate::library_media::DIR));
         }
@@ -743,6 +735,27 @@ impl Kernel {
         }
     }
 
+    /// Has the project find the originals its versions name that this
+    /// profile keeps. What it may look for at all is the answer.
+    fn hydrate_originals(
+        config: &KernelConfig,
+        profile: Option<&std::path::Path>,
+        store: &mut DocumentStore,
+    ) -> Result<Finds, KernelFailure> {
+        let finds = (config.project_files.as_ref().zip(store.path()))
+            .zip(store.root().and_then(|root| crate::model::str_of(root.get("id")?)))
+            .map_or(Finds::All, |((files, path), id)| files.0.finds(path, id));
+        if store
+            .root()
+            .is_some_and(|root| root.get(crate::media_versions::FIELD).is_some())
+            && let Some(profile) = profile
+        {
+            let archive = crate::media_archive::Archive::open(profile)
+                .map_err(|e| KernelFailure::Storage(e.to_string()))?;
+            store.hydrate_originals(&archive, &finds);
+        }
+        Ok(finds)
+    }
     /// Runs one call on a project.
     pub fn handle(&mut self, id: &str, request: Request) -> Result<Handled, KernelFailure> {
         if let Call::AdmitMedia(admission) = &request.call {
@@ -797,7 +810,14 @@ impl Kernel {
         // What this project last saw of its workspace: only its own change
         // lands on the shared record, never over another project's.
         let workspace_base = workspace_write.then(|| slot.project.workspace().clone());
+        let restores = matches!(request.call, Call::Restore { .. });
         let mut handled = slot.project.handle(request);
+        // What it brought back or pulled may name originals nothing here did.
+        if restores {
+            let profile = (self.library.as_ref()).and_then(|x| x.store().dir().parent());
+            // The edit stands either way; one not found shows as missing.
+            let _ = Self::hydrate_originals(&self.config, profile, slot.project.store_mut());
+        }
         if let (Some(journal), Some(durability)) = (&mut slot.journal, &self.durability) {
             let taps = slot.project.store_mut().take_tap();
             let project = &slot.project;

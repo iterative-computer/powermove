@@ -3771,6 +3771,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(read.dir, moved);
+        // What a shared project makes of it says the same.
+        let bytes = read.to_bytes();
+        let (folder, shared) = pm_model::shared_tree::Sequence::from_local(&bytes).unwrap();
+        assert_eq!(shared.to_local(&folder), bytes);
         let mut resolver = MapResolver::default();
         resolver.paths.insert(id.clone(), manifest);
         let comp = published.snapshot.open_comp().unwrap();
