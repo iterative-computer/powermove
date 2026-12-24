@@ -23,7 +23,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Uuid,
         library::{Library, LibraryReaders, StoreItem, shown},
-        sync::{Exposure, ExtensionTree},
+        sync::{Exposure, ExtensionTree, blocks},
     },
 };
 use known::Known;
@@ -402,13 +402,8 @@ impl Syncing<'_> {
     /// a blocked version stops at once, and a link ended on another Mac ends
     /// here.
     fn heed(&self, library: &Library) -> Result<()> {
-        let mut blocked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for line in &library.extensions {
-            blocked.entry(line.id.to_string()).or_default();
-        }
-        for version in &library.blocked {
-            blocked.entry(version.id.to_string()).or_default().insert(version.tree.to_string());
-        }
+        let lines = library.extensions.iter().map(|line| &line.id);
+        let blocked = blocks(lines, &library.blocked, &library.cleared);
         let changed = self.change_registry(|registry| {
             registry.sign_in(&self.account.id);
             let ended: Vec<String> = (registry.all_together())

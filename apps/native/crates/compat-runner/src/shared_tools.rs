@@ -47,7 +47,7 @@ fn status(shared: &Shared<'_>) -> Result<Value, Error> {
             "by": state.behind.by,
         },
         "waiting": state.waiting,
-        "blocked": state.blocked,
+        "blocked": state.blocked.iter().map(|extension| &extension.id).collect::<Vec<_>>(),
         "guestsChanges": state.guests_changes.iter().map(|change| &change.1).collect::<Vec<_>>(),
     }))
 }

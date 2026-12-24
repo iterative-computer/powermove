@@ -15,7 +15,7 @@
 //! `<profile>/extension-registry.json` keeps this, written whole under the
 //! history lock. A profile without one is what every profile was before:
 //! only a Library.
-use crate::{Error, Files, Lock, Result, extension_id, fail, folders, read_folder, store_marker};
+use crate::{Error, Files, History, Lock, Result, extension_id, fail, folders, read_folder, store_marker};
 use gix::{
     ObjectId,
     bstr::BString,
@@ -60,9 +60,12 @@ struct Saved {
     /// team's cloud id to the account's.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     together: BTreeMap<String, BTreeMap<String, String>>,
-    /// Versions (trees) an owner blocked, by cloud id.
+    /// Versions (trees) that must not load, by cloud id.
     #[serde(default)]
     blocked: BTreeMap<String, BTreeSet<String>>,
+    /// Versions an owner let go of, though one before them is or was blocked.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cleared: BTreeMap<String, BTreeSet<String>>,
     /// What a newer app wrote here.
     #[serde(flatten)]
     rest: Map<String, Value>,
@@ -117,9 +120,19 @@ impl Default for Saved {
             projects: BTreeMap::new(),
             together: BTreeMap::new(),
             blocked: BTreeMap::new(),
+            cleared: BTreeMap::new(),
             rest: Map::new(),
         }
     }
+}
+
+/// What the cloud says of one extension's versions (trees).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Blocks {
+    /// Those that must not load.
+    pub versions: BTreeSet<String>,
+    /// Those an owner let go of, though one before them is or was blocked.
+    pub cleared: BTreeSet<String>,
 }
 
 /// Where a folder is.
@@ -502,16 +515,20 @@ impl Registry {
 
     /// `cloud ids` the server just told all blocked versions of, each with
     /// them; what is known of others stays. True when that is news.
-    pub fn note_blocked(&mut self, blocked: BTreeMap<String, BTreeSet<String>>) -> bool {
-        let before = self.saved.blocked.clone();
-        for (cloud_id, trees) in blocked {
-            if trees.is_empty() {
-                self.saved.blocked.remove(&cloud_id);
-            } else {
-                self.saved.blocked.insert(cloud_id, trees);
+    pub fn note_blocked(&mut self, blocked: BTreeMap<String, Blocks>) -> bool {
+        let before = (self.saved.blocked.clone(), self.saved.cleared.clone());
+        for (cloud_id, now) in blocked {
+            for (said, trees) in [
+                (&mut self.saved.blocked, now.versions),
+                (&mut self.saved.cleared, now.cleared),
+            ] {
+                match trees.is_empty() {
+                    true => said.remove(&cloud_id),
+                    false => said.insert(cloud_id.clone(), trees),
+                };
             }
         }
-        self.saved.blocked != before
+        (&self.saved.blocked, &self.saved.cleared) != (&before.0, &before.1)
     }
     /// The Library folder `folder` is `cloud_id` from now on: the person
     /// said the two are one extension.
@@ -531,12 +548,9 @@ impl Registry {
         }
         Ok(())
     }
-    /// The versions the server says are blocked, all of them.
-    pub fn set_blocked(&mut self, blocked: BTreeMap<String, BTreeSet<String>>) {
-        self.saved.blocked = blocked;
-    }
-    /// Whether the files in `folder` are a version that was blocked. A folder
-    /// that can't be read to tell is refused with it.
+    /// Whether the files in `folder` are a version that must not load, or
+    /// were changed here since they were one. A folder that can't be read to
+    /// tell is refused with it.
     pub fn is_blocked(&self, folder: &Path) -> bool {
         let Some(found) = self.find(folder) else {
             return false;
@@ -544,13 +558,25 @@ impl Registry {
         let teams = self.saved.together.get(&self.saved.account).into_iter().flatten();
         let teams = teams.filter(|(_, own)| **own == found.cloud_id).map(|(team, _)| team);
         let blocked: Vec<_> = (std::iter::once(&found.cloud_id).chain(teams))
-            .filter_map(|id| self.saved.blocked.get(id))
+            .filter_map(|id| Some((self.saved.blocked.get(id)?, self.saved.cleared.get(id))))
             .collect();
-        !blocked.is_empty()
-            && read_folder(folder).and_then(|files| tree_of(&files)).map_or(true, |tree| {
-                let tree = tree.to_string();
-                blocked.iter().any(|trees| trees.contains(&tree))
-            })
+        if blocked.is_empty() {
+            return false;
+        }
+        let Ok(tree) = read_folder(folder).and_then(|files| tree_of(&files)) else {
+            return true;
+        };
+        let history = History::new(&self.profile);
+        // One team's owner doesn't clear what another's blocked.
+        blocked.into_iter().any(|(blocked, cleared)| {
+            let blocked = |tree: &ObjectId| blocked.contains(&tree.to_string());
+            let cleared = |tree: &ObjectId| {
+                cleared.is_some_and(|trees| trees.contains(&tree.to_string()))
+            };
+            blocked(&tree)
+                || !cleared(&tree)
+                    && history.made_from(&found.key, tree, &blocked, &cleared).unwrap_or(true)
+        })
     }
 
     /// Each used extension's tree when `project` was last committed or
@@ -729,7 +755,12 @@ pub fn outside_folders(profile: &Path) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Author, History};
+    use crate::{Author, LineChange};
+
+    fn blocks(versions: &[&str], cleared: &[&str]) -> Blocks {
+        let all = |trees: &[&str]| trees.iter().map(|&tree| tree.to_owned()).collect();
+        Blocks { versions: all(versions), cleared: all(cleared) }
+    }
 
     fn write(folder: &Path, body: &str) {
         fs::create_dir_all(folder.join("lib")).unwrap();
@@ -826,7 +857,7 @@ mod tests {
         assert_eq!(registry.together("other").count(), 0);
         // Blocked by the team, it is blocked in the Library too.
         let tree = tree_of(&read_folder(&glow).unwrap()).unwrap().to_string();
-        change(profile, |r| Ok(assert!(r.note_blocked([(TEAMS.into(), [tree].into())].into()))));
+        change(profile, |r| Ok(assert!(r.note_blocked([(TEAMS.into(), blocks(&[&tree], &[]))].into()))));
         assert!(Registry::read(profile).unwrap().is_blocked(&glow));
         // Another account on this Mac never chose it.
         change(profile, |r| Ok(r.sign_in("ada")));
@@ -992,12 +1023,62 @@ mod tests {
         // A blocked version, wherever it is.
         write(&copy, "accepted");
         change(profile, |r| {
-            r.set_blocked([(id.clone(), [tree.to_string()].into())].into());
+            r.note_blocked([(id.clone(), blocks(&[&tree.to_string()], &[]))].into());
             Ok(())
         });
         assert!(Registry::read(profile).unwrap().is_blocked(&copy));
         write(&copy, "fixed");
         assert!(!Registry::read(profile).unwrap().is_blocked(&copy));
+    }
+
+    #[test]
+    fn an_edit_of_a_blocked_version_is_blocked_until_an_owner_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let glow = profile.join("extensions/glow");
+        write(&glow, "good");
+        let id = change(profile, |r| r.record(&glow)).unwrap();
+        let history = History::new(profile);
+        let tree = || tree_of(&read_folder(&glow).unwrap()).unwrap();
+        let send = || {
+            let held = history.lock().unwrap();
+            let tree = history.record_folder("local~glow", &glow).unwrap();
+            let change = LineChange { tree, merged: None };
+            let made = history.line_commits(&held, "local~glow", "studio", &glow, &[change]).unwrap();
+            history.line_accepted(&held, "local~glow", "studio", *made.last().unwrap()).unwrap();
+        };
+        let say = |versions: &[&str], cleared: &[&str]| {
+            change(profile, |r| Ok(r.note_blocked([(id.clone(), blocks(versions, cleared))].into())))
+        };
+        let blocked = || Registry::read(profile).unwrap().is_blocked(&glow);
+        send();
+        write(&glow, "bad");
+        let bad = tree().to_string();
+        send();
+        assert!(say(&[&bad], &[]));
+        assert!(blocked());
+        // Changed since, saved to the history or not yet.
+        write(&glow, "bad, edited");
+        assert!(blocked());
+        history.record_folder("local~glow", &glow).unwrap();
+        assert!(blocked());
+        let edited = tree().to_string();
+        write(&glow, "bad, edited more");
+        assert!(blocked());
+        // Cleared before it was sent, with what is made from it.
+        assert!(say(&[&bad], &[&edited]));
+        assert!(!blocked());
+        history.record_folder("local~glow", &glow).unwrap();
+        assert!(!blocked());
+        // The one from before it may come back, and it may not.
+        assert!(say(&[&bad], &[]));
+        assert!(blocked());
+        write(&glow, "good");
+        assert!(!blocked());
+        write(&glow, "bad");
+        assert!(blocked());
+        assert!(say(&[], &[&bad]));
+        assert!(!blocked());
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Push and pull of a shared project: `wire/sync.ts`, whose comments say how
 //! the calls go together.
 use super::{ExtensionCloudId, ExtensionId, Sha1, Sha256, Time, Uuid, billing::ExtraStorage, name, people::Role};
+use pm_ext_history::registry::Blocks;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 
 /// `SYNC_LIMITS`: hashes one Missing, ObjectFrames or Downloads may name…
 pub const MISSING: usize = 5000;
@@ -95,12 +97,31 @@ pub struct ExtensionLine {
     pub waiting: bool,
 }
 /// A version that is never loaded, wherever its tree is named from: an owner
-/// blocked it, or it was made from one they blocked (`derived`).
+/// blocked it, or it was made from one they blocked (`derived`). Every version
+/// the cloud knows is judged there; of files it never had,
+/// `Registry::is_blocked` judges.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct BlockedVersion {
     pub id: ExtensionCloudId,
     pub tree: Sha1,
     pub derived: bool,
+}
+/// What an answer says of each extension it covers, for the registry: one it
+/// names no version of has none blocked any more.
+pub(crate) fn blocks<'a>(
+    covers: impl Iterator<Item = &'a ExtensionCloudId>,
+    blocked: &[BlockedVersion],
+    cleared: &[ExtensionTree],
+) -> BTreeMap<String, Blocks> {
+    let mut out: BTreeMap<String, Blocks> =
+        covers.map(|id| (id.to_string(), Blocks::default())).collect();
+    for version in blocked {
+        out.entry(version.id.to_string()).or_default().versions.insert(version.tree.to_string());
+    }
+    for version in cleared {
+        out.entry(version.id.to_string()).or_default().cleared.insert(version.tree.to_string());
+    }
+    out
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]

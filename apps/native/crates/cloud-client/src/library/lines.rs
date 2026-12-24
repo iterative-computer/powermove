@@ -390,7 +390,7 @@ impl Syncing<'_> {
         for here in mine {
             let library = out.library.clone().ok_or(Error::Unexpected)?;
             let line = library.extensions.iter().find(|line| line.id == here.id);
-            let (sending, tree) = match self.outgoing(here, line, &library, workspace, out) {
+            let (sending, tree) = match self.outgoing(here, line, workspace, out) {
                 Ok(Some(sending)) => sending,
                 Ok(None) => continue,
                 Err(Error::Here(why)) if why == LINE_SAVED => {
@@ -460,7 +460,6 @@ impl Syncing<'_> {
         &self,
         here: &Mine,
         line: Option<&LibraryLine>,
-        library: &Library,
         workspace: &str,
         out: &mut Synced,
     ) -> Result<Option<(LineMove, Sha1)>> {
@@ -474,7 +473,7 @@ impl Syncing<'_> {
             out.later = true;
             return Ok(None);
         }
-        if library.blocked.iter().any(|x| x.id == here.id && x.tree.0 == tree) {
+        if registry::Registry::read(self.profile)?.is_blocked(&here.folder) {
             out.kept.insert(here.name.clone(), Kept::Blocked(ExtensionTree::new(&here.id, Sha1(tree))));
             return Ok(None);
         }

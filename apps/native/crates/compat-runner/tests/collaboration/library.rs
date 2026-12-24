@@ -530,10 +530,12 @@ fn a_blocked_version_stops_on_every_mac() {
     desk.change("glow", "// good");
     let synced = desk.sync();
     let Kept::Blocked(repaired) = &synced.kept[&line.extension_id] else { panic!("{:?}", synced.kept) };
+    assert!(blocked(&desk));
     desk.own().with(By::Person, |library| library.allow(repaired)).unwrap();
     desk.synced();
     laptop.synced();
     assert!(!blocked(&desk) && !blocked(&laptop));
+    assert_eq!(laptop.library("glow", "index.js"), "// good");
     // The blocked one doesn't come back.
     laptop.change("glow", "// bad");
     let synced = laptop.sync();
