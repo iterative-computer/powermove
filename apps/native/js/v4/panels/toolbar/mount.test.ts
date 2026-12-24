@@ -6,7 +6,7 @@ describe("the shipped native toolbar declaration", () => {
   test("preserves every existing slot, spacer and the Tools-only centering", () => {
     expect(toolbar.map(({ kind }) => kind)).toEqual([
       "builtin:title", "flexibleSpace", "builtin:tools", "builtin:add",
-      "flexibleSpace", "builtin:tasks", "space", "builtin:agent", "builtin:export",
+      "flexibleSpace", "builtin:tasks", "space", "builtin:sync", "builtin:agent", "builtin:export",
       "space", "builtin:panelLibrary", "builtin:settings",
     ]);
     expect(toolbar.filter((item) => item.centered ?? item.placement === "center").map(({ id }) => id)).toEqual(["tools"]);

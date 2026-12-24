@@ -1,11 +1,12 @@
 //! Worker adapter. The kernel remains the only writer; LibraryStore is read-only.
-use super::{controller::*, form::NewProject, model::*};
+use super::{controller::*, form::NewProject, model::*, places::Kept};
 use pm_kernel::{
     KernelFailure, KernelHandle,
     library::{LibraryError, LibraryStore},
     session::{SessionSource, ShellCall, ShellReply},
 };
 use pm_model::json::Value;
+use pm_project_history::ProjectHistory;
 use pm_services::ServiceErrorCode;
 use std::{
     collections::BTreeSet,
@@ -38,7 +39,7 @@ impl KernelLibraryPort {
                 while let Ok(request) = requests.recv() {
                     let completion = Completion {
                         serial: request.serial,
-                        result: service.execute(request.command),
+                        result: service.run(request.command, request.team.as_deref()),
                     };
                     if responses.send(completion).is_err() {
                         break;
@@ -113,6 +114,34 @@ impl KernelLibrary {
             .wait()
             .ok_or(Failure::Service(ServiceErrorCode::Unavailable))?
             .map_err(kernel_failure)
+    }
+    /// Does `command`; a project it makes is `team`'s.
+    fn run(&mut self, command: Command, team: Option<&str>) -> Result<Outcome, Failure> {
+        let makes = matches!(command, Command::Create(_) | Command::Duplicate { .. });
+        let outcome = self.execute(command)?;
+        let made = match &outcome {
+            Outcome::Opened(ShellReply::Opened { session, .. }) => Some(&session.project),
+            Outcome::Duplicated(id) => Some(id),
+            _ => None,
+        };
+        if let (true, Some(id), Some(team)) = (makes, made, team) {
+            // Not noted, it is listed among the person's own.
+            let noted = ProjectHistory::open(&self.profile, id).and_then(|history| {
+                history.update_sidecar(|kept| kept.workspace = Some(team.to_owned()))
+            });
+            if let Err(e) = noted {
+                eprintln!("Project Library: the workspace of a new project: {e}");
+            }
+        }
+        Ok(outcome)
+    }
+    fn kept(&self, id: &str) -> Kept {
+        let sidecar = ProjectHistory::open(&self.profile, id).and_then(|h| h.sidecar());
+        let sidecar = sidecar.unwrap_or_default();
+        Kept {
+            workspace: sidecar.workspace,
+            cloud: sidecar.cloud_project,
+        }
     }
     pub fn execute(&mut self, command: Command) -> Result<Outcome, Failure> {
         match command {
@@ -254,8 +283,8 @@ impl KernelLibrary {
                 changed(self.shell(ShellCall::Archive(Some(vec![id])))?)?;
                 Ok(Outcome::Changed)
             }
-            Command::EmptyTrash => {
-                self.shell(ShellCall::Archive(None))?;
+            Command::EmptyTrash(ids) => {
+                self.shell(ShellCall::Archive(ids))?;
                 Ok(Outcome::Changed)
             }
         }
@@ -312,6 +341,8 @@ impl KernelLibrary {
                 height: dimension(&raw, "h"),
                 fps: number(&raw, "fps"),
             }),
+            kept: self.kept(&id),
+            whereabouts: Default::default(),
             id: id.clone(),
             name,
             trashed,

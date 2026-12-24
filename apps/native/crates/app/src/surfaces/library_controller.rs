@@ -14,13 +14,15 @@ pub enum Command {
     Trash(String),
     PutBack(String),
     Archive(String),
-    /// Every project in the Trash, deleted forever (archived).
-    EmptyTrash,
+    /// These, or every project in the Trash, deleted forever (archived).
+    EmptyTrash(Option<Vec<String>>),
 }
 #[derive(Clone, Debug)]
 pub struct Request {
     pub serial: u64,
     pub command: Command,
+    /// The team whose projects are listed: what is made now is the team's.
+    pub team: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub enum Outcome {
@@ -70,6 +72,11 @@ pub enum HostEffect {
         alert: Alert<bool>,
     },
     Reveal(std::path::PathBuf),
+    /// Open a project only the cloud has, by its id there.
+    OpenShared(String),
+    /// Take back one deleted there.
+    RestoreShared(String),
+    Share(String),
     FocusProject(String),
     OpenEditor {
         reply: pm_kernel::session::ShellReply,
@@ -96,7 +103,7 @@ pub enum HostEffect {
 enum PromptAction {
     Trash(String),
     Archive(String),
-    EmptyTrash,
+    EmptyTrash(Option<Vec<String>>),
     Error,
 }
 #[derive(Clone, Debug)]
@@ -164,6 +171,7 @@ impl<P: LibraryPort> LibraryController<P> {
         if let Err(e) = self.port.enqueue(Request {
             serial,
             command: Command::Load(self.query.clone()),
+            team: None,
         }) {
             self.load = None;
             self.failed = true;
@@ -237,11 +245,26 @@ impl<P: LibraryPort> LibraryController<P> {
         if self.mutation.is_some() || self.form.is_some() || self.rename.is_some() {
             return Err(Failure::Busy);
         }
-        let row = self.row(id)?.clone();
+        // One only the cloud has is no row of the snapshot.
+        let listed = self.rows.iter().find(|r| r.id == id);
+        let row = listed.map_or_else(|| self.row(id), Ok)?.clone();
         if !context_menu(&row).contains(&Some(action)) {
             return Err(Failure::Stale);
         }
+        let cloud = row.kept.cloud.clone();
+        if let Some(shared) = super::places::absent(id) {
+            self.effects.push_back(match action {
+                MenuAction::PutBack => HostEffect::RestoreShared(shared.into()),
+                MenuAction::Share => HostEffect::Share(shared.into()),
+                _ => HostEffect::OpenShared(shared.into()),
+            });
+            return Ok(());
+        }
         match action {
+            MenuAction::Share => {
+                let cloud = cloud.ok_or(Failure::Stale)?;
+                self.effects.push_back(HostEffect::Share(cloud));
+            }
             MenuAction::Open | MenuAction::OpenNewWindow => {
                 self.send(Command::Open(id.into()))?;
                 self.open_new_window = action == MenuAction::OpenNewWindow;
@@ -374,7 +397,7 @@ impl<P: LibraryPort> LibraryController<P> {
         let result = match (prompt.action, confirmed) {
             (PromptAction::Trash(id), Some(true)) => self.send(Command::Trash(id)),
             (PromptAction::Archive(id), Some(true)) => self.send(Command::Archive(id)),
-            (PromptAction::EmptyTrash, Some(true)) => self.send(Command::EmptyTrash),
+            (PromptAction::EmptyTrash(ids), Some(true)) => self.send(Command::EmptyTrash(ids)),
             _ => Ok(()),
         };
         if let Some(next) = self.prompts.front() {
@@ -401,9 +424,19 @@ impl<P: LibraryPort> LibraryController<P> {
             _ => None,
         }
     }
-    /// How many projects are in the Trash now.
+    /// How many projects are in the Trash now, of the workspace listed.
     pub fn trash_count(&self) -> usize {
-        self.snapshot.rows.iter().filter(|r| r.trashed).count()
+        match self.trashed_here() {
+            Some(ids) => ids.len(),
+            None => self.snapshot.rows.iter().filter(|r| r.trashed).count(),
+        }
+    }
+    /// This Mac's projects in the Trash of the workspace listed. `None`
+    /// signed out: all there are.
+    fn trashed_here(&self) -> Option<Vec<String>> {
+        let rows = self.query.scope.as_ref()?.rows(&self.snapshot).into_iter();
+        let here = rows.filter(|r| r.trashed && super::places::absent(&r.id).is_none());
+        Some(here.map(|r| r.id).collect())
     }
     /// Empty Trash…: asks first, then deletes every Trash project forever.
     pub fn empty_trash(&mut self) -> Result<(), Failure> {
@@ -414,7 +447,7 @@ impl<P: LibraryPort> LibraryController<P> {
         if count == 0 {
             return Ok(());
         }
-        self.prompt(empty_trash_alert(count), PromptAction::EmptyTrash);
+        self.prompt(empty_trash_alert(count), PromptAction::EmptyTrash(self.trashed_here()));
         Ok(())
     }
     pub fn restore_deleted(&mut self, id: String) -> Result<(), Failure> {
@@ -424,9 +457,11 @@ impl<P: LibraryPort> LibraryController<P> {
         if self.mutation.is_some() {
             return Err(Failure::Busy);
         }
+        let team = self.query.scope.as_ref().and_then(|s| s.team()).map(str::to_owned);
         let request = Request {
             serial: self.serial(),
             command,
+            team,
         };
         self.port.enqueue(request.clone())?;
         self.mutation = Some(request);
@@ -561,7 +596,7 @@ impl<P: LibraryPort> LibraryController<P> {
                         | Command::Archive(id) => {
                             self.row(id).map_or(String::new(), |r| r.name.clone())
                         }
-                        Command::Load(_) | Command::EmptyTrash => String::new(),
+                        Command::Load(_) | Command::EmptyTrash(_) => String::new(),
                     };
                     let refused = rename_refused_alert(&failure, &name);
                     let code = match failure {

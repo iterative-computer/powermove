@@ -1,0 +1,1083 @@
+//! Settings › Workspaces and Settings › Account › Approved Macs: what the
+//! cloud says of one workspace, as rows, and what pressing them does.
+use super::{
+    notices::verified,
+    person::{self, At, agreed},
+    share_sheet,
+};
+use crate::{
+    alert::{Alert, Button},
+    library_surface::places::Place,
+};
+use gpui::App;
+use objc2_app_kit::NSWindow;
+use pm_agents::inference::{Billing, BillingAnswer, Status, parse_billing};
+use pm_cloud_client::{
+    Cloud, Error,
+    person::Action,
+    wire::{
+        Sha256, Uuid,
+        people::{Activity, Mac, MacState, Macs, Person, Project, Role, Workspace, WorkspaceDetail, WorkspaceRole},
+        sync::{ExtensionTree, OldMedia, Storage},
+    },
+};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Instant};
+
+/// Activity shown before Show More.
+const LINES: usize = 12;
+
+/// All of one workspace.
+#[derive(Clone, Debug)]
+pub struct Read {
+    pub detail: WorkspaceDetail,
+    /// Each shared project's guests.
+    pub guests: Vec<(Project, Vec<Person>)>,
+    pub storage: Option<Storage>,
+    pub old: Vec<OldMedia>,
+    pub activity: Vec<Activity>,
+    pub before: Option<String>,
+    pub billing: Option<Billing>,
+    /// What an owner blocked, by the id its manifest has when that is known.
+    pub blocked: Vec<(ExtensionTree, String)>,
+}
+/// What the page shows and what it waits for.
+#[derive(Default)]
+pub struct Page {
+    /// The workspace chosen on the page; the person's own until they choose.
+    at: Option<String>,
+    read: Option<Read>,
+    macs: Option<Macs>,
+    /// This Mac's key, to say which row it is.
+    here: Option<String>,
+    reading: bool,
+    again: bool,
+    read_at: Option<Instant>,
+    error: Option<String>,
+    /// The row something is being done for, and what went wrong with one.
+    busy: Option<String>,
+    failed: Option<(String, String)>,
+    /// A checkout open in the browser, for this workspace.
+    paying: Option<String>,
+    more: bool,
+}
+fn page(cx: &mut App) -> &mut Page {
+    &mut cx.global_mut::<super::Collab>().page
+}
+/// The workspace the page is about.
+fn chosen(cx: &App) -> Option<Workspace> {
+    let lists = super::lists(cx)?;
+    let at = cx.global::<super::Collab>().page.at.as_deref();
+    let named = lists.workspaces.iter().find(|w| Some(w.id.as_str()) == at);
+    named.or_else(|| lists.workspaces.iter().find(|w| w.personal)).cloned()
+}
+/// Stands the page on the workspace Home lists.
+pub fn stand_on(place: &Place, cx: &mut App) {
+    if !cx.has_global::<super::Collab>() {
+        return;
+    }
+    let at = match place {
+        Place::Team(id) => Some(id.clone()),
+        _ => None,
+    };
+    choose(at, cx);
+}
+fn choose(at: Option<String>, cx: &mut App) {
+    let page = page(cx);
+    if page.at != at {
+        page.at = at;
+        page.read = None;
+        page.failed = None;
+        page.more = false;
+    }
+    page.read_at = None;
+    refresh(cx);
+}
+pub(super) fn forget(cx: &mut App) {
+    *page(cx) = Page::default();
+}
+/// Reads the page again, unless it was just read.
+pub fn refresh_if_old(cx: &mut App) {
+    let old = |c: &super::Collab| c.page.read_at.is_none_or(|at| at.elapsed() > super::FRESH);
+    if cx.try_global::<super::Collab>().is_some_and(old) {
+        refresh(cx);
+    }
+}
+/// Reads the page's workspace and the account's Macs again.
+pub fn refresh(cx: &mut App) {
+    let Some(workspace) = chosen(cx) else {
+        return;
+    };
+    let now = page(cx);
+    if now.reading {
+        now.again = true;
+        return;
+    }
+    now.reading = true;
+    let (here, about) = (person::here(cx), workspace.id.clone());
+    super::run(
+        cx,
+        move |cloud| {
+            // Either is shown without the other.
+            Ok((read(cloud, &workspace), cloud.macs()))
+        },
+        move |answer, cx| {
+            let still = chosen(cx).map(|w| w.id);
+            let page = page(cx);
+            page.reading = false;
+            page.read_at = Some(Instant::now());
+            let mut again = std::mem::take(&mut page.again);
+            let (read, macs) = match answer {
+                Ok(both) => both,
+                Err(error) => (Err(error.clone()), Err(error)),
+            };
+            if let Ok(macs) = macs {
+                page.here = here;
+                page.macs = Some(macs);
+            }
+            // Another was chosen meanwhile: it is read next.
+            if still.as_ref() != Some(&about) {
+                again = still.is_some();
+            } else {
+                match read {
+                    Ok(read) => (page.read, page.error) = (Some(read), None),
+                    Err(error) => page.error = Some(super::why(&error)),
+                }
+            }
+            super::changed(cx);
+            if again {
+                refresh(cx);
+            }
+        },
+    );
+}
+fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
+    let id = &workspace.id;
+    let billing = || -> Result<Option<Billing>, Error> {
+        let billing = cloud.billing_now(id)?;
+        Ok(match parse_billing(200, billing.to_string().as_bytes()) {
+            Ok(BillingAnswer::Billing(billing)) => Some(billing),
+            _ => None,
+        })
+    };
+    // The cloud answers nothing about a deleted one but that it can be
+    // restored, and of a suspended one only what it pays.
+    if workspace.deleted_at.is_some() || workspace.suspended {
+        return Ok(Read {
+            detail: WorkspaceDetail { workspace: workspace.clone(), people: vec![], invites: vec![] },
+            guests: vec![],
+            storage: None,
+            old: vec![],
+            activity: vec![],
+            before: None,
+            billing: if workspace.suspended { billing()? } else { None },
+            blocked: vec![],
+        });
+    }
+    let detail = cloud.workspace(id)?;
+    let owner = workspace.role == WorkspaceRole::Owner;
+    let projects = cloud.workspace_projects(id, false)?;
+    let mut blocked = vec![];
+    // A block is the whole workspace's: any one project tells them all.
+    if let Some(project) = projects.first() {
+        let refs = cloud.refs(&project.id)?;
+        blocked = (refs.blocked.iter())
+            .map(|version| {
+                let line = refs.extensions.iter().find(|line| line.id == version.id);
+                let name = line.map(|line| line.extension_id.to_string());
+                let named = name.unwrap_or_else(|| "An extension".into());
+                (ExtensionTree::new(&version.id, version.tree), named)
+            })
+            .collect();
+    }
+    let mut guests = vec![];
+    for project in projects.into_iter().filter(|p| p.guests > 0) {
+        let people = cloud.project_people(&project.id)?.people;
+        let those = people.into_iter().filter(|p| p.role == Role::Guest);
+        guests.push((project, those.map(|p| p.person).collect()));
+    }
+    // What everyone did is for its owners.
+    let (activity, before) = match owner {
+        true => cloud.activity(id, None).map(|page| (page.items, page.before))?,
+        false => (vec![], None),
+    };
+    Ok(Read {
+        detail,
+        guests,
+        storage: Some(cloud.storage(id)?),
+        old: if owner { cloud.old_media(id)? } else { vec![] },
+        activity,
+        before,
+        billing: billing()?,
+        blocked,
+    })
+}
+
+/// A guest's name and their project's, as the page has them.
+fn guest(project: &Uuid, user: &str, cx: &App) -> Option<(String, String)> {
+    let read = cx.global::<super::Collab>().page.read.as_ref()?;
+    let (project, people) = read.guests.iter().find(|(p, _)| p.id == *project)?;
+    let guest = people.iter().find(|g| g.id == user)?;
+    Some((guest.name.clone(), project.name.clone()))
+}
+
+// ── What the rows say ───────────────────────────────────────────────────────
+
+fn row(id: &str, group: &str, label: &str, control: &str) -> Value {
+    json!({"id": format!("workspaces.{id}"), "section": "workspaces", "group": group,
+        "label": label, "control": control})
+}
+/// `row` with a button. Its target keeps a press on an older page from
+/// landing on something else.
+fn button(mut row: Value, action: &str, label: &str, target: impl Into<Value>) -> Value {
+    row["control"] = json!("action");
+    row["action"] = json!(format!("workspaces.{action}"));
+    row["actionLabel"] = json!(label);
+    row["target"] = target.into();
+    row
+}
+fn said(mut row: Value, detail: impl Into<String>) -> Value {
+    row["detail"] = json!(detail.into());
+    row["reading"] = json!(true);
+    row
+}
+pub fn bytes(n: u64) -> String {
+    let text = |value: f64, unit: &str| {
+        if value < 10. && unit != "MB" {
+            format!("{} {unit}", (value * 10.).round() / 10.)
+        } else {
+            format!("{} {unit}", value.round())
+        }
+    };
+    match n {
+        0 => "Nothing".into(),
+        1..1_000_000 => "Less than 1 MB".into(),
+        ..1_000_000_000 => text(n as f64 / 1e6, "MB"),
+        ..1_000_000_000_000 => text(n as f64 / 1e9, "GB"),
+        _ => text(n as f64 / 1e12, "TB"),
+    }
+}
+fn dollars(cents: u64) -> String {
+    match cents % 100 {
+        0 => format!("${}", cents / 100),
+        rest => format!("${}.{rest:02}", cents / 100),
+    }
+}
+fn roles() -> Vec<Value> {
+    vec![
+        json!({"v": "owner", "label": "Owner"}),
+        json!({"v": "member", "label": "Member"}),
+        json!({"v": "remove", "label": "Remove…"}),
+    ]
+}
+pub fn role(role: WorkspaceRole) -> &'static str {
+    match role {
+        WorkspaceRole::Owner => "Owner",
+        WorkspaceRole::Member => "Member",
+    }
+}
+/// What tells someone apart from others of their name.
+fn who(person: &Person) -> String {
+    match (&person.email, &person.handle) {
+        (Some(email), Some(handle)) => format!("{email} · @{handle}"),
+        _ => verified(person),
+    }
+}
+
+/// What the rows are made from.
+struct Shown<'a> {
+    workspaces: &'a [Workspace],
+    at: &'a Workspace,
+    page: &'a Page,
+    me: Option<&'a str>,
+    can_make_team: bool,
+    day: &'a dyn Fn(pm_cloud_client::wire::Time) -> String,
+}
+/// Every row of the page and the account's Macs. Empty signed out.
+pub fn fact(cx: &App) -> Value {
+    let (Some(at), Some(lists)) = (chosen(cx), super::lists(cx)) else {
+        return json!({"rows": []});
+    };
+    let me = person::account(cx);
+    let shown = Shown {
+        workspaces: &lists.workspaces,
+        at: &at,
+        page: &cx.global::<super::Collab>().page,
+        me: me.as_deref(),
+        can_make_team: super::can_make_team(cx),
+        day: &super::day,
+    };
+    let mut rows = shown.rows();
+    rows.extend(shown.macs());
+    for row in &mut rows {
+        let id = row["id"].as_str().unwrap_or_default().to_owned();
+        if shown.page.busy.is_some() {
+            row["disabled"] = json!(true);
+        }
+        if let Some((failed, why)) = &shown.page.failed
+            && *failed == id
+        {
+            row["error"] = json!(why);
+        }
+    }
+    json!({"rows": rows})
+}
+impl Shown<'_> {
+    fn owner(&self) -> bool {
+        self.at.role == WorkspaceRole::Owner
+    }
+    fn rows(&self) -> Vec<Value> {
+        const WORKSPACE: &str = "Workspace";
+        let mut rows = vec![];
+        if self.workspaces.len() > 1 {
+            let mut which = row("which", WORKSPACE, "Workspace", "choice");
+            which["value"] = json!(self.at.id.as_str());
+            which["options"] = (self.workspaces.iter())
+                .map(|w| json!({"v": w.id.as_str(), "label": w.name}))
+                .collect();
+            rows.push(which);
+        }
+        if let Some(gone) = self.at.deleted_at {
+            let until = self.at.gone_at.unwrap_or(gone);
+            let line = format!("Its projects leave the cloud on {}.", (self.day)(until));
+            let deleted = row("restore", WORKSPACE, "This workspace was deleted", "action");
+            rows.push(said(button(deleted, "restore", "Restore", self.at.id.as_str()), line));
+            return rows;
+        }
+        if self.owner() && !self.at.suspended {
+            let mut name = row("name", WORKSPACE, "Name", "text");
+            name["value"] = json!(self.at.name);
+            rows.push(name);
+        } else if self.workspaces.len() < 2 {
+            let mut name = row("name", WORKSPACE, "Name", "status");
+            name["value"] = json!(self.at.name);
+            rows.push(name);
+        }
+        if self.at.suspended {
+            let line = "Its projects can’t be pushed or pulled. Contact support to find out why.";
+            rows.push(said(row("suspended", WORKSPACE, "This workspace is suspended", "status"), line));
+        }
+        if self.at.personal && !self.at.suspended && self.can_make_team {
+            let team = row("team", WORKSPACE, "Work with Others", "action");
+            rows.push(said(
+                button(team, "team", "New Team…", Value::Null),
+                "A team’s projects belong to everyone in it.",
+            ));
+        }
+        let Some(read) = &self.page.read else {
+            if let Some(error) = &self.page.error {
+                let failed = row("again", WORKSPACE, "Couldn’t read this workspace", "action");
+                rows.push(said(button(failed, "again", "Try Again", Value::Null), error));
+            }
+            return rows;
+        };
+        if self.at.suspended {
+            rows.extend(self.plan(read));
+            return rows;
+        }
+        if !self.at.personal {
+            rows.extend(self.people(read));
+        }
+        rows.extend(self.guests(read));
+        rows.extend(self.invites(read));
+        rows.extend(self.storage(read));
+        rows.extend(self.plan(read));
+        rows.extend(self.blocked(read));
+        rows.extend(self.activity(read));
+        rows.extend(self.leaving(read));
+        rows
+    }
+    fn people(&self, read: &Read) -> Vec<Value> {
+        const PEOPLE: &str = "People";
+        let mut rows: Vec<Value> = (read.detail.people.iter())
+            .map(|member| {
+                let id = format!("person.{}", member.person.id);
+                let me = self.me == Some(&member.person.id);
+                let name = if me { format!("{} (you)", member.person.name) } else { member.person.name.clone() };
+                let mut one = said(row(&id, PEOPLE, &name, "status"), who(&member.person));
+                one["value"] = json!(role(member.role));
+                if self.owner() && !me {
+                    one["control"] = json!("choice");
+                    one["value"] = json!(member.role.as_str());
+                    one["options"] = json!(roles());
+                }
+                one
+            })
+            .collect();
+        if self.owner() {
+            let invite = row("invite", PEOPLE, "Invite Someone", "action");
+            let mut invite = button(invite, "invite", "Invite…", self.at.id.as_str());
+            if !self.at.hosts {
+                invite["disabled"] = json!(true);
+                invite = said(invite, "Inviting people needs a plan for this workspace.");
+            }
+            rows.push(invite);
+        }
+        rows
+    }
+    fn guests(&self, read: &Read) -> Vec<Value> {
+        let guests = read.guests.iter().flat_map(|(p, people)| people.iter().map(move |g| (p, g)));
+        guests
+            .map(|(project, guest)| {
+                let id = format!("guest.{}.{}", project.id, guest.id);
+                let line = format!("{} · {}", project.name, verified(guest));
+                let one = said(row(&id, "Guests", &guest.name, "status"), line);
+                if !self.owner() {
+                    return one;
+                }
+                button(one, "remove-guest", "Remove…", json!([project.id.as_str(), guest.id]))
+            })
+            .collect()
+    }
+    fn invites(&self, read: &Read) -> Vec<Value> {
+        (read.detail.invites.iter())
+            .map(|invite| {
+                let to = match (&invite.project, invite.role) {
+                    (Some(project), _) => format!("Guest of {}", project.name),
+                    (None, Some(as_)) => role(as_).to_owned(),
+                    (None, None) => "Member".into(),
+                };
+                let line = format!("{to} · Open until {}", (self.day)(invite.expires_at));
+                let one = said(row(&format!("sent.{}", invite.id), "Open Invites", &invite.to, "action"), line);
+                button(one, "cancel-invite", "Cancel Invite", invite.id.as_str())
+            })
+            .collect()
+    }
+    fn storage(&self, read: &Read) -> Vec<Value> {
+        const STORAGE: &str = "Cloud Storage";
+        let Some(storage) = &read.storage else {
+            return vec![];
+        };
+        let mut used = row("used", STORAGE, "In Use", "status");
+        used["value"] = json!(match storage.limit {
+            0 => bytes(storage.used),
+            limit => format!("{} of {}", bytes(storage.used), bytes(limit)),
+        });
+        let mut rows = vec![used];
+        let old: u64 = read.old.iter().map(|m| m.size).sum();
+        if old > 0 {
+            let mut only = row("old", STORAGE, "Only in Old Versions", "action");
+            only["value"] = json!(bytes(old));
+            rows.push(said(
+                button(only, "old", "Remove…", old_target(&read.old)),
+                "Clips no project uses any more, except in its history.",
+            ));
+        }
+        rows
+    }
+    fn plan(&self, read: &Read) -> Vec<Value> {
+        const PLAN: &str = "Plan";
+        // The person's own is the account's plan, which has a page.
+        if self.at.personal {
+            let name = read.billing.as_ref().and_then(|b| b.plan.as_ref());
+            let name = name.map_or("Free", |plan| plan.name.as_str());
+            let mut mine = row("plan", PLAN, name, "action");
+            mine["action"] = json!("settings.show-account");
+            mine["actionLabel"] = json!("Show Plan");
+            return vec![mine];
+        }
+        let Some(billing) = &read.billing else {
+            return vec![];
+        };
+        if let Some(plan) = billing.plan.as_ref().filter(|_| billing.subscribed()) {
+            let ends = billing.period.map(|(_, end)| pm_agents::inference::short_day(end)).unwrap_or_default();
+            let mut one = row("plan", PLAN, &plan.name, "status");
+            one["value"] = json!(match billing.status {
+                Some(Status::PastDue) => "Payment failed".to_owned(),
+                _ if billing.cancel_at_period_end => format!("Ends {ends}"),
+                _ => format!("{} a month", dollars(plan.price_cents)),
+            });
+            if !self.owner() {
+                return vec![one];
+            }
+            return vec![button(one, "portal", "Manage Billing…", self.at.id.as_str())];
+        }
+        if self.page.paying.as_deref() == Some(self.at.id.as_str()) {
+            let waiting = row("waiting", PLAN, "Waiting for checkout in your browser…", "action");
+            return vec![button(waiting, "stop-paying", "Cancel", Value::Null)];
+        }
+        // Only what the cloud sells to a team, at the price it says.
+        let mut rows: Vec<Value> = (billing.plans.iter())
+            .filter(|_| self.owner())
+            .map(|plan| {
+                let mut one = row(&format!("buy.{}", plan.id), PLAN, &plan.name, "action");
+                one["value"] = json!(format!("{} a month", dollars(plan.price_cents)));
+                button(one, "buy", &format!("Get {}", plan.name), plan.id.as_str())
+            })
+            .collect();
+        if rows.is_empty() {
+            let line = match self.owner() {
+                true => "There is no plan for teams yet. Its projects stay on this Mac.",
+                false => "An owner has to choose one before projects can be shared.",
+            };
+            rows.push(said(row("plan", PLAN, "No Plan", "status"), line));
+        }
+        rows
+    }
+    fn blocked(&self, read: &Read) -> Vec<Value> {
+        (read.blocked.iter())
+            .map(|(version, name)| {
+                let tree = version.tree.to_string();
+                let short = &tree[..tree.len().min(7)];
+                let id = format!("blocked.{}.{tree}", version.id);
+                let line = format!("Version {short} runs for nobody in {}.", self.at.name);
+                let one = said(row(&id, "Blocked Extensions", name, "status"), line);
+                if !self.owner() {
+                    return one;
+                }
+                button(one, "unblock", "Unblock…", json!([version.id.to_string(), tree]))
+            })
+            .collect()
+    }
+    fn activity(&self, read: &Read) -> Vec<Value> {
+        const ACTIVITY: &str = "Activity";
+        let known: Vec<_> = (read.activity.iter())
+            .filter_map(|line| Some((line, super::notices::activity(line)?)))
+            .collect();
+        let shown = if self.page.more { known.len() } else { LINES.min(known.len()) };
+        let mut rows: Vec<Value> = (known[..shown].iter())
+            .map(|(line, text)| {
+                let mut one = row(&format!("did.{}", line.id), ACTIVITY, text, "status");
+                one["value"] = json!((self.day)(line.created_at));
+                one
+            })
+            .collect();
+        if shown < known.len() || read.before.is_some() {
+            let more = row("more", ACTIVITY, "Earlier Activity", "action");
+            rows.push(button(more, "more", "Show More", Value::Null));
+        }
+        rows
+    }
+    fn leaving(&self, read: &Read) -> Vec<Value> {
+        if self.at.personal {
+            return vec![];
+        }
+        let mut rows = vec![];
+        let owners = read.detail.people.iter().filter(|p| p.role == WorkspaceRole::Owner).count();
+        if !self.owner() || owners > 1 {
+            let leave = row("leave", "Leave Workspace", "Leave Workspace", "action");
+            rows.push(button(leave, "leave", "Leave Workspace…", self.at.id.as_str()));
+        }
+        if self.owner() {
+            let delete = row("delete", "Delete Workspace", "Delete Workspace", "action");
+            rows.push(button(delete, "delete", "Delete Workspace…", self.at.id.as_str()));
+        }
+        rows
+    }
+    /// Settings › Account › Approved Macs.
+    fn macs(&self) -> Vec<Value> {
+        let Some(macs) = &self.page.macs else {
+            return vec![];
+        };
+        (macs.items.iter())
+            .map(|mac| {
+                let here = self.page.here.as_deref() == Some(mac.fingerprint.as_str());
+                let name = if here { format!("{} (this Mac)", mac.name) } else { mac.name.clone() };
+                let code = person::fingerprint(&mac.fingerprint);
+                let state = match (mac.state, mac.usable_at) {
+                    (MacState::Approved, _) => match mac.last_used_at {
+                        Some(at) => format!("Last used {}", (self.day)(at)),
+                        None => format!("Added {}", (self.day)(mac.created_at)),
+                    },
+                    (MacState::Waiting, Some(at)) => format!("Let in by email from {}", (self.day)(at)),
+                    _ => "Asks to be approved".into(),
+                };
+                let id = format!("mac.{}", mac.id);
+                let mut one = said(row(&id, "Approved Macs", &name, "action"), format!("{state} · {code}"));
+                one["section"] = json!("account");
+                let target = json!([mac.id.as_str(), mac.fingerprint]);
+                if mac.state == MacState::Approved {
+                    return button(one, "remove-mac", "Remove…", target);
+                }
+                // Only another Mac can let this one in.
+                if here {
+                    return button(one, "remove-mac", "Stop Asking", target);
+                }
+                one["secondaryAction"] = json!("workspaces.remove-mac");
+                one["secondaryActionLabel"] = json!("Refuse…");
+                button(one, "approve-mac", "Approve…", target)
+            })
+            .collect()
+    }
+}
+/// The clips the button removes, so a press on an older page can't remove
+/// others.
+fn old_target(old: &[OldMedia]) -> Value {
+    let mut all: Vec<String> = old.iter().map(|m| m.sha256.to_string()).collect();
+    all.sort();
+    json!(all)
+}
+
+// ── What pressing them does ─────────────────────────────────────────────────
+
+/// Does `call` for the row `id`, which waits meanwhile and says why it
+/// couldn't.
+fn doing<T: Send + 'static>(
+    id: &str,
+    cx: &mut App,
+    call: impl FnOnce(&Cloud) -> Result<T, Error> + Send + 'static,
+    done: impl FnOnce(T, &mut App) + 'static,
+) {
+    let id = id.to_owned();
+    begin(&id, cx);
+    super::run(cx, call, move |answer, cx| {
+        let answer = answer.map_err(|error| super::why(&error));
+        finished(&id, answer, cx, done)
+    });
+}
+fn begin(id: &str, cx: &mut App) {
+    let page = page(cx);
+    page.busy = Some(id.to_owned());
+    page.failed = None;
+    super::changed(cx);
+}
+fn finished<T>(id: &str, answer: Result<T, String>, cx: &mut App, done: impl FnOnce(T, &mut App)) {
+    let page = page(cx);
+    page.busy = None;
+    match answer {
+        Ok(answer) => done(answer, cx),
+        Err(why) => page.failed = Some((id.to_owned(), why)),
+    }
+    super::changed(cx);
+    super::refresh(cx);
+    refresh(cx);
+}
+/// `doing`, for what only the person can agree to.
+fn agreeing(
+    id: &str,
+    at: At,
+    action: Action,
+    reason: &str,
+    cx: &mut App,
+    call: impl Fn(&Cloud, pm_cloud_client::person::Proof) -> Result<(), Error> + Send + Sync + 'static,
+) {
+    let id = id.to_owned();
+    begin(&id, cx);
+    agreed(at, action, reason, cx, call, move |answer, cx| finished(&id, answer, cx, |(), _| {}));
+}
+/// `message`, and `then` if the person says yes.
+fn confirm(
+    window: &NSWindow,
+    message: String,
+    informative: String,
+    yes: &'static str,
+    cx: &mut App,
+    then: impl FnOnce(&mut App) + 'static,
+) {
+    let buttons = vec![
+        Button::new(yes, true).destructive(),
+        Button::new("Cancel", false).cancel(),
+    ];
+    let answer = Alert::new(message, informative, buttons).sheet(window);
+    cx.spawn(async move |cx| {
+        if answer.recv().await.ok().flatten() == Some(true) {
+            cx.update(then);
+        }
+    })
+    .detach();
+}
+/// A row's button (`action`) or its new value (`value`).
+pub fn act(input: &Value, at: At, cx: &mut App) {
+    let id = input["id"].as_str().unwrap_or_default().to_owned();
+    let Some(workspace) = chosen(cx) else {
+        return;
+    };
+    if let Some(action) = input["action"].as_str() {
+        let action = action.trim_start_matches("workspaces.");
+        press(&id, action, &input["target"], workspace, at, cx);
+    } else {
+        set(&id, &input["value"], workspace, at, cx);
+    }
+}
+fn set(id: &str, value: &Value, workspace: Workspace, at: At, cx: &mut App) {
+    let Some(value) = value.as_str() else {
+        return;
+    };
+    match id.trim_start_matches("workspaces.") {
+        "which" => {
+            choose(Some(value.to_owned()), cx);
+            super::changed(cx);
+        }
+        "name" => {
+            let name = value.trim().to_owned();
+            if !name.is_empty() && name != workspace.name {
+                doing(id, cx, move |c| c.rename_workspace(&workspace.id, &name), |_, _| {});
+            }
+        }
+        person => {
+            let Some(user) = person.strip_prefix("person.").map(str::to_owned) else {
+                return;
+            };
+            change_person(id, user, value, workspace, at, cx);
+        }
+    }
+}
+fn change_person(id: &str, user: String, to: &str, workspace: Workspace, at: At, cx: &mut App) {
+    let read = cx.global::<super::Collab>().page.read.as_ref();
+    let people = read.map(|r| r.detail.people.as_slice()).unwrap_or_default();
+    let Some(member) = people.iter().find(|m| m.person.id == user).cloned() else {
+        return;
+    };
+    let (name, row) = (member.person.name.clone(), id.to_owned());
+    let set = |cloud: &Cloud, w: &Uuid, user: &str, role, yes| cloud.set_member_role(w, user, role, yes);
+    match to {
+        "owner" if member.role != WorkspaceRole::Owner => {
+            let reason = format!("make {} an owner of {}", verified(&member.person), workspace.name);
+            let action = Action::MakeOwner { workspace: workspace.id.clone(), user: user.clone() };
+            agreeing(id, at, action, &reason, cx, move |cloud, yes| {
+                set(cloud, &workspace.id, &user, WorkspaceRole::Owner, Some(yes))
+            });
+        }
+        "member" if member.role != WorkspaceRole::Member => {
+            doing(id, cx, move |c| set(c, &workspace.id, &user, WorkspaceRole::Member, None), |_, _| {});
+        }
+        "remove" => confirm(
+            &at.window,
+            format!("Remove {name} from {}?", workspace.name),
+            "They can’t open its projects in the cloud any more. What is already on their Mac stays there.".into(),
+            "Remove",
+            cx,
+            move |cx| doing(&row, cx, move |c| c.remove_member(&workspace.id, &user), |_, _| {}),
+        ),
+        _ => {}
+    }
+}
+fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, cx: &mut App) {
+    let row = id.to_owned();
+    let part = |n: usize| target[n].as_str().unwrap_or_default().to_owned();
+    match action {
+        "again" => refresh(cx),
+        "team" => {
+            let window = at.window.clone();
+            super::team_sheet::open(&window, &at.tokens, cx, |place, cx| stand_on(&place, cx));
+        }
+        "invite" => share_sheet::invite_to_workspace(workspace, at, cx),
+        "restore" => doing(id, cx, move |c| c.restore_workspace(&workspace.id), |_, _| {}),
+        "cancel-invite" => {
+            if let Ok(invite) = super::id(target.as_str().unwrap_or_default()) {
+                doing(id, cx, move |c| c.cancel_invite(&invite), |_, _| {});
+            }
+        }
+        "remove-guest" => {
+            let (Ok(project), user) = (super::id(&part(0)), part(1)) else {
+                return;
+            };
+            let Some((name, from)) = guest(&project, &user, cx) else {
+                return;
+            };
+            share_sheet::remove_guest(&name, &from, &at.window, cx, move |cx| {
+                doing(&row, cx, move |c| c.remove_guest(&project, &user), |_, _| {})
+            });
+        }
+        "old" => remove_old(row, workspace, at, cx),
+        "buy" => {
+            let plan = target.as_str().unwrap_or_default().to_owned();
+            pay(row, workspace, "checkout", Some(plan), cx)
+        }
+        "portal" => pay(row, workspace, "portal", None, cx),
+        "stop-paying" => {
+            page(cx).paying = None;
+            super::changed(cx);
+        }
+        "unblock" => {
+            let read = cx.global::<super::Collab>().page.read.as_ref();
+            let all = read.map(|r| r.blocked.as_slice()).unwrap_or_default();
+            let named = |v: &ExtensionTree| v.id.to_string() == part(0) && v.tree.to_string() == part(1);
+            let Some((version, name)) = all.iter().find(|(v, _)| named(v)).cloned() else {
+                return;
+            };
+            let action = Action::UnblockExtension { workspace: workspace.id.clone(), version: version.clone() };
+            let reason = format!("let the blocked version of {name} run in {} again", workspace.name);
+            agreeing(id, at, action, &reason, cx, move |c, yes| c.unblock(&workspace.id, &version, yes));
+        }
+        "more" => {
+            let page = page(cx);
+            // Those read already come first.
+            let hidden = !page.more
+                && page.read.as_ref().is_some_and(|r| r.activity.len() > LINES);
+            page.more = true;
+            let before = page.read.as_ref().and_then(|r| r.before.clone()).filter(|_| !hidden);
+            super::changed(cx);
+            if let Some(before) = before {
+                super::run(cx, move |c| c.activity(&workspace.id, Some(&before)), |answer, cx| {
+                    if let (Ok(earlier), Some(read)) = (answer, page_read(cx)) {
+                        read.activity.extend(earlier.items);
+                        read.before = earlier.before;
+                    }
+                    super::changed(cx);
+                });
+            }
+        }
+        "leave" => confirm(
+            &at.window,
+            format!("Leave {}?", workspace.name),
+            "You can’t open its projects in the cloud any more. What is on this Mac stays here, among your own.".into(),
+            "Leave",
+            cx,
+            move |cx| doing(&row, cx, move |c| c.leave_workspace(&workspace.id), |_, cx| gone(cx)),
+        ),
+        "delete" => confirm(
+            &at.window,
+            format!("Delete {}?", workspace.name),
+            "Its projects leave the cloud for everyone. What is on people’s Macs stays there. An owner can restore it for 30 days.".into(),
+            "Delete",
+            cx,
+            move |cx| doing(&row, cx, move |c| c.delete_workspace(&workspace.id), |_, cx| gone(cx)),
+        ),
+        "approve-mac" | "remove-mac" => {
+            let macs = cx.global::<super::Collab>().page.macs.as_ref();
+            let mac = macs.and_then(|m| m.items.iter().find(|m| m.id.as_str() == part(0) && m.fingerprint == part(1)));
+            if let Some(mac) = mac.cloned() {
+                change_mac(row, mac, action == "approve-mac", at, cx);
+            }
+        }
+        _ => {}
+    }
+}
+fn page_read(cx: &mut App) -> Option<&mut Read> {
+    page(cx).read.as_mut()
+}
+/// The workspace the page was about isn't there any more.
+fn gone(cx: &mut App) {
+    let page = page(cx);
+    page.at = None;
+    page.read = None;
+}
+fn change_mac(row: String, mac: Mac, approve: bool, at: At, cx: &mut App) {
+    let (key, code) = (mac.id.clone(), mac.fingerprint.clone());
+    let shown = person::fingerprint(&code);
+    if approve {
+        let action = Action::ApproveMac { key: key.clone(), fingerprint: code };
+        let buttons = vec![Button::new("Approve", true).default(), Button::new("Cancel", false).cancel()];
+        let answer = Alert::new(
+            format!("Does “{}” show {shown}?", mac.name),
+            "Approve it only if it is yours and shows the same code. It can then invite, join and share code as you.",
+            buttons,
+        )
+        .sheet(&at.window);
+        let reason = format!("let “{}” approve things for your account", mac.name);
+        cx.spawn(async move |cx| {
+            if answer.recv().await.ok().flatten() == Some(true) {
+                cx.update(|cx| {
+                    agreeing(&row, at, action, &reason, cx, move |c, yes| c.approve_mac(&key, yes).map(drop))
+                });
+            }
+        })
+        .detach();
+        return;
+    }
+    let asking = mac.state != MacState::Approved;
+    let (message, yes) = match asking {
+        true => (format!("Refuse “{}”?", mac.name), "Refuse"),
+        false => (format!("Remove “{}”?", mac.name), "Remove"),
+    };
+    let window = at.window.clone();
+    confirm(
+        &window,
+        message,
+        "It can’t invite, join or share code for your account. It stays signed in, and can ask again.".into(),
+        yes,
+        cx,
+        move |cx| {
+            let action = Action::RemoveMac { key: key.clone(), fingerprint: code };
+            let reason = format!("stop “{}” approving things for your account", mac.name);
+            agreeing(&row, at, action, &reason, cx, move |c, yes| c.remove_mac(&key, yes));
+        },
+    );
+}
+fn remove_old(row: String, workspace: Workspace, at: At, cx: &mut App) {
+    let Some(read) = page_read(cx) else {
+        return;
+    };
+    let old = read.old.clone();
+    let size: u64 = old.iter().map(|m| m.size).sum();
+    let mut projects: BTreeMap<&str, ()> = BTreeMap::new();
+    for of in old.iter().flat_map(|m| &m.projects) {
+        projects.insert(&of.name, ());
+    }
+    let named = projects.keys().take(3).map(|p| format!("“{p}”")).collect::<Vec<_>>().join(", ");
+    let of = match projects.len() {
+        0 => String::new(),
+        1..=3 => format!(" of {named}"),
+        more => format!(" of {named} and {} more", more - 3),
+    };
+    let clips = if old.len() == 1 { "1 clip".to_owned() } else { format!("{} clips", old.len()) };
+    let media: Vec<Sha256> = old.iter().map(|m| m.sha256.clone()).collect();
+    let window = at.window.clone();
+    confirm(
+        &window,
+        format!("Remove {clips} only old versions use?"),
+        format!(
+            "This frees {}. Old versions{of} open without them. You can put them back for a few days.",
+            bytes(size)
+        ),
+        "Remove",
+        cx,
+        move |cx| {
+            let id = workspace.id.clone();
+            let window = at.window.clone();
+            doing(&row, cx, move |c| c.remove_media(&workspace.id, &media), move |removed, cx| {
+                offer_back(removed, id, window, cx)
+            });
+        },
+    );
+}
+/// What was removed, and the way back while there is one.
+fn offer_back(
+    removed: pm_cloud_client::wire::sync::RemovedMedia,
+    workspace: Uuid,
+    window: objc2::rc::Retained<NSWindow>,
+    cx: &mut App,
+) {
+    let buttons = vec![Button::new("OK", false).default(), Button::new("Put Back", true)];
+    let answer = Alert::new(
+        format!("Removed {}", bytes(removed.bytes)),
+        format!("Until {} you can put it back.", super::day(removed.freed_at)),
+        buttons,
+    )
+    .notice()
+    .sheet(&window);
+    cx.spawn(async move |cx| {
+        if answer.recv().await.ok().flatten() == Some(true) {
+            cx.update(|cx| {
+                doing("workspaces.used", cx, move |c| c.restore_media(&workspace, &removed.removed), |_, _| {})
+            });
+        }
+    })
+    .detach();
+}
+/// Opens the workspace's checkout or billing page in the browser.
+fn pay(row: String, workspace: Workspace, what: &'static str, plan: Option<String>, cx: &mut App) {
+    let id = workspace.id.to_string();
+    let call = move |cloud: &Cloud| {
+        let url = cloud.billing_page(&workspace.id, plan.as_deref())?;
+        crate::cloud::billing_url(&url).ok_or(Error::Unexpected)
+    };
+    doing(&row, cx, call, move |url, cx| {
+        let opened = crate::platform::open_url(&url);
+        let page = page(cx);
+        match (opened, what) {
+            (true, "checkout") => page.paying = Some(id),
+            (true, _) => {}
+            (false, _) => {
+                let why = "Powermove couldn’t open your browser. Try again.".to_owned();
+                page.failed = Some(("workspaces.plan".into(), why));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collab::fake::{self, Fake, ME, OWN, STUDIO};
+    use std::sync::Arc;
+
+    /// The page's rows for one workspace of the made-up cloud.
+    fn rows(n: u32, change: impl FnOnce(&Fake, &mut Page, &mut Workspace)) -> Vec<Value> {
+        let fake = Arc::new(Fake::studio());
+        let cloud = Cloud::new(fake.clone());
+        let workspaces = cloud.workspaces().unwrap();
+        let mut at = workspaces.iter().find(|w| w.id.as_str() == fake::id(n)).unwrap().clone();
+        let mut page = Page { macs: Some(cloud.macs().unwrap()), here: Some("4f09c2a71be3".into()), ..Page::default() };
+        change(&fake, &mut page, &mut at);
+        page.read = Some(read(&cloud, &at).unwrap());
+        let day = |t: pm_cloud_client::wire::Time| format!("day {}", t.0 / 86_400_000);
+        let shown = Shown { workspaces: &workspaces, at: &at, page: &page, me: Some(ME), can_make_team: true, day: &day };
+        let mut rows = shown.rows();
+        rows.extend(shown.macs());
+        rows
+    }
+    fn find<'a>(rows: &'a [Value], id: &str) -> Option<&'a Value> {
+        rows.iter().find(|r| r["id"] == format!("workspaces.{id}"))
+    }
+    #[test]
+    fn an_owner_runs_the_team_from_its_page() {
+        let rows = rows(STUDIO, |_, _, _| {});
+        assert_eq!(find(&rows, "name").unwrap()["control"], "text");
+        let me = find(&rows, &format!("person.{ME}")).unwrap();
+        assert_eq!((&me["control"], me["label"].as_str().unwrap().ends_with("(you)")), (&json!("status"), true));
+        assert_eq!(find(&rows, "person.sam").unwrap()["options"].as_array().unwrap().len(), 3);
+        for id in ["invite", "used", "old", "leave", "delete"] {
+            assert!(find(&rows, id).is_some(), "{id}");
+        }
+        assert_eq!(find(&rows, "plan").unwrap()["actionLabel"], "Manage Billing…");
+        // No row is there twice: the page keeps them by their id.
+        let mut ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        let all = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), all);
+    }
+    #[test]
+    fn a_member_sees_the_team_and_changes_nothing_of_it() {
+        let rows = rows(STUDIO, |fake, _, at| {
+            fake.set("workspaces", STUDIO, "role", json!("member"));
+            at.role = WorkspaceRole::Member;
+        });
+        assert!(find(&rows, "person.sam").is_some() && find(&rows, "used").is_some());
+        // The cloud tells a member nothing of these.
+        assert!(rows.iter().all(|r| r["group"] != "Activity" && r["id"] != "workspaces.old"));
+        let can: Vec<&str> = (rows.iter())
+            .filter(|r| r["section"] == "workspaces" && r["action"].is_string())
+            .map(|r| r["action"].as_str().unwrap())
+            .collect();
+        assert_eq!(can, ["workspaces.leave"]);
+        assert!(rows.iter().all(|r| r["control"] != "text"));
+        assert!(find(&rows, "delete").is_none());
+    }
+    #[test]
+    fn your_own_has_no_people_and_cannot_be_left() {
+        let rows = rows(OWN, |_, _, _| {});
+        assert!(rows.iter().all(|r| r["group"] != "People"));
+        assert!(find(&rows, "leave").is_none() && find(&rows, "delete").is_none());
+        assert_eq!(find(&rows, "plan").unwrap()["actionLabel"], "Show Plan");
+    }
+    #[test]
+    fn a_deleted_team_only_says_so() {
+        let rows = rows(STUDIO, |fake, _, at| {
+            let id = fake::id(STUDIO);
+            fake.answer("DELETE", &format!("/v2/workspaces/{id}"), &Value::Null).unwrap();
+            let workspaces = Cloud::new(Arc::new(Fake::studio())).workspaces().unwrap();
+            at.deleted_at = Some(workspaces[0].created_at);
+        });
+        let shown: Vec<&str> = (rows.iter())
+            .filter(|r| r["section"] == "workspaces")
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(shown, ["workspaces.which", "workspaces.restore"]);
+    }
+    #[test]
+    fn a_suspended_team_only_says_so_and_what_it_pays() {
+        let rows = rows(STUDIO, |fake, _, at| {
+            fake.set("workspaces", STUDIO, "suspended", json!(true));
+            at.suspended = true;
+        });
+        let shown: Vec<&str> = (rows.iter())
+            .filter(|r| r["section"] == "workspaces")
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(shown, ["workspaces.which", "workspaces.suspended", "workspaces.plan"]);
+    }
+    #[test]
+    fn a_mac_that_asks_can_be_approved_and_this_one_is_named() {
+        let rows = rows(OWN, |_, _, _| {});
+        let macs: Vec<&Value> = rows.iter().filter(|r| r["section"] == "account").collect();
+        assert!(macs[0]["label"].as_str().unwrap().ends_with("(this Mac)"));
+        assert_eq!(macs[0]["actionLabel"], "Remove…");
+        assert_eq!((&macs[1]["actionLabel"], &macs[1]["secondaryActionLabel"]), (&json!("Approve…"), &json!("Refuse…")));
+    }
+    #[test]
+    fn sizes_read_as_space_does_on_a_mac() {
+        for (n, text) in [
+            (0, "Nothing"),
+            (900, "Less than 1 MB"),
+            (12_400_000, "12 MB"),
+            (2_400_000_000, "2.4 GB"),
+            (96_400_000_000, "96 GB"),
+            (1_200_000_000_000, "1.2 TB"),
+        ] {
+            assert_eq!(bytes(n), text);
+        }
+    }
+}

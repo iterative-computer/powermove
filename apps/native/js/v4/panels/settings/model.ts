@@ -336,7 +336,10 @@ export class SettingsModel {
         (s !== "project" || !!this.publication.project) &&
         // Providers is published by the development switch's Powermove harness.
         (s !== "providers" ||
-          (this.publication.rows ?? []).some((r) => r.section === "providers")),
+          (this.publication.rows ?? []).some((r) => r.section === "providers")) &&
+        // Signed out there is no workspace.
+        (s !== "workspaces" ||
+          (this.publication.rows ?? []).some((r) => r.section === "workspaces")),
     );
   }
   get visibleSections() {

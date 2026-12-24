@@ -1,7 +1,7 @@
 import type { BuiltinEnv, Mounted, ToolbarDeclarationItem } from "../../src/builtin";
 
 /** The title item includes the native Home cell and project tabs.
- * Tasks and Agent use their existing native visibility/state rules.
+ * Tasks, a shared project's push and pull (`sync`) and Agent use their existing native visibility/state rules.
  * AppKit owns every item's drawing, spacing and glass treatment.
  */
 export const toolbar: ToolbarDeclarationItem[] = [
@@ -12,6 +12,7 @@ export const toolbar: ToolbarDeclarationItem[] = [
   { id: "gap-after-tools", kind: "flexibleSpace" },
   { id: "tasks", kind: "builtin:tasks", placement: "trailing" },
   { id: "task-spacing", kind: "space" },
+  { id: "sync", kind: "builtin:sync", placement: "trailing" },
   { id: "agent", kind: "builtin:agent", placement: "trailing" },
   { id: "export", kind: "builtin:export", placement: "trailing" },
   { id: "panel-spacing", kind: "space" },

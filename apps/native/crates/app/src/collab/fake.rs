@@ -1,0 +1,477 @@
+//! A cloud for tests and review launches (`PM_NATIVE_REVIEW_CLOUD=1`): it
+//! answers the calls the app's own screens make from made-up workspaces, and
+//! remembers what is done to them. No network and no account.
+use pm_cloud_client::{
+    Cloud, Failed, Moved, Reply, Request, Transport,
+    person::{Key, Pretend, fingerprint},
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// The review launch's cloud; `None` in any other.
+pub fn cloud() -> Option<Cloud> {
+    static REVIEW: LazyLock<Option<Cloud>> = LazyLock::new(|| {
+        std::env::var_os("PM_NATIVE_REVIEW_CLOUD")?;
+        Some(Cloud::new(Arc::new(Fake::studio())))
+    });
+    REVIEW.clone()
+}
+/// The person's key in a review launch: it signs without Touch ID.
+pub fn key() -> Arc<dyn Key> {
+    static KEY: LazyLock<Arc<Pretend>> = LazyLock::new(Arc::default);
+    KEY.clone()
+}
+/// An id that reads as what it is in a failed test: `n` in its last digits.
+pub fn id(n: u32) -> String {
+    format!("00000000-0000-4000-8000-{n:012}")
+}
+pub const OWN: u32 = 1;
+pub const STUDIO: u32 = 2;
+/// Someone else's, which shares one project with the person here.
+pub const NORTH: u32 = 3;
+pub const ME: &str = "me";
+
+pub struct Fake(Mutex<Value>);
+
+fn person(id: &str) -> Value {
+    let (name, handle) = match id {
+        ME => ("Robin Vale", "robin"),
+        "ana" => ("Ana Reyes", "ana"),
+        "sam" => ("Sam Okafor", "sam"),
+        "kit" => ("Kit Lindqvist", "kit"),
+        _ => ("Noor Haddad", "noor"),
+    };
+    json!({"id": id, "name": name, "handle": handle, "email": format!("{handle}@studio.example")})
+}
+fn at(day: u32) -> String {
+    format!("2026-12-{day:02}T09:30:00.000Z")
+}
+fn workspace(n: u32, name: &str, role: &str, members: u32) -> Value {
+    json!({"id": id(n), "name": name, "personal": n == OWN, "role": role, "plan": "aero", "hosts": true,
+        "members": members, "createdAt": at(1), "suspended": false,
+        "proxiesOnly": false, "deletedAt": null, "goneAt": null})
+}
+fn project(n: u32, name: &str, of: &Value, role: &str, guests: u32, day: u32) -> Value {
+    json!({"id": id(n), "documentId": format!("P{n}"), "name": name, "as": role,
+        "workspace": {"id": of["id"], "name": of["name"], "personal": of["personal"]},
+        "guests": guests, "createdAt": at(2), "updatedAt": at(day), "suspended": false,
+        "deletedAt": null, "goneAt": null})
+}
+fn notice(n: u32, kind: &str, detail: Value, day: u32, read: bool) -> Value {
+    json!({"id": id(n), "kind": kind, "detail": detail, "createdAt": at(day),
+        "readAt": read.then(|| at(day))})
+}
+type Answer = Result<Value, (u16, &'static str)>;
+
+impl Fake {
+    /// The person's own workspace with one shared project, a team they own
+    /// with three people, a project they are a guest of, and an open invite.
+    pub fn studio() -> Self {
+        let own = workspace(OWN, "Robin’s Workspace", "owner", 1);
+        let team = workspace(STUDIO, "Studio", "owner", 3);
+        let north = workspace(NORTH, "North Pictures", "owner", 4);
+        let from = person("noor");
+        Self(Mutex::new(json!({
+            "projects": [
+                project(11, "Launch Film", &own, "owner", 2, 23),
+                project(21, "Spring Campaign", &team, "owner", 1, 22),
+                project(22, "Title Sequence", &team, "owner", 0, 20),
+                project(31, "Harbour Documentary", &north, "guest", 1, 21),
+            ],
+            "workspaces": [own, team],
+            "people": {
+                id(STUDIO): [
+                    member(ME, "owner"), member("ana", "owner"), member("sam", "member"),
+                ],
+                id(OWN): [member(ME, "owner")],
+            },
+            "guests": { id(11): ["kit", "sam"], id(21): ["kit"], id(31): [ME] },
+            "invites": [{"id": id(41), "from": from, "workspace": {"id": id(NORTH), "name": "North Pictures"},
+                "project": {"id": id(32), "name": "Night Market"}, "role": null,
+                "createdAt": at(23), "expiresAt": "2027-01-06T09:30:00.000Z"}],
+            "sent": [{"id": id(42), "to": "jo@studio.example", "project": null, "role": "member",
+                "by": person(ME), "createdAt": at(22), "expiresAt": "2027-01-05T09:30:00.000Z", "in": id(STUDIO)}],
+            "notices": [
+                notice(51, "guest_joined", json!({"project": {"id": id(21), "name": "Spring Campaign"},
+                    "person": {"id": "kit", "name": "Kit Lindqvist"}}), 23, false),
+                notice(52, "member_joined", json!({"workspace": {"id": id(STUDIO), "name": "Studio"},
+                    "person": {"id": "sam", "name": "Sam Okafor"}, "role": "member"}), 21, true),
+                notice(53, "signed_in", json!({"from": "Safari on a Mac"}), 19, true),
+            ],
+            "macs": [
+                {"id": id(61), "name": "Robin’s MacBook Pro", "fingerprint": "4f09c2a71be3", "state": "approved",
+                 "createdAt": at(1), "usableAt": null, "lastUsedAt": at(23), "recovered": false},
+                {"id": id(62), "name": "Studio Mac", "fingerprint": "a18e55d0327c", "state": "asking",
+                 "createdAt": at(23), "usableAt": null, "lastUsedAt": null, "recovered": false},
+            ],
+            "extensions": [line(71, "kinetic-type"), line(72, "soft-glow"), line(73, "paper-tear")],
+            "blocked": [{"id": format!("ext_{}", id(73)), "tree": tree(73)}],
+            // The team's plan: `PM_NATIVE_REVIEW_TEAM_PLAN=none` has it buy one.
+            "plan": std::env::var("PM_NATIVE_REVIEW_TEAM_PLAN").unwrap_or_else(|_| "aero".into()),
+            "next": 100,
+        })))
+    }
+    /// What the cloud would answer; tests ask it straight.
+    pub fn answer(&self, method: &str, path: &str, body: &Value) -> Answer {
+        let mut state = self.0.lock().unwrap();
+        answer(&mut state, method, path, body)
+    }
+}
+#[cfg(test)]
+impl Fake {
+    /// Changes `field` of what `list` has under `n`, as something that
+    /// happened in the cloud.
+    pub fn set(&self, list: &str, n: u32, field: &str, to: Value) {
+        find(&mut self.0.lock().unwrap(), list, &id(n)).unwrap()[field] = to;
+    }
+}
+/// `find` for what only answers about a workspace that is there and works,
+/// and, `owners`, only its owners. As the server's `memberOf` and `ownerOf`.
+fn of<'a>(state: &'a mut Value, id: &str, owners: bool) -> Result<&'a mut Value, (u16, &'static str)> {
+    let one = find(state, "workspaces", id)?;
+    if !one["deletedAt"].is_null() {
+        return Err((404, "not_found"));
+    }
+    if one["suspended"] == true {
+        return Err((403, "suspended"));
+    }
+    if owners && one["role"] != "owner" {
+        return Err((403, "owners_only"));
+    }
+    Ok(one)
+}
+fn tree(n: u32) -> String {
+    format!("{n:040x}")
+}
+/// An extension of the library, as a project's refs name it.
+fn line(n: u32, extension: &str) -> Value {
+    json!({"id": format!("ext_{}", id(n)), "extensionId": extension, "commit": tree(n + 100), "tree": tree(n),
+        "by": {"user": {"id": "ana", "name": "Ana Reyes"}, "as": "owner", "at": at(20)}, "waiting": false})
+}
+/// `GET /v2/billing` for the team.
+fn billing(state: &Value, _: &Value) -> Value {
+    let plans = json!([{"id": "aero", "name": "Aero", "priceCents": 1999, "credits": 2500}]);
+    let paid = state["plan"] == "aero";
+    json!({"plan": paid.then(|| json!({"id": "aero", "name": "Aero", "priceCents": 1999})),
+        "status": paid.then_some("active"), "cancelAtPeriodEnd": false,
+        "credits": {"included": 2500, "used": 640, "remaining": 1860},
+        "period": paid.then(|| json!({"start": at(1), "end": "2027-01-01T00:00:00.000Z"})),
+        "daily": [], "plans": plans, "extra": null, "extraUsagePack": null})
+}
+fn member(id: &str, role: &str) -> Value {
+    let mut member = person(id);
+    member["role"] = json!(role);
+    member["joinedAt"] = json!(at(3));
+    member
+}
+fn find<'a>(state: &'a mut Value, list: &str, id: &str) -> Result<&'a mut Value, (u16, &'static str)> {
+    let items = state[list].as_array_mut().into_iter().flatten();
+    items.into_iter().find(|x| x["id"] == id).ok_or((404, "not_found"))
+}
+fn fresh(state: &mut Value) -> String {
+    let n = state["next"].as_u64().unwrap_or(100) as u32;
+    state["next"] = json!(n + 1);
+    id(n)
+}
+fn drop_from(list: &mut Value, gone: impl Fn(&Value) -> bool) {
+    if let Some(items) = list.as_array_mut() {
+        items.retain(|x| !gone(x));
+    }
+}
+const DONE: Value = Value::Null;
+
+fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let parts: Vec<&str> = path.trim_start_matches("/v2/").split('/').collect();
+    let of_workspace = |state: &Value, id: &str, deleted: bool| -> Vec<Value> {
+        let all = state["projects"].as_array().cloned().unwrap_or_default();
+        let belongs = |p: &Value| {
+            p["workspace"]["id"] == id && p["deletedAt"].is_null() != deleted && p["as"] != "guest"
+        };
+        all.into_iter().filter(belongs).collect()
+    };
+    match (method, parts.as_slice()) {
+        ("GET", ["workspaces"]) => Ok(json!({"items": state["workspaces"]})),
+        ("POST", ["workspaces"]) => {
+            let made = fresh(state);
+            let mut team = workspace(0, body["name"].as_str().unwrap_or("Team"), "owner", 1);
+            team["id"] = json!(made);
+            team["plan"] = Value::Null;
+            team["hosts"] = json!(false);
+            state["people"][&made] = json!([member(ME, "owner")]);
+            state["workspaces"].as_array_mut().unwrap().push(team.clone());
+            Ok(team)
+        }
+        ("GET", ["workspaces", id]) => {
+            let workspace = of(state, id, false)?.clone();
+            let sent = state["sent"].as_array().cloned().unwrap_or_default();
+            let sent: Vec<_> = sent.into_iter().filter(|x| x["in"] == **id).collect();
+            Ok(json!({"workspace": workspace, "people": state["people"][*id], "invites": sent}))
+        }
+        ("PATCH", ["workspaces", id]) => {
+            let one = find(state, "workspaces", id)?;
+            one["name"] = body["name"].clone();
+            Ok(one.clone())
+        }
+        ("DELETE", ["workspaces", id]) => {
+            let one = find(state, "workspaces", id)?;
+            one["deletedAt"] = json!(at(24));
+            one["goneAt"] = json!("2027-01-23T09:30:00.000Z");
+            Ok(DONE)
+        }
+        ("POST", ["workspaces", id, "restore"]) => {
+            let one = find(state, "workspaces", id)?;
+            one["deletedAt"] = Value::Null;
+            one["goneAt"] = Value::Null;
+            Ok(one.clone())
+        }
+        ("POST", ["workspaces", id, "leave"]) => {
+            let owners = state["people"][*id].as_array().into_iter().flatten();
+            if owners.filter(|p| p["role"] == "owner").count() < 2 {
+                return Err((409, "last_owner"));
+            }
+            drop_from(&mut state["workspaces"], |x| x["id"] == **id);
+            Ok(DONE)
+        }
+        ("PATCH", ["workspaces", id, "members", who]) => {
+            let people = state["people"][*id].as_array_mut().ok_or((404, "not_found"))?;
+            let one = people.iter_mut().find(|p| p["id"] == **who).ok_or((404, "not_found"))?;
+            one["role"] = body["role"].clone();
+            Ok(DONE)
+        }
+        ("DELETE", ["workspaces", id, "members", who]) => {
+            drop_from(&mut state["people"][*id], |p| p["id"] == **who);
+            Ok(DONE)
+        }
+        ("GET", ["workspaces", id, "projects"]) => {
+            let deleted = query.contains("deleted=1");
+            of(state, id, deleted)?;
+            Ok(json!({"items": of_workspace(state, id, deleted)}))
+        }
+        ("GET", ["workspaces", id, "activity"]) => of(state, id, true).map(|_| json!({"items": [
+            {"id": id(71), "action": "guest_joined", "actor": person("kit"), "createdAt": at(23),
+             "detail": {"project": {"id": id(21), "name": "Spring Campaign"}, "person": {"id": "kit", "name": "Kit Lindqvist"}}},
+            {"id": id(72), "action": "guest_invited", "actor": person(ME), "createdAt": at(22),
+             "detail": {"project": {"id": id(21), "name": "Spring Campaign"}, "to": "@kit"}},
+            {"id": id(73), "action": "project_created", "actor": person("ana"), "createdAt": at(20),
+             "detail": {"project": {"id": id(22), "name": "Title Sequence"}}},
+        ], "before": null})),
+        ("GET", ["workspaces", id, "storage"]) => {
+            of(state, id, false)?;
+            let used: u64 = if *id == self::id(STUDIO) { 96_400_000_000 } else { 3_200_000_000 };
+            Ok(json!({"used": used, "limit": 250_000_000_000u64, "held": 0, "uploading": 0}))
+        }
+        ("GET", ["workspaces", id, "storage", "old"]) => of(state, id, true).map(|_| json!({"media": [
+            {"sha256": "a".repeat(64), "size": 2_400_000_000u64,
+             "projects": [{"id": id(21), "name": "Spring Campaign"}]},
+        ]})),
+        ("POST", ["workspaces", _, "storage", "remove"]) => {
+            Ok(json!({"removed": body["media"], "bytes": 2_400_000_000u64, "freedAt": "2027-01-23T09:30:00.000Z"}))
+        }
+        ("POST", ["workspaces", _, "storage", "restore"]) => Ok(json!({"restored": body["media"]})),
+        ("POST", ["workspaces", id, "invites"]) => {
+            let mut sent = json!({"id": fresh(state), "to": body["to"], "project": null, "role": body["role"],
+                "by": person(ME), "createdAt": at(24), "expiresAt": "2027-01-07T09:30:00.000Z"});
+            sent["in"] = json!(id);
+            state["sent"].as_array_mut().unwrap().push(sent.clone());
+            Ok(json!({"invite": sent, "emailed": true}))
+        }
+        ("GET", ["projects", "shared"]) => {
+            let all = state["projects"].as_array().cloned().unwrap_or_default();
+            let items: Vec<Value> = (all.into_iter().filter(|p| p["as"] == "guest"))
+                .map(|mut p| {
+                    p["owners"] = json!([person("noor")]);
+                    p
+                })
+                .collect();
+            Ok(json!({"items": items}))
+        }
+        ("GET", ["projects", "find"]) => Ok(json!({"items": []})),
+        ("GET", ["projects", id]) => find(state, "projects", id).cloned(),
+        ("GET", ["projects", id, "people"]) => {
+            let project = find(state, "projects", id)?.clone();
+            let guest = project["as"] == "guest";
+            let mut people: Vec<Value> = vec![];
+            let team = project["workspace"]["id"].as_str().unwrap_or_default();
+            let members = state["people"][team].as_array().cloned();
+            for one in members.unwrap_or_else(|| vec![member("noor", "owner")]) {
+                people.push(someone(one["id"].as_str().unwrap(), one["role"].as_str().unwrap(), guest));
+            }
+            for one in state["guests"][*id].as_array().into_iter().flatten() {
+                people.push(someone(one.as_str().unwrap(), "guest", guest));
+            }
+            let sent = state["sent"].as_array().cloned().unwrap_or_default();
+            let invites: Vec<_> = sent.into_iter().filter(|x| x["project"]["id"] == **id).collect();
+            Ok(json!({"people": people, "others": if guest { 3 } else { 0 }, "invites": invites}))
+        }
+        ("DELETE", ["projects", id]) => {
+            let one = find(state, "projects", id)?;
+            one["deletedAt"] = json!(at(24));
+            one["goneAt"] = json!("2027-01-23T09:30:00.000Z");
+            Ok(DONE)
+        }
+        ("POST", ["projects", id, "restore"]) => {
+            let one = find(state, "projects", id)?;
+            one["deletedAt"] = Value::Null;
+            one["goneAt"] = Value::Null;
+            Ok(one.clone())
+        }
+        ("POST", ["projects", id, "leave"]) => {
+            drop_from(&mut state["projects"], |x| x["id"] == **id);
+            Ok(DONE)
+        }
+        ("DELETE", ["projects", id, "guests", who]) => {
+            drop_from(&mut state["guests"][*id], |x| x == *who);
+            Ok(DONE)
+        }
+        ("GET", ["billing"]) => Ok(billing(state, body)),
+        ("POST", ["billing", "checkout"]) => {
+            Ok(json!({"url": "https://checkout.stripe.com/c/pay/cs_review_team"}))
+        }
+        ("POST", ["billing", "portal"]) => {
+            Ok(json!({"url": "https://billing.stripe.com/p/session/review"}))
+        }
+        ("GET", ["projects", id, "refs"]) => {
+            let role = find(state, "projects", id)?["as"].clone();
+            Ok(json!({"as": role, "project": null, "extensions": state["extensions"], "held": [],
+                "blocked": state["blocked"]}))
+        }
+        ("PUT", ["workspaces", _, "blocked", ext, tree]) => {
+            state["blocked"].as_array_mut().unwrap().push(json!({"id": ext, "tree": tree}));
+            Ok(DONE)
+        }
+        ("DELETE", ["workspaces", _, "blocked", ext, tree]) => {
+            drop_from(&mut state["blocked"], |b| b["id"] == *ext && b["tree"] == *tree);
+            Ok(DONE)
+        }
+        ("GET", ["projects", id, "exposure"]) => {
+            let name = find(state, "projects", id)?["name"].clone();
+            Ok(json!({"projectId": id, "name": name, "guests": [], "extensions": [],
+                "open": [{"id": format!("ext_{}", self::id(81)), "extensionId": "soft-glow"},
+                    {"id": format!("ext_{}", self::id(82)), "extensionId": "title-rig"}]}))
+        }
+        ("POST", ["projects", id, "invites"]) => {
+            let project = find(state, "projects", id)?.clone();
+            let sent = json!({"id": fresh(state), "to": body["to"], "role": null, "by": person(ME),
+                "project": {"id": project["id"], "name": project["name"]},
+                "createdAt": at(24), "expiresAt": "2027-01-07T09:30:00.000Z", "in": project["workspace"]["id"]});
+            state["sent"].as_array_mut().unwrap().push(sent.clone());
+            Ok(json!({"invite": sent, "emailed": true}))
+        }
+        ("GET", ["invites"]) => Ok(json!({"items": state["invites"]})),
+        ("POST", ["invites", id, "accept"]) => {
+            let invite = find(state, "invites", id)?.clone();
+            drop_from(&mut state["invites"], |x| x["id"] == **id);
+            let north = workspace(NORTH, "North Pictures", "owner", 4);
+            let name = invite["project"]["name"].as_str().unwrap_or("Night Market");
+            let mut joined = project(32, name, &north, "guest", 1, 24);
+            joined["id"] = invite["project"]["id"].clone();
+            state["projects"].as_array_mut().unwrap().push(joined);
+            Ok(json!({"workspaceId": null, "projectId": invite["project"]["id"]}))
+        }
+        ("POST", ["invites", id, "decline"]) => {
+            drop_from(&mut state["invites"], |x| x["id"] == **id);
+            Ok(DONE)
+        }
+        ("DELETE", ["invites", id]) => {
+            drop_from(&mut state["sent"], |x| x["id"] == **id);
+            Ok(DONE)
+        }
+        ("GET", ["notices"]) => {
+            let unread = state["notices"].as_array().into_iter().flatten();
+            let unread = unread.filter(|n| n["readAt"].is_null()).count();
+            Ok(json!({"items": state["notices"], "unread": unread}))
+        }
+        ("POST", ["notices", "read"]) => {
+            for one in state["notices"].as_array_mut().into_iter().flatten() {
+                one["readAt"] = json!(at(24));
+            }
+            Ok(DONE)
+        }
+        ("GET", ["person", "keys"]) => {
+            Ok(json!({"items": state["macs"], "codeApproves": "after_wait"}))
+        }
+        // This Mac: approved already, or (`PM_NATIVE_REVIEW_NEW_MAC`) asking.
+        ("POST", ["person", "keys"]) => {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            let point = body["publicKey"].as_str().and_then(|k| URL_SAFE_NO_PAD.decode(k).ok());
+            let point = point.and_then(|p| <[u8; 65]>::try_from(p).ok()).ok_or((400, "bad_request"))?;
+            let new = std::env::var_os("PM_NATIVE_REVIEW_NEW_MAC").is_some();
+            let mac = json!({"id": fresh(state), "name": body["name"], "fingerprint": fingerprint(&point),
+                "state": if new { "asking" } else { "approved" }, "createdAt": at(24), "usableAt": null,
+                "lastUsedAt": null, "recovered": false});
+            state["macs"].as_array_mut().unwrap().push(mac.clone());
+            Ok(mac)
+        }
+        ("POST", ["person", "keys", id, "code"]) => find(state, "macs", id).map(|_| DONE),
+        ("POST", ["person", "keys", id, "confirm"]) => {
+            if body["code"] == "000000" {
+                return Err((400, "bad_code"));
+            }
+            let one = find(state, "macs", id)?;
+            one["state"] = json!("waiting");
+            one["usableAt"] = json!("2026-12-27T09:30:00.000Z");
+            Ok(one.clone())
+        }
+        ("POST", ["person", "challenges"]) => {
+            let id = fresh(state);
+            let action = body["action"].as_str().unwrap_or_default();
+            // Its keys in order and its lists as sets, as the cloud signs it.
+            let mut subject = std::collections::BTreeMap::new();
+            for (key, value) in body["subject"].as_object().into_iter().flatten() {
+                let mut value = value.clone();
+                if let Some(items) = value.as_array_mut() {
+                    items.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                    items.dedup();
+                }
+                subject.insert(key.clone(), value);
+            }
+            let subject = serde_json::to_string(&subject).unwrap_or_default();
+            let message = format!("powermove-person\n1\n{id}\n{ME}\n{action}\n{subject}");
+            Ok(json!({"id": id, "message": message, "expiresAt": "2027-01-01T00:00:00.000Z"}))
+        }
+        ("POST", ["person", "keys", id, "approve"]) => {
+            let one = find(state, "macs", id)?;
+            one["state"] = json!("approved");
+            Ok(one.clone())
+        }
+        ("DELETE", ["person", "keys", id]) => {
+            drop_from(&mut state["macs"], |x| x["id"] == **id);
+            Ok(DONE)
+        }
+        ("POST", ["reports"]) => Ok(DONE),
+        _ => Err((404, "not_found")),
+    }
+}
+fn someone(id: &str, role: &str, to_guest: bool) -> Value {
+    let mut one = person(id);
+    one["as"] = json!(role);
+    one["since"] = json!(at(5));
+    if to_guest {
+        one["email"] = Value::Null;
+    }
+    one
+}
+impl Transport for Fake {
+    fn send(&self, request: Request, _: &mut dyn FnMut(Moved) -> bool) -> Result<Reply, Failed> {
+        // A beat, as a network would take, where a person looks on.
+        #[cfg(not(test))]
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if std::env::var_os("PM_NATIVE_REVIEW_OFFLINE").is_some() {
+            return Err(Failed::Offline);
+        }
+        let body = serde_json::from_slice(&request.body.bytes).unwrap_or(Value::Null);
+        let (status, body) = match self.answer(request.method, &request.path, &body) {
+            Ok(Value::Null) => (204, vec![]),
+            Ok(body) => (200, body.to_string().into_bytes()),
+            Err((status, code)) => {
+                (status, json!({"error": {"code": code}}).to_string().into_bytes())
+            }
+        };
+        Ok(Reply {
+            status,
+            retry_after: None,
+            body,
+        })
+    }
+}

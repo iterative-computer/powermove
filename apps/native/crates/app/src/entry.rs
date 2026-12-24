@@ -94,6 +94,7 @@ fn receive_review(rest: &str, cx: &mut App) -> bool {
     };
     match kind {
         "billing" => crate::cloud::review_billing(arg, cx),
+        "collab" => crate::collab::review(arg, cx),
         "command" => pm_shell::send_menu_command(arg),
         "filedrop" => {
             if let Some((points, paths)) = arg.split_once('/') {
