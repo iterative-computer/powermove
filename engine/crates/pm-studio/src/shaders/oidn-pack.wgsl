@@ -282,8 +282,30 @@ const FLOOR_MOST = 4.;
 // much lighter than the surface beside it. Out of focus that is too noisy.
 fn front_light(p: vec2i, k: u32, full: vec3f, hidden: f32, focused: bool) -> vec3f {
   if (!focused) { return max(filtered(p, k) + direct(k) - full * (floor_dim(k) * hidden), vec3f(0.)); }
-  let floor = unpack2x16unorm(bitcast<u32>(film[k].w));
-  return max(film[k].xyz - full * (floor.y / .49 * FLOOR_MOST * floor.x), vec3f(0.)) + direct(k);
+  // Few rays land on the sliver a pixel shows. Keep a stray one from standing
+  // out from the rest of the outline.
+  let far = vec2i(Q.dims.xy) - 1;
+  let cover = clamp(emission_cov[k].w, 0., 1.);
+  var own = vec3f(0.);
+  var least = vec3f(1e9);
+  var most = vec3f(0.);
+  var beside = 0;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let q = clamp(p + vec2i(x, y), vec2i(0), far);
+      let j = u32(q.y) * Q.dims.x + u32(q.x);
+      let c = clamp(emission_cov[j].w, 0., 1.);
+      if (c <= .05 && j != k) { continue; }
+      let floor = unpack2x16unorm(bitcast<u32>(film[j].w));
+      let light = max(film[j].xyz - full * (floor.y / .49 * FLOOR_MOST * floor.x), vec3f(0.)) / max(c, 1e-4);
+      if (j == k) { own = light; continue; }
+      least = min(least, light);
+      most = max(most, light);
+      beside++;
+    }
+  }
+  if (beside > 1) { own = clamp(own, least, most); }
+  return own * cover + direct(k);
 }
 const FLOOR_REACH = 3;
 fn finish_floor(xy: vec2i, idx: u32, light: vec3f) -> vec3f {
