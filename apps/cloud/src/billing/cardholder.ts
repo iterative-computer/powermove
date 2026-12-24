@@ -14,7 +14,7 @@ import { user } from '../db/auth-schema';
 import { outer } from '../db/list';
 import { checkoutSessions, stripeCustomers, workspaceMembers } from '../db/schema';
 import { lockBalance } from './ledger';
-import { closeCheckouts, liveSubscriptions, stripeClient } from './stripe';
+import { closeCheckouts, liveSubscriptions, stripeClient, voidStorageInvoices } from './stripe';
 import { V2Error } from '../v2-error';
 
 /** Who pays for what: the workspace whose plan and credits they are, and the person at the page. */
@@ -100,6 +100,7 @@ async function contact(db: Db, which: SQL): Promise<Contact | undefined> {
 }
 /** Every saved way to pay goes from the customer, which becomes `next`'s. Safe to repeat. */
 async function takeOff(stripe: Stripe, customer: string, next: Contact | undefined) {
+  await voidStorageInvoices(stripe, customer);
   for (const method of await stripe.customers.listPaymentMethods(customer, { limit: 100 }).autoPagingToArray({ limit: 1000 })) await stripe.paymentMethods.detach(method.id);
   if (next) await stripe.customers.update(customer, { email: next.email, name: next.name, metadata: { userId: next.id } });
 }

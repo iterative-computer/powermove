@@ -7,7 +7,7 @@ import type { ProjectAccess } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import { each } from '../objects/ingest';
-import { admit, leaseEnd } from '../storage';
+import { admit, coming, leaseEnd, type Coming } from '../storage';
 import { pushLock } from '../sync/lines';
 import { refuseBytes, takesOnlyProxies } from '../sync/proxies';
 
@@ -75,10 +75,10 @@ export async function giveMedia(tx: Db, access: ProjectAccess, userId: string, m
   return ready.map((row) => row.sha256);
 }
 
-/** The bytes of files that count toward the workspace's storage only now. */
-export async function newMediaBytes(tx: Db, workspaceId: string, files: { sha256: string; size: number }[]): Promise<number> {
-  const held = new Set(rowsOf<{ sha256: string }>(await tx.execute(sql`select sha256 from workspace_media where workspace_id = ${workspaceId}::uuid and sha256 in ${list(files.map((f) => f.sha256))}`)).map((row) => row.sha256));
-  return files.filter((file) => !held.has(file.sha256)).reduce((sum, file) => sum + file.size, 0);
+/** What of these files the workspace keeps only from now on. */
+export async function comingMedia(tx: Db, workspaceId: string, files: { sha256: string; size: number }[]): Promise<Coming> {
+  const held = new Map(rowsOf<{ sha256: string; removed: boolean }>(await tx.execute(sql`select sha256, removed_at is not null as removed from workspace_media where workspace_id = ${workspaceId}::uuid and sha256 in ${list(files.map((f) => f.sha256))}`)).map((row) => [row.sha256, row.removed]));
+  return coming(files, ({ sha256 }) => held.get(sha256), ({ size }) => size);
 }
 
 /** Stores small files that arrived whole. */
@@ -91,13 +91,13 @@ export async function storeMedia(data: Data, bucket: R2Bucket, access: ProjectAc
   if (!good.length) return { stored: [], rejected };
   await refuseBytes(data.db, access.projectId, access.workspaceId, good.map(({ sha256 }) => sha256));
   const sizes = good.map(({ sha256, bytes }) => ({ sha256, size: bytes.length }));
-  await data.tx(async (tx) => admit(tx, access, userId, await newMediaBytes(tx, access.workspaceId, sizes)));
+  await data.tx(async (tx) => admit(tx, access, userId, await comingMedia(tx, access.workspaceId, sizes)));
   const blobs = new Map(rowsOf<{ sha256: string; key: string; ready: boolean }>(await data.db.execute(sql`
     insert into media_blobs (sha256, key, size) select r.sha256, 'media/' || gen_random_uuid(), r.size from ${rows(sizes, 'sha256 text, size bigint')} order by r.sha256
     on conflict (sha256) do update set last_seen_at = now() returning sha256, key, ready`)).map((row) => [row.sha256, row]));
   await each(good.filter((file) => !blobs.get(file.sha256)!.ready), async (file) => { await bucket.put(blobs.get(file.sha256)!.key, file.bytes); });
   const stored = await data.tx(async (tx) => {
-    await admit(tx, access, userId, await newMediaBytes(tx, access.workspaceId, sizes));
+    await admit(tx, access, userId, await comingMedia(tx, access.workspaceId, sizes));
     // The key is asked for again: cleanup may have deleted this row and its bytes since.
     await tx.execute(sql`update media_blobs b set ready = true from ${rows([...blobs.values()], 'sha256 text, key text')} where b.sha256 = r.sha256 and b.key = r.key`);
     return giveMedia(tx, access, userId, good.map((file) => file.sha256));

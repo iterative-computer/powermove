@@ -7,7 +7,9 @@ import { startAiSimulator, type Simulator } from '../scripts/ai-simulator';
 import { FakeCalls } from './calls';
 import { desc, eq } from 'drizzle-orm';
 import { planById } from '../src/billing/plans';
-import { subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { personKeys, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { PERSON_HEADER, type PersonAction, type PersonSubject } from '@powermove/registry/wire';
+import { mac } from './people-helpers';
 
 export interface Stack {
   app: ReturnType<typeof createApp>;
@@ -37,7 +39,7 @@ export async function stack(data: Data, email = 'jude@example.com', options: { c
     STRIPE_SECRET_KEY: FAKE_SECRET_KEY, STRIPE_WEBHOOK_SECRET: FAKE_WEBHOOK_SECRET, STRIPE_API_BASE: stripe.url,
     // The exact price ids, as production configures them (the Worker never resolves a plan by lookup key).
     STRIPE_PRICE_AEROLITE: priceId(stripe, 'powermove_aerolite_monthly'), STRIPE_PRICE_AERO: priceId(stripe, 'powermove_aero_monthly'),
-    STRIPE_PRICE_EXTRA_USAGE: priceId(stripe, 'powermove_extra_usage_1000'),
+    STRIPE_PRICE_EXTRA_USAGE: priceId(stripe, 'powermove_extra_usage_1000'), STRIPE_PRICE_STORAGE: priceId(stripe, 'powermove_storage_500'),
     OPENAI_API_KEY: 'simulator', ANTHROPIC_API_KEY: 'simulator',
     AERO_OPENAI_BASE_URL: `${ai.url}/openai/v1`, AERO_ANTHROPIC_BASE_URL: `${ai.url}/anthropic/v1`,
     ELEVENLABS_API_KEY: 'simulator-elevenlabs', ELEVENLABS_BASE_URL: `${ai.url}/elevenlabs`,
@@ -192,10 +194,20 @@ export async function pay(s: Stack, r: Response) {
   return { session, subscription: subscription as string, customer: customer as string };
 }
 export const cards = (s: Stack, customer: string) => [...s.stripe.state.paymentMethods.values()].filter(card => card.customer === customer).length;
-export const invoiceOf = (s: Stack, subscription: string) => [...s.stripe.state.invoices.values()].filter(invoice => invoice.parent.subscription_details.subscription === subscription).at(-1)!.id as string;
+export const invoiceOf = (s: Stack, subscription: string) => [...s.stripe.state.invoices.values()].filter(invoice => invoice.parent?.subscription_details.subscription === subscription).at(-1)!.id as string;
 
 /** `data` whose next transaction starts only once `act` is done: what someone does between a look and what follows it. */
 export function meanwhile(data: Data) {
   let next: (() => Promise<unknown>) | null = null;
   return { before: (act: () => Promise<unknown>) => { next = act; }, data: { ...data, tx: async (fn) => { const act = next; next = null; await act?.(); return data.tx(fn); } } as Data };
+}
+
+/** A Mac of this person's that signs what only a person may do: the header a request for `action` on `subject` needs. */
+export async function signer(s: Stack, data: Data, person: Person) {
+  const key = await mac();
+  const [made] = await data.db.insert(personKeys).values({ userId: person.id, name: 'Mac', publicKey: key.publicKey, usableAt: new Date(Date.now() - 1000) }).returning();
+  return async (action: PersonAction, subject: PersonSubject): Promise<Record<string, string>> => {
+    const asked = await (await s.request('/v2/person/challenges', { json: { action, subject } }, person.headers)).json() as { id: string; message: string };
+    return { [PERSON_HEADER]: `${made!.id}.${asked.id}.${await key.sign(asked.message)}` };
+  };
 }

@@ -11,6 +11,9 @@ export const PLANS: readonly Plan[] = [
   { id: 'aerolite', name: 'Aerolite', priceCents: 999, credits: 1000, lookupKey: 'powermove_aerolite_monthly', envPrice: 'STRIPE_PRICE_AEROLITE', forSale: true, includes: { guests: true, teams: false, librarySync: true, storageBytes: 10 * GB } },
   { id: 'aero', name: 'Aero', priceCents: 1999, credits: 2000, lookupKey: 'powermove_aero_monthly', envPrice: 'STRIPE_PRICE_AERO', forSale: false, includes: { guests: true, teams: true, librarySync: true, storageBytes: 250 * GB } },
 ];
+/** More storage than Aero includes, prepaid: this many cents for a GB stored for 30 days, paid in steps of at least $5. A new
+    customer may add 1 TB; past 10 TB they talk to us. */
+export const EXTRA_STORAGE = { centsPerGb: 3, stepCents: 500, lookupKey: 'powermove_storage_500', newBytes: 1000 * GB, mostBytes: 10_000 * GB } as const;
 export const isPlanId = (value: unknown): value is PlanId => PLANS.some(plan => plan.id === value);
 export const isForSale = (value: unknown): value is PlanId => PLANS.some(plan => plan.id === value && plan.forSale);
 export const planById = (id: PlanId): Plan => PLANS.find(plan => plan.id === id)!;
