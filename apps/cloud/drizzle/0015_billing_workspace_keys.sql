@@ -1,0 +1,2 @@
+CREATE UNIQUE INDEX "checkout_sessions_workspace_unique" ON "checkout_sessions" USING btree ("workspace_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "stripe_customers_workspace_unique" ON "stripe_customers" USING btree ("workspace_id");

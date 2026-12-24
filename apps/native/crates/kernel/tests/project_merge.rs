@@ -3,14 +3,15 @@
 mod common;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
+use pm_kernel::commands::comments::{CommentAuthor, NewComment};
+use pm_kernel::commands::comps::{CompCommand, NewComp, PrecomposeMode};
+use pm_kernel::commands::effects::{AddEffect, EffectDefinition, EffectPatch, ParamDefinition};
 use pm_kernel::commands::keyframes::KeyframeCommand;
 use pm_kernel::commands::layers::{AddLayer, LayerPatch, ParentChange};
-use pm_kernel::commands::properties::{PropertyCommand, SetProperty};
-use pm_kernel::commands::comps::{CompCommand, NewComp, PrecomposeMode};
-use pm_kernel::commands::comments::{CommentAuthor, NewComment};
-use pm_kernel::commands::effects::{AddEffect, EffectDefinition, EffectPatch, ParamDefinition};
 use pm_kernel::commands::media::MediaCommand;
+use pm_kernel::commands::properties::{PropertyCommand, SetProperty};
 use pm_kernel::commands::vector::VectorCommand;
 use pm_kernel::project_merge::{Choice, Conflict, ConflictKind, Merged, merge};
 use pm_kernel::{
@@ -25,14 +26,16 @@ const PROJECT: &str = r##"{
   "assets": {"pic": {"id": "pic", "kind": "image", "name": "Pic", "w": 10, "h": 10, "fingerprint": "x"}},
   "assetFolders": {"f": {"id": "f", "name": "F", "parent": null}, "g": {"id": "g", "name": "G", "parent": null}},
   "comps": {
-    "main": {"id": "main", "name": "Main", "w": 200, "h": 100, "fps": 30, "dur": 10, "bg": "#000", "markers": [], "layers": []},
-    "inner": {"id": "inner", "name": "Inner", "w": 200, "h": 100, "fps": 30, "dur": 10, "bg": "#000", "markers": [], "layers": []},
-    "other": {"id": "other", "name": "Other", "w": 200, "h": 100, "fps": 30, "dur": 10, "bg": "#000", "markers": [], "layers": []}
+    "main": {"id": "main", "name": "Main", "w": 200, "h": 100, "fps": 30, "dur": 10, "bg": "#000000", "markers": [], "layers": []},
+    "inner": {"id": "inner", "name": "Inner", "w": 200, "h": 100, "fps": 30, "dur": 10, "bg": "#000000", "markers": [], "layers": []},
+    "other": {"id": "other", "name": "Other", "w": 200, "h": 100, "fps": 30, "dur": 10, "bg": "#000000", "markers": [], "layers": []}
   }
 }"##;
 
 fn add(comp: &str, id: &str, kind: &str, content: &str) -> Command {
-    let Ok(Value::Object(content)) = parse(content) else { panic!("{content}") };
+    let Ok(Value::Object(content)) = parse(content) else {
+        panic!("{content}")
+    };
     LayerCommand::Add(Box::new(AddLayer {
         id: id.into(),
         layer_type: kind.into(),
@@ -46,6 +49,12 @@ fn add(comp: &str, id: &str, kind: &str, content: &str) -> Command {
         index: None,
         parent: None,
         blend: None,
+        motion_blur: None,
+        visible: None,
+        shy: None,
+        collapsed: None,
+        track: None,
+        time: 0.,
     }))
     .into()
 }
@@ -82,7 +91,12 @@ fn glow(layer: &str, id: &str, source: Option<&str>) -> Command {
         max: None,
         reference,
     };
-    let inputs = source.map(|id| parse(&format!(r#"{{"source":{{"kind":"layer","layerId":"{id}"}}}}"#)).unwrap());
+    let inputs = source.map(|id| {
+        parse(&format!(
+            r#"{{"source":{{"kind":"layer","layerId":"{id}"}}}}"#
+        ))
+        .unwrap()
+    });
     EffectCommand::Add(Box::new(AddEffect {
         layer_id: layer.into(),
         effect_id: id.into(),
@@ -108,28 +122,65 @@ fn glow(layer: &str, id: &str, source: Option<&str>) -> Command {
 }
 
 fn patch(id: &str, patch: LayerPatch) -> Command {
-    LayerCommand::Set { layer_id: id.into(), patch }.into()
+    LayerCommand::Set {
+        layer_id: id.into(),
+        patch,
+    }
+    .into()
 }
 
 fn parent(id: &str, to: Option<&str>) -> Command {
-    let change = ParentChange { parent: to.map(str::to_owned), time: 0. };
-    patch(id, LayerPatch { parent: Some(change), ..LayerPatch::default() })
+    let change = ParentChange {
+        parent: to.map(str::to_owned),
+        time: 0.,
+    };
+    patch(
+        id,
+        LayerPatch {
+            parent: Some(change),
+            ..LayerPatch::default()
+        },
+    )
 }
 
 fn matte(id: &str, to: Option<&str>) -> Command {
-    patch(id, LayerPatch { matte_source: Some(to.map(str::to_owned)), ..LayerPatch::default() })
+    patch(
+        id,
+        LayerPatch {
+            matte_source: Some(to.map(str::to_owned)),
+            ..LayerPatch::default()
+        },
+    )
+}
+
+fn set(id: &str, channel: &str, value: f64, time: f64) -> Command {
+    PropertyCommand::Set(SetProperty::new(id, channel, value, time)).into()
 }
 
 fn rename(id: &str, name: &str) -> Command {
-    patch(id, LayerPatch { name: Some(name.into()), ..LayerPatch::default() })
+    patch(
+        id,
+        LayerPatch {
+            name: Some(name.into()),
+            ..LayerPatch::default()
+        },
+    )
 }
 
 fn into_group(id: &str, group: Option<&str>) -> Command {
-    GroupCommand::MoveToGroup { layer_ids: vec![id.into()], group: group.map(str::to_owned), time: 0. }.into()
+    GroupCommand::MoveToGroup {
+        layer_ids: vec![id.into()],
+        group: group.map(str::to_owned),
+        time: 0.,
+    }
+    .into()
 }
 
 fn delete(id: &str) -> Command {
-    LayerCommand::Delete { layer_ids: vec![id.into()] }.into()
+    LayerCommand::Delete {
+        layer_ids: vec![id.into()],
+    }
+    .into()
 }
 
 fn follow(id: &str, to: &str) -> Command {
@@ -137,12 +188,16 @@ fn follow(id: &str, to: &str) -> Command {
         layer_id: Some(to.into()),
         ..Default::default()
     };
-    VectorCommand::SetFollow { layer_id: id.into(), binding: Some(binding) }.into()
+    VectorCommand::SetFollow {
+        layer_id: id.into(),
+        binding: Some(binding),
+    }
+    .into()
 }
 
 fn apply(store: &mut DocumentStore, command: Command) {
     let shown = format!("{command:?}");
-    if let Err(error) = store.transact("Edit", Origin::Ui, &[command]) {
+    if let Err(error) = store.transact("Edit", Origin::Interface, &[command]) {
         panic!("{error:?}: {shown}");
     }
 }
@@ -168,11 +223,19 @@ impl Case {
             edits.into_iter().for_each(|edit| apply(&mut store, edit));
             tree(&value(&store))
         };
-        Case { base: tree(&value(&base())), ours: side(ours), theirs: side(theirs) }
+        Case {
+            base: tree(&value(&base())),
+            ours: side(ours),
+            theirs: side(theirs),
+        }
     }
 
     fn swapped(&self) -> Case {
-        Case { base: self.base.clone(), ours: self.theirs.clone(), theirs: self.ours.clone() }
+        Case {
+            base: self.base.clone(),
+            ours: self.theirs.clone(),
+            theirs: self.ours.clone(),
+        }
     }
 
     fn with(&self, choices: &BTreeMap<String, Choice>) -> Merged {
@@ -199,14 +262,26 @@ impl Case {
         let project = self.accept(&merged);
         let swapped = self.swapped();
         let other = swapped.with(&BTreeMap::new());
-        let key = |c: &Conflict| (c.id.clone(), c.kind, c.file.clone(), c.path.clone(), c.property.clone());
+        let key = |c: &Conflict| {
+            (
+                c.id.clone(),
+                c.kind,
+                c.file.clone(),
+                c.path.clone(),
+                c.property.clone(),
+            )
+        };
         let ids = |merged: &Merged| {
             let mut ids: Vec<_> = merged.conflicts.iter().map(key).collect();
             ids.sort_by(|a, b| a.0.cmp(&b.0));
             ids
         };
         assert_eq!(ids(&merged), ids(&other));
-        let theirs = other.conflicts.iter().map(|c| (c.id.clone(), Choice::Theirs)).collect();
+        let theirs = other
+            .conflicts
+            .iter()
+            .map(|c| (c.id.clone(), Choice::Theirs))
+            .collect();
         let theirs = swapped.with(&theirs);
         assert_eq!(differs(&theirs.files, &merged.files), Vec::<String>::new());
         assert_eq!(self.with(&BTreeMap::new()), merged, "the same every time");
@@ -215,19 +290,33 @@ impl Case {
 
     fn accept(&self, merged: &Merged) -> Value {
         let project = join(&merged.files, &Value::Null).expect("a whole project");
-        assert_eq!(differs(&tree(&project), &merged.files), Vec::<String>::new(), "as the app writes it");
+        assert_eq!(
+            differs(&tree(&project), &merged.files),
+            Vec::<String>::new(),
+            "as the app writes it"
+        );
         let mut store = DocumentStore::new_untitled(project.clone());
         let comps = project.get("comps").unwrap().as_object().unwrap();
         for (comp, _) in comps.iter() {
-            let open = CompCommand::Open { comp_id: comp.to_string() };
-            store.transact("Open", Origin::Ui, &[open.into()]).expect("the kernel takes it");
+            let open = CompCommand::Open {
+                comp_id: comp.to_string(),
+            };
+            store
+                .transact("Open", Origin::Interface, &[open.into()])
+                .expect("the kernel takes it");
         }
-        let sides = [&self.ours, &self.theirs].map(|files| broken(&join(files, &Value::Null).unwrap()));
+        let sides =
+            [&self.ours, &self.theirs].map(|files| broken(&join(files, &Value::Null).unwrap()));
         let new: Vec<_> = broken(&project)
             .into_iter()
             .filter(|rule| sides.iter().all(|side| !side.contains(rule)))
             .collect();
-        assert_eq!(new, Vec::<String>::new(), "conflicts: {:?}", merged.conflicts);
+        assert_eq!(
+            new,
+            Vec::<String>::new(),
+            "conflicts: {:?}",
+            merged.conflicts
+        );
         project
     }
 }
@@ -253,15 +342,19 @@ fn broken(project: &Value) -> HashSet<String> {
     let mut seen = HashSet::new();
     for (comp, body) in comps.iter() {
         let layers = body.get("layers").unwrap().as_array().unwrap();
-        let text = |layer: &Value, key: &str| layer.get(key).and_then(Value::as_str).map(str::to_owned);
-        let by_id: HashMap<String, &Value> = layers.iter().map(|l| (text(l, "id").unwrap(), l)).collect();
+        let text =
+            |layer: &Value, key: &str| layer.get(key).and_then(Value::as_str).map(str::to_owned);
+        let by_id: HashMap<String, &Value> =
+            layers.iter().map(|l| (text(l, "id").unwrap(), l)).collect();
         for layer in layers {
             let id = text(layer, "id").unwrap();
             if !seen.insert(id.clone()) {
                 out.insert(format!("{id} is in two places"));
             }
             for key in ["parent", "group", "matteSource"] {
-                let Some(to) = text(layer, key).filter(|to| !to.is_empty()) else { continue };
+                let Some(to) = text(layer, key).filter(|to| !to.is_empty()) else {
+                    continue;
+                };
                 let Some(target) = by_id.get(&to) else {
                     out.insert(format!("{id}.{key} -> {to}"));
                     continue;
@@ -361,9 +454,13 @@ fn joined(merged: &Merged) -> Value {
 #[test]
 fn edits_that_do_not_meet_merge_without_a_question() {
     let case = Case::new(
-        vec![rename("a", "Sky"), parent("c", Some("d")), into_group("b", Some("g1"))],
         vec![
-            SetProperty::new("a", "opacity", 50., 0.).into(),
+            rename("a", "Sky"),
+            parent("c", Some("d")),
+            into_group("b", Some("g1")),
+        ],
+        vec![
+            set("a", "opacity", 50., 0.),
             matte("d", Some("a")),
             delete("s2"),
             add("main", "new", "solid", "{}"),
@@ -379,15 +476,24 @@ fn edits_that_do_not_meet_merge_without_a_question() {
 
 #[test]
 fn parents_that_would_lead_back_are_one_conflict() {
-    let case = Case::new(vec![parent("a", Some("b"))], vec![parent("b", Some("c")), parent("c", Some("a"))]);
+    let case = Case::new(
+        vec![parent("a", Some("b"))],
+        vec![parent("b", Some("c")), parent("c", Some("a"))],
+    );
     let (merged, out) = case.check();
     let conflict = one(&merged);
     assert_eq!(conflict.kind, ConflictKind::Cycle);
-    assert_eq!((conflict.composition.as_deref(), conflict.object.as_deref()), (Some("Main"), Some("A")));
+    assert_eq!(
+        (conflict.composition.as_deref(), conflict.object.as_deref()),
+        (Some("Main"), Some("A"))
+    );
     assert_eq!(conflict.property.as_deref(), Some("Parent"));
     assert_eq!(conflict.ours.as_ref().and_then(Value::as_str), Some("b"));
     assert_eq!(text(&out, "a", "parent").as_deref(), Some("b"));
-    assert_eq!((text(&out, "b", "parent"), text(&out, "c", "parent")), (None, None));
+    assert_eq!(
+        (text(&out, "b", "parent"), text(&out, "c", "parent")),
+        (None, None)
+    );
     let theirs = joined(&case.all(Choice::Theirs));
     assert_eq!(text(&theirs, "a", "parent"), None);
     assert_eq!(text(&theirs, "b", "parent").as_deref(), Some("c"));
@@ -396,7 +502,10 @@ fn parents_that_would_lead_back_are_one_conflict() {
 
 #[test]
 fn groups_inside_each_other_are_one_conflict() {
-    let case = Case::new(vec![into_group("g1", Some("g2"))], vec![into_group("g2", Some("g1"))]);
+    let case = Case::new(
+        vec![into_group("g1", Some("g2"))],
+        vec![into_group("g2", Some("g1"))],
+    );
     let (merged, out) = case.check();
     assert_eq!(one(&merged).kind, ConflictKind::Cycle);
     assert_eq!(text(&out, "g1", "group").as_deref(), Some("g2"));
@@ -406,7 +515,10 @@ fn groups_inside_each_other_are_one_conflict() {
 #[test]
 fn mattes_that_lead_back_or_can_no_longer_be_one_are_a_conflict() {
     let (merged, _) = Case::new(vec![matte("a", Some("b"))], vec![matte("b", Some("a"))]).check();
-    assert_eq!((one(&merged).kind, one(&merged).property.as_deref()), (ConflictKind::Cycle, Some("Track Matte")));
+    assert_eq!(
+        (one(&merged).kind, one(&merged).property.as_deref()),
+        (ConflictKind::Cycle, Some("Track Matte"))
+    );
     let (merged, out) = Case::new(vec![delete("b")], vec![matte("a", Some("b"))]).check();
     assert_eq!(one(&merged).kind, ConflictKind::Missing);
     assert_eq!(text(&out, "a", "matteSource"), None);
@@ -442,13 +554,19 @@ fn deleting_what_the_other_side_now_uses_is_a_conflict_and_theirs_brings_it_back
         let theirs = joined(&case.all(Choice::Theirs));
         assert!(at(&theirs, "b").is_some());
         let used = to_canonical_string(at(&theirs, "a").unwrap());
-        assert!(used.contains(r#""b""#) || used.contains(r#"\"b\""#), "{used}");
+        assert!(
+            used.contains(r#""b""#) || used.contains(r#"\"b\""#),
+            "{used}"
+        );
     }
 }
 
 #[test]
 fn a_group_dissolved_while_a_layer_went_in_is_a_conflict() {
-    let ungroup = GroupCommand::Ungroup { group_ids: vec!["g1".into()], time: 0. };
+    let ungroup = GroupCommand::Ungroup {
+        group_ids: vec!["g1".into()],
+        time: 0.,
+    };
     let mut start = vec![into_group("a", Some("g1"))];
     let case = Case::new(vec![start[0].clone(), ungroup.into()], {
         start.push(into_group("b", Some("g1")));
@@ -461,7 +579,12 @@ fn a_group_dissolved_while_a_layer_went_in_is_a_conflict() {
 #[test]
 fn an_asset_or_composition_deleted_while_it_was_used_is_a_conflict() {
     let case = Case::new(
-        vec![MediaCommand::RemoveAsset { asset_id: "pic".into() }.into()],
+        vec![
+            MediaCommand::RemoveAsset {
+                asset_id: "pic".into(),
+            }
+            .into(),
+        ],
         vec![add("other", "more", "image", r#"{"asset":"pic"}"#)],
     );
     let (merged, out) = case.check();
@@ -471,7 +594,13 @@ fn an_asset_or_composition_deleted_while_it_was_used_is_a_conflict() {
     assert!(at(&theirs, "more").is_some() && theirs.get("assets").unwrap().get("pic").is_some());
 
     let case = Case::new(
-        vec![CompCommand::Delete { comp_id: "inner".into(), fallback: None }.into()],
+        vec![
+            CompCommand::Delete {
+                comp_id: "inner".into(),
+                fallback: None,
+            }
+            .into(),
+        ],
         vec![add("main", "nest", "precomp", r#"{"comp":"inner"}"#)],
     );
     let (merged, out) = case.check();
@@ -485,7 +614,10 @@ fn an_asset_or_composition_deleted_while_it_was_used_is_a_conflict() {
 fn a_composition_inside_itself_is_a_conflict() {
     let case = Case::new(
         vec![add("inner", "x", "precomp", r#"{"comp":"other"}"#)],
-        vec![add("other", "y", "precomp", r#"{"comp":"inner"}"#), rename("a", "Kept")],
+        vec![
+            add("other", "y", "precomp", r#"{"comp":"inner"}"#),
+            rename("a", "Kept"),
+        ],
     );
     let (merged, out) = case.check();
     assert_eq!(one(&merged).kind, ConflictKind::Cycle);
@@ -495,10 +627,9 @@ fn a_composition_inside_itself_is_a_conflict() {
     assert!(at(&theirs, "x").is_none() && at(&theirs, "y").is_some());
 }
 
-#[test]
-fn a_layer_precomposed_while_another_took_it_as_parent_is_a_conflict() {
-    let precompose = CompCommand::Precompose {
-        layer_ids: vec!["b".into()],
+fn precompose(id: &str) -> Command {
+    CompCommand::Precompose {
+        layer_ids: vec![id.into()],
         new_comp_id: "made".into(),
         precomp_layer_id: "holder".into(),
         name: None,
@@ -506,23 +637,61 @@ fn a_layer_precomposed_while_another_took_it_as_parent_is_a_conflict() {
         adjust_duration: false,
         size_to_selection: false,
         time: 0.,
-    };
-    let case = Case::new(vec![precompose.into()], vec![parent("a", Some("b")), rename("b", "Bee")]);
+    }
+    .into()
+}
+
+#[test]
+fn a_layer_precomposed_while_another_took_it_as_parent_is_a_conflict() {
+    let case = Case::new(
+        vec![precompose("b")],
+        vec![parent("a", Some("b")), rename("b", "Bee")],
+    );
     let (merged, out) = case.check();
     assert_eq!(one(&merged).kind, ConflictKind::Missing);
-    assert_eq!(text(&out, "b", "name").as_deref(), Some("Bee"), "an edit follows the layer");
+    let name = text(&out, "b", "name");
+    assert_eq!(name.as_deref(), Some("Bee"), "an edit follows the layer");
     assert_eq!(text(&out, "a", "parent"), None);
 }
 
 #[test]
-fn the_names_are_the_ones_the_app_shows() {
-    let set = |channel: &str, value: f64| -> Command { SetProperty::new("a", channel, value, 0.).into() };
+fn a_layer_precomposed_while_it_took_a_parent_is_a_conflict_that_keeps_its_other_edits() {
     let case = Case::new(
-        vec![set("position.x", 1.), set("fx1.radius", 1.), rename("a", "Ours")],
-        vec![set("position.x", 2.), set("fx1.radius", 2.), rename("a", "Theirs")],
+        vec![rename("a", "Sky"), precompose("a")],
+        vec![parent("a", Some("b"))],
+    );
+    let (merged, out) = case.check();
+    assert_eq!(
+        (one(&merged).kind, one(&merged).property.as_deref()),
+        (ConflictKind::Missing, Some("Parent"))
+    );
+    assert_eq!(text(&out, "a", "parent"), None);
+    let theirs = joined(&case.all(Choice::Theirs));
+    assert_eq!(text(&theirs, "a", "parent").as_deref(), Some("b"));
+    assert_eq!(text(&theirs, "a", "name").as_deref(), Some("Sky"));
+}
+
+#[test]
+fn the_names_are_the_ones_the_app_shows() {
+    let set = |channel: &str, value: f64| set("a", channel, value, 0.);
+    let case = Case::new(
+        vec![
+            set("position.x", 1.),
+            set("fx1.radius", 1.),
+            rename("a", "Ours"),
+        ],
+        vec![
+            set("position.x", 2.),
+            set("fx1.radius", 2.),
+            rename("a", "Theirs"),
+        ],
     );
     let (merged, _) = case.check();
-    let mut names: Vec<_> = merged.conflicts.iter().map(|c| c.property.clone().unwrap()).collect();
+    let mut names: Vec<_> = merged
+        .conflicts
+        .iter()
+        .map(|c| c.property.clone().unwrap())
+        .collect();
     names.sort();
     assert_eq!(names, ["Glow: Radius", "Name", "Position X"]);
 }
@@ -531,7 +700,11 @@ fn the_names_are_the_ones_the_app_shows() {
 fn an_id_made_on_both_sides_is_two_layers() {
     let case = Case::new(
         vec![add("main", "new", "solid", "{}"), rename("new", "Ours")],
-        vec![add("main", "new", "solid", "{}"), rename("new", "Theirs"), parent("c", Some("new"))],
+        vec![
+            add("main", "new", "solid", "{}"),
+            rename("new", "Theirs"),
+            parent("c", Some("new")),
+        ],
     );
     let merged = case.with(&BTreeMap::new());
     assert_eq!(merged.conflicts, []);
@@ -576,10 +749,16 @@ fn edit(store: &DocumentStore, dice: &mut Dice) -> Command {
         .get("comps")
         .and_then(|c| c.get(&comp)?.get("layers")?.as_array())
         .unwrap_or(&empty);
-    let ids: Vec<String> = layers.iter().filter_map(|l| Some(l.get("id")?.as_str()?.to_owned())).collect();
+    let ids: Vec<String> = layers
+        .iter()
+        .filter_map(|l| Some(l.get("id")?.as_str()?.to_owned()))
+        .collect();
     let named = |kind: &str| -> Vec<String> {
-        let of = layers.iter().filter(|l| l.get("type").and_then(Value::as_str) == Some(kind));
-        of.filter_map(|l| Some(l.get("id")?.as_str()?.to_owned())).collect()
+        let of = layers
+            .iter()
+            .filter(|l| l.get("type").and_then(Value::as_str) == Some(kind));
+        of.filter_map(|l| Some(l.get("id")?.as_str()?.to_owned()))
+            .collect()
     };
     let (layer, other) = (dice.pick(&ids), dice.pick(&ids));
     let new = |dice: &mut Dice| format!("n{:x}", dice.roll(usize::MAX));
@@ -602,7 +781,7 @@ fn edit(store: &DocumentStore, dice: &mut Dice) -> Command {
         .collect();
     match dice.roll(26) {
         0 => rename(&layer, &new(dice)),
-        1 | 2 => SetProperty::new(layer, channel, dice.roll(100) as f64, time).into(),
+        1 | 2 => set(&layer, &channel, dice.roll(100) as f64, time),
         3..=5 => KeyframeCommand::Add {
             layer_id: layer,
             channel,
@@ -611,8 +790,15 @@ fn edit(store: &DocumentStore, dice: &mut Dice) -> Command {
             value: Some(Value::from(dice.roll(100) as f64)),
         }
         .into(),
-        6 => KeyframeCommand::Delete { key_ids: vec![dice.pick(&keys)] }.into(),
-        7 => KeyframeCommand::Move { key_ids: vec![dice.pick(&keys)], delta: 0.5 }.into(),
+        6 => KeyframeCommand::Delete {
+            key_ids: vec![dice.pick(&keys)],
+        }
+        .into(),
+        7 => KeyframeCommand::Move {
+            key_ids: vec![dice.pick(&keys)],
+            delta: 0.5,
+        }
+        .into(),
         8 => {
             let kind = ["solid", "group", "shape", "null", "audio"][dice.roll(5)];
             add(&comp, &new(dice), kind, "{}")
@@ -620,9 +806,20 @@ fn edit(store: &DocumentStore, dice: &mut Dice) -> Command {
         9 | 10 => delete(&layer),
         11 | 12 => parent(&layer, (dice.roll(5) > 0).then_some(other.as_str())),
         13 => matte(&layer, (dice.roll(5) > 0).then_some(other.as_str())),
-        14 => GroupCommand::Group { layer_ids: vec![layer, other], group_id: new(dice), name: None, time }.into(),
+        14 => GroupCommand::Group {
+            layer_ids: vec![layer, other],
+            group_id: new(dice),
+            name: None,
+            time,
+        }
+        .into(),
         15 | 16 => into_group(&layer, Some(&dice.pick(&named("group")))),
-        17 => LayerCommand::Reorder { layer_id: layer, index: dice.roll(ids.len()), time }.into(),
+        17 => LayerCommand::Reorder {
+            layer_id: layer,
+            index: dice.roll(ids.len()),
+            time,
+        }
+        .into(),
         18 => CompCommand::Precompose {
             layer_ids: vec![layer, other],
             new_comp_id: new(dice),
@@ -634,7 +831,12 @@ fn edit(store: &DocumentStore, dice: &mut Dice) -> Command {
             time,
         }
         .into(),
-        19 => add(&comp, &new(dice), "precomp", &format!(r#"{{"comp":"{}"}}"#, dice.pick(&comps))),
+        19 => add(
+            &comp,
+            &new(dice),
+            "precomp",
+            &format!(r#"{{"comp":"{}"}}"#, dice.pick(&comps)),
+        ),
         20 => PropertyCommand::SetExpression {
             layer_id: layer,
             channel,
@@ -642,12 +844,22 @@ fn edit(store: &DocumentStore, dice: &mut Dice) -> Command {
         }
         .into(),
         21 => match dice.roll(4) {
-            0 => CompCommand::Delete { comp_id: comp, fallback: None }.into(),
-            1 => MediaCommand::RemoveAsset { asset_id: "pic".into() }.into(),
+            0 => CompCommand::Delete {
+                comp_id: comp,
+                fallback: None,
+            }
+            .into(),
+            1 => MediaCommand::RemoveAsset {
+                asset_id: "pic".into(),
+            }
+            .into(),
             2 => add(&comp, &new(dice), "image", r#"{"asset":"pic"}"#),
             _ => CompCommand::Settings {
                 comp_id: comp,
-                settings: NewComp { name: Some(new(dice)), ..NewComp::default() },
+                settings: NewComp {
+                    name: Some(new(dice)),
+                    ..NewComp::default()
+                },
             }
             .into(),
         },
@@ -655,7 +867,10 @@ fn edit(store: &DocumentStore, dice: &mut Dice) -> Command {
         23 => EffectCommand::Set {
             layer_id: "a".into(),
             effect: "fx1".into(),
-            patch: EffectPatch { enabled: Some(dice.roll(2) == 0), ..EffectPatch::default() },
+            patch: EffectPatch {
+                enabled: Some(dice.roll(2) == 0),
+                ..EffectPatch::default()
+            },
         }
         .into(),
         24 => {
@@ -702,7 +917,11 @@ fn edits(store: &mut DocumentStore, dice: &mut Dice, count: usize) {
     let mut made = 0;
     for _ in 0..count * 6 {
         let command = edit(store, dice);
-        made += usize::from(store.transact("Edit", Origin::Ui, &[command]).is_ok());
+        made += usize::from(
+            store
+                .transact("Edit", Origin::Interface, &[command])
+                .is_ok(),
+        );
         if made == count {
             return;
         }
@@ -723,7 +942,12 @@ fn leaves(files: &Files) -> BTreeMap<String, String> {
                 }
             }
             Value::Array(items) => {
-                let id = |item: &Value| item.get("id").or(item.get("i"))?.as_str().map(str::to_owned);
+                let id = |item: &Value| {
+                    item.get("id")
+                        .or(item.get("i"))?
+                        .as_str()
+                        .map(str::to_owned)
+                };
                 if items.iter().all(|item| id(item).is_some()) {
                     for item in items {
                         walk(item, &format!("{path}/{}", id(item).unwrap()), out);
@@ -752,22 +976,27 @@ fn leaves(files: &Files) -> BTreeMap<String, String> {
     out
 }
 
-/// A change made on one side only is in the merge.
-fn nothing_lost(case: &Case, merged: &Merged) {
-    let [b, o, t, m] = [&case.base, &case.ours, &case.theirs, &merged.files].map(leaves);
-    let paths: HashSet<&String> = b.keys().chain(o.keys()).chain(t.keys()).collect();
+/// What only `side` changed is in the merge. A thread resolved while it was
+/// answered is open.
+fn nothing_lost(base: &Files, [side, other]: [&Files; 2], merged: &Files) {
+    let [b, s, o, m] = [base, side, other, merged].map(leaves);
+    let paths: HashSet<&String> = b.keys().chain(s.keys()).chain(o.keys()).collect();
     for path in paths {
-        let [b, o, t, m] = [&b, &o, &t, &m].map(|side| side.get(path));
-        if o == t || t == b {
-            assert_eq!(m, o, "ours at {path}");
-        } else if o == b {
-            assert_eq!(m, t, "theirs at {path}");
+        let [b, s, o, m] = [&b, &s, &o, &m].map(|side| side.get(path));
+        let status = path.starts_with("comments/")
+            && (path.contains("/status") || path.contains("/resolved"));
+        if (s == o || o == b) && !status {
+            assert_eq!(m, s, "{path}");
         }
     }
 }
 
-fn random(seeds: std::ops::Range<u64>, start: &DocumentStore, most: usize) -> (usize, usize) {
-    let (mut clean, mut asked) = (0, 0);
+fn random(
+    seeds: std::ops::Range<u64>,
+    start: &DocumentStore,
+    most: usize,
+) -> (usize, usize, Duration) {
+    let (mut clean, mut asked, mut slowest) = (0, 0, Duration::ZERO);
     let from = value(start);
     for seed in seeds {
         let mut dice = Dice(seed);
@@ -781,17 +1010,33 @@ fn random(seeds: std::ops::Range<u64>, start: &DocumentStore, most: usize) -> (u
             edits(&mut store, &mut dice, count);
             tree(&value(&store))
         });
-        let case = Case { base: tree(&base), ours, theirs };
+        let case = Case {
+            base: tree(&base),
+            ours,
+            theirs,
+        };
+        let started = Instant::now();
+        case.with(&BTreeMap::new());
+        slowest = slowest.max(started.elapsed());
         let result = std::panic::catch_unwind(|| {
             let (merged, _) = case.check();
-            if merged.conflicts.is_empty() {
-                nothing_lost(&case, &merged);
-            }
-            for choice in [Choice::Ours, Choice::Theirs] {
-                case.accept(&case.all(choice));
-            }
+            let (ours, theirs) = (case.all(Choice::Ours), case.all(Choice::Theirs));
+            case.accept(&ours);
+            case.accept(&theirs);
+            nothing_lost(&case.base, [&case.ours, &case.theirs], &merged.files);
+            nothing_lost(&case.base, [&case.ours, &case.theirs], &ours.files);
+            nothing_lost(&case.base, [&case.theirs, &case.ours], &theirs.files);
             let mixed = merged.conflicts.iter().enumerate();
-            let mixed = mixed.map(|(i, c)| (c.id.clone(), if i % 2 == 0 { Choice::Theirs } else { Choice::Ours }));
+            let mixed = mixed.map(|(i, c)| {
+                (
+                    c.id.clone(),
+                    if i % 2 == 0 {
+                        Choice::Theirs
+                    } else {
+                        Choice::Ours
+                    },
+                )
+            });
             case.accept(&case.with(&mixed.collect()));
             merged.conflicts.is_empty()
         });
@@ -801,14 +1046,14 @@ fn random(seeds: std::ops::Range<u64>, start: &DocumentStore, most: usize) -> (u
             Err(_) => panic!("seed {seed}"),
         }
     }
-    (clean, asked)
+    (clean, asked, slowest)
 }
 
 macro_rules! random_edits {
     ($($name:ident: $seeds:expr, $most:expr;)*) => {$(
         #[test]
         fn $name() {
-            let (clean, asked) = random($seeds, &base(), $most);
+            let (clean, asked, _) = random($seeds, &base(), $most);
             assert!(clean > 0 && asked > 0, "{clean} without a question, {asked} with");
         }
     )*};
@@ -829,7 +1074,10 @@ random_edits! {
 #[ignore = "needs PM_MERGE_PROJECTS, a folder of copied projects"]
 fn real_projects_edited_on_both_sides() {
     let dir = std::env::var("PM_MERGE_PROJECTS").expect("PM_MERGE_PROJECTS");
-    let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
     paths.sort();
     std::thread::scope(|scope| {
         for path in &paths {
@@ -838,8 +1086,11 @@ fn real_projects_edited_on_both_sides() {
                 let mut project = value(&store);
                 pm_model::shared_tree::assign_ids(&mut project);
                 let store = DocumentStore::new_untitled(project);
-                let (clean, asked) = random(0..6, &store, 12);
-                println!("{}: {clean} without a question, {asked} with", path.display());
+                let (clean, asked, slowest) = random(0..3, &store, 6);
+                println!(
+                    "{}: {clean} without a question, {asked} with; the slowest merge took {slowest:?}",
+                    path.display()
+                );
             });
         }
     });

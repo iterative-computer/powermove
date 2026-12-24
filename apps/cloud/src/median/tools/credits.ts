@@ -24,13 +24,13 @@ export function creditTools(data: Data, env: CloudflareBindings) {
           const account = await accountOf(data.db, context);
           if (!account) return UNKNOWN;
           const unit = creditUnit(env);
-          const state = await billingState(data.db, account.id, unit);
+          const state = await billingState(data.db, account.workspaceId, unit);
           if (!state.period || unit === null) return { known: true, plan: state.plan?.name ?? 'Free', credits: state.credits, extraUsage: state.extra, days: [], requests: [] };
           const rows = await data.db.select({
             at: creditLedger.createdAt, model: creditLedger.model, kind: creditLedger.kind, cost: creditLedger.costNanoUsd, hold: creditLedger.holdNanoUsd, extra: creditLedger.extraNanoUsd,
             estimated: creditLedger.estimated, source: creditLedger.usageSource,
           }).from(creditLedger)
-            .where(and(eq(creditLedger.userId, account.id), inArray(creditLedger.kind, ['spend', 'hold']), sql`${creditLedger.periodStart} = ${state.period.start}::timestamptz`))
+            .where(and(eq(creditLedger.workspaceId, account.workspaceId), inArray(creditLedger.kind, ['spend', 'hold']), sql`${creditLedger.periodStart} = ${state.period.start}::timestamptz`))
             .orderBy(desc(creditLedger.createdAt)).limit(Math.min(20, Math.max(1, Math.round(recent ?? 10))));
           return {
             known: true,
@@ -77,10 +77,10 @@ export function creditTools(data: Data, env: CloudflareBindings) {
           if (!account) return UNKNOWN;
           const key = callKey(context, 'goodwill');
           const result = await data.tx(async (tx) => {
-            await lockBalance(tx, account.id);
-            const added = await grantExtra(tx, { userId: account.id, key, credits: granted });
+            await lockBalance(tx, account.workspaceId);
+            const added = await grantExtra(tx, { workspaceId: account.workspaceId, userId: account.id, key, credits: granted });
             if (added) await audit(tx, account.id, 'support_grant_credits', `${granted} extra usage credits, ${reason}`, context);
-            const left = Math.max(0, Math.floor((await extraBalance(tx, account.id, unit)).remainingNano / unit));
+            const left = Math.max(0, Math.floor((await extraBalance(tx, account.workspaceId, unit)).remainingNano / unit));
             return { ok: true as const, status: added ? 'updated' : 'unchanged', credits: granted, extraUsage: { remaining: left } };
           });
           return { known: true, ...result };
@@ -104,14 +104,14 @@ export function creditTools(data: Data, env: CloudflareBindings) {
           if (!account) return UNKNOWN;
           const key = callKey(context, 'adjust');
           const result = await data.tx(async (tx) => {
-            await lockBalance(tx, account.id);
-            const left = () => extraBalance(tx, account.id, unit).then(b => Math.max(0, Math.floor(b.remainingNano / unit)));
+            await lockBalance(tx, account.workspaceId);
+            const left = () => extraBalance(tx, account.workspaceId, unit).then(b => Math.max(0, Math.floor(b.remainingNano / unit)));
             const [done] = await tx.select({ id: creditLedger.id }).from(creditLedger).where(eq(creditLedger.idempotencyKey, key)).limit(1);
             if (done) return { ok: true as const, status: 'unchanged', extraUsage: { remaining: await left() } };
             // Never below zero: a take-back larger than what is left (held credits count as used) is refused.
             if (credits < 0 && -credits > await left()) return { ok: false as const, reason: 'not_enough_extra_usage', extraUsage: { remaining: await left() } };
             const paid = typeof cause === 'string' && cause.trim() ? cause.trim().slice(0, 100) : null;
-            await grantExtra(tx, { userId: account.id, key, credits, cause: paid });
+            await grantExtra(tx, { workspaceId: account.workspaceId, userId: account.id, key, credits, cause: paid });
             await audit(tx, account.id, 'support_adjust_extra_usage', `${credits > 0 ? '+' : ''}${credits} extra usage credits${paid ? ` for ${paid}` : ''}: ${why}`, context);
             return { ok: true as const, status: 'updated', extraUsage: { remaining: await left() } };
           });
@@ -130,8 +130,8 @@ export function creditTools(data: Data, env: CloudflareBindings) {
           if (!account) return UNKNOWN;
           const call = callKey(context, 'resume');
           const result = await data.tx(async (tx) => {
-            await lockBalance(tx, account.id);
-            const done = await resumeExtra(tx, account.id, { payments: which, by: `median:${context.approvedBy ?? 'visitor'}`, call });
+            await lockBalance(tx, account.workspaceId);
+            const done = await resumeExtra(tx, account.workspaceId, { payments: which, by: `median:${context.approvedBy ?? 'visitor'}`, call });
             if (done.resolved.length) await audit(tx, account.id, 'support_resume_extra_usage', `resumed ${done.resolved.join(', ')}`, context);
             return done;
           });

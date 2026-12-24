@@ -20,7 +20,10 @@ impl<'v> Keyed<'v> {
             Some(Value::Array(items)) => items.as_slice(),
             Some(_) => return None,
         };
-        let mut out = Keyed { order: Vec::with_capacity(items.len()), items: HashMap::new() };
+        let mut out = Keyed {
+            order: Vec::with_capacity(items.len()),
+            items: HashMap::new(),
+        };
         for item in items {
             let key = key_of(keys, item)?;
             if out.items.insert(key.clone(), item).is_some() {
@@ -76,13 +79,16 @@ pub(super) fn same_time(
     }
     sorted.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
     let on_one_side = |x: &str, y: &str| {
-        [o, t].iter().any(|side| {
-            matches!((at(side, x), at(side, y)), (Some(x), Some(y)) if near(&x, &y))
-        })
+        [o, t]
+            .iter()
+            .any(|side| matches!((at(side, x), at(side, y)), (Some(x), Some(y)) if near(&x, &y)))
     };
     let mut groups: Vec<BTreeSet<usize>> = Vec::new();
     for (i, (time, x)) in sorted.iter().enumerate() {
-        for (_, y) in sorted[i + 1..].iter().take_while(|(other, _)| near(time, other)) {
+        for (_, y) in sorted[i + 1..]
+            .iter()
+            .take_while(|(other, _)| near(time, other))
+        {
             if x != y && !on_one_side(times[*x].0, times[*y].0) {
                 groups.push(BTreeSet::from([*x, *y]));
             }
@@ -125,7 +131,11 @@ pub(super) fn same_time(
 
 /// The fewest items of `side` that moved, those that were in `base`.
 pub(super) fn moved<'s>(base: &[String], side: &'s [String]) -> HashSet<&'s str> {
-    let rank: HashMap<&str, usize> = base.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    let rank: HashMap<&str, usize> = base
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
     let common: Vec<(&str, usize)> = side
         .iter()
         .filter_map(|id| Some((id.as_str(), *rank.get(id.as_str())?)))
@@ -164,7 +174,10 @@ pub(super) fn weave(o: Vec<String>, t: Vec<String>, out: &mut Vec<String>) {
     let shared: Vec<&String> = second.iter().filter(|id| in_first.contains(id)).collect();
     let in_order = {
         let shared: HashSet<&String> = shared.iter().copied().collect();
-        first.iter().filter(|id| shared.contains(id)).eq(second.iter().filter(|id| shared.contains(id)))
+        first
+            .iter()
+            .filter(|id| shared.contains(id))
+            .eq(second.iter().filter(|id| shared.contains(id)))
     };
     if !in_order {
         let rest = second.iter().filter(|id| !in_first.contains(id)).cloned();

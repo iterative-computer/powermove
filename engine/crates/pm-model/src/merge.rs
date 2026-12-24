@@ -46,6 +46,7 @@ pub struct Conflict {
     /// The same for the same three values, whichever side merges.
     pub id: String,
     pub kind: ConflictKind,
+    /// Where the base has it; a layer may be in another composition since.
     pub file: String,
     /// Members from the file's root (`value` first, for the record's own); an
     /// item of a keyed list is named by its key. Empty for the whole object.
@@ -152,18 +153,41 @@ const WITHIN: &[(File, &str, Shape)] = &[
     (File::Project, "assets", Shape::Order),
     (File::Project, "value/params", Shape::Members(&Rule::Open)),
     (File::Comp, "value/params", Shape::Members(&Rule::Open)),
-    (File::Layer, "value/smartControls", Shape::Keyed(&["layer", "path"], &Rule::Share)),
+    (
+        File::Layer,
+        "value/smartControls",
+        Shape::Keyed(&["layer", "path"], &Rule::Share),
+    ),
+    (
+        File::Layer,
+        "value/fx/*/inputs",
+        Shape::Members(&Rule::Share),
+    ),
+    (
+        File::Layer,
+        "value/audioFx/*/inputs",
+        Shape::Members(&Rule::Share),
+    ),
     // Each mod's own.
     (File::Layer, "value/ext", Shape::Members(&Rule::Open)),
     (File::Asset, "value/ext", Shape::Members(&Rule::Open)),
     // A caption's words are timed inside it.
     (File::Layer, "value/d/cues/*", Shape::One),
-    (File::Comment, "value/files", Shape::Keyed(&["sha256", "name"], &Rule::Share)),
+    (
+        File::Comment,
+        "value/files",
+        Shape::Keyed(&["sha256", "name"], &Rule::Share),
+    ),
 ];
 
 /// Lists kept in the order of a time member, then of their keys. The others
 /// keep both sides' inserts and moves, each after the item it follows.
-const IN_TIME: &[(&str, &str)] = &[("kf", "t"), ("cues", "start"), ("markers", "t"), ("messages", "at")];
+const IN_TIME: &[(&str, &str)] = &[
+    ("kf", "t"),
+    ("cues", "start"),
+    ("markers", "t"),
+    ("messages", "at"),
+];
 
 /// Members that say what the object is: the others' meaning follows them.
 const DISCRIMINANTS: [&str; 5] = ["type", "kind", "definition", "layerId", "pathId"];
@@ -174,7 +198,15 @@ const OWN_DATA: &str = "powermove.3d.";
 
 /// What a person says about an asset. The rest are facts about its file, and
 /// go with it when one side relinks it.
-const SAID_OF_ASSET: [&str; 7] = ["id", "name", "folder", "interpret", "cameraLog", "videoColor", "ext"];
+const SAID_OF_ASSET: [&str; 7] = [
+    "id",
+    "name",
+    "folder",
+    "interpret",
+    "cameraLog",
+    "videoColor",
+    "ext",
+];
 
 /// What a reference names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -205,37 +237,154 @@ pub struct Reference {
     pub loses: Loses,
 }
 
-const fn refer(file: File, path: &'static str, to: Object, inside: usize, loses: Loses) -> Reference {
-    Reference { file, path, to, inside, loses }
+const fn refer(
+    file: File,
+    path: &'static str,
+    to: Object,
+    inside: usize,
+    loses: Loses,
+) -> Reference {
+    Reference {
+        file,
+        path,
+        to,
+        inside,
+        loses,
+    }
 }
 
 /// Every member that names another object. Expressions name layers too, as
 /// text: [`expression_layers`].
 pub const REFERENCES: &[Reference] = &[
-    refer(File::Layer, "value/parent", Object::Layer, 0, Loses::Reference),
-    refer(File::Layer, "value/group", Object::Layer, 0, Loses::Reference),
-    refer(File::Layer, "value/matteSource", Object::Layer, 0, Loses::Reference),
-    refer(File::Layer, "value/transitionIn/paired", Object::Layer, 0, Loses::Nothing),
-    refer(File::Layer, "value/transitionOut/paired", Object::Layer, 0, Loses::Nothing),
-    refer(File::Layer, "value/followPath/layerId", Object::Layer, 1, Loses::Reference),
-    refer(File::Layer, "value/fx/*/inputs/*/layerId", Object::Layer, 1, Loses::Reference),
-    refer(File::Layer, "value/fx/*/inputs/*/assetId", Object::Asset, 1, Loses::Reference),
-    refer(File::Layer, "value/audioFx/*/inputs/*/layerId", Object::Layer, 1, Loses::Reference),
-    refer(File::Layer, "value/smartControls/*/layer", Object::Layer, 0, Loses::Nothing),
+    refer(
+        File::Layer,
+        "value/parent",
+        Object::Layer,
+        0,
+        Loses::Reference,
+    ),
+    refer(
+        File::Layer,
+        "value/group",
+        Object::Layer,
+        0,
+        Loses::Reference,
+    ),
+    refer(
+        File::Layer,
+        "value/matteSource",
+        Object::Layer,
+        0,
+        Loses::Reference,
+    ),
+    refer(
+        File::Layer,
+        "value/transitionIn/paired",
+        Object::Layer,
+        0,
+        Loses::Nothing,
+    ),
+    refer(
+        File::Layer,
+        "value/transitionOut/paired",
+        Object::Layer,
+        0,
+        Loses::Nothing,
+    ),
+    refer(
+        File::Layer,
+        "value/followPath/layerId",
+        Object::Layer,
+        1,
+        Loses::Reference,
+    ),
+    refer(
+        File::Layer,
+        "value/fx/*/inputs/*/layerId",
+        Object::Layer,
+        1,
+        Loses::Reference,
+    ),
+    refer(
+        File::Layer,
+        "value/fx/*/inputs/*/assetId",
+        Object::Asset,
+        1,
+        Loses::Reference,
+    ),
+    refer(
+        File::Layer,
+        "value/audioFx/*/inputs/*/layerId",
+        Object::Layer,
+        1,
+        Loses::Reference,
+    ),
+    refer(
+        File::Layer,
+        "value/smartControls/*/layer",
+        Object::Layer,
+        0,
+        Loses::Nothing,
+    ),
     refer(File::Layer, "value/d/comp", Object::Comp, 0, Loses::Layer),
     refer(File::Layer, "value/d/asset", Object::Asset, 0, Loses::Layer),
-    refer(File::Layer, "value/d/data/assetId", Object::Asset, 1, Loses::Layer),
-    refer(File::Layer, "value/d/data/object/source/assetId", Object::Asset, 1, Loses::Layer),
-    refer(File::Layer, "value/d/svgSourceAsset", Object::Asset, 0, Loses::Nothing),
-    refer(File::Asset, "value/folder", Object::Folder, 0, Loses::Nothing),
-    refer(File::Comp, "value/folder", Object::Folder, 0, Loses::Nothing),
-    refer(File::Comment, "value/layer", Object::Layer, 0, Loses::Nothing),
+    refer(
+        File::Layer,
+        "value/d/data/assetId",
+        Object::Asset,
+        1,
+        Loses::Layer,
+    ),
+    refer(
+        File::Layer,
+        "value/d/data/object/source/assetId",
+        Object::Asset,
+        1,
+        Loses::Layer,
+    ),
+    refer(
+        File::Layer,
+        "value/d/svgSourceAsset",
+        Object::Asset,
+        0,
+        Loses::Nothing,
+    ),
+    refer(
+        File::Asset,
+        "value/folder",
+        Object::Folder,
+        0,
+        Loses::Nothing,
+    ),
+    refer(
+        File::Comp,
+        "value/folder",
+        Object::Folder,
+        0,
+        Loses::Nothing,
+    ),
+    refer(
+        File::Comment,
+        "value/layer",
+        Object::Layer,
+        0,
+        Loses::Nothing,
+    ),
     refer(File::Comment, "value/comp", Object::Comp, 0, Loses::Nothing),
-    refer(File::Project, "value/assetFolders/*/parent", Object::Folder, 0, Loses::Nothing),
+    refer(
+        File::Project,
+        "value/assetFolders/*/parent",
+        Object::Folder,
+        0,
+        Loses::Nothing,
+    ),
 ];
 
 const fn envelope(fields: &'static [(&'static str, Rule)]) -> Record {
-    Record { name: "file", fields }
+    Record {
+        name: "file",
+        fields,
+    }
 }
 
 /// A file's own members around its `value`.
@@ -276,7 +425,9 @@ impl Shape {
 
     /// The shape of the member or item at `path`, whose last part it is.
     fn inside(self, file: File, path: &[PathPart]) -> Shape {
-        let named = WITHIN.iter().find(|(f, p, _)| *f == file && matches(p, path));
+        let named = WITHIN
+            .iter()
+            .find(|(f, p, _)| *f == file && matches(p, path));
         if let Some((_, _, shape)) = named {
             return *shape;
         }
@@ -353,7 +504,10 @@ fn comp_of(path: &str) -> Option<&str> {
 
 /// The layer a layer's file holds, as file names have it.
 fn layer_of(path: &str) -> Option<&str> {
-    path.strip_prefix("comps/")?.split_once("/layers/")?.1.strip_suffix(".json")
+    path.strip_prefix("comps/")?
+        .split_once("/layers/")?
+        .1
+        .strip_suffix(".json")
 }
 
 fn matches(pattern: &str, path: &[PathPart]) -> bool {
@@ -373,7 +527,10 @@ fn key_of(keys: &[&str], item: &Value) -> Option<String> {
         [] => text(item),
         [one] => text(item.get(one)?),
         many => {
-            let parts = many.iter().map(|k| text(item.get(k)?)).collect::<Option<Vec<_>>>();
+            let parts = many
+                .iter()
+                .map(|k| text(item.get(k)?))
+                .collect::<Option<Vec<_>>>();
             parts.map(|parts| parts.join(" "))
         }
     }
@@ -465,7 +622,8 @@ pub fn places(value: &Value, pattern: &str) -> Vec<Vec<PathPart>> {
         };
         match value {
             Value::Object(m) if *first == "*" => {
-                m.iter().for_each(|(k, v)| visit(PathPart::Key(k.clone()), v));
+                m.iter()
+                    .for_each(|(k, v)| visit(PathPart::Key(k.clone()), v));
             }
             Value::Object(m) => {
                 if let Some(v) = m.get(first) {
@@ -485,7 +643,12 @@ pub fn places(value: &Value, pattern: &str) -> Vec<Vec<PathPart>> {
         }
     }
     let mut out = Vec::new();
-    walk(value, &pattern.split('/').collect::<Vec<_>>(), &mut Vec::new(), &mut out);
+    walk(
+        value,
+        &pattern.split('/').collect::<Vec<_>>(),
+        &mut Vec::new(),
+        &mut out,
+    );
     out
 }
 
@@ -585,7 +748,10 @@ fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
         all.extend_from_slice(&(part.len() as u64).to_le_bytes());
         all.extend_from_slice(part);
     }
-    sha256(&all)[..12].iter().map(|b| format!("{b:02x}")).collect()
+    sha256(&all)[..12]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The same for the two sides in either order.
@@ -602,12 +768,19 @@ pub fn conflict_id(
     sides.sort_unstable();
     let parts = [kind.as_bytes(), file.as_bytes()].into_iter();
     let parts = parts.chain(keys.iter().map(JsString::as_bytes));
-    digest(parts.chain([&b""[..], base.as_bytes(), sides[0].as_bytes(), sides[1].as_bytes()]))
+    digest(parts.chain([
+        &b""[..],
+        base.as_bytes(),
+        sides[0].as_bytes(),
+        sides[1].as_bytes(),
+    ]))
 }
 
 fn under<'f>(files: &'f Files, dir: &str) -> impl Iterator<Item = (&'f String, &'f Vec<u8>)> {
     let dir = dir.to_owned();
-    files.range(dir.clone()..).take_while(move |(path, _)| path.starts_with(&dir))
+    files
+        .range(dir.clone()..)
+        .take_while(move |(path, _)| path.starts_with(&dir))
 }
 
 /// Which compositions each layer is in: usually one.
@@ -645,7 +818,12 @@ pub fn merge(
     theirs: &Files,
     choices: &BTreeMap<String, Choice>,
 ) -> Result<Merged, MergeError> {
-    let whole = |files: &Files| Ok(Merged { files: files.clone(), conflicts: Vec::new() });
+    let whole = |files: &Files| {
+        Ok(Merged {
+            files: files.clone(),
+            conflicts: Vec::new(),
+        })
+    };
     if ours == theirs || theirs == base {
         return whole(ours);
     }
@@ -665,7 +843,10 @@ pub fn merge(
     let fates = run.comps()?;
     run.layers(&fates)?;
     run.files(&fates)?;
-    let mut merged = Merged { files: run.out, conflicts: run.conflicts };
+    let mut merged = Merged {
+        files: run.out,
+        conflicts: run.conflicts,
+    };
     versions([ours, &theirs, base], &mut merged.files)?;
     name(base, ours, &theirs, &mut merged.conflicts)?;
     Ok(merged)
@@ -686,7 +867,9 @@ pub fn name(
         let mut name = None;
         for files in [ours, theirs, base] {
             if let Some(file) = read(files, &path)? {
-                let known = file.get("value").and_then(|v| v.get("name")?.as_js_string());
+                let known = file
+                    .get("value")
+                    .and_then(|v| v.get("name")?.as_js_string());
                 name = known.map(JsString::to_string_lossy);
                 break;
             }
@@ -695,7 +878,10 @@ pub fn name(
         Ok(name)
     };
     for conflict in conflicts {
-        conflict.composition = comp_file_of(&conflict.file).map(&mut of).transpose()?.flatten();
+        conflict.composition = comp_file_of(&conflict.file)
+            .map(&mut of)
+            .transpose()?
+            .flatten();
         conflict.object = of(conflict.file.clone())?;
     }
     Ok(())
@@ -747,7 +933,9 @@ impl<'a> Run<'a> {
         let [base, ours, theirs] = values;
         match self.choices.get(&id) {
             Some(Choice::Theirs) => return Side::Theirs,
-            Some(Choice::Value(value)) if same(Some(value), theirs.as_ref()) => return Side::Theirs,
+            Some(Choice::Value(value)) if same(Some(value), theirs.as_ref()) => {
+                return Side::Theirs;
+            }
             Some(_) => return Side::Ours,
             None => {}
         }
@@ -771,7 +959,10 @@ impl<'a> Run<'a> {
         let mut fates = HashMap::new();
         for comp in comps_in(self.base) {
             let path = comp_file(comp);
-            let keeper = match (self.ours.contains_key(&path), self.theirs.contains_key(&path)) {
+            let keeper = match (
+                self.ours.contains_key(&path),
+                self.theirs.contains_key(&path),
+            ) {
                 (true, false) => Side::Ours,
                 (false, true) => Side::Theirs,
                 (true, true) => continue,
@@ -780,7 +971,11 @@ impl<'a> Run<'a> {
                     continue;
                 }
             };
-            let deleter = if keeper == Side::Ours { Side::Theirs } else { Side::Ours };
+            let deleter = if keeper == Side::Ours {
+                Side::Theirs
+            } else {
+                Side::Ours
+            };
             let (kept, moved) = (self.side(keeper), layers_in(self.side(deleter)));
             if !self.edited(comp, kept, &moved)? {
                 fates.insert(comp, Fate::Gone);
@@ -792,9 +987,20 @@ impl<'a> Run<'a> {
                 read(self.ours, &path)?,
                 read(self.theirs, &path)?,
             ];
-            let holds =
-                self.decide(ConflictKind::Deleted, path, digests.each_ref().map(String::as_str), values);
-            fates.insert(comp, if holds == keeper { Fate::Whole(keeper) } else { Fate::Gone });
+            let holds = self.decide(
+                ConflictKind::Deleted,
+                path,
+                digests.each_ref().map(String::as_str),
+                values,
+            );
+            fates.insert(
+                comp,
+                if holds == keeper {
+                    Fate::Whole(keeper)
+                } else {
+                    Fate::Gone
+                },
+            );
         }
         self.keep_one(&mut fates);
         Ok(fates)
@@ -804,14 +1010,19 @@ impl<'a> Run<'a> {
     /// other kept, one side's stay.
     fn keep_one(&mut self, fates: &mut HashMap<&'a str, Fate>) {
         let (ours, theirs) = (comps_in(self.ours), comps_in(self.theirs));
-        if ours.union(&theirs).any(|c| fates.get(c) != Some(&Fate::Gone)) {
+        if ours
+            .union(&theirs)
+            .any(|c| fates.get(c) != Some(&Fate::Gone))
+        {
             return;
         }
         let base = comps_in(self.base);
         let list = |comps: &BTreeSet<&str>| comps.iter().copied().collect::<Vec<_>>().join(" ");
         let texts = [&base, &ours, &theirs].map(list);
         let values = [&base, &ours, &theirs].map(|comps| {
-            Some(Value::Array(comps.iter().copied().map(Value::from).collect()))
+            Some(Value::Array(
+                comps.iter().copied().map(Value::from).collect(),
+            ))
         });
         let holds = self.decide(
             ConflictKind::Invalid,
@@ -836,7 +1047,9 @@ impl<'a> Run<'a> {
         let elsewhere = |layer: &str| {
             moved.contains_key(layer) && self.base.contains_key(&layer_file(comp, layer))
         };
-        let mut files = under(self.base, &dir).chain(under(kept, &dir)).map(|(path, _)| path);
+        let mut files = under(self.base, &dir)
+            .chain(under(kept, &dir))
+            .map(|(path, _)| path);
         if files.any(|path| {
             layer_of(path).is_some_and(|l| !elsewhere(l)) && self.base.get(path) != kept.get(path)
         }) {
@@ -859,7 +1072,11 @@ impl<'a> Run<'a> {
     /// Every layer, wherever each side has it: a layer moved into another
     /// composition is still that layer.
     fn layers(&mut self, fates: &HashMap<&'a str, Fate>) -> Result<(), MergeError> {
-        let (b, o, t) = (layers_in(self.base), layers_in(self.ours), layers_in(self.theirs));
+        let (b, o, t) = (
+            layers_in(self.base),
+            layers_in(self.ours),
+            layers_in(self.theirs),
+        );
         let ids: BTreeSet<&str> = b.keys().chain(o.keys()).chain(t.keys()).copied().collect();
         let none: Vec<&str> = Vec::new();
         for id in ids {
@@ -871,7 +1088,11 @@ impl<'a> Run<'a> {
             // An old project can hold one id in several compositions.
             let comps: BTreeSet<&str> = b.iter().chain(o).chain(t).copied().collect();
             for comp in comps {
-                self.layer(id, [b, o, t].map(|l| l.iter().copied().find(|c| *c == comp)), fates)?;
+                self.layer(
+                    id,
+                    [b, o, t].map(|l| l.iter().copied().find(|c| *c == comp)),
+                    fates,
+                )?;
             }
         }
         Ok(())
@@ -892,20 +1113,29 @@ impl<'a> Run<'a> {
             {
                 if *fate == Fate::Whole(side) {
                     let path = layer_file(comp, id);
-                    self.out.insert(path.clone(), self.side(side)[&path].clone());
+                    self.out
+                        .insert(path.clone(), self.side(side)[&path].clone());
                 }
                 return Ok(());
             }
         }
         let [pb, po, pt] = comps.map(|comp| comp.map(|c| layer_file(c, id)));
         let bytes = |files: &'a Files, path: &Option<String>| files.get(path.as_ref()?);
-        let (vb, vo, vt) = (bytes(self.base, &pb), bytes(self.ours, &po), bytes(self.theirs, &pt));
+        let (vb, vo, vt) = (
+            bytes(self.base, &pb),
+            bytes(self.ours, &po),
+            bytes(self.theirs, &pt),
+        );
         let parsed = || -> Result<[Option<Value>; 3], MergeError> {
             let read = |files, path: &Option<String>| match path {
                 Some(path) => read(files, path),
                 None => Ok(None),
             };
-            Ok([read(self.base, &pb)?, read(self.ours, &po)?, read(self.theirs, &pt)?])
+            Ok([
+                read(self.base, &pb)?,
+                read(self.ours, &po)?,
+                read(self.theirs, &pt)?,
+            ])
         };
 
         let (Some(vo), Some(vt)) = (vo, vt) else {
@@ -917,9 +1147,11 @@ impl<'a> Run<'a> {
                 let [b, o, t] = parsed()?;
                 let file = pb.clone().expect("it was in the base");
                 let mut values = Values::new(self.choices, &file, None);
-                let merged = values.clash(ConflictKind::Deleted, [b.as_ref(), o.as_ref(), t.as_ref()]);
+                let merged =
+                    values.clash(ConflictKind::Deleted, [b.as_ref(), o.as_ref(), t.as_ref()]);
                 self.conflicts.append(&mut values.conflicts);
-                self.restack.extend(comps.into_iter().flatten().map(str::to_owned));
+                self.restack
+                    .extend(comps.into_iter().flatten().map(str::to_owned));
                 if let Some(value) = merged {
                     self.out.insert(place, write(&value));
                 }
@@ -927,14 +1159,24 @@ impl<'a> Run<'a> {
             return Ok(());
         };
 
+        // Conflicts say where it was, wherever each side moved it.
+        let named = pb
+            .as_ref()
+            .or(po.as_ref().min(pt.as_ref()))
+            .cloned()
+            .expect("a side has it");
         let comp = if ours == theirs || theirs == base {
             ours
         } else if ours == base {
             theirs
         } else {
-            let file = pb.clone().or(po.clone()).expect("a side has it");
             let texts = comps.map(Option::unwrap_or_default);
-            match self.decide(ConflictKind::Moved, file, texts, comps.map(|c| c.map(Value::from))) {
+            match self.decide(
+                ConflictKind::Moved,
+                named.clone(),
+                texts,
+                comps.map(|c| c.map(Value::from)),
+            ) {
                 Side::Ours => ours,
                 Side::Theirs => theirs,
             }
@@ -944,7 +1186,8 @@ impl<'a> Run<'a> {
             return Ok(());
         };
         if ours != theirs {
-            self.restack.extend(comps.into_iter().flatten().map(str::to_owned));
+            self.restack
+                .extend(comps.into_iter().flatten().map(str::to_owned));
         }
         let path = layer_file(comp, id);
         let merged = if vo == vt || Some(vt) == vb {
@@ -953,8 +1196,11 @@ impl<'a> Run<'a> {
             vt.clone()
         } else {
             let [b, o, t] = parsed()?;
-            let mut values = Values::new(self.choices, &path, None);
-            let value = values.value(Shape::of_file(File::Layer), [b.as_ref(), o.as_ref(), t.as_ref()]);
+            let mut values = Values::new(self.choices, &named, None);
+            let value = values.value(
+                Shape::of_file(File::Layer),
+                [b.as_ref(), o.as_ref(), t.as_ref()],
+            );
             self.conflicts.append(&mut values.conflicts);
             write(&value.expect("both sides have it"))
         };
@@ -965,7 +1211,11 @@ impl<'a> Run<'a> {
     /// Everything else. The project, which orders the assets, goes last.
     fn files(&mut self, fates: &HashMap<&'a str, Fate>) -> Result<(), MergeError> {
         let (base, ours, theirs) = (self.base, self.ours, self.theirs);
-        let paths: BTreeSet<&String> = base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
+        let paths: BTreeSet<&String> = base
+            .keys()
+            .chain(ours.keys())
+            .chain(theirs.keys())
+            .collect();
         let mut files = Vec::new();
         for path in paths {
             match File::of(path).ok_or_else(|| MergeError::Malformed(path.clone()))? {
@@ -977,7 +1227,8 @@ impl<'a> Run<'a> {
         for (_, path, file) in files {
             if let Some(fate) = comp_of(path).and_then(|comp| fates.get(comp)) {
                 if let Fate::Whole(side) = fate {
-                    self.out.insert(path.clone(), self.side(*side)[path].clone());
+                    self.out
+                        .insert(path.clone(), self.side(*side)[path].clone());
                     self.restack(file, path)?;
                 }
                 continue;
@@ -1013,7 +1264,11 @@ impl<'a> Run<'a> {
             File::Comp => comp_of(path).is_some_and(|c| self.restack.contains(c)),
             _ => false,
         };
-        if stale { list_kept([self.ours, self.theirs, self.base], &mut self.out, path) } else { Ok(()) }
+        if stale {
+            list_kept([self.ours, self.theirs, self.base], &mut self.out, path)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1021,32 +1276,52 @@ impl<'a> Run<'a> {
 /// exactly the files there are: one that came back goes where the side that
 /// kept it has it.
 pub fn list_kept(sides: [&Files; 3], out: &mut Files, path: &str) -> Result<(), MergeError> {
-    let list = if comp_of(path).is_some() { "layers" } else { "assets" };
+    let list = if comp_of(path).is_some() {
+        "layers"
+    } else {
+        "assets"
+    };
     let mut value = read(out, path)?.expect("just written");
     let Some(items) = order_of(&mut value, list) else {
         return Err(MergeError::Malformed(path.to_owned()));
     };
     let kept = ordered_files(out, path);
     let before = items.len();
-    items.retain(|i| i.as_js_string().is_some_and(|i| kept.contains(&encode_name(i))));
-    let listed: HashSet<String> =
-        items.iter().filter_map(Value::as_js_string).map(encode_name).collect();
+    items.retain(|i| {
+        i.as_js_string()
+            .is_some_and(|i| kept.contains(&encode_name(i)))
+    });
+    let listed: HashSet<String> = items
+        .iter()
+        .filter_map(Value::as_js_string)
+        .map(encode_name)
+        .collect();
     if items.len() == before && listed.len() == kept.len() {
         return Ok(());
     }
     // Back where the side that kept it had it.
     for name in kept.difference(&listed.into_iter().collect()) {
         let object = path.replace("comp.json", &format!("layers/{name}.json"));
-        let object = if object == path { format!("assets/{name}.json") } else { object };
+        let object = if object == path {
+            format!("assets/{name}.json")
+        } else {
+            object
+        };
         let id = read(out, &object)?.and_then(|o| o.get("id").cloned());
         let id = id.ok_or(MergeError::Malformed(object))?;
         let mut at = items.len();
         for files in sides {
-            let Some(mut file) = read(files, path)? else { continue };
-            let order = order_of(&mut file, list).map(std::mem::take).unwrap_or_default();
+            let Some(mut file) = read(files, path)? else {
+                continue;
+            };
+            let order = order_of(&mut file, list)
+                .map(std::mem::take)
+                .unwrap_or_default();
             if let Some(place) = order.iter().position(|i| *i == id) {
                 let mut before = order[..place].iter().rev();
-                at = before.find_map(|b| items.iter().position(|i| i == b)).map_or(0, |i| i + 1);
+                at = before
+                    .find_map(|b| items.iter().position(|i| i == b))
+                    .map_or(0, |i| i + 1);
                 break;
             }
         }
@@ -1073,7 +1348,8 @@ pub fn versions([ours, theirs, base]: [&Files; 3], out: &mut Files) -> Result<()
     for (path, _) in under(out, "assets/") {
         let mut file = read(out, path)?.expect("listed");
         if let Some(file) = file.as_object_mut()
-            && let (Some(Value::String(id)), Some(asset)) = (file.remove("id"), file.remove("value"))
+            && let (Some(Value::String(id)), Some(asset)) =
+                (file.remove("id"), file.remove("value"))
         {
             assets.insert(id, asset);
         }
@@ -1084,7 +1360,10 @@ pub fn versions([ours, theirs, base]: [&Files; 3], out: &mut Files) -> Result<()
         .map(|versions| (versions, used_versions(versions, &assets)))
         .collect();
     let mut merged = records[0].clone();
-    let Some(value) = merged.as_object_mut().and_then(|m| m.get_mut("value")?.as_object_mut()) else {
+    let Some(value) = merged
+        .as_object_mut()
+        .and_then(|m| m.get_mut("value")?.as_object_mut())
+    else {
         return Err(MergeError::Malformed(PATH.to_owned()));
     };
     for part in ["originals", "baselines"] {
@@ -1092,7 +1371,11 @@ pub fn versions([ours, theirs, base]: [&Files; 3], out: &mut Files) -> Result<()
         for (versions, used) in &used {
             let of = versions.get(part).and_then(Value::as_object);
             for (id, record) in of.into_iter().flat_map(Map::iter) {
-                let using = if part == "originals" { &used.originals } else { &used.baselines };
+                let using = if part == "originals" {
+                    &used.originals
+                } else {
+                    &used.baselines
+                };
                 if using.contains(id) && kept.get_key(id).is_none() {
                     kept.insert(id.clone(), record.clone());
                 }

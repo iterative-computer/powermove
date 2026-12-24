@@ -13,7 +13,11 @@ function joined(parts: Uint8Array[]): Uint8Array { const length = parts.reduce((
 
 export interface MultipartPart { name: string; contentType: string; bytes: Uint8Array }
 
-export async function* parseMultipart(stream: ReadableStream<Uint8Array>, contentType: string): AsyncGenerator<MultipartPart> {
+/** What one request may hold. The Store's by default. */
+export interface MultipartLimits { parts: number; bytes: number }
+const STORE: MultipartLimits = { parts: UPLOAD_ENVELOPE.partsPerRequest, bytes: UPLOAD_ENVELOPE.compressedBytesPerRequest };
+
+export async function* parseMultipart(stream: ReadableStream<Uint8Array>, contentType: string, limits = STORE): AsyncGenerator<MultipartPart> {
   const match = /^multipart\/form-data\s*;\s*boundary=(?:"([^"]+)"|([^;\s]+))(?:\s*;.*)?$/i.exec(contentType);
   const boundary = match?.[1] ?? match?.[2];
   if (!boundary || boundary.length > 70 || /[\r\n]/.test(boundary)) throw bad();
@@ -24,7 +28,7 @@ export async function* parseMultipart(stream: ReadableStream<Uint8Array>, conten
     if (eof) return;
     const next = await reader.read();
     eof = !!next.done;
-    if (next.value) { count += next.value.length; if (count > UPLOAD_ENVELOPE.compressedBytesPerRequest) throw envelope(); buffer = concat(buffer, next.value); }
+    if (next.value) { count += next.value.length; if (count > limits.bytes) throw envelope(); buffer = concat(buffer, next.value); }
   }
   try {
     // A preamble is legal. Keep only enough tail to match a split boundary.
@@ -49,7 +53,7 @@ export async function* parseMultipart(stream: ReadableStream<Uint8Array>, conten
       const contentTypeHeader = headers.find(h => /^content-type:/i.test(h));
       if (!name || !/^content-disposition:\s*form-data\s*;/i.test(disposition ?? '')) throw bad();
       const contentTypeValue = contentTypeHeader?.split(':',2)[1]?.trim() ?? '';
-      if (++parts > UPLOAD_ENVELOPE.partsPerRequest) throw envelope();
+      if (++parts > limits.parts) throw envelope();
       const chunks: Uint8Array[] = [];
       while (true) {
         at = find(buffer, delimiter);

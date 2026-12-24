@@ -1,9 +1,20 @@
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { bearer, emailOTP, genericOAuth, oneTimeToken, username } from 'better-auth/plugins';
-import { type Data, tables } from './db/client';
+import { and, eq, gt, ne } from 'drizzle-orm';
+import { type Data, type Db, tables } from './db/client';
 import { HANDLE_RE, isReserved } from './handles';
-import { otpEmail } from './email';
+import { session as sessions } from './db/auth-schema';
+import { tell } from './people';
+import { deliver, otpEmail } from './email';
+
+/** Tells an account that is signed in elsewhere about a new sign-in. A sign-in never fails for it. */
+async function tellSignedIn(db: Db, session: { id: string; userId: string; userAgent?: string | null }) {
+  try {
+    const [other] = await db.select({ id: sessions.id }).from(sessions).where(and(eq(sessions.userId, session.userId), ne(sessions.id, session.id), gt(sessions.expiresAt, new Date()))).limit(1);
+    if (other) await tell(db, [session.userId], 'signed_in', session.userAgent ? { from: session.userAgent.slice(0, 200) } : {});
+  } catch (error) { console.error('sign-in notice', (error as Error)?.name); }
+}
 export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery?: (delivery: Promise<boolean>) => void) {
   return betterAuth({
     database: drizzleAdapter(data.authDb(), { provider: 'pg', schema: tables }),
@@ -42,16 +53,7 @@ export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery
               await env.OTP_SENDER(email, otp);
               return true;
             }
-            if (!env.EMAIL) {
-              throw new Error('email delivery unavailable');
-            }
-            try {
-              await env.EMAIL.send({ to: email, from: env.EMAIL_FROM, ...otpEmail(otp) });
-            } catch (error) {
-              console.error('email send failed', (error as { code?: string }).code ?? 'UNKNOWN');
-              return false;
-            }
-            return true;
+            return deliver(env, email, otpEmail(otp));
           })().catch(() => false);
           trackOtpDelivery?.(delivery);
           await delivery;
@@ -61,6 +63,7 @@ export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery
       oneTimeToken({ expiresIn: 3, storeToken: 'hashed' }),
     ],
     session: { expiresIn: 60 * 60 * 24 * 90 },
+    databaseHooks: { session: { create: { after: async (session) => { await tellSignedIn(data.authDb(), session); } } } },
     // Google's state stays single-use and bound to its verification row; the
     // browser cookie check is off because some browsers load the start link
     // twice, and the cookie from the second load breaks the first flow. The

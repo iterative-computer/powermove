@@ -27,7 +27,9 @@ fn fresh(old: &str, object: &[u8]) -> String {
     seed.push(0);
     seed.extend_from_slice(object);
     let digest = sha256(&seed);
-    let tail = digest[..8].iter().map(|b| char::from(b"abcdefghijklmnopqrstuvwxyz012345"[usize::from(b % 32)]));
+    let tail = digest[..8]
+        .iter()
+        .map(|b| char::from(b"abcdefghijklmnopqrstuvwxyz012345"[usize::from(b % 32)]));
     old.chars().chain(tail).collect()
 }
 
@@ -106,7 +108,8 @@ pub fn separate<'t>(
     // Ids inside objects both sides changed.
     let mut edited: HashMap<&String, Value> = HashMap::new();
     for (path, bytes) in theirs {
-        let Some(file @ (File::Layer | File::Comp | File::Comment | File::Project)) = File::of(path)
+        let Some(file @ (File::Layer | File::Comp | File::Comment | File::Project)) =
+            File::of(path)
         else {
             continue;
         };
@@ -114,12 +117,20 @@ pub fn separate<'t>(
         if !matches!((ours.get(path), base.get(path)), (Some(o), Some(b)) if changed(o, b)) {
             continue;
         }
-        let (Some(b), Some(o), Some(mut t)) = (read(base, path)?, read(ours, path)?, read(theirs, path)?)
+        let (Some(b), Some(o), Some(mut t)) =
+            (read(base, path)?, read(ours, path)?, read(theirs, path)?)
         else {
             continue;
         };
         let mut found = Vec::new();
-        rename_items(file, Shape::of_file(file), [&b, &o], &mut t, &mut Vec::new(), &mut found);
+        rename_items(
+            file,
+            Shape::of_file(file),
+            [&b, &o],
+            &mut t,
+            &mut Vec::new(),
+            &mut found,
+        );
         if file == File::Project {
             for (old, new) in folders_made_twice([&b, &o], &mut t) {
                 renames.objects.insert((Object::Folder, old), new);
@@ -131,13 +142,19 @@ pub fn separate<'t>(
         if file == File::Layer
             && let Some(layer) = t.get("id").and_then(Value::as_str)
         {
-            let inner = found.into_iter().map(|(old, new)| ((layer.to_owned(), old), new));
+            let inner = found
+                .into_iter()
+                .map(|(old, new)| ((layer.to_owned(), old), new));
             renames.inner.extend(inner);
         }
         edited.insert(path, t);
     }
 
-    if renames.objects.is_empty() && renames.inner.is_empty() && files.is_empty() && edited.is_empty() {
+    if renames.objects.is_empty()
+        && renames.inner.is_empty()
+        && files.is_empty()
+        && edited.is_empty()
+    {
         return Ok(Cow::Borrowed(theirs));
     }
     let mut out = Files::new();
@@ -160,9 +177,15 @@ pub fn separate<'t>(
             }
         }
         follow(file, &mut value, &renames);
-        let comp = comp_of(path).map(|comp| files.get(&comp_file(comp)).map_or(comp.to_owned(), |c| name_of(c)));
+        let comp = comp_of(path).map(|comp| {
+            files
+                .get(&comp_file(comp))
+                .map_or(comp.to_owned(), |c| name_of(c))
+        });
         let to = match (comp, layer_of(path), new) {
-            (Some(comp), Some(layer), new) => layer_file(&comp, &new.map_or(layer.to_owned(), |l| name_of(l))),
+            (Some(comp), Some(layer), new) => {
+                layer_file(&comp, &new.map_or(layer.to_owned(), |l| name_of(l)))
+            }
             (Some(comp), None, _) => comp_file(&comp),
             (None, _, Some(new)) => {
                 let dir = path.split('/').next().unwrap_or_default();
@@ -170,7 +193,11 @@ pub fn separate<'t>(
             }
             (None, _, None) => path.clone(),
         };
-        let bytes = if value.identical(&was) { bytes.clone() } else { write(&value) };
+        let bytes = if value.identical(&was) {
+            bytes.clone()
+        } else {
+            write(&value)
+        };
         out.insert(to, bytes);
     }
     Ok(Cow::Owned(out))
@@ -193,11 +220,17 @@ fn rename_items(
         };
         let b = base.as_array().unwrap_or(&none);
         let find = |items: &[Value], id: &str| {
-            items.iter().position(|i| i.get(key).and_then(Value::as_str) == Some(id))
+            items
+                .iter()
+                .position(|i| i.get(key).and_then(Value::as_str) == Some(id))
         };
         for item in t {
-            let Some(id) = key_of(&[key], item) else { continue };
-            let Some(at_ours) = find(o, &id) else { continue };
+            let Some(id) = key_of(&[key], item) else {
+                continue;
+            };
+            let Some(at_ours) = find(o, &id) else {
+                continue;
+            };
             match find(b, &id) {
                 Some(at_base) => {
                     path.push(PathPart::from(id.as_str()));
@@ -224,19 +257,32 @@ fn rename_items(
     else {
         return;
     };
-    for (key, value) in t.iter_mut().filter(|(_, v)| v.as_array().is_some() || v.as_object().is_some()) {
+    for (key, value) in t
+        .iter_mut()
+        .filter(|(_, v)| v.as_array().is_some() || v.as_object().is_some())
+    {
         let Some(ours) = o.get_key(key) else { continue };
         path.push(PathPart::Key(key.clone()));
         // A list neither side had before is still one both can add to.
         let base = b.get_key(key).unwrap_or(&Value::Null);
-        rename_items(file, shape.inside(file, path), [base, ours], value, path, found);
+        rename_items(
+            file,
+            shape.inside(file, path),
+            [base, ours],
+            value,
+            path,
+            found,
+        );
         path.pop();
     }
 }
 
 /// Media folders are members of the project, by id.
 fn folders_made_twice(sides: [&Value; 2], theirs: &mut Value) -> Vec<(String, String)> {
-    let folders = |v: &Value| v.get("value").and_then(|v| v.get("assetFolders")?.as_object().cloned());
+    let folders = |v: &Value| {
+        v.get("value")
+            .and_then(|v| v.get("assetFolders")?.as_object().cloned())
+    };
     let [b, o] = sides.map(|side| folders(side).unwrap_or_default());
     let path = ["value", "assetFolders"].map(PathPart::from);
     let Some(mut t) = value_at(theirs, &path).and_then(Value::as_object).cloned() else {
@@ -338,7 +384,9 @@ fn follow_opaque(value: &mut Value, renames: &Renames) {
         Value::String(s) => {
             let kinds = [Object::Layer, Object::Comp, Object::Asset];
             let id = s.as_str().filter(|s| s.len() >= 8);
-            if let Some(new) = id.and_then(|id| kinds.into_iter().find_map(|kind| renames.of(kind, id))) {
+            if let Some(new) =
+                id.and_then(|id| kinds.into_iter().find_map(|kind| renames.of(kind, id)))
+            {
                 *value = Value::from(new.as_str());
             }
         }
@@ -349,8 +397,17 @@ fn follow_opaque(value: &mut Value, renames: &Renames) {
 /// `pathId` beside a `layerId`, a layer's own path ids, and the addresses of
 /// published controls (`<effect>.<parameter>`).
 fn follow_inner(value: &mut Value, renames: &Renames) {
-    let own = value.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let new = |layer: &str, id: &str| renames.inner.get(&(layer.to_owned(), id.to_owned())).cloned();
+    let own = value
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let new = |layer: &str, id: &str| {
+        renames
+            .inner
+            .get(&(layer.to_owned(), id.to_owned()))
+            .cloned()
+    };
     for pattern in ["value/followPath", "value/fx/*/inputs/*"] {
         for mut path in places(value, pattern) {
             let at = value_at(value, &path);
@@ -371,12 +428,18 @@ fn follow_inner(value: &mut Value, renames: &Renames) {
             }
         }
     }
-    let controls = value.as_object_mut().and_then(|m| m.get_mut("value")?.as_object_mut());
+    let controls = value
+        .as_object_mut()
+        .and_then(|m| m.get_mut("value")?.as_object_mut());
     let controls = controls.and_then(|m| m.get_mut("smartControls")?.as_array_mut());
     for control in controls.into_iter().flatten() {
         let text = |k: &str| control.get(k).and_then(Value::as_str);
-        let (Some(layer), Some(path)) = (text("layer"), text("path")) else { continue };
-        let parts = path.split('.').map(|part| new(layer, part).unwrap_or_else(|| part.to_owned()));
+        let (Some(layer), Some(path)) = (text("layer"), text("path")) else {
+            continue;
+        };
+        let parts = path
+            .split('.')
+            .map(|part| new(layer, part).unwrap_or_else(|| part.to_owned()));
         let moved = parts.collect::<Vec<_>>().join(".");
         if let Some(m) = control.as_object_mut() {
             m.insert("path", Value::from(moved));

@@ -32,7 +32,11 @@ pub(super) struct Values<'a> {
 }
 
 impl<'a> Values<'a> {
-    pub fn new(choices: &'a BTreeMap<String, Choice>, name: &'a str, kept: Option<&'a Files>) -> Self {
+    pub fn new(
+        choices: &'a BTreeMap<String, Choice>,
+        name: &'a str,
+        kept: Option<&'a Files>,
+    ) -> Self {
         Values {
             choices,
             name,
@@ -60,7 +64,13 @@ impl<'a> Values<'a> {
             return std::cmp::min_by_key(ours, theirs, |v| (v.is_none(), text_of(*v))).cloned();
         }
         let texts = sides.map(text_of);
-        let id = conflict_id(kind, self.name, &self.path, &texts[0], [&texts[1], &texts[2]]);
+        let id = conflict_id(
+            kind,
+            self.name,
+            &self.path,
+            &texts[0],
+            [&texts[1], &texts[2]],
+        );
         match self.choices.get(&id) {
             Some(Choice::Ours) => ours.cloned(),
             Some(Choice::Theirs) => theirs.cloned(),
@@ -115,8 +125,26 @@ impl<'a> Values<'a> {
             _ => self.members(shape, sides),
         };
         merged.or_else(|| {
+            // The app writes nothing chosen as `null` or not at all.
+            let set = sides.map(|v| v.filter(|v| !v.is_null()));
+            if same(set[1], set[2]) {
+                return o.or(t).cloned();
+            }
+            if same(set[1], set[0]) {
+                return t.cloned();
+            }
+            if same(set[2], set[0]) {
+                return o.cloned();
+            }
             let gone = b.is_some() && (o.is_none() || t.is_none());
-            self.clash(if gone { ConflictKind::Deleted } else { ConflictKind::Changed }, sides)
+            self.clash(
+                if gone {
+                    ConflictKind::Deleted
+                } else {
+                    ConflictKind::Changed
+                },
+                sides,
+            )
         })
     }
 
@@ -129,7 +157,11 @@ impl<'a> Values<'a> {
         };
         let b = match b {
             Some(Value::Object(b)) => b,
-            None | Some(Value::Null) if matches!(shape, Shape::Members(_)) || self.path.len() <= 1 => &empty,
+            None | Some(Value::Null)
+                if matches!(shape, Shape::Members(_)) || self.path.len() <= 1 =>
+            {
+                &empty
+            }
             _ => return None,
         };
         let changed = |k: &str| {
@@ -147,7 +179,11 @@ impl<'a> Values<'a> {
         if matches("value/d", &self.path) {
             self.styled_text(b, o, t, &mut out, &mut done);
         }
-        let keyed = |m: &Map| m.get("kf").and_then(Value::as_array).is_some_and(|k| !k.is_empty());
+        let keyed = |m: &Map| {
+            m.get("kf")
+                .and_then(Value::as_array)
+                .is_some_and(|k| !k.is_empty())
+        };
         let auto = |m: &Map| m.get("autoBezier").and_then(Value::as_bool) == Some(true);
         let keys: BTreeSet<&JsString> = b.keys().chain(o.keys()).chain(t.keys()).collect();
         for key in keys {
@@ -171,7 +207,9 @@ impl<'a> Values<'a> {
 
     fn member(&mut self, shape: Shape, key: &JsString, sides: [&Map; 3]) -> Option<Value> {
         self.at(PathPart::Key(key.clone()), |this| {
-            let shape = this.file.map_or(Shape::One, |file| shape.inside(file, &this.path));
+            let shape = this
+                .file
+                .map_or(Shape::One, |file| shape.inside(file, &this.path));
             this.value(shape, sides.map(|side| side.get_key(key)))
         })
     }
@@ -213,12 +251,22 @@ impl<'a> Values<'a> {
         } else if same_file(o, b) {
             Some(Side::Theirs)
         } else {
-            let of = |side: Option<&Value>| side.and_then(|s| s.get("media").cloned().or_else(|| Some(record(Some(s))?.get("fingerprint")?.clone())));
+            let of = |side: Option<&Value>| {
+                side.and_then(|s| {
+                    s.get("media")
+                        .cloned()
+                        .or_else(|| Some(record(Some(s))?.get("fingerprint")?.clone()))
+                })
+            };
             let media = sides.map(of);
             let held = self.at(PathPart::from("media"), |this| {
                 this.clash(ConflictKind::Changed, media.each_ref().map(Option::as_ref))
             });
-            Some(if same(held.as_ref(), media[2].as_ref()) { Side::Theirs } else { Side::Ours })
+            Some(if same(held.as_ref(), media[2].as_ref()) {
+                Side::Theirs
+            } else {
+                Side::Ours
+            })
         };
         let whole = |side| if side == Side::Ours { o } else { t };
         self.settled = true;
@@ -227,7 +275,9 @@ impl<'a> Values<'a> {
             None => self.value(shape, sides),
         }?;
         self.settled = false;
-        let value = out.as_object_mut().and_then(|m| m.get_mut("value")?.as_object_mut())?;
+        let value = out
+            .as_object_mut()
+            .and_then(|m| m.get_mut("value")?.as_object_mut())?;
         self.path.push(PathPart::from("value"));
         for key in SAID_OF_ASSET.map(JsString::from) {
             let shape = Shape::Record(&crate::shared_tree::fields::ASSET);
@@ -252,8 +302,11 @@ impl<'a> Values<'a> {
     ) {
         let (text, styles) = (JsString::from("text"), JsString::from("styles"));
         let changed = |side: &Map, key: &JsString| !same(b.get_key(key), side.get_key(key));
-        let apart = (changed(o, &text) && changed(t, &styles)) || (changed(t, &text) && changed(o, &styles));
-        let agree = [&text, &styles].iter().all(|k| same(o.get_key(k), t.get_key(k)));
+        let apart = (changed(o, &text) && changed(t, &styles))
+            || (changed(t, &text) && changed(o, &styles));
+        let agree = [&text, &styles]
+            .iter()
+            .all(|k| same(o.get_key(k), t.get_key(k)));
         if !apart || agree {
             return;
         }
@@ -288,11 +341,16 @@ impl<'a> Values<'a> {
         let ids = |m: &Map| -> BTreeSet<String> {
             let messages = m.get("messages").and_then(Value::as_array);
             let ids = messages.into_iter().flatten();
-            ids.filter_map(|m| m.get("id")?.as_str().map(str::to_owned)).collect()
+            ids.filter_map(|m| m.get("id")?.as_str().map(str::to_owned))
+                .collect()
         };
         let old = ids(b);
         let answered = |m: &Map| ids(m).difference(&old).next().is_some();
-        let time = |m: &Map, k: &str| m.get(k).and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY);
+        let time = |m: &Map, k: &str| {
+            m.get(k)
+                .and_then(Value::as_f64)
+                .unwrap_or(f64::NEG_INFINITY)
+        };
         let later = std::cmp::max_by(o, t, |x, y| {
             time(x, "updatedAt")
                 .total_cmp(&time(y, "updatedAt"))
@@ -302,7 +360,8 @@ impl<'a> Values<'a> {
             out.insert("updatedAt", at.clone());
         }
         let closes = |m: &Map| resolved(m) && !resolved(b);
-        let open = (closes(o) && !resolved(t) && answered(t)) || (closes(t) && !resolved(o) && answered(o));
+        let open = (closes(o) && !resolved(t) && answered(t))
+            || (closes(t) && !resolved(o) && answered(o));
         let from = if open || resolved(o) == resolved(t) {
             later
         } else if resolved(o) == resolved(b) {
@@ -310,7 +369,10 @@ impl<'a> Values<'a> {
         } else {
             o
         };
-        out.insert("status", from.get("status").cloned().unwrap_or(Value::from("open")));
+        out.insert(
+            "status",
+            from.get("status").cloned().unwrap_or(Value::from("open")),
+        );
         for key in CLOSED {
             if let Some(value) = from.get(key) {
                 out.insert(key, value.clone());
@@ -322,17 +384,29 @@ impl<'a> Values<'a> {
                 out.remove(k);
             });
         }
-        done.extend(["status", "updatedAt"].into_iter().chain(CLOSED).map(JsString::from));
+        done.extend(
+            ["status", "updatedAt"]
+                .into_iter()
+                .chain(CLOSED)
+                .map(JsString::from),
+        );
     }
 
     /// `None` when a side isn't a list whose items all have keys of their own.
     fn list(&mut self, shape: Shape, keys: &[&str], sides: Sides<'_>) -> Option<Value> {
-        let [b, o, t] = [Keyed::of(keys, sides[0])?, Keyed::of(keys, sides[1])?, Keyed::of(keys, sides[2])?];
+        let [b, o, t] = [
+            Keyed::of(keys, sides[0])?,
+            Keyed::of(keys, sides[1])?,
+            Keyed::of(keys, sides[2])?,
+        ];
         let name = match self.path.last() {
             Some(PathPart::Key(key)) => key.as_str().unwrap_or_default().to_owned(),
             _ => String::new(),
         };
-        let in_time = IN_TIME.iter().find(|(list, _)| *list == name).map(|(_, time)| *time);
+        let in_time = IN_TIME
+            .iter()
+            .find(|(list, _)| *list == name)
+            .map(|(_, time)| *time);
         let ids: BTreeSet<&String> = b.order.iter().chain(&o.order).chain(&t.order).collect();
         let clusters = match in_time {
             Some(time) if name == "kf" => same_time(time, &ids, &b, &o, &t),
@@ -344,7 +418,9 @@ impl<'a> Values<'a> {
                 continue;
             }
             let merged = self.at(PathPart::from(id.as_str()), |this| {
-                let shape = this.file.map_or(Shape::One, |file| shape.inside(file, &this.path));
+                let shape = this
+                    .file
+                    .map_or(Shape::One, |file| shape.inside(file, &this.path));
                 this.value(shape, [b.get(id), o.get(id), t.get(id)])
             });
             if let Some(value) = merged {
@@ -361,14 +437,21 @@ impl<'a> Values<'a> {
         let order: Vec<String> = match in_time {
             Some(time) => {
                 let mut order: Vec<String> = items.keys().cloned().collect();
-                let at = |id: &String| items[id].get(time).and_then(Value::as_f64).unwrap_or(f64::NAN);
+                let at = |id: &String| {
+                    items[id]
+                        .get(time)
+                        .and_then(Value::as_f64)
+                        .unwrap_or(f64::NAN)
+                };
                 order.sort_by(|x, y| at(x).total_cmp(&at(y)).then_with(|| x.cmp(y)));
                 order
             }
             None => self.sequence(&b.order, &o.order, &t.order, |id| items.contains_key(id)),
         };
         if order.is_empty()
-            && let Some(none) = sides[1..].iter().find(|s| !matches!(s, Some(Value::Array(_))))
+            && let Some(none) = sides[1..]
+                .iter()
+                .find(|s| !matches!(s, Some(Value::Array(_))))
         {
             return none.cloned().or(Some(Value::Null));
         }
@@ -384,7 +467,10 @@ impl<'a> Values<'a> {
         sides: [&Keyed<'_>; 3],
     ) -> Vec<Value> {
         let of = |side: &Keyed<'_>| -> Vec<Value> {
-            cluster.iter().filter_map(|id| side.get(id).cloned()).collect()
+            cluster
+                .iter()
+                .filter_map(|id| side.get(id).cloned())
+                .collect()
         };
         let [b, o, t] = sides.map(of);
         // The same keyframe, made twice.
@@ -408,7 +494,8 @@ impl<'a> Values<'a> {
             _ => Some(Value::Array(keys)),
         };
         let (b, o, t) = (one(b), one(o), one(t));
-        self.path.push(PathPart::from(cluster.first().expect("two keys").as_str()));
+        self.path
+            .push(PathPart::from(cluster.first().expect("two keys").as_str()));
         let held = self.clash(ConflictKind::SameTime, [b.as_ref(), o.as_ref(), t.as_ref()]);
         self.path.pop();
         match held {
@@ -422,8 +509,14 @@ impl<'a> Values<'a> {
     fn order(&mut self, sides: Sides<'_>, kept: &BTreeSet<String>) -> Value {
         let [b, o, t] = sides.map(|side| {
             let mut seen = HashSet::new();
-            let ids = side.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-            ids.filter(|id| seen.insert(*id)).map(str::to_owned).collect::<Vec<_>>()
+            let ids = side
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            ids.filter(|id| seen.insert(*id))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
         });
         let order = self.sequence(&b, &o, &t, |id| kept.contains(&name_of(id)));
         Value::Array(order.into_iter().map(Value::from).collect())
@@ -465,19 +558,32 @@ impl<'a> Values<'a> {
             let by = match (o, t) {
                 (Some(_), None) => Some(Side::Ours),
                 (None, Some(_)) => Some(Side::Theirs),
-                _ if old.contains(id.as_str()) && !moved_t.contains(id.as_str()) => Some(Side::Ours),
-                _ if old.contains(id.as_str()) && !moved_o.contains(id.as_str()) => Some(Side::Theirs),
+                _ if old.contains(id.as_str()) && !moved_t.contains(id.as_str()) => {
+                    Some(Side::Ours)
+                }
+                _ if old.contains(id.as_str()) && !moved_o.contains(id.as_str()) => {
+                    Some(Side::Theirs)
+                }
                 _ if o == t => None,
-                _ if !old.contains(id.as_str()) => Some(if o < t { Side::Ours } else { Side::Theirs }),
+                _ if !old.contains(id.as_str()) => {
+                    Some(if o < t { Side::Ours } else { Side::Theirs })
+                }
                 _ => {
                     let at = |list: &[String]| {
-                        list.iter().position(|i| i == id).map(|i| Value::from(i as f64))
+                        list.iter()
+                            .position(|i| i == id)
+                            .map(|i| Value::from(i as f64))
                     };
                     let (b, o, t) = (at(base), at(ours), at(theirs));
                     self.path.push(PathPart::from(id.as_str()));
-                    let held = self.clash(ConflictKind::Moved, [b.as_ref(), o.as_ref(), t.as_ref()]);
+                    let held =
+                        self.clash(ConflictKind::Moved, [b.as_ref(), o.as_ref(), t.as_ref()]);
                     self.path.pop();
-                    Some(if same(held.as_ref(), t.as_ref()) { Side::Theirs } else { Side::Ours })
+                    Some(if same(held.as_ref(), t.as_ref()) {
+                        Side::Theirs
+                    } else {
+                        Side::Ours
+                    })
                 }
             };
             placed.insert(id, by);
@@ -513,7 +619,9 @@ impl<'a> Values<'a> {
 
 /// Whether a layer's `d.data` is the app's own.
 fn is_own_data(file: &Value) -> bool {
-    let definition = file.get("value").and_then(|v| v.get("d")?.get("definition")?.as_str());
+    let definition = file
+        .get("value")
+        .and_then(|v| v.get("d")?.get("definition")?.as_str());
     definition.is_some_and(|d| d.starts_with(OWN_DATA))
 }
 
@@ -521,7 +629,10 @@ fn is_own_data(file: &Value) -> bool {
 fn mode(value: Option<&Value>) -> Option<(bool, bool)> {
     let value = value?;
     let keys = value.get("kf")?.as_array()?;
-    Some((!keys.is_empty(), value.get("expr").is_some_and(Value::is_truthy)))
+    Some((
+        !keys.is_empty(),
+        value.get("expr").is_some_and(Value::is_truthy),
+    ))
 }
 
 /// Constant, keyed or driven by an expression: a side that changed which one

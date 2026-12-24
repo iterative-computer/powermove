@@ -60,22 +60,37 @@ fn get<'v>(project: &'v Value, at: &str) -> Option<&'v Value> {
 }
 
 fn text(project: &Value, at: &str) -> String {
-    get(project, at).map(pm_model::json::to_canonical_string).unwrap_or_default()
+    get(project, at)
+        .map(pm_model::json::to_canonical_string)
+        .unwrap_or_default()
 }
 
 /// The ids of a list, in order.
 fn ids(project: &Value, at: &str) -> String {
     let items = get(project, at).and_then(Value::as_array).unwrap();
-    let id = |v: &Value| v.get("id").or(v.get("i")).unwrap().as_str().unwrap().to_owned();
+    let id = |v: &Value| {
+        v.get("id")
+            .or(v.get("i"))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     items.iter().map(id).collect::<Vec<_>>().join(" ")
 }
 
 /// Puts a list in this order; a new id is made from `like`.
 fn order(project: &mut Value, at: &str, order: &str) {
     let items = get(project, at).and_then(Value::as_array).unwrap().clone();
-    let key = if items[0].get("i").is_some() { "i" } else { "id" };
+    let key = if items[0].get("i").is_some() {
+        "i"
+    } else {
+        "id"
+    };
     let next = order.split(' ').map(|id| {
-        let found = items.iter().find(|i| i.get(key).and_then(Value::as_str) == Some(id));
+        let found = items
+            .iter()
+            .find(|i| i.get(key).and_then(Value::as_str) == Some(id));
         found.cloned().unwrap_or_else(|| {
             let mut new = items.last().unwrap().clone();
             new.as_object_mut().unwrap().insert(key, Value::from(id));
@@ -87,7 +102,11 @@ fn order(project: &mut Value, at: &str, order: &str) {
 
 fn tree(project: &Value) -> Files {
     let split = split(project).unwrap();
-    assert!(split.unknown.is_empty(), "the test's project has {:?}", split.unknown);
+    assert!(
+        split.unknown.is_empty(),
+        "the test's project has {:?}",
+        split.unknown
+    );
     split.files
 }
 
@@ -105,7 +124,11 @@ impl Case {
     /// The project once every conflict has this answer.
     fn all(&self, choice: Choice) -> Value {
         let open = self.with(&BTreeMap::new());
-        let choices = open.conflicts.iter().map(|c| (c.id.clone(), choice.clone())).collect();
+        let choices = open
+            .conflicts
+            .iter()
+            .map(|c| (c.id.clone(), choice.clone()))
+            .collect();
         let merged = self.with(&choices);
         assert_eq!(merged.conflicts, [], "an answered conflict is settled");
         project(&merged)
@@ -121,30 +144,58 @@ fn case(ours: impl Fn(&mut Value), theirs: impl Fn(&mut Value)) -> Case {
     let (mut o, mut t) = (base.clone(), base.clone());
     ours(&mut o);
     theirs(&mut t);
-    Case { base: tree(&base), ours: tree(&o), theirs: tree(&t) }
+    Case {
+        base: tree(&base),
+        ours: tree(&o),
+        theirs: tree(&t),
+    }
 }
 
 /// Merges, from both sides.
 fn run(ours: impl Fn(&mut Value), theirs: impl Fn(&mut Value)) -> (Case, Merged) {
     let case = case(ours, theirs);
     let merged = case.with(&BTreeMap::new());
-    let swapped = Case { base: case.base.clone(), ours: case.theirs.clone(), theirs: case.ours.clone() };
+    let swapped = Case {
+        base: case.base.clone(),
+        ours: case.theirs.clone(),
+        theirs: case.ours.clone(),
+    };
     let other = swapped.with(&BTreeMap::new());
     let sides = |merged: &Merged, swap: bool| {
         let mut all: Vec<_> = merged
             .conflicts
             .iter()
             .map(|c| {
-                let (o, t) = if swap { (&c.theirs, &c.ours) } else { (&c.ours, &c.theirs) };
-                (c.id.clone(), c.kind, c.file.clone(), c.path.clone(), c.base.clone(), o.clone(), t.clone())
+                let (o, t) = if swap {
+                    (&c.theirs, &c.ours)
+                } else {
+                    (&c.ours, &c.theirs)
+                };
+                (
+                    c.id.clone(),
+                    c.kind,
+                    c.file.clone(),
+                    c.path.clone(),
+                    c.base.clone(),
+                    o.clone(),
+                    t.clone(),
+                )
             })
             .collect();
         all.sort_by(|a, b| a.0.cmp(&b.0));
         all
     };
     assert_eq!(sides(&merged, false), sides(&other, true));
-    let theirs = other.conflicts.iter().map(|c| (c.id.clone(), Choice::Theirs)).collect();
-    assert_eq!(swapped.with(&theirs).files, merged.files, "swapped, and theirs taken");
+    let theirs = other
+        .conflicts
+        .iter()
+        .map(|c| (c.id.clone(), Choice::Theirs))
+        .collect();
+    assert_eq!(
+        swapped.with(&theirs).files,
+        merged.files,
+        "swapped, and theirs taken"
+    );
     project(&merged);
     (case, merged)
 }
@@ -193,8 +244,14 @@ fn fields_of_one_layer_merge_one_by_one() {
     assert_eq!(text(&out, &format!("{A}/p/position.x")), "9");
     assert_eq!(text(&out, &format!("{A}/p/position.y")), "8");
     assert_eq!(text(&out, &format!("{A}/p/rotation")), "45");
-    assert_eq!(text(&out, &format!("{A}/fx/blur/p")), r#"{"radius":7,"steps":6}"#);
-    assert_eq!(text(&out, "params"), r#"{"ours":1,"speed":3,"theirs":1,"tint":2}"#);
+    assert_eq!(
+        text(&out, &format!("{A}/fx/blur/p")),
+        r#"{"radius":7,"steps":6}"#
+    );
+    assert_eq!(
+        text(&out, "params"),
+        r#"{"ours":1,"speed":3,"theirs":1,"tint":2}"#
+    );
 }
 
 #[test]
@@ -209,11 +266,14 @@ fn a_value_changed_two_ways_is_a_conflict_and_blocks_nothing_else() {
             put(p, &format!("{A}/p/position.y"), "8");
         },
     );
-    let [conflict] = merged.conflicts.as_slice() else { panic!("{:?}", merged.conflicts) };
+    let [conflict] = merged.conflicts.as_slice() else {
+        panic!("{:?}", merged.conflicts)
+    };
     assert_eq!(conflict.kind, ConflictKind::Changed);
     assert_eq!(conflict.file, "comps/main/layers/a.json");
     assert_eq!(conflict.path, path("value/p/position.x"));
-    let values = [&conflict.base, &conflict.ours, &conflict.theirs].map(|v| v.as_ref().unwrap().as_f64());
+    let values =
+        [&conflict.base, &conflict.ours, &conflict.theirs].map(|v| v.as_ref().unwrap().as_f64());
     assert_eq!(values, [Some(1.), Some(9.), Some(7.)]);
     assert_eq!(conflict.composition.as_deref(), Some("Main"));
     assert_eq!(conflict.object.as_deref(), Some("Ours"));
@@ -229,6 +289,15 @@ fn a_value_changed_two_ways_is_a_conflict_and_blocks_nothing_else() {
 }
 
 #[test]
+fn null_and_absent_say_the_same() {
+    let out = clean(
+        |p| put(p, "comps/main/layers/a/group", "null"),
+        |p| put(p, "comps/main/layers/a/group", "\"g\""),
+    );
+    assert_eq!(text(&out, "comps/main/layers/a/group"), "\"g\"");
+}
+
+#[test]
 fn an_unrelated_answer_leaves_the_conflict_open() {
     let (case, merged) = run(|p| put(p, "name", r#""X""#), |p| put(p, "name", r#""Y""#));
     let other = BTreeMap::from([("0".repeat(24), Choice::Theirs)]);
@@ -238,9 +307,17 @@ fn an_unrelated_answer_leaves_the_conflict_open() {
 #[test]
 fn deleted_on_one_side_and_edited_on_the_other_is_a_conflict() {
     // A layer.
-    let (case, merged) = run(|p| put(p, A, ""), |p| put(p, &format!("{A}/name"), r#""New""#));
-    let [conflict] = merged.conflicts.as_slice() else { panic!("{:?}", merged.conflicts) };
-    assert_eq!((conflict.kind, conflict.path.len()), (ConflictKind::Deleted, 0));
+    let (case, merged) = run(
+        |p| put(p, A, ""),
+        |p| put(p, &format!("{A}/name"), r#""New""#),
+    );
+    let [conflict] = merged.conflicts.as_slice() else {
+        panic!("{:?}", merged.conflicts)
+    };
+    assert_eq!(
+        (conflict.kind, conflict.path.len()),
+        (ConflictKind::Deleted, 0)
+    );
     assert!(conflict.ours.is_none() && conflict.theirs.is_some());
     assert_eq!(conflict.object.as_deref(), Some("New"));
     assert_eq!(ids(&project(&merged), LAYERS), "b c e");
@@ -254,7 +331,10 @@ fn deleted_on_one_side_and_edited_on_the_other_is_a_conflict() {
     );
     assert_eq!(merged.conflicts[0].path, path("value/fx/blur"));
     assert_eq!(ids(&project(&merged), &format!("{A}/fx")), "glow");
-    assert_eq!(ids(&case.all(Choice::Theirs), &format!("{A}/fx")), "blur glow");
+    assert_eq!(
+        ids(&case.all(Choice::Theirs), &format!("{A}/fx")),
+        "blur glow"
+    );
     // A keyframe.
     let (_, merged) = run(
         |p| put(p, &format!("{A}/p/opacity/kf/k1"), ""),
@@ -265,10 +345,13 @@ fn deleted_on_one_side_and_edited_on_the_other_is_a_conflict() {
 
 #[test]
 fn deleting_what_no_one_changed_or_both_deleted_is_no_conflict() {
-    let out = clean(|p| put(p, A, ""), |p| {
-        put(p, A, "");
-        put(p, "comps/main/layers/c", "");
-    });
+    let out = clean(
+        |p| put(p, A, ""),
+        |p| {
+            put(p, A, "");
+            put(p, "comps/main/layers/c", "");
+        },
+    );
     assert_eq!(ids(&out, LAYERS), "b e");
 }
 
@@ -281,7 +364,10 @@ fn inserts_moves_and_deletes_of_both_sides_survive_in_one_order() {
     // e to the front, x and y after a, c gone.
     assert_eq!(ids(&out, LAYERS), "e a x y b");
     let fx = format!("{A}/fx");
-    let out = clean(|p| order(p, &fx, "glow blur"), |p| order(p, &fx, "blur glow last"));
+    let out = clean(
+        |p| order(p, &fx, "glow blur"),
+        |p| order(p, &fx, "blur glow last"),
+    );
     assert_eq!(ids(&out, &fx), "glow blur last");
 }
 
@@ -291,8 +377,13 @@ fn one_item_moved_to_two_places_is_a_conflict() {
         |p| order(p, LAYERS, "b c a e"),
         |p| order(p, LAYERS, "b c e a"),
     );
-    let [conflict] = merged.conflicts.as_slice() else { panic!("{:?}", merged.conflicts) };
-    assert_eq!((conflict.kind, conflict.path.clone()), (ConflictKind::Moved, path("layers/a")));
+    let [conflict] = merged.conflicts.as_slice() else {
+        panic!("{:?}", merged.conflicts)
+    };
+    assert_eq!(
+        (conflict.kind, conflict.path.clone()),
+        (ConflictKind::Moved, path("layers/a"))
+    );
     assert_eq!(ids(&project(&merged), LAYERS), "b c a e");
     assert_eq!(ids(&case.all(Choice::Theirs), LAYERS), "b c e a");
 }
@@ -302,17 +393,28 @@ fn keyframes_merge_by_id_in_time_order() {
     let kf = format!("{A}/p/opacity/kf");
     let out = clean(
         |p| {
-            put(p, &format!("{kf}/n1"), r#"{"i":"n1","t":0.5,"v":3,"e":"linear"}"#);
+            put(
+                p,
+                &format!("{kf}/n1"),
+                r#"{"i":"n1","t":0.5,"v":3,"e":"linear"}"#,
+            );
             put(p, &format!("{kf}/k1/v"), "60");
         },
         |p| {
-            put(p, &format!("{kf}/n2"), r#"{"i":"n2","t":1.5,"v":4,"e":"linear"}"#);
+            put(
+                p,
+                &format!("{kf}/n2"),
+                r#"{"i":"n2","t":1.5,"v":4,"e":"linear"}"#,
+            );
             put(p, &format!("{kf}/k1/e"), r#""hold""#);
             put(p, &format!("{kf}/k2"), "");
         },
     );
     assert_eq!(ids(&out, &kf), "k0 n1 k1 n2");
-    assert_eq!(text(&out, &format!("{kf}/k1")), r#"{"e":"hold","i":"k1","t":1,"v":60}"#);
+    assert_eq!(
+        text(&out, &format!("{kf}/k1")),
+        r#"{"e":"hold","i":"k1","t":1,"v":60}"#
+    );
 }
 
 #[test]
@@ -324,7 +426,9 @@ fn two_keyframes_at_one_time_are_a_conflict() {
         |p| put(p, &format!("{kf}/n1"), &key("n1", 3)),
         |p| put(p, &format!("{kf}/n2"), &key("n2", 4)),
     );
-    let [conflict] = merged.conflicts.as_slice() else { panic!("{:?}", merged.conflicts) };
+    let [conflict] = merged.conflicts.as_slice() else {
+        panic!("{:?}", merged.conflicts)
+    };
     assert_eq!(conflict.kind, ConflictKind::SameTime);
     assert_eq!(ids(&project(&merged), &kf), "k0 k1 n1 k2");
     assert_eq!(ids(&case.all(Choice::Theirs), &kf), "k0 k1 n2 k2");
@@ -336,7 +440,13 @@ fn two_keyframes_at_one_time_are_a_conflict() {
     assert_eq!(merged.conflicts.len(), 1);
     assert_eq!(ids(&project(&merged), &kf), "k0 k1 k2");
     let theirs = case.all(Choice::Theirs);
-    assert_eq!((ids(&theirs, &kf).as_str(), text(&theirs, &format!("{kf}/k1/t")).as_str()), ("k0 k1 n2 k2", "1"));
+    assert_eq!(
+        (
+            ids(&theirs, &kf).as_str(),
+            text(&theirs, &format!("{kf}/k1/t")).as_str()
+        ),
+        ("k0 k1 n2 k2", "1")
+    );
     // The same key made twice is one key.
     let out = clean(
         |p| put(p, &format!("{kf}/n1"), &key("n1", 3)),
@@ -349,7 +459,13 @@ fn two_keyframes_at_one_time_are_a_conflict() {
 fn a_property_animated_on_one_side_and_set_on_the_other_is_one_conflict() {
     let at = format!("{A}/p/position.x");
     let (_, merged) = run(
-        |p| put(p, &at, r#"{"v":1,"expr":null,"kf":[{"i":"q","t":0,"v":3}]}"#),
+        |p| {
+            put(
+                p,
+                &at,
+                r#"{"v":1,"expr":null,"kf":[{"i":"q","t":0,"v":3}]}"#,
+            )
+        },
         |p| put(p, &at, "4"),
     );
     assert_eq!(merged.conflicts.len(), 1);
@@ -359,7 +475,9 @@ fn a_property_animated_on_one_side_and_set_on_the_other_is_one_conflict() {
 #[test]
 fn an_id_made_on_both_sides_is_renamed_on_theirs_with_what_refers_to_it() {
     let layer = |name: &str| {
-        format!(r#"{{"id":"new","type":"solid","name":"{name}","from":0,"dur":1,"parent":null,"p":{{}},"fx":[],"masks":[],"d":{{}}}}"#)
+        format!(
+            r#"{{"id":"new","type":"solid","name":"{name}","from":0,"dur":1,"parent":null,"p":{{}},"fx":[],"masks":[],"d":{{}}}}"#
+        )
     };
     let case = case(
         |p| put(p, "comps/main/layers/new", &layer("Ours")),
@@ -367,20 +485,42 @@ fn an_id_made_on_both_sides_is_renamed_on_theirs_with_what_refers_to_it() {
             put(p, "comps/main/layers/new", &layer("Theirs"));
             put(p, "comps/main/layers/c/parent", r#""new""#);
             put(p, "comps/main/layers/c/matteSource", r#""new""#);
-            put(p, &format!("{A}/p/scale/expr"), r#""sample(\"new\", \"scale\") + sample('b', 'x')""#);
+            put(
+                p,
+                &format!("{A}/p/scale/expr"),
+                r#""sample(\"new\", \"scale\") + sample('b', 'x')""#,
+            );
         },
     );
     let merged = case.with(&BTreeMap::new());
     assert_eq!(merged.conflicts, []);
     let out = project(&merged);
     let layers = ids(&out, LAYERS);
-    let new = layers.split(' ').find(|id| id.starts_with("new") && *id != "new").unwrap();
+    let new = layers
+        .split(' ')
+        .find(|id| id.starts_with("new") && *id != "new")
+        .unwrap();
     assert_eq!(text(&out, "comps/main/layers/new/name"), r#""Ours""#);
-    assert_eq!(text(&out, &format!("comps/main/layers/{new}/name")), r#""Theirs""#);
-    assert_eq!(text(&out, "comps/main/layers/c/parent"), format!("\"{new}\""));
-    assert_eq!(text(&out, "comps/main/layers/c/matteSource"), format!("\"{new}\""));
-    let expr = get(&out, &format!("{A}/p/scale/expr")).unwrap().as_str().unwrap();
-    assert_eq!(expr, format!("sample(\"{new}\", \"scale\") + sample('b', 'x')"));
+    assert_eq!(
+        text(&out, &format!("comps/main/layers/{new}/name")),
+        r#""Theirs""#
+    );
+    assert_eq!(
+        text(&out, "comps/main/layers/c/parent"),
+        format!("\"{new}\"")
+    );
+    assert_eq!(
+        text(&out, "comps/main/layers/c/matteSource"),
+        format!("\"{new}\"")
+    );
+    let expr = get(&out, &format!("{A}/p/scale/expr"))
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        expr,
+        format!("sample(\"{new}\", \"scale\") + sample('b', 'x')")
+    );
     // The same id every time, and nothing more to rename.
     assert_eq!(case.with(&BTreeMap::new()), merged);
     let apart = separate(&case.base, &case.ours, &case.theirs).unwrap();
@@ -392,33 +532,84 @@ fn compositions_assets_effects_and_folders_made_twice_are_all_kept() {
     let made = |name: &str| {
         let name = name.to_owned();
         move |p: &mut Value| {
-            put(p, "comps/twin", &format!(
-                r#"{{"id":"twin","name":"{name}","w":1,"h":1,"fps":30,"dur":1,"markers":[],"layers":[
-                {{"id":"in","type":"solid","name":"{name}","p":{{}},"fx":[],"masks":[],"d":{{}}}}]}}"#));
-            put(p, "assets/twin", &format!(r#"{{"id":"twin","name":"{name}","kind":"image","folder":"ft"}}"#));
-            put(p, "assetFolders/ft", &format!(r#"{{"id":"ft","name":"{name}","parent":null}}"#));
-            put(p, &format!("{A}/fx/twin"), &format!(r#"{{"id":"twin","type":"{name}","on":true,"p":{{}}}}"#));
+            put(
+                p,
+                "comps/twin",
+                &format!(
+                    r#"{{"id":"twin","name":"{name}","w":1,"h":1,"fps":30,"dur":1,"markers":[],"layers":[
+                {{"id":"in","type":"solid","name":"{name}","p":{{}},"fx":[],"masks":[],"d":{{}}}}]}}"#
+                ),
+            );
+            put(
+                p,
+                "assets/twin",
+                &format!(r#"{{"id":"twin","name":"{name}","kind":"image","folder":"ft"}}"#),
+            );
+            put(
+                p,
+                "assetFolders/ft",
+                &format!(r#"{{"id":"ft","name":"{name}","parent":null}}"#),
+            );
+            put(
+                p,
+                &format!("{A}/fx/twin"),
+                &format!(r#"{{"id":"twin","type":"{name}","on":true,"p":{{}}}}"#),
+            );
             let user = format!("comps/main/layers/{name}");
-            put(p, &user, &format!(r#"{{"id":"{name}","type":"comp","name":"u","p":{{}},"fx":[],"masks":[],
+            put(
+                p,
+                &user,
+                &format!(
+                    r#"{{"id":"{name}","type":"comp","name":"u","p":{{}},"fx":[],"masks":[],
                 "smartControls":[{{"layer":"a","path":"twin.radius","label":"R"}}],
-                "d":{{"comp":"twin","asset":"twin"}}}}"#));
+                "d":{{"comp":"twin","asset":"twin"}}}}"#
+                ),
+            );
         }
     };
     let case = case(made("ours"), made("theirs"));
     let merged = case.with(&BTreeMap::new());
     assert_eq!(merged.conflicts, []);
     let out = project(&merged);
-    let user = |at: &str| get(&out, &format!("comps/main/layers/theirs/{at}")).unwrap().as_str().unwrap().to_owned();
+    let user = |at: &str| {
+        get(&out, &format!("comps/main/layers/theirs/{at}"))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     let (comp, asset) = (user("d/comp"), user("d/asset"));
     assert!(comp != "twin" && asset != "twin");
     assert_eq!(text(&out, &format!("comps/{comp}/name")), r#""theirs""#);
-    assert_eq!(get(&out, &format!("comps/{comp}/layers")).unwrap().as_array().unwrap().len(), 1);
+    assert_eq!(
+        get(&out, &format!("comps/{comp}/layers"))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(text(&out, "comps/twin/name"), r#""ours""#);
     assert_eq!(text(&out, &format!("assets/{asset}/name")), r#""theirs""#);
-    let folder = get(&out, &format!("assets/{asset}/folder")).unwrap().as_str().unwrap();
-    assert_eq!(text(&out, &format!("assetFolders/{folder}/name")), r#""theirs""#);
-    let controls = get(&out, "comps/main/layers/theirs/smartControls").unwrap().as_array().unwrap();
-    let effect = controls[0].get("path").unwrap().as_str().unwrap().strip_suffix(".radius").unwrap();
+    let folder = get(&out, &format!("assets/{asset}/folder"))
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        text(&out, &format!("assetFolders/{folder}/name")),
+        r#""theirs""#
+    );
+    let controls = get(&out, "comps/main/layers/theirs/smartControls")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let effect = controls[0]
+        .get("path")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .strip_suffix(".radius")
+        .unwrap();
     assert_eq!(text(&out, &format!("{A}/fx/{effect}/type")), r#""theirs""#);
 }
 
@@ -430,10 +621,18 @@ fn a_comment_answered_while_it_was_resolved_is_open_with_both() {
             put(p, "comments/talk/resolvedAt", "5");
             put(p, "comments/talk/resolvedBy", r#""user""#);
             put(p, "comments/talk/updatedAt", "5");
-            put(p, "comments/talk/messages/m2", r#"{"id":"m2","author":"user","text":"Done","at":4}"#);
+            put(
+                p,
+                "comments/talk/messages/m2",
+                r#"{"id":"m2","author":"user","text":"Done","at":4}"#,
+            );
         },
         |p| {
-            put(p, "comments/talk/messages/m3", r#"{"id":"m3","author":"user","text":"Still fast","at":3}"#);
+            put(
+                p,
+                "comments/talk/messages/m3",
+                r#"{"id":"m3","author":"user","text":"Still fast","at":3}"#,
+            );
             put(p, "comments/talk/updatedAt", "3");
         },
     );
@@ -458,9 +657,21 @@ fn text_and_its_styles_are_chosen_together() {
     );
     assert_eq!(merged.conflicts.len(), 1);
     let out = project(&merged);
-    assert_eq!((text(&out, &format!("{b}/text")), text(&out, &format!("{b}/styles/s1/end"))), (r#""Goodbye""#.into(), "2".into()));
+    assert_eq!(
+        (
+            text(&out, &format!("{b}/text")),
+            text(&out, &format!("{b}/styles/s1/end"))
+        ),
+        (r#""Goodbye""#.into(), "2".into())
+    );
     let out = case.all(Choice::Theirs);
-    assert_eq!((text(&out, &format!("{b}/text")), text(&out, &format!("{b}/styles/s1/end"))), (r#""Hello""#.into(), "4".into()));
+    assert_eq!(
+        (
+            text(&out, &format!("{b}/text")),
+            text(&out, &format!("{b}/styles/s1/end"))
+        ),
+        (r#""Hello""#.into(), "4".into())
+    );
 }
 
 #[test]
@@ -472,11 +683,22 @@ fn a_composition_deleted_while_it_was_edited_is_one_conflict() {
             put(p, "comps/side/bg", r##""#123""##);
         },
     );
-    let [conflict] = merged.conflicts.as_slice() else { panic!("{:?}", merged.conflicts) };
-    assert_eq!((conflict.kind, conflict.object.as_deref()), (ConflictKind::Deleted, Some("Side")));
+    let [conflict] = merged.conflicts.as_slice() else {
+        panic!("{:?}", merged.conflicts)
+    };
+    assert_eq!(
+        (conflict.kind, conflict.object.as_deref()),
+        (ConflictKind::Deleted, Some("Side"))
+    );
     assert!(get(&project(&merged), "comps/side").is_none());
-    assert_eq!(text(&case.all(Choice::Theirs), "comps/side/layers/z/name"), r#""Zed""#);
-    let out = clean(|p| put(p, "comps/side", ""), |p| put(p, "comps/main/bg", r##""#123""##));
+    assert_eq!(
+        text(&case.all(Choice::Theirs), "comps/side/layers/z/name"),
+        r#""Zed""#
+    );
+    let out = clean(
+        |p| put(p, "comps/side", ""),
+        |p| put(p, "comps/main/bg", r##""#123""##),
+    );
     assert!(get(&out, "comps/side").is_none());
 }
 
@@ -503,7 +725,10 @@ fn nest(p: &mut Value, id: &str) {
 
 #[test]
 fn a_layer_moved_to_another_composition_keeps_edits_made_meanwhile() {
-    let out = clean(|p| nest(p, "c"), |p| put(p, "comps/main/layers/c/name", r#""See""#));
+    let out = clean(
+        |p| nest(p, "c"),
+        |p| put(p, "comps/main/layers/c/name", r#""See""#),
+    );
     assert_eq!(ids(&out, LAYERS), "a b e");
     assert_eq!(ids(&out, "comps/side/layers"), "z c");
     assert_eq!(text(&out, "comps/side/layers/c/name"), r#""See""#);
@@ -521,7 +746,10 @@ fn an_asset_relinked_on_one_side_keeps_what_the_other_said_of_it() {
         put(p, "assets/clip/name", r#""Take 2""#);
         put(p, "assets/clip/poster", r#""made here""#);
     });
-    assert_eq!(text(&out, "assets/clip"), r#"{"dur":5,"fingerprint":"y","folder":"f1","h":50,"id":"clip","kind":"video","name":"Take 2","w":640}"#);
+    assert_eq!(
+        text(&out, "assets/clip"),
+        r#"{"dur":5,"fingerprint":"y","folder":"f1","h":50,"id":"clip","kind":"video","name":"Take 2","w":640}"#
+    );
     let (case, merged) = run(relink(r#""y""#, "640"), relink(r#""z""#, "720"));
     assert_eq!(merged.conflicts.len(), 1);
     assert_eq!(text(&case.all(Choice::Theirs), "assets/clip/w"), "720");
@@ -535,14 +763,33 @@ fn an_asset_relinked_on_one_side_keeps_what_the_other_said_of_it() {
 
 #[test]
 fn assets_added_on_both_sides_are_all_listed() {
-    let add = |id: &'static str| move |p: &mut Value| put(p, &format!("assets/{id}"), &format!(r#"{{"id":"{id}","name":"{id}","kind":"image"}}"#));
+    let add = |id: &'static str| {
+        move |p: &mut Value| {
+            put(
+                p,
+                &format!("assets/{id}"),
+                &format!(r#"{{"id":"{id}","name":"{id}","kind":"image"}}"#),
+            )
+        }
+    };
     let out = clean(add("one"), add("two"));
-    assert_eq!(out.get("assets").unwrap().as_object().unwrap().iter().count(), 4);
+    assert_eq!(
+        out.get("assets")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .iter()
+            .count(),
+        4
+    );
 }
 
 #[test]
 fn the_lock_files_pass_through() {
-    let mut case = case(|p| put(p, "name", r#""X""#), |p| put(p, "color", r#""red""#));
+    let mut case = case(
+        |p| put(p, "name", r#""X""#),
+        |p| put(p, "color", r#""red""#),
+    );
     let lock = |text: &str| text.as_bytes().to_vec();
     case.base.insert("extensions.lock".into(), lock("1"));
     case.ours.insert("extensions.lock".into(), lock("1"));
@@ -556,8 +803,12 @@ fn the_lock_files_pass_through() {
 
 #[test]
 fn a_file_that_does_not_belong_is_refused() {
-    let mut case = case(|p| put(p, "name", r#""X""#), |p| put(p, "color", r#""red""#));
-    case.theirs.insert("comps/main/notes.txt".into(), b"x".to_vec());
+    let mut case = case(
+        |p| put(p, "name", r#""X""#),
+        |p| put(p, "color", r#""red""#),
+    );
+    case.theirs
+        .insert("comps/main/notes.txt".into(), b"x".to_vec());
     assert!(merge(&case.base, &case.ours, &case.theirs, &BTreeMap::new()).is_err());
     case.theirs.remove("comps/main/notes.txt");
     case.theirs.insert("project.json".into(), b"[".to_vec());

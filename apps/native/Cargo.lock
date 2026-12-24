@@ -6457,6 +6457,19 @@ name = "pm-perf"
 version = "0.1.0"
 
 [[package]]
+name = "pm-project-history"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "pm-ext-history",
+ "pm-model",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "pm-promedia"
 version = "0.1.0"
 dependencies = [

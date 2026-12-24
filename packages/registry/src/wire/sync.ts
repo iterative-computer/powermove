@@ -1,0 +1,238 @@
+import { z } from 'zod';
+import { IsoDate, Sha1, Sha256, Uuid } from './common';
+
+/* Push and pull of a shared project, under `/v2/projects/:projectId`. Everything here is signed in (Bearer), and every
+   request asks again whether the caller may open the project: a person who was removed gets `not_found`.
+
+   A first push:   Missing -> Objects / Media / Uploads -> Push
+   A later one:    the same, with only what Missing named
+   A pull:         Refs -> ObjectList -> ObjectFrames, and Downloads for the media the project needs here
+
+   Naming a hash never gives access to it. An object or a file is `missing` until the caller may read it: a member what
+   the workspace holds, a guest what the project gives guests. What was only named must be sent.
+
+   The server reads what a commit needs from the objects themselves (trees, `extensions.lock`, `fonts.lock`, assets,
+   comments, media versions), so a push names refs and nothing else. */
+
+/** An extension's id in a library (`ext_<uuid>`). Store extensions (`store:<repoId>`) never go through here. */
+export const ExtensionCloudId = z.string().regex(/^ext_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+
+export const SYNC_LIMITS = {
+  /** Hashes one Missing, ObjectFrames or Downloads request may name. */
+  missing: 5000,
+  frames: 500,
+  downloads: 500,
+  /** One Objects request: parts, bytes as sent, bytes once inflated, and one object's size. Larger objects go through Uploads. */
+  objects: 500,
+  requestBytes: 24 * 1024 * 1024,
+  inflatedBytes: 64 * 1024 * 1024,
+  objectBytes: 1024 * 1024,
+  /** The largest git object, sent through Uploads (what a Mac's extension history keeps). */
+  largeObjectBytes: 32 * 1024 * 1024,
+  /** One file in a Media request. Larger ones go through Uploads. */
+  mediaBytes: 8 * 1024 * 1024,
+  /** Commits one push may add, over the project and every line. */
+  commits: 5000,
+  /** Extension lines one push may move. */
+  lines: 200,
+} as const;
+
+/** Who and when every line commit says. A guest is sent line commits, so they name nobody: who made a version and when
+    come from the server's record (`Stamp`), which tells each caller only what they may know. */
+export const LINE_IDENTITY = { name: 'Powermove', email: 'library@users.trypowermove.com', time: 0, tz: '+0000' } as const;
+
+const Role = z.enum(['owner', 'member', 'guest']);
+const Empty = z.object({});
+const Project = z.object({ projectId: Uuid });
+const Upload = Project.extend({ uploadId: Uuid });
+const Workspace = z.object({ workspaceId: Uuid });
+const Size = z.number().int().nonnegative();
+function Req<P extends z.ZodType, B extends z.ZodType = typeof Empty, Q extends z.ZodType = typeof Empty>(params: P, body?: B, query?: Q) {
+  return z.object({ params, query: (query ?? Empty) as Q, body: (body ?? Empty) as B });
+}
+
+/** Who moved a ref, from the server's record: never a Git author or a word in a lock. `user` is null for someone the
+    caller isn't to know ("a member"), and then `at` is null too. */
+export const Stamp = z.object({ user: z.object({ id: z.string(), name: z.string() }).nullable(), as: Role, at: IsoDate.nullable() });
+export type Stamp = z.infer<typeof Stamp>;
+
+/** An extension version this project holds in place of its library's. `guest` is set while it carries a change of a
+    guest's that no member accepted: it runs in the sandbox on every Mac but that guest's own. */
+export const HeldExtension = z.object({ id: ExtensionCloudId, extensionId: z.string(), tree: Sha1, base: Sha1.nullable(), by: Stamp, guest: Stamp.nullable() });
+export type HeldExtension = z.infer<typeof HeldExtension>;
+
+/** The newest version of an extension the project uses, as far as the caller may read it. `waiting`: a newer one exists
+    that needs a member's yes before this project's guests can read it. */
+export const ExtensionLine = z.object({ id: ExtensionCloudId, extensionId: z.string(), commit: Sha1, tree: Sha1, by: Stamp, waiting: z.boolean() });
+export type ExtensionLine = z.infer<typeof ExtensionLine>;
+
+/** A version an owner blocked: never loaded, wherever its tree is named from. */
+export const BlockedVersion = z.object({ id: ExtensionCloudId, tree: Sha1 });
+
+/** What a project's guests would be able to read for the first time. */
+export const Exposure = z.object({
+  projectId: Uuid, name: z.string(),
+  guests: z.array(z.object({ id: z.string(), name: z.string() })),
+  extensions: z.array(z.object({ id: ExtensionCloudId, extensionId: z.string(), tree: Sha1 })),
+});
+export type Exposure = z.infer<typeof Exposure>;
+
+const RefState = z.object({
+  as: Role,
+  /** Null until the first push. For a guest, the newest version they may read; `waiting` as in `ExtensionLine`. */
+  project: z.object({ commit: Sha1, by: Stamp, waiting: z.boolean() }).nullable(),
+  extensions: z.array(ExtensionLine),
+  held: z.array(HeldExtension),
+  blocked: z.array(BlockedVersion),
+});
+
+/** Moves one extension's line in the project's library. `from` is what this Mac last saw: null starts the line. */
+const LineMove = z.object({ id: ExtensionCloudId, extensionId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/), from: Sha1.nullable(), to: Sha1 });
+
+export const Sync = {
+  /** GET /refs. The routine check, on focus and on a slow timer. */
+  Refs: { Req: Req(Project), Res: RefState },
+  /** GET /history?before=<commit>. The project's versions, newest first, 200 at a time, with who pushed each. */
+  History: { Req: Req(Project, Empty, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, by: Stamp })), next: Sha1.nullable() }) },
+  /** GET /extensions/:id/history?before=<commit>. The same for an extension's line; a guest gets the versions this project gave them. */
+  ExtensionHistory: { Req: Req(Project.extend({ id: ExtensionCloudId }), Empty, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, tree: Sha1, by: Stamp })), next: Sha1.nullable() }) },
+
+  /** POST /missing. What must be sent of what is named. What isn't missing is kept for a day, long enough to push. */
+  Missing: {
+    Req: Req(Project, z.object({ objects: z.array(Sha1).max(SYNC_LIMITS.missing).default([]), media: z.array(Sha256).max(SYNC_LIMITS.missing).default([]) })),
+    Res: z.object({ objects: z.array(Sha1), media: z.array(Sha256) }),
+  },
+  /**
+   * POST /objects. Git objects, `multipart/form-data`: each part named by its SHA-1, `application/x-git-loose-object`,
+   * its bytes the loose object (zlib of "type size\0body"), as the Store's `/v1/objects` takes them. In any order.
+   * `bad_tree`: a tree holding a name a Mac can't write safely (`..`, `.git`, a link, two names that differ by case).
+   * `try_again`: the object is being cleaned up; send it again in a moment.
+   */
+  Objects: { Req: Req(Project, z.instanceof(FormData)), Res: z.object({ stored: z.array(Sha1), rejected: z.array(z.object({ sha: Sha1, code: z.enum(['hash_mismatch', 'bad_object', 'bad_tree', 'too_large', 'object_conflict', 'try_again']) })) }) },
+  /** POST /media. Small files whole (footage, fonts, comment files), `multipart/form-data`: each part named by its SHA-256. */
+  Media: { Req: Req(Project, z.instanceof(FormData)), Res: z.object({ stored: z.array(Sha256), rejected: z.array(z.object({ sha256: Sha256, code: z.enum(['hash_mismatch', 'too_large', 'try_again']) })) }) },
+  /**
+   * POST /uploads. Starts a large file, or finds the caller's own unfinished upload of it: after an interruption, start
+   * again and send only the parts not in `parts`. `object`: `sha` is a SHA-1 and the bytes are the loose object.
+   */
+  UploadStart: {
+    Req: Req(Project, z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('media'), sha: Sha256, size: z.number().int().positive() }),
+      z.object({ kind: z.literal('object'), sha: Sha1, size: z.number().int().positive() }),
+    ])),
+    Res: z.discriminatedUnion('state', [
+      z.object({ state: z.literal('open'), id: Uuid, partBytes: z.number().int().positive(), partCount: z.number().int().positive(), parts: z.array(z.number().int().positive()), expiresAt: IsoDate }),
+      z.object({ state: z.literal('checking'), id: Uuid, checked: Size, size: Size }),
+      z.object({ state: z.literal('stored') }),
+    ]),
+  },
+  /** PUT /uploads/:uploadId/parts/:part. Raw bytes with a Content-Length: `partBytes` of them, the last part the rest.
+      Parts count from 1, in any order, several at once. Sending one again replaces it. 204. */
+  UploadPart: { Req: Req(Upload.extend({ part: z.coerce.number().int().min(1).max(10_000) })), Res: z.void() },
+  /** POST /uploads/:uploadId/finish. The server hashes the file before anything may name it, a stretch at a time: on
+      `checking`, ask again at once until `stored`. */
+  UploadFinish: { Req: Req(Upload), Res: z.discriminatedUnion('state', [z.object({ state: z.literal('checking'), checked: Size, size: Size }), z.object({ state: z.literal('stored') })]) },
+  /** DELETE /uploads/:uploadId. 204. */
+  UploadAbort: { Req: Req(Upload), Res: z.void() },
+
+  /**
+   * POST /push. Moves the project and every line it touches together, or nothing. Each ref moves only from what this
+   * Mac last saw and only forward: every commit's parents are already there or in this push. The first push is one
+   * commit with no parent. The answer to a push that already landed is the same again.
+   *
+   * A guest moves no line, and every extension they changed is `held` in the lock of the commits they push.
+   * `driveMedia`: files the commits name that stay on a drive. They are recorded as such and grant nothing.
+   * `withhold`: send now and let guests wait for what would be new to them (`needs_yes` lists it).
+   */
+  Push: {
+    Req: Req(Project, z.object({
+      from: Sha1.nullable(), to: Sha1,
+      extensions: z.array(LineMove).max(SYNC_LIMITS.lines).default([]),
+      driveMedia: z.array(z.object({ sha256: Sha256, size: Size })).max(SYNC_LIMITS.missing).default([]),
+      withhold: z.boolean().default(false),
+    })),
+    Res: RefState,
+  },
+
+  /** POST /objects/list. Every object of `want` (project commits, line commits, or the tree of an extension version)
+      and their history that the caller may read and `have` doesn't cover: commits, then trees, then blobs. An extension's
+      tree is listed only when wanted by name: a project's commits don't bring it. */
+  ObjectList: {
+    Req: Req(Project, z.object({ want: z.array(Sha1).min(1).max(500), have: z.array(Sha1).max(500).default([]) })),
+    Res: z.object({ objects: z.array(z.object({ sha: Sha1, size: Size })) }),
+  },
+  /** POST /objects/fetch. Those objects as `application/x-powermove-objects`, in the order asked: a 20-byte raw SHA-1, a
+      u32 big-endian length, then that many bytes of the loose object. All of them, or `objects_missing`. */
+  ObjectFrames: { Req: Req(Project, z.object({ objects: z.array(Sha1).min(1).max(SYNC_LIMITS.frames) })), Res: z.instanceof(Uint8Array) },
+  /**
+   * POST /downloads. Where to get each file, for a few minutes: `url` is a path on this server that takes Range and
+   * needs no sign-in, and stops working the moment the person asking may no longer open the project. Every file named
+   * is answered: `drive` was kept on someone's drive, `removed` was taken out of the cloud, `unknown` was never given to
+   * this project, whatever else this Mac may hold under that hash.
+   */
+  Downloads: {
+    Req: Req(Project, z.object({ media: z.array(Sha256).min(1).max(SYNC_LIMITS.downloads) })),
+    Res: z.object({ media: z.array(z.discriminatedUnion('state', [
+      z.object({ sha256: Sha256, state: z.literal('stored'), size: Size, url: z.string(), expiresAt: IsoDate }),
+      z.object({ sha256: Sha256, state: z.literal('drive'), size: Size, by: Stamp }),
+      z.object({ sha256: Sha256, state: z.literal('removed'), size: Size }),
+      z.object({ sha256: Sha256, state: z.literal('unknown') }),
+    ])) }),
+  },
+
+  /** GET /exposure. What this project's guests can't read yet: for the invite sheet, and for a member asked to say yes. */
+  Exposure: { Req: Req(Project), Res: Exposure },
+  /** POST /exposure. A member's signed yes: these versions, for these guests. Refused (`changed`) if either is no longer
+      what was shown. It covers later versions of the same extensions. */
+  Expose: { Req: Req(Project, z.object({ guests: z.array(z.string()), extensions: z.array(z.object({ id: ExtensionCloudId, tree: Sha1 })).min(1).max(SYNC_LIMITS.lines) })), Res: RefState },
+  /** POST /accept. A member's signed yes to a guest's change, for exactly this version: it leaves the sandbox and may go
+      on the library's line. Refused (`changed`) if the project holds another one by now. */
+  Accept: { Req: Req(Project, z.object({ id: ExtensionCloudId, tree: Sha1 })), Res: RefState },
+  /** POST /restart. An owner's signed "start the history again": the project and each line named get a new first commit
+      with no parent. Everything before can't be read from then on, and is deleted after 30 days. */
+  Restart: { Req: Req(Project, z.object({ from: Sha1, to: Sha1, extensions: z.array(LineMove.extend({ from: Sha1 })).max(SYNC_LIMITS.lines).default([]) })), Res: RefState },
+} as const;
+
+/** What a workspace holds, under `/v2/workspaces/:workspaceId`. */
+export const Storage = {
+  /** GET /storage. Every byte stored, once: old versions, unfinished uploads and what is held for deletion included. */
+  Get: { Req: Req(Workspace), Res: z.object({ used: Size, limit: Size, held: Size, uploading: Size }) },
+  /** GET /storage/old. An owner's list of files only old versions use, biggest first. */
+  Old: { Req: Req(Workspace), Res: z.object({ media: z.array(z.object({ sha256: Sha256, size: Size, projects: z.array(z.object({ id: Uuid, name: z.string() })) })) }) },
+  /** POST /storage/remove. Takes such files out of the cloud: old versions show them missing at once. They are held for
+      30 days, and count until then. `in_use` if a project's newest version uses one. */
+  Remove: { Req: Req(Workspace, z.object({ media: z.array(Sha256).min(1).max(SYNC_LIMITS.missing) })), Res: z.object({ removed: z.array(Sha256), bytes: Size, freedAt: IsoDate }) },
+  /** POST /storage/restore. Puts back what is still held. */
+  Restore: { Req: Req(Workspace, z.object({ media: z.array(Sha256).min(1).max(SYNC_LIMITS.missing) })), Res: z.object({ restored: z.array(Sha256) }) },
+  /** PUT and DELETE /blocked/:id/:tree. An owner blocks an extension version for the whole workspace, or lifts it. 204. */
+  Block: { Req: Req(Workspace.extend({ id: ExtensionCloudId, tree: Sha1 })), Res: z.void() },
+} as const;
+
+/** The refusals above that carry more than a code, inside `{"error": {...}}`. Plain ones: `not_found`, `suspended`,
+    `owners_only`, `bad_request`, `rate_limited`, `changed` (what a yes was for is no longer what is there), `waiting` (a
+    guest's push while the project waits for a member's yes), `hash_mismatch` (a finished upload wasn't what it said). */
+export const SyncError = z.discriminatedUnion('code', [
+  /** 409. Someone else moved a ref: pull, then push. The refs as they are now. */
+  z.object({ code: z.literal('moved'), refs: RefState }),
+  /** 409. Not a continuation of what is there: a commit whose parent the server doesn't have, or one from before the
+      history was started again (`restarted`), which this Mac must take first. */
+  z.object({ code: z.literal('not_forward'), reason: z.enum(['parents', 'restarted']), commits: z.array(Sha1) }),
+  /** 422. Named by the push and not there for this caller: send them. At most 1,000 of each; there may be more. */
+  z.object({ code: z.literal('objects_missing'), objects: z.array(Sha1), media: z.array(Sha256) }),
+  /** 409. Guests would read new source. A member says yes (`Expose`), or pushes with `withhold`. */
+  z.object({ code: z.literal('needs_yes'), exposures: z.array(Exposure) }),
+  /** 403. A guest's push that moves a line, or changes an extension without holding it. */
+  z.object({ code: z.literal('guest_extension'), extensions: z.array(ExtensionCloudId) }),
+  /** 409. A line or an unheld entry carries a guest's change nobody accepted (`Accept`). */
+  z.object({ code: z.literal('guest_change'), extensions: z.array(z.object({ id: ExtensionCloudId, tree: Sha1 })) }),
+  /** 409. The library already has another extension with this id: use it (`existing`) or merge into it. */
+  z.object({ code: z.literal('extension_exists'), extensionId: z.string(), existing: ExtensionCloudId }),
+  /** 422. A lock names an extension the library has no line for, or a line commit isn't one (`LINE_IDENTITY`). */
+  z.object({ code: z.literal('bad_extension'), extensions: z.array(ExtensionCloudId) }),
+  /** 402 (`plan_required`: the workspace's plan includes no storage) or 413 (`storage_full`, `guest_storage_full`). */
+  z.object({ code: z.enum(['plan_required', 'storage_full', 'guest_storage_full']), used: Size, limit: Size, needed: Size }),
+  /** 409. Some parts of the upload haven't arrived. */
+  z.object({ code: z.literal('parts_missing'), parts: z.array(z.number().int().positive()) }),
+  z.object({ code: z.literal('in_use'), media: z.array(Sha256) }),
+]);
+export type SyncError = z.infer<typeof SyncError>;

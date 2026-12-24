@@ -14,8 +14,10 @@
 //! * [`canonical`]: the canonical project form (every composition stored
 //!   uniformly) and the legacy composition helpers.
 //! * [`merge`]: the three-way merge of a shared project's files.
+//! * [`shared_tree`]: the shared form of a project, one small file per object.
 #![forbid(unsafe_code)]
 
+pub mod asset_order;
 pub mod binary;
 pub mod canonical;
 pub mod consistency;
@@ -30,6 +32,7 @@ pub mod ops;
 pub mod parallel;
 pub mod patch;
 pub mod schema;
+pub mod shared_tree;
 
 pub use doc::{ApplyOutcome, Document, Node, NodeKind};
 pub use ingest::{IngestRate, IngestedTime};
