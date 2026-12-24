@@ -159,6 +159,17 @@ export async function lockSpender(tx: Db, workspaceId: string, userId: string) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`aero-person:${userId}`}))`);
 }
 
+/** Since midnight UTC. By `now()`, which an index can be read by (`clock_timestamp()` reads the whole ledger): a transaction
+    that began before midnight also counts the day before. */
+export const isToday = sql`${creditLedger.createdAt} >= date_trunc('day', now() at time zone 'UTC') at time zone 'UTC'`;
+/** What AI has spent and holds today across every workspace, in nano-USD, for the transaction that adds to it: nobody else
+    adds until it ends. */
+export async function spentToday(tx: Db): Promise<number> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-global-daily'))`);
+  const [row] = await tx.select({ nano: sql<string>`coalesce(sum(${amount}), 0)` }).from(creditLedger).where(and(isAi, isToday));
+  return Number(row!.nano);
+}
+
 /** The subscription and period an Aero request spends against now, by the database's clock (sampled with the
     subscription, after any lock the caller holds): a paid plan whose period hasn't ended. Past the period's end,
     before the renewal arrives, there is nothing to spend against. */

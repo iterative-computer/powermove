@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { withData } from './db';
 import { answer, billing, cards, chat, checkout, invoiceOf, later, pay, periodOf, portal, priceId, selling, stack, state, subscribe, team, type Stack } from './billing-helpers';
 import { seedSession } from './helpers';
 import { releaseCards } from '../src/billing/cardholder';
+import { isToday } from '../src/billing/ledger';
 import { creditLedger, stripeCustomers, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
 import { CREDIT_NANO_USD } from './pricing';
 
@@ -204,4 +205,9 @@ test('a card comes off however its person stops being an owner; closing an accou
       expect((await data.db.select().from(stripeCustomers))[0]!.userId).toBeNull();
     } finally { await s.stop(); }
   });
+}));
+
+test("the day's spending is found by its index, however long the ledger", () => withData(async (data) => {
+  const plan = await data.tx(async (tx) => { await tx.execute(sql`set local enable_seqscan = off`); return tx.execute(sql`explain select 1 from ${creditLedger} where ${isToday}`) as Promise<{ rows: unknown[] }>; });
+  expect(JSON.stringify(plan.rows)).toContain('credit_ledger_created_idx');
 }));

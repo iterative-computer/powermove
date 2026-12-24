@@ -15,7 +15,7 @@
 import { and, eq, sql } from 'drizzle-orm';
 import type { Data } from '../db/client';
 import { aeroBlocks, creditLedger } from '../db/schema';
-import { available, exhausted, isAi, lockBalance, lockSpender, repayExtra, spendingPeriod, currentSubscription } from '../billing/ledger';
+import { available, exhausted, isAi, lockBalance, lockSpender, repayExtra, spendingPeriod, spentToday, currentSubscription } from '../billing/ledger';
 import { HOLD_TTL_MS } from '../aero/meter';
 import { V2Error } from '../v2-error';
 
@@ -57,11 +57,9 @@ export async function reserve(data: Data, options: { workspaceId: string; userId
     const pools = await available(tx, workspaceId, now.period, options.unit);
     if (pools.planNano + pools.extraNano < hold) throw new V2Error(402, exhausted(pools));
     const fromExtra = Math.max(0, hold - pools.planNano);
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-global-daily'))`);
-    const [{ today }] = await tx.select({ today: sql<string>`coalesce(sum(case when ${creditLedger.kind} = 'spend' then ${creditLedger.costNanoUsd} else ${creditLedger.holdNanoUsd} end), 0)` }).from(creditLedger)
-      .where(and(isAi, sql`${creditLedger.createdAt} >= date_trunc('day', clock_timestamp() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
-    if (Number(today) + hold > options.globalDailyNano) {
-      console.error('transcribe global daily ceiling reached', Number(today), hold, options.globalDailyNano);
+    const today = await spentToday(tx);
+    if (today + hold > options.globalDailyNano) {
+      console.error('transcribe global daily ceiling reached', today, hold, options.globalDailyNano);
       throw new V2Error(503, 'capacity_exhausted', 3600);
     }
     const claimed = await tx.insert(creditLedger).values({
