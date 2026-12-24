@@ -84,11 +84,11 @@ pub fn then(profile: &Path, project: &str, now: &ExtensionLock, list: &Value) ->
             }
             // It came inside the project's file, and comes back with it.
             _ if history.head(&format!("{cloud_id}~{id}")).map_err(said)?.is_some() => {}
-            _ => then.not.push(format!("“{id}” isn’t on this Mac.")),
+            _ => then.not.push(format!("“{}” isn’t on this Mac.", super::extensions::called(id))),
         }
     }
     for extension in now.entries.iter().chain(&others) {
-        let (id, was) = (&extension.id, &list["extensions"][&extension.cloud_id]);
+        let (id, was) = (super::extensions::called(&extension.id), &list["extensions"][&extension.cloud_id]);
         if !can_hold(extension) {
             let known = &now.json["extensions"][&extension.cloud_id]["version"];
             let manifest = std::fs::read(extension.folder.join("manifest.json")).unwrap_or_default();

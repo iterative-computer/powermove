@@ -1,0 +1,351 @@
+//! What a workspace pays for on its page: storage past its plan, and
+//! changing the plan, each for exactly the amount the person is shown.
+use super::{
+    ask_sheet::{self, Pick, Row, Said, Words},
+    person::{At, agreed},
+    settings::{begin, button, bytes, doing, dollars, finished, row, said, show_failure},
+};
+use gpui::App;
+use pm_agents::inference::Billing;
+use pm_cloud_client::{
+    person::Action,
+    wire::{
+        Time,
+        billing::{ExtraStorage, PlanChange, PlanQuote, Trouble, When},
+        people::{Workspace, WorkspaceRole},
+        sync::{EndingWhy, Storage},
+    },
+};
+use serde_json::{Value, json};
+
+const GROUP: &str = "Cloud Storage";
+
+/// What past the plan the page says, under what is in use.
+pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> String) -> Vec<Value> {
+    let mut rows = vec![];
+    if let Some(ending) = &storage.ending {
+        let why = match ending.why {
+            EndingWhy::Plan => "The workspace stores more than its plan holds.",
+            EndingWhy::Extra => "What was paid for extra storage runs out.",
+        };
+        let label = format!("Footage Leaves the Cloud on {}", day(ending.at));
+        let line = format!("{why} Until then all of it can be downloaded. The edit and its history stay.");
+        rows.push(said(row("ending", GROUP, &label, "status"), line));
+    }
+    let Some(extra) = &storage.extra else {
+        return rows;
+    };
+    if let Some(unpaid) = &extra.payment {
+        let price = dollars(unpaid.cents);
+        let label = match unpaid.trouble {
+            Trouble::Bank => format!("Your Bank Wants You to Confirm {price}"),
+            Trouble::Card => format!("{price} for Storage Wasn’t Paid"),
+        };
+        let one = row("unpaid", GROUP, &label, "status");
+        rows.push(match &unpaid.url {
+            Some(url) => {
+                let what = if unpaid.trouble == Trouble::Bank { "Confirm…" } else { "Pay…" };
+                said(button(one, "pay-storage", what, url.as_str()), "Nothing past what is paid for can be added until then.")
+            }
+            None => said(one, "Only the owner whose card it is can do that."),
+        });
+    }
+    // Only an owner chooses how much, and pays for it.
+    let sold = at.role == WorkspaceRole::Owner
+        && extra.cents_per_gb.is_some()
+        && at.plan.as_deref() == Some(super::TEAM_PLAN);
+    if !sold && extra.limit == 0 && extra.stored == 0 {
+        return rows;
+    }
+    let mut one = row("extra", GROUP, "Extra Storage", "status");
+    one["value"] = json!(match extra.limit {
+        0 => "Off".to_owned(),
+        limit => format!("Up to {} · {} a month", bytes(limit), dollars(extra.limit_cents)),
+    });
+    let line = match (extra.disputed, extra.stored, extra.paid_until) {
+        (true, ..) => "A payment for it is disputed, so nothing more can be added.".to_owned(),
+        (_, 0, _) => "Room past the plan, paid for by what is stored.".to_owned(),
+        (_, stored, until) => {
+            let until = until.map(|at| format!(" Paid until {}.", day(at))).unwrap_or_default();
+            format!("{} of it is used now, {} a month.{until}", bytes(stored), dollars(extra.stored_cents))
+        }
+    };
+    let one = said(one, line);
+    rows.push(match sold && !extra.disputed {
+        true => button(one, "extra", "Change…", extra.limit),
+        false => one,
+    });
+    rows
+}
+
+const GB: u64 = 1_000_000_000;
+const SIZES: [u64; 8] = [100, 250, 500, 1_000, 2_000, 3_000, 5_000, 10_000];
+/// The limits to choose from, today's first: as the cloud's own sum has
+/// each one's price.
+fn limits(extra: &ExtraStorage) -> Vec<(u64, u64)> {
+    let price = |bytes: u64| (bytes as f64 * extra.cents_per_gb.unwrap_or_default() / GB as f64).ceil() as u64;
+    let mut all: Vec<u64> = SIZES.map(|gb| gb * GB).into_iter().filter(|b| *b <= extra.most).collect();
+    all.extend([0, extra.limit]);
+    all.sort_unstable();
+    all.dedup();
+    all.into_iter().map(|bytes| (bytes, price(bytes))).collect()
+}
+fn limit_words(extra: &ExtraStorage, workspace: &str) -> Words<(u64, u64)> {
+    let each = extra.cents_per_gb.unwrap_or_default();
+    let mut words = Words::new(
+        format!("Extra Storage for {workspace}"),
+        format!("{each}¢ a GB a month plus tax, only for what is stored past the plan. You never pay for more than you choose here."),
+    );
+    let limits = limits(extra);
+    words.chosen = limits.iter().position(|(bytes, _)| *bytes == extra.limit).unwrap_or_default();
+    words.options = (limits.into_iter())
+        .map(|(limit, cents)| Pick {
+            answer: (limit, cents),
+            title: match limit {
+                0 => "None".into(),
+                _ => format!("Up to {}", bytes(limit)),
+            },
+            note: match limit {
+                0 if extra.stored > 0 => "Nothing more can be added. What is stored already goes on being paid for.".into(),
+                0 => "Nothing can be added once the plan is full.".into(),
+                _ => format!("{} a month when it’s full", dollars(cents)),
+            },
+        })
+        .collect();
+    words.yes = Some(("Save", None));
+    words
+}
+/// Extra Storage ▸ Change….
+pub fn ask_limit(id: String, extra: ExtraStorage, workspace: Workspace, at: At, cx: &mut App) {
+    let words = limit_words(&extra, &workspace.name);
+    let asks = at.clone();
+    ask_sheet::open(words, &at, cx, move |said, cx| {
+        let Said::Answer((limit, cents)) = said else { return };
+        if limit == extra.limit {
+            return;
+        }
+        if limit < extra.limit {
+            return doing(&id, cx, move |c| c.set_storage_limit(&workspace.id, limit, None), |_, _| {});
+        }
+        let action = Action::RaiseStorageLimit { workspace: workspace.id.clone(), bytes: limit, cents };
+        let reason = format!(
+            "let {} store up to {} past its plan, for up to {} a month before tax",
+            workspace.name,
+            bytes(limit),
+            dollars(cents)
+        );
+        begin(&id, cx);
+        agreed(
+            asks,
+            action,
+            &reason,
+            cx,
+            move |c, yes| c.set_storage_limit(&workspace.id, limit, Some(yes)),
+            move |answer, cx| finished(&id, answer, cx, |_, _| {}),
+        );
+    });
+}
+
+/// The plans to change to, and none.
+fn plan_words(billing: &Billing, workspace: &Workspace, next: Option<&str>) -> Words<Option<String>> {
+    let now = billing.plan.as_ref();
+    let on = |id: &str| now.is_some_and(|plan| plan.id == id);
+    let title = if workspace.personal { "Change Plan".to_owned() } else { format!("Change {}’s Plan", workspace.name) };
+    let mut words = Words::new(title, "You see what it costs before anything changes.");
+    let mut plans: Vec<(String, String, u64)> = (billing.plans.iter())
+        .filter(|plan| workspace.personal || plan.id == super::TEAM_PLAN)
+        .map(|plan| (plan.id.clone(), plan.name.clone(), plan.price_cents))
+        .collect();
+    // Theirs, though nobody can start it any more.
+    if let Some(plan) = now.filter(|now| plans.iter().all(|(id, ..)| *id != now.id)) {
+        plans.push((plan.id.clone(), plan.name.clone(), plan.price_cents));
+    }
+    plans.sort_by_key(|(.., cents)| *cents);
+    words.options = (plans.into_iter())
+        .map(|(id, title, cents)| Pick {
+            note: match on(&id) {
+                true => format!("{} a month · What you have now", dollars(cents)),
+                false => format!("{} a month", dollars(cents)),
+            },
+            title,
+            answer: Some(id),
+        })
+        .collect();
+    words.options.push(Pick { answer: None, title: "No Plan".into(), note: "You keep what you have until the end of what you paid for.".into() });
+    let coming = match (billing.cancel_at_period_end, next) {
+        (true, _) => None,
+        (_, Some(next)) => Some(next),
+        _ => now.map(|plan| plan.id.as_str()),
+    };
+    words.chosen = words.options.iter().position(|o| o.answer.as_deref() == coming).unwrap_or_default();
+    words.yes = Some(("Continue", None));
+    words
+}
+/// As a receipt writes it, cents and all.
+fn exact(cents: u64) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
+/// What the change costs and does, for the last yes.
+fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &str, day: &dyn Fn(Time) -> String) -> Words<()> {
+    let on = day(quote.at);
+    let monthly = format!("{} a month", exact(quote.monthly_cents));
+    let over = quote.storage.used > quote.storage.limit;
+    let footage = match over {
+        true => format!(
+            " It holds {} and {workspace} stores {}: some footage leaves the cloud after that, unless you make room.",
+            bytes(quote.storage.limit),
+            bytes(quote.storage.used)
+        ),
+        false => String::new(),
+    };
+    let (mut words, yes) = match (quote.when, name) {
+        (When::Now, Some(name)) => {
+            let mut rows = vec![];
+            if quote.credited_cents > 0 {
+                rows.push(Row::new(format!("Left of {from}"), format!("−{}", exact(quote.credited_cents)), ""));
+            }
+            if quote.tax_cents > 0 {
+                rows.push(Row::new("Tax", exact(quote.tax_cents), ""));
+            }
+            rows.push(Row::new("Due Now", exact(quote.due_cents), ""));
+            rows.push(Row::new("From Then On", monthly, ""));
+            let text = format!("{name} starts today, with {} credits and {} of storage. Your card is charged now.", grouped(quote.credits), bytes(quote.storage.limit));
+            (Words::new(format!("Change to {name} for {}?", exact(quote.due_cents)), text).rows("", rows), "Pay and Change")
+        }
+        (_, Some(name)) if name == from => {
+            (Words::new(format!("Keep {name}?"), format!("It goes on after {on}, at {monthly}.")), "Keep It")
+        }
+        (_, Some(name)) => {
+            let text = format!("You keep {from} until {on}, and nothing is charged now. Then it’s {name}, at {monthly}.{footage}");
+            (Words::new(format!("Change to {name} on {on}?"), text), "Change")
+        }
+        (_, None) => {
+            let text = format!("You keep {from} until {on}, and nothing more is charged. After that nothing new can be stored, and footage leaves the cloud 30 days later. The edits and their history stay.");
+            (Words::new(format!("End {from} on {on}?"), text), "End Plan")
+        }
+    };
+    words.yes = Some((yes, Some(())));
+    words
+}
+fn grouped(credits: f64) -> String {
+    let (thousands, rest) = ((credits as u64) / 1_000, (credits as u64) % 1_000);
+    if thousands > 0 { format!("{thousands},{rest:03}") } else { rest.to_string() }
+}
+/// Plan ▸ Change….
+pub fn ask_plan(id: String, billing: Billing, next: Option<String>, workspace: Workspace, at: At, cx: &mut App) {
+    let words = plan_words(&billing, &workspace, next.as_deref());
+    let coming = words.options.get(words.chosen).and_then(|now| now.answer.clone());
+    let asks = at.clone();
+    ask_sheet::open(words, &at, cx, move |said, cx| {
+        let Said::Answer(plan) = said else { return };
+        if plan == coming {
+            return;
+        }
+        let name = |id: &str| {
+            let now = billing.plan.iter().map(|p| (&p.id, &p.name));
+            let mut all = now.chain(billing.plans.iter().map(|p| (&p.id, &p.name)));
+            all.find(|(known, _)| *known == id).map(|(_, name)| name.clone())
+        };
+        let from = billing.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let to = plan.as_deref().and_then(name);
+        let (of, wanted) = (workspace.id.clone(), plan.clone());
+        doing(&id.clone(), cx, move |c| c.plan_quote(&of, wanted.as_deref()), move |quote, cx| {
+            let words = quote_words(&quote, &from, to.as_deref(), &workspace.name, &super::day);
+            let sign = asks.clone();
+            cx.defer(move |cx| {
+                ask_sheet::open(words, &asks, cx, move |said, cx| {
+                    if said == Said::Answer(()) {
+                        change_plan(id, quote, to, workspace, sign, cx);
+                    }
+                });
+            });
+        });
+    });
+}
+fn change_plan(id: String, quote: PlanQuote, name: Option<String>, workspace: Workspace, at: At, cx: &mut App) {
+    let (Some(token), Some(plan)) = (quote.quote, quote.plan.clone()) else {
+        let call = move |c: &pm_cloud_client::Cloud| c.change_plan(&workspace.id, quote.plan.as_deref(), None);
+        return doing(&id, cx, call, |_, _| {});
+    };
+    let action = Action::ChangePlan { workspace: workspace.id.clone(), plan: plan.clone(), cents: quote.due_cents };
+    let reason = format!("pay {} and change {} to {}", exact(quote.due_cents), workspace.name, name.unwrap_or_default());
+    begin(&id, cx);
+    agreed(
+        at,
+        action,
+        &reason,
+        cx,
+        move |c, yes| c.change_plan(&workspace.id, Some(&plan), Some((&token, yes))),
+        move |answer, cx| {
+            let row = id.clone();
+            finished(&id, answer, cx, move |change, cx| {
+                // The bank wants the person to say so there as well.
+                if let PlanChange::Confirm { url } = change {
+                    visit(&row, &url, cx);
+                }
+            })
+        },
+    );
+}
+/// Opens a page of the payment company's in the browser.
+pub fn visit(id: &str, url: &str, cx: &mut App) {
+    let opened = crate::cloud::billing_url(url).is_some_and(|url| crate::platform::open_url(&url));
+    if !opened {
+        show_failure(id, "Powermove couldn’t open your browser. Try again.", cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_cloud_client::wire::billing::PlanStorage;
+    fn extra(limit: u64, stored: u64) -> ExtraStorage {
+        ExtraStorage {
+            limit: limit * GB,
+            limit_cents: limit * 3,
+            most: 1_000 * GB,
+            stored: stored * GB,
+            stored_cents: stored * 3,
+            balance_cents: 0,
+            paid_until: Some(Time(0)),
+            cents_per_gb: Some(3.),
+            disputed: false,
+            payment: None,
+        }
+    }
+    #[test]
+    fn a_limit_is_space_with_its_price_and_never_past_what_is_allowed() {
+        let words = limit_words(&extra(300, 0), "Studio");
+        let titles: Vec<&str> = words.options.iter().map(|o| o.title.as_str()).collect();
+        assert_eq!(titles, ["None", "Up to 100 GB", "Up to 250 GB", "Up to 300 GB", "Up to 500 GB", "Up to 1 TB"]);
+        assert_eq!(words.options[words.chosen].answer, (300 * GB, 900));
+        assert_eq!(words.options[5].note, "$30 a month when it’s full");
+    }
+    fn quote(when: When, plan: Option<&str>) -> PlanQuote {
+        PlanQuote {
+            plan: plan.map(str::to_owned),
+            monthly_cents: 1999,
+            credits: 2000.,
+            storage: PlanStorage { used: 12 * GB, limit: 10 * GB },
+            when,
+            at: Time(0),
+            due_cents: 1487,
+            credited_cents: 612,
+            tax_cents: 100,
+            quote: (when == When::Now).then(|| "q".into()),
+        }
+    }
+    #[test]
+    fn a_change_says_exactly_what_is_paid_and_when() {
+        let day = |_: Time| "Jan 12".to_owned();
+        let now = quote_words(&quote(When::Now, Some("aero")), "Aerolite", Some("Aero"), "Mine", &day);
+        assert_eq!(now.title, "Change to Aero for $14.87?");
+        let rows: Vec<(&str, &str)> = now.parts[0].rows.iter().map(|r| (&*r.label, &*r.value)).collect();
+        assert_eq!(rows, [("Left of Aerolite", "−$6.12"), ("Tax", "$1.00"), ("Due Now", "$14.87"), ("From Then On", "$19.99 a month")]);
+        let later = quote_words(&quote(When::PeriodEnd, Some("aerolite")), "Aero", Some("Aerolite"), "Mine", &day);
+        assert_eq!(later.title, "Change to Aerolite on Jan 12?");
+        assert!(later.text.contains("nothing is charged now") && later.text.contains("stores 12 GB"));
+        let end = quote_words(&quote(When::PeriodEnd, None), "Aero", None, "Mine", &day);
+        assert_eq!((&*end.title, end.yes.unwrap().0), ("End Aero on Jan 12?", "End Plan"));
+    }
+}

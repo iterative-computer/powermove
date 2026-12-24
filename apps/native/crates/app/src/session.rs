@@ -410,6 +410,8 @@ pub struct Controller {
     /// The agent's glow around the viewer's picture.
     pub(crate) agent_glow: crate::agent_glow::Glow,
     pub errors: crate::error_log::Shared,
+    /// The project whose history can't be saved, once that was said.
+    pub(crate) history_told: Option<String>,
     pub rate: pm_time::Rate,
     pub dimensions: [f64; 2],
     /// Composition background (`bg`); `None` when transparent.
@@ -643,8 +645,6 @@ fn stranded_copies_alert(file: &str, copies: &[String]) -> crate::alert::Alert<b
 }
 /// Said once when a file in a folder a sync client keeps opens in place.
 const SYNCED_FOLDER: &str = "In a synced folder: a change made on another computer is noticed when you save, and both versions are kept.";
-
-const HISTORY_BEHIND: &str = "The project is saved, but this version couldn’t be added to its history. Powermove keeps trying. Check that your Mac has free space.";
 
 /// Whether a background recovery-data failure for `project` leaves the work
 /// in the window showing `shown` unprotected.
@@ -1946,6 +1946,7 @@ impl Controller {
             playback_wake: None,
             agent_glow: Default::default(),
             errors: crate::error_log::shared(cx),
+            history_told: None,
             rate: pm_time::Rate::FPS_30,
             dimensions: [1920., 1080.],
             background: None,
@@ -4184,37 +4185,6 @@ impl Controller {
                 if v.session.as_ref() == Some(&session) {
                     v.errors.borrow_mut().push("Fonts", &text);
                     v.message = text;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-    /// Says so when the save just made can't be written to the project's
-    /// history, on a full disk: the file is fine, and the version is made as
-    /// soon as it can be.
-    fn tell_history_trouble(&mut self, cx: &mut Context<Self>) {
-        let project = self.session.as_ref().and_then(|session| {
-            self.kernel.published(&session.project)?.file_project.clone()
-        });
-        let (Some(project), Some(keeper), session) =
-            (project, crate::mcp_services::keeper(), self.session.clone())
-        else {
-            return;
-        };
-        let trouble = cx.background_spawn(async move {
-            let made = keeper.versioned(&project, std::time::Duration::from_secs(60));
-            made.err().and_then(|_| keeper.trouble(&project))
-        });
-        cx.spawn(async move |this, cx| {
-            if trouble.await.is_none() {
-                return;
-            }
-            let _ = this.update(cx, |v, cx| {
-                // The window shows another project by now: not its notice.
-                if v.session == session {
-                    v.errors.borrow_mut().push("Project History", HISTORY_BEHIND);
-                    v.message = HISTORY_BEHIND.into();
                     cx.notify();
                 }
             });

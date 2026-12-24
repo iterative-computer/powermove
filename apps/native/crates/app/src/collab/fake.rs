@@ -47,7 +47,7 @@ fn at(day: u32) -> String {
     format!("2026-12-{day:02}T09:30:00.000Z")
 }
 fn workspace(n: u32, name: &str, role: &str, members: u32) -> Value {
-    json!({"id": id(n), "name": name, "personal": n == OWN, "role": role, "plan": "aero", "hosts": true,
+    json!({"id": id(n), "name": name, "personal": n == OWN, "role": role, "plan": if n == OWN && lite() { "aerolite" } else { "aero" }, "hosts": true,
         "members": members, "createdAt": at(1), "suspended": false,
         "proxiesOnly": false, "deletedAt": null, "goneAt": null})
 }
@@ -105,7 +105,14 @@ impl Fake {
                  "createdAt": at(23), "usableAt": null, "lastUsedAt": null, "recovered": false},
             ],
             "extensions": [line(71, "kinetic-type"), line(72, "soft-glow"), line(73, "paper-tear")],
-            "blocked": [{"id": format!("ext_{}", id(73)), "tree": tree(73), "derived": false}],
+            "blocked": [{"id": format!("ext_{}", id(73)), "tree": tree(73), "derived": false},
+                {"id": format!("ext_{}", id(72)), "tree": tree(90), "derived": true}],
+            "extra": match std::env::var("PM_NATIVE_REVIEW_STORAGE") {
+                Ok(_) => 500_000_000_000u64,
+                Err(_) => 0,
+            },
+            "nextPlan": null,
+            "ends": false,
             // The team's plan: `PM_NATIVE_REVIEW_TEAM_PLAN=none` has it buy one.
             "plan": std::env::var("PM_NATIVE_REVIEW_TEAM_PLAN").unwrap_or_else(|_| "aero".into()),
             "next": 100,
@@ -148,12 +155,34 @@ fn line(n: u32, extension: &str) -> Value {
     json!({"id": format!("ext_{}", id(n)), "extensionId": extension, "commit": tree(n + 100), "tree": tree(n),
         "by": {"user": {"id": "ana", "name": "Ana Reyes"}, "as": "owner", "at": at(20)}, "waiting": false})
 }
+/// `GET /v2/workspaces/:id/storage`. `PM_NATIVE_REVIEW_STORAGE`: `over` the
+/// plan, a payment `unpaid`, or footage `ending`.
+fn storage(state: &Value, used: u64) -> Value {
+    const PLAN: u64 = 250_000_000_000;
+    let shown = std::env::var("PM_NATIVE_REVIEW_STORAGE").unwrap_or_default();
+    let used = if shown.is_empty() { used } else { 312_400_000_000 };
+    let (limit, stored) = (state["extra"].as_u64().unwrap_or(0), used.saturating_sub(PLAN));
+    let cents = |bytes: u64| (bytes as f64 * 3. / 1e9).ceil() as u64;
+    let unpaid = json!({"trouble": "bank", "cents": 1500, "url": "https://invoice.stripe.com/i/review"});
+    json!({"used": used, "limit": PLAN, "held": 0, "uploading": 0,
+        "extra": {"limit": limit, "limitCents": cents(limit), "most": 1_000_000_000_000u64, "stored": stored,
+            "storedCents": cents(stored), "balanceCents": 260, "centsPerGb": 3, "disputed": false,
+            "paidUntil": (stored > 0).then_some("2027-01-12T09:30:00.000Z"),
+            "payment": (shown == "unpaid").then_some(unpaid)},
+        "ending": (shown == "ending").then(|| json!({"at": "2027-01-12T09:30:00.000Z", "why": "extra"}))})
+}
+/// The person's own plan is the smaller one.
+fn lite() -> bool {
+    std::env::var("PM_NATIVE_REVIEW_BILLING").is_ok_and(|b| b == "aerolite")
+}
 /// `GET /v2/billing` for the team.
 fn billing(state: &Value, _: &Value) -> Value {
-    let plans = json!([{"id": "aero", "name": "Aero", "priceCents": 1999, "credits": 2500}]);
+    let plans = json!([{"id": "aerolite", "name": "Aerolite", "priceCents": 999, "credits": 1000},
+        {"id": "aero", "name": "Aero", "priceCents": 1999, "credits": 2500}]);
     let paid = state["plan"] == "aero";
-    json!({"plan": paid.then(|| json!({"id": "aero", "name": "Aero", "priceCents": 1999})),
-        "status": paid.then_some("active"), "cancelAtPeriodEnd": false,
+    let plan = &plans[usize::from(!lite())];
+    json!({"plan": paid.then(|| json!({"id": plan["id"], "name": plan["name"], "priceCents": plan["priceCents"]})),
+        "status": paid.then_some("active"), "cancelAtPeriodEnd": state["ends"], "nextPlan": state["nextPlan"],
         "credits": {"included": 2500, "used": 640, "remaining": 1860},
         "period": paid.then(|| json!({"start": at(1), "end": "2027-01-01T00:00:00.000Z"})),
         "daily": [], "plans": plans, "extra": null, "extraUsagePack": null})
@@ -261,7 +290,29 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         ("GET", ["workspaces", id, "storage"]) => {
             of(state, id, false)?;
             let used: u64 = if *id == self::id(STUDIO) { 96_400_000_000 } else { 3_200_000_000 };
-            Ok(json!({"used": used, "limit": 250_000_000_000u64, "held": 0, "uploading": 0}))
+            Ok(storage(state, used))
+        }
+        ("POST", ["billing", "storage"]) => {
+            state["extra"] = body["limitBytes"].clone();
+            Ok(storage(state, 96_400_000_000)["extra"].take())
+        }
+        ("POST", ["billing", "plan", "quote"]) => {
+            let up = body["plan"] == "aero" && (lite() || state["plan"] != "aero");
+            let cents = if body["plan"] == "aero" { 1999 } else if body["plan"].is_null() { 0 } else { 999 };
+            Ok(json!({"plan": body["plan"], "monthlyCents": cents, "credits": 2500,
+                "storage": {"used": storage(state, 96_400_000_000)["used"], "limit": if cents == 1999 { 250_000_000_000u64 } else { 10_000_000_000 }},
+                "when": if up { "now" } else { "period_end" }, "at": "2027-01-01T00:00:00.000Z",
+                "dueCents": if up { 1487 } else { 0 }, "creditedCents": if up { 612 } else { 0 },
+                "taxCents": if up { 100 } else { 0 }, "quote": up.then_some("quote")}))
+        }
+        ("POST", ["billing", "plan"]) => {
+            let now = state["plan"].clone();
+            state["ends"] = json!(body["plan"].is_null());
+            if !body["quote"].is_null() {
+                state["plan"] = body["plan"].clone();
+            }
+            state["nextPlan"] = if body["plan"] == now || !body["quote"].is_null() { Value::Null } else { body["plan"].clone() };
+            Ok(json!({"state": "done"}))
         }
         ("GET", ["workspaces", id, "storage", "old"]) => of(state, id, true).map(|_| json!({"media": [
             {"sha256": "a".repeat(64), "size": 2_400_000_000u64, "kind": "original",
@@ -350,7 +401,7 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             let name = find(state, "projects", id)?["name"].clone();
             Ok(json!({"projectId": id, "name": name, "guests": [], "extensions": [],
                 "open": [{"id": format!("ext_{}", self::id(81)), "extensionId": "soft-glow"},
-                    {"id": format!("ext_{}", self::id(82)), "extensionId": "title-rig"}]}))
+                    {"id": format!("ext_{}", self::id(82)), "extensionId": "film-grain"}]}))
         }
         ("POST", ["projects", id, "invites"]) => {
             let project = find(state, "projects", id)?.clone();

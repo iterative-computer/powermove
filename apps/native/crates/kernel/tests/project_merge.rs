@@ -17,7 +17,7 @@ use pm_kernel::project_merge::{Choice, Conflict, ConflictKind, Merged, merge};
 use pm_kernel::{
     Command, CommentCommand, DocumentStore, EffectCommand, GroupCommand, LayerCommand, Origin,
 };
-use pm_model::json::{Value, parse, to_canonical_string};
+use pm_model::json::{Value, parse, parse_bytes, to_canonical_string};
 use pm_model::merge::value_at;
 use pm_model::shared_tree::{Files, join, split};
 use pm_model::{Map, PathPart, canonical::project_of};
@@ -491,6 +491,7 @@ fn parents_that_would_lead_back_are_one_conflict() {
     );
     assert_eq!(conflict.property.as_deref(), Some("Parent"));
     assert_eq!(conflict.ours.as_ref().and_then(Value::as_str), Some("b"));
+    assert_eq!(conflict.said[0].as_deref(), Some("B"));
     assert_eq!(text(&out, "a", "parent").as_deref(), Some("b"));
     assert_eq!(
         (text(&out, "b", "parent"), text(&out, "c", "parent")),
@@ -708,6 +709,47 @@ fn the_names_are_the_ones_the_app_shows() {
         .collect();
     names.sort();
     assert_eq!(names, ["Glow: Radius", "Name", "Position X"]);
+}
+
+#[test]
+fn a_value_is_said_as_the_app_shows_it() {
+    let case = Case::new(
+        vec![set("a", "opacity", 80., 0.), set("a", "rotation", 5., 0.)],
+        vec![set("a", "opacity", 45., 0.), set("a", "rotation", 12., 0.)],
+    );
+    let (merged, _) = case.check();
+    let mut said: Vec<_> = (merged.conflicts.iter())
+        .map(|c| (c.property.clone().unwrap(), c.said.clone().map(Option::unwrap)))
+        .collect();
+    said.sort();
+    let both = |a: &str, b: &str| [a.to_owned(), b.to_owned()];
+    assert_eq!(
+        said,
+        [("Opacity".to_owned(), both("80%", "45%")), ("Rotation".to_owned(), both("5°", "12°"))]
+    );
+}
+
+#[test]
+fn a_place_is_said_by_what_it_comes_after() {
+    let to = |index: usize| {
+        let layer_id = "c".to_owned();
+        vec![LayerCommand::Reorder { layer_id, index, time: 0. }.into()]
+    };
+    let case = Case::new(to(0), to(3));
+    let (merged, _) = case.check();
+    let [conflict] = merged.conflicts.as_slice() else {
+        panic!("{:?}", merged.conflicts)
+    };
+    let there = parse_bytes(&case.theirs[&conflict.file]).unwrap();
+    let there = there.get("layers").unwrap();
+    let there: Vec<_> = there.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let at = there.iter().position(|id| *id == "c").unwrap();
+    let before = there[at - 1].to_uppercase();
+    assert_eq!(
+        (conflict.object.as_deref(), conflict.composition.as_deref(), conflict.property.as_deref()),
+        (Some("C"), Some("Main"), Some("Order"))
+    );
+    assert_eq!(conflict.said, [Some("At the front".to_owned()), Some(format!("After {before}"))]);
 }
 
 #[test]

@@ -53,6 +53,11 @@ pub fn merge(
     merge::name(base, ours, theirs, &mut merged.conflicts)?;
     for conflict in &mut merged.conflicts {
         conflict.property = property(conflict, [ours, theirs, base])?;
+        if conflict.kind == ConflictKind::Moved {
+            moved(conflict, [ours, theirs, base])?;
+        } else {
+            conflict.said = said(conflict, [ours, theirs, base])?;
+        }
     }
     Ok(merged)
 }
@@ -1133,6 +1138,7 @@ impl<'a> Check<'a> {
             composition: None,
             object: None,
             property: None,
+            said: [None, None],
         })
     }
 
@@ -1595,4 +1601,174 @@ fn property(conflict: &Conflict, sides: [&Files; 3]) -> Result<Option<String>, M
             .map_or_else(|| properties::channel_label(key), str::to_owned),
         [key, ..] => properties::channel_label(key),
     }))
+}
+
+/// The name of what `path` holds, by the first side that has it.
+fn name_in(sides: [&Files; 3], path: &str) -> Result<Option<String>, MergeError> {
+    for files in sides {
+        if let Some(file) = merge::read(files, path)? {
+            let name = file.get("value").and_then(|value| value.get("name")?.as_js_string());
+            return Ok(name.map(JsString::to_string_lossy));
+        }
+    }
+    Ok(None)
+}
+/// What moved, and what it stands after on each side, by their names.
+fn moved(conflict: &mut Conflict, sides: [&Files; 3]) -> Result<(), MergeError> {
+    let values = [conflict.ours.clone(), conflict.theirs.clone()];
+    let path = keys(&conflict.path).unwrap_or_default();
+    let of = |id: &str| -> Result<Option<String>, MergeError> {
+        match path.as_slice() {
+            // From one composition to another.
+            [] => name_in(sides, &comp_file(id)),
+            [list, _] if list == "layers" => {
+                let dir = conflict.file.strip_suffix("comp.json").unwrap_or_default();
+                name_in(sides, &format!("{dir}layers/{}.json", encode_name(&JsString::from(id))))
+            }
+            [list, _] if list == "assets" => name_in(sides, &merge::asset_path(id)),
+            [list @ .., _] => {
+                let mut beside = conflict.clone();
+                beside.path = list.iter().map(String::as_str).chain([id]).map(PathPart::from).collect();
+                property(&beside, sides)
+            }
+        }
+    };
+    let layers = path.first().is_some_and(|list| list == "layers");
+    let mut said = [None, None];
+    for (said, value) in said.iter_mut().zip(&values) {
+        *said = Some(match value.as_ref().and_then(Value::as_str) {
+            None if layers => "At the front".to_owned(),
+            None => "First".to_owned(),
+            Some(id) => {
+                let other = if path.is_empty() { "another composition" } else { "another" };
+                let name = of(id)?.unwrap_or_else(|| other.to_owned());
+                if path.is_empty() { format!("In {name}") } else { format!("After {name}") }
+            }
+        });
+    }
+    match path.as_slice() {
+        [] => conflict.property = Some("Composition".to_owned()),
+        // The layer itself, not the composition whose list it is in.
+        [_, id] => conflict.object = of(id)?,
+        _ => conflict.property = conflict.property.take().map(|name| format!("{name}: Order")),
+    }
+    conflict.said = said;
+    Ok(())
+}
+
+/// How a value is shown.
+enum Shown<'a> {
+    Unit(&'a str),
+    /// Named by the effect's own list.
+    Choice(&'a [serde_json::Value]),
+    /// A word of the app's own, as `color-dodge`.
+    Word,
+    /// A layer of the same composition, by its id.
+    Layer,
+}
+/// [`Conflict::said`]; `sides` with ours and theirs first.
+fn said(conflict: &Conflict, sides: [&Files; 3]) -> Result<[Option<String>; 2], MergeError> {
+    let none = Ok([None, None]);
+    let Some(path) = keys(&conflict.path) else {
+        return none;
+    };
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    let (at, key) = match path.iter().position(|part| *part == "kf") {
+        Some(n) => (&path[..n], Some(&path[n + 1..])),
+        None => (path.strip_suffix(&["v"]).unwrap_or(&path), None),
+    };
+    let unit = |channel: &str| match channel {
+        "opacity" | "scale" | "scale.x" | "scale.y" | "scale.z" => Some(Shown::Unit("%")),
+        "rotation" | "rotation.x" | "rotation.y" | "rotation.z" | "skew" => Some(Shown::Unit("°")),
+        _ => Some(Shown::Unit("")),
+    };
+    let shown = match at {
+        ["value", "p", channel] => unit(values::channel_key(channel)),
+        ["value", "masks", _, "p", key] => unit(key),
+        ["value", list @ ("fx" | "audioFx"), id, "p", key] => {
+            let mut kind = None;
+            for files in sides {
+                let file = merge::read(files, &conflict.file)?;
+                let effect = ["value", list, id, "type"].map(PathPart::from);
+                let found = file.as_ref().and_then(|file| merge::value_at(file, &effect)?.as_str());
+                kind = kind.or(found.map(str::to_owned));
+            }
+            let known = kind.and_then(|kind| pm_fx_defs::builtins().effect(&kind));
+            let param = known.and_then(|def| def.params.iter().find(|p| p.k == *key));
+            param.map(|param| match param.presentation.get("options") {
+                Some(serde_json::Value::Array(options)) => Shown::Choice(options),
+                _ => Shown::Unit(param.presentation.get("unit").and_then(|u| u.as_str()).unwrap_or("")),
+            })
+        }
+        ["value", "parent" | "matteSource" | "group"] => Some(Shown::Layer),
+        ["value", "blend" | "matteMode"] | ["value", "d", "align" | "shape" | "fit"] => Some(Shown::Word),
+        ["value", "from" | "dur"] => Some(Shown::Unit("s")),
+        _ => None,
+    };
+    let Some(shown) = shown else {
+        return none;
+    };
+    let one = |value: &Value| -> Result<Option<String>, MergeError> {
+        Ok(match &shown {
+            Shown::Unit(unit) => value.as_f64().map(|n| with_unit(n, unit)),
+            Shown::Choice(options) => {
+                let same = |v: &serde_json::Value| {
+                    v.as_f64().is_some_and(|v| Some(v) == value.as_f64())
+                        || v.as_str().is_some_and(|v| Some(v) == value.as_str())
+                };
+                let named = options.iter().find(|option| same(&option["v"]));
+                named.and_then(|option| option["label"].as_str()).map(str::to_owned)
+            }
+            Shown::Word => value.as_str().map(words),
+            Shown::Layer if matches!(value, Value::Null) => Some("None".to_owned()),
+            Shown::Layer => {
+                let Some((layers, id)) = conflict.file.rsplit_once('/').zip(value.as_js_string()) else {
+                    return Ok(None);
+                };
+                let file = format!("{}/{}.json", layers.0, encode_name(id));
+                Some(name_in(sides, &file)?.unwrap_or_else(|| "Another layer".to_owned()))
+            }
+        })
+    };
+    let side = |value: &Option<Value>| -> Result<Option<String>, MergeError> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let seconds = |t: Option<&Value>| t.and_then(Value::as_f64).map(|t| with_unit(t, "s"));
+        match key {
+            Some([_]) => {
+                let v = value.get("v").map(one).transpose()?.flatten();
+                Ok(v.zip(seconds(value.get("t"))).map(|(v, t)| format!("{v} at {t}")))
+            }
+            Some([_, "t"]) => Ok(seconds(Some(value))),
+            Some([_, "v"]) => one(value),
+            Some(_) => Ok(None),
+            None => match value.get("v") {
+                Some(_) if value.get("expr").is_some_and(|e| !matches!(e, Value::Null)) => Ok(None),
+                Some(_) if value.get("kf").and_then(Value::as_array).is_some_and(|kf| !kf.is_empty()) => Ok(None),
+                Some(v) => one(v),
+                None => one(value),
+            },
+        }
+    };
+    Ok([side(&conflict.ours)?, side(&conflict.theirs)?])
+}
+/// `80%`, `12°`, `1.5 s`; pixels need no unit, as in Properties.
+fn with_unit(n: f64, unit: &str) -> String {
+    // Never `-0`.
+    let n = (n * 100.).round() / 100. + 0.;
+    match unit {
+        "" | "px" => n.to_string(),
+        "%" | "°" => format!("{n}{unit}"),
+        _ => format!("{n} {unit}"),
+    }
+}
+/// `color-dodge` as `Color Dodge`.
+fn words(code: &str) -> String {
+    let word = |word: &str| {
+        let mut rest = word.chars();
+        rest.next().map(|first| first.to_uppercase().chain(rest).collect::<String>())
+    };
+    let all: Vec<String> = code.split(['-', '_', ' ']).filter_map(word).collect();
+    all.join(" ")
 }
