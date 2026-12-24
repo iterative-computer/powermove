@@ -42,6 +42,7 @@ for (const p of ["scale.x", "scale.y"] as const) await pm.keyframes.set(group, p
 - **Rigs:** a group turns and scales around the middle of its members. To turn around another point, parent layers to a null there and animate the null. A child at (0, 0) sits on the null.
 - **Fitting:** `pm.layers.bounds(id)` is the box a layer really covers: size plates, underlines and highlights to words by it, and lay the next word beside it.
 - **Reveals:** a mask on the layer (`pm.masks.add`), or type that rises from behind an edge. Bars and plates grow by `c.w`/`c.h`, not scale, so their corners keep their shape.
+- **Drawings:** logos, icons, objects, maps, charts and little scenes are SVG you write: `const art = await pm.shapes.svg(markup)`, with an id on every part that will move. `pm.shapes.draw(art.group, { stagger: 0.08 })` traces the lines on, `pm.shapes.morph` turns one shape into another, and each part takes keyframes. Draw the real thing with its details, not a box that stands for it.
 - **3D and metal titles:** `pm.scene3d.extrude(text, { finish: "gold" })` gives the letters depth, a bevel, metal and the lights it reflects. Key `rotation.y` slowly, about −25 to 15, and leave room at the sides: the near end grows. A dark, plain background and a `glow` on an adjustment layer finish it.
 - **Numbers:** `pm.text.count(layer, { to })`.
 - **Sound:** when the piece should have it and there is none, say so, or make simple hits and a bed as WAV files and add them.
