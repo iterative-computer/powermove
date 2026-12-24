@@ -43,7 +43,7 @@ pub struct Pull {
     /// The cloud's newest version.
     #[serde(with = "id")]
     pub cloud: ObjectId,
-    /// The undo step's name ("Pulled 3 changes from Chike").
+    /// The undo step's name ("Pulled 3 changes from Sam").
     pub label: String,
     /// The client's own list of what it staged and where it goes. Paths in
     /// it are checked by the client again when it uses them.

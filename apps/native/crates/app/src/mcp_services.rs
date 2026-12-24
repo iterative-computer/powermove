@@ -396,6 +396,11 @@ impl pm_mcp::store::StoreRead for StoreHttp {
         })
     }
 }
+/// Makes a version of every save of the profile's project files.
+pub fn project_files(profile: &Path) -> pm_kernel::project_files::SharedProjectFiles {
+    pm_kernel::project_files::SharedProjectFiles(pm_project_history::Keeper::start(profile))
+}
+
 struct HeadlessRuntime {
     actor: pm_kernel::KernelActor,
     tools: Tools,
@@ -501,6 +506,7 @@ impl AdaptiveSession {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
             journal_root: Some(self.profile.join("journals")),
             backup_root: Some(self.profile.join("backups")),
+            project_files: Some(project_files(&self.profile)),
             write_coordinator: Some(crate::file_coordination::system()),
             trash: Some(crate::file_coordination::trash()),
             text: Some(crate::text_host::text_host(&self.fonts)),
@@ -725,6 +731,7 @@ pub fn headless(
             let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
                 journal_root: Some(profile.join("journals")),
                 backup_root: Some(profile.join("backups")),
+                project_files: Some(project_files(&profile)),
                 write_coordinator: Some(crate::file_coordination::system()),
                 trash: Some(crate::file_coordination::trash()),
                 text: Some(crate::text_host::text_host(&fonts)),
