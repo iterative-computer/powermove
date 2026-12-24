@@ -10,7 +10,7 @@ import { list, rows, rowsOf } from '../db/list';
 import { closureOf, everything, mediaIn, missingFrom } from '../objects/closure';
 import { record, tell } from '../people';
 import { dropUnreached } from '../sweep';
-import { V2Error } from '../v2-error';
+import { syncError, V2Error } from '../v2-error';
 import { exposureOf, readersOf, settle } from './guests';
 import { pushLock } from './lines';
 import { movingMac } from './macs';
@@ -61,6 +61,9 @@ export async function accept(data: Data, caller: Caller, projectId: string, { id
     // The version, wherever in the workspace it is named, and the files it is made of. Others a guest brought stay theirs.
     await tx.execute(sql`update project_versions v set accepted_by = ${caller.userId}, accepted_at = now() from projects p where p.id = v.project_id and p.workspace_id = ${workspaceId}::uuid and v.id = ${id} and v.tree = ${tree} and v.guest_mark and v.accepted_at is null`);
     await tx.execute(sql`update guest_content set accepted_at = now() where workspace_id = ${workspaceId}::uuid and accepted_at is null and sha in ${list(everything(content))}`);
+    // Ones a guest of another workspace brought there too: here it is settled.
+    await tx.execute(sql`insert into guest_content (workspace_id, sha, extension_id, accepted_at) select distinct ${workspaceId}::uuid, g.sha, ${held.extensionId}, now() from guest_content g
+      where g.workspace_id <> ${workspaceId}::uuid and g.accepted_at is null and g.sha in ${list(everything(content))} on conflict do nothing`);
     const { guest } = marked;
     const detail = { project: await about(tx, projectId), extension: { id, tree } };
     if (guest) await tell(tx, [guest], 'guest_change_accepted', detail, caller.userId);
@@ -79,7 +82,9 @@ export async function restart(data: Data, caller: Caller, projectId: string, ask
     const [done] = rowsOf<{ all: boolean }>(await tx.execute(sql`select exists (select 1 from project_refs where project_id = ${projectId}::uuid and commit = ${asked.to})
       and not exists (select 1 from ${rows(asked.extensions, 'id text, "to" text')} where not exists (select 1 from workspace_extensions e where e.workspace_id = ${workspaceId}::uuid and e.id = r.id and e.commit = r."to")) as all`));
     if (!done!.all) {
-      await new Move(tx, access, caller.userId, { ...asked, driveMedia: [], giveMedia: [], withhold: true }, await movingMac(tx, access, caller.userId, asked.extensions, signedBy), true).run();
+      const shows = await new Move(tx, access, caller.userId, { ...asked, driveMedia: [], giveMedia: [], withhold: true }, await movingMac(tx, access, caller.userId, asked.extensions, signedBy), true).run();
+      // It starts again from what is there.
+      if (shows.length) throw syncError({ code: 'bad_extension', extensions: shows.map((one) => one.split(' ')[0]!) });
       const [{ tree }] = rowsOf<{ tree: string }>(await tx.execute(sql`select tree from object_links where sha = ${asked.to}`)) as [{ tree: string }];
       await tx.execute(sql`delete from project_media where project_id = ${projectId}::uuid and leased_until is null and sha256 not in ${list(await mediaIn(tx, access, (await closureOf(tx, access, [tree])).files))}`);
       // Videos of the old history go with it, and nobody is still asked to make one.

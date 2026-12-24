@@ -4,6 +4,7 @@
 import { sql } from 'drizzle-orm';
 import { list, rowsOf } from '../db/list';
 import type { Db } from '../db/client';
+import { hasToGive } from '../media/store';
 import { syncError } from '../v2-error';
 
 /** `length`: of its originals together, as the record says. */
@@ -33,10 +34,10 @@ const refuse = (files: Refused[]): void => {
 };
 
 /** Before a push gives the project anything: refuses originals it would store, and ones new to the project that have no
-    proxy. What the project had already stays as it is. */
+    proxy. What the project had as an original stays as it is; what it had as something else is one only from now on. */
 export async function refuseOriginals(tx: Db, projectId: string, workspaceId: string, guest: boolean, assets: Asset[], drive: { sha256: string; noProxy?: boolean }[]): Promise<void> {
-  const known = new Map(rowsOf<{ sha256: string; state: string; back: boolean }>(await tx.execute(sql`select m.sha256, m.state, exists (select 1 from workspace_media w where w.workspace_id = ${workspaceId}::uuid and w.sha256 = m.sha256 and w.removed_at is null) as back
-    from project_media m where m.project_id = ${projectId}::uuid and m.leased_until is null and m.sha256 in ${list(new Set(assets.flatMap((asset) => asset.originals)))}`)).map((row) => [row.sha256, row]));
+  const known = new Map(rowsOf<{ sha256: string; state: string; back: boolean }>(await tx.execute(sql`select m.sha256, m.state, ${hasToGive(workspaceId, sql`m.sha256`)} as back
+    from project_media m where m.project_id = ${projectId}::uuid and m.leased_until is null and m.kind = 'original' and m.sha256 in ${list(new Set(assets.flatMap((asset) => asset.originals)))}`)).map((row) => [row.sha256, row]));
   const kept = new Map(drive.map((file) => [file.sha256, file])), proxied = new Set(assets.flatMap(({ originals, proxy }) => proxy ? originals : []));
   refuse(assets.flatMap(({ name, originals }) => originals.flatMap((sha256): Refused[] => {
     const before = known.get(sha256), here = kept.get(sha256);
@@ -54,8 +55,9 @@ export async function refuseUnproxied(tx: Db, projectId: string, assets: Asset[]
   refuse(asked.flatMap(({ name, originals }) => originals.filter((sha256) => kept.has(sha256) && !proxied.has(sha256)).map((sha256): Refused => ({ sha256, name, why: 'no_proxy' }))));
 }
 
-/** Refuses bytes for a file the project knows as an original kept elsewhere, in a workspace that takes only proxies. */
-export async function refuseBytes(db: Db, projectId: string, workspaceId: string, media: string[]): Promise<void> {
+/** Refuses to store a file the project knows as an original kept elsewhere (`states`), in a workspace that takes only
+    proxies. */
+export async function refuseBytes(db: Db, projectId: string, workspaceId: string, media: string[], states: ('drive' | 'removed')[] = ['drive', 'removed']): Promise<void> {
   if (!await takesOnlyProxies(db, workspaceId)) return;
-  refuse(rowsOf<{ sha256: string }>(await db.execute(sql`select sha256 from project_media where project_id = ${projectId}::uuid and kind = 'original' and state <> 'stored' and sha256 in ${list(media)}`)).map(({ sha256 }) => ({ sha256, name: '', why: 'original' })));
+  refuse(rowsOf<{ sha256: string }>(await db.execute(sql`select sha256 from project_media where project_id = ${projectId}::uuid and kind = 'original' and state::text in ${list(states)} and sha256 in ${list(media)}`)).map(({ sha256 }) => ({ sha256, name: '', why: 'original' })));
 }
