@@ -1042,6 +1042,7 @@ pub fn label(name: &str, start: f64, end: f64, frames: Option<usize>, heard: &st
     let heard = match heard {
         "sound" => "with sound",
         "transcript" => "with transcript",
+        "unheard" => "nothing heard",
         _ => "no sound",
     };
     let frames = match frames {
@@ -1343,7 +1344,9 @@ pub fn watch(
             .collect::<Vec<_>>()
             .join("; "),
     };
-    let watched = label(&target.name, plan.start, plan.end, target.picture.map(|_| shown.len()), heard);
+    // Its words may still be on their way: that is not a clip with no sound.
+    let row = if heard == "nothing" && listened { "unheard" } else { heard };
+    let watched = label(&target.name, plan.start, plan.end, target.picture.map(|_| shown.len()), row);
     let mut summary = json!({
         "watched": watched,
         "of": {"kind": target.kind.name(), "id": target.id, "name": target.name},
@@ -2088,6 +2091,7 @@ mod tests {
         assert_eq!(label("IMG_6476.MOV", 0., 9.03, Some(27), "sound"), "IMG_6476.MOV 0:00–0:09 · 27 frames · with sound");
         assert_eq!(label("ENT", 0., 43.5, Some(22), "transcript"), "ENT 0:00–0:44 · 22 frames · with transcript");
         assert_eq!(label("bed.wav", 0., 30., None, "nothing"), "bed.wav 0:00–0:30 · no picture · no sound");
+        assert_eq!(label("talk.mov", 0., 90., Some(30), "unheard"), "talk.mov 0:00–1:30 · 30 frames · nothing heard");
         assert_eq!(label("talk.mov", 200., 300., Some(0), "sound"), "talk.mov 3:20–5:00 · 0 frames · with sound");
         assert_eq!(clock(61.234, true), "1:01.23");
     }
