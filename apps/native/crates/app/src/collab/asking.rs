@@ -1,6 +1,7 @@
 //! What each question of a push or a pull reads, and what can be said to it.
 use super::{
     ask_sheet::{Part, Pick, Row, Words},
+    extensions::called,
     conflict_sheet::{Choices, Clash, Key, Side, said},
     settings::bytes,
     share_sheet::listed,
@@ -10,7 +11,8 @@ use pm_cloud_client::{
     transfer::Fetched,
     wire::{library::LibraryReaders, sync::{Exposure, Reader, Stamp}},
 };
-use pm_kernel::project_merge::{self, ConflictKind};
+use pm_kernel::project_merge::{self, Conflict, ConflictKind};
+use pm_model::PathPart;
 use pm_text::project_fonts::LockedFace;
 use std::collections::BTreeSet;
 
@@ -97,7 +99,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
         Question::KeepTogether { extension, readers } => keep_together(extension, readers),
         Question::Exists { extension, .. } => {
             let mut words = Words::new(
-                format!("The Library Has Another “{}”", extension.id),
+                format!("The Library Has Another “{}”", called(extension.id.as_str())),
                 "A workspace’s library holds one extension of each name, and this one isn’t yours.",
             );
             words.options = vec![
@@ -119,7 +121,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
         Question::GuestChange { extension, by, guests } => {
             let who = person_named(by.as_ref()).unwrap_or("A guest");
             let mut words = Words::new(
-                format!("Add {who}’s Change to “{}”?", extension.id),
+                format!("Add {who}’s Change to “{}”?", called(extension.id.as_str())),
                 "It goes into the library, and from then on it runs like any other extension: it can read files and run programs on the Mac of everyone who uses it. Undo it, and the project uses the library’s version again.",
             )
             .rows("Guests Who Can Read It", people(guests));
@@ -134,7 +136,7 @@ fn secrets(found: &[Secret]) -> Words<Say> {
     let rows = (found.iter())
         .map(|s| {
             let at = match &s.extension {
-                Some(extension) => format!("{extension} · {}, line {}", s.file, s.line),
+                Some(extension) => format!("{} · {}, line {}", called(extension.as_str()), s.file, s.line),
                 None => s.file.clone(),
             };
             let old = if s.latest { "" } else { "Only in older versions" };
@@ -203,7 +205,7 @@ fn joins(workspace: &str, extensions: &[Joining]) -> Words<Say> {
     let some = !words.options.is_empty();
     let row = |x: &Joining| {
         let apart = some && !x.can_keep_together;
-        Row::new(x.extension.id.as_str(), "", if apart { "Stays separate either way" } else { "" })
+        Row::new(called(x.extension.id.as_str()), "", if apart { "Stays separate either way" } else { "" })
     };
     words.rows("Extensions", extensions.iter().map(row).collect())
 }
@@ -214,7 +216,7 @@ pub fn together_or_not<A>(workspace: &str, together: A, separate: A) -> Vec<Pick
             answer: together,
             title: "Keep Together".into(),
             note: format!(
-                "Yours and {workspace}’s stay one: a change to either reaches the other’s projects, and any guests who can read it there."
+                "A change to yours or {workspace}’s reaches the other, and any guests who can read either one."
             ),
         },
         Pick {
@@ -225,9 +227,14 @@ pub fn together_or_not<A>(workspace: &str, together: A, separate: A) -> Vec<Pick
     ]
 }
 fn keep_together(extension: &str, readers: &[LibraryReaders]) -> Words<Say> {
+    let projects: Vec<&str> = readers.iter().map(|r| r.name.as_str()).collect();
+    let on = match projects.as_slice() {
+        [] => "one of them".to_owned(),
+        some => listed(some),
+    };
     let mut words = Words::new(
-        format!("Keep Both Copies of “{extension}” Together?"),
-        "Guests can read one of them. From now on a change to either copy reaches these people too.",
+        format!("Keep Both Copies of “{}” Together?", called(extension)),
+        format!("A change to either copy reaches the other. Guests on {on} can read one of them, so they get those changes too."),
     );
     for readers in readers {
         words = words.rows(&readers.name, people(&readers.guests));
@@ -241,7 +248,7 @@ fn guests_read(exposures: &[Exposure]) -> Words<Say> {
         "They couldn’t read these extensions until now. Push without them, and guests stay on the last version they could read.",
     );
     for exposure in exposures {
-        let mut code: Vec<&str> = exposure.extensions.iter().map(|e| e.extension_id.as_str()).collect();
+        let mut code: Vec<String> = exposure.extensions.iter().map(|e| called(e.extension_id.as_str())).collect();
         code.sort_unstable();
         let code = Row::new(listed(&code), "", "");
         let mut rows = vec![code];
@@ -258,33 +265,72 @@ fn people(guests: &[Reader]) -> Vec<Row> {
     people.into_iter().map(row).collect()
 }
 
+/// `Position` of `Position X`, for a value of the project's with axes.
+fn of_axes(conflict: &Conflict) -> Option<&str> {
+    let [.., before, PathPart::Key(channel)] = conflict.path.as_slice() else {
+        return None;
+    };
+    let axis = channel.as_str()?.rsplit_once('.').filter(|(_, axis)| matches!(*axis, "x" | "y" | "z"))?.1;
+    let whole = matches!(before, PathPart::Key(p) if p == "p") && conflict.kind == ConflictKind::Changed;
+    let name = conflict.property.as_deref()?.strip_suffix(&axis.to_uppercase())?;
+    whole.then(|| name.trim_end())
+}
 /// Each thing two people changed, with both values.
 pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
-    let value = |v: &Option<pm_model::Value>| {
-        let text = v.as_ref().map(pm_model::json::to_canonical_string);
-        said(&text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+    let value = |v: &Option<pm_model::Value>, shown: &Option<String>| match (v, shown) {
+        (_, Some(shown)) => shown.clone(),
+        (Some(v), None) => {
+            said(&serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or_default())
+        }
+        (None, None) => "Deleted".into(),
     };
-    let project = conflicts.project.iter().map(|c| {
+    let one = |c: &Conflict| {
         let place = match (&c.object, &c.composition) {
             (Some(object), Some(composition)) if object != composition => format!("{object} · {composition}"),
             (Some(one), _) | (None, Some(one)) => one.clone(),
             (None, None) => "Project".into(),
         };
         let (what, mine, theirs) = match c.kind {
-            ConflictKind::Changed | ConflictKind::SameTime | ConflictKind::Invalid => {
-                (c.property.clone(), value(&c.ours), value(&c.theirs))
+            ConflictKind::Changed
+            | ConflictKind::SameTime
+            | ConflictKind::Invalid
+            | ConflictKind::Cycle
+            | ConflictKind::Moved => {
+                (c.property.clone(), value(&c.ours, &c.said[0]), value(&c.theirs, &c.said[1]))
             }
-            // Where it is on each side is a number or an id nobody knows it by.
-            ConflictKind::Moved => (Some("Order".into()), "Where you moved it".into(), "Where they moved it".into()),
-            ConflictKind::Cycle => (c.property.clone(), "Your link".into(), "Their link".into()),
             ConflictKind::Deleted | ConflictKind::Missing => {
                 let side = |v: &Option<pm_model::Value>| if v.is_some() { "Changed" } else { "Deleted" };
                 (c.property.clone(), side(&c.ours).into(), side(&c.theirs).into())
             }
         };
         let what = what.unwrap_or_else(|| "Everything in It".into());
-        Clash { key: Key::Project(c.id.clone()), place, what, mine, theirs }
-    });
+        Clash { keys: vec![Key::Project(c.id.clone())], place, what, mine, theirs }
+    };
+    let mut project: Vec<Clash> = vec![];
+    let mut rest: Vec<&Conflict> = conflicts.project.iter().collect();
+    while !rest.is_empty() {
+        let first = rest.remove(0);
+        let mut clash = one(first);
+        if let Some(name) = of_axes(first) {
+            // Both axes of one value are one thing to choose.
+            let (mut axes, others): (Vec<_>, Vec<_>) =
+                rest.into_iter().partition(|c| c.file == first.file && of_axes(c) == Some(name));
+            rest = others;
+            axes.push(first);
+            axes.sort_by(|a, b| a.property.cmp(&b.property));
+            if axes.len() > 1 {
+                let all: Vec<Clash> = axes.into_iter().map(one).collect();
+                let side = |side: fn(&Clash) -> &String| {
+                    let mut values: Vec<&str> = all.iter().map(|c| side(c).as_str()).collect();
+                    values.dedup();
+                    values.join(", ")
+                };
+                (clash.what, clash.mine, clash.theirs) = (name.to_owned(), side(|c| &c.mine), side(|c| &c.theirs));
+                clash.keys = all.into_iter().flat_map(|c| c.keys).collect();
+            }
+        }
+        project.push(clash);
+    }
     let extensions = conflicts.extensions.iter().flat_map(|(extension, clashes)| {
         clashes.iter().map(|c| {
             let side = |file: &Option<pm_ext_history::File>| match file {
@@ -295,8 +341,8 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
                 None => "Deleted".into(),
             };
             Clash {
-                key: Key::Extension(c.id.clone()),
-                place: extension.id.to_string(),
+                keys: vec![Key::Extension(c.id.clone())],
+                place: called(extension.id.as_str()),
                 what: c.path.clone(),
                 mine: side(&c.ours),
                 theirs: side(&c.theirs),
@@ -309,14 +355,14 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
             LockedFace::File(_) => "A font file".to_owned(),
         };
         Clash {
-            key: Key::Font(font_clash(c)),
+            keys: vec![Key::Font(font_clash(c))],
             place: "Fonts".into(),
             what: format!("{} {}", c.family, c.style),
             mine: side(&c.ours),
             theirs: side(&c.theirs),
         }
     });
-    project.chain(extensions).chain(fonts).collect()
+    project.into_iter().chain(extensions).chain(fonts).collect()
 }
 /// Adds what the person chose to what the next pull is told.
 pub fn answer(answers: &mut Answers, choices: Choices) {
@@ -348,5 +394,44 @@ pub fn not_here(file: &NotHere) -> String {
         Fetched::Removed => "Taken out of the cloud".into(),
         Fetched::NotShared => "Never shared".into(),
         Fetched::Here(_) => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn moved(axis: &str, ours: f64, theirs: f64) -> Conflict {
+        Conflict {
+            id: axis.into(),
+            kind: ConflictKind::Changed,
+            file: "comps/c/layers/a.json".into(),
+            path: ["value".into(), "p".into(), format!("position.{axis}").into()].into(),
+            base: None,
+            ours: Some(ours.into()),
+            theirs: Some(theirs.into()),
+            composition: Some("Main".into()),
+            object: Some("Headline".into()),
+            property: Some(format!("Position {}", axis.to_uppercase())),
+            said: [None, None],
+        }
+    }
+    #[test]
+    fn both_axes_are_one_thing_to_choose_and_one_is_itself() {
+        let two = Conflicts { project: vec![moved("y", 540., 600.), moved("x", 960., 960.)], ..Default::default() };
+        let clash = &clashes(&two)[..];
+        assert_eq!(clash.len(), 1);
+        let clash = &clash[0];
+        assert_eq!((&*clash.what, &*clash.mine, &*clash.theirs), ("Position", "960, 540", "960, 600"));
+        assert_eq!(clash.keys, [Key::Project("x".into()), Key::Project("y".into())]);
+        let one = Conflicts { project: vec![moved("y", 540., 600.)], ..Default::default() };
+        assert_eq!((&*clashes(&one)[0].what, &*clashes(&one)[0].mine), ("Position Y", "540"));
+    }
+    #[test]
+    fn what_the_app_shows_is_said_before_the_value() {
+        let mut opacity = moved("x", 80., 45.);
+        opacity.said = [Some("80%".into()), None];
+        opacity.theirs = None;
+        let clash = &clashes(&Conflicts { project: vec![opacity], ..Default::default() })[0];
+        assert_eq!((&*clash.mine, &*clash.theirs), ("80%", "Deleted"));
     }
 }

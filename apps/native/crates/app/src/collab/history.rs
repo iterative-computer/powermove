@@ -1,6 +1,7 @@
 //! Project History…: the versions the app keeps of the open project's saves,
 //! and bringing one back as an edit.
 use super::{
+    extensions::called,
     held,
     history_sheet::{self, Back, Chosen, Entry, Listed},
     invite_sheet::refused,
@@ -170,7 +171,7 @@ impl Controller {
     /// An extension's version, for this project alone.
     fn use_here(&mut self, extension: Locked, version: &str, cx: &mut Context<Self>) {
         let Ok(version) = ObjectId::from_hex(version.as_bytes()) else { return };
-        let said = format!("This project uses the earlier “{}”. Your other projects don’t change.", extension.id);
+        let said = format!("This project uses the earlier “{}”. Your other projects don’t change.", called(&extension.id));
         self.hold(vec![(extension, version)], Some(said), cx);
     }
     /// Has the project load each at its version, then says `said`.
@@ -182,7 +183,7 @@ impl Controller {
             let mut not = vec![];
             for (extension, version) in &extensions {
                 if let Err(why) = held::hold(&profile, history.id(), workspace.as_deref(), extension, *version) {
-                    not.push(format!("“{}”: {why}", extension.id));
+                    not.push(format!("“{}”: {why}", called(&extension.id)));
                 }
             }
             pm_compat_runner::host::rescan_all();

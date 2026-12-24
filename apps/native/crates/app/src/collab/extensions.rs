@@ -10,14 +10,18 @@ use crate::{session::Controller, sharing::Ask};
 use gpui::{App, AppContext as _, Context};
 use pm_cloud_client::{
     shared::{Answers, Extension, GuestChange, State},
-    wire::{ExtensionCloudId, sync::Stamp},
+    wire::{ExtensionCloudId, Time, sync::Stamp},
 };
 use pm_ext_history::{
-    diff,
+    History, diff,
     registry::{Place, Registry},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 /// An extension the project loads from outside the person's Library.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +35,45 @@ pub struct Used {
     pub shadows: bool,
     /// The team's files are here, for the person's Library too.
     pub team: bool,
+}
+/// The profile [`called`] looks in, and what it found.
+static NAMES: Mutex<(Option<PathBuf>, BTreeMap<String, String>)> = Mutex::new((None, BTreeMap::new()));
+/// Looks in `profile` from now on, and afresh.
+pub fn read_names(profile: &Path) {
+    *NAMES.lock().unwrap() = (Some(profile.to_owned()), BTreeMap::new());
+}
+/// What the extension `id` is called: its manifest's name, wherever this Mac
+/// has it, else the id.
+pub fn called(id: &str) -> String {
+    let mut kept = NAMES.lock().unwrap();
+    let (Some(profile), known) = &mut *kept else { return id.to_owned() };
+    if let Some(name) = known.get(id) {
+        return name.clone();
+    }
+    let own = pm_ext_history::folders(&crate::extensions::roots(profile)).remove(id);
+    let theirs = pm_ext_history::registry::outside_folders(profile).into_iter();
+    let folders = own.into_iter().chain(theirs.filter(|(theirs, _)| theirs == id).map(|(_, folder)| folder));
+    let mut names = folders.filter_map(|folder| {
+        let manifest: Value = serde_json::from_slice(&std::fs::read(folder.join("manifest.json")).ok()?).ok()?;
+        Some(manifest["name"].as_str()?.trim().to_owned()).filter(|name| !name.is_empty())
+    });
+    match names.next() {
+        Some(name) => known.entry(id.to_owned()).or_insert(name).clone(),
+        // One that arrives later has its name then.
+        None => id.to_owned(),
+    }
+}
+/// When version `tree` of an extension was made, if its history here has it.
+/// Blocking.
+pub fn made(cloud_id: &str, tree: &str) -> Option<Time> {
+    let profile = NAMES.lock().unwrap().0.clone()?;
+    let registry = Registry::read(&profile).ok()?;
+    let theirs = pm_ext_history::registry::outside_folders(&profile).into_iter().map(|(_, folder)| folder);
+    let mut folders = registry.library_folder(cloud_id).into_iter().chain(theirs);
+    let key = folders.find_map(|folder| registry.find(&folder).filter(|found| found.cloud_id == cloud_id))?.key;
+    let log = History::new(&profile).log(&key, usize::MAX).ok()?;
+    let version = log.iter().find(|version| version.tree.to_string() == tree)?;
+    Some(Time(version.time * 1000))
 }
 /// Blocking. Empty for a project that loads the person's own alone.
 pub fn read(profile: &Path, project: &str) -> Vec<Used> {
@@ -94,7 +137,7 @@ pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Va
             rows.push(button(row, "add-to-mine", "Add to My Library…", &used.cloud_id));
         }
         if used.shadows && workspace.is_some() {
-            let detail = format!("You have another “{}” in your Library. This project uses {whose}’s.", used.id);
+            let detail = format!("You have another “{}” in your Library. This project uses {whose}’s.", self::called(&used.id));
             rows.push(row(used, "shadows", "Same Name as Yours".into(), &detail));
         }
     }
@@ -114,6 +157,7 @@ impl Controller {
             return;
         };
         let (profile, about) = (self.profile.clone(), project.clone());
+        read_names(&profile);
         let used = cx.background_spawn(async move {
             #[cfg(debug_assertions)]
             if let Some(used) = super::fake_project::used() {
@@ -141,7 +185,7 @@ impl Controller {
         let Some(whose) = self.shared_workspace(cx).filter(|_| !new.is_empty()) else {
             return;
         };
-        let names: Vec<&str> = new.iter().map(String::as_str).collect();
+        let names: Vec<String> = new.iter().map(|id| self::called(id)).collect();
         self.say(format!("This project uses {whose}’s {}, not yours.", super::share_sheet::listed(&names)), cx);
     }
     /// The name of the workspace the open project is shared in, if it is.
@@ -189,7 +233,7 @@ impl Controller {
     }
     fn called(&self, id: &ExtensionCloudId) -> String {
         let used = self.sync.used.iter().find(|x| x.cloud_id == id.as_str());
-        used.map(|x| x.id.clone()).unwrap_or_default()
+        used.map(|x| self::called(&x.id)).unwrap_or_default()
     }
     /// A held copy may have edits only this project has.
     fn ask_for_newest(&mut self, id: ExtensionCloudId, cx: &mut Context<Self>) {

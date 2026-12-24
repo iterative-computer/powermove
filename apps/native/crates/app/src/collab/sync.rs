@@ -5,6 +5,7 @@ use super::{
     ask_sheet::{self, Row, Said, Words},
     asking::{self, Say},
     conflict_sheet::{self, Settled},
+    extensions::called,
     invite_sheet::refused,
     settings::bytes,
     share_sheet::listed,
@@ -405,10 +406,7 @@ impl Controller {
         let (at, this) = (self.at(), cx.entity().downgrade());
         if let Question::Conflicts(conflicts) = &asked.question {
             let by = self.sharing_status(cx).and_then(|s| s.state.as_ref()).map(|s| s.behind.by.clone());
-            let who = match by.unwrap_or_default().as_slice() {
-                [one] => one.clone(),
-                _ => String::new(),
-            };
+            let who = by.unwrap_or_default();
             let clashes = asking::clashes(conflicts);
             // Only a pull waits for them; anything else is asked for again.
             if matches!(ask, Ask::Pull(_) | Ask::Receive(..)) {
@@ -541,7 +539,7 @@ fn pushed(sent: &Sent) -> String {
     };
     for (extension, by) in &sent.brought {
         let who = by.user.as_ref().map_or("someone", |who| who.name.as_str());
-        text.push_str(&format!(" Also brought in {who}’s change to {}.", extension.id));
+        text.push_str(&format!(" Also brought in {who}’s change to {}.", called(extension.id.as_str())));
     }
     if !sent.withheld.is_empty() {
         text.push_str(" Guests stay on the last version they could read.");
@@ -549,7 +547,7 @@ fn pushed(sent: &Sent) -> String {
     text
 }
 fn pulled(arrived: &Arrived) -> String {
-    let mut names: Vec<&str> = arrived.extensions.iter().map(|(e, _)| e.id.as_str()).collect();
+    let mut names: Vec<String> = arrived.extensions.iter().map(|(e, _)| called(e.id.as_str())).collect();
     names.sort_unstable();
     names.dedup();
     match names.as_slice() {
@@ -561,7 +559,7 @@ fn pulled(arrived: &Arrived) -> String {
 /// The report after a pull: what this Mac can't draw yet, `fonts` with it.
 fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
     let files: Vec<Row> = arrived.files.iter().map(|f| Row::new(&f.name, "", asking::not_here(f))).collect();
-    let extensions: Vec<Row> = arrived.missing.iter().map(|id| Row::new(id.as_str(), "", "")).collect();
+    let extensions: Vec<Row> = arrived.missing.iter().map(|id| Row::new(called(id.as_str()), "", "")).collect();
     let store: Vec<Row> = arrived.store.iter().map(|s| Row::new(&s.id, "Store", "")).collect();
     let fonts: Vec<Row> =
         fonts.iter().map(|f| Row::new(&f.family, "", format!("Drawn in {}", f.drawn))).collect();

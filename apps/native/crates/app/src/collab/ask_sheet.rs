@@ -30,7 +30,7 @@ pub struct Part {
     pub heading: String,
     pub rows: Vec<Row>,
 }
-/// One of the things to choose between, the first of them suggested.
+/// One of the things to choose between.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pick<A> {
     pub answer: A,
@@ -43,6 +43,8 @@ pub struct Words<A> {
     pub text: String,
     /// Radios over the list; the main button answers with the chosen one.
     pub options: Vec<Pick<A>>,
+    /// Which of them is on at first.
+    pub chosen: usize,
     pub parts: Vec<Part>,
     /// What changed in some files, to read over the lists.
     pub code: Vec<diff::Changed>,
@@ -60,6 +62,7 @@ impl<A> Words<A> {
             title: title.into(),
             text: text.into(),
             options: vec![],
+            chosen: 0,
             parts: vec![],
             code: vec![],
             yes: None,
@@ -98,7 +101,7 @@ fn sheet<A>(words: &Words<A>, tokens: &pm_design::Tokens) -> Sheet {
         sheet.line(&words.text, body, c.secondary);
     }
     for (index, option) in words.options.iter().enumerate() {
-        let control = radio(&option.title, index == 0, mtm);
+        let control = radio(&option.title, index == words.chosen, mtm);
         sheet.option(&format!("option:{index}"), control.into_super());
         sheet.note(&option.note, &option.note, c.muted);
     }

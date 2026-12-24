@@ -68,7 +68,7 @@ pub fn then(profile: &Path, now: &ExtensionLock, list: &Value) -> Said<Then> {
     let history = History::new(profile);
     let mut then = Then::default();
     for extension in &now.entries {
-        let (id, was) = (&extension.id, &list["extensions"][&extension.cloud_id]);
+        let (id, was) = (super::extensions::called(&extension.id), &list["extensions"][&extension.cloud_id]);
         if !can_hold(extension) {
             let (was, is) = (&was["version"], &now.json["extensions"][&extension.cloud_id]["version"]);
             if let (Some(was), true) = (was.as_str(), was != is) {
