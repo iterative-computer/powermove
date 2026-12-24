@@ -1,7 +1,7 @@
 //! What two people changed at once: by layer and property, with both values,
 //! kept as mine or theirs, or handed to the agent. What didn't clash is
 //! merged already.
-use super::{form::Form, person::At};
+use super::{form::Form, person::At, share_sheet::listed};
 use crate::dialogs::sheet_layout::native::Sheet;
 use gpui::App;
 use objc2::MainThreadMarker;
@@ -23,7 +23,8 @@ pub enum Side {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clash {
-    pub key: Key,
+    /// More than one for the axes of one value.
+    pub keys: Vec<Key>,
     /// The layer and its composition, or the extension.
     pub place: String,
     pub what: String,
@@ -39,11 +40,16 @@ pub enum Settled {
     NotNow,
 }
 
+/// The colour `#FF8800` is.
+fn colour(text: &str) -> Option<u32> {
+    let hex = text.strip_prefix('#').filter(|hex| hex.len() == 6)?;
+    u32::from_str_radix(hex, 16).ok()
+}
 /// A value as a person reads it: `48`, `On`, `#FF8800`, `3 keyframes`.
 pub fn said(value: &serde_json::Value) -> String {
     use serde_json::Value as V;
     match value {
-        V::Null => "Deleted".into(),
+        V::Null => "None".into(),
         V::Bool(on) => if *on { "On" } else { "Off" }.into(),
         V::Number(n) => match n.as_f64() {
             Some(n) => {
@@ -95,26 +101,27 @@ const MANY: usize = 4;
 fn row(index: usize) -> String {
     format!("clash:{index}")
 }
-fn sheet(clashes: &[Clash], who: &str, tokens: &pm_design::Tokens) -> Sheet {
+fn sheet(clashes: &[Clash], who: &[String], tokens: &pm_design::Tokens) -> Sheet {
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let c = &tokens.colors;
     let title = counted(clashes.len(), "Conflict");
     let mut sheet = Sheet::new(&title, tokens, true, mtm);
     let both = match who {
-        "" => "You and someone else changed the same things.".to_owned(),
-        who => format!("You and {who} changed the same things."),
+        [] => "You and someone else".to_owned(),
+        [one] => format!("You and {one}"),
+        some => format!("You, {}", listed(some)),
     };
-    let text = format!("{both} Choose what to keep. Everything else is merged.");
+    let text = format!("{both} changed the same things. Choose what to keep. Everything else is merged.");
     sheet.line(&text, tokens.typography.body.into(), c.secondary);
     const SIDES: [&str; 2] = ["Keep Mine", "Keep Theirs"];
     if clashes.len() >= MANY {
         sheet.choice(ALL, "All of Them", &SIDES);
     }
     sheet.scroll_from_here();
-    // "Chike’s", but never "Sam and Ada’s".
+    // "Kit’s", but never "Sam and Ada’s".
     let theirs = match who {
-        who if who.is_empty() || who.contains(" and ") => "Theirs".to_owned(),
-        who => format!("{who}’s"),
+        [one] => format!("{one}’s"),
+        _ => "Theirs".to_owned(),
     };
     let mut place = "";
     for (index, clash) in clashes.iter().enumerate() {
@@ -123,10 +130,15 @@ fn sheet(clashes: &[Clash], who: &str, tokens: &pm_design::Tokens) -> Sheet {
             sheet.heading(place);
         }
         sheet.choice(&row(index), &clash.what, &SIDES);
-        let note = format!("Mine: {}", clash.mine);
-        sheet.note(&note, &note, c.muted);
-        let note = format!("{theirs}: {}", clash.theirs);
-        sheet.note(&note, &note, c.muted);
+        for (whose, value) in [("Mine", &clash.mine), (theirs.as_str(), &clash.theirs)] {
+            match colour(value) {
+                Some(rgb) => sheet.colour_note(&format!("{whose}: "), rgb, value, c.muted),
+                None => {
+                    let note = format!("{whose}: {value}");
+                    sheet.note(&note, &note, c.muted);
+                }
+            }
+        }
     }
     sheet.button("agent", "Ask the Agent", true, false, false);
     sheet.button("cancel", "Not Now", true, false, true);
@@ -137,7 +149,7 @@ fn sheet(clashes: &[Clash], who: &str, tokens: &pm_design::Tokens) -> Sheet {
 /// Asks about `clashes`, which `who` made the other side of.
 pub fn open(
     mut clashes: Vec<Clash>,
-    who: &str,
+    who: &[String],
     at: &At,
     cx: &mut App,
     settled: impl FnOnce(Settled, &mut App) + 'static,
@@ -163,8 +175,9 @@ pub fn open(
                     Some(1) => Side::Theirs,
                     _ => Side::Mine,
                 };
-                let keys = clashes.iter().map(|c| c.key.clone());
-                Settled::Choices(keys.enumerate().map(|(i, key)| (key, side(i))).collect())
+                let each = clashes.iter().enumerate();
+                let keys = each.flat_map(|(i, c)| c.keys.iter().map(move |key| (key.clone(), side(i))));
+                Settled::Choices(keys.collect())
             }
             _ => {
                 let every = (0..clashes.len()).all(|i| open.chosen(&row(i)).is_some());
@@ -197,7 +210,7 @@ mod tests {
             (json!([1920, 1080]), "1920, 1080"),
             (json!(["a", "b"]), "2 items"),
             (json!(true), "On"),
-            (json!(null), "Deleted"),
+            (json!(null), "None"),
         ] {
             assert_eq!(said(&value), text, "{value}");
         }

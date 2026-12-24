@@ -74,7 +74,9 @@ pub mod native {
         runtime::{AnyObject, Sel},
     };
     use objc2_app_kit::*;
-    use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
+    use objc2_foundation::{
+        NSAttributedString, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString,
+    };
     use std::{
         cell::{Cell, OnceCell, RefCell},
         collections::BTreeMap,
@@ -255,6 +257,33 @@ pub mod native {
                 });
             }
             label
+        }
+        /// A note naming a colour: `before`, a swatch of it, and `name`.
+        pub fn colour_note(&mut self, before: &str, swatch: u32, name: &str, rgb: u32) {
+            let size = f64::from(self.tokens.typography.label);
+            // The swatch's place, for the height.
+            let label = self.note(&format!("{before}      {name}"), "", rgb);
+            let (side, edge) = (size.round(), self.tokens.colors.hairline);
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><rect x=".5" y=".5" width="11" height="11" rx="2.5" fill="#{swatch:06x}" stroke="#{edge:06x}"/></svg>"##
+            );
+            let Some(image) = pm_shell::settings_window::svg_image(&svg, NSSize::new(side, side)) else {
+                return;
+            };
+            let attachment = NSTextAttachment::new();
+            attachment.setImage(Some(&image));
+            attachment.setBounds(NSRect::new(NSPoint::new(0., -size / 6.), NSSize::new(side, side)));
+            let text = NSMutableAttributedString::new();
+            text.appendAttributedString(&NSAttributedString::from_nsstring(&NSString::from_str(before)));
+            text.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(&attachment));
+            text.appendAttributedString(&NSAttributedString::from_nsstring(&NSString::from_str(&format!(" {name}"))));
+            let all = NSRange::new(0, text.length());
+            // SAFETY: a font and a colour are what these two attributes take.
+            unsafe {
+                text.addAttribute_value_range(NSFontAttributeName, &NSFont::systemFontOfSize(size), all);
+                text.addAttribute_value_range(NSForegroundColorAttributeName, &colour(rgb), all);
+            }
+            label.setAttributedStringValue(&text);
         }
         /// Starts a row with its title; controls are added to it after.
         fn titled(&mut self, label: &str) -> &mut Row {
@@ -492,7 +521,7 @@ pub mod native {
             self.items.push(Item::Row(Row {
                 lead: control.clone().into_super(),
                 // Notes start under the title, past the mark.
-                indent: self.layout.field - self.layout.gap / 3.,
+                indent: self.layout.field - self.layout.gap / 3. - LABEL_LEAD,
                 notes: Vec::new(),
                 trailing: Vec::new(),
                 unit: None,
@@ -650,8 +679,12 @@ pub mod native {
                         .height
                         .ceil()
                 };
-                let shown = note.label.stringValue();
                 let height = fit(&note.label);
+                // Setting its text would take a colour's swatch from it.
+                if note.reserve.is_empty() {
+                    return height;
+                }
+                let shown = note.label.stringValue();
                 note.label
                     .setStringValue(&NSString::from_str(&note.reserve));
                 let reserved = fit(&note.label);
