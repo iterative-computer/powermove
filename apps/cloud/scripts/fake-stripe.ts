@@ -7,6 +7,7 @@
    - development controls: POST /_fake/subscriptions/:id/renew (a new period starts now, its invoice is paid),
      /fail-renewal (the renewal payment fails), /end (a subscription set to cancel at period end ends);
    - `failRequests(/pattern/)`: REST calls whose `METHOD /path` matches answer 500 (a Stripe outage), until reset;
+   - the card a subscription's Checkout saves on its customer (listed, and detached);
    - payments: every paid invoice has a payment intent and a charge (invoice payments list them), refunds
      (charge.refunded), and controls for a dispute (charge.dispute.created), a voided or uncollectible invoice;
    - one-time payments (Checkout in `payment` mode, extra usage): Pay makes a payment intent and its charge, line
@@ -23,7 +24,7 @@ export interface FakeStripe {
   url: string;
   /** Every webhook delivered, with the Worker's status. */
   deliveries: Array<{ type: string; id: string; status: number }>;
-  state: { customers: Map<string, Obj>; prices: Map<string, Obj>; products: Map<string, Obj>; sessions: Map<string, Obj>; subscriptions: Map<string, Obj>; invoices: Map<string, Obj>; charges: Map<string, Obj>; events: Obj[] };
+  state: { customers: Map<string, Obj>; prices: Map<string, Obj>; products: Map<string, Obj>; sessions: Map<string, Obj>; subscriptions: Map<string, Obj>; invoices: Map<string, Obj>; charges: Map<string, Obj>; paymentMethods: Map<string, Obj>; events: Obj[] };
   /** Completes a Checkout Session as if the Pay button was pressed. Returns the success URL. */
   pay(sessionId: string, backdateDays?: number): Promise<string>;
   renew(subscriptionId: string): Promise<void>;
@@ -106,7 +107,7 @@ async function sign(secret: string, payload: string, timestamp = now()): Promise
 
 export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
   const secret = options.webhookSecret ?? FAKE_WEBHOOK_SECRET;
-  const state: FakeStripe['state'] = { customers: new Map(), prices: new Map(), products: new Map(), sessions: new Map(), subscriptions: new Map(), invoices: new Map(), charges: new Map(), events: [] };
+  const state: FakeStripe['state'] = { customers: new Map(), prices: new Map(), products: new Map(), sessions: new Map(), subscriptions: new Map(), invoices: new Map(), charges: new Map(), paymentMethods: new Map(), events: [] };
   const deliveries: FakeStripe['deliveries'] = [];
   const calls: string[] = [];
   let failing: RegExp | null = null;
@@ -194,6 +195,8 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
       items: { object: 'list', has_more: false, data: [{ id: id('si'), object: 'subscription_item', price, quantity: 1, current_period_start: start, current_period_end: end }] },
     };
     state.subscriptions.set(sub.id, sub);
+    const card = { id: id('pm'), object: 'payment_method', type: 'card', customer: session.customer };
+    state.paymentMethods.set(card.id, card);
     Object.assign(session, { status: 'complete', payment_status: 'paid', subscription: sub.id });
     const invoice = invoiceFor(sub, 'subscription_create', { start, end }, price.unit_amount, 'paid');
     // Stripe doesn't order these; the Worker must not depend on it.
@@ -358,6 +361,19 @@ export function startFakeStripe(options: FakeStripeOptions = {}): FakeStripe {
         const customer = { id: id('cus'), object: 'customer', email: form.email ?? null, name: form.name ?? null, metadata: form.metadata ?? {}, created: now(), livemode: false };
         state.customers.set(customer.id, customer);
         return Response.json(customer);
+      }
+      if ((match = path.match(/^\/v1\/customers\/(cus_\w+)$/)) && method === 'POST') {
+        const customer = state.customers.get(match[1]!);
+        if (!customer) return error(404, 'no such customer');
+        return Response.json(Object.assign(customer, form, { metadata: { ...customer.metadata, ...form.metadata } }));
+      }
+      if ((match = path.match(/^\/v1\/customers\/(cus_\w+)\/payment_methods$/)) && method === 'GET') {
+        return Response.json(list([...state.paymentMethods.values()].filter(card => card.customer === match![1]), path));
+      }
+      if ((match = path.match(/^\/v1\/payment_methods\/(pm_\w+)\/detach$/)) && method === 'POST') {
+        const card = state.paymentMethods.get(match[1]!);
+        if (!card?.customer) return error(400, 'not attached to a customer');
+        return Response.json(Object.assign(card, { customer: null }));
       }
       if (path === '/v1/products' && method === 'POST') return Response.json(createProduct(form.name, form.metadata));
       if (path === '/v1/products' && method === 'GET') return Response.json(list([...state.products.values()], path));

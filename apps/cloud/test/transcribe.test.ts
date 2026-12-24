@@ -133,7 +133,7 @@ test('the hold comes first: a balance that can’t cover the audio is refused be
       await subscribe(s);
       const period = await periodOf(data, s.user.id);
       // Spend all but 1 credit of the plan.
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: 'request:most', credits: 0, costNanoUsd: 999 * CREDIT_NANO_USD, model: 'openai/gpt-6.2-sol', ...period });
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: 'request:most', credits: 0, costNanoUsd: 999 * CREDIT_NANO_USD, model: 'openai/gpt-6.2-sol', ...period });
       // A minute costs over 3 fixture credits: refused, nothing sent, nothing held.
       let r = await upload(s, flac(60));
       expect(r.status).toBe(402);
@@ -268,7 +268,7 @@ test('a hold whose request never settled is swept into a spend of the whole hold
     try {
       await subscribe(s);
       const period = await periodOf(data, s.user.id);
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'hold', idempotencyKey: `transcribe:${s.user.id}:lost-000001`, credits: 0, model: TRANSCRIBE_MODEL, holdNanoUsd: costNano(30), holdExpiresAt: new Date(Date.now() - 1000), ...period });
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'transcription', idempotencyKey: `transcribe:${s.user.id}:lost-000001`, credits: 0, model: TRANSCRIBE_MODEL, holdNanoUsd: costNano(30), holdExpiresAt: new Date(Date.now() - 1000), ...period });
       expect(await sweepHolds(data.db)).toBe(1);
       const [row] = await rows(data);
       expect(row).toMatchObject({ kind: 'spend', costNanoUsd: costNano(30), estimated: true });
@@ -293,7 +293,7 @@ test('only mono 16 kHz FLAC is forwarded, never video or raw audio; transcriptio
       expect(s.ai.transcriptions).toHaveLength(0);
       // Three transcriptions in flight: a fourth waits (429); an Aero call is not held up by them.
       const period = await periodOf(data, s.user.id);
-      for (const n of [1, 2, 3]) await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'hold', idempotencyKey: `transcribe:${s.user.id}:running-${n}`, credits: 0, model: TRANSCRIBE_MODEL, holdNanoUsd: 1, holdExpiresAt: new Date(Date.now() + 600_000), ...period });
+      for (const n of [1, 2, 3]) await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'transcription', idempotencyKey: `transcribe:${s.user.id}:running-${n}`, credits: 0, model: TRANSCRIBE_MODEL, holdNanoUsd: 1, holdExpiresAt: new Date(Date.now() + 600_000), ...period });
       const busy = await upload(s, flac(2));
       expect(busy.status).toBe(429);
       expect(await busy.json() as unknown).toEqual({ error: { code: 'too_many_calls' } });

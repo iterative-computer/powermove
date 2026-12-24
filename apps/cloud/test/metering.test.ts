@@ -25,7 +25,7 @@ const rows = (data: Data) => data.db.select().from(creditLedger).where(ne(credit
 const rowFor = async (data: Data, s: Stack, id: string) => (await data.db.select().from(creditLedger).where(eq(creditLedger.idempotencyKey, `request:${s.user.id}:${id}`)))[0]!;
 /** Sets the user's period balance to exactly `nano` remaining, with one spend. */
 async function leave(data: Data, s: Stack, nano: number) {
-  await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: `request:${s.user.id}:spent-${++ids}`, credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD - nano, model: 'openai/gpt-6-luna', ...await periodOf(data, s.user.id) });
+  await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: `request:${s.user.id}:spent-${++ids}`, credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD - nano, model: 'openai/gpt-6-luna', ...await periodOf(data, s.user.id) });
 }
 
 interface Case {
@@ -177,7 +177,7 @@ test('the output cap: at most what the balance allows (and the model max), never
       await subscribe(s);
       const opus = modelById('anthropic/claude-opus-5-5')!;
       // Plenty (a top-up grant on the period): the model's max.
-      const topUp = { userId: s.user.id, kind: 'grant' as const, idempotencyKey: 'invoice:test-topup', credits: 100_000, ...await periodOf(data, s.user.id) };
+      const topUp = { workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'grant' as const, idempotencyKey: 'invoice:test-topup', credits: 100_000, ...await periodOf(data, s.user.id) };
       await data.db.insert(creditLedger).values(topUp);
       fxReduce(await frames(await chat(s, { model: opus.id, messages: [{ role: 'user', content: 'x' }] }, 'req-cap-0001')));
       expect(s.ai.requests.at(-1)!.body.max_tokens).toBe(opus.maxOutput);
@@ -243,7 +243,7 @@ test('holds: a running request reserves its whole hold; one that never settled c
     try {
       await subscribe(s);
       const period = await periodOf(data, s.user.id);
-      const insert = (id: string, hold: number, proven: number, expires: Date) => data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'hold', idempotencyKey: `request:${s.user.id}:${id}`, credits: 0, model: 'anthropic/claude-opus-5-5', holdNanoUsd: hold, costNanoUsd: proven, holdExpiresAt: expires, ...period });
+      const insert = (id: string, hold: number, proven: number, expires: Date) => data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'hold', usage: 'inference', idempotencyKey: `request:${s.user.id}:${id}`, credits: 0, model: 'anthropic/claude-opus-5-5', holdNanoUsd: hold, costNanoUsd: proven, holdExpiresAt: expires, ...period });
       await insert('live', 100 * CREDIT_NANO_USD, 0, new Date(Date.now() + HOLD_TTL_MS));
       await insert('dead', 200 * CREDIT_NANO_USD, 0, new Date(Date.now() - 1000));
       // The live hold reserves its 100; the one that never settled counts its whole 200 as spent.
@@ -277,7 +277,7 @@ test('display credits: derived from exact nano-USD, used rounds up, remaining do
       expect(displayCredits({ includedNano: 1000 * CREDIT_NANO_USD, usedNano: 0, heldNano: 0, remainingNano: 1000 * CREDIT_NANO_USD }, CREDIT_NANO_USD)).toEqual({ included: 1000, used: 0, remaining: 1000 });
       await subscribe(s);
       // Three requests of 0.4 credits each: 1.2 credits spent, shown as 2 used, never 3.
-      for (const id of ['a', 'b', 'c']) await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: `request:${s.user.id}:${id}`, credits: 0, costNanoUsd: 0.4 * CREDIT_NANO_USD, model: 'openai/gpt-6-luna', ...await periodOf(data, s.user.id) });
+      for (const id of ['a', 'b', 'c']) await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: `request:${s.user.id}:${id}`, credits: 0, costNanoUsd: 0.4 * CREDIT_NANO_USD, model: 'openai/gpt-6-luna', ...await periodOf(data, s.user.id) });
       const state = await billing(s);
       expect(state.credits).toEqual({ included: 1000, used: 2, remaining: 998 });
       expect(state.daily.reduce((sum: number, d: { credits: number }) => sum + d.credits, 0)).toBe(2);

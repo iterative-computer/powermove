@@ -3,11 +3,11 @@ import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import type { Data, Db } from '../db/client';
 import { checkoutSessions, extraUsageOffers, stripeCustomers, stripeEvents, subscriptions } from '../db/schema';
 import { everPaused, grantExtra, grantedFor, lockBalance, packKey, paidSince, pauseExtra, recordGrant, reverseInvoice } from './ledger';
-import { planById, planForPrice } from './plans';
+import { planForPrice, type Plan } from './plans';
 import { idOf, invoiceSubscriptionId, stripeClient, subscriptionPeriod } from './stripe';
 import type { Emit } from '../telemetry';
 
-/* Trust: an account owns a Stripe customer only through the `stripe_customers` row the Worker wrote when it created
+/* Trust: a workspace owns a Stripe customer only through the `stripe_customers` row the Worker wrote when it created
    that customer. client_reference_id, metadata and lookup keys are never trusted for ownership or plans. A plan is
    only ever the exact configured price id. Records that disagree (a subscription of another customer, an invoice
    of another subscription) are ignored. */
@@ -20,43 +20,45 @@ export const HANDLED = new Set([
 const LIVE = ['active', 'trialing', 'past_due', 'unpaid', 'paused'];
 
 /** The DB changes one event makes, worked out before the transaction (Stripe reads happen here, never inside it).
-    It returns the account it touched, for the reconciliation that runs after. */
+    It returns the workspace it touched, for the reconciliation that runs after. */
 type Apply = (tx: Db) => Promise<string | null | void>;
 
-/** Processes a verified event once. Returns false for a replay of an event already processed. */
 /** Analytics events an event's changes produce, sent only once its transaction has committed. */
-type Pending = Array<{ event: string; userId: string; properties: Record<string, unknown> }>;
+type Pending = Array<{ event: string; who: string; properties: Record<string, unknown> }>;
 
+/** Processes a verified event once. Returns false for a replay of an event already processed. */
 export async function processEvent(data: Data, env: CloudflareBindings, event: Stripe.Event, emit?: Emit): Promise<boolean> {
   const pending: Pending = [];
   const apply = HANDLED.has(event.type) ? await prepare(env, data.db, event, pending) : null;
   const result = await data.tx(async (tx) => {
     const fresh = await tx.insert(stripeEvents).values({ id: event.id, type: event.type }).onConflictDoNothing().returning({ id: stripeEvents.id });
-    if (fresh.length === 0) return { processed: false, userId: null };
-    const userId = apply ? await apply(tx) : null;
-    return { processed: true, userId: userId ?? null };
+    if (fresh.length === 0) return { processed: false, workspaceId: null };
+    const workspaceId = apply ? await apply(tx) : null;
+    return { processed: true, workspaceId: workspaceId ?? null };
   });
-  if (result.processed) for (const item of pending) emit?.(item.event, item.userId, item.properties);
-  if (result.userId) await reconcile(data, env, result.userId);
+  if (result.processed) for (const item of pending) emit?.(item.event, item.who, item.properties);
+  if (result.workspaceId) await reconcile(data, env, result.workspaceId);
   return result.processed;
 }
 
-/** The account that owns a Stripe customer, by the Worker's own mapping only. */
-async function ownerOf(db: Db, customerId: string | null): Promise<string | null> {
+/** The workspace a Stripe customer pays for, and its cardholder if it has one, by the Worker's own mapping only. */
+interface Owner { workspaceId: string; userId: string | null }
+async function ownerOf(db: Db, customerId: string | null): Promise<Owner | null> {
   if (!customerId) return null;
-  const [row] = await db.select({ userId: stripeCustomers.userId }).from(stripeCustomers).where(eq(stripeCustomers.stripeCustomerId, customerId)).limit(1);
-  return row?.userId ?? null;
+  const [row] = await db.select({ workspaceId: stripeCustomers.workspaceId, userId: stripeCustomers.userId }).from(stripeCustomers).where(eq(stripeCustomers.stripeCustomerId, customerId)).limit(1);
+  return row ?? null;
 }
 
-/** The configured Aerolite line of an invoice for this subscription: its exact price id, nothing else. */
-function aeroliteLine(env: CloudflareBindings, invoice: Stripe.Invoice, subscriptionId: string): Stripe.InvoiceLineItem | null {
-  const price = env.STRIPE_PRICE_AEROLITE;
-  if (!price) return null;
-  return (invoice.lines?.data ?? []).find((line) => {
-    const linePrice = (line as any).pricing?.price_details?.price ?? (line as any).price?.id;
+/** The line of an invoice that pays for a plan on sale, for this subscription: by its exact price id, nothing else. */
+function planLine(env: CloudflareBindings, invoice: Stripe.Invoice, subscriptionId: string): { plan: Plan; line: Stripe.InvoiceLineItem } | null {
+  for (const line of invoice.lines?.data ?? []) {
+    const price = (line as any).pricing?.price_details?.price ?? (line as any).price?.id;
     const lineSub = (line as any).parent?.subscription_item_details?.subscription ?? (line as any).subscription;
-    return typeof linePrice === 'string' && linePrice === price && lineSub === subscriptionId;
-  }) ?? null;
+    const plan = typeof price === 'string' && lineSub === subscriptionId ? planForPrice(env, price) : null;
+    // Leaving a plan partway credits what is left of it, on a line below zero: that pays for nothing.
+    if (plan?.forSale && !(line.amount < 0)) return { plan, line };
+  }
+  return null;
 }
 
 /** A $0 invoice zeroed by one of our own comp coupons (COMP_COUPONS: coupon ids, comma-separated). Only we can
@@ -95,13 +97,13 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
       // Read the subscription now: Checkout's events can arrive in any order, and this one is enough to go active.
       const sub = await stripeClient(env).subscriptions.retrieve(subscriptionId);
       if (idOf(sub.customer) !== customerId) return clear;
-      return async (tx) => { await clear(tx); return upsertSubscription(tx, env, sub, at, pending); };
+      return async (tx) => { await clear(tx); return (await upsertSubscription(tx, env, sub, at, pending))?.workspaceId; };
     }
     case 'customer.subscription.created':
     case 'customer.subscription.updated':
     case 'customer.subscription.deleted': {
       const sub = event.data.object;
-      return async (tx) => upsertSubscription(tx, env, sub, at, pending);
+      return async (tx) => (await upsertSubscription(tx, env, sub, at, pending))?.workspaceId;
     }
     case 'invoice.paid': {
       const invoice = event.data.object;
@@ -112,20 +114,21 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
       if (idOf(sub.customer) !== idOf(invoice.customer)) return null;
       const free = invoice.status === 'paid' && invoice.amount_paid === 0 && await comped(env, invoice.id);
       return async (tx) => {
-        const userId = await upsertSubscription(tx, env, sub, at, pending);
-        if (!userId) return null;
+        const owner = await upsertSubscription(tx, env, sub, at, pending);
+        if (!owner) return null;
+        const { workspaceId, userId } = owner;
         // A grant only for a paid invoice that took money (or one our comp coupon zeroed), from its line for the
-        // exact Aerolite price on this subscription; the credits and the period come from that line, never from the
+        // exact price of a plan on sale, on this subscription; the credits and the period come from that line, never from the
         // subscription's plan now.
-        const line = aeroliteLine(env, invoice, sub.id);
-        if (invoice.status !== 'paid' || !(invoice.amount_paid > 0 || free) || !line || (sub.status !== 'active' && sub.status !== 'trialing')) return userId;
-        if (!await isSurviving(tx, userId, sub.id)) return userId;
-        const plan = planById('aerolite');
+        const paid = planLine(env, invoice, sub.id);
+        if (invoice.status !== 'paid' || !(invoice.amount_paid > 0 || free) || !paid || (sub.status !== 'active' && sub.status !== 'trialing')) return workspaceId;
+        if (!await isSurviving(tx, workspaceId, sub.id)) return workspaceId;
+        const { plan, line } = paid;
         const period = { start: new Date(line.period.start * 1000), end: new Date(line.period.end * 1000) };
         // Nothing rolls over: a period is granted the plan's credits once (an upgrade line tops it up to them).
-        const credits = Math.max(0, plan.credits - await grantedFor(tx, userId, period.start));
-        if (credits > 0) await recordGrant(tx, { userId, key: `invoice:${invoice.id}`, invoiceId: invoice.id, credits, subscriptionId: sub.id, period });
-        return userId;
+        const credits = Math.max(0, plan.credits - await grantedFor(tx, workspaceId, period.start));
+        if (credits > 0) await recordGrant(tx, { workspaceId, userId, key: `invoice:${invoice.id}`, invoiceId: invoice.id, credits, subscriptionId: sub.id, period });
+        return workspaceId;
       };
     }
     case 'invoice.payment_failed': {
@@ -135,21 +138,21 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
       const invoiceId = invoice.id;
       const failedFrom = Math.min(...(invoice.lines?.data ?? []).map(line => line.period?.start ?? Infinity));
       // Stripe doesn't order events: a failure can arrive after the retry that paid it, or after the next period's
-      // payment, and a handler can stall. So, under the account's lock: Stripe is read now (a payment stored before
+      // payment, and a handler can stall. So, under the workspace's lock: Stripe is read now (a payment stored before
       // the lock is seen), a period already paid (this invoice's, or a newer one) is never made past due by a
       // failure, and the subscription is stored as of this event, never over a newer one (paid wins a tie).
       return async (tx) => {
-        const userId = await ownerOf(tx, customerId);
-        if (!userId) return null;
-        await lockBalance(tx, userId);
+        const owner = await ownerOf(tx, customerId);
+        if (!owner) return null;
+        await lockBalance(tx, owner.workspaceId);
         const stripe = stripeClient(env);
         const [fresh, sub] = await Promise.all([stripe.invoices.retrieve(invoiceId), stripe.subscriptions.retrieve(subscriptionId)]);
         if (idOf(sub.customer) !== customerId) return null;
         const failing = fresh.status !== 'paid';
-        if (failing && Number.isFinite(failedFrom) && await paidSince(tx, userId, new Date(failedFrom * 1000))) return userId;
+        if (failing && Number.isFinite(failedFrom) && await paidSince(tx, owner.workspaceId, new Date(failedFrom * 1000))) return owner.workspaceId;
         const stored = await upsertSubscription(tx, env, sub, at, pending);
-        if (stored && failing) pending.push({ event: 'payment_failed', userId: stored, properties: { subscription_id: subscriptionId, amount_due_cents: invoice.amount_due ?? null } });
-        return stored;
+        if (stored && failing) pending.push({ event: 'payment_failed', who: stored.userId ?? stored.workspaceId, properties: { subscription_id: subscriptionId, amount_due_cents: invoice.amount_due ?? null } });
+        return stored?.workspaceId;
       };
     }
     case 'invoice.voided':
@@ -170,7 +173,7 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
       const found = await invoiceOfCharge(env, charge);
       if (found) return async (tx) => reverse(tx, found.invoiceId, found.customerId, event, pending);
       // No invoice: a one-time payment. Only one of an extra usage Checkout the Worker recorded (its session's offer)
-      // counts: any refund (partial or full) or dispute of it pauses the account's extra usage until a teammate
+      // counts: any refund (partial or full) or dispute of it pauses the workspace's extra usage until a teammate
       // resolves it; nothing is taken back automatically. Any other payment is none of extra usage's business.
       const intent = idOf(charge.payment_intent as string | { id: string } | null);
       if (!intent) return null;
@@ -185,10 +188,11 @@ async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pen
 }
 
 async function reverse(tx: Db, invoiceId: string, customerId: string | null, event: Stripe.Event, pending: Pending) {
-  const userId = await ownerOf(tx, customerId);
-  if (!userId) return null;
-  await lockBalance(tx, userId);
-  if (await reverseInvoice(tx, { invoiceId, userId, reason: event.type, eventId: event.id })) pending.push({ event: 'credits_reversed', userId, properties: { reason: event.type, invoice_id: invoiceId } });
+  const owner = await ownerOf(tx, customerId);
+  if (!owner) return null;
+  const { workspaceId, userId } = owner;
+  await lockBalance(tx, workspaceId);
+  if (await reverseInvoice(tx, { invoiceId, workspaceId, userId, reason: event.type, eventId: event.id })) pending.push({ event: 'credits_reversed', who: userId ?? workspaceId, properties: { reason: event.type, invoice_id: invoiceId } });
   return null;
 }
 
@@ -201,52 +205,54 @@ async function preparePack(env: CloudflareBindings, session: Stripe.Checkout.Ses
   if (session.payment_status !== 'paid' || !customerId || !intent) return null;
   const items = await stripeClient(env).checkout.sessions.listLineItems(session.id, { limit: 10 });
   return async (tx) => {
-    const userId = await ownerOf(tx, customerId);
-    if (!userId) return null;
-    await lockBalance(tx, userId);
-    const [offer] = await tx.select().from(extraUsageOffers).where(and(eq(extraUsageOffers.sessionId, session.id), eq(extraUsageOffers.userId, userId))).limit(1);
+    const owner = await ownerOf(tx, customerId);
+    if (!owner) return null;
+    const { workspaceId, userId } = owner;
+    await lockBalance(tx, workspaceId);
+    const [offer] = await tx.select().from(extraUsageOffers).where(and(eq(extraUsageOffers.sessionId, session.id), eq(extraUsageOffers.workspaceId, workspaceId))).limit(1);
     // A paid session with no offer was never one the Worker opened for this account: refuse it loudly (logged, and
     // the event fails, so Stripe retries it and shows the failing webhook) rather than take the money silently.
     if (!offer) { console.error('billing: paid extra usage session without an offer: refusing', session.id); throw new Error('extra usage session without an offer'); }
     const units = items.data.reduce((total, item) => total + (idOf(item.price as { id: string } | null) === offer.priceId ? item.quantity ?? 0 : 0), 0);
     const credits = units * offer.creditsPerUnit;
     if (credits <= 0) return null;
-    if (await grantExtra(tx, { userId, key: packKey(intent), credits })) {
-      pending.push({ event: 'extra_usage_purchased', userId, properties: { credits, amount_cents: session.amount_total ?? null } });
+    if (await grantExtra(tx, { workspaceId, userId, key: packKey(intent), credits })) {
+      pending.push({ event: 'extra_usage_purchased', who: userId ?? workspaceId, properties: { credits, amount_cents: session.amount_total ?? null } });
       // Its payment was already refunded or disputed (and perhaps resumed before these credits existed): the
       // credits it brings wait for a teammate too.
-      if (await everPaused(tx, userId, intent)) await pauseExtra(tx, { eventId: event.id, userId, paymentIntentId: intent, reason: 'fulfilled_after_refund_or_dispute' });
+      if (await everPaused(tx, workspaceId, intent)) await pauseExtra(tx, { eventId: event.id, workspaceId, userId, paymentIntentId: intent, reason: 'fulfilled_after_refund_or_dispute' });
     }
     return null;
   };
 }
 
 async function pauseFor(tx: Db, intent: string, sessionId: string, customerId: string | null, event: Stripe.Event, pending: Pending) {
-  const userId = await ownerOf(tx, customerId);
-  if (!userId) return null;
-  await lockBalance(tx, userId);
-  const [offer] = await tx.select({ id: extraUsageOffers.sessionId }).from(extraUsageOffers).where(and(eq(extraUsageOffers.sessionId, sessionId), eq(extraUsageOffers.userId, userId))).limit(1);
+  const owner = await ownerOf(tx, customerId);
+  if (!owner) return null;
+  const { workspaceId, userId } = owner;
+  await lockBalance(tx, workspaceId);
+  const [offer] = await tx.select({ id: extraUsageOffers.sessionId }).from(extraUsageOffers).where(and(eq(extraUsageOffers.sessionId, sessionId), eq(extraUsageOffers.workspaceId, workspaceId))).limit(1);
   if (!offer) return null;
-  if (await pauseExtra(tx, { eventId: event.id, userId, paymentIntentId: intent, reason: event.type })) {
-    pending.push({ event: 'extra_usage_paused', userId, properties: { reason: event.type, payment_intent: intent } });
+  if (await pauseExtra(tx, { eventId: event.id, workspaceId, userId, paymentIntentId: intent, reason: event.type })) {
+    pending.push({ event: 'extra_usage_paused', who: userId ?? workspaceId, properties: { reason: event.type, payment_intent: intent } });
   }
   return null;
 }
 
-/** Whether a subscription is the account's one surviving subscription: the oldest live one. */
-async function isSurviving(db: Db, userId: string, subscriptionId: string): Promise<boolean> {
+/** Whether a subscription is the workspace's one surviving subscription: the oldest live one. */
+async function isSurviving(db: Db, workspaceId: string, subscriptionId: string): Promise<boolean> {
   const [first] = await db.select({ id: subscriptions.id }).from(subscriptions)
-    .where(and(eq(subscriptions.userId, userId), inArray(subscriptions.status, LIVE)))
+    .where(and(eq(subscriptions.workspaceId, workspaceId), inArray(subscriptions.status, LIVE)))
     .orderBy(asc(subscriptions.createdAt), asc(subscriptions.currentPeriodStart), asc(subscriptions.id)).limit(1);
   return !first || first.id === subscriptionId;
 }
 
-/** One account, one subscription. A second live one (two Checkouts completed) is canceled and every invoice it
-    was paid with is refunded (the refunds' own events then reverse anything it was granted). Idempotent: Stripe
+/** One workspace, one subscription; a person may own several workspaces that each have theirs. A workspace's second
+    live one (two Checkouts completed) is canceled and every invoice it was paid with is refunded (the refunds' own events then reverse anything it was granted). Idempotent: Stripe
     calls carry idempotency keys and a canceled subscription is skipped. */
-export async function reconcile(data: Data, env: CloudflareBindings, userId: string): Promise<void> {
+export async function reconcile(data: Data, env: CloudflareBindings, workspaceId: string): Promise<void> {
   const live = await data.db.select({ id: subscriptions.id }).from(subscriptions)
-    .where(and(eq(subscriptions.userId, userId), inArray(subscriptions.status, LIVE)))
+    .where(and(eq(subscriptions.workspaceId, workspaceId), inArray(subscriptions.status, LIVE)))
     .orderBy(asc(subscriptions.createdAt), asc(subscriptions.currentPeriodStart), asc(subscriptions.id));
   if (live.length < 2) return;
   const stripe = stripeClient(env);
@@ -267,21 +273,22 @@ export async function reconcile(data: Data, env: CloudflareBindings, userId: str
 }
 
 /** Writes Stripe's view of a subscription unless a newer one is already stored. Only a customer the Worker created
-    for an account, and only the exact configured prices; anything else is skipped. Returns the account. */
-async function upsertSubscription(tx: Db, env: CloudflareBindings, sub: Stripe.Subscription, at: Date, pending: Pending): Promise<string | null> {
+    for an account, and only the exact configured prices; anything else is skipped. Returns whose it is. */
+async function upsertSubscription(tx: Db, env: CloudflareBindings, sub: Stripe.Subscription, at: Date, pending: Pending): Promise<Owner | null> {
   const customerId = idOf(sub.customer);
   const item = sub.items?.data?.find(entry => planForPrice(env, entry.price));
   const plan = item ? planForPrice(env, item.price) : null;
-  const userId = await ownerOf(tx, customerId);
-  if (!customerId || !item || !plan || !userId) return null;
+  const owner = await ownerOf(tx, customerId);
+  if (!customerId || !item || !plan || !owner) return null;
+  const { workspaceId, userId } = owner;
   // A stored subscription never changes hands.
-  const [existing] = await tx.select({ userId: subscriptions.userId, customer: subscriptions.stripeCustomerId, status: subscriptions.status, cancelAtPeriodEnd: subscriptions.cancelAtPeriodEnd, stripeUpdatedAt: subscriptions.stripeUpdatedAt }).from(subscriptions).where(eq(subscriptions.id, sub.id)).limit(1);
-  if (existing && (existing.userId !== userId || existing.customer !== customerId)) return null;
+  const [existing] = await tx.select({ workspaceId: subscriptions.workspaceId, customer: subscriptions.stripeCustomerId, status: subscriptions.status, cancelAtPeriodEnd: subscriptions.cancelAtPeriodEnd, stripeUpdatedAt: subscriptions.stripeUpdatedAt }).from(subscriptions).where(eq(subscriptions.id, sub.id)).limit(1);
+  if (existing && (existing.workspaceId !== workspaceId || existing.customer !== customerId)) return null;
   // A period change waits for any request being admitted against the old one (and the other way round).
-  await lockBalance(tx, userId);
+  await lockBalance(tx, workspaceId);
   const period = subscriptionPeriod(sub);
   const values = {
-    id: sub.id, userId, stripeCustomerId: customerId, stripePriceId: item.price.id, plan: plan.id, status: sub.status,
+    id: sub.id, workspaceId, userId, stripeCustomerId: customerId, stripePriceId: item.price.id, plan: plan.id, status: sub.status,
     currentPeriodStart: period.start, currentPeriodEnd: period.end, cancelAtPeriodEnd: sub.cancel_at_period_end || sub.cancel_at != null,
     stripeUpdatedAt: at, updatedAt: new Date(),
   };
@@ -289,15 +296,15 @@ async function upsertSubscription(tx: Db, env: CloudflareBindings, sub: Stripe.S
   if (!existing || existing.stripeUpdatedAt <= at) {
     const paid = (status: string | undefined) => status === 'active' || status === 'trialing';
     const props = { subscription_id: sub.id, plan: plan.id, status: sub.status };
-    if (paid(sub.status) && !paid(existing?.status)) pending.push({ event: 'subscription_started', userId, properties: { ...props, mrr_cents: plan.priceCents } });
-    if (sub.status === 'canceled' && existing && existing.status !== 'canceled') pending.push({ event: 'subscription_canceled', userId, properties: { ...props, when: 'ended' } });
-    else if (values.cancelAtPeriodEnd && existing && !existing.cancelAtPeriodEnd) pending.push({ event: 'subscription_canceled', userId, properties: { ...props, when: 'at_period_end' } });
+    if (paid(sub.status) && !paid(existing?.status)) pending.push({ event: 'subscription_started', who: userId ?? workspaceId, properties: { ...props, mrr_cents: plan.priceCents } });
+    if (sub.status === 'canceled' && existing && existing.status !== 'canceled') pending.push({ event: 'subscription_canceled', who: userId ?? workspaceId, properties: { ...props, when: 'ended' } });
+    else if (values.cancelAtPeriodEnd && existing && !existing.cancelAtPeriodEnd) pending.push({ event: 'subscription_canceled', who: userId ?? workspaceId, properties: { ...props, when: 'at_period_end' } });
   }
   await tx.insert(subscriptions).values(values).onConflictDoUpdate({
     target: subscriptions.id,
-    set: { ...values, id: undefined, userId: undefined, createdAt: undefined },
+    set: { ...values, id: undefined, workspaceId: undefined, userId: undefined, createdAt: undefined },
     // Newer wins; on the same Stripe second a paid state is never overwritten by a failed one.
     setWhere: sql`${subscriptions.stripeUpdatedAt} < excluded.stripe_updated_at or (${subscriptions.stripeUpdatedAt} = excluded.stripe_updated_at and not (${subscriptions.status} in ('active', 'trialing') and excluded.status in ('past_due', 'unpaid')))`,
   });
-  return userId;
+  return owner;
 }

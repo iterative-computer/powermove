@@ -9,6 +9,8 @@
     "./manifest": "./src/manifest.ts",
     "./snapshot": "./src/snapshot.ts",
     "./git": "./src/git/objects.ts",
+    "./sha1": "./src/git/sha1.ts",
+    "./sha256": "./src/sha256.ts",
     "./tar": "./src/tar.ts",
     "./limits": "./src/limits.ts",
     "./scan": "./src/scan.ts",

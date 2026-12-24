@@ -12,7 +12,8 @@
   "r2_buckets": [
     { "binding": "OBJECTS", "bucket_name": "powermove-objects" },
     { "binding": "TARS", "bucket_name": "powermove-tars" },
-    { "binding": "ICONS", "bucket_name": "powermove-icons" }
+    { "binding": "ICONS", "bucket_name": "powermove-icons" },
+    { "binding": "MEDIA", "bucket_name": "powermove-media" }
   ],
   "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["sign-in@trypowermove.com"] }],
   "unsafe": { "bindings": [
@@ -20,7 +21,8 @@
     { "name": "RL_AUTH", "type": "ratelimit", "namespace_id": "2", "simple": { "limit": 10, "period": 60 } },
     { "name": "RL_ADMIN", "type": "ratelimit", "namespace_id": "3", "simple": { "limit": 120, "period": 60 } },
     { "name": "RL_AERO", "type": "ratelimit", "namespace_id": "4", "simple": { "limit": 120, "period": 60 } },
-    { "name": "RL_STORE", "type": "ratelimit", "namespace_id": "5", "simple": { "limit": 1200, "period": 60 } }
+    { "name": "RL_STORE", "type": "ratelimit", "namespace_id": "5", "simple": { "limit": 1200, "period": 60 } },
+    { "name": "RL_SYNC", "type": "ratelimit", "namespace_id": "6", "simple": { "limit": 1200, "period": 60 } }
   ] },
   "durable_objects": { "bindings": [{ "name": "AERO_CALLS", "class_name": "AeroCall" }] },
   "migrations": [{ "tag": "aero-calls", "new_sqlite_classes": ["AeroCall"] }],

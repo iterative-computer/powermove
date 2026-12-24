@@ -29,8 +29,8 @@ test('the Aero & Billing endpoints are admin only (RL_ADMIN and the admins row)'
 /** The current billing period every seeded row shares. */
 const PERIOD = { periodStart: new Date(Date.now() - 20 * DAY), periodEnd: new Date(Date.now() + 10 * DAY) };
 /** One request row, `daysAgo` days back from now. */
-const row = (userId: string, key: string, daysAgo: number, fields: Partial<typeof creditLedger.$inferInsert>) => ({
-  userId, kind: 'spend' as const, idempotencyKey: `request:${userId}:${key}`, credits: 0, model: 'openai/gpt-6.2-sol',
+const row = ({ id: userId, workspaceId }: { id: string; workspaceId: string }, key: string, daysAgo: number, fields: Partial<typeof creditLedger.$inferInsert>) => ({
+  workspaceId, userId, kind: 'spend' as const, usage: 'inference' as const, idempotencyKey: `request:${userId}:${key}`, credits: 0, model: 'openai/gpt-6.2-sol',
   ...PERIOD, createdAt: new Date(Date.now() - daysAgo * DAY), ...fields,
 });
 
@@ -42,23 +42,23 @@ test('the overview adds up: usage today and over 30 days, per model and per day,
     const b = await seedSession(data, env, 'b@example.com');
     const period = PERIOD;
     // a: Aerolite, active; b: Aerolite, cancelling; plus one past due and one canceled.
-    const sub = (id: string, userId: string, status: string, cancelAtPeriodEnd = false, createdDaysAgo = 3) => ({ id, userId, stripeCustomerId: `cus_${id}`, stripePriceId: 'price_a', plan: 'aerolite', status, currentPeriodStart: period.periodStart, currentPeriodEnd: period.periodEnd, cancelAtPeriodEnd, stripeUpdatedAt: new Date(), createdAt: new Date(Date.now() - createdDaysAgo * DAY) });
-    await data.db.insert(subscriptions).values([sub('sub_a', a.id, 'active'), sub('sub_b', b.id, 'active', true, 45), sub('sub_c', admin.id, 'past_due'), sub('sub_d', admin.id, 'canceled')]);
-    await data.db.insert(creditLedger).values({ userId: a.id, kind: 'grant', idempotencyKey: 'invoice:in_a', credits: 1000, ...period });
+    const sub = (id: string, { id: userId, workspaceId }: { id: string; workspaceId: string }, status: string, cancelAtPeriodEnd = false, createdDaysAgo = 3) => ({ id, workspaceId, userId, stripeCustomerId: `cus_${id}`, stripePriceId: 'price_a', plan: 'aerolite', status, currentPeriodStart: period.periodStart, currentPeriodEnd: period.periodEnd, cancelAtPeriodEnd, stripeUpdatedAt: new Date(), createdAt: new Date(Date.now() - createdDaysAgo * DAY) });
+    await data.db.insert(subscriptions).values([sub('sub_a', a, 'active'), sub('sub_b', b, 'active', true, 45), sub('sub_c', admin, 'past_due'), sub('sub_d', admin, 'canceled')]);
+    await data.db.insert(creditLedger).values({ workspaceId: a.workspaceId, userId: a.id, kind: 'grant', idempotencyKey: 'invoice:in_a', credits: 1000, ...period });
     await data.db.insert(creditLedger).values([
       // Today: a reported Sol call ($0.30) and an estimated Opus call billed at its hold ($1.20).
-      row(a.id, 'today-1', 0, { costNanoUsd: 300_000_000, inputTokens: 1000, cachedInputTokens: 600, cacheWriteTokens: 100, outputTokens: 50, usageSource: 'reported' }),
-      row(a.id, 'today-2', 0, { model: 'anthropic/claude-opus-5-5', costNanoUsd: 1_200_000_000, holdNanoUsd: 1_200_000_000, estimated: true, usageSource: 'hold' }),
+      row(a, 'today-1', 0, { costNanoUsd: 300_000_000, inputTokens: 1000, cachedInputTokens: 600, cacheWriteTokens: 100, outputTokens: 50, usageSource: 'reported' }),
+      row(a, 'today-2', 0, { model: 'anthropic/claude-opus-5-5', costNanoUsd: 1_200_000_000, holdNanoUsd: 1_200_000_000, estimated: true, usageSource: 'hold' }),
       // Five days ago: b, Sol, $2.
-      row(b.id, 'old-1', 5, { costNanoUsd: 2_000_000_000, inputTokens: 4000, cachedInputTokens: 0, outputTokens: 400, usageSource: 'reported' }),
+      row(b, 'old-1', 5, { costNanoUsd: 2_000_000_000, inputTokens: 4000, cachedInputTokens: 0, outputTokens: 400, usageSource: 'reported' }),
       // An expired, never-settled hold (counts at its $0.50 hold) and a live one (not spend yet).
-      row(b.id, 'expired', 2, { kind: 'hold', holdNanoUsd: 500_000_000, holdExpiresAt: new Date(Date.now() - DAY) }),
-      row(a.id, 'live', 0, { kind: 'hold', holdNanoUsd: 700_000_000, holdExpiresAt: new Date(Date.now() + DAY) }),
+      row(b, 'expired', 2, { kind: 'hold', holdNanoUsd: 500_000_000, holdExpiresAt: new Date(Date.now() - DAY) }),
+      row(a, 'live', 0, { kind: 'hold', holdNanoUsd: 700_000_000, holdExpiresAt: new Date(Date.now() + DAY) }),
       // Forty days ago: outside the window.
-      row(a.id, 'ancient', 40, { costNanoUsd: 9_000_000_000, inputTokens: 99_999, periodStart: new Date(Date.now() - 50 * DAY), periodEnd: new Date(Date.now() - 20 * DAY) }),
+      row(a, 'ancient', 40, { costNanoUsd: 9_000_000_000, inputTokens: 99_999, periodStart: new Date(Date.now() - 50 * DAY), periodEnd: new Date(Date.now() - 20 * DAY) }),
     ]);
     await data.db.insert(aeroBlocks).values({ userId: b.id, reason: 'spend over hold', key: 'request:b:x' });
-    await data.db.insert(billingReversals).values({ invoiceId: 'in_refunded', userId: a.id, periodStart: period.periodStart, reason: 'charge.refunded', eventId: 'evt_1' });
+    await data.db.insert(billingReversals).values({ invoiceId: 'in_refunded', workspaceId: a.workspaceId, userId: a.id, periodStart: period.periodStart, reason: 'charge.refunded', eventId: 'evt_1' });
 
     const r = await app.request('/v1/admin/aero/overview', { headers: admin.headers }, env);
     expect(r.status).toBe(200);

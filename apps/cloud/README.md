@@ -62,11 +62,34 @@ migrations. Set `TEST_DATABASE_URL` to run the same suite with node-postgres aga
 disposable Postgres; the helper truncates tables between tests. Files run
 serially because PGlite has one connection, so the "two racing first
 publishes" invariant is exercised through a test hook rather than real
-concurrency.
+concurrency. `test/races.test.ts` (owners, invites and signatures used at the
+same moment) runs only with `TEST_DATABASE_URL`, migrated first with
+`DATABASE_URL=… bunx drizzle-kit migrate`.
 
 `worker-configuration.d.ts` is generated and git-ignored. The bundle aliases
 Better Auth's unused Kysely fallback to `src/kysely-unavailable.ts` so the
 optional PGlite dialect never enters the Worker.
+
+## Workspaces, projects and access
+
+Everything under `/v2/workspaces`, `/v2/projects`, `/v2/invites`, `/v2/person`,
+`/v2/notices` and `/v2/reports`; the schemas are in `packages/registry/src/wire`.
+
+- `src/access.ts` alone decides who may open what. Someone without access gets
+  `not_found`, whether or not the thing exists. A transaction that writes passes
+  `hold`, so a removal and a write can't pass each other.
+- `src/person.ts` checks the signature that inviting, accepting and approving
+  need on top of the sign-in, and says which keys count and why.
+- `src/billing/workspace-plan.ts` says what a workspace's plan allows.
+- Plans, credits and extra usage belong to a workspace; the ledger's `user_id`
+  is who spent. `/v2/billing`, `/v2/aero` and `/v2/transcribe` are about the
+  workspace named in `X-Powermove-Workspace`, or the caller's own without it
+  (`requestWorkspace`). Anyone in it reads its balance and spends it; only its
+  owners open Checkout and the Portal, and only the one whose card it is
+  (`src/billing/cardholder.ts`, 403 `not_cardholder`). A team buys a plan that
+  includes teams (Aero), once that is on sale.
+- `scripts/billing-check.ts` reads a database and says whether every billing
+  row has its workspace and still says what it said before.
 
 ## Local stack
 
@@ -247,7 +270,8 @@ while any development setting is present or a required one is missing
 1. **Secrets set** (`wrangler secret put`): `AERO_PRICING` (JSON, shape in
    `src/aero/pricing.ts`; without it Aero answers 503 `misconfigured`), `BETTER_AUTH_SECRET`,
    `TURNSTILE_SECRET_KEY` (live, not Cloudflare's `1x0000…` test key),
-   `STRIPE_SECRET_KEY` (`sk_live_` or a live restricted `rk_live_` key),
+   `STRIPE_SECRET_KEY` (`sk_live_` or a live restricted `rk_live_` key, which must also
+   be allowed to write customers and payment methods: an owner's card is taken off when they leave),
    `STRIPE_WEBHOOK_SECRET`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
    `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `DATABASE_URL`.
 2. **Vars set** (wrangler.jsonc or `--var`): `ENVIRONMENT=production`,
@@ -265,7 +289,7 @@ while any development setting is present or a required one is missing
    must show none of them.
 4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
    limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, `RL_STORE`, and the cron (it also
-   sweeps expired Aero holds into full-hold spends).
+   sweeps expired Aero holds into full-hold spends, and takes off the cards of people who are no longer owners).
 5. **Stripe dashboard** (live mode): business branding **Iterative Computer**;
    **Stripe Tax on** with the registrations in place; the **Customer Portal**
    limited to Aerolite (no switching to other prices, cancellation at period
@@ -294,6 +318,9 @@ Cloudflare provisioned on 2026-09-26 in **Motioner** (`98dbb6e46f4901896327e5ff4
   The HTTPS `/health` endpoint returns 200. It checks the Worker only, not Postgres.
 - Private R2 buckets `powermove-objects`, `powermove-tars`, `powermove-icons`,
   Standard storage in WNAM. No public bucket endpoints are needed.
+- Not made yet: `powermove-media`, shared projects' files. Make it before deploying a
+  Worker that has the `MEDIA` binding, with a lifecycle rule that aborts unfinished
+  multipart uploads after 7 days.
 - Email Sending enabled for `trypowermove.com`, with SPF, DKIM, DMARC and bounce MX
   DNS configured. Sender restricted to `sign-in@trypowermove.com`.
   The account dashboard currently shows a **200-message daily sending quota**;
@@ -352,7 +379,7 @@ Remaining setup reference (skip resources already listed above):
 1. **Neon.** Project with branches `production` and `dev` (provisioned). Apply the
    migrations in `drizzle/*.sql` in order to each (`bunx drizzle-kit migrate`
    with `DATABASE_URL` set, or `psql -f`). CI may create a branch per run.
-2. **R2.** Buckets `powermove-objects`, `powermove-tars`, `powermove-icons`
+2. **R2.** Buckets `powermove-objects`, `powermove-tars`, `powermove-icons`, `powermove-media`
    (names in `wrangler.jsonc`). No public access; the Worker serves them.
 3. **OAuth app.** Google, redirect URI
    `https://cloud.trypowermove.com/v1/auth/oauth2/callback/google`.

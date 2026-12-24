@@ -2,14 +2,14 @@ import { eq } from 'drizzle-orm';
 import type { ToolContext } from '@mediansh/agent-tools';
 import type { Db } from '../db/client';
 import { user } from '../db/auth-schema';
-import { moderationLog } from '../db/schema';
+import { moderationLog, workspaces } from '../db/schema';
 
-/** The signed-in account a tool call is about: only a visitor Median verified with our signed identity, never a name,
+/** The signed-in account a tool call is about, and its own workspace (whose plan and credits support looks at): only a visitor Median verified with our signed identity, never a name,
     email or id from the chat. Null means the tool answers `{ known: false }`. */
-export async function accountOf(db: Db, context: ToolContext): Promise<{ id: string; email: string; name: string } | null> {
+export async function accountOf(db: Db, context: ToolContext): Promise<{ id: string; email: string; name: string; workspaceId: string } | null> {
   const id = context.visitor.verified ? context.visitor.externalId : undefined;
   if (!id) return null;
-  const [row] = await db.select({ id: user.id, email: user.email, name: user.name }).from(user).where(eq(user.id, id)).limit(1);
+  const [row] = await db.select({ id: user.id, email: user.email, name: user.name, workspaceId: workspaces.id }).from(user).innerJoin(workspaces, eq(workspaces.personalOf, user.id)).where(eq(user.id, id)).limit(1);
   return row ?? null;
 }
 

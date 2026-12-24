@@ -37,6 +37,7 @@ use std::{
 
 mod merge;
 pub mod registry;
+pub mod repo;
 
 /// The profile folder that holds every extension's history.
 pub const FOLDER: &str = "extension-history";
@@ -52,6 +53,16 @@ const MAX_FILE: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL: u64 = 256 * 1024 * 1024;
 /// Files an extension may have and still be recorded.
 const MAX_FILES: usize = 20_000;
+/// What reading a tree may expand to.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub total: u64,
+    pub files: usize,
+}
+const LIMITS: Limits = Limits {
+    total: MAX_TOTAL,
+    files: MAX_FILES,
+};
 /// Folders a path may be nested in; the Store's rules (`treeDepth` in
 /// packages/registry/src/store-rules.json) hold publish to it.
 pub const MAX_DEPTH: usize = 64;
@@ -133,6 +144,27 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// manifest write and the recorder all hold it, so none of them ever reads
 /// a folder another is swapping. Calls that need it take it as a parameter.
 pub struct Lock(#[allow(dead_code)] fs::File);
+impl Lock {
+    /// Takes the lock of the folder `root` (made if needed), waiting for
+    /// another holder. Not re-entrant.
+    pub fn take(root: &Path) -> Result<Self> {
+        fs::create_dir_all(root)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(".lock"))?;
+        // SAFETY: flock on a descriptor this function owns.
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+        }
+        Ok(Self(file))
+    }
+}
 
 /// Who made a change.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -409,21 +441,7 @@ impl History {
     }
     /// Takes the profile's lock, waiting for another holder. Not re-entrant.
     pub fn lock(&self) -> Result<Lock> {
-        fs::create_dir_all(&self.root)?;
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.root.join(".lock"))?;
-        // SAFETY: flock on a descriptor this function owns.
-        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error.into());
-            }
-        }
-        Ok(Lock(file))
+        Lock::take(&self.root)
     }
     /// Every history this profile has, by key.
     pub fn keys(&self) -> Vec<String> {
@@ -447,13 +465,7 @@ impl History {
         Ok(())
     }
     fn open(&self, key: &str) -> Result<Option<gix::Repository>> {
-        let dir = self.dir(key);
-        if !dir.join("HEAD").is_file() {
-            return Ok(None);
-        }
-        gix::open_opts(&dir, gix::open::Options::isolated())
-            .map(Some)
-            .map_err(fail)
+        repo::open(&self.dir(key))
     }
     fn existing(&self, key: &str) -> Result<gix::Repository> {
         self.open(key)?
@@ -470,33 +482,7 @@ impl History {
             }
             return Ok(repo);
         }
-        let dir = self.dir(key);
-        if fs::symlink_metadata(&dir).is_ok() {
-            // An existing history is never replaced, whatever state it is in.
-            return Err(fail("unreadable history"));
-        }
-        fs::create_dir_all(&self.root)?;
-        let making = self.root.join(format!(".{key}.making"));
-        if making.exists() {
-            fs::remove_dir_all(&making)?;
-        }
-        gix::ThreadSafeRepository::init_opts(
-            &making,
-            gix::create::Kind::Bare,
-            gix::create::Options::default(),
-            gix::open::Options::isolated(),
-        )
-        .map_err(fail)?;
-        fs::write(making.join("HEAD"), format!("ref: {BRANCH}\n"))?;
-        fs::write(making.join("config"), config(folder))?;
-        fs::create_dir_all(making.join("info"))?;
-        fs::write(
-            making.join("info/exclude"),
-            ".git\nnode_modules/\n.DS_Store\n",
-        )?;
-        fs::File::open(&making)?.sync_all()?;
-        fs::rename(&making, &dir)?;
-        gix::open_opts(&dir, gix::open::Options::isolated()).map_err(fail)
+        repo::create(&self.dir(key), folder)
     }
     /// The work tree the history names follows the folder (it moves when a
     /// shipped-app extension is first changed here, or the profile moves).
@@ -530,17 +516,7 @@ impl History {
         let Some(repo) = self.open(key)? else {
             return Ok(vec![]);
         };
-        let mut out = vec![];
-        let mut next = head_id(&repo)?;
-        while let Some(id) = next {
-            if out.len() == limit {
-                break;
-            }
-            let v = version(&repo, id)?;
-            next = v.parent;
-            out.push(v);
-        }
-        Ok(out)
+        repo::log(&repo, head_id(&repo)?, limit)
     }
     /// The files a version's tree holds.
     pub fn files(&self, key: &str, tree: ObjectId) -> Result<Files> {
@@ -781,21 +757,7 @@ impl History {
         message: &str,
     ) -> Result<ObjectId> {
         let repo = self.repo(key, Some(folder))?;
-        let author = signature_of(author);
-        let committer = gix::actor::Signature {
-            time: author.time,
-            ..signature_of(&Author::app())
-        };
-        let commit = gix::objs::Commit {
-            tree,
-            parents: parents.iter().copied().collect(),
-            author,
-            committer,
-            encoding: None,
-            message: message.into(),
-            extra_headers: vec![],
-        };
-        Ok(repo.write_object(&commit).map_err(fail)?.detach())
+        repo::commit(&repo, tree, parents, author, message)
     }
     /// The Store's newest release this Mac has seen.
     pub fn remote_head(&self, key: &str) -> Result<Option<ObjectId>> {
@@ -935,25 +897,7 @@ impl History {
     /// The newest version both `a` and `b` descend from, if any.
     pub fn merge_base(&self, key: &str, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
         let repo = self.existing(key)?;
-        let of_a = ancestors(&repo, [a])?;
-        let common: BTreeSet<ObjectId> = ancestors(&repo, [b])?
-            .into_iter()
-            .filter(|id| of_a.contains(id))
-            .collect();
-        // Only the common versions no other common version descends from.
-        let mut older = Vec::new();
-        for &id in &common {
-            older.extend(parents(&repo, id)?);
-        }
-        let older = ancestors(&repo, older)?;
-        let mut best = None;
-        for &id in common.iter().filter(|id| !older.contains(*id)) {
-            let time = version(&repo, id)?.time;
-            if best.is_none_or(|(newest, _)| time > newest) {
-                best = Some((time, id));
-            }
-        }
-        Ok(best.map(|(_, id)| id))
+        repo::merge_base(&repo, a, b)
     }
     /// Merges `ours` and `theirs` (versions or trees) against `base`, the
     /// version they share (`None`: nothing in common). Text files merge line
@@ -1071,6 +1015,7 @@ impl Release {
             self.imported.tree,
             "",
             &mut out,
+            LIMITS,
         )?;
         Ok(out)
     }
@@ -1187,15 +1132,14 @@ fn sound(repo: &gix::Repository, id: ObjectId) -> bool {
                 .is_ok_and(|hash| hash == id)
         })
 }
+fn loose_path(repo: &gix::Repository, id: ObjectId) -> PathBuf {
+    let hex = id.to_string();
+    let objects = repo.git_dir().join("objects");
+    objects.join(&hex[..2]).join(&hex[2..])
+}
 /// Removes the loose file kept as `id`, if any.
 fn remove_loose(repo: &gix::Repository, id: ObjectId) -> Result<()> {
-    let hex = id.to_string();
-    let path = repo
-        .git_dir()
-        .join("objects")
-        .join(&hex[..2])
-        .join(&hex[2..]);
-    match fs::remove_file(path) {
+    match fs::remove_file(loose_path(repo, id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
@@ -1402,6 +1346,15 @@ fn put_tree(repo: &gix::Repository, files: &Files) -> Result<ObjectId> {
 /// Every object read is hashed again: a file that isn't what its id says
 /// is never handed on.
 fn read_tree(repo: &gix::Repository, id: ObjectId, prefix: &str, out: &mut Files) -> Result<()> {
+    read_tree_within(repo, id, prefix, out, LIMITS)
+}
+fn read_tree_within(
+    repo: &gix::Repository,
+    id: ObjectId,
+    prefix: &str,
+    out: &mut Files,
+    limits: Limits,
+) -> Result<()> {
     walk_tree(
         &|id| {
             let object = repo.find_object(id).map_err(fail)?;
@@ -1415,18 +1368,19 @@ fn read_tree(repo: &gix::Repository, id: ObjectId, prefix: &str, out: &mut Files
         id,
         prefix,
         out,
+        limits,
     )
 }
-/// The files of a tree whose objects `find` gives, within the recording
-/// limits however often the tree repeats a folder: expanded bytes, paths
+/// The files of a tree whose objects `find` gives, within `limits` however often the tree repeats a folder: expanded bytes, paths
 /// and depth are all counted.
 fn walk_tree(
     find: &dyn Fn(ObjectId) -> Result<(Kind, Vec<u8>)>,
     id: ObjectId,
     prefix: &str,
     out: &mut Files,
+    limits: Limits,
 ) -> Result<()> {
-    walk_within(find, id, prefix, 0, out, &mut 0)
+    walk_within(find, id, prefix, 0, out, &mut 0, limits)
 }
 fn walk_within(
     find: &dyn Fn(ObjectId) -> Result<(Kind, Vec<u8>)>,
@@ -1435,6 +1389,7 @@ fn walk_within(
     depth: usize,
     out: &mut Files,
     total: &mut u64,
+    limits: Limits,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(too_large());
@@ -1461,14 +1416,15 @@ fn walk_within(
                 depth + 1,
                 out,
                 total,
+                limits,
             )?,
             EntryKind::Blob | EntryKind::BlobExecutable => {
-                if out.len() >= MAX_FILES {
+                if out.len() >= limits.files {
                     return Err(too_large());
                 }
                 let (_, data) = find(entry.oid.to_owned())?;
                 *total += data.len() as u64;
-                if *total > MAX_TOTAL {
+                if *total > limits.total {
                     return Err(too_large());
                 }
                 out.insert(

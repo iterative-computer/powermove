@@ -99,6 +99,48 @@
       "when": 1798113249276,
       "tag": "0013_people",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1798113529225,
+      "tag": "0014_billing_workspaces",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1798114151356,
+      "tag": "0015_billing_workspace_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1798114608749,
+      "tag": "0016_sync",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1798114833991,
+      "tag": "0017_access",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1798115047343,
+      "tag": "0018_guest_media",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798116045490,
+      "tag": "0019_billing_owners",
+      "breakpoints": true
     }
   ]
 }

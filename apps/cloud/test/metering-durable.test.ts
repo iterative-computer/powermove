@@ -53,7 +53,7 @@ test('a period that has ended admits nothing until its renewal arrives; a call c
       await data.db.update(subscriptions).set({ currentPeriodEnd: new Date(Date.now() - 1000) }).where(eq(subscriptions.id, subscriptionId));
       let r = await chat(s, { model: 'openai/gpt-6-luna', messages: [{ role: 'user', content: 'x' }] }, 'req-expired-0001');
       expect(r.status).toBe(402);
-      const start: CallStart = { request: { model: 'openai/gpt-6-luna', stream: true, messages: [{ role: 'user', content: 'x' }] }, userId: s.user.id, requestId: 'req-expired-0002', key: keyOf(s, 'req-expired-0002'), cacheKey: 'pm-test' };
+      const start: CallStart = { request: { model: 'openai/gpt-6-luna', stream: true, messages: [{ role: 'user', content: 'x' }] }, workspaceId: s.user.workspaceId, userId: s.user.id, requestId: 'req-expired-0002', key: keyOf(s, 'req-expired-0002'), cacheKey: 'pm-test' };
       const direct = await s.calls.get(s.calls.idFromName(start.key)).fetch('https://aero-call/start', { method: 'POST', body: JSON.stringify(start) });
       expect(direct.status).toBe(402);
       expect(await direct.json() as unknown).toEqual({ error: { code: 'credits_exhausted' } });
@@ -119,7 +119,7 @@ test('the hard cap: under parallel requests, failures, evictions and lost settle
       await subscribe(s);
       const period = await periodOf(data, s.user.id);
       // $0.08 left of the $5 grant.
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: keyOf(s, 'spent'), credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD - 80_000_000, model: 'openai/gpt-6-luna', ...period });
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: keyOf(s, 'spent'), credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD - 80_000_000, model: 'openai/gpt-6-luna', ...period });
       // Every kind of reply: an error, a cut stream, a failed response, a refusal, a 5xx, normal replies; and the
       // settle writes fail for a while.
       s.ai.queue.push(
@@ -202,7 +202,7 @@ test('the smallest request a balance can cover gets through: provider-specific o
       await subscribe(s);
       const period = await periodOf(data, s.user.id);
       // $0.00015 left. A short Luna request costs far less than that; the old 4,096-token padding refused it.
-      await data.db.insert(creditLedger).values({ userId: s.user.id, kind: 'spend', idempotencyKey: keyOf(s, 'spent'), credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD - 150_000, model: 'openai/gpt-6-luna', ...period });
+      await data.db.insert(creditLedger).values({ workspaceId: s.user.workspaceId, userId: s.user.id, kind: 'spend', usage: 'inference', idempotencyKey: keyOf(s, 'spent'), credits: 0, costNanoUsd: 1000 * CREDIT_NANO_USD - 150_000, model: 'openai/gpt-6-luna', ...period });
       const r = await chat(s, { model: 'openai/gpt-6-luna', messages: [{ role: 'user', content: 'x' }] }, 'req-small-0001');
       expect(r.status).toBe(200);
       await r.text();

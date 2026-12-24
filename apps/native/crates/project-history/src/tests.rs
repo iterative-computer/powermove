@@ -1,0 +1,545 @@
+use super::{
+    pull::{Pull, Recovery, Steps, unfinished},
+    *,
+};
+use std::{
+    cell::RefCell,
+    os::unix::fs::MetadataExt,
+    panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
+};
+
+fn me() -> Author {
+    Author::person(Some("Jo"))
+}
+fn files(entries: &[(&str, &str)]) -> Files {
+    entries
+        .iter()
+        .map(|(p, d)| (p.to_string(), d.as_bytes().to_vec()))
+        .collect()
+}
+fn project(text: &str) -> Files {
+    files(&[("project.json", text), ("comps/a/comp.json", "{}\n")])
+}
+fn saved(path: &Path) -> SavedFile {
+    let meta = fs::metadata(path).unwrap();
+    SavedFile {
+        path: path.into(),
+        sha256: media::hash(path).unwrap(),
+        device: meta.dev(),
+        inode: meta.ino(),
+    }
+}
+fn crash(at: Fault, work: impl FnOnce()) {
+    FAULT.set(Some(at));
+    assert!(catch_unwind(AssertUnwindSafe(work)).is_err(), "{at:?}");
+}
+struct Setup {
+    profile: tempfile::TempDir,
+    history: ProjectHistory,
+}
+fn setup() -> Setup {
+    let profile = tempfile::tempdir().unwrap();
+    let history = ProjectHistory::open(profile.path(), "p1").unwrap();
+    Setup { profile, history }
+}
+impl Setup {
+    fn save(&self, text: &str) -> ObjectId {
+        self.history
+            .commit(project(text), &me(), SAVED, None)
+            .unwrap()
+            .id()
+    }
+    fn write(&self, name: &str, bytes: &str) -> PathBuf {
+        let path = self.profile.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+#[test]
+fn versions_come_back_exactly_and_the_same_files_make_no_version() {
+    let s = setup();
+    assert!(s.history.log(9).unwrap().is_empty());
+    assert!(!s.history.dir().exists(), "reading makes nothing");
+    let one = s.save("one");
+    let two = s.save("two");
+    let file = saved(&s.write("a.pmv", "two"));
+    let again = s
+        .history
+        .commit(project("two"), &me(), SAVED, Some(file.clone()))
+        .unwrap();
+    assert_eq!(again, Committed::Already(two));
+    assert_eq!(s.history.sidecar().unwrap().file, Some(file));
+    assert_eq!(s.history.files(one).unwrap(), project("one"));
+    assert_eq!(s.history.files(two).unwrap(), project("two"));
+    let log: Vec<_> = s.history.log(9).unwrap().iter().map(|v| v.id).collect();
+    assert_eq!(log, [two, one]);
+    // Another project is another history.
+    let other = ProjectHistory::open(s.profile.path(), "p2").unwrap();
+    assert_eq!(other.head().unwrap(), None);
+    for bad in ["", "..", "a/b", ".hidden", "é"] {
+        assert_eq!(
+            ProjectHistory::open(s.profile.path(), bad).unwrap_err(),
+            Error::BadId
+        );
+    }
+}
+
+#[test]
+fn paths_of_media_an_earlier_version_used_are_remembered() {
+    let s = setup();
+    let parse = |text: &str| pm_model::json::parse(text).unwrap();
+    assert_eq!(s.history.local().unwrap(), Value::Null);
+    s.history
+        .remember_local(&parse(
+            r#"{"values":[{"at":["assets","a","path"],"value":"/a","with":{"size":1}},{"at":["compId"],"value":"c1"}]}"#,
+        ))
+        .unwrap();
+    // The clip was swapped for another, and another composition is open.
+    s.history
+        .remember_local(&parse(
+            r#"{"values":[{"at":["assets","a","path"],"value":"/b","with":{"size":2}},{"at":["compId"],"value":"c2"}]}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        s.history.local().unwrap(),
+        parse(
+            r#"{"values":[{"at":["assets","a","path"],"value":"/b","with":{"size":2}},{"at":["compId"],"value":"c2"},{"at":["assets","a","path"],"value":"/a","with":{"size":1}}]}"#
+        )
+    );
+}
+
+#[test]
+fn a_crash_while_committing_leaves_a_history_the_next_commit_completes() {
+    for at in [Fault::BeforeNamed, Fault::BeforeNoted] {
+        let s = setup();
+        let one = s.save("one");
+        let file = saved(&s.write("a.pmv", "two"));
+        crash(at, || {
+            let _ = s
+                .history
+                .commit(project("two"), &me(), SAVED, Some(file.clone()));
+        });
+        let named = s.history.head().unwrap().unwrap();
+        assert_eq!(named == one, at == Fault::BeforeNamed);
+        assert_ne!(s.history.sidecar().unwrap().file, Some(file.clone()));
+        let done = s
+            .history
+            .commit(project("two"), &me(), SAVED_OUTSIDE, Some(file.clone()))
+            .unwrap();
+        assert_eq!(done.id() == named, at == Fault::BeforeNoted);
+        assert_eq!(s.history.sidecar().unwrap().file, Some(file));
+        assert_eq!(s.history.log(9).unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn saves_close_together_read_as_one_entry() {
+    let s = setup();
+    for n in 0..5 {
+        s.save(&format!("{n}"));
+    }
+    s.history
+        .commit(project("agent"), &Author::agent("Claude"), SAVED, None)
+        .unwrap();
+    s.history
+        .commit(project("back"), &me(), "Restored a version", None)
+        .unwrap();
+    s.save("after");
+    let sizes: Vec<_> = s
+        .history
+        .sessions(99)
+        .unwrap()
+        .iter()
+        .map(|e| e.versions.len())
+        .collect();
+    assert_eq!(sizes, [1, 1, 1, 5]);
+}
+
+#[test]
+fn sharing_starts_a_history_with_nothing_before_it() {
+    let s = setup();
+    s.save("private");
+    let last = s.save("now");
+    crash(Fault::BetweenRefs, || {
+        let _ = s.history.start_shared(&me(), "Shared");
+    });
+    assert_eq!(s.history.head().unwrap(), Some(last));
+    let later = s.save("later");
+    let root = s.history.start_shared(&me(), "Shared").unwrap();
+    assert_eq!(s.history.head().unwrap(), Some(root));
+    assert_eq!(s.history.version(root).unwrap().parent, None);
+    assert_eq!(s.history.files(root).unwrap(), project("later"));
+    let new = s.save("new");
+    assert_eq!(s.history.start_shared(&me(), "Shared").unwrap(), root);
+    let log: Vec<_> = s.history.log(99).unwrap().iter().map(|v| v.id).collect();
+    assert_eq!((log.len(), log[0], log[1], log[2]), (5, new, root, later));
+}
+
+#[test]
+fn a_copy_gets_its_own_id_and_the_original_keeps_its() {
+    let s = setup();
+    let profile = s.profile.path();
+    let original = s.write("film.pmv", "one");
+    assert_eq!(place(profile, &original, "p1").unwrap(), Placed::Itself);
+    s.history
+        .commit(project("one"), &me(), SAVED, Some(saved(&original)))
+        .unwrap();
+    let copy = profile.join("film copy.pmv");
+    fs::copy(&original, &copy).unwrap();
+    let Placed::Copy(id) = place(profile, &copy, "p1").unwrap() else {
+        panic!("a copy is a project of its own");
+    };
+    assert_eq!(place(profile, &original, "p1").unwrap(), Placed::Itself);
+    // The same id every time it opens, even before it is saved with it.
+    let history = ProjectHistory::open(profile, &id).unwrap();
+    history
+        .commit(project("one"), &me(), SAVED, Some(saved(&copy)))
+        .unwrap();
+    history
+        .update_sidecar(|s| s.copy_of = Some("p1".into()))
+        .unwrap();
+    assert_eq!(
+        place(profile, &copy, "p1").unwrap(),
+        Placed::Copy(id.clone())
+    );
+    assert_eq!(place(profile, &copy, &id).unwrap(), Placed::Itself);
+    // Renamed, or moved to another disk with the original gone: the same.
+    let renamed = profile.join("renamed.pmv");
+    fs::rename(&original, &renamed).unwrap();
+    assert_eq!(place(profile, &renamed, "p1").unwrap(), Placed::Itself);
+    let moved = profile.join("moved.pmv");
+    fs::copy(&renamed, &moved).unwrap();
+    fs::remove_file(&renamed).unwrap();
+    assert_eq!(place(profile, &moved, "p1").unwrap(), Placed::Itself);
+    // The original's disk is away: not taken for gone.
+    s.history
+        .update_sidecar(|s| {
+            s.file.as_mut().unwrap().path = "/Volumes/No Such Disk/film.pmv".into();
+        })
+        .unwrap();
+    assert!(matches!(
+        place(profile, &moved, "p1").unwrap(),
+        Placed::Copy(_)
+    ));
+    assert!(matches!(
+        place(profile, &moved, "../p1").unwrap(),
+        Placed::Copy(_)
+    ));
+}
+
+#[test]
+fn originals_are_kept_only_for_shared_projects_until_they_are_sent() {
+    let s = setup();
+    let clip = s.write("clip.mov", &"frame".repeat(50_000));
+    let hash = media::hash(&clip).unwrap();
+    let media = s.history.pending_media();
+    s.save("private");
+    assert_eq!(media.pin(&hash, &clip).unwrap(), Pinned::NotShared);
+    assert!(!s.history.dir().join("pending-media").exists());
+
+    s.history
+        .update_sidecar(|s| s.cloud_project = Some("cloud".into()))
+        .unwrap();
+    assert_eq!(
+        media.pin(&hash, &clip).unwrap(),
+        Pinned::Kept { shared: true }
+    );
+    assert_eq!(media.pin(&hash, &clip).unwrap(), Pinned::Already);
+    assert_eq!(
+        media.pin(&"0".repeat(64), &clip).unwrap_err(),
+        Error::MediaChanged
+    );
+    assert!(media.pin("../../x", &clip).is_err());
+    // Replaced on the person's disk: the version still has its bytes.
+    fs::write(&clip, "something else").unwrap();
+    assert_eq!(media::hash(&media.path(&hash).unwrap()).unwrap(), hash);
+
+    let names = |hash: &str| {
+        let mut files = project("clip");
+        files.insert(
+            "assets/a.json".into(),
+            format!(r#"{{"kind":"asset","sha256":"{hash}"}}"#).into_bytes(),
+        );
+        files
+    };
+    let with = s
+        .history
+        .commit(names(&hash), &me(), SAVED, None)
+        .unwrap()
+        .id();
+    let without = s.save("clip gone");
+    // The newest version no longer has it, and an unsent one does.
+    assert_eq!(media.release_sent().unwrap(), 0);
+    assert_eq!(media.unsent().unwrap(), BTreeSet::from([hash.clone()]));
+    s.history.set_cloud_head(with).unwrap();
+    assert_eq!(media.release_sent().unwrap(), 1);
+    assert_eq!(media.path(&hash), None);
+    assert!(s.history.set_cloud_head(without).unwrap());
+    assert!(!s.history.set_cloud_head(with).unwrap(), "never back");
+    assert_eq!(s.history.cloud_head().unwrap(), Some(without));
+
+    // One no version has named yet: hashed as it is kept, and once.
+    let other = s.write("other.mov", "other");
+    let hash = media::hash(&other).unwrap();
+    let kept = media.pin_new(&other).unwrap();
+    assert_eq!(kept, Some((hash.clone(), 5)));
+    fs::remove_file(media.path(&hash).unwrap()).unwrap();
+    assert_eq!(media.pin_new(&other).unwrap(), kept);
+    assert!(media.path(&hash).is_some());
+    fs::write(&other, "OTHER").unwrap();
+    assert_ne!(media.pin_new(&other).unwrap(), kept, "changed since");
+
+    // Media inside the project file.
+    let file = s.write("p.pmv", "headBYTEStail");
+    let bytes = s.write("bytes", "BYTES");
+    let hash = media::hash(&bytes).unwrap();
+    let open = fs::File::open(&file).unwrap();
+    media.pin_embedded(&hash, &open, 4, 5).unwrap();
+    assert_eq!(fs::read(media.path(&hash).unwrap()).unwrap(), b"BYTES");
+}
+use std::collections::BTreeSet;
+
+/// A client whose steps change files, as the app's do, and that can be cut
+/// off before or after any of them.
+#[derive(Clone)]
+struct Client {
+    root: PathBuf,
+    stop: Rc<RefCell<Option<(usize, bool, bool)>>>,
+}
+impl Client {
+    /// Step `n`: `write` its result, stopping `(n, after, crash)`.
+    fn step(&self, n: usize, write: impl FnOnce()) -> std::result::Result<(), String> {
+        let stop = *self.stop.borrow();
+        let hit = |after| matches!(stop, Some((at, when, _)) if at == n && when == after);
+        let end = || {
+            if matches!(stop, Some((_, _, true))) {
+                self.stop.take();
+                panic!("crash");
+            }
+            Err("The disk is full.".to_owned())
+        };
+        if hit(false) {
+            return end();
+        }
+        write();
+        if hit(true) {
+            return end();
+        }
+        Ok(())
+    }
+    fn put(&self, stage: &Path, name: &str) {
+        fs::copy(stage.join(name), self.root.join(name)).unwrap();
+    }
+    fn state(&self) -> Vec<String> {
+        ["glow", "clip", "document", "film.pmv"]
+            .iter()
+            .map(|n| fs::read_to_string(self.root.join(n)).unwrap())
+            .collect()
+    }
+}
+impl Steps for Client {
+    fn extensions(&mut self, _: &Pull, stage: &Path) -> std::result::Result<(), String> {
+        self.step(0, || self.put(stage, "glow"))
+    }
+    fn media(&mut self, _: &Pull, stage: &Path) -> std::result::Result<(), String> {
+        self.step(1, || self.put(stage, "clip"))
+    }
+    fn document(&mut self, _: &Pull, stage: &Path) -> std::result::Result<(), String> {
+        self.step(2, || self.put(stage, "document"))
+    }
+    fn save(&mut self, pull: &Pull, _: &Path) -> std::result::Result<SavedFile, String> {
+        let path = self.root.join("film.pmv");
+        self.step(3, || {
+            fs::copy(self.root.join("document"), &path).unwrap();
+        })?;
+        assert_eq!(pull.label, "Pulled 1 change from Sam");
+        Ok(saved(&path))
+    }
+}
+struct Pulling {
+    s: Setup,
+    client: Client,
+    ours: ObjectId,
+    theirs: ObjectId,
+    merged: ObjectId,
+}
+/// Both sides moved from one version, and the merge is made.
+fn pulling() -> Pulling {
+    let s = setup();
+    let base = s.save("base");
+    s.history.set_cloud_head(base).unwrap();
+    let ours = s.save("ours");
+    let repo = s.history.existing().unwrap();
+    let tree = repo.store(&plain(project("theirs"))).unwrap();
+    let theirs = repo
+        .commit(tree, &[base], &Author::person(Some("Sam")), SAVED)
+        .unwrap();
+    let merged = s
+        .history
+        .commit_merge(project("both"), [ours, theirs], &me(), "Pulled")
+        .unwrap();
+    assert_eq!(s.history.merge_base(ours, theirs).unwrap(), Some(base));
+    assert_eq!(s.history.head().unwrap(), Some(ours));
+    let root = s.profile.path().join("mac");
+    fs::create_dir(&root).unwrap();
+    for name in ["glow", "clip", "document", "film.pmv"] {
+        fs::write(root.join(name), "old").unwrap();
+    }
+    let client = Client {
+        root,
+        stop: Rc::default(),
+    };
+    Pulling {
+        s,
+        client,
+        ours,
+        theirs,
+        merged,
+    }
+}
+impl Pulling {
+    fn ready(&self) -> Result<Pull> {
+        let stage = self.s.history.stage()?;
+        for name in ["glow", "clip", "document"] {
+            fs::write(stage.dir().join(name), "new").unwrap();
+        }
+        stage.ready(
+            self.merged,
+            self.theirs,
+            "Pulled 1 change from Sam",
+            serde_json::json!({"extensions": ["glow"]}),
+        )
+    }
+    fn untouched(&self) {
+        assert_eq!(self.client.state(), ["old"; 4]);
+        assert_eq!(self.s.history.head().unwrap(), Some(self.ours));
+        assert!(!self.s.history.pull_waiting());
+    }
+    fn finished(&self) {
+        let h = &self.s.history;
+        assert_eq!(self.client.state(), ["new"; 4]);
+        assert_eq!(h.head().unwrap(), Some(self.merged));
+        assert_eq!(h.cloud_head().unwrap(), Some(self.theirs));
+        let film = saved(&self.client.root.join("film.pmv"));
+        assert_eq!(h.sidecar().unwrap().file, Some(film));
+        assert!(!h.pull_waiting() && unfinished(self.s.profile.path()).is_empty());
+        self.s.save("after the pull");
+    }
+}
+
+#[test]
+fn a_crash_before_ready_leaves_everything_as_it_was() {
+    let p = pulling();
+    crash(Fault::BeforeReady, || {
+        let _ = p.ready();
+    });
+    p.untouched();
+    let left = unfinished(p.s.profile.path());
+    assert_eq!(left.len(), 1);
+    let mut client = p.client.clone();
+    assert_eq!(left[0].recover(&mut client).unwrap(), Recovery::Nothing);
+    p.untouched();
+    assert!(unfinished(p.s.profile.path()).is_empty());
+    // A stage let go changes nothing either, nor one the history moved past.
+    drop(p.s.history.stage().unwrap());
+    let stage = p.s.history.stage().unwrap();
+    p.s.save("meanwhile");
+    let moved = stage.ready(p.merged, p.theirs, "x", serde_json::Value::Null);
+    assert_eq!(moved.unwrap_err(), Error::Moved);
+}
+
+#[test]
+fn a_crash_at_any_step_after_ready_finishes_the_pull() {
+    for step in 0..4 {
+        for after in [false, true] {
+            let p = pulling();
+            let pull = p.ready().unwrap();
+            assert_eq!(pull.writes["extensions"][0], "glow");
+            *p.client.stop.borrow_mut() = Some((step, after, true));
+            let mut client = p.client.clone();
+            let ran = catch_unwind(AssertUnwindSafe(|| p.s.history.finish(&mut client)));
+            assert!(ran.is_err());
+            // Nothing else moves the history meanwhile.
+            assert_eq!(
+                p.s.history
+                    .commit(project("x"), &me(), SAVED, None)
+                    .unwrap_err(),
+                Error::PullUnfinished
+            );
+            assert_eq!(p.s.history.stage().err(), Some(Error::PullUnfinished));
+            let left = unfinished(p.s.profile.path());
+            assert_eq!(
+                left[0].recover(&mut client).unwrap(),
+                Recovery::Finished(p.merged),
+                "step {step}, after {after}"
+            );
+            p.finished();
+        }
+    }
+    for at in [
+        Fault::BeforeRefs,
+        Fault::BetweenRefs,
+        Fault::BeforeCleared,
+    ] {
+        let p = pulling();
+        p.ready().unwrap();
+        let mut client = p.client.clone();
+        crash(at, || {
+            let _ = p.s.history.finish(&mut client);
+        });
+        assert_eq!(
+            p.s.history.recover(&mut client).unwrap(),
+            Recovery::Finished(p.merged),
+            "{at:?}"
+        );
+        p.finished();
+    }
+}
+
+#[test]
+fn a_pull_that_failed_twice_waits_for_the_person() {
+    // A crash counts as a try, as a failure does.
+    for crashes in [false, true] {
+        let p = pulling();
+        p.ready().unwrap();
+        let mut client = p.client.clone();
+        *p.client.stop.borrow_mut() = Some((1, false, crashes));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            assert!(p.s.history.finish(&mut client).is_err());
+        }));
+        *p.client.stop.borrow_mut() = Some((1, false, false));
+        let Recovery::Waiting(pull) = p.s.history.recover(&mut client).unwrap() else {
+            panic!("it failed again");
+        };
+        assert_eq!(pull.failure(), Some("The disk is full."));
+        p.client.stop.take();
+        // The next launch doesn't try by itself, even if it would work now.
+        assert!(matches!(
+            p.s.history.recover(&mut client).unwrap(),
+            Recovery::Waiting(_)
+        ));
+        if crashes {
+            p.s.history.set_aside().unwrap();
+            assert_eq!(p.s.history.head().unwrap(), Some(p.ours));
+            assert!(!p.s.history.pull_waiting());
+            p.s.save("on with the work");
+            assert!(p.s.history.stage().is_ok());
+        } else {
+            p.s.history.finish(&mut client).unwrap();
+            p.finished();
+        }
+    }
+}
+
+#[test]
+fn a_journal_that_cannot_be_read_can_still_be_set_aside() {
+    let p = pulling();
+    p.ready().unwrap();
+    fs::write(p.s.history.dir().join("pull.json"), "{").unwrap();
+    let mut client = p.client.clone();
+    assert!(p.s.history.recover(&mut client).is_err());
+    p.s.history.set_aside().unwrap();
+    p.untouched();
+}

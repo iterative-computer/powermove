@@ -13,6 +13,7 @@ import type { Context } from 'hono';
 import type { Env } from '../env';
 import type { Db } from '../db/client';
 import { extensions, featured, objects, publishers, refs, releaseObjects, releases, repos } from '../db/schema';
+import { objectFrames, type StoredObject } from '../objects/frames';
 import { latestColumns, lineageFor, lineagesFor, releaseColumns, toDetail, toListing, toRelease } from '../dto';
 import { canBrowse, canReadFiles, canViewDetail, updateOffered, type Viewer } from '../lifecycle';
 type Release = typeof releases.$inferSelect;
@@ -221,69 +222,6 @@ async function releaseShas(c: Context<Env>, release: Release) {
   }
   return rows.map((row) => row.sha);
 }
-// Small objects are read this many at a time, whole, ahead of their turn: one after another, a release of many small
-// files took a round trip each. Larger ones are streamed when their turn comes, so memory stays bounded.
-const AHEAD = 6, SMALL_OBJECT = 256 * 1024;
-interface StoredObject {
-  sha: string;
-  size: number;
-}
-async function* frames(bucket: R2Bucket, stored: StoredObject[]) {
-  const gone = (sha: string) => new Error(`object ${sha} disappeared`);
-  const ahead = new Map<string, Promise<Uint8Array>>();
-  for (const [i, { sha, size }] of stored.entries()) {
-    for (const next of stored.slice(i, i + AHEAD)) {
-      if (next.size <= SMALL_OBJECT && !ahead.has(next.sha)) {
-        const read = bucket.get(`objects/${next.sha}`).then(async (object) => {
-          if (!object) {
-            throw gone(next.sha);
-          }
-          return new Uint8Array(await object.arrayBuffer());
-        });
-        // Reported when its turn comes; the stream may end before it does.
-        read.catch(() => undefined);
-        ahead.set(next.sha, read);
-      }
-    }
-    const small = ahead.get(sha);
-    if (small) {
-      const bytes = await small;
-      ahead.delete(sha);
-      if (bytes.byteLength !== size) {
-        throw new Error(`object ${sha} is ${bytes.byteLength} bytes, not ${size}`);
-      }
-      const frame = new Uint8Array(24 + size);
-      frame.set(hexToBytes(sha));
-      new DataView(frame.buffer).setUint32(20, size);
-      frame.set(bytes, 24);
-      yield frame;
-      continue;
-    }
-    const object = await bucket.get(`objects/${sha}`);
-    if (!object) {
-      throw gone(sha);
-    }
-    const header = new Uint8Array(24);
-    header.set(hexToBytes(sha));
-    new DataView(header.buffer).setUint32(20, object.size);
-    yield header;
-    const reader = object.body.getReader();
-    let read = 0;
-    try {
-      for (let next = await reader.read(); !next.done; next = await reader.read()) {
-        const chunk: Uint8Array = next.value;
-        read += chunk.byteLength;
-        yield chunk;
-      }
-    } finally {
-      // No-op after the body ends; releases the R2 body when the client goes away mid-object.
-      await reader.cancel().catch(() => undefined);
-    }
-    if (read !== object.size) {
-      throw new Error(`object ${sha} is ${read} bytes, not ${object.size}`);
-    }
-  }
-}
 async function objectStream(c: Context<Env>, release: Release, ownerOnly: boolean) {
   const shas = await releaseShas(c, release);
   if (shas.length > maxObjects) {
@@ -307,23 +245,7 @@ async function objectStream(c: Context<Env>, release: Release, ownerOnly: boolea
         stored.push({ sha: batch[at]!, size: head.size });
       }
     }
-    return stream(c.env.OBJECTS, stored);
-  });
-}
-function stream(bucket: R2Bucket, stored: StoredObject[]) {
-  const source = frames(bucket, stored);
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const next = await source.next();
-      if (next.done) {
-        controller.close();
-      } else {
-        controller.enqueue(next.value);
-      }
-    },
-    async cancel() {
-      await source.return(undefined);
-    },
+    return objectFrames(c.env.OBJECTS, stored);
   });
 }
 /** `requested` is the route's path parameter, already URL-decoded. */

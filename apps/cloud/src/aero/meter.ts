@@ -1,15 +1,15 @@
-/* Metering one Aero request: reserve, then settle. A request never spends more than the account has (the period's
+/* Metering one Aero request: reserve, then settle. A request never spends more than its workspace has (the period's
    plan credits, then its extra usage), and when its usage is uncertain it is charged the conservative upper bound.
 
    The call runs in a Durable Object (call.ts), which outlives the client and the Worker; what the meter learns is
    written to that object's storage the moment it learns it, so whatever happens to the stream, the object's alarm
    can finish the job.
 
-   Reserve (in the provider fetch, where the exact provider request is known): under a per-account lock, find the
+   Reserve (in the provider fetch, where the exact provider request is known): under a lock per workspace, find the
    current billing period by the database clock (none past its end), bound the request's input tokens from above
    by its bytes (a bound no estimate lowers), cap its output at what the balance allows and hold the most it can
    cost, plan credits first and the rest from extra usage (the hold records that split). The holds and spends never
-   pass what the account has: a request the balance can't fully cover is refused (402). A recovery intent and the object's alarm are recorded before the hold, so no hold is stranded.
+   pass what the workspace has: a request the balance can't fully cover is refused (402). A recovery intent and the object's alarm are recorded before the hold, so no hold is stranded.
    The request goes to the provider once (no retries: an ambiguous lost response is never generated twice under
    one hold).
    Settle: the hold becomes the spend in one conditional update, retried, and a spend never exceeds its hold. Its cost comes from plan credits up to the hold's plan part, and only the rest from extra
@@ -19,11 +19,11 @@
    - Anything else (a 5xx, no final usage event, a stream that failed or was cut, a settle that never happened,
      an object that died mid-call): the whole hold, marked estimated. A hold that never settles counts in full,
      and the scheduled sweep turns it into that spend. */
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import type { LanguageModelUsage, TextStreamPart, ToolSet } from 'ai';
 import type { Data } from '../db/client';
 import { aeroBlocks, creditLedger } from '../db/schema';
-import { available, exhausted, lockBalance, refusal, repayExtra, spendingPeriod } from '../billing/ledger';
+import { available, exhausted, isAi, lockBalance, refusal, repayExtra, spendingPeriod } from '../billing/ledger';
 import { type AeroModel, type Metered, modelById } from './catalogue';
 import { type Pricing, ceilingRates, cost, priced } from './pricing';
 import type { Emit } from '../telemetry';
@@ -152,6 +152,8 @@ export const retryDelay = (attempt: number) => Math.min(60_000 * 2 ** attempt, 6
 export interface MeterOptions {
   data: Data;
   store: CallStore;
+  /** Whose credits it spends, and who spends them. */
+  workspaceId: string;
   userId: string;
   key: string;
   model: AeroModel;
@@ -256,16 +258,16 @@ export class Meter {
   abandon() { this.admit.reject(new V2Error(502, 'upstream_error')); }
 
   private async reserve(body: Record<string, any>): Promise<void> {
-    const { model, requestedMax, userId, data } = this.options;
+    const { model, requestedMax, workspaceId, userId, data } = this.options;
     const desired = Math.min(requestedMax ?? model.maxOutput, model.maxOutput);
     const floor = Math.min(MIN_OUTPUT, desired);
     const bound = Math.min(inputBound(model.provider, body), model.context);
     const rates = ceilingRates(this.options.pricing, model, bound);
     await data.tx(async (tx) => {
-      // Under the account's lock (which period changes take too), the period by the database clock.
-      await lockBalance(tx, userId);
-      const now = await spendingPeriod(tx, userId);
-      if (!now) throw new V2Error(402, await refusal(tx, userId));
+      // Under the workspace's lock (which period changes take too), the period by the database clock.
+      await lockBalance(tx, workspaceId);
+      const now = await spendingPeriod(tx, workspaceId);
+      if (!now) throw new V2Error(402, await refusal(tx, workspaceId));
       // An account under review (a settled cost once passed its hold) gets nothing until someone clears it.
       const [blocked] = await tx.select({ userId: aeroBlocks.userId }).from(aeroBlocks).where(eq(aeroBlocks.userId, userId)).limit(1);
       if (blocked) throw new V2Error(403, 'account_review');
@@ -273,11 +275,11 @@ export class Meter {
       const [{ running }] = await tx.select({ running: sql<number>`count(*)::int` }).from(creditLedger)
         .where(and(eq(creditLedger.userId, userId), eq(creditLedger.kind, 'hold'), sql`${creditLedger.holdExpiresAt} > clock_timestamp()`,
           // Transcriptions (transcribe/meter.ts) have a limit of their own: an import's never holds up the agent.
-          sql`coalesce(${creditLedger.model}, '') not like 'transcribe/%'`)) as [{ running: number }];
+          eq(creditLedger.usage, 'inference'))) as [{ running: number }];
       if (running >= MAX_IN_FLIGHT) throw new V2Error(429, 'too_many_calls', 5);
       // A repayment a settlement couldn't make (plan credits free while extra usage paid for them) is made now.
-      await repayExtra(tx, userId, now.period, this.options.pricing.creditNanoUsd);
-      const pools = await available(tx, userId, now.period, this.options.pricing.creditNanoUsd);
+      await repayExtra(tx, workspaceId, now.period, this.options.pricing.creditNanoUsd);
+      const pools = await available(tx, workspaceId, now.period, this.options.pricing.creditNanoUsd);
       const { planNano, extraNano } = pools;
       const cap = Math.min(desired, Math.floor((planNano + extraNano - bound * rates.input) / rates.output));
       if (cap < floor) {
@@ -287,17 +289,17 @@ export class Meter {
       const hold = bound * rates.input + cap * rates.output;
       // Plan credits first; extra usage covers only what they can't.
       const fromExtra = Math.max(0, hold - planNano);
-      // Across every account, a day's spend (and holds) stays under the global ceiling, taken under one lock.
+      // Across every account, a day's AI spend (and holds) stays under the global ceiling, taken under one lock.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext('aero-global-daily'))`);
       const [{ today }] = await tx.select({ today: sql<string>`coalesce(sum(case when ${creditLedger.kind} = 'spend' then ${creditLedger.costNanoUsd} else ${creditLedger.holdNanoUsd} end), 0)` }).from(creditLedger)
-        .where(and(inArray(creditLedger.kind, ['spend', 'hold']), sql`${creditLedger.createdAt} >= date_trunc('day', clock_timestamp() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
+        .where(and(isAi, sql`${creditLedger.createdAt} >= date_trunc('day', clock_timestamp() at time zone 'UTC') at time zone 'UTC'`)) as [{ today: string }];
       if (Number(today) + hold > this.options.globalDailyNano) {
         console.error('aero global daily ceiling reached', Number(today), hold, this.options.globalDailyNano);
         this.options.emit?.('aero_ceiling_reached', userId, { today_usd: Number(today) / 1e9, hold_usd: hold / 1e9, ceiling_usd: this.options.globalDailyNano / 1e9, model: model.id });
         throw new V2Error(503, 'capacity_exhausted', 3600);
       }
       const claimed = await tx.insert(creditLedger).values({
-        userId, kind: 'hold', idempotencyKey: this.options.key, credits: 0, subscriptionId: now.subscriptionId,
+        workspaceId, userId, kind: 'hold', usage: 'inference', idempotencyKey: this.options.key, credits: 0, subscriptionId: now.subscriptionId,
         periodStart: now.period.start, periodEnd: now.period.end, model: model.id, holdNanoUsd: hold, extraNanoUsd: fromExtra,
         holdExpiresAt: sql`clock_timestamp() + ${`${HOLD_TTL_MS} milliseconds`}::interval`, outputCap: cap, priceVersion: this.options.pricing.version,
       }).onConflictDoNothing({ target: creditLedger.idempotencyKey }).returning({ id: creditLedger.id });
@@ -416,7 +418,7 @@ export async function settleStored(store: CallStore, data: Data, pricing: Pricin
 
 /** The hold becomes the spend in one conditional update (only a hold changes; a settled row stays as it is),
     retried with backoff. The spend draws on its hold's plan part first: only what passes it stays extra usage. Then,
-    under the account's lock, plan credits free again repay extra usage of the period (best effort: a failure there
+    under the workspace's lock, plan credits free again repay extra usage of the period (best effort: a failure there
     leaves a correct spend, and the next settlement repays). */
 async function writeSpend(data: Data, call: Call, s: Settlement, unit: number): Promise<boolean> {
   let lastError: unknown;
@@ -427,13 +429,13 @@ async function writeSpend(data: Data, call: Call, s: Settlement, unit: number): 
         extraNanoUsd: sql`greatest(0, ${s.nanoUsd}::bigint - (${creditLedger.holdNanoUsd} - ${creditLedger.extraNanoUsd}))`,
         inputTokens: s.usage.input, freshInputTokens: s.fresh, cachedInputTokens: s.usage.cacheRead, cacheWriteTokens: s.usage.cacheWrite,
         cacheWriteLongTokens: s.usage.cacheWriteLong, outputTokens: s.usage.output, reasoningTokens: s.usage.reasoning,
-      }).where(and(eq(creditLedger.idempotencyKey, call.key), eq(creditLedger.userId, call.userId), eq(creditLedger.kind, 'hold')))
-        .returning({ start: creditLedger.periodStart, end: creditLedger.periodEnd });
+      }).where(and(eq(creditLedger.idempotencyKey, call.key), eq(creditLedger.kind, 'hold')))
+        .returning({ workspaceId: creditLedger.workspaceId, start: creditLedger.periodStart, end: creditLedger.periodEnd });
       if (updated.length === 0) { console.info('aero spend already settled', call.key); return false; }
       const [row] = updated;
       if (row!.start && row!.end) {
-        const period = { start: row!.start, end: row!.end };
-        await data.tx(async (tx) => { await lockBalance(tx, call.userId); await repayExtra(tx, call.userId, period, unit); })
+        const period = { start: row!.start, end: row!.end }, workspaceId = row!.workspaceId;
+        await data.tx(async (tx) => { await lockBalance(tx, workspaceId); await repayExtra(tx, workspaceId, period, unit); })
           .catch(error => console.error('aero repay extra usage deferred', call.key, (error as Error)?.name));
       }
       return true;
