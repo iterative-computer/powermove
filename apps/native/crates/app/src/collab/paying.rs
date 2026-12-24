@@ -181,10 +181,14 @@ fn plan_words(billing: &Billing, workspace: &Workspace, next: Option<&str>) -> W
     words.yes = Some(("Continue", None));
     words
 }
+/// As a receipt writes it, cents and all.
+fn exact(cents: u64) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
 /// What the change costs and does, for the last yes.
 fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &str, day: &dyn Fn(Time) -> String) -> Words<()> {
     let on = day(quote.at);
-    let monthly = format!("{} a month", dollars(quote.monthly_cents));
+    let monthly = format!("{} a month", exact(quote.monthly_cents));
     let over = quote.storage.used > quote.storage.limit;
     let footage = match over {
         true => format!(
@@ -198,15 +202,15 @@ fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &st
         (When::Now, Some(name)) => {
             let mut rows = vec![];
             if quote.credited_cents > 0 {
-                rows.push(Row::new(format!("Left of {from}"), format!("−{}", dollars(quote.credited_cents)), ""));
+                rows.push(Row::new(format!("Left of {from}"), format!("−{}", exact(quote.credited_cents)), ""));
             }
             if quote.tax_cents > 0 {
-                rows.push(Row::new("Tax", dollars(quote.tax_cents), ""));
+                rows.push(Row::new("Tax", exact(quote.tax_cents), ""));
             }
-            rows.push(Row::new("Due Now", dollars(quote.due_cents), ""));
+            rows.push(Row::new("Due Now", exact(quote.due_cents), ""));
             rows.push(Row::new("From Then On", monthly, ""));
             let text = format!("{name} starts today, with {} credits and {} of storage. Your card is charged now.", grouped(quote.credits), bytes(quote.storage.limit));
-            (Words::new(format!("Change to {name} for {}?", dollars(quote.due_cents)), text).rows("", rows), "Pay and Change")
+            (Words::new(format!("Change to {name} for {}?", exact(quote.due_cents)), text).rows("", rows), "Pay and Change")
         }
         (_, Some(name)) if name == from => {
             (Words::new(format!("Keep {name}?"), format!("It goes on after {on}, at {monthly}.")), "Keep It")
@@ -264,7 +268,7 @@ fn change_plan(id: String, quote: PlanQuote, name: Option<String>, workspace: Wo
         return doing(&id, cx, call, |_, _| {});
     };
     let action = Action::ChangePlan { workspace: workspace.id.clone(), plan: plan.clone(), cents: quote.due_cents };
-    let reason = format!("pay {} and change {} to {}", dollars(quote.due_cents), workspace.name, name.unwrap_or_default());
+    let reason = format!("pay {} and change {} to {}", exact(quote.due_cents), workspace.name, name.unwrap_or_default());
     begin(&id, cx);
     agreed(
         at,
@@ -337,7 +341,7 @@ mod tests {
         let now = quote_words(&quote(When::Now, Some("aero")), "Aerolite", Some("Aero"), "Mine", &day);
         assert_eq!(now.title, "Change to Aero for $14.87?");
         let rows: Vec<(&str, &str)> = now.parts[0].rows.iter().map(|r| (&*r.label, &*r.value)).collect();
-        assert_eq!(rows, [("Left of Aerolite", "−$6.12"), ("Tax", "$1"), ("Due Now", "$14.87"), ("From Then On", "$19.99 a month")]);
+        assert_eq!(rows, [("Left of Aerolite", "−$6.12"), ("Tax", "$1.00"), ("Due Now", "$14.87"), ("From Then On", "$19.99 a month")]);
         let later = quote_words(&quote(When::PeriodEnd, Some("aerolite")), "Aero", Some("Aerolite"), "Mine", &day);
         assert_eq!(later.title, "Change to Aerolite on Jan 12?");
         assert!(later.text.contains("nothing is charged now") && later.text.contains("stores 12 GB"));
