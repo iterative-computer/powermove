@@ -1236,7 +1236,8 @@ impl History {
     /// one. `None` unless the mark is still in the stack and nothing is
     /// undone. Returns the new record id (or the single record's id when
     /// there was only one).
-    pub(crate) fn squash_since(&mut self, mark: &HistoryMark, label: &str) -> Option<u64> {
+    /// The step is `origin`'s, or that of the first record in it.
+    pub(crate) fn squash_since(&mut self, mark: &HistoryMark, label: &str, origin: Option<Origin>) -> Option<u64> {
         let base = self.position(mark)?;
         if base > self.cursor || self.cursor != self.entries.len() || base == self.entries.len() {
             return None;
@@ -1273,7 +1274,7 @@ impl History {
         let revision = tail.last().map_or(0, |r| r.revision);
         Some(self.push(
             label.to_owned(),
-            tail[0].origin,
+            origin.unwrap_or(tail[0].origin),
             forward,
             inverse,
             saved,
@@ -1318,7 +1319,7 @@ impl History {
             } else {
                 format!("{label} (cont.)")
             };
-            let id = segment.squash_since(&HistoryMark { top_id: None }, &name)?;
+            let id = segment.squash_since(&HistoryMark { top_id: None }, &name, None)?;
             ids.push(id);
             result.extend(segment.entries);
         }
@@ -2412,7 +2413,7 @@ mod tests {
                 Some(&Value::Number(expected as f64))
             );
         }
-        h.squash_since(&mark, "Combined").unwrap();
+        h.squash_since(&mark, "Combined", None).unwrap();
         assert_eq!(h.len(), 1);
         assert_eq!(h.peek_undo().unwrap().inverse.len(), 4);
         let roundtrip = History::import(&h.snapshot().to_saved_packed(), None).unwrap();

@@ -1135,7 +1135,8 @@ impl Automation {
         )
     }
     /// Takes back what `mark`'s writer changed since it, around the edits
-    /// others made meanwhile.
+    /// others made meanwhile. Its answer is a [`Reply::Workspace`] when some of
+    /// it is still there, under an edit someone made to the same thing.
     pub fn undo_since(&mut self, id: &str, mark: &ActorHistoryMark, label: &str) -> Result<Ack> {
         let writer = mark.writer();
         self.call(
