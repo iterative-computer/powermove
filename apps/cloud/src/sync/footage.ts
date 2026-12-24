@@ -10,9 +10,10 @@ import { HOLD_DAYS } from '../storage';
 import { syncError } from '../v2-error';
 import { pushLock } from './push';
 
-/** What the newest version of any project names. One that was deleted may still be restored, so it counts. */
+/** What the newest version of any project names, and the one its guests are still on. A project that was deleted may be
+    restored, so it counts. */
 async function inUse(db: Db, workspaceId: string): Promise<Set<string>> {
-  const heads = rowsOf<{ tree: string }>(await db.execute(sql`select l.tree from project_refs r join projects p on p.id = r.project_id join object_links l on l.sha = r.commit where p.workspace_id = ${workspaceId}::uuid`));
+  const heads = rowsOf<{ tree: string }>(await db.execute(sql`select l.tree from project_refs r join projects p on p.id = r.project_id join object_links l on l.sha in (r.commit, r.guest_commit) where p.workspace_id = ${workspaceId}::uuid`));
   return new Set(await mediaIn(db, null, (await closureOf(db, null, heads.map(({ tree }) => tree))).files));
 }
 

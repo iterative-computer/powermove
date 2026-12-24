@@ -69,11 +69,15 @@ export type ExtensionLine = z.infer<typeof ExtensionLine>;
 /** A version an owner blocked: never loaded, wherever its tree is named from. */
 export const BlockedVersion = z.object({ id: ExtensionCloudId, tree: Sha1 });
 
-/** What a project's guests would be able to read for the first time. */
+/** What a project's guests would be able to read for the first time. `guests` are all who would: people invited and not in
+    it yet too (`invited`), whose `id` is `invite:<their invite's id>`. An extension is named once for its newest version
+    and once more for the version held here, where that is another. `open`: those guests may read already, and whoever is
+    invited next will. */
 export const Exposure = z.object({
   projectId: Uuid, name: z.string(),
-  guests: z.array(z.object({ id: z.string(), name: z.string() })),
+  guests: z.array(z.object({ id: z.string(), name: z.string(), invited: z.boolean() })),
   extensions: z.array(z.object({ id: ExtensionCloudId, extensionId: z.string(), tree: Sha1 })),
+  open: z.array(z.object({ id: ExtensionCloudId, extensionId: z.string() })),
 });
 export type Exposure = z.infer<typeof Exposure>;
 
@@ -141,7 +145,10 @@ export const Sync = {
    * commit with no parent. The answer to a push that already landed is the same again.
    *
    * A guest moves no line, and every extension they changed is `held` in the lock of the commits they push.
-   * `driveMedia`: files the commits name that stay on a drive. They are recorded as such and grant nothing.
+   * `driveMedia`: files the commits name that stay on a drive. They are recorded as such and grant nothing, also when
+   * the workspace has the file for another project.
+   * `giveMedia`: files the project knows only as kept on a drive, which a member gives it from what the workspace has.
+   * Nothing else turns one into a stored file but sending its bytes to this project. Works with no new commit too.
    * `withhold`: send now and let guests wait for what would be new to them (`needs_yes` lists it).
    */
   Push: {
@@ -149,6 +156,7 @@ export const Sync = {
       from: Sha1.nullable(), to: Sha1,
       extensions: z.array(LineMove).max(SYNC_LIMITS.lines).default([]),
       driveMedia: z.array(z.object({ sha256: Sha256, size: Size })).max(SYNC_LIMITS.missing).default([]),
+      giveMedia: z.array(Sha256).max(SYNC_LIMITS.missing).default([]),
       withhold: z.boolean().default(false),
     })),
     Res: RefState,
@@ -182,12 +190,13 @@ export const Sync = {
 
   /** GET /exposure. What this project's guests can't read yet: for the invite sheet, and for a member asked to say yes. */
   Exposure: { Req: Req(Project), Res: Exposure },
-  /** POST /exposure. A member's signed yes: these versions, for these guests. Refused (`changed`) if either is no longer
-      what was shown. It covers later versions of the same extensions. */
+  /** POST /exposure. A member's signed yes: these versions, for these readers (`guests`, by the ids of `Exposure`), every
+      listed version of an extension together. Refused (`changed`) if either is no longer what was shown. It covers the
+      extensions' versions in the project's history, and later ones. */
   Expose: { Req: Req(Project, z.object({ guests: z.array(z.string()), extensions: z.array(z.object({ id: ExtensionCloudId, tree: Sha1 })).min(1).max(SYNC_LIMITS.lines) })), Res: RefState },
   /** POST /accept. A member's signed yes to a guest's change, for exactly this version: it leaves the sandbox and may go
-      on the library's line. `guests` are the project's, as shown. Refused (`changed`) if they are others by now, or the
-      project holds another version. */
+      on the library's line. `guests` are the readers of `Exposure`. Refused (`changed`) if they are others by now, or this
+      is no longer the version the project holds. */
   Accept: { Req: Req(Project, z.object({ id: ExtensionCloudId, tree: Sha1, guests: z.array(z.string()) })), Res: RefState },
   /** POST /restart. An owner's signed "start the history again": the project and each line named get a new first commit
       with no parent. Everything before can't be read from then on, and is deleted after 30 days. */

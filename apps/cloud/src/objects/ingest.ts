@@ -108,8 +108,9 @@ export async function each<T>(items: readonly T[], work: (item: T) => Promise<vo
   await Promise.all(Array.from({ length: Math.min(AT_ONCE, items.length) }, async () => { while (next < items.length) await work(items[next++]!); }));
 }
 
-/** Stores objects for a project's workspace, kept for a day unless a push wants them. */
-export async function storeObjects(data: Data, bucket: R2Bucket, access: ProjectAccess, userId: string, objects: ReadObject[]): Promise<{ stored: string[]; rejected: { sha: string; code: Rejection }[] }> {
+/** Stores objects for a project's workspace, kept for a day unless a push wants them. `upload`: the one they came in, which
+    counts until they do. */
+export async function storeObjects(data: Data, bucket: R2Bucket, access: ProjectAccess, userId: string, objects: ReadObject[], upload?: { id: string; size: number }): Promise<{ stored: string[]; rejected: { sha: string; code: Rejection }[] }> {
   const unique = [...new Map(objects.map((object) => [object.sha, object])).values()];
   if (!unique.length) return { stored: [], rejected: [] };
   const { db } = data, length = (object: ReadObject) => object.stored instanceof Blob ? object.stored.size : object.stored.length;
@@ -118,7 +119,7 @@ export async function storeObjects(data: Data, bucket: R2Bucket, access: Project
     const held = new Set(rowsOf<{ sha: string }>(await tx.execute(sql`select sha from workspace_objects where workspace_id = ${access.workspaceId}::uuid and sha in ${list(some.map((o) => o.sha))}`)).map((row) => row.sha));
     return some.filter((object) => !held.has(object.sha)).reduce((sum, object) => sum + length(object), 0);
   };
-  await data.tx(async (tx) => admit(tx, access, userId, await added(tx, unique)));
+  await data.tx(async (tx) => admit(tx, access, userId, await added(tx, unique) - (upload?.size ?? 0)));
   // The row comes before the bytes, so cleanup knows of everything in the bucket. A referenced object has its bytes.
   const known = new Map(rowsOf<{ sha: string; type: string; size: number; sha256: string; gc_state: string; kept: boolean }>(await db.execute(sql`
     insert into objects (sha, type, size, sha256) select r.sha, r.type, r.size, r.sha256 from ${rows(unique.map(({ sha, type, size, sha256 }) => ({ sha, type, size, sha256 })), 'sha text, type text, size int, sha256 text')} order by r.sha
@@ -142,6 +143,7 @@ export async function storeObjects(data: Data, bucket: R2Bucket, access: Project
   });
   if (!good.length) return { stored: [], rejected };
   const stored = await data.tx(async (tx) => {
+    if (upload) await tx.execute(sql`update uploads set size = 0 where id = ${upload.id}::uuid`);
     await admit(tx, access, userId, await added(tx, good));
     // Locked: cleanup can't take one between here and the row that keeps it.
     const live = new Set(rowsOf<{ sha: string }>(await tx.execute(sql`select sha from objects where sha in ${list(good.map((o) => o.sha))} and gc_state <> 'deleting' order by sha for share`)).map((row) => row.sha));
