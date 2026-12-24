@@ -487,7 +487,6 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
         let shots = [
             ("1-welcome", None, "layers", None),
             ("3-agent", Some(Step::Agent), "layers", None),
-            ("3c-interface", Some(Step::InterfaceIntro), "layers", None),
             ("3d-agent-downloading", Some(Step::Agent), "layers", None),
             ("3e-agent-installing", Some(Step::Agent), "layers", None),
             ("3f-agent-in-browser", Some(Step::Agent), "layers", None),
