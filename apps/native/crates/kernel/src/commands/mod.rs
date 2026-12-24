@@ -26,6 +26,7 @@
 //! | [`Command::Mask`] | [`masks`] | masks and vector paths (pen tool results) |
 //! | [`Command::Text`] | [`text`] | in-place text, paragraph boxes, split text, animators and styles |
 //! | [`Command::Content`] | [`content`] | `set_content` |
+//! | [`Command::Comment`] | [`comments`] | `reply_comment`, `set_comment_status`, add/remove |
 //! | [`Command::Caption`] | [`captions`] | `add_captions`, `edit_captions` |
 //! | [`Command::Scene3d`] | [`scene3d`] | Studio 3D scene data |
 //! | [`Command::Media`] | [`media`] | replace source, project assets and folders |
@@ -84,6 +85,7 @@ pub mod pro_transport;
 
 mod channels;
 mod cx;
+mod hierarchy;
 mod spine;
 mod track;
 // Shared legacy Number coercion for storage recovery sequence metadata.
@@ -91,6 +93,7 @@ pub(crate) use track::js_number;
 mod values;
 
 pub mod captions;
+pub mod comments;
 pub mod comps;
 pub mod content;
 pub mod effects;
@@ -111,6 +114,7 @@ pub mod transition_edges;
 
 pub use captions::CaptionCommand;
 pub use vector::VectorCommand;
+pub use comments::{CommentAuthor, CommentCommand, CommentFile, NewComment};
 pub use comps::CompCommand;
 pub use content::ContentCommand;
 pub use cx::{Cx, new_id};
@@ -168,9 +172,7 @@ pub(crate) fn report_additions(commands: &[Command]) {
     }
 }
 
-/// locked layer with a bare unlock and overwrite hand-edit markers;
-/// generated ones may not, so an agent's `[unlock, edit]` batch cannot
-/// defeat a lock.
+/// Where an editor command came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Origin {
     /// Inspector, timeline, canvas, menus, command palette, library, import.
@@ -188,6 +190,20 @@ impl Origin {
     /// A trusted human gesture.
     pub fn is_human(self) -> bool {
         matches!(self, Origin::Interface)
+    }
+
+    /// Hand-edit markers are advisory for agent tools, including old scripts
+    /// that still send preserveHandEdits by default.
+    pub(super) fn preserves_hand_edits(self, requested: bool) -> bool {
+        match self {
+            Self::Agent | Self::Mcp => false,
+            Self::Interface => requested,
+            Self::Extension => true,
+        }
+    }
+
+    pub(super) fn can_unlock(self) -> bool {
+        !matches!(self, Self::Extension)
     }
 
     /// `isGeneratedOrigin`: agents, MCP and extensions.
@@ -236,6 +252,7 @@ pub enum Command {
     Vector(VectorCommand),
     Text(TextCommand),
     Content(ContentCommand),
+    Comment(CommentCommand),
     Caption(CaptionCommand),
     Scene3d(Scene3dCommand),
     Media(MediaCommand),
@@ -268,6 +285,7 @@ from_domain!(
     Vector(VectorCommand),
     Text(TextCommand),
     Content(ContentCommand),
+    Comment(CommentCommand),
     Caption(CaptionCommand),
     Scene3d(Scene3dCommand),
     Media(MediaCommand),
@@ -297,6 +315,7 @@ impl Command {
             Command::Vector(c) => c.label(),
             Command::Text(c) => c.label(),
             Command::Content(c) => c.label(),
+            Command::Comment(c) => c.label(),
             Command::Caption(c) => c.label(),
             Command::Scene3d(c) => c.label(),
             Command::Media(c) => c.label(),
@@ -358,6 +377,7 @@ impl Command {
             Command::Vector(c) => c.plan(&mut cx)?,
             Command::Text(c) => c.plan(&mut cx)?,
             Command::Content(c) => c.plan(&mut cx)?,
+            Command::Comment(c) => c.plan(&mut cx)?,
             Command::Caption(c) => c.plan(&mut cx)?,
             Command::Scene3d(c) => c.plan(&mut cx)?,
             Command::Media(c) => c.plan(&mut cx)?,

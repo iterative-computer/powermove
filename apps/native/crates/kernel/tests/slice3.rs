@@ -1068,6 +1068,48 @@ fn coedit_undo_turn_confirms_and_keeps_user_values() {
     assert_eq!(k.project("p").unwrap().store().revision(), revision);
 }
 
+/// `UndoSince` takes back only what its writer did after the mark, around an
+/// edit the person made meanwhile.
+#[test]
+fn undo_since_takes_back_a_writers_steps_after_its_mark() {
+    let root = common::TempDir::new("undo-since");
+    let mut k = kernel(&root.0);
+    new(&mut k);
+    let agent = caller(55);
+    edit(&mut k, agent, 80.);
+    let m = mark(&mut k, agent);
+    edit(&mut k, agent, 70.);
+    let rename = Call::Transact {
+        label: Some("Rename".into()),
+        body: vec![Command::SetLayerName {
+            layer_id: "l".into(),
+            name: "Mine".into(),
+        }]
+        .into(),
+        expected_revision: None,
+    };
+    call(&mut k, Caller::native(), rename);
+    edit(&mut k, agent, 60.);
+    let since = || HistoryCall::UndoSince {
+        mark: m.clone(),
+        label: "Roll back".into(),
+    };
+    // Only the mark's own writer.
+    assert!(matches!(
+        call(&mut k, Caller::native(), since()).reply,
+        Reply::Throw(_)
+    ));
+    assert!(matches!(
+        call(&mut k, agent, since()).reply,
+        Reply::Applied { changed: true, .. }
+    ));
+    let store = k.project("p").unwrap().store();
+    assert_eq!(common::opacity_of(store, "l"), Some(80.));
+    let document = pm_model::canonical::realize_project(store.root().unwrap().to_value());
+    let layers = document.get("layers").unwrap().as_array().unwrap();
+    assert_eq!(layers[0].get("name"), Some(&Value::from("Mine")));
+}
+
 /// ⌘Z during an agent run (PM-718): the run's steps so far are taken back
 /// as one step first, the person's own step stays on the stack as the next
 /// Undo, and Redo walks back up exactly; no Undo ever redoes.

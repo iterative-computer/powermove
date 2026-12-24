@@ -72,7 +72,7 @@ impl Gpu {
             // stage and its scene buffers can be large.
             max_storage_buffers_per_shader_stage: adapter_limits
                 .max_storage_buffers_per_shader_stage
-                .min(12),
+                .min(16),
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_textures_per_shader_stage: adapter_limits.max_storage_textures_per_shader_stage.min(8),

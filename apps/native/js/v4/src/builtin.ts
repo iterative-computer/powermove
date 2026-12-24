@@ -981,6 +981,11 @@ export interface Timeline {
     showTypeBadges?: boolean;
     toolbarDensity?: "compact" | "normal" | "comfortable";
     surfaceOrder?: "normal" | "reversed";
+    /**
+     * Beat and bar lines through the tracks, in seconds (at most 4000 of
+     * each). `null` withdraws this extension's grid.
+     */
+    beatGrid?: { beats?: number[]; downbeats?: number[] } | null;
   }): void;
   paint(painter: (clips: Json[]) => Record<string, unknown[]>): () => void;
 }
@@ -1119,6 +1124,9 @@ export interface Mounted {
   root: SurfaceRoot;
   dispose(): Promise<void> | void;
   settle?(): Promise<unknown>;
+  /** What one host publication brings shows in one commit, once `settle` is
+   * done. Only for a panel whose `settle` never waits on a person. */
+  whole?: boolean;
   show?(target?: string): Promise<unknown>;
   publish?(): void;
   refresh?(): Promise<unknown>;

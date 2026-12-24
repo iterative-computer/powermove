@@ -268,6 +268,80 @@ fn an_animated_channel_is_keyed_at_the_playhead_in_layer_time() {
 }
 
 #[test]
+fn editing_a_key_before_the_layer_start_keeps_it_at_the_playhead() {
+    let mut s = store();
+    for (time, id) in [(0.5, "early"), (1.0, "start")] {
+        run(
+            &mut s,
+            kc(KeyframeCommand::Add {
+                layer_id: "s1".into(),
+                channel: "opacity".into(),
+                time,
+                key_id: id.into(),
+                value: None,
+            }),
+        );
+    }
+    run(&mut s, set("s1", "opacity", 25., 0.5));
+    let k = keys(&s, "s1", "opacity");
+    assert_eq!(k.len(), 2);
+    assert_eq!(at(&k[0], &["i"]).as_str(), Some("early"));
+    assert_eq!(num(&k[0], &["v"]), 25.);
+    assert_eq!(num(&k[1], &["v"]), 100.);
+
+    s.select_keys(["early", "start"]);
+    run(&mut s, set("s1", "opacity", 50., 0.75));
+    let after = keys(&s, "s1", "opacity");
+    assert_eq!(after.len(), 3);
+    assert_eq!(num(&after[1], &["t"]), 23. / 30. - 1.);
+    assert_eq!(num(&after[1], &["v"]), 50.);
+    assert_eq!(num(&after[0], &["v"]), 25.);
+    assert_eq!(num(&after[2], &["v"]), 100.);
+    s.undo().unwrap();
+    assert_eq!(keys(&s, "s1", "opacity"), k);
+}
+
+#[test]
+fn key_placement_uses_composition_frames_before_a_fractional_layer_start() {
+    let project = PROJECT.replacen(r#""from": 1"#, r#""from": 1.01"#, 1);
+    let mut s = DocumentStore::new_untitled(parse(&project).unwrap());
+    run(
+        &mut s,
+        PropertyCommand::ToggleStopwatch {
+            layer_id: "s1".into(),
+            channel: "opacity".into(),
+            time: 0.5,
+        }
+        .into(),
+    );
+    let mut c = SetProperty::new("s1", "position.x", 42., 0.);
+    c.mode = KeyMode::Keyframe;
+    run(&mut s, PropertyCommand::Set(c).into());
+    for (channel, time) in [("opacity", 0.5), ("position.x", 0.)] {
+        let k = keys(&s, "s1", channel);
+        assert_eq!(k.len(), 1);
+        assert_eq!(num(&k[0], &["t"]) + 1.01, time);
+    }
+
+    // Paste onto the stopwatch key without snapping again in layer time.
+    let key = keys(&s, "anim", "opacity").remove(0);
+    run(
+        &mut s,
+        kc(KeyframeCommand::Paste {
+            layer_id: "s1".into(),
+            channel: "opacity".into(),
+            time: 0.5,
+            keys: vec![CopiedKey { at: 0., key }],
+            new_ids: vec!["pasted".into()],
+        }),
+    );
+    let k = keys(&s, "s1", "opacity");
+    assert_eq!(k.len(), 1);
+    assert_eq!(at(&k[0], &["i"]).as_str(), Some("pasted"));
+    assert_eq!(num(&k[0], &["t"]) + 1.01, 0.5);
+}
+
+#[test]
 fn keyframe_mode_starts_animation_at_local_time() {
     let mut s = store();
     let mut c = SetProperty::new("s1", "opacity", 10.0, 2.0);
@@ -325,8 +399,7 @@ fn the_old_refusals_apply() {
     assert_eq!(e.to_string(), "Layer “Locked” is locked");
     let e = refused(&mut s, set("s1", "nonsense", 1.0, 0.0), Origin::Interface);
     assert_eq!(e.to_string(), "Property “nonsense” was not found on “Box”");
-    // Static hand edits: preserved by default for everyone, always for
-    // extensions; humans and agents may explicitly overwrite.
+    // Interface writes can opt out. Extensions always preserve hand edits.
     assert!(matches!(
         refused(
             &mut s,
@@ -973,10 +1046,8 @@ fn agents_can_replace_merge_and_clear_keys_on_hand_edited_channels() {
         s.execute(replace_keys("marked", "opacity", vec![], true), origin)
             .unwrap();
         assert!(keys(&s, "marked", "opacity").is_empty());
-        assert!(matches!(
-            refused(&mut s, set("marked", "opacity", 1., 0.), origin),
-            CommandError::PreservedHandEdit { .. }
-        ));
+        s.execute(set("marked", "opacity", 1., 0.), origin).unwrap();
+        assert_eq!(num(&layer(&s, "marked"), &["p", "opacity", "v"]), 1.);
     }
 }
 

@@ -1388,6 +1388,14 @@ impl TimelineModel {
             .index
             .layer(primary)
             .ok_or_else(|| ModelError::UnknownId(primary.into()))?;
+        // A published control edits just its child, even while its parent is selected.
+        if !paths.is_empty() && paths.iter().all(|p| self.control_row(primary, p).is_some()) {
+            return Ok(if source.effectively_locked {
+                vec![]
+            } else {
+                paths.iter().map(|p| (primary.into(), p.clone())).collect()
+            });
+        }
         let selected = self.selection.layers();
         let candidates: Vec<_> = if selected.iter().any(|id| id == primary) {
             self.index

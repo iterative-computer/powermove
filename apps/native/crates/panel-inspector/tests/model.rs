@@ -230,6 +230,30 @@ fn content_color_fans_out_across_types() {
     f.undo();
     assert_eq!(f.value("b", "c.color"), "#00ff00".into());
 }
+/// Text saved without an outline offers one, and stores it when it is set.
+#[test]
+fn text_without_an_outline_offers_one() {
+    let mut f = Fixture::new();
+    f.select(&["b"]);
+    let fields = f.model.fields_for_layer("b").unwrap();
+    for (field, stands) in [
+        ("stroke", Value::from(0.0)),
+        ("strokeColor", "#000000".into()),
+    ] {
+        let found = fields.iter().find(|d| d.binding == content("b", field));
+        assert!(found.is_some_and(|d| d.animatable), "{field}");
+        let state = f.model.binding_state(&content("b", field), 2.0).unwrap();
+        assert_eq!(state.value, stands);
+        assert_eq!(
+            f.model.layer("b").unwrap().get("d").unwrap().get(field),
+            None
+        );
+    }
+    f.set(content("b", "stroke"), 2.0);
+    assert_eq!(f.value("b", "c.stroke"), 2.0.into());
+    act(&mut f, "b", "c.strokeColor", PropertyAction::AddKey);
+    assert_eq!(f.value("b", "c.strokeColor"), "#000000".into());
+}
 #[test]
 fn type_private_content_does_not_fan_out() {
     let mut f = Fixture::new();
@@ -866,23 +890,36 @@ fn effect_clipboard_renews_animated_parameter_and_enabled_key_ids() {
             .unwrap()
     );
 }
+/// An agent may change a value the person set by hand (#323), and one Undo puts
+/// theirs back. An extension still may not.
 #[test]
-fn generated_origin_cannot_override_human_transform_intent() {
+fn an_agent_can_change_a_hand_set_transform_and_an_extension_cannot() {
     let mut f = Fixture::new();
     f.set(prop("a", "position.x"), 70.0);
-    let r = f
-        .model
-        .set(
-            Caller::realm(5, 1, pm_kernel::Origin::Mcp),
-            prop("a", "position.x"),
-            90.0.into(),
-            2.0,
-        )
-        .unwrap();
-    let ack = f.handle.call_blocking("P", r).unwrap();
-    assert!(matches!(ack.reply, Reply::Throw(_)));
-    f.sync();
-    assert_eq!(f.value("a", "position.x"), 70.0.into());
+    for (origin, lands) in [
+        (pm_kernel::Origin::Extension, false),
+        (pm_kernel::Origin::Mcp, true),
+        (pm_kernel::Origin::Agent, true),
+    ] {
+        let r = f
+            .model
+            .set(
+                Caller::realm(5, 1, origin),
+                prop("a", "position.x"),
+                90.0.into(),
+                2.0,
+            )
+            .unwrap();
+        let ack = f.handle.call_blocking("P", r).unwrap();
+        assert_eq!(!matches!(ack.reply, Reply::Throw(_)), lands, "{origin:?}");
+        f.sync();
+        let now = if lands { 90.0 } else { 70.0 };
+        assert_eq!(f.value("a", "position.x"), now.into(), "{origin:?}");
+        if lands {
+            f.undo();
+            assert_eq!(f.value("a", "position.x"), 70.0.into(), "{origin:?} undone");
+        }
+    }
 }
 #[test]
 fn corner_toggle_seeds_all_corners_and_undo_restores() {

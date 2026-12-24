@@ -13,6 +13,7 @@ use pm_kernel::{Caller, Request};
 
 #[derive(Clone, Debug)]
 struct Entry {
+    published_control: bool,
     bindings: Vec<Binding>,
     selection: std::sync::Arc<[String]>,
     document: u64,
@@ -75,6 +76,7 @@ impl V4Adapter {
         self.entries.insert(
             handle.clone(),
             Entry {
+                published_control: false,
                 bindings,
                 selection,
                 document: model.published.snapshot.doc_id,
@@ -82,6 +84,17 @@ impl V4Adapter {
         );
         Ok(handle)
     }
+    /// A child binding is valid only while its publication and ancestry still exist.
+    pub fn register_control(
+        &mut self,
+        model: &Inspector,
+        binding: Binding,
+    ) -> Result<String, InspectorError> {
+        let handle = self.register(model, vec![binding])?;
+        self.entries.get_mut(&handle).unwrap().published_control = true;
+        Ok(handle)
+    }
+
     /// The layers `handle` was made for (it never follows a new selection).
     pub fn selection(&self, handle: &str) -> Option<std::sync::Arc<[String]>> {
         self.entries.get(handle).map(|e| e.selection.clone())
@@ -103,6 +116,21 @@ impl V4Adapter {
             || entry.document != model.published.snapshot.doc_id
         {
             return Err(InspectorError::InvalidInput);
+        }
+        if entry.published_control {
+            let group = model.primary().ok_or(InspectorError::InvalidInput)?;
+            let property = entry.bindings[0]
+                .property_id()
+                .ok_or(InspectorError::InvalidInput)?;
+            let items = crate::view::node_array(model.layer_node(group)?.get("smartControls"));
+            if !model.inside_group(&property.layer, group)
+                || !items.iter().any(|c| {
+                    crate::view::node_text(c, "layer") == property.layer
+                        && crate::view::node_text(c, "path") == property.path
+                })
+            {
+                return Err(InspectorError::InvalidInput);
+            }
         }
         Ok(entry)
     }
@@ -149,6 +177,20 @@ impl V4Adapter {
     ) -> Result<Request, InspectorError> {
         let bindings = self.entry(model, handle)?.bindings.clone();
         model.set_many(caller, &bindings, values, time)
+    }
+    /// Each layer's own next value (see [`Inspector::set_each`]).
+    pub fn set_each(
+        &self,
+        model: &mut Inspector,
+        caller: Caller,
+        handle: &str,
+        next: impl Fn(&Value) -> Value,
+        time: f64,
+    ) -> Result<Request, InspectorError> {
+        let [binding] = self.entry(model, handle)?.bindings.as_slice() else {
+            return Err(InspectorError::InvalidInput);
+        };
+        model.set_each(caller, &binding.clone(), next, time)
     }
     /// Native gesture steps replace the previous preview. Reuse the original
     /// values even after the panel has published a preview back to the model.

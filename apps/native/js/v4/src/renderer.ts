@@ -44,11 +44,13 @@ options.vnode = (vnode: VNode) => {
 let pending: (() => void)[] = [];
 const roots = new Set<SurfaceRoot>();
 let scheduled = false;
+let held = 0;
 function schedule() {
-  if (scheduled) return;
+  if (scheduled || held) return;
   scheduled = true;
   Promise.resolve().then(() => {
     scheduled = false;
+    if (held) return;
     try {
       flushUpdates();
     } catch (error) {
@@ -77,6 +79,17 @@ export function flushUpdates() {
     pending = [];
     for (const callback of current) callback();
   }
+}
+/** Updates wait for the returned release, so changes that arrive one after
+ * another show as one commit. A root's own `flush()` still goes through. */
+export function holdUpdates(): () => void {
+  held++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (--held === 0) schedule();
+  };
 }
 export interface RootOptions {
   generation?: number;

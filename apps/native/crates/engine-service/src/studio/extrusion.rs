@@ -26,7 +26,6 @@ impl DocumentSource {
             .map_err(|e| e.to_string())?;
         let mut ev = Evaluator::new().with_expressions(Arc::new(pm_render::expr::PmExprEngine));
         let mut scope = Scope::open(&mut ev, &comp);
-        let time = request.ticks as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
         let width = pm_eval::node::number(comp.member("w")).unwrap_or(1.);
         let height = pm_eval::node::number(comp.member("h"))
             .unwrap_or(1.)
@@ -49,6 +48,7 @@ impl DocumentSource {
                 continue;
             }
             let id = stored["id"].as_str().ok_or("Extruded layer has no ID")?;
+            let time = super::pose_time(request, id);
             let checkpoint = (
                 instances.len(),
                 materials.len(),

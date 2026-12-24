@@ -1,8 +1,8 @@
-"""Integrate Studio's Charlie + soft visibility closure; no reference images.
+"""Directional reflectance of the Charlie distribution with soft visibility.
 
-Cosine-weighted deterministic hemisphere quadrature, 65536 samples/cell.
-The reciprocal layer returns the base's internally reflected energy and
-reserves the sheen's directional albedo before adding that sheen closure.
+Integrate in cosine and azimuth. Sampling uniformly in projected area misses
+the narrow grazing peak of the visibility term. The lookup grid puts more
+resolution near the horizon and at low material roughness.
 """
 from functools import lru_cache
 import numpy as np
@@ -10,30 +10,39 @@ import numpy as np
 
 @lru_cache(maxsize=1)
 def tables():
-    side = 256
-    u = (np.arange(side)+.5)/side
-    radius = np.sqrt(np.repeat(u,side))
-    phi = np.tile(u,side)*2*np.pi
-    lx,ly,lz = radius*np.cos(phi),radius*np.sin(phi),np.sqrt(1-radius*radius)
-    result = np.zeros((16,16))
-    for y,r in enumerate(np.linspace(0,1,16)):
-        inv = 1/max(r,.07)
-        for x,nv in enumerate(np.linspace(0,1,16)):
-            nv = max(nv,1e-6)
-            hx,hy,hz = lx+np.sqrt(1-nv*nv),ly,lz+nv
-            nh2 = hz*hz/(hx*hx+hy*hy+hz*hz)
-            d = (2+inv)*np.maximum(0,1-nh2)**(inv/2)/(2*np.pi)
-            visibility = 1/(4*(lz+nv-lz*nv))
-            result[y,x] = np.mean(np.pi*d*visibility)
-    cosine = np.linspace(0,1,16)
-    integrand=result*2*cosine
-    average=np.sum((integrand[:,:-1]+integrand[:,1:])*.5*np.diff(cosine),axis=1)
-    return result,average
+    nodes, weights = np.polynomial.legendre.leggauss(128)
+    nl = (nodes[:, None] + 1) * .5
+    cos_phi = np.cos((nodes[None, :] + 1) * (np.pi * .5))
+    grid = np.linspace(0, 1, 16)
+    widths = np.geomspace(.07, 1, 16)
+    a, b = np.sqrt(.001), np.sqrt(1.001)
+    roots = a + grid * (b - a)
+    cosines = np.clip(roots**2 - .001, 0, 1)
+    values = np.empty((16, 16))
+    for i, nv in enumerate(cosines):
+        lv = nl * nv + np.sqrt((1 - nl**2) * (1 - nv**2)) * cos_phi
+        nh2 = (nl + nv)**2 / (2 * (1 + lv))
+        # Azimuth symmetry, domain changes, Charlie's 1/(2π) and the
+        # visibility factor 1/4 together give a quadrature weight of 1/16.
+        weight = np.outer(weights, weights) * nl / (16 * (nl + nv - nl * nv))
+        for j, roughness in enumerate(widths):
+            inv = 1 / roughness
+            values[j, i] = (2 + inv) * np.sum(weight * np.maximum(0, 1 - nh2)**(.5 * inv))
 
+    # Integrate the shader's interpolant against 2μ dμ. With t = sqrt(μ+.001)
+    # this becomes 4t(t²-.001) dt times a piecewise linear function of t.
+    # Three Gauss points per interval integrate this quartic exactly.
+    x, w = np.polynomial.legendre.leggauss(3)
+    fraction = (x + 1) * .5
+    step = (b - a) / 15
+    t = roots[:-1, None] + step * fraction
+    sample = values[:, :-1, None] * (1 - fraction) + values[:, 1:, None] * fraction
+    average = np.sum(sample * (2 * step * t * (t**2 - .001) * w), axis=(1, 2))
+    return values, average
 
 def text():
     values,average = tables()
-    return ('// BEGIN SHEEN ENERGY LUT (generate_sheen_lut.py, 65536 samples/cell)\n'
+    return ('// BEGIN SHEEN ENERGY LUT (generate_sheen_lut.py, 128x128 Gauss-Legendre)\n'
             + 'const SHEEN_ENERGY = array<f32,256>(\n'
             + ''.join('  '+', '.join(f'{v:.8f}' for v in row)+',\n' for row in values)
             + ');\nconst SHEEN_ENERGY_AVG = array<f32,16>('

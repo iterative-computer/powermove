@@ -212,7 +212,7 @@ fn missing_labels_non_tokens_wrong_token_groups_and_small_hits_are_flagged() {
     let mut s = surface(Component::TextField);
     patch(
         &mut s,
-        json!({"label":" ","style":{"height":22,"background":"#ff0000","minWidth":{"token":"metrics.field"},"minHeight":{"token":"metrics.hit"},"padding":{"token":"colors.accent"},"fontSize":{"token":"typography.missing"}}}),
+        json!({"label":" ","style":{"height":22,"background":"#ff0000","minWidth":{"token":"metrics.symbol_action"},"minHeight":{"token":"metrics.hit"},"padding":{"token":"colors.accent"},"fontSize":{"token":"typography.missing"}}}),
     );
     let diagnostics = validate_panel(&s, &tokens(), &Layout::new());
     assert!(diagnostics.iter().any(|d| d.code == "missingLabel"));

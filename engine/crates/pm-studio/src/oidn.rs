@@ -162,6 +162,22 @@ impl Denoiser {
         }
         Ok(d)
     }
+    /// Prepare full-resolution RGBA inputs while the GPU traces the scene.
+    /// Failed preparation must leave the usual CPU fallback available.
+    pub(crate) fn prepare_final(&self, w: u32, h: u32) {
+        if self.quality.get() != QUALITY_HIGH || self.half_guides.get() {
+            return;
+        }
+        let mut metal = self.metal.borrow_mut();
+        if let Some(m) = metal.as_mut()
+            && m.prepare_full(w as usize, h as usize).is_err()
+        {
+            metal.take();
+            self.backend.set(Backend::Cpu);
+            self.cpu_fallback.set(true);
+        }
+    }
+
     pub fn backend(&self) -> Backend {
         self.backend.get()
     }
@@ -614,16 +630,28 @@ fn reduce_guide(input: &[f32], stride: usize, w: usize, h: usize, normal: bool) 
     });
     out
 }
+// Invert reduce_guide's fixed pairs. Their centers are 0.5, 2.5, 4.5, ...
+// An odd final pixel sits only 1.5 pixels beyond the preceding center.
+// Scaling the whole axis by ceil(n/2)/n shifts even the interior guides.
+fn guide_coordinate(p: usize, n: usize) -> f32 {
+    let last = ((n - 1) / 2) as f32;
+    if n % 2 == 1 && p + 2 >= n {
+        return last - (n - 1 - p) as f32 / 1.5;
+    }
+    (p as f32 * 0.5 - 0.25).clamp(0., last)
+}
+
 fn expand_guide(input: &[f32], size: (usize, usize), w: usize, h: usize, normal: bool) -> Vec<f32> {
     let (rw, rh) = size;
+    debug_assert_eq!(size, (w.div_ceil(2), h.div_ceil(2)));
     let mut out = vec![0.; w * h * 3];
     crate::parallel::rows(&mut out, w * 3, |y, row| {
-        let sy = ((y as f32 + 0.5) * rh as f32 / h as f32 - 0.5).clamp(0., (rh - 1) as f32);
+        let sy = guide_coordinate(y, h);
         let y0 = sy as usize;
         let y1 = (y0 + 1).min(rh - 1);
         let fy = sy - y0 as f32;
         for x in 0..w {
-            let sx = ((x as f32 + 0.5) * rw as f32 / w as f32 - 0.5).clamp(0., (rw - 1) as f32);
+            let sx = guide_coordinate(x, w);
             let x0 = sx as usize;
             let x1 = (x0 + 1).min(rw - 1);
             let fx = sx - x0 as f32;
@@ -656,6 +684,28 @@ impl Drop for Denoiser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_guide_linear_ramps_stay_registered_at_odd_sizes() {
+        // A 2x2 average of a linear ramp equals the value at the block
+        // center. The unpaired final column/row has its own pixel center.
+        for (w, h) in [(3, 3), (12, 9), (33, 26), (513, 257), (716, 403)] {
+            let ramp: Vec<_> = (0..w * h)
+                .flat_map(|i| [(i % w) as f32, (i / w) as f32, 1., 0.])
+                .collect();
+            let reduced = reduce_guide(&ramp, 4, w, h, false);
+            let full = expand_guide(&reduced, (w.div_ceil(2), h.div_ceil(2)), w, h, false);
+            let expected = |p: usize, n: usize| {
+                (p as f32).clamp(0.5, (n - 1) as f32 - if n % 2 == 0 { 0.5 } else { 0. })
+            };
+            for (i, pixel) in full.chunks_exact(3).enumerate() {
+                for (c, value) in [expected(i % w, w), expected(i / w, h)].iter().enumerate() {
+                    assert!((pixel[c] - value).abs() < 0.0001, "{w}x{h} pixel {i}: {pixel:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn host_pointer_binding_explicitly_uses_a_cpu_device() {
         let denoiser=Denoiser::new_with_device(DevicePreference::Cpu).unwrap();
@@ -730,6 +780,35 @@ mod tests {
     }
 
     #[test]
+    fn high_layers_recompute_hdr_exposure_and_preserve_alpha_when_reusing_a_graph() {
+        let (w, h) = (63, 41);
+        let layer = |scale: f32, alpha: f32| -> Vec<f32> {
+            (0..w * h)
+                .flat_map(|i| {
+                    let x = (1 + i % 23) as f32 * scale;
+                    [x, x * 0.5, x * 0.25, alpha]
+                })
+                .collect()
+        };
+        let albedo = vec![0.5; w * h * 4];
+        let normal = [0., 0., 1., 0.].repeat(w * h);
+        let mut bright = layer(4., 0.75);
+        let mut dark = layer(0.001, 0.25);
+        let mut expected = [bright.clone(), dark.clone()];
+        for pixels in &mut expected {
+            Denoiser::new().unwrap().run(pixels, &albedo, &normal, 4, w, h).unwrap();
+        }
+        let den = Denoiser::new().unwrap();
+        den.prepare_final(w as u32, h as u32);
+        den.run_layers_interruptible(
+            &mut [&mut bright, &mut dark], &albedo, &normal, 4, w, h, None,
+        ).unwrap();
+        for (actual, reference) in [bright, dark].iter().zip(&expected) {
+            assert!(actual.iter().zip(reference).all(|(a, b)| (a - b).abs() <= 1e-6));
+        }
+    }
+
+    #[test]
     fn changing_quality_on_cached_filters_matches_a_fresh_filter() {
         let (w, h) = (32, 24);
         let input: Vec<f32> = (0..w * h)
@@ -799,6 +878,7 @@ mod tests {
             let normal: Vec<f32> = (0..width * height).flat_map(|_| [0., 0., 1., 0.]).collect();
             let mut a = input.clone();
             let mut b = input;
+            reused.prepare_final(width as u32, height as u32);
             reused
                 .run(&mut a, &albedo, &normal, 4, width, height)
                 .unwrap();

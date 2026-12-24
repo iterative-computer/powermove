@@ -16,7 +16,7 @@ import {
   percent,
   resolutionTitle,
   resolutions,
-  studioTiers,
+  studioResolutions,
   zoomPresets,
   zoomTitle,
   type ViewerSnapshot,
@@ -47,6 +47,74 @@ const row = {
   flexDirection: "row",
   alignItems: "center",
 } as const;
+const pathRow = {
+  ...row,
+  minWidth: 0,
+  flexShrink: 1,
+  overflow: "hidden",
+  gap: token("metrics.gap"),
+} as const;
+
+/** Let each name give way within its own slot. The separator stays outside
+ * the label so a long name cannot cover it or the next navigation target. */
+function Breadcrumb({
+  id,
+  label,
+  separator,
+  onOpen,
+}: {
+  key?: string;
+  id: string;
+  label: string;
+  separator: boolean;
+  onOpen?: () => void;
+}) {
+  const props = {
+    id,
+    label,
+    title: label,
+    metadata: { tooltipWhenTruncated: true },
+  };
+  const style = {
+    flexShrink: 1,
+    overflow: "hidden",
+    whiteSpace: "nowrap",
+    textOverflow: "ellipsis",
+    fontSize: token("typography.body"),
+  } as const;
+  return (
+    <>
+      {separator && (
+        <text label="" style={{ flexShrink: 0 }}>›</text>
+      )}
+      {onOpen ? (
+        <ToolbarItem
+          {...props}
+          style={{
+            ...style,
+            justifyContent: "start",
+            color: token("colors.muted"),
+          }}
+          onClick={onOpen}
+        >
+          {label}
+        </ToolbarItem>
+      ) : (
+        <text
+          {...props}
+          style={{
+            ...style,
+            minWidth: 0,
+            color: token("colors.text"),
+            fontWeight: token("typography.medium_weight"),
+          }}
+        >
+          {label}
+        </text>
+      )}
+    </>
+  );
+}
 /** The transport, the app's own commands: the same Play the timeline's header
  * and the Space bar run, so either shows the other's state at once. */
 const transportButtons = [
@@ -114,6 +182,77 @@ function Transport({
   );
 }
 
+type Studio = NonNullable<NonNullable<ViewerSnapshot["model"]>["studio"]>;
+
+// Mount once per job. Fast frames never paint a badge, and removing the job
+// cancels the delay even when the renderer skips all sample reports.
+function RenderStatus({
+  job,
+  progress,
+}: {
+  key?: number;
+  job: NonNullable<Studio["render"]>;
+  progress: Studio["refine"];
+}) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setVisible(true), 300);
+    return () => clearTimeout(timer);
+  }, []);
+  if (!visible) return null;
+
+  const sampling = progress?.stage === "sampling" && progress.samplesTarget > 0;
+  const stage = sampling
+    ? "Refining"
+    : progress?.stage === "denoising"
+      ? "Reducing noise"
+      : "Rendering preview";
+  const detail = sampling
+    ? `${progress.samplesDone} / ${progress.samplesTarget} samples`
+    : `${job.width} × ${job.height}`;
+  return (
+    <div
+      id="viewer.studio.status"
+      role="status"
+      label={`${stage}, ${detail}`}
+      style={{
+        ...row,
+        position: "absolute",
+        right: token("metrics.inset"),
+        bottom: token("metrics.inset"),
+        height: token("metrics.field"),
+        gap: token("metrics.gap"),
+        paddingLeft: token("metrics.inset"),
+        paddingRight: token("metrics.inset"),
+        background: token("colors.floating"),
+        borderRadius: token("metrics.pill_radius"),
+      }}
+    >
+      <div
+        style={{
+          width: token("metrics.gap"),
+          height: token("metrics.gap"),
+          borderRadius: token("metrics.inner_radius"),
+          background: token("colors.accent"),
+        }}
+      />
+      <text style={{ color: token("colors.text"), fontSize: token("typography.body"), whiteSpace: "nowrap" }}>
+        {stage}
+      </text>
+      <text
+        style={{
+          color: token("colors.secondary"),
+          fontSize: token("typography.body"),
+          fontVariantNumeric: "tabular-nums",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {detail}
+      </text>
+    </div>
+  );
+}
+
 /** Built-in viewer v4 worker tree. Unsupported media/gizmo/overlay visuals stay
  * neutral placeholders; metadata is inspection data, never a rendering recipe.
  * All output is provisional until Opus review. See README for exact section gates.
@@ -145,6 +284,7 @@ export function ViewerPanel({
   // 3D compositions add no toolbar (3d-studio.md §2): looking around is the
   // viewer's own gesture. While away from the shot the stage is the editor
   // view: the zoom slot names it, and one control, top-left, returns.
+  const hasPath = !source && !!(m.trail?.ids.length || m.focusedGroups?.length);
   const free = !source && m.studio?.look === "free";
   const zoomValue = m.fit ? "fit" : m.shownZoom;
   // The native pop-up shows its selected row, so Fit names its zoom.
@@ -159,6 +299,14 @@ export function ViewerPanel({
     ].map(([v, label]) => ({ v, label })),
   ];
   const effective = effectiveResolution(m);
+  const scene = m.studio?.hasScene;
+  const options = scene ? studioResolutions : resolutions;
+  const quality = scene && m.quality !== "1" ? "auto" : m.quality;
+  const previewTitle = !scene
+    ? "Preview Resolution"
+    : quality === "1"
+      ? "Full Quality uses export settings. Playback may be slower."
+      : `Auto adjusts detail during motion and restores full quality when paused.${effective ? ` Current resolution ${effective}.` : ""}`;
   const spoken = (text: string) => text.replace(/ %$/, " percent");
   // D3: an unnamed composition is spoken as "Untitled Composition"; the authored
   // empty name is never rewritten.
@@ -167,30 +315,8 @@ export function ViewerPanel({
   // full screen, in the ViewerOverlay capsule (viewer-chrome.md §2 Overlay),
   // so keyboard focus follows them across presentations (design review D5).
   const channels = state.host.channels ?? "viewer.showRGB";
-  const tier = m.studio?.tier ?? "fast";
-  const tierLabel = studioTiers.find((t) => t.v === tier)?.label ?? "Fast";
   const popups = (
     <>
-      {m.studio && m.studio.hasScene !== false && !source ? (
-        <PopUpButton
-          id="viewer.studio.tier"
-          data-pm-variant="inline"
-          binding="viewer.studio.tier"
-          label={`3D preview, ${tierLabel}`}
-          title={
-            "3D Preview\nFast draws the scene instantly while you work. Rendered and Quality trace light. Exports always render in full."
-          }
-          value={tier}
-          options={studioTiers}
-          style={popupStyle}
-          onChange={(event) => {
-            if (studioTiers.some((t) => t.v === event.value))
-              actions.drive("viewer.studio.tier", String(event.value));
-          }}
-        >
-          {tierLabel}
-        </PopUpButton>
-      ) : null}
       <PopUpButton
         id="viewer.channels"
         data-pm-variant="inline"
@@ -254,13 +380,13 @@ export function ViewerPanel({
         id="viewer.quality"
         data-pm-variant="inline"
         binding="viewer.quality"
-        label={`Preview resolution, ${m.quality === "auto" ? `Auto${effective ? `, currently ${spoken(effective)}` : ""}` : resolutionTitle(m)}`}
-        title="Preview Resolution"
-        value={m.quality}
-        options={resolutions}
+        label={`Preview resolution, ${quality === "auto" ? `Auto${effective ? `, currently ${spoken(effective)}` : ""}` : resolutionTitle(m)}`}
+        title={previewTitle}
+        value={quality}
+        options={options}
         style={popupStyle}
         onChange={(event) => {
-          if (resolutions.some((o) => o.v === event.value))
+          if (options.some((o) => o.v === event.value))
             actions.drive("viewer.quality", event.value);
         }}
       >
@@ -268,69 +394,15 @@ export function ViewerPanel({
       </PopUpButton>
     </>
   );
-  // 3d-studio.md §3 status capsule: Quality's progress, bottom-trailing over
-  // the image. Hidden in Fast and while Live; "Clean" shows briefly, then goes.
-  const refine = m.studio?.hasScene !== false && m.studio?.tier === "refine" ? m.studio.refine : undefined;
-  const [clean, setClean] = useState(false);
-  const stage = refine?.stage;
-  useEffect(() => {
-    if (stage !== "complete") {
-      setClean(false);
-      return;
-    }
-    setClean(true);
-    const timer = setTimeout(() => setClean(false), 2000);
-    return () => clearTimeout(timer);
-  }, [stage, refine?.samplesTarget]);
-  const percentDone =
-    refine && refine.samplesTarget > 0
-      ? Math.min(99, Math.floor((refine.samplesDone / refine.samplesTarget) * 100))
-      : 0;
-  // Before the first sample lands (a heavy scene can take a while) the
-  // capsule says so, rather than leave a dark stage that looks broken.
-  const pending =
-    m.studio?.hasScene !== false &&
-    m.studio?.tier === "refine" &&
-    (m.studio?.pending === true || (stage === "sampling" && refine?.samplesDone === 0));
-  const capsuleText =
-    stage === "sampling" && refine && refine.samplesDone > 0
-      ? `Refining · ${percentDone} %`
-      : stage === "denoising"
-        ? m.studio?.denoiser === "guided"
-          ? "Refining · Built-in denoiser"
-          : "Refining · Denoising"
-        : stage === "complete" && clean
-          ? "Clean"
-          : pending
-            ? "Rendering…"
-            : null;
-  const capsule = capsuleText ? (
-    <div
-      id="viewer.studio.status"
-      role="status"
-      label={capsuleText}
-      style={{
-        position: "absolute",
-        right: token("metrics.inset"),
-        bottom: token("metrics.inset"),
-        height: token("metrics.field"),
-        display: "flex",
-        flexDirection: "row",
-        alignItems: "center",
-        gap: token("metrics.inner_radius"),
-        paddingLeft: token("metrics.inset"),
-        paddingRight: token("metrics.inset"),
-        background: token("colors.floating"),
-        borderRadius: token("metrics.pill_radius"),
-      }}
-    >
-      <text style={{ color: token("colors.secondary"), fontSize: token("typography.body"), fontVariantNumeric: "tabular-nums" }}>
-        {capsuleText === "Clean" ? "✓ Clean" : capsuleText}
-      </text>
-    </div>
-  ) : null;
-  // 2D | 3D, the bar's leading control: the composition as shot, or the 3D
-  // scene's editor view (the same switch as View camera and looking around).
+  const studio = m.studio;
+  const capsule =
+    !source && !transport?.playing && !state.host.frame.failed &&
+    studio?.tier === "refine" && studio.hasScene !== false &&
+    !studio.fly && studio.render && studio.refine?.stage !== "complete" ? (
+      <RenderStatus key={studio.render.id} job={studio.render} progress={studio.refine} />
+    ) : null;
+  // Camera | Viewport, the bar's leading control: the composition as shot,
+  // or the 3D scene's editor view (the same switch as View camera and looking around).
   // Only compositions with a 3D scene need this control.
   const dimension = source || !m.studio ? null : (
     <SegmentedControl
@@ -340,12 +412,12 @@ export function ViewerPanel({
       options={[
         {
           id: "2d",
-          label: "2D",
+          label: "Camera",
           help: "The composition, as its camera sees it.",
         },
         {
           id: "3d",
-          label: "3D",
+          label: "Viewport",
           ...(m.studio
             ? {
                 help: "The 3D scene: look around and frame it without moving the camera.",
@@ -439,10 +511,8 @@ export function ViewerPanel({
       }}
     >
       {state.host.presentation === "Docked" && (
-        // One bar: the time at the leading edge, the transport in the middle,
-        // the view's own controls at the trailing edge. The leading and
-        // trailing groups share the room equally, so the transport stays
-        // centred on the panel.
+        // Keep transport centred. Without transport, give the path more
+        // of the spare room when it shares the row with Camera / Viewport.
         <div
           id="viewer.bar"
           data-pm-slot="header"
@@ -457,126 +527,69 @@ export function ViewerPanel({
           <div
             style={{
               ...row,
-              flexGrow: 1,
+              flexGrow: hasPath && dimension && !transport ? 2 : 1,
               flexBasis: token("metrics.value_column"),
               minWidth: token("metrics.hit"),
+              ...(hasPath ? { overflow: "hidden" } : {}),
               gap: token("metrics.gap"),
             }}
           >
             {dimension}
-            {!source &&
-              ((m.trail && m.trail.ids.length > 0) ||
-                (m.focusedGroups && m.focusedGroups.length > 0)) && (
-                <div
-                  id="viewer.path"
-                  role="navigation"
-                  label="Composition path"
-                  style={{
-                    ...row,
-                    gap: token("metrics.gap"),
-                    overflow: "hidden",
-                  }}
-                >
-                  {m.trail && m.trail.ids.length > 0 ? (
-                    m.trail.ids.map((id, index) => {
-                      const activeComp = index === m.trail!.index;
-                      const label =
-                        m.compositions?.find((c) => c.id === id)?.name ??
-                        "Composition";
-                      const hasGroups = !!(
-                        m.focusedGroups && m.focusedGroups.length > 0
-                      );
-                      return (
-                        <div key={id} style={row}>
-                          {index > 0 && <text label="">›</text>}
-                          {activeComp && !hasGroups ? (
-                            <text
-                              id={`viewer.crumb.${id}`}
-                              label={label}
-                              style={{
-                                color: token("colors.text"),
-                                fontSize: token("typography.body"),
-                                fontWeight: token("typography.medium_weight"),
-                                flexShrink: 0,
-                              }}
-                            >
-                              {label}
-                            </text>
-                          ) : (
-                            <ToolbarItem
-                              id={`viewer.crumb.${id}`}
-                              label={label}
-                              style={{
-                                color: token("colors.muted"),
-                                fontSize: token("typography.body"),
-                              }}
-                              onClick={() =>
-                                activeComp
-                                  ? actions.drive("viewer.group.focus", null)
-                                  : actions.drive("viewer.composition.open", id)
-                              }
-                            >
-                              {label}
-                            </ToolbarItem>
-                          )}
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <div key="root" style={row}>
-                      <ToolbarItem
-                        id="viewer.crumb.root"
-                        label={m.name || "Composition"}
-                        style={{
-                          color: token("colors.muted"),
-                          fontSize: token("typography.body"),
-                        }}
-                        onClick={() =>
-                          actions.drive("viewer.group.focus", null)
-                        }
-                      >
-                        {m.name || "Composition"}
-                      </ToolbarItem>
-                    </div>
-                  )}
-                  {(m.focusedGroups ?? []).map((group, index, all) => {
-                    const last = index === all.length - 1;
-                    return (
-                      <div key={`group:${group.id}`} style={row}>
-                        <text label="">›</text>
-                        {last ? (
-                          <text
-                            id={`viewer.group.${group.id}`}
-                            label={group.name}
-                            style={{
-                              color: token("colors.text"),
-                              fontSize: token("typography.body"),
-                              fontWeight: token("typography.medium_weight"),
-                              flexShrink: 0,
-                            }}
-                          >
-                            {group.name}
-                          </text>
-                        ) : (
-                          <ToolbarItem
-                            id={`viewer.group.${group.id}`}
-                            label={group.name}
-                            style={{
-                              color: token("colors.muted"),
-                              fontSize: token("typography.body"),
-                            }}
-                            onClick={() =>
-                              actions.drive("viewer.group.focus", group.id)
-                            }
-                          >
-                            {group.name}
-                          </ToolbarItem>
-                        )}
-                      </div>
+            {hasPath && (
+              <div
+                id="viewer.path"
+                role="navigation"
+                label="Composition path"
+                style={pathRow}
+              >
+                {m.trail && m.trail.ids.length > 0 ? (
+                  m.trail.ids.map((id, index) => {
+                    const activeComp = index === m.trail!.index;
+                    const label =
+                      m.compositions?.find((c) => c.id === id)?.name ??
+                      "Composition";
+                    const hasGroups = !!(
+                      m.focusedGroups && m.focusedGroups.length > 0
                     );
-                  })}
-                </div>
-              )}
+                    return (
+                      <Breadcrumb
+                        key={id}
+                        id={`viewer.crumb.${id}`}
+                        label={label}
+                        separator={index > 0}
+                        onOpen={
+                          !activeComp
+                            ? () => actions.drive("viewer.composition.open", id)
+                            : hasGroups
+                              ? () => actions.drive("viewer.group.focus", null)
+                              : undefined
+                        }
+                      />
+                    );
+                  })
+                ) : (
+                  <Breadcrumb
+                    id="viewer.crumb.root"
+                    label={m.name || "Composition"}
+                    separator={false}
+                    onOpen={() => actions.drive("viewer.group.focus", null)}
+                  />
+                )}
+                {(m.focusedGroups ?? []).map((group, index, all) => (
+                  <Breadcrumb
+                    key={`group:${group.id}`}
+                    id={`viewer.group.${group.id}`}
+                    label={group.name}
+                    separator
+                    onOpen={
+                      index === all.length - 1
+                        ? undefined
+                        : () => actions.drive("viewer.group.focus", group.id)
+                    }
+                  />
+                ))}
+              </div>
+            )}
             {source ? (
               <>
                 <text
@@ -705,6 +718,12 @@ export function ViewerPanel({
           id="viewer.gizmos"
           surface="viewer.gizmos"
           label="Transform gizmos"
+          style={{ position: "absolute", inset: "fill" }}
+        />
+        <canvas
+          id="viewer.comments"
+          surface="viewer.comments"
+          label="Comments"
           style={{ position: "absolute", inset: "fill" }}
         />
         {viewCamera}

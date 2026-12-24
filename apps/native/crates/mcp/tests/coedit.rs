@@ -30,6 +30,31 @@ fn fixture() -> (
     (root, h, s, id)
 }
 #[test]
+fn agents_can_edit_hand_adjusted_music_and_timing() {
+    let project = json!({
+        "id":"p","name":"Music","fps":30,"dur":12,"w":640,"h":360,
+        "assets":{"music":{"kind":"audio","dur":16}},
+        "layers":[{
+            "id":"bed","name":"Music","type":"audio","from":0,"dur":8,
+            "locked_intent":{"c.gain":{"by":"human"},"timing":true},
+            "d":{"asset":"music","trim":{"v":0,"kf":[]},"gain":{"v":1,"kf":[]}}
+        }]
+    });
+    for args in [
+        json!({"operation":"audio","layerId":"bed","gain":0.25}),
+        json!({"operation":"move","layerId":"bed","from":0.2}),
+    ] {
+        let edit = pm_mcp::video::plan(&project, "p", &args, None).unwrap();
+        assert!(matches!(edit.body, pm_kernel::WriteBody::Ops(ops) if !ops.is_empty()));
+    }
+    pm_mcp::strips::plan(
+        &project,
+        &json!({"operation":"move","layerIds":["bed"],"delta":1}),
+        0.,
+    ).unwrap();
+}
+
+#[test]
 fn agent_selection_and_creates_never_change_interface_selection() {
     let (root, h, mut s, id) = fixture();
     ok(s.call(
@@ -322,7 +347,7 @@ fn a_live_interface_lease_holds_an_agent_write_then_lands_after_release() {
     }
 }
 #[test]
-fn typing_holds_after_four_seconds_and_user_wins_at_release() {
+fn typing_holds_after_four_seconds_then_the_agent_edit_lands() {
     use pm_kernel::{Call, Caller, Command, Request, WriteBody};
     let (root, host, actor, mut session, id) = attached_fixture();
     pm_mcp::coedit::touch_field(&id, "synthetic-opacity", true);
@@ -362,10 +387,10 @@ fn typing_holds_after_four_seconds_and_user_wins_at_release() {
     let result = session
         .dispatch("finish_session", &json!({"commit":true}))
         .unwrap();
-    assert_eq!(result["coeditNote"]["status"], "dropped", "{result}");
+    assert_eq!(result["coeditNote"]["status"], "applied", "{result}");
     assert_eq!(
         host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"]["v"],
-        33
+        40
     );
     drop(session);
     drop(host);
@@ -723,7 +748,7 @@ fn user_opacity(actor: &pm_kernel::KernelActor, id: &str, value: f64) {
 }
 
 #[test]
-fn ownership_survives_a_remote_write_a_cancelled_drag_and_a_composition_switch() {
+fn agent_edits_after_a_remote_write_a_cancelled_drag_and_a_composition_switch() {
     use pm_kernel::{Call, CompCommand, GestureCall, Reply};
     let (root, host, actor, mut session, id) = attached_fixture();
     session.finish(true).unwrap();
@@ -750,7 +775,7 @@ fn ownership_survives_a_remote_write_a_cancelled_drag_and_a_composition_switch()
         .unwrap()
         .snapshot
         .render_comp();
-    ok(session.call("start_session", json!({"prompt":"Respect user ownership"})));
+    ok(session.call("start_session", json!({"prompt":"Edit the original composition"})));
     user_opacity(&actor, &id, 33.);
     let Reply::Gesture(gesture) = ui_call(
         &actor,
@@ -792,8 +817,7 @@ fn ownership_survives_a_remote_write_a_cancelled_drag_and_a_composition_switch()
             &json!({"commands":[{"type":"set_property","target":"L","path":"opacity","value":40}]}),
         )
         .unwrap();
-    assert_eq!(result["status"], "dropped", "{result}");
-    assert_eq!(result["error"], "user_owned");
+    assert!(result.get("error").is_none(), "{result}");
     assert_eq!(
         actor
             .handle()
@@ -816,7 +840,7 @@ fn ownership_survives_a_remote_write_a_cancelled_drag_and_a_composition_switch()
         .iter()
         .find(|p| p["path"] == "opacity")
         .unwrap();
-    assert_eq!(opacity["value"], 33);
+    assert_eq!(opacity["value"], 40);
     session.finish(true).unwrap();
     drop(session);
     drop(host);
@@ -967,7 +991,7 @@ fn remote_layer_seen_in_state_or_selection_reports_target_removed() {
 }
 
 #[test]
-fn committed_user_roundtrip_drops_the_waiting_write_and_retains_ownership() {
+fn manual_edits_allow_a_waiting_batch_and_a_followup_without_steering() {
     use pm_kernel::{Call, Caller, Command, Request};
     let (root, host, actor, mut session, id) = attached_fixture();
     let initial =
@@ -1011,15 +1035,238 @@ fn committed_user_roundtrip_drops_the_waiting_write_and_retains_ownership() {
         json!({"commands":[{"type":"set_property","target":"L","path":"opacity","value":40}]});
     let result = session.dispatch("apply_commands", &args).unwrap();
     user.join().unwrap();
-    assert_eq!(result["status"], "dropped", "{result}");
+    assert_eq!(result["status"], "applied", "{result}");
+    let opacity = || host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"]["v"].as_f64().unwrap();
+    assert_eq!(opacity(), 40.);
+    let mut next = args;
+    next["commands"][0]["value"] = json!(50);
+    session.dispatch("apply_commands", &next).unwrap();
+    assert_eq!(opacity(), 50.);
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+/// A held write that lands over a value the person changed while it waited
+/// says so, to the agent and to the window, and Undo puts the person's value
+/// back.
+#[test]
+fn a_held_write_over_the_persons_change_is_told_and_can_be_undone() {
+    use pm_kernel::{Call, Caller, Command, Request, WriteBody};
+    let (root, host, actor, mut session, id) = attached_fixture();
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    pm_mcp::coedit::touch_field(&id, "overwrite-opacity", true);
+    let kernel = actor.handle();
+    let project = id.clone();
+    let user = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let ack = kernel
+            .call(
+                &project,
+                Request::new(
+                    Caller::native(),
+                    Call::Transact {
+                        label: Some("User value".into()),
+                        expected_revision: None,
+                        body: vec![Command::SetStaticOpacity {
+                            layer_id: "L".into(),
+                            value: 17.,
+                        }]
+                        .into(),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+        pm_mcp::coedit::touch_field(&project, "overwrite-opacity", false);
+    });
+    let args =
+        json!({"commands":[{"type":"set_property","target":"L","path":"opacity","value":40}]});
+    let result = session.dispatch("apply_commands", &args).unwrap();
+    user.join().unwrap();
+    assert_eq!(result["status"], "applied", "{result}");
+    assert_eq!(result["overwrote"][0]["layer"], "Synthetic", "{result}");
+    assert_eq!(result["overwrote"][0]["property"], "opacity", "{result}");
+    let opacity = || host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"]["v"].as_f64().unwrap();
+    assert_eq!(opacity(), 40.);
+
+    let overwrites = app.take_overwrites(&id);
+    assert_eq!(overwrites.len(), 1);
+    assert!(app.take_overwrites(&id).is_empty(), "taken once");
     assert_eq!(
-        host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"]["v"]
-            .as_f64()
-            .unwrap(),
-        initial
+        pm_mcp::overwrite::Overwrite::message(&overwrites),
+        "An agent replaced your change to “Synthetic”."
     );
-    let next = session.dispatch("apply_commands", &args).unwrap();
-    assert_eq!(next["error"], "user_owned", "{next}");
+    // Undo, as the toast sends it.
+    let publication = actor.handle().published(&id).unwrap();
+    let ops = pm_mcp::overwrite::Overwrite::restore(&overwrites, &publication.snapshot);
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    let ack = actor
+        .handle()
+        .call_blocking(
+            &id,
+            Request::new(
+                Caller::native(),
+                Call::Transact {
+                    label: Some("Undo Agent Change".into()),
+                    body: WriteBody::Ops(ops),
+                    expected_revision: Some(publication.revision()),
+                },
+            )
+            .with_document(publication.snapshot.doc_id),
+        )
+        .unwrap();
+    assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+    assert_eq!(opacity(), 17.);
+    // Once the person's value is back, there is nothing left to restore.
+    let now = actor.handle().published(&id).unwrap();
+    assert!(pm_mcp::overwrite::Overwrite::restore(&overwrites, &now.snapshot).is_empty());
+
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Layers are told apart by identity: one an agent adds replaces nothing, and
+/// Undo finds the person's layer after others are added above it or removed.
+#[test]
+fn an_overwrite_follows_its_layer_not_its_position() {
+    use pm_kernel::{Call, Caller, Command, Origin, Request, WriteBody};
+    use pm_mcp::overwrite::Overwrite;
+    let (root, host, actor, mut session, id) = attached_fixture();
+    session.finish(true).unwrap();
+    let kernel = actor.handle();
+    let write = |caller: Caller, body: WriteBody| {
+        let ack = kernel
+            .call_blocking(
+                &id,
+                Request::new(
+                    caller,
+                    Call::Transact { label: None, expected_revision: None, body },
+                ),
+            )
+            .unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+        kernel.published(&id).unwrap()
+    };
+    let person = Caller::native();
+    let comp = kernel.published(&id).unwrap().snapshot.open_comp().unwrap();
+    let list = || vec!["comps".into(), comp.as_str().into(), "layers".into()];
+    let layers = || {
+        let p = kernel.published(&id).unwrap();
+        let comps = p.snapshot.root().unwrap().get("comps").unwrap();
+        comps.get(&comp).unwrap().get("layers").unwrap().to_value()
+    };
+    let agent = Caller::realm(9_999, 1, Origin::Mcp);
+    let opacity = |layer: &str, value: f64| -> WriteBody {
+        vec![Command::SetStaticOpacity { layer_id: layer.into(), value }].into()
+    };
+    let copy = |new: &str| -> WriteBody {
+        let mut layer = layers().as_array().unwrap()[0].clone();
+        layer.as_object_mut().unwrap().insert("id", pm_model::Value::from(new));
+        layer.as_object_mut().unwrap().insert("name", pm_model::Value::from(new));
+        WriteBody::Ops(vec![pm_model::Op::Insert {
+            path: list(),
+            index: 0,
+            value: layer,
+        }])
+    };
+    let remove = |layer: &str| {
+        WriteBody::Ops(vec![pm_model::Op::Delete {
+            path: list(),
+            id: layer.into(),
+        }])
+    };
+    let between = |before: &pm_kernel::Published, now: &pm_kernel::Published, after: &pm_kernel::Published| {
+        Overwrite::between(&id, "Claude", &before.snapshot, &now.snapshot, &after.snapshot, &now.changes)
+    };
+
+    // The person changes a layer; the agent only adds another.
+    let before = kernel.published(&id).unwrap();
+    let current = write(person, opacity("L", 17.));
+    let after = write(agent, copy("title"));
+    assert!(between(&before, &current, &after).is_none(), "adding a layer replaces nothing");
+
+    // The person changes L, then adds a layer above it: L moved while the
+    // agent waited, and it is still L the agent replaced.
+    let before = after;
+    write(person, opacity("L", 21.));
+    let current = write(person, copy("above"));
+    let after = write(agent, opacity("L", 40.));
+    let overwrite = between(&before, &current, &after).expect("L was replaced");
+    assert_eq!(overwrite.layers, ["Synthetic"]);
+
+    // Every layer above it goes and one with the agent's value takes L's old
+    // place: only L is put back.
+    write(person, opacity("title", 40.));
+    write(person, remove("above"));
+    write(person, copy("first"));
+    let now = write(person, copy("second"));
+    write(
+        person,
+        WriteBody::Ops(Overwrite::restore(std::slice::from_ref(&overwrite), &now.snapshot)),
+    );
+    let doc = layers();
+    let value = |layer: &str| {
+        doc.as_array().unwrap().iter()
+            .find(|l| l.get("id").unwrap().as_str() == Some(layer)).unwrap()
+            .get("p").unwrap().get("opacity").unwrap().get("v").unwrap().as_f64().unwrap()
+    };
+    assert_eq!(value("L"), 21.);
+    assert_eq!(value("title"), 40.);
+
+    drop(session);
+    drop(host);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Another agent's write that lands while this one waits is not the
+/// person's change: nothing is reported.
+#[test]
+fn a_held_write_over_another_agents_change_is_not_reported() {
+    use pm_kernel::{Call, Caller, Command, Origin, Request};
+    let (root, host, actor, mut session, id) = attached_fixture();
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    pm_mcp::coedit::touch_field(&id, "other-agent-opacity", true);
+    let kernel = actor.handle();
+    let project = id.clone();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let ack = kernel
+            .call(
+                &project,
+                Request::new(
+                    Caller::realm(9_999, 1, Origin::Mcp),
+                    Call::Transact {
+                        label: Some("Other agent".into()),
+                        expected_revision: None,
+                        body: vec![Command::SetStaticOpacity {
+                            layer_id: "L".into(),
+                            value: 23.,
+                        }]
+                        .into(),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+        pm_mcp::coedit::touch_field(&project, "other-agent-opacity", false);
+    });
+    let args =
+        json!({"commands":[{"type":"set_property","target":"L","path":"opacity","value":40}]});
+    let result = session.dispatch("apply_commands", &args).unwrap();
+    other.join().unwrap();
+    assert_eq!(result["status"], "applied", "{result}");
+    assert!(result.get("overwrote").is_none(), "{result}");
+    assert!(app.take_overwrites(&id).is_empty());
     session.finish(true).unwrap();
     drop(session);
     drop(host);
@@ -1195,11 +1442,8 @@ fn pause_holds_a_scripts_calls() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Item 2: per-layer scopes for edit_layer_strips / edit_video mean a person's
-/// edit on layer A does not drop a timeline edit on layer B, while an edit on
-/// layer A's owned property is dropped and makes a script throw.
 #[test]
-fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
+fn scripts_can_edit_both_the_same_and_another_layer_after_manual_changes() {
     let (root, host, actor, mut session, id) = attached_fixture();
     let app = host.lock().unwrap().coedit_host().unwrap();
     let kernel = app.kernel.clone();
@@ -1217,7 +1461,7 @@ fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
         .find(|s| *s != "L")
         .unwrap()
         .to_owned();
-    // Person edits layer L's opacity, taking ownership of L's opacity path.
+    // Person edits layer L's opacity.
     kernel
         .call(
             &id,
@@ -1238,7 +1482,7 @@ fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
         .wait()
         .unwrap()
         .unwrap();
-    // Moving the OTHER layer via edit_layer_strips succeeds (per-layer scope!).
+    // Moving the OTHER layer via edit_layer_strips succeeds.
     let moved = session.call(
         "run_script",
         json!({"script": format!("await pm.timeline.move(pm.ids.layer({other_id:?}), {{ delta: 1 }});\nreturn (await pm.layers.get(pm.ids.layer({other_id:?}))).start;")}),
@@ -1247,21 +1491,14 @@ fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
     let moved_out: Value =
         serde_json::from_str(moved["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(moved_out["value"], 1.0, "{moved_out}");
-    // Attempting to overwrite layer L's user-owned opacity throws (never silent drop).
-    let blocked = session.call(
+    let changed = session.call(
         "run_script",
         json!({"script":"await pm.properties.set(pm.ids.layer('L'), 'opacity', 90);"}),
     );
-    assert_eq!(blocked["isError"], true, "{blocked}");
-    let blocked_out: Value =
-        serde_json::from_str(blocked["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert!(
-        blocked_out["error"]
-            .as_str()
-            .unwrap()
-            .contains("user owns"),
-        "{blocked_out}"
-    );
+    assert_eq!(changed["isError"], false, "{changed}");
+    let doc = host.lock().unwrap().read_document(&id).unwrap();
+    let layer = doc["layers"].as_array().unwrap().iter().find(|l| l["id"] == "L").unwrap();
+    assert_eq!(layer["p"]["opacity"]["v"].as_f64(), Some(90.));
     session.finish(true).unwrap();
     drop(session);
     drop(host);
@@ -1316,4 +1553,33 @@ fn a_paused_script_write_past_deadline_never_lands_after_resume() {
     drop(app);
     drop(actor);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A composition the agent made is its own to change: it was reported as a
+/// target the user had deleted, and the agent stopped to ask.
+#[test]
+fn a_composition_an_agent_made_is_not_a_deleted_target() {
+    let (_root, _h, mut s, _id) = fixture();
+    let script = |s: &mut McpSession, text: &str| ok(s.call("run_script", json!({ "script": text })));
+    let made = script(
+        &mut s,
+        "return await pm.compositions.variant({ name: 'Reel', width: 1080, height: 1920 });",
+    );
+    let named = script(
+        &mut s,
+        "const c = (await pm.compositions.list()).find((c) => c.name === 'Reel')!;\n\
+         await pm.compositions.with(c.id, (pm) => pm.compositions.set({ name: 'Reel, vertical' }));\n\
+         return (await pm.compositions.list()).map((c) => c.name);",
+    );
+    assert_eq!(named["ok"], true, "{made}\n{named}");
+    assert!(named["value"].to_string().contains("Reel, vertical"), "{named}");
+    assert!(!named.to_string().contains("deleted"), "{named}");
+    // And shown in the editor, as part of the script's one Undo step.
+    let shown = script(
+        &mut s,
+        "const c = (await pm.compositions.list()).find((c) => c.name === 'Reel, vertical')!;\n\
+         await pm.compositions.open(c.id);\n\
+         return (await pm.compositions.list()).find((c) => c.open)?.name;",
+    );
+    assert_eq!(shown["value"], "Reel, vertical", "{shown}");
 }

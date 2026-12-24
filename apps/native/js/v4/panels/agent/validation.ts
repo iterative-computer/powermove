@@ -73,6 +73,7 @@ export function publication(
     !record(d) ||
     typeof d.text !== "string" ||
     (d.sent !== undefined && !count(d.sent)) ||
+    (d.put !== undefined && !count(d.put)) ||
     (d.citations !== undefined &&
       (!Array.isArray(d.citations) || !d.citations.every(isCitation))) ||
     !nullableString(d.armed) ||
@@ -117,6 +118,7 @@ export function publication(
     ) ||
     !["popover", "docked"].includes(String(n.presentation)) ||
     typeof n.reason !== "string" ||
+    (n.commenting !== undefined && typeof n.commenting !== "boolean") ||
     ![
       "atMinimumDockWidth",
       "visible",

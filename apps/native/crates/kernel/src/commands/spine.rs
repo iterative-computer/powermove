@@ -43,7 +43,7 @@ pub(super) fn plan(this: &Command, cx: &Cx<'_>) -> Result<Vec<Op>, CommandError>
     let layer = cx.layer_node(&loc)?;
     let origin = cx.origin();
     let unlock_only =
-        origin.is_human() && matches!(this, Command::SetLayerLocked { locked: false, .. });
+        origin.can_unlock() && matches!(this, Command::SetLayerLocked { locked: false, .. });
     if !unlock_only {
         cx.check_lock(&loc, id)?;
     }
@@ -64,7 +64,7 @@ pub(super) fn plan(this: &Command, cx: &Cx<'_>) -> Result<Vec<Op>, CommandError>
                     name: name(),
                     channel: "opacity".into(),
                 })?;
-            if !origin.is_human() && has_intent(layer, "opacity") {
+            if origin.preserves_hand_edits(false) && has_intent(layer, "opacity") {
                 return Err(CommandError::PreservedHandEdit {
                     layer_id: id.to_owned(),
                     channel: "opacity".into(),

@@ -125,7 +125,7 @@ exports[`the kit's styles 1`] = `
     "alignItems": "center",
     "display": "flex",
     "flexDirection": "row",
-    "height": "metrics.row",
+    "height": "metrics.inspector_row",
     "paddingLeft": "metrics.inset",
     "paddingRight": "metrics.inset",
   },

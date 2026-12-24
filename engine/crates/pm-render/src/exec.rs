@@ -25,6 +25,8 @@ pub(crate) struct Resolved {
     /// Linear view depth of a 3D layer (`r32float`).
     pub depth: Option<wgpu::TextureView>,
     pub alpha: f64,
+    /// Every texel of the source is opaque.
+    pub opaque: bool,
     /// Solid premultiplied color.
     pub solid: Option<[f64; 4]>,
     /// The texture is a target in GL row order (`u_fromFbo`).
@@ -233,6 +235,8 @@ pub(crate) struct Exec<'a> {
     /// Fallback runner requests whose pixels have not arrived.
     pub fallback_pending: Vec<std::sync::Arc<crate::shader_layers::FallbackRequest>>,
     pub text: &'a mut crate::text::gpu::TextGpu,
+    /// The frame's text in drawing order ([`text_plans`]).
+    pub texts: Vec<&'a crate::text::TextPlan>,
     pub precision: Precision,
     pub working: WorkingEncoding,
     /// Where screen, overlay, and soft light run with linear blending on.
@@ -269,11 +273,15 @@ pub(crate) struct Exec<'a> {
     /// Targets of the first of such compositions this frame rendered
     /// (`resolve_content`): a composition drawn twice with the same plan (a
     /// precomp used by two layers at one time) samples one target. An entry
-    /// lives as long as its target is in `taken` (a motion-blur sample gives
-    /// its targets back early and drops its entries).
+    /// lives as long as its target is in `taken`, or until the last
+    /// motion-blur sample drawing it ([`Exec::render_accumulation`]).
     pub comps: Vec<RenderedComp>,
     pub groups: Option<&'a mut crate::frame_prefix::GroupCache>,
 }
+
+/// Painted items (mostly glyphs) whose geometry waits for its layers' draws
+/// at a time: a motion-blurred title has a scene for every sample.
+const TEXT_BATCH_ITEMS: usize = 512;
 
 /// Minimum padded effect area and retained vector bytes for a prefix trim.
 pub(crate) const VECTOR_TRIM_LIMITS: (u64, u64) = (12 << 20, 192 << 20);
@@ -286,37 +294,75 @@ pub(crate) struct RenderedComp {
     view: wgpu::TextureView,
 }
 
+/// Calls `visit` with every nested composition (not group passes) `draws`
+/// render, in drawing order; the compositions inside one follow when `visit`
+/// answers true.
+fn nested_comps<'p>(draws: &'p [Draw], visit: &mut impl FnMut(&'p CompPlan) -> bool) {
+    fn content<'p>(c: &'p Content, visit: &mut impl FnMut(&'p CompPlan) -> bool) {
+        match c {
+            Content::Placed(p) => content(&p.content, visit),
+            Content::Texture {
+                source: Source::Comp(child),
+                ..
+            } => {
+                if child.group || visit(child) {
+                    nested_comps(&child.draws, visit);
+                }
+            }
+            Content::Texture {
+                source: Source::Accumulate(child),
+                ..
+            } => nested_comps(&child.draws, visit),
+            _ => {}
+        }
+    }
+    for d in draws {
+        content(&d.content, visit);
+    }
+}
+
+/// Every text raster `plan` draws from, in drawing order: nested
+/// compositions, layers in their own targets and mattes included.
+pub(crate) fn text_plans(plan: &CompPlan) -> Vec<&crate::text::TextPlan> {
+    fn walk<'p>(draws: &'p [Draw], out: &mut Vec<&'p crate::text::TextPlan>) {
+        for draw in draws {
+            let mut content = &draw.content;
+            while let Content::Placed(placed) = content {
+                content = &placed.content;
+            }
+            match content {
+                Content::Texture { source, .. } => match source {
+                    Source::Text(text) => out.push(text),
+                    Source::Comp(child) | Source::Accumulate(child) => walk(&child.draws, out),
+                    _ => {}
+                },
+                Content::Composite(node) => {
+                    if let crate::composite::Node::Layer(layer) = &**node {
+                        walk(&layer.content, out);
+                        if let Some(matte) = &layer.matte {
+                            walk(&matte.source.draws, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&plan.draws, &mut out);
+    out
+}
+
 /// The nested compositions (not group passes) of `plan` whose plans equal an
 /// earlier one's: (its address, the earlier one's). The addresses are
 /// identities within the plan, which outlives the frame's `Exec`; they are
 /// never read through.
 pub(crate) fn comp_twins(plan: &CompPlan) -> Vec<(usize, usize)> {
-    fn content<'p>(c: &'p Content, out: &mut Vec<&'p CompPlan>) {
-        match c {
-            Content::Placed(p) => content(&p.content, out),
-            Content::Texture {
-                source: Source::Comp(child),
-                ..
-            } => {
-                if !child.group {
-                    out.push(child);
-                }
-                walk(child, out);
-            }
-            Content::Texture {
-                source: Source::Accumulate(child),
-                ..
-            } => walk(child, out),
-            _ => {}
-        }
-    }
-    fn walk<'p>(plan: &'p CompPlan, out: &mut Vec<&'p CompPlan>) {
-        for d in &plan.draws {
-            content(&d.content, out);
-        }
-    }
     let mut comps = Vec::new();
-    walk(plan, &mut comps);
+    nested_comps(&plan.draws, &mut |comp| {
+        comps.push(comp);
+        true
+    });
     let mut twins = Vec::new();
     for (j, later) in comps.iter().enumerate() {
         if let Some(first) = comps[..j].iter().find(|first| {
@@ -395,6 +441,53 @@ impl<'p> Bound<'p> {
     }
 }
 
+/// Whether the unit quad's `uv` window under `matrix` covers every pixel of
+/// `area` (left, top, right, bottom) wholly, by arithmetic the shaders'
+/// coverage repeats exactly: unrotated, each edge on a pixel boundary or at
+/// least a pixel outside.
+fn covers(matrix: &[f64; 6], uv: [f64; 4], area: [u32; 4]) -> bool {
+    if matrix[1] != 0.0 || matrix[2] != 0.0 {
+        return false;
+    }
+    let Some(placed) = crate::sampling::gpu::placement(crate::sampling::gpu::affine3(matrix), uv)
+    else {
+        return false;
+    };
+    let edge = |axis: usize, pick: fn(f64, f64) -> f64| {
+        placed
+            .polygon
+            .iter()
+            .map(|p| p[axis])
+            .reduce(pick)
+            .unwrap_or(f64::NAN)
+    };
+    let past =
+        |edge: f64, limit: f64| edge <= limit && (edge == edge.round() || edge <= limit - 1.0);
+    let [left, top, right, bottom] = area.map(f64::from);
+    past(edge(0, f64::min), left)
+        && past(edge(1, f64::min), top)
+        && past(-edge(0, f64::max), -right)
+        && past(-edge(1, f64::max), -bottom)
+}
+
+/// Whether `r` replaces every pixel of `area`: nothing beneath it shows.
+fn hides(r: &Resolved, area: [u32; 4]) -> bool {
+    let whole = [0.0, 0.0, 1.0, 1.0];
+    match r.solid {
+        Some(color) => color[3] == 1.0 && r.uv[2] == 0.0 && covers(&r.matrix, whole, area),
+        // The kernel keeps an opaque source's alpha at exactly one.
+        None => {
+            r.opaque
+                && r.view.is_some()
+                && r.pyramid.is_some()
+                && r.plane.is_none()
+                && r.level2 == Some(crate::sampling::Sampling::Final)
+                && r.alpha == 1.0
+                && covers(&r.matrix, r.uv, area)
+        }
+    }
+}
+
 fn region_viewport(
     pass: &mut wgpu::RenderPass<'_>,
     region: Option<Region>,
@@ -437,18 +530,20 @@ impl Exec<'_> {
     /// Resolves the sources of `draws` (of `plan`), recording any passes
     /// they need, and returns the group passes it rendered that only the pass
     /// drawing `resolved` reads: the caller gives them back (`release`) once
-    /// that pass is recorded. Empty without [`Exec::recycle`].
+    /// that pass is recorded. Empty without [`Exec::recycle`]. `over`: they
+    /// are drawn over one another, not added.
     pub(crate) fn resolve_draws_owned(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         plan: &CompPlan,
         draws: &[Draw],
         region: Option<Region>,
+        over: bool,
     ) -> (Vec<Resolved>, Vec<Target>) {
         // Nested resolves hand theirs to their own passes first, so what is
         // above the mark is this call's.
         let mark = self.drawn.len();
-        let resolved = self.resolve_draws_inner(encoder, plan, draws, region);
+        let resolved = self.resolve_draws_inner(encoder, plan, draws, region, over);
         (resolved, self.drawn.split_off(mark))
     }
 
@@ -458,6 +553,7 @@ impl Exec<'_> {
         plan: &CompPlan,
         draws: &[Draw],
         region: Option<Region>,
+        over: bool,
     ) -> Vec<Resolved> {
         // The draw list's coverage scenes the cache misses render together
         // first (`VectorCache::prepare_scenes_in`); each resolves as before.
@@ -474,10 +570,24 @@ impl Exec<'_> {
                 self.precision,
             );
         }
+        // A video that hides the draws beneath it resolves first: once it
+        // has, the videos among them keep decoding but are not converted.
+        let mut cover = None;
+        let mut hidden = 0;
+        if let Some(at) = over.then(|| self.hiding_video(plan, draws)).flatten() {
+            let r = self.resolve_draw(encoder, plan, &draws[at], region);
+            if hides(&r, [0, 0, plan.width, plan.height]) {
+                hidden = at;
+            }
+            cover = Some((at, r));
+        }
         let mut out = Vec::with_capacity(draws.len());
-        for draw in draws {
+        let mut idx = 0usize;
+        while idx < draws.len() {
+            let draw = &draws[idx];
             // Drawn by `composite::exec`, never resolved as a quad.
             if matches!(draw.content, Content::Composite(_)) {
+                idx += 1;
                 continue;
             }
             // A frame drawn in slices gives way here: the layers after
@@ -491,27 +601,226 @@ impl Exec<'_> {
             ) {
                 break;
             }
-            let mut r = Resolved {
-                transient_source: false,
-                sample_bounds: None,
-                matrix: draw.matrix,
-                view: None,
-                depth: None,
-                alpha: 1.0,
-                solid: None,
-                from_fbo: false,
-                encoded: false,
-                scene: None,
-                uv: [0.0, 0.0, 1.0, 1.0],
-                layer: draw.layer.clone(),
-                plane: None,
-                level2: None,
-                pyramid: None,
-            };
-            self.resolve_content(encoder, plan, draw, &draw.content, region, &mut r);
+            // A stack of Studio layers where some have motion blur is exposed
+            // as a whole, instead of rendering the scene for every layer.
+            if !self.depth_id
+                && over
+                && let Some((covered, exposed)) = crate::scene3d::exposure::expose(&draws[idx..])
+                && self.scene3d.joins_studio_layers(self.device, self.queue, &exposed)
+            {
+                let r = match self.scene3d.render_exposed_studio(
+                    self.device, self.queue, encoder, self.pool, &exposed,
+                ) {
+                    Ok(Some(rendered)) => self.studio_picture(draw, rendered),
+                    Ok(None) => self.resolve_draw(encoder, plan, &exposed, region),
+                    Err(error) => {
+                        let failure = match error {
+                            crate::scene3d::Error3d::Unsupported(f) => MediaFailure::Unsupported(f),
+                            crate::scene3d::Error3d::Failed(m) => MediaFailure::Failed(m),
+                        };
+                        for d in &draws[idx..idx + covered] {
+                            self.fail(plan, d, failure.clone());
+                        }
+                        idx += covered;
+                        continue;
+                    }
+                };
+                out.push(r);
+                idx += covered;
+                continue;
+            }
+            // Coalesce contiguous plain unmodified Studio 3D layers into one
+            // combined texture so multi-layer scenes pack, copy, and composite
+            // once instead of N times per frame. Falls back cleanly if any
+            // layer uses splats, Fast rasterization, or per-layer failures.
+            if !self.depth_id
+                && let Content::Texture {
+                    source: Source::Object3d(first_obj),
+                    uv,
+                    alpha,
+                } = &draw.content
+                && *uv == [0.0, 0.0, 1.0, 1.0]
+                && *alpha == 1.0
+                && let crate::scene3d::Render3d::Studio {
+                    request,
+                    settings,
+                    final_output,
+                    shutter_samples,
+                } = &first_obj.kind
+            {
+                let mut end = idx + 1;
+                while end < draws.len() {
+                    let next = &draws[end];
+                    if next.matrix == draw.matrix
+                        && let Content::Texture {
+                            source: Source::Object3d(next_obj),
+                            uv: next_uv,
+                            alpha: next_alpha,
+                        } = &next.content
+                        && *next_uv == [0.0, 0.0, 1.0, 1.0]
+                        && *next_alpha == 1.0
+                        && let crate::scene3d::Render3d::Studio {
+                            request: nr,
+                            settings: ns,
+                            final_output: nf,
+                            shutter_samples: nsh,
+                        } = &next_obj.kind
+                        && nr == request
+                        && ns == settings
+                        && nf == final_output
+                        && nsh == shutter_samples
+                    {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end - idx >= 2 {
+                    let group_layers: Vec<&str> = draws[idx..end]
+                        .iter()
+                        .filter_map(|d| match &d.content {
+                            Content::Texture {
+                                source: Source::Object3d(o),
+                                ..
+                            } => Some(o.layer.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    match self.scene3d.render_studio_layers(
+                        self.device,
+                        self.queue,
+                        encoder,
+                        self.pool,
+                        &group_layers,
+                        request,
+                        *settings,
+                        *final_output,
+                        *shutter_samples,
+                    ) {
+                        Ok(Some(rendered)) => {
+                            let r = self.studio_picture(draw, rendered);
+                            out.push(r);
+                            idx = end;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(crate::scene3d::Error3d::Unsupported(feature)) => {
+                            for d in &draws[idx..end] {
+                                self.fail(plan, d, MediaFailure::Unsupported(feature.clone()));
+                            }
+                            idx = end;
+                            continue;
+                        }
+                        Err(crate::scene3d::Error3d::Failed(message)) => {
+                            for d in &draws[idx..end] {
+                                self.fail(plan, d, MediaFailure::Failed(message.clone()));
+                            }
+                            idx = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some((_, r)) = cover.take_if(|(at, _)| *at == idx) {
+                out.push(r);
+                idx += 1;
+                continue;
+            }
+            self.media.hidden = idx < hidden;
+            let r = self.resolve_draw(encoder, plan, draw, region);
+            self.media.hidden = false;
             out.push(r);
+            idx += 1;
         }
         out
+    }
+
+    /// A Studio picture of several layers, drawn over the full output.
+    fn studio_picture(&mut self, draw: &Draw, rendered: crate::scene3d::Rendered3d) -> Resolved {
+        let r = Resolved {
+            transient_source: self.pool.playback_retention(),
+            sample_bounds: None,
+            matrix: draw.matrix,
+            view: Some(rendered.color.view.clone()),
+            depth: rendered.depth.as_ref().map(|d| d.view.clone()),
+            alpha: 1.0,
+            opaque: false,
+            solid: None,
+            from_fbo: true,
+            encoded: true,
+            scene: None,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            layer: draw.layer.clone(),
+            plane: None,
+            level2: None,
+            pyramid: None,
+        };
+        self.taken.push(rendered.color);
+        if let Some(d) = rendered.depth {
+            self.taken.push(d);
+        }
+        r
+    }
+
+    /// The last of `draws` that shows a video over the whole frame, when
+    /// there are videos beneath it. Whether it hides them is known once it
+    /// has resolved ([`hides`]).
+    fn hiding_video(&self, plan: &CompPlan, draws: &[Draw]) -> Option<usize> {
+        fn video(content: &Content) -> Option<([f64; 4], f64, bool)> {
+            match content {
+                Content::Texture {
+                    source: Source::Video { .. },
+                    uv,
+                    alpha,
+                } => Some((*uv, *alpha, false)),
+                Content::Placed(p) if p.plane.is_none() => {
+                    video(&p.content).map(|(uv, alpha, _)| (uv, alpha, p.level2.is_some()))
+                }
+                _ => None,
+            }
+        }
+        if self.depth_id {
+            return None;
+        }
+        let frame = [0, 0, plan.width, plan.height];
+        let at = draws.iter().rposition(|draw| {
+            video(&draw.content).is_some_and(|(uv, alpha, sampled)| {
+                sampled && alpha == 1.0 && covers(&draw.matrix, uv, frame)
+            })
+        })?;
+        draws[..at]
+            .iter()
+            .any(|draw| video(&draw.content).is_some())
+            .then_some(at)
+    }
+
+    fn resolve_draw(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &CompPlan,
+        draw: &Draw,
+        region: Option<Region>,
+    ) -> Resolved {
+        let mut r = Resolved {
+            transient_source: false,
+            sample_bounds: None,
+            matrix: draw.matrix,
+            view: None,
+            depth: None,
+            alpha: 1.0,
+            opaque: false,
+            solid: None,
+            from_fbo: false,
+            encoded: false,
+            scene: None,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            layer: draw.layer.clone(),
+            plane: None,
+            level2: None,
+            pyramid: None,
+        };
+        self.resolve_content(encoder, plan, draw, &draw.content, region, &mut r);
+        r
     }
 
     fn resolve_content(
@@ -789,6 +1098,7 @@ impl Exec<'_> {
                                 match other {
                                     None => {
                                         r.view = Some(t.view.clone());
+                                        r.opaque = self.media.opaque(&t.texture);
                                         self.prepare_level2(encoder, r, &t.texture, Some(0));
                                     }
                                     Some(_) if *card_when_unreadable => {
@@ -864,6 +1174,7 @@ impl Exec<'_> {
                             Ok(Some(t)) => {
                                 r.view = Some(t.view.clone());
                                 let revision = self.media.texture_revision(&t.texture);
+                                r.opaque = self.media.opaque(&t.texture);
                                 self.prepare_level2(encoder, r, &t.texture, revision);
                             }
                             Ok(None) => {}
@@ -889,6 +1200,7 @@ impl Exec<'_> {
                     }
                     Source::Text(text) => {
                         r.transient_source = self.pool.playback_retention();
+                        self.prepare_text(text);
                         match self.text.render(
                             self.device,
                             self.queue,
@@ -1107,10 +1419,12 @@ impl Exec<'_> {
     }
 
     /// Motion-blur samples (`crate::motion`) accumulated additively
-    /// (`drawSample(true)`: `ONE, ONE`) into a cleared target, one pass per
-    /// sample: each sample's sources (nested compositions, group passes)
-    /// go back to the pool once its pass is recorded, so a blurred precomp
-    /// holds one sample's targets at a time, as today's `free(sample)`.
+    /// (`drawSample(true)`: `ONE, ONE`) into a cleared target, in a pass for
+    /// every sample that renders targets of its own (nested compositions,
+    /// group passes) and those after it that do not: its targets go back to
+    /// the pool once that pass is recorded, so a blurred precomp holds one
+    /// sample's at a time, as today's `free(sample)`. Only a composition that
+    /// a later sample draws unchanged stays until then.
     pub fn render_accumulation(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1130,19 +1444,60 @@ impl Exec<'_> {
             );
             return;
         }
-        for (i, draw) in plan.draws.iter().enumerate() {
+        // The last sample drawing each shared composition again.
+        let mut last_use = std::collections::HashMap::new();
+        if !self.twins.is_empty() {
+            for (i, draw) in plan.draws.iter().enumerate() {
+                nested_comps(std::slice::from_ref(draw), &mut |comp| {
+                    let address = plan_address(comp);
+                    let twin = self.twins.iter().find(|(later, _)| *later == address);
+                    if let Some((_, first)) = twin {
+                        last_use.insert(*first, i);
+                    }
+                    // A twin draws the first one's target, not its own layers.
+                    twin.is_none()
+                });
+            }
+        }
+        let outer_comps = self.comps.len();
+        let mut held: Vec<Target> = Vec::new();
+        let mut start = 0;
+        while start < plan.draws.len() {
+            // A frame drawn in slices gives way between samples.
+            let more = plan.draws[start + 1..]
+                .iter()
+                .take_while(|d| self.effects.slices.is_none() && self.draws_what_is_there(d))
+                .count();
+            let last_drawn = start + more;
             let mark = self.taken.len();
-            let comps = self.comps.len();
             self.render_draws(
                 encoder,
                 plan,
-                std::slice::from_ref(draw),
+                &plan.draws[start..=last_drawn],
                 region,
                 target,
                 PassBlend::Additive,
-                i == 0,
+                start == 0,
             );
-            let done: Vec<Target> = self.taken.drain(mark..).collect();
+            start = last_drawn + 1;
+            // A composition a later sample draws again keeps its target;
+            // the pool hands out all the others again, so they are no longer
+            // there to share.
+            let mut at = 0;
+            self.comps.retain(|c| {
+                at += 1;
+                at <= outer_comps
+                    || last_use
+                        .get(&c.first)
+                        .is_some_and(|last| *last > last_drawn)
+            });
+            held.extend(self.taken.drain(mark..));
+            let (kept, done): (Vec<_>, Vec<_>) = held.drain(..).partition(|t| {
+                self.comps[outer_comps..]
+                    .iter()
+                    .any(|c| c.texture == t.texture)
+            });
+            held = kept;
             for t in done {
                 // Kept for the next sample past the free budget, which
                 // would destroy a full-frame target as soon as it is given.
@@ -1152,10 +1507,57 @@ impl Exec<'_> {
                     self.pool.give(t);
                 }
             }
-            // Compositions rendered for this sample lived in those targets,
-            // which the pool hands out again: they are no longer there to
-            // share.
-            self.comps.truncate(comps);
+        }
+    }
+
+    /// Makes the glyphs `text` misses together with those of the text drawn
+    /// after it this frame (what is drawn before it was, or its picture was
+    /// kept), a bounded number at a time.
+    fn prepare_text(&mut self, text: &crate::text::TextPlan) {
+        let made = |t: &crate::text::TextPlan| {
+            self.text.is_prepared(t) || self.text.keeps(t, self.precision, self.working)
+        };
+        if made(text) {
+            return;
+        }
+        let Some(at) = self.texts.iter().position(|t| t.key == text.key) else {
+            return;
+        };
+        let mut items = 0;
+        let mut batch = Vec::new();
+        for &next in self.texts[at..].iter().filter(|t| !made(t)) {
+            items += next.scene.items.len();
+            if items > TEXT_BATCH_ITEMS && !batch.is_empty() {
+                break;
+            }
+            batch.push(next);
+        }
+        self.text.prepare(&batch);
+    }
+
+    /// Whether a motion-blur sample renders no target of its own. Solids,
+    /// stills, video frames and vectors take none from the pool; text and a
+    /// composition do unless the one an earlier sample drew was kept (large
+    /// text and the depth and id surface's compositions are not).
+    fn draws_what_is_there(&self, sample: &Draw) -> bool {
+        let content = match &sample.content {
+            Content::Placed(placed) => &placed.content,
+            content => content,
+        };
+        match content {
+            Content::Solid(_) => true,
+            Content::Texture { source, .. } => match source {
+                Source::Image { .. } | Source::Video { .. } | Source::Vector(_) => true,
+                Source::Text(text) => self.text.keeps(text, self.precision, self.working),
+                Source::Comp(comp) => {
+                    let address = plan_address(comp);
+                    self.twins.iter().any(|(later, first)| {
+                        *later == address && self.comps.iter().any(|c| c.first == *first)
+                    })
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
 
@@ -1186,7 +1588,8 @@ impl Exec<'_> {
         blend: PassBlend,
         clear: bool,
     ) -> Vec<Resolved> {
-        let (resolved, owned) = self.resolve_draws_owned(encoder, plan, draws, region);
+        let over = matches!(blend, PassBlend::Over);
+        let (resolved, owned) = self.resolve_draws_owned(encoder, plan, draws, region, over);
         self.draw_pass_with(encoder, plan, &resolved, region, target, clear, blend);
         // The pass that reads the group passes is recorded.
         for t in owned {
@@ -1435,6 +1838,18 @@ impl Exec<'_> {
         } else {
             wgpu::LoadOp::Load
         };
+        // What the last draw over the whole target hides, and the background,
+        // are not drawn.
+        let area = [
+            ox as u32,
+            oy as u32,
+            ox as u32 + target.width(),
+            oy as u32 + th,
+        ];
+        let cover = match blend {
+            PassBlend::Over => resolved.iter().rposition(|r| hides(r, area)),
+            PassBlend::Additive => None,
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pm composite"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1452,7 +1867,7 @@ impl Exec<'_> {
             multiview_mask: None,
         });
         region_viewport(&mut pass, region, fw, fh, th);
-        if let Some((fill, fill_offset)) = fill_bind.as_ref() {
+        if let Some((fill, fill_offset)) = fill_bind.as_ref().filter(|_| cover.is_none()) {
             pass.set_pipeline(self.pipelines.background(format));
             pass.set_bind_group(0, &quad_bind, &[base]);
             pass.set_bind_group(1, fill, &[*fill_offset]);
@@ -1461,7 +1876,7 @@ impl Exec<'_> {
         // Consecutive draws of one kind keep their pipeline, and a repeated
         // source keeps its group; a pipeline change rebinds the source.
         let mut bound = Bound::default();
-        for (i, r) in resolved.iter().enumerate() {
+        for (i, r) in resolved.iter().enumerate().skip(cover.unwrap_or(0)) {
             let offset = base + ((i + 1) as u64 * UNIFORM_STRIDE) as u32;
             if r.level2.is_some() && r.solid.is_none() {
                 // Level 2: the resampler, or nothing when no part of the

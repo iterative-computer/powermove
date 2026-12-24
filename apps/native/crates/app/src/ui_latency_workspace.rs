@@ -17,11 +17,14 @@ use crate::timeline_surface::TimelineSurface;
 use crate::timeline_tests::{Recorder, Recording};
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, TouchPhase, div, size,
+    StyleRefinement, Styled, TouchPhase, div, size,
 };
 use pm_builtins::{Builtins, Publication};
 use pm_shell::view::Editor;
 use std::{collections::HashMap, sync::Arc};
+
+#[path = "ui_full_draw_tests.rs"]
+mod full_draw;
 
 /// The window's tokens, with `PM_UI_LATENCY_LOOK=<file>` (a
 /// `themes.register` input's `controls`, `materials` and `scopes`) as their
@@ -72,6 +75,8 @@ struct Dock {
     pending: RefCell<HashMap<String, Publication>>,
     views: RefCell<HashMap<String, Entity<SurfaceView>>>,
     scrolls: RefCell<HashMap<String, ScrollHandle>>,
+    bodies: RefCell<std::collections::BTreeMap<String, Entity<crate::builtins::PanelBody>>>,
+    thumbs: RefCell<std::collections::BTreeMap<String, Entity<crate::builtins::PanelThumb>>>,
 }
 
 impl pm_shell::integration::Integration for Dock {
@@ -141,22 +146,39 @@ impl pm_shell::integration::Integration for Dock {
             .entry(id.into())
             .or_default()
             .clone();
-        view.update(cx, |v, _| v.scrolls_in(&handle));
-        let content = view.read(cx).in_body(body);
+        view.update(cx, |v, _| {
+            v.scrolls_in(&handle);
+            v.placed_at(rect.y);
+        });
+        // As `Controller::builtin_panel` draws a side panel: its body view, a
+        // scroll layer (`PanelBody`), and its scroll thumb (`PanelThumb`).
+        let thumb = crate::builtins::PanelThumb::sync(
+            &mut self.thumbs.borrow_mut(),
+            id,
+            &handle,
+            (rect.w, body),
+            &self.tokens,
+            cx,
+        );
+        let panel_body = crate::builtins::PanelBody::around(id, &view, &handle, &thumb, body, cx)
+            .sync(&mut self.bodies.borrow_mut(), id, cx);
+        let keep = {
+            let view = view.clone();
+            gpui::canvas(
+                |_, _, _| (),
+                move |_, _, window, cx| view.read(cx).keep_native_slots(window, cx),
+            )
+            .absolute()
+            .size_0()
+        };
         Some(
             div()
                 .relative()
                 .w_full()
                 .h(px(body))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("panel-body-{id}")))
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&handle)
-                        .scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE))
-                        .child(view.clone().cached(content)),
-                )
+                .child(crate::builtins::PanelBody::shown(&panel_body))
+                .child(keep)
+                .child(thumb)
                 .into_any_element(),
         )
     }
@@ -333,6 +355,8 @@ fn workspace(cx: &mut TestAppContext) -> Result<Workspace, String> {
         pending: RefCell::new(pending),
         views: RefCell::default(),
         scrolls: RefCell::default(),
+        bodies: RefCell::default(),
+        thumbs: RefCell::default(),
     });
     cx.executor().allow_parking();
     let integration = dock.clone();
@@ -794,6 +818,36 @@ fn scroll_position(ws: &Workspace, panel: &str, horizontal: bool) -> f64 {
     body + inner + column.unwrap_or(0.)
 }
 
+/// A person's pause between two gestures, untimed: the app's rest timers (a
+/// panel's wheel rest, a scroll layer's settle, 120 and 150 ms) run as they
+/// would, so no case inherits the scrolling state of the gesture before it.
+/// The bench's clock moves only when told (a fake clock), so without this
+/// those states lasted from one case into the next and the later cases
+/// measured whatever the earlier ones left (PM-710). Shorter than a tooltip's
+/// delay (500 ms), so none opens. Then the display link runs for that long on
+/// the wall clock: the panels' springs (a hover wash the settle started) step
+/// a frame at a time on it and rest before the next case, and playing,
+/// Properties follows the playhead meanwhile (PM-732).
+const PAUSE: Duration = Duration::from_millis(200);
+
+fn pause(ws: &mut Workspace, playback: &mut Option<Playback>) {
+    ws.vcx.executor().advance_clock(PAUSE);
+    let mut probe = Probe::start();
+    ws.settle(&mut probe, playback.as_mut());
+    ws.drain(&mut probe);
+    draw(&mut ws.vcx, &mut probe);
+    let until = Instant::now() + PAUSE;
+    while Instant::now() < until {
+        match playback.as_mut() {
+            Some(p) => p.pace(ws),
+            None => {
+                std::thread::sleep(VSYNC);
+                draw(&mut ws.vcx, &mut probe);
+            }
+        }
+    }
+}
+
 fn scroll_case(
     ws: &mut Workspace,
     playback: &mut Option<Playback>,
@@ -807,6 +861,8 @@ fn scroll_case(
     let Some(at) = scroll_target(ws, panel, horizontal) else {
         return case.skip(format!("no point of {panel} scrolls"));
     };
+    // The probe's steps were a gesture of their own.
+    pause(ws, playback);
     let events: Vec<ScrollWheelEvent> = if momentum {
         let mut e = momentum_events(at, horizontal, 1.);
         e.extend(momentum_events(at, horizontal, -1.));
@@ -874,6 +930,8 @@ fn hover_case(
                     | "option"
                     | "menuitem"
                     | "row"
+                    // A property row in Properties and Effect Controls.
+                    | "group"
                     | "listitem"
                     | "treeitem"
                     | "cell"
@@ -946,6 +1004,53 @@ fn select_case(ws: &mut Workspace, playback: &mut Option<Playback>, id: &str, na
     ws.refresh(&mut probe, None);
     ws.settle(&mut probe, None);
     draw(&mut ws.vcx, &mut probe);
+    case
+}
+
+/// An input that changes nothing by itself: a click where no control is, or a
+/// key with no shortcut, pressed with the pointer over a timeline row.
+fn idle_input_case(
+    ws: &mut Workspace,
+    playback: &mut Option<Playback>,
+    id: &str,
+    name: &str,
+    key: bool,
+) -> Case {
+    let mut case = Case::new(id, "workspace", name);
+    let Some(row) = ws.rows.get("l1").copied() else {
+        return case.skip("timeline rows were not painted");
+    };
+    // The margin left of the docks: a press in the title bar moves the window.
+    let outside = point(px(2.), px(500.));
+    for k in 0..iterations() {
+        if key {
+            // The pointer was used last, as between two shortcuts.
+            let at = point(row.origin.x + px(12. + (k % 2) as f32), row.center().y);
+            ws.vcx.simulate_mouse_move(at, None, Modifiers::none());
+            let mut probe = Probe::start();
+            ws.settle(&mut probe, None);
+        }
+        let sample = step(
+            ws,
+            playback,
+            |ws, probe| {
+                if key {
+                    probe.run(|| {
+                        ws.vcx.simulate_event(gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse("f13").unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        });
+                    });
+                } else {
+                    ws.click(probe, outside);
+                }
+            },
+            false,
+        );
+        case.samples.push(sample);
+    }
+    ws.vcx.simulate_mouse_move(outside, None, Modifiers::none());
     case
 }
 
@@ -1061,6 +1166,215 @@ fn resize_case(ws: &mut Workspace, playback: &mut Option<Playback>, id: &str, na
     case
 }
 
+thread_local! {
+    /// Work this thread did for the app's workers, which the test scheduler
+    /// runs inline: nanoseconds, instructions, and the open task's start.
+    static WORKERS: std::cell::Cell<(u64, u64, Option<(Instant, u64)>)> =
+        const { std::cell::Cell::new((0, 0, None)) };
+}
+
+fn watch_workers(begins: bool) {
+    let (ns, instructions, open) = WORKERS.get();
+    let now = (Instant::now(), thread_instructions().unwrap_or(0));
+    WORKERS.set(match open {
+        None if begins => (ns, instructions, Some(now)),
+        Some((at, from)) if !begins => (
+            ns + (now.0 - at).as_nanos() as u64,
+            instructions + now.1.saturating_sub(from),
+            None,
+        ),
+        _ => (ns, instructions, open),
+    });
+}
+
+/// What the main thread did for one display frame: the tasks since the frame
+/// before, and the draw.
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    tasks_ms: f64,
+    draw_ms: f64,
+    minstr: f64,
+    drew: bool,
+}
+impl Frame {
+    fn ms(&self) -> f64 {
+        self.tasks_ms + self.draw_ms
+    }
+}
+
+/// Frames without a draw that end a gesture: longer than a scroll takes to
+/// settle (150 ms).
+const QUIET: usize = 24;
+
+/// `inputs` a display frame apart (`None`: a frame without one), then frames
+/// until nothing draws any more. As in the app, a window draws only when the
+/// display asks for a frame, and work for the background executor is left out.
+/// After an input a kernel publication reaches the panels as the
+/// Controller's `refresh` and `update_builtins` bring it: every realm
+/// evaluates on its thread, and each tree is handed over as it arrives.
+fn framed(
+    ws: &mut Workspace,
+    mut inputs: std::collections::VecDeque<Option<Box<dyn FnOnce(&mut Workspace)>>>,
+) -> Vec<Frame> {
+    let revision = |ws: &Workspace| published(&ws.rig.kernel);
+    let mut seen = revision(ws);
+    let mut tickets = std::collections::VecDeque::new();
+    ws.vcx.update(|_, cx| cx.set_draws_on_frames(true));
+    gpui::watch_background(Some(watch_workers));
+    let work = |ws: &mut Workspace, f: &mut dyn FnMut(&mut Workspace)| {
+        let (at, from, worker) = (Instant::now(), thread_instructions(), WORKERS.get());
+        f(ws);
+        let (ms, instructions, now) = (at.elapsed(), thread_instructions(), WORKERS.get());
+        (
+            (ms.as_nanos() as f64 - (now.0 - worker.0) as f64) / 1e6,
+            (instructions.unwrap_or(0) as f64 - from.unwrap_or(0) as f64 - (now.1 - worker.1) as f64)
+                / 1e6,
+        )
+    };
+    let mut frames: Vec<Frame> = vec![];
+    let mut next = Instant::now();
+    let mut quiet = 0;
+    while quiet < QUIET || !inputs.is_empty() {
+        // Timers (a scroll's settle) keep the display's time.
+        ws.vcx.executor().advance_clock(VSYNC);
+        let mut frame = Frame::default();
+        let mut add = |(ms, minstr): (f64, f64), draw: bool| {
+            *(if draw { &mut frame.draw_ms } else { &mut frame.tasks_ms }) += ms;
+            frame.minstr += minstr;
+        };
+        if let Some(Some(input)) = inputs.pop_front() {
+            let mut input = Some(input);
+            add(work(ws, &mut |ws| input.take().into_iter().for_each(|i| i(ws))), false);
+        }
+        next += VSYNC;
+        loop {
+            add(
+                work(ws, &mut |ws| {
+                    ws.vcx.run_until_parked();
+                    let now = published(&ws.rig.kernel);
+                    if !Arc::ptr_eq(&now, &seen) {
+                        seen = now;
+                        ws.timeline.update(&mut ws.vcx, |t, cx| t.published(cx));
+                        tickets.extend(ws.rig.runtime.publish().into_iter().filter_map(|(_, t)| t.ok()));
+                    }
+                    while tickets.front().is_some_and(|t: &pm_runtime_v8::Ticket<_>| t.try_take().is_some()) {
+                        tickets.pop_front();
+                        ws.drain(&mut Probe::start());
+                    }
+                }),
+                false,
+            );
+            if Instant::now() >= next {
+                break;
+            }
+            std::thread::sleep(POLL);
+        }
+        let mut drew = false;
+        add(
+            work(ws, &mut |ws| {
+                drew = ws.vcx.update(|window, cx| window.simulate_display_frame(cx))
+            }),
+            true,
+        );
+        frame.drew = drew;
+        quiet = if drew || !tickets.is_empty() { 0 } else { quiet + 1 };
+        frames.push(frame);
+        next = next.max(Instant::now());
+    }
+    gpui::watch_background(None);
+    ws.vcx.update(|_, cx| cx.set_draws_on_frames(false));
+    frames.truncate(frames.len() - QUIET);
+    frames
+}
+
+/// One gesture as its display frames: the sample is its worst frame.
+fn framed_case(
+    ws: &mut Workspace,
+    id: &str,
+    name: &str,
+    mut gesture: impl FnMut(&mut Workspace, usize) -> Vec<Option<Box<dyn FnOnce(&mut Workspace)>>>,
+) -> Case {
+    let mut case = Case::new(id, "workspace", name);
+    let mut all = vec![];
+    for k in 0..iterations() {
+        let inputs = gesture(ws, k).into();
+        let frames = framed(ws, inputs);
+        let worst = frames.iter().copied().max_by(|a, b| a.ms().total_cmp(&b.ms()));
+        let worst = worst.unwrap_or_default();
+        case.samples.push(Sample {
+            input_to_frame_ms: frames.len() as f64 * VSYNC.as_secs_f64() * 1e3,
+            main_ms: worst.ms(),
+            main_cpu_ms: worst.ms(),
+            main_minstr: Some(frames.iter().map(|f| f.minstr).sum()),
+            sliced: true,
+            max_slice_ms: worst.ms(),
+            slices_over: frames.iter().filter(|f| f.ms() > MAIN_SLICE_MS).count() as u32,
+            ..Default::default()
+        });
+        all.push(
+            frames
+                .iter()
+                .map(|f| json!([f.drew, r2(f.tasks_ms), r2(f.draw_ms), r2(f.minstr)]))
+                .collect::<Vec<_>>(),
+        );
+    }
+    case.note("frames", json!(all));
+    case
+}
+
+fn r2(v: f64) -> f64 {
+    (v * 100.).round() / 100.
+}
+
+fn mouse(at: Point<Pixels>, down: bool) -> Option<Box<dyn FnOnce(&mut Workspace)>> {
+    Some(Box::new(move |ws| {
+        if down {
+            ws.vcx.simulate_event(MouseDownEvent {
+                position: at,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            });
+        } else {
+            ws.vcx.simulate_event(MouseUpEvent {
+                position: at,
+                modifiers: Modifiers::none(),
+                button: MouseButton::Left,
+                click_count: 1,
+            });
+        }
+    }))
+}
+
+/// A press, held for the five frames a click takes, and its release.
+fn press(at: Point<Pixels>) -> Vec<Option<Box<dyn FnOnce(&mut Workspace)>>> {
+    let mut steps = vec![mouse(at, true)];
+    steps.extend((0..4).map(|_| None));
+    steps.push(mouse(at, false));
+    steps
+}
+
+/// A wheel step a frame, there and back with a rest between: `count` steps of
+/// `by` points each way.
+fn scroll_steps(
+    at: Point<Pixels>,
+    count: usize,
+    by: f32,
+) -> Vec<Option<Box<dyn FnOnce(&mut Workspace)>>> {
+    let mut steps: Vec<Option<Box<dyn FnOnce(&mut Workspace)>>> = vec![];
+    for v in [-by, by] {
+        for _ in 0..count {
+            steps.push(Some(Box::new(move |ws: &mut Workspace| {
+                let d = point(px(0.), px(v));
+                ws.vcx.simulate_event(wheel(at, d, TouchPhase::Moved, false));
+            })));
+        }
+        steps.extend((0..QUIET).map(|_| None));
+    }
+    steps
+}
+
 /// The surfaces whose scrolling the owner hit, each wheel and trackpad.
 const SCROLLS: [(&str, &str, &str, bool); 7] = [
     ("W1", "Properties (8 effects)", "inspector", false),
@@ -1127,6 +1441,7 @@ fn run_all(ws: &mut Workspace, playback: &mut Option<Playback>, out: &mut Vec<Ca
             continue;
         }
         ws.show_tab(panel);
+        pause(ws, playback);
         ws.published.clear();
         let case = hover_case(
             ws,
@@ -1138,6 +1453,7 @@ fn run_all(ws: &mut Workspace, playback: &mut Option<Playback>, out: &mut Vec<Ca
         push(case, ws, playback);
     }
     if wanted(&format!("K1{tag}")) {
+        pause(ws, playback);
         ws.published.clear();
         let case = select_case(
             ws,
@@ -1148,6 +1464,7 @@ fn run_all(ws: &mut Workspace, playback: &mut Option<Playback>, out: &mut Vec<Ca
         push(case, ws, playback);
     }
     if wanted(&format!("K2{tag}")) {
+        pause(ws, playback);
         ws.published.clear();
         let case = tabs_case(
             ws,
@@ -1158,6 +1475,7 @@ fn run_all(ws: &mut Workspace, playback: &mut Option<Playback>, out: &mut Vec<Ca
         push(case, ws, playback);
     }
     if wanted(&format!("K3{tag}")) {
+        pause(ws, playback);
         ws.published.clear();
         let case = toggle_case(
             ws,
@@ -1168,6 +1486,7 @@ fn run_all(ws: &mut Workspace, playback: &mut Option<Playback>, out: &mut Vec<Ca
         push(case, ws, playback);
     }
     if wanted(&format!("K4{tag}")) {
+        pause(ws, playback);
         ws.published.clear();
         let case = resize_case(
             ws,
@@ -1176,6 +1495,100 @@ fn run_all(ws: &mut Workspace, playback: &mut Option<Playback>, out: &mut Vec<Ca
             &format!("Resize the right dock (per move){when}"),
         );
         push(case, ws, playback);
+    }
+    for (id, name, key) in [
+        ("K5", "Click where no control is", false),
+        ("K6", "Press a key with no shortcut", true),
+    ] {
+        if !wanted(&format!("{id}{tag}")) {
+            continue;
+        }
+        pause(ws, playback);
+        ws.published.clear();
+        let case = idle_input_case(
+            ws,
+            playback,
+            &format!("{id}{tag}"),
+            &format!("{name}{when}"),
+            key,
+        );
+        push(case, ws, playback);
+    }
+    if playback.is_none() {
+        for (id, name) in [
+            ("F1", "Select a layer, worst display frame"),
+            ("F2", "Switch tabs, worst display frame"),
+            ("F3", "Resize the right dock, worst display frame"),
+        ] {
+            if !wanted(id) {
+                continue;
+            }
+            pause(ws, playback);
+            ws.published.clear();
+            let case = match id {
+                "F1" => framed_case(ws, id, name, |ws, k| {
+                    let row = ws.rows[if k % 2 == 0 { "l1" } else { "l0" }];
+                    press(point(row.origin.x + px(12.), row.center().y))
+                }),
+                "F2" => framed_case(ws, id, name, |ws, k| {
+                    let tab = if k % 2 == 0 { "assets" } else { "layer-effects" };
+                    let r = ws.editor.read_with(&ws.vcx, |e, _| e.tab_rect(tab));
+                    r.map_or(vec![], |r| {
+                        press(point(px(r.x + r.w / 2.), px(r.y + r.h / 2.)))
+                    })
+                }),
+                _ => framed_case(ws, id, name, |ws, k| {
+                    let divider = ws.editor.read_with(&ws.vcx, |e, _| {
+                        let right = e.layout.docks.iter().position(|d| d.id == "right")?;
+                        e.dividers()
+                            .iter()
+                            .find(|d| d.dock == right && d.group.is_none())
+                            .map(|d| d.rect)
+                    });
+                    let Some(r) = divider else { return vec![] };
+                    let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+                    let step = if k % 2 == 0 { -6. } else { 6. };
+                    let mut inputs = vec![mouse(point(px(x), px(y)), true)];
+                    for n in 1..=12 {
+                        let at = point(px(x + step * n as f32), px(y));
+                        inputs.push(Some(Box::new(move |ws: &mut Workspace| {
+                            ws.vcx.simulate_event(MouseMoveEvent {
+                                position: at,
+                                pressed_button: Some(MouseButton::Left),
+                                modifiers: Modifiers::none(),
+                            })
+                        })));
+                    }
+                    inputs.push(mouse(point(px(x + step * 12.), px(y)), false));
+                    inputs
+                }),
+            };
+            push(case, ws, playback);
+        }
+        for (id, what, panel) in [
+            ("F4", "Properties", "inspector"),
+            ("F5", "Effect Controls", "layer-effects"),
+            ("F6", "Effects browser", "fxbrowser"),
+            ("F7", "Project panel", "assets"),
+        ] {
+            for (suffix, kind, count, by) in [("", "Scroll", 90, 4.), ("m", "Flick", 24, 60.)] {
+                let id = format!("{id}{suffix}");
+                if !wanted(&id) {
+                    continue;
+                }
+                ws.show_tab(panel);
+                let name = format!("{kind} {what} there and back, worst display frame");
+                let Some(at) = scroll_target(ws, panel, false) else {
+                    let case = Case::new(&id, "workspace", &name);
+                    push(case.skip(format!("no point of {panel} scrolls")), ws, playback);
+                    continue;
+                };
+                pause(ws, playback);
+                ws.published.clear();
+                let case = framed_case(ws, &id, &name, |_, _| scroll_steps(at, count, by));
+                push(case, ws, playback);
+            }
+        }
     }
 }
 

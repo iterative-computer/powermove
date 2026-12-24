@@ -350,8 +350,9 @@ test("a point's pad writes X and Y as one binding, and a gradient's bar its midp
       (n) =>
         n.props["data-pm-component"] === "number-field" && n.props.label === axis,
     );
-    expect(field?.props.style).toMatchObject({
-      width: { token: "metrics.grade_field" },
+    // Each axis is a well that fills its half of the row, named by its letter.
+    expect(field?.props.metadata).toMatchObject({
+      prefix: { text: axis.slice(-1) },
     });
   }
   await f.root.dispose();

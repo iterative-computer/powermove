@@ -1,7 +1,7 @@
 //! MCP-owned hold policy. The kernel never owns or polls this queue.
 //! Time is supplied by the host so an idle queue schedules no work.
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 pub const RELEASE_DELAY_MS: u64 = 250;
 pub const TOOL_WAIT_MS: u64 = 4_000;
@@ -31,7 +31,6 @@ pub enum Resolution {
 pub enum Admission {
     Apply(Vec<Write>),
     Held { ticket: u64 },
-    UserOwned { path: Path, value: Value },
 }
 struct Held {
     ticket: u64,
@@ -41,7 +40,6 @@ struct Held {
 pub struct HoldQueue {
     gestures: HashSet<u64>,
     fields: HashSet<Path>,
-    owned: HashMap<Path, Value>,
     held: VecDeque<Held>,
     released_at: Option<u64>,
     next_ticket: u64,
@@ -63,24 +61,7 @@ impl HoldQueue {
         self.fields.remove(path);
         self.release_if_clear(now);
     }
-    /// Call only for committed Interface changes, never for agent revisions.
-    pub fn user_changed(&mut self, path: Path, value: Value) {
-        self.owned.insert(path, value);
-    }
-    /// An explicit steer can give a path back to this turn.
-    pub fn allow_steered(&mut self, path: &Path) {
-        self.owned.remove(path);
-    }
     pub fn admit(&mut self, writes: Vec<Write>) -> Admission {
-        if let Some((write, value)) = writes
-            .iter()
-            .find_map(|w| self.owned.get(&w.path).map(|v| (w, v)))
-        {
-            return Admission::UserOwned {
-                path: write.path.clone(),
-                value: value.clone(),
-            };
-        }
         if !self.gestures.is_empty()
             || !self.held.is_empty()
             || writes.iter().any(|w| self.fields.contains(&w.path))
@@ -99,7 +80,6 @@ impl HoldQueue {
         }
     }
     /// Only the host's release event calls this, after the 250 ms grace period.
-    /// A held transaction is atomic; if one write loses, drop the transaction.
     pub fn resolve(&mut self, now: u64) -> Vec<Resolution> {
         if !self.gestures.is_empty()
             || !self.fields.is_empty()
@@ -111,21 +91,9 @@ impl HoldQueue {
         }
         self.held
             .drain(..)
-            .map(|h| {
-                if let Some(w) = h.writes.iter().find(|w| self.owned.contains_key(&w.path)) {
-                    Resolution::Dropped {
-                        ticket: h.ticket,
-                        reason: format!(
-                            "The user changed {} · {} while this transaction waited.",
-                            w.path.layer, w.path.property
-                        ),
-                    }
-                } else {
-                    Resolution::Applied {
-                        ticket: h.ticket,
-                        writes: h.writes,
-                    }
-                }
+            .map(|h| Resolution::Applied {
+                ticket: h.ticket,
+                writes: h.writes,
             })
             .collect()
     }
@@ -187,20 +155,15 @@ mod tests {
         assert_eq!(q.pending(), 0);
     }
     #[test]
-    fn user_wins_and_owns_the_path_for_the_rest_of_the_turn() {
+    fn blur_releases_the_write_and_allows_subsequent_edits() {
         let mut q = HoldQueue::default();
         q.focus(path("scale"));
         q.admit(vec![write("scale")]);
-        q.user_changed(path("scale"), json!(118));
         q.blur(&path("scale"), 0);
         assert!(matches!(
             q.resolve(250).as_slice(),
-            [Resolution::Dropped { ticket: 1, .. }]
+            [Resolution::Applied { ticket: 1, .. }]
         ));
-        assert!(
-            matches!(q.admit(vec![write("scale")]),Admission::UserOwned{value,..} if value==json!(118))
-        );
-        q.allow_steered(&path("scale"));
         assert!(matches!(q.admit(vec![write("scale")]), Admission::Apply(_)));
     }
     #[test]
@@ -254,18 +217,4 @@ pub fn touch_field(project: &str, field: &str, active: bool) {
 }
 pub fn typing(project: &str) -> bool {
     fields().lock().unwrap().iter().any(|(id, _)| id == project)
-}
-
-// A fresh human steer can authorize a specific owned value. The write must
-// explicitly opt out of preserveHandEdits; the grant is consumed by that batch.
-fn steers() -> &'static std::sync::Mutex<HashMap<String, u64>> {
-    static STEERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
-        std::sync::OnceLock::new();
-    STEERS.get_or_init(Default::default)
-}
-pub fn record_steer(project: &str) {
-    *steers().lock().unwrap().entry(project.into()).or_default() += 1;
-}
-pub fn steer_epoch(project: &str) -> u64 {
-    steers().lock().unwrap().get(project).copied().unwrap_or(0)
 }

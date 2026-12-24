@@ -101,6 +101,9 @@ pub fn add(
         Role::Object => {
             node["id"] = json!(id);
             node["parent"] = Value::Null;
+            if let Some(code) = crate::code::of(&node) {
+                pm_code3d::check(code).map_err(|e| Error(e.0))?;
+            }
             let mut n = schema::object(node)?;
             let p = n["p"].clone();
             visible = visibility(&p["visible"])?;
@@ -290,7 +293,7 @@ pub fn plan(
         .ok_or_else(|| Error("Composition has no layers".into()))?;
     let mut actions = vec![];
     // Legacy sample-count commands and composition policy are one atomic edit,
-    // as on Studio's source branch. Reads of old documents keep Production's
+    // as on Studio's source branch. Reads of old documents keep Final's
     // default without rewriting their serialized camera data.
     if operation == "set_environment" && args["patch"].get("samples").is_some() {
         let samples = args["patch"]["samples"]
@@ -495,6 +498,16 @@ pub fn plan(
             }
             patch.as_object_mut().unwrap().remove("p");
             if role == Role::Object {
+                // Replacing a baked mesh outside the modeling API detaches the
+                // recipe. A later assembly edit must not resurrect stale data.
+                if patch.get("source").is_some() && patch.get("modeling").is_none() {
+                    data["object"].as_object_mut().unwrap().remove("modeling");
+                }
+                if let Some(code) = crate::code::of(&patch).map(str::to_owned) {
+                    data["object"]["code"] = crate::code::revise(&data["object"], &code)?;
+                } else if patch.get("source").is_some() {
+                    data["object"].as_object_mut().unwrap().remove("code");
+                }
                 if let Some(mat) = patch.get_mut("material") {
                     if let Some(p) = mat.get("p") {
                         for (k, v) in p

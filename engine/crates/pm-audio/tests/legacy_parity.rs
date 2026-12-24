@@ -152,7 +152,8 @@ fn ceiling(name: &str, todays_ffmpeg: bool) -> Ceiling {
         // 1/32767: a 3.05e-5 gain (−90.3 dB below the clip's level) on half
         // of each waveform, about −105 dBFS at its −14 dBFS mix.
         "corpus-media-audio" => Ceiling::Mix(if todays_ffmpeg { -105.0 } else { -90.0 }),
-        "embedded" if !todays_ffmpeg => Ceiling::Mix(-105.0),
+        // One AAC soundtrack, in three projects.
+        "embedded" | "animated-trim" | "conformed" if !todays_ffmpeg => Ceiling::Mix(-105.0),
         "mono" if !todays_ffmpeg => Ceiling::Mix(-150.0),
         // Today's bus sums its clips in the order of a pointer hash set
         // (`AudioSummingJunction::outputs_`), so where three or more clips
@@ -167,6 +168,25 @@ fn ceiling(name: &str, todays_ffmpeg: bool) -> Ceiling {
         n if n.starts_with("real-") => Ceiling::Mix(-240.0),
         _ => Ceiling::Mix(-240.0),
     }
+}
+
+/// What the captured app should have played, from what it did. The captures
+/// come from a build without 2b1fa379ab (in 1.2.0): it moved a clip that starts
+/// before its composition to the composition's start, so all of it sounded
+/// that much late. The mixer plays it in place, as 1.2.0 does. With the
+/// playhead at 1.2 s `precomp-trim-playhead` has a trim of 0.5 s, which puts
+/// its clip at 0.2 s - 0.5 s = -0.3 s; it is heard from 0.2 s, where its layer
+/// starts. The recording ends 0.3 s early then: the rest has nothing to
+/// compare with.
+fn without_late_start(name: &str, recorded: Vec<f32>, rate: u32) -> Vec<f32> {
+    if name != "precomp-trim-playhead" {
+        return recorded;
+    }
+    let sample = |tenths: u32| (tenths * rate / 10) as usize;
+    let (opens, closes, late) = (sample(2), sample(22), sample(3));
+    let mut moved = vec![0.0; opens];
+    moved.extend_from_slice(&recorded[opens + late..closes]);
+    moved
 }
 
 fn db(x: f64) -> f64 {
@@ -229,6 +249,7 @@ fn offline_mixes_match_todays_export_audio() {
         let lc = channels as usize;
         let legacy: Vec<Vec<f32>> = (0..lc)
             .map(|c| legacy.iter().skip(c).step_by(lc).copied().collect())
+            .map(|channel| without_late_start(&name, channel, rate))
             .collect();
         let n = ours[0].len().min(legacy[0].len());
         let (mut peak, mut sq, mut sig) = (0f64, 0f64, 0f64);

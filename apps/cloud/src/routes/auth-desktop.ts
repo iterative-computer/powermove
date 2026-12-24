@@ -1,8 +1,9 @@
 import { Hono, type Context } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { ApiError, Auth } from '@powermove/registry/wire';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { desktopAuth } from '../db/schema';
+import { session as sessionTable } from '../db/auth-schema';
 import type { Env } from '../env';
 import { createAuth } from '../auth';
 import { rateAuth } from './session';
@@ -32,6 +33,8 @@ async function challengeOf(verifier: string): Promise<string | null> {
   }
   return base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes))));
 }
+/** How long a started flow stays usable: its row's expiry less this is when it started. */
+const FLOW_MS = 600000;
 async function start(c: Context<Env>, done: string, state: string, challenge: string): Promise<Response> {
   await rateAuth(c);
   await enforce(c, 'auth_start_ip', clientIp(c));
@@ -39,7 +42,7 @@ async function start(c: Context<Env>, done: string, state: string, challenge: st
     throw new ApiError({ error: 'bad_request' });
   }
   try {
-    await c.var.data.db.insert(desktopAuth).values({ state, challenge, expiresAt: new Date(Date.now() + 600000) });
+    await c.var.data.db.insert(desktopAuth).values({ state, challenge, expiresAt: new Date(Date.now() + FLOW_MS) });
   } catch (error) {
     if (
       (error as {
@@ -113,7 +116,9 @@ async function inBrowser(c: Context<Env>, run: () => Promise<Response>): Promise
   }
 }
 
-/* The browser that just signed in gets a one-time token for the flow's state; the PKCE exchange turns it into a session. */
+/* The browser that just signed in gets a one-time token for the flow's state; the PKCE exchange turns it into a session.
+   Only the sign-in this flow sent the browser through finishes it: a session the browser held before the flow started
+   is refused. */
 async function mint(c: Context<Env>, state: string): Promise<string> {
   const auth = createAuth(c.var.data, c.env);
   const browser = await auth.api.getSession({ headers: c.req.raw.headers }).catch(() => null);
@@ -121,7 +126,10 @@ async function mint(c: Context<Env>, state: string): Promise<string> {
     throw new ApiError({ error: 'unauthorized' });
   }
   const [row] = await c.var.data.db.select().from(desktopAuth).where(eq(desktopAuth.state, state)).limit(1);
-  if (!row || row.consumedAt || row.expiresAt <= new Date()) {
+  if (
+    !row || row.consumedAt || row.expiresAt <= new Date() ||
+    browser.session.createdAt.getTime() < row.expiresAt.getTime() - FLOW_MS
+  ) {
     throw new ApiError({ error: 'unauthorized' });
   }
   let token: string;
@@ -132,12 +140,14 @@ async function mint(c: Context<Env>, state: string): Promise<string> {
   }
   // Some browsers load the done page twice; whichever copy the person sees
   // must work, so a repeat load adds its token beside the earlier one (a few
-  // at most, until the exchange consumes the flow).
-  const hashes = row.tokenHash ? row.tokenHash.split(' ') : [];
-  if (hashes.length >= MAX_TOKENS) {
+  // at most, until the exchange consumes the flow). Each is kept as its hash
+  // and the id of the browser session it came from.
+  const minted = row.tokenHash ? row.tokenHash.split(' ') : [];
+  if (minted.length >= MAX_TOKENS) {
     throw new ApiError({ error: 'unauthorized' });
   }
-  const [updated] = await c.var.data.db.update(desktopAuth).set({ tokenHash: [...hashes, await sha(token)].join(' ') }).where(
+  const entry = `${await sha(token)}:${browser.session.id}`;
+  const [updated] = await c.var.data.db.update(desktopAuth).set({ tokenHash: [...minted, entry].join(' ') }).where(
     and(
       eq(desktopAuth.state, state),
       row.tokenHash ? eq(desktopAuth.tokenHash, row.tokenHash) : isNull(desktopAuth.tokenHash),
@@ -154,7 +164,7 @@ const MAX_TOKENS = 3;
 async function matchesAny(token: string, stored: string): Promise<boolean> {
   const hash = await sha(token);
   let found = false;
-  for (const candidate of stored.split(' ')) found = constantTimeEqual(hash, candidate) || found;
+  for (const entry of stored.split(' ')) found = constantTimeEqual(hash, entry.split(':')[0]!) || found;
   return found;
 }
 
@@ -178,6 +188,10 @@ async function exchange(c: Context<Env>, state: string, token: string, verifier:
       if (!created) {
         throw new Error('session creation failed');
       }
+      // The browser sessions that finished this flow have done their work. They end here, so signing out of the app
+      // or the panel leaves nothing on this origin that still acts as the account.
+      const browsers = row.tokenHash.split(' ').flatMap((entry) => entry.split(':').slice(1));
+      await tx.delete(sessionTable).where(inArray(sessionTable.id, [verified.session.id, ...browsers]));
       return created;
     });
     return c.json({ token: session.token, expiresAt: session.expiresAt.toISOString() });

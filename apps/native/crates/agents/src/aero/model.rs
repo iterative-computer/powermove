@@ -298,9 +298,12 @@ pub(super) fn deliver(
     headers: &[(String, String)],
     body: &[u8],
 ) {
-    deliver_with_progress(model, remote, fetch, url, headers, body, &|_| {})
+    deliver_with_progress(model, remote, fetch, url, headers, body, &|_| {}, &|_, _| {})
 }
 
+/// Hands a response to the core, and the script call in it to `written` as
+/// it comes ([`crate::live`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn deliver_with_progress(
     model: &Model,
     remote: Remote,
@@ -309,7 +312,13 @@ pub(super) fn deliver_with_progress(
     headers: &[(String, String)],
     body: &[u8],
     progress: &dyn Fn(String),
+    written: &dyn Fn(&str, Option<&str>),
 ) {
+    let stream = std::cell::RefCell::new(crate::live::Stream::default());
+    let push = |bytes: &[u8]| {
+        stream.borrow_mut().feed(bytes, written);
+        push(remote, fetch, bytes)
+    };
     let result = match &model.transport {
         Transport::Live(live) => {
             *model.failure.lock().unwrap() = None;
@@ -323,6 +332,7 @@ pub(super) fn deliver_with_progress(
                 enriched.as_deref().unwrap_or(body),
                 &model.failure,
                 progress,
+                &push,
             );
             let mut failure = model.failure.lock().unwrap();
             match &result {
@@ -339,7 +349,7 @@ pub(super) fn deliver_with_progress(
         Transport::Fake(fake) => {
             let content = response(fake(body), body);
             if let Some(content) = content {
-                status(remote, fetch, 200).and_then(|_| push(remote, fetch, content.as_bytes()))
+                status(remote, fetch, 200).and_then(|_| push(content.as_bytes()))
             } else {
                 // A held fake hangs until cancellation retires the fetch.
                 while remote.fetch_disposition(fetch) != Disposition::Retired {
@@ -348,8 +358,11 @@ pub(super) fn deliver_with_progress(
                 return;
             }
         }
-        Transport::Replay(base) => deliver_replay(base, remote, fetch, url, body),
+        Transport::Replay(base) => deliver_replay(base, remote, fetch, url, body, &push),
     };
+    if result.is_err() || remote.fetch_disposition(fetch) == Disposition::Retired {
+        stream.borrow().broken(written);
+    }
     let _ = remote.fetch_finish(fetch, result.is_ok());
 }
 
@@ -359,6 +372,7 @@ fn deliver_replay(
     fetch: u64,
     url: &str,
     body: &[u8],
+    push: &dyn Fn(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let url = Url::parse(url).map_err(|e| e.to_string())?;
     if &url != base {
@@ -385,7 +399,7 @@ fn deliver_replay(
         if len == 0 {
             break;
         }
-        push(remote, fetch, &buffer[..len])?;
+        push(&buffer[..len])?;
     }
     Ok(())
 }
@@ -402,6 +416,7 @@ fn deliver_live(
     body: &[u8],
     failed: &std::sync::Mutex<Option<String>>,
     progress: &dyn Fn(String),
+    push: &dyn Fn(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     use crate::edge::{Chunk, NetRequest};
     let origin = pm_aero_core::origin_of(url);
@@ -522,7 +537,7 @@ fn deliver_live(
                     status(remote, fetch, code)?;
                     entered = true;
                 }
-                push(remote, fetch, &safe)
+                push(&safe)
             }
         });
         done.store(true, std::sync::atomic::Ordering::Release);
@@ -544,8 +559,6 @@ fn deliver_live(
                 *failed.lock().unwrap() = Some(explain(words));
                 status(remote, fetch, 400)?;
                 return push(
-                    remote,
-                    fetch,
                     br#"{"error":{"code":"context_length_exceeded"}}"#,
                 );
             }
@@ -643,7 +656,7 @@ fn deliver_live(
             return Err(words);
         }
         *failed.lock().unwrap() = Some(words);
-        return status(remote, fetch, code).and_then(|_| push(remote, fetch, &safe));
+        return status(remote, fetch, code).and_then(|_| push(&safe));
     }
     Err("Aero couldn’t reconnect. Try again.".into())
 }

@@ -34,6 +34,27 @@ pub(crate) fn finish(ticket: Ticket<Evaluation>) -> Evaluation {
         thread::sleep(Duration::from_millis(1));
     }
 }
+/// The next publication a panel sends that `ready` accepts. The panel's worker
+/// publishes on its own time, after the ticket of what asked for it is done.
+#[track_caller]
+pub(crate) fn publication(
+    panels: &Builtins,
+    ready: impl Fn(&Publication) -> bool,
+) -> Publication {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(publication) = panels.take_publications().into_iter().rev().find(&ready) {
+            return publication;
+        }
+        assert!(Instant::now() < deadline, "no such publication: {:?}", panels.take_errors());
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+/// Whether a publication has a node with this `prop`.
+pub(crate) fn has(publication: &Publication, prop: &str, value: &str) -> bool {
+    let nodes = publication.surface.nodes();
+    nodes.values().any(|n| n.props.get(prop).and_then(Value::as_str) == Some(value))
+}
 pub(crate) fn actor() -> KernelActor {
     let actor = KernelActor::spawn(KernelConfig::default());
     let project=pm_model::json::parse(r##"{"id":"synthetic","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[{"id":"a","type":"shape","name":"Headline","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]},"position.x":{"v":320,"kf":[]},"position.y":{"v":180,"kf":[]}},"d":{"w":100,"h":100},"fx":[]}]}"##).unwrap();
@@ -91,14 +112,13 @@ fn queue_busy_builtin_publication_arrives_without_another_change() {
     let (_, update) = panels.publish().pop().unwrap();
     finish(held);
     finish(update.expect("publication survives a full queue"));
-    let updated = panels.take_publications().pop().unwrap();
-    assert!(
+    publication(&panels, |updated| {
         updated
             .surface
             .nodes()
             .values()
             .any(|node| node.text == "Headline")
-    );
+    });
     panels.close();
     actor.shutdown();
 }
@@ -128,7 +148,7 @@ fn queue_panel() -> (KernelActor, Builtins, Publication, u64, Realm) {
         }
     });
     finish(panels.mount_extension(QUEUE_PANEL, &graph, None).unwrap());
-    let publication = panels.take_publications().pop().unwrap();
+    let publication = publication(&panels, |p| has(p, "id", "queue-target"));
     let id = publication
         .surface
         .nodes()
@@ -330,6 +350,39 @@ fn authored_effect_controls_mount_and_follow_kernel_selection() {
             .iter()
             .any(|(_, n)| n.label() == Some("Effect Controls"))
     );
+    assert!(panels.take_errors().is_empty());
+}
+/// Another layer's rows wait until their fields are bound, its effects do
+/// not: Properties shows both in one commit, never a mix of two layers, and
+/// builds one tree per selection.
+#[test]
+fn a_selection_changes_properties_in_one_commit() {
+    let actor = actor();
+    let project = pm_model::json::parse(r##"{"id":"synthetic","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[
+        {"id":"a","type":"shape","name":"Headline","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]}},"d":{"w":100,"h":100},"fx":[]},
+        {"id":"b","type":"text","name":"Caption","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":50,"kf":[]}},"d":{"text":"Hello","size":40},"fx":[{"id":"f","type":"blur","on":true,"p":{}}]}]}"##).unwrap();
+    actor.handle().open("two", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let select = |id: &str| {
+        let call = SelectionCall::Layers { ids: vec![id.into()], add: false };
+        actor.handle().call("two", Request::new(Caller::native(), call)).wait().unwrap().unwrap();
+    };
+    select("a");
+    let mut panels = Builtins::new(actor.handle(), "two", || {}).unwrap();
+    finish(panels.mount("inspector").unwrap());
+    let mut shown = publication(&panels, |p| p.panel == "inspector");
+    for (id, name, others, blurred) in [("b", "Caption", "Headline", true), ("a", "Headline", "Caption", false)] {
+        select(id);
+        for (_, ticket) in panels.publish() {
+            finish(ticket.unwrap());
+        }
+        let next = publication(&panels, |p| p.panel == "inspector");
+        let texts: Vec<_> = next.surface.nodes().values().map(|n| n.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains(name)), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains(others)), "{texts:?}");
+        assert_eq!(texts.contains(&"Gaussian Blur"), blurred, "{texts:?}");
+        assert_eq!(next.surface.revision(), shown.surface.revision() + 1, "one commit for {id}");
+        shown = next;
+    }
     assert!(panels.take_errors().is_empty());
 }
 #[test]
@@ -892,6 +945,26 @@ fn a_chosen_font_and_a_chosen_colour_reach_the_layer_through_their_rows() {
     model.sync(kernel.published("synthetic").unwrap());
     let text = pm_model::json::to_canonical_string(&model.layer("a").unwrap().to_owned());
     assert!(text.contains("#FF5A36"), "{text}");
+    // Its opacity is the other half of the same value: each field keeps what
+    // the other says.
+    let opacity = colour["control"]["opacityBinding"]["handle"]
+        .as_str()
+        .unwrap();
+    assert_eq!(colour["control"]["opacity"], 100.);
+    for (handle, value, stored) in [
+        (opacity, pm_model::Value::Number(50.), "#FF5A3680"),
+        (hex, "34c759".into(), "#34C75980"),
+        (opacity, pm_model::Value::Number(100.), "#34C759\""),
+    ] {
+        let request = presenter
+            .write(&mut model, Caller::native(), handle, value, 0.)
+            .unwrap();
+        let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)));
+        model.sync(kernel.published("synthetic").unwrap());
+        let text = pm_model::json::to_canonical_string(&model.layer("a").unwrap().to_owned());
+        assert!(text.contains(stored), "{stored}: {text}");
+    }
 }
 
 #[test]
@@ -1699,10 +1772,11 @@ fn properties_independent_corners_seed_from_uniform_radius_in_one_actor_edit() {
     }
     let publication = presenter.snapshot(&mut model, 0., false).unwrap();
     assert_eq!(
-        publication["sections"][0]["rows"]
+        publication["sections"]
             .as_array()
             .unwrap()
             .iter()
+            .flat_map(|s| s["rows"].as_array().unwrap())
             .filter(|r| r["id"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("content.radius")))
@@ -2014,6 +2088,45 @@ fn viewer_repeated_publications_keep_usable_native_tickets_until_model_changes()
 /// One set of play controls on screen: with a timeline in the workspace the
 /// viewer publishes no transport (no play buttons, no timecode); without one,
 /// it carries both. Unknown (before the first layout) keeps the viewer's.
+#[test]
+fn viewer_studio_badge_requires_active_work_even_without_a_progress_report() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let call = pm_kernel::Call::Transact {
+        label: None,
+        expected_revision: None,
+        body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Scene3dCommand::Apply {
+            comp: None,
+            args: data::model(&json!({
+                "operation":"add_object","id":"box","object":{"source":{"primitive":"box"}}
+            })).unwrap(),
+            selection: vec![],
+            time: 0.,
+            autokey: false,
+        }.into()]),
+    };
+    kernel.call("synthetic", Request::new(Caller::native(), call)).wait().unwrap().unwrap();
+    let identity = pm_surface::host_api::Identity {
+        realm: "viewer-render-status".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(kernel, identity, "viewer", false).unwrap();
+    let mut publish = |facts: Value| {
+        backend.native.facts = Arc::new(facts);
+        backend.viewer_snapshot().unwrap()["model"]["studio"].clone()
+    };
+    let idle = publish(json!({"playing":false}));
+    assert_eq!(idle["hasScene"], true);
+    assert!(idle["render"].is_null());
+    let job = json!({"id":1,"width":1920,"height":1080});
+    let active = publish(json!({"studioRender":job}));
+    assert_eq!(active["render"], job);
+    assert_eq!(publish(json!({"studioRender":job,"playing":true})), idle);
+    assert_eq!(publish(json!({"studioRefineProgress":{"stage":"sampling"}})), idle);
+    assert_eq!(publish(json!({})), idle);
+}
+
 #[test]
 fn the_viewer_shows_transport_only_when_no_timeline_is_shown() {
     let actor = actor();
@@ -2543,34 +2656,52 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
     select_layer(&kernel, "a");
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
-    let publication = panels.take_publications().pop().unwrap();
-    let handle = publication
-        .surface
-        .nodes()
-        .values()
-        .find(|n| n.props.get("id").and_then(Value::as_str) == Some("value:opacity:0"))
-        .unwrap()
-        .props["binding"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    finish(panels.realms.lock().unwrap().get("inspector").unwrap().eval("__pmBuiltin.command('panel.inspector',{type:'collapse',section:'transform',collapsed:true})").unwrap());
-    let before = kernel.published("synthetic").unwrap().revision();
-    let ticket = panels.write("inspector", &handle, json!(77.)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(result) = ticket.try_take() {
-            assert!(result.is_err());
-            break;
+    let act = |panels: &mut Builtins, intent: Value| {
+        let script = format!("__pmBuiltin.command('panel.inspector',{intent})");
+        finish(panels.realms.lock().unwrap().get("inspector").unwrap().eval(&script).unwrap());
+    };
+    let handle = |panels: &mut Builtins, field: &dyn Fn(&str) -> bool| {
+        panels
+            .take_publications()
+            .pop()
+            .unwrap()
+            .surface
+            .nodes()
+            .values()
+            .find(|n| n.props.get("id").and_then(Value::as_str).is_some_and(field))
+            .unwrap()
+            .props["binding"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let write = |panels: &mut Builtins, handle: &str| {
+        let ticket = panels.write("inspector", handle, json!(77.)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(result) = ticket.try_take() {
+                return result.is_ok();
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
         }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(1));
-    }
+    };
+    let collapse = |section: &str| json!({"type":"collapse","section":section,"collapsed":true});
+    // Opacity is Transform's in the model and stands in Appearance, which folds
+    // by itself: it can still be edited.
+    let opacity = handle(&mut panels, &|id| id == "value:opacity:0");
+    act(&mut panels, collapse("transform"));
+    assert!(write(&mut panels, &opacity));
+    act(&mut panels, json!({"type":"section-action","section":"masks","action":"mask"}));
+    let feather = handle(&mut panels, &|id| id.starts_with("value:m.") && id.contains(".feather"));
+    act(&mut panels, collapse("masks"));
+    let before = kernel.published("synthetic").unwrap().revision();
+    assert!(!write(&mut panels, &feather));
     assert_eq!(kernel.published("synthetic").unwrap().revision(), before);
 }
 
 #[test]
-fn forgetting_a_project_note_is_a_user_metadata_edit_even_with_memory_off() {
+fn legacy_project_notes_are_neither_published_nor_editable_in_settings() {
     let dir = tempfile::tempdir().unwrap();
     let actor = KernelActor::spawn(KernelConfig {
         journal_root: Some(dir.path().join("journals")),
@@ -2590,140 +2721,74 @@ fn forgetting_a_project_note_is_a_user_metadata_edit_even_with_memory_off() {
     };
     let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
     let before = backend.settings_snapshot().unwrap();
-    assert_eq!(before["memory"]["forget"], true);
-    assert_eq!(before["memory"]["enabled"], false);
-    let p = kernel.published("P").unwrap();
-    let models::NativeCommand::Kernel(request) = backend.native_command("panel.settings", &json!({
-        "revision":before["revision"],"action":{"type":"row","id":"memory.forget","action":"remove"}
-    })).unwrap() else { panic!("metadata request") };
-    assert_eq!(request.expected_document, Some(p.snapshot.doc_id));
-    assert_eq!(request.caller.origin, pm_kernel::Origin::Interface);
-    let ack = kernel.call_blocking("P", request).unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { total: 1, .. }),
-        "{ack:?}"
-    );
-    let after = backend.settings_snapshot().unwrap();
-    assert_eq!(after["memory"]["enabled"], false);
-    assert_eq!(after["memory"]["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(after["memory"]["entries"][0]["id"], "keep");
-    assert_eq!(kernel.published("P").unwrap().revision(), p.revision());
+    assert!(before.get("memory").is_none());
+    assert!(before["rows"].as_array().unwrap().iter().all(|r| r["id"] != "memory.enabled"));
+    for action in [
+        json!({"type":"row","id":"memory.forget","action":"remove"}),
+        json!({"type":"write","id":"memory.enabled","value":true}),
+    ] {
+        assert!(backend.native_command("panel.settings", &json!({
+            "revision":before["revision"],"action":action
+        })).is_err());
+    }
+    actor.shutdown();
 }
 
+/// Settings › Project › Old Notes: only for a project that holds notes, never
+/// with what they say, and its presses reach the app for that document.
 #[test]
-fn memory_settings_follow_durable_metadata_without_history_or_edited_changes() {
+fn old_notes_have_a_row_only_while_the_project_holds_some() {
     let dir = tempfile::tempdir().unwrap();
     let actor = KernelActor::spawn(KernelConfig {
         journal_root: Some(dir.path().join("journals")),
         ..Default::default()
     });
     let kernel = actor.handle();
-    let project=pm_model::json::parse(r#"{"id":"P","name":"Synthetic","w":320,"h":180,"fps":30,"dur":2,"layers":[],"assets":{},"comps":{},"future":"\ud800"}"#).unwrap();
-    kernel
-        .open("P", OpenSource::Untitled(project))
-        .wait()
-        .unwrap()
-        .unwrap();
+    let project = pm_model::json::parse(r#"{"id":"P","name":"Notes","w":320,"h":180,"fps":30,"dur":2,"layers":[],"assets":{},"comps":{},"memory":[],"nativeMemoryArchive":[{"id":"old","kind":"fact","text":"Synthetic secret"}]}"#).unwrap();
+    kernel.open("P", OpenSource::Untitled(project)).wait().unwrap().unwrap();
     let identity = pm_surface::host_api::Identity {
-        realm: "settings-memory".into(),
+        realm: "settings-notes".into(),
         generation: 1,
         project: "P".into(),
     };
     let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
-    let initial = backend.settings_snapshot().unwrap();
-    let before = kernel.published("P").unwrap();
-    let ack = kernel
-        .call(
-            "P",
-            Request::new(
-                Caller::realm(7, 1, pm_kernel::Origin::Mcp),
-                pm_kernel::MemoryCall::Mutate {
-                    expected: None,
-                    operation: pm_model::memory::Operation::Add {
-                        kind: "decision".into(),
-                        text: "Synthetic intent".into(),
-                        why: Some("Synthetic reason".into()),
-                        resolved: true,
-                    },
-                    now: 1000.,
-                    id: "note".into(),
-                },
-            )
-            .with_document(before.snapshot.doc_id),
-        )
-        .wait()
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { .. }),
-        "{ack:?}"
-    );
-    let noted = backend.settings_snapshot().unwrap();
-    assert!(noted["revision"].as_u64().unwrap() > initial["revision"].as_u64().unwrap());
-    assert_eq!(noted["memory"]["entries"][0]["text"], "Synthetic intent");
-    assert_eq!(noted["memory"]["entries"][0]["why"], "Synthetic reason");
-    assert_eq!(noted["memory"]["entries"][0]["resolved"], true);
-    assert!(backend.native_command("panel.settings", &json!({"revision":initial["revision"],"action":{"type":"write","id":"memory.enabled","value":false}})).is_err());
-    let models::NativeCommand::Kernel(request) = backend.native_command("panel.settings", &json!({"revision":noted["revision"],"action":{"type":"write","id":"memory.enabled","value":false}})).unwrap() else { panic!("metadata request") };
-    assert_eq!(request.expected_document, Some(before.snapshot.doc_id));
-    let ack = kernel.call("P", request).wait().unwrap().unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { .. }),
-        "{ack:?}"
-    );
-    assert!(ack.notice.is_none(), "{ack:?}");
-    let disabled = backend.settings_snapshot().unwrap();
-    assert_eq!(disabled["memory"]["enabled"], false);
-    assert_eq!(disabled["memory"]["entries"], noted["memory"]["entries"]);
-    let after = kernel.published("P").unwrap();
-    assert_eq!(after.revision(), before.revision());
-    assert_eq!(after.history.entries, before.history.entries);
-    assert_eq!(after.dirty, before.dirty);
-    let models::NativeCommand::Kernel(request) = backend.native_command("panel.settings", &json!({"revision":disabled["revision"],"action":{"type":"write","id":"memory.enabled","value":true}})).unwrap() else { panic!("metadata request") };
-    let ack = kernel.call("P", request).wait().unwrap().unwrap();
-    assert!(
-        matches!(ack.reply, pm_kernel::Reply::Memory { .. }),
-        "{ack:?}"
-    );
-    assert!(
+    let find = |publication: &Value| {
+        publication["rows"].as_array().unwrap().iter().find(|r| r["id"] == "project.notes").cloned()
+    };
+    let before = backend.settings_snapshot().unwrap();
+    let row = find(&before).expect("an archived note counts");
+    assert_eq!((&row["section"], &row["actionLabel"]), (&json!("project"), &json!("Delete Notes…")));
+    assert!(!before.to_string().contains("Synthetic secret"));
+    assert!(super::settings::destructive_for_test("notes.delete"));
+
+    let document = kernel.published("P").unwrap().snapshot.doc_id;
+    backend.native.platform.clear();
+    for action in ["notes.show", "notes.delete"] {
+        backend
+            .native_command("panel.settings", &json!({
+                "revision":before["revision"],
+                "action":{"type":"row","id":"project.notes","action":action}
+            }))
+            .unwrap();
+        assert_eq!(
+            backend.native.platform.pop(),
+            Some(("project.notes".to_owned(), json!({"action":action,"project":"P","document":document})))
+        );
+    }
+    // The press asks; it deletes nothing itself.
+    assert!(find(&backend.settings_snapshot().unwrap()).is_some());
+
+    let call = |call: pm_kernel::MemoryCall| {
         kernel
-            .published("P")
+            .call("P", Request::new(pm_kernel::Caller::native(), call).with_document(document))
+            .wait()
             .unwrap()
-            .snapshot
-            .root()
             .unwrap()
-            .get("memoryEnabled")
-            .is_none()
-    );
-    let mut panels = Builtins::new(kernel.clone(), "P", || {}).unwrap();
-    finish(panels.mount("settings").unwrap());
-    finish(panels.show("settings").unwrap());
-    // Settings' AppKit sidebar selects the page through the panel model.
-    panels.take_publications();
-    finish(panels.panel_act("settings", &json!({"select":"memory"})).unwrap());
-    let publication = panels.take_publications().pop().unwrap();
-    assert!(
-        publication
-            .surface
-            .nodes()
-            .values()
-            .any(|n| n.text == "Synthetic intent")
-    );
-    assert!(
-        publication
-            .surface
-            .nodes()
-            .values()
-            .any(|n| n.text == "Synthetic reason")
-    );
-    assert!(
-        publication
-            .surface
-            .nodes()
-            .values()
-            .any(|n| n.text.contains("Resolved"))
-    );
-    assert!(panels.take_errors().is_empty());
+    };
+    call(pm_kernel::MemoryCall::Clear);
+    assert!(find(&backend.settings_snapshot().unwrap()).is_none());
+    call(pm_kernel::MemoryCall::RestoreCleared);
+    assert!(find(&backend.settings_snapshot().unwrap()).is_some());
     actor.shutdown();
 }
 
@@ -2960,6 +3025,7 @@ mod vector_panels;
 mod trim_paths;
 
 mod precomp_delta;
+mod drawn_svg;
 
 #[test]
 fn project_rows_follow_a_media_observation_that_lands_without_an_edit() {
@@ -3853,6 +3919,40 @@ fn timeline_chrome_contributions_stack_per_extension_and_never_reach_the_workspa
     chrome_when(&actor, shown, |c| {
         c["timeline"].is_null() && c.get("timelineSurfaceOrder").is_none()
     });
+    panels.close();
+    actor.shutdown();
+}
+/// An extension's beat grid reaches the timeline's model as a script's does
+/// (#324), and `beatGrid: null` takes it away.
+#[test]
+fn an_extensions_beat_grid_reaches_the_timeline_model_and_null_removes_it() {
+    let actor = actor();
+    let panels = Arc::new(Builtins::new(actor.handle(), "synthetic", || {}).unwrap());
+    let graph = graph_of(
+        "export function activate({ timeline, commands }) {
+            timeline.chrome({ beatGrid: { beats: [0, 0.5, 1, 1.5], downbeats: [0] } });
+            commands.register({ id: 'clear', title: 'Clear' }, () => timeline.chrome({ beatGrid: null }));
+        }
+        export const view = () => jsx('text', { children: 'Beats' });",
+    );
+    finish(panels.mount_extension("beats", &graph, None).unwrap());
+    let shown = Some(&*panels);
+    chrome_when(&actor, shown, |c| c["timeline"]["beatGrid"].is_object());
+    let mut client =
+        pm_panel_timeline::TimelineClient::new(actor.handle(), "synthetic", Caller::native()).unwrap();
+    // The stored workspace has no grid; the window's view shows it.
+    assert!(client.model.chrome.beats.is_empty());
+    let window = panels.clone();
+    client.set_view(Arc::new(move |p| window.timeline_published(p)));
+    client.sync().unwrap();
+    assert_eq!(client.model.chrome.beats, [0, 500, 1000, 1500]);
+    assert_eq!(client.model.chrome.downbeats, [0]);
+    assert!(client.model.follows_publication(&client.published().unwrap()));
+    finish(panels.run_command("beats", "clear", &[]).unwrap());
+    // Null withdraws the grid: nothing is left in the window's chrome.
+    chrome_when(&actor, shown, |c| c["timeline"].get("beatGrid").is_none());
+    client.sync().unwrap();
+    assert!(client.model.chrome.beats.is_empty() && client.model.chrome.downbeats.is_empty());
     panels.close();
     actor.shutdown();
 }
@@ -4945,6 +5045,11 @@ fn properties_show_the_3d_section_for_models_lights_and_cameras() {
     );
     assert!(row(&p, "3d.dof.focusTarget").is_none());
     assert!(row(&p, "3d.dof.irisShape").is_none());
+    let pick = |row: &str| json!({"type":"row-action", "row":row, "action":"pick-focus"});
+    assert!(presenter.intent(&mut model, Caller::native(), &pick("camera.blur"), 0.).is_err());
+    assert!(presenter.intent(&mut model, Caller::native(), &pick("camera.focusDistance"), 0.)
+        .unwrap().is_none());
+    assert_eq!(presenter.commands.pop(), Some(("properties.pickFocus".into(), vec![json!("cam")])));
     for id in ["camera.focusDistance", "camera.blur", "environment.exposure"] {
         let request = presenter
             .intent(&mut model, Caller::native(), &json!({"type":"key","row":id}), 0.)
@@ -6540,6 +6645,7 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     select_layer(&kernel, "model");
 
     let mut presenter = properties::Properties::default();
+    presenter.part_profile = Some(dir.path().into());
     presenter.originals.insert("a1".into(), file);
     let inspector = || {
         pm_panel_inspector::Inspector::new(
@@ -6586,6 +6692,7 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
         item,
         json!({
             "v":"0","label":name,"parent":null,"depth":0,"children":0,"visible":true,"edited":false,
+            "alias":item["alias"],"raw":item["raw"],"material":item["material"],"swatch":item["swatch"],"group":"",
         })
     );
     send(&mut presenter, select(json!("0")), 0.);
@@ -6593,6 +6700,12 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     assert_eq!(parts(&p)["parts"]["active"], "0");
     assert_eq!(parts(&p)["parts"]["activeName"], name);
+    assert_eq!(parts(&p)["parts"]["editableLabels"], true);
+    assert!(presenter.intent(&mut inspector(), native,
+        &json!({"type":"set-value","row":"3d.organize.0.label","value":"Display"}), 0.).unwrap().is_none());
+    let renamed = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    assert_eq!(parts(&renamed)["parts"]["items"][0]["alias"], "Display");
+    assert_eq!(parts(&renamed)["parts"]["items"][0]["label"], name);
     assert_eq!(parts(&p)["parts"]["activeEdited"], false);
     assert_eq!(parts(&p)["rows"].as_array().unwrap().len(), 3);
     let position = row(&p, "3d.part.0.position");
@@ -6716,6 +6829,24 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     assert_eq!(parts(&p)["parts"]["items"][0]["visible"], true);
     assert_eq!(parts(&p)["parts"]["activeEdited"], false);
 
+    // Even a part's first transform key can precede the model's in point.
+    run(Request::new(
+        native,
+        pm_kernel::Call::Transact {
+            label: None,
+            expected_revision: None,
+            body: pm_kernel::WriteBody::Commands(vec![
+                pm_kernel::LayerCommand::Set {
+                    layer_id: "model".into(),
+                    patch: pm_kernel::commands::layers::LayerPatch {
+                        from: Some(0.5),
+                        ..Default::default()
+                    },
+                }
+                .into(),
+            ]),
+        },
+    ));
     let key = json!({"type":"key","row":"3d.part.0.position"});
     send(&mut presenter, key.clone(), 0.);
     let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
@@ -7238,7 +7369,8 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
     let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("easing").unwrap());
-    let publication = panels.take_publications().pop().unwrap();
+    let mounted = publication(&panels, |p| has(p, "id", "easing:save-preset"));
+    let publication = &mounted;
     let components: Vec<(String, String)> = publication
         .surface
         .nodes()
@@ -7292,8 +7424,8 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
                 .unwrap(),
         );
     };
-    fire(&publication, "easing:save-preset", "click", Default::default());
-    let editor = panels.take_publications().pop().unwrap();
+    fire(publication, "easing:save-preset", "click", Default::default());
+    let editor = crate::tests::publication(&panels, |p| has(p, "id", "easing:save-name"));
     fire(
         &editor,
         "easing:save-name",
@@ -7303,12 +7435,41 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
             ..Default::default()
         },
     );
-    let edited = panels.take_publications().pop().unwrap();
-    fire(&edited, "easing:save", "click", Default::default());
+    // The field already shows what was typed, so nothing is published for it.
+    fire(&editor, "easing:save", "click", Default::default());
     let stored = data::wire(&kernel.state().settings[crate::timeline_easing::STORAGE]);
     let library = &stored[pm_services::surfaces::easing::STORAGE_KEY];
     assert_eq!(library["groups"][0]["presets"][0]["name"], "Test preset");
     assert_eq!(library["groups"][0]["presets"].as_array().unwrap().len(), 1);
+}
+#[test]
+fn an_edit_the_project_refuses_is_told_and_still_fails() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "refusal".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "timeline", false).unwrap();
+    backend
+        .start_timeline(json!({"type":"proEdit","operation":"move","ids":["missing"],
+            "delta":1,"linked":false}))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let told = loop {
+        assert!(backend.poll_timeline().is_none(), "answered before it was told");
+        if let Some((operation, input)) = backend.native.platform.pop() {
+            assert_eq!(operation, "timeline.effect");
+            break input;
+        }
+        assert!(Instant::now() < deadline, "the kernel must answer");
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(told["kind"], "status");
+    assert!(!told["message"].as_str().unwrap().is_empty());
+    // The status line has it; the control hears that nothing was done.
+    backend.native.timeline_effect_pending = 0;
+    assert!(backend.poll_timeline().unwrap().is_err());
 }
 #[test]
 fn composition_tab_closing_preserves_the_last_tab() {
@@ -7984,7 +8145,7 @@ fn settings_extensions_use_host_health_and_only_reload_an_enabled_error() {
             enabled,
             version: "1.0.0".into(),
             source: pm_model::json::parse(&json!({"hostRecord":{
-                "name":id, "author":"Synthetic Labs", "health":{"state":health},
+                "name":id, "author":if enabled { "Synthetic Labs" } else { "powermove" }, "health":{"state":health},
                 "unavailable":unavailable
             }}).to_string()).unwrap(),
         })
@@ -8003,6 +8164,8 @@ fn settings_extensions_use_host_health_and_only_reload_an_enabled_error() {
         .find(|extension| extension["id"] == id).unwrap();
     assert_eq!(extension("broken")["attention"], "error");
     assert_eq!(extension("broken")["author"], "Synthetic Labs");
+    // Saved by an earlier version, from what the extension's files say.
+    assert!(extension("off")["author"].is_null());
     assert_eq!(extension("away")["attention"], "missing");
     assert!(extension("off")["attention"].is_null());
 
@@ -8407,6 +8570,41 @@ fn composition_background_lives_in_properties_and_not_project_settings() {
         "Background should be moved out of Project Settings into Properties"
     );
     panels.close();
+    actor.shutdown();
+}
+
+/// A composition without a background renders black: its row says so.
+#[test]
+fn a_composition_without_a_background_shows_black_in_properties() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    actor
+        .handle()
+        .open(
+            "synthetic",
+            OpenSource::Untitled(
+                pm_model::json::parse(
+                    r#"{"id":"synthetic","name":"Plain","compId":"c","w":640,"h":360,"fps":30,"dur":10,"assets":{},"comps":{},"layers":[]}"#,
+                )
+                .unwrap(),
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut model = pm_panel_inspector::Inspector::new(
+        actor.handle().published("synthetic").unwrap(),
+        Default::default(),
+    );
+    let publication = properties::Properties::default().snapshot(&mut model, 0., false).unwrap();
+    let rows = publication["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "composition")
+        .unwrap()["rows"]
+        .clone();
+    let row = rows.as_array().unwrap().iter().find(|r| r["id"] == "bg").expect("Background row");
+    assert_eq!(row["control"]["value"], "#000000", "{row}");
     actor.shutdown();
 }
 
@@ -9277,6 +9475,49 @@ fn panel_header_regions_are_keyed_and_generation_scoped() {
     assert!(panels.panel_header_plans(restored).is_empty());
 }
 
+#[test]
+fn part_organizer_setting_round_trips_without_touching_the_agent_model() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
+    let row = |p: &Value| p["rows"].as_array().unwrap().iter()
+        .find(|r| r["id"] == "modelPartOrganizer").unwrap().clone();
+    let before = backend.settings_snapshot().unwrap();
+    assert_eq!(row(&before)["value"], "auto");
+    assert!(row(&before)["binding"].is_string());
+    let options = row(&before)["options"].clone();
+    assert!(options.as_array().unwrap().iter().any(|v|
+        v["v"] == "aero-sol" && v["label"] == "GPT Sol · Aero"
+    ));
+    let write = |value: &str| json!({"revision":before["revision"],"action":{
+        "type":"write","id":"modelPartOrganizer","value":value
+    }});
+    assert!(backend.settings_action(&write("arbitrary")).is_err());
+    let models::NativeCommand::State(tx) = backend.settings_action(&write("aero-sol")).unwrap()
+        else { panic!("Expected profile setting") };
+    kernel.state_transaction(tx).wait().unwrap().unwrap();
+    assert_eq!(row(&backend.settings_snapshot().unwrap())["value"], "aero-sol");
+}
+/// Opening a project never spends an organizing request on the models it
+/// already has, linked files the document only names included.
+#[test]
+fn models_a_project_opens_with_are_not_new_imports() {
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let document = json!({"id":"linked","name":"Linked","compId":"c","w":640,"h":360,"fps":30,"dur":10,
+        "bg":"#000000","comps":{},"layers":[],
+        "assets":{"model":{"id":"model","kind":"model","name":"phone.glb","sourcePath":"/models/phone.glb"}}});
+    let document = pm_model::json::parse(&document.to_string()).unwrap();
+    actor.handle().open("linked", pm_kernel::OpenSource::Untitled(document)).wait().unwrap().unwrap();
+    let panels = Builtins::new(actor.handle(), "linked", || {}).unwrap();
+    assert!(panels.known_assets.shared().contains("model"));
+    panels.close();
+    actor.shutdown();
+}
 /// The same source draws the same surface tree whether it runs here or in a
 /// confined helper: only where the JavaScript runs differs.
 #[test]
@@ -9514,7 +9755,6 @@ const REFUSED_PLATFORM: &[&str] = &[
     "agent.delete",
     "agent.media",
     "agent.open",
-    "agent.pickRegion",
     "agent.pin",
     "agent.previewAttachment",
     "agent.settings",
@@ -9532,6 +9772,7 @@ const REFUSED_PLATFORM: &[&str] = &[
     "partPick",
     "media.settings",
     "storage.settings",
+    "project.notes",
     "timeline.effect",
     "viewer.action",
     "project.effect",

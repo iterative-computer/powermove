@@ -108,8 +108,124 @@ fn role(l: &Value) -> Option<&'static str> {
         _ => None,
     }
 }
+/// Conservative framing of evaluated Studio geometry. A projected world box is
+/// not a visibility or occlusion test. Never invent dimensions for missing assets.
+fn measure_scene(host: &Automation, id: &str, doc: &Value, time: f64) -> Result<Value> {
+    use pm_scene3d::{geometry, navigation::Lens};
+    let snapshot = host.view(id)?.snapshot;
+    let resolved = pm_kernel::commands::scene3d::resolve_scene(&snapshot, None, time)
+        .map_err(|e| Error::invalid(e.to_string()))?;
+    let width = doc["w"].as_f64().unwrap_or(1920.);
+    let height = doc["h"].as_f64().unwrap_or(1080.);
+    let eye = pm_panel_studio3d::viewport::eye_of(&resolved, width, height);
+    let (near, far) = match eye.lens {
+        Lens::Perspective { near, far, .. } => (near, far),
+        Lens::Orthographic { .. } => (f64::NEG_INFINITY, f64::INFINITY),
+    };
+    let assets = host.scene_geometry(id)?;
+    let mut objects = vec![];
+    for layer in doc["layers"].as_array().into_iter().flatten() {
+        let Some(key) = layer["id"].as_str() else {
+            continue;
+        };
+        let Some(world) = resolved.model_worlds.get(key) else {
+            continue;
+        };
+        let object = &layer["d"]["data"]["object"];
+        if layer["on"] == false
+            || pm_scene3d::contract::GROUPS
+                .iter()
+                .any(|&k| !matches!(k, "materialOptions" | "code") && object.get(k).is_some())
+        {
+            continue;
+        }
+        let local_time = time - layer["from"].as_f64().unwrap_or(0.);
+        let b = geometry::object_bounds(object, &*assets, &doc["assets"], local_time)
+            .and_then(|b| geometry::transform(b, *world))
+            .map_err(|e| Error::invalid(format!("{key}: {e}")))?;
+        let mut rect = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut visible_depth = 0;
+        for n in 0..8 {
+            let p = std::array::from_fn(|i| {
+                if n & (1 << i) == 0 {
+                    b.min[i]
+                } else {
+                    b.max[i]
+                }
+            });
+            if let Some(([x, y], depth)) = eye.project(p) {
+                if (near..=far).contains(&depth) {
+                    visible_depth += 1;
+                }
+                rect = [
+                    rect[0].min(x),
+                    rect[1].min(y),
+                    rect[2].max(x),
+                    rect[3].max(y),
+                ];
+            }
+        }
+        let framing = if visible_depth != 8 {
+            "depthClipped"
+        } else if rect[2] < 0. || rect[3] < 0. || rect[0] > width || rect[1] > height {
+            "outside"
+        } else if rect[0] < 0. || rect[1] < 0. || rect[2] > width || rect[3] > height {
+            "cropped"
+        } else {
+            "inside"
+        };
+        objects.push(json!({"id":key,"min":b.min,"max":b.max,"framing":framing,
+            "rect":(visible_depth == 8).then_some(rect)}));
+    }
+    Ok(json!({"time":time,"width":width,"height":height,"objects":objects}))
+}
+
 pub fn scene(host: &Automation, id: &str, args: &Value) -> Result<Value> {
     let p = host.read_document(id)?;
+    if args["measure"] == true {
+        let time = args["time"].as_f64().unwrap_or_else(|| host.playhead(id));
+        return measure_scene(host, id, &p, time);
+    }
+    if args["written"] == true {
+        // What pm.make3d needs to know, without materials or meshes.
+        let mut layers = vec![];
+        for layer in p["layers"].as_array().into_iter().flatten() {
+            let Some(role) = pm_scene3d::schema::role(layer) else { continue };
+            let data = &layer["d"]["data"];
+            let object = &data["object"];
+            layers.push(json!({"id":layer["id"],"name":layer["name"],"role":role.key(),"on":layer["on"],
+                "code":pm_scene3d::code::current(object),"from":layer["from"],"dur":layer["dur"],
+                "world":object.get("world").is_some(),
+                "shape":role == pm_scene3d::schema::Role::Object && !["world", "fog", "terrain", "scatter"].iter().any(|k| object.get(*k).is_some()),
+                "imported":object["useSourceMaterials"] == true,"studio":data["light"]["studioSlot"]}));
+        }
+        return Ok(json!({"layers":layers,"w":p["w"],"h":p["h"],"dur":p["dur"]}));
+    }
+    if args["recipes"] == true {
+        // Keep large baked meshes out of the script heap on readback.
+        let mut layers = vec![];
+        let mut channels = vec![];
+        for layer in p["layers"].as_array().into_iter().flatten() {
+            let recipe = &layer["d"]["data"]["object"]["modeling"];
+            layers.push(json!({"id":layer["id"],"name":layer["name"],"parent":layer["parent"],
+                "content":{"object":{"modeling":recipe}}}));
+            if recipe.is_null() { continue; }
+            for (path, prop) in layer["p"].as_object().into_iter().flatten() {
+                if path.starts_with("position.") || path.starts_with("scale.")
+                    || path.starts_with("rotation") || path.starts_with("orientation.")
+                    || path.starts_with("anchor.") {
+                    channels.push(json!({"layerId":layer["id"],"path":path,"value":prop["v"],
+                        "animated":animated(prop)}));
+                }
+            }
+        }
+        return Ok(json!({"layers":layers,"channels":channels,"revision":p["revision"]}));
+    }
     let mut ev = Evaluation::new(&p);
     let time = host.playhead(id);
     let mut layers = vec![];

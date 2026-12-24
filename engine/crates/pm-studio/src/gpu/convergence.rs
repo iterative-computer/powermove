@@ -25,7 +25,7 @@ impl Renderer {
             wgpu::BindGroupEntry{binding:2,resource:probe.result.as_entire_binding()},
         ]});
         let mut enc=self.device.create_command_encoder(&Default::default());enc.clear_buffer(&probe.result,0,None);
-        {let mut pass=enc.begin_compute_pass(&Default::default());pass.set_pipeline(&probe.pipeline);pass.set_bind_group(0,&group,&[]);pass.dispatch_workgroups(self.width.div_ceil(16),self.height.div_ceil(16),1);}
+        {let mut pass=enc.begin_compute_pass(&super::named_pass("studio convergence"));pass.set_pipeline(&probe.pipeline);pass.set_bind_group(0,&group,&[]);pass.dispatch_workgroups(self.width.div_ceil(16),self.height.div_ceil(16),1);}
         self.queue.submit([enc.finish()]);let result=probe.result.clone();
         self.read_f32(&result,4)[0].to_bits()
     }

@@ -64,10 +64,10 @@ const HEADER = [
 ];
 const effect = (name: string, place: string, state: string) => [
   `ListItem "${name} effect, enabled, collapsed, ${place}"${state}`,
-  `Button "Expand ${name}" closed`,
-  `CheckBox "Enable ${name}" on`,
   `"${name}"`,
+  `Button "Expand ${name}" closed`,
   `Button "Reset ${name}" (Reset Effect)`,
+  `Button "Turn Off ${name}" (Turn Off)`,
   `Button "Remove ${name}" (Remove Effect)`,
 ];
 
@@ -76,23 +76,22 @@ test("a layer's effects in order, the open one with its parameter", () => {
     ...HEADER,
     'List "Effects"',
     'ListItem "Glow effect, enabled, expanded, 1 of 2" selected',
-    'Button "Collapse Glow" open',
-    'CheckBox "Enable Glow" on',
     '"Glow"',
+    'Button "Collapse Glow" open',
     'Button "Reset Glow" (Reset Effect)',
+    'Button "Turn Off Glow" (Turn Off)',
     'Button "Remove Glow" (Remove Effect)',
     'Group "Glow"',
-    'Button "Keyframe, Radius" (not animated)',
-    '"Radius"',
     'NumberInput "Radius" = "24 pixels"',
+    'Button "Keyframe, Radius" (not animated)',
     ...effect("Film Grain", "2 of 2", ""),
     'Button "Add Effect…"',
   ]);
   expect(usual.tabStops).toEqual([
     "Add Effect",
     "Effects",
-    "Keyframe, Radius",
     "Radius",
+    "Keyframe, Radius",
     "Add Effect…",
   ]);
 });
@@ -130,7 +129,8 @@ test.each<[string, string, string[]]>([
     [
       '- ListItem "Glow effect, enabled, expanded, 1 of 2"',
       '+ ListItem "Glow effect, disabled, expanded, 1 of 2" selected',
-      '~ CheckBox "Enable Glow" off',
+      '- Button "Turn Off Glow"',
+      '+ Button "Turn On Glow" (Turn On)',
     ],
   ],
   [
@@ -139,10 +139,11 @@ test.each<[string, string, string[]]>([
     [
       '+ "Not installed" (Glow isn’t installed. The layer draws without it, and exports stop until it’s installed or removed.)',
       '~ Button "Reset Glow" disabled (Reset Effect)',
-      '~ Button "Keyframe, Radius" disabled (not animated)',
       '- NumberInput "Radius"',
+      '+ Group "Radius"',
       '+ "Radius, custom value, read only"',
       '+ "Custom value"',
+      '~ Button "Keyframe, Radius" disabled (not animated)',
     ],
   ],
   [
@@ -150,13 +151,12 @@ test.each<[string, string, string[]]>([
     "a closed effect hides its parameter",
     [
       '- ListItem "Glow effect, enabled, expanded, 1 of 2"',
-      '- Button "Collapse Glow"',
       '+ ListItem "Glow effect, enabled, collapsed, 1 of 2" selected',
+      '- Button "Collapse Glow"',
       '+ Button "Expand Glow" closed',
       '- Group "Glow"',
-      '- Button "Keyframe, Radius"',
-      '- "Radius"',
       '- NumberInput "Radius"',
+      '- Button "Keyframe, Radius"',
     ],
   ],
   [
@@ -272,8 +272,8 @@ test("§2/5/6 one list stop, stable value column, exact names and separate param
   )!;
   // The host sizes the columns of every row alike: the slot pins no width.
   expect(value.props.style).toBeUndefined();
-  expect(find(f.root, (p) => p.label === "Enable Glow").props.role).toBe(
-    "checkbox",
+  expect(find(f.root, (p) => p.label === "Turn Off Glow").props.title).toBe(
+    "Turn Off",
   );
   expect(find(f.root, (p) => p.label === "Reset Glow").props.title).toBe(
     "Reset Effect",
@@ -314,7 +314,7 @@ test("model projection rejects invalid windows, duplicate ids, values and contro
   }
 });
 
-test("§6 native AccessKit exposes selected rows, checkbox state, and numeric spoken units", async () => {
+test("§6 native AccessKit exposes selected rows, what each switch does, and numeric spoken units", async () => {
   const f = await fixture(selected());
   await f.root.render(
     <EffectControls controller={f.controller} rowHeight={24} />,
@@ -326,9 +326,8 @@ test("§6 native AccessKit exposes selected rows, checkbox state, and numeric sp
   expect(
     ax.find((n: any) => n.role === "ListItem" && n.selected),
   ).toMatchObject({ label: "Glow effect, enabled, expanded, 1 of 2" });
-  expect(ax.find((n: any) => n.label === "Enable Glow")).toMatchObject({
-    role: "CheckBox",
-    toggled: "Some(True)",
+  expect(ax.find((n: any) => n.label === "Turn Off Glow")).toMatchObject({
+    role: "Button",
   });
   expect(ax.find((n: any) => n.role === "NumberInput")).toMatchObject({
     label: "Radius",
@@ -405,8 +404,8 @@ test("empty effects is one quiet row and shows a wash only for accepted drops", 
     nodes(f.root).some((n) => n.props.id === "layer-effects:add-bottom"),
   ).toBe(false);
   expect(empty().props.style).toMatchObject({
-    minHeight: { token: "metrics.row" },
-    color: { token: "colors.secondary" },
+    minHeight: { token: "metrics.inspector_row" },
+    color: { token: "colors.muted" },
     fontSize: { token: "typography.body" },
   });
   await event(f.root, empty().id, "dragover", {

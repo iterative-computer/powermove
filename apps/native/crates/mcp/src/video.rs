@@ -309,24 +309,6 @@ pub fn plan(
         if protected(&l, layers, &mut HashSet::new()) {
             return Err(Error::invalid("The clip is locked."));
         }
-        // Hand edits protect their values, not the clip: a split, a cut or
-        // separating its sound keeps every value on each piece (w199).
-        let refused = match op {
-            "move" | "trim" | "slip" | "speed" => timing_hand_edited(&l),
-            "remove" => l["locked_intent"]
-                .as_object()
-                .is_some_and(|o| o.values().any(marked)),
-            "audio" if kind == "video" => hand_edited(&l, &["c.audioGain"]),
-            "audio" => ["gain", "fadeIn", "fadeOut"]
-                .iter()
-                .any(|key| a.get(*key).is_some() && hand_edited(&l, &[&format!("c.{key}")])),
-            _ => false,
-        };
-        if refused {
-            return Err(Error::invalid(
-                "The clip contains protected hand edits. Edit unprotected channels explicitly with apply_commands.",
-            ));
-        }
         let from = l["from"].as_f64().unwrap_or(0.);
         let dur = l["dur"].as_f64().unwrap_or(0.);
         let end = from + dur;
@@ -702,21 +684,6 @@ pub fn plan(
 fn marked(v: &Value) -> bool {
     !v.is_null() && v != &json!(false)
 }
-/// Whether a hand edit marks one of `channels` (or all of the clip's
-/// content, `c`).
-fn hand_edited(l: &Value, channels: &[&str]) -> bool {
-    let intent = &l["locked_intent"];
-    marked(&intent["c"]) || channels.iter().any(|c| marked(&intent[*c]))
-}
-/// Whether the person set the clip's timing by hand: its timing as a whole,
-/// or its trim, speed or time remap. Only these refuse a retime, trim, slip
-/// or move; other hand-edited channels (position, scale, effects…) keep
-/// their values through any of them.
-pub(crate) fn timing_hand_edited(l: &Value) -> bool {
-    marked(&l["locked_intent"]["timing"])
-        || hand_edited(l, &["c.trim", "c.speed", "c.timeRemap", "c.sourceTime"])
-}
-
 /// `ranges` (composition seconds) as the spans a cut of the clip
 /// `[from, end]` removes, and how many range edges fell inside a word.
 /// Every range must lie inside the clip (less than a frame past an end is
@@ -1161,7 +1128,7 @@ fn cut(
         && protected(partner, layers, &mut HashSet::new())
     {
         return Err(Error::invalid(
-            "The clip's linked partner is locked or has protected hand edits. Unlock or unlink it first.",
+            "The clip's linked partner is locked. Unlock or unlink it first.",
         ));
     }
     let cut_ids: HashSet<String> = std::iter::once(id.clone())

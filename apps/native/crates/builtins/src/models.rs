@@ -20,12 +20,17 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+/// Why a timeline command failed, and what the person is told of it.
+struct TimelineError {
+    message: String,
+    refusal: Option<String>,
+}
 type TimelineJob = Pin<
     Box<
         dyn Future<
                 Output = (
                     TimelineClient,
-                    Result<Vec<pm_panel_timeline::HostEffect>, String>,
+                    Result<Vec<pm_panel_timeline::HostEffect>, TimelineError>,
                 ),
             > + Send,
     >,
@@ -278,14 +283,37 @@ impl Backend {
     pub(crate) fn time(&self) -> f64 {
         self.native.facts["time"].as_f64().unwrap_or(0.)
     }
+    fn field(&self, name: &str) -> String {
+        format!(
+            "builtin:{}:{}:{}",
+            self.panel_id, self.identity.generation, name
+        )
+    }
+    /// `fields` for a Store extension's panel, which holds at most
+    /// `confined::FIELDS` names of at most 256 bytes each.
+    pub(crate) fn store_fields(&mut self, names: &Value) -> Result<Value, String> {
+        let asked = names
+            .as_array()
+            .ok_or("field names")?
+            .iter()
+            .filter_map(Value::as_str);
+        let long = asked.clone().any(|name| name.len() > 256);
+        let more = asked
+            .filter(|name| !self.native.fields.contains_key(&self.field(name)))
+            .count();
+        if long || self.native.fields.len() + more > crate::confined::FIELDS {
+            return Err(format!(
+                "A Store extension’s panel registers at most {} fields, with names of at most 256 bytes",
+                crate::confined::FIELDS
+            ));
+        }
+        self.fields(names)
+    }
     pub(crate) fn fields(&mut self, names: &Value) -> Result<Value, String> {
         let mut fields = serde_json::Map::new();
         for name in names.as_array().ok_or("field names")? {
             let name = name.as_str().ok_or("field name")?;
-            let id = format!(
-                "builtin:{}:{}:{}",
-                self.panel_id, self.identity.generation, name
-            );
+            let id = self.field(name);
             self.native.fields.insert(id.clone(), name.into());
             fields.insert(name.into(), json!(id));
         }
@@ -312,13 +340,15 @@ impl Backend {
             self.native.transition_registry = Some(state.registries.clone());
         }
         if self.native.properties.originals != self.native.originals {
-            self.native.properties.originals = self.native.originals.clone();
+            self.native.properties.replace_originals(&self.native.originals);
+            self.native.properties.part_profile = self.native.agent_link.environment()
+                .map(|env| env.profile).filter(|p| !p.as_os_str().is_empty());
         }
         let started = std::time::Instant::now();
         self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
         model.begin_readout();
-        let snapshot = self.native.properties.snapshot(model, time, playing);
+        let mut snapshot = self.native.properties.snapshot(model, time, playing)?;
         // The Studio light readout can evaluate its target on a different layer.
         self.properties_reads_time = model.reads_time()
             || model.primary()
@@ -326,7 +356,12 @@ impl Backend {
                 .and_then(pm_eval::address::layer3d_role)
                 == Some(pm_eval::address::Layer3dRole::Light);
         crate::trace(json!({"properties": "sections", "ms": crate::ms(started.elapsed())}));
-        snapshot
+        if let Some(parts) = snapshot["sections"].as_array_mut()
+            .and_then(|sections| sections.iter_mut().find_map(|section| section.get_mut("parts")))
+        {
+            parts["fields"] = self.fields(&json!(["parts.search", "parts.label", "parts.group"]))?;
+        }
+        Ok(snapshot)
     }
     pub(crate) fn timeline_frame(&mut self, request: &Value) -> Result<Value, String> {
         self.sync()?;
@@ -698,14 +733,17 @@ impl Backend {
                     .and_then(pm_model::Value::as_str)
                     == Some("on")
             );
-            model["studio"]["denoiser"] = self.native.facts["studioDenoiser"].clone();
-            let refine = &self.native.facts["studioRefineProgress"];
-            if refine.is_object() {
-                model["studio"]["refine"] = refine.clone();
-            } else if model["studio"]["tier"] == "refine" && self.native.facts["playing"] != true {
-                // Quality before its first progress report: the picture is
-                // on its way (a heavy scene can take a while), not missing.
-                model["studio"]["pending"] = json!(true);
+            // The accelerated renderer reports no sample counts. Absence
+            // of progress alone says nothing about whether a job is active.
+            let render = &self.native.facts["studioRender"];
+            if render.is_object() && model["studio"]["tier"] == "refine"
+                && self.native.facts["playing"] != true
+            {
+                model["studio"]["render"] = render.clone();
+                let refine = &self.native.facts["studioRefineProgress"];
+                if refine.is_object() {
+                    model["studio"]["refine"] = refine.clone();
+                }
             }
         }
         // The bar's transport: the same time, run and loop the timeline's
@@ -1011,7 +1049,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInCode":sign_in_code,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInCode":sign_in_code,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"commenting":self.native.facts["tool"]["tool"] == "comment","visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -1130,7 +1168,7 @@ impl Backend {
                         .and_then(|h| h.get("error"))
                         .and_then(pm_model::Value::as_str)
                         .map(pm_runtime_v8::plain_error))
-                        .flatten(),"author":author.filter(|name| name != "agent"),
+                        .flatten(),"author":author.filter(|name| name != "agent" && name != "powermove"),
                     "shortcuts":[],"files":[],"variables":[],"canArchive":can_archive})
             })
             .collect::<Vec<_>>();
@@ -1194,27 +1232,6 @@ impl Backend {
             rows.extend(self.account_rows());
             rows.extend(speech_rows);
             publication["rows"] = json!(rows);
-            let p = self.published().ok_or("Project closed")?;
-            let root = p.snapshot.root().ok_or("Project closed")?;
-            let mut notes = pm_model::Map::new();
-            for key in ["memory", "memoryEnabled"] {
-                if let Some(node) = root.get(key) {
-                    notes.insert(key, node.to_value());
-                }
-            }
-            let root = pm_model::Value::Object(notes);
-            let entries = pm_model::memory::list(&root, None, 100).iter().map(|note| {
-                let text = |key| note.get(key).and_then(pm_model::Value::as_js_string)
-                    .map(pm_model::JsString::to_string_lossy).unwrap_or_default();
-                json!({"id":text("id"),"kind":text("kind"),"text":text("text"),"why":text("why"),
-                    "author":text("author"),"updatedAt":note.get("updatedAt").and_then(pm_model::Value::as_f64),
-                    "resolved":note.get("resolved")==Some(&pm_model::Value::Bool(true))})
-            }).collect::<Vec<_>>();
-            publication["memory"] =
-                json!({"enabled":pm_model::memory::enabled(&root),"entries":entries,"forget":true});
-            if let Some(kept) = self.native.facts["settingsKeptNotes"].as_array() {
-                publication["memory"]["keptNotes"] = json!(kept);
-            }
         }
         // Settings › Shortcuts, General › Timeline and Storage show with or
         // without a project.
@@ -1224,6 +1241,9 @@ impl Backend {
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(timeline_rows);
             rows.extend(interface_rows);
+            let key = crate::part_organizer::SETTING;
+            let binding = self.fields(&json!([key]))?;
+            rows.push(crate::part_organizer::settings_row(&self.kernel, &self.native.agent_link, &binding[key]));
             rows.extend(shortcut_rows);
             let cache_limit = rows
                 .iter()
@@ -1280,6 +1300,23 @@ impl Backend {
         query: &Query,
         channels: Option<&[String]>,
     ) -> Result<Option<Value>, String> {
+        // The app's own sheets and chrome answer only the built-in panel that
+        // draws them (a fork runs as the panel it replaces): Settings carries
+        // the account, the installed extensions and where the project is.
+        const OWNED: [(&str, &str); 4] = [
+            ("settings", "settings"),
+            ("agent", "agent"),
+            ("viewer.chrome", "viewer"),
+            ("export", "export"),
+        ];
+        if let Some([channel]) = channels
+            && let Some((_, owner)) = OWNED.iter().find(|(owned, _)| owned == channel)
+            && self.panel_id != *owner
+        {
+            return Err(format!(
+                "The {channel} channel belongs to the {owner} panel"
+            ));
+        }
         if channels == Some(&["settings".to_owned()][..]) {
             return self.settings_snapshot().map(Some);
         }
@@ -1631,7 +1668,11 @@ impl Backend {
             if intent["type"] == "easingLibrary" {
                 let result = crate::timeline_easing::dispatch(&client.kernel, &intent)
                     .await
-                    .map(|()| Vec::new());
+                    .map(|()| Vec::new())
+                    .map_err(|message| TimelineError {
+                        message,
+                        refusal: None,
+                    });
                 return (client, result);
             }
             let context = pm_panel_timeline::v4::Context {
@@ -1652,12 +1693,16 @@ impl Backend {
             };
             let result = pm_panel_timeline::v4::dispatch(&mut client, &intent, &context)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| TimelineError {
+                    message: e.to_string(),
+                    refusal: e.refusal(),
+                });
             (client, result)
         }));
         Ok(())
     }
     pub(crate) fn poll_timeline(&mut self) -> Option<Result<Value, String>> {
+        use pm_panel_timeline::HostEffect;
         if self.native.timeline_effect_pending != 0 {
             return None;
         }
@@ -1671,13 +1716,17 @@ impl Backend {
         };
         self.native.timeline = Some(client);
         self.native.timeline_job = None;
-        let effects = match result {
-            Ok(effects) => effects,
-            Err(error) => return Some(Err(error)),
+        // An edit the project refused still fails for the control that asked,
+        // once the status line has said why.
+        let (effects, outcome) = match result {
+            Ok(effects) => (effects, Ok(())),
+            Err(TimelineError { message, refusal }) => (
+                refusal.map(HostEffect::Status).into_iter().collect(),
+                Err(message),
+            ),
         };
         let mut actions = Vec::new();
         for effect in effects {
-            use pm_panel_timeline::HostEffect;
             let action = match effect {
                 HostEffect::Seek(time) => json!({"kind":"seek","time":time}),
                 HostEffect::Status(message) => json!({"kind":"status","message":message}),
@@ -1696,10 +1745,10 @@ impl Backend {
             actions.push(("timeline.effect".into(), action));
         }
         if actions.is_empty() {
-            return Some(Ok(Value::Null));
+            return Some(outcome.map(|()| Value::Null));
         }
         self.native.timeline_effect_pending = actions.len();
-        self.native.timeline_effect_result = Some(Ok(()));
+        self.native.timeline_effect_result = Some(outcome);
         self.native.platform.extend(actions);
         // The HostAck stays pending until every native platform request replies.
         None
@@ -2267,7 +2316,7 @@ impl Backend {
                     json!({"width":w,"height":h,"frames":frames,"renderScale":render_scale}),
                 ));
             }
-            let preset = policy["preset"].as_str().unwrap_or("production");
+            let preset = policy["preset"].as_str().unwrap_or("final");
             // Asked just now: say so until the viewer's state catches up,
             // rather than flash the static guess before the measured range.
             let asked =
@@ -2855,19 +2904,14 @@ impl Backend {
                         link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
-                    if action["type"] == "pickRegion" {
-                        // The window shows a crosshair over the editor; what
-                        // is selected belongs to the thread that opened it.
-                        if args["target"]["project"].as_str() != Some(state.panel.project())
-                            || args["target"]["thread"].as_str() != Some(&thread)
-                        {
-                            return Err("The attachment's thread changed.".into());
-                        }
-                        let input = json!({"project":state.panel.project(), "thread":thread});
+                    if action["type"] == "comment" {
+                        // The viewer's Comment tool, or Select once it is on.
+                        let on = self.native.facts["tool"]["tool"] == "comment";
+                        let tool = if on { "toolSelect" } else { "toolComment" };
                         drop(state);
                         self.native
                             .platform
-                            .push(("agent.pickRegion".into(), input));
+                            .push(("command".into(), json!({"name":tool, "args":[]})));
                         link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
@@ -3098,6 +3142,7 @@ impl Backend {
                         queue,
                     )
                     .map_err(|e| format!("{e:?}"))?;
+                    crate::agent_host::prepare_provider(&link, &state.panel, &thread, action);
                     // A queued message sent now reaches the turn as a word
                     // mid-turn where its harness takes one (or, while it
                     // can't this instant, waits in the queue again); only a
@@ -3189,27 +3234,12 @@ impl Backend {
                     let mut store = KernelStore::new(self.kernel.clone(), self.application);
                     let operation = match &effect.kind {
                         EffectKind::OpenSettings(page) => {
-                            let mut input = json!({
+                            let input = json!({
                                 "section": match page {
                                     SettingsPage::Account => "account",
                                     SettingsPage::Providers => "providers",
-                                    SettingsPage::Memory => "memory",
                                 }
                             });
-                            if matches!(page, SettingsPage::Memory) {
-                                let mut seen = std::collections::BTreeSet::new();
-                                let kept: Vec<_> = args["action"]["keptNotes"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(Value::as_str)
-                                    .filter(|id| {
-                                        !id.trim().is_empty() && id.len() <= 120 && seen.insert(*id)
-                                    })
-                                    .take(100)
-                                    .collect();
-                                input["keptNotes"] = json!(kept);
-                            }
                             Some(("agent.settings", input))
                         }
                         EffectKind::OpenSpeechSettings => {

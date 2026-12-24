@@ -196,20 +196,20 @@ struct Kept {
     at: std::path::PathBuf,
     copy: std::path::PathBuf,
 }
-fn keep(session: &Path, root: &TempDir) -> Kept {
-    fn copy_dir(from: &Path, to: &Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for e in std::fs::read_dir(from).unwrap().flatten() {
-            let path = e.path();
-            if path.is_dir() {
-                copy_dir(&path, &to.join(e.file_name()));
-            } else {
-                std::fs::copy(&path, to.join(e.file_name())).unwrap();
-            }
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            copy_tree(&path, &to.join(e.file_name()));
+        } else {
+            std::fs::copy(&path, to.join(e.file_name())).unwrap();
         }
     }
+}
+fn keep(session: &Path, root: &TempDir) -> Kept {
     let copy = root.path("kept").join(session.file_name().unwrap());
-    copy_dir(session, &copy);
+    copy_tree(session, &copy);
     Kept {
         at: session.to_path_buf(),
         copy,
@@ -338,30 +338,227 @@ fn a_recovered_copys_session_is_journalled_under_the_copy() {
     assert_eq!(copies(&root), [copy]);
 }
 
-/// A file whose opening upgrades it (old 3D objects), edited and killed
-/// before its first checkpoint: the edit comes back.
-#[test]
-fn an_upgraded_open_killed_before_its_first_checkpoint_recovers() {
-    let root = TempDir::new("recovery-upgraded");
+/// `project` with one layer as an older version left it: an old 3D object.
+fn old_model() -> Value {
     let mut p = value();
     p.as_object_mut().unwrap().insert(
         "layers",
         pm_model::json::parse(r#"[{"id":"M","type":"shape","name":"Model","from":0,"dur":1,"on":true,"p":{},"d":{"definition":"powermove.3d.obj-model"},"fx":[]}]"#).unwrap(),
     );
-    let path = saved_file(&root, p);
+    p
+}
+/// As [`old_model`], with a pen path from before paths had their own track.
+fn old_path() -> Value {
+    let vertex = |id: &str, x: f64| {
+        format!(
+            r#"{{"id":"{id}","p":{{"x":{{"v":{x},"kf":[],"expr":null}},"y":{{"v":5,"kf":[],"expr":null}}}}}}"#
+        )
+    };
+    let mut p = value();
+    p.as_object_mut().unwrap().insert(
+        "layers",
+        pm_model::json::parse(&format!(
+            r##"[{{"id":"L","type":"shape","name":"Outline","from":0,"dur":1,"on":true,"p":{{}},"fx":[],"d":{{"shape":"path","color":"#ffffff","paths":[{{"id":"outline","p":{{"closed":{{"v":true,"kf":[],"expr":null}}}},"vertices":[{},{},{}]}}]}}}}]"##,
+            vertex("a", 0.0),
+            vertex("b", 50.0),
+            vertex("c", 90.0),
+        ))
+        .unwrap(),
+    );
+    p
+}
+/// Writes `project` as an older version left it: a store made here would
+/// already hold the upgrades an open makes, and save those.
+fn older_file(root: &TempDir, project: &Value) -> Opens {
+    let path = root.path("project.pmv");
+    let body = pm_model::json::to_canonical_string(project);
+    std::fs::write(&path, format!(r#"{{"proj":{body},"v":1}}"#)).unwrap();
+    Opens::File(path)
+}
+/// As [`older_file`], for a project kept in the library.
+fn older_library(root: &TempDir, project: &Value) -> Opens {
+    let store = root.path("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let body = pm_model::json::to_canonical_string(project);
+    std::fs::write(
+        store.join("project.p.json"),
+        format!(r#"{{"v":"1.2.0","proj":{body}}}"#),
+    )
+    .unwrap();
+    std::fs::write(
+        store.join("projects.json"),
+        r#"[{"id":"p","name":"Base","at":1,"w":320,"h":180}]"#,
+    )
+    .unwrap();
+    Opens::Library(root.0.clone(), "p".into())
+}
+/// Keys the pen path of [`old_path`], in the track its open gave it.
+fn key_path(k: &mut Kernel, id: &str) {
+    let command = pm_kernel::commands::vector::VectorCommand::EditPath {
+        layer_id: "L".into(),
+        path_id: "outline".into(),
+        time: 0.0,
+        edit: pm_kernel::commands::vector::PathEdit::Key,
+    };
+    let ack = k
+        .handle(
+            id,
+            Request::new(
+                Caller::native(),
+                Call::Transact {
+                    label: Some("Key".into()),
+                    body: vec![Command::Vector(command)].into(),
+                    expected_revision: None,
+                },
+            ),
+        )
+        .unwrap()
+        .reply
+        .unwrap();
+    assert!(
+        matches!(ack.reply, Reply::Applied { changed: true, .. }),
+        "{ack:?}"
+    );
+}
+fn document(k: &Kernel, id: &str) -> String {
+    pm_model::json::to_canonical_string(&k.project(id).unwrap().store().root().unwrap().to_value())
+}
+
+/// A project whose opening upgrades it, edited and killed: the edit comes
+/// back in place on exactly the document it was made to, whether or not the
+/// first checkpoint landed, and again after a second kill.
+fn upgraded_work_comes_back(
+    tag: &str,
+    project: &Value,
+    write: fn(&TempDir, &Value) -> Opens,
+    edit: fn(&mut Kernel, &str),
+) {
+    for checkpointed in [false, true] {
+        let root = TempDir::new(tag);
+        let opens = write(&root, project);
+        let folder = root.path("journals").join(match &opens {
+            Opens::File(_) => "file",
+            Opens::Library(_, slot) => slot,
+        });
+        let mut expected = None;
+        for n in 1..=3 {
+            let replaced = journal::sessions(&folder).pop().map(|s| keep(&s, &root));
+            let mut k = kernel(&root.0);
+            let (id, offered) = launch_of(&mut k, &opens, RecoveryDecision::Recover);
+            let id = id.unwrap_or_else(|| panic!("open {n}: {offered}"));
+            if let Some(expected) = &expected {
+                assert_eq!(offered, "Recovered { truncated: false }", "open {n}");
+                assert_eq!(&document(&k, &id), expected, "open {n}");
+                assert_eq!(copies(&root), [""; 0], "open {n}: in place");
+            } else {
+                assert_eq!(offered, "opened");
+                assert_ne!(
+                    document(&k, &id),
+                    pm_model::json::to_canonical_string(&pm_kernel::model::to_canonical(
+                        project.clone()
+                    )),
+                    "the open upgraded nothing"
+                );
+                edit(&mut k, &id);
+            }
+            rename(&mut k, &id, &format!("Edit {n}"));
+            k.durability_barrier().unwrap();
+            expected = Some(document(&k, &id));
+            drop(k);
+            if !checkpointed {
+                kill_before_first_checkpoint(&folder);
+                if let Some(replaced) = replaced {
+                    replaced.put_back();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn work_on_a_file_with_old_3d_objects_comes_back() {
+    upgraded_work_comes_back("recovery-old-model", &old_model(), older_file, |_, _| {});
+}
+#[test]
+fn work_on_a_library_project_with_old_3d_objects_comes_back() {
+    upgraded_work_comes_back(
+        "recovery-old-model-lib",
+        &old_model(),
+        older_library,
+        |_, _| {},
+    );
+}
+#[test]
+fn work_on_a_file_with_older_pen_paths_comes_back() {
+    upgraded_work_comes_back("recovery-old-path", &old_path(), older_file, key_path);
+}
+#[test]
+fn work_on_a_library_project_with_older_pen_paths_comes_back() {
+    upgraded_work_comes_back(
+        "recovery-old-path-lib",
+        &old_path(),
+        older_library,
+        key_path,
+    );
+}
+
+/// Journals version 2.1.2 left (`fixtures/journals-2.1.2`: each project as
+/// it was stored, edited there and killed before the first checkpoint, with
+/// the document it had by then) still come back in place.
+#[test]
+fn work_the_released_app_left_comes_back() {
+    for (case, library) in [
+        ("plain", false),
+        ("path-file", false),
+        ("path-library", true),
+        ("model-file", false),
+        ("model-library", true),
+    ] {
+        let root = TempDir::new("recovery-released");
+        copy_tree(
+            &common::crate_dir()
+                .join("tests/fixtures/journals-2.1.2")
+                .join(case),
+            &root.0,
+        );
+        let opens = if library {
+            Opens::Library(root.0.clone(), "p".into())
+        } else {
+            Opens::File(root.path("project.pmv"))
+        };
+        let mut k = kernel(&root.0);
+        let (id, offered) = launch_of(&mut k, &opens, RecoveryDecision::Recover);
+        assert_eq!(offered, "Recovered { truncated: false }", "{case}");
+        let expected = std::fs::read_to_string(root.path("expected.json")).unwrap();
+        assert_eq!(document(&k, &id.unwrap()), expected, "{case}");
+    }
+}
+
+/// The same work is refused on another project's file, though opening
+/// upgrades that one too, and its journal is kept.
+#[test]
+fn work_on_an_upgraded_project_is_refused_on_another_base() {
+    let root = TempDir::new("recovery-old-model-other");
+    let mut project = old_model();
+    let opens = older_file(&root, &project);
     {
         let mut k = kernel(&root.0);
-        let (id, offered) = launch(&mut k, &path, RecoveryDecision::Recover);
-        let id = id.unwrap_or_else(|| panic!("{offered}"));
-        assert!(k.project(&id).unwrap().store().upgraded_on_open());
-        rename(&mut k, &id, "Edited after the upgrade");
+        let (id, offered) = launch_of(&mut k, &opens, RecoveryDecision::Recover);
+        rename(&mut k, &id.unwrap_or_else(|| panic!("{offered}")), "Edited");
         k.durability_barrier().unwrap();
     }
-    kill_before_first_checkpoint(&root.path("journals/file"));
+    let folder = root.path("journals/file");
+    kill_before_first_checkpoint(&folder);
+    let crashed = journal::sessions(&folder).pop().unwrap();
+    project
+        .as_object_mut()
+        .unwrap()
+        .insert("name", Value::from("Replaced"));
+    older_file(&root, &project);
     let mut k = kernel(&root.0);
-    let (id, offered) = launch(&mut k, &path, RecoveryDecision::Recover);
-    let id = id.unwrap_or_else(|| panic!("{offered}"));
-    assert_eq!(name(&k, &id), "Edited after the upgrade");
+    let (_, offered) = launch_of(&mut k, &opens, RecoveryDecision::Recover);
+    assert!(offered.starts_with("Unrecoverable"), "{offered}");
+    assert!(crashed.join("journal-00000000.log").exists(), "kept");
 }
 
 /// Work that cannot be replayed (its base file was replaced by another

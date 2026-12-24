@@ -188,30 +188,43 @@ impl Stream {
 /// process died, or its harness killed it) sets `lost`, which halts a running
 /// script so it rolls back as a failed one does (w223). Data from the client
 /// ends the watch; nothing is read. Dropping the watch ends it.
+///
+/// The watch waits on the client and on its own `wake` socket, so a finished
+/// call ends it at once. (It used to poll in 200 ms slices, and every tool
+/// call's reply waited for the slice to run out.)
 struct ClientWatch {
-    done: Arc<AtomicBool>,
+    wake: Option<UnixStream>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl ClientWatch {
     fn start(stream: &Stream, lost: Arc<AtomicBool>) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
         let fd = stream.fd();
-        let watching = done.clone();
+        let Ok((wake, woken)) = UnixStream::pair() else {
+            return Self { wake: None, worker: None };
+        };
         // The fd outlives the watch: the connection keeps its stream until
         // after the call this watch belongs to returns and joins it.
         let worker = thread::Builder::new()
             .name("mcp-client-watch".into())
             .spawn(move || {
-                while !watching.load(Ordering::Acquire) {
-                    let mut poll = libc::pollfd {
+                use std::os::fd::AsRawFd as _;
+                loop {
+                    let mut polls = [fd, woken.as_raw_fd()].map(|fd| libc::pollfd {
                         fd,
                         events: libc::POLLIN,
                         revents: 0,
-                    };
-                    // SAFETY: one valid pollfd for an fd the connection holds open.
-                    let ready = unsafe { libc::poll(&mut poll, 1, 200) };
-                    if ready <= 0 {
+                    });
+                    // SAFETY: two valid pollfds; the connection holds `fd`
+                    // open and this thread owns `woken`.
+                    let ready = unsafe { libc::poll(polls.as_mut_ptr(), 2, -1) };
+                    if ready < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
                         continue;
+                    }
+                    // The call returned (its end of `wake` closed).
+                    if ready < 0 || polls[1].revents != 0 {
+                        return;
                     }
                     let mut byte = 0u8;
                     // SAFETY: peeks at most one byte into a local; nothing is consumed.
@@ -229,12 +242,12 @@ impl ClientWatch {
                 }
             })
             .ok();
-        Self { done, worker }
+        Self { wake: Some(wake), worker }
     }
 }
 impl Drop for ClientWatch {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
+        drop(self.wake.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -368,11 +381,28 @@ pub fn has_running_host(profile: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// What `initialize` tells a client's model: every agent's instructions, and
+/// for Codex the call it can't see. A run Powermove launched has them in its
+/// prompt already, and would be sent them twice with every request.
+pub fn client_instructions(agent_run: bool, client: Option<&str>) -> Option<String> {
+    if agent_run {
+        return None;
+    }
+    Some(if client.is_some_and(|name| name.to_lowercase().starts_with("codex")) {
+        format!("{}\n{}", pm_agents::AGENT_INSTRUCTIONS, pm_agents::codex_calls())
+    } else {
+        pm_agents::AGENT_INSTRUCTIONS.to_owned()
+    })
+}
 pub trait ToolConnection {
     /// The grant token of the provider run whose tool server this is, if any.
     fn bind_agent_run(&mut self, _token: &str) {}
     /// The client's own name and version (`initialize`'s `clientInfo`).
     fn bind_client(&mut self, _name: &str, _version: &str) {}
+    /// What `initialize` tells the client's model.
+    fn instructions(&self) -> Option<String> {
+        Some(pm_agents::AGENT_INSTRUCTIONS.to_owned())
+    }
     fn list(&mut self) -> Result<Value>;
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value>;
     /// [`Self::invoke`], with the call's progress lines (`pm.progress`)
@@ -395,6 +425,9 @@ impl ToolConnection for McpSession {
     }
     fn bind_client(&mut self, name: &str, version: &str) {
         self.set_client(name, version);
+    }
+    fn instructions(&self) -> Option<String> {
+        self.client_instructions()
     }
     fn list(&mut self) -> Result<Value> {
         Ok(self.tools())
@@ -459,7 +492,11 @@ impl<T: ToolConnection> Rpc<T> {
                     .as_str()
                     .filter(|v| versions.contains(v))
                     .unwrap_or(versions[0]);
-                json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"powermove","version":"1.0.0"},"instructions":pm_agents::AGENT_INSTRUCTIONS})
+                let mut opened = json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"powermove","version":"1.0.0"}});
+                if let Some(instructions) = self.session.instructions() {
+                    opened["instructions"] = json!(instructions);
+                }
+                opened
             }
             "ping" => json!({}),
             _ if !self.initialized => {
@@ -740,17 +777,25 @@ impl Drop for ActiveClientGuard {
 }
 
 #[cfg(test)]
-fn connection<T: ToolConnection>(stream: Stream, token: String, session: T) -> Result<()> {
-    connection_with_handoff(stream, token, Some(session), 0, None)
+fn connection<T: ToolConnection + Send + 'static>(
+    stream: Stream,
+    token: String,
+    session: T,
+) -> Result<()> {
+    connection_with_handoff(stream, token, Some(session), 0, None, || unreachable!())
 }
 
-fn connection_with_handoff<T: ToolConnection>(
+fn connection_with_handoff<T: ToolConnection + Send + 'static>(
     mut stream: Stream,
     token: String,
     mut session: Option<T>,
     client_id: u64,
     handoff: Option<Arc<ServerHandoff>>,
+    factory: impl Fn() -> T,
 ) -> Result<()> {
+    let mut provider = None;
+    let mut client = None;
+    let turn = Arc::new(Mutex::new(None::<T>));
     // macOS accepted sockets inherit the listener's nonblocking flag.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -786,12 +831,15 @@ fn connection_with_handoff<T: ToolConnection>(
                 if let Some(run) = m["agentRun"].as_str()
                     && let Some(active) = session.as_mut()
                 {
+                    provider = pm_agents::transport::AgentConnection::claim(run);
                     active.bind_agent_run(run);
                 }
                 if let Some(name) = m["client"]["name"].as_str()
                     && let Some(active) = session.as_mut()
                 {
-                    active.bind_client(name, m["client"]["version"].as_str().unwrap_or_default());
+                    let version = m["client"]["version"].as_str().unwrap_or_default();
+                    client = Some((name.to_owned(), version.to_owned()));
+                    active.bind_client(name, version);
                 }
                 reader.get_ref().set_read_timeout(None)?;
                 write_json(&mut stream, &json!({"id":id,"result":{"connected":true}}))?;
@@ -823,7 +871,9 @@ fn connection_with_handoff<T: ToolConnection>(
                 // The client's own name and version, once it says them.
                 Some("client") => {
                     if let (Some(name), Some(active)) = (m["params"]["name"].as_str(), session.as_mut()) {
-                        active.bind_client(name, m["params"]["version"].as_str().unwrap_or_default());
+                        let version = m["params"]["version"].as_str().unwrap_or_default();
+                        client = Some((name.to_owned(), version.to_owned()));
+                        active.bind_client(name, version);
                     }
                     json!({"id":id,"result":{}})
                 }
@@ -834,9 +884,40 @@ fn connection_with_handoff<T: ToolConnection>(
                     json!({"id":id,"result":active.list()?})
                 }
                 Some("tools/call") => {
-                    let active = session
-                        .as_mut()
-                        .ok_or_else(|| Error::invalid("MCP session closed"))?;
+                    // The socket outlives a turn, but its edits, presence and
+                    // cancellation flag belong to a single grant.
+                    let mut held;
+                    let active = if let Some(provider) = &provider {
+                        held = turn.lock().unwrap();
+                        let ending = turn.clone();
+                        let Some(token) = provider.admit(move || {
+                            // Never wait for a running tool. Retire the process
+                            // instead, letting the socket's lost flag halt it.
+                            let Ok(mut held) = ending.try_lock() else {
+                                return false;
+                            };
+                            held.take()
+                                .is_none_or(|mut session| session.disconnect().is_ok())
+                        }) else {
+                            write_json(
+                                &mut stream,
+                                &json!({"id":id,"error":"This agent run is no longer active."}),
+                            )?;
+                            continue;
+                        };
+                        held.get_or_insert_with(|| {
+                            let mut fresh = factory();
+                            fresh.bind_agent_run(&token);
+                            if let Some((name, version)) = &client {
+                                fresh.bind_client(name, version);
+                            }
+                            fresh
+                        })
+                    } else {
+                        session
+                            .as_mut()
+                            .ok_or_else(|| Error::invalid("MCP session closed"))?
+                    };
                     if let (Some(name), true) = (m["name"].as_str(), m["arguments"].is_object()) {
                         let _watch = active
                             .lost_flag()
@@ -863,6 +944,9 @@ fn connection_with_handoff<T: ToolConnection>(
         }
         Ok(())
     })();
+    if let Some(mut active) = turn.lock().unwrap().take() {
+        let _ = active.disconnect();
+    }
     let cleanup = match session.take() {
         Some(mut active) => active.disconnect(),
         None => Ok(()),
@@ -1047,6 +1131,7 @@ impl LoopbackServer {
                                 Some(factory()),
                                 client_id,
                                 handoff,
+                                || factory(),
                             ) {
                                 eprintln!("MCP connection ended: {e}");
                             }
@@ -1492,6 +1577,12 @@ impl ToolConnection for Bridge {
         if self.channel.is_some() {
             let _ = self.request("client", None, json!({"name":name,"version":version}));
         }
+    }
+    fn instructions(&self) -> Option<String> {
+        client_instructions(
+            self.agent_run.is_some(),
+            self.client.as_ref().map(|(name, _)| name.as_str()),
+        )
     }
     fn list(&mut self) -> Result<Value> {
         self.request("tools/list", None, json!({}))

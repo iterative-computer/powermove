@@ -149,6 +149,20 @@ fn capture_delete_toast() {
 }
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
+fn capture_agent_overwrite_toast() {
+    capture("agent-overwrite-toast", |_, cx| {
+        let toast = cx.new(|cx| {
+            crate::action_toast::ToastView::new(
+                "Claude replaced your change to “Title”.".into(),
+                |_| {},
+                cx,
+            )
+        });
+        cx.new(|_| ToastFrame { toast })
+    });
+}
+#[::core::prelude::v1::test]
+#[ignore = "writes synthetic review captures"]
 fn capture_star_notice() {
     capture("star-notice", |_, cx| {
         let toast = cx.new(|cx| {

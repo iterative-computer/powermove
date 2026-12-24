@@ -12,6 +12,31 @@ import type { Commit } from "../../../src/protocol";
 function byId(root: SurfaceRoot, id: string) {
   return [...root.host.nodes.values()].find((n) => n.props.id === id)!;
 }
+function hoverOnly(node: ReturnType<typeof byId>) {
+  const metadata = node.props.metadata;
+  return metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    ? metadata.hoverOnly
+    : undefined;
+}
+
+test("Agent Group badges distinguish collapsed elements from ordinary groups", async () => {
+  const { root } = recorder();
+  for (const smartGroup of [false, true]) {
+    const row = { ...layer(), layerKind: "group", smartGroup };
+    await root.render(
+      <TimelinePanel
+        frame={frame({ window: { total: 1, first: 0, rows: [row] } })}
+        send={() => {}}
+      />,
+    );
+    const symbol = smartGroup ? "square.stack.3d.up" : "square.stack";
+    expect(
+      [...root.host.nodes.values()].map((n) => n.props.attr),
+    ).toContainEqual({ symbol });
+  }
+  await root.dispose();
+});
+
 function focusIds(root: SurfaceRoot, focus: number[]) {
   return focus.map(
     (id) =>
@@ -489,7 +514,7 @@ test("a layer row's switches keep fixed columns at its trailing edge; the name g
   expect(switches.children[at + 1].props.metadata).toEqual({ hoverHide: true });
   for (const slot of switches.children)
     if (slot !== lock && slot !== switches.children[at + 1])
-      expect(slot.props.metadata?.hoverOnly).toBeUndefined();
+      expect(hoverOnly(slot)).toBeUndefined();
   // The row is the hover group, with its hovered fill.
   expect(row.props.metadata).toMatchObject({
     hoverGroup: true,
@@ -514,7 +539,7 @@ test("a layer row's switches keep fixed columns at its trailing edge; the name g
   for (const name of ["parent", "threeD", "lock", "visibility"])
     expect(byId(root, `timeline:${name}:layer:headline`)).toBeDefined();
   expect(
-    byId(root, "timeline:lock:layer:headline").props.metadata?.hoverOnly,
+    hoverOnly(byId(root, "timeline:lock:layer:headline")),
   ).toBeUndefined();
   await root.dispose();
 });
@@ -1114,7 +1139,7 @@ test("a row's lock keeps its native button through a lock toggle", async () => {
   await root.render(<TimelinePanel frame={row(true)} send={send} />);
   const locked = byId(root, "timeline:lock:layer:headline");
   expect(locked.id).toBe(id);
-  expect(locked.props.metadata?.hoverOnly).toBeUndefined();
+  expect(hoverOnly(locked)).toBeUndefined();
   await root.render(<TimelinePanel frame={row(false)} send={send} />);
   expect(byId(root, "timeline:lock:layer:headline").id).toBe(id);
   // A click on the button as first painted still reaches its layer.

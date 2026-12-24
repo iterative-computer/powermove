@@ -671,7 +671,7 @@ impl Exec<'_> {
                 // scenes can share a coverage pass. Nested targets stay
                 // live until the pending draws that read them are recorded.
                 let (resolved, groups) =
-                    self.resolve_draws_owned(encoder, plan, run, source_region);
+                    self.resolve_draws_owned(encoder, plan, run, source_region, true);
                 pending.draws.extend(resolved);
                 for target in groups {
                     pending.hold(target);
@@ -689,6 +689,10 @@ impl Exec<'_> {
             if self.effects.slices.as_ref().is_some_and(|s| s.stopped()) {
                 break;
             }
+            // A node records passes of its own (its composite, a blended
+            // solid's whole draw) between the slice points of what it
+            // resolves: a long stack of them is submitted in pieces too.
+            crate::slices::relieve(self.effects, self.device, self.queue, encoder);
             // Everything beneath the node goes into the accumulator first,
             // unless nothing in the node reads it: its passes are then
             // recorded first, its image joins `pending` after the draws
@@ -768,6 +772,7 @@ impl Exec<'_> {
                         view: Some(res.view.clone()),
                         depth,
                         alpha: n.alpha,
+                        opaque: false,
                         solid: None,
                         from_fbo: true,
                         encoded: false,
@@ -1166,11 +1171,15 @@ impl Exec<'_> {
                 label: Some("pm frame after oversized vector draws"),
             }),
         );
+        self.effects.recorded.reset();
         self.effects.uniforms.flush(self.queue);
         if let Some(slices) = &mut self.effects.slices {
             slices.admit();
         }
-        let submission = self.queue.submit([completed.finish()]);
+        let completed = completed.finish();
+        let started = std::time::Instant::now();
+        let submission = self.queue.submit([completed]);
+        self.effects.recorded.piece_submitted(started);
         let repeated = crate::renderer::media_prepare::repeated_vectors(plan);
         self.binds.drop_textures(&self.vector.trim_submitted_prefix(&repeated));
         // A sliced renderer already waits on its own thread, allowing these
@@ -1405,7 +1414,7 @@ impl Exec<'_> {
             None
         } else {
             let (resolved, groups) =
-                self.resolve_draws_owned(encoder, plan, &n.content, pass_region);
+                self.resolve_draws_owned(encoder, plan, &n.content, pass_region, true);
             // A 3D layer keeps its linear view depth over the whole output.
             let depth = match resolved.as_slice() {
                 [only] if pass_region.is_none() => only.depth.clone(),

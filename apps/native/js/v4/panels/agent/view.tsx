@@ -42,6 +42,7 @@ import {
   keptBefore,
   SIGN_IN_TITLE,
   providerName,
+  mentionAt,
   slashCopy,
   str,
   suggestions,
@@ -328,7 +329,7 @@ export function AttachmentTile({
                   ...quiet,
                   color: t("colors.text"),
                   whiteSpace: "nowrap",
-                  textOverflow: "middle",
+                  textOverflow: "ellipsis",
                   flexGrow: 1,
                   ...shrink,
                 }}
@@ -402,6 +403,8 @@ const CitationContext = createContext<{
   reveal: (q: Citation) => void;
 } | null>(null);
 const ProseSendContext = createContext<Send | null>(null);
+/** The colour the conversation stands on: a wide table fades into it. */
+const GroundContext = createContext("colors.panel");
 function QuoteSource({
   id,
   text,
@@ -582,7 +585,7 @@ function CitationChips({ s, send }: { key?: string; s: Snapshot; send: Send }) {
 /** A paragraph of styled runs, wrapped natively as one text. */
 function Para({ runs, style }: { runs: Run[]; style?: Style }) {
   const text = runs.map((r) => r.t).join("");
-  const styled = runs.some((r) => r.b || r.i || r.c || r.a);
+  const styled = runs.some((r) => r.b || r.i || r.c || r.a || r.at);
   // Long unbroken tokens (paths, links, JSON) get places to wrap.
   const shown = runs.map((r) => ({
     ...r,
@@ -670,6 +673,19 @@ const Prose = memo(function Prose({
   );
 });
 
+/** Space between a table's columns. */
+const CELL_GAP = 14;
+/** What a table's column asks for, from its cells' words: room in proportion
+ * to its longest cell, and never less than its longest word. A character of
+ * reading text is about 7 pt; prose wraps past a comfortable measure. */
+function columnWidth(cells: string[]) {
+  const longest = (parts: string[]) => Math.max(3, ...parts.map((p) => p.length));
+  return {
+    wants: Math.min(longest(cells), 36),
+    least: Math.min(longest(cells.flatMap((c) => c.split(/\s+/))), 18) * 7.5,
+  };
+}
+
 function ProseBlock({
   block: b,
   style,
@@ -699,7 +715,7 @@ function ProseBlock({
           }}
         >
           <text
-            style={{ ...style, color: t("colors.secondary"), flexShrink: 0 }}
+            style={{ ...style, color: t("colors.secondary"), flexShrink: 0, fontVariantNumeric: "tabular-nums" }}
           >
             {b.marker}
           </text>
@@ -805,18 +821,29 @@ function ProseBlock({
         </div>
       );
     }
-    case "table":
+    case "table": {
+      const ground = useContext(GroundContext);
+      const rows = [b.headers, ...b.rows];
+      const widths = b.headers.map((_, col) =>
+        columnWidth(rows.map((cells) => cells[col]!.map((r) => r.t).join(""))),
+      );
       return (
         <div
           role="table"
           label="Table"
-          style={{ ...column, overflow: "scroll" }}
+          style={{ ...column, overflowX: "scroll" }}
+          metadata={{ scrollEdge: ground }}
         >
-          {[b.headers, ...b.rows].map((cells, index) => (
+          {rows.map((cells, index) => (
             <div
               key={index}
               role="row"
-              style={{ ...row, alignItems: "start", gap: t("metrics.gap") }}
+              style={{
+                ...row,
+                alignItems: "start",
+                minWidth: widths.reduce((sum, w) => sum + w.least + CELL_GAP, -CELL_GAP),
+                gap: CELL_GAP,
+              }}
             >
               {cells.map((runs, col) => (
                 <div
@@ -824,9 +851,10 @@ function ProseBlock({
                   role={index === 0 ? "columnheader" : "cell"}
                   style={{
                     ...shrink,
-                    flexGrow: 1,
-                    minWidth: t("metrics.value_column"),
-                    padding: t("metrics.gap"),
+                    flexGrow: widths[col]!.wants,
+                    minWidth: widths[col]!.least,
+                    paddingTop: t("metrics.gap"),
+                    paddingBottom: t("metrics.gap"),
                   }}
                 >
                   <Para
@@ -844,6 +872,7 @@ function ProseBlock({
           ))}
         </div>
       );
+    }
     case "rule":
       return <div style={hairline} />;
   }
@@ -998,6 +1027,10 @@ export type Menu = (request: {
    * `chooser`: one of the pill's own menus (the model picker, or with
    * `menu: "effort"` the reasoning menu). */
   picker?: "model" | "access" | "add" | "chooser" | "threads";
+  /** Asked for by typing in the composer, which gets the keyboard back.
+   * `names`: the window lists what the project holds (layers, compositions,
+   * media) and answers with a name. */
+  typed?: "commands" | "names";
   /** Which of the pill's menus a `chooser` request opens. */
   menu?: "effort";
   /** The model picker's usage monitor (Aero's credits, plan, reset day). */
@@ -2018,10 +2051,10 @@ function UserMessageView({
               ...shrink,
               background: t("colors.field"),
               borderRadius: t("metrics.panel_radius"),
-              paddingLeft: t("space.lg"),
-              paddingRight: t("space.lg"),
-              paddingTop: t("space.md"),
-              paddingBottom: t("space.md"),
+              paddingLeft: t("space.xl"),
+              paddingRight: t("space.xl"),
+              paddingTop: t("space.lg"),
+              paddingBottom: t("space.lg"),
               gap: t("space.xs"),
             }}
           >
@@ -3469,6 +3502,11 @@ function Question({
   const open = status === "open";
   const questions = (Array.isArray(v.questions) ? v.questions : []).map(obj);
   const answers = obj(v.answers);
+  // One question with one answer: pressing an option answers it.
+  const quick = questions.length === 1 && questions[0]!.multiSelect !== true;
+  // Then Answer is only for one typed instead.
+  const typed = !quick || questions[0]!.allowOther !== false;
+  const [sent, setSent] = useState(false);
   const typedKey = (q: string) => `${r.id}:${q}`;
   const answered =
     Object.values(r.chosen).some((a) => a.length > 0) ||
@@ -3479,9 +3517,9 @@ function Question({
       label={`Question from the agent: ${plain(str(questions[0]?.question))}`}
       metadata={{ rowId: r.id }}
       style={{
-        ...card,
+        // Open, its options stand on the panel itself; settled, it is a card.
+        ...(open ? column : { ...card, background: t("colors.fill") }),
         gap: t("metrics.inset"),
-        ...(open ? {} : { background: t("colors.fill") }),
       }}
     >
       {questions.map((q) => {
@@ -3513,7 +3551,7 @@ function Question({
                   <div
                     role="radiogroup"
                     label={plain(str(q.question))}
-                    style={{ ...column, gap: t("metrics.pill_inset") }}
+                    style={{ ...column, gap: t("metrics.gap") }}
                   >
                     {options.map((o) => {
                       const label = str(o.label);
@@ -3526,14 +3564,20 @@ function Question({
                           label={plain(label)}
                           aria-pressed={on}
                           tabIndex={0}
-                          onClick={() =>
-                            send({
-                              type: "chooseAnswer",
-                              step: r.commandId,
-                              question: id,
-                              option: label,
-                            })
-                          }
+                          onClick={() => {
+                            if (sent) return;
+                            if (!quick || !on)
+                              send({
+                                type: "chooseAnswer",
+                                step: r.commandId,
+                                question: id,
+                                option: label,
+                              });
+                            if (!quick) return;
+                            setSent(true);
+                            send({ type: "answer", step: r.commandId, skip: false });
+                          }}
+                          metadata={{ hoverStyle: { background: t("colors.fill_strong") } }}
                           style={{
                             ...target,
                             ...row,
@@ -3544,37 +3588,41 @@ function Question({
                             paddingBottom: t("metrics.gap"),
                             paddingLeft: t("metrics.text_padding"),
                             paddingRight: t("metrics.text_padding"),
-                            borderRadius: t("radius.xs"),
+                            borderRadius: t("metrics.inner_radius"),
                             ...(on
                               ? { background: t("colors.fill_strong") }
-                              : {}),
+                              : quick
+                                ? { background: t("colors.field") }
+                                : {}),
                           }}
                         >
-                          <div
-                            metadata={{
-                              symbol: multiple
-                                ? on
-                                  ? "checkmark.square.fill"
-                                  : "square"
-                                : on
-                                  ? "largecircle.fill.circle"
-                                  : "circle",
-                            }}
-                            style={{
-                              color: t(
-                                on ? "colors.accent_text" : "colors.muted",
-                              ),
-                              symbolSize: t("metrics.symbol_panel"),
-                              flexShrink: 0,
-                            }}
-                          />
+                          {!quick && (
+                            <div
+                              metadata={{
+                                symbol: multiple
+                                  ? on
+                                    ? "checkmark.square.fill"
+                                    : "square"
+                                  : on
+                                    ? "largecircle.fill.circle"
+                                    : "circle",
+                              }}
+                              style={{
+                                color: t(
+                                  on ? "colors.accent_text" : "colors.muted",
+                                ),
+                                symbolSize: t("metrics.symbol_panel"),
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
                           <div style={{ ...column, ...shrink, flexGrow: 1 }}>
                             <Para
                               runs={[{ t: plain(label) }]}
                               style={{
                                 ...reading,
                                 color: t(
-                                  on ? "colors.text" : "colors.secondary",
+                                  on || quick ? "colors.text" : "colors.secondary",
                                 ),
                               }}
                             />
@@ -3671,7 +3719,7 @@ function Question({
           </div>
         );
       })}
-      {open && (
+      {open && (typed || v.transport === "reply") && (
         <div
           style={{
             ...row,
@@ -3689,18 +3737,20 @@ function Question({
               }
             />
           )}
-          <UI.PushButton
-            id={`${r.id}-answer`}
-            style={cardControl}
-            role="default"
-            label="Answer"
-            disabled={!answered}
-            onClick={
-              answered
-                ? () => send({ type: "answer", step: r.commandId, skip: false })
-                : undefined
-            }
-          />
+          {typed && (
+            <UI.PushButton
+              id={`${r.id}-answer`}
+              style={cardControl}
+              role="default"
+              label="Answer"
+              disabled={!answered}
+              onClick={
+                answered
+                  ? () => send({ type: "answer", step: r.commandId, skip: false })
+                  : undefined
+              }
+            />
+          )}
         </div>
       )}
     </div>
@@ -3763,63 +3813,6 @@ function Conversation({
     (e) => e.kind === "message" && e.message.role === "user" && !e.message.steering,
   )?.key;
   const render = (e: Entry): ComponentChildren => {
-    if (e.kind === "kept")
-      // What the turn kept in project memory, quietly under its reply, in
-      // the work row's shape; pressed, Settings opens at the project's notes.
-      // It leaves the panel, so it says so as Welcome's rows do (a trailing
-      // chevron), and its tooltip holds its notes whole.
-      return (
-        <button
-          key={e.key}
-          id={e.key}
-          role="button"
-          label={`Remembered: ${e.notes.join("; ")}. Opens Project Settings`}
-          title={[...e.notes, "Show in Project Settings"].join("\n")}
-          tabIndex={0}
-          onClick={() =>
-            send({
-              type: "openSettings",
-              section: "memory",
-              ...(e.ids.length ? { keptNotes: e.ids } : {}),
-            })}
-          metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
-          style={{
-            ...target,
-            ...row,
-            height: t("metrics.hit"),
-            paddingRight: t("metrics.gap"),
-            borderRadius: t("metrics.inner_radius"),
-          }}
-        >
-          <div style={glyphColumn}>
-            <div
-              metadata={{ symbol: "bookmark.fill" }}
-              style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline") }}
-            />
-          </div>
-          <text style={{ ...quiet, flexShrink: 0 }}>Remembered</text>
-          <text
-            style={{
-              ...faint,
-              ...shrink,
-              whiteSpace: "nowrap",
-              textOverflow: "ellipsis",
-              paddingLeft: t("metrics.gap"),
-            }}
-          >
-            {e.notes.join(" · ")}
-          </text>
-          <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
-          <div
-            metadata={{ symbol: "chevron.right" }}
-            style={{
-              color: t("colors.muted"),
-              symbolSize: t("metrics.symbol_inline"),
-              flexShrink: 0,
-            }}
-          />
-        </button>
-      );
     if (e.kind === "work") {
       // A turn's work, folded behind how long it took and what it did;
       // pressed, the whole history opens in place. While the turn runs the
@@ -4782,9 +4775,41 @@ function Composer({
   // for it (the window's searchable menu); closing it unchosen leaves the
   // draft as typed.
   const composerNode = useRef<number | null>(null);
+  const seen = useRef(s.draft.text);
+  /** Writes in the draft for the person, the caret after what was written. */
+  const put = (text: string, base: string, caret = text.length) =>
+    send({
+      type: "draft",
+      text,
+      selection: [caret, caret],
+      base,
+      put: true,
+      ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
+    });
+  // "@" at the start of a word names something in the project: the menu
+  // lists it, and the name chosen goes after the "@".
+  const mention = (before: string, text: string) => {
+    // The first letter after a send, or after words put here, follows the
+    // draft the host has.
+    const at = Math.max(mentionAt(before, text), mentionAt(s.draft.text, text));
+    if (at < 0 || !menu || composerNode.current === null) return;
+    void menu({
+      anchor: composerNode.current,
+      typed: "names",
+      placeholder: "Search layers and media",
+      options: [],
+    }).then((name) => {
+      if (typeof name !== "string") return;
+      const until = at + 1 + name.length + 1;
+      put(`${text.slice(0, at + 1)}${name} ${text.slice(at + 1).trimStart()}`, text, until);
+    });
+  };
   const edit = (event: SurfaceEvent) => {
+    composerNode.current = Number(event.currentTarget);
     const text = event.value;
     if (optimistic !== undefined || event.composing || typeof text !== "string") return;
+    const before = seen.current;
+    seen.current = text;
     if (event.type === "change" && text === s.draft.text) return;
     const composerEpoch = event.composerEpoch ?? s.draft.sent;
     send({
@@ -4794,6 +4819,7 @@ function Composer({
       base: s.draft.text,
       ...(composerEpoch === undefined ? {} : { composerEpoch }),
     });
+    mention(before, text);
   };
   const focused = useRef(false);
   const opened = useRef<string | null>(null);
@@ -4809,6 +4835,7 @@ function Composer({
     opened.current = slashDraft;
     void menu({
       anchor: composerNode.current,
+      typed: "commands",
       placeholder: "Search commands",
       options: s.slash.choices.map((c) => {
         const copy = n.slashCopy[c.id] ?? slashCopy(c.id, c.value, s);
@@ -4818,7 +4845,7 @@ function Composer({
       if (typeof id === "string") send({ type: "chooseSlash", id });
     });
   }, [slashDraft]);
-  // The "+" menu: what can go with the draft (files or a screen region).
+  // The "+" menu: what can go with the draft (files).
   const full = s.attachments.length >= 6;
   const canAttach = !disabled;
   const approvalsInRow = fit === "wide";
@@ -5005,12 +5032,13 @@ function Composer({
         multiline
         id="agent-composer-text"
         label="Message Powermove agent"
-        title="Return to send · Shift-Return for a new line · / for shortcuts"
+        title="Return to send · Shift-Return for a new line · @ for layers and media · / for shortcuts"
         value={s.draft.text}
         disabled={fieldDisabled}
         metadata={{
           placeholder,
           submitOnReturn: true,
+          ...(s.draft.put ? { hostValue: s.draft.put, hostCaret: s.draft.selection[1] } : {}),
           ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
           ...(optimistic === undefined ? {} : { composerSending: optimistic }),
           attachmentProject: s.projectId,
@@ -5020,7 +5048,6 @@ function Composer({
         tabIndex={0}
         onInput={(event) => {
           edit(event);
-          composerNode.current = Number(event.currentTarget);
           if (!focused.current) {
             focused.current = true;
             send({ type: "focus", focused: true });
@@ -5035,13 +5062,7 @@ function Composer({
             const said = messages(s).findLast((m) => m.role === "user" && str(m.value.text).trim());
             const text = said && str(said.value.text);
             if (text && !hasDraft && !s.queue?.length && optimistic === undefined)
-              send({
-                type: "draft",
-                text,
-                selection: [text.length, text.length],
-                base: s.draft.text,
-                ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
-              });
+              put(text, s.draft.text);
           } else if (working && event.metaKey && event.key === "." && !event.repeat) {
             if (!s.stopping) stop();
           } else if (
@@ -5222,29 +5243,34 @@ function Composer({
             />
           )}
         </button>}
-        {/* v1's Select Part of the Screen: click for the whole window or
-            drag a box; then draw on it to mark it up before it's attached. */}
+        {/* The viewer's Comment tool: a click or a drag there opens a
+            comment to write, draw, attach and record on; posted, it is
+            attached to this message. It is the project's either way, so it
+            needs no agent signed in and no room in the message. */}
         <button
-          id="agent-capture"
+          id="agent-comment"
           role="button"
           tabIndex={0}
-          label="Capture Window"
-          title="Capture the window or drag over part of it, then mark it up"
-          disabled={!canAttach || full}
+          label="Comment"
+          title={
+            n.commenting
+              ? "Commenting is on. Click to turn it off"
+              : "Click or drag on the picture to comment, draw or record (⇧C)"
+          }
+          aria-pressed={n.commenting === true}
           preventDefault={{ keydown: ["Enter", " "] }}
-          onClick={() => {
-            if (canAttach && !full) send({ type: "pickRegion" });
-          }}
+          onClick={() => send({ type: "comment" })}
           onKeyDown={(e) => {
-            if (!canAttach || full || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-            if (e.key === "Enter" || e.key === " ") send({ type: "pickRegion" });
+            if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+            if (e.key === "Enter" || e.key === " ") send({ type: "comment" });
           }}
-          // The agent can't press it: it captures the person's screen.
-          metadata={{ symbol: "composer.capture", userGestureOnly: true }}
+          metadata={{ symbol: "composer.comment" }}
           style={{
             ...hitBox,
             flexShrink: 0,
-            color: t(!canAttach || full ? "colors.faint" : "colors.muted"),
+            // On, it looks held down, in the accent of the comment pins.
+            ...(n.commenting ? { background: t("colors.selected_fill") } : {}),
+            color: t(n.commenting ? "colors.accent_text" : "colors.muted"),
             symbolSize: t("metrics.composer_symbol"),
           }}
         />
@@ -5673,8 +5699,10 @@ export function AgentView({
             ...target,
             overflow: "scroll",
             gap: t("metrics.agent_gap"),
-            paddingLeft: t("metrics.agent_gap"),
-            paddingRight: t("metrics.agent_gap"),
+            // The welcome's rows are washed past their words, which start
+            // where a reply's do.
+            paddingLeft: t(welcome ? "metrics.text_padding" : "metrics.agent_gap"),
+            paddingRight: t(welcome ? "metrics.text_padding" : "metrics.agent_gap"),
           }}
         >
           <div
@@ -5848,11 +5876,13 @@ export function AgentView({
     </div>
   );
   return (
-    <ProseSendContext.Provider value={send}>
-      <CitationContext.Provider value={citationContext}>
-        {content}
-      </CitationContext.Provider>
-    </ProseSendContext.Provider>
+    <GroundContext.Provider value={popover ? "colors.floating" : "colors.panel"}>
+      <ProseSendContext.Provider value={send}>
+        <CitationContext.Provider value={citationContext}>
+          {content}
+        </CitationContext.Provider>
+      </ProseSendContext.Provider>
+    </GroundContext.Provider>
   );
 }
 /** Mounted extension; onError is required so rejected work is never silently lost. */

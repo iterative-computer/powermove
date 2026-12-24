@@ -60,7 +60,7 @@ fn key_only_label(command: &str, args: &[Value]) -> Option<String> {
             let view = args.get(1).and_then(Value::as_str).unwrap_or("");
             match action {
                 "fly" => "Fly Navigation".into(),
-                "look" => "Toggle 2D / 3D View".into(),
+                "look" => "Toggle Camera / Viewport".into(),
                 _ => format!("3D View: {}", view.split('-').map(|word| { let mut c=word.chars(); c.next().map(|first| first.to_uppercase().collect::<String>()+c.as_str()).unwrap_or_default() }).collect::<Vec<_>>().join(" ")),
             }
         }

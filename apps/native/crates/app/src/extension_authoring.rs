@@ -21,10 +21,6 @@ const PACK: &[(&str, &str)] = &[
     ),
     ("HANDOFF.md", HANDOFF_GUIDE),
     (
-        "builtin-effects.json",
-        include_str!("../../../../../engine/crates/pm-fx-defs/src/main-effects.json"),
-    ),
-    (
         "v4/builtin.ts",
         include_str!("../../../js/v4/src/builtin.ts"),
     ),
@@ -169,8 +165,16 @@ impl ExtensionHost for AppExtensions {
     fn api_pack(&self) -> Vec<(String, String)> {
         PACK.iter()
             .map(|(n, t)| ((*n).into(), (*t).into()))
+            .chain([("builtin-effects.json".into(), builtin_effects())])
             .collect()
     }
+}
+
+/// The effects as the renderer has them: main's, with the revisions and the
+/// effects added here.
+fn builtin_effects() -> String {
+    let effects = &pm_fx_defs::catalog::main_effects().effects;
+    serde_json::to_string_pretty(&serde_json::json!({ "effects": effects })).expect("effect definitions")
 }
 
 fn settle(ticket: Ticket<Evaluation>) -> Result<(), String> {

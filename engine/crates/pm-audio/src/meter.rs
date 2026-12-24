@@ -25,6 +25,9 @@ pub struct Tap {
     rings: Vec<Vec<f32>>,
     at: usize,
     filled: usize,
+    /// How many of the window's samples may be other than zero: none once
+    /// a window of silence has followed the last samples pushed.
+    sounding: usize,
 }
 
 impl Tap {
@@ -33,6 +36,7 @@ impl Tap {
             rings: vec![vec![0.0; WINDOW]; channels],
             at: 0,
             filled: 0,
+            sounding: 0,
         }
     }
 
@@ -48,10 +52,34 @@ impl Tap {
         }
         self.at = (self.at + frames - skip) % WINDOW;
         self.filled = (self.filled + frames).min(WINDOW);
+        if frames > 0 {
+            self.sounding = WINDOW;
+        }
+    }
+
+    /// Appends `frames` of silence, as [`Self::push`] of zeros would. Once
+    /// the window holds nothing else there is nothing left to write.
+    pub fn push_silence(&mut self, frames: usize) {
+        let n = frames.min(WINDOW);
+        if self.sounding > 0 {
+            for ring in &mut self.rings {
+                let mut at = self.at;
+                for _ in 0..n {
+                    ring[at] = 0.0;
+                    at = (at + 1) % WINDOW;
+                }
+            }
+            self.sounding = self.sounding.saturating_sub(n);
+        }
+        self.at = (self.at + n) % WINDOW;
+        self.filled = (self.filled + frames).min(WINDOW);
     }
 
     /// The levels over the window, per channel (`measureBlock`).
     pub fn levels(&self) -> Vec<Level> {
+        if self.sounding == 0 {
+            return vec![Level::default(); self.rings.len()];
+        }
         self.rings
             .iter()
             .map(|ring| {
@@ -189,5 +217,33 @@ mod tests {
         assert!((l[0].rms - 0.5 * (0.5f32).sqrt()).abs() < 1e-6);
         tap.push(&quiet, 1024);
         assert_eq!(tap.levels()[0].peak, 0.0);
+    }
+
+    #[test]
+    fn silence_pushed_meters_as_zeros_pushed() {
+        let mut zeros = Tap::new(2);
+        let mut silence = Tap::new(2);
+        let tone: Vec<Vec<f32>> = (0..2)
+            .map(|c| {
+                (0..700)
+                    .map(|i| ((i * (c + 3)) % 17) as f32 / 17.0 - 0.4)
+                    .collect()
+            })
+            .collect();
+        // Sound, then silence in uneven pieces until past a whole window.
+        for _ in 0..2 {
+            for tap in [&mut zeros, &mut silence] {
+                tap.push(&tone, 700);
+            }
+            for frames in [0usize, 1, 511, 512, 700, 300, 3000, 64] {
+                zeros.push(&vec![vec![0.0; frames]; 2], frames);
+                silence.push_silence(frames);
+                assert_eq!(zeros.levels(), silence.levels(), "after {frames}");
+                assert_eq!(zeros.rings, silence.rings);
+                assert_eq!((zeros.at, zeros.filled), (silence.at, silence.filled));
+            }
+            assert_eq!(silence.sounding, 0);
+            assert_eq!(silence.levels(), vec![Level::default(); 2]);
+        }
     }
 }

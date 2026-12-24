@@ -377,11 +377,11 @@ pub(crate) fn drop_option_held(window: &gpui::Window) -> bool {
     window.modifiers().alt || NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option)
 }
 
-pub(crate) enum AgentPaste {
+pub(crate) enum AttachmentPaste {
     Files(Vec<PathBuf>),
     Image { board: String, change_count: isize },
 }
-impl AgentPaste {
+impl AttachmentPaste {
     pub(crate) fn into_media(self) -> Result<PastedMedia, String> {
         match self {
             Self::Files(paths) => Ok(PastedMedia::Files(paths)),
@@ -408,11 +408,23 @@ impl AgentPaste {
 }
 
 /// Agent paste accepts copied pictures/files and existing textual file paths.
-pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
+pub(crate) fn agent_pasteboard() -> Option<AttachmentPaste> {
     let board = paste_board();
-    let files = pasteboard_files(&board);
+    attachment_on(&board).or_else(|| {
+        let text = board.stringForType(unsafe { NSPasteboardTypeString })?;
+        crate::media::agent_pasted_path(&text.to_string()).map(|p| AttachmentPaste::Files(vec![p]))
+    })
+}
+
+/// Leave plain text, including paths typed as text, to the comment field.
+pub(crate) fn comment_pasteboard() -> Option<AttachmentPaste> {
+    attachment_on(&paste_board())
+}
+
+fn attachment_on(board: &NSPasteboard) -> Option<AttachmentPaste> {
+    let files = pasteboard_files(board);
     if !files.is_empty() {
-        return Some(AgentPaste::Files(files));
+        return Some(AttachmentPaste::Files(files));
     }
     // Read only type metadata here. A clipboard owner can provide its image
     // lazily, so loading the actual PNG/TIFF must stay on the worker.
@@ -422,13 +434,12 @@ pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
         types.iter().any(|kind| &*kind == png || &*kind == tiff)
     });
     if image {
-        return Some(AgentPaste::Image {
+        return Some(AttachmentPaste::Image {
             board: board.name().to_string(),
             change_count,
         });
     }
-    let text = board.stringForType(unsafe { NSPasteboardTypeString })?;
-    crate::media::agent_pasted_path(&text.to_string()).map(|p| AgentPaste::Files(vec![p]))
+    None
 }
 fn pasteboard_files(board: &NSPasteboard) -> Vec<PathBuf> {
     objc2::rc::autoreleasepool(|_| {
@@ -835,14 +846,16 @@ fn content_type(path: &std::path::Path) -> Option<Retained<objc2::runtime::AnyOb
     let values = url.resourceValuesForKeys_error(&keys).ok()?;
     values.objectForKey(unsafe { NSURLContentTypeKey })
 }
+/// The `UTType` named `identifier`.
+fn uniform_type(identifier: &str) -> Option<Retained<objc2::runtime::AnyObject>> {
+    let identifier = NSString::from_str(identifier);
+    unsafe { objc2::msg_send![objc2::class!(UTType), typeWithIdentifier: &*identifier] }
+}
 /// Whether `kind` is an image, movie or sound and nothing that runs.
 fn media_type(kind: &objc2::runtime::AnyObject) -> bool {
     use objc2::{msg_send, runtime::Bool};
     let conforms = |identifier: &str| -> bool {
-        let identifier = NSString::from_str(identifier);
-        let other: Option<Retained<objc2::runtime::AnyObject>> =
-            unsafe { msg_send![objc2::class!(UTType), typeWithIdentifier: &*identifier] };
-        other.is_some_and(|other| {
+        uniform_type(identifier).is_some_and(|other| {
             let yes: Bool = unsafe { msg_send![kind, conformsToType: &*other] };
             yes.as_bool()
         })
@@ -909,10 +922,21 @@ pub fn reply_document(
 /// default viewer for its content type, never through a URL Launch Services
 /// could run as an app.
 pub fn open_document(path: &std::path::Path) -> bool {
+    open_as(path, content_type)
+}
+/// Opens a file in the default text editor, whatever its own type is.
+fn open_text(path: &std::path::Path) -> bool {
+    open_as(path, |_| uniform_type("public.plain-text"))
+}
+/// Opens `path` as a document in the default app for the type `kind` gives.
+fn open_as(
+    path: &std::path::Path,
+    kind: impl Fn(&std::path::Path) -> Option<Retained<objc2::runtime::AnyObject>>,
+) -> bool {
     objc2::rc::autoreleasepool(|_| {
         use objc2::msg_send;
         use objc2_foundation::{NSArray, NSURL};
-        let (Some(url), Some(kind)) = (NSURL::from_file_path(path), content_type(path)) else {
+        let (Some(url), Some(kind)) = (NSURL::from_file_path(path), kind(path)) else {
             return false;
         };
         let workspace = NSWorkspace::sharedWorkspace();
@@ -993,61 +1017,93 @@ pub(crate) fn resolve_local_link_path(raw: &str, home: Option<&std::path::Path>)
     Some(candidate)
 }
 
-/// True when `path` is an executable file, script, or macOS bundle/installer
-/// that must never be launched directly from an agent prose link.
-pub(crate) fn is_bundle_or_executable(path: &std::path::Path, metadata: &std::fs::Metadata) -> bool {
+/// What a click on a link to a local file or folder does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalLink {
+    /// Opens in Powermove.
+    Project,
+    /// Opens in the default text editor, whatever app its own type has.
+    Text,
+    /// Opens in the default app for its type, which shows the file and runs
+    /// nothing in it.
+    Document,
+    /// Opens as a folder in Finder.
+    Folder,
+    /// Is selected in Finder and never opened.
+    Reveal,
+}
+/// What a link opens, by the end of the file's name. Media opens by its
+/// content ([`media_document`]). Everything else is only shown in Finder:
+/// apps, scripts, installers, and documents that can carry macros.
+const LINKS: &[(LocalLink, &str)] = &[
+    (LocalLink::Project, "pmv"),
+    (
+        LocalLink::Text,
+        "txt text log md markdown json jsonl yaml yml toml xml srt vtt html htm css scss \
+         js mjs cjs jsx ts mts cts tsx svelte vue rs swift c h cc cpp hpp m mm java kt go sql \
+         glsl vert frag wgsl metal hlsl",
+    ),
+    (
+        LocalLink::Document,
+        "pdf rtf csv tsv docx xlsx pptx pages numbers key zip cube 3dl ttf otf ttc",
+    ),
+];
+/// Decides by what is known to be safe to open: an ordinary folder, or a
+/// regular file with no execute bit that is listed in [`LINKS`] or is media.
+/// A listed text name on other content (`.ts` is also a kind of video) is not
+/// text. `resolved` has every link resolved.
+pub(crate) fn local_link(resolved: &std::path::Path) -> LocalLink {
     use std::os::unix::fs::PermissionsExt;
-    if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
-        return true;
+    let Ok(metadata) = std::fs::symlink_metadata(resolved) else {
+        return LocalLink::Reveal;
+    };
+    if metadata.is_dir() {
+        // A package is a folder Finder opens as a file, in its own app.
+        let package = objc2::rc::autoreleasepool(|_| {
+            NSWorkspace::sharedWorkspace()
+                .isFilePackageAtPath(&NSString::from_str(&resolved.to_string_lossy()))
+        });
+        return if package {
+            LocalLink::Reveal
+        } else {
+            LocalLink::Folder
+        };
     }
-    let ext = path
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 != 0 {
+        return LocalLink::Reveal;
+    }
+    let end = resolved
         .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    matches!(
-        ext.as_deref(),
-        Some(
-            "app"
-                | "command"
-                | "tool"
-                | "workflow"
-                | "action"
-                | "pkg"
-                | "mpkg"
-                | "dmg"
-                | "scpt"
-                | "applescript"
-                | "osascript"
-                | "prefpane"
-                | "qlgenerator"
-                | "kext"
-                | "plugin"
-                | "bundle"
-                | "xpc"
-                | "framework"
-                | "sh"
-                | "zsh"
-                | "bash"
-                | "csh"
-                | "ksh"
-                | "fish"
-                | "py"
-                | "rb"
-                | "pl"
-                | "jar"
-                | "exe"
-                | "bat"
-                | "cmd"
-                | "msi"
-        )
-    )
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let listed = LINKS
+        .iter()
+        .find(|(_, ends)| ends.split_whitespace().any(|e| e == end))
+        .map(|(link, _)| *link);
+    match listed {
+        Some(LocalLink::Text) if !is_text(resolved) => {}
+        Some(link) => return link,
+        None => {}
+    }
+    if media_document(resolved).is_ok() {
+        LocalLink::Document
+    } else {
+        LocalLink::Reveal
+    }
+}
+/// The start of the file holds no zero byte, which text never does.
+fn is_text(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut start = vec![];
+    std::fs::File::open(path)
+        .and_then(|file| file.take(4096).read_to_end(&mut start))
+        .is_ok_and(|_| !start.contains(&0))
 }
 
-/// Safely opens a local file or folder linked from agent prose.
-/// Safe regular documents/media open in their registered viewer (never as an app),
-/// plain directories open in Finder, and executables/bundles/unknown types are
-/// revealed in Finder without executing. Disk/LaunchServices work: run off main thread.
-pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
+/// Opens a local file or folder linked from agent prose as [`local_link`]
+/// decides. A project is returned instead, for the app to open as it opens
+/// one from Finder. Disk/LaunchServices work: run off main thread.
+pub fn open_local_link(raw: &str) -> Result<Option<PathBuf>, &'static str> {
     if pm_compat_runner::store_install::lane_launch() {
         eprintln!("Powermove (lane build) would open local link: {raw}");
         if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
@@ -1060,31 +1116,26 @@ pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
                 let _ = writeln!(file, "{raw}");
             }
         }
-        return Ok(());
+        return Ok(None);
     }
     const MOVED: &str = "That file couldn’t be found. It may have moved.";
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let candidate = resolve_local_link_path(raw, home.as_deref()).ok_or(MOVED)?;
     let resolved = std::fs::canonicalize(&candidate).map_err(|_| MOVED)?;
-    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
-    if is_bundle_or_executable(&resolved, &metadata) {
-        reveal(&resolved);
-        return Ok(());
-    }
-    if metadata.is_dir() {
-        objc2::rc::autoreleasepool(|_| {
-            if let Some(url) = objc2_foundation::NSURL::from_file_path(&resolved) {
-                if !objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url) {
-                    reveal(&resolved);
-                }
-            }
-        });
-        return Ok(());
-    }
-    if !open_document(&resolved) {
+    let opened = match local_link(&resolved) {
+        LocalLink::Project => return Ok(Some(resolved)),
+        LocalLink::Text => open_text(&resolved),
+        LocalLink::Document => open_document(&resolved),
+        LocalLink::Folder => objc2::rc::autoreleasepool(|_| {
+            objc2_foundation::NSURL::from_file_path(&resolved)
+                .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
+        }),
+        LocalLink::Reveal => false,
+    };
+    if !opened {
         reveal(&resolved);
     }
-    Ok(())
+    Ok(None)
 }
 pub fn history_labels(undo: Option<&str>, redo: Option<&str>) {
     pm_shell::history_titles(undo, redo);
@@ -1334,7 +1385,7 @@ mod signal_tests {
 
 #[cfg(test)]
 mod paste_tests {
-    use super::{AgentPaste, PastedMedia, read_media, text_clipboard_on, tiff_to_png};
+    use super::{PastedMedia, attachment_on, read_media, text_clipboard_on, tiff_to_png};
     /// An extension's `navigator.clipboard` text reaches the pasteboard and
     /// comes back, from a thread of its own as the realm calls it.
     #[test]
@@ -1429,16 +1480,14 @@ mod paste_tests {
             NSPasteboardTypeString
         });
         assert_eq!(read_media(&text), None);
+        assert!(attachment_on(&text).is_none());
 
         // A screenshot or a copied image: its PNG as it is.
         let shot = board("picture");
         shot.setData_forType(Some(&NSData::with_bytes(&png)), unsafe {
             NSPasteboardTypePNG
         });
-        let image = AgentPaste::Image {
-            board: shot.name().to_string(),
-            change_count: shot.changeCount(),
-        };
+        let image = attachment_on(&shot).unwrap();
         assert_eq!(
             std::thread::spawn(move || image.into_media()).join().unwrap(),
             Ok(PastedMedia::Image {
@@ -1481,6 +1530,7 @@ mod paste_tests {
             read_media(&finder),
             Some(PastedMedia::Files(vec![clip.clone()]))
         );
+        assert_eq!(attachment_on(&finder).unwrap().into_media(), Ok(PastedMedia::Files(vec![clip])));
         for board in [text, shot, tiff_only, finder] {
             board.clearContents();
         }
@@ -1627,18 +1677,67 @@ mod open_url_tests {
             super::resolve_local_link_path("~/Do anything.txt", Some(dir.path())),
             Some(file.clone())
         );
+    }
 
-        let meta = std::fs::symlink_metadata(&file).unwrap();
-        assert!(!super::is_bundle_or_executable(&file, &meta));
-
-        let script = dir.path().join("run.sh");
-        std::fs::write(&script, "#!/bin/sh\n").unwrap();
-        let script_meta = std::fs::symlink_metadata(&script).unwrap();
-        assert!(super::is_bundle_or_executable(&script, &script_meta));
-
-        let app_dir = dir.path().join("Fake.app");
-        std::fs::create_dir(&app_dir).unwrap();
-        let app_meta = std::fs::symlink_metadata(&app_dir).unwrap();
-        assert!(super::is_bundle_or_executable(&app_dir, &app_meta));
+    /// A link opens a project in Powermove, text in the text editor, other
+    /// listed documents, media and plain folders in their own app. Every other
+    /// type, listed anywhere or not, is only shown in Finder.
+    #[test]
+    fn a_local_link_opens_what_cannot_run_and_shows_the_rest_in_finder() {
+        use super::LocalLink;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = |name: &str, mode: u32| {
+            let path = root.join(name);
+            let content: &[u8] = match name {
+                // As an MPEG transport stream starts.
+                "Camera.ts" => b"G@\0\x10\0\0\xb0\r",
+                _ if name.ends_with(".png") => b"\x89PNG\r\n\x1a\n",
+                _ => b"synthetic",
+            };
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        for (expected, names) in [
+            (LocalLink::Project, "Film.pmv Film2.PMV"),
+            (
+                LocalLink::Text,
+                "Notes.txt data.json README.md cut.srt index.tsx main.ts tool.jsx page.html \
+                 style.css main.rs App.swift blur.glsl feed.xml",
+            ),
+            (
+                LocalLink::Document,
+                "report.PDF still.png Camera.ts table.csv brief.docx plan.xlsx deck.pptx \
+                 Budget.numbers archive.zip Look.cube Face.otf",
+            ),
+            (
+                LocalLink::Reveal,
+                "profile.terminal place.inetloc file.fileloc site.webloc settings.mobileconfig \
+                 do.shortcut run.command run.sh tool.py tool.rb Do.scpt Do.applescript run.workflow \
+                 Setup.pkg Setup.dmg macros.docm macros.xlsm old.doc old.xls query.iqy \
+                 app.jar archive.tar unnamed",
+            ),
+        ] {
+            for name in names.split_whitespace() {
+                assert_eq!(super::local_link(&file(name, 0o644)), expected, "{name}");
+            }
+        }
+        // A listed name on a file that can run is not a document.
+        for name in ["marked.txt", "marked.js", "marked.pmv", "marked.pdf"] {
+            assert_eq!(super::local_link(&file(name, 0o755)), LocalLink::Reveal, "{name}");
+        }
+        assert_eq!(super::local_link(&root.join("gone.txt")), LocalLink::Reveal);
+        for (name, expected) in [
+            ("Footage", LocalLink::Folder),
+            ("notes.txt.d", LocalLink::Folder),
+            ("Fake.app", LocalLink::Reveal),
+            ("script.scptd", LocalLink::Reveal),
+        ] {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            assert_eq!(super::local_link(&folder), expected, "{name}");
+        }
     }
 }

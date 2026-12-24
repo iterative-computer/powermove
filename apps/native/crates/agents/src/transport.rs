@@ -4,19 +4,22 @@
 use crate::{
     Effects, Event, claude, codex, codex_exec,
     delivery::Surface,
-    protocol::Lines,
 };
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::OpenOptions,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, SyncSender, TrySendError},
     thread,
     time::{Duration, Instant},
 };
+mod bridge;
+pub use bridge::AgentConnection;
+pub mod warm;
+pub(crate) use warm::Warm;
 mod startup_fallback;
 use startup_fallback::StartupFallback;
 pub(crate) use startup_fallback::{Direction, spawn_project};
@@ -286,7 +289,7 @@ enum Input {
 }
 /// Process startup, signing checks, all IO and shutdown occur off the caller.
 pub fn spawn(spec: ProcessSpec, machine: Machine, initial: Vec<Value>) -> Handle {
-    spawn_prepared(spec, machine, initial, None)
+    spawn_prepared(spec, machine, initial, None, None)
 }
 
 pub(crate) type BeforeSpawn = Box<dyn FnOnce(&mut ProcessSpec, &mut Machine, &mut Effects) + Send>;
@@ -296,6 +299,7 @@ pub(crate) fn spawn_prepared(
     machine: Machine,
     initial: Vec<Value>,
     before_spawn: Option<BeforeSpawn>,
+    warm: Option<Warm>,
 ) -> Handle {
     spawn_process(
         spec,
@@ -306,6 +310,7 @@ pub(crate) fn spawn_prepared(
         },
         None,
         before_spawn,
+        warm,
     )
 }
 
@@ -315,6 +320,7 @@ fn spawn_process(
     mut initial: Effects,
     mut fallback: Option<StartupFallback>,
     before_spawn: Option<BeforeSpawn>,
+    mut warm: Option<Warm>,
 ) -> Handle {
     let surface = machine.surface();
     let (tx, rx) = mpsc::sync_channel::<QueuedAction>(128);
@@ -323,7 +329,11 @@ fn spawn_process(
         if let Some(prepare) = before_spawn {
             prepare(&mut spec, &mut machine, &mut initial);
         }
-        let mut child = match spec.spawn() {
+        let opened = match &mut warm {
+            Some(warm) => warm.open(&spec, &mut machine, &mut initial),
+            None => warm::Pipes::open(&spec),
+        };
+        let mut pipes = match opened {
             Ok(c) => c,
             Err(err) => {
                 let reason = format!("Could not start agent runtime: {err}");
@@ -338,37 +348,34 @@ fn spawn_process(
                 return;
             }
         };
-        let (itx, irx) = mpsc::sync_channel(32);
-        reader(child.stdout.take().unwrap(), itx.clone(), false);
-        reader(child.stderr.take().unwrap(), itx.clone(), true);
-        let (wtx, wrx) = mpsc::sync_channel::<Option<Vec<u8>>>(32);
-        let mut stdin = child.stdin.take().unwrap();
-        thread::spawn(move || {
-            while let Ok(Some(bytes)) = wrx.recv() {
-                if stdin.write_all(&bytes).and_then(|_| stdin.flush()).is_err() {
-                    let _ = itx.send(Input::WriteFailed);
-                    break;
-                }
-            }
-        });
-        // Exec reads piped stdin to EOF before resolving its argv prompt.
+        let warm::Pipes {
+            child,
+            input: irx,
+            writer: wtx,
+            lines,
+        } = &mut pipes;
+        // Exec reads its prompt from piped stdin, to EOF.
         // This is startup input completion, not the turn-exit deadline in apply.
-        if matches!(&machine, Machine::CodexExec { .. }) {
+        if let Machine::CodexExec { client, .. } = &mut machine {
+            let _ = wtx.try_send(Some(client.take_input()));
             let _ = wtx.try_send(None);
         }
         let start = Instant::now();
         let now = || start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let mut lines = Lines::new(crate::protocol::EVENT_LINE_LIMIT);
+        let mut park = false;
         let mut closing = None;
         let mut reason = crate::RUNTIME_STOPPED.to_owned();
         let mut eof = false;
         if let Machine::Codex(c) = &mut machine {
             initial.append(c.start(0));
         }
+        if initial.events.contains(&Event::Ready) {
+            fallback = None;
+        }
         let mut out = Outbox::new(etx);
         // Replies held for directions the provider hasn't answered yet.
         let mut awaiting = BTreeMap::<u64, SyncSender<bool>>::new();
-        let mut stop = apply(surface, initial, &wtx, &mut out, &mut closing).is_err();
+        let mut stop = apply(surface, initial, wtx, &mut out, &mut closing).is_err();
         while !stop {
             for _ in 0..128 {
                 let action = match rx.try_recv() {
@@ -414,9 +421,15 @@ fn spawn_process(
                         _ => {}
                     }
                 }
+                let cancelling = matches!(action.action, Action::Cancel(_));
                 let (effects, accepted) = machine.action(action.action, now());
+                if accepted && cancelling {
+                    // Revoke access before acknowledging Stop, even if the
+                    // provider takes time to process its interrupt.
+                    drop(warm.take());
+                }
                 let awaited = machine.awaited();
-                let applied = apply(surface, effects, &wtx, &mut out, &mut closing);
+                let applied = apply(surface, effects, wtx, &mut out, &mut closing);
                 if let Some(reply) = action.reply {
                     // Before the runtime is ready, a startup fallback carries
                     // the direction whatever the App Server says.
@@ -460,7 +473,7 @@ fn spawn_process(
             match input {
                 Ok(Input::Stdout(bytes)) => {
                     for line in lines.push(&bytes) {
-                        let e = match line {
+                        let mut e = match line {
                             Ok(v) => machine.receive(v, now()),
                             Err(w) => Effects {
                                 events: vec![Event::Warning(w)],
@@ -472,8 +485,15 @@ fn spawn_process(
                             stop = true;
                             break;
                         }
-                        if let Err(err) = apply(surface, e, &wtx, &mut out, &mut closing) {
+                        if let Some(warm) = &mut warm
+                            && let Some(reuse) = warm.completed(&mut e, &machine)
+                        {
+                            park = reuse;
+                            stop = true;
+                        }
+                        if let Err(err) = apply(surface, e, wtx, &mut out, &mut closing) {
                             reason = err.to_string();
+                            park = false;
                             stop = true;
                             break;
                         }
@@ -490,13 +510,14 @@ fn spawn_process(
                     stop = true;
                 }
                 Ok(Input::Eof) => {
+                    drop(warm.take());
                     for v in lines.finish().into_iter().flatten() {
                         let e = machine.receive(v, now());
                         if let Some(failure) = startup_fallback::startup_error(&mut fallback, &e) {
                             reason = failure.to_owned();
                             break;
                         }
-                        let _ = apply(surface, e, &wtx, &mut out, &mut closing);
+                        let _ = apply(surface, e, wtx, &mut out, &mut closing);
                     }
                     eof = true;
                     stop = true;
@@ -505,11 +526,18 @@ fn spawn_process(
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let tick = machine.tick(now());
+            if tick
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Completed { .. }))
+            {
+                drop(warm.take());
+            }
             if let Some(failure) = startup_fallback::startup_error(&mut fallback, &tick) {
                 reason = failure.to_owned();
                 break;
             }
-            if let Err(err) = apply(surface, tick, &wtx, &mut out, &mut closing) {
+            if let Err(err) = apply(surface, tick, wtx, &mut out, &mut closing) {
                 reason = err.to_string();
                 stop = true;
             }
@@ -540,7 +568,7 @@ fn spawn_process(
                 stop = true;
             }
         }
-        drop(wtx);
+
         // stdout may close just before process exit. Give it a bounded reap window.
         if eof {
             for _ in 0..20 {
@@ -566,7 +594,12 @@ fn spawn_process(
         {
             reason = format!("Agent runtime exited without a result ({status}).");
         }
-        terminate(&mut child);
+        if park && let Some(warm) = warm {
+            warm.park(pipes);
+        } else {
+            drop(warm);
+            drop(pipes);
+        }
         if let Some(fallback) = fallback {
             fallback.run(rx, out, &reason);
             return;

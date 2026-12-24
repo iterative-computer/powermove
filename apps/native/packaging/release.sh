@@ -23,7 +23,7 @@
 #   PM_SPARKLE_KEY_FILE  feeds only: the EdDSA private key file (never in the repo); or
 #                        PM_RELEASE_EPHEMERAL_KEY=1 (dry runs): a throwaway key signs feeds that
 #                        are never published, since the real key lives only in the release environment
-#   PM_FFMPEG_DIR PM_TRANSCRIBE_RUNTIME   bundled media and speech runtimes
+#   PM_FFMPEG_DIR PM_TRANSCRIBE_RUNTIME OIDN_DIR   bundled media, speech and Metal OIDN runtimes
 #   PM_CODEX_VENDOR PM_CLAUDE_RUNTIME     optional: agent runtimes download on demand on first sign-in
 #   PM_RELEASE_REPO (default iterative-computer/powermove), PM_RELEASE_NOTES (Markdown file)
 #   PM_CARGO             the cargo command (default cargo; a shared Mac passes its slot wrapper)
@@ -58,8 +58,10 @@ build)
   # DWARF (2.0.9's crash report could not symbolicate): libraries stay cached.
   export KACHE_CACHE_EXECUTABLES=0
   # require-core: the build fails rather than ship a stub Aero core.
+  # studio-oidn: bundles Metal + CPU OpenImageDenoise via OIDN_DIR.
+  need OIDN_DIR
   read -r -a cargo <<< "${PM_CARGO:-cargo}"
-  "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-native-app --features telemetry,pm-agents/require-core
+  "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-native-app --features telemetry,pm-agents/require-core,pm-engine-service/studio-oidn
   "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-runtime-v8 --features macos-sandbox --bin pm-store-helper
   "${cargo[@]}" +1.96.1 build --timings --locked --profile "$cargo_profile" -p pm-glsl --bin pm-glsl-compiler
   ;;
@@ -79,10 +81,14 @@ app)
     need SPARKLE_DIR PM_SPARKLE_PUBLIC_KEY
     sparkle=(--sparkle-framework "$SPARKLE_DIR/Sparkle.framework" --sparkle-feed "$feed" --sparkle-key "$PM_SPARKLE_PUBLIC_KEY")
   fi
+  if [ -f "$release/powermove-native" ] && otool -L "$release/powermove-native" | grep -Fq libOpenImageDenoise; then
+    need OIDN_DIR
+  fi
   package bundle --executable "$release/powermove-native" --destination "$app" \
     --channel "$channel" --version "$PM_RELEASE_VERSION" --build "$PM_RELEASE_VERSION" \
     ${sparkle[@]+"${sparkle[@]}"} \
     --transcribe-runtime "$PM_TRANSCRIBE_RUNTIME" \
+    ${OIDN_DIR:+--oidn-dir "$OIDN_DIR"} \
     ${PM_CLAUDE_RUNTIME:+--claude-runtime "$PM_CLAUDE_RUNTIME"} \
     ${PM_CODEX_VENDOR:+--codex-vendor "$PM_CODEX_VENDOR"} \
     ${PM_RELEASE_BUNDLE_ID:+--bundle-id "$PM_RELEASE_BUNDLE_ID"}

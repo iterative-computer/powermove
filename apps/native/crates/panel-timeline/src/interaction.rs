@@ -607,12 +607,14 @@ impl TimelineModel {
                 self.magnetic_delete(&layers, time).expect("checked")
             }
             "delete" => {
+                let selected: std::collections::HashSet<&str> =
+                    layers.iter().map(String::as_str).collect();
                 let roots: Vec<_> = self
                     .index
                     .layers
                     .iter()
                     .filter(|l| {
-                        if !layers.contains(&l.id) {
+                        if !selected.contains(l.id.as_str()) {
                             return false;
                         }
                         let mut next = l.group.as_deref();
@@ -621,7 +623,7 @@ impl TimelineModel {
                             if !seen.insert(id) {
                                 break;
                             }
-                            if layers.iter().any(|selected| selected == id) {
+                            if selected.contains(id) {
                                 return false;
                             }
                             next = self.index.layer(id).and_then(|g| g.group.as_deref());

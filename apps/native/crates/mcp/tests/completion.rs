@@ -248,9 +248,15 @@ impl pm_mcp::SurfaceHook for Health {
         if tool == "open_panel" {
             return Ok(json!({"opened":"contributed-panel"}));
         }
+        if tool == "capture_panel" {
+            return Ok(json!([{"type":"image","data":"c3ludGhldGlj","mimeType":"image/png"}]));
+        }
+        if tool == "get_panel_layout" {
+            return Ok(json!({}));
+        }
         assert_eq!(tool, "get_workspace_state");
         Ok(
-            json!({"errors":[],"extensionPanels":[{"extensionId":"fixture-panel","panelId":"contributed-panel"}],"extensions":[{"id":"fixture-panel","enabled":true,"health":{"state":if self.0 {"ok"} else {"activation-error"}}}]}),
+            json!({"errors":[{"source":"Unrelated extension","message":"Geometry budget exceeded"}],"extensionPanels":[{"extensionId":"fixture-panel","panelId":"contributed-panel"}],"extensions":[{"id":"fixture-panel","enabled":true,"health":{"state":if self.0 {"ok"} else {"activation-error"}}}]}),
         )
     }
 }
@@ -271,6 +277,11 @@ fn publish_fixture(
     std::fs::write(stage.join("manifest.json"),json!({"id":"fixture-panel","name":"Fixture panel","version":"1.0.0","apiVersion":4,"entry":"index.tsx"}).to_string()).unwrap();
     std::fs::write(stage.join("index.tsx"), "export const fixture = true;").unwrap();
     let receipt=session.dispatch("publish_extensions",&json!({"extensions":[{"id":"fixture-panel","action":"created","summary":"Synthetic panel"}]})).unwrap();
+    // The run looks at the window after changing the interface, as every run
+    // has to.
+    let before = host.lock().unwrap().surfaces.replace(Arc::new(Health(true)));
+    session.dispatch("capture_panel", &json!({"panelId":"window"})).unwrap();
+    host.lock().unwrap().surfaces = before;
     session.finish(true).unwrap();
     receipt
 }
@@ -285,7 +296,8 @@ fn extension_results_check_live_health_and_restore_the_published_change_set() {
         .completion_action("verify", &id, "run", &json!({}))
         .unwrap();
     assert_eq!(failed["changed"], true);
-    assert!(!failed["errors"].as_array().unwrap().is_empty());
+    assert_eq!(failed["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(failed["errors"][0]["id"], "fixture-panel");
     h.surfaces = Some(Arc::new(Health(true)));
     let ready = h
         .completion_action("verify", &id, "run", &json!({}))
@@ -440,13 +452,88 @@ fn app_level_extensions_verify_and_undo_without_a_composition() {
         .completion_action("verify", "builtin-application", "run", &json!({}))
         .unwrap();
     assert_eq!(result["changed"], true);
-    assert!(result["images"].as_array().unwrap().is_empty());
+    // The window, and no composition frames.
+    let images = result["images"].as_array().unwrap();
+    assert!(images.len() == 1 && images[0]["surface"] == "window", "{result}");
     assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
     assert_eq!(result["extensions"][0]["extensionId"], "fixture-panel");
     assert_eq!(result["extensions"][0]["panelId"], "contributed-panel");
     h.completion_action("undo", "builtin-application", "run", &result)
         .unwrap();
     assert!(!root.path().join("live/fixture-panel").exists());
+}
+/// The app's windows as a run without a project meets them: one without a
+/// project open, or (`false`) only windows with one.
+struct AppWindows(bool);
+impl pm_mcp::SurfaceHook for AppWindows {
+    fn call(
+        &self,
+        tool: &str,
+        project: Option<&str>,
+        args: &serde_json::Value,
+    ) -> pm_mcp::Result<serde_json::Value> {
+        assert!(project.is_none(), "{tool} named a project");
+        if matches!(tool, "capture_panel" | "get_panel_layout") && !self.0 {
+            return Err(pm_mcp::Error::no_window("Every window has a project."));
+        }
+        <Health as pm_mcp::SurfaceHook>::call(&Health(true), tool, project, args)
+    }
+}
+/// Publishes a panel from a run without a project, whose window is (or is
+/// not) one it may capture; the run looks at it as `look` says.
+fn app_run(window: bool, look: bool) -> serde_json::Value {
+    let root = tempfile::tempdir().unwrap();
+    let host = Arc::new(Mutex::new(
+        Automation::new(root.path().into(), root.path().join("exports")).unwrap(),
+    ));
+    host.lock().unwrap().surfaces = Some(Arc::new(AppWindows(window)));
+    host.lock().unwrap().extensions = Some(Arc::new(Extensions(root.path().into())));
+    let mut session = owned_session(&host, "builtin-application");
+    let stage = std::fs::read_dir(root.path().join("mcp-runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .next()
+        .unwrap()
+        .join("extensions/fixture-panel");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("manifest.json"),json!({"id":"fixture-panel","name":"Fixture panel","version":"1.0.0","apiVersion":4,"entry":"index.tsx"}).to_string()).unwrap();
+    std::fs::write(stage.join("index.tsx"), "export const fixture = true;").unwrap();
+    session.dispatch("publish_extensions",&json!({"extensions":[{"id":"fixture-panel","action":"created","summary":"Synthetic panel"}]})).unwrap();
+    assert!(session.ui_verification().unverified());
+    assert_eq!(session.owes_ui_capture(), window);
+    if look {
+        let seen = session.dispatch("capture_panel", &json!({"panelId":"window"}));
+        match seen {
+            Ok(seen) => assert!(window && seen[0]["type"] == "image", "{seen}"),
+            Err(e) => assert!(!window && e.message == "Every window has a project.", "{e}"),
+        }
+        assert!(!session.owes_ui_capture());
+    }
+    session.finish(true).unwrap();
+    let mut h = host.lock().unwrap();
+    h.completion_action("verify", "builtin-application", "run", &json!({}))
+        .unwrap()
+}
+#[test]
+fn a_run_without_a_project_captures_its_own_window() {
+    let seen = app_run(true, true);
+    assert_eq!(seen["errors"], json!([]), "{seen}");
+    assert_eq!(seen["interface"]["windowCaptured"], true, "{seen}");
+    // It is still held to looking.
+    let unseen = app_run(true, false);
+    assert!(
+        unseen["errors"].to_string().contains("without capturing the whole window"),
+        "{unseen}"
+    );
+}
+#[test]
+fn a_run_without_a_project_owes_no_picture_of_a_projects_window() {
+    for look in [true, false] {
+        let result = app_run(false, look);
+        assert_eq!(result["errors"], json!([]), "{result}");
+        assert_eq!(result["interface"]["windowCaptured"], false, "{result}");
+        assert_eq!(result["changed"], true);
+    }
 }
 #[test]
 fn app_chat_without_edits_needs_no_composition_receipt() {

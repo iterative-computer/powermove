@@ -118,6 +118,9 @@ runs:
         for d in apps/native/js/*/; do
           if [ -f "$d/package.json" ]; then (cd "$d" && bun install --frozen-lockfile); fi
         done
+    - name: Fetch verified Metal OIDN runtime
+      shell: bash
+      run: apps/native/packaging/release-inputs.sh "$RUNNER_TEMP/oidn-input" oidn >> "$GITHUB_ENV"
     # Cache compiler outputs only. Never restore a whole Cargo target directory,
     # release executable, signing keychain or .dSYM from a shared library cache.
     - uses: actions/cache@v4

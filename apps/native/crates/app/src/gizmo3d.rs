@@ -14,7 +14,13 @@ use pm_scene3d::navigation::{
     orbit, orbit_by, pan, side_view, sub, zoom_step,
 };
 use pm_scene3d::schema::Role;
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
+
+#[path = "gizmo_focus.rs"]
+mod focus;
 
 /// The viewer's 3D tool (UI state `studioTool`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -145,7 +151,6 @@ struct Drag {
     length: f64,
     items: Vec<Item>,
     part: Option<pm_scene3d::geometry::PartPlacement>,
-    part_initialized: bool,
     active: bool,
     time: f64,
     /// How far a move has carried the pivot, so the handle follows.
@@ -185,9 +190,6 @@ pub(super) struct FlyRun {
     was_free: bool,
     prev_free: Option<View>,
     last: std::time::Instant,
-    /// Last pointer position in pixels for fallback mouse-look when hardware
-    /// pointer lock is inactive (e.g. headless tests).
-    last_pointer: Option<[f64; 2]>,
     pointer_lock: crate::infinite_drag::PointerLock,
     _keys: Option<Subscription>,
     _clock: Option<Task<()>>,
@@ -214,10 +216,13 @@ pub struct State {
     /// When `Some(layer_id)`, single-clicking in the 3D viewport picks a part
     /// of that model and hovers highlight parts under the cursor.
     pub(super) part_pick: Option<String>,
+    pub(super) focus_pick: Option<String>,
+    focus_sequence: u64,
+    guide: Option<focus::Guide>,
     pub tool: Tool,
     /// Looking through Free View rather than the shot (UI state `studioLook`).
     pub free_look: bool,
-    /// A look this viewer chose and wrote, until a publication carries it:
+    /// A look this viewer chose, until its write is over ([`Self::settled`]):
     /// an older publication must not snap the view back meanwhile.
     pub look_pending: Option<bool>,
     pub free: Option<View>,
@@ -238,6 +243,7 @@ pub struct State {
     /// Fly navigation in progress (Shift+`).
     fly: Option<FlyRun>,
     ui_write: RefCell<Option<async_channel::Receiver<()>>>,
+    ui_writes: Cell<u64>,
     /// Navigating in camera view: the move previews here and is stored on
     /// the shot camera, as one undo step, when the gesture ends.
     cam_nav: Option<CamNav>,
@@ -337,6 +343,12 @@ impl State {
     pub fn active(&self) -> bool {
         self.scene.is_some()
     }
+    /// The choices written so far, once every write is over: what is
+    /// published now is then no older than the last of them.
+    pub(super) fn settled(&self) -> Option<u64> {
+        let over = self.ui_write.borrow().as_ref().is_none_or(|write| write.is_closed());
+        over.then(|| self.ui_writes.get())
+    }
     pub fn busy(&self) -> bool {
         self.nav.is_some()
             || self.drag.is_some()
@@ -350,13 +362,18 @@ impl State {
     fn view(&self) -> Option<View> {
         let scene = self.scene.as_ref()?;
         Some(if self.free_look {
-            self.free.unwrap_or(scene.shot)
+            self.free.unwrap_or_else(|| scene.editor_pose())
         } else {
             scene.shot
         })
     }
+    fn editing_camera(&self) -> bool {
+        self.cam_nav.is_some()
+            || self.fly.as_ref().is_some_and(|run| run.camera)
+            || self.camera_commit_return.is_some()
+    }
     fn nav_lens(&self, scene: &Scene) -> Lens {
-        if self.cam_nav.is_some() {
+        if self.editing_camera() {
             scene.lens
         } else {
             scene.editor_lens
@@ -365,7 +382,7 @@ impl State {
     fn eye(&self) -> Option<Eye> {
         let scene = self.scene.as_ref()?;
         let mut eye = scene.eye(self.free_look.then(|| self.view()).flatten());
-        if self.cam_nav.is_some() || self.fly.as_ref().is_some_and(|run| run.camera) {
+        if self.editing_camera() {
             eye.lens = scene.lens;
         }
         Some(eye)
@@ -434,23 +451,9 @@ impl GizmoSurface {
     pub(super) fn studio_push_view(&mut self, cx: &mut Context<Self>) {
         let view = if self.studio.free_look {
             self.studio.free.map(|v| {
-                // Camera-view navigation retains the shot's fixed ortho span.
-                let shot_ortho = (self.studio.cam_nav.is_some()
-                    || self.studio.fly.as_ref().is_some_and(|run| run.camera))
-                    && self
-                        .studio
-                        .scene
-                        .as_ref()
-                        .is_some_and(|s| matches!(s.lens, Lens::Orthographic { .. }));
-                let zoom = if shot_ortho {
-                    let scene = self.studio.scene.as_ref().unwrap();
-                    let Lens::Perspective { fov, .. } = scene.editor_lens else {
-                        unreachable!()
-                    };
-                    v.zoom * length(sub(v.position, v.target)) * (fov.to_radians() / 2.).tan() / 3.
-                } else {
-                    v.zoom
-                };
+                let shot = self.studio.scene.as_ref().filter(|_| self.studio.editing_camera());
+                let shot_ortho = shot.is_some_and(|s| matches!(s.lens, Lens::Orthographic { .. }));
+                let zoom = shot.map_or(v.zoom, |s| s.shot_preview_zoom(v));
                 FreeView {
                     ortho: v.ortho || shot_ortho,
                     roll: v.roll,
@@ -462,6 +465,7 @@ impl GizmoSurface {
         } else {
             None
         };
+        self.host.studio_shape(self.studio_free(), cx);
         self.host.studio_view(view, cx);
     }
     /// Writes a viewer UI key (`studioLook`, `studioTool`): not the document.
@@ -477,65 +481,85 @@ impl GizmoSurface {
         // A quick confirm or cancel must be published after entering Fly.
         let (finished, pending) = async_channel::bounded(1);
         let previous = self.studio.ui_write.replace(Some(pending));
+        self.studio.ui_writes.set(self.studio.ui_writes.get() + 1);
         cx.background_executor()
             .spawn(async move {
                 let _finished = finished;
                 if let Some(previous) = previous {
                     let _ = previous.recv().await;
                 }
-                let Some(p) = kernel.published(&project) else {
-                    return;
-                };
-                let state = kernel.state();
-                let mut ui = state.ui.get(&project).unwrap_or(&p.ui_state).clone();
-                let Some(viewer) = ui.viewer.as_object_mut() else {
-                    return;
-                };
-                let mut changed = false;
-                for (key, value) in fields {
-                    if viewer.get(key).and_then(pm_model::Value::as_str) != Some(value) {
-                        viewer.insert(key, value.into());
-                        changed = true;
-                    }
-                    // Remember 2D/3D separately for each composition.
-                    if key == "studioLook" {
-                        let comp = p.snapshot.render_comp();
-                        let mut by_comp = viewer
-                            .get("studioLookByComp")
-                            .and_then(pm_model::Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        if by_comp.get(comp.as_str()).and_then(pm_model::Value::as_str)
-                            != Some(value)
-                        {
-                            by_comp.insert(comp.as_str(), value.into());
-                            viewer.insert("studioLookByComp", pm_model::Value::Object(by_comp));
+                // Another write of the project's view may land in between.
+                for _ in 0..8 {
+                    let Some(p) = kernel.published(&project) else {
+                        return;
+                    };
+                    let state = kernel.state();
+                    let mut ui = state.ui.get(&project).unwrap_or(&p.ui_state).clone();
+                    let Some(viewer) = ui.viewer.as_object_mut() else {
+                        return;
+                    };
+                    let mut changed = false;
+                    for (key, value) in fields {
+                        if viewer.get(key).and_then(pm_model::Value::as_str) != Some(value) {
+                            viewer.insert(key, value.into());
                             changed = true;
                         }
+                        // Remember 2D/3D separately for each composition.
+                        if key == "studioLook" {
+                            let comp = p.snapshot.render_comp();
+                            let mut by_comp = viewer
+                                .get("studioLookByComp")
+                                .and_then(pm_model::Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            if by_comp.get(comp.as_str()).and_then(pm_model::Value::as_str)
+                                != Some(value)
+                            {
+                                by_comp.insert(comp.as_str(), value.into());
+                                viewer.insert("studioLookByComp", pm_model::Value::Object(by_comp));
+                                changed = true;
+                            }
+                        }
                     }
-                }
-                if changed {
-                    let _ = kernel
+                    if !changed {
+                        return;
+                    }
+                    let written = kernel
                         .state_transaction(pm_kernel::state::StateTransaction {
                             expected_revision: Some(state.revision),
                             ops: vec![pm_kernel::state::StateOp::UiDocument {
-                                project,
+                                project: project.clone(),
                                 document: p.snapshot.doc_id,
                                 next: ui,
                             }],
                         })
                         .await;
+                    if !matches!(
+                        written,
+                        Some(Err(pm_kernel::KernelFailure::Storage(m)))
+                            if m == pm_kernel::state::STATE_CHANGED
+                    ) {
+                        return;
+                    }
                 }
             })
             .detach();
     }
     /// Switch to Free View, starting from the shot.
     fn studio_go_free(&mut self, cx: &mut Context<Self>) {
+        if self.host.playing(cx) && self.studio.free.is_none() && !self.studio.free_look {
+            // The scene at hand is of where playback began. The shot is read
+            // where it is now, and the view opens on that.
+            self.studio.look_pending = Some(true);
+            self.studio_ui("studioLook", "free", cx);
+            self.refresh(cx);
+            return;
+        }
         if !self.studio.free_look {
             self.studio.free_look = true;
             self.studio.look_pending = Some(true);
             if self.studio.free.is_none() {
-                self.studio.free = self.studio.scene.as_ref().map(|s| s.shot);
+                self.studio.free = self.studio.scene.as_ref().map(|s| s.editor_pose());
             }
             self.studio_ui("studioLook", "free", cx);
         }
@@ -559,7 +583,7 @@ impl GizmoSurface {
         // or the scene's editor view (Blender's camera view toggle).
         let value = match (group, value) {
             ("look", "toggle") if !self.studio.active() => return,
-            ("look", "toggle") if self.studio.free_look => "camera",
+            ("look", "toggle") if self.studio.look_pending.unwrap_or(self.studio.free_look) => "camera",
             ("look", "toggle") => "free",
             _ => value,
         };
@@ -587,7 +611,10 @@ impl GizmoSurface {
                 self.draw(cx);
                 return;
             }
-            if key == "studioLook" && *v == "camera" && self.studio.free_look {
+            if key == "studioLook"
+                && *v == "camera"
+                && self.studio.look_pending.unwrap_or(self.studio.free_look)
+            {
                 // View camera: back to the shot at once, not when the write lands.
                 self.studio.camera_commit_return = None;
                 self.studio.free_look = false;
@@ -604,9 +631,7 @@ impl GizmoSurface {
         // Flying through the shot camera keeps the shot's framing.
         self.studio.active()
             && self.studio.free_look
-            && !self.studio.fly.as_ref().is_some_and(|run| run.camera)
-            && self.studio.cam_nav.is_none()
-            && self.studio.camera_commit_return.is_none()
+            && !self.studio.editing_camera()
     }
     /// Where a light's marker and its ◆ target sit, in composition pixels,
     /// with the whole composition in view (tests drive them as a person would).
@@ -622,6 +647,23 @@ impl GizmoSurface {
             MARKER + 6.,
         )?;
         Some((m, item.target.and_then(|t| eye.project(t)).map(|p| p.0)))
+    }
+    /// Every choice of view is written (tests).
+    #[cfg(test)]
+    pub(crate) fn studio_settled(&self) -> bool {
+        self.studio.settled().is_some()
+    }
+    /// Keeps choices of view from being written until this is dropped (tests).
+    #[cfg(test)]
+    pub(crate) fn studio_hold_writes(&self) -> async_channel::Sender<()> {
+        let (hold, held) = async_channel::bounded(1);
+        self.studio.ui_write.replace(Some(held));
+        hold
+    }
+    /// The project is being read (tests).
+    #[cfg(test)]
+    pub(crate) fn rereading(&self) -> bool {
+        self.reread.in_flight()
     }
     /// The editor view's pose while looking around (tests).
     #[cfg(test)]
@@ -733,22 +775,13 @@ impl GizmoSurface {
                 }
             }
         });
-        let mut pointer_lock = crate::infinite_drag::PointerLock::new();
-        let center = (f32::from(self.bounds.size.width) > 1.
-            && f32::from(self.bounds.size.height) > 1.)
-            .then(|| {
-                let c = self.bounds.center();
-                (f32::from(c.x) as f64, f32::from(c.y) as f64)
-            });
-        pointer_lock.engage(center);
         self.studio.fly = Some(FlyRun {
             fly: super::fly::Fly::new(start),
             camera,
             was_free,
             prev_free,
             last: std::time::Instant::now(),
-            last_pointer: None,
-            pointer_lock,
+            pointer_lock: crate::infinite_drag::PointerLock::engage(),
             _keys: Some(keys),
             _clock: Some(clock),
             window_activation: None,
@@ -775,7 +808,13 @@ impl GizmoSurface {
         let now = std::time::Instant::now();
         let dt = now.duration_since(run.last).as_secs_f64();
         run.last = now;
-        if run.fly.tick(dt) {
+        // Native controls can own hit testing under the stationary cursor.
+        // Drain any motion the viewer callback didn't already apply.
+        let motion = run.pointer_lock.take_delta();
+        if let Some((dx, dy)) = motion {
+            run.fly.look(dx, dy);
+        }
+        if run.fly.tick(dt) || motion.is_some() {
             self.studio.free = Some(run.fly.pose());
             self.studio_push_view(cx);
         }
@@ -812,17 +851,10 @@ impl GizmoSurface {
         let Some(run) = self.studio.fly.as_mut() else {
             return;
         };
-        let delta = if run.pointer_lock.is_locked() {
-            run.pointer_lock.take_delta()
-        } else {
-            let pos = [f32::from(at.x) as f64, f32::from(at.y) as f64];
-            run.last_pointer
-                .replace(pos)
-                .map(|prev| (pos[0] - prev[0], pos[1] - prev[1]))
-        };
-        if let Some((dx, dy)) = delta
-            && (dx.abs() > 0. || dy.abs() > 0.)
-        {
+        if let Some((dx, dy)) = run.pointer_lock.pointer(
+            f32::from(at.x) as f64,
+            f32::from(at.y) as f64,
+        ) {
             run.fly.look(dx, dy);
             self.studio.free = Some(run.fly.pose());
             self.studio_push_view(cx);
@@ -906,7 +938,7 @@ impl GizmoSurface {
         if self.studio.free_look || self.studio.cam_nav.is_some() {
             return;
         }
-        let Some(shot) = self.studio.scene.as_ref().map(|s| s.shot) else {
+        let Some(shot) = self.studio.scene.as_ref().map(|s| s.editor_pose()) else {
             return;
         };
         self.studio.free = Some(shot);
@@ -1053,7 +1085,7 @@ impl GizmoSurface {
         {
             let current = self.studio.view().unwrap_or(scene.shot);
             self.studio_cam_nav_end(true, cx);
-            self.studio.free = Some(current);
+            self.studio.free = Some(View { zoom: 1., ..current });
             self.studio.free_look = true;
             self.studio.look_pending = Some(true);
             self.studio_ui("studioLook", "free", cx);
@@ -1170,7 +1202,8 @@ impl GizmoSurface {
                 vec![],
             );
         }
-        let (mut lines, marks) = self.studio_handle_lines(frame);
+        let (mut lines, mut marks) = self.studio_handle_lines(frame);
+        self.focus_marks(&mut marks);
         let (selected, markers, camera) = self.studio_light_lines(frame);
         lines.extend(selected);
         lines.extend(markers);
@@ -1973,7 +2006,7 @@ impl GizmoSurface {
                 (at[0] / frame.size[0]) as f32,
                 (at[1] / frame.size[1]) as f32,
             ];
-            if let Some(rx) = self.host.pick_surface(uv, cx) {
+            if let Some(rx) = self.host.pick_surface(uv, pm_engine_service::SurfaceQueryKind::Click, cx) {
                 cx.spawn(async move |this, cx| {
                     let reply = rx.recv().await;
                     let _ = this.update(cx, |s, cx| match reply {
@@ -2040,7 +2073,6 @@ impl GizmoSurface {
                 length: axis_px * eye.units_per_pixel(pivot),
                 items,
                 part,
-                part_initialized: false,
                 active: false,
                 time: self.host.time(cx),
                 offset: [0.; 3],
@@ -2049,20 +2081,23 @@ impl GizmoSurface {
             self.studio.hover = None;
             return true;
         }
-        // Click to select. Lights have no surface, so their markers are
-        // tested here; everything else asks the engine's surface query, with
-        // the box pick as the fallback while no frame can answer.
-        let scene = self.studio.scene.clone().unwrap();
-        let shift = event.modifiers.shift;
+        false
+    }
+    /// Pick only after the visible controls have declined the press. A
+    /// surface query can finish after mouse-up and cannot start a 2D drag.
+    pub(super) fn studio_pick(
+        &mut self,
+        press: super::Press,
+        frame: ViewFrame,
+        double_click: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(scene), Some(eye)) = (self.studio.scene.clone(), self.studio.eye()) else {
+            return false;
+        };
+        let super::Press { at, shift, .. } = press;
         let ray = eye.ray(at);
         let free = self.studio.free_look;
-        let press = super::Press {
-            at,
-            shift,
-            deep: event.modifiers.platform || event.modifiers.control,
-            time: self.host.time(cx),
-            inside: false,
-        };
         let plane_hit = free
             .then(|| scene.pick_where(&ray, |i| i.is_plane && !i.locked))
             .flatten();
@@ -2086,6 +2121,11 @@ impl GizmoSurface {
             self.studio_select(hit.id, shift, cx);
             return true;
         }
+        // Lights have no surface. In camera view, flat layers use the
+        // regular picker even when a light spans the whole composition.
+        if !free && scene.items.iter().all(|i| i.is_plane || i.role == Role::Light) {
+            return false;
+        }
         let nulls = Scene {
             items: scene
                 .items
@@ -2098,12 +2138,12 @@ impl GizmoSurface {
         let null_hit = nulls.pick(&eye.ray(at)).filter(|h| !locked(&scene, &h.id));
         // A double-click on an imported model picks the part under the
         // pointer (viewer.ts dblclick → scene3d.pickPart).
-        let part = event.click_count == 2 && !shift;
+        let part = double_click && !shift;
         let uv = [
             (at[0] / frame.size[0]) as f32,
             (at[1] / frame.size[1]) as f32,
         ];
-        if let Some(rx) = self.host.pick_surface(uv, cx) {
+        if let Some(rx) = self.host.pick_surface(uv, pm_engine_service::SurfaceQueryKind::Click, cx) {
             let fallback = match (null_hit, plane_hit) {
                 (Some(a), Some(b)) => Some(if a.distance <= b.distance { a } else { b }),
                 (a, b) => a.or(b),
@@ -2555,6 +2595,10 @@ impl GizmoSurface {
                 (d[0] * s[0] + d[1] * s[1]) / l2
             })
         };
+        let move_axis = |i: usize| {
+            let distance = eye.axis_drag(drag.pivot, basis[i], drag.length, d)?;
+            Some(mul(basis[i], if snap { distance.round() } else { distance }))
+        };
         if let Some(part) = &drag.part {
             use pm_scene3d::render::gltf::math;
             let mut values = serde_json::Map::new();
@@ -2597,28 +2641,20 @@ impl GizmoSurface {
                     let (right, up) = eye.right_up();
                     let units = eye.units_per_pixel(drag.pivot);
                     let planar = add(mul(right, d[0] * units), mul(up, -d[1] * units));
-                    let mut world = match drag.handle {
-                        Handle::Axis(i) => mul(basis[i], along(i) * drag.length),
-                        Handle::Pair(i) => {
-                            let ray = eye.ray([drag.origin[0] + d[0], drag.origin[1] + d[1]]);
-                            let normal = basis[i];
-                            let den = dot(ray.dir, normal);
-                            if den.abs() < 1e-6 {
-                                return true;
-                            }
-                            sub(
-                                add(
-                                    ray.origin,
-                                    mul(ray.dir, dot(sub(drag.pivot, ray.origin), normal) / den),
-                                ),
-                                drag.pivot,
-                            )
+                    let world = match drag.handle {
+                        Handle::Axis(i) => {
+                            let Some(delta) = move_axis(i) else { return true };
+                            delta
                         }
+                        Handle::Pair(i) => {
+                            let Some(delta) = eye.plane_drag(drag.pivot, basis[i], drag.origin, d) else {
+                                return true;
+                            };
+                            if snap { delta.map(f64::round) } else { delta }
+                        }
+                        _ if snap => planar.map(f64::round),
                         _ => planar,
                     };
-                    if snap {
-                        world = world.map(f64::round);
-                    }
                     let Ok(inverse) = pm_scene3d::geometry::inverse(part.layer_world) else {
                         return true;
                     };
@@ -2646,17 +2682,7 @@ impl GizmoSurface {
                 &part.part.name,
                 &serde_json::Value::Object(values),
             ) {
-                Ok(mut commands) => {
-                    if drag.part_initialized {
-                        commands.retain(|command| !matches!(command,
-                            Command::Scene3d(Scene3dCommand::SetData { .. })
-                        ));
-                    }
-                    // The first step may install channels. Keep that step even
-                    // when later pointer samples are coalesced.
-                    self.queue.push_back(Job::Step(commands, drag.part_initialized));
-                    drag.part_initialized = true;
-                }
+                Ok(commands) => self.queue.push_back(Job::Step(commands, true)),
                 Err(error) => self.host.report(error.to_string(), cx),
             }
             self.pump(cx);
@@ -2722,11 +2748,7 @@ impl GizmoSurface {
                     aim_by(item, w, &mut commands);
                 }
                 (Handle::Axis(i), Tool::Move) => {
-                    let mut t = along(i) * drag.length;
-                    if snap {
-                        t = t.round();
-                    }
-                    let w = mul(basis[i], t);
+                    let Some(w) = move_axis(i) else { return true };
                     let c = channel_delta(item, w);
                     let zero = c.iter().all(|v| v.abs() <= 1e-9);
                     for (a, key) in ["position.x", "position.y", "position.z"]
@@ -2744,23 +2766,9 @@ impl GizmoSurface {
                     offset = w;
                 }
                 (Handle::Pair(k), _) => {
-                    // Where the pointer's ray meets the plane through the
-                    // pivot that holds axis k still.
-                    let n = basis[k];
-                    let meet = |p: [f64; 2]| -> Option<Vec3> {
-                        let ray = eye.ray(p);
-                        let den = dot(ray.dir, n);
-                        if den.abs() < 1e-6 {
-                            return None;
-                        }
-                        let s = dot(sub(drag.pivot, ray.origin), n) / den;
-                        Some(add(ray.origin, mul(ray.dir, s)))
+                    let Some(mut w) = eye.plane_drag(drag.pivot, basis[k], drag.origin, d) else {
+                        return true;
                     };
-                    let now = [drag.origin[0] + d[0], drag.origin[1] + d[1]];
-                    let (Some(a), Some(b)) = (meet(drag.origin), meet(now)) else {
-                        continue;
-                    };
-                    let mut w = sub(b, a);
                     if snap {
                         w = w.map(f64::round);
                     }
@@ -3181,6 +3189,7 @@ impl GizmoSurface {
     }
     /// Toggles Viewport Part Pick Mode for `layer`. Returns `true` when active.
     pub fn toggle_part_pick(&mut self, layer: String, cx: &mut Context<Self>) -> bool {
+        self.studio.focus_pick = None;
         self.studio.hovered_part = None;
         self.studio.hovered_part_seq = self.studio.hovered_part_seq.wrapping_add(1);
         let active = if self.studio.part_pick.as_deref() == Some(layer.as_str()) {

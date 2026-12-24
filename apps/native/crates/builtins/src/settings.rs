@@ -600,7 +600,6 @@ impl Backend {
             "project.name",
             "project.fps",
             "project.duration",
-            "project.background",
             "project.colorDepth",
             "project.output",
             "project.masteringPeak"
@@ -636,17 +635,6 @@ impl Backend {
                     .map(|n| wire(&n.to_value()))
                     .unwrap_or(json!(0.1)),
                 "",
-            ),
-            (
-                "project.background",
-                "Composition",
-                "Background",
-                "colour",
-                // No `bg` renders black (the engine's `normalize_fill`).
-                comp.get("bg")
-                    .map(|n| wire(&n.to_value()))
-                    .unwrap_or(json!("#000000")),
-                "Colour shown behind every layer of the composition.",
             ),
         ] {
             let mut row = json!({"id":id,"section":"project","group":group,"label":label,"control":control,"value":value,"detail":detail,"binding":fields[id],"disabled":false});
@@ -732,12 +720,15 @@ impl Backend {
             "binding":fields["project.masteringPeak"],"disabled":!hdr}),
         );
         rows.extend(self.export_default_rows(root, comp)?);
-        let memory = self.fields(&json!(["memory.enabled"]))?;
-        rows.push(json!({"id":"memory.enabled","section":"project","group":"Project Memory",
-            "label":"Use Project Memory","control":"switch", "disabled":false,
-            "value":root.get("memoryEnabled").map(pm_model::Node::to_value) != Some(pm_model::Value::Bool(false)),
-            "detail":"Agents read these notes before they edit, and add to them as they work. Turning it off keeps the notes but hides them from agents.",
-            "binding":memory["memory.enabled"]}));
+        // Only a project an earlier version kept notes in has this row. What
+        // they say stays out of the publication: the app reads it on Show.
+        if pm_kernel::memory_metadata::has_notes(root) {
+            rows.push(json!({"id":"project.notes","section":"project","group":"Project Notes",
+                "label":"Old Notes","control":"action",
+                "secondaryAction":"notes.show","secondaryActionLabel":"Show…",
+                "action":"notes.delete","actionLabel":"Delete Notes…",
+                "detail":"Kept in this project file by an earlier version of Powermove. Save backups and earlier undo history may still contain them after you delete them."}));
+        }
         rows.extend(media);
         Ok(rows)
     }
@@ -954,26 +945,6 @@ impl Backend {
         }
         let shortcuts = |op: &str, value: &Value| json!({"name": "shortcuts", "args": [{"op": op, "value": value}]});
         match action["type"].as_str() {
-            Some("row") if action["id"] == "memory.forget" => {
-                let id = action["action"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && id.len() <= 120)
-                    .ok_or("Missing project note to forget")?;
-                let p = self.published().ok_or("No open project")?;
-                let root = p.snapshot.root().ok_or("Project closed")?;
-                Ok(NativeCommand::Kernel(
-                    Request::new(
-                        self.caller,
-                        pm_kernel::MemoryCall::Mutate {
-                            expected: root.get("memory").map(pm_model::Node::to_value),
-                            operation: pm_model::memory::Operation::Remove { id: id.into() },
-                            now: crate::agent_host::now_ms() as f64,
-                            id: Default::default(),
-                        },
-                    )
-                    .with_document(p.snapshot.doc_id),
-                ))
-            }
             Some("write") if action["id"] == "shortcuts.preset" => {
                 let options = &self.native.facts["shortcuts"]["presets"];
                 if !options
@@ -1044,6 +1015,14 @@ impl Backend {
                     .push(("media.settings".into(), json!({"action":action["action"]})));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            Some("row") if matches!(action["action"].as_str(), Some("notes.show" | "notes.delete")) => {
+                let p = self.published().ok_or("No open project")?;
+                self.native.platform.push((
+                    "project.notes".into(),
+                    json!({"action":action["action"],"project":p.project,"document":p.snapshot.doc_id}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("row")
                 if action["action"].as_str().is_some_and(|a| simple_row_command(a).is_some()) =>
             {
@@ -1097,6 +1076,18 @@ impl Backend {
                     .platform
                     .push(("command".into(), json!({ "name": name })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write") if action["id"] == crate::part_organizer::SETTING => {
+                let choice = action["value"].as_str()
+                    .filter(|value| crate::part_organizer::valid_choice(value))
+                    .ok_or("Choose a model for organizing 3D parts")?;
+                Ok(NativeCommand::State(pm_kernel::state::StateTransaction {
+                    expected_revision: Some(self.kernel.state().revision),
+                    ops: vec![pm_kernel::state::StateOp::Setting {
+                        key: crate::part_organizer::SETTING.into(),
+                        value: Some(pm_model::Value::String(choice.into())),
+                    }],
+                }))
             }
             Some("write") if action["id"] == "speech.onImport" => {
                 let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
@@ -1177,23 +1168,6 @@ impl Backend {
             }
             Some("write") => {
                 let value = &action["value"];
-                if action["id"] == "memory.enabled" {
-                    let enabled = value
-                        .as_bool()
-                        .ok_or("Project memory access must be on or off")?;
-                    let p = self.published().ok_or("No open project")?;
-                    let root = p.snapshot.root().ok_or("Project closed")?;
-                    return Ok(NativeCommand::Kernel(
-                        Request::new(
-                            self.caller,
-                            pm_kernel::MemoryCall::SetEnabled {
-                                expected: root.get("memoryEnabled").map(pm_model::Node::to_value),
-                                enabled,
-                            },
-                        )
-                        .with_document(p.snapshot.doc_id),
-                    ));
-                }
                 let mut patch = CompPatch::default();
                 match action["id"].as_str() {
                     Some("project.name") => {
@@ -1268,16 +1242,6 @@ impl Backend {
                             pm_model::json::parse(&checked.to_string())
                                 .map_err(|e| format!("{e:?}"))?,
                         );
-                    }
-                    Some("project.background") => {
-                        let s = value.as_str().ok_or("Background must be a colour")?;
-                        if s.len() != 7
-                            || !s.starts_with('#')
-                            || !s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
-                        {
-                            return Err("Background must be #RRGGBB".into());
-                        }
-                        patch.background = Some(s.into());
                     }
                     _ => return Err("Settings service is unavailable for this row".into()),
                 }
@@ -1552,6 +1516,7 @@ fn destructive(action: &str) -> bool {
             | "account.delete"
             | "provider.disconnect"
             | "agents.remove"
+            | "notes.delete"
             | "providers.openai.sign-out"
             | "providers.claude.sign-out"
             | "providers.anthropic.remove"

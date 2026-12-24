@@ -106,7 +106,8 @@ fn main() {
     assert!(gpui.isHidden(), "settings does not render a GPUI page");
     assert!(alpha(&window.backgroundColor()) < 0.01, "a scheme leaves the window clear");
     let detail = items.objectAtIndex(1).viewController(mtm).view();
-    assert!(std::ptr::eq(&*detail, &*host), "GPUI's host view is the detail");
+    let above = unsafe { host.superview() }.expect("GPUI's host view is mounted");
+    assert!(std::ptr::eq(&*detail, &*above), "GPUI's host view is in the detail");
     if let Some(frame) = window.contentView().and_then(|c| unsafe { c.superview() }) {
         frame.layoutSubtreeIfNeeded();
     }

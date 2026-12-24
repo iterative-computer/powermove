@@ -174,7 +174,7 @@ fn current_mcp_catalog(reference: &Observations) -> Observations {
     let tools_value = Value::Array(tools);
     assert_eq!(
         replay::sha256(&serde_json::to_vec(&tools_value).unwrap()),
-        "090d023d44b034c8aef5f81e8353d0d609dc6251014cacf50529a4a4c73973ea",
+        "9e4ea5abf191bb83b7200ecbefe2d9d8306bdf52ad1ead2a3a56d84217873381",
         "served MCP tools/list output changed"
     );
     let mut expected = Observations {
@@ -260,7 +260,13 @@ fn replay_all_surfaces_and_check_every_difference() {
     for c in &m.cases {
         let fixture = serde_json::from_slice(&fs::read(root().join(&c.file)).unwrap()).unwrap();
         let (expected, actual) = if c.surface == "mcp" {
-            mcp(&fixture)
+            let (mut expected, actual) = mcp(&fixture);
+            for message in &mut expected.wire {
+                if message.value["result"]["instructions"].is_string() {
+                    message.value["result"]["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
+                }
+            }
+            (expected, actual)
         } else {
             replay::provider(c, &fixture)
         };

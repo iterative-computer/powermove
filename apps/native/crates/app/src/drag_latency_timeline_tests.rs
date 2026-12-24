@@ -51,6 +51,9 @@ fn drag_latency_app_strip_move(cx: &mut TestAppContext) {
     let before = s.start_of("l1");
     let from = s.at(1, before + 1.);
     let pps = s.surface.read_with(&s.vcx, |t, _| t.pps());
+    // Shift holds snapping off (it is on by default), so the strip follows the
+    // pointer frame by frame, which is what is timed here.
+    let free = Modifiers::shift();
     s.vcx
         .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     s.idle(cx);
@@ -65,7 +68,7 @@ fn drag_latency_app_strip_move(cx: &mut TestAppContext) {
         s.vcx.simulate_mouse_move(
             from + point(px(dx), px(0.)),
             MouseButton::Left,
-            Modifiers::none(),
+            free,
         );
         s.idle(cx);
         s.vcx
@@ -91,7 +94,7 @@ fn drag_latency_app_strip_move(cx: &mut TestAppContext) {
                 .map(|step| gpui::MouseMoveEvent {
                     position: from + point(px(1. * step as f32), px(0.)),
                     pressed_button: Some(MouseButton::Left),
-                    modifiers: Modifiers::none(),
+                    modifiers: free,
                 }),
         );
     s.idle(cx);
@@ -108,7 +111,7 @@ fn drag_latency_app_strip_move(cx: &mut TestAppContext) {
     s.vcx.simulate_mouse_up(
         from + point(px(6.), px(0.)),
         MouseButton::Left,
-        Modifiers::none(),
+        free,
     );
     s.idle(cx);
     s.vcx

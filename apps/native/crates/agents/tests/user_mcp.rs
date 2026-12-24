@@ -62,7 +62,7 @@ for line in sys.stdin:
     for name in servers.iter().chain(&["powermove"]) {
         claude.insert(
             (*name).into(),
-            json!({"command":"fixture-only-never-execute","env":{"MODE":"test"}}),
+            json!({"command":"fixture-only-never-execute","env":{"MODE":"fixture-secret-value"}}),
         );
         codex.push_str(&format!(
             "[mcp_servers.{name}]\ncommand='fixture-only-never-execute'\nrequired=true\n"
@@ -133,8 +133,9 @@ fn servers(provider: Provider, launched: &Value) -> Value {
     if provider == Provider::Claude {
         let args = launched.as_array().unwrap();
         let pos = args.iter().position(|v| v == "--mcp-config").unwrap();
-        let config: Value = serde_json::from_str(args[pos + 1].as_str().unwrap()).unwrap();
-        config["mcpServers"].clone()
+        // A file the run keeps for as long as its handle lives.
+        let config = fs::read_to_string(args[pos + 1].as_str().unwrap()).unwrap();
+        serde_json::from_str::<Value>(&config).unwrap()["mcpServers"].clone()
     } else {
         launched["config"]["mcp_servers"].clone()
     }
@@ -172,7 +173,10 @@ fn fixture_provider_launches_receive_user_servers_without_starting_them() {
                 assert!(servers.get("fixture").is_none());
             } else {
                 assert_eq!(servers["fixture"]["command"], "fixture-only-never-execute");
+                assert_eq!(servers["fixture"]["env"]["MODE"], "fixture-secret-value");
             }
+            // What a server is given never shows in Claude Code's arguments.
+            assert!(!value.to_string().contains("fixture-secret-value"));
             assert_eq!(servers["powermove"]["command"], "/fixture/powermove");
             if access != Access::Computer {
                 assert_eq!(

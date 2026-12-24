@@ -1246,14 +1246,14 @@ fn stale_view_commands_refuse_without_overwriting_foreign_edit() {
     assert!(c.model.index.layer("a").unwrap().visible);
 }
 #[test]
-fn agent_origin_cannot_unlock_and_edit_locked_layer() {
+fn an_agent_unlocks_a_layer_as_a_person_does() {
     let mut v = fixture();
     layer_mut(&mut v, 0).insert("lock", Value::Bool(true));
     let (_a, mut c) = client_with(v);
     c.caller = Caller::realm(301, 1, Origin::Mcp);
     let p = c.model.switch("a", LayerSwitch::Locked).unwrap();
-    assert!(block_on(c.dispatch(p)).is_err());
-    assert!(c.model.index.layer("a").unwrap().locked);
+    run(&mut c, p);
+    assert!(!c.model.index.layer("a").unwrap().locked);
 }
 #[test]
 fn idempotent_agent_retry_does_not_apply_twice() {

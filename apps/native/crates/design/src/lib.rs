@@ -304,6 +304,8 @@ pub struct Metrics {
     /// A side column's narrowest and widest (the original app's 200–760 pt).
     pub column_least: f32,
     pub column_most: f32,
+    /// A percentage beside what it qualifies: a colour's opacity in its well.
+    pub percent_field: f32,
     /// The timeline's dock is at least this tall and leaves this much above it.
     pub band_least: f32,
     pub band_room: f32,
@@ -374,12 +376,14 @@ pub struct Metrics {
     /// strip wraps a well onto a second line instead of overlapping it.
     pub align_well: f32,
     /// The most a row's value column takes when its panel asks for a cap
-    /// (Effect Controls): on a wide panel the label and its control stay
+    /// (`valueMostToken`): on a wide panel the label and its control stay
     /// together instead of the control stretching to the far edge.
     pub value_column_most: f32,
     /// The most a row's label takes before its value; it gives way first
     /// when the panel is too narrow for both.
     pub label_column: f32,
+    /// An inspector row: a `field` and the room that parts it from the next.
+    pub inspector_row: f32,
     /// Keyframe-toggle diamond and its column.
     pub keyframe: f32,
     /// Timeline geometry.
@@ -949,7 +953,7 @@ macro_rules! patchable {
                 $(patchable!(@key $($seg).+) => {
                     patchable!(@set self, $($seg).+, $kind, value, name)
                 })*
-                _ => Err(PatchError(format!("unknown token {name}"))),
+                _ => Err(Self::unknown_token(name)),
             }
         }
     };
@@ -1095,6 +1099,7 @@ impl Tokens {
                 panel_least: 88.,
                 column_least: 200.,
                 column_most: 760.,
+                percent_field: 48.,
                 band_least: 120.,
                 band_room: 160.,
                 edge_strip: 96.,
@@ -1131,7 +1136,8 @@ impl Tokens {
                 pill_radius: radius.md,
                 pill_inset: space.hair,
                 segment_radius: radius.nested(radius.md, space.hair),
-                field: 22.,
+                field: 24.,
+                inspector_row: 32.,
                 value_column: 128.,
                 align_well: 72.,
                 value_column_most: 240.,
@@ -1162,9 +1168,9 @@ impl Tokens {
                 symbol_action: 20.,
                 hit: 24.,
                 popover_width: 260.,
-                color_picker_width: 535.,
-                color_picker_plane_width: 230.,
-                color_picker_plane_height: 256.,
+                color_picker_width: 520.,
+                color_picker_plane_width: 224.,
+                color_picker_plane_height: 208.,
                 color_picker_track: 14.,
                 popover_radius: radius.xl,
                 sheet_width: 480.,

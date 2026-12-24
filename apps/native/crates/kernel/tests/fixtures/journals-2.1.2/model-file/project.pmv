@@ -1,0 +1,1 @@
+{"proj":{"assets":{},"bg":"#000000","compId":"c","comps":{},"dur":1,"fps":30,"h":180,"id":"p","layers":[{"d":{"definition":"powermove.3d.obj-model"},"dur":1,"from":0,"fx":[],"id":"M","name":"Model","on":true,"p":{},"type":"shape"}],"name":"Base","w":320},"v":1}

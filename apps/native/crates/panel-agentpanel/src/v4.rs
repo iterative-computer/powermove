@@ -142,7 +142,7 @@ impl Window {
         let mut value = panel.inspect(&self.thread)?;
         let text = session.draft.text();
         let selection = session.draft.text_selection();
-        value["draft"] = json!({"sent":session.composer_epoch,"citations":session.draft.citations(),"text":text,"selection":[selection.start,selection.end],"armed":session.draft.armed()});
+        value["draft"] = json!({"sent":session.composer_epoch,"put":session.draft_put,"citations":session.draft.citations(),"text":text,"selection":[selection.start,selection.end],"armed":session.draft.armed()});
         value["nextMessageId"] = json!(format!("history:message-{}", session.next_message));
         value["starting"] = json!(session.starting);
         value["queue"] = json!(session.queued());
@@ -456,6 +456,9 @@ fn dispatch_composer(
             draft.set_text(text, now)?;
             draft.select_text(range)?;
             *panel.draft_mut(thread)? = draft;
+            if optional_boolean(action, "put")? {
+                panel.session_mut(thread)?.draft_put += 1;
+            }
             None
         }
         "citations" => {
@@ -528,7 +531,6 @@ fn dispatch_composer(
         "openSettings" => {
             let page = match action["section"].as_str() {
                 Some("account") => crate::model::SettingsPage::Account,
-                Some("memory") => crate::model::SettingsPage::Memory,
                 Some("providers") | None => crate::model::SettingsPage::Providers,
                 Some(_) => return Err(Error::Invalid("unknown settings section")),
             };
@@ -1058,6 +1060,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(e.kind, EffectKind::Shell(ShellAction::Close)));
+    }
+    #[test]
+    fn words_put_in_the_draft_are_marked_for_a_composer_being_typed_in() {
+        let mut p = panel();
+        let put = |p: &Panel| snapshot(p)["draft"]["put"].as_u64().unwrap();
+        act(&mut p, json!({"type":"focus","focused":true})).unwrap();
+        act(&mut p, json!({"type":"draft","text":"Darken @","selection":[8,8]})).unwrap();
+        assert_eq!(put(&p), 0, "typing is the composer's own");
+        act(
+            &mut p,
+            json!({"type":"draft","text":"Darken @Sky ","selection":[12,12],"put":true}),
+        )
+        .unwrap();
+        assert_eq!(put(&p), 1);
+        assert_eq!(snapshot(&p)["draft"]["selection"], json!([12, 12]));
+        act(&mut p, json!({"type":"draft","text":"/","selection":[1,1]})).unwrap();
+        act(&mut p, json!({"type":"chooseSlash","id":"model"})).unwrap();
+        assert_eq!(put(&p), 2);
+        assert_eq!(snapshot(&p)["draft"]["text"], "/model ");
     }
     #[test]
     fn a_quiet_provider_offers_keep_waiting_and_restart_until_it_speaks_or_ends() {
@@ -2052,19 +2073,6 @@ mod scoped_tests {
         assert!(matches!(
             account_effect.kind,
             EffectKind::OpenSettings(crate::model::SettingsPage::Account)
-        ));
-        // A turn's remembered notes open at the project's notes.
-        let memory_effect = dispatch(
-            &mut panel,
-            "t",
-            &json!({"type": "openSettings", "section": "memory"}),
-            ctx(),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(matches!(
-            memory_effect.kind,
-            EffectKind::OpenSettings(crate::model::SettingsPage::Memory)
         ));
         assert!(matches!(
             dispatch(

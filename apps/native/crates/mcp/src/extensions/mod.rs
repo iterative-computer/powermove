@@ -1155,10 +1155,8 @@ pub fn fork(
     }
     rewritten.insert("replaces".into(), json!(replaces));
     rewritten.insert("forkedFrom".into(), json!(forked_from));
-    rewritten.insert(
-        "author".into(),
-        raw.get("author").cloned().unwrap_or(json!("user")),
-    );
+    // It is the person's own from here on, as a new extension is.
+    rewritten.insert("author".into(), json!("user"));
     parsed(host, &rewritten, &fork_id, "fork")?;
     fs::create_dir_all(staging)?;
     let dest = fs::canonicalize(staging)?.join(&fork_id);

@@ -38,7 +38,7 @@ use crate::pipelines::{Pipelines, SourceUniform, bytes_of};
 
 #[path = "media/prewarm.rs"]
 mod prewarm;
-mod stills;
+pub(crate) mod stills;
 pub(crate) use prewarm::PlannedVideoDraw;
 
 /// Why a media file cannot be drawn.
@@ -423,6 +423,95 @@ fn still_facts(path: &Path) -> Result<StillFacts, ProbeIssue> {
 }
 
 static STILL_FACTS: StampCache<Result<StillFacts, ProbeIssue>> = OnceLock::new();
+
+/// Fast first-sight path for large 8-bit sRGB PNG/JPEG stills when a viewer
+/// preview edge is requested: probes the header, decodes only the requested
+/// thumbnail via ImageIO, validates it with [`crate::stills::check`], and
+/// populates `STILL_FACTS` without decoding the full-resolution image first.
+/// A file that does not end as its format does (still being copied, or cut
+/// off) is left to the whole decode, which reports it.
+pub(super) fn try_preview_first(
+    path: &Path,
+    pool: &FramePool,
+    ask: stills::StillAsk,
+) -> Option<(pm_media::image::StillImage, u32)> {
+    use pm_media::image::{ImageFormat, icc::IccClass};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let edge = ask.edge?;
+    if ask.interpreted || ask.rendition != pm_media::image::Rendition::default() {
+        return None;
+    }
+    let mut head = [0u8; 29];
+    let mut file = std::fs::File::open(path).ok()?;
+    let n = file.read(&mut head).ok()?;
+    let format = pm_media::image::sniff(&head[..n]);
+    let ending: &[u8] = match format {
+        ImageFormat::Png => b"IEND\xAE\x42\x60\x82",
+        ImageFormat::Jpeg => b"\xFF\xD9",
+        _ => return None,
+    };
+    let mut tail = vec![0u8; ending.len()];
+    file.seek(SeekFrom::End(-(ending.len() as i64))).ok()?;
+    file.read_exact(&mut tail).ok()?;
+    if tail != ending {
+        return None;
+    }
+    match format {
+        ImageFormat::Png => {
+            if n < 29 || &head[12..16] != b"IHDR" || head[24] > 8 {
+                return None;
+            }
+            let chunks = pm_media::image::png_color::PngChunks::read(path).ok()??;
+            if chunks.cicp.is_some() || chunks.mastering_peak.is_some() {
+                return None;
+            }
+            if !chunks.iccp
+                && !chunks.srgb
+                && (chunks.chrm.is_some() || chunks.gamma.is_some())
+            {
+                return None;
+            }
+        }
+        ImageFormat::Jpeg => {
+            // Deep and CMYK JPEGs keep their native reader; ImageIO reports
+            // the depth it decodes them to.
+            if !matches!(pm_media::image::jpeg::samples(path), Ok((8, 1 | 3))) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let (native_w, native_h, depth) = pm_media::image::imageio::preview_probe(path)?;
+    if depth > 8 || native_w.max(native_h) <= edge {
+        return None;
+    }
+    let mut still = pm_media::image::imageio::read_preview(path, pool, edge).ok()?;
+    still.format = format;
+    if still.float
+        || still.bit_depth > 8
+        || still.frame.format.layout != pm_media::frame::Layout::Rgba
+        || still.color.gamma.is_some()
+        || still.color.cicp.is_some()
+        || still.color.chromaticities.is_some()
+        || still.color.gain_map
+        || !matches!(still.color.icc_class, None | Some(IccClass::Srgb))
+    {
+        return None;
+    }
+    if crate::stills::check(path, &still).is_err() {
+        return None;
+    }
+    let facts = StillFacts {
+        color: still.color.clone(),
+        float: false,
+        planar: false,
+        deep: false,
+        size: (native_w as usize, native_h as usize),
+    };
+    let _ = per_stamp(&STILL_FACTS, path, || Ok(facts));
+    Some((still, edge))
+}
 
 /// [`still_facts`] taken from `decoded`, the whole still a worker just read
 /// at this stamp, so that it is not decoded a second time for its facts.
@@ -1352,8 +1441,14 @@ struct FrameKey {
     preview: Option<(u32, u32)>,
 }
 
+struct Still {
+    target: Target,
+    opaque: bool,
+}
+
 struct ConvertedFrame {
     target: Target,
+    opaque: bool,
     revision: u64,
     entry_epoch: u64,
 }
@@ -1430,9 +1525,14 @@ pub struct MediaCache {
     /// are submitted, so their storage can be overwritten on this queue.
     free_frames: Vec<Target>,
     importer: Option<DecodeImporter>,
-    images: BTreeMap<ImageKey, Target>,
+    images: BTreeMap<ImageKey, Still>,
     image_seen: BTreeMap<ImageKey, u64>,
     image_budget: u64,
+    /// When set, `flush()` defers image eviction until the enclosing batch of
+    /// sibling renders (e.g., multiple live Studio material captures for one
+    /// parent frame) finishes, so an earlier source never evicts a later
+    /// sibling's stills from the previous frame.
+    image_batch_start: Option<u64>,
     applied_video_lease: Option<MediaLease>,
     /// Critical memory pressure: after a frame is submitted its stills too
     /// go down to the budget ([`Self::flush`]).
@@ -1446,6 +1546,9 @@ pub struct MediaCache {
     /// Video frames converted at the view's resolution.
     pub(crate) preview_video: bool,
     pub(crate) draw_density: Option<(u32, u32)>,
+    /// The next video is under a picture that hides it: its frames keep
+    /// decoding, so that it is there when it shows, and are not converted.
+    pub(crate) hidden: bool,
     /// Stills decoded ahead of the playhead ([`Self::prepare_image`]).
     stills: stills::StillPrefetch,
     /// Recent still requests: the two-second look-ahead has time to reach
@@ -1456,7 +1559,7 @@ pub struct MediaCache {
     sources: BTreeMap<PathBuf, ((u64, u128), Arc<MediaSource>)>,
     source_seen: BTreeMap<PathBuf, std::time::Instant>,
     frames: BTreeMap<FrameKey, ConvertedFrame>,
-    frame_epoch: u64,
+    pub(crate) frame_epoch: u64,
     submitted_frame_epoch: u64,
     /// Display streams read by recent frames. Background preparation must
     /// not seek their pooled decoder ahead of the playing picture.
@@ -1535,6 +1638,7 @@ impl MediaCache {
             images: BTreeMap::new(),
             image_seen: BTreeMap::new(),
             image_budget: 48 << 20,
+            image_batch_start: None,
             applied_video_lease: None,
             image_pressure: false,
             image_over: None,
@@ -1542,6 +1646,7 @@ impl MediaCache {
             preview_media: false,
             preview_video: false,
             draw_density: None,
+            hidden: false,
             stills: Default::default(),
             still_prepared_at: None,
             sources: BTreeMap::new(),
@@ -1666,23 +1771,30 @@ impl MediaCache {
             self.media_pending = true;
             return Err(MediaFailure::Pending);
         }
-        // A still seen for the first time is decoded once: its facts are
-        // read from that decode (a worker's decode gave them otherwise).
+        // A still seen for the first time is decoded once: for large 8-bit
+        // sRGB PNG/JPEG previews, probe the header and decode only the
+        // requested thumbnail instead of decoding the full-res image twice.
         let mut whole = None;
+        let mut fast_preview = None;
         if known_still_facts(path).is_none() {
             pm_perf::bump(pm_perf::Counter::StillDecodes);
-            whole = pm_media::image::read(path, &self.pool).ok();
-            let _ = still_facts_from(path, whole.as_ref());
-            // The facts are the default reading's; a still read for its
-            // SDR base is decoded as such below.
-            whole = whole.filter(|_| ask.rendition == pm_media::image::Rendition::default());
+            if let Some((preview_still, edge)) = try_preview_first(path, &self.pool, ask) {
+                fast_preview = Some((preview_still, Some(edge)));
+            } else {
+                whole = pm_media::image::read(path, &self.pool).ok();
+                let _ = still_facts_from(path, whole.as_ref());
+                // The facts are the default reading's; a still read for its
+                // SDR base is decoded as such below.
+                whole = whole.filter(|_| ask.rendition == pm_media::image::Rendition::default());
+            }
         }
         probe_interpreted_image(path, interp).map_err(issue)?;
         let facts = still_facts(path).map_err(issue)?;
         let preview = facts.preview_edge(ask);
         // The key records what was decoded, including a worker's larger
         // preview or a fallback to the original if thumbnailing fails.
-        let (mut still, decoded_edge) = match self.stills.take(path, (len, modified), ask, preview)
+        let (mut still, decoded_edge) = match fast_preview
+            .or_else(|| self.stills.take(path, (len, modified), ask, preview))
         {
             Some(decoded) => decoded,
             None => {
@@ -1811,12 +1923,22 @@ impl MediaCache {
                 || k.hdr_light != key.hdr_light
         });
         self.image_seen.insert(key.clone(), self.frame_epoch);
-        self.images.insert(key, target.clone());
+        self.images.insert(
+            key,
+            Still {
+                target: target.clone(),
+                opaque: read.color.alpha == AlphaMode::Opaque,
+            },
+        );
         // While the frame draws, the frame before's stills stay: it draws
         // its newest still first (the top layer), and pushing them out here
         // decoded again the ones it reads next. Those it did not read again
-        // go once it is submitted ([`Self::flush`]).
-        self.evict_images(self.frame_epoch.saturating_sub(1));
+        // go once it is submitted ([`Self::flush`]). During a multi-capture
+        // batch, defer eviction until the batch ends so sibling captures never
+        // evict each other's stills mid-frame.
+        if self.image_batch_start.is_none() {
+            self.evict_images(self.frame_epoch.saturating_sub(1));
+        }
         if self.look_ahead && self.image_bytes() > self.image_budget {
             self.apply_shares();
         }
@@ -1824,15 +1946,18 @@ impl MediaCache {
     }
 
     fn cached_image(&self, key: &ImageKey) -> Option<(&ImageKey, &Target)> {
-        self.images.get_key_value(key).or_else(|| {
-            key.edge?;
-            let full = key.with_edge(None);
-            self.images.get_key_value(&full).or_else(|| {
-                self.images
-                    .range(key..=&key.with_edge(Some(u32::MAX)))
-                    .next()
+        self.images
+            .get_key_value(key)
+            .or_else(|| {
+                key.edge?;
+                let full = key.with_edge(None);
+                self.images.get_key_value(&full).or_else(|| {
+                    self.images
+                        .range(key..=&key.with_edge(Some(u32::MAX)))
+                        .next()
+                })
             })
-        })
+            .map(|(key, still)| (key, &still.target))
     }
 
     /// A converted picture of the same file read the same way as `key`, at
@@ -1853,7 +1978,7 @@ impl MediaCache {
                     k.edge.unwrap_or(u32::MAX),
                 )
             })
-            .map(|(_, t)| t.clone())
+            .map(|(_, still)| still.target.clone())
     }
 
     /// A still of the frame about to be drawn whose decode an earlier frame
@@ -2266,6 +2391,9 @@ impl MediaCache {
         if let Some(target) = self.cached_video_frame(&key) {
             return Ok(Some(target));
         }
+        if self.hidden {
+            return Ok(None);
+        }
         pm_perf::bump(pm_perf::Counter::MediaCacheMisses);
         let color = video_color(
             v,
@@ -2420,6 +2548,7 @@ impl MediaCache {
             key,
             ConvertedFrame {
                 target: target.clone(),
+                opaque: color.alpha == AlphaMode::Opaque,
                 revision: self.next_texture_revision,
                 entry_epoch: self.frame_epoch,
             },
@@ -2463,6 +2592,15 @@ impl MediaCache {
         Ok(self.source(path)?.color)
     }
 
+    /// What the stills of a cut coming up may take past their part of the
+    /// decoded frame allowance.
+    pub fn set_still_room(&mut self, bytes: usize) {
+        self.stills.set_room(bytes);
+    }
+    /// Drops the stills decoded ahead and not asked for since `at`.
+    pub fn keep_stills_since(&mut self, at: std::time::Instant) {
+        self.stills.keep_since(at);
+    }
     /// Critical memory pressure ([`Self::flush`]).
     pub fn set_image_pressure(&mut self, critical: bool) {
         self.image_pressure = critical;
@@ -2482,7 +2620,9 @@ impl MediaCache {
 
     /// Whether a still kept here is in `texture`.
     pub(crate) fn holds_image(&self, texture: &wgpu::Texture) -> bool {
-        self.images.values().any(|image| image.texture == *texture)
+        self.images
+            .values()
+            .any(|still| still.target.texture == *texture)
     }
 
     /// Drops the stills read whole (not at a view's size). A viewer's
@@ -2492,6 +2632,24 @@ impl MediaCache {
         self.images.retain(|key, _| key.edge.is_some());
         self.image_seen.retain(|key, _| key.edge.is_some());
         self.recount();
+    }
+
+    pub(crate) fn begin_image_batch(&mut self) {
+        if self.image_batch_start.is_none() {
+            self.image_batch_start = Some(self.frame_epoch.saturating_add(1));
+        }
+    }
+
+    pub(crate) fn end_image_batch(&mut self) {
+        if let Some(start) = self.image_batch_start.take() {
+            let floor = if self.image_pressure {
+                u64::MAX
+            } else {
+                start.min(self.frame_epoch)
+            };
+            self.evict_images(floor);
+            self.recount();
+        }
     }
 
     /// Keeps the stills within `budget`, oldest first. What the last frame
@@ -2570,7 +2728,7 @@ impl MediaCache {
     }
 
     pub fn image_bytes(&self) -> u64 {
-        self.images.values().map(Target::bytes).sum()
+        self.images.values().map(|still| still.target.bytes()).sum()
     }
 
     pub fn frame_bytes(&self) -> u64 {
@@ -2597,10 +2755,42 @@ impl MediaCache {
         self.bytes = self
             .images
             .values()
+            .map(|still| &still.target)
             .chain(self.frames.values().map(|frame| &frame.target))
             .chain(&self.free_frames)
             .map(Target::bytes)
             .sum();
+    }
+
+    /// Counts the stills at `paths` read since frame `epoch` as read by this
+    /// one, whose number it returns: a copy of their pixels is drawn, and
+    /// they are at hand when it no longer is.
+    pub(crate) fn keep_stills<'a>(
+        &mut self,
+        paths: impl Iterator<Item = &'a Path>,
+        epoch: u64,
+    ) -> u64 {
+        for path in paths {
+            for (_, at) in self
+                .image_seen
+                .iter_mut()
+                .filter(|(key, at)| key.path == path && **at >= epoch)
+            {
+                *at = self.frame_epoch;
+            }
+        }
+        self.frame_epoch
+    }
+
+    /// Whether every texel of a converted frame or still is opaque.
+    pub(crate) fn opaque(&self, texture: &wgpu::Texture) -> bool {
+        self.frames
+            .values()
+            .any(|frame| frame.opaque && frame.target.texture == *texture)
+            || self
+                .images
+                .values()
+                .any(|image| image.opaque && image.target.texture == *texture)
     }
 
     /// The converted texels change only on a cache miss, including when a
@@ -2709,7 +2899,7 @@ impl MediaCache {
 
     fn effective_image_budget(&self) -> u64 {
         let lease = *self.lease.lock().unwrap();
-        let stills = self.stills.limit().max(self.stills.held());
+        let stills = self.stills.limit().max(self.stills.charged());
         self.image_budget
             .saturating_add(self.video_loan(lease).saturating_sub(stills) as u64)
     }
@@ -2736,7 +2926,7 @@ impl MediaCache {
             self.stills.set_limit(stills);
         }
         let extra = stills
-            .max(self.stills.held())
+            .max(self.stills.charged())
             .saturating_sub(base_stills)
             .saturating_add(images);
         // Keep the core video-frame share available first. Leave some
@@ -2962,11 +3152,13 @@ impl MediaCache {
             .iter()
             .filter(|(_, at)| **at == epoch)
             .filter_map(|(key, _)| self.images.get(key))
-            .map(Target::bytes)
+            .map(|still| still.target.bytes())
             .sum();
         let budget = self.effective_image_budget();
         self.image_over = (current > budget).then_some((current, budget));
-        self.evict_images(if self.image_pressure { u64::MAX } else { epoch });
+        if self.image_batch_start.is_none() {
+            self.evict_images(if self.image_pressure { u64::MAX } else { epoch });
+        }
         self.submitted_frame_epoch = epoch;
         let active_instances = self
             .video_seen

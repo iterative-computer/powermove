@@ -16,6 +16,7 @@ use pm_gpu::{Target, TargetPool};
 use pm_protocol::color::{Precision, WorkingEncoding};
 use pm_protocol::definitions::DefinitionKind;
 
+use super::bounds::SourceLevels;
 use super::plan::{Binding, EffectStep, Param, TransitionStep};
 use super::program::{Call, GpuProgram};
 use super::watchdog::{FrameTimer, Span, Subject};
@@ -448,6 +449,53 @@ impl<'c> Gpu<'c> {
         }
     }
 
+    /// `source` with the reduced levels a pass samples. One texture serves
+    /// every such pass of the frame: the passes run in the order they are
+    /// recorded, and each has its levels written just before it.
+    fn reduced(&mut self, source: Target, levels: SourceLevels, lod: u32) -> Target {
+        if levels == SourceLevels::Full {
+            return source;
+        }
+        let fits = |t: &&Target| {
+            t.texture.size() == source.texture.size() && t.format() == source.format()
+        };
+        let texture = match self.effects.reduced.as_ref().filter(fits) {
+            Some(kept) => kept.texture.clone(),
+            None => {
+                let new = Target::with_mips(
+                    self.device,
+                    "pm spatial effect mips",
+                    source.width(),
+                    source.height(),
+                    source.format(),
+                    pm_gpu::target::working_usage(),
+                );
+                self.effects.reduced.insert(new).texture.clone()
+            }
+        };
+        let count = match levels {
+            SourceLevels::Reduced => (lod + 1).min(texture.mip_level_count()),
+            _ => {
+                self.encoder.copy_texture_to_texture(
+                    source.texture.as_image_copy(),
+                    texture.as_image_copy(),
+                    source.texture.size(),
+                );
+                texture.mip_level_count()
+            }
+        };
+        self.effects
+            .mips
+            .get_or_insert_with(|| crate::sampling::gpu::Resampler::new(self.device))
+            .fill_mips_from(self.device, self.encoder, &source.texture, &texture, count);
+        // A pass samples no level above `count`, so none is left stale in it.
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            mip_level_count: Some(count),
+            ..Default::default()
+        });
+        Target { texture, view }
+    }
+
     /// An exact copy of `source` in a new working target.
     pub(crate) fn copy_of(&mut self, source: &Target) -> Target {
         let out = self.take(source.width(), source.height());
@@ -528,7 +576,7 @@ impl<'c> Gpu<'c> {
         for step in steps {
             let scissor = bounds.and_then(|input| {
                 let definition = self.effects.get(DefinitionKind::Effect, &step.definition)?;
-                super::bounds::scissors(step, definition, input, size)
+                super::bounds::scissors(step, definition, input, size, coordinates.1)
             });
             bounds = scissor.as_ref().map(|s| s.output);
             let from = current.as_ref().unwrap_or(&input).clone();
@@ -717,29 +765,13 @@ impl<'c> Gpu<'c> {
             if step.spatial.is_some_and(|s| s.lod > 0)
                 && !(pass > 0 && step.spatial.is_some_and(|s| s.grid.is_some()))
             {
-                let mut pyramid = Target::with_mips(
-                    device,
-                    "pm spatial effect mips",
-                    previous.width(),
-                    previous.height(),
-                    format,
-                    pm_gpu::target::working_usage(),
-                );
-                self.encoder.copy_texture_to_texture(
-                    previous.texture.as_image_copy(),
-                    pyramid.texture.as_image_copy(),
-                    previous.texture.size(),
-                );
-                let mips = self
+                let levels = self
                     .effects
-                    .mips
-                    .get_or_insert_with(|| crate::sampling::gpu::Resampler::new(device));
-                mips.fill_mips(device, self.encoder, &pyramid.texture);
-                pyramid.view = pyramid.texture.create_view(&Default::default());
-                // The encoder retains sampled resources through submission.
-                // This private pyramid was never charged to TargetPool and its
-                // all-mip sampling view must never become a working attachment.
-                previous = pyramid;
+                    .get(DefinitionKind::Effect, &step.definition)
+                    .map_or(SourceLevels::Any, |d| {
+                        super::bounds::source_levels(step, d, pass)
+                    });
+                previous = self.reduced(previous, levels, step.spatial.map_or(0, |s| s.lod));
             }
             let mut units = vec![
                 Some(&previous),
@@ -898,11 +930,11 @@ impl<'c> Gpu<'c> {
                 &units,
                 &out,
                 clips,
-                pass == 6
+                (1..=6).contains(&pass)
                     && scissor
                         .as_ref()
                         .is_some_and(|bounds| bounds.packed.is_some())
-                    && ["highQuality", "dispersion"].iter().all(|key| {
+                    && ["highQuality", "dispersion", "angle"].iter().all(|key| {
                         step.params.iter().any(|p| {
                             p.key == *key
                                 && matches!(p.value, Binding::Float(v) if v.to_bits() == 0)
@@ -1220,6 +1252,7 @@ impl<'c> Gpu<'c> {
                 label: Some("pm frame (after a fallback readback)"),
             }),
         );
+        self.effects.recorded.reset();
         self.effects.uniforms.flush(queue);
         queue.submit([done.finish()]);
         let mut pixels = Vec::with_capacity(textures.len());
@@ -1372,7 +1405,7 @@ impl<'c> Gpu<'c> {
         units: &[Option<&Target>],
         out: &Target,
         clips: Option<[super::bounds::Rect; 2]>,
-        glow_blur: bool,
+        packed_glow: bool,
     ) {
         let device = self.device;
         let queue = self.queue;
@@ -1467,8 +1500,8 @@ impl<'c> Gpu<'c> {
                 entries: &vertex_entries,
             })
         };
-        let optimized = glow_blur
-            .then(|| program.glow_blur_pipeline(device, format))
+        let optimized = packed_glow
+            .then(|| program.packed_glow_pipeline(device, format))
             .flatten()
             .cloned();
         let pipeline = optimized.unwrap_or_else(|| {
@@ -1552,7 +1585,8 @@ pub(crate) struct Chain {
     pub inputs: Vec<super::resources::Producer>,
     pub layer: String,
     pub steps: Vec<EffectStep>,
-    /// `u_time`: the level's time in seconds.
+    /// `u_time`: the level's time in seconds, or zero when no step reads the
+    /// clock (`Effects::chain_time`).
     pub time: f64,
     /// The steps' program sources (a hot reload changes the key).
     pub sources: Vec<Option<pm_glsl::Key>>,

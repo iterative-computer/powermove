@@ -173,10 +173,9 @@ impl Session {
             "studio",
             if studio {
                 let tier = match model.ui.viewer.get("studioTier").and_then(Value::as_str) {
-                    Some("refine") => "refine",
+                    Some("fast") => "fast",
                     Some("live") => "live",
-                    // Unset: the Fast raster (the engine's default too).
-                    _ => "fast",
+                    _ => "refine",
                 };
                 let read = |k: &str, d: &'static str| {
                     model

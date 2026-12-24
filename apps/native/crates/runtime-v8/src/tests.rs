@@ -1354,9 +1354,11 @@ fn heaps_grow_from_their_slice_while_the_account_has_room_and_trim_when_idle() {
     assert_eq!(f.admission.used(), slice());
     assert_eq!(f.admission.isolates(), 1);
     // 40 MiB that stays alive: past the 16 MiB slice, under the 64 MiB ceiling.
+    // Fractions, 8 bytes each in every build: a whole number is a 4-byte
+    // element where V8 compresses pointers, as it does under its sandbox.
     eval(
         &r,
-        "globalThis.kept=[];for(let i=0;i<40;i++)kept.push(new Array(131072).fill(i))",
+        "globalThis.kept=[];for(let i=0;i<40;i++)kept.push(new Array(131072).fill(i+.5))",
     );
     let grown = f.admission.used();
     let measured = wait(r.measure().unwrap()).unwrap();
@@ -1385,7 +1387,7 @@ fn heaps_grow_from_their_slice_while_the_account_has_room_and_trim_when_idle() {
     // It grows again after a trim, and the account stays exact.
     eval(
         &r,
-        "globalThis.kept=[];for(let i=0;i<40;i++)kept.push(new Array(131072).fill(i))",
+        "globalThis.kept=[];for(let i=0;i<40;i++)kept.push(new Array(131072).fill(i+.5))",
     );
     assert!(f.admission.used() > trimmed);
     assert!(f.admission.peak() >= grown);

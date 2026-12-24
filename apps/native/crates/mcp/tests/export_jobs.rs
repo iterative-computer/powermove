@@ -248,6 +248,40 @@ fn waiting_releases_host_mutex_and_document_replacement_never_admits_old_job() {
     f.drain();
 }
 #[test]
+fn a_job_of_another_project_says_so_and_is_neither_read_nor_cancelled() {
+    let f = Fixture::new(false);
+    let mut s = f.session();
+    let running = s.dispatch("export_video", &json!({})).unwrap();
+    let id = running["jobId"].as_str().unwrap();
+    f.host
+        .lock()
+        .unwrap()
+        .create_project(&json!({"name":"Other"}))
+        .unwrap();
+    let mut other = f.session();
+    for (tool, args) in [
+        ("export_status", json!({"jobId":id})),
+        ("export_video", json!({"jobId":id})),
+        ("task_cancel", json!({"taskId":id})),
+    ] {
+        assert_eq!(
+            other.dispatch(tool, &args).unwrap_err().message,
+            "This export job belongs to another project. Ask for it from a session in that project.",
+            "{tool}"
+        );
+    }
+    let cancel = f.child.calls.lock().unwrap()[0].cancel.clone();
+    assert!(!cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(
+        other
+            .dispatch("export_status", &json!({"jobId":"export-missing"}))
+            .unwrap_err()
+            .message,
+        "Unknown export job. A finished job is reported once; check the export folder."
+    );
+    f.drain();
+}
+#[test]
 fn deadline_error_keeps_pending_worker_visible_to_drain_without_claiming_cancellation() {
     let f = Fixture::new(false);
     f.host.lock().unwrap().export_jobs =

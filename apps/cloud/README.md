@@ -254,7 +254,7 @@ while any development setting is present or a required one is missing
    `TURNSTILE_ENABLED=1`, a live `TURNSTILE_SITE_KEY`, `STRIPE_PRICE_AEROLITE`
    (and `STRIPE_PRICE_AERO`) and `STRIPE_PRICE_EXTRA_USAGE` as the live price ids `stripe:setup --live` printed, the webhook endpoint also
    sending `checkout.session.async_payment_succeeded`, `AERO_GLOBAL_DAILY_USD` (250 in `wrangler.jsonc`, fallback 50) and `EMAIL_DAILY_LIMIT`
-   (default 150, under the 200-message mail quota).
+   (default 190, under the 200-message mail quota; addresses without an account take at most four fifths of it).
    `POSTHOG_KEY` is the desktop app's public PostHog project key
    (`apps/native/crates/telemetry`); set it with `wrangler secret put POSTHOG_KEY`
    (kept out of the repo only because the secret scanner can't tell a public key
@@ -264,7 +264,7 @@ while any development setting is present or a required one is missing
    `AERO_OPENAI_BASE_URL`, `AERO_ANTHROPIC_BASE_URL`. `wrangler secret list`
    must show none of them.
 4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
-   limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, and the cron (it also
+   limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, `RL_STORE`, and the cron (it also
    sweeps expired Aero holds into full-hold spends).
 5. **Stripe dashboard** (live mode): business branding **Iterative Computer**;
    **Stripe Tax on** with the registrations in place; the **Customer Portal**

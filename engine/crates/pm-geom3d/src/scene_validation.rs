@@ -357,7 +357,7 @@ fn mesh(value: &Value, path: &str) -> Result<usize, String> {
     keys(
         m,
         path,
-        &["positions", "indices", "groups", "normals", "uvs"],
+        &["positions", "indices", "groups", "normals", "uvs", "colors"],
     )?;
     let p = numeric_array(
         required(m, "positions", path)?,
@@ -401,6 +401,9 @@ fn mesh(value: &Value, path: &str) -> Result<usize, String> {
         if n != p {
             return Err("Each vertex needs one normal".into());
         }
+    }
+    if let Some(v) = m.get("colors") {
+        numeric_array(v, &format!("{path}.colors"), p, p, 0.0, 1.0, false)?;
     }
     if let Some(v) = m.get("uvs") {
         let n = numeric_array(
@@ -941,6 +944,22 @@ fn material(v: &Value, path: &str) -> Check {
     Ok(())
 }
 
+/// Keys retained when converting an object layer to a legacy scene.
+pub const OBJECT_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "parent",
+    "source",
+    "p",
+    "material",
+    "useSourceMaterials",
+    "blender",
+    "generation",
+    "slots",
+    "castShadow",
+    "receiveShadow",
+];
+
 /// Validate one object's source as [`validate_scene`] does.
 pub fn validate_source(source: &Value) -> Check {
     self::source(source, "source").map(|_| ())
@@ -972,24 +991,7 @@ pub fn validate_scene(scene: &Map) -> Check {
     for (i, v) in objects.iter().enumerate() {
         let p = format!("scene.objects[{i}]");
         let o = object(v, &p)?;
-        keys(
-            o,
-            &p,
-            &[
-                "id",
-                "name",
-                "parent",
-                "source",
-                "p",
-                "material",
-                "useSourceMaterials",
-                "blender",
-                "generation",
-                "slots",
-                "castShadow",
-                "receiveShadow",
-            ],
-        )?;
+        keys(o, &p, OBJECT_FIELDS)?;
         let id = identifier(required(o, "id", &p)?, &format!("{p}.id"))?.to_owned();
         if !ids.insert(id.clone()) {
             return Err(format!("Duplicate 3D id: {id}"));

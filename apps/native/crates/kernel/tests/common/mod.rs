@@ -147,3 +147,57 @@ pub fn opacity_of(store: &DocumentStore, layer: &str) -> Option<f64> {
         _ => None,
     }
 }
+
+/// `saved` without the Path track an open gives each older path of
+/// `original` (docs/native/vector-model.md, "Older projects"): the one
+/// member `paths[].p.path`, where the original path lacks it. The track must
+/// say it came from the older vertices. Anything else stays, so a comparison
+/// with `original` still finds it.
+pub fn without_added_path_tracks(
+    saved: &pm_model::Value,
+    original: &pm_model::Value,
+) -> pm_model::Value {
+    use pm_model::Value;
+    fn strip(saved: &mut Value, original: &Value) {
+        match (saved, original) {
+            (Value::Object(saved), Value::Object(original)) => {
+                for (key, value) in saved.iter_mut() {
+                    let key = key.to_string_lossy();
+                    let Some(before) = original.get(key.as_str()) else {
+                        continue;
+                    };
+                    if key == "paths"
+                        && let (Some(paths), Some(before)) = (value.as_array_mut(), before.as_array())
+                    {
+                        for (path, before) in paths.iter_mut().zip(before) {
+                            let older = before.get("vertices").is_some()
+                                && before.get("p").is_some_and(|p| p.get("path").is_none());
+                            let track = path
+                                .as_object_mut()
+                                .and_then(|p| p.get_mut("p"))
+                                .and_then(Value::as_object_mut);
+                            if older
+                                && let Some(track) = track
+                                && track.get("path").is_some_and(|t| {
+                                    t.get("legacyVertices").and_then(Value::as_bool) == Some(true)
+                                })
+                            {
+                                track.remove("path");
+                            }
+                        }
+                    }
+                    strip(value, before);
+                }
+            }
+            (Value::Array(saved), Value::Array(original)) => {
+                for (saved, original) in saved.iter_mut().zip(original) {
+                    strip(saved, original);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut saved = saved.clone();
+    strip(&mut saved, original);
+    saved
+}

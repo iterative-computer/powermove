@@ -8,6 +8,7 @@ mod agent_media;
 mod agent_reader;
 mod presets;
 mod panel_header;
+mod part_organizer;
 pub use panel_header::HeaderPlans;
 pub use agent_host::NoticeSink;
 mod agent_tasks;
@@ -170,6 +171,35 @@ pub static BUILTIN_PANELS: std::sync::LazyLock<Vec<BuiltinPanel>> =
     });
 pub fn builtin_panel(id: &str) -> Option<&'static BuiltinPanel> {
     BUILTIN_PANELS.iter().find(|p| p.id == id)
+}
+/// App facts only the app's own panels show: the account, the sign-ins, this
+/// Mac's settings and folders, and where its projects are.
+const PRIVATE_FACTS: [&str; 9] = [
+    "cloud",
+    "provider",
+    "agentClients",
+    "userMcp",
+    "settingsHeader",
+    "shortcuts",
+    "extensionHistory",
+    "mediaSettings",
+    "storageSettings",
+];
+/// The app facts an extension's backend holds: none of [`PRIVATE_FACTS`] but
+/// the account's revision, which every backend follows.
+fn extension_facts(facts: &Value) -> Arc<Value> {
+    let mut kept: serde_json::Map<String, Value> = facts
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !PRIVATE_FACTS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    kept.insert(
+        "cloud".into(),
+        json!({"revision": facts["cloud"]["revision"]}),
+    );
+    Arc::new(Value::Object(kept))
 }
 const BUNDLE: &str = include_str!(concat!(env!("OUT_DIR"), "/builtins.js"));
 /// Each built-in panel's source as a v4 extension tree (`scripts/builtin-sources.ts`).
@@ -374,6 +404,8 @@ pub struct Builtins {
     forks: Mutex<BTreeMap<String, (String, Value)>>,
     /// The speech store's revision Settings last published (`publish_speech_changes`).
     speech_published: std::sync::atomic::AtomicU64,
+    parts_published: std::sync::atomic::AtomicU64,
+    known_assets: Mutex<std::collections::BTreeSet<String>>,
     /// What each Store extension in this window may call (`confine_store`).
     store_admission: Mutex<Option<StoreAdmissions>>,
 }
@@ -385,6 +417,17 @@ pub type WebFetch = Arc<
         + Send
         + Sync,
 >;
+/// The assets a project opens with: those whose bytes it holds, and linked
+/// files its document only names. Neither is a new import.
+fn opened_assets(p: &pm_kernel::Published) -> std::collections::BTreeSet<String> {
+    let linked = match p.snapshot.root().and_then(|r| r.get("assets")).map(|a| a.kind()) {
+        Some(pm_model::NodeKind::Object(assets)) => {
+            assets.iter().map(|(id, _)| id.to_string()).collect()
+        }
+        _ => vec![],
+    };
+    p.media.iter().map(|m| m.id.to_string()).chain(linked).collect()
+}
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
 struct Broker {
@@ -1224,6 +1267,8 @@ impl Builtins {
             run_effect(effect)?;
         }
         link.touch();
+        // Unsent, no run republishes the panel: its composer shows the request.
+        link.publish_now();
         Ok(effect.is_some())
     }
     /// Opens a fresh Agent thread with `prompt` pre-filled in the composer
@@ -2005,13 +2050,17 @@ impl Builtins {
                 false,
             )),
             pool,
-            broker,
             realms: Mutex::default(),
             panel_replacements: Mutex::default(),
             extension_realms: Mutex::default(),
             forks: Mutex::default(),
             // A Settings mounted from here on reads the store as it is.
             speech_published: crate::speech::revision().into(),
+            parts_published: part_organizer::revision().into(),
+            known_assets: Mutex::new(
+                broker.kernel.published(project).map(|p| opened_assets(&p)).unwrap_or_default(),
+            ),
+            broker,
             store_admission: Mutex::default(),
         })
     }
@@ -2782,6 +2831,14 @@ impl Builtins {
             .flatten()
             .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
     }
+    pub fn publish_part_groups(&self) -> Option<Result<Ticket<Evaluation>>> {
+        let revision = part_organizer::revision();
+        let last = self.parts_published.swap(revision, std::sync::atomic::Ordering::AcqRel);
+        (last != revision)
+            .then(|| self.realms.shared().get("inspector").cloned())
+            .flatten()
+            .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
+    }
     pub fn take_publications(&self) -> Vec<Publication> {
         std::mem::take(&mut *self.broker.publications.shared())
             .into_values()
@@ -2823,6 +2880,10 @@ impl Builtins {
     pub fn timeline_published(&self, p: Arc<pm_kernel::Published>) -> Arc<pm_kernel::Published> {
         self.broker.chrome.published(p)
     }
+    /// Moves whenever the extensions' `timeline.chrome` changes what shows.
+    pub fn timeline_chrome_revision(&self) -> u64 {
+        self.broker.chrome.revision()
+    }
     /// The window's own timeline columns and column headers (an interface
     /// mod's, Settings' or an agent's `chrome.timeline`), shown over the
     /// stored workspace as an extension's `timeline.chrome` shows: the panel
@@ -2847,8 +2908,16 @@ impl Builtins {
     pub fn update_facts(&self, facts: Value) {
         let facts = Arc::new(facts);
         *self.broker.facts.shared() = facts.clone();
+        let mut extension = None;
         for entry in self.broker.all_entries() {
-            entry.shared().backend.shared().native.facts = facts.clone();
+            let backend = entry.shared().backend.clone();
+            let mut backend = backend.shared();
+            backend.native.facts = match builtin_panel(&backend.panel_id) {
+                Some(_) => facts.clone(),
+                None => extension
+                    .get_or_insert_with(|| extension_facts(&facts))
+                    .clone(),
+            };
         }
     }
     /// Worker-only native observations. Never expose filesystem paths to JSX.
@@ -2857,6 +2926,16 @@ impl Builtins {
         originals: BTreeMap<String, std::path::PathBuf>,
         observed: pm_panel_media::readiness::ObservedRuntime,
     ) {
+        // A project opened with existing media only reads cached labels. A new
+        // import may use the selected provider once its original is available.
+        {
+            let mut known = self.known_assets.shared();
+            for (id, path) in &originals {
+                if part_organizer::supported(path) && known.insert(id.clone()) {
+                    part_organizer::enqueue(path.clone(), &self.broker.agent, &self.broker.kernel);
+                }
+            }
+        }
         for entry in self.broker.all_entries() {
             let backend = entry.shared().backend.clone();
             let mut backend = backend.shared();
@@ -3836,7 +3915,10 @@ impl EngineProxy for Broker {
             }
             let facts = self.facts.shared().clone();
             if !facts.is_null() && facts.as_object().is_some_and(|m| !m.is_empty()) {
-                backend_value.native.facts = facts;
+                backend_value.native.facts = match builtin_panel(panel) {
+                    Some(_) => facts,
+                    None => extension_facts(&facts),
+                };
             }
             let writer = backend_value.caller.writer;
             let live_agent = if panel == "agent" {
@@ -3925,7 +4007,7 @@ impl EngineProxy for Broker {
             "tokens.row" => Ok(json!(
                 pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default())
                     .metrics
-                    .row
+                    .inspector_row
             )),
             "host.enqueue" => {
                 entry
@@ -4048,6 +4130,14 @@ impl EngineProxy for Broker {
                     .filter(|a| a.len() <= 64)
                     .ok_or(Error::Invalid("definition list"))?;
                 let owner = entry.backend.shared().caller.writer;
+                // A Store extension provides definitions under its own name
+                // only (`tally` or `tally.glow`): it never becomes the provider
+                // of an id the app or another extension owns.
+                let confined = self.confined.shared().contains(panel);
+                let own = |id: &str| {
+                    id.strip_prefix(panel)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                };
                 let state = self.kernel.state();
                 let previous: Vec<_> = state
                     .registries
@@ -4061,15 +4151,20 @@ impl EngineProxy for Broker {
                 let mut ops = vec![];
                 for item in list {
                     let mut definition = item["definition"].clone();
+                    let id = definition["id"]
+                        .as_str()
+                        .ok_or(Error::Invalid("definition id"))?
+                        .to_owned();
+                    if confined && !own(&id) {
+                        return Err(Error::Host(format!(
+                            "A Store extension’s {registry} ids start with its own id: name this one {panel}.{id}"
+                        )));
+                    }
                     let snapshot: pm_protocol::definitions::DefinitionSnapshot =
                         serde_json::from_value(item["snapshot"].clone())
                             .map_err(|e| Error::Host(e.to_string()))?;
                     pm_protocol::Validate::validate(&snapshot)
                         .map_err(|e| Error::Host(e.message))?;
-                    let id = definition["id"]
-                        .as_str()
-                        .ok_or(Error::Invalid("definition id"))?
-                        .to_owned();
                     if snapshot.id.as_str() != id || snapshot.kind != expected_kind {
                         return Err(Error::Invalid("definition snapshot identity"));
                     }
@@ -4484,7 +4579,14 @@ impl EngineProxy for Broker {
                     json!(backend.native.export["sequence"].as_u64().unwrap_or(0) + 1);
                 Ok(Value::Null)
             }
-            "fields.register" => entry.backend.shared().fields(input).map_err(Error::Host),
+            "fields.register" => {
+                let mut backend = entry.backend.shared();
+                match self.confined.shared().contains(panel) {
+                    true => backend.store_fields(input),
+                    false => backend.fields(input),
+                }
+                .map_err(Error::Host)
+            }
             "inspector.snapshot" => entry
                 .backend
                 .shared()
@@ -4851,6 +4953,8 @@ impl WatchdogHooks for Broker {
 }
 
 #[cfg(test)]
+mod store_boundary_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(target_os = "macos")]
@@ -4911,8 +5015,11 @@ fn timeline_patch(input: &Value) -> Value {
     if input["trackHeaders"] == json!("detailed") {
         out.insert("trackHeaders".into(), json!("detailed"));
     }
-    // Beat and bar lines (seconds), at most 4000 of each.
-    if input["beatGrid"].is_object() {
+    // Beat and bar lines (seconds), at most 4000 of each; null withdraws
+    // this extension's grid (`Contributions::set`).
+    if input.get("beatGrid").is_some_and(Value::is_null) {
+        out.insert("beatGrid".into(), Value::Null);
+    } else if input["beatGrid"].is_object() {
         let times = |key: &str| -> Vec<f64> {
             input["beatGrid"][key]
                 .as_array()

@@ -248,9 +248,13 @@ longer stands. What remains, with its status:
    `sourceTime` anywhere on the path: `VoicePlan::retimed`) play through the engine's
    own readers and stretch, not today's model.
 
-Matched since 2026-10-22: a negative layer start is clamped to 0 as `audioLayers` does
-(the clip plays from 0, shifted, with its local time from there); an animated `trim`
-on an audio layer is read once where the range or the run starts (`plan()`);
+Matched since 2026-11-14: a clip that starts before its composition plays from the
+matching source time, as `audioLayers` does in 1.2.0 (2b1fa379ab). Earlier builds moved
+it to the composition's start, so it played that much late. The parity captures are from
+such a build, so `precomp-trim-playhead` is compared 0.3 s later.
+
+Matched since 2026-10-22: an animated `trim` on an audio layer is read once where the
+range or the run starts (`plan()`);
 a video's embedded trim is frozen at the audio index build playhead, with the
 original video as its evaluation scope; a conformed frame rate (Interpret Footage) is ignored, as today plays a
 video's soundtrack at its own rate and pitch. A precomposition's animated `trim`:
@@ -258,7 +262,8 @@ today's `audioLayers` reads it with the precomposition at `PM.time`, the playhea
 when it last built its audio index (captures `precomp-trim` with the playhead at 0 and
 `precomp-trim-playhead` at 1.2 s differ by −16 dBFS from each other). The mixer reads
 it at `Mixer::set_today_playhead` when given, else at the range's (export) or the
-run's start; with the capture's playhead both projects are bit-identical offline.
+run's start; with the capture's playhead both projects are bit-identical offline
+(the second one shifted as above).
 
 Playback follows today's index lifetime (review round 9; before it, every run start
 re-read the trim). Today caches `audioLayers` until a `layers` or `project` event or a
@@ -297,10 +302,9 @@ the wide bus, the playback alignment, and MP3, FLAC and PCM decoding.
 
 ## Today's export model (`today`, decisions AUDIO-5 and AUDIO-6)
 
-A voice whose time map is linear (no speed, remap, or conformed rate on its path, no
-negative start, a static trim) plays through `pm_audio::today`, a port of the chain
-today's exporter builds in an `OfflineAudioContext` (`legacy/core/audio.ts`
-`renderOffline`), with the arithmetic of the Chromium 152 sources Electron 44 ships:
+A voice whose time map is linear (no speed or remap on its path) plays through
+`pm_audio::today`, a port of the chain today's exporter builds in an
+`OfflineAudioContext` (`legacy/core/audio.ts` `renderOffline`), with the arithmetic of the Chromium 152 sources Electron 44 ships:
 
 - **Decode resampling.** `decodeAudioData` resamples a file not at the context rate
   with Blink's `SincResampler` (`AudioBus::CreateBySampleRateConverting`): 32 taps of

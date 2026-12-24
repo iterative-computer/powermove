@@ -18,8 +18,10 @@ use std::collections::HashSet;
 
 use pm_model::{Document, Map, Node, Value};
 
+use super::hierarchy::Hierarchy;
 use super::{Cx, channels, comps, layers, new_id, track, values};
 use crate::error::CommandError;
+use crate::model;
 
 /// Timing commands. Explicitly targeted locked layers refuse, except where
 /// a variant says they are skipped.
@@ -252,7 +254,7 @@ impl TimingCommand {
                 let before: std::collections::HashMap<String, (f64, f64)> = comp
                     .as_ref()
                     .map(|c| {
-                        cx.layers(c.as_deref())
+                        cx.layer_fields(c.as_deref(), &["id", "from", "dur"])
                             .iter()
                             .map(|l| {
                                 (
@@ -304,10 +306,6 @@ impl TimingCommand {
     }
 }
 
-fn layer_of<'v>(layers: &'v [Value], id: &str) -> Option<&'v Value> {
-    layers.iter().find(|l| values::text(l, "id") == Some(id))
-}
-
 /// Sets each target's `from` (explicit locked targets refuse; with
 /// `groups`, a group's members move with it and locked members stay).
 fn shift(
@@ -317,6 +315,8 @@ fn shift(
     groups: bool,
 ) -> Result<(), CommandError> {
     let mut targets: Vec<(String, f64)> = Vec::new();
+    let named: HashSet<&str> = layer_ids.iter().map(String::as_str).collect();
+    let mut taken: HashSet<String> = HashSet::new();
     for id in layer_ids {
         let (loc, layer) = cx.layer(id)?;
         cx.check_lock(&loc, id)?;
@@ -325,26 +325,25 @@ fn shift(
         let next = to(id, from, dur);
         let delta = next - from;
         targets.push((id.clone(), next));
+        taken.insert(id.clone());
         if groups && values::text(&layer, "type") == Some("group") {
-            let layers = cx.layers(loc.comp_id.as_deref());
+            let comp = loc.comp_id.as_deref();
+            let tree = cx.hierarchy(comp);
+            let layers = cx.layer_nodes(comp);
             let one: HashSet<&str> = [id.as_str()].into_iter().collect();
-            for member in layers::expand_groups(&layers, &one) {
-                if member == *id
-                    || layer_ids.contains(&member)
-                    || targets.iter().any(|(t, _)| *t == member)
-                {
+            for member in tree.expand_groups(&one) {
+                if named.contains(member.as_str()) || taken.contains(&member) {
                     continue;
                 }
-                let Some(m) = layer_of(&layers, &member) else {
+                let Some(m) = tree.index_of(&member).map(|l| &layers[l]) else {
                     continue;
                 };
-                if values::flag(m, "lock") {
+                if m.get("lock").and_then(model::bool_of) == Some(true) {
                     continue;
                 }
-                targets.push((
-                    member.clone(),
-                    values::num(m, "from").unwrap_or(0.0) + delta,
-                ));
+                let from = m.get("from").and_then(model::number_of).unwrap_or(0.0);
+                targets.push((member.clone(), from + delta));
+                taken.insert(member);
             }
         }
     }
@@ -419,11 +418,11 @@ fn set_content(layer: &mut Value, key: &str, v: Value) {
 }
 
 /// `shiftAllCues(cues, by)`: every cue and word time moves by `by`.
-fn shift_cues(cues: &mut [Value], by: f64) {
+fn shift_and_scale_cues(cues: &mut [Value], by: f64, factor: f64) {
     for cue in cues {
         for k in ["start", "end"] {
             if let Some(t) = values::num(cue, k) {
-                values::obj(cue).insert(k, Value::Number(t + by));
+                values::obj(cue).insert(k, Value::Number(t * factor + by));
             }
         }
         if let Some(words) = cue
@@ -434,7 +433,7 @@ fn shift_cues(cues: &mut [Value], by: f64) {
             for w in words {
                 for k in ["start", "end"] {
                     if let Some(t) = values::num(w, k) {
-                        values::obj(w).insert(k, Value::Number(t + by));
+                        values::obj(w).insert(k, Value::Number(t * factor + by));
                     }
                 }
             }
@@ -462,7 +461,7 @@ pub(super) fn start_patch(layer: &mut Value, source: &Value, next_from: f64) {
     {
         let delta = next_from - from;
         if delta.is_finite() && delta != 0.0 {
-            shift_cues(cues, -delta);
+            shift_and_scale_cues(cues, -delta, 1.);
         }
     }
 }
@@ -557,7 +556,7 @@ fn trim(cx: &mut Cx<'_>, layer_ids: &[String], time: f64, start: bool) -> Result
             || (!start && time <= stored_from);
         let (from, dur) = if values::text(&layer, "type") == Some("group") && out_of_stored {
             let comp = loc.comp_id.as_deref();
-            member_span(&cx.layers(comp), &layer).unwrap_or_else(|| {
+            member_span(cx, comp, &layer).unwrap_or_else(|| {
                 if stored_dur > 0. {
                     (stored_from, stored_dur)
                 } else {
@@ -617,7 +616,7 @@ fn slip(cx: &mut Cx<'_>, layer_id: &str, source_in: f64) -> Result<(), CommandEr
     if cx.check_lock(&loc, layer_id).is_err() {
         return Err(CommandError::Invalid("The clip is locked.".into()));
     }
-    if super::properties::timing_locked(&layer) {
+    if cx.origin().preserves_hand_edits(false) && super::properties::timing_locked(&layer) {
         return Err(CommandError::Invalid(
             "The clip contains protected hand edits. Edit unprotected channels explicitly with apply_commands.".into(),
         ));
@@ -643,24 +642,27 @@ fn slip(cx: &mut Cx<'_>, layer_id: &str, source_in: f64) -> Result<(), CommandEr
 }
 
 /// Extent of a group's non-group descendants, or `None` when the group is empty.
-fn member_span(layers: &[Value], layer: &Value) -> Option<(f64, f64)> {
+fn member_span(cx: &Cx<'_>, comp: Option<&str>, layer: &Value) -> Option<(f64, f64)> {
+    let tree = cx.hierarchy(comp);
+    let layers = cx.layer_nodes(comp);
     let one: HashSet<&str> = values::text(layer, "id").into_iter().collect();
-    let ids = layers::expand_groups(layers, &one);
-    let children: Vec<&Value> = ids
+    let children: Vec<&Node> = tree
+        .expand_groups(&one)
         .iter()
-        .filter_map(|id| layer_of(layers, id))
-        .filter(|l| values::text(l, "type") != Some("group"))
+        .filter_map(|id| tree.index_of(id).map(|l| &layers[l]))
+        .filter(|l| l.get("type").and_then(model::str_of) != Some("group"))
         .collect();
     if children.is_empty() {
         return None;
     }
+    let num = |l: &Node, key: &str| l.get(key).and_then(model::number_of).unwrap_or(0.0);
     let from = children
         .iter()
-        .map(|l| values::num(l, "from").unwrap_or(0.0))
+        .map(|l| num(l, "from"))
         .fold(f64::INFINITY, f64::min);
     let end = children
         .iter()
-        .map(|l| values::num(l, "from").unwrap_or(0.0) + values::num(l, "dur").unwrap_or(0.0))
+        .map(|l| num(l, "from") + num(l, "dur"))
         .fold(f64::NEG_INFINITY, f64::max);
     Some((from, end - from))
 }
@@ -1074,6 +1076,7 @@ fn split(
             });
 
             let tail = &mut layers[tail_idx];
+            super::groups::remap_controls(tail, |target| tail_by.get(target).cloned());
             values::obj(tail).insert("group", group_value);
             values::obj(tail).insert(
                 "parent",
@@ -1086,7 +1089,8 @@ fn split(
     }
     super::transition_edges::after_split(&mut layers, &transition_tails)?;
     let next = layers::normalize_group_stack(layers);
-    layers::write_layers(cx, comp.as_deref(), next)
+    layers::write_layers(cx, comp.as_deref(), next)?;
+    super::groups::prune_controls(cx, comp.as_deref())
 }
 
 /// Edits closer than this meet (abutting layers, a playhead on an edge).
@@ -1095,16 +1099,13 @@ const EDGE_EPS: f64 = 1e-6;
 /// ripples across tracks.
 type RippleTrack = Option<(Option<String>, f64)>;
 
+/// What a ripple reads of each layer: its id, its span ([`ends`]) and its
+/// track ([`track_of`]).
+const TIMES: &[&str] = &["id", "type", "group", "from", "dur", "track"];
+
 fn ends(layer: &Value) -> (f64, f64) {
     let from = values::num(layer, "from").unwrap_or(0.0);
     (from, from + values::num(layer, "dur").unwrap_or(0.0))
-}
-
-fn locked_here(layers: &[Value], layer: &Value) -> bool {
-    values::flag(layer, "lock")
-        || layers::ancestors(layers, layer)
-            .iter()
-            .any(|g| values::flag(g, "lock"))
 }
 
 /// The unlocked, non-group layers `ids` name (a group standing for its
@@ -1121,17 +1122,20 @@ fn leaves(cx: &Cx<'_>, ids: &[String]) -> Result<(Option<String>, Vec<Value>), C
             ));
         }
     }
-    let layers = cx.layers(comp.as_deref());
+    let tree = cx.hierarchy(comp.as_deref());
     let named: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    let wanted = layers::expand_groups(&layers, &named);
-    let picked = layers
+    let wanted = tree.expand_groups(&named);
+    let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+    let picked = cx
+        .layer_nodes(comp.as_deref())
         .iter()
-        .filter(|l| {
-            values::text(l, "id").is_some_and(|id| wanted.iter().any(|w| w == id))
-                && values::text(l, "type") != Some("group")
-                && !locked_here(&layers, l)
+        .enumerate()
+        .filter(|(index, l)| {
+            tree.id(*index).is_some_and(|id| wanted.contains(id))
+                && l.get("type").and_then(model::str_of) != Some("group")
+                && !tree.locked(*index)
         })
-        .cloned()
+        .map(|(_, l)| l.to_value())
         .collect();
     Ok((comp, picked))
 }
@@ -1140,18 +1144,21 @@ fn leaves(cx: &Cx<'_>, ids: &[String]) -> Result<(Option<String>, Vec<Value>), C
 /// `at`: the one ending there (`before`) or starting there.
 fn abutting(layers: &[Value], layer: &Value, at: f64, before: bool) -> Option<Value> {
     let track = |l: &Value| values::num(l, "track").unwrap_or(0.0);
+    let tree = Hierarchy::of_values(layers);
     let meets: Vec<&Value> = layers
         .iter()
-        .filter(|l| {
+        .enumerate()
+        .filter(|&(index, l)| {
             let (from, end) = ends(l);
             values::text(l, "id") != values::text(layer, "id")
                 && values::text(l, "type") != Some("group")
                 && values::text(l, "group") == values::text(layer, "group")
                 && area(l) == area(layer)
                 && track(l) == track(layer)
-                && !locked_here(layers, l)
+                && !tree.locked(index)
                 && ((if before { end } else { from }) - at).abs() < EDGE_EPS
         })
+        .map(|(_, l)| l)
         .collect();
     // The neighbour of the same kind first: a picture's cut rolls with the
     // next picture, a sound's with the next sound (w263: a separated sound
@@ -1207,6 +1214,29 @@ fn media_rate(layer: &Value) -> Option<f64> {
             .filter(|s| *s > 0.0 && s.is_finite())
             .unwrap_or(1.0),
     )
+}
+
+/// Preserve the source interval and the relative placement of caption words
+/// when an Agent Group changes duration. Key times are scaled by the caller.
+pub(super) fn stretch_source(layer: &mut Value, factor: f64) -> Result<(), CommandError> {
+    if is_timed(layer) {
+        let rate = media_rate(layer).ok_or_else(|| {
+            CommandError::Invalid(
+                "Cannot stretch a group containing animated speed or time remapping.".into(),
+            )
+        })? / factor;
+        if !(0.05..=100.).contains(&rate) {
+            return Err(CommandError::Invalid(
+                "Stretch would exceed the clip speed range.".into(),
+            ));
+        }
+        set_content(layer, "speed", Value::Number(rate));
+    } else if values::text(layer, "type") == Some("captions")
+        && let Some(cues) = cues_mut(layer)
+    {
+        shift_and_scale_cues(cues, 0., factor);
+    }
+    Ok(())
 }
 
 /// The longest a video or audio clip may run before its media ends, at its
@@ -1276,12 +1306,13 @@ fn set_speed(
     put(cx, with_dur(next, dur))?;
     if ripple {
         let delta = from + dur - end;
-        let layers = cx.layers(comp.as_deref());
-        for other in &layers {
+        let layers = cx.layer_fields(comp.as_deref(), TIMES);
+        let tree = cx.hierarchy(comp.as_deref());
+        for (index, other) in layers.iter().enumerate() {
             let oid = values::text(other, "id").unwrap_or_default();
             if oid == id
                 || values::text(other, "type") == Some("group")
-                || locked_here(&layers, other)
+                || tree.locked(index)
                 || track_of(other) != track
             {
                 continue;
@@ -1353,6 +1384,7 @@ fn stack_follows_tracks(
     before: &std::collections::HashMap<String, (f64, f64)>,
 ) -> Result<(), CommandError> {
     let mut layers = cx.layers(comp);
+    let tree = cx.hierarchy(comp);
     let id = |l: &Value| values::text(l, "id").unwrap_or_default().to_owned();
     let group = |l: &Value| values::text(l, "type") == Some("group");
     let key = |l: &Value| (values::text(l, "group").map(str::to_owned), area(l));
@@ -1424,7 +1456,7 @@ fn stack_follows_tracks(
         let matte = |l: &Value| l.get("matteMode").is_some_and(|m| *m != Value::Null);
         let blocked = (moved[0]..=moved[moved.len() - 1]).any(|j| {
             let l = &layers[j];
-            locked_here(&layers, l)
+            tree.locked(j)
                 || values::flag(l, "threeD")
                 || group(l)
                 || matte(l)
@@ -1530,10 +1562,11 @@ fn ripple_trim(
     }
     if !grown.is_empty() {
         // Later unlocked layers move on by the time gained before them.
-        let layers = cx.layers(comp.as_deref());
-        for layer in &layers {
+        let layers = cx.layer_fields(comp.as_deref(), TIMES);
+        let tree = cx.hierarchy(comp.as_deref());
+        for (index, layer) in layers.iter().enumerate() {
             let id = values::text(layer, "id").unwrap_or_default();
-            if values::text(layer, "type") == Some("group") || locked_here(&layers, layer) {
+            if values::text(layer, "type") == Some("group") || tree.locked(index) {
                 continue;
             }
             let (from, _) = ends(layer);
@@ -1575,9 +1608,10 @@ fn close_up(
             _ => spans.push((start, end, track)),
         }
     }
-    let layers = cx.layers(comp);
-    for layer in &layers {
-        if values::text(layer, "type") == Some("group") || locked_here(&layers, layer) {
+    let layers = cx.layer_fields(comp, TIMES);
+    let tree = cx.hierarchy(comp);
+    for (index, layer) in layers.iter().enumerate() {
+        if values::text(layer, "type") == Some("group") || tree.locked(index) {
             continue;
         }
         let (from, _) = ends(layer);

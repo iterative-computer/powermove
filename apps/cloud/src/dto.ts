@@ -1,4 +1,5 @@
-import { eq } from 'drizzle-orm';
+import { eq, getTableColumns, inArray } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { publishers as publishersTable, repos as reposTable, releases as releasesTable } from './db/schema';
 import type { Db } from './db/client';
 import type { ExtensionDetailDto, LineageDto, ListingDto, ReleaseDto } from '@powermove/registry/wire';
@@ -9,7 +10,17 @@ type Repo = InferSelectModel<typeof repos>;
 type Extension = InferSelectModel<typeof extensions>;
 type Owner = InferSelectModel<typeof publishers>;
 type Release = InferSelectModel<typeof releases>;
-export function toListing(repo: Repo, extension: Extension, owner: Owner, latest: Release | null, lineage: LineageDto | null = null): ListingDto {
+/** A release's row without its file inventory (`files`), which only the tree, file, objects and compare reads load. */
+export const releaseColumns = (({ files: _files, scanWaivers: _scanWaivers, tarKey: _tarKey, ...columns }) => columns)(getTableColumns(releasesTable));
+type ReleaseRow = Pick<Release, keyof typeof releaseColumns>;
+/** What a listing and an update check read of a release: neither its manifest nor its file inventory. */
+export const latestColumns = {
+  id: releasesTable.id, version: releasesTable.version, publishedAt: releasesTable.publishedAt, apiVersion: releasesTable.apiVersion,
+  sizeBytes: releasesTable.sizeBytes, yankedAt: releasesTable.yankedAt, permissions: releasesTable.permissions,
+  treeSha: releasesTable.treeSha, tarSha256: releasesTable.tarSha256,
+};
+type Latest = Pick<Release, 'id' | 'version' | 'publishedAt' | 'apiVersion' | 'sizeBytes' | 'yankedAt' | 'permissions'>;
+export function toListing(repo: Repo, extension: Extension, owner: Owner, latest: Latest | null, lineage: LineageDto | null = null): ListingDto {
   return {
     repoId: repo.id, owner: { id: owner.id, handle: owner.handle, tombstoned: owner.tombstonedAt !== null, verified: owner.verifiedAt !== null }, slug: repo.slug,
     name: extension.name, tagline: extension.tagline, category: extension.category as ListingDto['category'],
@@ -21,7 +32,7 @@ export function toListing(repo: Repo, extension: Extension, owner: Owner, latest
     createdAt: repo.createdAt.toISOString(), updatedAt: repo.updatedAt.toISOString()
   } satisfies ListingDto;
 }
-export function toRelease(row: Release): ReleaseDto {
+export function toRelease(row: ReleaseRow): ReleaseDto {
   const manifest = row.manifest as ExtensionManifest;
   return {
     id: row.id, repoId: row.repoId, version: row.version, commitSha: row.commitSha, treeSha: row.treeSha, tarSha256: row.tarSha256,
@@ -31,15 +42,20 @@ export function toRelease(row: Release): ReleaseDto {
       contributes: manifest.contributes ?? [], vars: manifest.vars ?? [], permissions: row.permissions, links: manifest.links ?? [], forkedFrom: manifest.forkedFrom ?? null, description: manifest.description ?? null }
   } satisfies ReleaseDto;
 }
-export function toDetail(repo: Repo, extension: Extension, owner: Owner, latest: Release | null, lineage: LineageDto | null, releaseRows: Release[]): ExtensionDetailDto {
+export function toDetail(repo: Repo, extension: Extension, owner: Owner, latest: Latest | null, lineage: LineageDto | null, releaseRows: ReleaseRow[]): ExtensionDetailDto {
   return { ...toListing(repo, extension, owner, latest, lineage), about: extension.about, releases: releaseRows.map(toRelease), moderation: repo.moderation } satisfies ExtensionDetailDto;
 }
 
+/** Where each fork among `forks` started, by the fork's repo id, in one query. A fork whose origin is gone has none. */
+export async function lineagesFor(db: Db, forks: Repo[]): Promise<Map<string, LineageDto>> {
+  const ids = forks.filter((repo) => repo.forkedFromRepoId && repo.forkedFromReleaseId).map((repo) => repo.id);
+  if (!ids.length) return new Map();
+  const fork = alias(reposTable, 'fork');
+  const rows = await db.select({ forkId: fork.id, repoId: reposTable.id, handle: publishersTable.handle, slug: reposTable.slug, releaseId: releasesTable.id, version: releasesTable.version })
+    .from(fork).innerJoin(reposTable, eq(reposTable.id, fork.forkedFromRepoId)).innerJoin(releasesTable, eq(releasesTable.id, fork.forkedFromReleaseId))
+    .innerJoin(publishersTable, eq(publishersTable.id, reposTable.ownerId)).where(inArray(fork.id, ids));
+  return new Map(rows.map(({ forkId, ...lineage }) => [forkId, lineage satisfies LineageDto]));
+}
 export async function lineageFor(db: Db, repo: Repo): Promise<LineageDto | null> {
-  if (!repo.forkedFromRepoId || !repo.forkedFromReleaseId) return null;
-  const [origin] = await db.select().from(reposTable).where(eq(reposTable.id, repo.forkedFromRepoId)).limit(1);
-  const [release] = await db.select().from(releasesTable).where(eq(releasesTable.id, repo.forkedFromReleaseId)).limit(1);
-  if (!origin || !release) return null;
-  const [owner] = await db.select().from(publishersTable).where(eq(publishersTable.id, origin.ownerId)).limit(1);
-  return owner ? { repoId: origin.id, handle: owner.handle, slug: origin.slug, releaseId: release.id, version: release.version } satisfies LineageDto : null;
+  return (await lineagesFor(db, [repo])).get(repo.id) ?? null;
 }

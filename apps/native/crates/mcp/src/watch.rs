@@ -219,10 +219,13 @@ impl Ask {
         };
         let fps = match &args["fps"] {
             Value::Null => None,
+            // Faster than it can watch is watched as fast as it can: the
+            // result says the rate.
             v => Some(
                 v.as_f64()
-                    .filter(|f| f.is_finite() && *f > 0. && *f <= FPS_MAX)
-                    .ok_or_else(|| Error::invalid(format!("pm.watch: fps is frames a second, above 0 and at most {FPS_MAX}; got {v}.")))?,
+                    .filter(|f| f.is_finite() && *f > 0.)
+                    .map(|f| f.min(FPS_MAX))
+                    .ok_or_else(|| Error::invalid(format!("pm.watch: fps is frames a second, above 0; got {v}.")))?,
             ),
         };
         let width = match &args["width"] {
@@ -1645,7 +1648,8 @@ mod tests {
         assert_eq!(Ask::parse(&json!({})).unwrap(), Ask { sound: true, ..Default::default() });
         let a = Ask::parse(&json!({"start": 1.5, "end": 4, "fps": 2, "width": 1024, "sound": false})).unwrap();
         assert_eq!(a, Ask { start: Some(1.5), end: Some(4.), fps: Some(2.), width: Some(1024), sound: false });
-        assert!(Ask::parse(&json!({"fps": 30})).unwrap_err().message.contains("at most 8"));
+        assert_eq!(Ask::parse(&json!({"fps": 30})).unwrap().fps, Some(FPS_MAX));
+        assert!(Ask::parse(&json!({"fps": 0})).unwrap_err().message.contains("above 0"));
         assert!(Ask::parse(&json!({"width": 4000})).unwrap_err().message.contains("160–1536"));
         assert!(Ask::parse(&json!({"start": -1})).unwrap_err().message.contains("start is seconds"));
         assert!(Ask::parse(&json!({"sound": "yes"})).unwrap_err().message.contains("true or false"));

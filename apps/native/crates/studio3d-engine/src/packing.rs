@@ -39,12 +39,7 @@ impl SceneExt for Scene {
     fn gpu_lights(&self) -> Vec<GpuLight> {
         self.lights
             .iter()
-            .map(|l| GpuLight {
-                pos: l.center.to4(0.),
-                u: l.u.to4(4. * l.u.cross(l.v).length()),
-                v: l.v.to4(0.),
-                radiance: l.radiance.to4(0.),
-            })
+            .map(GpuLight::from)
             .chain(self.extra_lights.iter().copied())
             .chain(self.world.sun())
             .collect()

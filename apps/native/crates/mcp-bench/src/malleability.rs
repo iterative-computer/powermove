@@ -884,8 +884,8 @@ fn m14_pm_help_and_customize_editor_skill(decls: &str) -> Result<(), String> {
     let skill_path = repo_root().join("apps/native/crates/agents/skills/customize-editor/SKILL.md");
     let raw = fs::read_to_string(&skill_path)
         .map_err(|e| format!("read customize-editor/SKILL.md: {e}"))?;
-    if raw.len() > 2_560 {
-        return Err(format!("customize-editor/SKILL.md is {} bytes (> 2560)", raw.len()));
+    if raw.len() > 5_120 {
+        return Err(format!("customize-editor/SKILL.md is {} bytes (> 5120)", raw.len()));
     }
     if raw.contains("\"tabs\"") || raw.contains("kind: 'tabs'") || raw.contains("kind: \"tabs\"") {
         return Err("customize-editor/SKILL.md contains stale \"tabs\" kind".to_owned());

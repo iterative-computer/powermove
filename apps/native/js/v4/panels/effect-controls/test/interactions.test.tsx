@@ -18,7 +18,7 @@ async function mount(h: ModelHost) {
   };
   return { root, settle };
 }
-test("§4 header selection, disclosure, checkbox, reset/remove, and outside content dispatch to the actual model", async () => {
+test("§4 header selection, disclosure, switch, reset/remove, and outside content dispatch to the actual model", async () => {
   const h = new ModelHost();
   const { root, settle } = await mount(h);
   const c = h.controller;
@@ -43,14 +43,11 @@ test("§4 header selection, disclosure, checkbox, reset/remove, and outside cont
       selected: true,
       expanded: false,
     });
-    // A click on the checkbox reaches the panel as the box's change (the
-    // AppKit checkbox's action, the drawn box's click, the agent's click):
-    // a host sends no click event for a checkbox.
     await event(
       root,
-      find(root, (p) => p.label === "Enable Glow").id,
-      "change",
-      { value: false },
+      find(root, (p) => p.label === "Turn Off Glow").id,
+      "click",
+      {},
       [header().id],
     );
     await settle();

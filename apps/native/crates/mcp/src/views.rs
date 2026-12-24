@@ -171,17 +171,45 @@ pub(crate) fn open_composition_from_snapshot(
 }
 /// What a read says when the open composition is not the one at the last
 /// read: the person opened another (or a command did). Reads and edits
-/// without a compositionId follow the open composition.
+/// without a compositionId follow the open composition, except an app run's,
+/// which stay in the composition it works in (`own`).
 pub fn composition_change(
     seen: Option<&(String, String)>,
     now: &(String, String),
+    own: Option<&str>,
 ) -> Option<Value> {
     let (was, was_name) = seen.filter(|seen| seen.0 != now.0)?;
     let (id, name) = now;
+    let message = match own {
+        Some(own) if own == id => return None,
+        Some(own) => format!(
+            "The person opened “{name}” ({id}). You are still working in {own}: reads and edits without a compositionId stay there. pm.compositions.with(\"{id}\", …) works in theirs."
+        ),
+        None => format!(
+            "The open composition is now “{name}” ({id}); at your last read it was “{was_name}” ({was}). The person opened it (or a command did): nothing was lost, and “{was_name}” is unchanged. Reads and edits without a compositionId now target “{name}”; pass compositionId \"{was}\" (pm.compositions.with in a script) to keep working in “{was_name}”."
+        ),
+    };
     Some(
-        json!({"from":{"id":was,"name":was_name},"to":{"id":id,"name":name},
-        "message":format!("The open composition is now “{name}” ({id}); at your last read it was “{was_name}” ({was}). The person opened it (or a command did): nothing was lost, and “{was_name}” is unchanged. Reads and edits without a compositionId now target “{name}”; pass compositionId \"{was}\" (pm.compositions.with in a script) to keep working in “{was_name}”.")}),
+        json!({"from":{"id":was,"name":was_name},"to":{"id":id,"name":name},"message":message}),
     )
+}
+
+/// The other composition a layer is in, as an error's hint.
+pub(crate) fn layer_elsewhere(root: &pm_model::Node, layer: &str) -> Option<String> {
+    let comps = match root.get("comps").map(pm_model::Node::kind) {
+        Some(pm_model::NodeKind::Object(comps)) => comps,
+        _ => return None,
+    };
+    comps.iter().find_map(|(id, comp)| {
+        pm_kernel::model::layers_of(comp)
+            .any(|l| node_str(l.get("id")) == Some(layer))
+            .then(|| {
+                let name = node_str(comp.get("name")).unwrap_or_default();
+                format!(
+                    "It is in the composition “{name}” ({id}): pm.compositions.with(\"{id}\", async (pm) => …) edits it there."
+                )
+            })
+    })
 }
 
 fn node_str(n: Option<&pm_model::Node>) -> Option<&str> {
@@ -399,6 +427,7 @@ fn project_state_from_document(
         let l = node_json(Some(layer_node));
         let mut item = json!({"index":index,"id":l["id"],"name":l["name"],"type":l["type"],"from":l["from"],"duration":l["dur"],"visible":l["on"],"locked":l["lock"],"parent":l["parent"],"group":l["group"].as_str(),"blend":l["blend"],"motionBlur":l["mblur"],"color":l["color"]});
         if let Some(label) = l.get("labelColor") { item["labelColor"] = label.clone(); }
+        if let Some(controls) = l.get("smartControls") { item["smartControls"] = controls.clone(); }
         // Its transitions, so an agent can see what set_transition made
         // (type, dur, pairing); they were nowhere in the state (w188).
         for (edge, key) in [("in", "transitionIn"), ("out", "transitionOut")] {
@@ -439,6 +468,9 @@ fn project_state_from_document(
                         .is_none_or(|v| v.is_null() || v == false);
                 let value = if static_prop {
                     prop.get("v").cloned().unwrap_or(Value::Null)
+                } else if prop.is_number() || prop.is_boolean() || prop.is_string() {
+                    // A shape animator's parameter nobody has keyed yet.
+                    prop.clone()
                 } else {
                     json_value(&queries.as_mut().expect("property queries").query(&model(&json!({"op":"evP","comp":comp,"open":comp,"layer":index,"t":time,"key":key,"prop":prop}))).map_err(Error::kernel)?)
                 };
@@ -534,15 +566,6 @@ fn project_state_from_document(
         .as_deref()
         .map(|s| json!(s))
         .unwrap_or_else(|| proj_id.clone());
-    let mem_enabled = root
-        .get("memoryEnabled")
-        .map(|n| node_json(Some(n)) != false)
-        .unwrap_or(true);
-    let mem_json = if mem_enabled {
-        crate::memory::index(&node_json(root.get("memory")))
-    } else {
-        json!({"enabled": false})
-    };
     let mut state = json!({
         "projectId": proj_id,
         "projectName": proj_name,
@@ -564,7 +587,6 @@ fn project_state_from_document(
         "threeDEditingTool": "edit_3d",
         "modelAssets": models,
         "selection": selection,
-        "memory": mem_json,
         "layers": page,
         "parameters": if index_only { json!({}) } else { comp_node.get("params").map_or_else(|| json!({}), |n| node_json(Some(n))) },
         "availableOperations": crate::commands::OPERATIONS,
@@ -581,6 +603,13 @@ fn project_state_from_document(
             "note": "This page is not the whole composition. Discover all targets with indexOnly=true and follow nextLayerOffset until null, or search with layerSearch. Then read layerId and nextPropertyOffset/keyframeOffset for complete target properties. Omitted layers and channels still exist. inputs/powermove-project.json is only the run-start snapshot."
         }
     });
+    // Comments the person left, said only when there are some.
+    if let Some(counts) = crate::comments::counts(root) {
+        state["comments"] = counts;
+    }
+    if a["comments"] == true {
+        state["commentThreads"] = json!(crate::comments::list(root));
+    }
     // The master bus chain, when there is one.
     if let Some(chain_node) = comp_node.get("audioFx") {
         let chain = node_json(Some(chain_node));
@@ -609,6 +638,26 @@ pub fn timeline(host: &Automation, id: &str, a: &Value) -> Result<Value> {
         a,
     )
 }
+/// The members of a layer its strip is made from. A layer's keyframes and
+/// content stay unread: scripts read the timeline after almost every edit.
+fn strip_fields(layer: &pm_model::Node) -> Value {
+    const LAYER: [&str; 14] = [
+        "id", "name", "type", "from", "dur", "on", "group", "parent", "lock", "solo", "shy",
+        "color", "labelColor", "smartControls",
+    ];
+    const MEDIA: [&str; 6] = ["trim", "speed", "sourceTime", "timeRemap", "asset", "embeddedAudio"];
+    let pick = |node: &pm_model::Node, keys: &[&str]| -> Value {
+        let found = keys
+            .iter()
+            .filter_map(|key| Some(((*key).to_owned(), node_json(Some(node.get(*key)?)))));
+        Value::Object(found.collect())
+    };
+    let mut fields = pick(layer, &LAYER);
+    if let Some(content) = layer.get("d") {
+        fields["d"] = pick(content, &MEDIA);
+    }
+    fields
+}
 pub(crate) fn timeline_from_snapshot(
     snapshot: &pm_kernel::Snapshot,
     revision: u64,
@@ -636,7 +685,7 @@ pub(crate) fn timeline_from_snapshot(
         .skip(offset)
         .take(limit)
     {
-        let l = node_json(Some(layer_node));
+        let l = strip_fields(layer_node);
         let from = l["from"].as_f64().unwrap_or(0.);
         let dur = l["dur"].as_f64().unwrap_or(0.);
         let visible = if l["on"].is_object() {
@@ -650,8 +699,9 @@ pub(crate) fn timeline_from_snapshot(
         } else {
             l["on"].clone()
         };
-        let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":l["locked_intent"].as_object().map(|o|o.iter().filter(|(_,v)|!v.is_null()&&v!=&&json!(false)).map(|(k,_)|k.clone()).collect::<Vec<_>>()).unwrap_or_default(),"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
+        let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":[],"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
         if let Some(label) = l.get("labelColor") { v["labelColor"] = label.clone(); }
+        if let Some(controls) = l.get("smartControls") { v["smartControls"] = controls.clone(); }
         if l["type"] == "video" || l["type"] == "audio" {
             let eval = |key: &str, default: f64, queries: &mut Option<pm_kernel::queries::QueryContext>| -> Result<f64> {
                 let channel = &l["d"][key];
@@ -737,8 +787,9 @@ pub fn timeline_data(
         } else {
             l["on"].clone()
         };
-        let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":l["locked_intent"].as_object().map(|o|o.iter().filter(|(_,v)|!v.is_null()&&v!=&&json!(false)).map(|(k,_)|k.clone()).collect::<Vec<_>>()).unwrap_or_default(),"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
+        let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":[],"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
         if let Some(label) = l.get("labelColor") { v["labelColor"] = label.clone(); }
+        if let Some(controls) = l.get("smartControls") { v["smartControls"] = controls.clone(); }
         if l["type"] == "video" || l["type"] == "audio" {
             let eval = |key: &str, default: f64, mirror: &mut DocumentStore| -> Result<f64> {
                 let channel = &l["d"][key];

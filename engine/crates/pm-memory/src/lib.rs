@@ -27,16 +27,19 @@ struct Governor {
     next: u64,
     normal: u64,
     budget: u64,
+    /// See [`playback_allowance`].
+    playback: u64,
     pressure: Pressure,
     epoch: u64,
     clients: BTreeMap<u64, Client>,
 }
 impl Governor {
-    fn new(normal: u64) -> Self {
+    fn new(normal: u64, playback: u64) -> Self {
         Self {
             next: 1,
             normal,
             budget: normal,
+            playback,
             pressure: Pressure::Normal,
             epoch: 1,
             clients: BTreeMap::new(),
@@ -54,6 +57,12 @@ impl Governor {
             })
             .collect()
     }
+    fn playback_allowance(&self) -> u64 {
+        match self.pressure {
+            Pressure::Normal => self.playback,
+            Pressure::Warning | Pressure::Critical => 0,
+        }
+    }
     fn pressure(&mut self, pressure: Pressure) -> Vec<(Evict, u64, Pressure)> {
         self.pressure = pressure;
         self.budget = match pressure {
@@ -66,7 +75,10 @@ impl Governor {
 }
 fn global() -> &'static Mutex<Governor> {
     static STATE: OnceLock<Mutex<Governor>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(Governor::new(default_budget())))
+    STATE.get_or_init(|| {
+        let ram = physical_memory();
+        Mutex::new(Governor::new(default_budget(ram), default_playback(ram)))
+    })
 }
 fn notify(requests: Vec<(Evict, u64, Pressure)>) {
     for (evict, share, level) in requests {
@@ -110,6 +122,11 @@ impl Registration {
         };
         notify(requests);
         Self { id, grant }
+    }
+    /// A fixed grant outside the shared budget, for tests that measure
+    /// against one while others run.
+    pub fn alone(grant: u64) -> Self {
+        Self { id: 0, grant: Arc::new(AtomicU64::new(grant)) }
     }
     pub fn grant(&self) -> u64 {
         self.grant.load(Ordering::Acquire)
@@ -158,6 +175,12 @@ pub fn clients() -> Vec<(u64, u64, u64)> {
 pub fn budget() -> u64 {
     global().lock().unwrap().budget
 }
+/// What a visible, playing viewer may keep on top of [`budget`] while no
+/// memory is short: the targets of its passes and the stills of the next cut,
+/// which it otherwise makes again on every frame.
+pub fn playback_allowance() -> u64 {
+    global().lock().unwrap().playback_allowance()
+}
 pub fn pressure() -> Pressure {
     global().lock().unwrap().pressure
 }
@@ -187,7 +210,7 @@ pub fn usage() -> LeaseCategories {
     }
     out
 }
-fn default_budget() -> u64 {
+fn physical_memory() -> u64 {
     let mut ram = 0u64;
     #[cfg(target_os = "macos")]
     unsafe {
@@ -200,11 +223,21 @@ fn default_budget() -> u64 {
             0,
         );
     }
+    ram
+}
+fn default_budget(ram: u64) -> u64 {
     // Leave the rest of a bounded footprint for the document, UI, live JS,
     // driver and in-flight work. Scale smoothly (~1.4% of RAM, 224–384 MiB) so
     // heavy 1080p/4K timelines never thrash TargetPool or kill active video
     // decoders mid-playback (idle release reclaims caches once paused).
     ((ram >> 30) * 14 * MIB).clamp(224 * MIB, 384 * MIB)
+}
+fn default_playback(ram: u64) -> u64 {
+    match ram >> 30 {
+        32.. => 768 * MIB,
+        16.. => 384 * MIB,
+        _ => 0,
+    }
 }
 static ALLOCATOR_RELIEF: OnceLock<fn()> = OnceLock::new();
 
@@ -282,7 +315,7 @@ mod tests {
     use super::*;
     #[test]
     fn leases_share_one_budget_and_pressure_has_a_floor() {
-        let mut g = Governor::new(160 * MIB);
+        let mut g = Governor::new(160 * MIB, 0);
         for id in 1..=3 {
             g.clients.insert(
                 id,
@@ -305,8 +338,22 @@ mod tests {
         }
     }
     #[test]
+    fn playback_keeps_more_only_with_memory_to_spare() {
+        assert_eq!(default_playback(8 << 30), 0);
+        assert_eq!(default_playback(16 << 30), 384 * MIB);
+        assert_eq!(default_playback(128 << 30), 768 * MIB);
+        let mut g = Governor::new(224 * MIB, 384 * MIB);
+        assert_eq!(g.playback_allowance(), 384 * MIB);
+        for short in [Pressure::Warning, Pressure::Critical] {
+            g.pressure(short);
+            assert_eq!(g.playback_allowance(), 0);
+        }
+        g.pressure(Pressure::Normal);
+        assert_eq!(g.playback_allowance(), 384 * MIB);
+    }
+    #[test]
     fn pressure_only_observers_do_not_dilute_cache_grants() {
-        let mut g = Governor::new(224 * MIB);
+        let mut g = Governor::new(224 * MIB, 0);
         let viewer_grant = Arc::new(AtomicU64::new(0));
         g.clients.insert(
             1,

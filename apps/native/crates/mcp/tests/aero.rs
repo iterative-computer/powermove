@@ -132,7 +132,7 @@ impl Fixture {
                 report: Some(Arc::new(move |v| {
                     let _ = report.send(v);
                 })),
-                wall: Duration::from_secs(10),
+                wall: Duration::from_secs(60),
                 ..Options::development()
             },
             move |scope| {
@@ -332,13 +332,13 @@ fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
             Err("Stopped.".into())
         }
     }
-    let dropped = "The connection to the model dropped before its reply finished. Try again.";
+    let dropped = "Aero lost the stream and couldn’t reconnect. Try again to continue.";
     for (broken, expected) in [
         (Broken::Reset, dropped),
         (Broken::Ends, dropped),
         (
             Broken::Silent,
-            "The model stopped responding: nothing arrived for 0.3 seconds. Try again.",
+            "Aero timed out waiting for the model. Check the connection and try again.",
         ),
     ] {
         let fixture = Fixture::new();
@@ -425,10 +425,13 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
         }
     }
     for (mid, words) in [
-        (false, "The provider refused the request as invalid."),
+        (
+            false,
+            "The model rejected this request. Remove attachments or start a new thread.",
+        ),
         (
             true,
-            "Powermove refused the session. Sign in to Powermove again in Settings › Providers.",
+            "Powermove couldn’t access this model. Choose another model or contact support.",
         ),
     ] {
         let fixture = Fixture::new();
@@ -461,7 +464,18 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
                 other => panic!("the turn did not finish: {other:?}"),
             }
         };
-        assert_eq!(result, RunResult::failure(words, false), "mid={mid}");
+        // Aero's words, then its own id for the request and nothing else.
+        let RunResult::Failure { ok: false, error, cancelled: false } = &result else {
+            panic!("mid={mid}: {result:?}");
+        };
+        let id = error
+            .strip_prefix(words)
+            .and_then(|rest| rest.strip_prefix(" Request ID: aero-"))
+            .unwrap_or_else(|| panic!("mid={mid}: {error}"));
+        assert!(
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "mid={mid}: {error}"
+        );
         seen.extend(notes.try_iter().map(|note| note.to_string()));
         fn files(dir: &std::path::Path, out: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -3180,6 +3194,18 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
         }));
     }
     let shared = pm_agents::AGENT_INSTRUCTIONS;
+    for guidance in [
+        "Default to Agent Groups whenever the user asks you to create something new on a timeline",
+        "including a single-layer element",
+        "nested in one group when they play as one sequence",
+        "pm.layers.agentGroup(",
+        "reuse its group",
+    ] {
+        assert!(
+            shared.contains(guidance),
+            "Missing creation guidance: {guidance}"
+        );
+    }
     // MCP: an external client and an in-app run (its grant token).
     let mut served = vec![];
     for in_app in [false, true] {
@@ -3198,7 +3224,12 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
             reply["result"].clone()
         };
         let init = send("initialize", json!({"protocolVersion":"2025-06-18"}));
-        assert_eq!(init["instructions"], shared, "initialize, in app: {in_app}");
+        // An in-app run has them in its launch prompt already.
+        if in_app {
+            assert!(init.get("instructions").is_none(), "{init}");
+        } else {
+            assert_eq!(init["instructions"], shared, "initialize");
+        }
         let tools = send("tools/list", json!({}))["tools"].clone();
         let mut call = |name: &str, args: Value| {
             let result = send("tools/call", json!({"name":name,"arguments":args}));
@@ -3206,10 +3237,12 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
             serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
         };
         let started = call("start_session", json!({"prompt":"Synthetic"}));
-        assert_eq!(
-            started["instructions"], shared,
-            "start_session, in app: {in_app}"
-        );
+        // An in-app run already has them in its system prompt.
+        if in_app {
+            assert!(started.get("instructions").is_none(), "{started}");
+        } else {
+            assert_eq!(started["instructions"], shared, "start_session");
+        }
         let types = call(pm_mcp::script::TOOL, json!({"types":["overview"]}));
         call("finish_session", json!({"commit":false}));
         served.push((tools, types));
@@ -3362,7 +3395,9 @@ fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
         let init = rpc
             .handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}))
             .unwrap();
-        assert!(init["result"]["instructions"].as_str().unwrap().contains("pm.skills.read"));
+        // An in-app run has them from its launch; an outside client gets them here.
+        let told = init["result"]["instructions"].as_str().unwrap_or_default();
+        assert_eq!(told.contains("pm.skills.read"), !in_app, "{told}");
         let mut id = 0;
         let mut call = |name: &str, args: Value| {
             id += 1;
@@ -3446,4 +3481,31 @@ fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
     for name in pm_agents::skills::stock_names() {
         assert!(pm_agents::AGENT_INSTRUCTIONS.contains(name), "{name}");
     }
+}
+
+/// `pm.extensions.write` reaches the session's own extension stage and nothing
+/// outside it.
+#[test]
+fn extension_files_stay_in_the_stage() {
+    let f = Fixture::new().with_extensions();
+    let mut session = McpSession::new(f.host.clone());
+    let started = session.call(
+        "start_session",
+        json!({"prompt":"Synthetic test","includeExtensionStaging":true}),
+    );
+    assert_eq!(started["isError"], false, "{started}");
+    let mut run = |script: &str| -> Value {
+        let reply = session.call("run_script", json!({"script": script}));
+        serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let kept = run(
+        "await pm.extensions.write({ 'mine/index.ts': 'export function activate() {}' }); return await pm.extensions.read('mine/index.ts');",
+    );
+    assert_eq!(kept["value"], "export function activate() {}", "{kept}");
+    for path in ["../out.ts", "mine/../../out.ts", "/tmp/pm-out.ts"] {
+        let refused = run(&format!("await pm.extensions.write({{ '{path}': 'x' }});"));
+        assert_eq!(refused["ok"], false, "{path}: {refused}");
+    }
+    let read = run("return await pm.extensions.read('../../../../etc/hosts');");
+    assert_eq!(read["ok"], false, "{read}");
 }

@@ -12,7 +12,7 @@ use pm_agents::launch::{self, Request, Resume};
 use pm_panel_agentpanel::model::{Effect, EffectKind};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::Arc,
 };
 
@@ -25,8 +25,6 @@ struct Run {
     /// The provider session the run reported: a repair continues it, and
     /// once the run settles the thread's next run may.
     session: Option<String>,
-    /// Marks of the project notes that session has been sent.
-    notes: BTreeSet<String>,
     /// A recovery's session is never kept: the thread's next run starts anew.
     recovery: bool,
     /// Who the provider ran as when the run began (`workspace::sign_in_mark`).
@@ -36,38 +34,16 @@ struct Run {
     checking: Option<std::sync::mpsc::Receiver<Result<Value, String>>>,
 }
 impl Run {
-    /// Before a repair, with the project's notes now (`marks`) and who the
-    /// provider runs as now (`signed_in`): someone signed out or in since
-    /// the run began, and nothing is repaired; a note its session was sent
-    /// has since been removed, changed or turned off, and the repair starts
-    /// a new session with the memory as it is. Either way the session the
-    /// run keeps has been sent the notes as they are now.
-    fn before_repair(
-        &mut self,
-        marks: BTreeSet<String>,
-        signed_in: Option<&str>,
-    ) -> Result<(), String> {
+    fn before_repair(&self, signed_in: Option<&str>) -> Result<(), String> {
         if signed_in.is_some_and(|mark| mark != self.sign_in) {
             return Err("The provider was signed out or into another account while the checks ran, so nothing was repaired. Your edits are kept.".into());
         }
-        if !self.notes.is_subset(&marks) {
-            self.session = None;
-        }
-        self.notes = marks;
         Ok(())
     }
 }
 #[derive(Default)]
 pub(crate) struct Coordinator {
     runs: BTreeMap<String, Run>,
-    memory_epochs: BTreeMap<String, MemoryBaseline>,
-}
-/// The project's memory as a run last saw it whole: when it launched, or
-/// right after its own tool calls changed notes.
-struct MemoryBaseline {
-    epoch: crate::agent_context::MemoryEpoch,
-    /// Note marks by id at `epoch`; unknown when they were read apart from it.
-    notes: Option<BTreeMap<String, String>>,
 }
 impl Coordinator {
     #[cfg(test)]
@@ -77,7 +53,6 @@ impl Coordinator {
         project: &str,
         thread: &str,
         request: &Request,
-        notes: BTreeSet<String>,
         recovery: bool,
     ) {
         let sign_in = link
@@ -86,7 +61,7 @@ impl Coordinator {
                 pm_agents::workspace::sign_in_mark(&environment.profile, request.provider)
             })
             .unwrap_or_default();
-        self.begin_with_mark(link, project, thread, request, notes, recovery, sign_in);
+        self.begin_with_mark(link, project, thread, request, recovery, sign_in);
     }
     pub fn begin_with_mark(
         &mut self,
@@ -94,7 +69,6 @@ impl Coordinator {
         project: &str,
         thread: &str,
         request: &Request,
-        notes: BTreeSet<String>,
         recovery: bool,
         sign_in: String,
     ) {
@@ -103,8 +77,6 @@ impl Coordinator {
         }
         self.runs
             .retain(|_, run| run.project != project || run.thread != thread);
-        self.memory_epochs
-            .retain(|id, _| self.runs.contains_key(id));
         self.runs.insert(
             request.run.clone(),
             Run {
@@ -112,7 +84,6 @@ impl Coordinator {
                 thread: thread.into(),
                 original: request.clone(),
                 session: None,
-                notes,
                 recovery,
                 sign_in,
                 repairs: 0,
@@ -120,55 +91,6 @@ impl Coordinator {
                 checking: None,
             },
         );
-    }
-    pub fn observe_memory(
-        &mut self,
-        run: &str,
-        epoch: crate::agent_context::MemoryEpoch,
-        kernel: &pm_kernel::KernelHandle,
-        project: &str,
-    ) {
-        let (notes, read) = crate::agent_context::memory_ids(kernel, project);
-        let notes = (read == epoch).then_some(notes);
-        self.memory_epochs
-            .insert(run.to_owned(), MemoryBaseline { epoch, notes });
-    }
-    /// The run's own tool calls kept, changed or removed the notes `ids`: its
-    /// session saw that. When every other note is still as the run last saw
-    /// it, the memory as it is now is what its session knows, so a later
-    /// change by anyone else is still told apart.
-    pub fn wrote_memory(
-        &mut self,
-        run: &str,
-        ids: &BTreeSet<String>,
-        kernel: &pm_kernel::KernelHandle,
-    ) {
-        let (Some(entry), Some(baseline)) =
-            (self.runs.get_mut(run), self.memory_epochs.get_mut(run))
-        else {
-            return;
-        };
-        let Some(before) = &baseline.notes else {
-            return;
-        };
-        let (now, epoch) = crate::agent_context::memory_ids(kernel, &entry.project);
-        let others = |notes: &BTreeMap<String, String>| {
-            notes
-                .iter()
-                .filter(|(id, _)| !ids.contains(*id))
-                .map(|(id, mark)| (id.clone(), mark.clone()))
-                .collect::<BTreeMap<_, _>>()
-        };
-        if epoch.is_none() || others(before) != others(&now) {
-            return;
-        }
-        entry
-            .notes
-            .retain(|mark| !ids.iter().any(|id| before.get(id) == Some(mark)));
-        *baseline = MemoryBaseline {
-            epoch,
-            notes: Some(now),
-        };
     }
     /// A run reported its provider session: its repairs continue it.
     pub fn session(&mut self, run: &str, id: &str) {
@@ -191,8 +113,7 @@ impl Coordinator {
     /// The run restarted in a new process after it was steered, once it
     /// refused a direction (`ProviderRuns::take_settled_directions`): what
     /// was checked or waiting to settle belonged to the turn it replaced, and
-    /// the new process is checked, repaired and kept as itself. The notes its
-    /// directions were sent already count (`directed`).
+    /// the new process is checked, repaired and kept as itself.
     pub fn restarted(&mut self, run: &str) {
         if let Some(entry) = self.runs.get_mut(run) {
             entry.session = None;
@@ -201,30 +122,17 @@ impl Coordinator {
             entry.checking = None;
         }
     }
-    /// A direction reached the run. `request` is what a restart runs, with
-    /// the project's notes as they are now (`notes`), which a restart is
-    /// sent. When the direction restarted the run in a new process, what was
-    /// checked or waiting to settle belonged to the turn it replaced: the new
-    /// process is checked, repaired and kept as itself. A live direction may
-    /// still restart it later, so its notes count as sent either way.
-    pub fn directed(&mut self, request: &Request, notes: BTreeSet<String>, restarted: bool) {
-        let Some(entry) = self.runs.get_mut(&request.run) else {
-            return;
-        };
-        entry.original = request.clone();
+    /// A restart uses the most recent direction and starts its own checks.
+    pub fn directed(&mut self, request: &Request, restarted: bool) {
+        if let Some(entry) = self.runs.get_mut(&request.run) {
+            entry.original = request.clone();
+        }
         if restarted {
-            entry.session = None;
-            entry.notes = notes;
-            entry.repairs = 0;
-            entry.ready_to_settle = false;
-            entry.checking = None;
-        } else {
-            entry.notes.extend(notes);
+            self.restarted(&request.run);
         }
     }
 }
-/// A run that settled: its session is the thread's to continue, bound to
-/// this run and the notes it was sent.
+/// Bind the settled session to this run and sign-in.
 fn keep_session(link: &AgentLink, id: &str, run: &Run) {
     if let Some(session) = &run.session
         && !run.recovery
@@ -240,7 +148,6 @@ fn keep_session(link: &AgentLink, id: &str, run: &Run) {
             &crate::agent_host::KeptSession {
                 session: session.clone(),
                 run: id.to_owned(),
-                notes: run.notes.clone(),
                 sign_in: run.sign_in.clone(),
             },
         );
@@ -282,7 +189,6 @@ fn repair_request(
     session: Option<&str>,
     report: &mut Value,
     pass: u8,
-    memory: &str,
     live: &[(String, Vec<String>)],
 ) -> Result<(Request, Option<Resume>), String> {
     use base64::Engine;
@@ -335,24 +241,19 @@ fn repair_request(
             (false, _) => String::new(),
         }
     );
-    // A new session starts from what the project remembers now. It is also
-    // what runs when the provider can't resume the session after all.
     let directions = live
         .iter()
         .map(|(text, _)| text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
-    request.prompt = pm_agents::context::with_memory(
-        &format!(
-            "{brief}\nYour earlier session isn't available: read the project's current state before editing.\n\nORIGINAL REQUEST CONTEXT\n{}{}",
-            &original.prompt,
-            if directions.is_empty() {
-                String::new()
-            } else {
-                format!("\n\nNEW DIRECTION\n{directions}")
-            }
-        ),
-        memory,
+    request.prompt = format!(
+        "{brief}\nYour earlier session isn't available: read the project's current state before editing.\n\nORIGINAL REQUEST CONTEXT\n{}{}",
+        &original.prompt,
+        if directions.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nNEW DIRECTION\n{directions}")
+        }
     );
     // The person's references stay for a new session to compare against;
     // what was observed for the request then is stale now.
@@ -377,7 +278,7 @@ fn repair_request(
         .filter(|_| original.access != pm_agents::Access::Editor)
         .map(|session| Resume {
             session: session.to_owned(),
-            prompt: pm_agents::context::with_memory(&brief, memory),
+            prompt: brief,
             sign_in: String::new(),
         });
     Ok((request, resume))
@@ -409,7 +310,6 @@ fn unresolved(report: &Value) -> String {
 pub(crate) fn poll(
     state: &mut AgentState,
     link: &AgentLink,
-    kernel: &pm_kernel::KernelHandle,
     store: &mut impl pm_agents::persistence::Store,
     now: u64,
 ) {
@@ -421,7 +321,6 @@ pub(crate) fn poll(
         .map(|(id, run)| (id.clone(), run.project.clone()))
         .collect::<Vec<_>>();
     for (id, project) in abandoned {
-        state.tasks.take_exposure(&id);
         keep(link, &project, &id);
         state.completion.runs.remove(&id);
     }
@@ -430,23 +329,6 @@ pub(crate) fn poll(
             state.runs.complete(&id);
             continue;
         };
-        // What its continuations after its tasks were sent is its session's too.
-        run.notes.extend(state.tasks.take_exposure(&id));
-        // The turn may have read or kept any note the project holds as it
-        // ends: its session counts them as sent.
-        if run.checking.is_none() {
-            let ((_, marks), epoch) = crate::agent_context::memory_snapshot(kernel, &run.project);
-            if state
-                .completion
-                .memory_epochs
-                .get(&id)
-                .is_some_and(|started| started.epoch != epoch)
-                && !run.ready_to_settle
-            {
-                run.session = None;
-            }
-            run.notes.extend(marks);
-        }
         if run.ready_to_settle {
             if state.panel.save(store, now).is_err() {
                 state.runs.release(&id);
@@ -531,8 +413,6 @@ pub(crate) fn poll(
                             .panel
                             .session(&run.thread)
                             .is_ok_and(|session| session.computer_consent);
-                    let ((memory, marks), epoch) =
-                        crate::agent_context::memory_snapshot(kernel, &run.project);
                     let signed_in = link.environment().map(|environment| {
                         pm_agents::workspace::sign_in_mark(
                             &environment.profile,
@@ -542,14 +422,13 @@ pub(crate) fn poll(
                     let resumed = if !consent_available {
                         Err("Full Access consent was revoked, so nothing was repaired. Your edits are kept.".into())
                     } else {
-                        run.before_repair(marks, signed_in.as_deref())
+                        run.before_repair(signed_in.as_deref())
                             .and_then(|()| {
                                 repair_request(
                                     &run.original,
                                     run.session.as_deref(),
                                     &mut report,
                                     run.repairs,
-                                    &memory,
                                     &state.runs.live_directions(&id),
                                 )
                             })
@@ -567,15 +446,8 @@ pub(crate) fn poll(
                                             request,
                                             resume,
                                             launch::LaunchContext {
+                                                keep_process: true,
                                                 automated: true,
-                                                fallback_memory: Some(
-                                                    crate::agent_context::fallback_memory(
-                                                        kernel,
-                                                        &run.project,
-                                                        memory,
-                                                        epoch,
-                                                    ),
-                                                ),
                                                 ..Default::default()
                                             },
                                         )
@@ -583,13 +455,9 @@ pub(crate) fn poll(
                             })
                     };
                     run.repairs += 1;
-                    let project = run.project.clone();
                     match resumed {
                         Ok(handle) => {
                             if state.runs.resume(&id, handle).is_ok() {
-                                state
-                                    .completion
-                                    .observe_memory(&id, epoch, kernel, &project);
                                 continue;
                             }
                         }
@@ -780,19 +648,18 @@ mod tests {
         let request = original(root.path());
         let link = crate::agent_host::AgentLink::with_environment(Default::default());
         let mut coordinator = Coordinator::default();
-        coordinator.begin(&link, "project", "thread", &request, BTreeSet::new(), false);
+        coordinator.begin(&link, "project", "thread", &request, false);
         coordinator.session(&request.run, "thread-7");
         let entry = coordinator.runs.get_mut(&request.run).unwrap();
         entry.repairs = 3;
         entry.ready_to_settle = true;
-        coordinator.directed(&request, BTreeSet::from(["note".to_owned()]), false);
+        coordinator.directed(&request, false);
         assert_eq!(coordinator.runs[&request.run].repairs, 3);
         coordinator.restarted(&request.run);
         let entry = &coordinator.runs[&request.run];
         assert_eq!(entry.repairs, 0);
         assert_eq!(entry.session, None);
         assert!(!entry.ready_to_settle && entry.checking.is_none());
-        assert!(entry.notes.contains("note"), "its directions' notes still count");
     }
     #[test]
     fn failing_checks_have_exactly_three_repair_passes() {
@@ -827,7 +694,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut report = json!({"revision":9,"changed":true,"errors":["Imported asset a1: not ready",{"id":"glow","health":{"state":"error"}}],"images":frames,"interface":{"changed":false}});
         let (repair, resume) =
-            repair_request(&original, Some("thread-7"), &mut report, 1, "", &[]).unwrap();
+            repair_request(&original, Some("thread-7"), &mut report, 1, &[]).unwrap();
         let resume = resume.unwrap();
         assert_eq!(resume.session, "thread-7");
         assert!(resume.prompt.starts_with("POWERMOVE CHECKS"));
@@ -859,7 +726,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let original = original(root.path());
         let mut report = json!({"changed":true,"errors":["The run changed the interface"],"images":[{"data":"AA==","mimeType":"image/png","surface":"window"},{"data":"AA==","mimeType":"image/png"}],"interface":{"changed":true}});
-        let (repair, resume) = repair_request(&original, None, &mut report, 2, "", &[]).unwrap();
+        let (repair, resume) = repair_request(&original, None, &mut report, 2, &[]).unwrap();
         assert!(resume.is_none());
         assert_eq!(repair.images.len(), 2);
         assert_eq!(repair.images[0], original.images[0]);
@@ -879,79 +746,35 @@ mod tests {
         ];
         // The window couldn't be captured: nothing says one is attached.
         let mut report = json!({"changed":true,"errors":["The run changed the interface"],"images":[{"data":"AA==","mimeType":"image/png"}],"interface":{"changed":true}});
-        let (repair, _) = repair_request(&original, None, &mut report, 1, "", &[]).unwrap();
+        let (repair, _) = repair_request(&original, None, &mut report, 1, &[]).unwrap();
         assert_eq!(repair.images, [reference.to_string_lossy().into_owned()]);
         assert!(!repair.prompt.contains("attached image"));
         assert!(repair.prompt.contains("couldn't be captured"));
     }
-    /// Subagent 3: a cold repair resent the saved request, memory and all,
-    /// even after a note was removed or memory turned off.
     #[test]
-    fn a_new_session_repair_is_sent_the_projects_memory_as_it_is_now() {
+    fn a_repair_requires_the_same_sign_in() {
         let root = tempfile::tempdir().unwrap();
-        let mut original = original(root.path());
-        original.prompt = "THREAD CONTEXT\nEarlier\n\nUSER REQUEST\nWarmer".into();
-        let memory = "\n\nPROJECT MEMORY (kept)\nRules:\n- Keep the guitar bed [m1]";
-        let failed = || json!({"changed":true,"errors":["Final frames: render failed."]});
-        let (repair, resume) =
-            repair_request(&original, None, &mut failed(), 1, memory, &[]).unwrap();
-        assert!(resume.is_none());
-        let at = repair.prompt.find("PROJECT MEMORY").unwrap();
-        assert!(at < repair.prompt.rfind("\n\nUSER REQUEST\nWarmer").unwrap());
-        // Memory turned off: nothing of it.
-        let (repair, _) = repair_request(&original, None, &mut failed(), 1, "", &[]).unwrap();
-        assert!(!repair.prompt.contains("PROJECT MEMORY"));
-        // A note added during verification wasn't sent with the run.
-        let (_, resume) =
-            repair_request(&original, Some("019b"), &mut failed(), 1, memory, &[]).unwrap();
-        assert!(resume.unwrap().prompt.contains(memory));
-    }
-    /// Subagent 3: a repair continued the run's session even after a note
-    /// it was sent was removed, or after the provider was signed into
-    /// another account while the checks ran.
-    #[test]
-    fn a_repair_continues_only_a_session_whose_notes_and_sign_in_still_hold() {
-        let root = tempfile::tempdir().unwrap();
-        let marks = |marks: &[&str]| marks.iter().map(|m| m.to_string()).collect::<BTreeSet<_>>();
-        let run = |notes: &[&str]| Run {
+        let run = Run {
             project: "p".into(),
             thread: "t".into(),
             original: original(root.path()),
             session: Some("old-session".into()),
-            notes: marks(notes),
             recovery: false,
             sign_in: "a".into(),
             repairs: 0,
             ready_to_settle: false,
             checking: None,
         };
-        // Every note it was sent still holds (one was added): it continues.
-        let mut kept = run(&["n1"]);
-        kept.before_repair(marks(&["n1", "n2"]), Some("a")).unwrap();
-        assert_eq!(kept.session.as_deref(), Some("old-session"));
-        assert_eq!(kept.notes, marks(&["n1", "n2"]));
-        // A note it was sent is gone: the repair starts a new session, sent
-        // only the notes as they are now.
-        let mut removed = run(&["n1", "n2"]);
-        removed.before_repair(marks(&["n2"]), Some("a")).unwrap();
-        assert_eq!(removed.session, None);
-        assert_eq!(removed.notes, marks(&["n2"]));
-        // Memory turned off: the same.
-        let mut off = run(&["n1"]);
-        off.before_repair(marks(&[]), Some("a")).unwrap();
-        assert_eq!(off.session, None);
-        // Someone else signed in: nothing is repaired.
-        let mut other = run(&["n1"]);
+        run.before_repair(Some("a")).unwrap();
         assert!(
-            other
-                .before_repair(marks(&["n1"]), Some("b"))
+            run.before_repair(Some("b"))
                 .unwrap_err()
                 .contains("signed out or into another account")
         );
-        assert_eq!(other.session.as_deref(), Some("old-session"));
+        assert_eq!(run.session.as_deref(), Some("old-session"));
     }
     /// Subagent 3, rounds three and four: a repair that had to start a new
-    /// session (a note it was sent removed, an editor run, or a provider
+    /// session (an editor run, or a provider
     /// that wouldn't resume the session after all) got only the original
     /// request, undoing what the person said as the turn ran.
     #[test]
@@ -965,7 +788,7 @@ mod tests {
             ("Then darker".to_owned(), vec![]),
         ];
         let (repair, resume) =
-            repair_request(&original, Some("019b"), &mut failed(), 1, "", &live).unwrap();
+            repair_request(&original, Some("019b"), &mut failed(), 1, &live).unwrap();
         // The session it continues heard them as they were said.
         assert!(!resume.unwrap().prompt.contains("Make it blue"));
         // A new one is told them after the request, in order, with their
@@ -979,11 +802,11 @@ mod tests {
         assert_eq!(repair.images, ["original.png", "blue.png"]);
         // The window stays the last image, as the brief says.
         let (repair, _) =
-            repair_request(&original, None, &mut window.clone(), 1, "", &live).unwrap();
+            repair_request(&original, None, &mut window.clone(), 1, &live).unwrap();
         assert_eq!(repair.images.len(), 3);
         assert!(repair.images[2].ends_with("1-window.png"));
         // Nothing said live: nothing added.
-        let (repair, _) = repair_request(&original, None, &mut failed(), 1, "", &[]).unwrap();
+        let (repair, _) = repair_request(&original, None, &mut failed(), 1, &[]).unwrap();
         assert!(!repair.prompt.contains("NEW DIRECTION"));
     }
     /// Subagent 3: a direction sent while checks ran restarted the turn,
@@ -1000,18 +823,15 @@ mod tests {
         });
         workspace::sign_in_changed(profile, Provider::Claude);
         let request = original(profile);
-        let marks = |marks: &[&str]| marks.iter().map(|m| m.to_string()).collect::<BTreeSet<_>>();
         let saved = || {
             crate::agent_host::thread_session(profile, "p", "t", Provider::Claude, Access::Project)
         };
         let mut coordinator = Coordinator::default();
-        coordinator.begin(&link, "p", "t", &request, marks(&["n1"]), false);
+        coordinator.begin(&link, "p", "t", &request, false);
         coordinator.session(&request.run, "old-session");
-        // A live direction: a restart it may still need is sent these notes.
-        coordinator.directed(&request, marks(&["n2"]), false);
+        coordinator.directed(&request, false);
         let run = &coordinator.runs[&request.run];
         assert_eq!(run.session.as_deref(), Some("old-session"));
-        assert_eq!(run.notes, marks(&["n1", "n2"]));
         // It restarted the turn while its checks ran.
         coordinator
             .runs
@@ -1019,14 +839,13 @@ mod tests {
             .unwrap()
             .ready_to_settle = true;
         coordinator.runs.get_mut(&request.run).unwrap().repairs = 2;
-        coordinator.directed(&request, marks(&["n2"]), true);
+        coordinator.directed(&request, true);
         let run = &coordinator.runs[&request.run];
         assert_eq!(run.session, None);
         assert_eq!(
             (run.ready_to_settle, run.repairs, run.checking.is_none()),
             (false, 0, true)
         );
-        assert_eq!(run.notes, marks(&["n2"]));
         coordinator.session(&request.run, "new-session");
         keep_session(&link, &request.run, &coordinator.runs[&request.run]);
         let kept = saved().unwrap();
@@ -1034,7 +853,6 @@ mod tests {
             (kept.session.as_str(), kept.run.as_str()),
             ("new-session", request.run.as_str())
         );
-        assert_eq!(kept.notes, marks(&["n2"]));
         assert_eq!(
             kept.sign_in,
             workspace::sign_in_mark(profile, Provider::Claude)
@@ -1042,13 +860,13 @@ mod tests {
         // A recovery's session is never the thread's to continue.
         crate::agent_host::forget_thread_sessions(profile, "p", "t");
         let mut recovery = Coordinator::default();
-        recovery.begin(&link, "p", "t", &request, marks(&[]), true);
+        recovery.begin(&link, "p", "t", &request, true);
         recovery.session(&request.run, "recovered-session");
         keep_session(&link, &request.run, &recovery.runs[&request.run]);
         assert_eq!(saved(), None);
         // A run reports no session until its process says so.
         let mut fresh = Coordinator::default();
-        fresh.begin(&link, "p", "t", &request, marks(&[]), false);
+        fresh.begin(&link, "p", "t", &request, false);
         keep_session(&link, &request.run, &fresh.runs[&request.run]);
         assert_eq!(saved(), None);
     }

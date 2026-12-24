@@ -1,0 +1,3 @@
+b0d0b9e3c2b9b2c0 {"base":"cb32443ac9c099a8505419ae2f1a3cb73d847a7a35abf875870b5e186324fd14","bases":["cb32443ac9c099a8505419ae2f1a3cb73d847a7a35abf875870b5e186324fd14"],"format":"powermove-kernel-journal","project":"p","revision":1,"segment":0,"t":"head","version":2}
+8a0a43d9bb2fc121 {"b":1,"ops":[{"exists":true,"path":["name"],"value":"Edited in 2.1.2"}],"r":2,"t":"rev"}
+b47a6e2e931ec7e3 {"f":[{"exists":true,"path":["name"],"value":"Edited in 2.1.2"}],"i":[{"exists":true,"path":["name"],"value":"Base"}],"label":"Rename","origin":"interface","t":"push"}

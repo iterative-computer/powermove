@@ -343,6 +343,7 @@ impl<'d> Scope<'_, 'd> {
                 copies: n("copies", 3.0)?
                     .round()
                     .clamp(1.0, pm_vector::path::MAX_COPIES) as u32,
+                center: Point::new(n("centerX", 0.0)?, n("centerY", 0.0)?),
                 x: n("x", 30.0)?,
                 y: n("y", 0.0)?,
                 rotation: n("rotation", 0.0)?,
@@ -806,6 +807,7 @@ impl<'d> Stack<'_, 'd> {
         let mut draws = self.evaluate(scope, time, earlier, capacity)?;
         if let Animator::Repeater {
             copies,
+            center,
             x,
             y,
             rotation,
@@ -823,7 +825,7 @@ impl<'d> Stack<'_, 'd> {
             };
             let apply = |d: &mut pm_vector::PathDraw, copy| {
                 d.copy = copy;
-                d.transform = animator::repeat_transform(copy, x, y, rotation, scale) * d.transform;
+                d.transform = animator::repeat_transform(copy, center, x, y, rotation, scale) * d.transform;
                 d.ops = [
                     TransformOp::Transform(d.transform.as_coeffs()),
                     TransformOp::Translate(0.0, 0.0),

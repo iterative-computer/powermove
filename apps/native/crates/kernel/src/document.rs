@@ -310,6 +310,8 @@ pub struct DocumentStore {
     unchecked_key_selection: bool,
     queries: QueryContext,
     layer_index: model::LayerIndex,
+    /// The media selection the current revision is known to keep.
+    retargeted: crate::media_versions::Retargeted,
     gesture: Option<Gesture>,
     state_token: u64,
     saved_token: u64,
@@ -468,7 +470,7 @@ impl DocumentStore {
         upgraded_on_open: bool,
     ) -> DocumentStore {
         if let Some(root) = current.root() {
-            crate::media_versions::hydrate_embedded(root, &mut file.media);
+            crate::media_versions::hydrate_embedded(root, &mut file.media, None);
         }
         let queries = QueryContext::new(&current);
         let layer_index = model::LayerIndex::new(current.root());
@@ -492,6 +494,7 @@ impl DocumentStore {
             unchecked_key_selection: false,
             queries,
             layer_index,
+            retargeted: Default::default(),
             gesture: None,
             state_token: token,
             saved_token: token,
@@ -1792,7 +1795,7 @@ impl DocumentStore {
             !self.selection.keys().is_empty() && !preserves_key_ids(self.current.root(), &ops);
         self.current = document;
         if let Some(root) = self.current.root() {
-            crate::media_versions::retarget(root, &mut self.file.media);
+            self.retargeted.retarget(root, &mut self.file.media);
         }
         let change = Arc::new(Change {
             doc_id: self.doc_id,
@@ -1831,7 +1834,7 @@ impl DocumentStore {
         }
     }
 
-    fn note_outside_write(&mut self) {
+    pub(crate) fn note_outside_write(&mut self) {
         let was = self.is_dirty();
         self.outside_writes += 1;
         if !was {
@@ -2137,7 +2140,11 @@ impl DocumentStore {
             }
         }
         if let Some(root) = self.root().cloned() {
-            crate::media_versions::hydrate_embedded(&root, &mut self.file.media);
+            crate::media_versions::hydrate_embedded(
+                &root,
+                &mut self.file.media,
+                Some(&receipt.version),
+            );
         }
         let was = self.is_dirty();
         self.saved_token = receipt.state_token;
@@ -2963,7 +2970,7 @@ fn same_part(a: &PathPart, b: &PathPart) -> bool {
 
 /// The most an entry's whole-value form may hold. Past it the entry keeps its
 /// operations only: on a 180 MB project, adding a layer must cost that layer.
-pub(crate) const SAVED_FORM_BYTES: usize = 1 << 20;
+pub(crate) const SAVED_FORM_BYTES: usize = 1 << 16;
 
 /// Whether `node`'s serialized size passes `budget`, which it spends. Stops as
 /// soon as it does, so the check is bounded however large the value is.

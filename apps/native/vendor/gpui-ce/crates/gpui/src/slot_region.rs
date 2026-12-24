@@ -10,7 +10,7 @@
 //! with the frame that draws it: a wheel step moves one view, not one per
 //! slot, and a scroll layer's replayed step (which paints nothing) moves its
 //! container by the offset it replays at.
-use crate::{Bounds, Pixels, Point, Window};
+use crate::{Bounds, ContentMask, Pixels, Point, Window};
 use std::{cell::RefCell, rc::Weak};
 
 /// A scrolling div's region, for a slot painted inside it.
@@ -52,6 +52,17 @@ pub(crate) struct RegionRecord {
     offset: Point<Pixels>,
     /// The draw frame that last painted it.
     painted: u64,
+    /// The region sits in a view its parent moves (P-MOVED-VIEW).
+    moved: Option<MovedRegion>,
+}
+
+/// Where an outermost region sits in the recording of the moved view around
+/// it: its frame follows the view and the clip the view shows through.
+struct MovedRegion {
+    layer: crate::scroll_layer::ScrollLayerKey,
+    /// The div's origin, and its clip in the recording, as recorded.
+    origin: Point<Pixels>,
+    mask: ContentMask<Pixels>,
 }
 
 pub(crate) struct OpenRegion {
@@ -87,6 +98,16 @@ impl Window {
             Some(p) => Bounds::new(clip.origin - p.content_origin, clip.size),
             None => clip,
         };
+        // Inside a moved view the mask is its recording's, wider than what
+        // shows: the frame is placed after the draw (`finish_slot_regions`).
+        let moved = self
+            .moved_view_layer
+            .filter(|_| parent_id.is_none())
+            .map(|layer| MovedRegion {
+                layer,
+                origin: bounds.origin,
+                mask: mask.clone(),
+            });
         let window_frame_origin = clip.origin;
         let inset = bounds.origin - window_frame_origin;
         let fade = [mask.fade_out.top, mask.fade_out.bottom];
@@ -104,6 +125,7 @@ impl Window {
                 inset,
                 offset,
                 painted: self.scroll_layer_frame,
+                moved,
             },
         );
         self.next_frame.slot_regions.push(id);
@@ -147,6 +169,20 @@ impl Window {
                 && layer.shiftable
             {
                 record.offset = layer.current();
+                record.geometry.fade = [layer.clip.fade_out.top, layer.clip.fade_out.bottom];
+            }
+            if let Some(moved) = &record.moved
+                && let Some(layer) = layers.get(&moved.layer)
+                && layer.frame == frame
+            {
+                let by = layer.current() - layer.recorded;
+                let mut mask = moved.mask.clone();
+                mask.bounds.origin += by;
+                mask.shape.origin += by;
+                let shown = mask.intersect(&layer.clip);
+                record.geometry.frame = shown.bounds;
+                record.geometry.fade = [shown.fade_out.top, shown.fade_out.bottom];
+                record.inset = moved.origin + by - shown.bounds.origin;
             }
             record.geometry.origin = record.inset + record.offset;
             true

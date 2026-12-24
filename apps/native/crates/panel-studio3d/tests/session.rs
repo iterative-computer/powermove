@@ -242,7 +242,7 @@ fn quality_and_tiers_support_orthographic_without_document_edits() {
     drive(&mut s, "preview", json!("quality"));
     let before = root(&a);
     let history = a.handle().published("p").unwrap().history.entries;
-    assert_eq!(publish(&mut s)["tier"], "fast");
+    assert_eq!(publish(&mut s)["tier"], "refine");
     for tier in ["refine", "final", "live", "fast"] {
         drive(&mut s, "tier", json!(tier));
         assert_eq!(publish(&mut s)["tier"], tier);
@@ -660,4 +660,238 @@ fn scene_summary_needs_a_3d_layer() {
         .expect("a 3D scene");
     assert_eq!(summary["lights"], 1);
     assert_eq!(summary["models"], 0);
+}
+
+fn camera_focus(a: &KernelActor) -> Value {
+    let doc = root(a);
+    let camera = doc["comps"]["c"]["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"] == "cam")
+        .unwrap();
+    camera["d"]["data"]["camera"]["p"]["focusDistance"].clone()
+}
+
+#[test]
+fn focus_uses_the_subject_plane_for_toggle_picker_and_rack() {
+    let (a, mut s) = fixture();
+    edit(&a, json!({"operation":"add_camera","id":"cam"}));
+    edit(
+        &a,
+        json!({"operation":"add_object","id":"subject",
+        "object":{"source":{"primitive":"box"},"p":{"x":3,"z":2}}}),
+    );
+    select(&a, "cam");
+    // Eye (0,0,6) looks down -Z. The subject is five units from the eye,
+    // but the plane through the subject is only four units ahead.
+    drive(&mut s, "3d.dof.enabled", json!(true));
+    assert_eq!(camera_focus(&a)["v"].as_f64(), Some(4.));
+    let p = a.handle().published("p").unwrap();
+    let (choice, _) = pm_panel_studio3d::properties::dof_focus_options(&p, "cam", 0., 4.).unwrap();
+    assert_eq!(choice, "layer:subject");
+    drive(&mut s, "3d.dof.focusTarget", json!("target"));
+    assert_eq!(camera_focus(&a)["v"].as_f64(), Some(0.));
+    drive(&mut s, "3d.dof.focusTarget", json!("layer:subject"));
+    assert_eq!(camera_focus(&a)["v"].as_f64(), Some(4.));
+    select(&a, "subject");
+    drive(&mut s, "shot", json!("rack_focus"));
+    assert_eq!(camera_focus(&a)["kf"][1]["v"].as_f64(), Some(4.));
+}
+
+#[test]
+fn focus_follows_parent_transforms_and_skips_subjects_behind_the_camera() {
+    let (a, mut s) = fixture();
+    edit(&a, json!({"operation":"add_camera","id":"cam"}));
+    edit(
+        &a,
+        json!({"operation":"add_object","id":"parent",
+        "object":{"source":{"primitive":"box"},"p":{"z":1}}}),
+    );
+    edit(
+        &a,
+        json!({"operation":"add_object","id":"child",
+        "object":{"source":{"primitive":"box"},"parent":"parent","p":{"x":3,"z":2}}}),
+    );
+    edit(
+        &a,
+        json!({"operation":"add_object","id":"behind",
+        "object":{"source":{"primitive":"box"},"p":{"z":9}}}),
+    );
+    select(&a, "cam");
+    drive(&mut s, "3d.dof.enabled", json!(true));
+    assert_eq!(camera_focus(&a)["v"].as_f64(), Some(3.));
+    let p = a.handle().published("p").unwrap();
+    let (choice, _) = pm_panel_studio3d::properties::dof_focus_options(&p, "cam", 0., 3.).unwrap();
+    assert_eq!(choice, "layer:child");
+    assert!(
+        pm_panel_studio3d::properties::command(&p, 0., "3d.dof.focusTarget", json!("layer:behind"))
+            .is_err()
+    );
+}
+
+#[test]
+fn focus_uses_the_rotated_camera_and_preserves_authored_keys() {
+    let (a, mut s) = fixture();
+    edit(
+        &a,
+        json!({"operation":"add_camera","id":"cam","camera":{"p":{"targetX":6}}}),
+    );
+    edit(
+        &a,
+        json!({"operation":"add_object","id":"subject",
+        "object":{"source":{"primitive":"box"},"p":{"x":2,"z":2}}}),
+    );
+    select(&a, "cam");
+    drive(&mut s, "3d.dof.enabled", json!(true));
+    let depth = camera_focus(&a)["v"].as_f64().unwrap();
+    assert!((depth - 6. / 2_f64.sqrt()).abs() < 1e-6);
+    drive(&mut s, "3d.dof.enabled", json!(false));
+    edit(
+        &a,
+        json!({"operation":"shot","shot":"rack_focus","from":0,"to":5}),
+    );
+    let keys = camera_focus(&a);
+    assert_eq!(keys["kf"].as_array().unwrap().len(), 2);
+    select(&a, "cam");
+    drive(&mut s, "3d.dof.enabled", json!(true));
+    assert_eq!(camera_focus(&a), keys);
+}
+
+#[test]
+fn rack_focus_opens_a_default_lens_and_respects_existing_aperture() {
+    for f_stop in [0., 5.6] {
+        let (a, mut s) = fixture();
+        edit(
+            &a,
+            json!({"operation":"add_camera","id":"cam","camera":{"p":{"fStop":f_stop}}}),
+        );
+        edit(
+            &a,
+            json!({"operation":"add_object","id":"subject",
+            "object":{"source":{"primitive":"box"},"p":{"x":1,"z":5}}}),
+        );
+        select(&a, "subject");
+        let before = root(&a);
+        drive(&mut s, "shot", json!("rack_focus"));
+        let read = |t| {
+            let p = a.handle().published("p").unwrap();
+            pm_kernel::commands::scene3d::resolve_scene(&p.snapshot, None, t)
+                .unwrap()
+                .scene["camera"]["p"]
+                .clone()
+        };
+        let start = read(0.);
+        let end = read(4.);
+        assert_eq!(start["fStop"]["v"].as_f64(), Some(f_stop));
+        if f_stop > 0. {
+            assert_eq!(start["blur"]["v"].as_f64().unwrap_or(0.), 0.);
+        } else {
+            assert_eq!(start["blur"]["v"].as_f64(), Some(35.));
+            assert_eq!(read(3.9)["blur"]["v"].as_f64(), Some(35.));
+            assert_eq!(end["blur"]["v"].as_f64(), Some(0.));
+        }
+        assert_eq!(end["focusDistance"]["v"].as_f64(), Some(1.));
+        assert!(start["focusDistance"]["v"].as_f64().unwrap() < 1.);
+        call(&a, pm_kernel::HistoryCall::Undo);
+        assert_eq!(root(&a), before);
+    }
+}
+
+#[test]
+fn rack_focus_lands_on_a_moving_subject_and_keeps_animated_blur() {
+    let (a, mut s) = fixture();
+    let blur = json!({"v":0,"kf":[{"t":0,"v":0},{"t":4,"v":12}],"expr":null});
+    edit(
+        &a,
+        json!({"operation":"add_camera","id":"cam","camera":{"p":{"blur":blur}}}),
+    );
+    edit(
+        &a,
+        json!({"operation":"add_object","id":"subject",
+        "object":{"source":{"primitive":"box"},"p":{"x":1,
+        "z":{"v":1,"kf":[{"t":0,"v":1},{"t":4,"v":4}],"expr":null}}}}),
+    );
+    select(&a, "subject");
+    drive(&mut s, "shot", json!("rack_focus"));
+    let p = a.handle().published("p").unwrap();
+    let end = pm_kernel::commands::scene3d::resolve_scene(&p.snapshot, None, 4.).unwrap();
+    assert_eq!(end.model_focus_depth("subject"), Some(2.));
+    assert_eq!(
+        end.scene["camera"]["p"]["focusDistance"]["v"].as_f64(),
+        Some(2.)
+    );
+    assert_eq!(end.scene["camera"]["p"]["blur"]["v"].as_f64(), Some(12.));
+}
+
+#[test]
+fn rack_focus_keeps_a_default_camera_sharp_outside_the_shot() {
+    let (a, _) = fixture();
+    edit(&a, json!({"operation":"add_camera","id":"cam"}));
+    edit(
+        &a,
+        json!({"operation":"shot","shot":"rack_focus","start":2,"duration":3}),
+    );
+    let p = a.handle().published("p").unwrap();
+    for (t, blur) in [
+        (0., 0.),
+        (1.99, 0.),
+        (2., 35.),
+        (4.99, 35.),
+        (5., 0.),
+        (6., 0.),
+    ] {
+        let r = pm_kernel::commands::scene3d::resolve_scene(&p.snapshot, None, t).unwrap();
+        assert_eq!(
+            r.scene["camera"]["p"]["blur"]["v"].as_f64(),
+            Some(blur),
+            "at {t}"
+        );
+    }
+}
+
+#[test]
+fn older_aperture_camera_can_reenable_depth_of_field_after_a_manual_disable() {
+    let (a, mut s) = fixture();
+    edit(&a, json!({"operation":"add_camera","id":"cam",
+        "camera":{"p":{"fStop":5.6,"focusDistance":11.5}}}));
+    select(&a, "cam");
+    let lens = || root(&a)["comps"]["c"]["layers"][0]["d"]["data"]["camera"]["p"].clone();
+    assert!(lens().get("blur").is_none());
+    drive(&mut s, "3d.dof.enabled", json!(false));
+    let disabled = lens();
+    assert_eq!(disabled["fStop"]["v"], 0.);
+    for _ in 0..2 {
+        drive(&mut s, "3d.dof.enabled", json!(true));
+        assert_eq!(lens()["blur"]["v"], 35.);
+        assert_eq!(lens()["focusDistance"]["v"], 11.5);
+        call(&a, pm_kernel::HistoryCall::Undo);
+        assert_eq!(lens(), disabled);
+    }
+}
+
+#[test]
+fn editor_projection_and_picking_are_independent_of_shot_fov_and_zoom() {
+    let mut reference = None;
+    for (fov, zoom) in [(15., 2.), (105., 0.8)] {
+        let (a, _) = fixture();
+        edit(&a, json!({"operation":"add_camera","id":"cam",
+            "camera":{"p":{"fov":fov,"zoom":zoom}}}));
+        let published = a.handle().published("p").unwrap();
+        let scene = pm_panel_studio3d::viewport::scene(&published, 0.).unwrap();
+        let pose = scene.editor_pose();
+        assert_eq!(pose.zoom, 1.);
+        let eye = scene.eye(Some(pose));
+        let point = [0.5, 0.25, 0.];
+        let (pixel, _) = eye.project(point).unwrap();
+        let ray = eye.ray(pixel);
+        let sample = (pixel, ray.dir);
+        assert_eq!(*reference.get_or_insert(sample), sample);
+        let mut editing = scene.shot;
+        editing.zoom = scene.shot_preview_zoom(editing);
+        let projected = scene.eye(Some(editing)).project(point).unwrap().0;
+        let shot = scene.eye(None).project(point).unwrap().0;
+        assert!((shot[0] - projected[0]).abs() < 1e-8);
+        assert!((shot[0] - pixel[0]).abs() > 1.);
+    }
 }

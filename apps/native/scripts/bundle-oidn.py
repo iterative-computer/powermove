@@ -12,10 +12,15 @@ def version(value):
     return parts+(0,)*(3-len(parts))
 def rpaths(path):
     return set(re.findall(r'\bpath (.*?) \(offset',output('otool','-l',path)))
+def dylib_id(path):
+    lines=output('otool','-D',path).splitlines()
+    return lines[1].strip() if len(lines)>1 else ''
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('app',type=Path)
     parser.add_argument('--oidn-dir',type=Path,default=os.environ.get('OIDN_DIR'))
+    parser.add_argument('--no-sign',action='store_true',help='Skip ad-hoc signing (caller will distribution-sign)')
     args=parser.parse_args()
     if args.oidn_dir is None: parser.error('--oidn-dir or OIDN_DIR is required')
     source=args.oidn_dir.resolve(strict=True)/'lib'
@@ -43,6 +48,8 @@ def main():
         versions=re.findall(r'\bminos ([0-9.]+)',output('otool','-l',lib))
         if not versions or any(version(v)>minimum for v in versions):
             raise RuntimeError('OIDN runtime minimum exceeds app target: '+lib.name+' '+str(versions))
+    for stale in list(frameworks.glob('libOpenImageDenoise*.dylib')) + list(frameworks.glob('libtbb*.dylib')):
+        stale.unlink()
     for lib in libraries:
         target=frameworks/lib.name
         if lib.is_symlink():
@@ -60,7 +67,11 @@ def main():
                 relocated='@rpath/'+filename
                 if dep!=relocated: subprocess.run(['install_name_tool','-change',dep,relocated,str(target)],check=True)
         if target != executable:
-            subprocess.run(['install_name_tool','-id','@rpath/'+target.name,str(target)],check=True)
+            current_id=dylib_id(target)
+            id_leaf=Path(current_id).name if current_id and Path(current_id).name in names else target.name
+            desired_id='@rpath/'+id_leaf
+            if current_id!=desired_id:
+                subprocess.run(['install_name_tool','-id',desired_id,str(target)],check=True)
             for dep in dylibs(target):
                 if dep.startswith('/') and not dep.startswith(('/usr/lib/','/System/Library/')):
                     raise RuntimeError('Unbundled OIDN dependency '+dep)
@@ -75,9 +86,11 @@ def main():
                 subprocess.run(['install_name_tool','-delete_rpath',path,str(target)],check=True)
         if target==executable and '@executable_path/../Frameworks' not in rpaths(target):
             subprocess.run(['install_name_tool','-add_rpath','@executable_path/../Frameworks',str(target)],check=True)
-        subprocess.run(['codesign','--force','--sign','-',str(target)],check=True)
+        if not args.no_sign:
+            subprocess.run(['codesign','--force','--sign','-',str(target)],check=True)
     # Preserve upstream and dependency notices alongside the binary resources.
-    destination=contents/'Resources'/'oidn-notices';destination.mkdir(parents=True,exist_ok=True)
-    shutil.copytree(notices,destination,dirs_exist_ok=True)
+    destination=contents/'Resources'/'oidn-notices'
+    if destination.exists(): shutil.rmtree(destination)
+    shutil.copytree(notices,destination)
     print('Bundled',len([p for p in libraries if not p.is_symlink()]),'OIDN/CPU/Metal/TBB libraries in',frameworks)
 if __name__=='__main__': main()

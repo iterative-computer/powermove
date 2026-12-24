@@ -153,10 +153,16 @@ pub(crate) struct StillPrefetch {
     worker: Option<Worker>,
     claims: Arc<Mutex<Claims>>,
     /// Queued and decoding stills.
-    pending: HashSet<StillKey>,
+    pending: HashMap<StillKey, Instant>,
     /// Decoded stills and when they were last asked for.
     ready: HashMap<StillKey, (Decoded, Instant)>,
     shared: Arc<Shared>,
+    /// This cache's part of the decoded frame allowance, and what stills may
+    /// take past it for a cut coming up ([`Self::set_room`]).
+    part: usize,
+    room: usize,
+    /// Stills last asked for before this are not kept ([`Self::keep_since`]).
+    since: Instant,
     ttl: Duration,
     /// The decode a frame gave up waiting for: later frames do not wait for
     /// it again (each would lose its bound to the same stalled read).
@@ -243,32 +249,37 @@ fn decode(
             blocked = wake.wait(blocked).unwrap();
         }
     }
-    // The frame's probe reads the file's facts first, once per stamp. Read
-    // whole here, the still gives them, and is not decoded twice for them.
-    // The file's facts are those of its default reading (a gain-map still
-    // as HDR); a still read for its SDR base is decoded as such.
-    let rendition = key.3.rendition;
-    let default = rendition == pm_media::image::Rendition::default();
-    let (facts, whole) = match known {
-        Some(facts) => (facts, None),
-        None => {
-            let whole = pm_media::image::read(path, pool).ok();
-            (super::still_facts_from(path, whole.as_ref()), whole)
+    // The frame's probe reads the file's facts first, once per stamp. For a
+    // large 8-bit sRGB PNG/JPEG preview, probe the header and decode only the
+    // requested thumbnail instead of decoding the full-resolution image first.
+    let decoded = if known.is_none()
+        && let Some((preview_still, edge)) = super::try_preview_first(path, pool, key.3)
+    {
+        Ok((preview_still, Some(edge)))
+    } else {
+        let rendition = key.3.rendition;
+        let default = rendition == pm_media::image::Rendition::default();
+        let (facts, whole) = match known {
+            Some(facts) => (facts, None),
+            None => {
+                let whole = pm_media::image::read(path, pool).ok();
+                (super::still_facts_from(path, whole.as_ref()), whole)
+            }
+        };
+        let whole = whole.filter(|_| default);
+        // The facts say whether the frame reads a preview of this still or the
+        // whole of it.
+        let edge = key.3.normalized(Some(&facts)).edge;
+        match (edge, whole) {
+            (Some(edge), whole) => pm_media::image::imageio::read_preview(path, pool, edge)
+                .map(|still| (still, Some(edge)))
+                .or_else(|_| match whole {
+                    Some(whole) => Ok((whole, None)),
+                    None => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
+                }),
+            (None, Some(whole)) => Ok((whole, None)),
+            (None, None) => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
         }
-    };
-    let whole = whole.filter(|_| default);
-    // The facts say whether the frame reads a preview of this still or the
-    // whole of it.
-    let edge = key.3.normalized(Some(&facts)).edge;
-    let decoded = match (edge, whole) {
-        (Some(edge), whole) => pm_media::image::imageio::read_preview(path, pool, edge)
-            .map(|still| (still, Some(edge)))
-            .or_else(|_| match whole {
-                Some(whole) => Ok((whole, None)),
-                None => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
-            }),
-        (None, Some(whole)) => Ok((whole, None)),
-        (None, None) => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
     };
     if estimate.is_none() {
         shared.unknown.store(false, Ordering::Release);
@@ -314,9 +325,12 @@ impl StillPrefetch {
         Self {
             worker: None,
             claims: Default::default(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
             ready: HashMap::new(),
             shared: Arc::new(shared),
+            part: limit,
+            room: 0,
+            since: Instant::now(),
             ttl,
             abandoned: None,
         }
@@ -333,7 +347,7 @@ impl StillPrefetch {
         // Answers sent before the fence moved.
         self.drain();
         let mut claims = self.claims.lock().unwrap();
-        for key in self.pending.drain() {
+        for (key, _) in self.pending.drain() {
             if !claims.started.contains(&key) {
                 claims.dropped.insert(key);
             }
@@ -347,13 +361,53 @@ impl StillPrefetch {
     }
 
     pub(crate) fn limit(&self) -> usize {
-        self.shared.limit.load(Ordering::Acquire)
+        self.part
+    }
+
+    /// Lets the stills of the next cut take up to `bytes` when their part is
+    /// smaller: one large still is often more than all of it, and the frame at
+    /// the cut then decoded it while playback stood still. They leave as that
+    /// frame takes them.
+    pub(crate) fn set_room(&mut self, bytes: usize) {
+        if bytes != self.room {
+            self.room = bytes;
+            self.set_limit(self.part);
+        }
+    }
+
+    /// Drops the stills not asked for since `at`, decoded or on their way: the
+    /// playhead was moved, or an edit took them from what is coming.
+    pub(crate) fn keep_since(&mut self, at: Instant) {
+        self.since = at;
+        self.drain();
+        let held = &self.shared.held;
+        self.ready.retain(|_, ((still, _), asked)| {
+            let keep = *asked >= at;
+            if !keep {
+                held.fetch_sub(bytes_of(still), Ordering::AcqRel);
+            }
+            keep
+        });
+    }
+
+    /// What the held stills take of the decoded frame allowance: those in the
+    /// room past their part take nothing from video.
+    pub(crate) fn charged(&self) -> usize {
+        let held = self.held();
+        if held <= self.room {
+            held.min(self.part)
+        } else {
+            held
+        }
     }
 
     /// Holds up to `bytes` of decoded stills: a lower allowance cancels the
     /// queued and in-flight reservations and gives the stills held beyond it
     /// back now, those asked for longest ago first.
     pub(crate) fn set_limit(&mut self, bytes: usize) {
+        self.part = bytes;
+        // No part at all: nothing may be read ahead.
+        let bytes = if bytes == 0 { 0 } else { bytes.max(self.room) };
         let shrinks = bytes < self.shared.limit.swap(bytes, Ordering::AcqRel);
         if shrinks {
             self.fence();
@@ -410,7 +464,11 @@ impl StillPrefetch {
             *asked = Instant::now();
             return;
         }
-        if self.pending.contains(&key) || self.pending.len() + self.ready.len() >= MAX_READY {
+        if let Some(asked) = self.pending.get_mut(&key) {
+            *asked = Instant::now();
+            return;
+        }
+        if self.pending.len() + self.ready.len() >= MAX_READY {
             return;
         }
         if self.worker.is_none() {
@@ -487,7 +545,7 @@ impl StillPrefetch {
         if let Some(worker) = &self.worker
             && worker.ask.send((key.clone(), epoch)).is_ok()
         {
-            self.pending.insert(key);
+            self.pending.insert(key, Instant::now());
         }
     }
 
@@ -541,7 +599,7 @@ impl StillPrefetch {
         let facts = super::still_facts_at(path, stamp);
         let Some(key) = self
             .pending
-            .iter()
+            .keys()
             .find(|key| {
                 Self::same_read(key, path, stamp, ask)
                     && covers_edge(key.3.normalized(facts.as_ref()).edge, ask.edge)
@@ -561,7 +619,7 @@ impl StillPrefetch {
             }
             claims.wanted = Some(key.clone());
         }
-        while self.pending.contains(&key) {
+        while self.pending.contains_key(&key) {
             if Instant::now() >= until || cancelled() {
                 // The worker keeps the answer for a later frame.
                 self.abandoned = Some(key);
@@ -640,7 +698,7 @@ impl StillPrefetch {
                     }
                 }
                 match still {
-                    Some(still) if pending => {
+                    Some(still) if pending.is_some_and(|asked| asked >= self.since) => {
                         self.ready.insert(key, (still, now));
                     }
                     // Forgotten while it was on its way.
@@ -685,6 +743,74 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// A still first seen as a preview is described exactly as its whole
+    /// decode describes it: a later exact frame or export reads those facts.
+    #[test]
+    fn a_preview_first_still_keeps_the_facts_of_its_whole_decode() {
+        let dir = std::env::temp_dir().join(format!("pm-preview-facts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        let kinds = [
+            ("rgba", png::ColorType::Rgba, 4),
+            ("rgb", png::ColorType::Rgb, 3),
+            ("gray", png::ColorType::Grayscale, 1),
+            ("gray-alpha", png::ColorType::GrayscaleAlpha, 2),
+            ("palette", png::ColorType::Indexed, 1),
+        ];
+        for (name, color, channels) in kinds {
+            for srgb in [false, true] {
+                let path = dir.join(format!("{name}-{srgb}.png"));
+                let file = std::fs::File::create(&path).unwrap();
+                let mut encoder = png::Encoder::new(file, 300, 200);
+                encoder.set_color(color);
+                encoder.set_depth(png::BitDepth::Eight);
+                if color == png::ColorType::Indexed {
+                    encoder.set_palette(vec![10u8; 768]);
+                }
+                if srgb {
+                    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+                }
+                let pixels: Vec<u8> = (0..300 * 200 * channels).map(|i| (i % 251) as u8).collect();
+                encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+                paths.push(path);
+            }
+        }
+        for root in ["tests/fixtures/stills2", "tests/fixtures/video"] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(root);
+            paths.extend(std::fs::read_dir(root).unwrap().flatten().map(|f| f.path()).filter(|p| {
+                p.extension().is_some_and(|e| e == "png" || e == "jpg")
+            }));
+        }
+        // A copy in progress is unreadable, not a partial picture.
+        let jpeg = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stills2/arithmetic8.jpg");
+        for cut in [dir.join("rgba-true.png"), dir.join("rgb-false.png"), jpeg.into()] {
+            let whole = std::fs::read(&cut).unwrap();
+            let path = dir.join(format!("cut-{}", cut.file_name().unwrap().to_string_lossy()));
+            std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+            paths.push(path);
+        }
+        // What the renderer asks of a still's facts.
+        let used = |path: &Path| {
+            let facts = crate::media::still_facts(path).ok()?;
+            let reading = crate::media::probe_image(path).is_ok();
+            Some((facts.previewed(false), facts.deep, facts.color.gain_map, facts.size, reading))
+        };
+        let mut quick = 0;
+        for path in paths {
+            // A copy no other test has read: facts are kept per path.
+            let copy = dir.join(format!("copy-{}", path.file_name().unwrap().to_string_lossy()));
+            std::fs::copy(&path, &copy).unwrap();
+            let ask = StillAsk { edge: Some(4), ..StillAsk::default() };
+            if crate::media::try_preview_first(&copy, &FramePool::new(0), ask).is_none() {
+                continue;
+            }
+            quick += 1;
+            assert_eq!(used(&copy), used(&path), "{}", path.display());
+        }
+        assert!(quick >= 10, "{quick} stills took the preview path");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A still the worker decoded is the one a direct read gives; another
@@ -886,6 +1012,67 @@ mod tests {
         }
         settle(&mut prefetch);
         assert_eq!(prefetch.ready.len(), 2);
+        assert_eq!(prefetch.held(), one * 2);
+    }
+
+    /// A still larger than its part of the allowance is decoded for its cut
+    /// within the room given, charging video no more than the part; without
+    /// room, or with nothing allowed, it is not held.
+    #[test]
+    fn a_still_larger_than_its_part_takes_the_room_given() {
+        let (path, stamp) = fixture();
+        let pool = FramePool::new(0);
+        let one = bytes_of(&pm_media::image::read(&path, &pool).unwrap());
+        let mut prefetch = StillPrefetch::with_limits(one / 4, READY_TTL);
+        let ask = |prefetch: &mut StillPrefetch| {
+            for n in 0..2u128 {
+                prefetch.request(&path, (stamp.0, stamp.1 + n), StillAsk::default(), &pool);
+            }
+            settle(prefetch);
+            prefetch.held()
+        };
+        assert_eq!(ask(&mut prefetch), 0, "no room");
+        prefetch.set_room(one + one / 2);
+        assert_eq!(ask(&mut prefetch), one, "one fits");
+        assert_eq!((prefetch.limit(), prefetch.charged()), (one / 4, one / 4));
+        prefetch.set_limit(one / 8);
+        assert_eq!(prefetch.held(), one, "a smaller part leaves it");
+        prefetch.set_room(0);
+        assert_eq!(prefetch.held(), 0, "memory is short");
+        prefetch.set_room(one * 2);
+        assert_eq!(ask(&mut prefetch), one * 2);
+        prefetch.set_limit(0);
+        assert_eq!(prefetch.held(), 0, "nothing allowed");
+    }
+
+    /// After a seek or an edit, the stills no longer asked for go: one held,
+    /// and one still being decoded once it answers.
+    #[test]
+    fn stills_no_longer_coming_are_dropped() {
+        let (path, stamp) = fixture();
+        let pool = FramePool::new(0);
+        let one = bytes_of(&pm_media::image::read(&path, &pool).unwrap());
+        let mut prefetch = StillPrefetch::with_limits(one * 4, READY_TTL);
+        let ask = |prefetch: &mut StillPrefetch, n: u128| {
+            prefetch.request(&path, (stamp.0, stamp.1 + n), StillAsk::default(), &pool);
+        };
+        ask(&mut prefetch, 0);
+        ask(&mut prefetch, 1);
+        settle(&mut prefetch);
+        let decoding = hold(&prefetch);
+        ask(&mut prefetch, 2);
+        ask(&mut prefetch, 3);
+        started(&prefetch, 1);
+        let moved = Instant::now();
+        ask(&mut prefetch, 1);
+        ask(&mut prefetch, 3);
+        prefetch.keep_since(moved);
+        assert_eq!(prefetch.ready.len(), 1, "the one held and not asked for");
+        drop(decoding);
+        settle(&mut prefetch);
+        let mut kept: Vec<_> = prefetch.ready.keys().map(|k| k.2 - stamp.1).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [1, 3]);
         assert_eq!(prefetch.held(), one * 2);
     }
 

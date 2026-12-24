@@ -671,194 +671,199 @@ fn live_app_named_mcp_save_is_in_place_and_stale_document_saves_are_refused() {
 }
 
 #[test]
-fn app_memory_uses_durable_metadata_and_survives_agent_rollback_and_reopen() {
+fn live_mcp_script_replaces_media_even_when_the_working_file_cannot_be_saved() {
     let f = Fixture::new();
-    let before = f.host.kernel.published("test").unwrap();
-    let mut c = f.connection();
-    start(&mut c);
-    let added = c.dispatch("project_memory", &json!({"operation":"add", "kind":"decision", "text":"Synthetic intent", "why":"Synthetic reason"})).unwrap();
-    let noted = f.host.kernel.published("test").unwrap();
-    assert_eq!(noted.revision(), before.revision());
-    assert_eq!(noted.history.entries, before.history.entries);
-    assert_eq!(noted.dirty, before.dirty);
-    assert!(noted.metadata_revision > before.metadata_revision);
-    assert_eq!(added["entry"]["author"], "agent");
-    add(&mut c, "temporary");
-    c.dispatch("project_memory", &json!({"operation":"update", "id":added["entry"]["id"], "text":"Retained intent", "resolved":true})).unwrap();
-    c.dispatch("rollback_changes", &json!({})).unwrap();
-    let listed = c
-        .dispatch("project_memory", &json!({"operation":"list"}))
-        .unwrap();
-    assert_eq!(listed["memory"][0]["text"], "Retained intent");
-    assert_eq!(layers(&f), 0);
-    c.dispatch("finish_session", &json!({"commit":true}))
-        .unwrap();
-    let session = f.host.current().unwrap();
-    f.host.shell(ShellCall::Close(session)).unwrap();
-    f.host.bind_window(0, None);
-    f.host
-        .open(
-            "test".into(),
-            SessionSource::Library {
-                profile: f.host.profile.clone(),
-                project: "test".into(),
-            },
-        )
-        .unwrap();
-    let mut reopened = f.connection();
-    start(&mut reopened);
-    assert_eq!(
-        reopened
-            .dispatch("project_memory", &json!({"operation":"list"}))
-            .unwrap()["memory"],
-        listed["memory"]
-    );
-}
-
-#[test]
-fn app_agent_inputs_hide_disabled_active_and_retired_notes_without_deleting_them() {
-    let f = Fixture::new();
-    let mut c = f.connection();
-    start(&mut c);
-    let first = c
-        .dispatch(
-            "project_memory",
-            &json!({"operation":"add","kind":"decision","text":"Synthetic retired intent"}),
-        )
-        .unwrap();
-    c.dispatch(
-        "project_memory",
-        &json!({"operation":"remove","id":first["entry"]["id"]}),
-    )
-    .unwrap();
-    c.dispatch(
-        "project_memory",
-        &json!({"operation":"add","kind":"goal","text":"Synthetic active intent"}),
-    )
-    .unwrap();
-    c.dispatch("finish_session", &json!({"commit":true}))
-        .unwrap();
-    let before = f.host.kernel.published("test").unwrap();
-    let ack = f
-        .host
-        .kernel
-        .call_blocking(
-            "test",
-            Request::new(
-                Caller::native(),
-                pm_kernel::MemoryCall::SetEnabled {
-                    expected: None,
-                    enabled: false,
-                },
-            )
-            .with_document(before.snapshot.doc_id),
-        )
-        .unwrap();
-    assert!(matches!(ack.reply, Reply::Memory { .. }), "{ack:?}");
-    let mut next = f.connection();
-    let started = next
-        .dispatch(
-            "start_session",
-            &json!({"prompt":"Synthetic disabled notes"}),
-        )
-        .unwrap();
-    let input: Value = serde_json::from_slice(
-        &std::fs::read(
-            PathBuf::from(started["workspace"].as_str().unwrap())
-                .join("inputs/powermove-project.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(input.get("memory").is_none());
-    assert!(input.get("nativeMemoryArchive").is_none());
-    assert_eq!(
-        next.dispatch("project_memory", &json!({"operation":"list"}))
-            .unwrap_err()
-            .message,
-        pm_mcp::memory::DISABLED
-    );
-    assert_eq!(
-        next.dispatch("get_project_state", &json!({"indexOnly":true}))
-            .unwrap()["memory"],
-        json!({"enabled":false})
-    );
-    let after = f.host.kernel.published("test").unwrap();
-    assert_eq!(
-        after.snapshot.root().unwrap().get("memory"),
-        before.snapshot.root().unwrap().get("memory")
-    );
-    assert_eq!(
-        after.snapshot.root().unwrap().get("nativeMemoryArchive"),
-        before.snapshot.root().unwrap().get("nativeMemoryArchive")
-    );
-    assert_eq!(after.revision(), before.revision());
-}
-
-#[test]
-fn app_memory_wire_keeps_split_utf16_emoji_through_reads_and_updates() {
-    let f = Fixture::new();
-    let mut c = f.connection();
-    start(&mut c);
-    let decode = |wire: Value| {
-        let wire: Value = serde_json::from_str(&wire.to_string()).unwrap();
-        assert_eq!(wire["isError"], false, "{wire}");
-        pm_model::json::parse(wire["content"][0]["text"].as_str().unwrap()).unwrap()
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let image = |name: &str, red| {
+        let path = f._root.path().join(name);
+        let bytes = crate::mcp_services::png(&[red, 40, 60, 255], 1, 1).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
     };
-    let published = f.host.kernel.published("test").unwrap();
-    let ack = f
-        .host
-        .kernel
-        .call_blocking(
-            "test",
-            Request::new(
-                Caller::native(),
-                pm_kernel::MemoryCall::Mutate {
-                    expected: None,
-                    operation: pm_model::memory::Operation::Add {
-                        kind: "decision".into(),
-                        text: format!("{}😀", "x".repeat(599)).as_str().into(),
-                        why: None,
-                        resolved: false,
-                    },
-                    now: 1000.,
-                    id: "utf16-note".into(),
-                },
-            )
-            .with_document(published.snapshot.doc_id),
-        )
+    let (first, old) = image("first.png", 20);
+    let (next, new) = image("next.png", 200);
+    let mut setup = f.connection();
+    start(&mut setup);
+    let imported = setup
+        .dispatch("import_media", &json!({"path":first}))
         .unwrap();
-    assert!(matches!(ack.reply, Reply::Memory { .. }), "{ack:?}");
-    let added = decode(
-        c.invoke("project_memory", json!({"operation":"list"}))
-            .unwrap(),
+    let asset = imported["assetId"].as_str().unwrap();
+    setup
+        .dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let path = f._root.path().join("working.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(path.clone()))
+        .unwrap();
+    std::fs::remove_file(first).unwrap();
+    let incoming = f._root.path().join("incoming.pmv");
+    std::fs::write(&incoming, b"outside version").unwrap();
+    std::fs::rename(incoming, &path).unwrap();
+    let published = || f.host.kernel.published("test").unwrap();
+    assert!(!published().dirty);
+    let doc = published().snapshot.doc_id;
+    f.add_ui();
+    let before = document(&published())["name"].clone();
+    assert!(before.as_str().unwrap().starts_with("UI rename"));
+
+    let mut c = f.connection();
+    start(&mut c);
+    let script = format!(
+        "const [item] = await pm.media.list(); await pm.media.replace(item.id, {});",
+        json!(next)
     );
-    let entry = &added.get("memory").unwrap().as_array().unwrap()[0];
-    let text = entry.get("text").unwrap().as_js_string().unwrap();
-    assert_eq!(text.utf16_units().count(), 600);
-    assert_eq!(text.utf16_units().last(), Some(0xd83d));
-    let id = entry.get("id").unwrap().as_str().unwrap();
-    let updated = decode(
-        c.invoke(
-            "project_memory",
-            json!({"operation":"update","id":id,"resolved":true}),
-        )
-        .unwrap(),
-    );
-    assert_eq!(updated.get("entry").unwrap().get("text"), entry.get("text"));
-    let listed = decode(
-        c.invoke("project_memory", json!({"operation":"list"}))
-            .unwrap(),
-    );
-    assert_eq!(
-        listed.get("memory").unwrap().as_array().unwrap()[0],
-        *updated.get("entry").unwrap()
-    );
-    assert_eq!(
-        f.host.kernel.published("test").unwrap().revision(),
-        published.revision()
-    );
+    let reply = c.invoke("run_script", json!({"script":script})).unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert!(c.dispatch("save_project", &json!({})).is_err());
+    c.dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let check = |name: &str, expected: &[u8]| {
+        let current = published();
+        assert_eq!(current.snapshot.doc_id, doc);
+        assert_eq!(document(&current)["name"], before);
+        assert!(current.dirty);
+        let dest = f._root.path().join(name);
+        current.media.get(asset).unwrap().copy_to(&dest).unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), expected);
+    };
+    check("edited", &new);
+    f.ui(HistoryCall::Undo);
+    check("undone", &old);
+    f.ui(HistoryCall::Redo);
+    check("redone", &new);
+    let copy = f._root.path().join("copy.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(copy.clone()))
+        .unwrap();
+    assert!(!published().dirty);
+    assert!(pm_kernel::open_project(&copy, Default::default()).is_ok());
+    assert_eq!(std::fs::read(path).unwrap(), b"outside version");
 }
+
+/// Save two replacements of one model in separate MCP sessions. On the
+/// second save, simulate a sync client's metadata write during the check
+/// of the previous version, with its size, mtime and bytes unchanged.
+#[cfg(target_os = "macos")]
+#[test]
+fn successive_model_replacements_do_not_report_a_sync_metadata_update_as_another_version() {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let model_path = |n| {
+        let file = f._root.path().join(format!("model-{n}.obj"));
+        std::fs::write(&file, format!("v 0 0 0\nv {n} 0 0\nv 0 1 0\nf 1 2 3\n")).unwrap();
+        file
+    };
+    let mut setup = f.connection();
+    start(&mut setup);
+    let imported = setup
+        .dispatch("import_media", &json!({"path":model_path(1)}))
+        .unwrap();
+    let asset = imported["assetId"].as_str().unwrap();
+    setup
+        .dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let path = f._root.path().join("working.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(path.clone()))
+        .unwrap();
+
+    for n in [2, 3] {
+        let mut c = f.connection();
+        start(&mut c);
+        let next = model_path(n);
+        let script = format!(
+            "const [item] = await pm.media.list(); await pm.media.replace(item.id, {});",
+            json!(next)
+        );
+        let reply = c.invoke("run_script", json!({"script":script})).unwrap();
+        assert_eq!(reply["isError"], false, "{reply}");
+        c.dispatch("finish_session", &json!({"commit":true}))
+            .unwrap();
+
+        let prior = path.metadata().unwrap();
+        let touched = Arc::new(AtomicBool::new(false));
+        let did_touch = touched.clone();
+        let _guard = pm_kernel::project_io::watch_whole_reads(
+            f._root.path(),
+            Arc::new(move |file| {
+                if n != 3
+                    || !matches!(
+                        file.extension().and_then(|e| e.to_str()),
+                        Some("tmp" | "aside")
+                    )
+                    || !file.metadata().is_ok_and(|m| m.ino() == prior.ino())
+                    || did_touch.swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
+                let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+                // SAFETY: both names are NUL-terminated and the value is one byte.
+                let rc = unsafe {
+                    libc::setxattr(
+                        name.as_ptr(),
+                        c"com.powermove.test-sync".as_ptr(),
+                        b"1".as_ptr().cast(),
+                        1,
+                        0,
+                        0,
+                    )
+                };
+                assert_eq!(rc, 0);
+                assert_eq!(
+                    file.metadata().unwrap().modified().unwrap(),
+                    prior.modified().unwrap()
+                );
+            }),
+        );
+        let kernel = &f.host.kernel;
+        let plan = kernel
+            .prepare_save(f.host.current().unwrap(), None)
+            .wait()
+            .unwrap()
+            .unwrap();
+        let saved = kernel.finish_save(plan.run()).wait().unwrap().unwrap();
+        assert_eq!(touched.load(Ordering::SeqCst), n == 3);
+        assert!(
+            matches!(
+                saved,
+                ShellReply::Saved {
+                    displaced: None,
+                    recovery_copy: None,
+                    ..
+                }
+            ),
+            "{saved:?}"
+        );
+        let opened = pm_kernel::open_project(&path, Default::default()).unwrap();
+        let copy = f._root.path().join(format!("saved-{n}.obj"));
+        opened
+            .file
+            .media
+            .get(asset)
+            .unwrap()
+            .copy_to(&copy)
+            .unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), std::fs::read(next).unwrap());
+    }
+}
+
+#[test]
+fn retired_project_notes_are_unavailable_to_app_agents() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    start(&mut c);
+    for operation in ["list", "add", "update", "remove"] {
+        assert!(c.dispatch("project_memory", &json!({"operation":operation})).is_err());
+    }
+}
+
 #[test]
 fn a_recovery_choice_in_the_window_is_named_and_library_reads_still_run() {
     let f = Fixture::new();
@@ -1507,14 +1512,13 @@ fn headless_publication_loads_effect_before_first_add_effect() {
             &json!({"extensions":[{"id":"cps-probe","action":"created","summary":"Synthetic effect regression"}]}),
         )
         .unwrap();
-    assert!(
-        f.host
-            .kernel
-            .state()
-            .provider("effects", "cps-probe.fx")
-            .is_none(),
-        "publication alone creates no persistent realm"
-    );
+    let registered = || {
+        let state = f.host.kernel.state();
+        state.registries["effects"].iter().filter(|e| e.id == "cps-probe.fx").count()
+    };
+    // The health read after publishing loads the effect, and its first use
+    // takes that one: it is never registered twice.
+    assert_eq!(registered(), 1, "after publishing");
     connection
         .dispatch(
             "apply_commands",
@@ -1927,6 +1931,19 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
     }
     .unwrap();
     let frames = worker.is_some();
+    /// The person's window, for the look every run takes after it changes the
+    /// interface (publishing an extension counts).
+    struct Window;
+    impl pm_mcp::automation::SurfaceHook for Window {
+        fn call(&self, tool: &str, _: Option<&str>, args: &Value) -> pm_mcp::Result<Value> {
+            if tool != "capture_panel" || args["panelId"] != "window" {
+                return Err(pm_mcp::Error::unavailable(tool));
+            }
+            let png = crate::mcp_services::png(&[40, 40, 40, 255], 1, 1).unwrap();
+            Ok(json!([{"type":"image","data":crate::mcp_services::base64(&png),"mimeType":"image/png"}]))
+        }
+    }
+    fixture.tools.automation.lock().unwrap().surfaces = Some(Arc::new(Window));
     let scope = fixture.host.profile.join("aero/sessions/extension");
     let host = fixture.tools.automation.clone();
     let source = include_str!("../../../js/compat/api-pack/samples/gradient-tint/index.ts");
@@ -1977,8 +1994,9 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
                     "args":{"script":"await pm.effects.add(pm.ids.layer(\"plate\"), \"gradient-tint.effect\", {});"}}),
                 }
             }
-            7 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
-            8 if frames => {
+            7 => tool("look", "window", json!({})),
+            8 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
+            9 if frames => {
                 assert!(text.contains("Capture id"), "{text}");
                 Reply::Text("Published the repaired gradient tint.".into())
             }
@@ -2897,6 +2915,35 @@ fn locked_library_attach_reports_clean_user_facing_message() {
     first.shutdown();
 }
 
+/// 1.4 s of quiet with a tone from 0.6 to 0.8 s, as a spoken word would sit.
+fn write_word(path: &std::path::Path) {
+    const RATE: u32 = 48_000;
+    let samples: Vec<i16> = (0..RATE * 14 / 10)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(RATE);
+            let on = (0.6..0.8).contains(&t);
+            if on { ((t * 440. * std::f64::consts::TAU).sin() * 9000.) as i16 } else { 0 }
+        })
+        .collect();
+    let bytes = samples.len() as u32 * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    for half in [1u16, 1] {
+        wav.extend_from_slice(&half.to_le_bytes());
+    }
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    for half in [2u16, 16] {
+        wav.extend_from_slice(&half.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&bytes.to_le_bytes());
+    wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    std::fs::write(path, wav).unwrap();
+}
+
 /// "Here's my footage, make the video" in one script on the real engine:
 /// understand the file, assemble takes, cut a range out of the edit, grade,
 /// title, a music bed, review, and a vertical variant.
@@ -2921,14 +2968,25 @@ fn a_script_makes_a_video_from_dropped_off_footage() {
         .join("../../../../engine/fixtures/tone.wav")
         .canonicalize()
         .unwrap();
+    let word = f._root.path().join("word.wav");
+    write_word(&word);
     let script = format!(
         r#"const added = await pm.media.add({path}, {{ place: false }});
 const music = await pm.media.add({tone}, {{ place: false }});
-const [footage] = await pm.media.understand(added.asset, {{ transcript: false }});
+const [footage] = await pm.media.understand(added.asset, {{ transcript: false, shots: true }});
 const half = footage.duration / 2;
+// A word with quiet either side of it.
+const voice = await pm.timeline.insert((await pm.media.add({word}, {{ place: false }})).asset, {{ at: 0 }});
+const kept = {{ words: [{{ text: "kept", start: 0.6, end: 0.8 }}] }};
+const why = (range: [number, number]) => pm.timeline.cut([range], kept).then(() => "", (e) => String(e));
+// What is left beside the word: too short for a cut, or nothing at all.
+const refused = [await why([0.51, 0.89]), await why([0.55, 0.85])];
+const spoken = await pm.timeline.cut([[0.2, 1.2]], kept);
+await pm.layers.remove(spoken.clips.length ? spoken.clips : [voice]);
 const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
+// The footage is one steady tone: an edge no word explains is held.
+refused.push(await why([0.3, 1]));
 const cut = await pm.timeline.cut([[0.2, 0.4]]);
-const spoken = await pm.timeline.cut([[0.5, 0.9]], {{ words: [{{ text: "kept", start: 0.55, end: 0.85 }}] }});
 await pm.color.grade(clips, {{ look: "cinematic" }});
 const title = await pm.text.title("Dropped off", {{ kind: "lowerThird", subtitle: "Made by a script", duration: 1 }});
 const caps = await pm.captions.add([{{ start: 0.1, end: 0.4, text: "First part" }}, {{ start: 0.7, end: 1.0, text: "Second part" }}], {{ style: "whisper" }});
@@ -2973,7 +3031,7 @@ const vertInfo = await pm.compositions.with(vertical, async (vp) => {{
 }});
 const again = await pm.review({{ composition: vertical, frames: false, transcript: false }});
 return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels, shots: footage.shots.length, thumbnails: footage.thumbnails.length }},
-  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
+  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, refused, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
   ducked: ducked.dips, reducked: reducked.dips, box: vertInfo.box, gains,
   ripple: [beforeSpeed, afterSpeed, lengthBefore, lengthAfter, cueBefore, cueAfter, bedEndBefore, bedEndAfter],
   normalized, reviewLoudness: review.loudness,
@@ -2981,7 +3039,8 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
   barRight: Number(vertInfo.barX ?? 0) + Number(vertInfo.barW ?? 0),
   shots: shots.map((s) => [s.start, s.end, s.flags]), scale: vertInfo.scale, size: [vertInfo.size.width, vertInfo.size.height] }};"#,
         path = json!(clip.to_str().unwrap()),
-        tone = json!(tone.to_str().unwrap())
+        tone = json!(tone.to_str().unwrap()),
+        word = json!(word.to_str().unwrap())
     );
     let ran = connection
         .invoke(
@@ -3005,8 +3064,15 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
     assert!(value["footage"]["transfer"].is_string(), "{out}");
     assert_eq!(value["clips"], 2, "{out}");
     assert!(value["removed"].as_f64().unwrap() > 0.15, "{out}");
-    // Only the unspoken edges of [0.5, 0.9] go, never the word inside it.
-    assert!(value["spokenRemoved"].as_f64().unwrap() < 0.1, "{out}");
+    // Only the unspoken edges of [0.2, 1.2] go, 0.35 s each side of the word
+    // and what is kept around it, never the word inside.
+    let spoken = value["spokenRemoved"].as_f64().unwrap();
+    assert!((spoken - 0.7).abs() < 0.07, "{out}");
+    // A cut takes at least two frames; each refusal says what stopped it.
+    let refused = value["refused"].as_array().unwrap();
+    assert!(refused[0].as_str().unwrap().contains("under two frames"), "{out}");
+    assert!(refused[1].as_str().unwrap().contains("the words kept cover all of it"), "{out}");
+    assert!(refused[2].as_str().unwrap().contains("no word explains"), "{out}");
     assert_eq!(value["title"], true, "{out}");
     assert_eq!(value["bed"], true, "{out}");
     assert_eq!(value["size"], json!([1080, 1920]), "{out}");
@@ -3759,6 +3825,37 @@ async fn wave3c_live_bridge_services_fallback_and_isolated_channel(
         );
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+}
+
+/// A run without a project never captures a window with one open: with no
+/// other window it is told so, and that refusal is one the end check knows.
+#[gpui::test]
+async fn a_run_without_a_project_captures_no_projects_window(cx: &mut gpui::TestAppContext) {
+    use pm_mcp::automation::SurfaceHook;
+    use crate::panel_bridge::own_window;
+    let shown = |id: &str| Some(id.to_owned());
+    assert_eq!(own_window([(shown("a"), 1), (None, 2), (None, 3)], None), Some(2));
+    assert_eq!(own_window([(shown("a"), 1), (shown("b"), 2)], None), None);
+    assert_eq!(own_window([(None, 1), (shown("b"), 2)], Some("b")), Some(2));
+    assert_eq!(own_window([(None, 1), (shown("b"), 2)], Some("a")), None);
+
+    cx.executor().allow_parking();
+    let (bridge, calls) = crate::panel_bridge::channel_isolated();
+    cx.update(|cx| crate::panel_bridge::serve_isolated(calls, Default::default(), cx));
+    let worker = std::thread::spawn(move || {
+        for panel in ["window", "home", "toolbar", "inspector"] {
+            let refused = bridge
+                .call("capture_panel", None, &json!({"panelId": panel}))
+                .unwrap_err();
+            assert!(refused.is_no_window(), "{panel}: {refused:?}");
+            assert!(refused.message.contains("isn't attached to a project"), "{refused}");
+        }
+    });
+    while !worker.is_finished() {
+        cx.run_until_parked();
+        std::thread::yield_now();
     }
     worker.join().unwrap();
 }
@@ -4528,4 +4625,45 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert_eq!(head_ts["tool"], "pen");
     assert_eq!(crate::session::canonical_tool_name("toolPen"), "pen");
     assert_eq!(crate::session::canonical_tool_name("toolRazor"), "razor");
+}
+
+/// `pm.layers.bounds` measures what is drawn, a group by its members, in the
+/// composition the script works in; a property reads by its path.
+#[test]
+fn scripts_measure_layers() {
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let mut c = f.connection();
+    start(&mut c);
+    let ran = c
+        .invoke(
+            "run_script",
+            json!({"script": r#"const reel = await pm.compositions.add({ name: "Reel", width: 1080, height: 1920, duration: 8 });
+return await pm.compositions.with(reel, async (pm) => {
+  const plate = (y: number, rotation: number) => pm.layers.add("shape", { start: 4, duration: 2, content: { shape: "rect" }, properties: { "c.w": 300, "c.h": 100, "position.x": 540, "position.y": y, rotation } });
+  const [flat, turned] = [await plate(400, 0), await plate(1200, 90)];
+  const group = await pm.layers.agentGroup([flat, turned], "All");
+  const y = await pm.properties.get(turned, "position.y");
+  const pivot = (await pm.layers.get(group)).properties;
+  return { boxes: await pm.layers.bounds([flat, turned, group]), gone: await pm.layers.bounds(flat, 1),
+    y: y.value, same: (await pm.layers.get(turned)).properties["position.y"].value, pivot: [pivot["anchor.x"].value, pivot["anchor.y"].value] };
+});"#}),
+        )
+        .unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    let v = &out["value"];
+    let box_of = |l: i32, t: i32, r: i32, b: i32| json!({"left": l, "top": t, "right": r, "bottom": b, "width": r - l, "height": b - t});
+    let same = |a: &Value, b: &Value| {
+        a.as_object().unwrap().iter().all(|(k, v)| (v.as_f64().unwrap() - b[k].as_f64().unwrap()).abs() < 0.2)
+    };
+    assert!(same(&v["boxes"][0], &box_of(390, 350, 690, 450)), "{out}");
+    assert!(same(&v["boxes"][1], &box_of(490, 1050, 590, 1350)), "{out}");
+    assert!(same(&v["boxes"][2], &box_of(390, 350, 690, 1350)), "{out}");
+    assert!(v["gone"].is_null(), "{out}");
+    assert_eq!(v["y"], v["same"], "{out}");
+    // The group was made with the playhead before any of it plays.
+    assert!(v["pivot"][0].as_f64().unwrap() > 0. && v["pivot"][1].as_f64().unwrap() > 0., "{out}");
 }

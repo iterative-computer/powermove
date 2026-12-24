@@ -646,13 +646,17 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
             runtime.connection.bind_agent_run(token);
         }
     }
+    fn instructions(&self) -> Option<String> {
+        pm_mcp::transport::client_instructions(
+            self.agent_run.is_some(),
+            self.client.as_ref().map(|(name, _)| name.as_str()),
+        )
+    }
 
     fn list(&mut self) -> Result<Value> {
         let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *mode {
-            HeadlessMode::Idle | HeadlessMode::HandedOff => {
-                Ok(json!(pm_mcp::catalog::served_tools()))
-            }
+            HeadlessMode::Idle | HeadlessMode::HandedOff => Ok(pm_mcp::script::listing()),
             HeadlessMode::Proxy(bridge) => bridge.list(),
             HeadlessMode::Headless(runtime) => runtime.connection.list(),
         }
@@ -1611,7 +1615,7 @@ impl ExportChild for EngineJobs {
             // The file read back: its words heard against the edit's, every
             // cue against when its words are said and what the frames show
             // (w257). Without a plan, the six-cue look of w243.
-            let verified = verify_plan.as_ref().map(|p| crate::verified::check(&path, p, size, fps, burn_captions));
+            let verified = verify_plan.as_ref().map(|p| crate::verified::check(&path, p, size, fps, burn_captions, &task.cancel));
             let captions = match &verified {
                 Some(v) if burn_captions => Some(v["captions"].clone()),
                 Some(_) => None,
@@ -1814,6 +1818,20 @@ impl Capture {
     pub(crate) fn draws_offline_cards(self) -> bool {
         matches!(self, Capture::AgentStill)
     }
+    /// How finely a look at the project draws its 3D; the composition's own
+    /// quality for nothing. Home's poster is Draft: a card needs the picture,
+    /// not a clean render. An agent's small still keeps the composition's
+    /// look with fewer samples: past 32 a denoised picture this size gains
+    /// nothing one can see, and the agent waits for it on every edit.
+    fn studio_quality(self, published: &Published, size: Size) -> Option<serde_json::Value> {
+        let (document, comp) = (&published.snapshot.document, published.snapshot.render_comp());
+        let quality = match self {
+            Capture::Poster => serde_json::json!("draft"),
+            Capture::AgentStill if size.width <= AGENT_LOOK_WIDTH => serde_json::json!("look"),
+            _ => return None,
+        };
+        pm_engine_service::draws_studio(document, &comp).then_some(quality)
+    }
 }
 #[allow(clippy::too_many_arguments)]
 fn frame(
@@ -1827,14 +1845,7 @@ fn frame(
     capture: Capture,
     resources: Resources,
 ) -> AnyResult<Vec<u8>> {
-    // Home's poster draws 3D at Draft: a card needs the picture, not a
-    // clean render. A project with no 3D asks for nothing.
-    let studio_quality = (matches!(capture, Capture::Poster)
-        && pm_engine_service::draws_studio(
-            &published.snapshot.document,
-            &published.snapshot.render_comp(),
-        ))
-    .then(|| serde_json::json!("draft"));
+    let studio_quality = capture.studio_quality(published, size);
     frame_with(
         jobs,
         published,
@@ -1848,6 +1859,9 @@ fn frame(
         resources,
     )
 }
+/// How wide a still is still a glance: `run_script`'s frames are 640 px, and
+/// render_frames without a width 720.
+const AGENT_LOOK_WIDTH: u32 = 720;
 /// How many frames an agent's look renders at once: each is its own engine
 /// job (a child process that opens, seeks and decodes its media), so they
 /// run side by side instead of one after another.
@@ -2056,7 +2070,7 @@ fn frames_studio_batch(
         true,
         capture.draws_offline_cards(),
         capture == Capture::Poster,
-        None,
+        capture.studio_quality(published, size),
         None,
         Some(still_ticks),
         resources,
@@ -2126,7 +2140,7 @@ fn first_png(directory: &Path) -> AnyResult<Vec<u8>> {
         frames.first().context("Render produced no frame")?,
     )?)
 }
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -2337,7 +2351,7 @@ impl MediaImporter for EngineJobs {
                 let place = pm_builtins::svg_import::Placement {
                     file: &name,
                     source: Some(path),
-                    asset,
+                    asset: Some(asset),
                     at: options.at,
                     duration: (number("dur", 5.) - options.at).max(1. / number("fps", 30.)),
                     center: (number("w", 1920.) / 2., number("h", 1080.) / 2.),
@@ -3030,6 +3044,39 @@ impl EngineHook for EngineJobs {
         Ok(json!(probes))
     }
 
+    fn layer_boxes(
+        &self,
+        project: &str,
+        document: u64,
+        revision: u64,
+        comp: &str,
+        layers: &[(String, f64)],
+    ) -> Result<Vec<Option<[f64; 4]>>> {
+        let published = self.published_at(project, document, revision)?;
+        let comp = Some(comp);
+        let boxes = layers.iter().map(|(id, time)| {
+            crate::text_host::query(&published, |q| {
+                if !q.active(comp, id, *time)? {
+                    return Ok(None);
+                }
+                let own = match q.bounds(comp, id, *time)? {
+                    Some(own) => Some(own),
+                    None => q.group_bounds(comp, id, *time)?,
+                };
+                Ok(own
+                    .and_then(|own| crate::gizmo::project_box_in(q, comp, id, *time, own))
+                    .map(|(corners, _)| {
+                        corners.iter().fold(
+                            [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+                            |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])],
+                        )
+                    }))
+            })
+            .map_err(|error| Error::invalid(format!("Can't measure {id}: {error}")))
+        });
+        boxes.collect()
+    }
+
     fn measure_frame_time(
         &self,
         project: &str,
@@ -3309,6 +3356,29 @@ impl EngineHook for EngineJobs {
             duration: seconds(timing.duration_us),
             proxy: false,
             layer: None,
+        })
+    }
+    fn cut_out(
+        &self,
+        request: &MediaRequest,
+        out: &Path,
+        range: (f64, f64),
+        subject: &str,
+        progress: &dyn Fn(f64),
+        stop: &pm_mcp::media_tools::Stop,
+    ) -> Result<pm_mcp::services::Cutout> {
+        use pm_export::mac::cutout::{Subject, cut_out};
+        let subject = match subject {
+            "person" => Subject::Person,
+            "object" => Subject::Object,
+            _ => Subject::Auto,
+        };
+        let made = cut_out(&self.original(request)?, out, range, subject, progress, &|| stop.now())
+            .map_err(|e| Error::invalid(format!("Cutting out the subject: {e}")))?;
+        Ok(pm_mcp::services::Cutout {
+            person: made.subject == Subject::Person,
+            coverage: made.coverage,
+            frames: made.frames,
         })
     }
     fn probe(&self, request: &MediaRequest, _: &MediaSource) -> Result<Probe> {

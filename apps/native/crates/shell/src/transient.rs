@@ -320,8 +320,8 @@ pub struct Picker {
     pub submenu: Option<Submenu>,
 }
 /// Match quality of `query` against `text` (lower is better), `None` if absent.
-/// Label prefix, then a word start, then any substring, then an in-order
-/// subsequence (`gtst` → Go to Start). An empty query matches everything equally.
+/// Label prefix, then a word start, then any substring, then letters of its
+/// words in order (`gtst` → Go to Start). An empty query matches everything equally.
 pub fn rank(text: &str, query: &str) -> Option<u32> {
     if query.is_empty() {
         return Some(0);
@@ -344,15 +344,36 @@ fn rank_lowercase(text: &str, q: &str) -> Option<u32> {
     if let Some(rank) = rank_contiguous(&t, q) {
         return Some(rank);
     }
-    let mut chars = t.chars();
-    q.chars()
-        .filter(|c| !c.is_whitespace())
-        .all(|qc| chars.any(|tc| tc == qc))
-        .then_some(3)
+    abbreviates(&t, q).then_some(3)
+}
+
+/// Whether `q` is letters of some of `text`'s words, in order, each word from
+/// its first letter. Letters found just anywhere match every long sentence.
+fn abbreviates(text: &str, q: &str) -> bool {
+    let q: Vec<char> = q.chars().filter(|c| c.is_alphanumeric()).collect();
+    // How much of the query the words read so far can spell.
+    let mut spelt = vec![false; q.len() + 1];
+    spelt[0] = true;
+    for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        for from in (0..q.len()).rev().filter(|&n| spelt[n]).collect::<Vec<_>>() {
+            if !word.starts_with(q[from]) {
+                continue;
+            }
+            let mut to = from;
+            for c in word.chars() {
+                if q.get(to) == Some(&c) {
+                    to += 1;
+                    spelt[to] = true;
+                }
+            }
+        }
+    }
+    !q.is_empty() && spelt[q.len()]
 }
 
 fn rank_contiguous(text: &str, q: &str) -> Option<u32> {
-    if text.starts_with(q) {
+    // A typed command's name starts after its slash.
+    if text.starts_with(q) || text.strip_prefix('/').is_some_and(|name| name.starts_with(q)) {
         return Some(0);
     }
     let i = text.find(q)?;
@@ -1199,6 +1220,20 @@ mod palette_effect_tests {
         );
         picker.search("Effect".into());
         assert!(picker.filtered().is_empty());
+    }
+
+    #[test]
+    fn scattered_letters_of_a_sentence_are_not_a_match() {
+        use super::rank;
+        assert_eq!(rank("Go to Start", "gtst"), Some(3));
+        assert_eq!(rank("Sonnet 5", "snt5"), Some(3));
+        assert_eq!(rank("GPT-5.6", "gpt5.6"), Some(3));
+        assert_eq!(rank("/model — Choose a model", "model c"), Some(3));
+        assert_eq!(rank("/even-levels — Every voice at one steady level", "model c"), None);
+        assert_eq!(rank("/clips — Find the most clippable moments in a long recording", "mode"), None);
+        // A command is found by its name before another's description.
+        assert_eq!(rank("/settings — Open agent connections", "s"), Some(0));
+        assert_eq!(rank("/new — Start a new conversation", "s"), Some(1));
     }
 
     #[test]

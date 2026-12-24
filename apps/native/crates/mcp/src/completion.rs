@@ -307,7 +307,7 @@ impl Automation {
         match operation {
             "verify" => {
                 let ui_changed = receipt.ui_revision > 0;
-                let ui_unverified = receipt.ui_revision > receipt.ui_verified;
+                let mut ui_unverified = receipt.ui_revision > receipt.ui_verified;
                 let ui_ops = receipt.ui_ops.clone();
                 let changed = receipt.changed || !receipt.extensions.is_empty() || ui_changed;
                 let mut errors = receipt
@@ -366,13 +366,8 @@ impl Automation {
                                 ) {
                                     Ok(workspace) => {
                                         workspace_evidence = workspace.clone();
-                                        // Preserve real health/errors in the provider's review input.
-                                        if workspace["errors"]
-                                            .as_array()
-                                            .is_some_and(|e| !e.is_empty())
-                                        {
-                                            errors.push(workspace["errors"].clone());
-                                        }
+                                        // The workspace log spans projects and previous builds.
+                                        // Check the current health of this run's publications.
                                         if workspace["extensions"]
                                             .as_array()
                                             .is_none_or(|items| items.is_empty())
@@ -423,6 +418,8 @@ impl Automation {
                                     errors.push(json!("Final window capture returned no image; the interface changes could not be verified."));
                                 }
                             }
+                            // No window is this run's to capture.
+                            Err(e) if e.is_no_window() => ui_unverified = false,
                             Err(e) => errors.push(json!(format!("Final window capture: {e}"))),
                         },
                         None => errors.push(json!("Live window capture is unavailable; the interface changes could not be verified.")),

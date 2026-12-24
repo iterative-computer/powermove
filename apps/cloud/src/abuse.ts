@@ -5,20 +5,26 @@ import type { Db } from './db/client';
 import { abuseCounters } from './db/schema';
 import type { Env } from './env';
 
-export type Scope = 'email_send_addr' | 'email_send_addr_day' | 'email_send_ip' | 'email_send_ip_day' | 'email_send_global' | 'email_verify_ip' | 'email_verify_addr'
+export type Scope = 'email_send_addr' | 'email_send_addr_day' | 'email_send_ip' | 'email_send_ip_day' | 'email_send_global' | 'email_verify_ip' | 'email_verify_addr_ip' | 'email_verify_addr'
   | 'auth_start_ip' | 'exchange_ip' | 'handle_claim_user' | 'publish_user_hour' | 'publish_user_day'
-  | 'human_verify_ip' | 'upload_req_user' | 'missing_req_user' | 'report_ip' | 'report_repo_ip' | 'install_user' | 'admin_write_user'
-  | 'billing_user' | 'aero_user' | 'transcribe_user' | 'support_ticket_user' | 'support_site_ip' | 'objects_ip';
+  | 'human_verify_ip' | 'human_result_ip' | 'upload_req_user' | 'missing_req_user' | 'report_ip' | 'report_repo_ip' | 'install_user' | 'admin_write_user'
+  | 'billing_user' | 'aero_user' | 'transcribe_user' | 'support_ticket_user' | 'support_site_ip' | 'median_connect_ip' | 'objects_ip' | 'listing_patch_user';
 export interface Rule { scope: Scope; limit: number; windowSeconds: number }
 export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   human_verify_ip: { limit: 30, windowSeconds: 3600 },
+  // The app and the admin panel ask for a check's result every 1.5 seconds while its page is open (five minutes at most).
+  human_result_ip: { limit: 1200, windowSeconds: 3600 },
   email_send_addr: { limit: 3, windowSeconds: 900 },
   email_send_addr_day: { limit: 5, windowSeconds: 86400 },
   email_send_ip: { limit: 20, windowSeconds: 3600 },
   email_send_ip_day: { limit: 50, windowSeconds: 86400 },
-  // Below the mail quota (200 a day); EMAIL_DAILY_LIMIT overrides it.
-  email_send_global: { limit: 150, windowSeconds: 86400 },
-  email_verify_addr: { limit: 5, windowSeconds: 900 },
+  // Below the mail quota (200 a day); EMAIL_DAILY_LIMIT overrides it. A fifth is kept for addresses that have an
+  // account: `newAddressLimit` is what the others may take.
+  email_send_global: { limit: 190, windowSeconds: 86400 },
+  // One caller's guesses at one address are few. The address's own ceiling, across callers, is far looser: a code
+  // takes three guesses at most, so it only has to stop a flood.
+  email_verify_addr_ip: { limit: 5, windowSeconds: 900 },
+  email_verify_addr: { limit: 100, windowSeconds: 900 },
   email_verify_ip: { limit: 30, windowSeconds: 3600 },
   auth_start_ip: { limit: 30, windowSeconds: 3600 },
   exchange_ip: { limit: 30, windowSeconds: 3600 },
@@ -37,18 +43,32 @@ export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   transcribe_user: { limit: 120, windowSeconds: 60 },
   support_ticket_user: { limit: 30, windowSeconds: 3600 },
   support_site_ip: { limit: 60, windowSeconds: 3600 },
+  // Connecting the tools route with the key happens after a deploy: a few reads, by hand or by the check script.
+  median_connect_ip: { limit: 20, windowSeconds: 3600 },
   // A release's objects read costs up to two R2 operations an object. Installs and updates read each release once, and
   // the CDN answers repeats of a public release, so an address that reads this many an hour is not installing.
   objects_ip: { limit: 1200, windowSeconds: 3600 },
+  // Each edit of a listing may store an icon.
+  listing_patch_user: { limit: 30, windowSeconds: 3600 },
 };
 
-export function clientIp(c: Context<Env>): string { return c.req.header('cf-connecting-ip') ?? 'unknown'; }
+/** The caller's address as limits key on it. One IPv6 host commonly holds a whole /64, so an IPv6 caller is its /64. */
+export function clientIp(c: Context<Env>): string {
+  const ip = c.req.header('cf-connecting-ip') ?? 'unknown';
+  if (!ip.includes(':') || ip.includes('.')) return ip;
+  const [head = '', tail] = ip.split('::');
+  const left = head ? head.split(':') : [], right = tail ? tail.split(':') : [];
+  const groups = tail === undefined ? left : [...left, ...Array<string>(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];
+  return `${groups.slice(0, 4).map(group => parseInt(group, 16).toString(16)).join(':')}::/64`;
+}
 export function rateLimited(c: Context<Env>, retryAfterSeconds: number): never {
   c.header('Retry-After', String(retryAfterSeconds));
   throw new ApiError({ error: 'rate_limited' });
 }
 
-export async function consume(db: Db, scope: Scope, key: string, now = new Date(), limitOverride?: number): Promise<
+/** Counts one use of `key` in the scope's current window. An `amount` of 0 counts nothing: it only asks whether one
+    more use would fit. */
+export async function consume(db: Db, scope: Scope, key: string, now = new Date(), limitOverride?: number, amount: 0 | 1 = 1): Promise<
   { ok: true; remaining: number } | { ok: false; retryAfterSeconds: number }
 > {
   const { windowSeconds } = RULES[scope];
@@ -56,11 +76,11 @@ export async function consume(db: Db, scope: Scope, key: string, now = new Date(
   const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key))))
     .map(byte => byte.toString(16).padStart(2, '0')).join('').slice(0, 32);
   const windowStart = sql<Date>`to_timestamp(floor(extract(epoch from ${now.toISOString()}::timestamptz) / ${windowSeconds}) * ${windowSeconds})`;
-  const [row] = await db.insert(abuseCounters).values({ scope, key: hash, windowStart, count: 1 })
+  const [row] = await db.insert(abuseCounters).values({ scope, key: hash, windowStart, count: amount })
     .onConflictDoUpdate({ target: [abuseCounters.scope, abuseCounters.key, abuseCounters.windowStart],
-      set: { count: sql`${abuseCounters.count} + 1` } })
+      set: { count: sql`${abuseCounters.count} + ${amount}` } })
     .returning({ count: abuseCounters.count });
-  const count = row!.count;
+  const count = row!.count + 1 - amount;
   if (count <= limit) return { ok: true, remaining: limit - count };
   return { ok: false, retryAfterSeconds: Math.max(1, Math.ceil((windowSeconds * 1000 - (now.getTime() % (windowSeconds * 1000))) / 1000)) };
 }
@@ -71,10 +91,18 @@ export function limitOf(env: CloudflareBindings, scope: Scope): number {
   return RULES[scope].limit;
 }
 
+/** Of `total` messages a day, the most that go to addresses without an account (152 of 190). */
+export const newAddressLimit = (total: number) => Math.floor(total * 4 / 5);
+
 export async function enforce(c: Context<Env>, scope: Scope, key: string): Promise<void> {
   const result = await consume(c.var.data.db, scope, key, new Date(), limitOf(c.env, scope));
-  if (!result.ok) {
-    if (scope === 'email_send_global') console.error('email ceiling reached');
-    rateLimited(c, result.retryAfterSeconds);
-  }
+  if (!result.ok) rateLimited(c, result.retryAfterSeconds);
+}
+
+/** A code check's budgets: the caller's, then the caller's for this address, then the address's. In that order, a
+    caller past its own budget never draws on the address's. */
+export async function enforceVerify(c: Context<Env>, address: string): Promise<void> {
+  await enforce(c, 'email_verify_ip', clientIp(c));
+  await enforce(c, 'email_verify_addr_ip', `${address}|${clientIp(c)}`);
+  await enforce(c, 'email_verify_addr', address);
 }

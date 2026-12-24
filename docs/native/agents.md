@@ -131,38 +131,30 @@ Proof: `agents/tests/user_mcp.rs`
 `user_mcp::tests::found_counts_what_each_app_would_pass`, and
 `settings::agent_client_tests::your_mcp_servers_row_is_a_profile_switch_naming_what_it_found`.
 
-## Project memory, sessions and one reply (2026-12-16)
+## Agent edits, sessions and replies
 
-**Project memory** belongs to the project: its document's `memory` notes
-(`pm_model::memory`). Settings › Project lists and edits them, and Use Project
-Memory turns them off. No global memory file exists. The kinds are goal,
-constraint, fact, decision, rejected, feedback and open. `fact` (what footage
-shows or says and where its beats are, names, brand values) is native-only, so
-`mcp/fixtures/memory-native-catalog.json` replaces main's `project_memory`
-description.
+Agents edit existing properties, keys, timing and audio directly. An active
+gesture or text edit delays an overlapping operation until release. The
+operation then runs on the latest document. Manual edits never reserve a
+channel for the rest of the turn. Agents can unlock a layer with a separate
+`locked: false` command.
 
-- Every process an agent run starts gets a PROJECT MEMORY block, read when it
-  starts, whether it runs on Aero, Codex or Claude Code: a new send, a continued
-  session, a direction that restarts the turn, a verification repair, a
-  subagent and a continuation after its tasks. A live steer doesn't.
-  `builtins::agent_context::memory_snapshot` reads the notes, their marks
-  and their publication generation
-  from the same snapshot, and `pm_agents::context::memory` writes the block.
-  Its order is the newest goal, then rules, open work, facts, and decisions,
-  feedback and turned-down ideas.
-  Each section runs newest first, each note is one line and each line ends in
-  its `[id]`. The whole block, heading and closing line included, stays within
-  6,000 characters (counted as characters, not bytes). What doesn't fit is
-  counted and left to `pm.project.memory()`. Resolved open work and notes
-  without an id or text are left out.
-- `context::with_memory` puts the block before the person's latest words (the
-  USER REQUEST section before any pinned guide), or after a prompt that has none (Aero's, a
-  subagent's task). The request the host keeps for recovery, repairs, Try Again
-  and later turns never holds it, so a note removed or memory turned off since
-  never comes back. The turn guard reads the person's words alone, never the
-  block or headings inside the guide (`context::RequestSections`).
+When a held write lands on values the person changed while it waited, the
+window shows a toast naming the layer ("Claude replaced your change to
+“Title”.") with Undo. Only the person's own edits count, read from the
+kernel's change log (`overwrite::Overwrite::between`); another agent's write
+in the meantime does not. Undo is one step, "Undo Agent Change", that puts
+back the person's values wherever the agent's are still there; a value
+changed since is left alone. Overwrites that land while the toast is up join
+it. The agent's tool result carries `overwrote` (layer and property) and a
+note to mention it and not to reapply it if the person undoes.
+
+Project Memory has been retired. Older project files retain their metadata
+when saved. The agent tools, generated snapshots, prompts and Project
+Settings omit it. The separate Notes panel for handwritten notes remains.
+
 - A request that starts with `/<skill>` carries the skill's guide right after
-  the person's words, before anything the host adds: the thread so far, memory,
+  the person's words, before anything the host adds: the thread so far and
   the composition. The host pins it where it builds the request from the words
   (`agent_host::asked`), never at launch, so nothing a run is sent later (a
   task's result, a continuation, a check) picks one, and a subagent's task
@@ -170,14 +162,6 @@ description.
   the guide. The guide is a section of its own (`skills::PINNED`), so the
   turn guard still reads the words alone, and Aero's Try Again from a steer
   keeps it with the request's files.
-- Agents keep notes with `pm.project.remember({ kind, text, why })` in a script,
-  which Aero routes as project › memory. They fix or drop a note with
-  `{ operation: "update" | "remove", id }`. `agent/instructions.md` says what's
-  worth keeping. The call's trace reads "Remember: <text>".
-- A turn that kept notes shows a Remembered row under its reply
-  (`present.ts` `rememberedNotes`). The row opens Settings › Project. It
-  lists the notes by id as the turn left them: a note updated later reads as
-  updated, and a note removed again isn't listed.
 - A row reads what its call did from the whole reply, never from the excerpt
   it shows, which is cut at 600 characters (1,000 for Aero). Each harness
   attaches `trace::effects` to the call's tool-end event, for Powermove's own
@@ -187,12 +171,8 @@ description.
   `user_mcp::load`), and a row saved before calls said what they did is read
   only for Powermove's. For a script, that is whether
   it succeeded and changed the project, its first 24 calls as its trace words
-  them, its call count, its Undo, its error and failing call, and the notes
-  it added, updated or removed. For a `project_memory` call, it is the note
-  it changed. So a `pm.watch` script reads as "Watched IMG_6475.MOV
-  0:00–0:10 · 31 frames · with sound", not "Edited the composition". A script
-  that changed nothing is summarised as "Kept a note", "Watched footage" or
-  "Inspected the project".
+  them, its call count, its Undo, its error and the failing call. A watch
+  reports the footage inspected, including the span, frame count and sound.
 
 **Sessions.** A thread's next run continues the provider session that saw its
 latest run. It no longer starts from zero on every message.
@@ -202,23 +182,9 @@ latest run. It no longer starts from zero on every message.
   reported: a run stopped, failed or still starting keeps none. The record
   (`agent_host::KeptSession`, in the shipped
   `session-v2[-provider]-<authority>.txt` beside the thread's workspace) names
-  the session, the run that settled in it, marks of the notes it was sent
-  (`context::memory_marks`), the sign-in it ran under
-  (`workspace::sign_in_mark`) and the file it was kept in, so a record moved
-  into another provider's or access's place never continues. The notes include
-  those its continuations after its tasks were sent (`Tasks::take_exposure`)
-  and every note the project held when its turn ended, which it may have read
-  or kept (`agent_completion::poll`). If project metadata changed while the
-  provider could read it, the host cannot account for every version it may
-  have seen through the tools. It discards the session, even when the
-  launch and finish snapshots contain the same notes.
-- The next run continues it only when that run is the thread's latest
-  (`Session::previous_run`: the run admitted before, saved as `previousRunId`
-  even when it left no row), every note it was sent is still the project's
-  unchanged and memory is still on, and nobody has signed the provider out or in
-  since. Anything else, an older record or one put back by hand included,
-  starts a new session from the thread's history. `thread_session` deletes the
-  thread's other session files, because they never saw this run.
+  the session, its last run and the sign-in it ran under. Only the latest
+  run for that thread and provider can resume. Older sessions exposed to
+  project notes start fresh from the conversation.
 - Sign Out, and a sign-in as someone new, forget every session the profile's
   threads kept for that provider and move its sign-in mark
   (`workspace::sign_in_changed`, called from `account.rs`). The selected
@@ -295,31 +261,10 @@ latest run. It no longer starts from zero on every message.
   it waits to be the next turn, else `live` with the run that took it. A
   direction that never reached the run is an error to the caller. Composition
   editor runs keep no session and continue none.
-- Aero keeps a thread in its own journal. The host records marks of the notes
-  each of its processes was sent, the record open from a turn's launch
-  (`agent_host::aero_memory_sent`; a launch that can't save it doesn't start),
-  and, when the turn settles, those the project held then and those its
-  continuations were sent, the record closed (`aero_memory_ended`, from
-  `Tasks::poll`), in `aero/memory/<session>.json` in the profile, written
-  whole and synced (`runtime::atomic_write`); no notes is an empty set. Before
-  a turn whose journal holds a note since removed, changed or turned off, or
-  whose record is missing, unreadable or still open (its turn never ended
-  here: the app quit, or its end couldn't be saved), the journal's
-  conversation is forgotten under its writer lock
-  (`aero::forget_history`: the core's events, checkpoint and images, the host's
-  journal files, and review and sub-agent sessions). The tools' drafts and
-  stage stay. The turn then starts a new conversation, as a thread's first
-  Aero turn does, with the thread so far after the person's words (EARLIER IN
-  THIS THREAD, a host section).
-- A direction restart, a continuation after tasks, and a task's next Aero
-  process also check those marks before reopening the journal. They can use an
-  open record from the same turn, but if its notes no longer match or its
-  document's metadata generation moved since launch, they
-  discard the conversation and use the supplied request and directions.
-  A turn that could have seen an unaccounted-for note leaves its record open.
-  Codex and Claude task continuations and direction restarts start fresh.
-  Codex's legacy CLI fallback also drops its session when project memory
-  changes, and sends the current notes with the request and directions.
+- Aero keeps a thread in its own journal. The host records whether the
+  turn settled and checks the document generation before a relaunch. Legacy
+  journals that received project notes start a new conversation. The tools'
+  drafts and stage stay.
 - Each request an Aero run is launched with is an input of its own
   (`<run>-prompt-<hash of the request>` in its journal). The host launches a
   run again with new words: a direction that restarts its turn, a
@@ -329,8 +274,14 @@ latest run. It no longer starts from zero on every message.
   the panel identifies that failed run. A new message never takes a retry
   simply because it uses the same words.
 - A continued run (`launch::Resume`) gets this request with its observation,
-  without the thread history. Codex Project and Full access threads are no longer
-  ephemeral, so the next run resumes them with `thread/resume`. If Codex no
+  without the thread history. A successful Project or Full access turn can keep
+  its provider and MCP socket for the next message. The app keeps at most three
+  idle providers for three minutes. Typing in a Project thread without personal
+  servers can start the handshake before Send, without a message or a grant.
+  A single socket claims the connection key once. Each run binds its own grant
+  and starts a new tool session. Stop or completion detaches the grant.
+  A changed sign-in, configuration, or session rules out reuse.
+- On a cold start Codex resumes with `thread/resume`. If Codex no
   longer has the thread, a new thread runs the whole request with its history
   (`codex::Run::fresh_prompt`). Claude Code resumes with `--resume <id>` only
   when the transcript is in the run's config home
@@ -344,11 +295,9 @@ latest run. It no longer starts from zero on every message.
 - After an editing turn, Powermove runs its checks: media, extensions, window
   health and the interface gate. Captured frames alone never start another pass.
 - When checks fail on changed work, the run's own session continues, for at most
-  three passes. Each pass gets a POWERMOVE CHECKS brief naming what failed
-  and the current project memory. Interface work also gets the real window. A run with no session to
-  continue starts a new one with the original request, and so does one whose
-  session was sent a note since removed, changed or turned off, or whose
-  provider won't resume it after all (Codex's `thread/resume`, Claude Code's
+  three passes. Each pass gets a POWERMOVE CHECKS brief naming what failed.
+  Interface work also gets the real window. If the provider cannot resume the
+  session, the repair starts with the original request (Codex's `thread/resume`, Claude Code's
   transcript check). That request also carries, as NEW DIRECTION, what the
   person said as the turn ran, with its images
   (`ProviderRuns::live_directions`), which only the session had heard.
@@ -363,6 +312,34 @@ latest run. It no longer starts from zero on every message.
 - Each provider message streams into the live reply verbatim. Messages the
   provider separates never run together, and the answer's end closes the live
   text row (`panel-agentpanel/src/activity.rs`).
+
+## Scripts run while they are written (2026-12-24)
+
+A long `run_script` takes the model 15 to 40 seconds to write. The person
+watches it being built meanwhile: every top-level statement runs as soon as it
+is whole.
+
+- **Hearing it.** `pm_agents::live` passes on a script call's JSON as the
+  provider streams it: Claude Code's `input_json_delta`, and the tool deltas of
+  Aero's own model stream. Codex sends a call only once it is whole, so its
+  scripts run as before. Only a message's first call is heard (later ones wait
+  for it), and never a sub-agent's or an outside client's.
+- **Running it.** `pm_mcp::live::Slot` reads the arguments so far and starts one
+  ordinary script (`call_live_script`) whose text still grows
+  (`pm_runtime_v8::Live`). A statement runs once nothing written after it could
+  belong to it and everything up to it type-checks; a name declared further on
+  only holds it back. All parts share one scope.
+- **What waits.** Edits to the project and quick reads of it run
+  (`live::runs_early`). The first call of any other kind waits for the real
+  call: files, exports, renders, transcription, the interface, the Store.
+  `keepPartial` and `types` calls and one-line scripts never start early.
+- **The real call** with the same text adopts the run: the whole script is
+  checked, the rest runs, and result, frames, time limit and Undo step are what
+  they always are.
+- **Otherwise nothing happened.** If the final script differs, fails its check,
+  is stopped, or another call comes first, what ran is undone before anything
+  else runs. When the person edited meanwhile their edits stay
+  (`HistoryCall::UndoSince`), and the rollback is a step of its own above them.
 
 ## Perception: pm.watch (2026-12-16)
 

@@ -18,8 +18,9 @@ use pm_kernel::commands::{
     properties::{KeyMode, SetProperty},
 };
 use pm_kernel::{
-    Command, CompCommand, ContentCommand, DocumentStore, EffectCommand, GroupCommand,
-    KeyframeCommand, LayerCommand, LibraryCommand, Origin, PropertyCommand,
+    Command, CommentAuthor, CommentCommand, CompCommand, ContentCommand, DocumentStore,
+    EffectCommand, GroupCommand, KeyframeCommand, LayerCommand, LibraryCommand,
+    Origin, PropertyCommand,
 };
 use pm_kernel::commands::transform::FrameFit;
 use pm_model::{Node, NodeKind};
@@ -27,7 +28,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 /// Commands accepted beyond the published list, documented in the script types.
-pub const MORE_OPERATIONS: &[&str] = &["set_media_ext"];
+pub const MORE_OPERATIONS: &[&str] = &["add_svg", "set_media_ext", "reply_comment", "set_comment_status"];
 pub const OPERATIONS: &[&str] = &[
     "set_property",
     "replace_keyframes",
@@ -44,10 +45,13 @@ pub const OPERATIONS: &[&str] = &[
     "duplicate_composition",
     "rename_composition",
     "delete_composition",
+    "open_composition",
     "add_layer",
     "delete_layers",
     "reorder_layer",
     "group_layers",
+    "set_smart_controls",
+    "stretch_smart_group",
     "ungroup_layers",
     "move_to_group",
     "add_effect",
@@ -121,7 +125,7 @@ fn index(v: &Value, k: &str) -> Result<usize> {
         .map(|v| v as usize)
         .ok_or_else(|| Error::invalid(format!("{k} must be a nonnegative integer")))
 }
-fn ease(v: &Value) -> Result<Option<EaseSpec>> {
+pub(crate) fn ease(v: &Value) -> Result<Option<EaseSpec>> {
     if v.is_null() {
         Ok(None)
     } else if let Some(s) = v.as_str() {
@@ -702,6 +706,25 @@ pub(crate) fn plan_edits_on_store(
     plan_on_store(scratch, gesture, selection, cleaned, time, state, mode)
 }
 
+/// Signs the comment edits among `edits` with the agent making them; a
+/// caller can't name itself (`agent` is no field of either command).
+pub(crate) fn sign_comments(edits: &mut [Result<Value>], agent: &str) {
+    for c in edits.iter_mut().flatten() {
+        if matches!(c["type"].as_str(), Some("reply_comment" | "set_comment_status")) {
+            c["agent"] = json!(agent);
+        }
+    }
+}
+fn comment_author(c: &Value) -> CommentAuthor {
+    CommentAuthor::agent(c["agent"].as_str().unwrap_or("Agent"))
+}
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or_default()
+}
+
 pub(crate) fn prepare_edits(args: &Value, mode: EditMode) -> Result<Vec<Result<Value>>> {
     let raw = args["commands"].as_array().map(Vec::as_slice).unwrap_or_default();
     if mode.atomic || raw.is_empty() {
@@ -1015,7 +1038,21 @@ fn plan_on_store(
             "edit_vector" => {
                 let id = target()?;
                 data = json!({"id":id,"pathId":c["pathId"],"action":c["action"]});
+                if c["action"] == "addAnimator" && c["patch"].is_object() {
+                    if c["patch"]["id"].is_null() {
+                        c["patch"]["id"] = json!(pm_kernel::new_id("sa"));
+                    }
+                    data["animatorId"] = c["patch"]["id"].clone();
+                }
                 crate::vector_commands::plan(&c, id, time)?
+            }
+            "add_svg" => {
+                let at = number(&c, "from", 0.)?;
+                let (w, h) = comp_size(&p);
+                let end = p.comp_field("dur").as_f64().unwrap_or(5.0);
+                let (command, drawn) = crate::vector_commands::draw(&c, at, end, (w, h))?;
+                data = drawn;
+                command
             }
             // Layer masks (w263): add, remove, set (mode, on, inverted,
             // name) and reorder; a mask's shape, feather and the rest are
@@ -1273,6 +1310,11 @@ fn plan_on_store(
                 }
                 .into()
             }
+            // Shown in the editor, in the Undo step of the edit that made it.
+            "open_composition" => CompCommand::Open {
+                comp_id: required(&c, "target")?,
+            }
+            .into(),
             "delete_composition" => {
                 let id = required(&c, "target")?;
                 data = json!({"id":id});
@@ -1345,11 +1387,43 @@ fn plan_on_store(
             "group_layers" => {
                 let group_id = pm_kernel::new_id("L");
                 data = json!({"id":group_id});
-                GroupCommand::Group {
-                    layer_ids: targets(&c, &p, &batch.selection)?,
+                let layer_ids = targets(&c, &p, &batch.selection)?;
+                let name = text(&c, "name");
+                if let Some(controls) = c.get("smartControls") {
+                    GroupCommand::Smart {
+                        group_id,
+                        members: Some(layer_ids),
+                        name,
+                        controls: model(controls),
+                    }
+                    .into()
+                } else {
+                    GroupCommand::Group {
+                        layer_ids,
+                        group_id,
+                        name,
+                        time,
+                    }
+                    .into()
+                }
+            }
+            "set_smart_controls" => {
+                let group_id = target()?;
+                data = json!({"id":group_id});
+                GroupCommand::Smart {
                     group_id,
-                    name: text(&c, "name"),
-                    time,
+                    members: None,
+                    name: None,
+                    controls: model(&c["controls"]),
+                }
+                .into()
+            }
+            "stretch_smart_group" => {
+                let group_id = target()?;
+                data = json!({"id":group_id});
+                GroupCommand::Stretch {
+                    group_id,
+                    factor: number(&c, "factor", 0.)?,
                 }
                 .into()
             }
@@ -1537,6 +1611,29 @@ fn plan_on_store(
                     options: c.get("options").map(model),
                 }
                 .into()
+            }
+            "reply_comment" => {
+                let id = required(&c, "comment")?;
+                let message_id = pm_kernel::new_id("message");
+                data = json!({"id":id,"messageId":message_id});
+                CommentCommand::Reply {
+                    id,
+                    message_id,
+                    text: required(&c, "text")?,
+                    author: comment_author(&c),
+                    at: now_ms(),
+                }
+                .into()
+            }
+            "set_comment_status" => {
+                let id = required(&c, "comment")?;
+                let resolved = match c["status"].as_str() {
+                    Some("resolved") => true,
+                    Some("open") => false,
+                    _ => return Err(Error::invalid("status must be \"resolved\" or \"open\"")),
+                };
+                data = json!({"id":id,"status":c["status"]});
+                CommentCommand::SetResolved { id, resolved, author: comment_author(&c), at: now_ms() }.into()
             }
             "create_section" => {
                 data = json!({"id":c["section"]["id"]});
@@ -1819,6 +1916,7 @@ pub fn describe(c: &Value) -> String {
         "set_expression" => "Set expression",
         "set_content" => "Edit content",
         "edit_vector" => "Edit vector",
+        "add_svg" => "Draw SVG",
         "edit_mask" => "Edit mask",
         "edit_timing" => "Edit timing",
         "set_media_ext" => "Change media",
@@ -1830,6 +1928,7 @@ pub fn describe(c: &Value) -> String {
         "duplicate_composition" => "Duplicate Composition",
         "rename_composition" => "Rename Composition",
         "delete_composition" => "Delete Composition",
+        "open_composition" => "Open Composition",
         "add_layer" => "Add layer",
         "delete_layers" => "Delete",
         "reorder_layer" => "Reorder layer",
@@ -1837,6 +1936,8 @@ pub fn describe(c: &Value) -> String {
         "remove_effect" => "Remove effect",
         "set_effect" => "Edit effect",
         "set_scene_parameter" => "Set scene control",
+        "reply_comment" => "Reply to comment",
+        "set_comment_status" => "Update comment",
         "create_section" => "Create section",
         "update_section" => "Update section",
         _ => kind,
@@ -2146,6 +2247,7 @@ fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
         ("fill", "color"),
         ("fillColor", "color"),
         ("textColor", "color"),
+        ("strokeWidth", "stroke"),
     ];
     const SHAPE: &[(&str, &str)] = &[
         ("width", "w"),
@@ -2157,7 +2259,10 @@ fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
     ];
     let aliases = match kind {
         "text" => TEXT,
-        "shape" => SHAPE,
+        "shape" => {
+            crate::vector_commands::check_shape(content)?;
+            SHAPE
+        }
         _ => return Ok(()),
     };
     let wrong = content
@@ -2359,6 +2464,23 @@ fn tracks(project: &Doc, only: Option<&HashSet<String>>) -> Result<Vec<(String, 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+
+    #[test]
+    fn smart_group_commands_round_trip_through_planner() {
+        let project = json!({"id":"P","name":"Plan","compId":"C","compName":"Main","w":320,"h":180,
+            "fps":30,"dur":4,"bg":"#000000","assets":{},"comps":{},
+            "layers":[{"id":"t","type":"text","name":"Title","from":0,"dur":2,"on":true,
+                "d":{"text":"Headline"},"p":{"opacity":{"v":100,"kf":[],"expr":null}}}]});
+        let commands = super::clean_commands(&[
+            json!({"type":"group_layers","targets":["t"],"name":"Intro","smartControls":[{"layer":"t","path":"c.text","label":"Title"}]}),
+            json!({"type":"set_smart_controls","target":"$selection","controls":[{"layer":"t","path":"opacity","label":"Visibility"}]}),
+            json!({"type":"stretch_smart_group","target":"$selection","factor":1.5}),
+        ]).unwrap();
+        let batch =
+            super::plan_cleaned_with_definitions(&project, &[], &commands, 0., None).unwrap();
+        assert_eq!(batch.commands.len(), 3);
+        assert_eq!(batch.results[0]["data"]["id"], batch.selection[0]);
+    }
 
     #[test]
     fn label_color_patch_validates_names_hex_and_reset() {

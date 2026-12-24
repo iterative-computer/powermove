@@ -124,48 +124,18 @@ pub fn active(block: Option<&Block>, name: &str) -> bool {
     block.is_some_and(|b| b.members.iter().any(|m| m.name == name && m.active))
 }
 
-/// Replace only the uniform block's simple field reads in generated MSL.
-/// An unexpected writer representation keeps the original pipeline.
-fn specialize_glow_blur(source: &str) -> Option<String> {
-    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let mut source = source.to_owned();
-    for (field, constant) in [
-        (".u_pass", "6"),
-        (".u_highQuality", "0.0f"),
-        (".u_dispersion", "0.0f"),
-    ] {
-        let mut rewritten = String::with_capacity(source.len());
-        let mut from = 0;
-        for (at, _) in source.match_indices(field) {
-            let after = at + field.len();
-            if source[after..].starts_with(ident) {
-                continue;
-            }
-            let head = &source[from..at];
-            let (object, close) = head.strip_suffix(')').map_or((head, false), |s| (s, true));
-            let name = object.rsplit(|c: char| !ident(c)).next()?;
-            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-                return None;
-            }
-            let start = object.len() - name.len();
-            let prefix = &head[..start];
-            let prefix = if close {
-                prefix.strip_suffix('(')?
-            } else {
-                prefix
-            };
-            rewritten.push_str(prefix);
-            rewritten.push_str(constant);
-            from = after;
-        }
-        if from == 0 {
-            return None;
-        }
-        rewritten.push_str(&source[from..]);
-        source = rewritten;
-    }
-    Some(source)
-}
+/// The blur passes of the reviewed packed glow, written out for standard
+/// quality, zero angle and zero dispersion.
+const PACKED_GLOW: &str = include_str!("packed_glow.metal");
+
+/// The uniforms [`PACKED_GLOW`] reads, where it reads them.
+const PACKED_GLOW_LAYOUT: [(&str, u32); 5] = [
+    ("u_texel", 24),
+    ("u_radius", 48),
+    ("u_falloff", 64),
+    ("u_aspect", 100),
+    ("u_pass", 128),
+];
 
 /// One compiled program, with pipelines per target format.
 pub struct GpuProgram {
@@ -193,7 +163,7 @@ pub struct GpuProgram {
     pub(crate) inactive_fragment: Vec<usize>,
     pub(crate) inactive_vertex: Vec<usize>,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
-    glow_blur: HashMap<wgpu::TextureFormat, Option<wgpu::RenderPipeline>>,
+    packed_glow: HashMap<wgpu::TextureFormat, Option<wgpu::RenderPipeline>>,
 }
 
 /// Validation, internal (translation and Metal), and out-of-memory scopes,
@@ -493,7 +463,7 @@ impl GpuProgram {
             inactive_fragment,
             inactive_vertex,
             pipelines: HashMap::new(),
-            glow_blur: HashMap::new(),
+            packed_glow: HashMap::new(),
         })
     }
 
@@ -617,7 +587,7 @@ impl GpuProgram {
             inactive_fragment,
             inactive_vertex,
             pipelines: HashMap::new(),
-            glow_blur: HashMap::new(),
+            packed_glow: HashMap::new(),
         })
     }
 
@@ -649,23 +619,9 @@ impl GpuProgram {
                         &self.fragment.entry_point,
                     )
                     .map_err(|e| Failure::new(FailureStage::NagaValidate, e))?;
-                    // Only packed glow (`specialize_glow_blur`) re-reads MSL text later.
-                    if !stage
-                        .msl
-                        .as_deref()
-                        .is_some_and(|s| s.contains(".u_dispersion"))
-                    {
-                        stage.msl = None;
-                    }
+                    stage.msl = None;
                     self.fragment_half = Some(stage);
-                    if !self
-                        .fragment
-                        .msl
-                        .as_deref()
-                        .is_some_and(|s| s.contains(".u_dispersion"))
-                    {
-                        self.fragment.msl = None;
-                    }
+                    self.fragment.msl = None;
                 }
             }
             let scopes = push_scopes(device);
@@ -682,48 +638,51 @@ impl GpuProgram {
         Ok(&self.pipelines[&format])
     }
 
-    /// The pinned packed glow's final blur for a zero-dispersion,
-    /// standard-quality instance. Only the uniform loads change. The same
-    /// shader samples the same texels and accumulates them in the same order.
-    #[doc(hidden)]
-    pub fn glow_blur_pipeline(
+    /// The blur passes (1 to 6) of the reviewed packed glow, for an instance
+    /// at standard quality without dispersion: the texels of the program's
+    /// own passes, bit for bit, without the taps those settings skip. `None`
+    /// where Metal does not take the shader.
+    pub fn packed_glow_pipeline(
         &mut self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
     ) -> Option<&wgpu::RenderPipeline> {
-        if !self.glow_blur.contains_key(&format) {
-            let variant = (|| {
-                let stage = if format == wgpu::TextureFormat::Rgba16Float {
-                    self.fragment_half.as_ref().unwrap_or(&self.fragment)
-                } else {
-                    &self.fragment
-                };
-                let source = specialize_glow_blur(stage.msl.as_deref()?)?;
-                let scopes = push_scopes(device);
-                let specialized = crate::glsl::msl_stage(
-                    device,
-                    "pm packed glow blur",
-                    source,
-                    &stage.entry_point,
-                );
-                let pipeline = specialized
-                    .ok()
-                    .map(|s| self.make_pipeline(device, format, &s));
-                if pop_error(scopes).is_some() {
-                    None
-                } else {
-                    pipeline
-                }
-            })();
-            if std::env::var_os("PM_ENGINE_TRACE").is_some() {
-                eprintln!(
-                    "PM_PACKED_GLOW_VARIANT {format:?} ready={}",
-                    variant.is_some()
-                );
-            }
-            self.glow_blur.insert(format, variant);
+        if !self.packed_glow.contains_key(&format) {
+            let pipeline = self.make_packed_glow(device, format);
+            self.packed_glow.insert(format, pipeline);
         }
-        self.glow_blur.get(&format)?.as_ref()
+        self.packed_glow.get(&format)?.as_ref()
+    }
+
+    fn make_packed_glow(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Option<wgpu::RenderPipeline> {
+        let block = self.fragment_block.as_ref()?;
+        let laid_out = PACKED_GLOW_LAYOUT.iter().all(|&(name, offset)| {
+            block
+                .members
+                .iter()
+                .any(|m| m.name == name && m.offset == offset)
+        });
+        let samplers = self.samplers.iter().map(|(name, _)| name.as_str());
+        if !pm_gpu::msl::supported(device) || !laid_out || !samplers.eq(["u_orig", "u_tex"]) {
+            return None;
+        }
+        let source = if format == wgpu::TextureFormat::Rgba16Float {
+            crate::glsl::half_store(PACKED_GLOW, "main_")?
+        } else {
+            PACKED_GLOW.to_owned()
+        };
+        let scopes = push_scopes(device);
+        let pipeline = crate::glsl::msl_stage(device, "pm packed glow", source, "main_")
+            .ok()
+            .map(|stage| self.make_pipeline(device, format, &stage));
+        match pop_error(scopes) {
+            None => pipeline,
+            Some(_) => None,
+        }
     }
 
     fn make_pipeline(
@@ -822,21 +781,6 @@ impl GpuProgram {
 mod tests {
     use super::*;
     use pm_glsl::reflect::Member;
-
-    #[test]
-    fn glow_rewrite_requires_simple_uniform_reads() {
-        let fields = "p.u_highQuality + (p).u_dispersion + p.u_passes";
-        for pass in ["p.u_pass", "(p).u_pass"] {
-            assert_eq!(
-                specialize_glow_blur(&format!("{pass} + {fields}")).as_deref(),
-                Some("6 + 0.0f + 0.0f + p.u_passes")
-            );
-        }
-        for pass in ["(*p).u_pass", "a[i].u_pass", "p.u_passes"] {
-            assert_eq!(specialize_glow_blur(&format!("{pass} + {fields}")), None);
-        }
-        assert_eq!(specialize_glow_blur("p.u_pass + p.u_highQuality"), None);
-    }
 
     fn block() -> Block {
         let m = |name: &str, offset, ty| Member {

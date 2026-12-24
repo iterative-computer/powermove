@@ -86,10 +86,11 @@ callback:async token=>{try{const response=await fetch('/v1/human/verify',{method
     const proof = await read(c.env, body.ticket, 'challenge');
     if (!proof) throw unavailable();
     let result: { success?: boolean; hostname?: string; action?: string; cdata?: string };
+    const remoteip = c.req.header('cf-connecting-ip');
     try {
       const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10_000),
-        body: JSON.stringify({ secret: c.env.TURNSTILE_SECRET_KEY, response: body.token, ...(clientIp(c) !== 'unknown' ? { remoteip: clientIp(c) } : {}) })
+        body: JSON.stringify({ secret: c.env.TURNSTILE_SECRET_KEY, response: body.token, ...(remoteip && { remoteip }) })
       });
       if (!response.ok) throw unavailable();
       result = await response.json();
@@ -107,6 +108,8 @@ callback:async token=>{try{const response=await fetch('/v1/human/verify',{method
     if (!enabled(c.env)) throw unavailable();
     const body = await c.req.json().catch(() => null) as { ticket?: unknown } | null;
     if (typeof body?.ticket !== 'string' || !await read(c.env, body.ticket, 'challenge')) throw unavailable();
+    // Counted in the database, so only a ticket this Worker signed gets this far.
+    await enforce(c, 'human_result_ip', clientIp(c));
     const [receipt] = await c.var.data.db.delete(verification).where(and(
       eq(verification.id, `human:${await hash(body.ticket)}`), gt(verification.expiresAt, new Date())
     )).returning({ clearance: verification.value });

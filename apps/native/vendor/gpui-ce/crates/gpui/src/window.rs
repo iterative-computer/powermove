@@ -1,4 +1,5 @@
 // Powermove modified: native S2 interop; see vendor/gpui-ce/POWERMOVE.md.
+use crate::asked::Question;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasTile, AvailableSpace, BackdropFilter, Background, BorderStyle, Bounds,
@@ -524,6 +525,13 @@ pub(crate) struct FocusRef {
 impl FocusId {
     /// Obtains whether the element associated with this handle is currently focused.
     pub fn is_focused(&self, window: &Window) -> bool {
+        window.asks(Question::Focused(*self));
+        self.holds_focus(window)
+    }
+
+    /// [`Self::is_focused`] for the element that tracks this handle, whose
+    /// view draws again whenever it gains or loses the focus.
+    pub(crate) fn holds_focus(&self, window: &Window) -> bool {
         window.focus == Some(*self)
     }
 
@@ -928,10 +936,8 @@ impl HitboxId {
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
-            return false;
-        }
-        self.hit_test(window)
+        // The input's kind matters only under the pointer (P-ASKED).
+        self.hit_test(window) && !window.last_input_was_keyboard()
     }
 
     /// Checks if the hitbox with this ID is currently hovered, regardless of the last
@@ -1126,7 +1132,7 @@ pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
     parent_node: DispatchNodeId,
-    element_id_stack: SmallVec<[ElementId; 32]>,
+    element_id: GlobalElementId,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
@@ -1155,7 +1161,7 @@ pub(crate) struct Frame {
     /// a reused view's paint, a replayed scroll layer's included).
     pub(crate) slot_regions: Vec<usize>,
     #[cfg(any(test, feature = "headless-support"))]
-    pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    pub(crate) debug_bounds: DebugBounds,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1176,9 +1182,28 @@ pub(crate) struct PrepaintStateIndex {
     a11y_index: usize,
 }
 
+/// The bounds painted under each debug selector, in paint order: a replayed
+/// view's are carried over by range like the rest of its paint.
+#[cfg(any(test, feature = "headless-support"))]
+#[derive(Default)]
+pub(crate) struct DebugBounds(Vec<(String, Bounds<Pixels>)>);
+
+#[cfg(any(test, feature = "headless-support"))]
+impl DebugBounds {
+    pub(crate) fn insert(&mut self, selector: String, bounds: Bounds<Pixels>) {
+        self.0.push((selector, bounds));
+    }
+    /// The last painted under `selector`.
+    pub(crate) fn get(&self, selector: &str) -> Option<&Bounds<Pixels>> {
+        self.0.iter().rev().find(|(s, _)| s == selector).map(|(_, bounds)| bounds)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
+    #[cfg(any(test, feature = "headless-support"))]
+    debug_bounds_index: usize,
     mouse_listeners_index: usize,
     pointer_observers_index: usize,
     input_handlers_index: usize,
@@ -1209,7 +1234,7 @@ impl Frame {
             slot_regions: Vec::new(),
 
             #[cfg(any(test, feature = "headless-support"))]
-            debug_bounds: FxHashMap::default(),
+            debug_bounds: DebugBounds::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -1239,7 +1264,7 @@ impl Frame {
 
         #[cfg(any(test, feature = "headless-support"))]
         {
-            self.debug_bounds.clear();
+            self.debug_bounds.0.clear();
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1329,7 +1354,8 @@ pub struct Window {
     pub(crate) collecting_inline: bool,
     pub(crate) current_inline_fragments: Option<Arc<[Bounds<Pixels>]>>,
     pub(crate) root: Option<AnyView>,
-    pub(crate) element_id_stack: SmallVec<[ElementId; 32]>,
+    /// The element being drawn (P-ID-PATH).
+    pub(crate) element_id: GlobalElementId,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
     pub(crate) measurement_direction: ResolvedDirection,
     pub(crate) measurement_unicode_bidi: UnicodeBidi,
@@ -1351,8 +1377,12 @@ pub struct Window {
     next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+    #[cfg(any(test, feature = "headless-support"))]
+    next_frame_askers: RefCell<Vec<&'static std::panic::Location<'static>>>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    /// Powermove P-ASKED: what each view's drawing asked the window.
+    pub(crate) asked_views: crate::asked::AskedViews,
     /// Powermove P-SCROLL-LAYER: recorded scroll content (`crate::scroll_layer`).
     pub(crate) scroll_layers: FxHashMap<crate::scroll_layer::ScrollLayerKey, crate::scroll_layer::ScrollLayer>,
     /// Inside a scroll layer's recording: cached views draw in full there
@@ -1364,11 +1394,20 @@ pub struct Window {
     /// waits until the steps stop (as AppKit's tracking areas do), or every
     /// row passing under a still pointer would draw its view again.
     pub(crate) scroll_layer_moving: bool,
+    /// A driven layer (one its owner steps) is moving: the hover waits for
+    /// its settle.
+    pub(crate) scroll_layer_driven_moving: bool,
     /// The extent the last scrolling div computed (a layer reads it for its own).
     pub(crate) last_scroll_max: Point<Pixels>,
     scroll_layer_pending_deferred: Vec<usize>,
     /// Layers resting, and the frame each records again.
     scroll_layer_rest: FxHashMap<crate::scroll_layer::ScrollLayerKey, u64>,
+    /// The edge fades of the scroll layer about to begin (set by its div).
+    pub(crate) scroll_layer_edges: Option<crate::scroll_layer::EdgeFades>,
+    /// Counts the divs that would record a layer (P-MOVED-VIEW).
+    pub(crate) scroll_layers_begun: u64,
+    /// Powermove P-MOVED-VIEW: the moved view whose recording is being painted.
+    pub(crate) moved_view_layer: Option<crate::scroll_layer::ScrollLayerKey>,
     /// Powermove P-SLOT-REGION: scrolling divs' regions (`crate::slot_region`).
     pub(crate) slot_regions: FxHashMap<usize, crate::slot_region::RegionRecord>,
     pub(crate) slot_regions_open: Vec<crate::slot_region::OpenRegion>,
@@ -2183,7 +2222,7 @@ impl Window {
             collecting_inline: false,
             current_inline_fragments: None,
             root: None,
-            element_id_stack: SmallVec::default(),
+            element_id: GlobalElementId::default(),
             text_style_stack: Vec::new(),
             measurement_direction: ResolvedDirection::LeftToRight,
             measurement_unicode_bidi: UnicodeBidi::Normal,
@@ -2196,18 +2235,25 @@ impl Window {
             focused_text_input_active: false,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+            #[cfg(any(test, feature = "headless-support"))]
+            next_frame_askers: Default::default(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            asked_views: crate::asked::AskedViews::new(cx),
             scroll_layers: FxHashMap::default(),
             scroll_layer_depth: 0,
             scroll_layer_frame: 0,
             scroll_layer_moving: false,
+            scroll_layer_driven_moving: false,
             last_scroll_max: Point::default(),
             scroll_layer_pending_deferred: Vec::new(),
             scroll_layer_rest: FxHashMap::default(),
+            scroll_layer_edges: None,
+            scroll_layers_begun: 0,
+            moved_view_layer: None,
             slot_regions: FxHashMap::default(),
             slot_regions_open: Vec::new(),
             slot_regions_sent: false,
@@ -2458,7 +2504,7 @@ mod content_mask_tests {
 }
 
 impl Window {
-    fn mark_view_dirty(&mut self, view_id: EntityId) {
+    pub(crate) fn mark_view_dirty(&mut self, view_id: EntityId) {
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
         // should already be dirty.
         for view_id in self
@@ -2549,6 +2595,7 @@ impl Window {
 
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
     pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
+        self.asks(Question::Focus);
         self.focus
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
     }
@@ -2570,11 +2617,11 @@ impl Window {
             return;
         }
 
-        self.focus = Some(handle.id);
+        let from = self.focus.replace(handle.id);
         self.focus_generation = self.focus_generation.wrapping_add(1);
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        self.focus_moved(from);
     }
 
     /// Remove focus from all elements within this context's window.
@@ -2588,8 +2635,8 @@ impl Window {
         if self.focus.is_some() {
             self.focus_generation = self.focus_generation.wrapping_add(1);
         }
-        self.focus = None;
-        self.refresh();
+        let from = self.focus.take();
+        self.focus_moved(from);
     }
 
     /// Blur the window and don't allow anything in it to be focused again.
@@ -2881,6 +2928,10 @@ impl Window {
             let loc = std::panic::Location::caller();
             eprintln!("PM_NEXT_FRAME {}:{}", loc.file(), loc.line());
         }
+        #[cfg(any(test, feature = "headless-support"))]
+        self.next_frame_askers
+            .borrow_mut()
+            .push(std::panic::Location::caller());
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
         self.platform_window.schedule_frame();
         // Next-frame callbacks create frame demand without dirtying the
@@ -2916,12 +2967,31 @@ impl Window {
     /// next frame.
     #[cfg(any(test, feature = "headless-support"))]
     pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
+        self.next_frame_askers.borrow_mut().clear();
         let callbacks = self.next_frame_callbacks.take();
         let count = callbacks.len();
         for callback in callbacks {
             callback(self, cx);
         }
         count
+    }
+
+    /// Where the next frame was asked for, since the last one delivered.
+    #[cfg(any(test, feature = "headless-support"))]
+    pub fn next_frame_askers(&self) -> Vec<&'static std::panic::Location<'static>> {
+        self.next_frame_askers.borrow().clone()
+    }
+
+    /// Delivers one display frame as a real window's does: its frame callbacks
+    /// run, then it draws if anything invalidated it. Returns whether it drew.
+    #[cfg(any(test, feature = "headless-support"))]
+    pub fn simulate_display_frame(&mut self, cx: &mut App) -> bool {
+        self.simulate_next_frame(cx);
+        let dirty = self.invalidator.is_dirty();
+        if dirty {
+            self.draw(cx).clear(cx);
+        }
+        dirty
     }
 
     /// Spawn the future returned by the given closure on the application thread pool.
@@ -3082,6 +3152,58 @@ impl Window {
     #[cfg(any(test, feature = "headless-support"))]
     pub fn painted_quads(&self) -> Vec<Quad> {
         self.rendered_frame.scene.quads.clone()
+    }
+
+    /// The filter and opacity groups in the most recently rendered frame's
+    /// scene (tests), as [`Self::painted_quads`].
+    #[cfg(any(test, feature = "headless-support"))]
+    pub fn painted_filter_boundaries(&self) -> Vec<crate::FilterBoundary> {
+        self.rendered_frame.scene.filter_boundaries.clone()
+    }
+
+    /// Everything the most recently rendered frame shows (tests), sorted and
+    /// without its place in the drawing order: two frames that look alike
+    /// answer alike, however much of each was replayed.
+    #[cfg(any(test, feature = "headless-support"))]
+    pub fn painted_primitives(&self) -> Vec<String> {
+        fn shown<'a, T: std::fmt::Debug + 'a>(
+            all: &'a [T],
+            clip: impl Fn(&T) -> (Bounds<ScaledPixels>, Bounds<ScaledPixels>) + 'a,
+        ) -> impl Iterator<Item = String> + 'a {
+            all.iter()
+                .filter(move |one| {
+                    let (bounds, mask) = clip(one);
+                    !bounds.intersect(&mask).is_empty()
+                })
+                .map(|one| {
+                    let mut text = format!("{one:?}");
+                    for field in ["id: PathId(", "order: "] {
+                        if let Some(at) = text.find(field)
+                            && let Some(end) = text[at..].find(", ")
+                        {
+                            text.replace_range(at..at + end + 2, "");
+                        }
+                    }
+                    text
+                })
+        }
+        let scene = &self.rendered_frame.scene;
+        let mut all: Vec<String> = shown(&scene.shadows, |s| (s.bounds, s.content_mask.bounds))
+            .chain(shown(&scene.quads, |q| (q.bounds, q.content_mask.bounds)))
+            .chain(shown(&scene.paths, |p| (p.bounds, p.content_mask.bounds)))
+            .chain(shown(&scene.underlines, |u| (u.bounds, u.content_mask.bounds)))
+            .chain(shown(&scene.monochrome_sprites, |s| (s.bounds, s.content_mask.bounds)))
+            .chain(shown(&scene.subpixel_sprites, |s| (s.bounds, s.content_mask.bounds)))
+            .chain(shown(&scene.polychrome_sprites, |s| (s.bounds, s.content_mask.bounds)))
+            .chain(shown(&scene.surfaces, |s| (s.bounds, s.content_mask.bounds)))
+            .chain(scene.filter_boundaries.iter().map(|f| {
+                let mut f = f.clone();
+                f.order = 0;
+                format!("{f:?}")
+            }))
+            .collect();
+        all.sort();
+        all
     }
 
     /// Set the content size of the window.
@@ -3283,7 +3405,7 @@ impl Window {
         f: impl FnOnce(&GlobalElementId, &mut Self) -> R,
     ) -> R {
         self.with_id(element_id, |this| {
-            let global_id = GlobalElementId(Arc::from(&*this.element_id_stack));
+            let global_id = this.element_id.clone();
 
             f(&global_id, this)
         })
@@ -3296,9 +3418,9 @@ impl Window {
         element_id: impl Into<ElementId>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.element_id_stack.push(element_id.into());
+        self.element_id = self.element_id.child(element_id.into());
         let result = f(self);
-        self.element_id_stack.pop();
+        self.element_id = self.element_id.parent();
         result
     }
 
@@ -3493,6 +3615,7 @@ impl Window {
     /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
+        self.asks(Question::Input);
         self.last_input_modality == InputModality::Keyboard
     }
 
@@ -3502,11 +3625,12 @@ impl Window {
     pub fn note_keyboard_input(&mut self) {
         if self.last_input_modality != InputModality::Keyboard {
             self.last_input_modality = InputModality::Keyboard;
-            self.refresh();
+            self.input_kind_changed();
         }
     }
 
     pub(crate) fn last_input_was_touch(&self) -> bool {
+        self.asks(Question::Input);
         self.last_input_modality == InputModality::Touch
     }
 
@@ -3516,7 +3640,8 @@ impl Window {
         self.pointer_hover_suppressed = suppressed;
     }
 
-    pub(crate) fn pointer_hover_suppressed(&self) -> bool {
+    /// Whether hover is suppressed for such a gesture.
+    pub fn pointer_hover_suppressed(&self) -> bool {
         self.pointer_hover_suppressed
     }
 
@@ -3663,7 +3788,12 @@ impl Window {
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
-        if !self.scroll_layer_moving {
+        // Replayed scroll steps too: the hover follows the rows a scroll
+        // moves under a still pointer, so it is right the moment the scroll
+        // stops (PM-710 on screen: waiting for the layer's settle showed no
+        // hover for 150 ms and more after a stop). A driven layer's owner
+        // (the timeline) draws its own hover once its steps settle.
+        if !self.scroll_layer_driven_moving {
             self.notify_pointer_observers(PointerChangeCause::Layout, cx);
         }
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
@@ -3671,7 +3801,7 @@ impl Window {
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
         if self.focus != focus_before_listeners {
-            self.refresh();
+            self.focus_moved(focus_before_listeners);
         }
         self.needs_present.set(true);
         self.platform_window.painted();
@@ -4004,7 +4134,7 @@ impl Window {
     }
 
     fn prepaint_deferred_draws(&mut self, cx: &mut App) {
-        assert_eq!(self.element_id_stack.len(), 0);
+        assert!(self.element_id.is_empty());
 
         // Process deferred draws in multiple rounds to support nesting.
         // Each round processes all current deferred draws, which may push new ones.
@@ -4042,8 +4172,7 @@ impl Window {
                     prepaint_range,
                 ) = {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
-                    self.element_id_stack
-                        .clone_from(&deferred_draw.element_id_stack);
+                    self.element_id.clone_from(&deferred_draw.element_id);
                     self.text_style_stack
                         .clone_from(&deferred_draw.text_style_stack);
                     (
@@ -4078,14 +4207,14 @@ impl Window {
                     prepaint_start..prepaint_end;
             }
 
-            self.element_id_stack.clear();
+            self.element_id = GlobalElementId::default();
             self.text_style_stack.clear();
             round_start = round_end;
         }
     }
 
     fn paint_deferred_draws(&mut self, cx: &mut App) {
-        assert_eq!(self.element_id_stack.len(), 0);
+        assert!(self.element_id.is_empty());
 
         // Paint all deferred draws in priority order.
         // Since prepaint has already processed nested deferreds, we just paint them all.
@@ -4102,8 +4231,7 @@ impl Window {
         let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
         for deferred_draw_ix in traversal_order {
             let mut deferred_draw = &mut deferred_draws[deferred_draw_ix];
-            self.element_id_stack
-                .clone_from(&deferred_draw.element_id_stack);
+            self.element_id.clone_from(&deferred_draw.element_id);
             self.next_frame
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
@@ -4125,7 +4253,7 @@ impl Window {
             deferred_draw.paint_range = paint_start..paint_end;
         }
         self.next_frame.deferred_draws = deferred_draws;
-        self.element_id_stack.clear();
+        self.element_id = GlobalElementId::default();
     }
 
     fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
@@ -4197,7 +4325,7 @@ impl Window {
                 .map(|deferred_draw| DeferredDraw {
                     current_view: deferred_draw.current_view,
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
-                    element_id_stack: deferred_draw.element_id_stack.clone(),
+                    element_id: deferred_draw.element_id.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
@@ -4214,6 +4342,7 @@ impl Window {
     /// come from its recording, shifted to its offset now.
     fn reuse_hitboxes(&mut self, range: Range<usize>) {
         let previous = self.scroll_layer_frame - 1;
+        let scale_factor = self.scale_factor();
         let mut inside: Vec<(usize, crate::scroll_layer::ScrollLayerKey)> = self
             .scroll_layers
             .iter()
@@ -4239,7 +4368,7 @@ impl Window {
             let begin = self.next_frame.hitboxes.len();
             let current = layer.current();
             if layer.shiftable && layer.replayed_hitboxes != Some(current) {
-                self.next_frame.hitboxes.extend(layer.shifted_hitboxes());
+                self.next_frame.hitboxes.extend(layer.shifted_hitboxes(scale_factor));
                 layer.replayed_hitboxes = Some(current);
             } else {
                 self.next_frame.hitboxes.extend(
@@ -4265,24 +4394,61 @@ impl Window {
         driven: bool,
     ) -> Option<crate::scroll_layer::ScrollLayerKey> {
         let key = crate::scroll_layer::key(offset);
-        let frame_now = self.scroll_layer_frame;
-        if self.scroll_layer_rest.get(&key).is_some_and(|until| *until > frame_now) {
+        let edges = self.scroll_layer_edges.take().filter(|e| e.key == key);
+        // Nothing to scroll (content no larger than the div): no wheel step
+        // can move it, so it records nothing and a layer inside it stays a
+        // layer of its own (PM-710: a panel's body that fits its slot made the
+        // panel's own scroller a nested layer, which draws its view again).
+        // A driven layer is stepped by its owner whatever its extent (the
+        // timeline steps its rows layer on every vertical wheel event).
+        if !driven && self.last_scroll_max.x <= px(0.) && self.last_scroll_max.y <= px(0.) {
+            self.scroll_layers.remove(&key);
             return None;
         }
+        self.scroll_layers_begun += 1;
+        if !driven && self.scroll_layer_rests(key) {
+            return None;
+        }
+        let base = self.element_offset() - *offset.borrow();
+        let max = self.last_scroll_max;
+        self.record_scroll_layer(offset, base, reach, max, edges);
+        Some(key)
+    }
+
+    /// Whether a layer rests: recorded a few frames in a row with no step
+    /// between, it draws without recording for a while.
+    fn scroll_layer_rests(&mut self, key: crate::scroll_layer::ScrollLayerKey) -> bool {
+        let frame_now = self.scroll_layer_frame;
+        if self.scroll_layer_rest.get(&key).is_some_and(|until| *until > frame_now) {
+            return true;
+        }
         self.scroll_layer_rest.remove(&key);
-        if !driven && let Some(layer) = self.scroll_layers.get_mut(&key) {
+        if let Some(layer) = self.scroll_layers.get_mut(&key) {
             let idle = layer.frame + 1 == frame_now && layer.generation == layer.recorded_at;
             layer.idle_records = if idle { layer.idle_records + 1 } else { 0 };
             if layer.idle_records >= crate::scroll_layer::IDLE_RECORDS {
                 self.scroll_layer_rest
                     .insert(key, frame_now + crate::scroll_layer::REST);
                 self.scroll_layers.remove(&key);
-                return None;
+                return true;
             }
         }
+        false
+    }
+
+    /// Starts recording a layer: what follows prepaints against the
+    /// recording's mask, until [`Self::end_scroll_layer_prepaint`].
+    fn record_scroll_layer(
+        &mut self,
+        offset: &Rc<RefCell<Point<Pixels>>>,
+        base: Point<Pixels>,
+        reach: Point<Pixels>,
+        max: Point<Pixels>,
+        edges: Option<crate::scroll_layer::EdgeFades>,
+    ) {
+        let key = crate::scroll_layer::key(offset);
         let clip = self.content_mask();
         let mask = crate::scroll_layer::recording_mask(&clip, reach);
-        let max = self.last_scroll_max;
         let view = self.current_view();
         let frame = self.scroll_layer_frame;
         let start = self.next_frame.hitboxes.len();
@@ -4297,6 +4463,9 @@ impl Window {
                 reach,
                 max,
                 clip: clip.clone(),
+                edges: None,
+                base: Point::default(),
+                drawn: Bounds::default(),
                 ops: Vec::new(),
                 hitboxes: Vec::new(),
                 hitbox_range: 0..0,
@@ -4312,9 +4481,12 @@ impl Window {
         layer.view = view;
         layer.offset = offset.clone();
         layer.recorded = *offset.borrow();
+        layer.base = base;
+        layer.drawn = mask.bounds;
         layer.reach = reach;
         layer.max = max;
         layer.clip = clip;
+        layer.edges = edges;
         layer.hitbox_range = start..start;
         layer.frame = frame;
         layer.recorded_at = layer.generation;
@@ -4328,7 +4500,56 @@ impl Window {
         self.scroll_layer_pending_deferred.push(deferred);
         self.content_mask_stack.push(mask);
         self.scroll_layer_depth += 1;
+    }
+
+    /// Powermove P-MOVED-VIEW: a cached view that its parent moves is about
+    /// to prepaint at the place in `place`: it records what it draws as a
+    /// layer of its own, `reach` past its clip above and below. `moved` when
+    /// the last frame drew it elsewhere (a layer at rest records again).
+    pub(crate) fn begin_view_layer(
+        &mut self,
+        place: &Rc<RefCell<Point<Pixels>>>,
+        reach: Pixels,
+        moved: bool,
+    ) -> Option<crate::scroll_layer::ScrollLayerKey> {
+        let key = crate::scroll_layer::key(place);
+        if moved {
+            self.scroll_layer_rest.remove(&key);
+        } else if self.scroll_layer_rests(key) {
+            return None;
+        }
+        let reach = reach.min(self.content_mask().bounds.size.height * crate::scroll_layer::REACH);
+        self.record_scroll_layer(
+            place,
+            Point::default(),
+            Point::new(px(0.), reach),
+            Point::default(),
+            None,
+        );
         Some(key)
+    }
+
+    /// Powermove P-MOVED-VIEW: shows a cached view's recording at `bounds`
+    /// under the clip now, instead of drawing the view there. False when it
+    /// has none, or not of what shows there.
+    pub(crate) fn move_view_layer(
+        &mut self,
+        place: &Rc<RefCell<Point<Pixels>>>,
+        bounds: Bounds<Pixels>,
+        cx: &mut App,
+    ) -> bool {
+        let key = crate::scroll_layer::key(place);
+        let clip = self.content_mask();
+        let previous = self.scroll_layer_frame - 1;
+        let Some(layer) = self.scroll_layers.get_mut(&key).filter(|l| l.frame == previous) else {
+            return false;
+        };
+        if !layer.move_to(bounds, clip) {
+            return false;
+        }
+        let (view, generation) = (layer.view, layer.generation);
+        self.settle_scroll_layer(key, view, generation, cx);
+        true
     }
 
     /// Ends a scroll layer's prepaint: its hitboxes are kept as drawn and
@@ -4427,7 +4648,9 @@ impl Window {
             }
             return false;
         };
-        self.scroll_layer_step(key, view, cx)
+        let stepped = self.scroll_layer_step(key, view, false, cx);
+        self.scroll_layer_driven_moving |= stepped;
+        stepped
     }
 
     /// A wheel step on a scroll layer that only moves its offset: when the
@@ -4439,6 +4662,7 @@ impl Window {
         &mut self,
         key: crate::scroll_layer::ScrollLayerKey,
         view: EntityId,
+        edges_changed: bool,
         cx: &mut App,
     ) -> bool {
         let refused = |why: &str| {
@@ -4464,10 +4688,26 @@ impl Window {
             return refused("reach");
         }
         *layer.offset.borrow_mut() = offset;
+        if !layer.fit_edges(edges_changed) {
+            return refused("edges");
+        }
         layer.generation += 1;
         let generation = layer.generation;
-        self.scroll_layer_moving = true;
         self.invalidator.set_dirty(true);
+        self.settle_scroll_layer(key, view, generation, cx);
+        true
+    }
+
+    /// The layer moved without drawing its view: the view draws in full once
+    /// the steps stop.
+    fn settle_scroll_layer(
+        &mut self,
+        key: crate::scroll_layer::ScrollLayerKey,
+        view: EntityId,
+        generation: u64,
+        cx: &mut App,
+    ) {
+        self.scroll_layer_moving = true;
         self.spawn(cx, async move |cx| {
             cx.background_executor()
                 .timer(crate::scroll_layer::SETTLE)
@@ -4478,9 +4718,11 @@ impl Window {
                 match window.scroll_layers.get(&key) {
                     None => {
                         window.scroll_layer_moving = false;
+                        window.scroll_layer_driven_moving = false;
                     }
                     Some(l) if l.generation == generation => {
                         window.scroll_layer_moving = false;
+                        window.scroll_layer_driven_moving = false;
                         if l.recorded_at != generation {
                             cx.notify(view);
                         }
@@ -4491,12 +4733,13 @@ impl Window {
             .ok();
         })
         .detach();
-        true
     }
 
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
+            #[cfg(any(test, feature = "headless-support"))]
+            debug_bounds_index: self.next_frame.debug_bounds.0.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             pointer_observers_index: self.next_frame.pointer_observers.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
@@ -4509,6 +4752,15 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        // A step of a scroll layer moves what was painted in it: the bounds
+        // are known again once its view draws.
+        #[cfg(any(test, feature = "headless-support"))]
+        if !self.scroll_layer_moving {
+            self.next_frame.debug_bounds.0.extend_from_slice(
+                &self.rendered_frame.debug_bounds.0
+                    [range.start.debug_bounds_index..range.end.debug_bounds_index],
+            );
+        }
         Rc::make_mut(&mut self.next_frame.pointer_observers).extend(
             self.rendered_frame.pointer_observers
                 [range.start.pointer_observers_index..range.end.pointer_observers_index]
@@ -4888,9 +5140,9 @@ impl Window {
         element_id: impl Into<ElementId>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.element_id_stack.push(element_id.into());
+        self.element_id = self.element_id.child(element_id.into());
         let result = f(self);
-        self.element_id_stack.pop();
+        self.element_id = self.element_id.parent();
         result
     }
 
@@ -5126,7 +5378,7 @@ impl Window {
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
             parent_node,
-            element_id_stack: self.element_id_stack.clone(),
+            element_id: self.element_id.clone(),
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
             rem_size: self.rem_size(),
@@ -5377,23 +5629,8 @@ impl Window {
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
-        let snapped_bounds = self.snap_bounds(quad.bounds);
-        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
         let has_background = !quad.background.is_transparent();
-        let quad = Quad {
-            order: 0,
-            bounds: snapped_bounds,
-            content_mask: self.snapped_content_mask(),
-            background: quad.background.into(),
-            border_color: quad.border_color.into(),
-            corner_radii: quad.corner_radii.scale(self.scale_factor()),
-            border_widths: snapped_border_widths,
-            border_style: quad.border_style,
-            border_dashed_length: quad.border_dashed_length,
-            border_dashed_gap: quad.border_dashed_gap,
-            corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
-            padding: 0,
-        };
+        let quad = self.scene_quad(quad);
 
         if has_background {
             self.next_frame.scene.insert_primitive(quad);
@@ -5444,6 +5681,48 @@ impl Window {
                     ..quad
                 });
             }
+        }
+    }
+
+    /// Paints `quad` in whatever `fill` answers when it is drawn: now, and
+    /// each time the view holding it is replayed instead of painted
+    /// (P-LIVE-FILL). A change of the fill needs no view to draw again, only
+    /// a frame ([`Self::refresh_live_fills`]). Its own background and border
+    /// are not drawn.
+    pub fn paint_live_quad(
+        &mut self,
+        quad: PaintQuad,
+        fill: impl Fn() -> Option<Background> + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let quad = self.scene_quad(quad);
+        self.next_frame
+            .scene
+            .insert_live_quad(quad, crate::scene::LiveFill(Rc::new(fill)));
+    }
+
+    /// Asks for a frame that draws no view again: cached views replay, with
+    /// their live quads filled as they are then.
+    pub fn refresh_live_fills(&self) {
+        self.invalidator.set_dirty(true);
+    }
+
+    fn scene_quad(&self, quad: PaintQuad) -> Quad {
+        let snapped_bounds = self.snap_bounds(quad.bounds);
+        let snapped_border_widths = self.snap_border_widths(quad.border_widths);
+        Quad {
+            order: 0,
+            bounds: snapped_bounds,
+            content_mask: self.snapped_content_mask(),
+            background: quad.background.into(),
+            border_color: quad.border_color.into(),
+            corner_radii: quad.corner_radii.scale(self.scale_factor()),
+            border_widths: snapped_border_widths,
+            border_style: quad.border_style,
+            border_dashed_length: quad.border_dashed_length,
+            border_dashed_gap: quad.border_dashed_gap,
+            corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
+            padding: 0,
         }
     }
 
@@ -6273,7 +6552,7 @@ impl Window {
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _: &App) {
         self.invalidator.debug_assert_prepaint();
-        if focus_handle.is_focused(self) {
+        if focus_handle.id.holds_focus(self) {
             self.next_frame.focus = Some(focus_handle.id);
         }
         self.next_frame.dispatch_tree.set_focus_id(focus_handle.id);
@@ -6302,7 +6581,11 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.rendered_entity_stack.push(id);
+        let drag = self.asked_views.drag.replace(false);
         let result = f(self);
+        if self.asked_views.drag.replace(drag) {
+            self.asks(Question::Drag);
+        }
         self.rendered_entity_stack.pop();
         result
     }
@@ -6573,7 +6856,7 @@ impl Window {
             _ => self.last_input_modality,
         };
         if self.last_input_modality != old_modality {
-            self.refresh();
+            self.input_kind_changed();
         }
 
         // Handlers may set this to false by calling `stop_propagation`.
@@ -6991,9 +7274,9 @@ impl Window {
 
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {
-                // If this was a mouse move event, redraw the window so that the
-                // active drag can follow the mouse cursor.
-                self.refresh();
+                // The dragged view follows the pointer; it is drawn with the
+                // window, over the views.
+                self.drag_moved();
             } else if event.is::<MouseUpEvent>() {
                 // If this was a mouse up event, cancel the active drag and redraw
                 // the window.
@@ -7370,6 +7653,7 @@ impl Window {
     }
 
     fn focus_node_id_in_rendered_frame(&self, focus_id: Option<FocusId>) -> DispatchNodeId {
+        self.asks(Question::Focus);
         focus_id
             .and_then(|focus_id| {
                 self.rendered_frame

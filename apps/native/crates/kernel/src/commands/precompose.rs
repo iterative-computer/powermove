@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use pm_model::{Map, Node, NodeKind, Value};
 
 use super::comps::{NewComp, PrecomposeMode, create, new_id_for, unique_name};
+use super::hierarchy::Hierarchy;
 use super::{Cx, layers, track, values};
 use crate::error::CommandError;
 
@@ -192,9 +193,14 @@ fn shared_style(
     picked_ids: &HashSet<&str>,
     time_zero: f64,
 ) -> Result<(Option<String>, HashSet<String>), CommandError> {
+    let tree = Hierarchy::of_values(host);
+    let above = |l: &Value| -> Vec<&Value> {
+        let groups = tree.ancestors_of(l);
+        groups.into_iter().map(|g| &host[g]).collect()
+    };
     let external: Vec<&Value> = picked
         .iter()
-        .flat_map(|l| layers::ancestors(host, l))
+        .flat_map(|l| above(l))
         .filter(|g| !picked_ids.contains(id_of(g)))
         .collect();
     if !external.iter().any(|g| styled(g)) {
@@ -208,11 +214,7 @@ fn shared_style(
     };
     let roots: Vec<&Value> = picked
         .iter()
-        .filter(|l| {
-            !layers::ancestors(host, l)
-                .iter()
-                .any(|g| picked_ids.contains(id_of(g)))
-        })
+        .filter(|l| !above(l).iter().any(|g| picked_ids.contains(id_of(g))))
         .collect();
     let shared = roots
         .first()
@@ -222,7 +224,7 @@ fn shared_style(
         return Err(refused());
     };
     let mut chain = vec![shared];
-    chain.extend(layers::ancestors(host, shared));
+    chain.extend(above(shared));
     let chain_ids: HashSet<&str> = chain.iter().map(|g| id_of(g)).collect();
     let mut safe = roots
         .iter()
@@ -262,10 +264,11 @@ fn shared_style(
 pub(super) fn precompose(cx: &mut Cx<'_>, r: &Request<'_>) -> Result<(), CommandError> {
     let host = cx.layers(None);
     let wanted: HashSet<&str> = r.ids.iter().map(String::as_str).collect();
-    let selected = layers::expand_groups(&host, &wanted);
+    let selected = cx.hierarchy(None).expand_groups(&wanted);
+    let selected: HashSet<&str> = selected.iter().map(String::as_str).collect();
     let picked: Vec<Value> = host
         .iter()
-        .filter(|l| selected.iter().any(|id| id == id_of(l)))
+        .filter(|l| selected.contains(id_of(l)))
         .cloned()
         .collect();
     if picked.is_empty() {

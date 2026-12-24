@@ -281,9 +281,12 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut skimmer = None;
     let mut easing_skim = None;
     let mut audio_meter = None;
+    let mut overlay = None;
     if let Some(parent) = host.borrow().gpui.layer() {
+        let over = crate::playhead::Overlay::new(&parent);
+        let parent = over.layer();
         unsafe {
-            let _: () = msg_send![&*parent,addSublayer:&*layers.timecode];
+            let _: () = msg_send![parent,addSublayer:&*layers.timecode];
             let _: () =
                 msg_send![&*layers.timecode,setAlignmentMode:objc2_quartz_core::kCAAlignmentLeft];
             let t = host.borrow().tokens.clone();
@@ -295,18 +298,19 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
             let font_ref = objc2::rc::Retained::as_ptr(&font) as *const std::ffi::c_void;
             let _: () = msg_send![&*layers.timecode,setFont:font_ref];
             let _: () = msg_send![&*layers.timecode,setHidden:true];
-            let _: () = msg_send![&*parent,addSublayer:&*viewer_time];
+            let _: () = msg_send![parent,addSublayer:&*viewer_time];
             let _: () =
                 msg_send![&*viewer_time,setAlignmentMode:objc2_quartz_core::kCAAlignmentLeft];
             let _: () = msg_send![&*viewer_time,setFont:font_ref];
             let _: () = msg_send![&*viewer_time,setHidden:true];
-            skimmer = Some(crate::playhead::Skimmer::new(&parent, &t));
+            skimmer = Some(crate::playhead::Skimmer::new(parent, &t));
             playhead = Some(crate::playhead::Playhead::new(
-                &parent,
+                parent,
                 layers.playhead.clone(),
             ));
-            audio_meter = Some(crate::playhead::AudioMeter::new(&parent));
+            audio_meter = Some(crate::playhead::AudioMeter::new(parent));
         }
+        overlay = Some(over);
     }
     let (tx, rx) = async_channel::bounded(1);
     // Home placing or lifting its cover moves the playhead without a tick.
@@ -449,6 +453,14 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 if status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| f.stamp.doc_id == p.snapshot.doc_id) && f.gpu_ok && f.completion_host_seconds.is_some()) { v.pro_media.first_frame_ready(); }
                 if status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && !frame.stand_ins && viewer_stamp.is_some_and(|stamp| frame.stamp.generation == stamp.generation && frame.stamp.revision == stamp.revision && frame.stamp.doc_id == stamp.doc_id)) {
                     host.borrow_mut().reveal_viewer_raster();
+                    if host.borrow_mut().viewer_picture_ready() {
+                        let host = host.clone();
+                        cx.spawn(async move |_, cx| {
+                            // Complete, not yet shown: a few refreshes later it is.
+                            cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                            host.borrow_mut().settle_viewer_picture();
+                        }).detach();
+                    }
                 }
                 // Shown only once the viewer's ghost is gone: while the panel
                 // shows its ghost (with the same picture, at its own size),
@@ -456,7 +468,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 if let Some(p) = &placeholder {
                     p.show(!crate::panels::ghost_shows(v, "viewer"));
                 }
-                let next_studio_status=(status.refine_progress,status.export_estimate.clone());
+                let next_studio_status = (
+                    status.studio_render, status.refine_progress, status.export_estimate.clone(),
+                    status.effective_quality.to_bits(),
+                );
                 if studio_status.as_ref()!=Some(&next_studio_status) {
                     studio_status=Some(next_studio_status);
                     v.update_builtins(cx);
@@ -689,9 +704,12 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 t.easing_playback(seconds, playing, cx)
                             })
                         });
+                        let bounds = NSRect::new(NSPoint::new(0., 0.), NSSize::new(host.gpui.bounds().size.width, height));
                         if let Some(p) = &mut playhead {
-                            let bounds = NSRect::new(NSPoint::new(0., 0.), NSSize::new(host.gpui.bounds().size.width, height));
                             p.place_easing(geometry.and(easing), bounds);
+                        }
+                        if let Some(over) = &mut overlay {
+                            over.uncover(v.builtins.natives.cover(), metrics.popover_radius, bounds);
                         }
                         let (pps,scroll_time,column)=v.builtins.timeline.as_ref().map_or((100.,0.,0.),|t|t.read(cx).time_mapping());
                         // The playhead ends where the tracks do, above the bottom bar.
@@ -793,6 +811,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
         drop(playhead);
         drop(skimmer);
         drop(audio_meter);
+        drop(overlay);
         unsafe {let _:()=msg_send![&*layers.timecode,removeFromSuperlayer];let _:()=msg_send![&*layers.playhead,removeFromSuperlayer];let _:()=msg_send![&*viewer_time,removeFromSuperlayer];}
     }).detach();
 }

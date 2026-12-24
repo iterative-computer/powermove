@@ -3,7 +3,7 @@
 //! so nothing here reimplements scope hoisting. Source text never executes here.
 use crate::manifest;
 use pm_runtime_v8::{
-    RuntimePool, SvelteCompiler, SvelteUnit, module_imports, strip_typescript, wait_until,
+    RuntimePool, SvelteCompiler, SvelteUnit, module_links, strip_typescript, wait_until,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -55,16 +55,18 @@ pub struct ModuleGraph {
     /// Module id to `specifier -> module id`. Runtime targets are `runtime:<name>`.
     pub edges: BTreeMap<String, BTreeMap<String, String>>,
     pub hash: String,
+    pub has_panel: bool,
 }
 impl ModuleGraph {
     pub fn to_json(&self) -> Value {
-        json!({"sources":self.sources,"edges":self.edges,"hash":self.hash})
+        json!({"sources":self.sources,"edges":self.edges,"hash":self.hash,"hasPanel":self.has_panel})
     }
     fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
             sources: serde_json::from_value(value["sources"].clone()).ok()?,
             edges: serde_json::from_value(value["edges"].clone()).ok()?,
             hash: value["hash"].as_str()?.to_owned(),
+            has_panel: value["hasPanel"].as_bool()?,
         })
     }
 }
@@ -168,8 +170,38 @@ struct Sources<'a> {
     seen: BTreeMap<PathBuf, String>,
     bytes: usize,
     graph: ModuleGraph,
+    panel_exports: BTreeSet<String>,
+    star_exports: BTreeMap<String, Vec<String>>,
+    /// Set by a failure the files did not cause (a busy or closing compiler,
+    /// a file that could not be read): the same tree may compile next time.
+    retry: std::cell::Cell<bool>,
 }
 impl Sources<'_> {
+    /// Only an error about the source itself is the tree's own.
+    fn note(&self, error: &pm_runtime_v8::Error) {
+        if !matches!(error, pm_runtime_v8::Error::JavaScript(_)) {
+            self.retry.set(true);
+        }
+    }
+    // Only the entry namespace can expose a panel. An imported helper may
+    // have its own view without re-exporting it. Follow export * cycles once.
+    fn exports_panel(&self) -> bool {
+        let mut pending = vec![BUNDLE];
+        let mut seen = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if self.panel_exports.contains(id) {
+                return true;
+            }
+            for specifier in self.star_exports.get(id).into_iter().flatten() {
+                pending.push(&self.graph.edges[id][specifier]);
+            }
+        }
+        false
+    }
+
     fn resolve(&self, specifier: &str, directory: &Path) -> Result<PathBuf, String> {
         if Path::new(specifier).is_absolute() {
             return Err(format!("Absolute imports are not allowed: {specifier}"));
@@ -203,7 +235,9 @@ impl Sources<'_> {
             if !fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
                 continue;
             }
-            let canonical = fs::canonicalize(&candidate).map_err(|e| e.to_string())?;
+            let canonical = fs::canonicalize(&candidate)
+                .inspect_err(|_| self.retry.set(true))
+                .map_err(|e| e.to_string())?;
             let relative = canonical
                 .strip_prefix(&self.root)
                 .map_err(|_| format!("Import escapes extension directory: {specifier}"))?;
@@ -223,12 +257,18 @@ impl Sources<'_> {
         let filename = file.to_string_lossy();
         let mut ticket = self
             .svelte
-            .admitted()?
+            .admitted()
+            .inspect_err(|_| self.retry.set(true))?
             .compile(source, &filename, unit)
+            .inspect_err(|e| self.note(e))
             .map_err(|e| e.to_string())?;
         let result = wait_until(&mut ticket, Instant::now() + self.svelte.deadline)
-            .ok_or("Svelte compiler timed out")?;
-        result.map(|o| o.javascript).map_err(|e| e.to_string())
+            .ok_or("Svelte compiler timed out")
+            .inspect_err(|_| self.retry.set(true))?;
+        result
+            .map(|o| o.javascript)
+            .inspect_err(|e| self.note(e))
+            .map_err(|e| e.to_string())
     }
     fn transform(&self, source: &str, file: &Path) -> Result<String, String> {
         let name = file.to_string_lossy();
@@ -246,10 +286,12 @@ impl Sources<'_> {
         }
         if name.ends_with(".ts") || name.ends_with(".tsx") {
             // Diagnostics name the file as the author wrote it.
-            return strip_typescript(source, &self.module_id(file)).map_err(|e| match e {
-                pm_runtime_v8::Error::JavaScript(message) => message,
-                other => other.to_string(),
-            });
+            return strip_typescript(source, &self.module_id(file))
+                .inspect_err(|e| self.note(e))
+                .map_err(|e| match e {
+                    pm_runtime_v8::Error::JavaScript(message) => message,
+                    other => other.to_string(),
+                });
         }
         Ok(source.to_owned())
     }
@@ -272,6 +314,7 @@ impl Sources<'_> {
             ));
         }
         let size = fs::symlink_metadata(&file)
+            .inspect_err(|_| self.retry.set(true))
             .map_err(|e| e.to_string())?
             .len() as usize;
         self.bytes = self.bytes.saturating_add(size);
@@ -281,18 +324,28 @@ impl Sources<'_> {
                 manifest::SOURCE_BYTES
             ));
         }
-        let source =
-            String::from_utf8_lossy(&fs::read(&file).map_err(|e| e.to_string())?).into_owned();
+        let bytes = fs::read(&file)
+            .inspect_err(|_| self.retry.set(true))
+            .map_err(|e| e.to_string())?;
+        let source = String::from_utf8_lossy(&bytes).into_owned();
         let code = self.transform(&source, &file)?;
         let directory = file.parent().unwrap_or(&self.root).to_path_buf();
         self.link(&id, code, &directory)?;
         Ok(id)
     }
     fn link(&mut self, id: &str, code: String, directory: &Path) -> Result<(), String> {
-        let imports = module_imports(&code).map_err(|e| e.to_string())?;
+        let links = module_links(&code)
+            .inspect_err(|e| self.note(e))
+            .map_err(|e| e.to_string())?;
+        if self.surface {
+            if links.exports.iter().any(|name| matches!(name.as_str(), "view" | "mount")) {
+                self.panel_exports.insert(id.to_owned());
+            }
+            self.star_exports.insert(id.to_owned(), links.star_exports);
+        }
         self.graph.sources.insert(id.to_owned(), code);
         let mut edges = BTreeMap::new();
-        for specifier in imports {
+        for specifier in links.imports {
             let target = if specifier == STYLES {
                 self.graph
                     .sources
@@ -365,7 +418,9 @@ fn digest_tree(root: &Path, surface: bool) -> Result<String, String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-/// Compile one extension directory, reusing `cache` when its tree is unchanged.
+/// Compile one extension directory, reusing `cache` when its tree is unchanged:
+/// the graph it compiled to, or the error it failed with. A tree that cannot
+/// compile is not compiled again until it changes.
 pub fn compile(
     directory: &Path,
     entry: &str,
@@ -393,13 +448,24 @@ pub fn compile(
     {
         return Ok(graph);
     }
+    let failed = cached.as_ref().map(|path| path.with_extension("failed"));
+    if let Some(error) = failed
+        .as_ref()
+        .and_then(|path| fs::read_to_string(path).ok())
+    {
+        return Err(error);
+    }
     let mut sources = Sources {
         surface,
         root: root.clone(),
         svelte,
         seen: BTreeMap::new(),
         bytes: 0,
+        panel_exports: BTreeSet::new(),
+        star_exports: BTreeMap::new(),
+        retry: Default::default(),
         graph: ModuleGraph {
+            has_panel: false,
             sources: BTreeMap::new(),
             edges: BTreeMap::new(),
             hash,
@@ -413,28 +479,110 @@ pub fn compile(
             "export {{ default }} from {entry_path}; export * from {entry_path}; export {{ styles as __powermoveStyles, acquire as __powermoveAcquireStyles }} from '{STYLES}';"
         )
     };
-    sources
+    let linked = sources
         .link(BUNDLE, bundle, &root)
-        .map_err(|e| if id.is_empty() { e } else { truncate(e) })?;
-    let total: usize = sources.graph.sources.values().map(String::len).sum();
-    if total > manifest::BUNDLE_BYTES {
-        return Err(format!(
-            "Extension exceeds bundle size limit ({} bytes)",
-            manifest::BUNDLE_BYTES
-        ));
+        .map_err(|e| if id.is_empty() { e } else { truncate(e) })
+        .and_then(|()| {
+            let total: usize = sources.graph.sources.values().map(String::len).sum();
+            match total > manifest::BUNDLE_BYTES {
+                true => Err(format!(
+                    "Extension exceeds bundle size limit ({} bytes)",
+                    manifest::BUNDLE_BYTES
+                )),
+                false => Ok(()),
+            }
+        });
+    if linked.is_ok() {
+        sources.graph.has_panel = surface && sources.exports_panel();
     }
-    if let Some(path) = cached {
+    let kept = match &linked {
+        Ok(()) => cached.map(|path| (path, sources.graph.to_json().to_string())),
+        Err(_) if sources.retry.get() => None,
+        Err(error) => failed.map(|path| (path, error.clone())),
+    };
+    if let Some((path, text)) = kept {
         // A lost cache write only costs the next launch a recompile.
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let temporary = path.with_extension("tmp");
-        if fs::write(&temporary, sources.graph.to_json().to_string()).is_ok() {
+        if fs::write(&temporary, text).is_ok() {
             let _ = fs::rename(&temporary, &path);
         }
     }
-    Ok(sources.graph)
+    linked.map(|()| sources.graph)
 }
 fn truncate(error: String) -> String {
     error.chars().take(manifest::ERROR_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept(cache: &Path) -> Vec<PathBuf> {
+        fs::read_dir(cache)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "failed"))
+            .collect()
+    }
+
+    /// A tree that cannot compile is refused once. The next attempt reads the
+    /// kept error and compiles nothing; changed files are a new tree.
+    #[test]
+    fn a_failed_compile_is_kept_until_the_tree_changes() {
+        let runner = crate::CompatRunner::new(&crate::initial()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let directory = root.path().join("deep");
+        fs::create_dir_all(&directory).unwrap();
+        let entry = directory.join("index.ts");
+        let deep = format!(
+            "export default {}1{};",
+            "(".repeat(100_000),
+            ")".repeat(100_000)
+        );
+        fs::write(&entry, deep).unwrap();
+        let compiled = || {
+            let svelte = LazySvelte::new(&runner._pool);
+            compile(&directory, "index.ts", 3, &svelte, Some(&cache))
+        };
+        let refused = compiled().unwrap_err();
+        assert!(refused.contains("nested more than"), "{refused}");
+        let record = kept(&cache);
+        assert_eq!(record.len(), 1);
+        fs::write(&record[0], "kept").unwrap();
+        assert_eq!(compiled().unwrap_err(), "kept");
+        fs::write(&entry, "export default function(_api: any): void {}").unwrap();
+        compiled().unwrap();
+    }
+
+    /// A failure the files did not cause is not kept: the same tree compiles
+    /// when the compiler has time for it.
+    #[test]
+    fn a_compiler_out_of_time_is_tried_again() {
+        let runner = crate::CompatRunner::new(&crate::initial()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let directory = root.path().join("panel");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("index.ts"),
+            "import Panel from './Panel.svelte'; export default function(api: any){api.panels.register({id:'p',title:'P',component:Panel})}",
+        )
+        .unwrap();
+        fs::write(directory.join("Panel.svelte"), "<p>panel</p>").unwrap();
+        let compiled = |deadline: Duration| {
+            let svelte = LazySvelte::new(&runner._pool).with_deadline(deadline);
+            compile(&directory, "index.ts", 3, &svelte, Some(&cache))
+        };
+        assert_eq!(
+            compiled(Duration::ZERO).unwrap_err(),
+            "Svelte compiler timed out"
+        );
+        assert!(kept(&cache).is_empty());
+        compiled(Duration::from_secs(60)).unwrap();
+    }
 }

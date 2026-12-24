@@ -529,7 +529,7 @@ test("wire validator flags missing names, visual literals and undersized hit tar
       style={{
         height: 22,
         background: "red",
-        minHeight: UI.token("metrics.field"),
+        minHeight: UI.token("metrics.symbol_action"),
       }}
     />,
   );

@@ -2,6 +2,7 @@ import { afterAll, expect, test } from 'bun:test';
 import { createServer } from 'node:net';
 import { createEmulator, type Emulator } from 'emulate';
 import { createApp } from '../src/app';
+import { session as sessionTable } from '../src/db/auth-schema';
 import { withData } from './db';
 import { makeEnv } from './env';
 
@@ -107,6 +108,8 @@ test('Google emulator completes desktop OAuth, handoff, and one-use exchange', a
     expect(me.status).toBe(200);
     expect((await me.json() as { user: { email: string } }).user.email).toBe('jude@example.com');
     expect((await exchange()).status).toBe(401);
+    // The session Google's callback left in the browser ended with the exchange: the app's is the only one.
+    expect((await data.db.select({ token: sessionTable.token }).from(sessionTable)).map((row) => row.token)).toEqual([session.token]);
     expect((await app.request('/v1/auth/oauth2/callback/github', {}, env)).status).toBe(404);
     expect((await app.request('/v1/auth/sign-in/social', { method: 'POST' }, env)).status).toBe(404);
   }), 30_000);

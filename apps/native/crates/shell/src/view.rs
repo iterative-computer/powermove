@@ -23,6 +23,9 @@ use std::{
 mod still_drag;
 #[path = "tab_strip.rs"]
 mod tab_strip;
+#[path = "staged_drag.rs"]
+mod staged_drag;
+use staged_drag::Shot;
 use tab_strip::{Strip, TabFace, fade_right, fade_sides};
 
 /// The frozen input zones and the one prospective destination.
@@ -37,9 +40,6 @@ struct PanelDrag {
     moved: bool,
     preview: Option<DropPreview>,
     aim: Option<DropPreview>,
-    /// `preview` is a line between two tabs of a header, for a whole stack.
-    line: bool,
-    over_header: bool,
     /// The tab in hand, once it moves.
     carry: Option<still_drag::Carry>,
     /// The headers' tabs as they stood at pick-up.
@@ -54,6 +54,21 @@ struct PanelDrag {
     lifted: bool,
     /// When the edge scroll last ran.
     scroll_tick: Option<std::time::Instant>,
+    /// Tells this drag from any other.
+    serial: u64,
+    /// The workspace without the panel in the hand: `original`, or with the
+    /// tab beside a torn one showing in its place.
+    base: Layout,
+    /// The layout under the drag: `base`, or what a release would give.
+    resting: Layout,
+    /// The columns' scroll at pick-up, and how far each could go.
+    scroll: HashMap<String, f32>,
+    scroll_max: HashMap<String, f32>,
+    shot: Shot,
+    pace: staged_drag::Pace,
+    /// The target the stage shows, and one it waits to show.
+    staged: staged_drag::Showing,
+    awaiting: Option<staged_drag::Showing>,
 }
 #[derive(Clone)]
 struct AreaDrag {
@@ -79,6 +94,18 @@ impl PanelDrag {
         self.scroll_tick.replace(now).map_or(0., |last| {
             now.saturating_duration_since(last).as_secs_f32().min(0.05)
         })
+    }
+    /// The column whose edge the hand is at: how fast it scrolls, where it is
+    /// and how far it goes. As the hand sees it, at pick-up and the drag's own
+    /// scroll since: the layout under the stage has other columns.
+    fn edge_scroll(&self) -> Option<(String, f32, f32, f32)> {
+        let (x, y) = (f32::from(self.at.x), f32::from(self.at.y));
+        let (di, r) = self.geometry.side_docks.iter().find(|(_, r)| r.contains(x, y))?;
+        let id = self.original.docks.get(*di)?.id.clone();
+        let speed = crate::drag::autoscroll(y, r.y, r.y + r.h);
+        let old = self.scrolls().get(&id).copied().unwrap_or(0.);
+        let most = self.scroll_max.get(&id).copied().unwrap_or(0.);
+        ((speed < 0. && old > 0.) || (speed > 0. && old < most)).then_some((id, speed, old, most))
     }
 }
 
@@ -128,6 +155,8 @@ impl PanelHistoryEntry {
 
 pub struct Editor {
     scene: Entity<WorkspaceView>,
+    /// Whether this frame drew the workspace rather than replaying it.
+    scene_drawn: Rc<std::cell::Cell<bool>>,
     pub integration: Option<Rc<dyn crate::integration::Integration>>,
     pub layout: Layout,
     /// The mod state last sent for reconciling (`interface.reconcile`).
@@ -153,6 +182,9 @@ pub struct Editor {
     /// workspace switch: each panel's offset from its new rect, springing to
     /// nothing (v1 moved panels the same way). Live resizes never slide.
     slides: PanelSlides,
+    /// The panel in the hand and the others making room, while a drag lasts
+    /// and until it has landed.
+    stage: Option<crate::panel_stage::Stage>,
     /// How UI edits appear: changed regions re-ink through the panel build's
     /// dot matrix instead of popping in (`crate::ui_ink`).
     ink: crate::ui_ink::UiInk<crate::control_plane::EditorControlPlane>,
@@ -367,6 +399,7 @@ impl Editor {
         let editor = cx.weak_entity();
         let mut this = Self {
             scene: cx.new(|_| WorkspaceView(editor)),
+            scene_drawn: Rc::default(),
             agent_build_slots: HashMap::new(),
             integration: None,
             layout,
@@ -386,6 +419,7 @@ impl Editor {
             reveal_motion: None,
             header_wash: None,
             slides: PanelSlides::default(),
+            stage: None,
             ink: Default::default(),
             ink_swap_queued: false,
             tab_slides: Default::default(),
@@ -905,8 +939,12 @@ impl Editor {
         };
         let moved = matches!(&g, Gesture::Panel(d) if d.moved);
         if let Gesture::Panel(drag) = g {
+            self.put_back(&drag);
             if drag.live {
                 self.settle_tabs(&drag);
+            }
+            self.land_panel(&drag, cx);
+            if drag.live {
                 self.maximized_panel = drag.original_maximized;
             }
             if drag.activated {
@@ -1009,7 +1047,7 @@ impl Editor {
     /// The UI on screen this frame.
     fn shown_control_plane(&self) -> crate::control_plane::EditorControlPlane {
         crate::control_plane::EditorControlPlane {
-            layout: self.layout.clone(),
+            layout: self.kept_layout().clone(),
             maximized_panel: self.maximized_panel.clone(),
             active_tool: self.tool.clone(),
             active_shape_variant: "rect".into(),
@@ -1531,12 +1569,21 @@ impl Editor {
     /// Save the layout in its workspace record and session.
     pub fn save(&mut self) {
         self.dismissed_panels.retain(|id| self.layout.find(id).is_none());
-        let after = self.workspace_with_layout(&self.layout);
+        let after = self.workspace_with_layout(self.kept_layout());
         if after != self.record {
             self.commit(after);
         }
         self.persist_session();
         self.persist_interface_mod();
+    }
+
+    /// The layout that is the workspace's own: the one under a drag's stage
+    /// is only what a release would make it.
+    fn kept_layout(&self) -> &Layout {
+        match &self.gesture {
+            Some(Gesture::Panel(d)) if self.layout == d.resting => &d.original,
+            _ => &self.layout,
+        }
     }
 
     fn workspace_with_layout(&self, layout: &Layout) -> serde_json::Value {
@@ -2694,6 +2741,16 @@ impl Editor {
             cx.notify();
             return;
         }
+        // Escape ends what the hand is doing before it means anything else.
+        if self.gesture.is_some()
+            && matches!(cmd.name.as_str(), "cancel" | "deselect" | "vector.escape" | "blurField")
+        {
+            self.cancel_gesture(cx);
+            if let (Some(token), Some(host)) = (cmd.token, &self.host) {
+                host.borrow_mut().resolve(token, true);
+            }
+            return;
+        }
         // A command that cannot run declines, so its key reaches the focused
         // control and no route ever does nothing silently.
         if self
@@ -2822,13 +2879,6 @@ impl Editor {
             // The window's tab group changed (a tab joined): the session
             // records it.
             "persistSession" => self.persist_session(),
-            "deselect" | "cancel" => {
-                if self.gesture.is_some() {
-                    self.cancel_gesture(cx);
-                } else {
-                    handled = false;
-                }
-            }
             name if self.interface_command(name, &cmd.args, cx) => {}
             name if name.starts_with("workspace:") => match self.workspaces.get(&name[10..]) {
                 Some(r) => {
@@ -2881,8 +2931,6 @@ impl Editor {
             moved: false,
             preview: None,
             aim: None,
-            line: false,
-            over_header: false,
             carry: None,
             strips: self.strips.clone(),
             activated: false,
@@ -2891,6 +2939,15 @@ impl Editor {
             scrolled: HashMap::new(),
             lifted: false,
             scroll_tick: None,
+            serial: staged_drag::serial(),
+            base: self.layout.clone(),
+            resting: self.layout.clone(),
+            scroll: self.dock_scroll.clone(),
+            scroll_max: self.dock_scroll_max.clone(),
+            shot: Shot::default(),
+            pace: Default::default(),
+            staged: Default::default(),
+            awaiting: None,
         }
     }
     /// The zones a drag's targets are read from: the panels as drawn at
@@ -2938,68 +2995,55 @@ impl Editor {
         let (bounds, tokens) = (self.dock_bounds, &self.tokens);
         let at = (f32::from(drag.at.x), f32::from(drag.at.y));
         // A tab in a strip lands where the strip has made room for it.
-        let slot = drag.slot(&zones, tokens);
-        let was = drag.carry.as_mut().and_then(|carry| std::mem::replace(&mut carry.over, slot));
-        let aim = match slot {
+        let along = drag.slot(&zones, tokens);
+        let was = drag.carry.as_ref().and_then(|carry| carry.over);
+        let aim = match along {
             Some(slot) => Some(DropPreview {
                 target: drag.slot_target(slot),
                 rect: Rect::default(),
                 near: layout::Near::Tab(slot.key.0, slot.key.1),
             }),
-            None => crate::drag::steady(drag.aim.filter(|_| was.is_none()), at, |at| {
+            None => crate::drag::steady(drag.aim.filter(|_| !was.is_some_and(|slot| slot.along)), at, |at| {
                 drag.original
                     .drag_zone(&zones, bounds, at, tokens, &drag.id, drag.stack)
                     .ok()
             }),
         };
-        let line = slot.is_none()
-            && zones.panels.iter().any(|p| zones.header_rect(p, tokens).contains(at.0, at.1));
-        let changed = aim.map(|p| p.target) != drag.aim.map(|p| p.target)
-            || slot.is_some() != was.is_some()
-            || line != drag.over_header;
+        let slot = along.or_else(|| drag.joins(&zones, aim, tokens));
+        if let Some(carry) = &mut drag.carry {
+            carry.over = slot;
+        }
+        let showing = |p: Option<DropPreview>| p.map(|p| (p.target, p.near));
+        let changed = showing(aim) != showing(drag.aim) || slot != was;
         if !changed && !scrolled {
             return;
         }
         drag.aim = aim;
-        drag.over_header = line;
-        let mut on_line = false;
         drag.preview = aim.and_then(|mut p| {
+            if let Some(slot) = slot {
+                p.target = drag.slot_target(slot);
+            }
             let mut next = drag.original.clone();
-            next.apply_drop(&drag.id, &p, drag.stack).ok()?;
+            next.drop_in(&drag.id, &p, drag.stack, &drag.geometry, tokens).ok()?;
             if next == drag.original {
                 return None;
             }
             if slot.is_some() {
                 return Some(p);
             }
-            if let DropTarget::Tab { dock, group, .. } = p.target {
-                // Over a header, between which tabs; over a body, the whole
-                // panel it joins.
-                if let Some(rect) = line.then(|| still_drag::tab_line(p.target, &zones, tokens)).flatten() {
-                    on_line = true;
-                    p.rect = rect;
-                } else {
-                    p.rect = zones.panels.iter().find(|q| (q.dock, q.group) == (dock, group))?.rect;
-                    if let Some(viewport) = zones.side_docks.get(&dock) {
-                        p.rect = p.rect.intersection(*viewport);
-                    }
-                }
+            // The panel it joins, or the place the workspace makes for it.
+            p.rect = if let DropTarget::Tab { dock, group, .. } = p.target {
+                let r = zones.panels.iter().find(|q| (q.dock, q.group) == (dock, group))?.rect;
+                zones.side_docks.get(&dock).map_or(r, |viewport| r.intersection(*viewport))
             } else {
                 let (dock, group, _) = next.find(&drag.id)?;
-                let layout = next.visible_geometry(bounds, tokens, &self.dock_natural_heights, &self.absent, None);
-                p.rect = layout.panels.iter().find(|q| (q.dock, q.group) == (dock, group))?.rect;
-                if let Some(viewport) = layout.side_docks.get(&dock) {
-                    let bottom = layout.panels.iter().filter(|q| q.dock == dock)
-                        .map(|q| q.rect.y + q.rect.h).fold(viewport.y, f32::max);
-                    let max = (bottom - viewport.y - viewport.h).max(0.);
-                    let offset = self.dock_scroll.get(&next.docks[dock].id).copied().unwrap_or(0.);
-                    p.rect.y -= if max <= 1. { 0. } else { offset.min(max) };
-                    p.rect = p.rect.intersection(*viewport);
-                }
-            }
+                let shown = staged_drag::shown_panels(
+                    &next, bounds, tokens, &self.dock_natural_heights, &self.absent, &self.dock_scroll,
+                );
+                shown.into_iter().find(|(key, _)| *key == (dock, group))?.1
+            };
             Some(p)
         });
-        drag.line = on_line;
     }
     /// While a drag is held near the top or bottom of a scrolling column,
     /// the column scrolls towards that edge and the target follows.
@@ -3010,7 +3054,7 @@ impl Editor {
         if !drag.live || !drag.moved {
             return false;
         }
-        if drag.carry.as_ref().is_some_and(|carry| carry.over.is_some()) {
+        if drag.carry.as_ref().is_some_and(|carry| carry.over.is_some_and(|slot| slot.along)) {
             let dt = drag.scroll_dt();
             let zones = Self::drag_zones(drag);
             if drag.scroll_strip(&zones, dt, &self.tokens) {
@@ -3022,21 +3066,7 @@ impl Editor {
             // Only the strip moved, and the overlay draws that.
             return false;
         }
-        let (x, y) = (f32::from(drag.at.x), f32::from(drag.at.y));
-        let column = self
-            .geometry
-            .side_docks
-            .iter()
-            .find(|(_, r)| r.contains(x, y))
-            .and_then(|(di, r)| {
-                let id = self.layout.docks.get(*di)?.id.clone();
-                let speed = crate::drag::autoscroll(y, r.y, r.y + r.h);
-                let old = self.dock_scroll.get(&id).copied().unwrap_or(0.);
-                let most = self.dock_scroll_max.get(&id).copied().unwrap_or(0.);
-                ((speed < 0. && old > 0.) || (speed > 0. && old < most))
-                    .then_some((id, speed, old, most))
-            });
-        let Some((id, speed, old, most)) = column else {
+        let Some((id, speed, old, most)) = drag.edge_scroll() else {
             drag.scroll_tick = None;
             return false;
         };
@@ -3127,7 +3157,10 @@ impl Editor {
                     std::io::stderr().lock(),
                     "Dock panel move cancelled: {message}"
                 );
-                self.gesture = None;
+                if let Some(Gesture::Panel(drag)) = self.gesture.take() {
+                    self.put_back(&drag);
+                }
+                self.stage = None;
                 self.slides.snap();
                 self.tab_slides.snap();
                 self.notice = None;
@@ -3150,7 +3183,7 @@ impl Editor {
     fn preview_outside_drag(&mut self, id: &str, at: (f32, f32), cx: &mut Context<Self>) -> bool {
         if let Some(Gesture::Panel(drag)) = &mut self.gesture
             && !drag.live
-            && drag.original != self.layout
+            && drag.resting != self.layout
         {
             drag.preview = None;
             cx.notify();
@@ -3160,7 +3193,11 @@ impl Editor {
         let pointer = point(px(at.0), px(at.1));
         let mut drag = match self.gesture.take() {
             Some(Gesture::Panel(d)) if !d.live => d,
-            Some(Gesture::Panel(_)) | None => self.new_drag(id, pointer, false, false),
+            Some(Gesture::Panel(d)) => {
+                self.put_back(&d);
+                self.new_drag(id, pointer, false, false)
+            }
+            None => self.new_drag(id, pointer, false, false),
             Some(g) => {
                 self.layout = g.original();
                 self.new_drag(id, pointer, false, false)
@@ -3177,6 +3214,7 @@ impl Editor {
         self.tab_slides.snap();
         drag.preview = preview;
         self.gesture = Some(Gesture::Panel(drag));
+        self.stage_drag(cx);
         cx.notify();
         preview.is_some()
     }
@@ -3196,19 +3234,23 @@ impl Editor {
             return false;
         };
         cx.notify();
-        let Some(preview) = drag.preview.filter(|_| drag.original == self.layout) else {
+        let Some(preview) = drag.preview.filter(|_| drag.resting == self.layout) else {
+            self.land_panel(&drag, cx);
             return false;
         };
         match self
             .layout
             .plan_floating_drop(id, preview.target, &self.panels(cx))
         {
-            Ok(next) => {
+            Ok(mut next) => {
+                next.keep_heights(&self.layout, id, &preview, false, &drag.geometry, &self.tokens);
                 self.commit_panel_drop(next);
+                self.land_panel(&drag, cx);
                 true
             }
             Err(error) => {
                 self.status = error.to_string();
+                self.land_panel(&drag, cx);
                 false
             }
         }
@@ -3216,8 +3258,10 @@ impl Editor {
     /// An outside drag let go off any target, or cancelled: no preview, the
     /// workspace as it was.
     pub fn cancel_from_outside(&mut self, cx: &mut Context<Self>) {
-        if matches!(&self.gesture, Some(Gesture::Panel(d)) if !d.live) {
-            self.gesture = None;
+        if matches!(&self.gesture, Some(Gesture::Panel(d)) if !d.live)
+            && let Some(Gesture::Panel(drag)) = self.gesture.take()
+        {
+            self.land_panel(&drag, cx);
             cx.notify();
         }
     }
@@ -3245,9 +3289,10 @@ impl Editor {
         let Some(Gesture::Panel(drag)) = self.gesture.take() else {
             return None;
         };
-        let preview = drag.preview.filter(|_| drag.original == self.layout)?;
+        let preview = drag.preview.filter(|_| drag.resting == self.layout)?;
+        self.put_back(&drag);
         let mut next = drag.original;
-        next.apply_drop(&drag.id, &preview, drag.stack).ok()?;
+        next.drop_in(&drag.id, &preview, drag.stack, &drag.geometry, &self.tokens).ok()?;
         self.commit_panel_drop(next);
         Some(preview.target)
     }
@@ -3368,6 +3413,9 @@ impl Editor {
         let resized = std::mem::take(&mut self.resize_live);
         self.resize_geometry = None;
         if let Gesture::Resize(d, _, original) = &g {
+            // Lit again by the next move over it: a pointer already gone
+            // reports no leaving.
+            self.split_hover = None;
             if resized && self.layout != *original {
                 if !d.horizontal {
                     let draft = self.layout.clone();
@@ -3446,7 +3494,7 @@ impl Editor {
         };
         // The preview and its indices belong to the layout at pickup. Any
         // intervening workspace edit invalidates the drop, including no target.
-        if drag.original != self.layout {
+        if drag.resting != self.layout {
             self.cancel_gesture(cx);
             return;
         }
@@ -3459,8 +3507,10 @@ impl Editor {
         };
         let panels = self.panels(cx);
         let name = self.moving_name(&drag.original, &drag.id, drag.stack, &panels);
+        self.put_back(&drag);
         let Some(preview) = drag.preview else {
             self.settle_tabs(&drag);
+            self.land_panel(&drag, cx);
             if drag.activated {
                 self.save();
             }
@@ -3483,8 +3533,9 @@ impl Editor {
         };
         let (near, kind) = self.near_name(preview.near, &drag, &panels);
         let mut next = drag.original.clone();
-        if let Err(error) = next.apply_drop(&drag.id, &preview, drag.stack) {
+        if let Err(error) = next.drop_in(&drag.id, &preview, drag.stack, &drag.geometry, &self.tokens) {
             self.notify_status(error.to_string(), cx);
+            self.land_panel(&drag, cx);
             return;
         }
         let message = match kind {
@@ -3496,6 +3547,7 @@ impl Editor {
         self.notify_status(message, cx);
         self.commit_panel_drop(next);
         self.settle_tabs(&drag);
+        self.land_panel(&drag, cx);
     }
     /// The tabs a drag moved glide on, from where it last drew them, to the
     /// places they have now.
@@ -3552,7 +3604,9 @@ impl Editor {
         stack: bool,
         cx: &mut Context<Self>,
     ) {
-        self.guard_panel_drag(cx, |editor, _| {
+        self.guard_panel_drag(cx, |editor, cx| {
+            // A panel still landing is where it belongs already.
+            editor.stage = None;
             // As a tab anywhere does, it shows on the press: what the drag
             // carries is the panel on screen.
             let mut activated = false;
@@ -3568,6 +3622,7 @@ impl Editor {
             editor.maximized_panel = None;
             editor.gesture = Some(Gesture::Panel(drag));
             editor.split_focus = None;
+            editor.stage_drag(cx);
         });
     }
 
@@ -4339,17 +4394,25 @@ impl Render for Editor {
             h.finish()
         };
         if self.reconciled != Some(wanted)
+            && !self.dragging_panel()
             && let Some(host) = &self.host
         {
             self.reconciled = Some(wanted);
             host.borrow().send_command("interface.reconcile", vec![]);
         }
         let scrolling = if matches!(&self.gesture, Some(Gesture::Panel(d)) if d.live && d.moved) {
-            self.guard_panel_drag(cx, |editor, _| editor.drag_edge_scroll(w)).unwrap_or(false)
+            let scrolled = self.guard_panel_drag(cx, |editor, _| editor.drag_edge_scroll(w)).unwrap_or(false);
+            if scrolled {
+                self.stage_scrolled(cx);
+            }
+            scrolled
         } else {
             false
         };
         let dragging = self.dragging_panel();
+        if !dragging && self.stage.as_ref().is_some_and(|stage| stage.landing.is_none()) {
+            self.stage = None;
+        }
         w.set_pointer_hover_suppressed(dragging);
         let scene = self.scene.clone();
         // Cache the workspace as a sibling of the chip. Pointer and preview
@@ -4359,12 +4422,24 @@ impl Render for Editor {
         } else {
             scene.into_any_element()
         };
-        div().relative().size_full().child(scene).children(self.drag_overlay(w, cx))
+        self.scene_drawn.set(false);
+        let drawn = self.scene_drawn.clone();
+        let keep = dragging.then(|| {
+            canvas(|_, _, _| (), move |_, _, w, _| {
+                if !drawn.get() {
+                    crate::native_control::keep_shown(w);
+                }
+            })
+            .absolute()
+            .size_0()
+        });
+        div().relative().size_full().child(scene).children(keep).children(self.drag_overlay(w, cx))
     }
 }
 
 impl Editor {
     fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.scene_drawn.set(true);
         // Development builds: a frame as slow as asked, to check that input
         // keeps its order behind it (PM-465).
         #[cfg(debug_assertions)]
@@ -5178,12 +5253,16 @@ impl Editor {
                         }
                         Some(Gesture::Panel(drag)) => {
                             drag.at = e.position;
+                            drag.pace.at((f32::from(e.position.x), f32::from(e.position.y)));
                             drag.moved |= crate::drag::lifted(
                                 (f32::from(drag.start.x), f32::from(drag.start.y)),
                                 (f32::from(e.position.x), f32::from(e.position.y)),
                                 this.tokens.metrics.panel_drag_threshold,
                             );
-                            this.guard_panel_drag(cx, |editor, _| editor.retarget(false));
+                            this.guard_panel_drag(cx, |editor, cx| {
+                                editor.retarget(false);
+                                editor.stage_drag(cx);
+                            });
                             cx.notify();
                         }
                         None => {}
@@ -6000,6 +6079,8 @@ impl Editor {
             if options {
                 header = header.pr(px(options_inset));
             }
+            let content = track.widths.iter().sum::<f32>() + gaps;
+            let mut strip_offset = 0.;
             if shell_title {
                 // Quiet text tabs (language §9): the active title in `text`, the
                 // rest in `muted`; a pill appears only on hover. The whole tab is
@@ -6008,7 +6089,6 @@ impl Editor {
                 if scrolling {
                     fit_scrolling.push(tabs.iter().map(|t| t.to_string()).collect());
                 }
-                let content = track.widths.iter().sum::<f32>() + gaps;
                 let limit = (content - viewport).max(0.);
                 let tab_key = native_tabs[0].clone();
                 let offset = if scrolling {
@@ -6019,6 +6099,7 @@ impl Editor {
                     self.tab_scrolls.remove(&tab_key);
                     0.
                 };
+                strip_offset = offset;
                 let (first, visible) = visible_tabs(&track.widths, offset, viewport);
                 if !protected && let Some(facts) = header_facts.last_mut() {
                     facts["overflow"] = serde_json::json!(overflow);
@@ -6245,25 +6326,6 @@ impl Editor {
                 } else {
                     tab_spans.insert((p.dock, p.group), spans);
                 }
-                // A header drawn in an order of its own, or one that takes no
-                // tabs, keeps the plain drop line.
-                if tabs == native_tabs && !header_replaced && tabs.iter().all(|id| layout::stacks(id)) {
-                    let lone = (!multi).then(|| m.inset - TAB_PADDING - tab_inset);
-                    let mut tabs = faces.clone();
-                    if let (Some(_), [face]) = (lone, tabs.as_mut_slice()) {
-                        face.weight = FontWeight::NORMAL;
-                    }
-                    strips.insert((p.dock, p.group), Strip {
-                        left: tab_inset,
-                        viewport,
-                        free: viewport - if tools > 0. && tools_fit { tools + t.space.xs } else { 0. },
-                        offset,
-                        drawn: lone.map_or(content, |x| x + widths[0]).min(viewport),
-                        lone,
-                        ground: header_style.fill.unwrap_or(c.panel),
-                        tabs,
-                    });
-                }
                 if multi {
                     let strip_width = content.min(viewport);
                     let strip = div()
@@ -6352,6 +6414,27 @@ impl Editor {
                             })),
                     );
                 }
+            }
+            // A header drawn in an order of its own, or one that takes no
+            // tabs, keeps the plain drop line. A lone panel that draws its own
+            // header starts it with its title too.
+            if (shell_title || custom.is_some()) && tabs == native_tabs && !header_replaced
+                && tabs.iter().all(|id| layout::stacks(id)) {
+                let lone = (!multi).then(|| m.inset - TAB_PADDING - tab_inset);
+                let mut tabs = faces.clone();
+                if let (Some(_), [face]) = (lone, tabs.as_mut_slice()) {
+                    face.weight = FontWeight::NORMAL;
+                }
+                strips.insert((p.dock, p.group), Strip {
+                    left: tab_inset,
+                    viewport,
+                    free: viewport - if tools > 0. && tools_fit { tools + t.space.xs } else { 0. },
+                    offset: strip_offset,
+                    drawn: lone.map_or(content, |x| x + widths[0]).min(viewport),
+                    lone,
+                    ground: header_style.fill.unwrap_or(c.panel),
+                    tabs,
+                });
             }
             let [viewer_left, viewer_right] = if !header_replaced && is_viewer && !hide_header {
                 ["viewer.controls.left", "viewer.controls.right"].map(|id| slot(id, w, cx))
@@ -6874,12 +6957,19 @@ impl Editor {
             // and the timeline are not native bodies but are shown. A panel
             // folded to its header shows no body: nothing of it (the
             // timeline's native playhead and timecode) stays below its header.
-            let shown: Vec<&str> = self
+            let mut shown: Vec<&str> = self
                 .panel_order
                 .iter()
                 .map(String::as_str)
                 .filter(|id| !self.folded(id))
                 .collect();
+            // A panel in the hand is on screen, whatever shows in its place.
+            if let Some(Gesture::Panel(d)) = &self.gesture
+                && d.resting != d.original
+                && !shown.contains(&d.id.as_str())
+            {
+                shown.push(&d.id);
+            }
             integration.shown_panels(&shown, cx);
             let widths: Vec<(&str, f32)> = shown
                 .iter()
@@ -7018,6 +7108,12 @@ impl Editor {
                 })
                 // The glow follows the pointer along the gap.
                 .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                    // Something dragged across the gap (media on its way to
+                    // another panel) is not a hand on the splitter, and no
+                    // leaving is reported for it.
+                    if e.pressed_button.is_some() {
+                        return;
+                    }
                     let along = if hover_divider.horizontal {
                         f32::from(e.position.x) - hover_divider.rect.x
                     } else {
@@ -8635,6 +8731,32 @@ mod keyboard_tests {
                 assert_eq!(v.dock_body_fade(dock, clip), expected);
                 let middle = Rect { y: 40., h: 20., ..viewport };
                 assert_eq!(v.dock_body_fade(dock, middle), [0., 0.]);
+            }
+        }).unwrap();
+    }
+
+    /// The layout under a drag is what a release would give: a column that
+    /// overflows only there does not scroll the one the hand sees.
+    #[::core::prelude::v1::test]
+    fn a_drag_scrolls_a_column_as_far_as_it_went_at_pick_up() {
+        let mut cx = app();
+        let window = cx.open_window(size(px(1000.), px(800.)), |_, cx| {
+            cx.new(|cx| Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx))
+        }).unwrap();
+        cx.run_until_parked();
+        window.update(&mut cx, |v, _, _| {
+            let dock = v.layout.docks.iter().position(|dock| dock.id == "right").unwrap();
+            let column = v.geometry.side_docks[&dock];
+            let foot = point(px(column.x + column.w / 2.), px(column.y + column.h - 1.));
+            v.dock_scroll.insert("right".into(), 0.);
+            for (at_pick_up, under_the_drag) in [(0., 80.), (5., 0.)] {
+                v.dock_scroll_max.insert("right".into(), at_pick_up);
+                let mut drag = v.new_drag("media", foot, false, true);
+                v.dock_scroll_max.insert("right".into(), under_the_drag);
+                assert_eq!(drag.edge_scroll().map(|(_, _, old, most)| (old, most)),
+                    (at_pick_up > 0.).then_some((0., at_pick_up)));
+                drag.scrolled.insert("right".into(), at_pick_up);
+                assert_eq!(drag.edge_scroll(), None, "at its foot");
             }
         }).unwrap();
     }
@@ -10364,7 +10486,7 @@ mod tests {
                 .unwrap()
                 .rect
         });
-        let to = (viewer.x + viewer.w * 0.92, viewer.y + viewer.h * 0.6);
+        let to = (viewer.x + viewer.w * 0.92, viewer.y + viewer.h * 0.8);
         drag(cx, from, to);
         let previewed = view.read_with(cx, |v, _| match &v.gesture {
             Some(super::Gesture::Panel(d)) => d.preview.map(|p| p.target),
@@ -10693,7 +10815,17 @@ mod tests {
             CursorStyle::ResizeLeftRight
         };
         assert_eq!(cx.cursor_style(), wanted, "while dragging");
+        let lit = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |v, _| v.split_hover.is_some());
+        assert!(lit(cx), "the glow follows the drag");
         cx.simulate_mouse_up(point(px(away.0), px(away.1)), MouseButton::Left, none);
+        assert!(!lit(cx), "the glow goes with the drag");
+        // Something carried across the gap does not light it.
+        let d = view.read_with(cx, |v, _| v.geometry.dividers[0].clone());
+        let (x, y) = (d.rect.x + d.rect.w / 2., d.rect.y + d.rect.h / 2.);
+        cx.simulate_mouse_move(point(px(x), px(y)), MouseButton::Left, none);
+        assert!(!lit(cx), "a drag across the gap");
+        cx.simulate_mouse_move(point(px(x), px(y)), None, none);
+        assert!(lit(cx), "the pointer over the gap");
     }
 
     #[gpui::test]
@@ -11215,7 +11347,7 @@ mod tests {
                 let Some(super::Gesture::Panel(d)) = &v.gesture else { panic!("no drag") };
                 let preview = d.preview.unwrap();
                 let mut shown = before.clone();
-                shown.apply_drop(id, &preview, false).unwrap();
+                shown.drop_in(id, &preview, false, &d.geometry, &v.tokens).unwrap();
                 (shown, Some(preview.target))
             });
             match (kind, aimed) {
@@ -11461,17 +11593,17 @@ mod tests {
         let tab = view.read_with(cx, |v, _| target(v));
         assert!(matches!(tab, Some(DropTarget::Tab { .. })), "{tab:?}");
         // Just over the line and back, nothing changes.
-        for dy in [2., -2., 3., -1., 4., 0.] {
+        for dy in [2., -2., 9., -1., 11., 0.] {
             cx.simulate_mouse_move(at((x, boundary + dy)), gpui::MouseButton::Left, drag_none());
             cx.run_until_parked();
             assert_eq!(view.read_with(cx, |v, _| target(v)), tab, "held at {dy}");
         }
         // Clear of the line: the neighbouring target, steadily.
-        cx.simulate_mouse_move(at((x, boundary + 9.)), gpui::MouseButton::Left, drag_none());
+        cx.simulate_mouse_move(at((x, boundary + 14.)), gpui::MouseButton::Left, drag_none());
         cx.run_until_parked();
         let below = view.read_with(cx, |v, _| target(v));
         assert!(matches!(below, Some(DropTarget::Split { .. })), "{below:?}");
-        for dy in [-2., 1., -4.] {
+        for dy in [-2., 1., -10.] {
             cx.simulate_mouse_move(at((x, boundary + dy)), gpui::MouseButton::Left, drag_none());
             cx.run_until_parked();
             assert_eq!(view.read_with(cx, |v, _| target(v)), below, "held at {dy}");

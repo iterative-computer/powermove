@@ -5849,6 +5849,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-code3d"
+version = "0.1.0"
+
+[[package]]
 name = "pm-color"
 version = "0.1.0"
 dependencies = [
@@ -5954,6 +5958,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "pm-audio",
+ "pm-code3d",
  "pm-color",
  "pm-eval",
  "pm-export",
@@ -5990,6 +5995,7 @@ dependencies = [
  "libm",
  "pm-geom3d",
  "pm-model",
+ "pm-perf",
  "pm-text",
  "pm-time",
  "pm-vector",
@@ -6180,12 +6186,14 @@ dependencies = [
  "pm-agents",
  "pm-builtins",
  "pm-captions",
+ "pm-code3d",
  "pm-design",
  "pm-ext-history",
  "pm-fx-defs",
  "pm-glsl",
  "pm-kernel",
  "pm-model",
+ "pm-modeling",
  "pm-panel-studio3d",
  "pm-runtime-v8",
  "pm-scene3d",
@@ -6258,6 +6266,20 @@ dependencies = [
  "ryu-js",
  "sha2",
 ]
+
+[[package]]
+name = "pm-modeling"
+version = "0.1.0"
+dependencies = [
+ "pm-modeling-core",
+ "pm-studio",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pm-modeling-core"
+version = "0.1.0"
 
 [[package]]
 name = "pm-native-app"
@@ -6541,6 +6563,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "oxc_allocator",
+ "oxc_ast",
  "oxc_codegen",
  "oxc_parser",
  "oxc_semantic",
@@ -6561,6 +6584,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "image",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "pm-code3d",
  "pm-geom3d",
  "pm-import-fbx",
  "pm-model",
@@ -6609,6 +6636,7 @@ dependencies = [
  "metal",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
@@ -6652,6 +6680,8 @@ dependencies = [
  "bytemuck",
  "glam",
  "image",
+ "objc2 0.6.5",
+ "objc2-metal 0.3.2",
  "png",
  "pollster 0.4.0",
  "serde",

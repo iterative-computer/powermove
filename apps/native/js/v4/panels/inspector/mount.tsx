@@ -67,6 +67,9 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
         await controller.dispose();
       },
       effects: { controller, rowHeight: env.native("tokens.row") },
+      command: (name, args) => {
+        void platform("command", { name, args }).catch(report);
+      },
     });
   } catch (error) {
     await controller.dispose();
@@ -76,5 +79,8 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     await session.settled();
     await controller.settled();
   };
+  // A selection brings the layer's effects at once and its rows after their
+  // fields are bound: together, never one layer's effects over another's rows.
+  mounted.whole = true;
   return mounted;
 }
