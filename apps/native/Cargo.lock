@@ -6169,6 +6169,7 @@ dependencies = [
  "pm-eval",
  "pm-expr",
  "pm-fx-defs",
+ "pm-kernel",
  "pm-model",
  "pm-perf",
  "pm-protocol",
