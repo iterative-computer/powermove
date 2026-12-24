@@ -1,6 +1,6 @@
 import { and, eq, sql } from 'drizzle-orm';
 import type { Data } from './db/client';
-import { abuseCounters, desktopAuth, objectLeases, objects } from './db/schema';
+import { abuseCounters, desktopAuth, notices, objectLeases, objects, personChallenges, personKeys } from './db/schema';
 import { hasReference } from './objects/references';
 import { dataFor } from './db/client';
 import { sweepHolds } from './billing/ledger';
@@ -69,6 +69,10 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
   await data.db.delete(objectLeases).where(sql`${objectLeases.expiresAt} < now()`);
   await data.db.delete(desktopAuth).where(sql`${desktopAuth.expiresAt} < now() - interval '1 hour'`);
   await data.db.delete(abuseCounters).where(sql`${abuseCounters.windowStart} < now() - interval '2 days'`);
+  await data.db.delete(personChallenges).where(sql`${personChallenges.expiresAt} < now() - interval '1 hour'`);
+  // A Mac that asked and was never answered.
+  await data.db.delete(personKeys).where(sql`${personKeys.usableAt} is null and ${personKeys.createdAt} < now() - interval '7 days'`);
+  await data.db.delete(notices).where(sql`${notices.createdAt} < now() - interval '90 days'`);
   // Before the objects: what workspaces let go of here is nobody's from then on.
   await sweepStorage(data, env.MEDIA);
   // A deleted project can leave thousands behind, so it goes on while there is time: a cron run may take fifteen minutes.

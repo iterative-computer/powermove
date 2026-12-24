@@ -5,6 +5,8 @@
    deleted; only those who had access learn that it is suspended. */
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
+import type { PlanId } from './billing/plans';
+import { canShare, canTeam, workspacePlan } from './billing/workspace-plan';
 import type { Db } from './db/client';
 import { projectGuests, projects, workspaceMembers, workspaces } from './db/schema';
 import type { Env } from './env';
@@ -18,12 +20,13 @@ export interface Member { workspaceId: string; role: Role; /** The person's own 
 export interface ProjectAccess { projectId: string; workspaceId: string; as: Role | 'guest' }
 export interface Hold {
   /** For a transaction that writes on the strength of the answer: nobody's access here changes until it ends, and one
-      that waited for a removal sees the person gone. */
-  hold?: boolean;
+      that waited for a removal sees the person gone. `change` is for one that itself changes the thing asked about, or
+      who is in it: it waits for everyone holding it, and they for it. */
+  hold?: true | 'change';
 }
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const notFound = () => new V2Error(404, 'not_found');
+export const notFound = () => new V2Error(404, 'not_found');
 
 /** The signed-in person, or a 401. */
 export function callerOf(c: Context<Env>): Caller {
@@ -32,9 +35,11 @@ export function callerOf(c: Context<Env>): Caller {
   return { kind: 'person', userId: session.userId };
 }
 
-/** Locks a workspace's row against everything that changes who is in it (those take it `for update`). */
-export const holdWorkspace = (tx: Db, workspaceId: string, how: 'share' | 'update') =>
-  tx.execute(how === 'share' ? sql`select 1 from workspaces where id = ${workspaceId}::uuid for share` : sql`select 1 from workspaces where id = ${workspaceId}::uuid for update`);
+/** The lock behind `hold: 'change'`. The workspace before the project, everywhere, so no two writers wait for each
+    other; and always in a statement of its own, since one that waited for a lock still reads what was there before. */
+export const lockWorkspace = (tx: Db, workspaceId: string) => tx.execute(sql`select 1 from workspaces where id = ${workspaceId}::uuid for update`);
+export const shareWorkspace = (tx: Db, workspaceId: string) => tx.execute(sql`select 1 from workspaces where id = ${workspaceId}::uuid for share`);
+export const lockProject = (tx: Db, projectId: string) => tx.execute(sql`select 1 from projects where id = ${projectId}::uuid for update`);
 
 /** The person's own workspace: what a request that names no workspace is about. */
 export async function ownWorkspace(db: Db, userId: string): Promise<string> {
@@ -46,7 +51,8 @@ export async function ownWorkspace(db: Db, userId: string): Promise<string> {
 /** The caller's place in a workspace, or a 404. */
 export async function memberOf(tx: Db, caller: Caller, workspaceId: string, { hold }: Hold = {}): Promise<Member> {
   if (!UUID.test(workspaceId)) throw notFound();
-  if (hold) await holdWorkspace(tx, workspaceId, 'share');
+  if (hold === 'change') await lockWorkspace(tx, workspaceId);
+  else if (hold) await shareWorkspace(tx, workspaceId);
   const [row] = await tx.select({ id: workspaces.id, role: workspaceMembers.role, personalOf: workspaces.personalOf, suspendedAt: workspaces.suspendedAt })
     .from(workspaces).innerJoin(workspaceMembers, and(eq(workspaceMembers.workspaceId, workspaces.id), eq(workspaceMembers.userId, caller.userId)))
     .where(and(eq(workspaces.id, workspaceId), isNull(workspaces.deletedAt))).limit(1);
@@ -65,8 +71,13 @@ export async function ownerOf(tx: Db, caller: Caller, workspaceId: string, hold?
 /** What the caller is to a project: an owner or member of its workspace, a guest of the project, or a 404. */
 export async function projectAccess(tx: Db, caller: Caller, projectId: string, { hold }: Hold = {}): Promise<ProjectAccess> {
   if (!UUID.test(projectId)) throw notFound();
-  // Locked first and read after, in two statements: one that waited for the lock would still read the old members.
-  if (hold) await tx.execute(sql`select 1 from projects p join workspaces w on w.id = p.workspace_id where p.id = ${projectId}::uuid for share`);
+  if (hold) {
+    const [project] = await tx.select({ workspaceId: projects.workspaceId }).from(projects).where(eq(projects.id, projectId)).limit(1);
+    if (!project) throw notFound();
+    await shareWorkspace(tx, project.workspaceId);
+    if (hold === 'change') await lockProject(tx, projectId);
+    else await tx.execute(sql`select 1 from projects where id = ${projectId}::uuid for share`);
+  }
   const [row] = await tx.select({
     id: projects.id, workspaceId: projects.workspaceId, role: workspaceMembers.role, guest: projectGuests.userId,
     suspended: sql<boolean>`${projects.suspendedAt} is not null or ${workspaces.suspendedAt} is not null`,
@@ -79,3 +90,11 @@ export async function projectAccess(tx: Db, caller: Caller, projectId: string, {
   if (row.suspended) throw new V2Error(403, 'suspended');
   return { projectId: row.id, workspaceId: row.workspaceId, as };
 }
+
+/** Refuses with `plan_required` unless the workspace's plan lets it take pushes and invite people: a paid plan for
+    someone's own workspace, one with teams for a team. What it already holds stays open to everyone in it. */
+export async function requireHosting(tx: Db, workspaceId: string): Promise<void> {
+  const [row] = await tx.select({ personalOf: workspaces.personalOf }).from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
+  if (!row || !hosts(await workspacePlan(tx, workspaceId), row.personalOf !== null)) throw new V2Error(402, 'plan_required');
+}
+export const hosts = (plan: PlanId | null, personal: boolean) => personal ? canShare(plan) : canTeam(plan);

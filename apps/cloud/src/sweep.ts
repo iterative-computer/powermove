@@ -48,11 +48,12 @@ async function sweepBlobs(data: Data, bucket: R2Bucket): Promise<void> {
   }
 }
 
-/** Projects and workspaces deleted 30 days ago. A workspace's own row stays, for its billing records. */
+/** Projects and workspaces deleted 30 days ago. A workspace's own row stays, for its billing records. Suspended ones stay
+    whole, for whoever looks into them. */
 async function purgeDeleted(data: Data, bucket: R2Bucket): Promise<void> {
   const { db } = data;
   const gone = rowsOf<{ id: string; workspace_id: string }>(await db.execute(sql`select p.id, p.workspace_id from projects p join workspaces w on w.id = p.workspace_id
-    where p.deleted_at < now() - ${held} or w.deleted_at < now() - ${held} limit 50`));
+    where (p.deleted_at < now() - ${held} or w.deleted_at < now() - ${held}) and p.suspended_at is null and w.suspended_at is null limit 50`));
   for (const { id, workspace_id } of gone) {
     const open = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where project_id = ${id}::uuid`));
     for (const upload of open) await dropUpload(db, bucket, { id: upload.id, key: upload.key, multipartId: upload.multipart_id });
@@ -63,14 +64,14 @@ async function purgeDeleted(data: Data, bucket: R2Bucket): Promise<void> {
       await dropUnreached(tx, workspace_id, sql`now() - ${held} - interval '1 minute'`);
     });
   }
-  const empty = sql`(select id from workspaces w where w.deleted_at < now() - ${held} and not exists (select 1 from projects p where p.workspace_id = w.id))`;
-  for (const table of ['workspace_extensions', 'extension_commits', 'extension_blocks', 'guest_content']) await db.execute(sql`delete from ${sql.raw(table)} where workspace_id in ${empty}`);
+  const empty = sql`(select id from workspaces w where w.deleted_at < now() - ${held} and w.suspended_at is null and not exists (select 1 from projects p where p.workspace_id = w.id))`;
+  for (const table of ['workspace_extensions', 'extension_commits', 'extension_blocks', 'guest_content', 'workspace_members', 'workspace_invites', 'workspace_activity']) await db.execute(sql`delete from ${sql.raw(table)} where workspace_id in ${empty}`);
   await db.execute(sql`update workspace_objects set dropped_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${empty} and dropped_at is null`);
   await db.execute(sql`update workspace_media set removed_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${empty} and removed_at is null`);
 }
 
 /** Drops what no history of the workspace reaches any more: it can't be read from now on, and goes after 30 days. What was
-    sent and not pushed yet has its lease to run out. Under the workspace's lock (`holdWorkspace` for update). */
+    sent and not pushed yet has its lease to run out. Under the workspace's lock (`lockWorkspace`). */
 export async function dropUnreached(tx: Db, workspaceId: string, at = sql`now()`): Promise<void> {
   const commits = rowsOf<{ sha: string; tree: string }>(await tx.execute(sql`select c.sha, l.tree from (
       select c.sha from project_commits c join projects p on p.id = c.project_id where p.workspace_id = ${workspaceId}::uuid and c.retired_at is null

@@ -62,11 +62,25 @@ migrations. Set `TEST_DATABASE_URL` to run the same suite with node-postgres aga
 disposable Postgres; the helper truncates tables between tests. Files run
 serially because PGlite has one connection, so the "two racing first
 publishes" invariant is exercised through a test hook rather than real
-concurrency.
+concurrency. `test/races.test.ts` (owners, invites and signatures used at the
+same moment) runs only with `TEST_DATABASE_URL`, migrated first with
+`DATABASE_URL=… bunx drizzle-kit migrate`.
 
 `worker-configuration.d.ts` is generated and git-ignored. The bundle aliases
 Better Auth's unused Kysely fallback to `src/kysely-unavailable.ts` so the
 optional PGlite dialect never enters the Worker.
+
+## Workspaces, projects and access
+
+Everything under `/v2/workspaces`, `/v2/projects`, `/v2/invites`, `/v2/person`,
+`/v2/notices` and `/v2/reports`; the schemas are in `packages/registry/src/wire`.
+
+- `src/access.ts` alone decides who may open what. Someone without access gets
+  `not_found`, whether or not the thing exists. A transaction that writes passes
+  `hold`, so a removal and a write can't pass each other.
+- `src/person.ts` checks the signature that inviting, accepting and approving
+  need on top of the sign-in, and says which keys count and why.
+- `src/billing/workspace-plan.ts` says what a workspace's plan allows.
 
 ## Local stack
 
