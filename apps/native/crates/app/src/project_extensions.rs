@@ -115,7 +115,7 @@ impl Open {
                 severity: Severity::Note,
                 text: format!("{} {}", entry.name, entry.version),
                 detail: Some(format!(
-                    "{} · {}",
+                    "{} · {}{}",
                     // What the files say is no proof that Powermove made it.
                     if matches!(entry.author.as_str(), "" | "powermove" | "user") {
                         "Unknown author"
@@ -126,6 +126,11 @@ impl Open {
                         "Store"
                     } else {
                         "Local extension"
+                    },
+                    if entry.unaccepted {
+                        " · Has a guest’s changes nobody approved"
+                    } else {
+                        ""
                     }
                 )),
             })

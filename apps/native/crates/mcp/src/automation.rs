@@ -1669,7 +1669,7 @@ impl Automation {
                 "original media unavailable for complete portable project export",
             ));
         }
-        bundle.trust_all(&self.profile);
+        bundle.trust_own(&self.profile);
         let mut result = json!({"path":path,"projectId":id});
         if !bundle.entries.is_empty() {
             result["requiredExtensions"] = json!(bundle.entries);
@@ -1754,6 +1754,29 @@ mod tests {
         assert!(bundle.files("store-demo").is_none());
         assert!(bundle.files("toy").unwrap().contains_key("index.ts"));
         assert!(bundle.trusted("toy", &source), "one's own project asks");
+
+        // A guest's change nobody accepted takes its place in this project.
+        let copy = {
+            use pm_ext_history::{History, registry::Registry};
+            let held = History::new(&source).lock().unwrap();
+            let id = "ext_00000000-0000-4000-8000-000000000001";
+            Registry::change(&source, &held, |r| r.put_copy("demo", id, "toy", None)).unwrap()
+        };
+        fs::create_dir_all(&copy).unwrap();
+        let manifest = json!({"id":"toy","version":"1.0.0","name":"toy"}).to_string();
+        fs::write(copy.join("manifest.json"), manifest).unwrap();
+        fs::write(copy.join("index.ts"), "export default function () { /* guest */ }").unwrap();
+        let guests = writer.export_project("demo").unwrap();
+        let guests = pm_kernel::project_io::open_project(
+            &PathBuf::from(guests["path"].as_str().unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+        let guests = Bundle::read(&guests.file.envelope.extra).unwrap();
+        assert!(guests.files("toy").unwrap()["index.ts"].ends_with(b"/* guest */ }"));
+        assert!(guests.entries.iter().any(|entry| entry.id == "toy" && entry.unaccepted));
+        assert!(!guests.trusted("toy", &source), "exporting it trusted a guest's change");
+        fs::remove_dir_all(source.join("project-extensions")).unwrap();
 
         let mut reader = crate::Automation::new(recipient.clone(), exports).unwrap();
         let opened = reader.open_file("received", path).unwrap();
