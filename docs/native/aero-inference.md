@@ -13,7 +13,7 @@ The backend is `apps/cloud`. Everything is under `{origin}/v2`, with
 |---|---|
 | Free | none |
 | Aerolite | 1,000 |
-| Aero | 2,500 |
+| Aero | 2,000 |
 
 - Credits are granted when a billing period's invoice is paid and reset every
   month: they don't roll over. An upgrade mid-period tops the period up to the
@@ -34,7 +34,7 @@ The backend is `apps/cloud`. Everything is under `{origin}/v2`, with
   "period": {"start": "2026-11-25T00:00:00.000Z", "end": "2026-12-25T00:00:00.000Z"},
   "daily": [{"date": "2026-11-25", "credits": 40}],
   "plans": [{"id": "aerolite", "name": "Aerolite", "priceCents": 999, "credits": 1000},
-            {"id": "aero", "name": "Aero", "priceCents": 1999, "credits": 2500}] }
+            {"id": "aero", "name": "Aero", "priceCents": 1999, "credits": 2000}] }
 ```
 
 - No plan: `plan: null`, `status: null` (or `"canceled"` after a plan ended),
