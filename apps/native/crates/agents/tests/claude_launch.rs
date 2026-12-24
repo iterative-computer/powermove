@@ -74,6 +74,11 @@ fn native_claude_profiles_preserve_project_arguments_and_confine_editor_tools() 
         if access == Access::Project {
             let at = expected.iter().position(|s| s == "--mcp-config").unwrap() + 2;
             expected.insert(at, "--strict-mcp-config".into());
+            // Certificates are checked by macOS's trust service (pip, gh).
+            let at = expected.iter().position(|s| s == "--settings").unwrap() + 1;
+            let mut settings: Value = serde_json::from_str(&expected[at]).unwrap();
+            settings["sandbox"]["enableWeakerNetworkIsolation"] = Value::Bool(true);
+            expected[at] = settings.to_string();
         }
         // These CLI values are parsed as JSON; property order has no meaning.
         // The MCP configuration and the system prompt main put in the
