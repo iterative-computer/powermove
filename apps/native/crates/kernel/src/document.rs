@@ -291,6 +291,8 @@ pub struct DocumentStore {
     runtime_state: Option<crate::state::StateSnapshot>,
     runtime_project: Option<String>,
     text_host: Option<crate::text_host::SharedTextHost>,
+    /// The extensions the project used at its last save.
+    saved_extensions: Option<Value>,
     doc_id: u64,
     current: Arc<Document>,
     file: ProjectFile,
@@ -483,6 +485,7 @@ impl DocumentStore {
             runtime_state: None,
             runtime_project: None,
             text_host: None,
+            saved_extensions: None,
             doc_id: new_doc_id(),
             current,
             file,
@@ -2137,6 +2140,9 @@ impl DocumentStore {
         })
     }
 
+    pub(crate) fn saved_extensions(&self) -> Option<&Value> {
+        self.saved_extensions.as_ref()
+    }
     /// The fonts a library project carries ([`crate::project_fonts`]).
     pub(crate) fn set_fonts_member(&mut self, member: Option<Value>) {
         crate::project_fonts::set_member(&mut self.file.envelope.extra, member);
@@ -2175,6 +2181,7 @@ impl DocumentStore {
             let file = &mut self.file;
             crate::project_fonts::adopt(&mut file.envelope.extra, &mut file.media, fonts);
         }
+        self.saved_extensions = receipt.extensions.clone();
         if let Some(root) = self.root().cloned() {
             crate::media_versions::hydrate_embedded(
                 &root,

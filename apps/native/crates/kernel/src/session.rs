@@ -1539,7 +1539,7 @@ impl Kernel {
         }
         let why = self.unsaved_edits(&session.project);
         let was = self.identify_for_save(&session.project, path.as_deref())?;
-        let frozen = self.freeze_file_save(&session, path.clone(), replace);
+        let frozen = self.freeze_file_save(&session, path.clone(), replace, was.as_ref());
         if frozen.is_err() {
             self.file_save_failed(&session.project, was.clone());
         }
@@ -1567,12 +1567,14 @@ impl Kernel {
         session: &SessionHandle,
         path: Option<PathBuf>,
         replace: bool,
+        was: Option<&crate::project_files::Was>,
     ) -> Result<crate::SavePlan, KernelFailure> {
         let target = path.map_or(SaveTarget::InPlace, |path| SaveTarget::SaveAs {
             path,
             replace,
         });
-        let options = self.save_options(&session.project);
+        let mut options = self.save_options(&session.project);
+        options.extensions = self.extensions_of(&session.project, was);
         let stripped = self
             .save_prelude
             .as_ref()
@@ -2939,7 +2941,8 @@ impl Kernel {
             let was = self.identify_for_save(id, save_as.as_ref().map(|(path, _)| path.as_path()))?;
             let revision = self.project(id).unwrap().store().revision();
             let ws = self.project(id).unwrap().workspace().clone();
-            let options = self.save_options(id);
+            let mut options = self.save_options(id);
+            options.extensions = self.extensions_of(id, was.as_ref());
             let p = self.project_mut(id).unwrap();
             p.store_mut().set_workspace(Some(ws));
             let target = match &save_as {

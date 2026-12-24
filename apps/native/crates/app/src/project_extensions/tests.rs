@@ -569,3 +569,33 @@ impl gpui::Render for ExportCapture {
             .child(self.view.clone())
     }
 }
+
+#[test]
+fn a_save_names_the_extensions_as_they_are_right_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path();
+    write_extension(profile, "1.0.0", 0.5);
+    let project = pm_model::json::parse(SYNTHETIC).unwrap();
+    let document = pm_model::Document::new(Some(project), 0);
+    const DOC: u64 = u64::MAX - 7;
+    assert_eq!(saved(profile, "film", DOC, &document), None, "no window has it open");
+    let owners = [(("effect".into(), "toy.tint".into()), "toy".into())].into();
+    let inventory = Inventory { owners, profile: profile.into(), ..Default::default() };
+    open_inventories().insert(DOC, inventory);
+    let tree = || {
+        let lock = saved(profile, "film", DOC, &document)?;
+        let all = lock.get("extensions")?.as_object()?;
+        let (_, toy) = all.iter().next()?;
+        assert_eq!((all.len(), toy.get("id")?.as_str()), (1, Some("toy")));
+        Some(toy.get("tree")?.as_str()?.to_owned())
+    };
+    let first = tree().unwrap();
+    assert_eq!(tree().as_ref(), Some(&first));
+    write_extension(profile, "1.0.0", 0.75);
+    assert_ne!(tree().unwrap(), first);
+    // A save doesn't wait for whoever changes extensions.
+    let busy = pm_ext_history::History::new(profile).lock().unwrap();
+    assert_eq!(tree(), None);
+    drop(busy);
+    forget_inventory(DOC);
+}

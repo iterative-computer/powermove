@@ -12,24 +12,36 @@
 //! the same author, become one version: an agent saving faster than versions
 //! are made leaves the last of them. What a person reads is grouped further
 //! ([`ProjectHistory::sessions`]).
+//!
+//! A version that can't be written, on a full disk, is tried again until it
+//! is; [`Keeper::versioned`] says which project's file is still ahead of its
+//! history.
 use crate::{
     Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
-    SAVED_OUTSIDE, SavedFile, new_project_id, place, storage, usable_id,
+    SAVED_OUTSIDE, SavedFile, media::Saving, new_project_id, place, storage, usable_id,
 };
 use pm_ext_history::{History, registry::Registry};
 use pm_kernel::Origin;
 use pm_kernel::project_files::{Finds, ProjectFileSeen, ProjectFiles, Seen};
 use pm_model::shared_tree::{self, Facts, Media, Sequence};
-use pm_model::{Value, asset_order, container};
+use pm_model::{Document, Value, asset_order, container};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant},
 };
 
-/// How often a save made while a pull is being finished is tried again.
-const WAIT_FOR_PULL: Duration = Duration::from_secs(2);
+/// How soon a version that can't be made yet is tried again: because of a pull
+/// being finished always, one that couldn't be written later each time.
+const TRY_AGAIN: Duration = Duration::from_secs(2);
+const TRY_AGAIN_AT_MOST: Duration = Duration::from_secs(60);
+const EXTENSIONS: &str = "extensions.lock";
+/// The sidecar's member for the project one was saved from, until it has the
+/// copies of extensions that one keeps.
+const COPIES_FROM: &str = "copiesFrom";
+/// The `extensions.lock` of an open project ([`ProjectFiles::extensions`]).
+pub type AskExtensions = dyn Fn(&str, u64, &Document) -> Option<Value> + Send + Sync;
 /// How long a quit waits for the last saves' versions. What isn't done by
 /// then is made when the project is next opened.
 const AT_QUIT: Duration = Duration::from_secs(2);
@@ -39,6 +51,7 @@ const AT_QUIT: Duration = Duration::from_secs(2);
 pub struct Keeper {
     profile: PathBuf,
     queue: Arc<Queue>,
+    extensions: OnceLock<Box<AskExtensions>>,
 }
 #[derive(Default)]
 struct Queue {
@@ -52,9 +65,39 @@ struct Waiting {
     last: HashMap<String, ProjectFileSeen>,
     /// What each project just saved as another file was, until it is seen.
     saved_as: HashMap<String, String>,
-    /// One is being made into a version.
-    busy: bool,
+    /// The projects whose oldest waiting file has to wait longer.
+    later: HashMap<String, Later>,
+    /// The project whose file is being made into a version.
+    busy: Option<String>,
     closed: bool,
+}
+struct Later {
+    at: Instant,
+    /// How long it waits when it fails again.
+    next: Duration,
+    /// Why there is no version, where it isn't only a pull's turn.
+    why: Option<Error>,
+    /// Keeps the originals the version will name.
+    _saving: Option<Saving>,
+}
+impl Waiting {
+    /// The place of the next file whose turn it is, or how long until one's is.
+    fn next(&self, now: Instant) -> std::result::Result<usize, Option<Duration>> {
+        let wait = |project: &String| {
+            let later = self.later.get(project)?;
+            (later.at > now).then(|| later.at - now)
+        };
+        let ready = self.files.iter().position(|(file, _)| wait(&file.project).is_none());
+        ready.ok_or_else(|| self.files.iter().filter_map(|(file, _)| wait(&file.project)).min())
+    }
+    fn why(&self, project: &str) -> Option<Error> {
+        self.later.get(project)?.why.clone()
+    }
+    /// Whether a file of `project` is still to be tried.
+    fn on_its_way(&self, project: &str) -> bool {
+        self.busy.as_deref() == Some(project)
+            || self.why(project).is_none() && self.files.iter().any(|(f, _)| f.project == project)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Look {
@@ -83,7 +126,12 @@ impl Keeper {
         Arc::new(Self {
             profile: profile.to_owned(),
             queue,
+            extensions: OnceLock::new(),
         })
+    }
+    /// Has every save's version say which extensions `ask` found.
+    pub fn ask_extensions(&self, ask: Box<AskExtensions>) {
+        let _ = self.extensions.set(ask);
     }
     /// Reads the file `project` was last seen in once more, though its bytes
     /// are the newest version's: once shared, a version also names the
@@ -99,20 +147,72 @@ impl Keeper {
         Ok(())
     }
     /// Waits until every file seen so far is a version, at most `within`.
-    /// Whether they all are: one that isn't becomes a version when its
-    /// project is next opened.
+    /// Whether they all are. One that couldn't be written is tried once more
+    /// now, and then by itself; at the latest when its project is next opened.
     pub fn settle(&self, within: Duration) -> bool {
-        let until = Instant::now() + within;
         let mut waiting = self.queue.waiting();
-        while waiting.busy || !waiting.files.is_empty() {
+        let projects: Vec<_> = waiting.files.iter().map(|(file, _)| file.project.clone()).collect();
+        self.retry(&mut waiting, &projects);
+        let on_its_way = |waiting: &Waiting| {
+            waiting.busy.is_some()
+                || waiting.files.iter().any(|(file, _)| waiting.on_its_way(&file.project))
+        };
+        self.wait(waiting, within, on_its_way).files.is_empty()
+    }
+    /// Whether the file `project` was last seen in is its newest version,
+    /// waiting for it at most `within`. False when it still wasn't by then;
+    /// the error that keeps it from becoming one, tried once more now.
+    pub fn versioned(&self, project: &str, within: Duration) -> Result<bool> {
+        let mut waiting = self.queue.waiting();
+        self.retry(&mut waiting, &[project.to_owned()]);
+        let waiting = self.wait(waiting, within, |waiting| waiting.on_its_way(project));
+        if let Some(why) = waiting.why(project) {
+            return Err(why);
+        }
+        if waiting.on_its_way(project) {
+            return Ok(false);
+        }
+        let Some(last) = waiting.last.get(project).cloned() else {
+            return Ok(true);
+        };
+        drop(waiting);
+        let known = ProjectHistory::open(&self.profile, project)?.sidecar()?.file;
+        match known.is_some_and(|file| file.sha256 == last.version.hash) {
+            true => Ok(true),
+            false => Err(Error::Storage),
+        }
+    }
+    /// Why `project`'s last save isn't in its history, while that is being
+    /// tried again.
+    pub fn trouble(&self, project: &str) -> Option<Error> {
+        self.queue.waiting().why(project)
+    }
+    fn retry(&self, waiting: &mut Waiting, projects: &[String]) {
+        for project in projects {
+            if let Some(later) = waiting.later.get_mut(project)
+                && later.why.take().is_some()
+            {
+                later.at = Instant::now();
+            }
+        }
+        self.queue.changed.notify_all();
+    }
+    fn wait<'q>(
+        &self,
+        mut waiting: MutexGuard<'q, Waiting>,
+        within: Duration,
+        on_its_way: impl Fn(&Waiting) -> bool,
+    ) -> MutexGuard<'q, Waiting> {
+        let until = Instant::now() + within;
+        while on_its_way(&waiting) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return false;
+                break;
             }
             let woken = self.queue.changed.wait_timeout(waiting, left);
             waiting = woken.unwrap_or_else(|e| e.into_inner()).0;
         }
-        true
+        waiting
     }
 }
 impl Drop for Keeper {
@@ -143,7 +243,19 @@ impl ProjectFiles for Keeper {
         new_project_id()
     }
     fn saved_as(&self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        // Written down as well: the app may quit before they are copied.
+        if let Ok(history) = ProjectHistory::open(&self.profile, to) {
+            let _ = history.update_sidecar(|sidecar| {
+                sidecar.other.insert(COPIES_FROM.into(), from.into());
+            });
+        }
         self.queue.waiting().saved_as.insert(to.to_owned(), from.to_owned());
+    }
+    fn extensions(&self, project: &str, doc_id: u64, document: &Document) -> Option<Value> {
+        self.extensions.get()?(project, doc_id, document)
     }
     fn seen(&self, file: ProjectFileSeen) {
         let mut waiting = self.queue.waiting();
@@ -151,10 +263,9 @@ impl ProjectFiles for Keeper {
             return;
         }
         waiting.last.insert(file.project.clone(), file.clone());
-        match waiting.files.back_mut() {
-            Some((last, Look::New)) if last.project == file.project && last.why == file.why => {
-                *last = file;
-            }
+        let before = waiting.files.iter_mut().rev().find(|(f, _)| f.project == file.project);
+        match before {
+            Some((last, Look::New)) if last.why == file.why => *last = file,
             _ => waiting.files.push_back((file, Look::New)),
         }
         self.queue.changed.notify_all();
@@ -171,39 +282,66 @@ fn run(profile: &Path, queue: &Queue) {
     loop {
         let mut waiting = queue.waiting();
         let (file, look) = loop {
-            if let Some(file) = waiting.files.pop_front() {
-                break file;
-            }
+            let wait = match waiting.next(Instant::now()) {
+                Ok(n) => break waiting.files.remove(n).expect("it was just found"),
+                Err(wait) => wait,
+            };
+            // What has to wait longer is made when its project is next opened.
             if waiting.closed {
                 return;
             }
-            waiting = queue
-                .changed
-                .wait(waiting)
-                .unwrap_or_else(|e| e.into_inner());
+            let changed = &queue.changed;
+            waiting = match wait {
+                Some(wait) => {
+                    changed.wait_timeout(waiting, wait).unwrap_or_else(|e| e.into_inner()).0
+                }
+                None => changed.wait(waiting).unwrap_or_else(|e| e.into_inner()),
+            };
         };
-        waiting.busy = true;
-        let from = waiting.saved_as.remove(&file.project).or_else(|| file.copy_of.clone());
+        waiting.busy = Some(file.project.clone());
+        let from = waiting.saved_as.get(&file.project).cloned();
         drop(waiting);
-        if let Some(from) = from {
+        let mut saving = None;
+        let made = pm_ext_history::quietly(|| {
+            let history = ProjectHistory::open(profile, &file.project)?;
             // First, as the open project looks for its extensions meanwhile.
-            let history = History::new(profile);
-            let copied = history.lock().and_then(|held| {
-                Registry::change(profile, &held, |r| r.project_copied(&from, &file.project))
-            });
-            if let Err(e) = copied {
-                storage(e);
+            let noted = history.sidecar()?.other.remove(COPIES_FROM);
+            let noted_from = noted.as_ref().and_then(|from| from.as_str());
+            if let Some(from) = from.as_deref().or(noted_from).or(file.copy_of.as_deref()) {
+                let held = History::new(profile).lock()?;
+                Registry::change(profile, &held, |r| r.project_copied(from, &file.project))?;
+                if noted.is_some() {
+                    history.update_sidecar(|sidecar| _ = sidecar.other.remove(COPIES_FROM))?;
+                }
             }
-        }
-        let made = pm_ext_history::quietly(|| record(profile, &file, look));
+            saving = history.pending_media().saving()?;
+            record(profile, &file, look)
+        });
         let mut waiting = queue.waiting();
-        waiting.busy = false;
-        // The pull's own save, or one made meanwhile: its version comes after
-        // the pull's. Closing, the next open makes it instead.
-        if matches!(made, Some(Err(Error::PullUnfinished))) && !waiting.closed {
-            waiting.files.push_front((file, look));
-            let woken = queue.changed.wait_timeout(waiting, WAIT_FOR_PULL);
-            drop(woken.unwrap_or_else(|e| e.into_inner()));
+        waiting.busy = None;
+        let last = waiting.later.remove(&file.project);
+        let why = match made.unwrap_or(Err(Error::Storage)) {
+            // The pull's own save, or one made meanwhile: its version comes
+            // after the pull's.
+            Err(Error::PullUnfinished) => Some(None),
+            // Nothing trying again would change: it has no history, or its
+            // first version is on its way here.
+            Ok(_) | Err(Error::BadId | Error::Arriving | Error::Moved) => None,
+            Err(why) => Some(Some(why)),
+        };
+        match why {
+            Some(why) => {
+                let next = last.filter(|_| why.is_some()).map_or(TRY_AGAIN, |last| last.next);
+                let later = Later {
+                    at: Instant::now() + next,
+                    next: (next * 2).min(TRY_AGAIN_AT_MOST),
+                    why,
+                    _saving: saving,
+                };
+                waiting.later.insert(file.project.clone(), later);
+                waiting.files.push_front((file, look));
+            }
+            None => _ = waiting.saved_as.remove(&file.project),
         }
         queue.changed.notify_all();
     }
@@ -238,22 +376,33 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         history.update_sidecar(|s| s.file = Some(file))?;
         return Err(Error::Arriving);
     }
+    let mut lists = Files::new();
+    for lock in shared_tree::LOCKS {
+        if let Some(head) = head
+            && let Some(list) = history.file(head, lock)?
+        {
+            lists.insert(lock.into(), list);
+        }
+    }
+    let changed = match &seen.extensions {
+        // A shared project's list is its push's to write: every version's is
+        // read there, and a person is asked before it names what the others
+        // don't have.
+        Some(found) if known.cloud_project.is_none() => name_extensions(&mut lists, found),
+        // Nobody could say: they are what the newest version, or a pull, said.
+        _ => false,
+    };
+    // The file doesn't say which extensions it uses, so the same bytes are a
+    // version of their own when those changed.
     if look == Look::New
+        && !changed
         && let Some(head) = head
         && known.file.as_ref().is_some_and(|f| f.sha256 == file.sha256)
     {
         return Ok(Committed::Already(head));
     }
     let (mut files, local) = read(&history, seen, head)?;
-    // Who writes the lists of extensions and fonts replaces them; a save by
-    // itself keeps what the newest version, or a pull, said.
-    for lock in shared_tree::LOCKS {
-        if let Some(head) = head
-            && let Some(list) = history.file(head, lock)?
-        {
-            files.insert(lock.into(), list);
-        }
-    }
+    files.extend(lists);
     history.remember_local(&local)?;
     let (author, message) = match &seen.why {
         Seen::Saved { by } => (author(*by), SAVED),
@@ -272,6 +421,17 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         history.update_sidecar(|s| s.copy_of.clone_from(&seen.copy_of))?;
     }
     Ok(made)
+}
+/// Puts what a save `found` in `lists`. Whether that is news; a project that
+/// never used an extension has no such file.
+fn name_extensions(lists: &mut Files, found: &Value) -> bool {
+    let none = found.get("extensions").and_then(Value::as_object).is_none_or(|all| all.is_empty());
+    if none && !lists.contains_key(EXTENSIONS) {
+        return false;
+    }
+    let list = (pm_model::json::to_canonical_string(found) + "\n").into_bytes();
+    let before = lists.insert(EXTENSIONS.into(), list);
+    before.as_ref() != lists.get(EXTENSIONS)
 }
 fn author(by: Origin) -> Author {
     match by {
@@ -515,7 +675,11 @@ fn keep_left_out(
             && !embedded.contains(sha256.as_str())
             && pending.path(&sha256).is_none() && kept.is_file()
         {
-            pending.pin(&sha256, &kept)?;
+            match pending.pin(&sha256, &kept) {
+                // Not that file any more: named without its bytes, as others are.
+                Ok(_) | Err(Error::MediaChanged) => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())
