@@ -2301,7 +2301,7 @@ fn preview_discards_stale_illumination_on_color_and_position_cuts() {
 
     let source = Flash(Source::new());
     for tier in [Tier::QualityLive, Tier::QualityPlayback] {
-        let mut live = StudioService::default();
+        let mut live = StudioService::for_image_comparison();
         for i in 0..24 {
             let req = SceneRequest {
                 ticks: i * FRAME_30,
@@ -2316,7 +2316,7 @@ fn preview_discards_stale_illumination_on_color_and_position_cuts() {
             assert_eq!(frame.timings.reused_history, i != 0 && !cut, "frame {i}");
             if cut {
                 let actual = pixels(&live, &frame);
-                let mut clean = StudioService::default();
+                let mut clean = StudioService::for_image_comparison();
                 let reference = clean.render(&source, req, tier).unwrap();
                 let expected = pixels(&clean, &reference);
                 assert_eq!(actual.len(), 1);

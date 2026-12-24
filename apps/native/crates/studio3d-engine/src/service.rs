@@ -699,10 +699,22 @@ impl StudioService {
             return Err("Studio sample count must be positive".into());
         }
         let prepare_start = std::time::Instant::now();
-        let input = source.scene(&request)?;
+        let input = if matches!(tier, Tier::QualityLive | Tier::QualityPlayback) {
+            source.moving_scene(&request)?
+        } else {
+            source.scene(&request)?
+        };
         #[cfg(feature = "yardstick")]
         crate::yardstick::write_if_requested(&input, &request)?;
         let geometry_ms = prepare_start.elapsed().as_secs_f64()*1000.;
+        // A picture at rest is often overtaken while a large scene is made.
+        // What was made is kept, so only the upload is put off.
+        if !matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+            && source.is_cancellable_preview()
+            && source.preview_cancelled(&request)
+        {
+            return Err(pm_studio::SUPERSEDED.into());
+        }
         let compile_start = std::time::Instant::now();
         let failures = source.layer_failures(&request)?;
         let auxiliary = source.auxiliary_layers(&request)?;
@@ -1050,6 +1062,8 @@ impl StudioService {
         }
         let r = self.renderer.as_mut().unwrap();
         r.set_timeline_cap_hints(source.timeline_cap_hints(&request));
+        // Pictures made for comparing wait for the pipelines that are theirs.
+        r.moving = matches!(tier, Tier::QualityLive | Tier::QualityPlayback) && !self.synchronous_metalfx_init;
         // Always sync photon-path replay policy for the current tier; skipping
         // this when geometry/scene is unchanged leaks `true` from Tier::Final
         // into QualityPlayback and triggers a full 16M-photon capture stall.
@@ -3177,6 +3191,7 @@ mod tests {
             colors: Arc::new(vec![[i as f32 / 1024., 0.25, 0.75, 1.]; 3]),
             secondary_uvs: Arc::new(vec![[0.5, 0.5]; 3]),
             flat_shading: false,
+            ..Default::default()
         };
         let active: Vec<_> = (0..600).map(|i| stream(i).shared().unwrap()).collect();
         for (i, old) in active.iter().enumerate() {
@@ -3199,6 +3214,7 @@ mod tests {
             colors: Arc::new(vec![[0.25, 0.5, 0.75, 1.0]; 4]),
             secondary_uvs: Arc::new(vec![[0.1, 0.2]; 4]),
             flat_shading: false,
+            ..Default::default()
         }
         .shared()
         .unwrap();
@@ -3206,6 +3222,7 @@ mod tests {
             colors: Arc::new(vec![[0.25, 0.5, 0.75, 1.0]; 4]),
             secondary_uvs: Arc::new(vec![[0.1, 0.2]; 4]),
             flat_shading: false,
+            ..Default::default()
         }
         .shared()
         .unwrap();
@@ -3214,6 +3231,7 @@ mod tests {
             colors: Arc::new(vec![[0.25, 0.5, 0.75, 1.0]; 4]),
             secondary_uvs: Arc::new(vec![[0.1, 0.2]; 4]),
             flat_shading: true,
+            ..Default::default()
         }
         .shared()
         .unwrap();

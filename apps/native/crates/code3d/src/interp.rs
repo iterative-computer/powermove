@@ -3,8 +3,8 @@
 use crate::ast::{self, E, Func, Param, S, X};
 use crate::geo::{self, Geo, P3};
 use crate::material::{self, FIELDS, Material, PRESETS};
-use crate::tape::{Loop, Op, Reduce, Tape, fold};
-use crate::{Sky, Error, Inputs, Knob, MAX_TRIANGLES, Part, Result, Scene, Volume};
+use crate::tape::{Flat, Loop, Op, Reduce, Tape, fold};
+use crate::{Sky, Error, Inputs, Knob, Look, MAX_TRIANGLES, Part, Result, Scene, Volume};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -110,7 +110,11 @@ struct Shape {
     moves: bool,
     /// A round shape again with fewer sides, unless its code chose them.
     fewer: Option<Fewer>,
+    look: Option<Arc<Look>>,
+    rest: Option<Arc<Geo>>,
 }
+/// Colours, palette, palette index per triangle, and the exact look.
+type Painted = (Vec<P3>, Vec<Option<Material>>, Vec<u16>, Option<Arc<Look>>);
 type Fewer = Rc<dyn Fn(usize) -> Geo>;
 
 struct Run<'a> {
@@ -131,6 +135,12 @@ struct Run<'a> {
     uses_time: bool,
     /// Whether the code reads how long its layer lasts.
     uses_length: bool,
+    /// Surfaces, and lines, fine enough to make coarser for a moving picture.
+    fine: [bool; 2],
+    /// Never make a surface coarser.
+    whole: bool,
+    /// Something was strewn over a surface that is, or could be, coarser.
+    strewn: bool,
     /// Items the shape being built has, for `on`.
     count: usize,
     /// Inside a stepped function: the buffer of moving values, their names.
@@ -145,6 +155,8 @@ struct Run<'a> {
     sims: usize,
     key: u64,
     sky: Option<Arc<Sky>>,
+    /// Sums are written out, for a program that cannot loop.
+    unroll: bool,
 }
 
 const BUILT: &[&str] = &[
@@ -159,6 +171,11 @@ const BUILT: &[&str] = &[
 const EASY: usize = 1_500_000;
 /// Items one list can hold.
 const LONGEST: usize = 1_000_000;
+/// The most triangles one shape has while the picture moves, and cells across.
+const MOVING: usize = 48_000;
+const MOVING_CELLS: usize = 128;
+/// A ball with fewer sides than this is a mere dot.
+const DOT: usize = 4;
 /// Texels around the horizon.
 const SKY: usize = 1536;
 const LIBRARY: &str = include_str!("library.js");
@@ -251,8 +268,20 @@ pub fn build(code: &str, inputs: &Inputs) -> Result<Scene> {
             key = p.iter().fold(key, |k, v| hash_bytes(k, &v.to_bits().to_le_bytes()));
         }
     }
+    // Things strewn over a surface sit on its triangles, so a coarser one
+    // would move them: such a scene keeps its surfaces whole.
+    let words = hash_bytes(0xcbf2_9ce4_8422_2325, code.as_bytes());
+    let whole = inputs.light && kept(&WHOLE, words).is_some();
     let mut run = Run::new(code, inputs, key);
-    run.program(&program)?;
+    run.whole = whole;
+    let mut result = run.program(&program);
+    if run.strewn && inputs.light && !whole {
+        keep(&WHOLE, words, ());
+        run = Run::new(code, inputs, key);
+        run.whole = true;
+        result = run.program(&program);
+    }
+    result?;
     run.finish()
 }
 
@@ -269,6 +298,8 @@ struct Kept<T> {
 }
 type Steps = Vec<(usize, Arc<Vec<f32>>)>;
 static STEPS: OnceLock<Mutex<Kept<Steps>>> = OnceLock::new();
+/// Scenes with things strewn over a fine surface.
+static WHOLE: OnceLock<Mutex<Kept<()>>> = OnceLock::new();
 static SETTLED: OnceLock<Mutex<Kept<Vec<Arc<Vec<(u32, f32, f32)>>>>>> = OnceLock::new();
 fn kept<T: Clone>(store: &OnceLock<Mutex<Kept<T>>>, key: u64) -> Option<T> {
     let mut store = store.get_or_init(|| Mutex::new(Kept { entries: vec![] })).lock().ok()?;
@@ -306,6 +337,9 @@ impl<'a> Run<'a> {
             depth: 0,
             uses_time: false,
             uses_length: false,
+            fine: [false; 2],
+            whole: false,
+            strewn: false,
             count: 0,
             stepping: None,
             in_library: 0,
@@ -316,6 +350,7 @@ impl<'a> Run<'a> {
             sims: 0,
             key,
             sky: None,
+            unroll: false,
         }
     }
     fn program(&mut self, code: &[S]) -> Result<()> {
@@ -329,7 +364,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
     fn finish(mut self) -> Result<Scene> {
-        let mut scene = Scene { moves: self.uses_time, lasts: self.uses_length, knobs: self.knobs, wants: self.wants, log: self.log, sky: self.sky, ..Scene::default() };
+        let mut scene = Scene { moves: self.uses_time, lasts: self.uses_length, heavy: self.fine[1] || self.fine[0] && !self.strewn, knobs: self.knobs, wants: self.wants, log: self.log, sky: self.sky, ..Scene::default() };
         for s in std::mem::take(&mut self.shapes) {
             if !s.drawn {
                 continue;
@@ -343,6 +378,8 @@ impl<'a> Run<'a> {
                     materials: s.palette,
                     faces: s.faces,
                     places: s.places,
+                    rest: s.rest.filter(|_| s.look.is_some()),
+                    look: s.look,
                     apart: s.apart,
                 });
             }
@@ -1280,10 +1317,22 @@ impl<'a> Run<'a> {
         self.tapes.clear();
         Ok(tape.finish(&result?).0)
     }
+    /// Trace `body` for the renderer to run on `count` numbers of its own.
+    /// `None` when it cannot, as when the code reads a simulation.
+    fn exact(&mut self, count: usize, at: u32, body: &mut dyn FnMut(&mut Self, &[Num]) -> Result<Vec<Num>>) -> Result<Option<Flat>> {
+        self.unroll = true;
+        let program = self.trace(at, &mut |s, _| {
+            let tape = &mut s.tapes[0];
+            let given: Vec<Num> = (0..count).map(|k| Num::R(1, tape.push(Op::In, k as u32, 0, 0))).collect();
+            body(s, &given)
+        });
+        self.unroll = false;
+        Ok(program?.flat())
+    }
     fn sum(&mut self, args: &[V], reduce: Reduce, at: u32) -> Result<V> {
         let count = self.count_of(args.first().unwrap_or(&V::Nil), at, 1_000_000)?;
         let f = args.get(1).cloned().unwrap_or(V::Nil);
-        if self.tapes.is_empty() || count <= 4 {
+        if self.tapes.is_empty() || count <= 4 || self.unroll && count <= 64 {
             let mut out: Option<V> = None;
             for i in 0..count {
                 let v = self.call(&f, vec![n(i as f64)], at)?;
@@ -1641,6 +1690,10 @@ impl<'a> Run<'a> {
         }
         let i = self.num(i, at)?;
         let count = self.count;
+        self.strewn |= self.fine[0];
+        if self.strewn && self.inputs.light && !self.whole {
+            return self.err(at, "made again with whole surfaces");
+        }
         // One table of places a shape and count, shared by every use.
         let name = format!("{k}/{count}");
         let buffer = match self.tables.iter().find(|(n, _)| *n == name) {
@@ -1691,6 +1744,7 @@ impl<'a> Run<'a> {
                     }
                     let mut run = Run::new(self.src, &first, self.key);
                     run.settling = true;
+                    run.whole = self.whole;
                     let result = ast::parse(self.src).and_then(|code| run.program(&code));
                     let spreads = std::mem::take(&mut run.spreads);
                     result?;
@@ -1866,6 +1920,7 @@ impl<'a> Run<'a> {
         let mut places = vec![];
         let mut palette = None;
         let mut inherited = None;
+        let (mut look, mut rest) = (None, None);
         let mut fewer: Option<Fewer> = None;
         let round = !o.any(&["n"]);
         let geo = match name {
@@ -1888,15 +1943,17 @@ impl<'a> Run<'a> {
                 let (a, b) = (number(self, 0, a)?, number(self, 1, b)?);
                 let top = match name { "cyl" => o.plain(self, "top", f64::from(a))? as f32, _ => 0. };
                 let make = move |n: usize| match name {
+                    "sphere" if n < DOT => Geo::dot(a),
                     "sphere" => Geo::ball(a, n.max(6)),
                     "torus" => Geo::ring(a, b, n.max(8)),
                     "capsule" => Geo::capsule(a, b, n.max(8)),
                     _ => Geo::tapered(a, top, b, n.max(3)),
                 };
-                if round {
+                if round || self.inputs.light {
                     fewer = Some(Rc::new(make));
                 }
-                make(o.count(self, "n", sides, 1024)?)
+                let n = o.count(self, "n", sides, 1024)?;
+                make(if name == "sphere" { n.max(DOT) } else { n })
             }
             "plane" => {
                 let (w, d) = (number(self, 0, 10.)?, number(self, 1, f64::from(number(self, 0, 10.)?))?);
@@ -1961,7 +2018,12 @@ impl<'a> Run<'a> {
                     }
                     None => (128, 128),
                 };
-                let (w, h) = (w.max(1) + 1, h.max(1) + 1);
+                let (mut w, mut h) = (w.max(1), h.max(1));
+                if self.coarser(w * h * 2 > MOVING) {
+                    let k = (MOVING as f64 / (w * h * 2) as f64).sqrt();
+                    (w, h) = (((w as f64 * k) as usize).max(1), ((h as f64 * k) as usize).max(1));
+                }
+                let (w, h) = (w + 1, h + 1);
                 let f = args.first().cloned().unwrap_or(V::Nil);
                 let pts = self.kernel([w, h, 1], at, &mut |s, [i, j, _]| {
                     let u = s.bin(Op::Div, i, c((w - 1) as f64), at)?;
@@ -1979,6 +2041,14 @@ impl<'a> Run<'a> {
                 let taper = o.plain(self, "taper", 0.)?.clamp(0., 1.);
                 if count * seg * sides * 2 > MAX_TRIANGLES {
                     return self.err(at, format!("{count} lines of {seg} segments is too many triangles; lower n or seg"));
+                }
+                let (mut seg, mut sides) = (seg, sides);
+                let fine = count * seg * sides * 2 > MOVING && (sides > 3 || seg > 4);
+                self.fine[1] |= fine;
+                if fine && self.inputs.light {
+                    sides = 3;
+                    let fits = MOVING / (count * sides * 2).max(1);
+                    seg = seg.min(fits.max(4));
                 }
                 let f = args.first().cloned().unwrap_or(V::Nil);
                 self.count = count;
@@ -2020,6 +2090,8 @@ impl<'a> Run<'a> {
                 self.uses_time |= timed;
                 self.shapes.push(Shape {
                     geo: g.clone(), colors: vec![], palette: vec![None], faces: vec![], places: vec![], volume: None, drawn: false, apart: 0., moves: false, fewer: None,
+                    look: None,
+                    rest: None,
                 });
                 return Ok(V::Shape(self.shapes.len() - 1));
             }
@@ -2037,7 +2109,7 @@ impl<'a> Run<'a> {
                 })?;
                 g.positions = rows.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
                 g.smooth();
-                inherited = Some((base.colors, base.palette, base.faces));
+                inherited = Some((base.colors, base.palette, base.faces, base.look, base.rest));
                 g
             }
             _ => {
@@ -2052,8 +2124,10 @@ impl<'a> Run<'a> {
                 // Many round things are small; share the triangles out.
                 if let Some(make) = base.fewer.clone().filter(|_| base.colors.is_empty() && base.faces.is_empty()) {
                     let mut sides = 96;
-                    while base.geo.triangles.len() * count > EASY && sides > 8 {
-                        sides = (sides * 4 / 5).max(8);
+                    let fine = base.geo.triangles.len() * count > MOVING;
+                    let (easy, least) = if self.coarser(fine) { (MOVING, DOT - 1) } else { (EASY, 8) };
+                    while base.geo.triangles.len() * count > easy && sides > least {
+                        sides = (sides * 4 / 5).max(least);
                         let lighter = make(sides);
                         if lighter.triangles.len() < base.geo.triangles.len() {
                             base.geo = Arc::new(lighter);
@@ -2063,17 +2137,18 @@ impl<'a> Run<'a> {
                 return self.copies(base, &f, count, o, timed, at);
             }
         };
-        let own = o.any(&["color", "mat", "glow"]) || o.fields.iter().any(|(k, _)| material::field(k).is_some());
+        let own = o.any(&["color", "mat", "glow", "shade"]) || o.fields.iter().any(|(k, _)| material::field(k).is_some());
         if name == "volume" {
             colors = Some(vec![]);
         }
         let mut faces = vec![];
-        if let Some((c0, p0, f0)) = inherited
+        if let Some((c0, p0, f0, l0, r0)) = inherited
             && !own
         {
             colors = Some(c0);
             palette = Some(p0);
             faces = f0;
+            (look, rest) = (l0, r0);
         }
         let (at0, rot, size) = (o.take("at"), o.take("rot"), o.take("size"));
         let mut geo = Arc::new(geo);
@@ -2084,15 +2159,15 @@ impl<'a> Run<'a> {
                 return self.err(at, "Move a volume by moving p in its function");
             }
             // Colours are read where the shape was made, before it moves.
-            let (c1, p1, f1) = self.painted(&geo, &mut o, own, at)?;
+            let (c1, p1, f1, l1) = self.painted(&geo, &mut o, own, at)?;
             if palette.is_none() {
-                (colors, palette, faces) = (Some(c1), Some(p1), f1);
+                (colors, palette, faces, look, rest) = (Some(c1), Some(p1), f1, l1, Some(geo.clone()));
             }
             geo = Arc::new(geo.moved(&m));
             fewer = fewer.map(|f| Rc::new(move |n| f(n).moved(&m)) as Fewer);
         } else if palette.is_none() && volume.is_none() {
-            let (c1, p1, f1) = self.painted(&geo, &mut o, own, at)?;
-            (colors, palette, faces) = (Some(c1), Some(p1), f1);
+            let (c1, p1, f1, l1) = self.painted(&geo, &mut o, own, at)?;
+            (colors, palette, faces, look, rest) = (Some(c1), Some(p1), f1, l1, Some(geo.clone()));
         }
         let hide = o.plain(self, "hide", 0.)? != 0.;
         let apart = o.plain(self, "apart", f64::from(u8::from(name == "plane")))? as f32;
@@ -2107,6 +2182,10 @@ impl<'a> Run<'a> {
             _ => &[],
         };
         o.done(self, more)?;
+        // A strand is thinner than a pixel, so its corners say all there is.
+        if name == "lines" {
+            look = look.and_then(|l: Arc<Look>| l.shade.is_some().then(|| Arc::new(Look { paint: None, paints: vec![], ..(*l).clone() })));
+        }
         let moves = self.uses_time;
         self.uses_time |= timed;
         places.clear();
@@ -2121,6 +2200,8 @@ impl<'a> Run<'a> {
             apart,
             moves,
             fewer,
+            look,
+            rest,
         });
         Ok(V::Shape(self.shapes.len() - 1))
     }
@@ -2147,6 +2228,9 @@ impl<'a> Run<'a> {
             for (place, _) in s.places.iter_mut().filter(|_| moved) {
                 *place = geo::after(&m, place);
             }
+            if s.look.as_ref().is_some_and(|l| l.paints.iter().any(|(n, _)| looks.iter().any(|(f, _)| f == n))) {
+                s.look = None;
+            }
             for look in s.palette.iter_mut().filter(|_| !looks.is_empty()) {
                 let look = look.get_or_insert_default();
                 looks.iter().for_each(|(f, v)| look.set(f, *v));
@@ -2158,30 +2242,44 @@ impl<'a> Run<'a> {
     /// `sky(d => colour)`: what is seen, and what lights the scene, in every
     /// direction. Colours above 1 are brighter than white.
     fn paint_sky(&mut self, args: &[V], at: u32) -> Result<V> {
-        let mut o = self.options(args.get(1), at)?;
+        let o = self.options(args.get(1), at)?;
         let f = match args.first() {
             Some(f @ V::Fn(_)) => f.clone(),
             Some(v) if self.nums(v, at).is_ok() => v.clone(),
             _ => return self.err(at, "sky takes d => colour, where d is the direction looked in, or skies({top, low, sun, cover, …})"),
         };
-        let outer = std::mem::replace(&mut self.uses_time, false);
-        let program = self.trace(at, &mut |s, [i, j, _]| {
-            // Texels run from straight up to straight down, and around +z.
-            let turn = |s: &mut Self, v: Num, k: f64| -> Result<Num> {
-                let v = s.bin(Op::Add, v, c(0.5), at)?;
-                s.bin(Op::Mul, v, c(k), at)
-            };
-            let (a, b) = (turn(s, i, std::f64::consts::TAU / SKY as f64)?, turn(s, j, std::f64::consts::PI / (SKY / 2) as f64)?);
-            let (sa, ca, sb, cb) = (s.un(Op::Sin, a, at)?, s.un(Op::Cos, a, at)?, s.un(Op::Sin, b, at)?, s.un(Op::Cos, b, at)?);
-            let (x, z) = (s.bin(Op::Mul, sb, sa, at)?, s.bin(Op::Mul, sb, ca, at)?);
-            let v = if matches!(f, V::Fn(_)) { s.call(&f, vec![V::Vec([x, cb, z].into())], at)? } else { f.clone() };
+        let exact = self.exact(3, at, &mut |s, d| {
+            let v = if matches!(f, V::Fn(_)) { s.call(&f, vec![V::Vec(d.into())], at)? } else { f.clone() };
             Ok(s.triple(&v, at)?.to_vec())
-        })?;
+        }).unwrap_or_default();
+        let outer = std::mem::replace(&mut self.uses_time, false);
+        let mut wide = SKY;
+        let program = loop {
+            let program = self.trace(at, &mut |s, [i, j, _]| {
+                // Texels run from straight up to straight down, and around +z.
+                let turn = |s: &mut Self, v: Num| -> Result<Num> {
+                    let v = s.bin(Op::Add, v, c(0.5), at)?;
+                    s.bin(Op::Mul, v, c(std::f64::consts::TAU / wide as f64), at)
+                };
+                let (a, b) = (turn(s, i)?, turn(s, j)?);
+                let (sa, ca, sb, cb) = (s.un(Op::Sin, a, at)?, s.un(Op::Cos, a, at)?, s.un(Op::Sin, b, at)?, s.un(Op::Cos, b, at)?);
+                let (x, z) = (s.bin(Op::Mul, sb, sa, at)?, s.bin(Op::Mul, sb, ca, at)?);
+                let v = if matches!(f, V::Fn(_)) { s.call(&f, vec![V::Vec([x, cb, z].into())], at)? } else { f.clone() };
+                Ok(s.triple(&v, at)?.to_vec())
+            })?;
+            // One that moves is painted anew for every picture. The camera
+            // sees `exact`, so this one only lights things.
+            self.fine[1] |= self.uses_time;
+            if !(self.uses_time && self.inputs.light && exact.is_some() && wide == SKY) {
+                break program;
+            }
+            wide = SKY / 2;
+        };
         o.done(self, &[])?;
-        let rows = self.launch(&program, [SKY, SKY / 2, 1], at)?;
+        let rows = self.launch(&program, [wide, wide / 2, 1], at)?;
         self.uses_time |= outer;
         let pixels = rows.chunks_exact(3).map(|r| material::linear([r[0], r[1], r[2]].map(|v| if v.is_finite() { v.clamp(0., 200.) } else { 0. }))).collect();
-        self.sky = Some(Arc::new(Sky { width: SKY, height: SKY / 2, pixels }));
+        self.sky = Some(Arc::new(Sky { width: wide, height: wide / 2, pixels, exact }));
         Ok(V::Nil)
     }
 
@@ -2191,7 +2289,7 @@ impl<'a> Run<'a> {
         if s.volume.is_some() {
             return self.err(at, "A volume cannot be bent or copied");
         }
-        let (mut geo, mut colors, mut faces) = (s.geo.clone(), s.colors.clone(), s.faces.clone());
+        let (mut geo, mut colors, mut faces, mut rest) = (s.geo.clone(), s.colors.clone(), s.faces.clone(), s.rest.clone());
         if !s.places.is_empty() {
             let mut g = Geo::default();
             (colors, faces) = (vec![], vec![]);
@@ -2206,8 +2304,17 @@ impl<'a> Run<'a> {
                 faces.extend(std::iter::repeat_n(*face, s.geo.triangles.len()));
             }
             geo = Arc::new(g);
+            if let Some(r) = rest.as_mut().filter(|_| s.look.is_some()) {
+                let mut all = Geo::default();
+                s.places.iter().for_each(|_| all.append(r));
+                *r = Arc::new(all);
+            }
         }
-        Ok(Shape { geo, colors, palette: s.palette.clone(), faces, places: vec![], volume: None, drawn: true, apart: 0., moves: s.moves, fewer: s.fewer.clone() })
+        Ok(Shape {
+            geo, colors, faces, rest,
+            palette: s.palette.clone(), look: s.look.clone(), places: vec![], volume: None, drawn: true, apart: 0., moves: s.moves,
+            fewer: s.fewer.clone(),
+        })
     }
     /// Run a function for every vertex as (p, n, uv, i).
     fn vertices(&mut self, geo: &Geo, at: u32, f: &mut dyn FnMut(&mut Self, Vec<V>) -> Result<Vec<Num>>) -> Result<Vec<f32>> {
@@ -2272,14 +2379,25 @@ impl<'a> Run<'a> {
         Ok((m, varying))
     }
     #[allow(clippy::type_complexity)]
-    fn painted(&mut self, geo: &Geo, o: &mut Options, own: bool, at: u32) -> Result<(Vec<P3>, Vec<Option<Material>>, Vec<u16>)> {
+    fn painted(&mut self, geo: &Geo, o: &mut Options, own: bool, at: u32) -> Result<Painted> {
         if !own {
-            return Ok((vec![], vec![None], vec![]));
+            return Ok((vec![], vec![None], vec![], None));
         }
+        let shade = o.take("shade");
         let (mut base, varying) = self.material(o, at)?;
-        if varying.is_empty() || geo.positions.is_empty() {
-            return Ok((vec![], vec![Some(base)], vec![]));
+        let mut look = Look::default();
+        if let Some(f) = shade {
+            look.shade = Some(self.shaded(&f, at)?);
         }
+        if varying.is_empty() || geo.positions.is_empty() {
+            return Ok((vec![], vec![Some(base)], vec![], look.shade.is_some().then(|| Arc::new(look))));
+        }
+        // Where the renderer cannot run it, the corners stand for the rest.
+        if let Ok(Some((paint, paints))) = self.paint(&varying, at) {
+            look.paint = Some(paint);
+            look.paints = paints;
+        }
+        let look = (look != Look::default()).then(|| Arc::new(look));
         let mut layout = vec![];
         let rows = self.vertices(geo, at, &mut |s, a| {
             let mut out = vec![];
@@ -2305,7 +2423,7 @@ impl<'a> Run<'a> {
         }
         let others: Vec<_> = layout.iter().filter(|l| l.0 != "color").copied().collect();
         if others.is_empty() {
-            return Ok((colors, vec![Some(base)], vec![]));
+            return Ok((colors, vec![Some(base)], vec![], look));
         }
         // The renderer shades a triangle from a palette, so nearby values share one.
         let mut cells: Vec<Material> = Vec::with_capacity(geo.triangles.len());
@@ -2331,7 +2449,54 @@ impl<'a> Run<'a> {
             cells.push(m);
         }
         let (palette, faces) = palette(&cells);
-        Ok((colors, palette, faces))
+        Ok((colors, palette, faces, look))
+    }
+    /// What varies over a surface, as numbers the renderer works out itself.
+    #[allow(clippy::type_complexity)]
+    fn paint(&mut self, varying: &[(&'static str, V)], at: u32) -> Result<Option<(Flat, Vec<(&'static str, usize)>)>> {
+        let sharp: Vec<_> = varying.iter().filter(|(k, _)| ["color", "glow", "rough", "metal", "coat"].contains(k)).cloned().collect();
+        if sharp.is_empty() {
+            return Ok(None);
+        }
+        let mut paints = vec![];
+        let flat = self.exact(9, at, &mut |s, v| {
+            let place = [V::Vec(v[..3].into()), V::Vec(v[3..6].into()), V::Vec(v[6..8].into()), V::N(v[8])];
+            let mut out = vec![];
+            paints.clear();
+            for (name, f) in &sharp {
+                let v = if matches!(f, V::Fn(_)) { s.call(f, place.to_vec(), at)? } else { f.clone() };
+                let v = match (*name, &v) {
+                    ("glow", V::N(k)) => vec![*k],
+                    ("color" | "glow", _) => s.triple(&v, at)?.to_vec(),
+                    _ => vec![s.num(&v, at)?],
+                };
+                paints.push((*name, v.len()));
+                out.extend(v);
+            }
+            Ok(out)
+        })?;
+        Ok(flat.map(|f| (f, paints)))
+    }
+    /// `shade: s => colour`, which draws the surface itself: `s` holds how it
+    /// is lit and seen, and nothing else is added.
+    fn shaded(&mut self, f: &V, at: u32) -> Result<Flat> {
+        if !matches!(f, V::Fn(_)) {
+            return self.err(at, "shade is a function: s => s.color*(s.light>.5 ? 1 : .5)");
+        }
+        let flat = self.exact(Look::INPUTS, at, &mut |s, v| {
+            let vec = |k: usize, n: usize| V::Vec(v[k..k + n].into());
+            let told: Vec<(Rc<str>, V)> = vec![
+                ("p".into(), vec(0, 3)), ("uv".into(), vec(6, 2)), ("i".into(), V::N(v[8])),
+                ("n".into(), vec(9, 3)), ("eye".into(), vec(12, 3)), ("to".into(), vec(15, 3)),
+                ("color".into(), vec(18, 3)), ("light".into(), V::N(v[21])), ("tint".into(), vec(22, 3)),
+            ];
+            let v = s.call(f, vec![V::Rec(Rc::new(told))], at)?;
+            Ok(s.triple(&v, at)?.to_vec())
+        })?;
+        match flat {
+            Some(flat) => Ok(flat),
+            None => self.err(at, "shade is too long, or reads a sim or a shape; work that out before and pass it in with i or color"),
+        }
     }
     fn copies(&mut self, base: Shape, f: &V, count: usize, mut o: Options, timed: bool, at: u32) -> Result<V> {
         self.count = count;
@@ -2361,11 +2526,13 @@ impl<'a> Run<'a> {
             Ok(out)
         })?;
         self.count = 0;
-        let own = o.any(&["color", "mat", "glow"]) || o.fields.iter().any(|(k, _)| material::field(k).is_some());
+        let own = o.any(&["color", "mat", "glow", "shade"]) || o.fields.iter().any(|(k, _)| material::field(k).is_some());
         let mut palette_all = base.palette.clone();
         let (mut colors, mut faces) = (base.colors.clone(), base.faces.clone());
+        let (mut look, mut rest) = (base.look.clone(), base.rest.clone());
         if own {
-            (colors, palette_all, faces) = self.painted(&base.geo, &mut o, true, at)?;
+            (colors, palette_all, faces, look) = self.painted(&base.geo, &mut o, true, at)?;
+            rest = Some(base.geo.clone());
         }
         let hide = o.plain(self, "hide", 0.)? != 0.;
         let apart = o.plain(self, "apart", 0.)? as f32;
@@ -2434,6 +2601,8 @@ impl<'a> Run<'a> {
             apart,
             moves,
             fewer: None,
+            look,
+            rest,
         });
         Ok(V::Shape(self.shapes.len() - 1))
     }
@@ -2499,8 +2668,16 @@ impl<'a> Run<'a> {
             Ok(vec![s.num(&v, at)?])
         })
     }
+    /// Whether to make a surface coarser, which is `fine`: only while moving.
+    fn coarser(&mut self, fine: bool) -> bool {
+        self.fine[0] |= fine;
+        fine && self.inputs.light && !self.whole
+    }
     fn solid(&mut self, f: &V, o: &mut Options, at: u32) -> Result<Geo> {
-        let cells = o.count(self, "n", 96, 320)?.max(8);
+        let mut cells = o.count(self, "n", 96, 320)?.max(8);
+        if self.coarser(cells > MOVING_CELLS) {
+            cells = MOVING_CELLS;
+        }
         let (lo, hi) = self.region(f, o, false, at)?;
         let size = geo::sub(hi, lo);
         let cell = size.iter().fold(0f32, |a, b| a.max(*b)) / cells as f32;
@@ -2573,7 +2750,10 @@ impl<'a> Run<'a> {
         Ok(g)
     }
     fn volume(&mut self, f: &V, o: &mut Options, at: u32) -> Result<Volume> {
-        let cells = o.count(self, "n", 64, 160)?.max(8);
+        let mut cells = o.count(self, "n", 64, 160)?.max(8);
+        if self.coarser(cells > MOVING_CELLS / 2) {
+            cells = MOVING_CELLS / 2;
+        }
         let strength = o.plain(self, "density", 1.)?.max(0.) as f32;
         let (lo, hi) = self.region(f, o, true, at)?;
         let size = geo::sub(hi, lo);
@@ -2655,7 +2835,7 @@ impl Options {
     fn done(&self, run: &Run, own: &[&str]) -> Result<()> {
         let Some((name, _)) = self.fields.iter().find(|(_, v)| !matches!(v, V::Nil)) else { return Ok(()) };
         let mut all = own.to_vec();
-        all.extend(["at", "rot", "size", "hide", "mat", "color", "glow"]);
+        all.extend(["at", "rot", "size", "hide", "mat", "color", "glow", "shade"]);
         all.extend(FIELDS);
         run.err(self.at, format!("Unknown option {name}; use {}", all.join(", ")))
     }

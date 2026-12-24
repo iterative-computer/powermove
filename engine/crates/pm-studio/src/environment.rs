@@ -29,6 +29,49 @@ pub struct World {
     /// `Scene::materials` index.
     pub material_light_groups: Vec<u32>,
     pub adaptive: AdaptiveSampling,
+    /// Patterns, shading and skies written as programs, one after another as
+    /// [`Program::rows`] gives them, after two rows on the sky's sun: the way
+    /// to it, and its light. A material points to its own by row, in
+    /// `imported[1]`: the pattern's, then the shading's.
+    #[serde(skip)]
+    pub programs: Vec<[f32; 4]>,
+}
+/// A short program run at each point the camera sees (`look_run` in
+/// trace.wgsl, which lists the operations).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Program {
+    /// Operation and register written, then three operands, a byte each.
+    pub code: Vec<[u32; 2]>,
+    pub constants: Vec<f32>,
+    /// Where each of the twelve answers is, if there.
+    pub outputs: [Option<u8>; 12],
+    /// A glow is a share of the colour, not a colour.
+    pub glow_scales: bool,
+}
+impl Program {
+    /// Numbers under 2^24 are exact as floats, whatever the GPU makes of bits.
+    pub fn rows(&self) -> Vec<[f32; 4]> {
+        let mut rows = vec![[self.code.len() as f32, f32::from(u8::from(self.glow_scales)), 0., 0.]];
+        let place = |k: usize| self.outputs[k].map_or(-1., f32::from);
+        rows.extend((0..3).map(|r| std::array::from_fn(|k| place(r * 4 + k))));
+        rows.extend(self.code.chunks(2).map(|c| {
+            let last = c.get(1).copied().unwrap_or_default();
+            [c[0][0] as f32, c[0][1] as f32, last[0] as f32, last[1] as f32]
+        }));
+        rows.extend(self.constants.chunks(4).map(|c| std::array::from_fn(|k| c.get(k).copied().unwrap_or(0.))));
+        rows
+    }
+}
+impl World {
+    /// Adds a program and says where it is.
+    pub fn add_program(&mut self, program: &Program) -> u32 {
+        if self.programs.is_empty() {
+            self.programs = vec![[0.; 4]; 2];
+        }
+        let at = self.programs.len() as u32;
+        self.programs.extend(program.rows());
+        at
+    }
 }
 /// Cells of a box, x fastest: share of the volume's density, and a tint each
 /// (or none, for the volume's own).
@@ -367,6 +410,10 @@ pub struct EnvironmentMap {
     pub rotation: f32,
     pub intensity: f32,
     pub visible: bool,
+    /// The [`World::programs`] row of a sky painted as a program, or 0. The
+    /// pixels then stand for it in the light it gives.
+    #[serde(skip)]
+    pub program: u32,
 }
 // The backing store is a runtime detail. Keep the existing wire format even
 // when the native viewer has moved the pixels out of the inline vector.
@@ -393,6 +440,7 @@ impl Default for EnvironmentMap {
             rotation: 0.,
             intensity: 1.,
             visible: true,
+            program: 0,
         }
     }
 }
@@ -400,7 +448,7 @@ impl EnvironmentMap {
     /// Dynamic row of the six-row world header. These controls leave the
     /// pixel array and its normalized sampling distribution unchanged.
     pub fn packed_controls(&self) -> [f32; 4] {
-        [self.rotation.to_radians(), self.intensity, u32::from(self.visible) as f32, 6.]
+        [self.rotation.to_radians(), self.intensity, if self.visible { 1. + self.program as f32 } else { 0. }, 6.]
     }
 
     /// Active linear HDR pixel slice (inline `pixels` if populated, else `shared_pixels`).
@@ -828,14 +876,14 @@ impl World {
         } else {
             0
         };
-        let tail_cap = map_len + self.volumes.len() * 4 + link_rows + light_distribution_rows(lights.len());
+        let tail_cap = map_len + self.volumes.len() * 4 + self.programs.len() + link_rows + light_distribution_rows(lights.len());
         let mut tail = Vec::with_capacity(tail_cap);
         if let Some(m) = map {
             m.append_distribution_into(&mut tail);
         }
         header[4] = [(tail_base + tail.len()) as f32, self.volumes.len() as f32, 0., 0.];
         // From the volumes' first row, as an upload may move them all.
-        let mut grid_at = self.volumes.len() * 4;
+        let mut grid_at = self.volumes.len() * 4 + self.programs.len();
         for (i, v) in self.volumes.iter().enumerate() {
             let mut n = self.volume_noise.get(i).copied().unwrap_or_default();
             let grid = self.volume_grids.get(i).and_then(Option::as_ref);
@@ -858,6 +906,7 @@ impl World {
                 [n.noise_scale, n.noise_amp, n.edge_softness, n.emission],
             ]);
         }
+        tail.extend_from_slice(&self.programs);
         for g in self.volume_grids.iter().take(self.volumes.len()).flatten() {
             tail.extend(g.blocks().chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]));
             if g.color.is_empty() {

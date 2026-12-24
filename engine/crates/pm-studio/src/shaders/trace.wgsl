@@ -4283,6 +4283,267 @@ fn smooth_normal(h: Hit) -> vec3f {
   return safe_normalize(normal_to_world(h.inst, t.n0.xyz * (1. - h.b.x - h.b.y) + t.n1.xyz * h.b.x + t.n2.xyz * h.b.y));
 }
 
+// ── Looks written by agents ─────────────────────────────
+// A pattern, a sky or a surface's own way of taking light, as a short program
+// that is run for each point seen. Packed by World::program(); the operations
+// are those of tape.rs in pm-code3d, by number. Light that has bounced off
+// something rough takes the colours at the corners and the sky's picture.
+fn looks_on() -> bool { return spec2_on(4096u); }
+var<private> coarse_look: bool = false;
+const LOOK_REGISTERS: u32 = 32u;
+const LOOK_INPUTS: u32 = 25u;
+fn look_base() -> u32 { let volumes = world_row(4u); return world_base() + u32(volumes.x) + 4u * u32(volumes.y); }
+fn look_mix(x: i32, y: i32, z: i32) -> u32 {
+  var h = (bitcast<u32>(x) * 0x8da6b343u) ^ (bitcast<u32>(y) * 0xd8163841u) ^ (bitcast<u32>(z) * 0xcb1ab31fu);
+  h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+  h = (h ^ (h >> 12u)) * 0x297a2d39u;
+  return h ^ (h >> 15u);
+}
+fn look_slope(i: vec3i, f: vec3f, corner: vec3i) -> f32 {
+  let h = look_mix(i.x + corner.x, i.y + corner.y, i.z + corner.z);
+  let g = vec3f(vec3u(h, h >> 10u, h >> 20u) & vec3u(1023u)) * (2. / 1023.) - 1.;
+  return dot(g, f - vec3f(corner));
+}
+fn look_noise(p: vec3f) -> f32 {
+  let whole = floor(p);
+  let i = vec3i(whole);
+  let f = p - whole;
+  let e = f * f * f * (f * (f * 6. - 15.) + 10.);
+  let low = vec4f(look_slope(i, f, vec3i(0, 0, 0)), look_slope(i, f, vec3i(0, 1, 0)), look_slope(i, f, vec3i(0, 0, 1)), look_slope(i, f, vec3i(0, 1, 1)));
+  let high = vec4f(look_slope(i, f, vec3i(1, 0, 0)), look_slope(i, f, vec3i(1, 1, 0)), look_slope(i, f, vec3i(1, 0, 1)), look_slope(i, f, vec3i(1, 1, 1)));
+  let x = mix(low, high, e.x);
+  let y = mix(x.xz, x.yw, e.y);
+  return mix(y.x, y.y, e.z) * 1.35;
+}
+fn look_cell(p: vec3f) -> f32 {
+  let whole = floor(p);
+  let i = vec3i(whole);
+  var best = 9.;
+  for (var k = 0; k < 27; k++) {
+    let c = vec3i(k % 3, (k / 3) % 3, k / 9) - 1;
+    let h = look_mix(i.x + c.x, i.y + c.y, i.z + c.z);
+    let d = whole - p + vec3f(c) + vec3f(vec3u(h, h >> 10u, h >> 20u) & vec3u(1023u)) / 1023.;
+    best = min(best, dot(d, d));
+  }
+  return sqrt(best);
+}
+// Rows: how many instructions, whether a glow is a share of the colour; which
+// registers hold the twelve answers (-1: none); instructions, two to a row;
+// constants, four to a row.
+fn look_run(at: u32, given: ptr<function, array<f32, 25>>) -> array<f32, 12> {
+  var r: array<f32, 32>;
+  let count = u32(sdata[at].x);
+  let fixed = at + 4u + (count + 1u) / 2u;
+  for (var k = 0u; k < count; k++) {
+    let row = sdata[at + 4u + (k >> 1u)];
+    let word = vec2u(select(row.xy, row.zw, (k & 1u) == 1u));
+    let op = word.x & 255u;
+    if (op == 0u) { r[(word.x >> 8u) & 31u] = (*given)[min(word.y, LOOK_INPUTS - 1u)]; continue; }
+    let from_ = vec3u(word.y & 255u, (word.y >> 8u) & 255u, word.y >> 16u);
+    var v: vec3f;
+    for (var j = 0u; j < 3u; j++) {
+      let s = from_[j];
+      if (s < LOOK_REGISTERS) { v[j] = r[s]; }
+      else { let c = s - LOOK_REGISTERS; v[j] = sdata[fixed + (c >> 2u)][c & 3u]; }
+    }
+    let a = v.x;
+    let b = v.y;
+    var o = 0.;
+    switch (op) {
+      case 3u: { o = a + b; }
+      case 4u: { o = a - b; }
+      case 5u: { o = a * b; }
+      case 6u: { if (b != 0.) { o = a / b; } }
+      case 7u: { if (b != 0.) { o = a - b * floor(a / b); } }
+      case 8u: { if (a > 0.) { o = exp(clamp(b * log(a), -87., 88.)); } }
+      case 9u: { o = min(a, b); }
+      case 10u: { o = max(a, b); }
+      case 11u: { if (a != 0. || b != 0.) { o = atan2(a, b); } }
+      case 12u: { o = select(0., 1., a < b); }
+      case 13u: { o = select(0., 1., a <= b); }
+      case 14u: { o = select(0., 1., a == b); }
+      case 15u: { o = select(v.z, b, a != 0.); }
+      case 16u: { o = -a; }
+      case 17u: { o = abs(a); }
+      case 18u: { o = floor(a); }
+      case 19u: { o = ceil(a); }
+      case 20u: { o = sign(a) * floor(abs(a) + .5); }
+      case 21u: { o = a - floor(a); }
+      case 22u: { o = sqrt(max(a, 0.)); }
+      case 23u: { o = sin(a); }
+      case 24u: { o = cos(a); }
+      case 25u: { o = tan(a); }
+      case 26u: { o = asin(clamp(a, -1., 1.)); }
+      case 27u: { o = acos(clamp(a, -1., 1.)); }
+      case 28u: { o = exp(clamp(a, -87., 88.)); }
+      case 29u: { o = log(max(a, 1e-37)); }
+      case 30u: { o = sign(a); }
+      case 31u: { o = look_noise(v); }
+      case 32u: {
+        // Two zeros of different sign are the same number.
+        let q = select(v.xy, vec2f(0.), v.xy == vec2f(0.));
+        o = f32(look_mix(bitcast<i32>(q.x), bitcast<i32>(q.y), 0x51f1) >> 8u) * (1. / 16777216.);
+      }
+      case 33u: { o = look_cell(v); }
+      default: {}
+    }
+    r[(word.x >> 8u) & 31u] = o;
+  }
+  var out: array<f32, 12>;
+  for (var k = 0u; k < 12u; k++) {
+    let s = sdata[at + 1u + (k >> 2u)][k & 3u];
+    if (s < 0.) { continue; }
+    let from_ = u32(s);
+    var x = 0.;
+    if (from_ < LOOK_REGISTERS) { x = r[from_]; }
+    else { let c = from_ - LOOK_REGISTERS; x = sdata[fixed + (c >> 2u)][c & 3u]; }
+    out[k] = clamp(select(0., x, x == x), -1e6, 1e6);
+  }
+  return out;
+}
+fn look_has(at: u32, k: u32) -> bool { return sdata[at + 1u + (k >> 2u)][k & 3u] >= 0.; }
+// The sky as painted, or its picture where there is no program for it.
+fn environment_seen(d: vec3f) -> vec3f {
+  if (!looks_on() || map_count() == 0u) { return environment(d); }
+  let controls = world_row(1u);
+  let program = u32(controls.z);
+  if (program < 2u) { return environment(d); }
+  let turn = vec2f(cos(controls.x), sin(controls.x));
+  var given: array<f32, 25>;
+  given[0] = d.x * turn.x - d.z * turn.y;
+  given[1] = d.y;
+  given[2] = d.z * turn.x + d.x * turn.y;
+  let c = look_run(look_base() + program - 1u, &given);
+  return decode_srgb(clamp(vec3f(c[0], c[1], c[2]), vec3f(0.), vec3f(200.))) * controls.y;
+}
+// Which programs a surface has: for its pattern, and for how it takes light.
+fn looks_of(tri: i32) -> vec2u {
+  let mi = u32(tris[u32(tri)].uv2m.z);
+  let look = materials[mi].imported.sheen_color;
+  return select(vec2u(look.xy), vec2u(0u), materials[mi].imported.physical3.w > .5);
+}
+// The point as the shape was made, before it was moved, bent or copied.
+fn look_place(h: Hit) -> array<f32, 25> {
+  let t = tris[u32(h.tri)];
+  let w = vec3f(1. - h.b.x - h.b.y, h.b);
+  let p = t.uv01_secondary.xyz * w.x + t.uv2_secondary.xyz * w.y + t.tangent_secondary.xyz * w.z;
+  var n = vec3f(0.);
+  let packed = vec3f(t.uv01_secondary.w, t.uv2_secondary.w, t.tangent_secondary.w);
+  for (var k = 0u; k < 3u; k++) {
+    let q = u32(packed[k]);
+    n += oct_decode(vec2f(f32(q & 4095u), f32(q >> 12u)) * (2. / 4095.) - 1.) * w[k];
+  }
+  n = safe_normalize(n);
+  let uv = t.uv01.xy * w.x + t.uv01.zw * w.y + t.uv2m.xy * w.z;
+  var given: array<f32, 25>;
+  given[0] = p.x; given[1] = p.y; given[2] = p.z;
+  given[3] = n.x; given[4] = n.y; given[5] = n.z;
+  given[6] = uv.x; given[7] = uv.y; given[8] = t.uv2m.w;
+  return given;
+}
+fn look_paint(h: Hit, m: ptr<function, Material>) {
+  let program = looks_of(h.tri).x;
+  if (program == 0u) { return; }
+  let at = look_base() + program;
+  var given = look_place(h);
+  let o = look_run(at, &given);
+  if (look_has(at, 0u)) { (*m).base = vec4f(decode_srgb(clamp(vec3f(o[0], o[1], o[2]), vec3f(0.), vec3f(1.))), (*m).base.w); }
+  if (look_has(at, 3u)) {
+    let glow = max(vec3f(o[3], o[4], o[5]), vec3f(0.));
+    (*m).emit = vec4f(select(decode_srgb(min(glow, vec3f(200.))), (*m).base.xyz * glow.x, sdata[at].y > .5), (*m).emit.w);
+  }
+  if (look_has(at, 6u)) { (*m).spec.x = clamp(o[6], .02, 1.); }
+  if (look_has(at, 7u)) { (*m).base.w = clamp(o[7], 0., 1.); }
+  if (look_has(at, 8u)) { (*m).spec.y = clamp(o[8], 0., 1.); }
+}
+fn encode_srgb(c: vec3f) -> vec3f {
+  return select(1.055 * pow(max(c, vec3f(0.)), vec3f(1. / 2.4)) - .055, c * 12.92, c <= vec3f(.0031308));
+}
+// How a point is lit, for a surface that draws itself: 1 where it faces the
+// strongest light and nothing stands between. Always the same for the same
+// point, so that an edge drawn from it is clean.
+struct Lit { to: vec3f, level: f32, tint: vec3f }
+fn look_light(p: vec3f, n: vec3f, ng: vec3f) -> Lit {
+  let weigh = vec3f(.2126, .7152, .0722);
+  var best = 0.;
+  var main_light = vec3f(1.);
+  var to = vec3f(0., 1., 0.);
+  var lit = vec3f(0.);
+  let origin = p + ng * ray_epsilon();
+  let rig = look_base();
+  let lamps = min(P.counts.x, 32u);
+  for (var i = 0u; i <= lamps; i++) {
+    var dir: vec3f;
+    var e: vec3f;
+    var far = BIG;
+    var blocked = shadows_on();
+    if (i == lamps) {
+      // The sun of a painted sky.
+      let sun = sdata[rig + 1u];
+      if (map_count() == 0u || all(sun.xyz <= vec3f(0.))) { break; }
+      let controls = world_row(1u);
+      let d = sdata[rig].xyz;
+      let turn = vec2f(cos(controls.x), sin(controls.x));
+      dir = vec3f(d.x * turn.x + d.z * turn.y, d.y, d.z * turn.x - d.x * turn.y);
+      e = sun.xyz * controls.y;
+    } else {
+      if (!light_links_surface(i, shading.light_group)) { continue; }
+      let l = light_at(i);
+      // The middle of a panel, or of a round lamp's disk.
+      let s = sample_light_proposal(l, p, select(vec2f(0.), vec2f(.5), light_kind(l) == 0u), PanelGlint());
+      if (!(s.pdf > 0.)) { continue; }
+      dir = s.dir;
+      e = s.radiance / s.pdf;
+      far = s.dist;
+      blocked = blocked && !shadowless(l);
+    }
+    let strength = dot(e, weigh);
+    if (!(strength > 0.) || strength > 1e20) { continue; }
+    if (strength > best) { best = strength; to = dir; main_light = e; }
+    let facing = dot(n, dir);
+    if (facing <= 0.) { continue; }
+    // Close to its edge the round side of a coarse mesh would shade itself.
+    if (blocked && facing > .1) { e *= surface_transmittance(origin, dir, far); }
+    lit += e * facing;
+  }
+  if (best == 0.) { return Lit(to, .5 + .5 * n.y, vec3f(1.)); }
+  let hue = lit + .02 * main_light;
+  return Lit(to, clamp(dot(lit, weigh) / best, 0., 1.), encode_srgb(hue / max(hue.x, max(hue.y, hue.z))));
+}
+// What a surface that draws itself comes to: a plain colour, which the display
+// curve turns back into the one asked for.
+fn look_shade(program: u32, h: Hit, sf: Surface, n: vec3f, ng: vec3f, rd: vec3f, own: Material) -> Material {
+  let light = look_light(sf.p, n, ng);
+  let color = encode_srgb(own.base.xyz);
+  var given = look_place(h);
+  given[9] = n.x; given[10] = n.y; given[11] = n.z;
+  given[12] = -rd.x; given[13] = -rd.y; given[14] = -rd.z;
+  given[15] = light.to.x; given[16] = light.to.y; given[17] = light.to.z;
+  given[18] = color.x; given[19] = color.y; given[20] = color.z;
+  given[21] = light.level;
+  given[22] = light.tint.x; given[23] = light.tint.y; given[24] = light.tint.z;
+  let o = look_run(look_base() + program, &given);
+  let seen = decode_srgb(clamp(vec3f(o[0], o[1], o[2]), vec3f(0.), vec3f(1.)));
+  // The brighter a channel, the more the curve whitens the others, so a strong
+  // colour has a brightest it can be shown at. Keep its hue and go up to that.
+  let top = max(seen.x, max(seen.y, seen.z));
+  let grey = min(seen.x, min(seen.y, seen.z)) / max(top, 1e-6);
+  let room = clamp(grey + .004, 0., .98);
+  let lift = room / (1. - room) / .15 + .48;
+  let most = min(.975, 1. - .5 * (lift - sqrt(max(lift * lift - .2304, 0.))));
+  let light_ = inv_neutral_trace(seen * min(1., most / max(top, 1e-6))) + max(top - .975, 0.) * 80. * smoothstep(.9, 1., grey);
+  return look_plain(own, seen, light_ / max(P.env_zenith.w, 1e-4));
+}
+fn look_plain(own: Material, color: vec3f, light: vec3f) -> Material {
+  var m = own;
+  m.base = vec4f(color, 0.);
+  m.spec = vec4f(1., 0., 0., 0.);
+  m.layers = vec4f(0.);
+  m.emit = vec4f(light, 0.);
+  m.policy.y = f32(u32(m.policy.y) | 8u);
+  return m;
+}
+
 // The hit's position, normals and material with its texture maps applied.
 fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   let i = u32(h.tri);
@@ -4449,6 +4710,7 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
     m.base = vec4f(m.base.xyz * c.rgb, m.base.w); m.extra.z *= c.a;
     if ((u32(m.policy.y) & 8u) != 0u) { m.emit = vec4f(m.emit.xyz*c.rgb,m.emit.w); }
   }
+  if (looks_on() && !coarse_look) { look_paint(h, &m); }
   if (spec_on(33554432u)) {
     let instance_base=P.counts.x*4u+h.inst*9u;
     if((u32(max(sdata[instance_base+4u].w,0.))&1u)!=0u){
@@ -5538,12 +5800,16 @@ fn path_core(px: vec2f)->Sample {
           sample_albedo = decode_srgb(P.backdrop.xyz);
           sample_normal = -rd;
         }
-        if(map_count()>0u && world_row(1u).z>0.5){s.radiance+=tp*(environment(rd)+sun_seen(rd));}
+        if(map_count()>0u && world_row(1u).z>0.5){s.radiance+=tp*(environment_seen(rd)+sun_seen(rd));}
         else{let transmission=select(clamp(max(tp.x,max(tp.y,tp.z)),0.,1.),open_sky,open_sky>=0.);s.bg = P.backdrop.xyz*transmission;s.void_hit = transmission;}
       } else {
         let pe=environment_pdf(rd);
         var mis=1.;if(last_pdf>0. && pe>0.){mis=last_pdf*last_pdf/(last_pdf*last_pdf+pe*pe);}
-        if(chain!=3){s.radiance += limit_indirect(tp * environment(rd) * ambient_response * mis,indirect);}
+        var sky = vec3f(0.);
+        if (chain != 3) {
+          if (looks_on() && !indirect && !floor_solve && last_pdf == 0.) { sky = environment_seen(rd); } else { sky = environment(rd); }
+          s.radiance += limit_indirect(tp * sky * ambient_response * mis, indirect);
+        }
         var sun_r = vec3f(0.);
         if (lights.sun && chain != 3) {
           sun_r = lamp_share * other_lights(ro, rd, select(last_pdf, film_chance, split_leg && film_chance > 0.), lights, volume_absorption);
@@ -5649,6 +5915,7 @@ fn path_core(px: vec2f)->Sample {
       continue;
     }
     sample_mip_lod = select(0.0, 2.5, (opaque_native || gi_fast_rr()) && !primary);
+    if (looks_on()) { coarse_look = indirect || floor_solve; }
     let sf = surface(ro, rd, h);
     if (defer_aniso && sf.m.extra.w != 0.0) {
       hit_aniso = true;
@@ -5701,6 +5968,12 @@ fn path_core(px: vec2f)->Sample {
     var n = sf.n;
     var ng = sf.ng;
     if (!front) { n = -n; ng = -ng; }
+    var drawn = false;
+    if (looks_on() && !indirect && !floor_solve) {
+      let program = looks_of(h.tri).y;
+      drawn = program != 0u;
+      if (drawn) { m = look_shade(program, h, sf, n, ng, rd, m); }
+    }
     if (!primary && !split_leg) {
       let diffuse_like = m.spec.w * (1.0 - m.base.w) < 0.5 && !(m.base.w > 0.5 && m.spec.x < 0.15);
       gi_record_surface_hit(sf.p, ng, diffuse_like);
@@ -5754,6 +6027,8 @@ fn path_core(px: vec2f)->Sample {
           hard_pixel_spp = 1u * sc;
         }
       }
+      // Its steps from tone to tone are edges, and a path costs little.
+      if (drawn && mode() >= 2u) { hard_pixel_spp = max(hard_pixel_spp, 8u * max(P.dims.w, 1u)); }
       s.depth=select(distance(sf.p,P.cam_pos.xyz),dot(sf.p-P.cam_pos.xyz,P.cam_fwd.xyz),(P.opts.w&1u)!=0u);
     } else if (glass_guide_pending) {
       let tr_sec = m.spec.w * (1.0 - m.base.w);
@@ -5793,6 +6068,9 @@ fn path_core(px: vec2f)->Sample {
           // Match the white albedo of directly visible emitters in aovs().
           sample_albedo = mix(sample_albedo, vec3f(1.0), filtered);
         }
+        // A surface that draws its own colour leaves the denoiser nothing.
+        // Guides of nothing say so: see energy_sum in oidn-temporal.wgsl.
+        if (drawn && filtered == 0.0) { sample_albedo = vec3f(0.); sample_normal = vec3f(0.); }
         s.radiance += tp * emitted * filtered;
         s.emit += tp * emitted * (1.0 - filtered);
       } else {
@@ -7591,6 +7869,7 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
               + atomicLoad(&grid[REPLAY_LIGHTS + 32u + photon_id % movers]);
   }
   if (photon_id >= u32(P.caustic.w) || P.counts.x == 0u) { return; }
+  if (looks_on()) { coarse_look = true; }
   seed = pcg(photon_id ^ pcg(u32(P.caustic.y) * 7919u + P.dims.z * 104729u + 17u));
   let count = P.counts.x;
   // Give every light an equal, interleaved share. Each receives one complete
