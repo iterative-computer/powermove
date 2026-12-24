@@ -47,7 +47,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prompt = "Return {\"text\":\"native provider check\"} as the final structured answer. Do not call tools or inspect files.";
     let handle = if provider == "claude" {
         let options = claude_launch::Options {
-            schema,
             prompt: prompt.into(),
             image_paths: vec![],
             model: None,

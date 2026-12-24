@@ -319,6 +319,9 @@ impl ToolConnection for Connection {
     fn bind_client(&mut self, name: &str, version: &str) {
         self.session.set_client(name, version);
     }
+    fn instructions(&self) -> Option<String> {
+        self.session.client_instructions()
+    }
     fn list(&mut self) -> Result<Value> {
         Ok(self.session.tools())
     }

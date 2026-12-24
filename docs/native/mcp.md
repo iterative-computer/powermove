@@ -383,17 +383,21 @@ returns the full ShellReply so app callers can present recovery-copy decisions.
    timeline read refreshes that observation. If newer work arrived after this
    run edited, the run becomes interleaved; reading never makes foreign work
    eligible for rollback or grouping. No-op batches do not mark the run changed.
-5. `finish_session(commit:true)` groups an uninterrupted run using actor-bound
+5. A client that never calls `start_session` gets a session on its first tool
+   call. Each script is then kept as its own Undo step, also after a disconnect,
+   and leaving takes nothing back. Steps 6 and 7 describe a session the client
+   opened itself.
+6. `finish_session(commit:true)` groups an uninterrupted run using actor-bound
    `HistoryCall::Squash`. Interleaved/folded runs keep normal history entries.
    Kernel::handle owns the journal/publication boundary before acknowledgement;
    MCP does not keep a second history store.
-6. `rollback_changes`, a false finish and disconnect attempt guarded snapshot
+7. `rollback_changes`, a false finish and disconnect attempt guarded snapshot
    restore. The document identity and revision must still match, no foreign
    edits may have been observed, and no kernel entry may be open. Restore uses
    validated `Call::Restore`, adds an undoable restore entry and publishes
    through the kernel's journal boundary. Refusal preserves all work. Disconnect logs a
    refusal; the client is already gone. Undo can recover a successful rollback.
-7. Finish archives extension staging under `mcp-archives/<runId>/extensions`;
+8. Finish archives extension staging under `mcp-archives/<runId>/extensions`;
    false finish/disconnect archives the whole run under
    `mcp-archives/<runId>/workspace`. Committed artifacts/API/input files stay
    in the original run directory. No authored workspace file is deleted.

@@ -171,6 +171,60 @@
     }
     return l;
   };
+  // pm.project.outline: one short line a layer, for an agent's first read.
+  // A full pm.layers.get is some 3 KB of mostly default values.
+  const OUTLINE_DETAIL = 150;
+  const OUTLINE_DEFAULTS = { opacity: 100, "scale.x": 100, "scale.y": 100, "scale.z": 100, perspective: 50, "c.gain": 1, "c.audioGain": 1 };
+  // A composition's background as one colour (its fill is an object once set).
+  const fillText = (fill) => typeof fill === "string" ? fill : fill?.stops?.length ? (fill.type === "solid" ? String(fill.stops[0].color).toLowerCase() : `${fill.type} gradient ${fill.stops.map((s) => s.color).join(" to ")}`) : "";
+  const num3 = (v) => (typeof v === "number" ? String(Math.round(v * 1000) / 1000) : String(v));
+  const outlineValue = (v) => {
+    if (typeof v === "number") return num3(v);
+    if (typeof v === "string") return JSON.stringify(v.length > 160 ? `${v.slice(0, 160)}…` : v);
+    if (typeof v === "boolean") return String(v);
+    const text = JSON.stringify(v) ?? "null";
+    return text.length > 160 ? `${text.slice(0, 160)}…` : text;
+  };
+  const outlineLine = (l, item, names) => {
+    const parts = [`${l.id} ${JSON.stringify(l.name)} ${l.type} ${num3(l.start)}–${num3(l.end)}`];
+    const flags = [l.visible ? null : "hidden", l.locked ? "locked" : null, l.solo ? "solo" : null, l.group ? `in ${l.group}` : null, l.parent ? `parent ${l.parent}` : null].filter(Boolean);
+    if (flags.length) parts[0] += ` (${flags.join(", ")})`;
+    if (l.asset) parts.push(`media ${l.asset} ${JSON.stringify(names.get(l.asset) ?? "")}${l.type === "image" ? "" : ` source ${num3(l.sourceIn)}–${num3(l.sourceOut)}${l.speed !== 1 ? ` speed ${num3(l.speed)}` : ""}${l.hasAudio ? "" : " (no sound)"}`}`);
+    if (!item) return parts.join(" | ");
+    const props = item.properties ?? [];
+    const effects = item.effects ?? [];
+    const keyed = (p) => {
+      const keys = p.keyframes ?? [];
+      const at = (k) => `${num3(k.compositionTime ?? k.time)}s ${outlineValue(k.value)}`;
+      return keys.length > 6 ? `keys ${keys.slice(0, 3).map(at).join(", ")} … ${at(keys[keys.length - 1])} (${keys.length})` : `keys ${keys.map(at).join(", ")}`;
+    };
+    const own = new Set(props.map((p) => p.path));
+    const content = [];
+    for (const [key, raw] of Object.entries(item.content ?? {})) {
+      if (["asset", "w", "h", "fit"].includes(key) && l.asset) continue;
+      if (own.has(`c.${key}`)) continue;
+      const v = raw && typeof raw === "object" && !Array.isArray(raw) && "v" in raw ? raw.v : raw;
+      if (v === null || v === undefined || v === false || v === "" || (Array.isArray(v) && !v.length)) continue;
+      content.push(Array.isArray(v) ? `${key} ×${v.length}` : `${key} ${outlineValue(v)}`);
+    }
+    if (content.length) parts.push(content.join(", "));
+    const changed = [];
+    for (const p of props) {
+      if (effects.some((e) => p.path.startsWith(`${e.id}.`)) || p.path.startsWith("anchor.")) continue;
+      if ((p.keyframes ?? []).length) changed.push(`${p.path} ${keyed(p)}`);
+      else if (p.expression) changed.push(`${p.path} expression ${outlineValue(p.expression)}`);
+      else if (p.value !== (OUTLINE_DEFAULTS[p.path] ?? 0) && p.value !== null && p.value !== undefined) changed.push(`${p.path} ${outlineValue(p.value)}`);
+    }
+    if (changed.length) parts.push(changed.join(", "));
+    for (const e of effects) {
+      const info = effectInfo(e.type);
+      const set = props.filter((p) => p.path.startsWith(`${e.id}.`)).filter((p) => (p.keyframes ?? []).length || p.expression || p.value !== info?.params.find((q) => q.key === p.path.slice(e.id.length + 1))?.default)
+        .map((p) => `${p.path.slice(e.id.length + 1)} ${(p.keyframes ?? []).length ? keyed(p) : p.expression ? `expression ${outlineValue(p.expression)}` : outlineValue(p.value)}`);
+      parts.push(`effect ${e.type} (${e.id}${e.enabled === false ? ", off" : ""})${set.length ? `: ${set.join(", ")}` : ""}`);
+    }
+    for (const edge of ["in", "out"]) if (item.transitions?.[edge]) parts.push(`transition ${edge} ${item.transitions[edge].type ?? ""} ${num3(item.transitions[edge].dur ?? 0)} s`);
+    return parts.join(" | ");
+  };
   const matches = (l, f) => {
     if (!f) return true;
     if (f.type !== undefined && !(Array.isArray(f.type) ? f.type : [f.type]).includes(l.type)) return false;
@@ -6457,6 +6511,27 @@
       const at = o.at ?? 0, duration = o.duration ?? (o.kind === "lowerThird" ? 5 : 3.5);
       const fade = (id, peak) => titleFade(id, at, duration, peak);
       const kind = o.kind ?? "center";
+      // `from`: in from past that edge of the frame, easing to its place.
+      const enter = async (ids, box) => {
+        if (!o.from) return;
+        const axis = o.from === "left" || o.from === "right" ? "x" : "y";
+        const off = { left: -(box.x + box.w), right: W - box.x, top: -(box.y + box.h), bottom: H - box.y }[o.from];
+        const edge = Math.min(0.6, duration / 3);
+        for (const [id, x, y] of ids) {
+          const home = axis === "x" ? x : y;
+          await pm.keyframes.set(id, `position.${axis}`, [{ time: at, value: home + off, ease: "easeOut" }, { time: at + edge, value: home }]);
+        }
+      };
+      // `group`: one Agent Group, with the words and the bar as its controls.
+      const finish = async (t) => {
+        if (!o.group) return t;
+        const group = await pm.layers.agentGroup([t.text, t.subtitle, t.bar].filter(Boolean), typeof o.group === "string" ? o.group : `Title: ${content}`, [
+          { layer: t.text, path: "c.text", label: kind === "lowerThird" ? "Name" : "Title" }, { layer: t.text, path: "c.color", label: "Colour" },
+          ...(t.subtitle ? [{ layer: t.subtitle, path: "c.text", label: "Second line" }] : []),
+          ...(t.bar ? [{ layer: t.bar, path: "c.color", label: "Bar colour" }] : []),
+        ]);
+        return { ...t, group };
+      };
       const g = graphicsStyle(o);
       o = { ...o, font: g.font, accent: o.accent ?? g.plate };
       const color = g.color;
@@ -6474,7 +6549,9 @@
         await fade(bar, 85);
         await fade(txt, 100);
         if (subtitle) await fade(subtitle, 100);
-        return { text: txt, subtitle, bar };
+        const x = margin + size * 0.6;
+        await enter([[bar, margin, top], [txt, x, top + size * 1.15], ...(subtitle ? [[subtitle, x, top + size * 2.05]] : [])], { x: margin, y: top, w: barW, h: barH });
+        return await finish({ text: txt, subtitle, bar });
       }
       const size = Math.round(short * (kind === "center" ? 0.09 : 0.06));
       const y = kind === "center" ? H * 0.45 : H * 0.18;
@@ -6488,7 +6565,8 @@
         await pm.effects.add(subtitle, "shadow", {});
         await fade(subtitle, 100);
       }
-      return { text: txt, subtitle, bar: null };
+      await enter([[txt, W / 2, y], ...(subtitle ? [[subtitle, W / 2, y + size * 1.1]] : [])], { x: 0, y: y - size, w: W, h: size * 2.5 });
+      return await finish({ text: txt, subtitle, bar: null });
     };
 
     // The graphics house style (w263): titles, lower thirds, stat cards and
@@ -7816,9 +7894,30 @@
           return {
             revision: c.revision, projectId: s.projectId ?? c.id, playhead: c.playhead, selection: s.selection?.layers ?? [], layerCount: s.layerCount,
             compositionChanged: s.compositionChanged?.message ?? null,
-            composition: { id: own?.id ?? c.id, name: own?.name ?? c.name, width: c.width, height: c.height, fps: c.fps, duration: c.duration, background: typeof c.background === "string" ? c.background : "", workArea: c.workArea ?? null },
+            composition: { id: own?.id ?? c.id, name: own?.name ?? c.name, width: c.width, height: c.height, fps: c.fps, duration: c.duration, background: fillText(c.background), workArea: c.workArea ?? null },
             comments: { open: s.comments?.open ?? 0, resolved: s.comments?.resolved ?? 0 },
           };
+        },
+        outline: async (filter) => {
+          const st = await pm.project.state();
+          const c = st.composition;
+          const all = strips();
+          const shown = all.map((x) => layer(x)).filter((l) => matches(l, filter));
+          const detail = new Map();
+          for (let i = 0; i < Math.min(shown.length, OUTLINE_DETAIL); i += 200) {
+            const ids = shown.slice(i, Math.min(i + 200, OUTLINE_DETAIL)).map((l) => l.id);
+            const r = call("get_project_state", { layerIds: ids, layerLimit: ids.length, propertyOffset: 0, propertyLimit: 200, keyframeLimit: 200 });
+            for (const item of r.layers ?? []) detail.set(item.id, item);
+          }
+          const names = new Map(media().map((m) => [m.id, m.name]));
+          const others = compositions().filter((x) => x.id !== c.id);
+          const head = `"${c.name}" ${c.width}×${c.height} ${num3(c.fps)} fps, ${num3(c.duration)} s, background ${c.background || "none"}; playhead ${num3(st.playhead)}; selected ${st.selection.length ? st.selection.join(", ") : "none"}`
+            + (others.length ? `; other compositions: ${others.slice(0, 12).map((x) => `${x.id} "${x.name}"`).join(", ")}${others.length > 12 ? ` and ${others.length - 12} more` : ""}` : "")
+            + (st.comments.open ? `; ${st.comments.open} open comments` : "");
+          const lines = [head, `${shown.length === all.length ? `${all.length} layers` : `${shown.length} of ${all.length} layers`}, topmost first (id "name" type start–end s | content | what differs from the defaults):`];
+          for (const l of shown) lines.push(outlineLine(l, detail.get(l.id), names));
+          if (shown.length > detail.size) lines.push(`Layers past the first ${OUTLINE_DETAIL} are listed without their content: narrow it with a filter, e.g. pm.project.outline({ at: ${num3(st.playhead)} }).`);
+          return lines.join("\n");
         },
         check: async () => {
           const r = call("check_project", {});
@@ -9866,13 +9965,23 @@
       },
       extensions: {
         staging: async () => control("extensions.staging", {}),
+        write: async (files) => {
+          const entries = Object.entries(files ?? {});
+          if (!entries.length) fail("pm.extensions.write takes { \"<extension id>/<file>\": \"its text\" }.");
+          for (const [path, content] of entries) {
+            control("extensions.files.write", { path, text: typeof content === "string" ? content : JSON.stringify(content, null, 2) });
+          }
+          return entries.map(([path]) => path);
+        },
+        read: async (path) => control("extensions.files.read", { path }).text,
+        files: async (extension) => control("extensions.files.list", extension ? { path: extension } : {}).items.map((f) => f.path),
         validateEffect: (definition) => run("validate_effect", { definition }),
         updateSvg: async (l) => void call("update_svg_from_file", { layerId: l }),
         publish: (a) => run("publish_extensions", a),
         fork: (a) => run("fork_builtin_extension", a),
         rebase: (a) => run("stage_fork_rebase", a),
         store: {
-          search: (a) => run("store_search", a),
+          search: (a) => run("store_search", typeof a === "string" ? { query: a } : a),
           info: (a) => run("store_extension", a),
           source: (a) => run("store_source", a),
           installed: () => run("store_library", {}),

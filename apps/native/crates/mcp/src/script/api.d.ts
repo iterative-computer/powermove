@@ -2,20 +2,22 @@
 // (EffectId, EffectParams, TransitionId, LayerType, PropertyPath, presets…)
 // is generated from the running app before this file.
 // #topic basics
+// An id is its string: one copied from an earlier result works as it is. An id of
+// another kind (a layer's where a composition's goes) does not type-check.
 /** A layer's id. Get ids from pm.layers.list(), or check one you read elsewhere with pm.ids.layer("…"). */
-type LayerId = string & { readonly __kind: "layer" };
+type LayerId = string & { readonly __kind?: "layer" };
 /** A composition's id (pm.compositions.list()). */
-type CompositionId = string & { readonly __kind: "composition" };
+type CompositionId = string & { readonly __kind?: "composition" };
 /** A media asset's id (pm.media.list()). */
-type MediaId = string & { readonly __kind: "media" };
+type MediaId = string & { readonly __kind?: "media" };
 /** One effect on one layer (pm.effects.add / pm.effects.on). */
-type EffectInstanceId = string & { readonly __kind: "effect" };
+type EffectInstanceId = string & { readonly __kind?: "effect" };
 /** A caption cue's id (pm.captions.cues). */
-type CueId = string & { readonly __kind: "cue" };
+type CueId = string & { readonly __kind?: "cue" };
 /** A keyframe's id (for the set_easing command). */
-type KeyframeId = string & { readonly __kind: "keyframe" };
+type KeyframeId = string & { readonly __kind?: "keyframe" };
 /** A running export (pm.export.video). */
-type ExportJobId = string & { readonly __kind: "export" };
+type ExportJobId = string & { readonly __kind?: "export" };
 /** Seconds of composition time unless a name says otherwise. */
 type Seconds = number;
 /** A CSS hex colour, "#RRGGBB" or "#RRGGBBAA". */
@@ -28,7 +30,7 @@ type ToolId = "toolSelect" | "toolHand" | "toolZoom" | "toolRotate" | "toolAncho
 type Ease = EasePreset | readonly [number, number, number, number];
 
 /** A layer mask's id (pm.masks.add / pm.masks.list). */
-type MaskId = string & { readonly __kind: "mask" };
+type MaskId = string & { readonly __kind?: "mask" };
 /** How a mask combines with the masks above it: add (union), subtract (cut out), intersect (keep only the overlap), difference (keep where exactly one covers). */
 type MaskMode = "add" | "subtract" | "intersect" | "difference";
 /** [x0, y0, x1, y1]: fractions from the top left (of the layer's picture for a video, image or solid; of the frame otherwise). */
@@ -143,6 +145,8 @@ declare namespace pm {
   namespace project {
     /** The open composition, its size, rate, duration, playhead, selection and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
     function state(): Promise<ProjectState>;
+    /** Start here: the open composition as short text, one line a layer (id, name, type, times, content, and only what differs from the defaults: values, keyframes, effects with their ids, transitions). Enough to edit from; about a tenth of pm.layers.get. The filter is pm.layers.list's. */
+    function outline(filter?: LayerFilter): Promise<string>;
     /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
     function check(): Promise<ProjectCheck>;
     /** Settings ▸ Project in one place. get: the project's id and name and the open composition's settings. set: rename the project (name) and change the composition (size, rate, duration, background, work area, colour depth, audio gain/limit, shutter) — document edits, each set one Undo step; an unknown field is an error listing the valid ones. To show the person the Project Settings page, add { builtin: "projectSettings" } to pm.chrome.projectMenu or run the "projectSettings" command. */
@@ -416,7 +420,7 @@ declare namespace pm {
 
   // #topic text
   namespace text {
-    /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name on a bar with an optional second line), with fades, a shadow and safe margins for the frame. */
+    /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name on a bar with an optional second line), with fades, a shadow and safe margins for the frame. `from` slides it in from that edge; `group: true` puts it in one Agent Group with its words and colours as controls. */
     function title(content: string, options?: TitleOptions): Promise<Title>;
     /** Move a title or change how long it shows: every layer of it (text, line 2, bar) and its fades in and out at the new edges. `at` and `duration` in seconds; either kept when not given. */
     function retime(title: Title | LayerId, options: { at?: Seconds; duration?: Seconds }): Promise<{ at: Seconds; duration: Seconds; layers: LayerId[] }>;
@@ -760,6 +764,32 @@ declare namespace pm {
   namespace extensions {
     /** Active session paths ({ workspace, stagingDirectory, apiPackDirectory, artifactsDirectory }), without touching start_session. */
     function staging(): Promise<ExtensionStaging>;
+    /**
+     * Write an extension's files (path from its id: "<id>/manifest.json"; an object is written as JSON), then publish them in the same script. No other file access is needed.
+     * An effect:
+     *   await pm.extensions.write({
+     *     "ripple-wave/manifest.json": { id: "ripple-wave", name: "Ripple Wave", version: "1.0.0", apiVersion: 4, entry: "index.ts", author: "agent" },
+     *     "ripple-wave/index.ts": `export function activate({ effects }) { effects.register({ id: "ripple-wave", label: "Ripple Wave", group: "Distort",
+     *       params: [{ k: "amount", label: "Amount", def: 12, min: -100, max: 100, step: 0.5, unit: "px" }], viewportPadding: ["amount"],
+     *       frag: "vec2 px = u_effectScale * u_texel; o = texture(u_tex, v_st + vec2(sin(v_st.y / px.y * 0.05) * u_amount * px.x, 0.0));" }); }` });
+     *   return await pm.extensions.publish({ extensions: [{ id: "ripple-wave", action: "created", summary: "Rows swing sideways" }] });
+     * GLSL body: u_tex premultiplied input, v_st its coordinate, u_texel one pixel, u_<param> each parameter, o the output; viewportPadding names parameters that reach outside the layer. In the next script it is an effect like any other: pm.effects.add(layer, "ripple-wave", { amount: 20 }), keyframes included.
+     * A panel exports view() instead (entry index.tsx, listed in the Window menu; native div, text, button, input, no DOM):
+     *   import { useState } from "powermove/hooks"; let host; export function activate(ctx) { host = ctx.host; }
+     *   export function view() { const turn = async (value) => { const { value: picked } = await host.query("selection"); await host.apply("Rotate", picked.layers.map((target) => ({ type: "set_property", target, path: "rotation", value }))); };
+     *     return <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 12 }}><button style={{ height: 56 }} onClick={() => turn(90)}>90°</button></div>; }
+     * What activate(ctx) gives a panel:
+     *   (await ctx.host.query("project")).value: { time, playing, composition: { width, height, fps, duration }, media, layers: [{ id, name, type, start, end, duration, visible, locked, opacity, transform: { x, y, scaleX, rotation }, content: { text, color, fontFamily, fontSize, asset }, effects: [{ id, type, name, enabled }], sourceIn, speed }] }, topmost layer first
+     *   (await ctx.host.query("selection")).value: { primary, layers: [ids], selectedLayers: [as above] }
+     *   ctx.events.on("selection" | "document" | "time" | "playback", handler) says when to read again and returns its disposer (return that from useEffect)
+     *   ctx.host.apply(label, commands) takes pm.edit's commands (types ["Command"]) as one Undo step; ctx.host.select([ids]); ctx.workspace.runCommand("transport.seek", [seconds]) moves the playhead
+     * That is enough for most panels; the full guide is api/EXTENSIONS.md in staging()'s workspace.
+     */
+    function write(files: { readonly [path: string]: string | JsonObjectInput }): Promise<string[]>;
+    /** One staged file's text (a fork's source, a file you wrote). */
+    function read(path: string): Promise<string>;
+    /** The staged files, of one extension or all. */
+    function files(extension?: string): Promise<string[]>;
     /** Check a proposed effect definition with the real registration validator. */
     function validateEffect(definition: JsonObject): Promise<JsonObject>;
     /** Refresh a linked SVG group from its file. */
@@ -772,7 +802,7 @@ declare namespace pm {
     function rebase(args: ToolArgs["stage_fork_rebase"]): Promise<JsonObject>;
     /** Store: search, read, install, update and remove extensions. */
     namespace store {
-      function search(args: ToolArgs["store_search"]): Promise<JsonObject>;
+      function search(args: string | ToolArgs["store_search"]): Promise<JsonObject>;
       function info(args: ToolArgs["store_extension"]): Promise<JsonObject>;
       function source(args: ToolArgs["store_source"]): Promise<JsonObject>;
       function installed(): Promise<JsonObject>;
@@ -892,6 +922,7 @@ declare namespace pm {
   namespace theme {
     function get(): Promise<JsonObject>;
     function setMode(mode: "dark" | "light" | null): Promise<JsonObject>;
+    /** Change some colours, sizes or type by token: { "colors.accent": "#2D8CEB", "metrics.gap": 8 }. A wrong name comes back with the ones it is close to. */
     function patch(tokens: { [key: string]: string | number }, options?: { scheme?: "dark" | "light" }): Promise<JsonObject>;
     function applyCss(css: string | null): Promise<JsonObject>;
     function reset(keys?: readonly string[]): Promise<JsonObject>;
@@ -952,7 +983,7 @@ declare namespace pm {
   namespace keymap {
     function get(): Promise<JsonObject>;
     function presets(): Promise<JsonObject[]>;
-    function setPreset(id: string): Promise<JsonObject>;
+    function setPreset(id: "powermove" | "after-effects" | "premiere-pro" | "final-cut-pro" | "davinci-resolve" | (string & {})): Promise<JsonObject>;
     function bind(spec: { command: string; keys: string | readonly string[]; args?: readonly Json[] }): Promise<JsonObject>;
     function unbind(spec: { command: string; keys: string | readonly string[] }): Promise<JsonObject>;
     function conflicts(): Promise<JsonObject[]>;
@@ -1044,7 +1075,7 @@ interface ResultPage<T = Json> { page: number; pages: number; part?: string; ite
 type FrameHandle = { readonly label: string; readonly time: Seconds | null; readonly __kind: "frame" };
 interface Take { media: MediaId; in?: Seconds; out?: Seconds }
 type Look = "natural" | "cinematic" | "warm" | "cool" | "punchy" | "muted" | "blackAndWhite";
-interface Title { text: LayerId; subtitle: LayerId | null; bar: LayerId | null }
+interface Title { text: LayerId; subtitle: LayerId | null; bar: LayerId | null; group?: LayerId }
 type ColorPrimaries = "bt709" | "bt2020" | "displayP3" | "bt470M" | "genericFilm" | "dciP3" | "ebu3213" | "sGamut3" | "sGamut3Cine" | "vGamut" | "awgGen3" | "awgGen4" | "appleWideGamut" | "unspecified";
 type ColorTransfer = "displayE" | "bt1886" | "sceneReferredBt709" | "linear" | "gamma22" | "log100" | "log316" | "pq" | "hlg" | "appleLog" | "sLog3" | "vLog" | "logC3" | "logC4";
 /** How a file's picture is encoded. `log` names a camera log curve; `hdr` an HDR format (HLG, HDR10, Dolby Vision). */
@@ -1610,7 +1641,7 @@ interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
 /** A graphics house style: text `color`, second-line `muted`, `accent` (kickers, bars, buttons), `plate` (card fill), `font`, headline `weight`. */
 interface GraphicsStyle { font?: string; color?: Color; muted?: Color; accent?: Color; plate?: Color; weight?: number }
-interface TitleOptions { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; color?: Color; accent?: Color; font?: string }
+interface TitleOptions { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; color?: Color; accent?: Color; font?: string; from?: "left" | "right" | "top" | "bottom"; group?: boolean | string }
 interface SkillPage { page?: number }
 /** One clip or several. */
 type Clips = LayerId | readonly LayerId[];

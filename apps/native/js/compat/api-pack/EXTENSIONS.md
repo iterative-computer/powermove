@@ -34,8 +34,8 @@ are appropriate when requested or needed for a separate workflow; the panel
 examples and style rules below do not imply that every extension needs one.
 
 For an effect request, check installed effects in the staging copy and search
-the Store with `store_search` (category `effects`). Ask for
-`includeExtensionStaging: true` in `start_session` to get the staging folder.
+the Store with `store_search` (category `effects`). Call
+`pm.extensions.staging()` in `run_script` to get the staging folder.
 Reuse or adapt a matching effect.
 
 For effect work, iterate with `render_effect_lab` from the first draft.

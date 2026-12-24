@@ -198,7 +198,8 @@ fn an_app_session_that_opens_a_project_can_edit_it_at_once() {
 #[test]
 fn the_app_session_reply_says_how_to_get_a_project() {
     let (_root, _host, _session, started) = app_session();
-    assert_eq!(started["instructions"], pm_agents::AGENT_INSTRUCTIONS);
+    // Its launch prompt has the instructions already.
+    assert!(started.get("instructions").is_none(), "{started}");
     let instructions = started["situation"].as_str().unwrap();
     assert!(
         instructions.contains(

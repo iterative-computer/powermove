@@ -44,6 +44,9 @@ const TRANSCRIPT_WAIT: Duration = Duration::from_secs(20);
 const WORDS_TURN: Duration = Duration::from_secs(1);
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
+/// How wide run_script's `frames` are: enough to judge an edit, and about 300
+/// tokens each to a model.
+const FRAME_WIDTH: u64 = 640;
 /// Byte and entry caps for `pm.state`.
 const STATE_MAX_BYTES: usize = 64 * 1024;
 const STATE_MAX_KEYS: usize = 128;
@@ -387,6 +390,10 @@ fn validate_script_args(args: &Value) -> Result<()> {
                 .is_some_and(|n| n.fract() == 0.0 && (1.0..=1800.0).contains(&n)),
             "label" => v.as_str().is_some_and(|s| s.len() <= 80),
             "keepPartial" => v.is_boolean(),
+            "frames" => v.as_array().is_some_and(|a| {
+                (1..=5).contains(&a.len())
+                    && a.iter().all(|t| t.as_f64().is_some_and(|t| t >= 0.0))
+            }),
             _ => false,
         };
         if !ok {
@@ -1084,6 +1091,23 @@ impl McpSession {
         }))
     }
 
+    /// `pm.extensions.write/read/files`: this session's extension stage, by
+    /// path inside it. A client whose own file tools stop at its working
+    /// folder (every outside one) can still author an extension.
+    fn script_extensions_files(&mut self, op: &str, args: &Value) -> Result<Value> {
+        let session = self
+            .active
+            .as_ref()
+            .ok_or_else(|| Error::invalid("No MCP session is active."))?;
+        if session.access == "editor" && op == "write" {
+            return Err(Error::invalid("This session can only plan: it can't write extensions."));
+        }
+        let stage = session.stage.as_ref().ok_or_else(|| {
+            Error::unavailable("this session has no extension staging folder")
+        })?;
+        super::aero_tools::staged_file(stage, op, args)
+    }
+
     /// `pm.ui`'s reads no tool answers, and `present`.
     pub(crate) fn script_ui_call(&mut self, args: &Value) -> Result<Value> {
         match args["op"].as_str() {
@@ -1246,22 +1270,66 @@ impl McpSession {
     pub fn call_script_with(
         &mut self,
         args: &Value,
-        call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
+        mut call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Value {
         self.follow_the_person();
         self.script_shown.clear();
         self.script_not_shown = 0;
         self.forget_watched();
         self.script_frames.lock().unwrap().clear();
-        match self.run_script(args, call) {
-            Ok(result) => {
+        match self.run_script(args, &mut call) {
+            Ok(mut result) => {
                 let failed = result["ok"] == false;
-                json!({"content": self.with_shown(&result), "isError": failed})
+                let images = if failed {
+                    vec![]
+                } else {
+                    self.frames_after(args, &mut result, &mut call)
+                };
+                let mut content = self.with_shown(&result);
+                content.extend(images);
+                json!({"content": content, "isError": failed})
             }
             Err(error) => {
                 // Nothing it watched is handed over.
                 self.forget_watched();
                 failure(error)
+            }
+        }
+    }
+
+    /// `frames`: the composition as the finished script leaves it, rendered at
+    /// these times and handed back with its result, so an edit and the look at
+    /// it are one call. A frame that can't be rendered is said, and the edit
+    /// stands.
+    pub(crate) fn frames_after(
+        &mut self,
+        args: &Value,
+        result: &mut Value,
+        call: &mut dyn FnMut(&mut Self, &str, Value) -> Result<Value>,
+    ) -> Vec<Value> {
+        let Some(times) = args["frames"].as_array() else {
+            return vec![];
+        };
+        match call(self, "render_frames", json!({"times": times, "width": FRAME_WIDTH})) {
+            Ok(Value::Array(parts)) => {
+                let said = parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .find_map(|t| serde_json::from_str::<Value>(t).ok())
+                    .unwrap_or(Value::Null);
+                result["frames"] = said.get("times").cloned().unwrap_or_else(|| json!(times));
+                if let Some(past) = said.get("pastEnd") {
+                    result["framesPastEnd"] = past.clone();
+                }
+                parts.into_iter().filter(|p| p["type"] == "image").collect()
+            }
+            Ok(other) => {
+                result["framesError"] = other;
+                vec![]
+            }
+            Err(error) => {
+                result["framesError"] = json!(error.message);
+                vec![]
             }
         }
     }
@@ -1297,6 +1365,9 @@ impl McpSession {
         if name == crate::control_plane::CONTROL {
             if args["op"].as_str() == Some("extensions.staging") {
                 return self.script_extensions_staging().map(Ok);
+            }
+            if let Some(op) = args["op"].as_str().and_then(|op| op.strip_prefix("extensions.files.")) {
+                return self.script_extensions_files(op, &args["args"]).map(Ok);
             }
             return self.script_control_call(args).map(Ok);
         }
@@ -1551,7 +1622,10 @@ impl McpSession {
             .as_str()
             .ok_or_else(|| Error::invalid("Pass script, or types to read declarations."))?
             .to_owned();
-        if self.active.is_none() && self.agent_token.is_some() {
+        if self.implicit {
+            self.retire_replaced_document()?;
+        }
+        if self.active.is_none() && self.starts_itself() {
             self.auto_start_agent_session()?;
         }
         // Check the session is active BEFORE starting the type-check worker.
@@ -1598,7 +1672,7 @@ impl McpSession {
         .map_err(Error::invalid)?;
         let checked_ms = started.elapsed().as_millis() as u64;
         if !found.is_empty() {
-            return Ok(Plan::Answer(type_errors(&found, checked_ms)));
+            return Ok(Plan::Answer(type_errors(&bundle.registry, &source, &found, checked_ms)));
         }
         let label = args["label"]
             .as_str()
@@ -1921,6 +1995,7 @@ impl McpSession {
                 }
             }
         }
+        let only_ui = ui_changed && !changed;
         if (!failed || script.keep_partial) && ui_changed {
             if let Some(before) = before_ui {
                 self.record_interface_change(before)?;
@@ -1936,6 +2011,9 @@ impl McpSession {
             grouping,
             &script.label,
         );
+        if only_ui && result.get("undo").is_some() {
+            result["undo"] = json!("Only the interface changed, not the project: no Undo step in it.");
+        }
         if let Some(whole) = overflow {
             result["value"] = overflow_page(&whole);
             // Kept for the run at once, not only when the session finishes:
@@ -2004,8 +2082,18 @@ impl McpSession {
     }
 }
 
-/// A script that did not type-check: each error at its line, and nothing ran.
-fn type_errors(found: &[pm_runtime_v8::Diagnostic], checked_ms: u64) -> Value {
+/// A script that did not type-check: each error at its line, with the
+/// declarations of what it called there, and nothing ran.
+fn type_errors(
+    registry: &script::Registry,
+    source: &str,
+    found: &[pm_runtime_v8::Diagnostic],
+    checked_ms: u64,
+) -> Value {
+    let mut calls: Vec<String> = vec![];
+    // The effects and transitions the wrong lines name: their parameters are
+    // what a wrong value or name there needs.
+    let mut entries: Vec<String> = vec![];
     let errors: Vec<String> = found
         .iter()
         .map(|d| {
@@ -2016,12 +2104,44 @@ fn type_errors(found: &[pm_runtime_v8::Diagnostic], checked_ms: u64) -> Value {
             } else {
                 d.column
             };
+            for call in script::calls_at(source, d.line as usize, column as usize) {
+                if !calls.contains(&call) {
+                    calls.push(call);
+                }
+            }
+            // The error can be a few lines into the call that names it.
+            let at = d.line.max(1) as usize;
+            let from = at.saturating_sub(8);
+            let named = |line: &&str| line.contains("pm.effects.") || line.contains("pm.transitions.");
+            let line = source.lines().skip(from).take(at - from).collect::<Vec<_>>();
+            let line = line.iter().rev().copied().find(|l| named(l)).unwrap_or("");
+            for name in line.split(['"', '\'', '`']).skip(1).step_by(2) {
+                for kind in ["effect", "transition"] {
+                    let entry = format!("{kind}:{name}");
+                    if !entries.contains(&entry)
+                        && let Ok(text) = script::topic(registry, &entry)
+                        && text.len() <= 1_500
+                    {
+                        entries.push(entry);
+                    }
+                }
+            }
             format!("Line {}:{column}: {}", d.line, d.message)
         })
         .collect();
-    json!({"ok": false, "error": format!("The script did not type-check:\n{}", errors.join("\n")),
-        "note": "Nothing ran. Fix these and run again; types: [\"overview\"] lists every pm function, effect and preset.",
-        "calls": "none", "trace": [], "changed": false, "typeCheckMs": checked_ms})
+    let mut out = json!({"ok": false, "error": format!("The script did not type-check:\n{}", errors.join("\n")),
+        "note": "Nothing ran. Fix these and run again.",
+        "calls": "none", "trace": [], "changed": false, "typeCheckMs": checked_ms});
+    let mut help = script::declarations_of(registry, &calls);
+    for entry in entries.iter().take(2) {
+        if let Ok(text) = script::topic(registry, entry) {
+            help = format!("{help}\n{text}").trim().to_owned();
+        }
+    }
+    if !help.is_empty() {
+        out["declarations"] = json!(help);
+    }
+    out
 }
 
 /// How the script's changes ended up in the Undo history.
@@ -2195,25 +2315,40 @@ fn outline(value: &Value, depth: usize) -> Value {
     }
 }
 
+/// The script's calls for the panel's steps and the agent: a line each, and
+/// repeats of one call as one line with `times` (every later request
+/// of a run carries this again, so it says no more than its readers use).
+/// `op` only where the label doesn't name the work; a failure keeps its error
+/// (its arguments are in `failedCall`).
 fn trace_json(trace: &[pm_runtime_v8::ScriptCallRecord]) -> Vec<Value> {
-    trace
-        .iter()
-        .map(|c| {
-            let mut row = json!({
-                "index": c.index,
-                "tool": c.tool,
-                "op": c.op,
-                "label": c.label,
-                "ok": c.ok,
-                "durationMs": c.duration_ms,
-                "argsShape": c.args_shape,
-            });
+    let mut rows: Vec<Value> = vec![];
+    for c in trace {
+        if c.ok
+            && let Some(last) = rows
+                .iter_mut()
+                .find(|row| row["label"] == json!(c.label) && row.get("ok").is_none())
+        {
+            last["times"] = json!(last["times"].as_u64().unwrap_or(1) + 1);
+            let spent = last["durationMs"].as_u64().unwrap_or(0) + c.duration_ms;
+            if spent > 0 {
+                last["durationMs"] = json!(spent);
+            }
+            continue;
+        }
+        let mut row = json!({"label": c.label});
+        if c.duration_ms > 0 {
+            row["durationMs"] = json!(c.duration_ms);
+        }
+        if !c.ok {
+            row["ok"] = json!(false);
+            row["op"] = json!(c.op);
             if let Some(error) = &c.error {
                 row["error"] = json!(error);
             }
-            row
-        })
-        .collect()
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 fn outcome(
@@ -2649,6 +2784,155 @@ mod tests {
         }
     }
 
+    /// The error of a wrong guess carries what the next try needs: the called
+    /// function's declaration, and the parameters of the effect it names.
+    #[test]
+    fn a_type_error_brings_the_declarations_it_needs() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        for (script, needs) in [
+            (
+                "await pm.text.set('x', { colour: '#ff0000' });",
+                &["pm.text.set(", "color"][..],
+            ),
+            (
+                "await pm.effects.add('x', 'blur', { strength: 5 });",
+                &["pm.effects.add(", "amount"][..],
+            ),
+            ("await pm.timeline.rippleCut('x');", &["pm.timeline has:", "cut"][..]),
+        ] {
+            let out = result(&session.call(script::TOOL, json!({ "script": script })));
+            assert_eq!(out["ok"], false, "{out}");
+            let help = out["declarations"].as_str().unwrap_or_default();
+            for word in needs {
+                assert!(help.contains(word), "{script}: {word}\n{out}");
+            }
+            assert!(help.len() < 6_000, "{} characters: {help}", help.len());
+        }
+    }
+
+    /// The calls every agent is given are real ones: they type-check as they
+    /// stand, with the ids an agent has read.
+    #[test]
+    fn the_usual_calls_type_check() {
+        let registry = script::registry(&pm_kernel::state::StateSnapshot::seeded(), None);
+        let source = format!(
+            "async function __main(id: string, clip: string, next: string) {{\n{}\n}}",
+            pm_agents::AGENT_CALLS
+        );
+        let found = pm_runtime_v8::type_check_with(
+            &script::declarations(&registry),
+            &source,
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        assert!(found.is_empty(), "{found:#?}");
+        assert!(pm_agents::AGENT_CALLS.len() < 4_000);
+    }
+
+    /// An id is the string the outline showed; an id of another kind still
+    /// doesn't pass.
+    #[test]
+    fn an_id_can_be_written_as_the_string_a_read_showed() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let added = result(&session.call(
+            script::TOOL,
+            json!({"script":"return await pm.layers.add('solid', { name: 'Plate' });"}),
+        ));
+        let id = added["value"].as_str().unwrap().to_owned();
+        let renamed = result(&session.call(
+            script::TOOL,
+            json!({"script":format!("await pm.layers.set('{id}', {{ name: 'Back' }}); return (await pm.layers.get('{id}')).name;")}),
+        ));
+        assert_eq!(renamed["value"], "Back", "{renamed}");
+        let mixed = result(&session.call(
+            script::TOOL,
+            json!({"script":"const c = (await pm.project.state()).composition.id; await pm.layers.set(c, { name: 'No' });"}),
+        ));
+        assert_eq!(mixed["ok"], false, "a composition is no layer: {mixed}");
+    }
+
+    /// The first read: a line per layer, small enough to come every time.
+    #[test]
+    fn the_outline_is_a_short_read_of_the_whole_composition() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        session.call(
+            script::TOOL,
+            json!({"script":"for (let i = 0; i < 20; i++) await pm.layers.add('solid', { name: `Plate ${i}`, start: i / 10, duration: 2 });\nconst t = await pm.text.add('Hello', { name: 'Title' });\nawait pm.effects.add(t, 'blur', { amount: 12 });"}),
+        );
+        let out = result(&session.call(
+            script::TOOL,
+            json!({"script":"return await pm.project.outline();"}),
+        ));
+        let text = out["value"].to_string();
+        for word in ["Plate 0", "Plate 19", "Title", "Hello", "blur"] {
+            assert!(text.contains(word), "{word}: {text}");
+        }
+        assert!(text.len() < 21 * 160 + 600, "{} characters: {text}", text.len());
+    }
+
+    /// A client Powermove didn't launch edits without opening a session: each
+    /// script is kept as its own Undo step, and leaving takes nothing back.
+    #[test]
+    fn an_outside_client_edits_without_a_session_and_keeps_its_work() {
+        let f = Fixture::new();
+        let mut session = McpSession::new(f.host.clone());
+        session.set_client("synthetic-client", "1.0");
+        for name in ["One", "Two"] {
+            let ran = session.call(
+                script::TOOL,
+                json!({"script":format!("await pm.layers.add('solid', {{ name: '{name}' }});"),"label":name}),
+            );
+            assert_eq!(ran["isError"], false, "{ran}");
+        }
+        session.close().unwrap();
+        assert_eq!(f.layers(), 2, "the edits stay");
+        let mut host = f.host.lock().unwrap();
+        for left in [1, 0] {
+            host.undo(&f.project, pm_kernel::Origin::Mcp, 0).unwrap();
+            let layers = host.view(&f.project).unwrap().snapshot.layers(None).len();
+            assert_eq!(layers, left, "one Undo step per script");
+        }
+    }
+
+    /// A client that opens a session itself keeps the old contract: what it
+    /// didn't finish is taken back when it leaves.
+    #[test]
+    fn a_session_a_client_opened_still_rolls_back_when_it_leaves() {
+        let f = Fixture::new();
+        let mut session = McpSession::new(f.host.clone());
+        session.set_client("synthetic-client", "1.0");
+        let started = session.call("start_session", json!({"prompt":"Synthetic"}));
+        assert_eq!(started["isError"], false, "{started}");
+        session.call(script::TOOL, json!({"script":"await pm.layers.add('solid');"}));
+        assert_eq!(f.layers(), 1);
+        session.close().unwrap();
+        assert_eq!(f.layers(), 0);
+    }
+
+    /// `frames`: the edit's own result, with the frames asked for after it.
+    #[test]
+    fn a_script_hands_back_the_frames_it_was_asked_to_finish_with() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"await pm.layers.add('solid', { name: 'Plate', duration: 2 });","frames":[0, 1]}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let out = result(&ran);
+        assert_eq!(out["changed"], true);
+        let images = ran["content"].as_array().unwrap().iter().filter(|c| c["type"] == "image").count();
+        // A machine without a GPU says so, and the edit stands.
+        assert!(images == 2 || out["framesError"].is_string(), "{images}: {out}");
+        assert_eq!(f.layers(), 1);
+        let bad = session.call(script::TOOL, json!({"script":"return 1;","frames":[-1]}));
+        assert_eq!(bad["isError"], true, "{bad}");
+    }
+
     /// Another writer's edit in the middle splits the script's changes: the
     /// result says so instead of claiming one step.
     #[test]
@@ -3005,7 +3289,7 @@ mod tests {
         let trace = out["trace"].as_array().unwrap();
         assert_eq!(trace.len(), 2, "{out}");
         assert_eq!(trace[0]["label"], "Add solid layer");
-        assert_eq!(trace[0]["ok"], true);
+        assert!(trace[0].get("ok").is_none(), "only a failure says so: {out}");
         assert_eq!(trace[1]["label"], "Remove clip");
         assert_eq!(trace[1]["ok"], false);
         // Media bytes are redacted from argument shapes.
@@ -3320,13 +3604,10 @@ mod tests {
         assert_eq!(ran["isError"], false, "{ran}");
         let out = result(&ran);
         assert_eq!(out["value"], json!(["C", "A", "B"]), "{out}");
-        let state_calls = out["trace"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| c["tool"] == "get_project_state")
-            .count();
-        assert_eq!(state_calls, 1, "expected 1 batched get_project_state call: {out}");
+        assert!(
+            out["calls"].as_str().unwrap().ends_with("get_timeline, get_project_state"),
+            "expected 1 batched get_project_state call: {out}"
+        );
     }
 
     /// Item 3: review() does not swallow loudness or transcription failures into null.

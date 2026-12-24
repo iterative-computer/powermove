@@ -71,6 +71,9 @@ impl Options {
             "--config".into(),
             format!("tool_output_token_limit={}", crate::launch::MCP_OUTPUT_TOKENS),
         ]);
+        for feature in crate::codex::unused_features(self.authority.computer_allowed()) {
+            a.extend(["--config".into(), format!("features.{feature}=false")]);
+        }
         a.extend([
             "--output-schema".into(),
             self.schema_path.clone(),

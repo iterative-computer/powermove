@@ -202,7 +202,7 @@ fn param(p: &Value) -> Option<(Value, String)> {
         "layer" => "LayerId".to_owned(),
         "asset" => "MediaId".to_owned(),
         "path" => "{ layer: LayerId; path: string }".to_owned(),
-        "gradientStops" => "readonly { offset: number; color: Color }[]".to_owned(),
+        "gradientStops" => "readonly { position: number; color: readonly [number, number, number, number] }[]".to_owned(),
         _ if !options.is_empty() => options
             .iter()
             .map(|(v, _)| v.to_string())
