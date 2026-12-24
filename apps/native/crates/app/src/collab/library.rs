@@ -15,7 +15,7 @@ use crate::library_sync::{self, Ask, Done, Status};
 use gpui::{App, AppContext as _};
 use pm_cloud_client::{
     library::{Answers, Asked, Kept, Question, Standing, Synced},
-    wire::{ExtensionCloudId, ExtensionId, library::{Library, LibraryLink, LibraryReaders}},
+    wire::{ExtensionCloudId, ExtensionId, Time, library::{Library, LibraryLink, LibraryReaders}},
 };
 use pm_ext_history::Choice;
 use serde_json::{Value, json};
@@ -29,16 +29,17 @@ const ID: &str = "workspaces.library.";
 /// What the rows wait for, and what the window told of.
 #[derive(Default)]
 pub struct Page {
-    turning_on: Option<TurningOn>,
+    turning: Option<Turning>,
     busy: Option<String>,
     failed: Option<(String, String)>,
     told: BTreeSet<String>,
 }
-/// The switch is over from the press on.
+/// The switch is over from the press on, and back if it comes to nothing.
 #[derive(Clone, Copy, PartialEq)]
-enum TurningOn {
+enum Turning {
     Asks,
-    Agreed,
+    On,
+    Off,
 }
 fn page(cx: &mut App) -> &mut Page {
     &mut cx.global_mut::<super::Collab>().library
@@ -60,11 +61,13 @@ pub fn rows(cx: &App) -> Vec<Value> {
     let page = &cx.global::<super::Collab>().library;
     let mut rows = Shown { status, page, when: &when }.rows();
     for row in &mut rows {
-        let id = row["id"].as_str().unwrap_or_default();
-        if page.busy.as_deref() == Some(id) {
+        let is = |id: &str| row["id"] == id;
+        let busy = page.busy.as_deref().is_some_and(is);
+        let failed = page.failed.as_ref().filter(|(id, _)| is(id));
+        if busy {
             row["disabled"] = json!(true);
         }
-        if let Some((_, why)) = page.failed.as_ref().filter(|(failed, _)| failed == id) {
+        if let Some((_, why)) = failed {
             row["error"] = json!(why);
         }
     }
@@ -122,8 +125,8 @@ impl Shown<'_> {
         let paid = self.library().is_none_or(|library| library.included);
         let last = status.at.map(|at| format!("Last synced {}.", (self.when)(at)));
         let line = match standing {
-            _ if self.page.turning_on == Some(TurningOn::Agreed) => "Syncing…".into(),
-            Standing::On if status.asked && self.page.busy.as_deref() != Some(&format!("{ID}sync")) => "Syncing…".into(),
+            _ if self.page.turning == Some(Turning::On) => "Syncing…".into(),
+            Standing::On if status.asked && self.page.turning.is_none() => "Syncing…".into(),
             _ if status.offline => match last.filter(|_| on) {
                 Some(last) => format!("Offline. {last}"),
                 None => "Offline.".into(),
@@ -140,8 +143,8 @@ impl Shown<'_> {
         };
         let mut row = account("sync", SYNC, SYNC, line);
         row["control"] = json!("switch");
-        row["value"] = json!(on || self.page.turning_on.is_some());
-        if self.page.turning_on.is_some() || !on && (!paid || self.library().is_none()) {
+        row["value"] = json!(self.page.turning.map_or(on, |turning| turning != Turning::Off));
+        if self.page.turning.is_some() || !on && (!paid || self.library().is_none()) {
             row["disabled"] = json!(true);
         }
         if let Some(error) = &status.failed {
@@ -190,7 +193,7 @@ fn asks(asked: &Asked) -> Value {
             ("Changed on Two Macs".to_owned(), names(&ids), "Choose…")
         }
         Question::FromMac { name, .. } => {
-            (format!("Changes from “{name}”"), "This Mac was let in by email, so they wait for you.".into(), "Review…")
+            (format!("Changes from “{name}”"), "It was let in by email, so they wait for you.".into(), "Review…")
         }
         Question::Readers(readers) => {
             (format!("Guests Would See Changes to {}", names(&of(readers))), "They stay on this Mac until you say yes.".into(), "Review…")
@@ -204,7 +207,7 @@ fn asks(asked: &Asked) -> Value {
 fn kept(id: &ExtensionId, why: &Kept) -> Value {
     let detail = match why {
         Kept::Secrets(_) => "Something in it looks like a password or a key.",
-        Kept::GuestChange => "It has a guest’s change nobody has added to the library.",
+        Kept::GuestChange => "It has a guest’s change that isn’t in your Library yet.",
         Kept::Blocked(_) => "You blocked this version, or one it was made from.",
         Kept::StoreHasName => "The Store’s of this name is here. Your own stays on your other Macs.",
         Kept::Because(why) => why,
@@ -223,15 +226,22 @@ fn together(link: &LibraryLink) -> Value {
     let target = json!([link.id, link.team.id]);
     on_page_of(&link.extension_id, press(row, "keep-separate", "Keep Separate…", target))
 }
-/// `today at 10:42 AM`, inside a sentence.
+/// `today at 10:42 AM` and `yesterday at …`, or `Dec 3`, inside a sentence.
 fn when(at: i64) -> String {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSFormattingContext};
-    let formatter = NSDateFormatter::new();
-    formatter.setDateStyle(NSDateFormatterStyle::MediumStyle);
-    formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
-    formatter.setDoesRelativeDateFormatting(true);
-    formatter.setFormattingContext(NSFormattingContext::MiddleOfSentence);
-    formatter.stringFromDate(&NSDate::dateWithTimeIntervalSince1970(at as f64 / 1000.)).to_string()
+    let write = |time, relative| {
+        let formatter = NSDateFormatter::new();
+        formatter.setDateStyle(NSDateFormatterStyle::MediumStyle);
+        formatter.setTimeStyle(time);
+        formatter.setDoesRelativeDateFormatting(relative);
+        formatter.setFormattingContext(NSFormattingContext::MiddleOfSentence);
+        formatter.stringFromDate(&NSDate::dateWithTimeIntervalSince1970(at as f64 / 1000.)).to_string()
+    };
+    let no_time = NSDateFormatterStyle::NoStyle;
+    if write(no_time, true) == write(no_time, false) {
+        return super::day(Time(at));
+    }
+    write(NSDateFormatterStyle::ShortStyle, true)
 }
 
 // ── What is asked ───────────────────────────────────────────────────────────
@@ -255,7 +265,7 @@ fn words(question: &Question) -> Option<Words<()>> {
             if !macs.is_empty() {
                 let macs: Vec<&str> = macs.iter().map(String::as_str).collect();
                 let count = conflict_sheet::counted(*extensions, "extension");
-                text.push_str(&format!(" {} already {}, with {count}. Nothing is removed when this Mac joins.", listed(&macs), if macs.len() == 1 { "does" } else { "do" }));
+                text.push_str(&format!(" It’s already on for {}, with {count}. Nothing is removed when this Mac joins.", listed(&macs)));
             }
             if !guests.is_empty() {
                 text.push_str("\n\nGuests can read some of them, and get every change to those too:");
@@ -267,7 +277,7 @@ fn words(question: &Question) -> Option<Words<()>> {
             (readers(Words::new("Let Guests See Your Changes?", text), guests), "Let Them See")
         }
         Question::FromMac { name, extensions, store, .. } => {
-            let text = "This Mac was let in by email, not from a Mac you already used. If it isn’t yours, remove it under Approved Macs. If it is, everything it changes from now on comes here too.";
+            let text = "It was let in by email, not from a Mac you already used. If it isn’t yours, remove it under Approved Macs. If it is, everything it changes from now on comes here too.";
             let mut rows: Vec<Row> = extensions.iter().map(|id| Row::new(called(id.as_str()), "", "")).collect();
             if *store {
                 rows.push(Row::new("Which Store extensions you have", "", ""));
@@ -364,9 +374,9 @@ fn confirm(id: &str, words: Words<()>, ask: Ask, at: At, cx: &mut App) {
 }
 /// Asks before it starts, once: again only if what was asked changed.
 fn turn_on(answers: Answers, at: At, cx: &mut App) {
-    let now = if answers.yes.is_empty() { TurningOn::Asks } else { TurningOn::Agreed };
+    let now = if answers.yes.is_empty() { Turning::Asks } else { Turning::On };
     let page = page(cx);
-    (page.turning_on, page.failed) = (Some(now), None);
+    (page.turning, page.failed) = (Some(now), None);
     changed(cx);
     library_sync::run(Ask::TurnOn(answers), cx, move |done, cx| {
         let asked = match done {
@@ -393,17 +403,31 @@ fn turn_on(answers: Answers, at: At, cx: &mut App) {
 /// The switch stands where the Library does again.
 fn turned(failed: Option<String>, cx: &mut App) {
     let page = page(cx);
-    page.turning_on = None;
+    page.turning = None;
     page.failed = failed.map(|why| (format!("{ID}sync"), why));
     changed(cx);
 }
 fn turn_off(at: At, cx: &mut App) {
     let mut words = Words::new(
-        "Stop on All Your Macs?",
+        "Stop Syncing on All Your Macs?",
         "Every Mac keeps the extensions it has, and nothing passes between them any more.",
     );
-    words.yes = Some(("Stop", Some(())));
-    confirm(&format!("{ID}sync"), words, Ask::TurnOff, at, cx);
+    words.yes = Some(("Stop Syncing", Some(())));
+    let page = page(cx);
+    (page.turning, page.failed) = (Some(Turning::Off), None);
+    changed(cx);
+    let asks = at.clone();
+    ask_sheet::open(words, &at, cx, move |said, cx| {
+        if said != Said::Answer(()) {
+            return turned(None, cx);
+        }
+        person::ready(asks, cx, move |ready, cx| match ready {
+            Ok(()) => library_sync::run(Ask::TurnOff, cx, move |done, cx| {
+                turned(done.err().map(|error| super::why(&error)), cx)
+            }),
+            Err(why) => turned(Some(why), cx),
+        });
+    });
 }
 /// A row's button or the switch. False: it is another page's.
 pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
@@ -443,7 +467,7 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
             };
             let mut words = Words::new(
                 format!("Allow This Version of “{}”?", called(name.as_str())),
-                "It runs again, and goes to your other Macs. Versions you blocked before stay blocked.",
+                "It runs again, and goes to your other Macs. Other versions you blocked stay blocked.",
             );
             words.yes = Some(("Allow", Some(())));
             confirm(id, words, Ask::Allow(version.clone()), at, cx);
@@ -587,9 +611,11 @@ mod tests {
         let row = Shown { status: &Status::default(), page: &Page::default(), when: &|_| String::new() }.switch();
         assert_eq!(row["disabled"], true);
         // Over from the press on, until it is closed.
-        let page = Page { turning_on: Some(TurningOn::Asks), ..Page::default() };
-        let row = Shown { status: &status_of("off"), page: &page, when: &|_| String::new() }.switch();
-        assert_eq!((&row["value"], &row["disabled"]), (&json!(true), &json!(true)));
+        for (state, turning, over) in [("off", Turning::Asks, true), ("off", Turning::On, true), ("on", Turning::Off, false)] {
+            let page = Page { turning: Some(turning), ..Page::default() };
+            let row = Shown { status: &status_of(state), page: &page, when: &|_| String::new() }.switch();
+            assert_eq!((&row["value"], &row["disabled"]), (&json!(over), &json!(true)), "{state}");
+        }
     }
     #[test]
     fn every_row_says_what_it_is_and_no_two_are_the_same() {
@@ -620,13 +646,20 @@ mod tests {
         }
     }
     #[test]
+    fn an_older_day_is_written_without_its_time() {
+        let now = pm_kernel::locks::now_ms() as i64;
+        let older = now - 9 * 24 * 60 * 60 * 1000;
+        assert_eq!(when(older), super::super::day(Time(older)));
+        assert_ne!(when(now), super::super::day(Time(now)));
+    }
+    #[test]
     fn turning_it_on_names_the_macs_and_the_guests_it_reaches() {
         let status = status_of("readers");
         let asked = &status.synced.as_ref().unwrap().asks[0];
         let Question::Readers(guests) = &asked.question else { panic!() };
         let question = Question::TurnOn { macs: vec!["Mac Studio".into()], extensions: 12, readers: guests.clone() };
         let shown = words(&question).unwrap();
-        assert!(shown.text.contains("Mac Studio already does, with 12 extensions."));
+        assert!(shown.text.contains("It’s already on for Mac Studio, with 12 extensions."));
         assert_eq!((shown.parts[0].heading.as_str(), shown.parts[0].rows.len()), ("Spring Campaign", 2));
         let alone = words(&Question::TurnOn { macs: vec![], extensions: 0, readers: vec![] }).unwrap();
         assert!(alone.parts.is_empty() && !alone.text.contains("already"));

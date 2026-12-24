@@ -30,7 +30,7 @@ struct Made {
 pub fn show(state: &str) {
     *SHOWN.lock().unwrap() = Some(Made { state: state.into(), on: stands_on(state) });
 }
-fn stands_on(state: &str) -> bool {
+pub(super) fn stands_on(state: &str) -> bool {
     !matches!(state, "off" | "free" | "elsewhere" | "together")
 }
 pub(super) fn shown() -> bool {

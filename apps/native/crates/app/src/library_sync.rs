@@ -194,7 +194,7 @@ fn sync(cx: &mut App) {
 #[cfg(debug_assertions)]
 pub fn review(state: &str, cx: &mut App) {
     fake::show(state);
-    cx.global_mut::<Syncs>().status = Status::default();
+    cx.global_mut::<Syncs>().status = Status { joined: fake::stands_on(state), ..Status::default() };
     sync(cx);
 }
 pub fn status(cx: &App) -> Option<&Status> {
