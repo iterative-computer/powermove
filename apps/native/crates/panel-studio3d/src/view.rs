@@ -1255,12 +1255,7 @@ pub const SKIES: &[(&str, &str, &str)] = &[
 pub const QUALITY: &[(&str, &str, &str)] = &[
     ("draft", "Draft", "Fast checks: 4–16 samples, no caustics."),
     ("preview", "Preview", "Clean motion tests: 16–64 samples."),
-    (
-        "production",
-        "Production",
-        "Delivery: 32–256 samples, caustics.",
-    ),
-    ("final", "Final", "Stills and hero shots: 512–1024 samples."),
+    ("final", "Final", "Delivery: clean frames, caustics."),
 ];
 pub const NATURE: &[(&str, &str)] = &[
     ("conifer", "Pine Trees"),
@@ -1584,7 +1579,7 @@ pub fn estimate_seconds_per_frame(quality: &Value, width: f64, height: f64) -> f
     let pixels = (width * height / (1920. * 1080.)).max(0.05);
     // Adaptive stopping usually lands between the floor and the ceiling.
     let samples = min + (max - min) * 0.35;
-    // Hero Production 256 traced in ~2.1 s; ~1.3 s OIDN + readback per frame.
+    // Hero at 256 samples traced in ~2.1 s; ~1.3 s OIDN + readback per frame.
     let trace = 2.07 * samples / (32. + (256. - 32.) * 0.35) * pixels;
     let denoise = if quality["denoise"] == false {
         0.

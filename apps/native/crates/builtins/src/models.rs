@@ -2316,7 +2316,7 @@ impl Backend {
                     json!({"width":w,"height":h,"frames":frames,"renderScale":render_scale}),
                 ));
             }
-            let preset = policy["preset"].as_str().unwrap_or("production");
+            let preset = policy["preset"].as_str().unwrap_or("final");
             // Asked just now: say so until the viewer's state catches up,
             // rather than flash the static guess before the measured range.
             let asked =

@@ -1,24 +1,33 @@
 //! Per-composition Studio quality. Export overrides resolve without writing it.
+//! Final is the delivery preset. Production, which it replaced, still reads as
+//! Final, and so does a Final saved with its old 512–1024 samples.
 use crate::{Error, Result, fail};
 use serde_json::{Value, json};
 pub fn preset(name: &str) -> Result<Value> {
+    let name = if name == "production" { "final" } else { name };
     let (noise, min, max, time, bounces, caustics, blur) = match name {
         "draft" => (0.12, 4, 16, 0.5, 4, false, 1),
         "preview" => (0.06, 16, 64, 2., 6, false, 2),
-        "production" => (0.12, 8, 128, 3., 8, true, 2),
-        "final" => (0.015, 512, 1024, 20., 8, true, 2),
+        "final" => (0.12, 8, 128, 3., 8, true, 2),
         "cinema" => (0.01, 256, 2048, 60., 12, true, 4),
         _ => return fail("Unknown Studio quality preset"),
     };
     let mut quality=json!({"preset":name,"noiseThreshold":noise,"minSamples":min,"maxSamples":max,"timeLimitSeconds":time,"maxBounces":bounces,"caustics":caustics,"denoise":true,"motionBlurSamples":blur});
-    if name=="production" { quality["perceptualNoise"]=json!(true);quality["edgeSamplesMultiplier"]=json!(2);quality["diffuseBounces"]=json!(4);quality["glossyBounces"]=json!(8);quality["transmissionBounces"]=json!(8); }
+    if name=="final" { quality["perceptualNoise"]=json!(true);quality["edgeSamplesMultiplier"]=json!(2);quality["diffuseBounces"]=json!(4);quality["glossyBounces"]=json!(8);quality["transmissionBounces"]=json!(8); }
     if name=="cinema" { quality["perceptualNoise"]=json!(true);quality["edgeSamplesMultiplier"]=json!(4);quality["diffuseBounces"]=json!(8);quality["glossyBounces"]=json!(12);quality["transmissionBounces"]=json!(12); }
     Ok(quality)
 }
 pub fn get(comp: &Value) -> Result<Value> {
-    match comp.get("studioQuality") {
-        Some(v) => validate(v.clone()),
-        None => preset("production"),
+    saved(comp.get("studioQuality"))
+}
+/// What a stored policy renders with, or Final where none is stored. Final is
+/// its name: the numbers saved beside it may be from before it changed.
+pub fn saved(policy: Option<&Value>) -> Result<Value> {
+    let Some(policy) = policy else { return preset("final") };
+    let policy = validate(policy.clone())?;
+    match policy["preset"].as_str() {
+        Some(name @ ("production" | "final")) => preset(name),
+        _ => Ok(policy),
     }
 }
 pub fn resolve(current: &Value, update: &Value) -> Result<Value> {
