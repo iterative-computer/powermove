@@ -1,10 +1,10 @@
 /* POST /v2/transcribe: Powermove Cloud transcription (ElevenLabs Scribe v3 behind the Worker's own key), on the
-   account's credits, the same pool as Aero's inference.
+   credits of the caller's workspace, the same pool as Aero's inference.
 
    The body is the audio as FLAC (mono, 16 kHz; never video), `Content-Type: audio/flac` with its Content-Length.
    Optional headers: `X-Powermove-Request-Id` (8–128 of `A-Za-z0-9._:-`; the ledger's request id, a repeat is
    `409 duplicate_request` and never runs or bills twice) and `X-Powermove-Language` (a tag for the provider;
-   detected otherwise). The answer is Scribe's own JSON shape (language_code, words with start, end, type,
+   detected otherwise) and `X-Powermove-Workspace` (whose credits; the caller's own otherwise). The answer is Scribe's own JSON shape (language_code, words with start, end, type,
    speaker_id, logprob) plus `billing: {seconds, credits}`.
 
    Codes: 401 unauthorized; 400 invalid_request (reason: content_type, length, audio_format, request_id, language);

@@ -81,6 +81,15 @@ Everything under `/v2/workspaces`, `/v2/projects`, `/v2/invites`, `/v2/person`,
 - `src/person.ts` checks the signature that inviting, accepting and approving
   need on top of the sign-in, and says which keys count and why.
 - `src/billing/workspace-plan.ts` says what a workspace's plan allows.
+- Plans, credits and extra usage belong to a workspace; the ledger's `user_id`
+  is who spent. `/v2/billing`, `/v2/aero` and `/v2/transcribe` are about the
+  workspace named in `X-Powermove-Workspace`, or the caller's own without it
+  (`requestWorkspace`). Anyone in it reads its balance and spends it; only its
+  owners open Checkout and the Portal, and only the one whose card it is
+  (`src/billing/cardholder.ts`, 403 `not_cardholder`). A team buys a plan that
+  includes teams (Aero), once that is on sale.
+- `scripts/billing-check.ts` reads a database and says whether every billing
+  row has its workspace and still says what it said before.
 
 ## Local stack
 
