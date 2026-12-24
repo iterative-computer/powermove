@@ -249,12 +249,12 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             Ok(json!({"items": of_workspace(state, id, deleted)}))
         }
         ("GET", ["workspaces", id, "activity"]) => of(state, id, true).map(|_| json!({"items": [
-            {"id": id(71), "action": "guest_joined", "actor": person("kit"), "createdAt": at(23),
-             "detail": {"project": {"id": id(21), "name": "Spring Campaign"}, "person": {"id": "kit", "name": "Kit Lindqvist"}}},
-            {"id": id(72), "action": "guest_invited", "actor": person(ME), "createdAt": at(22),
-             "detail": {"project": {"id": id(21), "name": "Spring Campaign"}, "to": "@kit"}},
-            {"id": id(73), "action": "project_created", "actor": person("ana"), "createdAt": at(20),
-             "detail": {"project": {"id": id(22), "name": "Title Sequence"}}},
+            {"id": self::id(71), "action": "guest_joined", "actor": person("kit"), "createdAt": at(23),
+             "detail": {"project": {"id": self::id(21), "name": "Spring Campaign"}, "person": {"id": "kit", "name": "Kit Lindqvist"}}},
+            {"id": self::id(72), "action": "guest_invited", "actor": person(ME), "createdAt": at(22),
+             "detail": {"project": {"id": self::id(21), "name": "Spring Campaign"}, "to": "@kit"}},
+            {"id": self::id(73), "action": "project_created", "actor": person("ana"), "createdAt": at(20),
+             "detail": {"project": {"id": self::id(22), "name": "Title Sequence"}}},
         ], "before": null})),
         ("GET", ["workspaces", id, "storage"]) => {
             of(state, id, false)?;
@@ -263,7 +263,7 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         }
         ("GET", ["workspaces", id, "storage", "old"]) => of(state, id, true).map(|_| json!({"media": [
             {"sha256": "a".repeat(64), "size": 2_400_000_000u64,
-             "projects": [{"id": id(21), "name": "Spring Campaign"}]},
+             "projects": [{"id": self::id(21), "name": "Spring Campaign"}]},
         ]})),
         ("POST", ["workspaces", _, "storage", "remove"]) => {
             Ok(json!({"removed": body["media"], "bytes": 2_400_000_000u64, "freedAt": "2027-01-23T09:30:00.000Z"}))
