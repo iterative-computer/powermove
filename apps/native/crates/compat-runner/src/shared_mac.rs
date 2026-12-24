@@ -16,9 +16,9 @@ use pm_ext_history::History;
 use pm_kernel::{
     Caller, KernelError, KernelHandle, Reply, Request, Snapshot,
     actor::Published,
+    project_fonts::RestoredFonts,
     session::{SessionDestination, SessionHandle, ShellReply},
 };
-use pm_kernel::project_fonts::RestoredFonts;
 use pm_mcp::extension_lock::ExtensionLock;
 use pm_model::{Document, Value, json::parse_bytes};
 use pm_project_history::{Keeper, ProjectHistory, SavedFile};
