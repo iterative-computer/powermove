@@ -1,7 +1,7 @@
 //! One round of a sync. Each extension goes by itself: one that waits for an
 //! answer, or that the cloud won't take, keeps no other back.
 use super::{
-    Answers, Kept, Question, Step, Stop, Synced, Syncing, known::Known, own_folders,
+    Answers, Kept, Question, Step, Stop, Synced, Syncing, known::{Known, now}, own_folders,
     store::plan,
 };
 use crate::{
@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 /// An extension of the Library with files of its own on this Mac.
@@ -255,6 +255,7 @@ impl Syncing<'_> {
                 self.folders.remove(here.name.as_str()).map_err(Error::Here)?;
                 self.folders.changed();
                 out.removed.insert(line.extension_id.clone());
+                known.gone(&line.extension_id, false);
                 known.present.remove(&line.id);
                 self.mac.keep(known)?;
                 return Ok(Came::Here);
@@ -316,7 +317,7 @@ impl Syncing<'_> {
         }
         if known.present.contains(&line.id) && self.had(&key, line.commit.0)? {
             let deleted = self.history().head(&key)?.is_some_and(|head| head.tree == no_files());
-            let now = seconds();
+            let now = now().as_secs();
             let since = *known.missing.entry(line.id.clone()).or_insert(now);
             // Someone may be putting other files in its place.
             if deleted || now.saturating_sub(since) >= self.still.as_secs() {
@@ -548,6 +549,7 @@ impl Syncing<'_> {
             self.folders.remove(name.as_str()).map_err(Error::Here)?;
             self.folders.changed();
             out.removed.insert(name.clone());
+            known.gone(name, true);
             now.remove(name);
         }
         if let Some(mut items) = plan.list {
@@ -599,7 +601,4 @@ fn still<'f>(folder: &Path, files: impl Iterator<Item = &'f String>, long: Durat
         // A time to come is a clock that was set back.
         written.is_ok_and(|at| at.elapsed().map_or(true, |past| past >= long))
     })
-}
-fn seconds() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs())
 }

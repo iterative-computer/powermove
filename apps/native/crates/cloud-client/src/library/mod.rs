@@ -13,7 +13,7 @@ mod known;
 mod lines;
 mod store;
 
-pub use known::ThisMac;
+pub use known::{Removed, ThisMac};
 
 use crate::{
     Cloud, Error, Result,
@@ -107,6 +107,9 @@ pub struct Synced {
     pub arrived: BTreeSet<ExtensionId>,
     /// Removed on another Mac, and now in this one's archive.
     pub removed: BTreeSet<ExtensionId>,
+    /// Every removal of the last weeks that wasn't undone, for the person to
+    /// see and to undo.
+    pub gone: BTreeMap<ExtensionId, Removed>,
     pub kept: BTreeMap<ExtensionId, Kept>,
     /// To ask the person; sync again with the answers. Everything else went
     /// on without them.
@@ -363,7 +366,14 @@ impl Syncing<'_> {
                 return Ok(out);
             }
             match self.round(&mut known, answers, &mut out) {
-                Ok(()) => return Ok(out),
+                Ok(()) => {
+                    let here = own_folders(self.profile);
+                    if known.forget(|id| here.contains_key(id.as_str())) {
+                        self.mac.keep(&known)?;
+                    }
+                    out.gone = known.removed;
+                    return Ok(out);
+                }
                 Err(Stop::Moved) => {}
                 // The plan ended meanwhile.
                 Err(Stop::Failed(error)) if error.code() == Some("plan_required") => {

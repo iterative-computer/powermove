@@ -1,4 +1,4 @@
-//! What two people changed at once: by layer and property, with both values,
+//! What two people, or one on two Macs, changed at once: by layer and property, with both values,
 //! kept as mine or theirs, or handed to the agent. What didn't clash is
 //! merged already.
 use super::{form::Form, person::At};
@@ -76,7 +76,7 @@ pub fn said(value: &serde_json::Value) -> String {
         }
     }
 }
-fn counted(n: usize, what: &str) -> String {
+pub(super) fn counted(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 /// The start of a text, on one line.
@@ -95,49 +95,75 @@ const MANY: usize = 4;
 fn row(index: usize) -> String {
     format!("clash:{index}")
 }
-fn sheet(clashes: &[Clash], who: &str, tokens: &pm_design::Tokens) -> Sheet {
+/// Whose the two sides are, and how the sheet says so.
+pub struct Between {
+    text: String,
+    keep: [&'static str; 2],
+    sides: [String; 2],
+    finish: &'static str,
+}
+impl Between {
+    /// The person and `who`, or someone nobody can name.
+    pub fn people(who: &str) -> Self {
+        let both = match who {
+            "" => "You and someone else changed the same things.".to_owned(),
+            who => format!("You and {who} changed the same things."),
+        };
+        // "Chike’s", but never "Sam and Ada’s".
+        let theirs = match who {
+            who if who.is_empty() || who.contains(" and ") => "Theirs".to_owned(),
+            who => format!("{who}’s"),
+        };
+        Self {
+            text: format!("{both} Choose what to keep. Everything else is merged."),
+            keep: ["Keep Mine", "Keep Theirs"],
+            sides: ["Mine".into(), theirs],
+            finish: "Finish Pull",
+        }
+    }
+    /// The person's own two Macs.
+    pub fn macs() -> Self {
+        Self {
+            text: "These changed on this Mac and on another one. Choose what to keep. Everything else is merged.".into(),
+            keep: ["Keep This Mac’s", "Keep the Other"],
+            sides: ["This Mac".into(), "The other".into()],
+            finish: "Finish",
+        }
+    }
+}
+fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sheet {
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let c = &tokens.colors;
     let title = counted(clashes.len(), "Conflict");
     let mut sheet = Sheet::new(&title, tokens, true, mtm);
-    let both = match who {
-        "" => "You and someone else changed the same things.".to_owned(),
-        who => format!("You and {who} changed the same things."),
-    };
-    let text = format!("{both} Choose what to keep. Everything else is merged.");
-    sheet.line(&text, tokens.typography.body.into(), c.secondary);
-    const SIDES: [&str; 2] = ["Keep Mine", "Keep Theirs"];
+    sheet.line(&between.text, tokens.typography.body.into(), c.secondary);
     if clashes.len() >= MANY {
-        sheet.choice(ALL, "All of Them", &SIDES);
+        sheet.choice(ALL, "All of Them", &between.keep);
     }
     sheet.scroll_from_here();
-    // "Chike’s", but never "Sam and Ada’s".
-    let theirs = match who {
-        who if who.is_empty() || who.contains(" and ") => "Theirs".to_owned(),
-        who => format!("{who}’s"),
-    };
+    let [mine, theirs] = &between.sides;
     let mut place = "";
     for (index, clash) in clashes.iter().enumerate() {
         if index == 0 || clash.place != place {
             place = &clash.place;
             sheet.heading(place);
         }
-        sheet.choice(&row(index), &clash.what, &SIDES);
-        let note = format!("Mine: {}", clash.mine);
+        sheet.choice(&row(index), &clash.what, &between.keep);
+        let note = format!("{mine}: {}", clash.mine);
         sheet.note(&note, &note, c.muted);
         let note = format!("{theirs}: {}", clash.theirs);
         sheet.note(&note, &note, c.muted);
     }
     sheet.button("agent", "Ask the Agent", true, false, false);
     sheet.button("cancel", "Not Now", true, false, true);
-    sheet.button("apply", "Finish Pull", false, true, false);
+    sheet.button("apply", between.finish, false, true, false);
     sheet.footer(&["cancel", "apply"], Some("agent"));
     sheet
 }
-/// Asks about `clashes`, which `who` made the other side of.
+/// Asks about `clashes`.
 pub fn open(
     mut clashes: Vec<Clash>,
-    who: &str,
+    between: &Between,
     at: &At,
     cx: &mut App,
     settled: impl FnOnce(Settled, &mut App) + 'static,
@@ -145,7 +171,7 @@ pub fn open(
     // One layer's under one heading.
     clashes.sort_by(|a, b| a.place.cmp(&b.place));
     let mut settled = Some(settled);
-    let parts = (sheet(&clashes, who, &at.tokens), Default::default());
+    let parts = (sheet(&clashes, between, &at.tokens), Default::default());
     Form::present(parts, &at.window, None, &at.tokens, cx, move |form: &Rc<Form>, action, cx| {
         let open = &form.open;
         let answer = match action {

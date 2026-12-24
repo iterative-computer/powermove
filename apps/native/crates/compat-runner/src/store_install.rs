@@ -1434,6 +1434,23 @@ fn read(response: pm_runtime_v8::FetchResponse) -> Result<serde_json::Value> {
         )),
     }
 }
+/// What a release's listing is called and where it is, `handle/slug`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub name: String,
+    pub coordinate: String,
+}
+/// Blocking.
+pub fn listed(release: &str) -> Result<Listed> {
+    if !uuid(release) {
+        return Err(Error::Invalid("Store release id"));
+    }
+    let record = release_record(origin(), release)?;
+    Ok(Listed {
+        name: text(&record["manifest"], "name"),
+        coordinate: format!("{}/{}", text(&record, "handle"), text(&record, "slug")),
+    })
+}
 /// The registry's record of a release: its repository, version, commit,
 /// tree and archive hashes, and the manifest's id.
 fn release_record(origin: &'static str, release: &str) -> Result<serde_json::Value> {

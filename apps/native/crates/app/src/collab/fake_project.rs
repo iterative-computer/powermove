@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn the_agent_is_told_where_a_password_is() {
         let Some(Question::Secrets(found)) = question("secrets") else { unreachable!() };
-        let text = super::super::asking::take_out(&found);
+        let text = super::super::asking::take_out("It stopped because", &found);
         assert!(text.ends_with("\nstock-search: src/api.ts, line 14 (OpenAI key)"), "{text}");
     }
     #[test]

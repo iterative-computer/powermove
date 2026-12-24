@@ -25,6 +25,8 @@ pub(crate) struct Pages {
     /// The page that showed before the one showing came forward (`None`:
     /// the project or Home), which shows again when that one closes.
     pub previous: Option<String>,
+    /// The listing (`handle/slug`) the Store opens at when it next draws.
+    pub listing: Option<String>,
 }
 impl Pages {
     /// Opens `id` (or brings it forward); an id that is not a page opens
@@ -102,6 +104,12 @@ impl Controller {
         self.pages.open(id);
         self.sync_pages();
         cx.notify();
+    }
+    /// Opens the Store at the listing `coordinate`.
+    pub(crate) fn open_listing(&mut self, coordinate: String, cx: &mut Context<Self>) {
+        self.pages.listing = Some(coordinate);
+        self.open_tab_page("store", cx);
+        self.host.borrow().window.makeKeyAndOrderFront(None);
     }
     /// Closes page `id`: what it showed over comes back.
     pub(crate) fn close_tab_page(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -191,7 +199,13 @@ impl Controller {
                     }
                 };
                 let tokens = self.host.borrow().tokens.clone();
-                store.update(cx, |store, cx| store.set_tokens(tokens, cx));
+                let listing = self.pages.listing.take();
+                store.update(cx, |store, cx| {
+                    store.set_tokens(tokens, cx);
+                    if let Some(listing) = listing {
+                        store.open_owner(&listing, cx);
+                    }
+                });
                 Some(store.into_any_element())
             }
             _ => None,
