@@ -197,6 +197,10 @@ export const Sync = {
    * this project, whatever else this Mac may hold under that hash. `kind` is what the project's versions call it: a file
    * that is one asset's proxy and another's original is an original.
    */
+  /** POST /finish. An owner's: takes the project's footage out of the cloud, every file no other project stores. The edit and its
+      history stay. The files are held for 30 days, and `Storage.Restore` puts them back until then. `render_waiting`: someone was
+      asked to render it. */
+  Finish: { Req: Req(Project), Res: z.object({ removed: z.array(Sha256), bytes: Size, freedAt: IsoDate }) },
   Downloads: {
     Req: Req(Project, z.object({ media: z.array(Sha256).min(1).max(SYNC_LIMITS.downloads) })),
     Res: z.object({ media: z.array(z.discriminatedUnion('state', [
@@ -242,7 +246,10 @@ export const BillingStorage = {
 } as const;
 export const Storage = {
   /** GET /storage. Every byte stored, once: old versions, unfinished uploads and what is held for deletion included. */
-  Get: { Req: Req(Workspace), Res: z.object({ used: Size, limit: Size, held: Size, uploading: Size, /** An owner's to see. */ extra: ExtraStorage.nullable() }) },
+  Get: { Req: Req(Workspace), Res: z.object({ used: Size, limit: Size, held: Size, uploading: Size, /** An owner's to see. */ extra: ExtraStorage.nullable(),
+    /** Footage isn't all paid for, and starts to leave the cloud then: `plan`, more than the plan holds; `extra`, what was paid
+        for past it runs out. Until then all of it can be downloaded. */
+    ending: z.object({ at: IsoDate, why: z.enum(['plan', 'extra']) }).nullable() }) },
   /** GET /storage/old. An owner's list of files only old versions use, and finished videos, biggest first. */
   Old: { Req: Req(Workspace), Res: z.object({ media: z.array(z.object({ sha256: Sha256, size: Size, kind: MediaKind, projects: z.array(z.object({ id: Uuid, name: z.string() })) })) }) },
   /** POST /storage/remove. Takes such files out of the cloud: old versions show them missing at once. They are held for

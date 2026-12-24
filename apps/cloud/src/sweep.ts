@@ -28,7 +28,9 @@ export async function sweepStorage(data: Data, bucket: R2Bucket): Promise<void> 
     ), read as (delete from project_objects po using gone, projects p where p.id = po.project_id and p.workspace_id = gone.workspace_id and po.sha = gone.sha)
     select 1 from gone`));
   await db.execute(sql`delete from project_media where leased_until < now()`);
-  await db.execute(sql`delete from workspace_media where leased_until < now() or removed_at < now() - ${held}`);
+  // What a lapse took goes only when this run has just made sure that nobody paid for it (lapse.ts).
+  await db.execute(sql`delete from workspace_media w where (leased_until < now() or removed_at < now() - ${held})
+    and not exists (select 1 from storage_removals r where r.workspace_id = w.workspace_id and r.sha256 = w.sha256 and r.done_at is not null and (r.confirmed_at is null or r.confirmed_at < now() - interval '1 hour'))`);
   await sweepBlobs(data, bucket);
 }
 
