@@ -5,7 +5,7 @@ use crate::{
     Body, Error, Moved, Reply, Request, Result, Transport,
     http::refusal,
     person::Proof,
-    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, people::*, sync::*},
+    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, library::*, people::*, sync::*},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -495,6 +495,53 @@ impl Cloud {
     /// Needs [`crate::person::Action::UnblockExtension`].
     pub fn unblock(&self, workspace: &Uuid, version: &ExtensionTree, yes: Proof) -> Result<()> {
         self.done("DELETE", &blocked(workspace, version), Value::Null, Some(yes))
+    }
+
+    // ── The person's own Library ────────────────────────────────────────────
+
+    pub fn library(&self) -> Result<Library> {
+        self.get("/v2/library")
+    }
+    pub fn library_history(
+        &self,
+        extension: &ExtensionCloudId,
+        before: Option<Sha1>,
+    ) -> Result<Page<LibraryVersion>> {
+        self.get(&paged(format!("/v2/library/extensions/{extension}/history"), before))
+    }
+    /// Whose guests keeping the person's copy `own` together with a team's
+    /// would reach, on both sides.
+    pub fn link_readers(
+        &self,
+        own: &ExtensionCloudId,
+        workspace: &Uuid,
+        team: &ExtensionCloudId,
+    ) -> Result<Vec<LibraryReaders>> {
+        #[derive(Deserialize)]
+        struct Readers {
+            readers: Vec<LibraryReaders>,
+        }
+        let of = format!("workspaceId={workspace}&teamId={team}");
+        self.get::<Readers>(&format!("/v2/library/links/{own}/readers?{of}"))
+            .map(|r| r.readers)
+    }
+    /// Remembers that the two are kept together. A change goes to each side
+    /// by a push of its own. Needs [`crate::person::Action::KeepTogether`]
+    /// with the same `readers` ([`shown`]).
+    pub fn keep_together(
+        &self,
+        own: &ExtensionCloudId,
+        workspace: &Uuid,
+        team: &ExtensionCloudId,
+        readers: &[String],
+        yes: Proof,
+    ) -> Result<Library> {
+        let body = json!({ "workspaceId": workspace, "teamId": team, "readers": readers });
+        self.json("PUT", &format!("/v2/library/links/{own}"), body, Some(yes))
+    }
+    /// Needs [`crate::person::Action::KeepSeparate`].
+    pub fn keep_separate(&self, own: &ExtensionCloudId, yes: Proof) -> Result<()> {
+        self.done("DELETE", &format!("/v2/library/links/{own}"), Value::Null, Some(yes))
     }
 
     // ── Sending ─────────────────────────────────────────────────────────────

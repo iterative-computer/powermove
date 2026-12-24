@@ -103,6 +103,20 @@ pub enum Action {
         /// Those the push was refused for (`SyncRefusal::PersonRequired`).
         extensions: Vec<NewToTeam>,
     },
+    /// The person's own copy of an extension and a team's change together
+    /// from then on.
+    KeepTogether {
+        own: ExtensionCloudId,
+        workspace: Uuid,
+        team: ExtensionCloudId,
+        /// Whom a change then reaches, as shown (`wire::library::shown`).
+        readers: Vec<String>,
+    },
+    KeepSeparate {
+        own: ExtensionCloudId,
+        workspace: Uuid,
+        team: ExtensionCloudId,
+    },
     /// Storing up to `bytes` past the plan, for up to `cents` a month before
     /// tax.
     RaiseStorageLimit {
@@ -138,6 +152,8 @@ impl Action {
             Self::WidenGuestReading { .. } => "widen_guest_reading",
             Self::UnblockExtension { .. } => "unblock_extension",
             Self::ShareExtensions { .. } => "share_extension",
+            Self::KeepTogether { .. } => "keep_together",
+            Self::KeepSeparate { .. } => "keep_separate",
             Self::RaiseStorageLimit { .. } => "raise_storage_limit",
             Self::ChangePlan { .. } => "change_plan",
             Self::StartHistoryAgain { .. } => "start_history_again",
@@ -185,6 +201,17 @@ impl Action {
                 let extensions: Vec<String> = extensions.iter().map(|x| x.to_string()).collect();
                 json!({ "workspaceId": workspace, "extensions": extensions })
             }
+            Self::KeepTogether {
+                own,
+                workspace,
+                team,
+                readers,
+            } => json!({ "id": own, "workspaceId": workspace, "teamId": team, "readers": readers }),
+            Self::KeepSeparate {
+                own,
+                workspace,
+                team,
+            } => json!({ "id": own, "workspaceId": workspace, "teamId": team }),
             Self::RaiseStorageLimit {
                 workspace,
                 bytes,
