@@ -252,11 +252,7 @@ fn receiver_shade(xy: vec2i, idx: u32, color: vec3f) -> Receiver {
   return Receiver(shade, foreground);
 }
 
-// Without the mark that cover_empty() in oidn_zero_copy.rs adds.
-fn floor_blur(k: u32) -> f32 {
-  let blur = abs(normals[k].w);
-  return blur - select(0., 1024., blur >= 1024.);
-}
+fn floor_blur(k: u32) -> f32 { return abs(normals[k].w); }
 
 fn backdrop_light(shade: f32) -> vec3f {
   return inv_neutral(decode_srgb(clamp(Q.backdrop.xyz * clamp(shade, 0., 1.), vec3f(0.), vec3f(1.))));

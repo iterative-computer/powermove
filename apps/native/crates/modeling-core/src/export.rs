@@ -15,6 +15,16 @@ fn corners(scene: &BuiltScene, part: usize) -> impl Iterator<Item = V3> + '_ {
     })
 }
 
+/// Every part's triangles, facing outward: a mirrored part turns them around.
+fn triangles(scene: &BuiltScene, part: usize) -> impl Iterator<Item = [u32; 3]> + '_ {
+    let p = &scene.parts[part];
+    let k = p.transform.scale;
+    let mirrored = k.x * k.y * k.z < 0.0;
+    scene.meshes[p.mesh_idx].baked.indices.chunks_exact(3).map(move |t| {
+        if mirrored { [t[0], t[2], t[1]] } else { [t[0], t[1], t[2]] }
+    })
+}
+
 /// Binary STL in millimetres with z up, as printers expect.
 pub fn stl(scene: &BuiltScene) -> Vec<u8> {
     let mut out = Vec::with_capacity(84 + 50 * scene.total_triangles);
@@ -22,11 +32,11 @@ pub fn stl(scene: &BuiltScene) -> Vec<u8> {
     out.extend_from_slice(&[0; 4]);
     let mm = scene.unit_scale * 1000.0;
     let mut count = 0u32;
-    for (i, part) in scene.parts.iter().enumerate() {
+    for i in 0..scene.parts.len() {
         let p: Vec<[f32; 3]> = corners(scene, i)
             .map(|v| [(v.x * mm) as f32, (-v.z * mm) as f32, (v.y * mm) as f32])
             .collect();
-        for t in scene.meshes[part.mesh_idx].baked.indices.chunks_exact(3) {
+        for t in triangles(scene, i) {
             let q = [p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]];
             let v = q.map(|c| V3::new(c[0] as f64, c[1] as f64, c[2] as f64));
             let n = (v[1] - v[0]).cross(v[2] - v[0]).normalize_or_zero().to_f32();
@@ -72,9 +82,9 @@ pub fn obj(scene: &BuiltScene) -> Vec<u8> {
             }
             s.push('\n');
         }
-        for t in baked.indices.chunks_exact(3) {
+        for t in triangles(scene, i) {
             s.push('f');
-            for &v in t {
+            for v in t {
                 s.push(' ');
                 push_usize(&mut s, base + v as usize);
                 s.push_str("//");
@@ -135,8 +145,8 @@ pub fn three_mf(scene: &BuiltScene) -> Vec<u8> {
             index.push(table[at] as usize);
         }
         s.push_str("</vertices><triangles>");
-        for t in baked.indices.chunks_exact(3) {
-            let t = [t[0], t[1], t[2]].map(|v| index[v as usize]);
+        for t in triangles(scene, i) {
+            let t = t.map(|v| index[v as usize]);
             if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
                 continue;
             }

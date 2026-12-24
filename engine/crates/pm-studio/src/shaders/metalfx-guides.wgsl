@@ -501,11 +501,13 @@ fn glow_of(h: Hit, rd: vec3f) -> vec3f {
   let i = u32(h.tri);
   let mi = u32(tris[i].uv2m.z);
   let m = materials[mi].base;
-  if (all(m.emit.xyz <= vec3f(0.))) { return vec3f(0.); }
   let flags = u32(m.policy.y);
   let tinted = (flags & 8u) != 0u && ((flags & 16u) != 0u || spec_on(33554432u));
   let facing = dot(flat_normal(h), rd);
-  if (tinted || m.layers.x > 0. || (facing >= 0. && (flags & 4u) == 0u)) { return vec3f(-1.); }
+  // Rays go on through the back of a single-sided face, dark or not.
+  if (facing >= 0. && (flags & 4u) == 0u) { return vec3f(-1.); }
+  if (all(m.emit.xyz <= vec3f(0.))) { return vec3f(0.); }
+  if (tinted || m.layers.x > 0.) { return vec3f(-1.); }
   var light = emitter_light(i, mi, h.b);
   if (spec_on(524288u) && materials[mi].imported.physical3.w <= .5 && m.maps.y >= 0.) {
     let uv = tris[i].uv01.xy * (1. - h.b.x - h.b.y) + tris[i].uv01.zw * h.b.x + tris[i].uv2m.xy * h.b.y;
