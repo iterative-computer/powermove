@@ -39,7 +39,7 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
         async execute({ limit }, context) {
           const account = await accountOf(data.db, context);
           if (!account) return UNKNOWN;
-          const customer = await existingCustomer(data, account.id);
+          const customer = await existingCustomer(data, account.workspaceId);
           if (!customer) return { known: true, hasBillingAccount: false, invoices: [] };
           const count = Math.min(12, Math.max(1, Math.round(limit ?? 6)));
           const listed = await stripeClient(env).invoices.list({ customer, limit: count });
@@ -72,7 +72,7 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
           const account = await accountOf(data.db, context);
           if (!account) return UNKNOWN;
           try {
-            return { known: true, ok: true, url: await portalUrl(data, env, account.id, origin) };
+            return { known: true, ok: true, url: await portalUrl(data, env, { workspaceId: account.workspaceId, userId: account.id }, origin) };
           } catch (error) { return { known: true, ...failure(error) }; }
         },
       },
@@ -84,7 +84,7 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
           const account = await accountOf(data.db, context);
           if (!account) return UNKNOWN;
           try {
-            return { known: true, ok: true, plan: 'aerolite', url: await checkoutUrl(data, env, account.id, 'aerolite', origin) };
+            return { known: true, ok: true, plan: 'aerolite', url: await checkoutUrl(data, env, { workspaceId: account.workspaceId, userId: account.id }, 'aerolite', origin) };
           } catch (error) { return { known: true, ...failure(error) }; }
         },
       },
@@ -128,7 +128,7 @@ export function billingTools(data: Data, env: CloudflareBindings, origin: string
         async execute({ invoiceId }, context) {
           const account = await accountOf(data.db, context);
           if (!account) return UNKNOWN;
-          const customer = await existingCustomer(data, account.id);
+          const customer = await existingCustomer(data, account.workspaceId);
           if (!customer || !/^in_[A-Za-z0-9]+$/.test(invoiceId)) return { known: true, ok: false, reason: 'not_found' };
           const stripe = stripeClient(env);
           const invoice = await stripe.invoices.retrieve(invoiceId).catch(() => null);
