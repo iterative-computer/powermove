@@ -97,6 +97,12 @@ pub enum Action {
         workspace: Uuid,
         version: ExtensionTree,
     },
+    /// Starts lines in a team's library, whose members can then read them.
+    ShareExtensions {
+        workspace: Uuid,
+        /// Those of the push that start a line.
+        lines: Vec<LineMove>,
+    },
     StartHistoryAgain {
         project: Uuid,
         /// The newest version of the old history.
@@ -118,6 +124,7 @@ impl Action {
             Self::AcceptGuestChange { .. } => "accept_guest_change",
             Self::WidenGuestReading { .. } => "widen_guest_reading",
             Self::UnblockExtension { .. } => "unblock_extension",
+            Self::ShareExtensions { .. } => "share_extension",
             Self::StartHistoryAgain { .. } => "start_history_again",
         }
     }
@@ -155,6 +162,11 @@ impl Action {
             }
             Self::UnblockExtension { workspace, version } => {
                 json!({ "workspaceId": workspace, "id": version.id, "tree": version.tree })
+            }
+            Self::ShareExtensions { workspace, lines } => {
+                let line = |x: &LineMove| format!("{} {}", x.id, x.to);
+                let lines: Vec<String> = lines.iter().map(line).collect();
+                json!({ "workspaceId": workspace, "extensions": lines })
             }
             Self::StartHistoryAgain {
                 project,

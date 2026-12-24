@@ -69,6 +69,11 @@ pub struct Detail {
     pub extension: Option<NamedExtension>,
     #[serde(deserialize_with = "names")]
     pub reason: Option<String>,
+    pub render: Option<NamedRender>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct NamedRender {
+    pub id: Uuid,
 }
 /// `kind` is an open set: show those this app knows.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -132,6 +137,9 @@ pub struct Workspace {
     pub members: u32,
     pub created_at: Time,
     pub suspended: bool,
+    /// Its projects take small proxies and leave the originals on people's
+    /// drives.
+    pub proxies_only: bool,
     /// Deleted, and when its data goes. Only its owners still see it.
     pub deleted_at: Option<Time>,
     pub gone_at: Option<Time>,

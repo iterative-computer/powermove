@@ -117,6 +117,9 @@ pub struct ProjectRef {
 pub struct Refs {
     #[serde(rename = "as")]
     pub role: Role,
+    /// The workspace takes proxies in place of originals.
+    #[serde(rename = "proxiesOnly")]
+    pub proxies_only: bool,
     /// `None` until the first push. For a guest, the newest version they may
     /// read.
     pub project: Option<ProjectRef>,
@@ -129,6 +132,7 @@ impl Refs {
     pub fn none() -> Self {
         Self {
             role: Role::Owner,
+            proxies_only: false,
             project: None,
             extensions: vec![],
             held: vec![],
@@ -218,11 +222,14 @@ pub enum Finish {
     Checking { checked: u64, size: u64 },
     Stored,
 }
-/// A file a push names that stays on someone's drive.
+/// A file a push names that stays on someone's drive. `no_proxy`: the person
+/// was told that it gets none in a workspace that takes only those.
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DriveMedia {
     pub sha256: Sha256,
     pub size: u64,
+    pub no_proxy: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -242,6 +249,16 @@ pub struct ListedObject {
     pub sha: Sha1,
     pub size: u64,
 }
+/// What a project's versions call a file. A finished video is a `Render`;
+/// fonts and comments' files are `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Original,
+    Proxy,
+    Render,
+    Other,
+}
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum Download {
@@ -249,6 +266,7 @@ pub enum Download {
     /// few minutes.
     Stored {
         sha256: Sha256,
+        kind: MediaKind,
         size: u64,
         url: String,
         expires_at: Time,
@@ -256,11 +274,16 @@ pub enum Download {
     /// Kept on someone's drive.
     Drive {
         sha256: Sha256,
+        kind: MediaKind,
         size: u64,
         by: Stamp,
     },
     /// Taken out of the cloud.
-    Removed { sha256: Sha256, size: u64 },
+    Removed {
+        sha256: Sha256,
+        kind: MediaKind,
+        size: u64,
+    },
     /// Never given to this project, whatever this Mac holds under that hash.
     Unknown { sha256: Sha256 },
 }
@@ -302,11 +325,12 @@ pub struct OldMediaProject {
     #[serde(deserialize_with = "name")]
     pub name: String,
 }
-/// A file only old versions use.
+/// A file only old versions use, or a finished video.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct OldMedia {
     pub sha256: Sha256,
     pub size: u64,
+    pub kind: MediaKind,
     pub projects: Vec<OldMediaProject>,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -345,6 +369,22 @@ pub enum SyncRefusal {
     GuestStorageFull { used: u64, limit: u64, needed: u64 },
     PartsMissing { parts: Vec<u32> },
     InUse { media: Vec<Sha256> },
+    /// This workspace takes only proxies.
+    ProxiesOnly { files: Vec<RefusedFile> },
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RefusedFile {
+    pub sha256: Sha256,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+    pub why: RefusedWhy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusedWhy {
+    /// It is an original, which would be stored.
+    Original,
+    NoProxy,
 }
 /// Where a line is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

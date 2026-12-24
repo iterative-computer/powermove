@@ -50,6 +50,11 @@ impl Cloud {
     pub fn workspace(&self, id: &Uuid) -> Result<WorkspaceDetail> {
         self.get(&format!("/v2/workspaces/{id}"))
     }
+    /// Whether its projects take only small proxies, from the next push on.
+    pub fn set_proxies_only(&self, id: &Uuid, only: bool) -> Result<Workspace> {
+        let body = json!({ "proxiesOnly": only });
+        self.json("PATCH", &format!("/v2/workspaces/{id}"), body, None)
+    }
     pub fn rename_workspace(&self, id: &Uuid, name: &str) -> Result<Workspace> {
         self.json("PATCH", &format!("/v2/workspaces/{id}"), json!({ "name": name }), None)
     }
@@ -288,10 +293,14 @@ impl Cloud {
         self.delete(&sync(project, &format!("uploads/{upload}")))
     }
     /// Moves the project and every line it touches together, or nothing. One
-    /// that already landed answers the same again.
-    pub fn push(&self, project: &Uuid, push: &Push) -> Result<Refs> {
+    /// that already landed answers the same again. Starting a line in a
+    /// team's library is refused with `person_required`, once everything else
+    /// about the push is right: ask for
+    /// [`crate::person::Action::ShareExtensions`] and send it again.
+    pub fn push(&self, project: &Uuid, push: &Push, yes: Option<Proof>) -> Result<Refs> {
         let request = Request {
             body: json_body(&json!(push)),
+            headers: yes.into_iter().map(Proof::header).collect(),
             timeout: LARGE,
             ..request("POST", sync(project, "push"))
         };

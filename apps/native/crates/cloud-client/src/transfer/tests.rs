@@ -106,7 +106,7 @@ impl Transport for Fake {
         assert_eq!(path, "downloads");
         let media: Vec<_> = body["media"].as_array().unwrap().iter().map(|sha| {
             match held.files.get(sha.as_str().unwrap()) {
-                Some(bytes) => json!({"state":"stored","sha256":sha,"size":bytes.len(),
+                Some(bytes) => json!({"state":"stored","sha256":sha,"kind":"original","size":bytes.len(),
                     "url":format!("/v2/file/{}", sha.as_str().unwrap()),"expiresAt":"2030-01-01T00:00:00.000Z"}),
                 None => json!({"state":"unknown","sha256":sha}),
             }
