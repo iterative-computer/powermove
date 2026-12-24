@@ -156,21 +156,42 @@ impl Lock {
     /// Takes the lock of the folder `root` (made if needed), waiting for
     /// another holder. Not re-entrant.
     pub fn take(root: &Path) -> Result<Self> {
+        let file = Self::file(root)?;
+        while !Self::flock(&file, libc::LOCK_EX)? {}
+        Ok(Self(file))
+    }
+    /// The same, for who can go on without it: `None` when another still
+    /// holds it after `within`.
+    pub fn take_within(root: &Path, within: Duration) -> Result<Option<Self>> {
+        let (file, until) = (Self::file(root)?, Instant::now() + within);
+        while !Self::flock(&file, libc::LOCK_EX | libc::LOCK_NB)? {
+            if Instant::now() >= until {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(Some(Self(file)))
+    }
+    fn file(root: &Path) -> Result<fs::File> {
         fs::create_dir_all(root)?;
-        let file = fs::OpenOptions::new()
+        Ok(fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(root.join(".lock"))?;
-        // SAFETY: flock on a descriptor this function owns.
-        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error.into());
-            }
+            .open(root.join(".lock"))?)
+    }
+    /// False when it has to be asked for again.
+    fn flock(file: &fs::File, how: i32) -> Result<bool> {
+        // SAFETY: flock on a descriptor `file` owns.
+        if unsafe { libc::flock(file.as_raw_fd(), how) } == 0 {
+            return Ok(true);
         }
-        Ok(Self(file))
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => Ok(false),
+            _ => Err(error.into()),
+        }
     }
 }
 
@@ -450,6 +471,10 @@ impl History {
     /// Takes the profile's lock, waiting for another holder. Not re-entrant.
     pub fn lock(&self) -> Result<Lock> {
         Lock::take(&self.root)
+    }
+    /// [`Lock::take_within`].
+    pub fn lock_within(&self, within: Duration) -> Result<Option<Lock>> {
+        Lock::take_within(&self.root, within)
     }
     /// Every history this profile has, by key.
     pub fn keys(&self) -> Vec<String> {

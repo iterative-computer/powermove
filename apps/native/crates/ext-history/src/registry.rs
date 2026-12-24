@@ -412,6 +412,11 @@ impl Registry {
     pub fn project_copied(&mut self, project: &str, copy: &str) -> Result<()> {
         let known = self.saved.projects.get(project).cloned().unwrap_or_default();
         let now = self.saved.projects.get(copy).cloned().unwrap_or_default();
+        // What came inside the file did so for both.
+        for (id, cloud_id) in &known.brought {
+            let brought = &mut self.project_mut(copy)?.brought;
+            brought.entry(id.clone()).or_insert_with(|| cloud_id.clone());
+        }
         if known.uses.is_none() && known.copies.is_empty()
             || now.uses.is_some()
             || !now.copies.is_empty()

@@ -17,6 +17,8 @@ struct Keeper {
     ids: Mutex<usize>,
     copies: Mutex<BTreeMap<PathBuf, String>>,
     seen: Mutex<Vec<ProjectFileSeen>>,
+    /// What each project uses.
+    extensions: Mutex<BTreeMap<String, Value>>,
 }
 impl ProjectFiles for Keeper {
     fn identify(&self, path: &Path, id: &str) -> String {
@@ -27,6 +29,10 @@ impl ProjectFiles for Keeper {
         let mut ids = self.ids.lock().unwrap();
         *ids += 1;
         format!("new-{ids}")
+    }
+    fn extensions(&self, project: &str, _: u64, document: &pm_model::Document) -> Option<Value> {
+        assert!(document.root().is_some());
+        self.extensions.lock().unwrap().get(project).cloned()
     }
     fn seen(&self, file: ProjectFileSeen) {
         self.seen.lock().unwrap().push(file);
@@ -161,6 +167,34 @@ fn a_new_project_keeps_its_id_and_a_save_as_from_its_file_is_another_project() {
         .reply
         .unwrap();
     assert_eq!(document_id(&k, &s), "new-1");
+}
+
+/// Asked of the project that is open, also by the save that makes it another;
+/// and by one that finds nothing to write.
+#[test]
+fn a_save_says_which_extensions_the_project_uses() {
+    let root = TempDir::new("project-files-extensions");
+    let keeper = Arc::new(Keeper::default());
+    let mut k = kernel(&root.0, &keeper);
+    let s = open(&mut k, "session", SessionSource::New(value()));
+    let uses = |project: &str, what: &str| {
+        keeper.extensions.lock().unwrap().insert(project.into(), what.into());
+    };
+    let said = || {
+        let seen = std::mem::take(&mut *keeper.seen.lock().unwrap());
+        let seen = seen.into_iter().map(|file| (file.project, file.extensions));
+        seen.collect::<Vec<_>>()
+    };
+    uses("session", "before it had a file");
+    save_as(&mut k, &s, root.path("one.pmv")).unwrap();
+    assert_eq!(said(), [("p".into(), Some("before it had a file".into()))]);
+    uses("p", "glow");
+    k.shell(ShellCall::Save(s.clone())).unwrap();
+    assert_eq!(said(), [("p".into(), Some("glow".into()))]);
+    save_as(&mut k, &s, root.path("two.pmv")).unwrap();
+    assert_eq!(said(), [("new-1".into(), Some("glow".into()))]);
+    k.shell(ShellCall::Save(s.clone())).unwrap();
+    assert_eq!(said(), [("new-1".into(), None)], "nobody can say");
 }
 
 #[test]

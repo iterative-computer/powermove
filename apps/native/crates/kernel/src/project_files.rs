@@ -10,7 +10,7 @@ use crate::commands::Origin;
 use crate::project_io::FileVersion;
 use crate::session::Destination;
 use crate::{Kernel, KernelFailure};
-use pm_model::Value;
+use pm_model::{Document, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,8 +31,27 @@ pub trait ProjectFiles: Send + Sync {
     /// `from` was saved to another file, as the project `to`. Called before
     /// that file is [seen](Self::seen).
     fn saved_as(&self, _from: &str, _to: &str) {}
+    /// The `extensions.lock` of an open project, asked by its save on that
+    /// one's thread before anything is written. `None` when nobody can say.
+    /// `project`: the one it was open as, which a Save As leaves for another.
+    fn extensions(&self, _project: &str, _doc_id: u64, _document: &Document) -> Option<Value> {
+        None
+    }
     /// A project file as it is now.
     fn seen(&self, file: ProjectFileSeen);
+}
+
+/// Whom a save asks for the extensions of its project.
+#[derive(Clone, Debug)]
+pub struct ExtensionsOf {
+    files: SharedProjectFiles,
+    project: String,
+    doc_id: u64,
+}
+impl ExtensionsOf {
+    pub(crate) fn now(&self, document: &Document) -> Option<Value> {
+        self.files.0.extensions(&self.project, self.doc_id, document)
+    }
 }
 
 /// The records of a shared project are other people's too, and naming a file
@@ -57,6 +76,9 @@ pub struct ProjectFileSeen {
     /// after a later save replaced it.
     pub version: Arc<FileVersion>,
     pub why: Seen,
+    /// The extensions a save found the project uses, as its history names
+    /// them; the file doesn't. `None` for an open, and when nobody could say.
+    pub extensions: Option<Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seen {
@@ -141,6 +163,7 @@ impl Kernel {
             project,
             version,
             why: Seen::Opened { ours },
+            extensions: None,
         });
     }
     /// Before a save to a project file: the document takes the id of the
@@ -173,6 +196,15 @@ impl Kernel {
         self.take_id(session, &project)?;
         self.sessions.get_mut(session).unwrap().file_project = Some(project);
         Ok(Some(was))
+    }
+    /// Whom a save of the session's project file asks for its extensions.
+    pub(crate) fn extensions_of(&self, session: &str, was: Option<&Was>) -> Option<ExtensionsOf> {
+        let was = was.and_then(|was| was.project.clone());
+        Some(ExtensionsOf {
+            files: self.project_files()?,
+            project: was.unwrap_or_else(|| session.to_owned()),
+            doc_id: self.project(session)?.store().doc_id(),
+        })
     }
     fn take_id(&mut self, session: &str, project: &str) -> Result<(), KernelFailure> {
         self.project_mut(session)
@@ -207,11 +239,13 @@ impl Kernel {
             .file_project
             .clone()
             .unwrap_or_else(|| id.clone());
+        let extensions = self.project(session).and_then(|p| p.store().saved_extensions());
         files.0.seen(ProjectFileSeen {
             copy_of: (project != id).then_some(id),
             project,
             version,
             why,
+            extensions: extensions.cloned(),
         });
     }
     /// The takes of project `was` belong to `now` as well: the same project,
