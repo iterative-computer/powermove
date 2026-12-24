@@ -1,4 +1,6 @@
-//! Manual memory survey of the paths a project takes through Studio 3D.
+//! Memory of the paths a project takes through Studio 3D, in a process of its
+//! own: Metal counts what it gave out for all of a process. One test guards a
+//! ceiling; the other is a manual survey.
 //!
 //! cargo test --release -p pm-studio3d-engine --features oidn --test memory -- --ignored --nocapture
 //! PM_MEMORY=<scene:phase,..>, PM_MEMORY_W=1920, PM_MEMORY_H=1080,
@@ -159,5 +161,33 @@ fn memory_survey() {
         service.device().unwrap().poll(wgpu::PollType::wait_indefinitely()).unwrap();
         mark(&format!("{run} rest"));
         drop(service);
+    }
+}
+
+/// Finished pictures once held 1.4 GB at this size, drawn and at rest.
+#[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
+#[test]
+fn finished_pictures_and_what_they_leave_stay_small() {
+    let (width, height) = (1280, 720);
+    for (phase, denoise) in [(Phase::Video, Denoise::Oidn), (Phase::Paused, Denoise::Guided)] {
+        let source = Source::new("hero", phase);
+        let mut service = StudioService::for_image_comparison();
+        let held = |service: &StudioService| service.allocated_gpu_bytes().unwrap() >> 20;
+        for frame in 0..2 {
+            let request = SceneRequest {
+                composition: "memory".into(), revision: 1, ticks: frame * TPS / 30, width, height, still: None,
+            };
+            let tier = Tier::Final { samples: 128, salt: 0, denoise };
+            let rendered = service.render_bottom_up_combined(&source, request, tier, &["scene"]).unwrap();
+            if !rendered.hardware_rt { return; }
+        }
+        let wait = |service: &StudioService| { service.device().unwrap().poll(wgpu::PollType::wait_indefinitely()).unwrap(); };
+        wait(&service);
+        let drawn = held(&service);
+        service.release_at_rest();
+        wait(&service);
+        let rest = held(&service);
+        assert!(drawn < 480, "{drawn} MiB drawn");
+        assert!(rest < 80, "{rest} MiB at rest");
     }
 }

@@ -16,6 +16,9 @@
 //
 // The functions mirror the part of OIDN's C API that Studio uses. Without a
 // supported network, a device hands everything to OIDN itself.
+//
+// The network and the arithmetic around it are those of Open Image Denoise 2
+// (Copyright Intel Corporation, Apache License 2.0).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
