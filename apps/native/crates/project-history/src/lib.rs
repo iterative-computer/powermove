@@ -45,7 +45,7 @@ mod small;
 mod tests;
 
 pub use copies::{Placed, new_project_id, place};
-pub use keeper::Keeper;
+pub use keeper::{AskExtensions, Keeper};
 pub use media::{PendingMedia, Pinned};
 pub use restore::{Inexact, Restore};
 pub use share::Unsent;

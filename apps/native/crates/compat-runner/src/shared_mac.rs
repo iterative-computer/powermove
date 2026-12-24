@@ -104,12 +104,18 @@ impl OpenProject {
             _ => Err("The project couldn’t be saved.".into()),
         }
     }
-    /// Waits until the last save is a version.
+    /// Waits until the last save is a version: what goes to the others.
     fn versioned(&self) -> Said<()> {
-        if self.keeper.settle(VERSION) {
-            return Ok(());
+        match self.keeper.versioned(&self.project, VERSION) {
+            Ok(true) | Err(pm_project_history::Error::Arriving) => Ok(()),
+            Ok(false) => {
+                Err("The project’s history isn’t up to date yet. Try again in a moment.".into())
+            }
+            Err(pm_project_history::Error::Storage) => Err(
+                "Your last save couldn’t be written to the project’s history, so it can’t be shared yet. Check that your Mac has free space, then try again.".into(),
+            ),
+            Err(why) => Err(why.to_string()),
         }
-        Err("The project’s history isn’t up to date yet. Try again in a moment.".into())
     }
 }
 impl Mac for OpenProject {

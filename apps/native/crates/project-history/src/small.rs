@@ -43,6 +43,7 @@ impl ProjectHistory {
     /// push has sent it; or that there is none to be had. The project's next
     /// version names it.
     pub fn note_small(&self, of: &str, path: Option<&Path>) -> Result<()> {
+        let _saving = self.pending_media().saving()?;
         let copy = match path {
             Some(path) => {
                 let pinned = self.pending_media().pin_new(&[path.to_owned()])?;
@@ -58,6 +59,23 @@ impl ProjectHistory {
             &self.dir().join("small.json"),
             &serde_json::to_vec(&all).map_err(storage)?,
         )
+    }
+    /// The small copies made for footage of the newest version that it doesn't
+    /// name yet.
+    pub(crate) fn small_to_name(&self) -> Result<Vec<String>> {
+        let all = self.small_copies();
+        let Some(head) = self.head()?.filter(|_| !all.is_empty()) else {
+            return Ok(vec![]);
+        };
+        let files = self.files(head)?;
+        let named = shared_tree::proxies(&files).map_err(storage)?;
+        let footage = shared_tree::media(&files).map_err(storage)?.into_iter();
+        let copy = |(id, media)| {
+            let copy = all.get(&known_as(&media))?.as_ref()?;
+            let named = named.get(&id).is_some_and(|(sha256, _)| *sha256 == copy.sha256);
+            (!named).then(|| copy.sha256.clone())
+        };
+        Ok(footage.filter_map(copy).collect())
     }
 }
 

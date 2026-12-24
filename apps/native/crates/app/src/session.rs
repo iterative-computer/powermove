@@ -642,6 +642,8 @@ fn stranded_copies_alert(file: &str, copies: &[String]) -> crate::alert::Alert<b
 /// Said once when a file in a folder a sync client keeps opens in place.
 const SYNCED_FOLDER: &str = "In a synced folder: a change made on another computer is noticed when you save, and both versions are kept.";
 
+const HISTORY_BEHIND: &str = "The project is saved, but this version couldn’t be added to its history. Powermove keeps trying. Check that your Mac has free space.";
+
 /// Whether a background recovery-data failure for `project` leaves the work
 /// in the window showing `shown` unprotected.
 fn unprotects(project: &str, shown: Option<&str>) -> bool {
@@ -4169,6 +4171,37 @@ impl Controller {
         })
         .detach();
     }
+    /// Says so when the save just made can't be written to the project's
+    /// history, on a full disk: the file is fine, and the version is made as
+    /// soon as it can be.
+    fn tell_history_trouble(&mut self, cx: &mut Context<Self>) {
+        let project = self.session.as_ref().and_then(|session| {
+            self.kernel.published(&session.project)?.file_project.clone()
+        });
+        let (Some(project), Some(keeper), session) =
+            (project, crate::mcp_services::keeper(), self.session.clone())
+        else {
+            return;
+        };
+        let trouble = cx.background_spawn(async move {
+            let made = keeper.versioned(&project, std::time::Duration::from_secs(60));
+            made.err().and_then(|_| keeper.trouble(&project))
+        });
+        cx.spawn(async move |this, cx| {
+            if trouble.await.is_none() {
+                return;
+            }
+            let _ = this.update(cx, |v, cx| {
+                // The window shows another project by now: not its notice.
+                if v.session == session {
+                    v.errors.borrow_mut().push("Project History", HISTORY_BEHIND);
+                    v.message = HISTORY_BEHIND.into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
     /// Files kept beside this project's file that nobody was told about: a
     /// version that arrived during a save no window showed the end of (at
     /// quit), or what a save that was cut short left. Said in a sheet with
@@ -5012,6 +5045,7 @@ impl Controller {
                         }
                         v.write_poster(cx);
                         v.keep_or_watch_last_frame(cx);
+                        v.tell_history_trouble(cx);
                     }
                     other => {
                         // A Save As whose folder is gone by now (its disk
