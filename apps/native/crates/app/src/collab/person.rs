@@ -38,16 +38,17 @@ pub fn agreed<T: Send + 'static>(
 ) {
     ask(at, action, reason.to_owned(), Arc::new(call), Box::new(done), true, cx);
 }
-/// This Mac's key and whose it is. `None` before the account is known.
-pub(super) fn person(cx: &App) -> Option<(String, Arc<dyn Key>)> {
+/// This Mac's key, the one a push and a pull sign with, and whose it is.
+/// `None` before the account is known.
+pub(super) fn person(cx: &mut App) -> Option<(String, Arc<dyn Key>)> {
     #[cfg(debug_assertions)]
     if super::fake::cloud().is_some() {
         return Some((super::fake::ME.into(), super::fake::key()));
     }
     let account = crate::cloud::account_id(cx)?;
-    let profile = &cx.try_global::<super::Collab>()?.profile;
-    let key = pm_cloud_client::person::Enclave::new(profile, &account);
-    Some((account, Arc::new(key)))
+    let profile = cx.try_global::<super::Collab>()?.profile.clone();
+    let key = crate::sharing::key(&profile, &account, cx);
+    Some((account, key))
 }
 /// Who is signed in, by the id the cloud gives them.
 pub fn account(cx: &App) -> Option<String> {
@@ -58,7 +59,7 @@ pub fn account(cx: &App) -> Option<String> {
     crate::cloud::account_id(cx)
 }
 /// The fingerprint of this Mac's key, if it has one. Asks nothing.
-pub fn here(cx: &App) -> Option<String> {
+pub fn here(cx: &mut App) -> Option<String> {
     let (_, key) = person(cx)?;
     let public = key.exists().then(|| key.public().ok()).flatten()?;
     Some(pm_cloud_client::person::fingerprint(&public))

@@ -24,7 +24,7 @@ CREATE INDEX "workspace_members_user_idx" ON "workspace_members" USING btree ("u
 CREATE FUNCTION "personal_workspace"("account" text, "name" text, "email" text) RETURNS void LANGUAGE sql AS $$
 	WITH made AS (
 		INSERT INTO "workspaces" ("name", "personal_of")
-		VALUES (coalesce(nullif(btrim("name"), ''), split_part("email", '@', 1)) || '''s Workspace', "account")
+		VALUES (coalesce(nullif(btrim("name"), ''), split_part("email", '@', 1)) || '’s Workspace', "account")
 		ON CONFLICT ("personal_of") DO NOTHING RETURNING "id"
 	)
 	INSERT INTO "workspace_members" ("workspace_id", "user_id", "role") SELECT "id", "account", 'owner' FROM made;

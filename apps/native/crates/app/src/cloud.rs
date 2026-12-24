@@ -945,8 +945,8 @@ pub fn init(profile: PathBuf, cx: &mut App) {
             // A local development stack's session, given at launch
             // (`PM_CLOUD_SESSION`), lives in memory, never the Keychain. The
             // worker reads it once: after Sign Out it is gone for good.
-            if let Some(sealed) = local_session(origin) {
-                return Http::new(origin, Box::new(Memory(Some(sealed))), worker_profile);
+            if let Some(vault) = local_vault(origin) {
+                return Http::new(origin, Box::new(vault), worker_profile);
             }
             // A development review's account lives in memory, never the Keychain.
             #[cfg(debug_assertions)]
@@ -971,8 +971,8 @@ pub fn init(profile: PathBuf, cx: &mut App) {
 /// has it, otherwise the Keychain's.
 pub(crate) fn account_http(profile: &Path) -> Http {
     let origin = store_install::origin();
-    let vault: Box<dyn Vault> = match local_session(origin) {
-        Some(sealed) => Box::new(Memory(Some(sealed))),
+    let vault: Box<dyn Vault> = match local_vault(origin) {
+        Some(vault) => Box::new(vault),
         // A test never reads the login Keychain: signed out.
         None if cfg!(test) => Box::new(Memory(None)),
         None => Box::new(Keychain::for_app(profile)),
@@ -1117,13 +1117,18 @@ impl Vault for Memory {
         Ok(())
     }
 }
+/// The vault of a build on a local development stack that is given a session
+/// (`PM_CLOUD_SESSION`; empty: signed out until its own sign-in): in memory,
+/// never the Keychain.
+fn local_vault(origin: &str) -> Option<Memory> {
+    let given = std::env::var("PM_CLOUD_SESSION").ok()?;
+    let local = store_install::LOCAL_CLOUD && pm_agents::inference::local_origin(origin);
+    local.then(|| Memory(local_session_from(origin, Some(given))))
+}
 /// The session `PM_CLOUD_SESSION` gives a build on a local development
 /// stack (debug, or the Sandbox's `dev-cloud-origin`), sealed for `origin`:
 /// signed in as that stack's account from the start. Never on the real
 /// cloud, never in a shipped release.
-fn local_session(origin: &str) -> Option<Vec<u8>> {
-    local_session_from(origin, std::env::var("PM_CLOUD_SESSION").ok())
-}
 pub(crate) fn local_session_from(origin: &str, token: Option<String>) -> Option<Vec<u8>> {
     if !store_install::LOCAL_CLOUD || !pm_agents::inference::local_origin(origin) {
         return None;
@@ -1265,12 +1270,11 @@ fn aero_session_is_independent_of_a_busy_service_and_rejects_only_the_matching_s
 /// a local session.
 pub fn headless_account(profile: PathBuf) {
     let origin = store_install::origin();
-    let Some(sealed) = local_session(origin) else {
+    let Some(vault @ Memory(Some(_))) = local_vault(origin) else {
         return;
     };
-    let Ok(aero) = AeroAccount::start(origin, move || {
-        Http::new(origin, Box::new(Memory(Some(sealed))), profile)
-    }) else {
+    let Ok(aero) = AeroAccount::start(origin, move || Http::new(origin, Box::new(vault), profile))
+    else {
         return;
     };
     let worker = aero.worker.clone();
@@ -1539,7 +1543,7 @@ mod review {
         if std::env::var_os("PM_NATIVE_REVIEW_CLOUD").is_some()
             && let Some(plans) = plans.as_array_mut()
         {
-            plans.push(json!({"id":"aero","name":"Aero","priceCents":1999,"credits":2500}));
+            plans.push(json!({"id":"aero","name":"Aero","priceCents":1999,"credits":2000}));
         }
         let extra = *EXTRA.lock().unwrap();
         if state == "free" {
@@ -1550,7 +1554,7 @@ mod review {
         }
         let aero = state == "aero";
         let (id, name, price, included) = if aero {
-            ("aero", "Aero", 1999, 2500)
+            ("aero", "Aero", 1999, 2000)
         } else {
             ("aerolite", "Aerolite", 999, 1000)
         };
@@ -2029,6 +2033,8 @@ fn open_billing_page(page: &'static str, plan: Option<String>, cx: &mut App) {
         crate::platform::open_url(&url);
         return;
     }
+    crate::collab::settings::stop_waiting(cx);
+    let cloud = cx.global_mut::<Cloud>();
     cloud.busy = true;
     cloud.billing.error = None;
     let Ok(pending) = cloud
@@ -2137,18 +2143,25 @@ pub fn billing_return(raw: &str) -> Option<&'static str> {
     }
 }
 /// The browser came back from Checkout or the Portal: stop waiting, read
-/// the plan again, and Settings › Account comes forward. Extra usage is
-/// credited by Stripe's webhook, which can land a moment after the browser
-/// returns: the plan is read again a few times while it may still be on
-/// its way.
+/// the plan again, and Settings › Account comes forward (or Settings ›
+/// Workspaces, when the page was opened there). Plans and extra usage come
+/// by Stripe's webhook, which can land a moment after the browser returns:
+/// the plan is read again a few times while it may still be on its way.
 pub fn billing_returned(status: &str, cx: &mut App) {
+    if crate::collab::settings::paid(status, cx) {
+        return refresh_billing(cx);
+    }
     if cx.has_global::<Cloud>() {
         let billed = &mut cx.global_mut::<Cloud>().billing;
-        billed.waiting = None;
+        // A plan just paid for isn't offered again while it is on its way.
+        let bought = status == "success" && billed.waiting == Some("checkout");
+        if !bought {
+            billed.waiting = None;
+        }
         billed.page = None;
         refresh_billing(cx);
         changed(cx);
-        if status == "extra" {
+        if status == "extra" || bought {
             cx.spawn(async move |cx| {
                 for seconds in [2, 5, 10] {
                     cx.background_executor()
@@ -2156,6 +2169,11 @@ pub fn billing_returned(status: &str, cx: &mut App) {
                         .await;
                     cx.update(refresh_billing);
                 }
+                cx.update(|cx| {
+                    if bought && cx.global_mut::<Cloud>().billing.waiting.take().is_some() {
+                        changed(cx);
+                    }
+                });
             })
             .detach();
         }
@@ -2188,6 +2206,7 @@ fn follow_activation(cx: &mut App) {
             cx.update(|cx| {
                 crate::sharing::look_at_all(cx);
                 crate::library_sync::look(cx);
+                crate::collab::settings::look_for_plan(cx);
                 let Some(cloud) = cx.try_global::<Cloud>() else {
                     return;
                 };

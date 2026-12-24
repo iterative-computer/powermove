@@ -224,9 +224,15 @@ pub(crate) fn key(profile: &Path, account: &str, cx: &mut App) -> Arc<dyn Key> {
 fn new_key(profile: &Path, account: &str) -> Arc<dyn Key> {
     Arc::new(pm_cloud_client::person::Enclave::new(profile, account))
 }
+/// `PM_NATIVE_PRETEND_KEYS=<folder>` keeps one for each account there, so a
+/// scratch profile is the same Mac at every launch.
 #[cfg(debug_assertions)]
-fn new_key(_: &Path, _: &str) -> Arc<dyn Key> {
-    Arc::<pm_cloud_client::person::Pretend>::default()
+fn new_key(_: &Path, account: &str) -> Arc<dyn Key> {
+    use pm_cloud_client::person::Pretend;
+    let kept = std::env::var_os("PM_NATIVE_PRETEND_KEYS").map(|folder| {
+        Pretend::kept(&Path::new(&folder).join(account)).expect("the folder of pretend keys")
+    });
+    Arc::new(kept.unwrap_or_default())
 }
 /// The key this Mac signs the account's Library with, asking nobody.
 #[cfg(not(debug_assertions))]
