@@ -213,6 +213,18 @@ pub enum Call {
         message: Option<String>,
     },
 }
+impl Call {
+    /// Answers from the history and changes nothing, so there is nothing to
+    /// publish.
+    pub(crate) fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Call::History(
+                HistoryCall::Mark | HistoryCall::TurnBefore { .. } | HistoryCall::TurnHolds { .. }
+            )
+        )
+    }
+}
 
 /// Opaque actor/document-bound history position. Foreign edits prevent squash.
 #[derive(Clone, Debug)]
@@ -308,6 +320,11 @@ pub enum HistoryCall {
     /// (`null` when none is), and the paths their steps wrote, oldest first.
     /// Reads only; no history or document change.
     TurnBefore {
+        writers: Vec<Writer>,
+    },
+    /// Whether any step of these writers is still applied
+    /// ([`Reply::Bool`]). Reads only.
+    TurnHolds {
         writers: Vec<Writer>,
     },
     /// Group this writer's segments without crossing another writer's entry.
@@ -1017,8 +1034,7 @@ impl Project {
                 | Call::Workspace(_)
                 | Call::Memory(_)
                 | Call::ReconcileMissingDefinitions { .. }
-                | Call::History(HistoryCall::Mark | HistoryCall::TurnBefore { .. })
-        );
+        ) && !call.only_reads();
         let before_revision = self.revision();
         let before_history =
             tracks_mutation.then(|| (self.store.history_mark(), self.store.history().applied()));
@@ -1916,6 +1932,11 @@ impl Project {
                 }
             }
             HistoryCall::TurnBefore { writers } => self.turn_before(&writers),
+            HistoryCall::TurnHolds { writers } => {
+                let history = self.store.history();
+                let applied = &history.records()[..history.applied()];
+                Reply::Bool(applied.iter().any(|r| self.wrote(r, &writers)))
+            }
             HistoryCall::SquashSegments {
                 mark,
                 label,
@@ -2030,6 +2051,15 @@ impl Project {
         Handled::reply(self.ack(txid, None, None, reply))
     }
 
+    /// `record` is a document step one of `writers` made.
+    fn wrote(&self, record: &crate::history::HistoryRecord, writers: &[Writer]) -> bool {
+        record.is_document()
+            && self
+                .record_writers
+                .get(&record.id)
+                .is_some_and(|w| writers.contains(w))
+    }
+
     /// [`HistoryCall::TurnBefore`]: the applied records from the oldest one
     /// `targets` wrote are undone on a copy of the document, newest first;
     /// with the ids of the layers `targets`' own records added, removed or
@@ -2037,13 +2067,7 @@ impl Project {
     fn turn_before(&self, targets: &[Writer]) -> Reply {
         let history = self.store.history();
         let records = &history.records()[..history.applied()];
-        let owned = |r: &crate::history::HistoryRecord| {
-            r.is_document()
-                && self
-                    .record_writers
-                    .get(&r.id)
-                    .is_some_and(|w| targets.contains(w))
-        };
+        let owned = |r: &crate::history::HistoryRecord| self.wrote(r, targets);
         let Some(first) = records.iter().position(owned) else {
             return Reply::Workspace(Value::Null);
         };
