@@ -76,6 +76,7 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     tools.push(crate::session::SCRIPT_MODEL.to_owned());
     tools.push(crate::session::SCRIPT_PROGRESS.to_owned());
     tools.push(crate::session::SCRIPT_WATCH.to_owned());
+    tools.push(crate::session::SCRIPT_CUTOUT.to_owned());
     tools
 }
 

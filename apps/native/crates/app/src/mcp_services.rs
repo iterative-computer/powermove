@@ -3348,6 +3348,29 @@ impl EngineHook for EngineJobs {
             layer: None,
         })
     }
+    fn cut_out(
+        &self,
+        request: &MediaRequest,
+        out: &Path,
+        range: (f64, f64),
+        subject: &str,
+        progress: &dyn Fn(f64),
+        stop: &pm_mcp::media_tools::Stop,
+    ) -> Result<pm_mcp::services::Cutout> {
+        use pm_export::mac::cutout::{Subject, cut_out};
+        let subject = match subject {
+            "person" => Subject::Person,
+            "object" => Subject::Object,
+            _ => Subject::Auto,
+        };
+        let made = cut_out(&self.original(request)?, out, range, subject, progress, &|| stop.now())
+            .map_err(|e| Error::invalid(format!("Cutting out the subject: {e}")))?;
+        Ok(pm_mcp::services::Cutout {
+            person: made.subject == Subject::Person,
+            coverage: made.coverage,
+            frames: made.frames,
+        })
+    }
     fn probe(&self, request: &MediaRequest, _: &MediaSource) -> Result<Probe> {
         let probe = pm_media::probe::probe(&self.original(request)?)
             .map_err(failed)?

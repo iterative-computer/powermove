@@ -10,8 +10,10 @@ use std::{
     },
 };
 
+mod cutout;
 pub(crate) mod hold;
 pub(crate) mod script;
+pub(crate) use cutout::CUTOUT as SCRIPT_CUTOUT;
 pub(crate) use script::{
     CARD as SCRIPT_CARD, MODEL as SCRIPT_MODEL, FrameStore, PROGRESS as SCRIPT_PROGRESS, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW,
     SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE, UI as SCRIPT_UI, WATCH as SCRIPT_WATCH,

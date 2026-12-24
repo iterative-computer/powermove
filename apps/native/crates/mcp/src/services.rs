@@ -31,6 +31,14 @@ impl MediaOperation {
         }
     }
 }
+/// What [`crate::automation::EngineHook::cut_out`] kept.
+#[derive(Clone, Copy, Debug)]
+pub struct Cutout {
+    pub person: bool,
+    /// The share of the picture the subject fills.
+    pub coverage: f64,
+    pub frames: u64,
+}
 #[derive(Clone, Debug)]
 pub struct MediaRequest {
     pub operation: MediaOperation,

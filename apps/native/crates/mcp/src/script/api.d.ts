@@ -58,7 +58,7 @@ interface SplitEdit { picture: Seconds; sound: Seconds; kind: "L" | "J" | "cut";
 interface ToLength { duration: Seconds; frames: number; fps: number; trimmed?: { clip: LayerId; from: Seconds; to: Seconds }[]; aligned?: { layer: LayerId; end?: Seconds; removed?: true }[] }
 interface Crossfaded { at: Seconds; duration: Seconds; how: string; clips: [LayerId, LayerId]; audio?: [LayerId, LayerId] }
 interface StatOptions extends GraphicsStyle { at: Seconds; duration?: Seconds; kicker?: string; label?: string; place?: "lowerLeft" | "lowerRight" | "upperLeft" | "upperRight" | "center"; count?: boolean; countFrom?: number }
-interface StatCard { plate: LayerId; bar: LayerId; kicker: LayerId | null; value: LayerId; label: LayerId | null; layers: LayerId[]; start: Seconds; end: Seconds; counts?: { from: string; to: string } }
+interface StatCard { plate: LayerId; kicker: LayerId | null; value: LayerId; label: LayerId | null; layers: LayerId[]; start: Seconds; end: Seconds; counts?: { from: string; to: string } }
 interface EndCardOptions extends GraphicsStyle { at?: Seconds; duration?: Seconds; kicker?: string; cta?: string }
 interface EndCard { backdrop: LayerId; kicker: LayerId | null; headline: LayerId; button: LayerId | null; cta: LayerId | null; fade: LayerId; layers: LayerId[]; start: Seconds; end: Seconds }
 interface CountOptions { to: number; from?: number; start?: Seconds; end?: Seconds; decimals?: number; separator?: string; prefix?: string; suffix?: string; ease?: Ease }
@@ -446,13 +446,13 @@ declare namespace pm {
 
   // #topic text
   namespace text {
-    /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name on a bar with an optional second line), with fades, a shadow and safe margins for the frame. `from` slides it in from that edge; `group: true` puts it in one Agent Group with its words and colours as controls. */
+    /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name and an optional second line beside an accent bar; `plate` puts a box behind). Sized to the frame, clear of its edges and of captions, the lines rising in one after the other; `from` slides it in from that edge instead. `group: true` puts it in one Agent Group with its words and colours as controls. */
     function title(content: string, options?: TitleOptions): Promise<Title>;
     /** Move a title or change how long it shows: every layer of it (text, line 2, bar) and its fades in and out at the new edges. `at` and `duration` in seconds; either kept when not given. */
     function retime(title: Title | LayerId, options: { at?: Seconds; duration?: Seconds }): Promise<{ at: Seconds; duration: Seconds; layers: LayerId[] }>;
-    /** A stat card in a corner of the safe area (`place`, default lowerLeft): a plate with an accent bar, an optional `kicker` above the value and `label` under it; it slides in at `at` (on the line that states it) and out after `duration` (5 s). A number in the value counts up to itself (`countFrom`, default 0; `count: false` holds it). Colours and font from the graphics house style unless given. */
+    /** A stat card in a corner of the safe area (`place`, default lowerLeft): a plate with an optional `kicker` above the value and `label` under it, in at `at` (on the line that states it) for `duration` (5 s). A number in the value counts up to itself (`countFrom`, default 0; `count: false` holds it). Colours and font from the graphics house style unless given. */
     function stat(value: string | number, options: StatOptions): Promise<StatCard>;
-    /** An end card over the whole frame: backdrop, optional `kicker`, the headline and an optional call to action (`cta`) in an outlined button, built in and faded to black at its end. By default the last `duration` (5 s) of the composition; put it after the last word (pm.review flags a card over speech). */
+    /** An end card over the whole frame: backdrop, optional `kicker`, the headline and an optional call to action (`cta`) on a button (`accent` colours it), built in and faded to black at its end. By default the last `duration` (5 s) of the composition; put it after the last word (pm.review flags a card over speech). */
     function endCard(headline: string, options?: EndCardOptions): Promise<EndCard>;
     /** Count a text layer's number from `from` (0) to `to` between `start` (its start) and `end` (1.5 s later), eased (`ease`, default easeOut), with `decimals`, a thousands `separator` (",") and a `prefix`/`suffix` ("$", "%"). Its text is keyed (held) on each frame it changes; any text can be keyed the same way: pm.keyframes.set(layer, "c.text", [{ time, value, hold: true }]). */
     function count(layer: LayerId, options: CountOptions): Promise<Counted>;
@@ -511,6 +511,8 @@ declare namespace pm {
     function list(): Promise<MediaAsset[]>;
     /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it at `at`; placed video and audio are fitted to the composition. Folders (keeping their structure) and de-duplication by hash come with drop-off import (w190 phase 1). */
     function add(path: string, options?: { at?: Seconds; place?: boolean; svg?: "editable" | "image"; sequenceFps?: number }): Promise<ImportResult>;
+    /** Cut the subject out of a clip, on this Mac: people, or what stands out when there are none. It comes back as a layer right above the clip, the same picture with everything else transparent; what sits between the two is behind the subject. `behind`: layers to put there (a title behind the speaker), cut out for as long as they show; else `start`/`end` (default the whole clip). Give the subject its own look with effects on `layer` or on the clip under it. About 0.1 s a frame. */
+    function cutout(clip: LayerId, options?: { behind?: LayerId | readonly LayerId[]; start?: Seconds; end?: Seconds; subject?: "person" | "object" }): Promise<Cutout>;
     /** Container, bitrate, codecs, size, rate, alpha, audio channels. Runs in parallel with other reads. */
     function probe(source: MediaSource): Promise<MediaProbe>;
     /** Silent ranges, integrated loudness (LUFS), loudness range, peak and clipping. Runs in parallel with other reads. */
@@ -600,7 +602,7 @@ declare namespace pm {
   // #topic look
   /** Frames to look at, as handles: pm.show them to see them. */
   namespace look {
-    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. `overlay` tints a preview over the frames (never left in the edit): "safe" the platform's unsafe top 12% / bottom 25% in red; "captions" that, each captions band in yellow and the faces and insets captions keep clear of in blue. */
+    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. `overlay` tints a preview over the frames (never left in the edit): "safe" the platform's unsafe top 12% / bottom 20% in red; "captions" that, each captions band in yellow and the faces and insets captions keep clear of in blue. */
     function frames(times: readonly Seconds[], options?: FramesOpts): Promise<FrameHandle[]>;
     /** A join card (at: composition time or cut id): levels ±1 s, the cut, the words on their times (one cut into in red) and what listening heard. */
     function join(at: Seconds | string, options?: Listen): Promise<FrameHandle>;
@@ -1112,9 +1114,11 @@ interface Watch {
 interface ResultPage<T = Json> { page: number; pages: number; part?: string; items?: [number, number]; of?: number; words?: [number, number]; value: T }
 /** A frame to look at: pm.show(frame) hands it back with the script's result. */
 type FrameHandle = { readonly label: string; readonly time: Seconds | null; readonly __kind: "frame" };
+/** `coverage`: the share of the picture the subject fills (0–1). */
+interface Cutout { layer: LayerId; media: MediaId; subject: "person" | "object"; coverage: number; start: Seconds; end: Seconds }
 interface Take { media: MediaId; in?: Seconds; out?: Seconds }
 type Look = "natural" | "cinematic" | "warm" | "cool" | "punchy" | "muted" | "blackAndWhite";
-interface Title { text: LayerId; subtitle: LayerId | null; bar: LayerId | null; group?: LayerId }
+interface Title { text: LayerId; subtitle: LayerId | null; bar: LayerId | null; plate?: LayerId; group?: LayerId }
 type ColorPrimaries = "bt709" | "bt2020" | "displayP3" | "bt470M" | "genericFilm" | "dciP3" | "ebu3213" | "sGamut3" | "sGamut3Cine" | "vGamut" | "awgGen3" | "awgGen4" | "appleWideGamut" | "unspecified";
 type ColorTransfer = "displayE" | "bt1886" | "sceneReferredBt709" | "linear" | "gamma22" | "log100" | "log316" | "pq" | "hlg" | "appleLog" | "sLog3" | "vLog" | "logC3" | "logC4";
 /** How a file's picture is encoded. `log` names a camera log curve; `hdr` an HDR format (HLG, HDR10, Dolby Vision). */
@@ -1663,7 +1667,7 @@ type Span = readonly [Seconds, Seconds];
 interface Snapped { start: Seconds; end: Seconds; sentences: number; first: string; last: string; text: string }
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number; parent?: LayerId }
 interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean;
-  /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. */
+  /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. Added text is a little tighter from 40 px up, unless given. */
   tracking?: number;
   /** Line height as a multiple of the size (1.15 by default), not pixels: 94px lines at size 77 is leading 94 / 77 ≈ 1.22. Values above 10 are refused. */
   leading?: number; boxWidth?: number;
@@ -1701,12 +1705,12 @@ interface CaptionGen { style?: CaptionPreset; /** the size in px (the most place
 /** Contrast protection: the picture under the band read per clip; a soft shadow where the words would not read on it, a dark plate where even a shadow would not, nothing where they read (WCAG contrast; thin words need more, a dark outline counts). A shadow or backplate you set is kept. */
 interface CaptionProtection { shadow?: number; backplate?: number; /** the contrast at the lightest picture and what it needs */ readable?: string; /** your own shadow or backplate was kept */ kept?: string; note?: string }
 type CaptionBand = "lower" | "upper" | { y: number };
-interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string; locked: boolean; /** a band asked for ({ y }) kept where asked (it overlaps no face or inset) */ asked?: string; /** a band asked for moved, with the face or inset it overlapped */ askedMoved?: string; /** seconds of cues over a face or inset in the band */ covered?: number; /** cues that glide off the band while a face or inset is in it (not when locked) */ movedCues: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[]; /** a locked lower band too tall for the room under the faces: the size or lines the captions came down to so it fits */ fitted?: { size?: number; maxLines?: number; note: string }; protection?: CaptionProtection }
+interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string; locked: boolean; /** a band asked for ({ y }) kept where asked (it overlaps no face or inset) */ asked?: string; /** a band asked for moved, with the face or inset it overlapped */ askedMoved?: string; /** seconds of cues over a face or inset in the band */ covered?: number; /** cues that glide off the band while a face or inset is in it (not when locked) */ movedCues: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[]; /** a lower band too tall for the room under the faces (or, in a close-up, under the mouth): the size or lines the captions came down to so it fits */ fitted?: { size?: number; maxLines?: number; note: string }; protection?: CaptionProtection }
 /** A range rippleDelete takes out, with its cut's kind and reason. */
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
-/** A graphics house style: text `color`, second-line `muted`, `accent` (kickers, bars, buttons), `plate` (card fill), `font`, headline `weight`. */
+/** A graphics style: text `color`, second-line `muted`, `accent` (kickers, bars), `plate` (what cards are filled with), `font`, headline `weight`. */
 interface GraphicsStyle { font?: string; color?: Color; muted?: Color; accent?: Color; plate?: Color; weight?: number }
-interface TitleOptions { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; color?: Color; accent?: Color; font?: string; from?: "left" | "right" | "top" | "bottom"; group?: boolean | string }
+interface TitleOptions extends GraphicsStyle { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; from?: "left" | "right" | "top" | "bottom"; group?: boolean | string }
 interface SkillPage { page?: number }
 /** One clip or several. */
 type Clips = LayerId | readonly LayerId[];

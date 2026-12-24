@@ -965,7 +965,12 @@
       const colW = (W * (b.style.maxWidth ?? 80)) / 100, cx = W / 2 + (b.style.offsetX ?? 0);
       return { x0: cx - colW / 2, x1: cx + colW / 2, y0: b.y0 + dy, y1: b.y1 + dy };
     };
-    const safeZone = (W, H) => (H > W ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95]);
+    // Where captions may sit: clear of what a vertical platform draws over
+    // its top 12% and bottom 20%.
+    const safeZone = (W, H) => (H > W ? [H * 0.12, H * 0.8] : [H * 0.05, H * 0.95]);
+    // Brow to mouth. In a close-up the face fills the frame, so captions
+    // may cross the chin, never this.
+    const faceCore = (q) => ({ ...q, y1: Math.round(q.y0 + 0.82 * (q.y1 - q.y0)) });
     // A face or inset is in a band when they overlap or come within `m` of
     // the height (1% to count as in it); a band moved clear keeps 3%.
     const bandHits = (r, list, H, m = 0.03) => list.some((q) => q.x0 < r.x1 && r.x0 < q.x1 && q.y0 - H * m < r.y1 && r.y0 < q.y1 + H * m);
@@ -1188,11 +1193,19 @@
     // The captions fitted into the largest clear stretch of the safe zone's
     // lower half when their band is too tall for it (w260: two lines at
     // 77 px needed 206 px under a face that left 178): on one line, or a
-    // size down to FIT_FLOOR of the style's, the largest that fits. Null when
-    // none does. { patch, y0 } with y0 the band's top.
+    // size down to FIT_FLOOR of the style's, the largest that fits. Under a
+    // close-up's chin that leaves tiny captions or none, so there they
+    // cross the chin (`chin`). Null when nothing fits. { patch, y0 } with
+    // y0 the band's top.
     const FIT_FLOOR = 0.6;
     const fitLower = (f, W, H, lo, hi) => {
-      const r0 = bandRect(f.st, W, H), m = H * CLEAR_MARGIN;
+      const under = fitUnder(f, W, H, lo, hi, CLEAR_MARGIN);
+      if (under && (under.patch.size ?? f.st.size) >= 0.85 * f.st.size) return under;
+      const over = fitUnder({ ...f, pf: f.pf.map((q) => ({ ...q, faces: q.faces.map(faceCore) })) }, W, H, lo, hi, CLEAR_MARGIN / 2);
+      return over && (over.patch.size ?? f.st.size) > (under?.patch.size ?? 0) ? { ...over, chin: true } : under;
+    };
+    const fitUnder = (f, W, H, lo, hi, margin) => {
+      const r0 = bandRect(f.st, W, H), m = H * margin;
       const obs = f.pf.flatMap((q) => [...q.faces, ...q.insets]).filter((q) => q.x0 < r0.x1 && r0.x0 < q.x1).map((q) => [q.y0 - m, q.y1 + m]).sort((a, b) => a[0] - b[0]);
       const free = [];
       let y = lo;
@@ -1253,10 +1266,9 @@
       })();
       const pl = asked && !asked.over.length ? { mode: "asked", dy: asked.dy }
         : band === "lower" ? bandPlan(facts, W, H, lo, hi, clear, lowerMost, null, true)[0] : clear ? { mode: "clear", dy: clear.dy[0] } : { mode: "fallback", dy: null };
-      // A locked lower band too tall for the room under the faces: the
-      // captions made to fit it rather than moved over the head (unlocked,
-      // a cue meeting a face glides off it instead).
-      const fit = band === "lower" && o.lock === true && pl.mode === "fallback" ? fitLower(facts[0], W, H, lo, hi) : null;
+      // A lower band too tall for the room under the faces: the captions
+      // made to fit it rather than left on a mouth or moved over the head.
+      const fit = band === "lower" && pl.mode === "fallback" ? fitLower(facts[0], W, H, lo, hi) : null;
       if (fit) {
         await one({ type: "edit_captions", target: layer, op: "style", style: fit.patch });
         Object.assign(st, fit.patch);
@@ -1265,13 +1277,13 @@
       const best = pl.mode === "clear" || pl.mode === "asked" || pl.mode === "fit" ? { dy: pl.dy, covered: 0 } : pl.mode === "lower" ? { dy: pl.dy, covered: null } : chooseBand(facts, band);
       const offsetY = Math.round((st.offsetY ?? 0) + best.dy);
       if (offsetY !== (st.offsetY ?? 0)) await one({ type: "edit_captions", target: layer, op: "style", style: { offsetY } });
-      const set = { baseY: H / 2, lock: o.lock === true, band, ...(pl.mode === "asked" ? { asked: true } : {}), ...(pl.mode === "lower" && o.lock !== true ? { lowerOnly: true } : {}) };
+      const set = { baseY: H / 2, lock: o.lock === true || fit !== null, band, ...(pl.mode === "asked" ? { asked: true } : {}), ...(pl.mode === "lower" && o.lock !== true ? { lowerOnly: true } : {}) };
       safeStateSet(placeKey(layer), set);
       const placed = await placeCuesByFace(layer, set);
       const r = bandRect({ ...st, offsetY }, W, H);
       const protection = o.protect === false ? null : await protectCaptions(layer).catch(() => null);
       return { layer, ...(protection ? { protection } : {}), band: [Math.round(r.y0), Math.round(r.y1)], placed: `one band at ${Math.round(r.y0)}–${Math.round(r.y1)} px (${Math.round((100 * r.y0) / H)}–${Math.round((100 * r.y1) / H)}% of the height)${set.lock ? ", locked: every cue stays there" : ""}`,
-        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(pl.mode === "lower" ? { lowerBand: { clearFor: pl.clearFor, note: "No band in the lower half clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(pl.mode === "asked" ? { asked: "kept where asked: it overlaps no face or inset" } : {}), ...(pl.mode === "fit" ? { fitted: { ...fit.patch, note: `The lower band at ${Math.round(captionBand(captionStyleOf(d), H).y1 - captionBand(captionStyleOf(d), H).y0)} px didn't fit the ${Math.round(fit.stretch[1] - fit.stretch[0])} px clear under the faces: the captions fit it${fit.patch.maxLines === 1 ? " on one line" : ""}${fit.patch.size ? ` at ${fit.patch.size} px` : ""}.` } } : {}), ...(pl.mode === "clear" ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)}–${Math.round(askedTop + (r.y1 - r.y0))} px overlaps ${asked?.over.map((q) => `${Math.round(q.x0)},${Math.round(q.y0)}–${Math.round(q.x1)},${Math.round(q.y1)}`).join("; ") || "a face or inset"}: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
+        locked: set.lock, ...(best.covered !== null ? { covered: best.covered } : {}), ...(pl.mode === "lower" ? { lowerBand: { clearFor: pl.clearFor, note: "No band in the lower half clears every face and inset: the lower band clear of them for most of the captions, where a cue meeting a face moves within the safe zone's lower half." } } : {}), ...(pl.mode === "asked" ? { asked: "kept where asked: it overlaps no face or inset" } : {}), ...(pl.mode === "fit" ? { fitted: { ...fit.patch, note: `The lower band at ${Math.round(captionBand(captionStyleOf(d), H).y1 - captionBand(captionStyleOf(d), H).y0)} px didn't fit the ${Math.round(fit.stretch[1] - fit.stretch[0])} px clear under the faces: the captions fit it${fit.chin ? " over the chin, under the mouth" : ""}${fit.patch.maxLines === 1 ? " on one line" : ""}${fit.patch.size ? ` at ${fit.patch.size} px` : ""}.` } } : {}), ...(pl.mode === "clear" ? { clear: true, clearance: clear.clearance[0], ...(askedTop !== null && Math.abs(r.y0 - askedTop) > 1 ? { askedMoved: `the band asked at ${Math.round(askedTop)}–${Math.round(askedTop + (r.y1 - r.y0))} px overlaps ${asked?.over.map((q) => `${Math.round(q.x0)},${Math.round(q.y0)}–${Math.round(q.x1)},${Math.round(q.y1)}`).join("; ") || "a face or inset"}: it sits at ${Math.round(r.y0)} px, the nearest clear place` } : {}) } : {}), movedCues: placed.moved, ...(placed.over.length ? { over: placed.over } : {}) };
     };
     // Contrast protection (w260: cinematic captions were faint
     // over a grey jacket). The picture under the band is read per video
@@ -1390,7 +1402,7 @@
         try {
           const st = captionStyleOf(await getLayers(layer));
           const H = comp.height, b = captionBand(st, H);
-          const [lo, hi] = H > comp.width ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95];
+          const [lo, hi] = safeZone(comp.width, H);
           // …inside the platform's safe zone all the same.
           const by = b.y1 > hi ? hi - b.y1 : b.y0 < lo ? lo - b.y0 : 0;
           if (Math.abs(by) >= 1) {
@@ -1410,7 +1422,7 @@
       const st0 = captionStyleOf(d);
       const cues = await pm.captions.cues(layer);
       const margin = H * 0.03, side = W * 0.06;
-      const [lo, hi] = H > W ? [H * 0.12, H * 0.75] : [H * 0.05, H * 0.95];
+      const [lo, hi] = safeZone(W, H);
       const rect = (patch) => {
         const b = captionBand({ ...st0, ...patch }, H);
         const colW = (W * (b.style.maxWidth ?? 80)) / 100, cx = W / 2 + (b.style.offsetX ?? 0);
@@ -1440,7 +1452,7 @@
       }
       const fullCol = { x0: W / 2 + (st0.offsetX ?? 0) - (W * (st0.maxWidth ?? 80)) / 200, x1: W / 2 + (st0.offsetX ?? 0) + (W * (st0.maxWidth ?? 80)) / 200 };
       const options = [];
-      for (const sl of slots) {
+      const fill = (slots, faces) => { for (const sl of slots) {
         const ways = [];
         const crossing = insets.filter((q) => q.x0 < fullCol.x1 && fullCol.x0 < q.x1 && q.y0 - margin < sl.y1 && sl.y0 < q.y1 + margin);
         if (!crossing.length) ways.push({ col: {}, y0: sl.y0, y1: sl.y1, how: "" });
@@ -1468,6 +1480,13 @@
             options.push({ patch, size, score: size * sl.rank * (lines === 1 ? 0.97 : 1), where: `${sl.where}${lines === 1 && lines !== (st0.maxLines ?? 2) ? ", on one line" : ""}${w.how}`, r });
           }
         }
+      } };
+      fill(slots, faces);
+      // A close-up leaves tiny captions under the chin: they cross it, under
+      // the mouth.
+      if (faces.length && !options.some((x) => x.size >= FIT_FLOOR * st0.size)) {
+        const cores = faces.map(faceCore);
+        fill([{ where: "over the chin, under the mouth", rank: 1, y0: Math.max(...cores.map((f) => f.y1)) + margin, y1: hi, anchor: "top" }], cores);
       }
       if (options.length) {
         const best = options.sort((x, y) => y.score - x.score)[0];
@@ -1535,7 +1554,7 @@
           return out;
     };
     // Tinted preview boxes over the whole composition, on top: the vertical
-    // platform's unsafe top 12% and bottom 25% (red), each captions band
+    // platform's unsafe top 12% and bottom 20% (red), each captions band
     // (yellow) and, for "captions", the faces and insets (blue).
     const previewOverlay = async (kind, times) => {
       // Only what shows at the frames asked for (w238: 121 boxes for three
@@ -1553,8 +1572,8 @@
       };
       if (H > W) {
         await box("unsafe top", 0, 0, W, 0.12 * H, "#FF3B30", 30);
-        await box("unsafe bottom", 0, 0.75 * H, W, H, "#FF3B30", 30);
-        legend.push("the platform's unsafe top 12% and bottom 25% in red");
+        await box("unsafe bottom", 0, 0.8 * H, W, H, "#FF3B30", 30);
+        legend.push("the platform's unsafe top 12% and bottom 20% in red");
       } else {
         await box("unsafe edge", 0, 0, W, 0.05 * H, "#FF3B30", 30);
         await box("unsafe edge", 0, 0.95 * H, W, H, "#FF3B30", 30);
@@ -2878,15 +2897,15 @@
     // The best window for one framing: the picture's crop (source
     // fractions) at a zoom past the fill, its centre, and what it costs.
     // `zoom` fixed (a punch-in on its shot's framing) or searched up to
-    // REFRAME_MAX_ZOOM; `cv` fixed keeps the height a pan holds.
-    const solveWindow = ({ W, H, vw, vh, face, places, graphics, zoom, cv: cvFixed, prefer }) => {
+    // REFRAME_MAX_ZOOM; `cu`, `cv` fixed keep a place (a pan's height).
+    const solveWindow = ({ W, H, vw, vh, face, places, graphics, zoom, cu: cuFixed, cv: cvFixed, prefer }) => {
       const s0 = Math.max(W / vw, H / vh);
       const zooms = zoom ? [zoom] : Array.from({ length: Math.round((REFRAME_MAX_ZOOM - 1) / 0.04) + 1 }, (_, i) => 1 + i * 0.04);
       const keep = [...places.map((p) => ({ box: p.box, weight: 40, kind: "text" })), ...graphics.map((b) => ({ box: b, weight: 25, kind: "graphic" }))];
       let best = null;
       for (const z of zooms) {
         const s = s0 * z, cw = Math.min(1, W / (vw * s)), ch = Math.min(1, H / (vh * s));
-        const us = cw >= 1 - 1e-9 ? [0.5] : Array.from({ length: 49 }, (_, i) => cw / 2 + ((1 - cw) * i) / 48);
+        const us = cuFixed !== undefined ? [Math.min(1 - cw / 2, Math.max(cw / 2, cuFixed))] : cw >= 1 - 1e-9 ? [0.5] : Array.from({ length: 49 }, (_, i) => cw / 2 + ((1 - cw) * i) / 48);
         const vs = cvFixed !== undefined ? [Math.min(1 - ch / 2, Math.max(ch / 2, cvFixed))] : ch >= 1 - 1e-9 ? [0.5] : Array.from({ length: 25 }, (_, i) => ch / 2 + ((1 - ch) * i) / 24);
         for (const cu of us) for (const cv of vs) {
           const win = [cu - cw / 2, cv - ch / 2, cu + cw / 2, cv + ch / 2];
@@ -2926,6 +2945,13 @@
       const PW = vw * w.scale, PH = vh * w.scale;
       return { scale: Number((100 * w.scale).toFixed(3)), x: Number((W / 2 - (w.cu - 0.5) * PW).toFixed(2)), y: Number((H / 2 - (w.cv - 0.5) * PH).toFixed(2)) };
     };
+    // Under a camera that never moves, bits of the room (a picture frame, a
+    // shelf) stay put just like a logo does, and framing round them dropped
+    // punch-ins and pushed the speaker off centre. A logo sits by an edge.
+    const overlaid = (g) => {
+      const x = (g[0] + g[2]) / 2, y = (g[1] + g[3]) / 2;
+      return area(g) >= 0.001 && Math.min(x, 1 - x, y, 1 - y) < 0.17;
+    };
     // The plan for one shot: its window at the fill's zoom (and for a pan,
     // where it goes frame to frame), from what its frames hold.
     const shotPlan = async (asset, a, b, W, H, vw, vh, extraGraphics) => {
@@ -2946,7 +2972,7 @@
       for (const [y0, y1, reach] of bands) if (!places.some((p) => p.changing && p.box[1] <= y0 + 1e-3 && p.box[3] >= y1 - 1e-3)) places.push({ box: [0, y0, 1, y1], share: 1, changing: true, band: true, ...(reach ? { reach } : {}) });
       const graphics = [];
       for (const g of [...read.graphics, ...extraGraphics]) {
-        if (places.some((p) => area(meet(p.box, g)) > 0.6 * area(g))) continue;
+        if (!overlaid(g) || places.some((p) => area(meet(p.box, g)) > 0.6 * area(g))) continue;
         const same = graphics.find((h) => area(meet(h, g)) > 0.5 * Math.min(area(h), area(g)));
         if (same) Object.assign(same, [Math.min(same[0], g[0]), Math.min(same[1], g[1]), Math.max(same[2], g[2]), Math.max(same[3], g[3])]);
         else graphics.push([...g]);
@@ -3218,10 +3244,19 @@
           let win = plan.base;
           if (level > 1.001) {
             const z = Math.min(REFRAME_MAX_ZOOM * 1.15, plan.base.zoom * level);
-            const punched = solveWindow({ W, H, vw, vh, face: plan.face, places: plan.places, graphics: plan.graphics, zoom: z });
+            // Zoomed about the face, so it stays where the wide framing has
+            // it across the cut (solved again, the face jumped sideways);
+            // up or down only when the head doesn't fit there.
+            const g = plan.base, f = plan.face, k = g.zoom / z;
+            const about = (c, at) => at + (c - at) * k;
+            const cu = about(g.cu, f ? (f[0] + f[2]) / 2 : g.cu), cv = about(g.cv, f ? f[1] + 0.42 * (f[3] - f[1]) : g.cv);
+            const holds = (w) => w && w.cuts.length <= g.cuts.length && (w.headIn || !g.headIn);
+            const same = { W, H, vw, vh, face: f, places: plan.places, graphics: plan.graphics, zoom: z, cu };
+            const pinned = solveWindow({ ...same, cv });
+            const punched = holds(pinned) ? pinned : solveWindow(same);
             // A punch-in that would cut text or a graphic the shot's framing
             // keeps whole isn't made (the piece keeps its shot's framing).
-            if (punched && punched.cuts.length <= plan.base.cuts.length && (punched.headIn || !plan.base.headIn)) win = punched; else level = 1;
+            if (holds(punched)) win = punched; else level = 1;
           }
           // Shown whole over a blurred fill: asked, or a faceless shot whose
           // text or graphics no fill framing keeps whole or out.
@@ -6543,6 +6578,42 @@
       return layerId;
     };
 
+    // Titles, lower thirds, stat cards and end cards share one build: each
+    // line measured as it is drawn, then rising to its place a beat after
+    // the one before; the way out is a fade.
+    const RISE = [0.16, 1, 0.3, 1];
+    const FADE = 0.3;
+    const addLine = async (words, o) => {
+      const { style, ...rest } = o;
+      const id = await pm.text.add(words, { align: "left", color: style.color, ...(style.font ? { font: style.font } : {}), ...rest });
+      return { id, words, o, y: o.y, size: o.size };
+    };
+    // Where a line is drawn, or near it where nothing can measure.
+    const lineBox = async (l) => {
+      const { size, weight, align, x, boxWidth, start, duration } = l.o;
+      const seen = await pm.layers.bounds(l.id, start + duration / 2).catch(() => null);
+      if (seen) return seen;
+      const width = Math.min(boxWidth || Infinity, textWidth(l.words, size, weight)), height = size * 0.86;
+      const left = align === "center" ? x - width / 2 : x;
+      return { left, right: left + width, width, top: l.y - height / 2, bottom: l.y + height / 2, height };
+    };
+    // Lines that would pass `most` pixels take a smaller size, all by the
+    // same share.
+    const fitLines = async (lines, most) => {
+      const boxes = await Promise.all(lines.map(lineBox));
+      const by = Math.min(1, most / Math.max(...boxes.map((b) => b.width)));
+      return { by, width: Math.max(...boxes.map((b) => b.width)) * by };
+    };
+    const key = (target, path, keys) => ({ type: "replace_keyframes", target, path, keyframes: local(target, keys) });
+    const inOut = (at, t, end, peak = 100) => {
+      const out = Math.min(FADE, (end - at) / 4);
+      return [{ time: t, value: 0, ease: "easeOut" }, { time: Math.min(t + 0.3, end - out), value: peak }, { time: end - out, value: peak, ease: "easeIn" }, { time: end, value: 0 }];
+    };
+    const riseLine = (l, i, at, end, wait = 0.1) => {
+      const pace = Math.min(1, (end - at) / 2), t = at + (wait + i * 0.09) * pace;
+      return [key(l.id, "position.y", [{ time: t, value: l.y + l.size * 0.45, ease: RISE }, { time: t + 0.7 * pace, value: l.y }]), key(l.id, "opacity", inOut(at, t, end))];
+    };
+    const softShadow = (l, size = l.size) => pm.effects.add(l.id, "shadow", { distance: 0, softness: Math.round(Math.max(12, size * 0.45)), opacity: 60 });
     const titleFade = (id, at, duration, peak) => {
       const edge = Math.min(0.4, duration / 3);
       return pm.keyframes.set(id, "opacity", [
@@ -6553,7 +6624,7 @@
     // A title moved or made longer or shorter (w260: none could be): every
     // layer of it, its fades in and out at the new edges.
     const retimeTitle = async (t, o = {}) => {
-      const ids = (typeof t === "string" ? [t] : [t?.text, t?.subtitle, t?.bar]).filter((x) => typeof x === "string");
+      const ids = (typeof t === "string" ? [t] : [t?.text, t?.subtitle, t?.bar, t?.plate]).filter((x) => typeof x === "string");
       if (!ids.length) fail("pm.text.retime(title, { at, duration }): title is what pm.text.title returned, or a text layer.");
       const ds = await pm.layers.get(ids);
       const at = o.at ?? ds[0].start, duration = o.duration ?? ds[0].duration;
@@ -6566,68 +6637,90 @@
       return { at, duration, layers: ids };
     };
     const title = async (content, o) => {
-      const s = call("get_project_state", { layerLimit: 1, propertyLimit: 1, keyframeLimit: 0, cueLimit: 0 }).composition;
-      const [W, H] = [s.width, s.height];
-      const short = Math.min(W, H);
-      const at = o.at ?? 0, duration = o.duration ?? (o.kind === "lowerThird" ? 5 : 3.5);
-      const fade = (id, peak) => titleFade(id, at, duration, peak);
+      const c = openComp();
+      const [W, H] = [c.width, c.height], short = Math.min(W, H);
       const kind = o.kind ?? "center";
+      const at = o.at ?? 0, duration = o.duration ?? (kind === "lowerThird" ? 5 : 3.5), end = at + duration;
+      const g = graphicsStyle(o);
+      const label = kind === "lowerThird" ? "Lower third" : "Title";
+      const base = { style: g, start: at, duration };
       // `from`: in from past that edge of the frame, easing to its place.
-      const enter = async (ids, box) => {
-        if (!o.from) return;
-        const axis = o.from === "left" || o.from === "right" ? "x" : "y";
-        const off = { left: -(box.x + box.w), right: W - box.x, top: -(box.y + box.h), bottom: H - box.y }[o.from];
-        const edge = Math.min(0.6, duration / 3);
-        for (const [id, x, y] of ids) {
-          const home = axis === "x" ? x : y;
-          await pm.keyframes.set(id, `position.${axis}`, [{ time: at, value: home + off, ease: "easeOut" }, { time: at + edge, value: home }]);
-        }
+      const enter = (id, x, y, box) => {
+        const side = o.from === "left" || o.from === "right";
+        const off = { left: -box.right, right: W - box.left, top: -box.bottom, bottom: H - box.top }[o.from];
+        const home = side ? x : y;
+        return key(id, side ? "position.x" : "position.y", [{ time: at, value: home + off, ease: RISE }, { time: at + Math.min(0.8, duration / 3), value: home }]);
       };
+      const come = (lines, box) => lines.flatMap((l, i) => (o.from ? [enter(l.id, l.o.x, l.y, box), key(l.id, "opacity", inOut(at, at, end))] : riseLine(l, i, at, end)));
       // `group`: one Agent Group, with the words and the bar as its controls.
       const finish = async (t) => {
         if (!o.group) return t;
-        const group = await pm.layers.agentGroup([t.text, t.subtitle, t.bar].filter(Boolean), typeof o.group === "string" ? o.group : `Title: ${content}`, [
+        const group = await pm.layers.agentGroup([t.text, t.subtitle, t.bar, t.plate].filter(Boolean), typeof o.group === "string" ? o.group : `Title: ${content}`, [
           { layer: t.text, path: "c.text", label: kind === "lowerThird" ? "Name" : "Title" }, { layer: t.text, path: "c.color", label: "Colour" },
           ...(t.subtitle ? [{ layer: t.subtitle, path: "c.text", label: "Second line" }] : []),
           ...(t.bar ? [{ layer: t.bar, path: "c.color", label: "Bar colour" }] : []),
         ]);
         return { ...t, group };
       };
-      const g = graphicsStyle(o);
-      o = { ...o, font: g.font, accent: o.accent ?? g.plate };
-      const color = g.color;
       if (kind === "lowerThird") {
-        const margin = Math.round(short * 0.07);
-        const size = Math.round(short * 0.048);
-        const barH = Math.round(size * (o.subtitle ? 2.4 : 1.6));
-        const top = Math.round(H * 0.62);
-        const barW = Math.round(Math.min(W - margin * 2, Math.max(content.length, (o.subtitle ?? "").length * 0.6) * size * 0.62 + size * 2));
-        const bar = await pm.layers.add("solid", { name: `Lower third bar: ${content}`, start: at, duration, properties: { "c.w": barW, "c.h": barH, "c.color": o.accent ?? "#0B1F3A", "position.x": margin, "position.y": top } });
-        const txt = await pm.text.add(content, { name: `Lower third: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 1.15, size, weight: 700, color, align: "left", ...(o.font ? { font: o.font } : {}) });
-        const subtitle = o.subtitle
-          ? await pm.text.add(o.subtitle, { name: `Lower third line 2: ${content}`, start: at, duration, x: margin + size * 0.6, y: top + size * 2.05, size: Math.round(size * 0.6), weight: 400, color: g.muted, align: "left", ...(o.font ? { font: o.font } : {}) })
-          : null;
-        await fade(bar, 85);
-        await fade(txt, 100);
-        if (subtitle) await fade(subtitle, 100);
-        const x = margin + size * 0.6;
-        await enter([[bar, margin, top], [txt, x, top + size * 1.15], ...(subtitle ? [[subtitle, x, top + size * 2.05]] : [])], { x: margin, y: top, w: barW, h: barH });
-        return await finish({ text: txt, subtitle, bar });
+        const margin = Math.round(short * 0.075);
+        let size = Math.round(short * 0.06), small = Math.round(short * 0.032);
+        const gap = Math.round(size * 0.45), pad = g.boxed ? Math.round(size * 0.5) : 0;
+        const x = margin + pad + gap;
+        // Its foot in the safe area; higher where captions run under it.
+        const captioned = strips().some((l) => l.type === "captions" && l.visible !== false && l.from < end && l.end > at);
+        const foot = Math.round(H * (W >= H ? (captioned ? 0.72 : 0.89) : captioned ? 0.56 : 0.76)) - pad;
+        const plate = g.boxed ? await pm.layers.add("solid", { name: `Lower third plate: ${content}`, start: at, duration, content: { radius: Math.round(pad * 0.6) }, properties: { "c.color": g.plate } }) : null;
+        const bar = await pm.layers.add("solid", { name: `Lower third bar: ${content}`, start: at, duration, content: { radius: 2 }, properties: { "c.w": Math.max(3, Math.round(short * 0.005)), "c.color": g.accent, "position.x": margin + pad } });
+        const lines = [await addLine(content, { ...base, name: `Lower third: ${content}`, x, y: foot, size, weight: g.weight })];
+        if (o.subtitle) lines.push(await addLine(o.subtitle, { ...base, name: `Lower third line 2: ${content}`, x, y: foot, size: small, weight: 500, color: g.muted }));
+        const { by, width } = await fitLines(lines, W - margin * 2 - pad * 2 - gap);
+        if (by < 1) {
+          [size, small] = [Math.floor(size * by), Math.floor(small * by)];
+          for (const [i, l] of lines.entries()) await pm.text.set(l.id, { size: (l.size = i ? small : size), tracking: trackingFor(l.size) });
+        }
+        const tall = Math.round(size + (lines[1] ? small * 1.35 : 0)), top = foot - tall;
+        lines[0].y = top + size * 0.46;
+        if (lines[1]) lines[1].y = foot - small * 0.46;
+        if (!plate) for (const l of lines) await softShadow(l);
+        const box = { left: margin, right: x + width + pad, top: top - pad, bottom: foot + pad };
+        const grow = Math.min(0.5, duration / 4);
+        await edit([
+          ...lines.map((l) => ({ type: "set_property", target: l.id, path: "position.y", value: l.y })),
+          { type: "set_property", target: bar, path: "c.h", value: tall }, { type: "set_property", target: bar, path: "position.y", value: top },
+          ...(o.from ? [enter(bar, margin + pad, top, box)] : [
+            key(bar, "c.h", [{ time: at, value: 0, ease: RISE }, { time: at + grow, value: tall }]),
+            key(bar, "position.y", [{ time: at, value: foot, ease: RISE }, { time: at + grow, value: top }]),
+          ]),
+          key(bar, "opacity", inOut(at, at, end)),
+          ...(plate ? [
+            { type: "set_property", target: plate, path: "c.w", value: Math.round(box.right - box.left + gap * 0.5) }, { type: "set_property", target: plate, path: "c.h", value: tall + pad * 2 },
+            { type: "set_property", target: plate, path: "position.x", value: box.left }, { type: "set_property", target: plate, path: "position.y", value: box.top },
+            ...(o.from ? [enter(plate, box.left, box.top, box)] : []), key(plate, "opacity", inOut(at, at, end, 90)),
+          ] : []),
+          ...come(lines, box),
+        ], "Lower third");
+        return await finish({ text: lines[0].id, subtitle: lines[1]?.id ?? null, bar, ...(plate ? { plate } : {}) });
       }
-      const size = Math.round(short * (kind === "center" ? 0.09 : 0.06));
-      const y = kind === "center" ? H * 0.45 : H * 0.18;
-      const txt = await pm.text.add(content, { name: `Title: ${content}`, start: at, duration, x: W / 2, y, size, weight: 700, color, align: "center", ...(o.font ? { font: o.font } : {}) });
-      await pm.effects.add(txt, "shadow", {});
-      await fade(txt, 100);
-      const subtitle = o.subtitle
-        ? await pm.text.add(o.subtitle, { name: `Title line 2: ${content}`, start: at, duration, x: W / 2, y: y + size * 1.1, size: Math.round(size * 0.45), weight: 500, color, align: "center", ...(o.font ? { font: o.font } : {}) })
-        : null;
-      if (subtitle) {
-        await pm.effects.add(subtitle, "shadow", {});
-        await fade(subtitle, 100);
+      const top = kind === "top";
+      const x = W / 2, boxWidth = Math.round(W * 0.86);
+      const mid = top ? H * 0.16 : H * 0.5;
+      const small = Math.round(short * (top ? 0.032 : 0.04));
+      const head = await addLine(content, { ...base, name: `Title: ${content}`, align: "center", x, y: mid, size: Math.round(short * (top ? 0.08 : 0.135)), weight: g.weight, leading: 1.05, boxWidth });
+      // Two lines at most: a longer title is set smaller.
+      let box = await lineBox(head);
+      for (let k = 0; k < 6 && box.height > head.size * 2.6; k++) {
+        head.size = head.o.size = Math.floor(head.size * 0.85);
+        await pm.text.set(head.id, { size: head.size, tracking: trackingFor(head.size) });
+        box = await lineBox(head);
       }
-      await enter([[txt, W / 2, y], ...(subtitle ? [[subtitle, W / 2, y + size * 1.1]] : [])], { x: 0, y: y - size, w: W, h: size * 2.5 });
-      return await finish({ text: txt, subtitle, bar: null });
+      const lines = [head];
+      if (o.subtitle) lines.push(await addLine(o.subtitle, { ...base, name: `Title line 2: ${content}`, align: "center", x, y: box.bottom + small * 1.2, size: small, weight: 500, color: g.muted, boxWidth }));
+      // The two together sit on the middle.
+      const shift = lines[1] ? (small * 1.7) / 2 : 0;
+      for (const l of lines) { l.y -= shift; await softShadow(l, head.size * 0.6); }
+      await edit([...lines.map((l) => ({ type: "set_property", target: l.id, path: "position.y", value: l.y })), ...come(lines, { left: 0, right: W, top: box.top - shift, bottom: box.bottom + small * 2 })], label);
+      return await finish({ text: head.id, subtitle: lines[1]?.id ?? null, bar: null });
     };
 
     // The graphics house style (w263): titles, lower thirds, stat cards and
@@ -6644,7 +6737,9 @@
       let saved = null;
       try { const h = skillsCall({ op: "house", kind: "graphics" }); saved = h.project ?? h.user ?? null; } catch { saved = null; }
       const pick = (x) => Object.fromEntries(Object.entries(isObj(x) ? x : {}).filter(([k, v]) => GRAPHICS_KEYS.includes(k) && v !== undefined && v !== null));
-      return { color: "#FFFFFF", muted: "#C9D4E3", accent: "#5EE6FF", plate: "#0B1F3A", weight: 700, ...pick(saved), ...pick(o) };
+      const own = { ...pick(saved), ...pick(o) };
+      // boxed: a plate was asked for, by the call or the saved style.
+      return { color: "#FFFFFF", muted: "#FFFFFFD0", accent: "#FF7A3D", plate: "#0E0E10", weight: 700, ...own, boxed: own.plate !== undefined };
     };
     // An ease preset as the editor plays it: its cubic-bezier, solved for
     // the progress at a share of the time.
@@ -6693,60 +6788,66 @@
       await one({ type: "replace_keyframes", target: layer, path: "c.text", keyframes: local(layer, keys) });
       return { layer, from: fmt(from), to: fmt(o.to), start: t0, end: t1, keys: keys.length };
     };
+    // San Francisco, on every Mac: "SF Pro Display" is only there once
+    // someone installs it, and draws as another font until then.
+    const SYSTEM_FONT = "system-ui";
+    // Letter spacing for a size: large type a little tighter, small as it is.
+    const trackingFor = (size) => (size < 40 ? 0 : -Number((size * 0.022).toFixed(1)));
     // A text's width in pixels, a little wide (the caption fit's per-letter
     // advances, plus tracking in px).
     const textWidth = (text, size, weight, tracking = 0) => wordEm(text, { weight }) * size + tracking * Math.max(0, [...String(text)].length - 1);
-    const fadeKeys = (at, end, peak = 100, inS = 0.35, outS = 0.35) => [
-      { time: at, value: 0, ease: "easeOut" }, { time: at + inS, value: peak }, { time: end - outS, value: peak, ease: "easeIn" }, { time: end, value: 0 },
-    ];
-    // A stat card (w263, r08 built three by hand in ~35 commands each): a
-    // plate in a corner of the safe area with an accent bar, a small kicker,
-    // the value (counting up when it is a number and `count` isn't false)
-    // and a label; it slides in and out. Everything rides on the plate.
+    // A stat card (w263): a plate in a corner of the safe area holding a
+    // small kicker, the value (counting up when it is a number and `count`
+    // isn't false) and a label.
     const statCard = async (value, o = {}) => {
       const c = openComp();
       const [W, H] = [c.width, c.height], short = Math.min(W, H);
       const g = graphicsStyle(o);
       const at = o.at ?? fail("pm.text.stat(value, { at, … }): `at` is when it comes in (composition seconds), on the line that states it."), duration = o.duration ?? 5;
       const end = at + duration;
-      const vSize = Math.round(short * 0.075), kSize = Math.round(vSize * 0.3), lSize = Math.round(vSize * 0.4);
-      // Clear of the value's baseline and its figures' overshoot.
-      const labelGap = Math.round(vSize * 0.22);
-      const pad = Math.round(vSize * 0.55);
-      const kTrack = kSize * 0.12;
-      const text = String(value);
-      const plateW = Math.round(Math.min(W * 0.6, Math.max(textWidth(text, vSize, 700), o.kicker ? textWidth(o.kicker.toUpperCase(), kSize, 600, kTrack) : 0, o.label ? textWidth(o.label, lSize, 400) : 0) + pad * 2 + 6));
-      const plateH = Math.round(pad * 1.6 + (o.kicker ? kSize * 1.5 : 0) + vSize * 1.05 + (o.label ? lSize * 1.4 + labelGap : 0));
-      const margin = Math.round(short * 0.06);
+      const text = String(value), name = `Stat · ${text}`;
+      const pad = Math.round(short * 0.038), margin = Math.round(short * 0.06);
+      const plate = await pm.layers.add("solid", { name: `${name} · plate`, start: at, duration, content: { radius: Math.round(pad * 0.7) }, properties: { "c.color": g.plate } });
+      const base = { style: g, start: at, duration, x: 0, y: 0 };
+      const kicker = o.kicker ? await addLine(o.kicker, { ...base, name: `${name} · kicker`, size: Math.round(short * 0.026), weight: 600, color: g.accent }) : null;
+      const val = await addLine(text, { ...base, name: `${name} · value`, size: Math.round(short * 0.13), weight: g.weight });
+      const label = o.label ? await addLine(o.label, { ...base, name: `${name} · label`, size: Math.round(short * 0.03), weight: 500, color: g.muted }) : null;
+      const lines = [kicker, val, label].filter(Boolean);
+      const { by, width } = await fitLines(lines, Math.min(W - margin * 2, W >= H ? W * 0.6 : W) - pad * 2);
+      if (by < 1) for (const l of lines) await pm.text.set(l.id, { size: (l.size = Math.floor(l.size * by)), tracking: trackingFor(l.size) });
+      // Capitals and figures fill about 0.72 of their size.
+      const cap = 0.72;
+      let y = pad;
+      for (const [i, l] of lines.entries()) {
+        if (i) y += (l === label ? label.size : kicker.size) * 0.95;
+        l.y = y + (l.size * cap) / 2;
+        y += l.size * cap;
+      }
+      const plateW = Math.round(width + pad * 2), plateH = Math.round(y + pad);
       const place = o.place ?? "lowerLeft";
-      const left = place.endsWith("Right") ? W - margin - plateW : place === "center" ? (W - plateW) / 2 : margin;
-      const top = place.startsWith("upper") ? margin : place === "center" ? (H - plateH) / 2 : Math.round(H - margin * 1.6 - plateH);
-      const name = `Stat · ${text}`;
-      const plate = await pm.layers.add("solid", { name: `${name} · plate`, start: at, duration, content: { radius: Math.round(vSize * 0.18) }, properties: { "c.w": plateW, "c.h": plateH, "c.color": g.plate, "position.x": left, "position.y": top, opacity: 92 } });
-      const bar = await pm.layers.add("solid", { name: `${name} · bar`, start: at, duration, parent: plate, properties: { "c.w": 6, "c.h": plateH, "c.color": g.accent, "position.x": left, "position.y": top } });
-      let y = top + pad * 0.8;
-      const font = g.font ? { font: g.font } : {};
-      const x = left + pad + 6;
-      const kicker = o.kicker ? await pm.text.add(o.kicker.toUpperCase(), { name: `${name} · kicker`, start: at, duration, parent: plate, size: kSize, weight: 600, tracking: kTrack, color: g.accent, align: "left", x, y: (y += kSize) , ...font }) : null;
-      if (kicker) y += kSize * 0.5;
-      const val = await pm.text.add(text, { name: `${name} · value`, start: at, duration, parent: plate, size: vSize, weight: g.weight, color: g.color, align: "left", x, y: (y += vSize * 0.85), ...font });
-      const label = o.label ? await pm.text.add(o.label, { name: `${name} · label`, start: at, duration, parent: plate, size: lSize, weight: 400, color: g.muted, align: "left", x, y: (y += lSize * 1.45 + labelGap), ...font }) : null;
-      // In from the nearer side, out the same way.
-      const off = place.endsWith("Right") ? W + 20 : place === "center" ? left : -plateW - 20;
+      const left = Math.round(place.endsWith("Right") ? W - margin - plateW : place === "center" ? (W - plateW) / 2 : margin);
+      const [lo, hi] = W >= H ? [margin, H - margin] : safeZone(W, H);
+      const top = Math.round(place.startsWith("upper") ? lo : place === "center" ? (H - plateH) / 2 : hi - plateH);
+      const set = (target, path, v) => ({ type: "set_property", target, path, value: v });
+      for (const l of lines) l.y += top;
       await edit([
-        { type: "replace_keyframes", target: plate, path: "position.x", keyframes: local(plate, [{ time: at, value: off, ease: "expoOut" }, { time: at + 0.6, value: left }, { time: end - 0.5, value: left, ease: "expoIn" }, { time: end, value: off }]) },
-        ...(place === "center" ? [{ type: "replace_keyframes", target: plate, path: "opacity", keyframes: local(plate, fadeKeys(at, end, 92)) }] : []),
-        { type: "replace_keyframes", target: val, path: "opacity", keyframes: local(val, [{ time: at + 0.25, value: 0, ease: "easeOut" }, { time: at + 0.6, value: 100 }]) },
-        ...(label ? [{ type: "replace_keyframes", target: label, path: "opacity", keyframes: local(label, [{ time: at + 0.45, value: 0, ease: "easeOut" }, { time: at + 0.85, value: 100 }]) }] : []),
+        set(plate, "c.w", plateW), set(plate, "c.h", plateH), set(plate, "position.x", left), set(plate, "position.y", top),
+        key(plate, "opacity", inOut(at, at, end, 90)),
+        ...lines.flatMap((l, i) => [set(l.id, "position.x", left + pad), set(l.id, "position.y", l.y), ...riseLine(l, i, at, end)]),
       ], "Stat card");
-      // A number counts up to itself while it settles.
       const m = text.match(/^([^0-9-]*)(-?[0-9][0-9,]*(?:\.[0-9]+)?)(.*)$/);
-      const counted = o.count !== false && m ? await countUp(val, { to: Number(m[2].replace(/,/g, "")), from: o.countFrom ?? 0, start: at + 0.25, end: Math.min(end - 0.6, at + 1.6), prefix: m[1], suffix: m[3], decimals: (m[2].split(".")[1] ?? "").length, separator: m[2].includes(",") ? "," : "" }) : null;
-      return { plate, bar, kicker, value: val, label, layers: [plate, bar, kicker, val, label].filter(Boolean), start: at, end, ...(counted ? { counts: { from: counted.from, to: counted.to } } : {}) };
+      const counted = o.count !== false && m ? await countUp(val.id, { to: Number(m[2].replace(/,/g, "")), from: o.countFrom ?? 0, start: at + 0.2, end: Math.min(end - 0.6, at + 1.6), prefix: m[1], suffix: m[3], decimals: (m[2].split(".")[1] ?? "").length, separator: m[2].includes(",") ? "," : "" }) : null;
+      return { plate, kicker: kicker?.id ?? null, value: val.id, label: label?.id ?? null, layers: [plate, ...lines.map((l) => l.id)], start: at, end, ...(counted ? { counts: { from: counted.from, to: counted.to } } : {}) };
+    };
+    // Dark or light words, whichever reads on a colour.
+    const wordsOn = (color) => {
+      const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(color);
+      const [r, gr, b] = m ? m.slice(1).map((x) => parseInt(x, 16)) : [255, 255, 255];
+      return r * 0.299 + gr * 0.587 + b * 0.114 > 140 ? "#0E0E10" : "#FFFFFF";
     };
     // An end card (w263): a full-frame backdrop, a kicker, the headline and
-    // a call to action in an outlined pill, built in and faded to black at
-    // the end. A card over speech hides the speaker: review flags one.
+    // a call to action on a button, built in and faded to black at the end.
+    // A card over speech hides the speaker: review flags one.
     const endCard = async (headline, o = {}) => {
       const c = openComp();
       const [W, H] = [c.width, c.height], short = Math.min(W, H);
@@ -6756,37 +6857,50 @@
       const at = o.at ?? Math.max(0, (tl.duration ?? c.duration) - duration);
       const end = at + duration;
       if (end > (tl.duration ?? 0) + 1e-6) await roomFor(end);
-      const font = g.font ? { font: g.font } : {};
-      const hSize = Math.round(short * 0.085), kSize = Math.round(hSize * 0.32), cSize = Math.round(hSize * 0.55);
-      const cy = H * 0.46;
       // Over picture it fades in; after the picture ends (nothing under its
       // first moments) it cuts in, or the fade shows black (w263, r08).
       const under = strips().some((x) => ["video", "image", "solid", "shape", "composition"].includes(x.type) && x.visible !== false && x.from < at + 0.2 && x.end > at + 0.2);
       const backdrop = await pm.layers.add("solid", { name: "End card · backdrop", start: at, duration, properties: { "c.w": W, "c.h": H, "c.color": g.plate, "position.x": 0, "position.y": 0 } });
-      const kicker = o.kicker ? await pm.text.add(o.kicker.toUpperCase(), { name: "End card · kicker", start: at, duration, size: kSize, weight: 600, tracking: kSize * 0.12, color: g.accent, align: "center", x: W / 2, y: cy - hSize * 1.1, ...font }) : null;
-      const head = await pm.text.add(headline, { name: "End card · headline", start: at, duration, size: hSize, weight: g.weight, color: g.color, align: "center", x: W / 2, y: cy, ...font, boxWidth: Math.round(W * 0.84) });
+      const base = { style: g, start: at, duration, align: "center", x: W / 2, boxWidth: Math.round(W * 0.86) };
+      const kSize = Math.round(short * 0.032), cSize = Math.round(short * 0.036), pillH = Math.round(cSize * 2.2);
+      const head = await addLine(headline, { ...base, name: "End card · headline", y: H / 2, size: Math.round(short * 0.125), weight: g.weight, leading: 1.05 });
+      let box = await lineBox(head);
+      for (let k = 0; k < 6 && box.height > head.size * 2.6; k++) {
+        head.size = head.o.size = Math.floor(head.size * 0.85);
+        await pm.text.set(head.id, { size: head.size, tracking: trackingFor(head.size) });
+        box = await lineBox(head);
+      }
+      const gap = Math.round(short * 0.055);
+      const kicker = o.kicker ? await addLine(o.kicker, { ...base, name: "End card · kicker", y: box.top - kSize * 0.9, size: kSize, weight: 600, color: g.accent }) : null;
       let pill = null, cta = null;
       if (o.cta) {
-        const pw = Math.round(textWidth(o.cta, cSize, 600) + cSize * 1.6), ph = Math.round(cSize * 1.9);
-        const py = cy + hSize * 1.15;
-        pill = await pm.layers.add("shape", { name: "End card · button", start: at, duration, content: { shape: "rect", w: pw, h: ph, radius: ph / 2, color: /^#[0-9a-f]{6}$/i.test(g.accent) ? `${g.accent}22` : g.plate, stroke: 2, strokeColor: g.accent }, properties: { "position.x": W / 2, "position.y": py } });
-        cta = await pm.text.add(o.cta, { name: "End card · call to action", start: at, duration, size: cSize, weight: 600, color: g.color, align: "center", x: W / 2, y: py + cSize * 0.35, ...font });
+        const y = box.bottom + gap + pillH / 2;
+        const button = o.accent ?? g.color;
+        pill = await pm.layers.add("shape", { name: "End card · button", start: at, duration, content: { shape: "rect", h: pillH, radius: pillH / 2, color: button }, properties: { "position.x": W / 2, "position.y": y } });
+        cta = await addLine(o.cta, { ...base, boxWidth: 0, name: "End card · call to action", y, size: cSize, weight: 600, color: wordsOn(button) });
       }
+      // All of it together sits on the middle.
+      const shift = ((cta ? gap + pillH : 0) - (kicker ? kSize * 1.4 : 0)) / 2;
+      const lines = [kicker, head, cta].filter(Boolean);
+      for (const l of lines) l.y -= shift;
       const black = await pm.layers.add("solid", { name: "End card · fade to black", start: end - 0.6, duration: 0.6, properties: { "c.w": W, "c.h": H, "c.color": "#000000", "position.x": 0, "position.y": 0 } });
-      const rise = (id, t, y0) => [
-        { type: "replace_keyframes", target: id, path: "opacity", keyframes: local(id, [{ time: t, value: 0, ease: "easeOut" }, { time: t + 0.5, value: 100 }]) },
-        { type: "replace_keyframes", target: id, path: "position.y", keyframes: local(id, [{ time: t, value: y0 + short * 0.02, ease: "expoOut" }, { time: t + 0.7, value: y0 }]) },
-      ];
+      const pillW = cta ? Math.round((await lineBox(cta)).width + pillH * 1.1) : 0;
+      const rises = (l, i) => {
+        const t = at + 0.25 + i * 0.1;
+        return [key(l.id, "position.y", [{ time: t, value: l.y + l.size * 0.45, ease: RISE }, { time: t + 0.8, value: l.y }]), key(l.id, "opacity", [{ time: t, value: 0, ease: "easeOut" }, { time: t + 0.35, value: 100 }])];
+      };
+      const pressed = at + 0.25 + lines.length * 0.1;
       await edit([
-        ...(under ? [{ type: "replace_keyframes", target: backdrop, path: "opacity", keyframes: local(backdrop, [{ time: at, value: 0, ease: "easeOut" }, { time: at + 0.4, value: 100 }]) }] : []),
-        ...(kicker ? rise(kicker, at + 0.3, cy - hSize * 1.1) : []),
-        ...rise(head, at + 0.45, cy),
-        ...(pill ? [{ type: "replace_keyframes", target: pill, path: "opacity", keyframes: local(pill, [{ time: at + 0.8, value: 0, ease: "easeOut" }, { time: at + 1.2, value: 100 }]) },
-          { type: "replace_keyframes", target: pill, path: "c.w", keyframes: local(pill, [{ time: at + 0.8, value: Math.round(cSize * 1.9), ease: "expoOut" }, { time: at + 1.4, value: Math.round(textWidth(o.cta, cSize, 600) + cSize * 1.6) }]) },
-          ...rise(cta, at + 1.0, cy + hSize * 1.15 + cSize * 0.35)] : []),
-        { type: "replace_keyframes", target: black, path: "opacity", keyframes: local(black, [{ time: end - 0.6, value: 0 }, { time: end, value: 100 }]) },
+        ...(under ? [key(backdrop, "opacity", [{ time: at, value: 0, ease: "easeOut" }, { time: at + 0.4, value: 100 }])] : []),
+        ...lines.flatMap(rises),
+        ...(pill ? [
+          key(pill, "position.y", [{ time: pressed - 0.1, value: cta.y + cSize * 0.45, ease: RISE }, { time: pressed + 0.7, value: cta.y }]),
+          key(pill, "opacity", [{ time: pressed - 0.1, value: 0, ease: "easeOut" }, { time: pressed + 0.25, value: 100 }]),
+          key(pill, "c.w", [{ time: pressed - 0.1, value: pillH, ease: RISE }, { time: pressed + 0.6, value: pillW }]),
+        ] : []),
+        key(black, "opacity", [{ time: end - 0.6, value: 0 }, { time: end, value: 100 }]),
       ], "End card");
-      return { backdrop, kicker, headline: head, button: pill, cta, fade: black, layers: [backdrop, kicker, head, pill, cta, black].filter(Boolean), start: at, end };
+      return { backdrop, kicker: kicker?.id ?? null, headline: head.id, button: pill, cta: cta?.id ?? null, fade: black, layers: [backdrop, kicker?.id, head.id, pill, cta?.id, black].filter(Boolean), start: at, end };
     };
 
     const isMusicOnly = (c, detail, beds) => {
@@ -7127,7 +7241,7 @@
       }
       mark("jumpCuts");
       // Captions in a vertical frame stay inside the platform safe zone
-      // (clear of the top 12% and the bottom 25%, where the app's own text
+      // (clear of the top 12% and the bottom 20%, where the app's own text
       // and buttons sit).
       const W = t.width ?? compositions().find((c) => c.id === currentCompId())?.width ?? 0;
       const H = t.height ?? compositions().find((c) => c.id === currentCompId())?.height ?? 0;
@@ -7149,8 +7263,8 @@
             const f = captionFit(st, await pm.captions.cues(d.id), W);
             if (!f.fits) add("caption-fit", `${d.name}: "${cased(f.worst, st)}" is wider than the ${f.column} px column at ${st.size} px${st.highlight ? ` with the ${st.highlightScale}% highlight` : ""}, so it runs off the frame. Set the size to ${f.size} (pm.captions.style(layer, { size: ${f.size} })) or shorten the cue.`, d.start, d.id, st.size, f.size);
           }
-          if (y0 < 0.12 * H || y1 > 0.75 * H) {
-            add("caption-safe-zone", `${d.name} sits ${y1 > 0.75 * H ? `down to ${Math.round((100 * y1) / H)}% of the frame height, under the bottom 25%` : `up at ${Math.round((100 * y0) / H)}% of the frame height, inside the top 12%`} where a vertical platform puts its own text and buttons. Use placement "middle" with offsetY about ${Math.round(H * 0.1)} (clear of any inset in the footage), or a larger safeMargin.`, d.start, d.id, Number((y1 > 0.75 * H ? y1 / H : y0 / H).toFixed(3)), y1 > 0.75 * H ? 0.75 : 0.12);
+          if (y0 < 0.12 * H || y1 > 0.8 * H) {
+            add("caption-safe-zone", `${d.name} sits ${y1 > 0.8 * H ? `down to ${Math.round((100 * y1) / H)}% of the frame height, under the bottom 20%` : `up at ${Math.round((100 * y0) / H)}% of the frame height, inside the top 12%`} where a vertical platform puts its own text and buttons. Use placement "middle" with offsetY about ${Math.round(H * 0.1)} (clear of any inset in the footage), or a larger safeMargin.`, d.start, d.id, Number((y1 > 0.8 * H ? y1 / H : y0 / H).toFixed(3)), y1 > 0.8 * H ? 0.8 : 0.12);
           }
         }
       }
@@ -8266,7 +8380,7 @@
                   pf: avoid ? await p[INTERNAL].pieceFaces({ count: REEL_FACE_FRAMES }) : [] };
               }));
             }
-            const size = Math.floor(Math.min(...facts.map((f) => f.st.size)) * 100) / 100;
+            let size = Math.floor(Math.min(...facts.map((f) => f.st.size)) * 100) / 100;
             const KEYS = ["placement", "offsetY", "offsetX", "maxWidth", "maxLines"];
             const pick = (st) => Object.fromEntries(KEYS.map((k) => [k, st[k] ?? null]));
             // The style's own place (the most reels' own), at the shared size.
@@ -8275,12 +8389,10 @@
             const own = pick([...groups.values()].sort((x, y) => y.length - x.length)[0][0].st);
             const { W, H } = facts[0];
             const [lo, hi] = safeZone(W, H);
-            const styled = (f) => ({ ...f.st, ...own, size });
+            const styled = () => facts.map((f) => ({ ...f, st: { ...f.st, ...own, size } }));
             // One lower band (w238: the fewest-covered band was the top one,
             // 13–25% of the height), or the band asked for (captions.band).
             const total = facts.reduce((n, f) => n + f.cues.reduce((m, c) => m + c.end - c.start, 0), 0);
-            const best = chooseBand(facts.map((f) => ({ ...f, st: styled(f) })), o.captions?.band ?? "lower");
-            const basePatch = { size, ...Object.fromEntries(Object.entries(own).filter(([, v]) => v !== null)) };
             // The clear band (w245: the least-covered band still sat on a face
             // for 13 s, and one cue moved onto a mouth): every face and inset
             // read across each reel's pieces (several frames a piece, in the
@@ -8292,16 +8404,40 @@
             // A band asked for ({ y }) is where the band goes when it is clear;
             // else the nearest clear place to it (never onto a face).
             const askedTop = isObj(o.captions?.band) && typeof o.captions.band.y === "number" ? (o.captions.band.y <= 1 ? o.captions.band.y * H : o.captions.band.y) : null;
-            const clear = avoid && (askedTop !== null || o.captions?.band === undefined || o.captions?.band === "lower") ? clearBands(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi, askedTop) : null;
+            const lowerWanted = avoid && (o.captions?.band === undefined || o.captions?.band === "lower");
             // The lower band first (w247): a clear one, else the one clear for
             // most of the captions; an upper clear band only when neither is.
-            const lowerMost = avoid && (o.captions?.band === undefined || o.captions?.band === "lower") ? mostlyClearLower(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi) : null;
-            const plan = askedTop !== null ? facts.map((f, k) => (clear ? { mode: "clear", dy: clear.dy[k] } : { mode: "fallback", dy: best.dy })) : bandPlan(facts.map((f) => ({ ...f, st: styled(f) })), W, H, lo, hi, clear, lowerMost, best.dy, o.captions?.band === "lower");
+            let best, clear;
+            const planned = () => {
+              const fs = styled();
+              best = chooseBand(fs, o.captions?.band ?? "lower");
+              clear = lowerWanted || (avoid && askedTop !== null) ? clearBands(fs, W, H, lo, hi, askedTop) : null;
+              if (askedTop !== null) return facts.map((_, k) => (clear ? { mode: "clear", dy: clear.dy[k] } : { mode: "fallback", dy: best.dy }));
+              return bandPlan(fs, W, H, lo, hi, clear, lowerWanted ? mostlyClearLower(fs, W, H, lo, hi) : null, best.dy, o.captions?.band === "lower");
+            };
+            let plan = planned();
+            // A reel with no room under its faces (a close-up): the set's
+            // captions made to fit there, over the chin if they must be,
+            // rather than on a mouth or above the head.
+            if (lowerWanted) {
+              const tight = (pl, f) => { const q = bandRect(f.st, W, H, pl.dy); return pl.mode === "fallback" || (pl.mode === "clear" && (q.y0 + q.y1) / 2 < (lo + hi) / 2); };
+              const fits = styled().map((f, k) => (tight(plan[k], f) ? fitLower(f, W, H, lo, hi) : null));
+              if (fits.some(Boolean)) {
+                size = Math.min(size, ...fits.map((x) => x?.patch.size ?? size));
+                if (fits.some((x) => x?.patch.maxLines === 1)) own.maxLines = 1;
+                size = Math.min(size, ...styled().map((f) => captionFit(f.st, f.cues, W).size));
+                plan = planned();
+                styled().forEach((f, k) => {
+                  if (fits[k]) plan[k] = { mode: "fit", dy: Math.round(fits[k].y0 - bandRect(f.st, W, H).y0), chin: fits[k].chin === true };
+                });
+              }
+            }
+            const basePatch = { size, ...Object.fromEntries(Object.entries(own).filter(([, v]) => v !== null)) };
             const sameBand = plan.every((x) => x.dy === plan[0].dy);
             const patchOf = (f) => ({ ...basePatch, offsetY: Math.round((own.offsetY ?? 0) + plan[facts.indexOf(f)].dy) });
             const bandOf = (f) => bandRect({ ...f.st, ...patchOf(f) }, W, H);
             const pct = (y) => Math.round((100 * y) / H);
-            const whereOf = (f) => { const b = bandOf(f), pl = plan[facts.indexOf(f)]; return `${sameBand ? "one band for the set" : "this reel's own band"} at ${Math.round(b.y0)}–${Math.round(b.y1)} px (${pct(b.y0)}–${pct(b.y1)}% of the height)${pl.mode === "clear" ? ", clear of every face and inset read in it" : pl.mode === "lower" ? `, the lower band, clear of faces and insets for ${Math.round(100 * pl.clearFor)}% of the captions (a cue meeting a face moves within the safe zone's lower half)` : ""}`; };
+            const whereOf = (f) => { const b = bandOf(f), pl = plan[facts.indexOf(f)]; return `${sameBand ? "one band for the set" : "this reel's own band"} at ${Math.round(b.y0)}–${Math.round(b.y1)} px (${pct(b.y0)}–${pct(b.y1)}% of the height)${pl.mode === "clear" ? ", clear of every face and inset read in it" : pl.mode === "lower" ? `, the lower band, clear of faces and insets for ${Math.round(100 * pl.clearFor)}% of the captions (a cue meeting a face moves within the safe zone's lower half)` : pl.mode === "fit" ? `, ${pl.chin ? "over the chin of a close-up, under the mouth" : "under the faces"}` : ""}`; };
             for (const f of facts) {
               const patch = patchOf(f), band = bandOf(f), where = whereOf(f);
               const res = await pm.compositions.with(f.r.composition, async (p) => {
@@ -8310,7 +8446,7 @@
                 // From the middle of the frame (w242: a base left elsewhere
                 // put the drawn band away from the one placed names).
                 const pl = plan[facts.indexOf(f)];
-                const set = { baseY: H / 2, lock: o.captions?.lock === true || !avoid || pl.mode === "clear", band: o.captions?.band ?? "lower", ...(pl.mode === "lower" && o.captions?.lock !== true ? { lowerOnly: true } : {}) };
+                const set = { baseY: H / 2, lock: o.captions?.lock === true || !avoid || pl.mode === "clear" || pl.mode === "fit", band: o.captions?.band ?? "lower", ...(pl.mode === "lower" && o.captions?.lock !== true ? { lowerOnly: true } : {}) };
                 const placed = await p[INTERNAL].placeCuesByFace(f.r.captions.layer, set);
                 p[INTERNAL].keepPlacement(set, f.r.captions.layer);
                 // The placement on a frame (w238): where a cue moved, else
@@ -8329,14 +8465,14 @@
               const overSeconds = f.cues.reduce((m, c) => {
                 const mid = (c.start + c.end) / 2;
                 const piece = f.pf.find((q) => q.from <= mid + 1e-3 && q.end > mid - 1e-3);
-                return m + (piece && bandHits(band, [...piece.faces, ...piece.insets], H, 0) ? c.end - c.start : 0);
+                return m + (piece && bandHits(band, [...(plan[facts.indexOf(f)].chin ? piece.faces.map(faceCore) : piece.faces), ...piece.insets], H, 0) ? c.end - c.start : 0);
               }, 0);
               f.r.captions = { ...f.r.captions, placed: where, band: [Math.round(band.y0), Math.round(band.y1)], overlap: { seconds: Number(overSeconds.toFixed(2)), of: Number(f.cues.reduce((m, c) => m + c.end - c.start, 0).toFixed(2)), ...(clear && plan[facts.indexOf(f)].mode === "clear" ? { clearance: clear.clearance[facts.indexOf(f)] } : {}) },
                 fit: { ...(f.r.captions.fit ?? {}), size, ...(f.st.size > size + 1e-6 ? { shrunk: true, was: f.st.size } : {}) },
                 ...(res.moved.length ? { movedCues: res.moved } : {}),
                 ...(res.over.length ? { over: res.over, note: `${res.over.length} cue${res.over.length === 1 ? "" : "s"} play over a face or inset with no clear band in the safe zone (over): check the frame and move them by hand.` } : {}),
                 ...(plan[facts.indexOf(f)].mode === "lower" ? { lowerBand: { clearFor: plan[facts.indexOf(f)].clearFor } } : {}),
-                shared: { size, sameBand, from: null, covered: clear ? Number(overSeconds.toFixed(2)) : best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
+                shared: { size, sameBand, from: null, covered: clear || plan[facts.indexOf(f)].mode === "fit" ? Number(overSeconds.toFixed(2)) : best.covered, of: Number(total.toFixed(2)), ...(facesIn || insetsIn ? {} : { note: "No face or inset found in this reel's pieces." }) },
                 ...(res.frame ? { frame: res.frame.label } : {}) };
               if (res.frame) shown.push(res.frame);
             }
@@ -9689,6 +9825,8 @@
           const properties = {};
           if (x !== undefined) properties["position.x"] = x;
           if (y !== undefined) properties["position.y"] = y;
+          style.font ??= SYSTEM_FONT;
+          style.tracking ??= trackingFor(typeof style.size === "number" ? style.size : 128);
           return pm.layers.add("text", { name: name ?? content.slice(0, 40), ...(start !== undefined ? { start } : {}), ...(duration !== undefined ? { duration } : {}), ...(parent ? { parent } : {}), content: { text: content, ...style }, ...(Object.keys(properties).length ? { properties } : {}) });
         },
         set: async (layerId, patch) => {
@@ -9827,6 +9965,43 @@
           }
           const r = call("import_media_to_timeline", { path, ...(o.at !== undefined ? { at: o.at } : {}), ...(o.svg ? { svgMode: o.svg } : {}), ...(o.sequenceFps ? { sequence: { fps: o.sequenceFps } } : {}) });
           return { asset: needId(r.assetId, "pm.media.add"), layer: r.layerId ?? null };
+        },
+        // The subject of a clip as a clip of its own, right above it: what
+        // goes between the two is behind the subject.
+        cutout: async (clip, o = {}) => {
+          const at = "pm.media.cutout";
+          const all = strips();
+          const s = all.find((x) => x.id === clip) ?? fail(`${at}: no layer "${clip}".`);
+          if (s.type !== "video" || !s.assetId) fail(`${at}: ${s.name} is not a video clip.`);
+          if (o.subject !== undefined && !["person", "object"].includes(o.subject)) fail(`${at}: subject is "person" or "object" (default: people, else what stands out).`);
+          const behind = [o.behind ?? []].flat();
+          const under = behind.map((id) => all.find((x) => x.id === id) ?? fail(`${at}: no layer "${id}" to put behind.`));
+          const from = Math.max(s.from, o.start ?? (under.length ? Math.min(...under.map((x) => x.from)) : s.from));
+          const to = Math.min(s.end, o.end ?? (under.length ? Math.max(...under.map((x) => x.end)) : s.end));
+          if (!(to > from)) fail(`${at}: ${s.name} plays ${s.from}–${s.end} s, outside the time asked.`);
+          const { content } = await getLayers(clip);
+          const plain = (t) => s.sourceIn + (t - s.from) * (s.speed ?? 1);
+          // A remapped clip may show any of its media at any time.
+          const remapped = (content.timeRemap?.v ?? content.timeRemap) === true;
+          const keys = (content.sourceTime?.kf ?? []).map((k) => k.v);
+          const shown = remapped ? (keys.length ? keys : [content.sourceTime?.v ?? content.sourceTime ?? 0]) : [plain(from), plain(to)];
+          read.clear();
+          const r = JSON.parse(raw("script.cutout", JSON.stringify({
+            assetId: s.assetId, subject: o.subject ?? "auto",
+            start: Math.max(0, Math.min(...shown) - 0.1), end: Math.max(...shown) + 0.1,
+          })));
+          const [layer] = await pm.timeline.duplicate([clip], { at: s.from });
+          await edit([
+            { type: "set_content", target: layer, patch: { asset: r.assetId } },
+            { type: "set_layer", target: layer, patch: { name: `${s.name} cutout` } },
+          ], "Cut out subject");
+          await pm.timeline.restack([layer], clip, "before");
+          if (from > s.from + 1e-3 || to < s.end - 1e-3) await pm.timeline.trim(layer, { start: from, end: to });
+          for (const [edge, moved] of [["in", from > s.from + 1e-3], ["out", to < s.end - 1e-3]]) {
+            if (moved) await pm.transitions.clear(layer, edge);
+          }
+          if (behind.length) await pm.timeline.restack(behind, clip, "before");
+          return { layer, media: r.assetId, subject: r.subject, coverage: r.coverage, start: from, end: to };
         },
         probe: async (s) => probe(await parallel("probe_media", source(s))),
         snapToSentences: (range, ws) => snapSentences(range, ws.map(wordOf)),
