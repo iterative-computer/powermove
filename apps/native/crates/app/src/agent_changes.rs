@@ -456,7 +456,7 @@ pub(crate) fn hold(kernel: &KernelHandle, project: &str, body: WriteBody, failed
             .and_then(Result::ok)
             .map(|ack| ack.reply)
     };
-    let Some(Reply::Gesture(gesture)) = call(Call::Gesture(GestureCall::Begin {
+    let Some(Reply::Gesture(gesture)) = call(Call::Gesture(GestureCall::Preview {
         label: BEFORE.into(),
     })) else {
         return Err("The project is busy.".into());

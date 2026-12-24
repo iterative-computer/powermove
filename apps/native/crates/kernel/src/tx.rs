@@ -73,6 +73,13 @@ pub struct Writer {
     pub generation: u32,
 }
 
+/// Who a rollback belongs to that could not leave history with the edits it
+/// takes back: nobody, so undoing an agent's turn does not undo it too.
+const ROLLED_BACK: Writer = Writer {
+    realm: u32::MAX,
+    generation: 0,
+};
+
 /// Who is calling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Caller {
@@ -410,6 +417,12 @@ pub enum EditCall {
 #[derive(Clone, Debug)]
 pub enum GestureCall {
     Begin {
+        label: String,
+    },
+    /// A gesture that only shows the project another way for a while (the
+    /// project before an agent's turn) and is always cancelled: work brought
+    /// back after a crash is never what it showed.
+    Preview {
         label: String,
     },
     /// A provisional step. `replace`: supersede the previous step (from-start
@@ -766,6 +779,8 @@ pub struct Project {
     /// Writers whose edit was ended for a waiting call: their writes are
     /// refused until they finish, abort or begin an edit again.
     lapsed: HashSet<Writer>,
+    /// The last [`GestureCall::Preview`].
+    preview: Option<u64>,
     /// The ticket a waiting call already answers to, reused by the deferred
     /// step it runs (an external undo in another realm).
     reuse_ticket: Option<u64>,
@@ -833,6 +848,7 @@ impl Project {
             waiting: VecDeque::new(),
             wait_limit: UNDO_WAIT_LIMIT,
             lapsed: HashSet::new(),
+            preview: None,
             reuse_ticket: None,
             tickets: HashMap::new(),
             outbox: Vec::new(),
@@ -2198,15 +2214,68 @@ impl Project {
             true,
         ) {
             Ok((changed, _)) => {
+                if let Some(mark) = since
+                    && changed
+                {
+                    self.settle_rollback(targets, &records, mark, conflicts > 0);
+                }
                 let undone: HashSet<u64> = records.iter().map(|r| r.id).collect();
                 self.record_writers
                     .retain(|id, owner| !(targets.contains(owner) && undone.contains(id)));
+                if since.is_some() && conflicts > 0 {
+                    // The person changed some of it since, and theirs stays.
+                    return Reply::Workspace(Value::Object(
+                        [
+                            ("status".into(), Value::from("partly_undone")),
+                            ("conflicts".into(), Value::Number(conflicts as f64)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    ));
+                }
                 Reply::Applied {
                     revision: self.revision(),
                     changed,
                 }
             }
             Err(error) => Reply::Throw(error.into()),
+        }
+    }
+
+    /// After a rollback from `mark` was recorded over `records`: what it took
+    /// back must not come back, neither with the person's Undo nor with an
+    /// Undo of the agent's turn. Edits one other person made meanwhile become
+    /// their one step, without the edits rolled back around them; otherwise
+    /// the rollback stays a step of its own that belongs to nobody.
+    fn settle_rollback(
+        &mut self,
+        targets: &[Writer],
+        records: &[crate::history::HistoryRecord],
+        mark: &crate::HistoryMark,
+        partly: bool,
+    ) {
+        let theirs: Vec<_> = records
+            .iter()
+            .filter(|r| {
+                self.record_writers
+                    .get(&r.id)
+                    .is_none_or(|owner| !targets.contains(owner))
+            })
+            .collect();
+        let owner = theirs
+            .first()
+            .and_then(|r| self.record_writers.get(&r.id).copied());
+        let one = owner.filter(|w| {
+            !partly && theirs.iter().all(|r| self.record_writers.get(&r.id) == Some(w))
+        });
+        if let (Some(owner), Some(last)) = (one, theirs.last())
+            && let Some(id) =
+                self.store
+                    .squash_since_as(mark, &last.label.to_string(), Some(last.origin))
+        {
+            self.record_writers.insert(id, owner);
+        } else if let Some(record) = self.store.history().peek_undo() {
+            self.record_writers.insert(record.id, ROLLED_BACK);
         }
     }
 
@@ -2654,6 +2723,13 @@ impl Project {
 
     fn gesture(&mut self, caller: Caller, txid: Option<TxId>, call: GestureCall) -> Ack {
         match call {
+            GestureCall::Preview { label } => {
+                let ack = self.gesture(caller, txid, GestureCall::Begin { label });
+                if let Reply::Gesture(id) = ack.reply {
+                    self.preview = Some(id);
+                }
+                ack
+            }
             GestureCall::Begin { label } => {
                 let id = self.open_lease(caller, LeaseKind::Gesture, &label);
                 self.ack(
@@ -2699,6 +2775,15 @@ impl Project {
                 self.ack(txid, None, notice, Reply::Bool(true))
             }
         }
+    }
+
+    /// Whether what the project shows is a [`GestureCall::Preview`].
+    pub(crate) fn previewing(&self) -> bool {
+        self.preview.is_some_and(|id| {
+            self.entry
+                .as_ref()
+                .is_some_and(|e| e.leases.iter().any(|l| l.id == id))
+        })
     }
 
     fn gesture_lease(&self, id: u64, owner: Writer) -> Option<Lease> {

@@ -2028,14 +2028,14 @@ impl McpSession {
         before_state: &std::collections::BTreeMap<String, Value>,
     ) -> Result<bool> {
         let until = Instant::now() + DRAG_WAIT;
-        let (mut host, revision) = loop {
+        let (mut host, revision, whole) = loop {
             let mut host = Automation::fenced(&self.host, document)?;
             let undone = match around {
                 None => host.undo(project, Origin::Mcp, self.writer),
                 Some((mark, label)) => host.undo_since(project, mark, label),
             };
             match undone {
-                Ok(ack) => break (host, ack.revision),
+                Ok(ack) => break (host, ack.revision, !matches!(ack.reply, pm_kernel::Reply::Workspace(_))),
                 Err(e) if !e.message.contains(DRAGGING) || Instant::now() >= until => return Err(e),
                 Err(_) => drop(host),
             }
@@ -2080,7 +2080,7 @@ impl McpSession {
             }
         }
         self.script_state = before_state.clone();
-        Ok(true)
+        Ok(whole)
     }
 
     /// Takes back the Undo step of a script whose edits cancelled out (the
@@ -2774,7 +2774,7 @@ fn outcome(
             );
         } else if rollback_blocked {
             result["note"] = json!(
-                "Another edit landed while the script ran, so its earlier changes could not be rolled back automatically (see undo). Read the project before retrying."
+                "Another edit landed while the script ran, so its earlier changes could not all be rolled back automatically (see undo). Read the project before retrying."
             );
         } else if changed && keep_partial {
             result["note"] = json!(
