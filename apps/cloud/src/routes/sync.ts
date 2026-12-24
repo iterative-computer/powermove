@@ -21,7 +21,7 @@ import { usage } from '../storage';
 import { accept, expose, restart } from '../sync/decide';
 import { downloads, listObjects, mediaKey, objectsFor, readLink } from '../sync/fetch';
 import { oldMedia, removeMedia, restoreMedia } from '../sync/footage';
-import { exposureOf, unread } from '../sync/guests';
+import { exposureOf } from '../sync/guests';
 import { push } from '../sync/push';
 import { extensionHistory, libraryOf, projectHistory, refState } from '../sync/refs';
 import { V2Error } from '../v2-error';
@@ -117,7 +117,7 @@ export const syncRoutes = new Hono<Env>()
   })
   .get('/:projectId/exposure', async (c) => {
     const { access } = await member(c), { db } = c.var.data;
-    return c.json(await exposureOf(db, access.projectId, await unread(db, access.projectId, await libraryOf(db, access.workspaceId))));
+    return c.json(await exposureOf(db, access.projectId, await libraryOf(db, access.workspaceId)));
   })
   .post('/:projectId/exposure', async (c) => {
     const { access: { projectId }, caller } = await member(c), asked = await body(c, Sync.Expose.Req);
@@ -132,7 +132,7 @@ export const syncRoutes = new Hono<Env>()
   .post('/:projectId/restart', async (c) => {
     const { access: { projectId, as }, caller } = await member(c), asked = await body(c, Sync.Restart.Req);
     if (as !== 'owner') throw new V2Error(403, 'owners_only');
-    await requirePerson(c, 'start_history_again', { projectId, to: asked.to, extensions: asked.extensions.map(({ id, to }) => `${id} ${to}`) });
+    await requirePerson(c, 'start_history_again', { projectId, from: asked.from, to: asked.to, extensions: asked.extensions.map(({ id, from, to }) => `${id} ${from} ${to}`) });
     return c.json(await restart(c.var.data, caller, projectId, asked));
   });
 

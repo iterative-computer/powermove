@@ -34,7 +34,7 @@ test('a guest reads an extension only once a person said yes to it, and then as 
   const s = await studio(data), v1 = await lineOf(source('glow', 'one')), film = await commitOf({ a: '1', ...lock({ [glow]: { id: 'glow', tree: v1.tree } }) });
   const moves = { also: v1.objects, extensions: [line(glow, 'glow', null, v1.commit)] };
   const asked = await pushed(s.member, s.film, null, film, moves);
-  expect(asked).toEqual({ status: 409, body: { error: { code: 'needs_yes', exposures: [{ projectId: s.film, name: 'film', guests: [{ id: s.guest.id, name: 'Jude' }], extensions: [{ id: glow, extensionId: 'glow', tree: v1.tree }] }] } } });
+  expect(asked).toEqual({ status: 409, body: { error: { code: 'needs_yes', exposures: [{ projectId: s.film, name: 'film', guests: [{ id: s.guest.id, name: 'Jude', invited: false }], extensions: [{ id: glow, extensionId: 'glow', tree: v1.tree }], open: [] }] } } });
   expect((await pushed(s.member, s.film, null, film, { ...moves, withhold: true })).body.project).toMatchObject({ commit: film.commit, waiting: false });
   // Until then the guest has nothing new, can't get at it, and can't push past it.
   expect(await refs(s.guest, s.film)).toMatchObject({ project: null, extensions: [] });
@@ -135,7 +135,7 @@ test('only an owner starts the history again; the old one can’t be read or com
   const root = await commitOf({ a: '3', ...lock({ [glow]: { id: 'glow', tree: s.v1.tree } }) }), glow2 = await lineOf({ ...source('glow', 'one') }, []), fresh = await lineOf(source('glow', 'anew'));
   await s.owner.send(s.film, [...root.objects, ...glow2.objects, ...fresh.objects]);
   const asked = { from: film2.commit, to: root.commit, extensions: [line(glow, 'glow', s.v1.commit, fresh.commit)] }, path = `/v2/projects/${s.film}/restart`;
-  const again = (who: Who) => who.signed('start_history_again', { projectId: s.film, to: root.commit, extensions: [`${glow} ${fresh.commit}`] }, 'POST', path, asked);
+  const again = (who: Who) => who.signed('start_history_again', { projectId: s.film, from: film2.commit, to: root.commit, extensions: [`${glow} ${s.v1.commit} ${fresh.commit}`] }, 'POST', path, asked);
   expect(code(await s.owner.ask('POST', path, asked))).toEqual([403, 'person_required']);
   expect(code(await again(s.member))).toEqual([403, 'owners_only']);
   expect(code(await s.owner.ask('POST', `/v2/projects/${s.film}/push`, { from: film2.commit, to: root.commit }))).toEqual([409, 'not_forward']);
@@ -167,7 +167,7 @@ test('footage only old versions use can be taken out, and put back for 30 days',
   await pushed(s.owner, s.film, null, one);
   await pushed(s.owner, s.film, one.commit, two);
   const base = `/v2/workspaces/${s.workspace}/storage`, state = async (sha: string) => (await s.guest.ask('POST', `/v2/projects/${s.film}/downloads`, { media: [sha] })).body.media[0].state;
-  expect((await s.owner.ask('GET', `${base}/old`)).body).toEqual({ media: [{ sha256: a, size: 8, projects: [{ id: s.film, name: 'film' }] }] });
+  expect((await s.owner.ask('GET', `${base}/old`)).body).toEqual({ media: [{ sha256: a, size: 8, kind: 'original', projects: [{ id: s.film, name: 'film' }] }] });
   expect(code(await s.member.ask('GET', `${base}/old`))).toEqual([403, 'owners_only']);
   expect((await s.owner.ask('POST', `${base}/remove`, { media: [a, b] })).body.error).toEqual({ code: 'in_use', media: [b] });
   const before = (await s.member.ask('GET', base)).body;

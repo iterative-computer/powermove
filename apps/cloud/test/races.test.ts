@@ -41,7 +41,7 @@ race('two owners going at once never leave a team without one', () => withData(a
 race('one signature, one invite and one document are each used once', () => withData(async (data) => {
   const { someone } = await cloud(data, () => localData(url!)), jude = await someone('jude', { plan: 'aerolite' }), film = await jude.project('film');
   for (let round = 0; round < ROUNDS; round++) {
-    const guest = await someone(`guest${round}`), proof = await jude.proof('invite', { projectId: film, to: guest.email });
+    const guest = await someone(`guest${round}`), proof = await jude.proof('invite', { projectId: film, to: guest.email, extensions: [] });
     const sent = await Promise.all([1, 2, 3].map(() => jude.call('POST', `/v2/projects/${film}/invites`, { to: guest.email }, proof)));
     expect(statuses(sent)).toEqual([201, 403, 403]);
     const { invite } = sent.find(([status]) => status === 201)![1];

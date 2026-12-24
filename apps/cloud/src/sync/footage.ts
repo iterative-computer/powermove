@@ -1,6 +1,7 @@
 /* What an owner does about a workspace's storage: files only old versions use can be taken out, held for 30 days, and put
    back until then. */
 import { sql } from 'drizzle-orm';
+import type { MediaKind } from '@powermove/registry/wire';
 import { ownerOf, type Caller } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
@@ -10,15 +11,16 @@ import { HOLD_DAYS } from '../storage';
 import { syncError } from '../v2-error';
 import { pushLock } from './push';
 
-/** What the newest version of any project names. One that was deleted may still be restored, so it counts. */
+/** What the newest version of any project names, and the one its guests are still on. A project that was deleted may be
+    restored, so it counts. */
 async function inUse(db: Db, workspaceId: string): Promise<Set<string>> {
-  const heads = rowsOf<{ tree: string }>(await db.execute(sql`select l.tree from project_refs r join projects p on p.id = r.project_id join object_links l on l.sha = r.commit where p.workspace_id = ${workspaceId}::uuid`));
+  const heads = rowsOf<{ tree: string }>(await db.execute(sql`select l.tree from project_refs r join projects p on p.id = r.project_id join object_links l on l.sha in (r.commit, r.guest_commit) where p.workspace_id = ${workspaceId}::uuid`));
   return new Set(await mediaIn(db, null, (await closureOf(db, null, heads.map(({ tree }) => tree))).files));
 }
 
 export async function oldMedia(db: Db, workspaceId: string) {
   const used = await inUse(db, workspaceId);
-  const files = rowsOf<{ sha256: string; size: string; projects: { id: string; name: string }[] }>(await db.execute(sql`select w.sha256, w.size, jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name) order by p.name) as projects
+  const files = rowsOf<{ sha256: string; size: string; kind: MediaKind; projects: { id: string; name: string }[] }>(await db.execute(sql`select w.sha256, w.size, min(m.kind) as kind, jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name) order by p.name) as projects
     from workspace_media w join project_media m on m.sha256 = w.sha256 and m.state = 'stored' join projects p on p.id = m.project_id and p.workspace_id = w.workspace_id
     where w.workspace_id = ${workspaceId}::uuid and w.removed_at is null and w.leased_until is null and p.deleted_at is null group by w.sha256, w.size order by w.size desc, w.sha256`));
   return files.filter(({ sha256 }) => !used.has(sha256)).map((file) => ({ ...file, size: Number(file.size) }));

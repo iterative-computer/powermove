@@ -7,6 +7,7 @@ import type { Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import { closureOf, everything, locksOf, manifestsOf } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
+import { sentInvites } from '../invites';
 import { headLock, projectRef, type Line } from './refs';
 
 /** The lines of a project's extensions, and of what those need. A guest's own copy brings nothing in by what it says it
@@ -25,18 +26,19 @@ async function usesOf(tx: Db, projectId: string, lock: LockEntry[], library: Map
   return uses;
 }
 
-interface Settled { exposure: Exposure | null }
 /** Brings what the project uses, and what its guests may read, up to its newest version and the library's. Answers with
     what they would read for the first time, when there is anyone to read it. Under the workspace's push lock. */
-export async function settle(tx: Db, projectId: string, library: Map<string, Line>): Promise<Settled> {
+export async function settle(tx: Db, projectId: string, library: Map<string, Line>): Promise<Exposure | null> {
   const ref = await projectRef(tx, projectId);
-  if (!ref) return { exposure: null };
+  if (!ref) return null;
   const lock = await headLock(tx, projectId), uses = await usesOf(tx, projectId, lock, library), used = [...uses].map((id) => library.get(id)!);
+  // Held here and on no line yet, an extension is source like any other.
+  const own = lock.filter(({ id }) => !library.has(id));
   // An extension a guest brought is theirs already, also once it has a line.
   await tx.execute(sql`insert into project_extensions (project_id, id, extension_id, used, guests)
     select ${projectId}::uuid, r.id, r."extensionId", true, exists (select 1 from project_versions v where v.project_id = ${projectId}::uuid and v.id = r.id and v.role = 'guest' and v.held and v.base is null)
-    from ${rows(used.map(({ id, extensionId }) => ({ id, extensionId })), 'id text, "extensionId" text')} on conflict (project_id, id) do update set used = true`);
-  await tx.execute(sql`update project_extensions set used = false where project_id = ${projectId}::uuid and used and id not in ${list(uses)}`);
+    from ${rows([...used, ...own].map(({ id, extensionId }) => ({ id, extensionId })), 'id text, "extensionId" text')} on conflict (project_id, id) do update set used = true`);
+  await tx.execute(sql`update project_extensions set used = false where project_id = ${projectId}::uuid and used and id not in ${list([...uses, ...own.map(({ id }) => id)])}`);
   const allowed = new Set(rowsOf<{ id: string }>(await tx.execute(sql`select id from project_extensions where project_id = ${projectId}::uuid and guests`)).map(({ id }) => id));
 
   // A line moves on for guests once all that its newest version needs may be read; the project once all it names may.
@@ -47,12 +49,12 @@ export async function settle(tx: Db, projectId: string, library: Map<string, Lin
   }
   const open = used.filter(({ id }) => !closed.has(id));
   await tx.execute(sql`update project_extensions pe set guest_commit = r.commit from ${rows(open.map(({ id, commit }) => ({ id, commit })), 'id text, commit text')} where pe.project_id = ${projectId}::uuid and pe.id = r.id`);
-  const whole = lock.every(({ id }) => !library.has(id) || allowed.has(id));
+  const whole = lock.every(({ id }) => allowed.has(id));
   if (whole) await tx.execute(sql`update project_refs set guest_commit = commit where project_id = ${projectId}::uuid`);
   await grant(tx, projectId, whole, open);
 
-  const unasked = used.filter(({ id }) => !allowed.has(id));
-  return { exposure: unasked.length ? await exposureOf(tx, projectId, unasked) : null };
+  const exposure = await exposureOf(tx, projectId, library);
+  return exposure.extensions.length && exposure.guests.length ? exposure : null;
 }
 
 /** Records what guests may read from now on: the project's versions when `whole`, and the lines that moved for them. */
@@ -66,31 +68,33 @@ async function grant(tx: Db, projectId: string, whole: boolean, lines: Line[]): 
       and not exists (select 1 from project_objects o where o.project_id = c.project_id and o.sha = c.sha and o.leased_until is null)`))) { give.add(sha); trees.add(tree); }
     await tx.execute(sql`update project_media set guests = true where project_id = ${projectId}::uuid and leased_until is null and not guests`);
   }
-  // Every version of an extension the project's history names, held ones too, once the extension itself may be read. One
-  // that is on no line came with the project.
-  for (const { tree } of rowsOf<{ tree: string }>(await tx.execute(sql`select v.tree from project_versions v join projects p on p.id = v.project_id where v.project_id = ${projectId}::uuid
-    and case when exists (select 1 from workspace_extensions e where e.workspace_id = p.workspace_id and e.id = v.id) then exists (select 1 from project_extensions pe where pe.project_id = v.project_id and pe.id = v.id and pe.guests) else ${whole} end
+  // Every version of an extension the project's history names, held ones too, once the extension itself may be read.
+  for (const { tree } of rowsOf<{ tree: string }>(await tx.execute(sql`select v.tree from project_versions v where v.project_id = ${projectId}::uuid
+    and exists (select 1 from project_extensions pe where pe.project_id = v.project_id and pe.id = v.id and pe.guests)
     and not exists (select 1 from project_objects o where o.project_id = v.project_id and o.sha = v.tree and o.leased_until is null)`))) trees.add(tree);
   for (const sha of everything(await closureOf(tx, null, trees))) give.add(sha);
   await tx.execute(sql`insert into project_objects (project_id, sha) select ${projectId}::uuid, n.sha from jsonb_array_elements_text(${JSON.stringify([...give])}::jsonb) n(sha)
     on conflict (project_id, sha) do update set leased_until = null where project_objects.leased_until is not null`);
 }
 
-/** The project's guests and whoever is invited to be one, so there is somebody to read it. */
-const audience = sql`(exists (select 1 from project_guests g where g.project_id = p.id) or exists (select 1 from project_invites i where i.project_id = p.id and i.state = 'open' and i.expires_at > now()))`;
-export async function hasAudience(tx: Db, projectId: string): Promise<boolean> {
-  return rowsOf(await tx.execute(sql`select 1 from projects p where p.id = ${projectId}::uuid and ${audience}`)).length > 0;
-}
-
-export async function exposureOf(db: Db, projectId: string, lines: Line[]): Promise<Exposure> {
-  const [project] = rowsOf<{ name: string }>(await db.execute(sql`select name from projects where id = ${projectId}::uuid`));
+/** Who reads what a project's guests may: its guests, and whoever is invited to be one, by their invite. */
+export async function readersOf(db: Db, projectId: string): Promise<Exposure['guests']> {
   const guests = rowsOf<{ id: string; name: string }>(await db.execute(sql`select u.id, u.name from project_guests g join "user" u on u.id = g.user_id where g.project_id = ${projectId}::uuid order by u.id`));
-  return { projectId, name: project!.name, guests, extensions: lines.map(({ id, extensionId, tree }) => ({ id, extensionId, tree })).sort((a, b) => a.extensionId < b.extensionId ? -1 : 1) };
+  return [...guests.map((guest) => ({ ...guest, invited: false })), ...(await sentInvites(db, { projectId })).map(({ id, to }) => ({ id: `invite:${id}`, name: to, invited: true }))];
 }
 
-/** What the project's guests can't read yet of what it uses. */
-export async function unread(db: Db, projectId: string, library: Map<string, Line>): Promise<Line[]> {
-  return rowsOf<{ id: string }>(await db.execute(sql`select id from project_extensions where project_id = ${projectId}::uuid and used and not guests`)).flatMap(({ id }) => library.get(id) ?? []);
+/** The extensions a project's guests may read, and whoever joins them. */
+export async function openTo(db: Db, projectId: string): Promise<Exposure['open']> {
+  return rowsOf<Exposure['open'][number]>(await db.execute(sql`select id, extension_id as "extensionId" from project_extensions where project_id = ${projectId}::uuid and guests order by extension_id, id`));
+}
+
+/** What the project uses that its guests can't read yet, for a member to say yes to: each extension's newest version, and
+    the one held here where that is another. */
+export async function exposureOf(db: Db, projectId: string, library: Map<string, Line>): Promise<Exposure> {
+  const [project] = rowsOf<{ name: string }>(await db.execute(sql`select name from projects where id = ${projectId}::uuid`));
+  const waiting = rowsOf<{ id: string }>(await db.execute(sql`select id from project_extensions where project_id = ${projectId}::uuid and used and not guests`)), held = (await headLock(db, projectId)).filter((entry) => entry.held);
+  const extensions = waiting.flatMap(({ id }) => [library.get(id) ?? [], held.find((entry) => entry.id === id) ?? []].flat().map(({ extensionId, tree }) => ({ id, extensionId, tree })));
+  return { projectId, name: project!.name, guests: await readersOf(db, projectId), open: await openTo(db, projectId), extensions: [...new Map(extensions.map((one) => [`${one.id} ${one.tree}`, one])).values()].sort((a, b) => a.extensionId < b.extensionId ? -1 : 1) };
 }
 
 /** Forgets every version guests were given, for a history that starts again. */

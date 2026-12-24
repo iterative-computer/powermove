@@ -7,6 +7,7 @@ import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
 import { locksOf, manifestsOf, readable } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
+import { takesOnlyProxies } from './proxies';
 
 export type RefState = z.infer<typeof Sync.Refs.Res>;
 type Role = Stamp['as'];
@@ -43,17 +44,19 @@ const isMarked = sql`(v.guest_mark and v.accepted_at is null)`;
 export async function refState(db: Db, access: ProjectAccess): Promise<RefState> {
   const guest = access.as === 'guest', ref = await projectRef(db, access.projectId), commit = guest ? ref?.guestCommit ?? null : ref?.commit ?? null;
   const [pushed] = commit === null ? [] : rowsOf<StampRow>(await db.execute(sql`select ${stampColumns(sql`c.by`, sql`c.role`, sql`c.at`)} from project_commits c where c.project_id = ${access.projectId}::uuid and c.sha = ${commit}`));
+  // Guests may still be on a version from before the project let go of an extension.
+  const lock = commit === null ? [] : (await locksOf(db, access, [commit])).get(commit) ?? [];
   const extensions = rowsOf<StampRow & { id: string; extension_id: string; commit: string; tree: string; waiting: boolean; known: boolean }>(await db.execute(sql`
     select e.id, e.extension_id, c.sha as commit, c.tree, c.sha <> e.commit as waiting, ${knownTo(access, sql`c.by`)} as known, ${stampColumns(sql`c.by`, sql`c.role`, sql`c.at`)}
     from project_extensions pe join workspace_extensions e on e.workspace_id = ${access.workspaceId}::uuid and e.id = pe.id
     join extension_commits c on c.workspace_id = e.workspace_id and c.id = e.id and c.sha = ${guest ? sql`pe.guest_commit` : sql`e.commit`}
-    where pe.project_id = ${access.projectId}::uuid and pe.used ${guest ? sql`and pe.guests` : sql``} order by e.extension_id`));
-  const held = commit === null ? [] : ((await locksOf(db, access, [commit])).get(commit) ?? []).filter((entry) => entry.held);
+    where pe.project_id = ${access.projectId}::uuid and ${guest ? sql`pe.guests and (pe.used or pe.id in ${list(lock.map(({ id }) => id))})` : sql`pe.used`} order by e.extension_id`));
+  const held = lock.filter((entry) => entry.held);
   const versions = new Map(rowsOf<Version>(await db.execute(sql`select v.id, v.tree, ${isMarked} as marked, ${stampColumns(sql`v.by`, sql`v.role`, sql`v.at`)}, v.guest as guest_id, (select u.name from "user" u where u.id = v.guest) as guest_name, ${iso(sql`v.guest_at`)} as guest_at
     from project_versions v where v.project_id = ${access.projectId}::uuid and v.tree in ${list(held.map(({ tree }) => tree))}`)).map((row) => [`${row.id} ${row.tree}`, row]));
   const blocked = rowsOf<{ id: string; tree: string }>(await db.execute(sql`select b.id, b.tree from extension_blocks b where b.workspace_id = ${access.workspaceId}::uuid ${guest ? sql`and ${readable(access, sql`b.tree`)}` : sql``} order by b.at`));
   return {
-    as: access.as,
+    as: access.as, proxiesOnly: await takesOnlyProxies(db, access.workspaceId),
     project: pushed ? { commit: commit!, by: stampOf(pushed), waiting: ref!.commit !== commit } : null,
     extensions: extensions.map((row) => ({ id: row.id, extensionId: row.extension_id, commit: row.commit, tree: row.tree, by: stampOf(row, row.known), waiting: row.waiting })),
     held: held.flatMap(({ id, extensionId, tree, held: hold }) => {
