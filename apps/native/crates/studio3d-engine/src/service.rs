@@ -484,6 +484,13 @@ impl StudioService {
             renderer.release_at_rest();
             self.last_trace_size = None;
         }
+        // Quick to make again, and hundreds of megabytes at 1080p.
+        #[cfg(feature = "oidn")]
+        DENOISER.with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = None;
+            }
+        });
     }
 
     /// See [`pm_render::scene3d::provider::Backend::expect_motion`].

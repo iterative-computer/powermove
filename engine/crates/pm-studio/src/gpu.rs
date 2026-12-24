@@ -2585,6 +2585,8 @@ pub struct Renderer {
     #[cfg(all(feature="oidn",target_os="macos"))]
     oidn_mtl: [Option<oidn_zero_copy::SharedMetalBuffer>; 3],
     #[cfg(all(feature="oidn",target_os="macos"))]
+    aov_mtl: Option<oidn_zero_copy::SharedMetalBuffer>,
+    #[cfg(all(feature="oidn",target_os="macos"))]
     oidn_zc:Option<oidn_zero_copy::ZeroCopyOidn>,
     #[cfg(all(feature="oidn",target_os="macos"))]
     oidn_zc_failed: bool,
@@ -2953,6 +2955,7 @@ impl Renderer {
             #[cfg(all(feature="metalfx",target_os="macos"))] parked_fx:None,
             #[cfg(all(feature="metalfx",feature="oidn",target_os="macos"))] settling:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_mtl:[accum_mtl,bgsum_mtl,gbuf_mtl],
+            #[cfg(all(feature="oidn",target_os="macos"))] aov_mtl:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc_failed: false,
             #[cfg(all(feature="oidn",target_os="macos"))] last_zc_oidn_timings: None,
@@ -2989,14 +2992,25 @@ impl Renderer {
         Ok(true)
     }
 
-    /// Lets go of what only tracing needs: the film, the scaler's pictures
-    /// and the notes on lamps. The scene, the pipelines and the scaler stay,
-    /// so the next trace starts at once, but from its first sample.
+    /// Lets go of what only tracing needs: the film, the denoiser's networks,
+    /// the scaler's pictures and the notes on lamps. The scene, the pipelines
+    /// and the scaler stay, so the next trace starts at once, but from its
+    /// first sample.
     pub fn release_at_rest(&mut self) {
         if self.film_released { return; }
         self.film_released=true;
         self.replace_film(4);
         self.release_glow_notes();
+        if let Some(compaction) = &mut self.compaction {
+            compaction.release(&self.device);
+        }
+        #[cfg(all(feature="oidn",target_os="macos"))]
+        {
+            self.floor_light.rest();
+            if let Some(zc) = self.oidn_zc.as_mut() {
+                zc.rest();
+            }
+        }
         #[cfg(all(feature="metalfx",target_os="macos"))]
         self.rest_scalers();
     }
@@ -3030,6 +3044,8 @@ impl Renderer {
         self.ebuf=buffer("ebuf",(pixels*16).max(64),rw);
         self.ebuf_full=false;
         self.aov=buffer("aov",64,rw);
+        #[cfg(all(feature="oidn",target_os="macos"))]
+        { self.aov_mtl=None; }
         self.display=[buffer("display a",64,rw),buffer("display b",64,rw)];
         self.packed=buffer("packed",64,rw);
         self.readback=buffer("readback",64,wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST);
@@ -3189,12 +3205,19 @@ impl Renderer {
         let needed = u64::from(self.width) * u64::from(self.height) * 32;
         if self.aov.size() < needed {
             let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-            self.aov = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("aov"),
-                size: needed.max(64),
-                usage: rw,
-                mapped_at_creation: false,
-            });
+            #[cfg(all(feature = "oidn", target_os = "macos"))]
+            {
+                (self.aov, self.aov_mtl) = oidn_zero_copy::create_shared_buffer(&self.device, &self.queue, "aov", needed.max(64), rw);
+            }
+            #[cfg(not(all(feature = "oidn", target_os = "macos")))]
+            {
+                self.aov = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("aov"),
+                    size: needed.max(64),
+                    usage: rw,
+                    mapped_at_creation: false,
+                });
+            }
         }
     }
 
@@ -7036,6 +7059,8 @@ impl Renderer {
                     pixel[..3].fill(color[(y * row_width + x) * 4 + 3]);
                 }
             });
+            // As large as two of the film's planes, and not read again here.
+            *self.f32_readback.borrow_mut() = None;
             timings.guide_readback_ms=read_start.elapsed().as_secs_f64()*1000.;
             let denoise_start=Instant::now();
             if let Err(e) = denoise(&mut color, &mut shade, &albedo, &normal) {
