@@ -13,9 +13,10 @@ import { closureOf, mediaIn } from '../objects/closure';
 import { named, record, tell, within, type NoticeKind } from '../people';
 import { syncError, V2Error } from '../v2-error';
 import { assetsIn } from './proxies';
+import { blockedTrees } from './blocks';
 import { pushLock } from './lines';
 import { about } from './push';
-import { iso, knownTo, stampColumns, stampOf, type StampRow } from './refs';
+import { guestsOn, iso, knownTo, stampColumns, stampOf, type StampRow } from './refs';
 
 type Body<K extends 'Ask' | 'Accept' | 'Fail'> = z.infer<(typeof Renders)[K]['Req']>['body'];
 type Asked = Body<'Ask'>;
@@ -50,34 +51,32 @@ async function requests(db: Db, access: ProjectAccess, userId: string, id?: stri
 }
 
 async function toRequests(db: Db, access: ProjectAccess, found: Row[]): Promise<RenderRequest[]> {
-  const versions = found.flatMap((row) => row.extensions.flatMap((one) => isRelease(one) ? [] : [one])), trees = list(new Set(versions.map(({ tree }) => tree)));
-  const blocked = new Set(versions.length ? rowsOf<{ tree: string }>(await db.execute(sql`select tree from extension_blocks where workspace_id = ${access.workspaceId}::uuid and tree in ${trees}`)).map(({ tree }) => tree) : []);
+  const versions = found.flatMap((row) => row.extensions.flatMap((one) => isRelease(one) ? [] : [one]));
+  const blocked = versions.length ? await blockedTrees(db, access.workspaceId) : new Set<string>();
   // A guest is told of the extensions they may read, and of no others.
   const told = access.as !== 'guest' || !versions.length ? null : new Set(rowsOf<{ id: string; tree: string }>(await db.execute(sql`select r.id, r.tree from ${rows(versions.map(({ id, tree }) => ({ id, tree })), 'id text, tree text')}
     join project_extensions pe on pe.project_id = ${access.projectId}::uuid and pe.id = r.id and pe.guests where ${guestsRead(sql`pe.project_id`, sql`r.tree`)}`)).map(({ id, tree }) => `${id} ${tree}`));
-  // Whose change a version carries now, and carried when it was asked for: accepted since, it still runs as it was sent.
-  const now = versions.length ? await marks(db, access.projectId, versions) : new Map<string, NonNullable<LockedExtension['guest']>>();
-  const guests = list(new Set([...versions.flatMap(({ guest }) => guest?.id ?? []), ...[...now.values()].flatMap(({ id }) => id ?? [])]));
+  // Whose changes a version carries now, and carried when it was asked for: accepted since, it still runs as it was sent.
+  const now = versions.length ? await marks(db, access.projectId, versions) : new Map<string, LockedExtension['guests']>();
+  const guests = list(new Set([...versions.flatMap((one) => one.guests), ...[...now.values()].flat()].flatMap(({ id }) => id ?? [])));
   const names = new Map(versions.length ? rowsOf<{ id: string; name: string; known: boolean }>(await db.execute(sql`select u.id, u.name, ${knownTo(access, sql`u.id`)} as known from "user" u where u.id in ${guests}`)).map((row) => [row.id, row]) : []);
-  const stamp = (guest: NonNullable<LockedExtension['guest']>): Stamp => stampOf({ user_id: guest.id, user_name: names.get(guest.id ?? '')?.name ?? null, role: 'guest', at: guest.at }, names.get(guest.id ?? '')?.known ?? false);
+  const stamp = (guest: LockedExtension['guests'][number]): Stamp => stampOf({ user_id: guest.id, user_name: names.get(guest.id ?? '')?.name ?? null, role: 'guest', at: guest.at }, names.get(guest.id ?? '')?.known ?? false);
   const person = (id: string | null, name: string | null, known: boolean) => id !== null && known ? { id, name: name ?? '' } : null;
   return found.map((row) => ({
     id: row.id, projectId: row.project_id, commit: row.commit, comp: row.comp, settings: row.settings,
     extensions: row.extensions.filter((one) => isRelease(one) || !told || told.has(`${one.id} ${one.tree}`)).map((one) => {
       if (isRelease(one)) return one;
-      const guest = one.guest ?? now.get(`${one.id} ${one.tree}`);
-      return { id: one.id, extensionId: one.extensionId, tree: one.tree, guest: guest ? stamp(guest) : null, blocked: blocked.has(one.tree) };
+      const carries = one.guests.length ? one.guests : now.get(`${one.id} ${one.tree}`) ?? [];
+      return { id: one.id, extensionId: one.extensionId, tree: one.tree, guests: carries.map(stamp), blocked: blocked.has(one.tree) };
     }),
     from: person(row.asked_by, row.from_name, row.from_known), to: person(row.asked_of, row.to_name, row.to_known), state: row.state,
     askedAt: row.asked_at, expiresAt: row.expires_at, answeredAt: row.answered_at, endedAt: row.ended_at, drive: row.drive, failure: row.failure,
     video: row.video === null ? null : { sha256: row.video, size: Number(row.video_size ?? 0), state: row.video_state === 'stored' ? 'stored' : 'removed' },
   }));
 }
-/** Whose unaccepted change each of these versions of the project carries. */
-async function marks(db: Db, projectId: string, versions: { id: string; tree: string }[]): Promise<Map<string, NonNullable<LockedExtension['guest']>>> {
-  return new Map(rowsOf<{ id: string; tree: string; guest: string | null; at: string }>(await db.execute(sql`select v.id, v.tree, v.guest, ${iso(sql`v.guest_at`)} as at from project_versions v
-    where v.project_id = ${projectId}::uuid and v.guest_mark and v.accepted_at is null and v.tree in ${list(new Set(versions.map(({ tree }) => tree)))}`)).map(({ id, tree, guest, at }) => [`${id} ${tree}`, { id: guest, at }]));
-}
+/** Everyone whose unaccepted change each of these versions of the project carries. */
+const marks = async (db: Db, projectId: string, versions: { tree: string }[]): Promise<Map<string, LockedExtension['guests']>> =>
+  new Map([...await guestsOn(db, projectId, versions.map(({ tree }) => tree))].map(([name, all]) => [name, all.map(({ user_id, at }) => ({ id: user_id, at }))]));
 
 export const listRenders = async (db: Db, access: ProjectAccess, userId: string) => toRequests(db, access, await requests(db, access, userId));
 /** One request the caller may see, or a 404. */
@@ -109,12 +108,12 @@ type Trouble = { id: string; why: 'unknown' | 'blocked' | 'not_theirs' };
     read, not a release of the Store, or blocked. */
 async function troubles(db: Db, access: ProjectAccess, extensions: Asked['extensions']): Promise<Trouble[]> {
   const versions = extensions.flatMap((one) => 'tree' in one ? [one] : []), releases = extensions.flatMap((one) => 'tree' in one ? [] : [{ id: one.id, repo: one.id.slice('store:'.length), release: one.release }]);
-  const found = rowsOf<{ id: string; blocked: boolean }>(await db.execute(sql`select r.id, exists (select 1 from extension_blocks b where b.workspace_id = ${access.workspaceId}::uuid and b.tree = r.tree) as blocked
+  const blocked = await blockedTrees(db, access.workspaceId), found = rowsOf<{ id: string; tree: string }>(await db.execute(sql`select r.id, r.tree
     from ${rows(versions, 'id text, "extensionId" text, tree text')} join project_extensions pe on pe.project_id = ${access.projectId}::uuid and pe.id = r.id and pe.extension_id = r."extensionId"
     where (exists (select 1 from extension_commits x where x.workspace_id = ${access.workspaceId}::uuid and x.id = r.id and x.tree = r.tree and x.retired_at is null)
         or exists (select 1 from project_versions v where v.project_id = pe.project_id and v.id = r.id and v.tree = r.tree))
       ${access.as === 'guest' ? sql`and pe.guests and ${guestsRead(sql`pe.project_id`, sql`r.tree`)}` : sql``}`));
-  const there = new Map(found.map(({ id, blocked }) => [id, blocked]));
+  const there = new Map(found.map(({ id, tree }) => [id, blocked.has(tree)]));
   const known = new Set(releases.length ? rowsOf<{ id: string }>(await db.execute(sql`select r.id from ${rows(releases, 'id text, repo uuid, release uuid')} join releases s on s.id = r.release and s.repo_id = r.repo`)).map(({ id }) => id) : []);
   return [
     ...versions.flatMap(({ id }): Trouble[] => !there.has(id) ? [{ id, why: 'unknown' }] : there.get(id) ? [{ id, why: 'blocked' }] : []),
@@ -149,7 +148,7 @@ export async function askRender(data: Data, caller: Caller, projectId: string, a
     within('renders', rowsOf<{ open: number }>(await tx.execute(sql`select count(*)::int as open from render_requests r where r.asked_by = ${userId} and ${isOpen}`))[0]!.open);
 
     const marked = await marks(tx, projectId, asked.extensions.flatMap((one) => 'tree' in one ? [one] : []));
-    const extensions = asked.extensions.map((one) => 'tree' in one ? { ...one, guest: marked.get(`${one.id} ${one.tree}`) ?? null } : one) satisfies (LockedExtension | LockedRelease)[];
+    const extensions = asked.extensions.map((one) => 'tree' in one ? { ...one, guests: marked.get(`${one.id} ${one.tree}`) ?? [] } : one) satisfies (LockedExtension | LockedRelease)[];
     await tx.execute(sql`insert into render_requests (id, project_id, commit, comp, settings, extensions, asked_by, asked_of, expires_at)
       values (${asked.id}::uuid, ${projectId}::uuid, ${asked.commit}, ${asked.comp}, ${JSON.stringify(asked.settings)}::jsonb, ${JSON.stringify(extensions)}::jsonb, ${userId}, ${asked.to}, now() + ${week})`);
     const detail = { project: await about(tx, projectId), person: await named(tx, userId), render: { id: asked.id } };
