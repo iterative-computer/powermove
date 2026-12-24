@@ -2,13 +2,13 @@
 use super::{
     whose,
     ask_sheet::{Part, Pick, Row, Words},
+    conflict_sheet::{Choices, Clash, Key, Side, counted, said},
     extensions::called,
-    conflict_sheet::{Choices, Clash, Key, Side, said},
     settings::bytes,
     share_sheet::listed,
 };
 use pm_cloud_client::{
-    shared::{self, Answers, Asked, Conflicts, Joining, NotHere, Question, Reply, Secret, font_clash},
+    shared::{self, Answers, Asked, Conflicts, Extension, Joining, NotHere, Question, Reply, Secret, font_clash},
     transfer::Fetched,
     wire::{library::LibraryReaders, sync::{Exposure, Guests, Reader, Stamp}},
 };
@@ -140,8 +140,9 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
         Question::Conflicts(_) => return None,
     })
 }
-fn secrets(found: &[Secret]) -> Words<Say> {
-    let rows = (found.iter())
+/// Where each of `found` is, and what it looks like.
+pub fn found(found: &[Secret]) -> Vec<Row> {
+    (found.iter())
         .map(|s| {
             let at = match &s.extension {
                 Some(extension) => format!("{} · {}", called(extension.as_str()), place(s)),
@@ -150,7 +151,9 @@ fn secrets(found: &[Secret]) -> Words<Say> {
             let old = if s.latest { "" } else { "Only in older versions" };
             Row::new(at, kind(s.kind), old)
         })
-        .collect();
+        .collect()
+}
+fn secrets(found: &[Secret]) -> Words<Say> {
     let now = found.iter().any(|s| s.latest);
     let mut words = Words::new(
         "This Looks Like a Password or a Key",
@@ -159,7 +162,7 @@ fn secrets(found: &[Secret]) -> Words<Say> {
             false => "Nothing was sent. Only older versions have it: send the latest version alone, and those stay on this Mac.",
         },
     )
-    .rows("", rows);
+    .rows("", self::found(found));
     if now {
         words.agent = true;
     } else {
@@ -168,8 +171,8 @@ fn secrets(found: &[Secret]) -> Words<Say> {
     words
 }
 /// What the agent is asked to do about them: where each is, never what it is.
-pub fn take_out(found: &[Secret]) -> String {
-    let mut text = "Pushing this project stopped because something in it looks like a password or a key. Take each of these out. One an extension needs belongs in the extension’s saved settings, not in its code.\n".to_owned();
+pub fn take_out(what: &str, found: &[Secret]) -> String {
+    let mut text = format!("{what} something in it looks like a password or a key. Take each of these out. One an extension needs belongs in the extension’s saved settings, not in its code.\n");
     for s in found.iter().filter(|s| s.latest).take(AGENT_READS) {
         let at = match &s.extension {
             Some(id) => format!("{id}: {}", place(s)),
@@ -279,7 +282,7 @@ fn guests_read(exposures: &[Exposure]) -> Words<Say> {
     words.other = Some(("Push Without Them", Say::Reply(Reply::Withhold)));
     words
 }
-fn people(guests: &[Reader]) -> Vec<Row> {
+pub(super) fn people(guests: &[Reader]) -> Vec<Row> {
     let people: BTreeSet<_> = guests.iter().map(|g| (&g.name, g.invited)).collect();
     let row = |(name, invited): (&String, bool)| Row::new(name, if invited { "Invited" } else { "Guest" }, "");
     people.into_iter().map(row).collect()
@@ -351,24 +354,6 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
         }
         project.push(clash);
     }
-    let extensions = conflicts.extensions.iter().flat_map(|(extension, clashes)| {
-        clashes.iter().map(|c| {
-            let side = |file: &Option<pm_ext_history::File>| match file {
-                Some(file) => match std::str::from_utf8(&file.data) {
-                    Ok(text) => format!("{} lines", text.lines().count()),
-                    Err(_) => bytes(file.data.len() as u64),
-                },
-                None => "Deleted".into(),
-            };
-            Clash {
-                keys: vec![Key::Extension(c.id.clone())],
-                place: called(extension.id.as_str()),
-                what: c.path.clone(),
-                mine: side(&c.ours),
-                theirs: side(&c.theirs),
-            }
-        })
-    });
     let fonts = conflicts.fonts.iter().map(|c| {
         let side = |face: &LockedFace| match face {
             LockedFace::System { .. } => "Apple’s own".to_owned(),
@@ -382,7 +367,26 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
             theirs: side(&c.theirs),
         }
     });
-    project.into_iter().chain(extensions).chain(fonts).collect()
+    project.into_iter().chain(files(&conflicts.extensions)).chain(fonts).collect()
+}
+/// The files of extensions that both sides changed.
+pub fn files(extensions: &[(Extension, Vec<pm_ext_history::Clash>)]) -> impl Iterator<Item = Clash> {
+    let side = |file: &Option<pm_ext_history::File>| match file {
+        Some(file) => match std::str::from_utf8(&file.data) {
+            Ok(text) => counted(text.lines().count(), "line"),
+            Err(_) => bytes(file.data.len() as u64),
+        },
+        None => "Deleted".into(),
+    };
+    extensions.iter().flat_map(move |(extension, clashes)| {
+        clashes.iter().map(move |c| Clash {
+            keys: vec![Key::Extension(c.id.clone())],
+            place: called(extension.id.as_str()),
+            what: c.path.clone(),
+            mine: side(&c.ours),
+            theirs: side(&c.theirs),
+        })
+    })
 }
 /// Adds what the person chose to what the next pull is told.
 pub fn answer(answers: &mut Answers, choices: Choices) {

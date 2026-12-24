@@ -739,6 +739,9 @@ fn confirm(
 }
 /// A row's button (`action`) or its new value (`value`).
 pub fn act(input: &Value, at: At, cx: &mut App) {
+    if super::library::act(input, &at, cx) {
+        return;
+    }
     let id = input["id"].as_str().unwrap_or_default().to_owned();
     let Some(workspace) = chosen(cx) else {
         // Nothing was read yet: the one button there is asks again.

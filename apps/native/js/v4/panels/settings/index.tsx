@@ -146,6 +146,8 @@ const PICKERS: Record<string, string> = {
   appearance: "appearance",
   "open-projects-in": "projects",
 };
+/** The card of an extension's page `row` is on. */
+const cardOf = (row: Row) => row.group || "In This Project";
 function RowControl({
   row,
   model,
@@ -787,13 +789,13 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             />
           </div>
         </Group>
-        {detail.project && detail.project.length > 0 && (
-          <Group title="In This Project">
-            {detail.project.map((row) => (
+        {[...new Set(detail.project?.map(cardOf))].map((title) => (
+          <Group key={title} title={title}>
+            {detail.project!.filter((row) => cardOf(row) === title).map((row) => (
               <SettingRow key={row.id} row={row} model={model} />
             ))}
           </Group>
-        )}
+        ))}
         <Group title="Details">
           {detail.about && (
             <div role="group" label="About" metadata={{ settingsLayout: "row" }}>
