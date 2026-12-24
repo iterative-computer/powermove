@@ -858,6 +858,14 @@ impl McpSession {
             let needs_definitions = cleaned.iter().filter_map(|c| c.as_ref().ok()).any(|c| {
                 matches!(c["type"].as_str(), Some("add_effect" | "set_transition"))
             });
+            // A composition opened from its own handle changes the project, not
+            // the composition staged here.
+            if comp_arg.is_some()
+                && cleaned.iter().flatten().any(|c| c["type"] == "open_composition")
+            {
+                self.flush_script_staging(None)?;
+                return Ok(None);
+            }
             let mut staging = self.script_frames.lock().unwrap().staging.take();
             if staging.is_none() && !self.script_frames.lock().unwrap().script_committed {
                 return Ok(None);

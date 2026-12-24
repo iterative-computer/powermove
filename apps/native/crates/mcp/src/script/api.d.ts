@@ -1419,6 +1419,8 @@ interface AddLayerOptions { name?: string; x?: number; y?: number; start?: Secon
 type FrameFit = "frame" | "fill" | "centre" | "none";
 type LabelColor = "blue" | "violet" | "orange" | "red" | "yellow" | "green" | "teal" | "gray" | `#${string}`;
 interface LayerPatch { labelColor?: LabelColor | null; name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean;
+  /** One layer's place in the stack (0 is the top). */
+  index?: number;
   /** Place the picture in the composition frame: a 720×1280 clip in a 1920×1080 frame is 607.5×1080 with "frame", 1920×3413 with "fill", centred either way. */
   fit?: FrameFit;
   /** Reparent keeping where the layer shows at its start (its pose in composition pixels then); null unparents the same way. */
