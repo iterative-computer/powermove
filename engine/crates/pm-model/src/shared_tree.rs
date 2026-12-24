@@ -137,6 +137,10 @@ pub struct Facts {
     /// By asset id. The document's own record of an original is used where
     /// it has one, so only what it lacks need be here.
     pub assets: BTreeMap<String, Media>,
+    /// By asset id: the SHA-256 and length of the small copy of what the
+    /// asset is made of now. Only the caller knows them: what a pulled tree
+    /// says ([`proxies`]) is handed back here, or the next one lacks it.
+    pub proxies: BTreeMap<String, (String, u64)>,
     /// By the path a comment's file is kept at: its SHA-256 and length.
     pub comment_files: BTreeMap<String, (String, u64)>,
 }
@@ -347,9 +351,11 @@ impl Job<'_> {
                     &fields::ASSET,
                     &[key("assets"), object_step(id)],
                 );
-                match media {
-                    Some(media) => {
-                        done.with_member("media", &to_canonical_string(&media.to_value()))
+                let Some(media) = media else { return done };
+                let done = done.with_member("media", &to_canonical_string(&media.to_value()));
+                match id.as_str().and_then(|id| context.facts.proxies.get(id)) {
+                    Some((sha256, length)) => {
+                        done.with_member("proxy", &to_canonical_string(&stored(sha256, *length)))
                     }
                     None => done,
                 }
@@ -399,7 +405,7 @@ fn ids_json<'a>(ids: impl Iterator<Item = &'a JsString>) -> String {
 }
 
 impl Done {
-    /// Adds a member that sorts after `kind` and before `value`.
+    /// Adds a member that sorts after all there are and before `value`.
     fn with_member(mut self, name: &str, json: &str) -> Done {
         let at = self
             .bytes
@@ -948,10 +954,7 @@ impl Context<'_> {
 impl Media {
     fn to_value(&self) -> Value {
         match self {
-            Media::Bytes { sha256, length } => object([
-                ("length", Value::from(*length)),
-                ("sha256", Value::from(sha256.as_str())),
-            ]),
+            Media::Bytes { sha256, length } => stored(sha256, *length),
             Media::Sequence(s) => {
                 let frames = s.frames.iter().map(|(number, sha256, length)| {
                     object([
@@ -977,21 +980,9 @@ impl Media {
     }
 
     fn from_value(value: &Value) -> Option<Media> {
-        let whole = |v: &Value, key: &str| {
-            let n = v.get(key)?.as_f64()?;
-            (n.fract() == 0. && n.abs() <= 9_007_199_254_740_991.).then_some(n)
-        };
-        let length = |v: &Value| Some(whole(v, "length").filter(|n| *n >= 0.)? as u64);
-        let hash = |v: &Value| {
-            let hash = v.get("sha256")?.as_str()?;
-            let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-            (hash.len() == 64 && hash.bytes().all(hex)).then(|| hash.to_owned())
-        };
         let Some(sequence) = value.get("sequence") else {
-            return Some(Media::Bytes {
-                sha256: hash(value)?,
-                length: length(value)?,
-            });
+            let (sha256, length) = read_stored(value)?;
+            return Some(Media::Bytes { sha256, length });
         };
         // The names become files in a folder the person picks.
         let part = |key: &str| {
@@ -1009,11 +1000,10 @@ impl Media {
             let n = v.as_f64()?;
             (n >= 1. && n.fract() == 0. && n <= f64::from(u32::MAX)).then_some(n as u32)
         };
-        let frames = sequence
-            .get("frames")?
-            .as_array()?
-            .iter()
-            .map(|frame| Some((whole(frame, "number")? as i64, hash(frame)?, length(frame)?)));
+        let frames = sequence.get("frames")?.as_array()?.iter().map(|frame| {
+            let (sha256, length) = read_stored(frame)?;
+            Some((whole(frame, "number")? as i64, sha256, length))
+        });
         Some(Media::Sequence(Sequence {
             prefix: part("prefix")?,
             suffix: part("suffix")?,
@@ -1026,19 +1016,57 @@ impl Media {
     }
 }
 
+/// A file by what it holds.
+fn stored(sha256: &str, length: u64) -> Value {
+    object([
+        ("length", Value::from(length)),
+        ("sha256", Value::from(sha256)),
+    ])
+}
+
+fn read_stored(value: &Value) -> Option<(String, u64)> {
+    let hash = value.get("sha256")?.as_str()?;
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let length = whole(value, "length").filter(|n| *n >= 0.)? as u64;
+    (hash.len() == 64 && hash.bytes().all(hex)).then(|| (hash.to_owned(), length))
+}
+
+fn whole(value: &Value, key: &str) -> Option<f64> {
+    let n = value.get(key)?.as_f64()?;
+    (n.fract() == 0. && n.abs() <= 9_007_199_254_740_991.).then_some(n)
+}
+
 /// The bytes each asset of a tree is made of, by asset id. An asset that
 /// isn't here was shared before its file had been hashed.
 pub fn media(files: &Files) -> Result<BTreeMap<String, Media>, TreeError> {
+    of_assets(files, |file| file.media)
+}
+
+/// The small copy of each asset of a tree that has one, by asset id: its
+/// SHA-256 and length.
+pub fn proxies(files: &Files) -> Result<BTreeMap<String, (String, u64)>, TreeError> {
+    of_assets(files, |file| file.proxy)
+}
+
+fn of_assets<T>(
+    files: &Files,
+    part: impl Fn(File) -> Option<T>,
+) -> Result<BTreeMap<String, T>, TreeError> {
     let mut out = BTreeMap::new();
     for (path, bytes) in files
         .range("assets/".to_owned()..)
         .take_while(|(p, _)| p.starts_with("assets/"))
     {
         let file = File::read(path, bytes)?;
-        if let Some(media) = &file.media
-            && let Some(id) = file.id.as_ref().and_then(|id| id.as_str())
+        let id = file
+            .id
+            .as_ref()
+            .and_then(|id| id.as_str())
+            .map(str::to_owned);
+        if let Some(id) = id
+            && let Some(part) = part(file)
         {
-            out.insert(id.to_owned(), media.clone());
+            out.insert(id, part);
         }
     }
     Ok(out)
@@ -1063,6 +1091,7 @@ struct File {
     /// The ordered ids a project or a composition holds.
     order: Vec<JsString>,
     media: Option<Media>,
+    proxy: Option<(String, u64)>,
     value: Value,
 }
 
@@ -1112,12 +1141,19 @@ impl File {
             }
             _ => None,
         };
+        let proxy = match (kind, map.get("proxy")) {
+            (Kind::Asset, Some(proxy)) => {
+                Some(read_stored(proxy).ok_or_else(|| bad("its proxy isn't readable"))?)
+            }
+            _ => None,
+        };
         let value = map.remove("value").ok_or_else(|| bad("it has no value"))?;
         Ok(File {
             kind,
             id,
             order,
             media,
+            proxy,
             value,
         })
     }

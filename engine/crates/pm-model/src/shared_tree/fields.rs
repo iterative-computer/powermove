@@ -566,6 +566,7 @@ static ANIMATOR: Record = Record {
         ("seed", Prop),
         ("direction", Share),
         ("easing", Share),
+        ("timing", Share),
         ("shape", Share),
         ("unitOffset", Share),
         ("unitTotal", Share),

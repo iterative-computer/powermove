@@ -98,7 +98,8 @@ function lengthOf(media: unknown): number {
   return files.reduce((sum: number, file: unknown) => sum + (isRecord(file) && typeof file.length === 'number' && file.length > 0 ? file.length : 0), 0);
 }
 
-/** Every `"sha256": "<hash>"`: a file's, a comment's, each frame's of a sequence. */
+/** Every `"sha256": "<hash>"`: a file's, a comment's, each frame's of a sequence. Not what an extension keeps with an
+    asset (`ext`), which may be no file of ours. */
 function collect(value: unknown, into: Set<string>): void {
   const waiting = [value];
   while (waiting.length) {
@@ -107,7 +108,7 @@ function collect(value: unknown, into: Set<string>): void {
     if (!isRecord(next)) continue;
     for (const [key, item] of Object.entries(next)) {
       if (key === 'sha256' && typeof item === 'string' && isSha256Hex(item)) into.add(item);
-      else waiting.push(item);
+      else if (key !== 'ext') waiting.push(item);
     }
   }
 }
