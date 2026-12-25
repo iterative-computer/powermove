@@ -813,9 +813,9 @@ mod tests {
             (&team, json!({"do": "show"}), "Show Studio"),
             (&own, json!({"do": "library", "on": true}), "Keep your extensions in Robin’s Workspace the same on all your Macs"),
             (&team, json!({"do": "library", "on": false}), "Stop syncing Studio’s extensions"),
-            (&own, json!({"do": "takeExtension", "extension": "soft-glow", "workspace": "Studio"}), "Use Studio’s “soft-glow” on this Mac"),
-            (&own, json!({"do": "addToWorkspace", "extension": "soft-glow", "workspace": "Studio"}), "Add “soft-glow” to Studio"),
-            (&own, json!({"do": "removeFromWorkspace", "extension": "soft-glow"}), "Remove “soft-glow” from its workspace"),
+            (&own, json!({"do": "takeExtension", "extension": "soft-glow", "workspace": "Studio"}), "Use Studio’s “Soft Glow” on this Mac"),
+            (&own, json!({"do": "addToWorkspace", "extension": "soft-glow", "workspace": "Studio"}), "Add “Soft Glow” to Studio"),
+            (&own, json!({"do": "removeFromWorkspace", "extension": "soft-glow"}), "Remove “Soft Glow” from its workspace"),
         ] {
             let asked = asks(&cloud, link, request.clone());
             assert!(asked.as_ref().is_ok_and(|asked| asked.starts_with(said)), "{request}: {asked:?}");
