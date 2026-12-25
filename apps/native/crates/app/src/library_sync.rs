@@ -8,7 +8,7 @@ pub mod fake;
 use gpui::{App, AppContext as _, Global};
 use pm_cloud_client::{
     Error,
-    library::{Answers, Asked, Standing, Synced, ThisMac, Turned},
+    library::{Answers, Asked, Standing, Synced, Syncing, ThisMac, Turned},
     person::Key,
     transfer::Transfer,
     wire::{ExtensionCloudId, ExtensionId, Uuid, sync::ExtensionTree},
@@ -451,5 +451,6 @@ pub(crate) fn for_agent(
     args: &serde_json::Value,
 ) -> pm_mcp::Result<serde_json::Value> {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    here.with(By::Agent, |library| pm_compat_runner::shared_tools::library(library, args))
+    let call = |library: &Syncing<'_>| Ok(pm_compat_runner::shared_tools::library(library, args));
+    here.with(By::Agent, call).map_err(|e| pm_mcp::Error::invalid(e.to_string()))?
 }

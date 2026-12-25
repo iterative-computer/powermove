@@ -20,7 +20,7 @@ use pm_cloud_client::{
         sync::Exposure,
     },
 };
-use pm_compat_runner::shared_mac::{By, Here, OpenProject, Window};
+use pm_compat_runner::shared_mac::{By, Here, OpenProject, Window, roomy};
 use pm_kernel::Snapshot;
 use pm_model::Document;
 use pm_project_history::ProjectHistory;
@@ -658,7 +658,7 @@ pub fn render(profile: PathBuf, project: Project, shown: RenderDetail, cx: &mut 
         ended: None,
     };
     sharing.renders.insert(id.clone(), render);
-    let work = cx.background_spawn(async move {
+    let render = move || {
         let renderer = Renderer {
             cloud: &cloud,
             profile: &profile,
@@ -678,6 +678,9 @@ pub fn render(profile: PathBuf, project: Project, shown: RenderDetail, cx: &mut 
             drawn.store((share * 1000.) as u32, Ordering::Relaxed);
             !transfer.cancelled()
         })
+    };
+    let work = cx.background_spawn(async move {
+        roomy(render).unwrap_or_else(|e| Err(Error::Here(e.to_string())))
     });
     cx.spawn(async move |cx| {
         let ended = work.await;

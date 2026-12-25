@@ -228,7 +228,7 @@ impl ProxyStore {
             Err(e) => return Err(e.into()),
         };
         if file.metadata()?.len() != record.byte_size
-            || hash_reader(&mut file, &mut [0; 1 << 20], || {
+            || hash_reader(&mut file, || {
                 if cancelled() {
                     Err(ProxyError::Cancelled)
                 } else {
@@ -263,7 +263,7 @@ impl ProxyStore {
         fs::create_dir_all(destination.parent().expect("parent"))?;
         let mut src = File::open(media.path())?;
         let byte_size = src.metadata()?.len();
-        let blake3 = hash_reader(&mut src, &mut [0; 1 << 20], || Ok(()))?;
+        let blake3 = hash_reader(&mut src, || Ok(()))?;
         let record = StoredRecord {
             source_hash: source_hash.to_ascii_lowercase(),
             recipe: recipe.clone(),
@@ -306,13 +306,12 @@ impl ProxyStore {
 
 pub(crate) fn hash_file(
     path: &Path,
-    buffer: &mut [u8],
     changed: &str,
     checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<String> {
     let mut file = File::open(path)?;
     let before = file.metadata()?;
-    let hash = hash_reader(&mut file, buffer, checkpoint)?;
+    let hash = hash_reader(&mut file, checkpoint)?;
     let after = std::fs::metadata(path)?;
     if before.len() != after.len() || before.modified()? != after.modified()? {
         return Err(ProxyError::InvalidMedia(changed.into()));
@@ -322,13 +321,14 @@ pub(crate) fn hash_file(
 
 fn hash_reader(
     reader: &mut impl Read,
-    buffer: &mut [u8],
     mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<String> {
+    // Not on the stack, which may have room for half of it.
+    let mut buffer = vec![0; 1 << 20];
     let mut hasher = blake3::Hasher::new();
     loop {
         checkpoint()?;
-        let read = reader.read(buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -451,7 +451,7 @@ mod cancel_tests {
         let bytes = vec![7_u8; 3 * 1024 * 1024];
         let mut input = std::io::Cursor::new(bytes);
         let checks = Cell::new(0);
-        let result = hash_reader(&mut input, &mut [0; 1 << 20], || {
+        let result = hash_reader(&mut input, || {
             checks.set(checks.get() + 1);
             if checks.get() > 1 {
                 Err(ProxyError::Cancelled)
