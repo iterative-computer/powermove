@@ -1,0 +1,5 @@
+{
+  "$comment": "What extra storage costs a month, by the server's sum (apps/cloud billing/storage.ts) and the app's (collab/paying.rs): a yes to a limit is signed with its price, so both have to get the same whole cents. `prices` lists [GB, cents].",
+  "centsPerGb": 2.5,
+  "prices": [[0, 0], [1, 3], [100, 250], [250, 625], [333, 833], [500, 1250], [1000, 2500], [2000, 5000], [3000, 7500], [5000, 12500], [10000, 25000]]
+}

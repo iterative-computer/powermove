@@ -34,6 +34,9 @@ pub struct Live {
     pub configured: String,
     pub model: String,
     pub net: Arc<dyn crate::edge::Net>,
+    /// The team whose credits it spends, fixed when it started; the person's
+    /// own workspace otherwise.
+    pub team: Option<crate::inference::Team>,
     /// The turn's fence: false once the account it started on is signed
     /// out or replaced. An open stream stops, its reply is discarded and no
     /// tool runs after that.
@@ -658,7 +661,8 @@ fn deliver_live(
         }
         let shown: Vec<&str> = all.iter().map(|(_, v)| v.as_str()).collect();
         let safe = safe_failure(code, &failure, &shown);
-        let words = explain(&refused_words(code, &failure, &shown));
+        let theirs = live.team.as_ref().and_then(|team| team.refused(code, reason));
+        let words = explain(&theirs.unwrap_or_else(|| refused_words(code, &failure, &shown)));
         if entered {
             return Err(words);
         }

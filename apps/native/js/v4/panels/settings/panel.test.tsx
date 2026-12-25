@@ -656,6 +656,27 @@ test("an extension of a shared project says whose it is and what can be done the
   root.dispose();
   f.model.dispose();
 });
+test("an extension only the project has is listed without a switch or files of one's own", async () => {
+  const mine = { ...extension(), type: "Effects" as const, name: "Mine" };
+  const theirs = { ...mine, id: "theirs", name: "Theirs", source: "From Studio" as const, outside: true };
+  const f = fixture({ extensions: [mine, theirs] });
+  f.model.show("extensions");
+  f.model.setExtensionGroupOpen("Effects", true);
+  f.model.viewport("Effects", 0, 10);
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  find(root, "Mine", "switch");
+  expect(() => find(root, "Theirs", "switch")).toThrow();
+  f.actions.length = 0;
+  await event(root, find(root, "Details for Theirs").id, "click");
+  await Promise.resolve();
+  expect(f.actions).toEqual([]);
+  find(root, "Details");
+  expect(() => find(root, "Theirs", "switch")).toThrow();
+  expect(() => find(root, "Show in Finder")).toThrow();
+  root.dispose();
+  f.model.dispose();
+});
 test("an extension waiting on the person's OK says so and asks with Allow…", async () => {
   const waiting = "Waiting for your OK to use the clipboard";
   const f = fixture({ extensions: [{ ...extension(), waiting }, { ...extension(), id: "fixture-1", name: "Other" }] });

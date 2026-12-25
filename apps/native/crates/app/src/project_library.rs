@@ -413,7 +413,9 @@ impl ProjectLibrary {
             return Some(window);
         }
         let mtm = objc2::MainThreadMarker::new()?;
-        objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow()
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        // Pressed through accessibility while another app is in front.
+        app.keyWindow().or_else(|| app.orderedWindows().iter().find(|w| w.canBecomeMainWindow() && w.isVisible()))
     }
     fn effect(&mut self, effect: HostEffect, cx: &mut Context<Self>) {
         match effect {

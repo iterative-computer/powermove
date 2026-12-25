@@ -757,7 +757,7 @@ pub fn launch_prepared(
             }
             Some(model) => {
                 let effort = request.effort.as_deref().unwrap_or("");
-                let (model, fx_history) = crate::inference::for_thread(environment, model, effort, Some(&id))?;
+                let (model, fx_history) = crate::inference::for_thread(environment, model, effort, Some(&id), Some(project))?;
                 crate::aero::Options::for_server(
                     crate::aero::Model::live(model).with_media(environment.media.clone()),
                     fx_history,

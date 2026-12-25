@@ -7,6 +7,7 @@ import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
 import { locksOf, manifestsOf, readable } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
+import { calledSql } from '../people';
 import { blocksOf } from './blocks';
 import { takesOnlyProxies } from './proxies';
 
@@ -14,7 +15,7 @@ export type RefState = z.infer<typeof Sync.Refs.Res>;
 type Role = Stamp['as'];
 export const iso = (time: SQL) => sql`to_char(${time} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 /** The columns `stampOf` reads: who, from the server's own record. */
-export const stampColumns = (by: SQL, role: SQL, at: SQL) => sql`${by} as user_id, (select u.name from "user" u where u.id = ${by}) as user_name, ${role} as role, ${iso(at)} as at`;
+export const stampColumns = (by: SQL, role: SQL, at: SQL) => sql`${by} as user_id, ${calledSql(by)} as user_name, ${role} as role, ${iso(at)} as at`;
 export interface StampRow { user_id: string | null; user_name: string | null; role: Role; at: string }
 export const stampOf = (row: StampRow, known = true): Stamp => known && row.user_id !== null
   ? { user: { id: row.user_id, name: row.user_name ?? '' }, as: row.role, at: row.at }
@@ -78,12 +79,20 @@ export function page<T extends { sha: string }, U>(rows: T[], of: (row: T) => U)
   return { commits: rows.slice(0, PAGE).map(of), next: rows.length > PAGE ? rows[PAGE - 1]!.sha : null };
 }
 
+/** Whether somebody changed something in version `c`: not in one that only joins two others, nor in one that only notes
+    which extensions and fonts the project uses now. */
+const madeByHand = () => {
+  const rest = (tree: SQL) => sql`array_remove(array_remove(${tree}.files, ${tree}.facts->>'lock'), ${tree}.facts->>'fonts')`;
+  return sql`not exists (select 1 from object_links v where v.sha = c.sha and (cardinality(v.parents) > 1 or exists (select 1 from object_links t, object_links p, object_links u
+    where t.sha = v.tree and p.sha = v.parents[1] and u.sha = p.tree and t.folders = u.folders and ${rest(sql`t`)} = ${rest(sql`u`)})))`;
+};
+
 export async function projectHistory(db: Db, access: ProjectAccess, before?: string) {
-  const rows = rowsOf<StampRow & { sha: string }>(await db.execute(sql`select c.sha, ${stampColumns(sql`c.by`, sql`c.role`, sql`c.at`)} from project_commits c
+  const rows = rowsOf<StampRow & { sha: string; made: boolean }>(await db.execute(sql`select c.sha, ${madeByHand()} as made, ${stampColumns(sql`c.by`, sql`c.role`, sql`c.at`)} from project_commits c
     where c.project_id = ${access.projectId}::uuid and c.retired_at is null and ${readable(access, sql`c.sha`)}
       ${before ? sql`and c.seq < (select seq from project_commits b where b.project_id = c.project_id and b.sha = ${before} and b.retired_at is null)` : sql``}
     order by c.seq desc limit ${PAGE + 1}`));
-  return page(rows, (row) => ({ commit: row.sha, by: stampOf(row) }));
+  return page(rows, (row) => ({ commit: row.sha, made: row.made, by: stampOf(row) }));
 }
 
 export async function extensionHistory(db: Db, access: ProjectAccess, id: string, before?: string) {

@@ -231,8 +231,19 @@ pub struct Accounts {
     revision: AtomicU64,
     closed: AtomicBool,
     keys: Mutex<Keys>,
-    /// Aero on the Powermove account, and the refresh that last asked.
-    aero: Mutex<(crate::inference::Standing, u64)>,
+    aero: Mutex<Aero>,
+}
+/// Aero on the Powermove account.
+#[derive(Default)]
+struct Aero {
+    standing: crate::inference::Standing,
+    /// Whose plan `standing` is of.
+    payer: crate::inference::Payer,
+    /// The project it is asked for, and who paid for it when it last was.
+    project: Option<String>,
+    wanted: Option<Result<crate::inference::Payer, String>>,
+    /// The refresh that last asked.
+    asked: u64,
 }
 /// API keys from Settings › Providers, for Claude Code and Codex.
 #[derive(Default)]
@@ -478,7 +489,32 @@ impl Accounts {
     }
     /// Where Aero stands: signed out, on Free, or its models and credits.
     pub fn aero(&self) -> crate::inference::Standing {
-        self.aero.lock().unwrap().0.clone()
+        self.aero.lock().unwrap().standing.clone()
+    }
+    /// Whose plan and credits [`Accounts::aero`] is of.
+    pub fn aero_payer(&self) -> crate::inference::Payer {
+        self.aero.lock().unwrap().payer.clone()
+    }
+    /// The project [`Accounts::aero`] is asked for.
+    pub fn aero_project(&self) -> Option<String> {
+        self.aero.lock().unwrap().project.clone()
+    }
+    /// The window shows `project`, or who pays for it may have changed:
+    /// where Aero stands is read again if it did.
+    pub fn follow_payer(self: &Arc<Self>, project: Option<&str>) {
+        let Some(account) = &self.environment.powermove else {
+            return;
+        };
+        let payer = account.payer(project);
+        {
+            let mut aero = self.aero.lock().unwrap();
+            aero.project = project.map(str::to_owned);
+            if aero.wanted.as_ref() == Some(&payer) {
+                return;
+            }
+            aero.wanted = Some(payer);
+        }
+        self.refresh_aero();
     }
     /// Reads Aero's plan, credits and models from the Powermove account on a
     /// worker (the account changed, a turn spent credits). Switch off:
@@ -487,17 +523,26 @@ impl Accounts {
         if !self.environment.providers() {
             return;
         }
-        let asked = {
+        let (asked, project) = {
             let mut aero = self.aero.lock().unwrap();
-            aero.1 += 1;
-            aero.1
+            aero.asked += 1;
+            (aero.asked, aero.project.clone())
         };
         let this = self.clone();
         std::thread::spawn(move || {
-            let standing = crate::inference::standing(&this.environment);
+            use crate::inference::{Payer, Standing, standing};
+            let account = this.environment.powermove.as_ref();
+            let payer = account.map_or_else(|| Ok(Payer::default()), |a| a.payer(project.as_deref()));
+            let (payer, standing) = match payer {
+                Ok(payer) => {
+                    let standing = standing(&this.environment, payer.team.as_ref());
+                    (payer, standing)
+                }
+                Err(why) => (Payer::default(), Standing::Unreachable(why)),
+            };
             let mut aero = this.aero.lock().unwrap();
-            if aero.1 == asked && aero.0 != standing {
-                aero.0 = standing;
+            if aero.asked == asked && (&aero.standing, &aero.payer) != (&standing, &payer) {
+                (aero.standing, aero.payer) = (standing, payer);
                 drop(aero);
                 this.bump();
             }

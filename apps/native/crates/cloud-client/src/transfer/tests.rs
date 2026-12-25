@@ -264,3 +264,19 @@ fn a_pause_holds_everything_until_it_ends() {
     });
     assert_eq!(s.fake.asked("/media"), 1);
 }
+#[test]
+fn one_that_cannot_reach_the_cloud_says_so_while_it_tries_again() {
+    let s = setup();
+    let file = s.file("a.txt", b"a");
+    s.fake.held().cut_after = Some(0);
+    let transfer = Transfer::default();
+    std::thread::scope(|scope| {
+        let sending = scope.spawn(|| s.send(std::slice::from_ref(&file), &transfer));
+        while !transfer.progress().unreached {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.fake.held().cut_after = None;
+        sending.join().unwrap().unwrap();
+    });
+    assert!(!transfer.progress().unreached);
+}

@@ -77,11 +77,13 @@ pub struct Request {
     /// A background job (transcribe on import): it runs at a lower QoS and
     /// its gate may hold it between audio blocks.
     pub background: Option<Gate>,
+    /// The project it is for, whose workspace pays where the cloud does it.
+    pub project: Option<String>,
 }
 /// Holds a background job between audio blocks for as long as it should
+/// wait (playback, an export, a person's job first); it returns when the job
 /// may go on or the cancel flag it is given is set. With it, the job whose
 /// threads rise while a call waits on it.
-/// may go on or the cancel flag it is given is set.
 #[derive(Clone)]
 pub struct Gate(pub Arc<dyn Fn(&AtomicBool) + Send + Sync>, pub Arc<priority::Job>);
 impl std::fmt::Debug for Gate {
@@ -921,6 +923,7 @@ fn ask_to_hear(
                 language: None,
                 word_timestamps: true,
                 background: None,
+                project: None,
             },
             model,
             file,
@@ -997,19 +1000,28 @@ fn transcribe_in_cloud(
             use pm_transcribe::cloud::Refusal;
             let account = account();
             let session = account.as_ref().and_then(|a| a.session()).filter(|s| s.origin != "review");
-            let Some(session) = session else {
+            let (Some(account), Some(session)) = (&account, session) else {
                 return Err(CloudFailure::Fallback(Refusal::SignedOut.to_string()));
             };
-            match pm_transcribe::cloud::powermove(&session.origin, &session.token, &samples, language.as_deref(), &scratch, cancel) {
+            // Of all its parts, whatever is opened meanwhile.
+            let team = account.payer(request.project.as_deref()).map_err(CloudFailure::Fallback)?.team;
+            let whose = pm_transcribe::cloud::Whose {
+                origin: &session.origin,
+                token: &session.token,
+                workspace: team.as_ref().map(|team| team.id.as_str()),
+            };
+            match pm_transcribe::cloud::powermove(whose, &samples, language.as_deref(), &scratch, cancel) {
                 Ok(heard) => heard,
+                Err(Refusal::Billing(status, code)) if team.is_some() => {
+                    let why = team.and_then(|team| team.refused(status, &code));
+                    return Err(CloudFailure::Fallback(why.unwrap_or_else(|| Refusal::Billing(status, code).to_string())));
+                }
                 Err(Refusal::Cancelled) => return Err(Failure::Cancelled.into()),
-                Err(refusal @ (Refusal::Unreachable(_) | Refusal::Unavailable(_) | Refusal::Billing(_))) => {
+                Err(refusal @ (Refusal::Unreachable(_) | Refusal::Unavailable(_) | Refusal::Billing(..))) => {
                     return Err(CloudFailure::Fallback(refusal.to_string()));
                 }
                 Err(Refusal::SignedOut) => {
-                    if let Some(account) = &account {
-                        account.ended_for(&session);
-                    }
+                    account.ended_for(&session);
                     return Err(CloudFailure::Fallback(Refusal::SignedOut.to_string()));
                 }
                 Err(Refusal::Failed(why)) => return Err(Failure::Failed(why).into()),
@@ -1125,6 +1137,7 @@ mod tests {
             language: None,
             word_timestamps: true,
             background: None,
+            project: None,
         };
         let refused = transcribe(request, Arc::default(), |_| {});
         assert!(matches!(refused, Err(Failure::Failed(_))));

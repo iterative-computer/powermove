@@ -689,6 +689,7 @@ pub static ASSET: Record = Record {
         ("kind", Share),
         ("type", Share),
         ("mime", Share),
+        ("mimeType", Share),
         ("format", Share),
         ("size", Share),
         ("dur", Share),

@@ -161,7 +161,7 @@ fn imported_clips_queue_in_order_and_fill_the_cache() {
     let b = media(profile.path(), "b.wav", b"talking b");
     let image = media(profile.path(), "c.png", b"picture");
     // Opening the project only notes what it has.
-    service.observe("p", vec![clip("old", "video", &a)]);
+    service.observe("p", vec![clip("old", "video", &a)], |_| false);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(service.status("p", "old"), None);
     assert!(fake.runs.lock().unwrap().is_empty());
@@ -173,11 +173,15 @@ fn imported_clips_queue_in_order_and_fill_the_cache() {
             clip("v", "video", &a),
             clip("w", "audio", &b),
             clip("i", "image", &image),
+            clip("pulled", "audio", &image),
         ],
+        // Someone else's import, which came with a pull.
+        |asset| asset == "pulled",
     );
     settle(&service, "w", Status::Ready);
     settle(&service, "v", Status::Ready);
     assert_eq!(service.status("p", "i"), None);
+    assert_eq!(service.status("p", "pulled"), None);
     let runs = fake.runs.lock().unwrap().clone();
     // Asset "v" (a.mov) then "w" (b.wav); a whole file, as a background job.
     assert_eq!(runs.len(), 2);
@@ -200,13 +204,13 @@ fn clips_with_no_speech_are_skipped_without_a_model() {
     let (profile, service) = service(&fake);
     let song = media(profile.path(), "song.m4a", b"music");
     fake.no_speech.store(true, Ordering::Release);
-    service.observe("p", vec![]);
-    service.observe("p", vec![clip("m", "audio", &song)]);
+    service.observe("p", vec![], |_| false);
+    service.observe("p", vec![clip("m", "audio", &song)], |_| false);
     settle(&service, "m", Status::NoSpeech);
     assert!(fake.runs.lock().unwrap().is_empty());
     // The verdict is kept with the media's content: not heard again.
-    service.observe("p", vec![]);
-    service.observe("p", vec![clip("m2", "audio", &song)]);
+    service.observe("p", vec![], |_| false);
+    service.observe("p", vec![clip("m2", "audio", &song)], |_| false);
     settle(&service, "m2", Status::NoSpeech);
     assert_eq!(fake.heard.load(Ordering::Acquire), 1);
     // An agent can still ask for it.
@@ -236,8 +240,8 @@ fn the_queue_waits_while_the_viewer_plays_or_anything_exports() {
     let (profile, service) = service(&fake);
     let a = media(profile.path(), "a.mov", b"talking");
     fake.busy.store(true, Ordering::Release);
-    service.observe("p", vec![]);
-    service.observe("p", vec![clip("a", "video", &a)]);
+    service.observe("p", vec![], |_| false);
+    service.observe("p", vec![clip("a", "video", &a)], |_| false);
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!(service.status("p", "a"), Some(Status::Waiting));
     assert!(fake.runs.lock().unwrap().is_empty());
@@ -334,8 +338,8 @@ fn an_agent_asking_during_the_clips_job_waits_for_it() {
     let a = media(profile.path(), "a.mov", b"talking");
     let (go, wait) = mpsc::channel();
     *fake.hold.lock().unwrap() = Some(wait);
-    service.observe("p", vec![]);
-    service.observe("p", vec![clip("a", "video", &a)]);
+    service.observe("p", vec![], |_| false);
+    service.observe("p", vec![clip("a", "video", &a)], |_| false);
     let until = Instant::now() + Duration::from_secs(5);
     while fake.blocks.load(Ordering::Acquire) == 0 {
         assert!(Instant::now() < until);
@@ -374,8 +378,8 @@ fn a_persons_job_of_another_clip_goes_first_and_the_queue_resumes() {
     let short = media(profile.path(), "line.wav", b"one line");
     let (go, wait) = mpsc::channel();
     *fake.hold.lock().unwrap() = Some(wait);
-    service.observe("p", vec![]);
-    service.observe("p", vec![clip("r", "video", &long)]);
+    service.observe("p", vec![], |_| false);
+    service.observe("p", vec![clip("r", "video", &long)], |_| false);
     let until = Instant::now() + Duration::from_secs(5);
     while fake.blocks.load(Ordering::Acquire) == 0 {
         assert!(Instant::now() < until);
@@ -405,8 +409,8 @@ fn a_clip_held_by_an_export_frees_the_worker_for_the_exports_check() {
     let long = media(profile.path(), "voiceover.wav", b"half an hour");
     let (go, wait) = mpsc::channel();
     *fake.hold.lock().unwrap() = Some(wait);
-    service.observe("p", vec![]);
-    service.observe("p", vec![clip("v", "audio", &long)]);
+    service.observe("p", vec![], |_| false);
+    service.observe("p", vec![clip("v", "audio", &long)], |_| false);
     let until = Instant::now() + Duration::from_secs(5);
     while fake.blocks.load(Ordering::Acquire) == 0 {
         assert!(Instant::now() < until);
@@ -492,8 +496,8 @@ fn with_the_setting_off_nothing_runs() {
     let (profile, service) = service(&fake);
     let a = media(profile.path(), "a.mov", b"talking");
     fake.off.store(true, Ordering::Release);
-    service.observe("p", vec![]);
-    service.observe("p", vec![clip("a", "video", &a)]);
+    service.observe("p", vec![], |_| false);
+    service.observe("p", vec![clip("a", "video", &a)], |_| false);
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!(service.status("p", "a"), None);
     assert!(fake.runs.lock().unwrap().is_empty());

@@ -6,7 +6,7 @@ use super::{
     settings::{begin, button, bytes, doing, dollars, finished, row, said, show_failure},
 };
 use gpui::App;
-use pm_agents::inference::Billing;
+use pm_agents::inference::{Billing, Status, grouped, short_day};
 use pm_cloud_client::{
     person::Action,
     wire::{
@@ -19,6 +19,50 @@ use pm_cloud_client::{
 use serde_json::{Value, json};
 
 const GROUP: &str = "Cloud Storage";
+
+/// The credits a team's plan gives everyone in it, and what an owner bought
+/// past them.
+pub fn credit_rows(billing: &Billing, owner: bool) -> Vec<Value> {
+    const CREDITS: &str = "Credits";
+    let resets = billing.period.map(|(_, end)| short_day(end)).unwrap_or_default();
+    let extra = billing.extra.filter(|extra| extra.remaining > 0);
+    let usable = extra.is_some_and(|extra| extra.usable);
+    let left = format!("{} of {} left", grouped(billing.remaining), grouped(billing.included));
+    let mut left = row("credits", CREDITS, &left, "status");
+    left["value"] = json!(format!("Resets {resets}"));
+    left["meter"] = json!({"used": billing.used, "included": billing.included});
+    if billing.remaining == 0 && !usable {
+        left["error"] = json!(format!("Out of credits until {resets}."));
+    }
+    let mut rows = vec![left];
+    let pack = billing.extra_pack.filter(|_| owner);
+    if extra.is_none() && pack.is_none() {
+        return rows;
+    }
+    let mut bought = row("extra-usage", CREDITS, "Extra Usage", "status");
+    bought["value"] = json!(match extra {
+        Some(_) if usable && billing.remaining == 0 => "In use".to_owned(),
+        extra => format!("{} left", grouped(extra.map_or(0, |extra| extra.remaining))),
+    });
+    let line = "Never expires. Used after the month’s credits.";
+    bought = said(bought, match pack {
+        Some(pack) => format!("{line} {} for {} credits.", dollars(pack.price_cents.into()), grouped(pack.credits.into())),
+        None => line.to_owned(),
+    });
+    if billing.extra.is_some_and(|extra| extra.paused) {
+        bought["error"] = json!("Paused while we look at a payment. Contact support.");
+    } else if extra.is_some() && !usable {
+        bought["error"] = json!(match billing.status {
+            Some(Status::PastDue) => "It can be used again once the payment goes through.",
+            _ => "It can be used again once the plan is paid.",
+        });
+    }
+    rows.push(match pack {
+        Some(_) => button(bought, "extra-usage", "Add Extra Usage…", Value::Null),
+        None => bought,
+    });
+    rows
+}
 
 /// What past the plan the page says, under what is in use.
 pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> String) -> Vec<Value> {
@@ -66,7 +110,10 @@ pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> Str
         (true, ..) => "A payment for it is disputed, so nothing more can be added.".to_owned(),
         (_, 0, _) => "Room past the plan, paid for by what is stored.".to_owned(),
         (_, stored, until) => {
-            let until = until.map(|at| format!(" Paid until {}.", day(at))).unwrap_or_default();
+            // So little that it lasts for years isn't worth a date.
+            let soon = pm_kernel::locks::now_ms() as i64 + 366 * 24 * 60 * 60 * 1000;
+            let until = until.filter(|at| at.0 < soon).map(|at| format!(" Paid until {}.", day(at)));
+            let until = until.unwrap_or_default();
             format!("{} of it is used now, {} a month.{until}", bytes(stored), dollars(extra.stored_cents))
         }
     };
@@ -80,10 +127,15 @@ pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> Str
 
 const GB: u64 = 1_000_000_000;
 const SIZES: [u64; 8] = [100, 250, 500, 1_000, 2_000, 3_000, 5_000, 10_000];
+/// A month of `bytes`, as the server's `monthlyCents` has it: the yes to a
+/// limit is signed with it.
+fn monthly_cents(bytes: u64, per_gb: f64) -> u64 {
+    (bytes as f64 * per_gb / GB as f64).ceil() as u64
+}
 /// The limits to choose from, today's first: as the cloud's own sum has
 /// each one's price.
 fn limits(extra: &ExtraStorage) -> Vec<(u64, u64)> {
-    let price = |bytes: u64| (bytes as f64 * extra.cents_per_gb.unwrap_or_default() / GB as f64).ceil() as u64;
+    let price = |bytes| monthly_cents(bytes, extra.cents_per_gb.unwrap_or_default());
     let mut all: Vec<u64> = SIZES.map(|gb| gb * GB).into_iter().filter(|b| *b <= extra.most).collect();
     all.extend([0, extra.limit]);
     all.sort_unstable();
@@ -150,7 +202,7 @@ pub fn ask_limit(id: String, extra: ExtraStorage, workspace: Workspace, at: At, 
 fn plan_words(billing: &Billing, workspace: &Workspace, next: Option<&str>) -> Words<Option<String>> {
     let now = billing.plan.as_ref();
     let on = |id: &str| now.is_some_and(|plan| plan.id == id);
-    let title = if workspace.personal { "Change Plan".to_owned() } else { format!("Change {}’s Plan", workspace.name) };
+    let title = if workspace.personal { "Change Plan".to_owned() } else { format!("Change {} Plan", super::whose(&workspace.name)) };
     let mut words = Words::new(title, "You see what it costs before anything changes.");
     let mut plans: Vec<(String, String, u64)> = (billing.plans.iter())
         .filter(|plan| workspace.personal || plan.id == super::TEAM_PLAN)
@@ -211,7 +263,7 @@ fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &st
             }
             rows.push(Row::new("Due Now", exact(quote.due_cents), ""));
             rows.push(Row::new("From Then On", monthly, ""));
-            let text = format!("{name} starts today, with {} credits and {} of storage. Your card is charged now.", grouped(quote.credits), bytes(quote.storage.limit));
+            let text = format!("{name} starts today, with {} credits and {} of storage. Your card is charged now.", grouped(quote.credits as u64), bytes(quote.storage.limit));
             (Words::new(format!("Change to {name} for {}?", exact(quote.due_cents)), text).rows("", rows), "Pay and Change")
         }
         (_, Some(name)) if name == from => {
@@ -228,10 +280,6 @@ fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &st
     };
     words.yes = Some((yes, Some(())));
     words
-}
-fn grouped(credits: f64) -> String {
-    let (thousands, rest) = ((credits as u64) / 1_000, (credits as u64) % 1_000);
-    if thousands > 0 { format!("{thousands},{rest:03}") } else { rest.to_string() }
 }
 /// Plan ▸ Change….
 pub fn ask_plan(id: String, billing: Billing, next: Option<String>, workspace: Workspace, at: At, cx: &mut App) {
@@ -304,13 +352,13 @@ mod tests {
     fn extra(limit: u64, stored: u64) -> ExtraStorage {
         ExtraStorage {
             limit: limit * GB,
-            limit_cents: limit * 3,
+            limit_cents: monthly_cents(limit * GB, 2.5),
             most: 1_000 * GB,
             stored: stored * GB,
-            stored_cents: stored * 3,
+            stored_cents: monthly_cents(stored * GB, 2.5),
             balance_cents: 0,
             paid_until: Some(Time(0)),
-            cents_per_gb: Some(3.),
+            cents_per_gb: Some(2.5),
             disputed: false,
             payment: None,
         }
@@ -320,8 +368,24 @@ mod tests {
         let words = limit_words(&extra(300, 0), "Studio");
         let titles: Vec<&str> = words.options.iter().map(|o| o.title.as_str()).collect();
         assert_eq!(titles, ["None", "Up to 100 GB", "Up to 250 GB", "Up to 300 GB", "Up to 500 GB", "Up to 1 TB"]);
-        assert_eq!(words.options[words.chosen].answer, (300 * GB, 900));
-        assert_eq!(words.options[5].note, "$30 a month when it’s full");
+        assert_eq!(words.options[words.chosen].answer, (300 * GB, 750));
+        assert_eq!(words.options[5].note, "$25 a month when it’s full");
+        assert!(words.text.starts_with("2.5¢ a GB a month plus tax"), "{}", words.text);
+        assert_eq!(limit_words(&extra(333, 0), "Studio").options[3].note, "$8.33 a month when it’s full");
+    }
+    /// The server's test reads the same prices.
+    #[test]
+    fn every_size_costs_what_the_server_says() {
+        let list: Value = serde_json::from_str(include_str!(
+            "../../../../../../packages/registry/test/fixtures/storage-prices.json"
+        ))
+        .unwrap();
+        let per_gb = list["centsPerGb"].as_f64().unwrap();
+        let prices: Vec<(u64, u64)> = serde_json::from_value(list["prices"].clone()).unwrap();
+        for (gb, cents) in &prices {
+            assert_eq!(monthly_cents(gb * GB, per_gb), *cents, "{gb} GB");
+        }
+        assert!(SIZES.iter().all(|size| prices.iter().any(|(gb, _)| gb == size)));
     }
     fn quote(when: When, plan: Option<&str>) -> PlanQuote {
         PlanQuote {

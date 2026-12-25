@@ -203,8 +203,11 @@ impl OpenSheet {
     }
     /// Whether the radio or checkbox `id` is on.
     pub fn on(&self, id: &str) -> bool {
-        let button = self.sheet.controls.get(id).and_then(|c| c.downcast_ref::<objc2_app_kit::NSButton>());
-        button.is_some_and(|b| b.state() == objc2_app_kit::NSControlStateValueOn)
+        let Some(control) = self.sheet.controls.get(id) else { return false };
+        // A switch isn't a button.
+        let button = control.downcast_ref::<objc2_app_kit::NSButton>().map(|b| b.state());
+        let state = button.or_else(|| control.downcast_ref::<objc2_app_kit::NSSwitch>().map(|s| s.state()));
+        state == Some(objc2_app_kit::NSControlStateValueOn)
     }
     /// The segment chosen of a [`Sheet::choice`], if one is.
     pub fn chosen(&self, id: &str) -> Option<usize> {

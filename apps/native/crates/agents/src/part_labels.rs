@@ -23,6 +23,7 @@ pub fn complete(
     model: &str,
     prompt: String,
     cwd: &Path,
+    project: Option<&str>,
 ) -> Option<String> {
     if !crate::launch::is_valid_model_id(model) {
         return None;
@@ -36,7 +37,7 @@ pub fn complete(
     }
     let stats_id = id.clone();
     let handle = match provider {
-        Provider::Aero => return aero(env, model, &prompt),
+        Provider::Aero => return aero(env, model, &prompt, project),
         Provider::Compatible => return None,
         Provider::Chatgpt => {
             let spec = ProcessSpec {
@@ -125,8 +126,8 @@ fn wait_for_reply(handle: transport::Handle) -> Option<String> {
     None
 }
 
-fn aero(env: &Environment, model: &str, prompt: &str) -> Option<String> {
-    let live = inference::live(env, model, "low").ok()?;
+fn aero(env: &Environment, model: &str, prompt: &str, project: Option<&str>) -> Option<String> {
+    let live = inference::live(env, model, "low", project).ok()?;
     let (origin, mut headers) = (live.credentials)(None).ok()?;
     headers.push(("content-type".into(), "application/json".into()));
     let body = json!({"model":live.model,"stream":true,"stream_options":{"include_usage":true},
