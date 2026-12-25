@@ -2,7 +2,7 @@
 //! again, after merges both ways, and after a pull that was undone. Nothing
 //! that was taken back returns, and nothing that was kept goes.
 use super::*;
-use pm_cloud_client::shared::Asked;
+use pm_cloud_client::shared::{Asked, Mac as _};
 use pm_project_history::BranchId;
 
 impl Desk {
@@ -274,6 +274,13 @@ struct Told {
     root: Facts,
     done: Vec<String>,
 }
+impl Drop for Told {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("It was after\n{}", self.done.join("\n"));
+        }
+    }
+}
 impl Told {
     fn on(&self, mac: usize) -> BranchId {
         self.macs[mac].0.history().branch().unwrap()
@@ -297,19 +304,25 @@ impl Told {
         let (now, wanted) = (names(&self.macs[mac].0.project()), self.place(mac).now);
         for (n, fact) in wanted.iter().enumerate() {
             let name = if *fact == 1 { format!("Changed {n}") } else { format!("l{n}") };
-            assert_eq!(now[&format!("l{n}")], name, "layer {n} is {fact}, on Mac {mac}, after\n{}", self.done.join("\n"));
+            assert_eq!(now[&format!("l{n}")], name, "layer {n} is {fact}, on Mac {mac}");
         }
     }
     fn says(&mut self, mac: usize, what: impl std::fmt::Display) {
         let on = self.on(mac).to_string();
         self.done.push(format!("Mac {mac} on {}: {what}", &on[..4]));
     }
+    /// Saved, for it to be a version whatever comes next.
+    fn sets(&self, mac: usize, layer: usize, to: String) {
+        let desk = &self.macs[mac].0;
+        desk.sets(&format!("l{layer}"), &to);
+        desk.here.mac.save().unwrap();
+    }
     fn pull(&mut self, mac: usize) -> bool {
         let on = self.on(mac);
         let from = self.cloud.get(&on).copied().unwrap_or(self.root);
         let done = self.macs[mac].0.try_pull(&Answers::default());
         self.says(mac, format!("pulls {}", if matches!(done, Pulled::Nothing) { "nothing" } else { "" }));
-        assert!(matches!(done, Pulled::Done(_) | Pulled::Nothing), "{done:?} after\n{}", self.done.join("\n"));
+        assert!(matches!(done, Pulled::Done(_) | Pulled::Nothing), "{done:?}");
         let place = self.place(mac);
         *place = Place::at(both(place.all(), from));
         self.check(mac);
@@ -327,13 +340,13 @@ impl Told {
                 self.pull(mac);
                 continue;
             }
-            assert!(matches!(done, Pushed::Done(_) | Pushed::Nothing), "{done:?} after\n{}", self.done.join("\n"));
+            assert!(matches!(done, Pushed::Done(_) | Pushed::Nothing), "{done:?}");
             let (on, place) = (self.on(mac), self.place(mac).clone());
             assert!(place.pulled.is_none());
             self.cloud.insert(on, place.now);
             return;
         }
-        panic!("it can't be pushed after\n{}", self.done.join("\n"));
+        panic!("it can't be pushed");
     }
     fn go(&mut self, mac: usize, to: &BranchId) {
         if self.on(mac) == *to {
@@ -361,10 +374,32 @@ impl Told {
         let now = both(target.now, source.all());
         match done {
             Pulled::Done(_) => _ = self.macs[mac].1.insert(into.clone(), Place { now, ..target }),
-            Pulled::Nothing => assert_eq!(now, target.now, "after\n{}", self.done.join("\n")),
-            other => panic!("{other:?} after\n{}", self.done.join("\n")),
+            Pulled::Nothing => assert_eq!(now, target.now),
+            other => panic!("{other:?}"),
         }
         self.check(mac);
+    }
+    /// Has Main say all that was taken back anywhere. Once the history is
+    /// started again nobody can be told of a change that is only in what was
+    /// before, nor that it was taken back.
+    fn settles(&mut self) {
+        let main = BranchId::default();
+        for mac in 0..self.macs.len() {
+            for branch in self.look(mac) {
+                let has = self.newest(mac, &branch).all();
+                if (0..LAYERS).any(|n| has[n] == 2 && self.cloud[&main][n] != 2) {
+                    self.go(mac, &main);
+                    self.pull(mac);
+                    if branch != main {
+                        self.merge(mac, &branch, &main);
+                    }
+                    self.push(mac);
+                }
+            }
+        }
+        for mac in 0..self.macs.len() {
+            self.look(mac);
+        }
     }
 }
 
@@ -381,6 +416,8 @@ fn whatever_people_do(seed: u64) {
     let macs = [p.one, p.two, three].map(|desk| (desk, BTreeMap::from([(main.clone(), Place::at([0; LAYERS]))])));
     let mut told = Told { macs: macs.into(), cloud: BTreeMap::from([(main.clone(), [0; LAYERS])]), root: [0; LAYERS], done: vec![format!("seed {seed}")] };
     let (mut dice, mut unused, mut made) = (Dice(seed), 0, 0);
+    // The changes from before it was started again.
+    let mut old = 0;
     for step in 0..36 {
         // Only the project's owner can start it again.
         let what = if step == 22 { 20 } else { dice.below(20) };
@@ -397,16 +434,19 @@ fn whatever_people_do(seed: u64) {
             }
             0..5 if unused < LAYERS => {
                 told.says(mac, format!("changes {unused}"));
-                told.macs[mac].0.sets(&format!("l{unused}"), &format!("Changed {unused}"));
+                told.sets(mac, unused, format!("Changed {unused}"));
                 told.place(mac).now[unused] = 1;
                 unused += 1;
             }
             5..8 => {
                 let place = told.place(mac).clone();
-                let changed: Vec<_> = (0..LAYERS).filter(|n| place.now[*n] == 1 && place.all()[*n] == 1).collect();
+                // A branch that is sent anew can't say it had what only the
+                // branches had before: someone else's keeps it.
+                let said = |n: &usize| *n >= old || told.root[*n] == 1;
+                let changed: Vec<_> = (0..LAYERS).filter(|n| place.now[*n] == 1 && place.all()[*n] == 1 && said(n)).collect();
                 let Some(n) = dice.of(&changed) else { continue };
                 told.says(mac, format!("takes {n} back"));
-                told.macs[mac].0.sets(&format!("l{n}"), &format!("l{n}"));
+                told.sets(mac, n, format!("l{n}"));
                 told.place(mac).now[n] = 2;
             }
             8..10 => told.push(mac),
@@ -432,12 +472,14 @@ fn whatever_people_do(seed: u64) {
                 }
             }
             20 => {
+                told.settles();
                 told.go(mac, &main);
                 told.push(mac);
                 told.look(mac);
                 told.says(mac, "starts it again");
                 told.macs[mac].0.shared(|shared| shared.start_again(&[])).unwrap();
                 told.root = told.place(mac).now;
+                old = unused;
                 told.cloud = BTreeMap::from([(main.clone(), told.root)]);
             }
             _ => continue,
@@ -465,7 +507,7 @@ fn whatever_people_do(seed: u64) {
         told.look(mac);
         told.pull(mac);
         let now = told.place(mac).now;
-        assert_eq!(now, all, "after\n{}", told.done.join("\n"));
+        assert_eq!(now, all);
     }
     same(&told.macs[0].0, &told.macs[1].0);
     same(&told.macs[0].0, &told.macs[2].0);

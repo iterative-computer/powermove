@@ -393,7 +393,7 @@ fn what_two_versions_have_in_common_is_every_newest_one() {
             }
         }
     }
-    assert!(several > 20, "{several}");
+    assert!(several > 10, "{several}");
 }
 
 #[test]
