@@ -85,7 +85,7 @@ impl ProjectLibrary {
             let asked = asked.and_then(|(project, render)| {
                 Some((Uuid::new(project.id.clone())?, render.id.clone()))
             });
-            let action = notices::go(&notice.kind).map(|(label, go)| {
+            let action = notices::go(&notice.kind, &notice.detail).map(|(label, go)| {
                 kit.button(format!("notice-go-{}", notice.id), label, Button::Neutral, None, None)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         let command = match go {

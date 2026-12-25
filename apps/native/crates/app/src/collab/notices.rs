@@ -3,6 +3,7 @@
 use super::extensions::{called, called_in_cloud};
 use pm_cloud_client::wire::{
     people::{Activity, Detail, Named, Notice, ReceivedInvite, WorkspaceRole},
+    renders::RenderState,
     sync::OpenExtension,
 };
 
@@ -59,8 +60,22 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         "unsuspended" => format!("{} works again.", about(detail)),
         "guest_change_accepted" => format!("Your change to an extension in {project} was added."),
         "extension_blocked" => format!("An owner blocked a version of {extension}. It won’t run here."),
-        "render_asked" => format!("{person} asks you to render {project}."),
-        "render_accepted" => format!("{person} is rendering {project} for you."),
+        // One line per request: how it stands now.
+        "render_asked" => match detail.render.as_ref().and_then(|render| render.state) {
+            Some(RenderState::Asked) => format!("{person} asks you to render {project}."),
+            Some(RenderState::Accepted) => format!("You’re rendering {project} for {person}."),
+            Some(RenderState::Done) => format!("You rendered {project} for {person}."),
+            Some(RenderState::Declined) => format!("You said no to rendering {project} for {person}."),
+            Some(RenderState::Failed) => format!("{project} couldn’t be rendered here for {person}."),
+            Some(RenderState::Expired) => format!("{person} asked you to render {project}. It wasn’t done in time."),
+            Some(RenderState::Cancelled) => format!("{person} asked you to render {project}. It isn’t needed any more."),
+            None => format!("{person} asked you to render {project}."),
+        },
+        "render_accepted" => match detail.render.as_ref().and_then(|render| render.state) {
+            Some(RenderState::Cancelled) => format!("{person} was rendering {project} for you. It isn’t needed any more."),
+            Some(RenderState::Expired) => format!("{person} didn’t finish rendering {project} in time."),
+            _ => format!("{person} is rendering {project} for you."),
+        },
         "render_declined" => format!("{person} can’t render {project} for you."),
         "render_cancelled" => format!("{person} doesn’t need {project} rendered any more."),
         "render_failed" => format!("{person} couldn’t finish rendering {project}."),
@@ -115,11 +130,15 @@ pub fn aloud(kind: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-pub fn go(kind: &str) -> Option<(&'static str, Go)> {
+pub fn go(kind: &str, detail: &Detail) -> Option<(&'static str, Go)> {
     match kind {
         "mac_asking" | "mac_recovering" => Some(("Review…", Go::Macs)),
         "signed_in" => Some(("Account…", Go::Account)),
-        "render_asked" => Some(("Review…", Go::Render)),
+        // Only a question somebody still waits on.
+        "render_asked" => {
+            let open = detail.render.as_ref().is_some_and(|render| render.state == Some(RenderState::Asked));
+            open.then_some(("Review…", Go::Render))
+        }
         _ => None,
     }
 }
@@ -131,6 +150,7 @@ pub fn activity(line: &Activity, extensions: &[OpenExtension]) -> Option<String>
     let person = plain(&detail.person, "someone");
     let workspace = plain(&detail.workspace, "the workspace");
     let project = quoted(&detail.project);
+    let branch = detail.branch.as_ref().map_or_else(|| "a branch".into(), |b| format!("the branch “{}”", b.name));
     let to = detail.to.as_deref().unwrap_or("someone");
     let extension = detail.extension.as_ref().and_then(|e| {
         let there = || extensions.iter().find(|x| x.id.as_str() == e.id.as_str()).map(|x| called(x.extension_id.as_str()));
@@ -176,6 +196,8 @@ pub fn activity(line: &Activity, extensions: &[OpenExtension]) -> Option<String>
         "project_finished" => format!("finished {project} and took its footage out of the cloud"),
         "proxies_only" => "chose to keep full-size footage out of the cloud".into(),
         "originals_too" => "chose to send full-size footage to the cloud again".into(),
+        "branch_removed" => format!("removed {branch} from {project}"),
+        "branch_restored" => format!("brought {branch} back to {project}"),
         "render_asked" => format!("asked {person} to render {project}"),
         "render_finished" => format!("rendered {project}"),
         "suspended" => return Some(format!("Powermove suspended {}", about(detail))),
@@ -238,6 +260,23 @@ mod tests {
         assert_eq!(text("something_new", &Detail::default()), None);
     }
     #[test]
+    fn a_request_to_render_is_a_question_only_while_it_is_open() {
+        let of = |state: serde_json::Value| detail(json!({
+            "person": {"id": "u", "name": "Sam"}, "project": {"id": "p", "name": "Launch Film"},
+            "render": {"id": "00000000-0000-4000-8000-000000000001", "state": state},
+        }));
+        let says = |state: serde_json::Value| text("render_asked", &of(state)).unwrap();
+        assert_eq!(says(json!("asked")), "Sam asks you to render “Launch Film”.");
+        assert_eq!(go("render_asked", &of(json!("asked"))), Some(("Review…", Go::Render)));
+        assert_eq!(says(json!("done")), "You rendered “Launch Film” for Sam.");
+        // One that is gone, and a word from a newer cloud, read as over.
+        let over = ["accepted", "declined", "cancelled", "expired", "done", "failed", "paused"];
+        for state in over.map(|state| json!(state)).into_iter().chain([json!(null)]) {
+            assert_ne!(says(state.clone()), says(json!("asked")), "{state}");
+            assert_eq!(go("render_asked", &of(state)), None);
+        }
+    }
+    #[test]
     fn every_action_the_server_keeps_reads_as_a_line() {
         let actions = [
             "workspace_created", "workspace_renamed", "workspace_deleted", "workspace_restored",
@@ -248,6 +287,7 @@ mod tests {
             "extension_unblocked", "extension_updated", "history_started_again", "media_removed",
             "media_restored", "suspended", "unsuspended", "render_asked", "render_finished",
             "footage_removed", "footage_back", "project_finished", "proxies_only", "originals_too",
+            "branch_removed", "branch_restored",
         ];
         let line = |action: &str, actor: serde_json::Value| -> Activity {
             serde_json::from_value(json!({"id": "00000000-0000-4000-8000-000000000001", "action": action,
