@@ -4,12 +4,13 @@ import { sql, type SQL } from 'drizzle-orm';
 import type { Place } from '../access';
 import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
+import { heldObject } from '../storage';
 import type { LockEntry } from './links';
 
 /** Whether the caller may read the object `sha`: a member what the workspace holds, a guest what their project gives. */
 export const readable = (access: Place, sha: SQL): SQL => access.as === 'guest'
   ? sql`exists (select 1 from project_objects po where po.project_id = ${access.projectId}::uuid and po.sha = ${sha})`
-  : sql`exists (select 1 from workspace_objects wo where wo.workspace_id = ${access.workspaceId}::uuid and wo.sha = ${sha} and wo.dropped_at is null)`;
+  : sql`exists (select 1 from workspace_objects wo where wo.workspace_id = ${access.workspaceId}::uuid and wo.sha = ${sha} and not ${heldObject('wo')})`;
 
 /** Whose reading a walk is: it goes no further than what they may read, or the answer would tell them what is inside. Null
     is the server's own bookkeeping, whose answer nobody is shown. */

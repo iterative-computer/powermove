@@ -311,6 +311,7 @@ test('the app’s ticket signs this browser in to the help site once: same origi
       expect(landing.headers.get('content-security-policy')).toContain("connect-src 'self'");
       expect(await landing.text()).toContain('"https://support.trypowermove.com/support"');
 
+      await data.db.update(user).set({ image: 'https://pictures.example/jude' });
       const { ticket, expiresIn } = await mint();
       expect(expiresIn).toBe(120);
       // Stored hashed: the ticket itself is nowhere in the database.
@@ -335,7 +336,9 @@ test('the app’s ticket signs this browser in to the help site once: same origi
       expect(signed.status).toBe(302);
       expect(signed.headers.get('cache-control')).toContain('no-store');
       expect(signed.headers.getSetCookie().some(c => c.startsWith('__Host-pm-support=;') && c.includes('Max-Age=0'))).toBe(true);
-      expect(await siteToken(s, signed.headers.get('location'), 'req_one')).toMatchObject({ sub: s.user.id, email: 'jude@example.com', name: 'Jude' });
+      const token = await siteToken(s, signed.headers.get('location'), 'req_one');
+      expect(token).toMatchObject({ sub: s.user.id, email: 'jude@example.com', name: 'Jude' });
+      expect(JSON.stringify(token)).not.toContain('pictures.example');
 
       // Spent, unknown, or nobody: the browser sign-in page, coming back to this same request.
       for (const cookie of [visit, '__Host-pm-support=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', null]) {

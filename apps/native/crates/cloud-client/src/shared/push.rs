@@ -147,7 +147,8 @@ impl Shared<'_> {
         let uses = self.save(&refs)?;
         let head = self.history.head()?.ok_or(pm_project_history::Error::Storage)?;
         if let Some(cloud) = &refs.project {
-            if !self.has(cloud.commit.0)? {
+            let undone = self.undone(self.mac.pulled().map_err(Error::Here)?)?;
+            if !self.has(cloud.commit.0)? || !undone.is_empty() {
                 return Ok(Round::Done(Pushed::PullFirst));
             }
             if self.there(&refs)? {
@@ -411,6 +412,12 @@ impl Shared<'_> {
         if !unknown.is_empty() {
             push.answers.reply(Question::StaysHere(unknown.clone()))?;
             self.tell(unknown)?;
+        }
+        let out = self.history.taken_out(&open.project)?;
+        if let Some(out) = out.filter(|out| !told.contains(&out.restore)) {
+            let restore = out.restore.clone();
+            push.answers.reply(Question::TakesOut(out))?;
+            self.tell(vec![restore])?;
         }
         Ok(false)
     }

@@ -23,6 +23,7 @@ use pm_kernel::{
     project_merge::{Conflict, ConflictKind},
 };
 use pm_shell::versions::Picture;
+use pm_project_history::undone::TakenOut;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
@@ -40,8 +41,8 @@ pub fn project() -> Option<Arc<Made>> {
 }
 
 /// The states with a question, and what each asks.
-const ASKS: [&str; 11] = [
-    "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "joins", "keep-together", "exists", "guests-read",
+const ASKS: [&str; 12] = [
+    "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "takes-out", "joins", "keep-together", "exists", "guests-read",
     "guest-change", "conflicts",
 ];
 
@@ -121,6 +122,12 @@ fn question(state: &str) -> Option<Question> {
         ]),
         "no-small-copy" => Question::NoSmallCopy(vec![file(3, "Scan 0142.dpx", 212_000_000)]),
         "stays-here" => Question::StaysHere(vec!["Rig on “Camera 2”".into()]),
+        "takes-out" => Question::TakesOut(TakenOut {
+            restore: "1".into(),
+            names: vec!["Lower Third".into(), "Title".into()],
+            others: 1,
+            by: vec!["Ana Reyes".into(), "Kit Lindqvist".into()],
+        }),
         "joins" => Question::Joins {
             workspace: "Studio".into(),
             extensions: vec![
@@ -323,21 +330,26 @@ pub fn frames(shown: Option<&Item>) -> (Frame, Frame) {
 }
 impl Made {
     pub fn check(&self) -> Result<Option<State>> {
-        let made = |ahead, changes, by: &[&str]| State {
-            role: Role::Owner,
-            branch: Default::default(),
-            there: true,
-            removed: None,
-            newest: None,
-            arriving: false,
-            ahead,
-            behind: Behind { changes, extensions: vec![], by: by.iter().map(|name| who(name)).collect(), mine: false },
-            waiting: false,
-            guests_changes: match used().is_some() {
-                true => vec![change()],
-                false => vec![],
-            },
-            blocked: vec![],
+        let made = |ahead, changes, by: &[&str]| {
+            let behind = Behind { changes, extensions: vec![], by: by.iter().map(|name| who(name)).collect(), mine: false };
+            State {
+                role: Role::Owner,
+                branch: Default::default(),
+                there: true,
+                removed: None,
+                newest: None,
+                arriving: false,
+                ahead,
+                behind: behind.clone(),
+                newer: behind,
+                pulls: vec![],
+                waiting: false,
+                guests_changes: match used().is_some() {
+                    true => vec![change()],
+                    false => vec![],
+                },
+                blocked: vec![],
+            }
         };
         if *self.done.lock().unwrap() {
             return Ok(Some(made(0, 0, &[])));

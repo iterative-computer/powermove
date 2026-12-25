@@ -81,8 +81,9 @@ export async function restart(data: Data, caller: Caller, projectId: string, ask
     const [done] = rowsOf<{ all: boolean }>(await tx.execute(sql`select exists (select 1 from project_refs where project_id = ${projectId}::uuid and commit = ${asked.to})
       and not exists (select 1 from ${rows(asked.extensions, 'id text, "to" text')} where not exists (select 1 from workspace_extensions e where e.workspace_id = ${workspaceId}::uuid and e.id = r.id and e.commit = r."to")) as all`));
     if (!done!.all) {
-      // They end too. An app that knows of none ends none.
-      if ((await projectRefs(tx, projectId)).some(({ branch }) => branch !== null && !asked.branches.includes(branch))) throw changed();
+      // They end too, as their owner saw them: with nothing newer on one, and none more or fewer.
+      const seen = new Map(asked.branches.map(({ id, commit }) => [id, commit])), now = (await projectRefs(tx, projectId)).filter(({ branch }) => branch !== null);
+      if (now.length !== seen.size || now.some(({ branch, commit }) => seen.get(branch!) !== commit)) throw changed();
       const shows = await new Move(tx, access, null, caller.userId, { ...asked, driveMedia: [], giveMedia: [], withhold: true }, await movingMac(tx, access, caller.userId, asked.extensions, signedBy), true).run();
       // It starts again from what is there.
       if (shows.length) throw syncError({ code: 'bad_extension', extensions: shows.map((one) => one.split(' ')[0]!) });

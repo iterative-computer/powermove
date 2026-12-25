@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { Someone } from './avatar';
 import { IsoDate, Sha1, Sha256, Uuid } from './common';
 
 /* Push and pull of a shared project, under `/v2/projects/:projectId`. Everything here is signed in (Bearer), and every
@@ -59,7 +60,7 @@ function Req<P extends z.ZodType, B extends z.ZodType = typeof Empty, Q extends 
 
 /** Who moved a ref, from the server's record: never a Git author or a word in a lock. `user` is null for someone the
     caller isn't to know ("a member"), and then `at` is null too. */
-export const Stamp = z.object({ user: z.object({ id: z.string(), name: z.string() }).nullable(), as: Role, at: IsoDate.nullable() });
+export const Stamp = z.object({ user: Someone.nullable(), as: Role, at: IsoDate.nullable() });
 export type Stamp = z.infer<typeof Stamp>;
 
 /** An extension version this project holds in place of its library's. `guests`: everyone whose change is in it that no
@@ -90,7 +91,7 @@ export const ClearedVersion = BlockedVersion.omit({ derived: true });
     invited next will. */
 export const Exposure = z.object({
   projectId: Uuid, name: z.string(),
-  guests: z.array(z.object({ id: z.string(), name: z.string(), invited: z.boolean() })),
+  guests: z.array(Someone.extend({ invited: z.boolean() })),
   extensions: z.array(z.object({ id: ExtensionCloudId, extensionId: z.string(), tree: Sha1 })),
   open: z.array(z.object({ id: ExtensionCloudId, extensionId: z.string() })),
 });
@@ -174,7 +175,7 @@ export const Sync = {
   /** GET /people/versions. Which version each person last took in or pushed, and since when: the people the project's
       `/people` shows the caller, themselves included. `has` null: none yet, or an app from before this. `commit` null:
       one the caller may not read, or that is gone. `branch` null: Main; it may be one that was removed since. */
-  WhoHas: { Req: Req(Project), Res: z.object({ people: z.array(z.object({ user: z.object({ id: z.string(), name: z.string() }), as: Role, has: z.object({ commit: Sha1.nullable(), branch: Uuid.nullable(), at: IsoDate }).nullable() })) }) },
+  WhoHas: { Req: Req(Project), Res: z.object({ people: z.array(z.object({ user: Someone, as: Role, has: z.object({ commit: Sha1.nullable(), branch: Uuid.nullable(), at: IsoDate }).nullable() })) }) },
   /** GET /extensions/:id/history?before=<commit>. The same for an extension's line; a guest gets the versions this project gave them. */
   ExtensionHistory: { Req: Req(Project.extend({ id: ExtensionCloudId }), Empty, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, tree: Sha1, by: Stamp })), next: Sha1.nullable() }) },
 
@@ -292,9 +293,9 @@ export const Sync = {
   Accept: { Req: Req(Project, z.object({ id: ExtensionCloudId, tree: Sha1, guests: z.array(z.string()) })), Res: RefState },
   /** POST /restart. An owner's signed "start the history again": the project and each line named get a new first commit
       with no parent. Everything before can't be read from then on, videos rendered from it included, and is deleted
-      after 30 days. Every branch ends with it: `branches` are those the owner was shown, and with others there by now it is
-      refused (`changed`). */
-  Restart: { Req: Req(Project, z.object({ from: Sha1, to: Sha1, extensions: z.array(LineMove.extend({ from: Sha1 })).max(SYNC_LIMITS.lines).default([]), branches: z.array(Uuid).default([]) })), Res: RefState },
+      after 30 days. Every branch ends with it: `branches` are those the owner was shown, each at the version it was at, and if
+      that isn't exactly what is there by now it is refused (`changed`). */
+  Restart: { Req: Req(Project, z.object({ from: Sha1, to: Sha1, extensions: z.array(LineMove.extend({ from: Sha1 })).max(SYNC_LIMITS.lines).default([]), branches: z.array(z.object({ id: Uuid, commit: Sha1 })).default([]) })), Res: RefState },
 } as const;
 
 /** What a workspace holds, under `/v2/workspaces/:workspaceId`. */

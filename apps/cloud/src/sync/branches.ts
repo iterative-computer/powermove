@@ -16,6 +16,7 @@ import { settle } from './guests';
 import { pushLock } from './lines';
 import { about, comesFrom, still } from './push';
 import { hasNow, heads, iso, libraryOf, reached, refState, stampColumns, stampOf, type Branch, type RefState, type StampRow } from './refs';
+import { isOpen } from './renders';
 
 type Removed = z.infer<typeof RemovedBranch>;
 const held = sql`now() - make_interval(days => ${HOLD_DAYS})`;
@@ -137,25 +138,29 @@ export const nameVersion = (data: Data, caller: Caller, projectId: string, commi
 });
 
 /** Branches removed 30 days ago: their versions go, with what only those used. What another branch, or Main, has of them
-    stays. */
+    stays, and so do the videos people rendered. One that a render still under way needs waits until that is over. */
 export async function purgeBranches(data: Data): Promise<void> {
   const over = sql`b.removed_at < ${held} and p.id = b.project_id and w.id = p.workspace_id and p.suspended_at is null and w.suspended_at is null`;
-  for (const { id, project_id: projectId, workspace_id: workspaceId } of rowsOf<{ id: string; project_id: string; workspace_id: string }>(await data.db.execute(sql`select b.id, b.project_id, p.workspace_id from project_branches b, projects p, workspaces w where ${over} limit 50`))) await data.tx(async (tx) => {
+  for (const { id, project_id: projectId, workspace_id: workspaceId } of rowsOf<{ id: string; project_id: string; workspace_id: string }>(await data.db.execute(sql`select b.id, b.project_id, p.workspace_id from project_branches b, projects p, workspaces w where ${over} order by random() limit 50`))) await data.tx(async (tx) => {
     await pushLock(tx, workspaceId);
     await lockWorkspace(tx, workspaceId);
+    const kept = reached(sql`select h.commit from ${heads} h where h.project_id = ${projectId}::uuid and h.branch is distinct from ${id}::uuid`);
+    const unused = sql`v.project_id = ${projectId}::uuid and not exists (select 1 from object_links c join object_links t on t.sha = c.tree join object_links l on l.sha = t.facts->>'lock'
+      cross join lateral jsonb_array_elements(l.facts->'extensions') e where c.sha in ${kept} and e->>'id' = v.id and e->>'tree' = v.tree)`;
+    if (rowsOf(await tx.execute(sql`select 1 from render_requests r where r.project_id = ${projectId}::uuid and ${isOpen} and (r.commit not in ${kept}
+      or exists (select 1 from jsonb_array_elements(r.extensions) x join project_versions v on v.id = x->>'id' and v.tree = x->>'tree' where ${unused}))`)).length) return;
     if (!rowsOf(await tx.execute(sql`delete from project_branches b using projects p, workspaces w where b.id = ${id}::uuid and ${over} returning 1`)).length) return;
     const gone = rowsOf<{ sha: string }>(await tx.execute(sql`delete from project_commits c where c.project_id = ${projectId}::uuid and c.retired_at is null
-      and c.sha not in ${reached(sql`select h.commit from ${heads} h where h.project_id = ${projectId}::uuid`)} returning c.sha`)).map(({ sha }) => sha);
+      and c.sha not in ${kept} returning c.sha`)).map(({ sha }) => sha);
     if (!gone.length) return;
     const uses = async (where: SQL) => {
       const trees = rowsOf<{ tree: string }>(await tx.execute(sql`select distinct l.tree from object_links l where l.sha in ${where}`)).map(({ tree }) => tree);
       return mediaIn(tx, null, (await closureOf(tx, null, trees)).files);
     };
-    const kept = sql`(select c.sha from project_commits c where c.project_id = ${projectId}::uuid and c.retired_at is null)`;
     const still = new Set(await uses(kept)), media = (await uses(list(gone))).filter((sha256) => !still.has(sha256));
-    await tx.execute(sql`delete from project_media where project_id = ${projectId}::uuid and leased_until is null and kind <> 'render' and sha256 in ${list(media)}`);
-    await tx.execute(sql`delete from project_versions v where v.project_id = ${projectId}::uuid and not exists (select 1 from object_links c join object_links t on t.sha = c.tree join object_links l on l.sha = t.facts->>'lock'
-      cross join lateral jsonb_array_elements(l.facts->'extensions') e where c.sha in ${kept} and e->>'id' = v.id and e->>'tree' = v.tree)`);
+    await tx.execute(sql`delete from project_media m where m.project_id = ${projectId}::uuid and m.leased_until is null and m.sha256 in ${list(media)}
+      and not exists (select 1 from render_requests r where r.project_id = m.project_id and r.video = m.sha256)`);
+    await tx.execute(sql`delete from project_versions v where ${unused}`);
     // Held as part of the branch, for as long as it was.
     await dropUnreached(tx, workspaceId, sql`${held} - interval '1 minute'`);
   });

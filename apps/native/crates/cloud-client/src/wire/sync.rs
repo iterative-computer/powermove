@@ -426,8 +426,14 @@ pub struct Restart {
     pub from: Sha1,
     pub to: Sha1,
     pub extensions: Vec<LineMove>,
-    /// The branches the owner was shown: they end with the history.
-    pub branches: Vec<Uuid>,
+    /// The branches as the owner was shown them: they end with the history.
+    pub branches: Vec<BranchAt>,
+}
+/// A branch at a version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BranchAt {
+    pub id: Uuid,
+    pub commit: Sha1,
 }
 
 /// What a workspace holds, in bytes, everything once.

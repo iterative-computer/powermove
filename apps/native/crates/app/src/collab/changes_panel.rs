@@ -542,8 +542,9 @@ impl Controller {
             return;
         }
         let looks = self.sharing_status(cx).filter(|status| self.plain(status)).and_then(|status| {
-            let state = status.state.as_ref()?;
-            let ahead = state.ahead + usize::from(self.edited());
+            let state = self.sharing_state(cx)?;
+            // What was undone counts as an edit, and isn't theirs to push.
+            let ahead = if state.undone() { 0 } else { state.ahead + usize::from(self.edited()) };
             let main = state.branch.is_main().then(|| "Main".to_owned());
             Some((state.behind.count(), ahead, Whose::is(&state.behind), state.newest, status.offline, main))
         });

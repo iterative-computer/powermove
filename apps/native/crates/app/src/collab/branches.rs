@@ -231,7 +231,7 @@ impl Controller {
         let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
         let (Some(history), Some(versions)) = (history, self.versions()) else { return };
         let mut people: BTreeMap<String, Person> = avatars::me(cx).map(|me| (me.name.clone(), me)).into_iter().collect();
-        let by = self.sharing_status(cx).and_then(|status| status.state.as_ref()).map(|state| state.behind.by.clone());
+        let by = self.sharing_state(cx).map(|state| state.behind.by);
         people.extend(avatars::people(&by.unwrap_or_default()).into_iter().map(|one| (one.name.clone(), one)));
         let work = {
             let versions = versions.clone();

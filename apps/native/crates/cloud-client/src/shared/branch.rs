@@ -22,7 +22,7 @@ use crate::{
 use pm_ext_history::ObjectId;
 use pm_kernel::project_merge;
 use pm_model::{Value, shared_tree::{self, Files}};
-use pm_project_history::{BranchId, MERGED, pull::Pull as Journal};
+use pm_project_history::{BranchId, MERGED, pull::Pull as Journal, undone::Brought};
 use pm_text::project_fonts::{self, FontsLock};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -200,7 +200,10 @@ impl Shared<'_> {
         let writes = serde_json::to_value(Writes::here(arrived, onto.map(Sha1))).map_err(media::here)?;
         let ready = match branch {
             Some(branch) => stage.switch(branch, to, label, writes),
-            None => stage.ready(to, None, label, writes),
+            None => {
+                let before = self.mac.pulled().map_err(Error::Here)?;
+                stage.ready(to, None, label, Brought { before, ..Brought::default() }, writes)
+            }
         };
         match ready {
             Err(pm_project_history::Error::Moved) => return Ok(Round::Again),
@@ -488,6 +491,7 @@ impl Finish<'_, '_> {
         let (shared, writes) = (self.shared, self.writes(pull)?);
         let history = &shared.history;
         let from = pull.from.ok_or("There is nothing to switch from.")?;
+        let branch = pull.switch.as_ref().ok_or("There is nowhere to switch to.")?;
         let onto = writes.onto.map_or(pull.to, |onto| onto.0);
         let of = |version| history.files(version).map_err(said);
         let (was, there, to) = (of(from)?, of(onto)?, of(pull.to)?);
@@ -506,8 +510,11 @@ impl Finish<'_, '_> {
             return Err("The project changed in the meantime.".into());
         }
         let local = history.with_local(&live.local).map_err(said)?;
-        let project = |files: &Files| {
-            joined(shared, files, &local, &open.project, &writes.files).map_err(said)
+        history.leave(&open.project).map_err(said)?;
+        let project = |files: &Files| -> Done<Value> {
+            let mut project = joined(shared, files, &local, &open.project, None, &writes.files).map_err(said)?;
+            history.come_back(branch, &mut project).map_err(said)?;
+            Ok(project)
         };
         let merged = (onto != pull.to).then(|| project(&to)).transpose()?;
         let cross = Cross {

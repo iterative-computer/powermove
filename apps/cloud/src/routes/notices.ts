@@ -5,7 +5,7 @@ import { callerOf, memberOf, notFound, projectAccess } from '../access';
 import { notices, workspaceReports } from '../db/schema';
 import type { Env } from '../env';
 import { inviteFor } from '../invites';
-import { limited } from '../people';
+import { limited, withAvatars } from '../people';
 import { statesOf } from '../sync/renders';
 import { bodyOf } from './session';
 
@@ -20,8 +20,8 @@ export const noticeRoutes = new Hono<Env>()
       seen,
     ]);
     const states = await statesOf(db, rows.flatMap(({ detail: { render } }) => render?.id ?? []));
-    const now = (detail: Detail): Detail => detail.render ? { ...detail, render: { id: detail.render.id, state: states.get(detail.render.id) } } : detail;
-    return c.json({ items: rows.map((row) => ({ id: row.id, kind: row.kind, detail: now(row.detail), createdAt: row.createdAt.toISOString(), readAt: row.readAt?.toISOString() ?? null })), unread: unread!.count });
+    const details = await withAvatars(db, rows.map(({ detail }) => detail)), now = (detail: Detail): Detail => detail.render ? { ...detail, render: { id: detail.render.id, state: states.get(detail.render.id) } } : detail;
+    return c.json({ items: rows.map((row, i) => ({ id: row.id, kind: row.kind, detail: now(details[i]!), createdAt: row.createdAt.toISOString(), readAt: row.readAt?.toISOString() ?? null })), unread: unread!.count });
   })
   .post('/read', async (c) => {
     const { userId } = callerOf(c), { ids } = await bodyOf(c, Notices.Read.Req.shape.body);

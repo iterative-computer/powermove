@@ -2674,7 +2674,10 @@ impl Controller {
         let push_changed = self
             .published
             .as_ref()
-            .is_none_or(|before| before.dirty != p.dirty || before.project != p.project);
+            .is_none_or(|before| {
+                let held = |p: &pm_kernel::Published| pm_project_history::undone::pulled_in(&p.snapshot);
+                before.dirty != p.dirty || before.project != p.project || held(before) != held(&p)
+            });
         self.published = Some(p);
         if push_changed {
             self.show_sync(cx);

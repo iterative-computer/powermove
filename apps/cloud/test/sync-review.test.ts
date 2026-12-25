@@ -7,7 +7,7 @@ import { projectGuests, projectInvites } from '../src/db/schema';
 import { usage } from '../src/storage';
 import { withData } from './db';
 import type { FakeR2 } from './r2';
-import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, object, pushed, source, studio, type Studio } from './sync-fixture';
+import { avatarOf, bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, object, pushed, source, studio, type Studio } from './sync-fixture';
 
 type Who = Studio['owner'];
 const code = (answer: { status: number; body: any }) => [answer.status, answer.body?.error?.code];
@@ -178,7 +178,7 @@ test('whoever is invited counts as a reader', () => withData(async (data) => {
   await pushed(s.owner, s.film, null, film, { also: v1.objects, extensions: [line(glow, 'glow', null, v1.commit)], withhold: true });
   const [invite] = await data.db.insert(projectInvites).values({ projectId: s.film, email: 'late@example.com', invitedBy: s.owner.id, expiresAt: new Date(Date.now() + 60_000) }).returning();
   const expose = (guests: string[]) => s.member.signed('widen_guest_reading', { projectId: s.film, guests, extensions: [`${glow} ${v1.tree}`] }, 'POST', `/v2/projects/${s.film}/exposure`, { guests, extensions: [{ id: glow, tree: v1.tree }] });
-  expect((await s.member.ask('GET', `/v2/projects/${s.film}/exposure`)).body.guests).toEqual([{ id: s.guest.id, name: 'Jude', invited: false }, { id: `invite:${invite!.id}`, name: 'late@example.com', invited: true }]);
+  expect((await s.member.ask('GET', `/v2/projects/${s.film}/exposure`)).body.guests).toEqual([{ id: s.guest.id, name: 'Jude', avatar: await avatarOf(data, s.guest.id), invited: false }, { id: `invite:${invite!.id}`, name: 'late@example.com', invited: true }]);
   expect(code(await expose([s.guest.id]))).toEqual([409, 'changed']);
   expect((await expose([s.guest.id, `invite:${invite!.id}`])).status).toBe(200);
   // And who is invited next is invited to read it: the owner's yes says so.

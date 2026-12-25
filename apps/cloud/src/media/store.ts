@@ -7,7 +7,7 @@ import type { ProjectAccess } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import { each } from '../objects/ingest';
-import { admit, coming, leaseEnd, type Coming } from '../storage';
+import { admit, coming, heldMedia, leaseEnd, type Coming } from '../storage';
 import { pushLock } from '../sync/lines';
 import { refuseBytes, takesOnlyProxies } from '../sync/proxies';
 
@@ -17,11 +17,11 @@ export type MediaRejection = 'hash_mismatch' | 'too_large' | 'try_again';
 /** Whether the workspace has a file to give: its bytes are here, and one of its projects stores it. What someone sent and
     then left on a drive is nobody's to take, and goes with its lease. */
 export const hasToGive = (workspaceId: string, sha256: SQL): SQL => sql`exists (select 1 from workspace_media w join project_media g on g.sha256 = w.sha256 and g.state = 'stored' join projects gp on gp.id = g.project_id and gp.workspace_id = w.workspace_id
-  where w.workspace_id = ${workspaceId}::uuid and w.sha256 = ${sha256} and w.removed_at is null)`;
+  where w.workspace_id = ${workspaceId}::uuid and w.sha256 = ${sha256} and not ${heldMedia('w')})`;
 /** Locks the workspace's files, so that cleanup, which locks them too, waits for what is decided about them. */
 export const lockMedia = (tx: Db, workspaceId: string, media: string[]) => tx.execute(sql`select 1 from workspace_media where workspace_id = ${workspaceId}::uuid and sha256 in ${list(media)} order by sha256 for update`);
-/** Ends the lease of files a project stores for good. Nothing else keeps one past its day. */
-export const keepMedia = (tx: Db, workspaceId: string, media: string[]) => tx.execute(sql`update workspace_media w set leased_until = null where w.workspace_id = ${workspaceId}::uuid and w.leased_until is not null and w.sha256 in ${list(media)}
+/** Ends the lease of files a project stores for good, and any hold. Nothing else keeps one past its day. */
+export const keepMedia = (tx: Db, workspaceId: string, media: string[]) => tx.execute(sql`update workspace_media w set leased_until = null, removed_at = null where w.workspace_id = ${workspaceId}::uuid and w.leased_until is not null and w.sha256 in ${list(media)}
   and exists (select 1 from project_media m join projects p on p.id = m.project_id where p.workspace_id = w.workspace_id and m.sha256 = w.sha256 and m.state = 'stored' and m.leased_until is null)`);
 /** Stores in a project, on a member's word, files their workspace has to give: ones it doesn't know, and ones it knows as
     `over`. */
@@ -63,8 +63,7 @@ export async function giveMedia(tx: Db, access: ProjectAccess, userId: string, m
   const ready = rowsOf<{ sha256: string; size: string }>(await tx.execute(sql`update media_blobs set last_seen_at = now() where sha256 in ${list(media)} and ready returning sha256, size`)).map((row) => ({ sha256: row.sha256, size: Number(row.size) }));
   await tx.execute(sql`insert into workspace_media (workspace_id, sha256, size, added_by, by_guest, leased_until)
     select ${access.workspaceId}::uuid, r.sha256, r.size, ${userId}, ${access.as === 'guest'}, ${leaseEnd} from ${rows(ready, 'sha256 text, size bigint')} order by r.sha256
-    on conflict (workspace_id, sha256) do update set removed_at = null,
-      leased_until = case when workspace_media.leased_until is null and workspace_media.removed_at is null then null else excluded.leased_until end`);
+    on conflict (workspace_id, sha256) do update set leased_until = case when workspace_media.leased_until is null and workspace_media.removed_at is null then null else excluded.leased_until end`);
   // One the project knew only as kept on a drive, or as removed, is here now.
   await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role, guests, leased_until)
     select ${access.projectId}::uuid, r.sha256, r.size, 'stored', ${userId}, ${access.as}, ${access.as === 'guest'}, ${leaseEnd} from ${rows(ready, 'sha256 text, size bigint')} order by r.sha256
@@ -77,7 +76,7 @@ export async function giveMedia(tx: Db, access: ProjectAccess, userId: string, m
 
 /** What of these files the workspace keeps only from now on. */
 export async function comingMedia(tx: Db, workspaceId: string, files: { sha256: string; size: number }[]): Promise<Coming> {
-  const held = new Map(rowsOf<{ sha256: string; removed: boolean }>(await tx.execute(sql`select sha256, removed_at is not null as removed from workspace_media where workspace_id = ${workspaceId}::uuid and sha256 in ${list(files.map((f) => f.sha256))}`)).map((row) => [row.sha256, row.removed]));
+  const held = new Map(rowsOf<{ sha256: string; removed: boolean }>(await tx.execute(sql`select sha256, ${heldMedia('m')} as removed from workspace_media m where workspace_id = ${workspaceId}::uuid and sha256 in ${list(files.map((f) => f.sha256))}`)).map((row) => [row.sha256, row.removed]));
   return coming(files, ({ sha256 }) => held.get(sha256), ({ size }) => size);
 }
 

@@ -10,8 +10,13 @@
 //!
 //! `branches.json` keeps the names. A branch that was removed keeps its newest
 //! version (`refs/local/removed/<id>`), so nothing made on it is ever lost.
-use crate::{BEFORE_SHARE, Error, ObjectId, ProjectHistory, Result, Version, new_project_id, share::squashed, storage, write_whole};
+use crate::{
+    BEFORE_SHARE, Error, ObjectId, ProjectHistory, Result, Version, new_project_id, share::squashed, storage,
+    undone::{PULLED, RESTORED},
+    write_whole,
+};
 use pm_ext_history::repo::Repo;
+use pm_model::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 
@@ -122,6 +127,10 @@ pub(crate) struct Known {
     branches: BTreeMap<String, String>,
     /// What people called versions, by commit.
     versions: BTreeMap<String, Named>,
+    /// What the project of each branch said of the versions it holds when
+    /// this Mac left it, by branch.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    holds: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
 }
@@ -237,6 +246,28 @@ impl ProjectHistory {
         })?;
         repo.point(&id.here(), from, None)?;
         Ok(id)
+    }
+    /// Keeps what `project`, the open one, says of the versions it holds,
+    /// before another branch's takes its place.
+    pub fn leave(&self, project: &Value) -> Result<()> {
+        let _held = self.lock()?;
+        let says = |member: &str| Some((member.to_owned(), project.get(member)?.as_str()?.to_owned()));
+        let says = [PULLED, RESTORED].into_iter().filter_map(says).collect();
+        let branch = self.branch()?.to_string();
+        self.change_known(|known| drop(known.holds.insert(branch, says)))
+    }
+    /// Has `project`, `branch`'s, say what it said when this Mac left it.
+    pub fn come_back(&self, branch: &BranchId, project: &mut Value) -> Result<()> {
+        let known = self.known()?;
+        let says = known.holds.get(branch.as_str());
+        let members = project.as_object_mut().ok_or_else(|| storage("no project"))?;
+        for member in [PULLED, RESTORED] {
+            match says.and_then(|says| says.get(member)) {
+                Some(said) => members.insert(member, said.as_str().into()),
+                None => members.remove(member),
+            };
+        }
+        Ok(())
     }
     pub fn rename_branch(&self, id: &BranchId, name: &str) -> Result<()> {
         let _held = self.lock()?;

@@ -480,13 +480,15 @@ pub(crate) fn put_lock(locks: &mut Files, lock: &str, found: &Value) -> bool {
     let before = locks.insert(lock.into(), list);
     before.as_ref() != locks.get(lock)
 }
+/// What follows the person's name in their agent's.
+pub(crate) const S_AGENT: &str = "’s agent";
 /// `me`: who the others know the person here as, once the project is shared.
 fn author(by: Origin, me: Option<&str>) -> Author {
     match (by, me) {
         (Origin::Interface | Origin::Extension, me) => Author::person(me),
         (Origin::Agent | Origin::Mcp, None) => Author::agent("Agent"),
         (Origin::Agent | Origin::Mcp, Some(me)) => {
-            Author { name: format!("{me}’s agent"), ..Author::agent("Agent") }
+            Author { name: format!("{me}{S_AGENT}"), ..Author::agent("Agent") }
         }
     }
 }

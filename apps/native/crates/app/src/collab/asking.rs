@@ -103,6 +103,20 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
             words.yes = Some(("Push the Rest", Some(Say::Reply(Reply::Yes))));
             words
         }
+        Question::TakesOut(out) => {
+            let mut rows: Vec<_> = out.names.iter().map(|name| Row::new(name, "", "")).collect();
+            if out.others > 0 {
+                rows.push(Row::new(counted(out.others, if out.names.is_empty() { "change" } else { "other change" }), "", ""));
+            }
+            let whose: Vec<_> = out.by.iter().map(|name| whose(name)).collect();
+            let mut words = Words::new(
+                format!("Take Out {} Work?", listed(&whose)),
+                "The version you brought back is from before this. Pushing takes it out for everyone. Undo the restore to keep it.",
+            )
+            .rows("", rows);
+            words.yes = Some(("Take Out and Push", Some(Say::Reply(Reply::Yes))));
+            words
+        }
         Question::Joins { workspace, extensions } => joins(workspace, extensions),
         Question::KeepTogether { extension, reaches } => keep_together(extension, reaches, Say::Reply(Reply::Yes)),
         Question::Exists { extension, .. } => {
