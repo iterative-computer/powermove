@@ -912,7 +912,7 @@ impl Tools {
             .ok_or_else(|| Error::unavailable("extension compiler"))?;
         let scratch = tempfile::tempdir_in(stage.staging.parent().unwrap())?;
         let manifest = extensions::preview_source(host.as_ref(), stage, id, scratch.path())?;
-        host.check(scratch.path(), &manifest).map_err(|message| Error::invalid(
+        host.check(&extensions::origin(stage, id, scratch.path()), &manifest).map_err(|message| Error::invalid(
             format!("{id} failed its compile or activation check. Fix the reported source and run files check again. {message}")
         ))?;
         Ok(json!({"id":id,"checked":true}))

@@ -581,7 +581,7 @@ impl Controller {
                         .spawn(async move {
                             let bundle = inventory.collect(&snapshot, include);
                             // This Mac's own export never asks here.
-                            bundle.trust_all(&profile);
+                            bundle.trust_own(&profile);
                             bundle
                         })
                         .await,
@@ -1905,6 +1905,7 @@ mod frozen_queue_tests {
             bytes: 0,
             items: vec![],
             status: pm_mcp::project_extensions::Status::Excluded,
+            unaccepted: false,
         });
         let frozen = Frozen { publication:publication.clone(), queue:None, options,
             media, resources:Arc::default(), extensions:Arc::new(extensions),

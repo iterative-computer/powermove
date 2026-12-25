@@ -92,14 +92,17 @@ fn manifest(id: &str) -> Option<Manifest> {
     })?;
     Some(known.entry(id.to_owned()).or_insert(found).clone())
 }
-/// When version `tree` of an extension was made, if its history here has it.
-/// Blocking.
-pub fn made(cloud_id: &str, tree: &str) -> Option<Time> {
+/// When version `tree` of what `workspace` calls `cloud_id` was made, if its
+/// history here has it. Blocking.
+pub fn made(workspace: &str, cloud_id: &str, tree: &str) -> Option<Time> {
     let profile = NAMES.lock().unwrap().0.clone()?;
     let registry = Registry::read(&profile).ok()?;
-    let theirs = pm_ext_history::registry::outside_folders(&profile).into_iter().map(|(_, folder)| folder);
-    let mut folders = registry.library_folder(cloud_id).into_iter().chain(theirs);
-    let key = folders.find_map(|folder| registry.find(&folder).filter(|found| found.cloud_id == cloud_id))?.key;
+    let own = registry.library_folder(Some(workspace), cloud_id).and_then(|folder| registry.find(&folder));
+    let theirs = || {
+        let mut folders = pm_ext_history::registry::outside_folders(&profile).into_iter();
+        folders.find_map(|(_, folder)| registry.find(&folder).filter(|found| found.cloud_id == cloud_id))
+    };
+    let key = own.or_else(theirs)?.key;
     let log = History::new(&profile).log(&key, usize::MAX).ok()?;
     let version = log.iter().find(|version| version.tree.to_string() == tree)?;
     Some(Time(version.time * 1000))
@@ -111,21 +114,22 @@ pub fn read(profile: &Path, project: &str) -> Vec<Used> {
     };
     let library = pm_ext_history::folders(&registry.library_roots());
     let tree = |id: &str| registry.trees(project)?.get(id).cloned();
+    let own = |cloud_id: &str| registry.library_folder(registry.workspace(project), cloud_id).is_some();
     let used = |found: pm_ext_history::registry::Outside| Used {
         own: false,
         tree: tree(&found.cloud_id),
         own_copy: matches!(found.place, Place::Project { .. }),
         // Theirs, kept together with it, is no other.
-        shadows: library.contains_key(&found.id) && registry.library_folder(&found.cloud_id).is_none(),
+        shadows: library.contains_key(&found.id) && !own(&found.cloud_id),
         team: matches!(found.place, Place::Team { .. }),
         cloud_id: found.cloud_id,
         id: found.id,
     };
     let outside: Vec<Used> = registry.outside(project).into_iter().map(used).collect();
-    let own = registry.uses(project).into_iter().flatten().filter(|(cloud_id, _)| {
-        outside.iter().all(|used| used.cloud_id != **cloud_id) && registry.library_folder(cloud_id).is_some()
+    let mine = registry.uses(project).into_iter().flatten().filter(|(cloud_id, _)| {
+        outside.iter().all(|used| used.cloud_id != **cloud_id) && own(cloud_id)
     });
-    let own = own.map(|(cloud_id, id)| Used {
+    let mine = mine.map(|(cloud_id, id)| Used {
         cloud_id: cloud_id.clone(),
         id: id.clone(),
         own_copy: false,
@@ -134,8 +138,8 @@ pub fn read(profile: &Path, project: &str) -> Vec<Used> {
         own: true,
         tree: tree(cloud_id),
     });
-    let own: Vec<Used> = own.collect();
-    outside.into_iter().chain(own).collect()
+    let mine: Vec<Used> = mine.collect();
+    outside.into_iter().chain(mine).collect()
 }
 fn row(used: &Used, what: &str, label: String, detail: &str) -> Value {
     json!({

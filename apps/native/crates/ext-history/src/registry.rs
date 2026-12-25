@@ -7,15 +7,19 @@
 //! - the Library (`extensions-shared`, `extensions`), which every window loads.
 //!   Its ids belong to the signed-in account: each account's Library has ids
 //!   of its own;
-//! - a team's shelf, `team-extensions/<cloudId>/<id>`, loaded only by the
-//!   projects that use it;
+//! - a team's shelf, `team-extensions/<workspace>/<cloudId>/<id>`, loaded only
+//!   by the projects that use it;
 //! - a project's own copies, `project-extensions/<projectId>/<cloudId>/<id>`,
 //!   loaded only by that project.
+//!
+//! Whoever makes a cloud id names it, so two workspaces can name one the same:
+//! outside the person's own Library an id means something only together with
+//! its workspace, and everything here is kept by both.
 //!
 //! `<profile>/extension-registry.json` keeps this, written whole under the
 //! history lock. A profile without one is what every profile was before:
 //! only a Library.
-use crate::{Error, Files, History, Lock, Result, extension_id, fail, folders, read_folder, store_marker};
+use crate::{Error, Files, Lock, Result, extension_id, fail, folders, read_folder, store_marker};
 use gix::{
     ObjectId,
     bstr::BString,
@@ -52,30 +56,35 @@ struct Saved {
     /// Each account's Library: folder (from the profile) to cloud id.
     #[serde(default)]
     library: BTreeMap<String, BTreeMap<String, String>>,
+    /// Each account's own workspace, where its Library's ids are its own.
     #[serde(default)]
-    team: BTreeMap<String, Team>,
+    own_workspaces: BTreeMap<String, String>,
+    /// What each workspace's extensions here are called, by cloud id.
+    #[serde(default)]
+    shelves: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     projects: BTreeMap<String, Project>,
-    /// The teams' extensions each account keeps together with its own: a
-    /// team's cloud id to the account's.
+    /// The teams' extensions each account keeps together with its own: by
+    /// workspace, a team's cloud id to the account's.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    together: BTreeMap<String, BTreeMap<String, String>>,
-    /// Versions (trees) that must not load, by cloud id.
+    kept_together: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
+    /// What each workspace said of its extensions' versions, by cloud id.
     #[serde(default)]
-    blocked: BTreeMap<String, BTreeSet<String>>,
-    /// Versions an owner let go of, though one before them is or was blocked.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    cleared: BTreeMap<String, BTreeSet<String>>,
+    blocked_in: BTreeMap<String, BTreeMap<String, Blocks>>,
     /// What a newer app wrote here.
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Team {
-    id: String,
-    workspace: String,
-    #[serde(flatten)]
-    rest: Map<String, Value>,
+/// The versions (trees) of one extension that its workspace's owners blocked,
+/// with those made from one, and the ones made from one that they let run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Blocks {
+    /// Those that must not load.
+    pub versions: BTreeSet<String>,
+    /// Those an owner let go of, though one before them is or was blocked.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub cleared: BTreeSet<String>,
 }
 /// What is known of one project's extensions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -96,7 +105,7 @@ struct Project {
     rest: Map<String, Value>,
 }
 /// A project's own copy of one extension.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Copy {
     pub id: String,
@@ -107,6 +116,15 @@ pub struct Copy {
     /// only this account's own changes): it runs as its author's Mac runs
     /// it. Otherwise it runs in the Store's sandbox.
     pub trusted: bool,
+    /// Counts the times other files were let in, so whoever read them can
+    /// tell whether they are still the ones `trusted` is about.
+    pub arrivals: u64,
+    /// The versions that arrived here as nobody's to trust, and those that
+    /// were trusted: what an older one put back is.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub unaccepted: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub accepted: BTreeSet<String>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
@@ -116,23 +134,14 @@ impl Default for Saved {
             version: VERSION,
             account: String::new(),
             library: BTreeMap::new(),
-            team: BTreeMap::new(),
+            own_workspaces: BTreeMap::new(),
+            shelves: BTreeMap::new(),
             projects: BTreeMap::new(),
-            together: BTreeMap::new(),
-            blocked: BTreeMap::new(),
-            cleared: BTreeMap::new(),
+            kept_together: BTreeMap::new(),
+            blocked_in: BTreeMap::new(),
             rest: Map::new(),
         }
     }
-}
-
-/// What the cloud says of one extension's versions (trees).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Blocks {
-    /// Those that must not load.
-    pub versions: BTreeSet<String>,
-    /// Those an owner let go of, though one before them is or was blocked.
-    pub cleared: BTreeSet<String>,
 }
 
 /// Where a folder is.
@@ -225,6 +234,15 @@ impl Registry {
         }
         self.saved.account = account.into();
     }
+    /// The account's own workspace is `workspace`.
+    pub fn set_own_workspace(&mut self, workspace: &str) {
+        let account = self.saved.account.clone();
+        self.saved.own_workspaces.insert(account, workspace.into());
+    }
+    /// The account's own workspace, once the cloud named it.
+    pub fn own_workspace(&self) -> Option<&str> {
+        self.saved.own_workspaces.get(&self.saved.account).map(String::as_str)
+    }
     fn library(&self) -> Option<&BTreeMap<String, String>> {
         self.saved.library.get(&self.saved.account)
     }
@@ -236,14 +254,12 @@ impl Registry {
     pub fn find(&self, folder: &Path) -> Option<Found> {
         let id = folder.file_name()?.to_str()?;
         let (cloud_id, place) = match outside(folder) {
-            Some((None, cloud_id)) => {
-                let workspace = self.saved.team.get(cloud_id)?.workspace.clone();
-                (cloud_id.to_owned(), Place::Team { workspace })
+            Some((place @ Place::Team { .. }, cloud_id)) => {
+                let Place::Team { workspace } = &place else { return None };
+                self.team(workspace, cloud_id)?;
+                (cloud_id.to_owned(), place)
             }
-            Some((Some(project), cloud_id)) => {
-                let project = project.to_owned();
-                (cloud_id.to_owned(), Place::Project { project })
-            }
+            Some((place, cloud_id)) => (cloud_id.to_owned(), place),
             None => {
                 let cloud_id = match store_marker(folder) {
                     Some(marker) => store_id(&marker)?,
@@ -298,49 +314,61 @@ impl Registry {
             }
         }
     }
-    /// The account's own extension `own` and the team's `team` are one from
+    /// The account's own extension `own` and `workspace`'s `team` are one from
     /// now on, in the Library's folder, which follows both lines.
-    pub fn keep_together(&mut self, team: &str, own: &str) {
-        let together = self.saved.together.entry(self.saved.account.clone()).or_default();
-        together.insert(team.into(), own.into());
+    pub fn keep_together(&mut self, workspace: &str, team: &str, own: &str) {
+        let kept = self.saved.kept_together.entry(self.saved.account.clone()).or_default();
+        kept.entry(workspace.into()).or_default().insert(team.into(), own.into());
     }
-    pub fn keep_separate(&mut self, team: &str) {
-        if let Some(together) = self.saved.together.get_mut(&self.saved.account) {
-            together.remove(team);
+    pub fn keep_separate(&mut self, workspace: &str, team: &str) {
+        let kept = self.saved.kept_together.get_mut(&self.saved.account);
+        if let Some(kept) = kept.and_then(|kept| kept.get_mut(workspace)) {
+            kept.remove(team);
         }
     }
-    /// Every team's extension this account keeps together with its own, by
-    /// the team's id.
-    pub fn all_together(&self) -> impl Iterator<Item = (&str, &str)> {
-        let all = self.saved.together.get(&self.saved.account).into_iter().flatten();
-        all.map(|(team, own)| (team.as_str(), own.as_str()))
+    /// Every team's extension this account keeps together with its own:
+    /// `(workspace, the team's id, its own)`.
+    pub fn all_together(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        let all = self.saved.kept_together.get(&self.saved.account).into_iter().flatten();
+        all.flat_map(|(workspace, kept)| {
+            kept.iter().map(move |(team, own)| (workspace.as_str(), team.as_str(), own.as_str()))
+        })
     }
     /// Those of `workspace`.
     pub fn together<'a>(&'a self, workspace: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
-        self.all_together().filter(move |(team, _)| {
-            self.saved.team.get(*team).is_some_and(|team| team.workspace == workspace)
-        })
+        let all = self.all_together().filter(move |(of, ..)| *of == workspace);
+        all.map(|(_, team, own)| (team, own))
     }
     /// The workspace `project` is shared in.
     pub fn set_workspace(&mut self, project: &str, workspace: &str) -> Result<()> {
         self.project_mut(project)?.workspace = Some(workspace.into());
         Ok(())
     }
+    pub fn workspace(&self, project: &str) -> Option<&str> {
+        self.saved.projects.get(project)?.workspace.as_deref()
+    }
     /// What `project` calls the Library's extension `cloud_id`: its team's
     /// id where the two are kept together.
     pub fn called_in(&self, project: &str, cloud_id: String) -> String {
-        let workspace = self.saved.projects.get(project).and_then(|p| p.workspace.as_deref());
+        let workspace = self.workspace(project);
         let mut kept = workspace.into_iter().flat_map(|workspace| self.together(workspace));
         match kept.find(|(_, own)| *own == cloud_id) {
             Some((team, _)) => team.into(),
             None => cloud_id,
         }
     }
-    /// The Library folder that is `cloud_id` for this account, a team's kept
-    /// together with one there included.
-    pub fn library_folder(&self, cloud_id: &str) -> Option<PathBuf> {
-        let together = self.saved.together.get(&self.saved.account);
-        let cloud_id = together.and_then(|all| all.get(cloud_id)).map_or(cloud_id, String::as_str);
+    /// The Library folder that is what `workspace` calls `cloud_id`: a team's
+    /// kept together with one there, or in the account's own workspace (and in
+    /// none) one of its own. Elsewhere the same id is another extension.
+    pub fn library_folder(&self, workspace: Option<&str>, cloud_id: &str) -> Option<PathBuf> {
+        let kept = workspace.and_then(|at| self.together(at).find(|(team, _)| *team == cloud_id));
+        let cloud_id = match kept {
+            Some((_, own)) => own,
+            // A listing's id is the Store's own, wherever it is named.
+            None if workspace.is_none_or(|at| self.own_workspace() == Some(at))
+                || cloud_id.starts_with(STORE) => cloud_id,
+            None => return None,
+        };
         if cloud_id.starts_with(STORE) {
             return folders(&self.library_roots()).into_values().find(|folder| {
                 store_marker(folder).and_then(|m| store_id(&m)).as_deref() == Some(cloud_id)
@@ -356,44 +384,44 @@ impl Registry {
     }
     /// What `cloud_id`'s on or off, saved values and `vars` are kept under.
     /// The Library's is the bare id, as every version of the app keeps it;
-    /// any other is one no extension folder can be named.
-    pub fn state(&self, cloud_id: &str, id: &str) -> String {
-        if self.library_folder(cloud_id).is_some() {
-            id.to_owned()
-        } else {
-            format!("{id}_{cloud_id}")
+    /// any other is one no extension folder can be named, and no other
+    /// workspace's.
+    pub fn state(&self, workspace: Option<&str>, cloud_id: &str, id: &str) -> String {
+        match workspace {
+            _ if self.library_folder(workspace, cloud_id).is_some() => id.to_owned(),
+            Some(workspace) => format!("{id}_{cloud_id}_{workspace}"),
+            None => format!("{id}_{cloud_id}"),
         }
     }
 
+    /// Where `workspace`'s extension is on this Mac, or will be.
+    pub fn shelf(&self, workspace: &str, cloud_id: &str, id: &str) -> Result<PathBuf> {
+        let shelf = self.profile.join(TEAM).join(safe_owner(workspace)?);
+        Ok(shelf.join(safe(cloud_id, id)?).join(id))
+    }
     /// The shelf folder of `workspace`'s extension, for whoever fills it.
-    pub fn put_team(&mut self, cloud_id: &str, id: &str, workspace: &str) -> Result<PathBuf> {
-        let folder = self.profile.join(TEAM).join(safe(cloud_id, id)?).join(id);
-        let team = self
-            .saved
-            .team
-            .entry(cloud_id.into())
-            .or_insert_with(|| Team {
-                id: id.into(),
-                workspace: workspace.into(),
-                rest: Map::new(),
-            });
-        (team.id, team.workspace) = (id.into(), workspace.into());
+    pub fn put_team(&mut self, workspace: &str, cloud_id: &str, id: &str) -> Result<PathBuf> {
+        let folder = self.shelf(workspace, cloud_id, id)?;
+        let shelf = self.saved.shelves.entry(workspace.into()).or_default();
+        shelf.insert(cloud_id.into(), id.into());
         Ok(folder)
     }
-    /// The id an extension's folder has, whoever's it is, by its cloud id.
+    /// The id an extension's folder has, whoever's it is, by its cloud id
+    /// alone: enough to say its name, not to load it.
     pub fn id_of(&self, cloud_id: &str) -> Option<String> {
+        let mut shelves = self.saved.shelves.values();
         let own = || {
-            let folder = self.library_folder(cloud_id)?;
+            let mut kept = self.all_together().filter(|(_, team, _)| *team == cloud_id);
+            let folder = self.library_folder(kept.next().map(|(workspace, ..)| workspace), cloud_id)?;
             Some(folder.file_name()?.to_str()?.to_owned())
         };
         let used = || self.saved.projects.values().flat_map(|p| p.uses.iter().flatten()).find(|(id, _)| *id == cloud_id);
-        let team = self.team(cloud_id).map(|(id, _)| id.to_owned());
+        let team = shelves.find_map(|shelf| shelf.get(cloud_id)).cloned();
         team.or_else(own).or_else(|| used().map(|(_, id)| id.clone()))
     }
-    /// What a team's extension is called, and the team's workspace.
-    pub fn team(&self, cloud_id: &str) -> Option<(&str, &str)> {
-        let team = self.saved.team.get(cloud_id)?;
-        Some((&team.id, &team.workspace))
+    /// What `workspace`'s extension is called.
+    pub fn team(&self, workspace: &str, cloud_id: &str) -> Option<&str> {
+        Some(self.saved.shelves.get(workspace)?.get(cloud_id)?)
     }
     /// The folder of `project`'s own copy, for whoever fills it. Call this
     /// **before** new files go in: whatever was trusted there no longer is
@@ -414,6 +442,7 @@ impl Registry {
         copy.id = id.into();
         copy.held = held.map(str::to_owned);
         copy.trusted = false;
+        copy.arrivals += 1;
         Ok(folder)
     }
     /// The server says version `tree` of `project`'s copy holds no change a
@@ -421,6 +450,17 @@ impl Registry {
     /// the folder holds exactly those files; edits made here afterwards keep
     /// it. True when it was.
     pub fn trust_copy(&mut self, project: &str, cloud_id: &str, tree: ObjectId) -> Result<bool> {
+        let trusted = self.keep_trust(project, cloud_id, tree)?;
+        if let Some(copy) = self.project_mut(project)?.copies.get_mut(cloud_id).filter(|_| trusted) {
+            copy.unaccepted.remove(&tree.to_string());
+            copy.accepted.insert(tree.to_string());
+        }
+        Ok(trusted)
+    }
+    /// Version `tree` was put back in `project`'s copy, which was trusted.
+    /// It is again, except for what was made from a version nobody accepted
+    /// ([`crate::origin`]): putting one back accepts nothing.
+    pub fn keep_trust(&mut self, project: &str, cloud_id: &str, tree: ObjectId) -> Result<bool> {
         let copies = self.copies(project)?;
         let Some(copy) = self.project_mut(project)?.copies.get_mut(cloud_id) else {
             return Ok(false);
@@ -428,6 +468,16 @@ impl Registry {
         let folder = copies.join(cloud_id).join(&copy.id);
         copy.trusted = tree_of(&read_folder(&folder)?)? == tree;
         Ok(copy.trusted)
+    }
+    /// Version `tree` arrived in `project`'s copy with a change nobody has
+    /// accepted. Put back later, it is still that.
+    pub fn doubt_copy(&mut self, project: &str, cloud_id: &str, tree: ObjectId) -> Result<()> {
+        if let Some(copy) = self.project_mut(project)?.copies.get_mut(cloud_id)
+            && !copy.accepted.contains(&tree.to_string())
+        {
+            copy.unaccepted.insert(tree.to_string());
+        }
+        Ok(())
     }
     /// `project` stops loading its own copy; the folder is the caller's to
     /// remove.
@@ -467,6 +517,7 @@ impl Registry {
         }
         let made = self.project_mut(copy)?;
         made.uses = known.uses;
+        made.workspace = known.workspace;
         made.copies = known.copies;
         Ok(())
     }
@@ -490,7 +541,7 @@ impl Registry {
             .flatten()
             .filter(|(cloud_id, _)| copies.is_none_or(|copies| !copies.contains_key(*cloud_id)))
             .filter_map(|(cloud_id, _)| {
-                let folder = self.library_folder(cloud_id)?;
+                let folder = self.library_folder(self.workspace(project), cloud_id)?;
                 Some(folder.file_name()?.to_str()?.to_owned())
             })
             .collect()
@@ -501,30 +552,31 @@ impl Registry {
         let Some(known) = self.saved.projects.get(project) else {
             return vec![];
         };
+        let workspace = known.workspace.as_deref();
         let team = known.uses.iter().flatten().filter_map(|(cloud_id, _)| {
-            let team = self.saved.team.get(cloud_id)?;
-            if known.copies.contains_key(cloud_id) || self.library_folder(cloud_id).is_some() {
+            let (at, id) = (workspace?, self.team(workspace?, cloud_id)?);
+            if known.copies.contains_key(cloud_id)
+                || self.library_folder(workspace, cloud_id).is_some()
+            {
                 return None;
             }
-            let folder = self.profile.join(TEAM).join(cloud_id).join(&team.id);
-            let place = Place::Team {
-                workspace: team.workspace.clone(),
-            };
-            Some((cloud_id, &team.id, folder, place, false))
+            let folder = self.shelf(at, cloud_id, id).ok()?;
+            let place = Place::Team { workspace: at.into() };
+            Some((cloud_id, id, folder, place, false))
         });
         let copies = known.copies.iter().filter_map(|(cloud_id, copy)| {
             let folder = self.copies(project).ok()?.join(cloud_id).join(&copy.id);
             let place = Place::Project {
                 project: project.into(),
             };
-            Some((cloud_id, &copy.id, folder, place, !copy.trusted))
+            Some((cloud_id, copy.id.as_str(), folder, place, !copy.trusted))
         });
         team.chain(copies)
             .filter(|(_, _, folder, ..)| folder.is_dir())
             .map(|(cloud_id, id, folder, place, sandboxed)| Outside {
-                id: id.clone(),
+                id: id.to_owned(),
                 cloud_id: cloud_id.clone(),
-                state: self.state(cloud_id, id),
+                state: self.state(workspace, cloud_id, id),
                 folder,
                 place,
                 sandboxed,
@@ -532,22 +584,50 @@ impl Registry {
             .collect()
     }
 
-    /// `cloud ids` the server just told all blocked versions of, each with
-    /// them; what is known of others stays. True when that is news.
-    pub fn note_blocked(&mut self, blocked: BTreeMap<String, Blocks>) -> bool {
-        let before = (self.saved.blocked.clone(), self.saved.cleared.clone());
+    /// What `workspace` said of the versions of the extensions its answer
+    /// covers, by cloud id; what is known of others, and of any other
+    /// workspace's, stays. True when that is news.
+    pub fn note_blocked(&mut self, workspace: &str, blocked: BTreeMap<String, Blocks>) -> bool {
+        let before = self.saved.blocked_in.clone();
+        let all = self.saved.blocked_in.entry(workspace.into()).or_default();
         for (cloud_id, now) in blocked {
-            for (said, trees) in [
-                (&mut self.saved.blocked, now.versions),
-                (&mut self.saved.cleared, now.cleared),
-            ] {
-                match trees.is_empty() {
-                    true => said.remove(&cloud_id),
-                    false => said.insert(cloud_id.clone(), trees),
-                };
+            if now == Blocks::default() {
+                all.remove(&cloud_id);
+            } else {
+                all.insert(cloud_id, now);
             }
         }
-        (&self.saved.blocked, &self.saved.cleared) != (&before.0, &before.1)
+        if all.is_empty() {
+            self.saved.blocked_in.remove(workspace);
+        }
+        self.saved.blocked_in != before
+    }
+    /// What was said of the versions of the extension in `folder`, by each
+    /// workspace whose it is. A tree one of them blocked is blocked under any
+    /// id there, as the cloud has it.
+    pub(crate) fn blocks(&self, found: &Found) -> Vec<(String, Blocks)> {
+        let mut names = vec![];
+        match &found.place {
+            Place::Library => {
+                let kept = self.all_together().filter(|(.., own)| *own == found.cloud_id);
+                names.extend(kept.map(|(workspace, team, _)| (workspace, team)));
+                names.extend(self.own_workspace().map(|own| (own, found.cloud_id.as_str())));
+            }
+            Place::Team { workspace } => names.push((workspace, &found.cloud_id)),
+            Place::Project { project } => {
+                let at = self.workspace(project).or(self.own_workspace());
+                names.extend(at.map(|at| (at, found.cloud_id.as_str())));
+            }
+        }
+        (names.into_iter())
+            .filter_map(|(workspace, cloud_id)| {
+                let all = self.saved.blocked_in.get(workspace)?;
+                let cleared = all.get(cloud_id).map(|own| own.cleared.clone()).unwrap_or_default();
+                let versions = all.values().flat_map(|blocks| blocks.versions.clone()).collect();
+                Some((workspace.to_owned(), Blocks { versions, cleared }))
+            })
+            .filter(|(_, blocks)| !blocks.versions.is_empty())
+            .collect()
     }
     /// The Library folder `folder` is `cloud_id` from now on: the person
     /// said the two are one extension.
@@ -559,45 +639,14 @@ impl Registry {
         let library = self.saved.library.entry(account.clone()).or_default();
         // A team's that is kept together with it still is.
         if let Some(before) = library.insert(name, cloud_id.into())
-            && let Some(together) = self.saved.together.get_mut(&account)
+            && let Some(kept) = self.saved.kept_together.get_mut(&account)
         {
-            for own in together.values_mut().filter(|own| **own == before) {
+            for own in kept.values_mut().flat_map(BTreeMap::values_mut).filter(|own| **own == before) {
                 *own = cloud_id.into();
             }
         }
         Ok(())
     }
-    /// Whether the files in `folder` are a version that must not load, or
-    /// were changed here since they were one. A folder that can't be read to
-    /// tell is refused with it.
-    pub fn is_blocked(&self, folder: &Path) -> bool {
-        let Some(found) = self.find(folder) else {
-            return false;
-        };
-        let teams = self.saved.together.get(&self.saved.account).into_iter().flatten();
-        let teams = teams.filter(|(_, own)| **own == found.cloud_id).map(|(team, _)| team);
-        let blocked: Vec<_> = (std::iter::once(&found.cloud_id).chain(teams))
-            .filter_map(|id| Some((self.saved.blocked.get(id)?, self.saved.cleared.get(id))))
-            .collect();
-        if blocked.is_empty() {
-            return false;
-        }
-        let Ok(tree) = read_folder(folder).and_then(|files| tree_of(&files)) else {
-            return true;
-        };
-        let history = History::new(&self.profile);
-        // One team's owner doesn't clear what another's blocked.
-        blocked.into_iter().any(|(blocked, cleared)| {
-            let blocked = |tree: &ObjectId| blocked.contains(&tree.to_string());
-            let cleared = |tree: &ObjectId| {
-                cleared.is_some_and(|trees| trees.contains(&tree.to_string()))
-            };
-            blocked(&tree)
-                || !cleared(&tree)
-                    && history.made_from(&found.key, tree, &blocked, &cleared).unwrap_or(true)
-        })
-    }
-
     /// Each used extension's tree when `project` was last committed or
     /// pulled here.
     pub fn trees(&self, project: &str) -> Option<&BTreeMap<String, String>> {
@@ -610,10 +659,10 @@ impl Registry {
     }
 
     fn copies(&self, project: &str) -> Result<PathBuf> {
-        Ok(self.profile.join(PROJECT).join(safe_project(project)?))
+        Ok(self.profile.join(PROJECT).join(safe_owner(project)?))
     }
     fn project_mut(&mut self, project: &str) -> Result<&mut Project> {
-        safe_project(project)?;
+        safe_owner(project)?;
         Ok(self.saved.projects.entry(project.into()).or_default())
     }
 }
@@ -624,25 +673,29 @@ fn store_id(marker: &Value) -> Option<String> {
     let repo = marker["repoId"].as_str().filter(|repo| !repo.is_empty())?;
     Some(format!("{STORE}{repo}"))
 }
-/// The key of a folder outside the Library, whatever its files say.
+/// The key of a folder outside the Library, whatever its files say. A team's
+/// has a part more than a project's: a project can't be called its workspace.
 pub(crate) fn outside_key(folder: &Path, id: &str) -> Option<String> {
     Some(match outside(folder)? {
-        (None, cloud_id) => format!("{cloud_id}~{id}"),
-        (Some(project), cloud_id) => format!("{project}.{cloud_id}~{id}"),
+        (Place::Team { workspace }, cloud_id) => format!("team.{workspace}.{cloud_id}~{id}"),
+        (Place::Project { project }, cloud_id) => format!("{project}.{cloud_id}~{id}"),
+        (Place::Library, _) => return None,
     })
 }
-/// `(project, cloud id)` of a folder that is outside the Library, by where
+/// The place and cloud id of a folder that is outside the Library, by where
 /// it is.
-fn outside(folder: &Path) -> Option<(Option<&str>, &str)> {
+pub(crate) fn outside(folder: &Path) -> Option<(Place, &str)> {
     let name = |path: &'_ Path| -> Option<String> { Some(path.file_name()?.to_str()?.into()) };
     let shelf = folder.parent()?;
     let cloud_id = shelf.file_name()?.to_str().filter(|c| cloud_id_ok(c))?;
     let above = shelf.parent()?;
-    if name(above)? == TEAM {
-        return Some((None, cloud_id));
-    }
-    let project = above.file_name()?.to_str()?;
-    (name(above.parent()?)? == PROJECT).then_some((Some(project), cloud_id))
+    let owner = name(above).filter(|owner| safe_owner(owner).is_ok())?;
+    let place = match name(above.parent()?)?.as_str() {
+        TEAM => Place::Team { workspace: owner },
+        PROJECT => Place::Project { project: owner },
+        _ => return None,
+    };
+    Some((place, cloud_id))
 }
 /// `ext_<uuid>`: letters, digits and dashes only, so it is one path part.
 fn cloud_id_ok(id: &str) -> bool {
@@ -658,15 +711,16 @@ fn safe<'a>(cloud_id: &'a str, id: &str) -> Result<&'a str> {
         Err(fail("an extension id that can't be a folder"))
     }
 }
-fn safe_project(project: &str) -> Result<&str> {
-    let ok = (1..=120).contains(&project.len())
-        && project
+/// A project's or a workspace's id, as one path part.
+fn safe_owner(owner: &str) -> Result<&str> {
+    let ok = (1..=120).contains(&owner.len())
+        && owner
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     if ok {
-        Ok(project)
+        Ok(owner)
     } else {
-        Err(fail("a project id that can't be a folder"))
+        Err(fail("an id that can't be a folder"))
     }
 }
 pub fn new_id() -> Result<String> {
@@ -755,12 +809,10 @@ pub fn outside_folders(profile: &Path) -> Vec<(String, PathBuf)> {
         found.sort();
         found
     };
-    let mut shelves = inside(&profile.join(TEAM));
-    for project in inside(&profile.join(PROJECT)) {
-        shelves.extend(inside(&project));
-    }
-    shelves
-        .into_iter()
+    [TEAM, PROJECT]
+        .iter()
+        .flat_map(|place| inside(&profile.join(place)))
+        .flat_map(|owner| inside(&owner))
         .filter(|shelf| {
             shelf
                 .file_name()
@@ -774,7 +826,7 @@ pub fn outside_folders(profile: &Path) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Author, LineChange};
+    use crate::{Author, History, LineChange};
 
     fn blocks(versions: &[&str], cleared: &[&str]) -> Blocks {
         let all = |trees: &[&str]| trees.iter().map(|&tree| tree.to_owned()).collect();
@@ -801,9 +853,10 @@ mod tests {
         let profile = dir.path();
         let glow = change(profile, |r| r.put_copy("p1", GLOW, "glow", None));
         write(&glow, "held");
-        let rig = change(profile, |r| r.put_team(RIG, "rig", WORKSPACE));
+        let rig = change(profile, |r| r.put_team(WORKSPACE, RIG, "rig"));
         write(&rig, "team's");
         change(profile, |r| {
+            r.set_workspace("p1", WORKSPACE)?;
             r.trust_copy("p1", GLOW, tree_of(&read_folder(&glow)?)?)?;
             r.set_uses("p1", [(RIG.into(), "rig".into())].into())
         });
@@ -844,8 +897,8 @@ mod tests {
         change(profile, |r| Ok(r.renamed(&glow, &halo)));
         let registry = Registry::read(profile).unwrap();
         assert_eq!(registry.find(&halo).unwrap().cloud_id, id);
-        assert_eq!(registry.library_folder(&id), Some(halo));
-        assert_eq!(registry.state(&id, "halo"), "halo");
+        assert_eq!(registry.library_folder(None, &id), Some(halo));
+        assert_eq!(registry.state(None, &id, "halo"), "halo");
     }
 
     #[test]
@@ -858,7 +911,7 @@ mod tests {
         change(profile, |r| Ok(r.sign_in("sam")));
         let own = change(profile, |r| r.record(&glow)).unwrap();
         change(profile, |r| {
-            let shelf = r.put_team(TEAMS, "glow", "studio")?;
+            let shelf = r.put_team("studio", TEAMS, "glow")?;
             write(&shelf, "one");
             for (project, workspace) in [("show", "studio"), ("home", "sam")] {
                 r.set_uses(project, [(TEAMS.into(), "glow".into())].into())?;
@@ -867,23 +920,23 @@ mod tests {
             Ok(())
         });
         assert_eq!(Registry::read(profile).unwrap().outside("show").len(), 1);
-        change(profile, |r| Ok(r.keep_together(TEAMS, &own)));
+        change(profile, |r| Ok(r.keep_together("studio", TEAMS, &own)));
         let registry = Registry::read(profile).unwrap();
-        assert_eq!(registry.library_folder(TEAMS), Some(glow.clone()));
+        assert_eq!(registry.library_folder(Some("studio"), TEAMS), Some(glow.clone()));
         assert_eq!(registry.outside("show"), []);
         assert_eq!(registry.called_in("show", own.clone()), TEAMS);
         assert_eq!(registry.called_in("home", own.clone()), own);
         assert_eq!(registry.together("other").count(), 0);
         // Blocked by the team, it is blocked in the Library too.
         let tree = tree_of(&read_folder(&glow).unwrap()).unwrap().to_string();
-        change(profile, |r| Ok(assert!(r.note_blocked([(TEAMS.into(), blocks(&[&tree], &[]))].into()))));
+        change(profile, |r| Ok(assert!(r.note_blocked("studio", [(TEAMS.into(), blocks(&[&tree], &[]))].into()))));
         assert!(Registry::read(profile).unwrap().is_blocked(&glow));
         // Another account on this Mac never chose it.
         change(profile, |r| Ok(r.sign_in("ada")));
-        assert_eq!(Registry::read(profile).unwrap().library_folder(TEAMS), None);
+        assert_eq!(Registry::read(profile).unwrap().library_folder(Some("studio"), TEAMS), None);
         change(profile, |r| {
             r.sign_in("sam");
-            Ok(r.keep_separate(TEAMS))
+            Ok(r.keep_separate("studio", TEAMS))
         });
         assert_eq!(Registry::read(profile).unwrap().outside("show").len(), 1);
     }
@@ -963,10 +1016,10 @@ mod tests {
         assert_eq!(change(profile, |r| r.record(&glow)).unwrap(), "store:r1");
         let registry = Registry::read(profile).unwrap();
         assert_eq!(registry.find(&glow).unwrap().key, "store-r1~glow");
-        assert_eq!(registry.library_folder("store:r1"), Some(glow));
+        assert_eq!(registry.library_folder(None, "store:r1"), Some(glow));
         // What was there before is not the Store's extension.
-        assert_eq!(registry.library_folder(&local), None);
-        assert_eq!(registry.state(&local, "glow"), format!("glow_{local}"));
+        assert_eq!(registry.library_folder(None, &local), None);
+        assert_eq!(registry.state(None, &local, "glow"), format!("glow_{local}"));
     }
 
     #[test]
@@ -984,8 +1037,10 @@ mod tests {
                     .map(|(a, b)| (a.clone(), b.to_owned()))
                     .into(),
             )?;
-            r.put_team(&rig, "rig", "studio")?;
-            r.put_team(&studio, "glow", "studio")
+            r.set_workspace("p1", "mine")?;
+            r.set_own_workspace("mine");
+            r.put_team("mine", &rig, "rig")?;
+            r.put_team("mine", &studio, "glow")
         });
         write(&shelf, "studio");
         let registry = Registry::read(profile).unwrap();
@@ -993,7 +1048,7 @@ mod tests {
             panic!()
         };
         assert_eq!(found.folder, shelf);
-        assert_eq!(found.state, format!("glow_{studio}"));
+        assert_eq!(found.state, format!("glow_{studio}_mine"));
         assert!(!found.sandboxed);
         assert_eq!(registry.needs("p1"), ["glow".to_owned()].into());
         assert!(registry.outside("p2").is_empty() && registry.needs("p2").is_empty());
@@ -1009,7 +1064,7 @@ mod tests {
             keys,
             [
                 "local~glow".into(),
-                format!("{studio}~glow"),
+                format!("team.mine.{studio}~glow"),
                 format!("p1.{studio}~glow")
             ]
         );
@@ -1042,8 +1097,8 @@ mod tests {
         // A blocked version, wherever it is.
         write(&copy, "accepted");
         change(profile, |r| {
-            r.note_blocked([(id.clone(), blocks(&[&tree.to_string()], &[]))].into());
-            Ok(())
+            r.set_workspace("p1", "studio")?;
+            Ok(r.note_blocked("studio", [(id.clone(), blocks(&[&tree.to_string()], &[]))].into()))
         });
         assert!(Registry::read(profile).unwrap().is_blocked(&copy));
         write(&copy, "fixed");
@@ -1056,7 +1111,11 @@ mod tests {
         let profile = dir.path();
         let glow = profile.join("extensions/glow");
         write(&glow, "good");
-        let id = change(profile, |r| r.record(&glow)).unwrap();
+        let id = change(profile, |r| {
+            r.set_own_workspace("studio");
+            r.record(&glow)
+        });
+        let id = id.unwrap();
         let history = History::new(profile);
         let tree = || tree_of(&read_folder(&glow).unwrap()).unwrap();
         let send = || {
@@ -1067,7 +1126,7 @@ mod tests {
             history.line_accepted(&held, "local~glow", "studio", *made.last().unwrap()).unwrap();
         };
         let say = |versions: &[&str], cleared: &[&str]| {
-            change(profile, |r| Ok(r.note_blocked([(id.clone(), blocks(versions, cleared))].into())))
+            change(profile, |r| Ok(r.note_blocked("studio", [(id.clone(), blocks(versions, cleared))].into())))
         };
         let blocked = || Registry::read(profile).unwrap().is_blocked(&glow);
         send();
@@ -1128,6 +1187,54 @@ mod tests {
         );
     }
 
+    /// Another workspace can call something of its own by any id it has seen.
+    #[test]
+    fn an_id_means_something_only_with_its_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let mine = profile.join("extensions/glow");
+        write(&mine, "mine");
+        let id = change(profile, |r| {
+            r.sign_in("sam");
+            r.set_own_workspace("sams");
+            r.record(&mine)
+        });
+        let id = id.unwrap();
+        let shelves = ["studio", "other"].map(|workspace| {
+            let shelf = change(profile, |r| {
+                r.set_uses(workspace, [(id.clone(), "glow".into())].into())?;
+                r.set_workspace(workspace, workspace)?;
+                r.put_team(workspace, &id, "glow")
+            });
+            write(&shelf, workspace);
+            shelf
+        });
+        change(profile, |r| {
+            r.set_uses("own", [(id.clone(), "glow".into())].into())?;
+            r.set_workspace("own", "sams")
+        });
+        let registry = Registry::read(profile).unwrap();
+        for (workspace, shelf) in ["studio", "other"].iter().zip(&shelves) {
+            let [found] = &registry.outside(workspace)[..] else { panic!() };
+            assert_eq!(found.folder, *shelf);
+            assert_eq!(found.state, format!("glow_{id}_{workspace}"));
+            assert!(registry.needs(workspace).is_empty());
+            assert_eq!(registry.library_folder(Some(workspace), &id), None);
+        }
+        assert_ne!(crate::key(&shelves[0], "glow"), crate::key(&shelves[1], "glow"));
+        assert_eq!(registry.outside("own"), []);
+        assert_eq!(registry.needs("own"), ["glow".to_owned()].into());
+        // What one says of its versions says nothing of another's.
+        let tree = |folder: &Path| tree_of(&read_folder(folder).unwrap()).unwrap().to_string();
+        change(profile, |r| Ok(r.note_blocked("studio", [(id.clone(), blocks(&[&tree(&shelves[0])], &[]))].into())));
+        change(profile, |r| Ok(r.note_blocked("other", [(id.clone(), Blocks::default())].into())));
+        let registry = Registry::read(profile).unwrap();
+        assert!(registry.is_blocked(&shelves[0]));
+        write(&shelves[1], "studio");
+        write(&mine, "studio");
+        assert!(!registry.is_blocked(&shelves[1]) && !registry.is_blocked(&mine));
+    }
+
     #[test]
     fn ids_from_elsewhere_cannot_name_another_folder() {
         let mut registry = Registry::default();
@@ -1140,6 +1247,6 @@ mod tests {
         ] {
             assert!(registry.put_copy(project, cloud_id, name, None).is_err());
         }
-        assert!(registry.put_team(&id, "..", "w").is_err());
+        assert!(registry.put_team("w", &id, "..").is_err());
     }
 }

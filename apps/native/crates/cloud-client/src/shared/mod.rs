@@ -247,7 +247,19 @@ impl<'a> Shared<'a> {
     /// The refs, and what they say to refuse from now on.
     fn refs(&self, link: &Link) -> Result<Refs> {
         let refs = self.transfer.ask(|_| self.cloud.refs(&link.project))?;
-        self.note_blocked(&refs)?;
+        let known = self.change_registry(|registry| {
+            registry.sign_in(&self.account.id);
+            Ok(registry.own_workspace().is_some())
+        })?;
+        if !known {
+            // An id of the person's own Library means something only there.
+            let own = self.transfer.ask(|_| self.cloud.library())?.workspace_id;
+            self.change_registry(|registry| {
+                registry.set_own_workspace(own.as_str());
+                Ok(())
+            })?;
+        }
+        self.note_blocked(link, &refs)?;
         // Versions made from here on say whose they are.
         self.history.update_sidecar(|kept| kept.me = Some(self.account.name.clone()))?;
         Ok(refs)
