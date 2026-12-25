@@ -12,18 +12,27 @@ use pm_cloud_client::{
     },
 };
 use pm_compat_runner::store_install;
+use pm_engine_service::jobs::Activity;
+use pm_eval::node;
+use pm_kernel::{Published, project_fonts::Problem};
+use pm_model::{Node, NodeKind};
 use pm_protocol::priority::{Container, ExportFormat, ExportSettings, JobState};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{BufRead as _, BufReader, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
 };
 
 /// The flag of the copy that draws; its profile is given with `--profile`.
 pub(crate) const FLAG: &str = "--draw-request";
 const ORDER: &str = "order.json";
+/// How long after the person last did something it draws on.
+const QUIET: Duration = Duration::from_secs(1);
 
 /// What the copy is to draw.
 #[derive(Serialize, Deserialize)]
@@ -45,20 +54,21 @@ enum Said {
     Failed(RenderFailure, String),
 }
 
-/// Draws the accepted `request` and sends the video to its project, telling
-/// `saw` how much is drawn; false stops it. What stands in the way is told to
-/// whoever asked. The same again goes on with one that was cut short.
+/// Draws the accepted `request` and sends the video to its project, keeping
+/// in `drawn` how much is, in thousandths. Nothing new is drawn while `busy`;
+/// cancelling the renderer's transfer stops it. What stands in the way is told
+/// to whoever asked. The same again goes on with one that was cut short.
 pub(crate) fn deliver(
     renderer: &Renderer<'_>,
     request: &RenderRequest,
-    saw: &dyn Fn(f64) -> bool,
+    drawn: &AtomicU32,
+    busy: &AtomicBool,
 ) -> Result<RenderRequest> {
     let folder = renderer.profile.join("renders").join(request.id.as_str());
     let ready = folder.join("ready");
     if !ready.is_file() {
         let _ = fs::remove_dir_all(&folder);
-        let drawn = draw(renderer, request, &folder, saw);
-        if let Err(trouble) = drawn {
+        if let Err(trouble) = draw(renderer, request, &folder, drawn, busy) {
             let _ = fs::remove_dir_all(&folder);
             let Trouble::Failed(reason, media, why) = trouble else {
                 return Err(Error::Stopped);
@@ -92,14 +102,14 @@ fn draw(
     renderer: &Renderer<'_>,
     request: &RenderRequest,
     folder: &Path,
-    saw: &dyn Fn(f64) -> bool,
+    drawn: &AtomicU32,
+    busy: &AtomicBool,
 ) -> std::result::Result<(), Trouble> {
     let failed = |reason, why: String| Trouble::Failed(reason, vec![], why);
     let out = (renderer.set_out(request, folder))
         .map_err(|error| failed(RenderFailure::Failed, error.to_string()))?;
     if !out.missing.is_empty() {
-        let names: Vec<_> = out.missing.iter().map(|file| format!("“{}”", file.name)).collect();
-        let why = format!("Some of the project’s files aren’t there: {}.", names.join(", "));
+        let why = files_missing(out.missing.iter().map(|file| &*file.name));
         let media = out.missing.into_iter().map(|file| file.sha256).collect();
         return Err(Trouble::Failed(RenderFailure::FilesMissing, media, why));
     }
@@ -134,25 +144,41 @@ fn draw(
     let mut child = Command::new(std::env::current_exe()?)
         .args([FLAG, "--profile"])
         .arg(folder)
-        // Open while this program is here ([`end_with_parent`]).
+        // Open while this program is here ([`listen`]).
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
+    let mut input = child.stdin.take().expect("piped");
     let said = BufReader::new(child.stdout.take().expect("piped")).lines();
-    let mut end = None;
-    for said in said.map_while(|line| line.ok()).filter_map(|line| serde_json::from_str(&line).ok()) {
-        match said {
-            Said::Drawn(share) if !saw(share) => {
-                end = Some(Err(Trouble::Stopped));
-                let _ = child.kill();
-                break;
+    let (stopped, over) = (|| renderer.transfer.cancelled(), AtomicBool::new(false));
+    let end = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Closing its input ends it.
+            let mut told = false;
+            while !stopped() && !over.load(Ordering::Acquire) {
+                let now = busy.load(Ordering::Relaxed);
+                if now != told && writeln!(input, "{now}").is_ok() {
+                    told = now;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            Said::Drawn(_) => {}
-            Said::Done => end = Some(Ok(())),
-            Said::Failed(reason, why) => end = Some(Err(failed(reason, why))),
+            drop(input);
+        });
+        let mut end = None;
+        for said in said.map_while(|line| line.ok()).filter_map(|line| serde_json::from_str(&line).ok()) {
+            match said {
+                Said::Drawn(share) => drawn.store((share * 1000.) as u32, Ordering::Relaxed),
+                Said::Done => end = Some(Ok(())),
+                Said::Failed(reason, why) => end = Some(Err(failed(reason, why))),
+            }
         }
-    }
+        over.store(true, Ordering::Release);
+        end
+    });
     child.wait()?;
+    if stopped() {
+        return Err(Trouble::Stopped);
+    }
     end.unwrap_or_else(|| Err(failed(RenderFailure::Stopped, "The render stopped by itself.".into())))?;
     fs::write(folder.join("ready"), [])?;
     Ok(())
@@ -169,19 +195,23 @@ fn extension(format: &ExportFormat) -> &'static str {
 
 /// The copy that draws, on the main thread.
 pub(crate) fn host(profile: PathBuf) -> AnyResult<()> {
-    end_with_parent();
+    let activity = Activity::default();
+    listen(activity.clone());
     crate::mcp_extensions::run(move |fonts| {
-        tell(&match order(&profile, fonts) {
+        tell(&match order(&profile, fonts, activity) {
             Ok(()) => Said::Done,
             Err((reason, why)) => Said::Failed(reason, format!("{why:#}")),
         });
         Ok(())
     })
 }
-/// Whoever started it holds its input open for as long as it is there.
-fn end_with_parent() {
-    std::thread::spawn(|| {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+/// Whoever started it holds its input open for as long as it is there, and
+/// says on it whether the person works there now.
+fn listen(activity: Activity) {
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(|line| line.ok()) {
+            activity.set(line == "true");
+        }
         std::process::exit(1);
     });
 }
@@ -190,9 +220,51 @@ fn tell(said: &Said) {
     let _ = serde_json::to_writer(&mut out, said);
     let _ = out.write_all(b"\n").and_then(|()| out.flush());
 }
+fn files_missing<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<_> = names.map(|name| format!("“{name}”")).collect();
+    format!("Some of the project’s files aren’t there: {}.", names.join(", "))
+}
+/// The names of the files the composition says anything of, as a clip or in an
+/// effect or a scene, that this profile hasn't.
+fn not_here(published: &Published, order: &Order, profile: &Path) -> AnyResult<Vec<String>> {
+    let (cache, path) = (crate::media::cache_root(profile), published.path.as_deref());
+    let media = crate::media::for_session(&published.snapshot, &published.media, path, &cache)?;
+    let there = media.catalog.export_paths(order.settings.draft_from_proxies).paths;
+    let root = published.snapshot.root();
+    let text = |node: Option<&Node>| node::string(node).map(|text| text.to_string_lossy());
+    let open = text(node::member(root, "compId"));
+    let comp = |id: &str| match node::member(root, "layers") {
+        Some(layers) if open.as_deref() == Some(id) => Some(layers),
+        _ => node::member(node::member(root, "comps"), id),
+    };
+    let (mut seen, mut gone) = (BTreeSet::from([order.comp.clone()]), vec![]);
+    let mut left: Vec<&Node> = comp(&order.comp).into_iter().collect();
+    while let Some(next) = left.pop() {
+        match next.kind() {
+            NodeKind::Array(items) => left.extend(items.iter()),
+            NodeKind::Object(members) => left.extend(members.values()),
+            NodeKind::String(id) => {
+                let id = id.to_string_lossy();
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                left.extend(comp(&id));
+                let asset = node::member(node::member(root, "assets"), &id);
+                let heard = order.settings.audio || !node::is_str(node::member(asset, "kind"), "audio");
+                if asset.is_some() && heard && !there.contains_key(&id) {
+                    gone.push(text(node::member(asset, "name")).unwrap_or(id));
+                }
+            }
+            _ => {}
+        }
+    }
+    gone.sort();
+    Ok(gone)
+}
 fn order(
     profile: &Path,
     fonts: pm_render::text::host::RenderFonts,
+    activity: Activity,
 ) -> std::result::Result<(), (RenderFailure, anyhow::Error)> {
     let failed = |error: anyhow::Error| (RenderFailure::Failed, error);
     let missing = |error: anyhow::Error| (RenderFailure::ExtensionMissing, error);
@@ -220,18 +292,33 @@ fn order(
         }
     }
     let id = crate::session::stable_id(&order.file);
-    let source = pm_kernel::session::SessionSource::File(order.file);
+    let source = pm_kernel::session::SessionSource::File(order.file.clone());
     host.open(id.clone(), source).map_err(|error| failed(error.into()))?;
     let kernel = host.kernel.clone();
     let tools = crate::mcp::Tools::new(host, profile.join("exports"));
-    let jobs = crate::mcp_services::connect_engine(&tools, Default::default(), Default::default())
+    let jobs = crate::mcp_services::connect_engine(&tools, activity, Default::default())
         .map_err(failed)?;
+    jobs.give_way(QUIET);
     let published = kernel.published(&id).context("The project was closed.").map_err(failed)?;
-    if let Some(look) = crate::text_host::project_fonts().map(|fonts| fonts.report(published.snapshot.doc_id))
-        && let Some(font) = look.fonts.first()
-    {
-        let why = anyhow::anyhow!("The font {} {} isn’t on this Mac.", font.family, font.style);
-        return Err((RenderFailure::FontsMissing, why));
+    let gone = not_here(&published, &order, profile).map_err(failed)?;
+    if !gone.is_empty() {
+        let why = files_missing(gone.iter().map(String::as_str));
+        return Err((RenderFailure::FilesMissing, anyhow::anyhow!(why)));
+    }
+    let look = match crate::text_host::project_fonts() {
+        Some(fonts) => (fonts.look(published.snapshot.doc_id, &published.snapshot.document))
+            .map_err(|why| failed(anyhow::anyhow!(why)))?,
+        None => Default::default(),
+    };
+    if let Some(font) = look.fonts.first() {
+        let (family, style) = (&font.family, &font.style);
+        let why = match font.problem {
+            Problem::Different => {
+                format!("This Mac has another version of the font {family} {style}.")
+            }
+            _ => format!("The font {family} {style} isn’t on this Mac."),
+        };
+        return Err((RenderFailure::FontsMissing, anyhow::anyhow!(why)));
     }
     let (handle, likely) = jobs.request(&published, &order.comp, order.settings, order.video)?;
     let mut seen = handle.status();

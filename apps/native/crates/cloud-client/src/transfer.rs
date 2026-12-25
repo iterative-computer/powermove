@@ -18,10 +18,12 @@ use pm_ext_history::{ObjectId, repo::loose_size};
 use pm_services::surfaces::publish_tree;
 use sha2::Digest as _;
 use std::{
+    any::Any,
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{Read, Seek as _, SeekFrom, Write as _},
     os::unix::fs::{FileExt as _, MetadataExt as _},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
@@ -251,11 +253,14 @@ fn work<W: Send>(
         queue: VecDeque<W>,
         running: usize,
         failed: Option<Error>,
+        /// Passed on once the others ended, or they would wait for it.
+        panicked: Option<Box<dyn Any + Send>>,
     }
     let shared = Mutex::new(Shared {
         queue,
         running: 0,
         failed: None,
+        panicked: None,
     });
     let changed = Condvar::new();
     let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -266,7 +271,10 @@ fn work<W: Send>(
                 loop {
                     let mut state = lock();
                     let next = loop {
-                        if state.failed.is_some() || (state.queue.is_empty() && state.running == 0) {
+                        if state.failed.is_some()
+                            || state.panicked.is_some()
+                            || (state.queue.is_empty() && state.running == 0)
+                        {
                             return;
                         }
                         if (worker == 0 || !transfer.busy())
@@ -283,17 +291,20 @@ fn work<W: Send>(
                     state.running += 1;
                     drop(state);
                     let started = Instant::now();
-                    let done = run(next);
+                    let done = catch_unwind(AssertUnwindSafe(|| run(next)));
                     let mut state = lock();
                     state.running -= 1;
                     match done {
-                        Ok(more) => {
+                        Ok(Ok(more)) => {
                             for work in more.into_iter().rev() {
                                 state.queue.push_front(work);
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             state.failed.get_or_insert(e);
+                        }
+                        Err(panic) => {
+                            state.panicked.get_or_insert(panic);
                         }
                     }
                     drop(state);
@@ -305,7 +316,11 @@ fn work<W: Send>(
             });
         }
     });
-    match shared.into_inner().unwrap_or_else(|e| e.into_inner()).failed {
+    let ended = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+    if let Some(panic) = ended.panicked {
+        resume_unwind(panic);
+    }
+    match ended.failed {
         Some(e) => Err(e),
         None => Ok(()),
     }
@@ -698,6 +713,8 @@ fn send_large(
 
 /// Fetches the objects of `want` and their past that `have` doesn't cover and
 /// `lacks` says aren't here, handing each answer to `keep`, which checks it.
+/// Versions come after the files they hold: one that is here when it is cut
+/// off is whole.
 pub fn fetch_objects(
     cloud: &Cloud,
     whose: Objects<'_>,
@@ -716,7 +733,9 @@ pub fn fetch_objects(
     }
     let sizes: HashMap<_, _> = listed.iter().map(|o| (o.sha.0, o.size)).collect();
     let ids: Vec<_> = listed.iter().map(|o| o.sha.0).collect();
-    let needed = lacks(&ids)?;
+    // Listed versions first, then folders, then files.
+    let mut needed = lacks(&ids)?;
+    needed.reverse();
     let mut batches: Vec<(Vec<Sha1>, u64)> = vec![];
     for id in &needed {
         let size = sizes.get(id).copied().unwrap_or(0);

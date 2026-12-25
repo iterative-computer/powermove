@@ -822,6 +822,13 @@ impl Kernel {
             }
         }
         self.refuse_faulted(id)?;
+        if let Call::TakeShared { file_project: Some(of), .. } = &request.call
+            && self.file_project(id) != Some(of)
+        {
+            return Err(KernelFailure::Storage(
+                "The project was saved as another file meanwhile".into(),
+            ));
+        }
         let slot = self
             .slots
             .get_mut(id)

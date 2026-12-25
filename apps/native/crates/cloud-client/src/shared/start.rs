@@ -20,7 +20,7 @@ use pm_model::{
     Value,
     container::{ReadOptions, read_container},
     json::{parse_bytes, to_canonical_string},
-    shared_tree::{self, Files},
+    shared_tree,
 };
 use pm_project_history::{ProjectHistory, SavedFile, Sidecar};
 use sha2::Digest as _;
@@ -126,9 +126,6 @@ fn link_to(sidecar: &mut Sidecar, project: &Project) {
     sidecar.cloud_project = Some(project.id.to_string());
     sidecar.workspace = Some(project.workspace.id.to_string());
 }
-/// The sidecar's member for what the file held when it was made.
-const ARRIVING: &str = "arriving";
-
 /// An extension the project loads from now on.
 pub(super) struct Instead {
     copy: Loaded,
@@ -168,35 +165,13 @@ impl Shared<'_> {
                 return Err(Error::Here("This project is connected already.".into()));
             }
             Some(_) => {}
-            None if self.history.head()?.is_some() => self.follow(project)?,
-            None => {
-                self.history.update_sidecar(|sidecar| link_to(sidecar, project))?;
-            }
+            None => self.follow(project)?,
         }
         self.pull(pull)
     }
     /// Whether this is only the place for a project that is on its way.
     pub(super) fn arriving(&self) -> Result<bool> {
-        Ok(self.history.head()?.is_none() && self.link()?.is_some())
-    }
-    /// What the file of an arriving project held before anyone could touch
-    /// it, so that what they did to it since is told apart.
-    pub(super) fn empty(&self, open: &Value) -> Result<Files> {
-        let mut sidecar = self.history.sidecar()?;
-        if !sidecar.other.contains_key(ARRIVING) {
-            let now = serde_json::from_str(&to_canonical_string(open)).map_err(here)?;
-            sidecar = self.history.update_sidecar(|sidecar| {
-                sidecar.other.insert(ARRIVING.into(), now);
-            })?;
-        }
-        let was = parse_bytes(sidecar.other[ARRIVING].to_string().as_bytes()).map_err(here)?;
-        Ok(shared_tree::split(&was).map_err(here)?.files)
-    }
-    pub(super) fn arrived(&self) -> Result<()> {
-        self.history.update_sidecar(|sidecar| {
-            sidecar.other.remove(ARRIVING);
-        })?;
-        Ok(())
+        Ok(self.history.arriving()?)
     }
     /// The shared projects this file belongs to, for one this Mac has no
     /// record of having shared. An id is no secret: show `project`'s
@@ -259,10 +234,30 @@ impl Shared<'_> {
         self.history.follow_shared(shared)?;
         self.connect(project)
     }
+    /// The file came, and the pull that brought it was left out before it had
+    /// a history here: it is found again, as on a Mac that never shared it.
+    pub(super) fn find_again(&self, link: &Link) -> Result<()> {
+        let project = self.transfer.ask(|_| self.cloud.project(&link.project))?;
+        self.history.update_sidecar(|sidecar| sidecar.cloud_project = None)?;
+        self.mac.save().map_err(Error::Here)?;
+        self.mac.save_again().map_err(Error::Here)?;
+        self.follow(&project)
+    }
     /// Everything of the shared history up to `commit`, checked.
     pub(super) fn fetch_project(&self, link: &Link, commit: ObjectId) -> Result<()> {
         if self.history.lacks(&[commit])?.is_empty() {
-            return Ok(());
+            for known in [self.history.cloud_head()?, self.history.head()?].into_iter().flatten() {
+                if known == commit
+                    || self.history.merge_base(known, commit).is_ok_and(|base| base == Some(commit))
+                {
+                    return Ok(());
+                }
+            }
+            // Nothing here is built on it: a try that was cut off may have
+            // left a part of it.
+            if self.history.received(commit).is_ok() {
+                return Ok(());
+            }
         }
         let have: Vec<_> = self.history.cloud_head()?.into_iter().collect();
         fetch_objects(

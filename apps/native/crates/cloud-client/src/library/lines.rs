@@ -374,6 +374,7 @@ impl Syncing<'_> {
             id: name.as_str(),
             key,
             line: workspace,
+            undone: None,
             choices,
             by: &Author::person(Some(&self.account.name)),
             message: &message,

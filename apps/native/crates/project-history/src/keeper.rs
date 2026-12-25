@@ -23,6 +23,7 @@ use crate::{
 use pm_ext_history::{History, registry::Registry};
 use pm_kernel::Origin;
 use pm_kernel::project_files::{Finds, ProjectFileSeen, ProjectFiles, Seen};
+use pm_kernel::project_io::FileVersion;
 use pm_model::shared_tree::{self, Facts, Media, Sequence};
 use pm_model::{Document, Value, asset_order, container};
 use std::{
@@ -231,6 +232,12 @@ impl ProjectFiles for Keeper {
             Ok(Placed::Itself) | Err(_) => id.to_owned(),
         }
     }
+    fn arriving(&self, project: &str, file: &FileVersion) -> bool {
+        let place = |history: ProjectHistory| {
+            Ok(history.arriving()? && history.sidecar()?.file.is_some_and(|f| f.sha256 == file.hash))
+        };
+        ProjectHistory::open(&self.profile, project).and_then(place).unwrap_or(false)
+    }
     fn finds(&self, path: &Path, id: &str) -> Finds {
         let project = self.identify(path, id);
         let history = ProjectHistory::open(&self.profile, &project);
@@ -372,8 +379,11 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         })?;
     }
     if head.is_none() && known.cloud_project.is_some() {
-        // Only the place for one: what it is comes with the pull.
-        history.update_sidecar(|s| s.file = Some(file))?;
+        // What it is comes with the pull. The place for it may have moved;
+        // a file the pull wrote is noted by the pull.
+        if known.file.as_ref().is_some_and(|f| f.sha256 == file.sha256) {
+            history.update_sidecar(|s| s.file = Some(file))?;
+        }
         return Err(Error::Arriving);
     }
     let mut locks = Files::new();

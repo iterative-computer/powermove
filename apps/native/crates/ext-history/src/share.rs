@@ -125,6 +125,19 @@ impl History {
         }
         Ok(false)
     }
+    /// Whether the newest version, or any it was made from, has the files
+    /// `tree`.
+    pub fn has_had(&self, key: &str, tree: ObjectId) -> Result<bool> {
+        let Some(repo) = self.open(key)? else {
+            return Ok(false);
+        };
+        for id in ancestors(&repo, head_id(&repo)?)? {
+            if version(&repo, id)?.tree == tree {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     /// Has the line `name` go on with the files `tree`, in `frames` or here:
     /// for versions only a project's lock names, which are on no line of the
     /// workspace's. It then merges into a folder like any other line.

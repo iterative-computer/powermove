@@ -441,6 +441,7 @@ mod tests {
                 serde_json::from_str(&pm_model::json::to_canonical_string(&at.snapshot.root().unwrap().to_value())).unwrap();
             project["name"] = json!(to);
             apply(&here.kernel, &here.session.project, Call::TakeShared {
+                file_project: Some(here.project.clone()),
                 project: pm_model::json::parse(&project.to_string()).unwrap(),
                 label: "Edit".into(),
                 fonts: None,

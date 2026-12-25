@@ -78,6 +78,16 @@ pub trait Steps {
     fn document(&mut self, pull: &Pull, stage: &Path) -> std::result::Result<(), String>;
     /// Save the project file, and say which file that made.
     fn save(&mut self, pull: &Pull, stage: &Path) -> std::result::Result<SavedFile, String>;
+    /// The step that failed only waits for the person to decide something:
+    /// that is no failure.
+    fn waits(&self) -> bool {
+        false
+    }
+    /// Asked after [`Steps::save`]: the file has more in it than what was
+    /// pulled, something the person did meanwhile.
+    fn edited(&self) -> bool {
+        false
+    }
 }
 
 /// What a launch found of a project's pull.
@@ -215,7 +225,11 @@ impl ProjectHistory {
         self.write_pull(&pull)?;
         let done = self.run(&pull, steps);
         if let Err(e) = &done {
-            pull.failure = Some(e.to_string());
+            if steps.waits() {
+                pull.tries -= 1;
+            } else {
+                pull.failure = Some(e.to_string());
+            }
             self.write_pull(&pull)?;
         }
         done
@@ -225,7 +239,12 @@ impl ProjectHistory {
         steps.extensions(pull, &stage).map_err(Error::Step)?;
         steps.media(pull, &stage).map_err(Error::Step)?;
         steps.document(pull, &stage).map_err(Error::Step)?;
-        let file = steps.save(pull, &stage).map_err(Error::Step)?;
+        let mut file = steps.save(pull, &stage).map_err(Error::Step)?;
+        if steps.edited() {
+            // No version has these bytes yet: the next look makes one, also
+            // when the app quits before it.
+            file.sha256.clear();
+        }
         fault(Fault::BeforeRefs);
         let _held = self.lock()?;
         let repo = self.existing()?;

@@ -372,6 +372,10 @@ impl Cloud {
     pub fn renders(&self, project: &Uuid) -> Result<Vec<RenderRequest>> {
         self.get::<Items<_>>(&sync(project, "renders")).map(|r| r.items)
     }
+    /// Who can be asked, and what each would lack.
+    pub fn render_people(&self, project: &Uuid) -> Result<RenderPeople> {
+        self.get(&sync(project, "renders/people"))
+    }
     /// The same `id` again answers with the request that is there.
     pub fn ask_render(&self, project: &Uuid, ask: &AskRender) -> Result<RenderRequest> {
         self.post(&sync(project, "renders"), json!(ask))
@@ -398,6 +402,11 @@ impl Cloud {
     /// For whoever asked.
     pub fn cancel_render(&self, project: &Uuid, id: &Uuid) -> Result<RenderRequest> {
         self.post(&sync(project, &format!("renders/{id}/cancel")), json!({}))
+    }
+    /// `drawn`: thousandths, now and then while an accepted one is drawn.
+    pub fn render_progress(&self, project: &Uuid, id: &Uuid, drawn: u32) -> Result<()> {
+        let path = sync(project, &format!("renders/{id}/progress"));
+        self.done("POST", &path, json!({ "drawn": drawn }), None)
     }
     /// `media`: the version's files that stood in the way.
     pub fn fail_render(

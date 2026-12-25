@@ -840,6 +840,8 @@ pub struct EngineJobs {
     /// identical to a window's; only DOM panels are absent.
     extensions: Mutex<HashMap<u64, ProjectExtensions>>,
     app_host: std::sync::OnceLock<std::sync::Weak<crate::mcp::Host>>,
+    /// How long, in milliseconds, its jobs wait after any activity.
+    gives_way: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
 }
 impl EngineJobs {
     pub fn new(
@@ -859,7 +861,12 @@ impl EngineJobs {
             overrides,
             extensions: Mutex::default(),
             app_host: Default::default(),
+            gives_way: Default::default(),
         })
+    }
+    /// Its jobs render only once nothing went on for `quiet`.
+    pub(crate) fn give_way(&self, quiet: std::time::Duration) {
+        let _ = self.gives_way.set(Arc::new((quiet.as_millis() as u64).into()));
     }
 
     fn settled_installed_resources(&self) -> Option<Resources> {
@@ -1137,7 +1144,7 @@ impl EngineJobs {
         replace: bool,
         look: bool,
         preview: bool,
-        offline_as_nothing: bool,
+        without_offline: bool,
         studio_quality: Option<serde_json::Value>,
         studio_render_scale: Option<f32>,
         still_times: Option<Vec<i64>>,
@@ -1176,11 +1183,11 @@ impl EngineJobs {
         request.resources = (*resources).clone();
         // A capture shows the project as the viewer does; a video is a delivery.
         request.bypass_missing_effects = bypasses_missing(look, &request.resources);
-        // As the shipped app's agent exports: silent offline clips are left
-        // out, not asked about; missing audio still fails by name. Captures
-        // refuse offline media unless they draw the card (agent stills).
-        request.without_offline = !look || offline_as_nothing;
+        request.without_offline = without_offline;
         let mut session = JobSession::new(request);
+        if let Some(delay) = self.gives_way.get() {
+            session.in_background(delay.clone());
+        }
         if let Some(overrides) = self.overrides.of(published.snapshot.doc_id) {
             // A look at the window's project now may ask its realm; a frame of
             // a frozen publication (an export realm's capture) is that realm's.
@@ -1228,7 +1235,7 @@ impl EngineJobs {
         replace: bool,
         look: bool,
         preview: bool,
-        offline_as_nothing: bool,
+        without_offline: bool,
         studio_quality: Option<serde_json::Value>,
         studio_render_scale: Option<f32>,
         resources: Resources,
@@ -1240,7 +1247,7 @@ impl EngineJobs {
             replace,
             look,
             preview,
-            offline_as_nothing,
+            without_offline,
             studio_quality,
             studio_render_scale,
             None,
@@ -1624,7 +1631,10 @@ impl ExportChild for EngineJobs {
             replace,
             false,
             false,
-            false,
+            // As the shipped app's agent exports: silent offline clips are left
+            // out, not asked about; missing audio still fails by name. Captures
+            // refuse offline media unless they draw the card (agent stills).
+            true,
             request.options.studio_quality.clone(),
             request.options.studio_render_scale,
             resources,

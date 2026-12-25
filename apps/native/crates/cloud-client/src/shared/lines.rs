@@ -17,7 +17,7 @@ use crate::{
 };
 use pm_ext_history::{
     Author, Choices, Clash, History, LineChange, ObjectId,
-    registry::{self, Place},
+    registry::{self, Place, Registry},
 };
 use pm_project_history::Unsent;
 use std::{
@@ -135,12 +135,25 @@ impl Shared<'_> {
         by: &Author,
         choices: &Choices,
     ) -> Step<Option<Vec<Clash>>> {
+        self.take_line_over(loaded, line, None, newest, by, choices)
+    }
+    /// [`Self::take_line`], in place of `undone` ([`Take::undone`]).
+    pub(super) fn take_line_over(
+        &self,
+        loaded: &Loaded,
+        line: &str,
+        undone: Option<ObjectId>,
+        newest: ObjectId,
+        by: &Author,
+        choices: &Choices,
+    ) -> Step<Option<Vec<Clash>>> {
         let root = loaded.folder.parent().unwrap_or(&loaded.folder);
         let taken = self.mac.take(&Take {
             root,
             id: &loaded.id,
             key: &loaded.key,
             line,
+            undone,
             choices,
             by,
             message: "Pulled",
@@ -248,7 +261,16 @@ impl Shared<'_> {
         id: &ExtensionCloudId,
         name: &ExtensionId,
     ) -> Result<Loaded> {
-        let (registry, workspace) = (self.registry()?, workspace.map(Uuid::as_str));
+        self.library_in(&self.registry()?, workspace, id, name)
+    }
+    pub(super) fn library_in(
+        &self,
+        registry: &Registry,
+        workspace: Option<&Uuid>,
+        id: &ExtensionCloudId,
+        name: &ExtensionId,
+    ) -> Result<Loaded> {
+        let workspace = workspace.map(Uuid::as_str);
         let folder = match (registry.library_folder(workspace, id.as_str()), workspace) {
             (Some(folder), _) => folder,
             (None, Some(workspace)) => registry.shelf(workspace, id.as_str(), name.as_str())?,

@@ -342,12 +342,13 @@ impl Job<'_> {
             ),
             Job::Asset(id, asset) => {
                 let media = context.media(id, asset);
+                let named = with_shared_version(asset);
                 let done = write_file(
                     format!("assets/{}.json", names::encode(id)),
                     &[],
                     "asset",
                     Some(id),
-                    Source::Value(asset),
+                    Source::Value(named.as_ref().unwrap_or(asset)),
                     &fields::ASSET,
                     &[key("assets"), object_step(id)],
                 );
@@ -904,6 +905,48 @@ pub fn version_of<'a>(project: &'a Value, id: &str) -> Option<&'a str> {
     same.then(|| baseline.get("original")?.as_str())?
 }
 
+/// Where the original an asset uses has frames of its own on this Mac, its
+/// version is called this here: `<version>~<what the frames are>`. The same
+/// version can have other frames later, rendered again in place, and Undo then
+/// still finds those there were. Every tree says `<version>`.
+fn own_version(asset: &Value, sequence: &Sequence) -> Option<String> {
+    let version = shared_version(asset.get("originalVersion")?.as_str()?);
+    let frames = to_canonical_string(&Media::Sequence(sequence.clone()).to_value());
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(frames);
+    let hash: String = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("{version}~{hash}"))
+}
+fn shared_version(version: &str) -> &str {
+    let hash = |h: &str| h.len() == 12 && h.bytes().all(|b| b.is_ascii_hexdigit());
+    match version.rsplit_once('~') {
+        Some((version, own)) if hash(own) => version,
+        _ => version,
+    }
+}
+fn with_shared_version(asset: &Value) -> Option<Value> {
+    let version = asset.get("originalVersion")?.as_str()?;
+    let shared = shared_version(version);
+    (shared != version).then_some(())?;
+    let mut asset = asset.clone();
+    asset.as_object_mut()?.insert("originalVersion", Value::from(shared));
+    Some(asset)
+}
+fn use_version(project: &mut Value, asset: &JsString, version: &str) {
+    let assets = project.as_object_mut().and_then(|root| root.get_mut("assets"));
+    let asset = assets.and_then(|assets| assets.as_object_mut()?.get_key_mut(asset)?.as_object_mut());
+    if let Some(asset) = asset {
+        asset.insert("originalVersion", Value::from(version));
+    }
+}
+/// Has asset `id` of `project` use the frames of `sequence` this Mac was given
+/// under a version of their own: its name, for the record of where they are.
+/// `None` when the asset names no version.
+pub fn use_own_version(project: &mut Value, id: &str, sequence: &Sequence) -> Option<String> {
+    let own = own_version(project.get("assets")?.get(id)?, sequence)?;
+    use_version(project, &JsString::from(id), &own);
+    Some(own)
+}
+
 /// What an asset's record says about its bytes: a name or a folder doesn't.
 pub fn descriptor(asset: &Value) -> Value {
     let mut value = asset.clone();
@@ -1282,6 +1325,7 @@ pub fn join(files: &Files, local: &Value) -> Result<Value, TreeError> {
     let mut assets = Map::new();
     let mut comments = Vec::new();
     let mut versions = None;
+    let mut sequences = Vec::new();
     for file in read {
         let (path, file) = file?;
         let id = file.id.unwrap_or_default();
@@ -1299,6 +1343,9 @@ pub fn join(files: &Files, local: &Value) -> Result<Value, TreeError> {
                 layers.entry(folder).or_default().insert(id, value);
             }
             (Kind::Asset, value) => {
+                if let Some(Media::Sequence(sequence)) = &file.media {
+                    sequences.extend(own_version(&value, sequence).map(|own| (id.clone(), own)));
+                }
                 assets.insert(id, value);
             }
             (Kind::Comment, value) => comments.push(value),
@@ -1350,6 +1397,12 @@ pub fn join(files: &Files, local: &Value) -> Result<Value, TreeError> {
     let mut project = Value::Object(root);
     crate::asset_order::adopt(&mut project, Some(order));
     put_back(&mut project, local);
+    for (asset, own) in sequences {
+        let there = project.get(VERSIONS_FIELD).and_then(|v| v.get("originals")?.get(&own));
+        if there.is_some() {
+            use_version(&mut project, &asset, &own);
+        }
+    }
     open_a_comp(&mut project);
     Ok(project)
 }

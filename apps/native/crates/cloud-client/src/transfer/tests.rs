@@ -184,6 +184,18 @@ fn files_of_every_size_arrive_as_they_are() {
     assert_eq!(s.fetch(&[s.want(&sha(b"other"))], &Transfer::default()).unwrap(), [Fetched::NotShared]);
 }
 #[test]
+fn a_panic_in_one_worker_ends_the_others_too() {
+    let done = catch_unwind(|| {
+        work(&Transfer::default(), (0..20).collect(), |n| {
+            if n == 5 {
+                resume_unwind(Box::new("fell over"));
+            }
+            Ok(vec![])
+        })
+    });
+    assert_eq!(done.unwrap_err().downcast_ref(), Some(&"fell over"));
+}
+#[test]
 fn an_upload_cut_short_goes_on_where_it_was_and_a_changed_file_is_noticed() {
     let s = setup();
     let file = s.file("big.mov", &big());

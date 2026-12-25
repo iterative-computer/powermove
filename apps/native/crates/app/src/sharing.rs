@@ -33,7 +33,7 @@ use pm_project_history::ProjectHistory;
 use pm_protocol::priority::ExportSettings;
 use pm_text::project_fonts::FontsLock;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
@@ -458,7 +458,7 @@ impl Controller {
         let downloads = shown.downloads.clone();
         let work = cx.background_spawn(async move {
             let _one = downloads.lock();
-            here.shared(By::Person, |shared| shared.fetch_rest())
+            here.shared(By::Person, |shared| shared.fetch_rest(&BTreeSet::new()))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let done = work.await;
@@ -563,10 +563,7 @@ impl Controller {
             .and_then(|project| cx.global_mut::<Sharing>().receiving.remove(project));
         let history = project.and_then(|id| ProjectHistory::open(&self.profile, &id).ok());
         let pull = history.as_ref().and_then(|history| history.pull().ok().flatten());
-        let arriving = history.is_some_and(|history| {
-            matches!(history.head(), Ok(None))
-                && history.sidecar().is_ok_and(|known| known.cloud_project.is_some())
-        });
+        let arriving = history.is_some_and(|history| history.arriving().unwrap_or(false));
         let answers = Answers::default();
         let receive = match receiving {
             Some(project) => Some(Ask::Receive(project, answers)),
@@ -681,10 +678,7 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
             Pulled::Done(arrived) => Done::Pulled(arrived),
             Pulled::Ask(asked) => Done::Question(asked),
         },
-        Ask::Finish => {
-            shared.finish_pull()?;
-            Done::Settled
-        }
+        Ask::Finish => settled(shared.finish_pull()?),
         Ask::SetAside => {
             shared.history.set_aside()?;
             Done::Settled
@@ -734,7 +728,8 @@ pub fn render(profile: PathBuf, project: Project, shown: RenderDetail, cx: &mut 
     }
     let key = key(&profile, &account.id, cx);
     let sharing = cx.global_mut::<Sharing>();
-    let (drawn, transfer) = (Arc::<AtomicU32>::default(), Transfer::new(sharing.busy.clone()));
+    let busy = sharing.busy.clone();
+    let (drawn, transfer) = (Arc::<AtomicU32>::default(), Transfer::new(busy.clone()));
     let render = Render {
         drawn: drawn.clone(),
         transfer: transfer.clone(),
@@ -757,10 +752,7 @@ pub fn render(profile: PathBuf, project: Project, shown: RenderDetail, cx: &mut 
             RenderState::Accepted => shown.request,
             _ => renderer.accept(&person, &shown)?,
         };
-        crate::render_request::deliver(&renderer, &accepted, &|share| {
-            drawn.store((share * 1000.) as u32, Ordering::Relaxed);
-            !transfer.cancelled()
-        })
+        crate::render_request::deliver(&renderer, &accepted, &drawn, &busy)
     };
     let work = cx.background_spawn(async move {
         roomy(render).unwrap_or_else(|e| Err(Error::Here(e.to_string())))

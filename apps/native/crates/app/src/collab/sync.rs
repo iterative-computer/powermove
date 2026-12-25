@@ -464,7 +464,14 @@ impl Controller {
     pub(crate) fn shared_done(&mut self, ask: Ask, done: Result<Done, Error>, cx: &mut Context<Self>) {
         self.sharing_changed(cx);
         let text = match done {
-            Ok(Done::Question(asked)) => return self.asked(ask, asked, cx),
+            Ok(Done::Question(asked)) => {
+                // The pull goes on with the answers.
+                let ask = match ask {
+                    Ask::Finish => Ask::Pull(Answers::default()),
+                    ask => ask,
+                };
+                return self.asked(ask, asked, cx);
+            }
             Ok(Done::PullFirst) => return self.pull_first(cx),
             Ok(Done::Found(found)) => return self.found(found, cx),
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),

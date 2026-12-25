@@ -148,8 +148,9 @@ impl<'a> Places<'a> {
             profile,
             embedded: HashMap::new(),
             in_file: BTreeMap::new(),
-            linked: (history.small_copies().into_values().flatten())
-                .map(|copy| (copy.sha256, copy.path))
+            linked: placed(profile, history.id())
+                .chain((history.small_copies().into_values().flatten())
+                    .map(|copy| (copy.sha256, copy.path)))
                 .chain(history.pending_media().linked())
                 .collect(),
             not_ours: history.not_ours().map_err(here)?,
@@ -264,6 +265,21 @@ pub(super) fn object(profile: &Path, sha256: &Sha256, extension: Option<&str>) -
 pub(super) fn footage(profile: &Path, sha256: &Sha256, name: &str) -> PathBuf {
     object(profile, sha256, Path::new(name).extension().and_then(|e| e.to_str()))
 }
+/// Where project `id`'s image sequences are put together from their frames.
+fn sequences(profile: &Path, id: &str) -> PathBuf {
+    profile.join("media/sequences").join(id)
+}
+/// What each frame in such a folder holds.
+const FRAMES: &str = "frames.json";
+/// The frames there, by hash.
+fn placed(profile: &Path, id: &str) -> impl Iterator<Item = (String, PathBuf)> {
+    let folders = fs::read_dir(sequences(profile, id)).into_iter().flatten().flatten();
+    folders.map(|folder| folder.path()).flat_map(|folder| {
+        let there = fs::read(folder.join(FRAMES)).unwrap_or_default();
+        let there: BTreeMap<String, String> = serde_json::from_slice(&there).unwrap_or_default();
+        there.into_iter().map(move |(name, sha256)| (sha256, folder.join(name)))
+    })
+}
 /// Puts a downloaded file in its place, once: a clone where the disk can, so
 /// two places cost the bytes once.
 pub(super) fn put(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -372,8 +388,9 @@ pub(super) fn point(
     }
     Ok(())
 }
-/// Gives sequence `asset` a folder of its own frames, when any of them
-/// `arrived`, and the file that reads it from there.
+/// Gives sequence `asset` a folder with exactly its own frames, when any of
+/// them `arrived`, and the file that reads it from there. A folder is never
+/// changed for other frames: Undo goes back to it.
 fn place_sequence(
     project: &mut Value,
     asset: &str,
@@ -382,39 +399,26 @@ fn place_sequence(
     profile: &Path,
     id: &str,
 ) -> std::io::Result<()> {
-    let version = shared_tree::version_of(project, asset).map(str::to_owned);
-    let of = hash(version.as_deref().unwrap_or(asset).as_bytes());
-    let folder = profile.join("media/sequences").join(id).join(of);
-    // What each frame there holds.
-    let list = folder.join("frames.json");
-    let mut there: BTreeMap<String, String> =
-        serde_json::from_slice(&fs::read(&list).unwrap_or_default()).unwrap_or_default();
-    let mut brought = false;
-    let mut names = BTreeSet::new();
+    let mut there = BTreeMap::new();
+    let mut of = asset.to_owned();
     for (number, sha256, _) in &sequence.frames {
         let name = sequence.file_name(*number);
-        names.insert(name.clone());
-        let to = folder.join(&name);
-        let Some(from) = arrived(sha256) else {
-            continue;
-        };
-        brought = true;
-        if there.get(&name) != Some(sha256) || !to.is_file() {
-            there.remove(&name);
-            fs::create_dir_all(&folder)?;
-            let _ = fs::remove_file(&to);
-            put(&from, &to)?;
-            there.insert(name, sha256.clone());
+        of.extend(["\n", &name, " ", sha256]);
+        if let Some(from) = arrived(sha256) {
+            there.insert(name, (sha256, from));
         }
     }
-    if !brought {
+    if there.is_empty() {
         return Ok(());
     }
-    // A frame the others took out.
-    for name in there.extract_if(.., |name, _| !names.contains(name)) {
-        let _ = fs::remove_file(folder.join(name.0));
+    let version = shared_tree::use_own_version(project, asset, sequence)
+        .or_else(|| shared_tree::version_of(project, asset).map(str::to_owned));
+    let folder = sequences(profile, id).join(hash(of.as_bytes()));
+    for (name, (_, from)) in &there {
+        put(from, &folder.join(name))?;
     }
-    fs::write(&list, serde_json::to_vec(&there)?)?;
+    let there: BTreeMap<_, _> = there.iter().map(|(name, (sha256, _))| (name, sha256)).collect();
+    fs::write(folder.join(FRAMES), serde_json::to_vec(&there)?)?;
     let local = sequence.to_local(&folder.to_string_lossy());
     let sha256 = hash(&local);
     let file = match &version {
