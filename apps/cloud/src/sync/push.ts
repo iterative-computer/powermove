@@ -18,7 +18,7 @@ import { ungrant } from './guests';
 import { Lines, pushLock, type LineMove } from './lines';
 import { movingMac } from './macs';
 import { key, together, type Mark } from './marks';
-import { assetsIn, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
+import { assetsIn, guestsKnow, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
 import { hasNow, libraryOf, projectRef, reached, refState, type Branch, type Line, type Refs, type RefState } from './refs';
 
 export type Asked = z.infer<typeof Sync.Push.Req>['body'];
@@ -54,7 +54,7 @@ export async function push(data: Data, caller: Caller, projectId: string, branch
       requireShared(await new Move(tx, access, branch, caller.userId, asked, await movingMac(tx, access, caller.userId, asked.extensions, vouched.mac)).run(), vouched);
     }
     await give(tx, access, caller.userId, asked.giveMedia);
-    return refState(tx, access, branch);
+    return refState(tx, access, caller.userId, branch);
   });
 }
 
@@ -82,7 +82,7 @@ async function give(tx: Db, access: ProjectAccess, userId: string, media: string
 export class Move extends Lines {
   constructor(tx: Db, protected override readonly access: ProjectAccess, private readonly branch: Branch, userId: string, private readonly asked: Asked, mac: string | null, restart = false) { super(tx, access, userId, asked.extensions, mac, restart); }
 
-  protected async moved(): Promise<V2Error> { return syncError({ code: 'moved', refs: await refState(this.tx, this.access, this.branch) }); }
+  protected async moved(): Promise<V2Error> { return syncError({ code: 'moved', refs: await refState(this.tx, this.access, this.userId, this.branch) }); }
 
   /** Answers with what others in the workspace would read for the first time. */
   async run(): Promise<string[]> {
@@ -179,7 +179,7 @@ export class Move extends Lines {
     const wanted = new Set(named);
     await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role) select ${projectId}::uuid, r.sha256, r.size, 'drive', ${this.userId}, ${as}
       from ${rows([...new Map(driveMedia.filter(({ sha256 }) => wanted.has(sha256)).map((file) => [file.sha256, file])).values()], 'sha256 text, size bigint')} on conflict do nothing`);
-    for (const { sha256 } of rowsOf<{ sha256: string }>(await tx.execute(sql`select n.sha256 from jsonb_array_elements_text(${JSON.stringify(named)}::jsonb) n(sha256) where not exists (select 1 from project_media m where m.project_id = ${projectId}::uuid and m.sha256 = n.sha256 ${this.guest ? sql`and (m.guests or m.state <> 'stored' and m.role = 'guest')` : sql``})`))) this.absent.media.add(sha256);
+    for (const { sha256 } of rowsOf<{ sha256: string }>(await tx.execute(sql`select n.sha256 from jsonb_array_elements_text(${JSON.stringify(named)}::jsonb) n(sha256) where not exists (select 1 from project_media m where m.project_id = ${projectId}::uuid and m.sha256 = n.sha256 ${this.guest ? sql`and ${guestsKnow}` : sql``})`))) this.absent.media.add(sha256);
     this.refuseMissing();
     await keepMedia(tx, workspaceId, named);
     await nameKinds(tx, projectId, assets);

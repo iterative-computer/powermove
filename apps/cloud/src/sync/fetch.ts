@@ -9,7 +9,7 @@ import { ancestry, closureOf, everything, locksOf, mediaIn, missingFrom, readabl
 import type { StoredObject } from '../objects/frames';
 import { seal, unseal } from '../sealed';
 import { syncError } from '../v2-error';
-import { iso, stampColumns, stampOf, type StampRow } from './refs';
+import { iso, knownTo, stampColumns, stampOf, type KnownRow } from './refs';
 
 /** More commits than a project will have; past it a walk stops rather than run away. */
 const COMMITS = 100_000;
@@ -45,14 +45,14 @@ const LINK_MS = 15 * 60_000;
 interface Link { project: string; user: string; sha256: string; expires: number }
 type Download = z.infer<typeof Sync.Downloads.Res>['media'][number];
 export async function downloads(db: Db, env: CloudflareBindings, access: ProjectAccess, userId: string, media: string[]): Promise<Download[]> {
-  const found = new Map(rowsOf<StampRow & { sha256: string; size: string; state: 'stored' | 'drive' | 'removed'; kind: MediaKind; mine: boolean }>(await db.execute(sql`
-    select m.sha256, m.size, m.state, m.kind, ${access.as !== 'guest'} or m.guests as mine, ${stampColumns(sql`m.by`, sql`m.role`, sql`m.at`)} from project_media m where m.project_id = ${access.projectId}::uuid and m.sha256 in ${list(media)}`)).map((row) => [row.sha256, row]));
+  const found = new Map(rowsOf<KnownRow & { sha256: string; size: string; state: 'stored' | 'drive' | 'removed'; kind: MediaKind; mine: boolean }>(await db.execute(sql`
+    select m.sha256, m.size, m.state, m.kind, ${access.as !== 'guest'} or m.guests as mine, ${knownTo(access, sql`m.by`)} as known, ${stampColumns(sql`m.by`, sql`m.role`, sql`m.at`)} from project_media m where m.project_id = ${access.projectId}::uuid and m.sha256 in ${list(media)}`)).map((row) => [row.sha256, row]));
   const expires = Date.now() + LINK_MS;
   return Promise.all(media.map(async (sha256): Promise<Download> => {
     const row = found.get(sha256), size = Number(row?.size);
     if (!row?.mine) return { sha256, state: 'unknown' };
     const { kind } = row;
-    if (row.state === 'drive') return { sha256, state: 'drive', kind, size, by: stampOf(row) satisfies Stamp };
+    if (row.state === 'drive') return { sha256, state: 'drive', kind, size, by: stampOf(row, row.known) satisfies Stamp };
     if (row.state === 'removed') return { sha256, state: 'removed', kind, size };
     return { sha256, state: 'stored', kind, size, url: `/v2/media/${await seal(env, 'media', { project: access.projectId, user: userId, sha256, expires } satisfies Link)}`, expiresAt: new Date(expires).toISOString() };
   }));

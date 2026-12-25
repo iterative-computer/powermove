@@ -38,7 +38,7 @@ export const actions: Actions = {
     if (!otp) return fail(400, { step: 'code' as const, email, message: 'Enter the code.' });
     let session: { token: string; expiresAt: string };
     try {
-      session = await cloud(event, '/v1/auth/email/verify', { method: 'POST', body: { email, otp }, schema: Auth.EmailVerify.Res });
+      session = await cloud(event, '/v1/auth/web/email', { method: 'POST', body: { email, otp }, schema: Auth.WebEmail.Res });
     } catch (error) {
       const { status, message } = problem(error);
       return fail(status, { step: 'code' as const, email, message });

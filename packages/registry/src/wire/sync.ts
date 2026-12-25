@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { Someone } from './avatar';
-import { IsoDate, Sha1, Sha256, Uuid } from './common';
+import { IsoDate, Sha1, Sha256, typedName, Uuid } from './common';
 
 /* Push and pull of a shared project, under `/v2/projects/:projectId`. Everything here is signed in (Bearer), and every
    request asks again whether the caller may open the project: a person who was removed gets `not_found`.
@@ -102,9 +102,9 @@ export type Exposure = z.infer<typeof Exposure>;
 const ProjectRef = z.object({ commit: Sha1, by: Stamp, waiting: z.boolean() });
 
 /** What a person calls a branch or a version. */
-export const Label = z.string().trim().min(1).max(64);
+export const Label = typedName(64);
 /** A branch beside Main. `id` is made by the Mac that makes the branch; `name` can change, and is one of its own in the
-    project whatever its case, never "Main". `by`: who moved it last, or made it. */
+    project whatever its case and however it is written, never "Main". `by`: who moved it last, or made it. */
 export const Branch = ProjectRef.extend({ id: Uuid, name: z.string(), madeBy: Stamp });
 export type Branch = z.infer<typeof Branch>;
 /** One that was removed. It can be put back until `goneAt`; the versions no other branch has are deleted then. */
@@ -121,7 +121,8 @@ const RefState = z.object({
       Without `branches`, the server has none to offer. */
   main: ProjectRef.nullable().optional(),
   branches: z.array(Branch).optional(),
-  /** Versions somebody gave a name (`Name`), of those the caller may read, newest name first. */
+  /** Versions somebody gave a name (`Name`), of those the caller may read, newest name first. A guest is told of none that
+      only a removed branch has, unless they made that. */
   names: z.array(z.object({ commit: Sha1, name: z.string(), by: Stamp })).optional(),
   extensions: z.array(ExtensionLine),
   held: z.array(HeldExtension),
@@ -174,7 +175,8 @@ export const Sync = {
   Has: { Req: Req(Project.extend({ commit: Sha1 }), z.object({ branch: Uuid.nullable() })), Res: z.void() },
   /** GET /people/versions. Which version each person last took in or pushed, and since when: the people the project's
       `/people` shows the caller, themselves included. `has` null: none yet, or an app from before this. `commit` null:
-      one the caller may not read, or that is gone. `branch` null: Main; it may be one that was removed since. */
+      one the caller may not read, or that is gone. `branch` null: Main; it may be one that was removed since. Both are null
+      for a guest when it is of a branch they aren't told of, or only a removed one had it. */
   WhoHas: { Req: Req(Project), Res: z.object({ people: z.array(z.object({ user: Someone, as: Role, has: z.object({ commit: Sha1.nullable(), branch: Uuid.nullable(), at: IsoDate }).nullable() })) }) },
   /** GET /extensions/:id/history?before=<commit>. The same for an extension's line; a guest gets the versions this project gave them. */
   ExtensionHistory: { Req: Req(Project.extend({ id: ExtensionCloudId }), Empty, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, tree: Sha1, by: Stamp })), next: Sha1.nullable() }) },

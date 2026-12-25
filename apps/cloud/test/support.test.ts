@@ -1,9 +1,10 @@
 import { expect, setSystemTime, spyOn, test } from 'bun:test';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, like, ne, sql } from 'drizzle-orm';
 import { medianSecret, medianSiteSigningKey, publicKeyFromMedianKey } from '@mediansh/agent-tools';
 import { withData } from './db';
 import { seedSession } from './helpers';
 import { type Stack, buyPack, checkout, invoiceOf, pay, selling, stack, subscribe, team, unheard } from './billing-helpers';
+import { createAuth } from '../src/auth';
 import { storageBalance } from '../src/billing/storage';
 import { on } from './storage-fixture';
 import { session as sessionTable, user, verification } from '../src/db/auth-schema';
@@ -354,8 +355,15 @@ test('the app’s ticket signs this browser in to the help site once: same origi
       expect((await site('bad%20request')).status).toBe(404);
 
       const late = await mint();
-      await data.db.update(verification).set({ expiresAt: new Date(Date.now() - 1000) }).where(and(eq(verification.value, s.user.id)));
+      await data.db.update(verification).set({ expiresAt: new Date(Date.now() - 1000) }).where(like(verification.value, `${s.user.id} %`));
       expect(await (await open(late.ticket)).json() as unknown).toEqual({ signedIn: false });
+
+      // It ends with the sign-in it came from, opened or not; another sign-in of theirs changes nothing.
+      const { internalAdapter } = await createAuth(data, s.env).$context, other = await internalAdapter.createSession(s.user.id);
+      const [unused, opened] = [(await mint()).ticket, cookieFrom(await open((await mint()).ticket), '__Host-pm-support')];
+      await data.db.delete(sessionTable).where(and(eq(sessionTable.userId, s.user.id), ne(sessionTable.id, other!.id)));
+      expect(await (await open(unused)).json() as unknown).toEqual({ signedIn: false });
+      expect(new URL((await site('req_four', opened)).headers.get('location')!).pathname).toBe('/v1/support/sign-in');
     } finally { await s.stop(); }
   }));
 

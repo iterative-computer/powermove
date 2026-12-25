@@ -2,10 +2,11 @@ import { Hono, type Context } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { ApiError, Auth } from '@powermove/registry/wire';
 import { and, eq, inArray, isNull } from 'drizzle-orm';
-import { desktopAuth } from '../db/schema';
+import { adminSessions, desktopAuth } from '../db/schema';
 import { session as sessionTable } from '../db/auth-schema';
 import type { Env } from '../env';
 import { createAuth } from '../auth';
+import { signInByCode } from './auth-email';
 import { rateAuth } from './session';
 import { constantTimeEqual } from '../constant-time';
 import { clientIp, enforce } from '../abuse';
@@ -118,8 +119,8 @@ async function inBrowser(c: Context<Env>, run: () => Promise<Response>): Promise
 
 /* The browser that just signed in gets a one-time token for the flow's state; the PKCE exchange turns it into a session.
    Only the sign-in this flow sent the browser through finishes it: a session the browser held before the flow started
-   is refused. */
-async function mint(c: Context<Env>, state: string): Promise<string> {
+   is refused. `admin`: the token goes to the admin panel, and to nobody else. */
+async function mint(c: Context<Env>, state: string, admin: boolean): Promise<string> {
   const auth = createAuth(c.var.data, c.env);
   const browser = await auth.api.getSession({ headers: c.req.raw.headers }).catch(() => null);
   if (!browser) {
@@ -140,13 +141,13 @@ async function mint(c: Context<Env>, state: string): Promise<string> {
   }
   // Some browsers load the done page twice; whichever copy the person sees
   // must work, so a repeat load adds its token beside the earlier one (a few
-  // at most, until the exchange consumes the flow). Each is kept as its hash
-  // and the id of the browser session it came from.
+  // at most, until the exchange consumes the flow). Each is kept as its hash,
+  // the id of the browser session it came from, and whether the panel got it.
   const minted = row.tokenHash ? row.tokenHash.split(' ') : [];
   if (minted.length >= MAX_TOKENS) {
     throw new ApiError({ error: 'unauthorized' });
   }
-  const entry = `${await sha(token)}:${browser.session.id}`;
+  const entry = [await sha(token), browser.session.id, ...admin ? [PANEL] : []].join(':');
   const [updated] = await c.var.data.db.update(desktopAuth).set({ tokenHash: [...minted, entry].join(' ') }).where(
     and(
       eq(desktopAuth.state, state),
@@ -160,12 +161,19 @@ async function mint(c: Context<Env>, state: string): Promise<string> {
   return token;
 }
 const MAX_TOKENS = 3;
+const PANEL = 'admin';
 
-async function matchesAny(token: string, stored: string): Promise<boolean> {
-  const hash = await sha(token);
-  let found = false;
-  for (const entry of stored.split(' ')) found = constantTimeEqual(hash, entry.split(':')[0]!) || found;
-  return found;
+interface Minted { browser: string | undefined; admin: boolean }
+/** The flow's tokens, and the one of them that `token` is. */
+async function mintedOf(stored: string, token: string): Promise<{ all: Minted[]; mine: Minted | undefined }> {
+  const hash = await sha(token), all: Minted[] = [];
+  let mine: Minted | undefined;
+  for (const entry of stored.split(' ')) {
+    const [kept, browser, panel] = entry.split(':'), one = { browser, admin: panel === PANEL };
+    all.push(one);
+    if (constantTimeEqual(hash, kept!)) mine = one;
+  }
+  return { all, mine };
 }
 
 async function exchange(c: Context<Env>, state: string, token: string, verifier: string): Promise<Response> {
@@ -175,9 +183,10 @@ async function exchange(c: Context<Env>, state: string, token: string, verifier:
     const session = await c.var.data.tx(async (tx) => {
       const [row] = await tx.select().from(desktopAuth).where(eq(desktopAuth.state, state)).for('update').limit(1);
       const challenge = await challengeOf(verifier);
+      const minted = row?.tokenHash ? await mintedOf(row.tokenHash, token) : null;
       if (
-        !row || row.consumedAt || row.expiresAt <= new Date() || !row.tokenHash || !challenge ||
-        !constantTimeEqual(challenge, row.challenge) || !await matchesAny(token, row.tokenHash)
+        !row || row.consumedAt || row.expiresAt <= new Date() || !minted?.mine || !challenge ||
+        !constantTimeEqual(challenge, row.challenge)
       ) {
         throw new Error('invalid desktop exchange');
       }
@@ -188,9 +197,10 @@ async function exchange(c: Context<Env>, state: string, token: string, verifier:
       if (!created) {
         throw new Error('session creation failed');
       }
+      if (minted.mine.admin) await tx.insert(adminSessions).values({ sessionId: created.id });
       // The browser sessions that finished this flow have done their work. They end here, so signing out of the app
       // or the panel leaves nothing on this origin that still acts as the account.
-      const browsers = row.tokenHash.split(' ').flatMap((entry) => entry.split(':').slice(1));
+      const browsers = minted.all.flatMap(({ browser }) => browser ?? []);
       await tx.delete(sessionTable).where(inArray(sessionTable.id, [verified.session.id, ...browsers]));
       return created;
     });
@@ -223,7 +233,7 @@ export const desktop = new Hono<Env>()
     }),
     (c) => inBrowser(c, async () => {
       const { state } = c.req.valid('query');
-      const token = await mint(c, state);
+      const token = await mint(c, state, false);
       const link = `powermove://auth?state=${encodeURIComponent(state)}&token=${encodeURIComponent(token)}`;
       const nonce = crypto.randomUUID();
       c.header('Content-Security-Policy', `default-src 'none'; style-src 'nonce-${nonce}'`);
@@ -252,9 +262,10 @@ export const desktop = new Hono<Env>()
     },
   );
 
-/* The same PKCE hand-off for the admin panel (apps/admin): the one-time token
-   goes back to ADMIN_ORIGIN, whose server holds the verifier and exchanges it.
-   No other origin can receive a token; without ADMIN_ORIGIN the routes 404. */
+/* Signing in to the admin panel (apps/admin), which alone opens /v1/admin. The same PKCE hand-off: the one-time token
+   goes back to ADMIN_ORIGIN, whose server holds the verifier and exchanges it, and it is where the token went that makes
+   the sign-in the panel's. An email code goes back nowhere: a fresh one, sent here, is as much. Without ADMIN_ORIGIN the
+   routes 404. */
 function adminOrigin(c: Context<Env>): string {
   const origin = c.env.ADMIN_ORIGIN;
   if (!origin) throw new ApiError({ error: 'not_found' });
@@ -284,7 +295,7 @@ export const web = new Hono<Env>()
     async (c) => {
       const origin = adminOrigin(c);
       const { state } = c.req.valid('query');
-      const token = await mint(c, state);
+      const token = await mint(c, state, true);
       const target = new URL('/auth/callback', origin);
       target.searchParams.set('state', state);
       target.searchParams.set('token', token);
@@ -304,5 +315,20 @@ export const web = new Hono<Env>()
       adminOrigin(c);
       const { state, token, verifier } = c.req.valid('json');
       return exchange(c, state, token, verifier);
+    },
+  )
+  .post(
+    '/email',
+    zValidator('json', Auth.WebEmail.Req.shape.body, (result) => {
+      if (!result.success) {
+        throw result.error;
+      }
+    }),
+    async (c) => {
+      adminOrigin(c);
+      const { email, otp } = c.req.valid('json');
+      const session = await signInByCode(c, email, otp);
+      await c.var.data.db.insert(adminSessions).values({ sessionId: session.id });
+      return c.json({ token: session.token, expiresAt: session.expiresAt.toISOString() });
     },
   );

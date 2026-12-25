@@ -305,3 +305,15 @@ test('a branch whose time is over takes no video people rendered, nor what a ren
   const [file] = (await s.guest.ask('POST', `${project}/downloads`, { media: [sha256] })).body.media;
   expect(await (await s.guest.request('GET', file.url)).text()).toBe('the video of Main');
 }));
+
+test('a guest can ask a member only once they read something that member pushed', () => withData(async (data) => {
+  const s = await studio(data), at = `/v2/projects/${s.film}/renders/people`, one = await commitOf({ a: '1' }), two = await commitOf({ a: '2' }, [one.commit]), r1 = await lineOf(source('rig', 'secret')), waits = await commitOf(lock({ [rig]: { id: 'rig', tree: r1.tree } }), [two.commit]);
+  const asked = async () => (await s.guest.ask('GET', at)).body.people.map((person: any) => person.user.id).sort();
+  await pushed(s.owner, s.film, null, one); await pushed(s.owner, s.film, one.commit, two);
+  expect((await pushed(s.member, s.film, two.commit, waits, { also: r1.objects, extensions: [line(rig, 'rig', null, r1.commit)], withhold: true })).status).toBe(200);
+  expect(await asked()).toEqual([s.owner.id]);
+  expect((await s.owner.signed('widen_guest_reading', { projectId: s.film, guests: [s.guest.id], extensions: [`${rig} ${r1.tree}`] }, 'POST', `/v2/projects/${s.film}/exposure`, { guests: [s.guest.id], extensions: [{ id: rig, tree: r1.tree }] })).status).toBe(200);
+  expect(await asked()).toEqual([s.member.id, s.owner.id].sort());
+  await data.db.execute(sql`update project_commits set retired_at = now() where by = ${s.member.id}`);
+  expect(await asked()).toEqual([s.owner.id]);
+}));

@@ -225,6 +225,13 @@
       "when": 1798194852634,
       "tag": "0031_avatars",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1798198060229,
+      "tag": "0032_admin_sessions",
+      "breakpoints": true
     }
   ]
 }

@@ -129,9 +129,9 @@ export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(ente
     return c.json({ stored, rejected: [...large.map((sha256) => ({ sha256, code: 'too_large' as const })), ...rejected] });
   })
   // What is under a branch is the same for it. A path without one means Main.
-  .get('/:projectId/refs', async (c) => c.json(await refState(c.var.data.db, (await enter(c)).access)))
+  .get('/:projectId/refs', async (c) => { const { access, userId } = await enter(c); return c.json(await refState(c.var.data.db, access, userId)); })
   .get('/:projectId/branches/removed', async (c) => { const { access, userId } = await enter(c); return c.json({ branches: await removedBranches(c.var.data.db, access, userId) }); })
-  .get('/:projectId/branches/:branchId/refs', async (c) => { const { access, branch } = await onBranch(c); return c.json(await refState(c.var.data.db, access, branch)); })
+  .get('/:projectId/branches/:branchId/refs', async (c) => { const { access, userId, branch } = await onBranch(c); return c.json(await refState(c.var.data.db, access, userId, branch)); })
   .get('/:projectId/history', async (c) => c.json(await projectHistory(c.var.data.db, (await enter(c)).access, null, Sync.History.Req.shape.query.parse(c.req.query()).before)))
   .get('/:projectId/branches/:branchId/history', async (c) => { const { access, branch } = await onBranch(c); return c.json(await projectHistory(c.var.data.db, access, branch, Sync.BranchHistory.Req.shape.query.parse(c.req.query()).before)); })
   .post('/:projectId/branches', async (c) => { const { caller, access } = await enter(c); return c.json(await createBranch(c.var.data, caller, access.projectId, await body(c, Sync.MakeBranch.Req))); })
@@ -152,7 +152,7 @@ export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(ente
     await takeIn(c.var.data.db, access, userId, Sync.Has.Req.shape.params.parse(c.req.param()).commit, branch);
     return c.body(null, 204);
   })
-  .get('/:projectId/people/versions', async (c) => c.json({ people: await whoHas(c.var.data.db, (await enter(c)).access) }))
+  .get('/:projectId/people/versions', async (c) => { const { access, userId } = await enter(c); return c.json({ people: await whoHas(c.var.data.db, access, userId) }); })
   .get('/:projectId/extensions/:id/history', async (c) => {
     const { access } = await enter(c), { id } = Sync.ExtensionHistory.Req.shape.params.parse(c.req.param());
     return c.json(await extensionHistory(c.var.data.db, access, id, Sync.ExtensionHistory.Req.shape.query.parse(c.req.query()).before));
