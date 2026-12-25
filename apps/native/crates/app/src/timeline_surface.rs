@@ -9817,6 +9817,8 @@ impl TimelineSurface {
         if let Some(place) = self.bar_place.as_ref().filter(|place| place.room == room) {
             return place.left;
         }
+        // Rows that came since may need no room, or none that helps.
+        self.lift = None;
         let edge = self.tokens.space.md as f64;
         let middle = (w - column - width) / 2.;
         self.ensure_frame(cx);
