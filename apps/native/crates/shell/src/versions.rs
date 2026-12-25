@@ -69,6 +69,8 @@ pub enum Shown {
     Picture(Picture, Option<[[f64; 2]; 4]>),
     /// The layer in the timeline; `None` where this version doesn't have it.
     Strip(Option<Strip>),
+    /// What it is, where no picture shows it.
+    Words(String),
     /// Why there is nothing to show.
     Missing(String),
 }
@@ -166,6 +168,8 @@ pub struct Spec {
     pub more: Option<String>,
     /// What else can be done.
     pub other: Option<String>,
+    /// It hangs from the branch's name, where it was asked for.
+    pub of_branch: bool,
 }
 impl Spec {
     fn rows(&self) -> usize {
@@ -254,6 +258,13 @@ define_class!(
                     let open = state.floating.borrow().clone();
                     return open.iter().for_each(Floating::close);
                 }
+                // The button's, which the window presses.
+                "enter" => {
+                    if let Some(window) = self.window() {
+                        window.performKeyEquivalent(event);
+                    }
+                    return;
+                }
                 _ => return,
             };
             let (at, entries) = (state.spec.borrow().at, state.spec.borrow().entries.len());
@@ -338,12 +349,13 @@ fn place(view: &NSView, x: f64, y: f64, height: f64, width: f64) {
 /// What a label keeps clear on either side of its words.
 const ROUND: f64 = 2.;
 /// `words` in the band `y..y+height`, their first letter at `x`, faded out
-/// where they are longer than `width`.
+/// where they are longer than `width`, and said in full under the pointer.
 fn line_of(words: &NSTextField, x: f64, y: f64, height: f64, width: f64) {
     let cut = long(words) > width + 0.5;
     words.setLineBreakMode(NSLineBreakMode::ByClipping);
     place(words, x - ROUND, y, height, width + 2. * ROUND);
     crate::glass_bar::fade_end(words, cut);
+    words.setToolTip(cut.then(|| words.stringValue()).as_deref());
 }
 fn wide(view: &NSView) -> f64 {
     view.fittingSize().width.ceil()
@@ -382,7 +394,7 @@ define_class!(
                 if n == 0 { path.moveToPoint(to) } else { path.lineToPoint(to) }
             }
             path.closePath();
-            path.setLineWidth(1.5);
+            path.setLineWidth(1.);
             drawn(|| {
                 let shadow = NSShadow::new();
                 shadow.setShadowColor(Some(&native_color_alpha(0, 0.6)));
@@ -398,7 +410,7 @@ define_class!(
 /// `corners`, in points, a little outside of what they stand round, so that the
 /// line doesn't run through letters.
 fn clear_of(corners: [[f64; 2]; 4]) -> [[f64; 2]; 4] {
-    const BY: f64 = 4.;
+    const BY: f64 = 6.;
     std::array::from_fn(|n| {
         let [x, y] = corners[n];
         let away = |[from_x, from_y]: [f64; 2]| {
@@ -622,9 +634,9 @@ pub(super) struct RowState {
     /// It answers as it is pressed, not once it is let go.
     at_once: bool,
     under: Retained<NSBox>,
-    rest: Option<u32>,
-    over: u32,
-    held: u32,
+    rest: Option<Retained<NSColor>>,
+    over: Retained<NSColor>,
+    held: Retained<NSColor>,
 }
 define_class!(
     #[unsafe(super(NSButton))]
@@ -642,11 +654,11 @@ define_class!(
                 let at = self.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
                 self.mouse_inRect(at, self.visibleRect())
             });
-            self.show(if inside { Some(self.ivars().over) } else { None });
+            self.show(inside.then(|| &*self.ivars().over));
         }
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _: &NSEvent) {
-            self.show(Some(self.ivars().over));
+            self.show(Some(&self.ivars().over));
         }
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _: &NSEvent) {
@@ -654,7 +666,7 @@ define_class!(
         }
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            self.show(Some(self.ivars().held));
+            self.show(Some(&self.ivars().held));
             if self.ivars().at_once {
                 unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
                 return;
@@ -667,12 +679,12 @@ define_class!(
     unsafe impl NSObjectProtocol for RowPress {}
 );
 impl RowPress {
-    fn show(&self, colour: Option<u32>) {
+    fn show(&self, colour: Option<&NSColor>) {
         let RowState { under, rest, .. } = self.ivars();
-        let colour = rest.or(colour);
+        let colour = rest.as_deref().or(colour);
         under.setHidden(colour.is_none());
         if let Some(colour) = colour {
-            under.setFillColor(&native_color(colour));
+            under.setFillColor(colour);
         }
     }
 }
@@ -726,7 +738,8 @@ impl Card<'_> {
             button.setFont(Some(&NSFont::systemFontOfSize(t.typography.body.into())));
             button.setEnabled(!does || !spec.waits);
             if does {
-                button.setBezelColor(Some(&native_color(t.colors.accent)));
+                // Not yet: in grey its words can still be read.
+                button.setBezelColor((!spec.waits).then(|| native_color(t.colors.accent)).as_deref());
                 button.setKeyEquivalent(&NSString::from_str("\r"));
             }
             let w = wide(&button).max(s.control * 2.5);
@@ -742,7 +755,6 @@ impl Card<'_> {
             line_of(&title, x, y, high, room);
         } else {
             let note = self.caption(&spec.note, t.colors.muted);
-            note.setToolTip(Some(&NSString::from_str(&spec.note)));
             line_of(&title, x, y + s.pad - 1., s.control / 2. + 1., room);
             line_of(&note, x, y + s.pad + s.control / 2. + 1., s.control / 2., room);
             self.view.addSubview(&note);
@@ -797,10 +809,14 @@ impl Card<'_> {
                 }
                 all.addSubview(&clip);
             }
-            Shown::Missing(why) => {
+            Shown::Words(why) | Shown::Missing(why) => {
                 let label = NSTextField::wrappingLabelWithString(&NSString::from_str(why), mtm);
-                label.setFont(Some(&NSFont::systemFontOfSize(t.text(pm_design::Text::Caption).size.into())));
-                label.setTextColor(Some(&native_color(t.colors.muted)));
+                let (size, ink) = match side.shown {
+                    Shown::Words(_) => (t.typography.body, t.colors.text),
+                    _ => (t.text(pm_design::Text::Caption).size, t.colors.muted),
+                };
+                label.setFont(Some(&NSFont::systemFontOfSize(size.into())));
+                label.setTextColor(Some(&native_color(ink)));
                 label.setAlignment(NSTextAlignment::Center);
                 label.setPreferredMaxLayoutWidth(w - 2. * self.s.inset);
                 place(&label, self.s.inset, 0., h, w - 2. * self.s.inset);
@@ -837,7 +853,6 @@ impl Card<'_> {
         self.view.addSubview(&caption);
         if !side.note.is_empty() {
             let note = self.caption(&side.note, t.colors.muted);
-            note.setToolTip(Some(&NSString::from_str(&side.note)));
             line_of(&note, x + called + s.gap, y, s.heading, w - called - s.gap);
             self.view.addSubview(&note);
         }
@@ -857,7 +872,6 @@ impl Card<'_> {
         ring.setHidden(!kept);
         self.view.addSubview(&ring);
         let under = tile(frame, t.colors.hover, radius, self.mtm);
-        under.setFillColor(&native_color_alpha(t.colors.text, 0.08));
         under.setHidden(true);
         self.view.addSubview(&under);
         let what = if side.note.is_empty() { String::new() } else { format!(": {}", side.note) };
@@ -904,6 +918,8 @@ impl Card<'_> {
         for (n, (strip, other)) in [(before.clone(), after.clone()), (after, before)].into_iter().enumerate() {
             self.named(&spec.sides[n], x, y, w);
             y += s.heading;
+            // Round the clip's own corner.
+            let radius = f64::from(t.strip_radius((tall - 2. * s.lane) as f32)) + s.lane;
             let track = tile(at(x, y, w, tall), t.colors.window, radius, self.mtm);
             self.view.addSubview(&track);
             let name = strip.as_ref().or(other.as_ref()).map_or_else(String::new, |strip| strip.name.clone());
@@ -918,9 +934,6 @@ impl Card<'_> {
                 come_up(&lane, t);
             }
             self.view.addSubview(&lane);
-            let edge = self.edge(NSSize::new(w, tall), radius);
-            edge.setFrameOrigin(NSPoint::new(x, y));
-            self.view.addSubview(&edge);
             self.choice(n, &spec.sides[n], &lane, at(x, y, w, tall), radius);
             y += tall + s.lane;
         }
@@ -1123,13 +1136,15 @@ impl Card<'_> {
         says: &str,
     ) -> Retained<RowPress> {
         let c = &self.t.colors;
+        // Over a picture it is a shade of it, not a ground.
         let row = action != sel!(keep:);
+        let shade = |ground: u32, of: f64| if row { native_color(ground) } else { native_color_alpha(c.text, of) };
         let state = RowState {
             at_once: action != sel!(more:),
             under,
-            rest: lit.then_some(c.selected_fill).filter(|_| row),
-            over: c.hover,
-            held: c.selected_fill,
+            rest: (lit && row).then(|| native_color(c.selected_fill)),
+            over: shade(c.hover, 0.08),
+            held: shade(c.selected_fill, 0.16),
         };
         let press: Retained<RowPress> =
             unsafe { msg_send![super(RowPress::alloc(self.mtm).set_ivars(state)), initWithFrame: frame] };
@@ -1228,7 +1243,8 @@ fn build(view: &View, t: &Tokens) -> NSSize {
                 view.addSubview(&shown);
                 y + h + pad
             }
-            _ => c.pair(y - pad / 2.) + pad,
+            // Words stand closer to the heading than faces do.
+            sides => c.pair(if sides[0].people.is_empty() { y - pad / 2. } else { y }) + pad,
         };
         let y = if spec.rows() > 0 { c.list(y - lane, most, kept) } else { y };
         done(y);
@@ -1334,6 +1350,7 @@ impl Host {
         }
         // Off the window's end while its button is in the toolbar's overflow.
         let button = match spec.kind {
+            Kind::Clash if spec.of_branch => self.branch_button().or_else(|| self.sync_button()),
             Kind::Sync | Kind::Clash => self.sync_button(),
             Kind::Branches | Kind::History => self.branch_button().or_else(|| self.sync_button()),
         };
@@ -1360,6 +1377,8 @@ impl Host {
         });
         *state.floating.borrow_mut() = Some(floating.clone());
         floating.show(&view);
+        // Which end is up is known once it is among the others.
+        view.soften();
         self.versions = Some(Versions { floating, view });
     }
     /// Draws what is open again: somebody's photo came.
@@ -1408,7 +1427,7 @@ mod tests {
     }
     #[test]
     fn what_goes_away_or_comes_is_where_only_the_other_version_runs() {
-        assert_eq!(clear_of([[10., 10.], [50., 10.], [50., 20.], [10., 20.]]), [[6., 6.], [54., 6.], [54., 24.], [6., 24.]]);
+        assert_eq!(clear_of([[10., 10.], [50., 10.], [50., 20.], [10., 20.]]), [[4., 4.], [56., 4.], [56., 26.], [4., 26.]]);
         assert_eq!(beside([0., 1.], Some([0., 0.8])), [[0.8, 1.]], "cut from the end");
         assert_eq!(beside([0.1, 0.4], Some([0.5, 0.8])), [[0.1, 0.4]], "moved clear of it");
         assert_eq!(beside([0.1, 0.9], Some([0.3, 0.5])), [[0.1, 0.3], [0.5, 0.9]]);

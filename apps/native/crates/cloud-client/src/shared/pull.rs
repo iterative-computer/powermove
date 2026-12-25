@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    transfer::{Fetched, Phase, Wanted, fetch_files},
+    transfer::{Fetched, Phase, Took, Wanted, fetch_files},
     wire::{
         ExtensionCloudId, ExtensionId, Sha1, Sha256, Uuid,
         sync::{ExtensionLine, Refs, Stamp},
@@ -1024,6 +1024,9 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
             let holds = if pull.brought.changes == 0 { held } else { Some(pull.to) };
             let project = joined(shared, &files, &local, &open.project, holds, &writes.files).map_err(said)?;
             if shared.mac.replace(project, &fonts, &pull.label, open.at)? {
+                if let Some(from) = pull.from.filter(|_| pull.brought.changes > 0) {
+                    shared.transfer.took(Took { went: (from, pull.to), label: pull.label.clone() });
+                }
                 return Ok(());
             }
         }

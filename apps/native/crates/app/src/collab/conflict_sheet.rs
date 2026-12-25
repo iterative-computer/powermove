@@ -160,7 +160,7 @@ impl Between {
             finish: "Finish",
         }
     }
-    fn about(&self, gap: &Gap) -> String {
+    pub(super) fn about(&self, gap: &Gap) -> String {
         let number = |n: f64| said(&n.into());
         let [first, inside] = &self.other;
         let (who, other) = match gap.side {

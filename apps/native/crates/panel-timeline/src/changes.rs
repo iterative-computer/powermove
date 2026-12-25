@@ -131,6 +131,8 @@ pub struct Review {
     pub seams: Vec<(String, String)>,
     /// `None`: the agent.
     pub by: Option<By>,
+    /// It came with a branch that was merged, and not with a pull.
+    pub merged: bool,
     /// What a pull brought, in the order ‹ › goes through it.
     pub stops: Vec<Stop>,
 }
@@ -609,7 +611,10 @@ pub fn ops(
             // Their picture, where there is room for it beside the name.
             let side = BADGE.min(b.height - 4.);
             if right - b.x > 3. * side {
-                let r = Rect::new(right - side - 4., b.y + 3., side, side);
+                // As far from the end as from the top: in the middle of a
+                // low strip, in the corner of a tall one.
+                let gap = ((b.height - side) / 2.).min(6.);
+                let r = Rect::new(right - side - gap, b.y + gap, side, side);
                 let mut face = Op::new(format!("change-who:{}", mark.layer), "avatar", r, color);
                 face.detail = by.avatar.clone();
                 face.clip = strip;

@@ -804,9 +804,10 @@ pub(super) fn soft_ends(scroll: &NSScrollView, fade_h: f64) {
         NSNumber::new_f64(1. - edge),
         NSNumber::new_f64(1.),
     ])));
-    // The scroll view's layer is flipped: its top edge is 1.
-    fade.setStartPoint(NSPoint::new(0.5, 1.));
-    fade.setEndPoint(NSPoint::new(0.5, 0.));
+    // Its top edge is 0 only among layers that are flipped.
+    let first = if layer.contentsAreFlipped() { 0. } else { 1. };
+    fade.setStartPoint(NSPoint::new(0.5, first));
+    fade.setEndPoint(NSPoint::new(0.5, 1. - first));
     fade.setFrame(NSRect::new(NSPoint::ZERO, scroll.frame().size));
     unsafe { layer.setMask(Some(&fade)) };
 }

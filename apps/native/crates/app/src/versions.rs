@@ -168,7 +168,8 @@ impl Versions {
         }))
     }
     /// The frame if it was drawn before: no wait for a render.
-    pub(crate) fn kept_frame(&self, want: &Want) -> Option<Frame> {
+    #[cfg(test)]
+    fn kept_frame(&self, want: &Want) -> Option<Frame> {
         let open = self.open().ok()?;
         let resources = self.0.jobs.resources(&open, false, &|| false).ok()?;
         self.find(&open, &self.key(&open, want, &resources)?)
@@ -338,14 +339,27 @@ impl Versions {
         let (was, is) = (self.files(was)?, self.files(is)?);
         project_changes::between(&was, &is).map_err(|e| e.to_string())
     }
-    /// What a merge would come to with `choices` so far; it holds this side
-    /// where nothing was chosen. For a clash drawn both ways, once with each.
-    pub(crate) fn merged(&self, sides: &Sides, choices: &BTreeMap<String, Choice>) -> Result<State, String> {
+    /// What a merge comes to with this side of every clash, and with the other
+    /// side of just one of them, a state each: its `ids` are those of
+    /// [`project_merge::Conflict`].
+    pub(crate) fn both_ways(&self, sides: &Sides, ids: &[Vec<String>]) -> Result<(State, Vec<State>), String> {
         let files = |id| self.0.history.files(id).map_err(|e| e.to_string());
         let base = sides.base.map(files).transpose()?.unwrap_or_default();
         let (ours, theirs) = (files(sides.ours)?, files(sides.theirs)?);
-        let merged = project_merge::merge(&base, &ours, &theirs, choices);
-        Ok(State::Files(Arc::new(merged.map_err(|e| e.to_string())?.files)))
+        let mut choices: BTreeMap<String, Choice> = ids.iter().flatten().map(|id| (id.clone(), Choice::Ours)).collect();
+        let merged = |choices: &_| {
+            let merged = project_merge::merge(&base, &ours, &theirs, choices).map_err(|e| e.to_string())?;
+            Ok::<_, String>(State::Files(Arc::new(merged.files)))
+        };
+        let kept = merged(&choices)?;
+        let other = ids.iter().map(|ids| {
+            ids.iter().for_each(|id| drop(choices.insert(id.clone(), Choice::Theirs)));
+            let state = merged(&choices);
+            ids.iter().for_each(|id| drop(choices.insert(id.clone(), Choice::Ours)));
+            state
+        });
+        let other = other.collect::<Result<_, _>>()?;
+        Ok((kept, other))
     }
     /// A state as versions hold a project.
     pub(crate) fn files(&self, state: &State) -> Result<Arc<Files>, String> {

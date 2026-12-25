@@ -2,15 +2,16 @@
 //! titlebar's button says and shows it. It is read and drawn as soon as the
 //! button says there is something, so it is all there when it opens. All of it
 //! is from this Mac's own history, and nothing is changed by looking.
-use super::{avatars, compared::{Compared, Item, Part, Place}, conflict_sheet::counted};
+use super::{avatars, compared::{Compared, Item, Part, Place, sorted}, conflict_sheet::counted};
 use crate::{
     see_changes::Pulled,
     session::Controller,
     versions::{State, Versions},
 };
-use gpui::{AppContext as _, Context, Task, WeakEntity};
+use gpui::{AppContext as _, Context, WeakEntity};
 use pm_cloud_client::{
     shared::Behind,
+    transfer::Took,
     wire::{Sha1, Uuid, avatar::Who, sync::WhoHas},
 };
 use pm_design::Tokens;
@@ -85,6 +86,11 @@ pub(super) fn ago(at: i64) -> String {
 }
 fn called(of: &[Person]) -> String {
     names(of.iter().map(|one| one.name.as_str()))
+}
+
+/// `people` as their changes stand in `items`.
+fn first_first(people: &mut [Person], items: &[Item]) {
+    people.sort_by_key(|one| items.iter().position(|item| item.by.as_ref() == Some(&one.name)).unwrap_or(usize::MAX));
 }
 
 /// The panel for what is `known`.
@@ -227,6 +233,12 @@ impl Whose {
     pub(super) fn is(behind: &Behind) -> Self {
         Self { by: behind.by.clone(), elsewhere: behind.mine }
     }
+    /// The same for a branch that `names` worked on, one of them maybe `me`.
+    pub(super) fn named(names: &[String], me: Option<&str>) -> Self {
+        let others = names.iter().filter(|name| Some(name.as_str()) != me);
+        let by: Vec<Who> = others.map(|name| Who { id: String::new(), name: name.clone(), avatar: None }).collect();
+        Self { elsewhere: by.len() < names.len(), by }
+    }
     /// `changes`, each with whoever made it, one person's after another's.
     fn of(&self, changes: Vec<Change>, authors: impl FnOnce() -> BTreeMap<String, String>) -> Vec<Item> {
         let first = self.by.first().map(|who| who.name.clone());
@@ -319,7 +331,9 @@ impl Controller {
         let status = self.sharing_status(cx).filter(|status| self.plain(status))?;
         let state = self.sharing_state(cx)?;
         // What was undone counts as an edit, and isn't theirs to push.
-        let ahead = if state.undone() { 0 } else { state.ahead + usize::from(self.edited()) };
+        // Nor is what a pull has put in the project and is still saving.
+        let own = !state.undone() && super::sync::took(status).is_none();
+        let ahead = if own { state.ahead + usize::from(self.edited()) } else { 0 };
         let way = match Way::of(state.behind.count(), ahead) {
             Way::Same if !state.there => Way::Push,
             way => way,
@@ -367,6 +381,7 @@ impl Controller {
         }
         if let Some(panel) = &mut self.sync.panel {
             panel.open = true;
+            panel.known.two.afresh();
         }
         self.show_changes();
         self.draw_compared(Place::Sync, cx);
@@ -503,8 +518,12 @@ impl Controller {
         })
         .detach();
     }
-    /// Marks what came in between two versions on the timeline, as `by`'s.
-    pub(super) fn mark_pulled(&mut self, went: (ObjectId, ObjectId), whose: Whose, cx: &mut Context<Self>) {
+    /// Marks what came in between two versions on the timeline, as theirs who
+    /// made it: with a pull, or a branch that was `merged`.
+    pub(crate) fn pull_took(&mut self, took: Took, merged: bool, cx: &mut Context<Self>) {
+        let Some(whose) = self.sync.pulling.take() else { return };
+        crate::v4_native::announce(&self.host.borrow().window, &format!("{}.", took.label));
+        let Took { went, label } = took;
         let Some(versions) = self.versions() else { return };
         let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
         // The window hears of the pull a moment later than the kernel.
@@ -513,14 +532,22 @@ impl Controller {
         let work = cx.background_spawn(async move {
             let changes = versions.changes(&State::Version(went.0), &State::Version(went.1))?;
             let authors = || history.and_then(|history| history.authors(Some(went.0), went.1).ok()).unwrap_or_default();
-            Ok::<_, String>((whose.of(changes, authors), whose))
+            // Named in the order the panel had them.
+            let items = sorted(whose.of(changes, authors));
+            let mut people = avatars::people(&whose.by);
+            first_first(&mut people, &items);
+            Ok::<_, String>((items, people, whose.elsewhere))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let Ok((items, whose)) = work.await else { return };
+            let Ok((items, mut people, elsewhere)) = work.await else { return };
             let _ = this.update(cx, |v, cx| {
+                for one in people.iter_mut().filter(|one| matches!(one.avatar, Avatar::Unknown)) {
+                    if let Some(known) = v.sync.people.get(&one.name) {
+                        one.avatar = known.avatar.clone();
+                    }
+                }
                 let by = |avatar: Avatar, name: String| By { name, avatar: serde_json::to_value(&avatar).unwrap_or_default() };
                 let me = crate::cloud::avatar(cx);
-                let people = avatars::people(&whose.by);
                 let own = |name: &Option<String>| match name {
                     Some(name) => {
                         let who = people.iter().find(|one| one.name == *name);
@@ -531,14 +558,16 @@ impl Controller {
                 let changes = items.into_iter().map(|item| (item.change, own(&item.by))).collect();
                 let by = match people.first() {
                     Some(first) => by(first.avatar.clone(), called(&people)),
-                    None if whose.elsewhere => by(me, "You".into()),
+                    None if elsewhere => by(me, "You".into()),
                     None => by(Avatar::Unknown, "Someone".into()),
                 };
                 let this = cx.entity().downgrade();
                 avatars::photos(&people, cx, move |cx| {
                     let _ = this.update(cx, |_, cx| cx.notify());
                 });
-                v.show_pulled(Pulled { by, changes: Arc::new(changes), at }, cx);
+                if !v.show_pulled(Pulled { by, changes: Arc::new(changes), at, merged }, cx) {
+                    v.say(format!("{label}."), cx);
+                }
             });
         })
         .detach();
@@ -569,6 +598,7 @@ impl Controller {
         match read {
             Ok(read) => {
                 known.two.read(read.states, read.items);
+                first_first(&mut known.by, known.two.items());
                 (known.when, known.last) = (read.when, read.last);
                 if read.clashes > 0 {
                     known.note = format!("You both changed {}. You choose next.", counted(read.clashes, "thing").replace("1 thing", "the same thing"));

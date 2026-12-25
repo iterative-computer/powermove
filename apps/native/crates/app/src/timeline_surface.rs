@@ -9584,6 +9584,7 @@ impl TimelineSurface {
     /// The bar's two answers.
     fn review_words(&self) -> [&'static str; 2] {
         match self.review.by {
+            Some(_) if self.review.merged => ["Done", "Undo Merge"],
             Some(_) => ["Done", "Undo Pull"],
             None => ["Keep All", "Undo All"],
         }

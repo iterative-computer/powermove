@@ -95,8 +95,6 @@ pub enum Ask {
     RenameBranch(BranchId, String),
     /// For everyone who has it. Its versions stay in the history.
     RemoveBranch(BranchId),
-    /// Reads which of those can be put back.
-    ReadRemovedBranches,
     RestoreBranch(Removed),
     /// Names a version for everyone in the project; `None` takes its name.
     NameVersion(ObjectId, Option<String>),
@@ -112,7 +110,6 @@ impl Ask {
                 | Self::Merge { .. }
                 | Self::RenameBranch(..)
                 | Self::RemoveBranch(_)
-                | Self::ReadRemovedBranches
                 | Self::RestoreBranch(_)
                 | Self::NameVersion(..)
         )
@@ -141,7 +138,6 @@ pub enum Done {
     Found(Vec<Found>),
     Reconnected,
     GuestChanges(Vec<GuestChange>),
-    RemovedBranches(Vec<Removed>),
     Settled,
     /// Asked of the person; ask again with the answers.
     Question(Asked),
@@ -591,6 +587,10 @@ impl Controller {
                         || this.playing();
                     cx.global::<Sharing>().busy.store(busy, Ordering::Relaxed);
                     this.show_sync(cx);
+                    let took = self::status(&name, cx).and_then(crate::collab::sync::took);
+                    if let Some(took) = took.filter(|_| this.sharing_name().as_deref() == Some(&*name)) {
+                        this.pull_took(took, false, cx);
+                    }
                     this.show_footage(cx);
                     cx.notify();
                     self::status(&name, cx)
@@ -841,7 +841,6 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
             shared.remove_branch(branch)?;
             Done::Settled
         }
-        Ask::ReadRemovedBranches => Done::RemovedBranches(shared.removed_branches()?),
         Ask::RestoreBranch(branch) => {
             shared.restore_branch(branch)?;
             Done::Settled

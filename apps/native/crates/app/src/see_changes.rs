@@ -55,6 +55,8 @@ pub(crate) struct Pulled {
     pub changes: Arc<Vec<(project_changes::Change, By)>>,
     /// The document and revision it made.
     pub at: (u64, u64),
+    /// It was a branch that was merged.
+    pub merged: bool,
 }
 /// The review of a pull with `comp` open: its layers marked, and a stop for
 /// everything that is on a timeline.
@@ -78,12 +80,16 @@ fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
         let treatment = if change.kind == Kind::Added { Treatment::Added } else { Treatment::Changed };
         Some(Mark { layer: layer(change)?, treatment, lines, by: Some(by.clone()) })
     });
-    let stops = placed().map(|(change, place, _)| Stop {
+    let mut stops: Vec<Stop> = placed().map(|(change, place, _)| Stop {
         composition: place.composition.clone(),
         layer: layer(change),
         at: place.at,
-    });
-    Review { marks: marks.collect(), stops: stops.collect(), by: Some(pulled.by.clone()), ..Review::default() }
+    }).collect();
+    // From left to right, one composition after another.
+    let compositions: Vec<String> = stops.iter().map(|stop| stop.composition.clone()).collect();
+    let nth = |stop: &Stop| compositions.iter().position(|one| *one == stop.composition);
+    stops.sort_by(|a, b| nth(a).cmp(&nth(b)).then(a.at.total_cmp(&b.at)));
+    Review { marks: marks.collect(), stops, by: Some(pulled.by.clone()), merged: pulled.merged, ..Review::default() }
 }
 
 fn value(node: Option<&pm_model::Node>) -> Value {
@@ -610,12 +616,13 @@ impl Controller {
     }
 
     /// Marks what a pull brought on the timeline.
-    pub(crate) fn show_pulled(&mut self, pulled: Pulled, cx: &mut Context<Self>) {
+    pub(crate) fn show_pulled(&mut self, pulled: Pulled, cx: &mut Context<Self>) -> bool {
         if pulled.changes.iter().all(|(change, _)| change.place.is_none()) {
-            return;
+            return false;
         }
         self.review.pulled = Some(pulled);
         self.refresh_review(cx);
+        true
     }
     /// A timeline review action: the cut ones as the Review Cuts card sends
     /// them, `keepAll` (every ghost kept, the turn's marks gone) and
