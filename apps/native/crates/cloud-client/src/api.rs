@@ -148,6 +148,19 @@ impl Cloud {
     pub fn project_people(&self, id: &Uuid) -> Result<ProjectPeople> {
         self.get(&format!("/v2/projects/{id}/people"))
     }
+    /// Which version each of those has, whoever has a newer one first.
+    pub fn who_has(&self, project: &Uuid) -> Result<Vec<WhoHas>> {
+        #[derive(Deserialize)]
+        struct People {
+            people: Vec<WhoHas>,
+        }
+        Ok(self.get::<People>(&format!("/v2/projects/{project}/people/versions"))?.people)
+    }
+    /// Says that this account took in `commit`, on `branch` (`None`: Main).
+    /// A push says it by itself.
+    pub fn say_has(&self, project: &Uuid, commit: &Sha1, branch: Option<&Uuid>) -> Result<()> {
+        self.done("PUT", &format!("/v2/projects/{project}/versions/{commit}/has"), json!({ "branch": branch }), None)
+    }
     pub fn rename_project(&self, id: &Uuid, name: &str) -> Result<Project> {
         self.json("PATCH", &format!("/v2/projects/{id}"), json!({ "name": name }), None)
     }

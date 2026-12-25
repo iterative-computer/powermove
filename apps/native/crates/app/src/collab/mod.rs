@@ -26,6 +26,7 @@ pub mod agent;
 pub mod ask_render;
 pub mod ask_sheet;
 mod asking;
+mod changes_panel;
 pub mod conflict_sheet;
 pub mod extensions;
 #[cfg(debug_assertions)]

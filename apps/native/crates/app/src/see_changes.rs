@@ -9,9 +9,10 @@
 use crate::session::Controller;
 use gpui::{AppContext, Context};
 use pm_kernel::{
+    project_changes,
     Call, Caller, ChangeCause, HistoryCall, KernelHandle, Origin, Published, Reply, Request, Writer,
 };
-use pm_panel_timeline::changes::{Ghost, Mark, Review, Treatment};
+use pm_panel_timeline::changes::{By, Ghost, Mark, Review, Stop, Treatment};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -43,6 +44,45 @@ pub struct State {
     /// agent's, they have moved on and the turn's marks are taken as kept.
     person_at: u64,
     task: Option<gpui::Task<()>>,
+    /// What the last pull brought, until it is seen or something is edited.
+    pulled: Option<Pulled>,
+}
+/// What came with a pull, and whose it is.
+#[derive(Clone)]
+pub(crate) struct Pulled {
+    pub by: By,
+    pub changes: Arc<Vec<project_changes::Change>>,
+    /// The document and revision it made.
+    pub at: (u64, u64),
+}
+/// The review of a pull with `comp` open: its layers marked, and a stop for
+/// everything that is on a timeline.
+fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
+    use project_changes::{About, Kind};
+    let placed = || pulled.changes.iter().filter_map(|change| Some((change, change.place.as_ref()?)));
+    let layer = |change: &project_changes::Change| {
+        (change.about == About::Layer && change.kind != Kind::Removed).then(|| change.id.clone())
+    };
+    let marks = placed().filter(|(_, place)| place.composition == comp).filter_map(|(change, _)| {
+        let said = |part: &project_changes::Part| match &part.values {
+            Some([was, is]) => format!("{} {was} → {is}", part.name),
+            None => part.name.clone(),
+        };
+        let mut lines: Vec<String> = change.parts.iter().map(said).collect();
+        if lines.len() > 4 {
+            let more = lines.len() - 3;
+            lines.truncate(3);
+            lines.push(format!("{more} more"));
+        }
+        let treatment = if change.kind == Kind::Added { Treatment::Added } else { Treatment::Changed };
+        Some(Mark { layer: layer(change)?, treatment, lines })
+    });
+    let stops = placed().map(|(change, place)| Stop {
+        composition: place.composition.clone(),
+        layer: layer(change),
+        at: place.at,
+    });
+    Review { marks: marks.collect(), stops: stops.collect(), by: Some(pulled.by.clone()), ..Review::default() }
 }
 
 fn value(node: Option<&pm_model::Node>) -> Value {
@@ -477,6 +517,19 @@ fn edits_layers(change: &pm_kernel::Change) -> bool {
     })
 }
 
+/// Whether anything of the project was edited after `pulled` came in.
+fn edited_since(p: &Published, pulled: &Pulled) -> bool {
+    p.snapshot.doc_id != pulled.at.0
+        || p.changes.iter().any(|change| {
+            change.revision > pulled.at.1
+                && match change.cause {
+                    ChangeCause::Edit { .. } | ChangeCause::Write { .. } => edits_layers(change),
+                    ChangeCause::GestureCancel { .. } => false,
+                    _ => true,
+                }
+        })
+}
+
 impl Controller {
     /// Builds the review for the newest publication on a worker, when the
     /// document or the latest agent turn moved since the last one.
@@ -489,6 +542,19 @@ impl Controller {
         }
         let project = session.project.clone();
         let document = p.snapshot.doc_id;
+        if let Some(pulled) = self.review.pulled.clone() {
+            // Another edit, or its undo: they have moved on.
+            if !edited_since(&p, &pulled) {
+                let comp = p.snapshot.render_comp();
+                let review = Arc::new(pulled_review(&pulled, &comp));
+                if let Some(timeline) = &self.builtins.timeline {
+                    timeline.update(cx, |t, cx| t.set_review(review, HashMap::new(), cx));
+                }
+                return;
+            }
+            self.review.pulled = None;
+            self.review.seen = None;
+        }
         let moved_on = self.review.follow_edits(&p);
         let writers: Vec<Writer> = self
             .mcp
@@ -539,11 +605,27 @@ impl Controller {
         }));
     }
 
+    /// Marks what a pull brought on the timeline.
+    pub(crate) fn show_pulled(&mut self, pulled: Pulled, cx: &mut Context<Self>) {
+        if pulled.changes.iter().all(|change| change.place.is_none()) {
+            return;
+        }
+        self.review.pulled = Some(pulled);
+        self.refresh_review(cx);
+    }
     /// A timeline review action: the cut ones as the Review Cuts card sends
     /// them, `keepAll` (every ghost kept, the turn's marks gone) and
     /// `undoAll` (the turn undone, as Undo Agent Turn).
     pub(crate) fn review_action(&mut self, action: &Value, cx: &mut Context<Self>) {
         match action["type"].as_str().unwrap_or_default() {
+            "keepAll" if self.review.pulled.take().is_some() => {
+                self.review.seen = None;
+                self.refresh_review(cx);
+            }
+            "undoAll" if self.review.pulled.take().is_some() => {
+                self.review.seen = None;
+                self.host.borrow().send_command("undo", vec![]);
+            }
             "keepAll" => {
                 if let Some((writers, _, _)) = self.review.turn.take() {
                     self.review.kept.extend(writers);
@@ -555,6 +637,7 @@ impl Controller {
                     self.refresh_review(cx);
                 }
             }
+            "openComposition" => self.open_builtin_composition(action["id"].as_str().unwrap_or_default(), cx),
             "undoAll" => self.undo_agent_turn(cx),
             _ => self.cut_action(action, cx),
         }

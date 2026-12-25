@@ -1,7 +1,7 @@
 //! A shared project for tests and review launches: it stands as it is told
 //! to, takes a moment to push or pull, and asks the question it is told to
 //! ask. `powermove://review/collab/project/<state>` sets it.
-use super::extensions::Used;
+use super::{changes_panel::{Frame, Way}, extensions::Used};
 use crate::sharing::{Ask, AskedRender, Done};
 use pm_cloud_client::{
     Error, Result,
@@ -18,6 +18,7 @@ use pm_cloud_client::{
     },
 };
 use pm_kernel::project_merge::{Conflict, ConflictKind};
+use pm_shell::versions::{Picture, Row};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
@@ -215,6 +216,44 @@ fn change() -> (ExtensionCloudId, ExtensionId, Sha1, Guests) {
     let Extension { cloud_id, id, tree } = extension(72, "soft-glow");
     (cloud_id, id, tree, vec![stamp("Kit Lindqvist")].into())
 }
+/// Who is in the project, the person first, and what each side changed.
+pub fn changes(way: Way) -> (Vec<String>, [Vec<Row>; 2]) {
+    fn rows(of: &[[&str; 3]]) -> Vec<Row> {
+        let row = |[icon, name, detail]: &[&str; 3]| Row {
+            icon: (*icon).into(),
+            name: (*name).into(),
+            detail: (*detail).into(),
+        };
+        of.iter().map(row).collect()
+    }
+    let theirs = [
+        ["textformat", "Title", "New text"],
+        ["film", "Crossing Wide.mov", "Trimmed"],
+        ["waveform", "Harbour Bells", "Added"],
+        ["photo", "Logo", "Opacity 80% → 45%"],
+    ];
+    let mine = [["film", "Crane at Dusk.mov", "Moved"], ["textformat", "Lower Third", "Removed"]];
+    let state = project().map(|made| made.state.clone()).unwrap_or_default();
+    let everyone = ["Robin Hale", "Ana Reyes", "Kit Lindqvist"].map(String::from).to_vec();
+    let people = if state == "alone" { everyone[..1].to_vec() } else { everyone };
+    let (come, go) = (matches!(way, Way::Pull | Way::Both), matches!(way, Way::Push | Way::Both));
+    (people, [if come { rows(&theirs) } else { vec![] }, if go { rows(&mine) } else { vec![] }])
+}
+/// The two pictures while change `lit` is looked at: `before.png` and
+/// `after.png` in the folder `PM_REVIEW_FRAMES` names, or `after-<lit>.png`.
+pub fn frames(lit: Option<usize>) -> (Frame, Frame) {
+    let state = project().map(|made| made.state.clone()).unwrap_or_default();
+    let read = |name: &str| {
+        let file = std::path::Path::new(&std::env::var_os("PM_REVIEW_FRAMES")?).join(format!("{name}.png"));
+        Some(Frame::Drawn(Picture(Arc::new(std::fs::read(file).ok()?))))
+    };
+    let of = |side: &str| lit.and_then(|lit| read(&format!("{side}-{lit}"))).or_else(|| read(side)).unwrap_or_default();
+    match state.as_str() {
+        "loading" => (of("before"), Frame::Drawing),
+        "missing" => (of("before"), Frame::Missing("No picture of this version".into())),
+        _ => (of("before"), of("after")),
+    }
+}
 impl Made {
     pub fn check(&self) -> Result<Option<State>> {
         let made = |ahead, changes, by: &[&str]| State {
@@ -234,9 +273,9 @@ impl Made {
         }
         Ok(Some(match self.state.as_str() {
             "offline" => return Err(Error::Offline),
-            "pull" | "conflicts" | "missing" => made(0, 3, &["Ana Reyes"]),
+            "pull" | "conflicts" | "missing" | "loading" => made(0, 3, &["Ana Reyes"]),
             "both" => made(2, 1, &["Ana Reyes", "Sam Okafor"]),
-            "push" => made(2, 0, &[]),
+            "push" | "alone" => made(2, 0, &[]),
             state if ASKS.contains(&state) => made(2, 0, &[]),
             "up-to-date" | "extensions" | "small" => made(0, 0, &[]),
             _ => return Ok(None),

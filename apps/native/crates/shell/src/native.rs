@@ -11,6 +11,8 @@ mod spotlight;
 mod tab_scroll;
 #[path = "toolbar_source.rs"]
 mod toolbar_source;
+#[path = "versions.rs"]
+pub mod versions;
 #[cfg(any(debug_assertions, feature = "test-support"))]
 #[path = "native_probes.rs"]
 mod probes;
@@ -1089,7 +1091,16 @@ define_class!(
                     _ => pm_telemetry::Via::Menu,
                 };
                 crate::telemetry::command(name, via);
-                self.send(Command { name: name.clone(), args: args.clone(), token: None });
+                let mut args = args.clone();
+                // The titlebar's button shows what would go or come first;
+                // with Option, and from the menu, it goes at once.
+                if name == "sync"
+                    && sender.downcast_ref::<NSToolbarItem>().is_some()
+                    && !NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option)
+                {
+                    args = vec!["look".into()];
+                }
+                self.send(Command { name: name.clone(), args, token: None });
             }
         }
         /// Dynamic menu rows carry their command in `representedObject`.
@@ -8590,6 +8601,8 @@ pub struct Host {
     timeline_tool: RefCell<(&'static str, String)>,
     pub studio_flying: Rc<Cell<bool>>,
     flowchart: Option<flowchart::Popover>,
+    /// What a push sends or a pull brings, while it shows.
+    versions: Option<versions::Versions>,
     /// The Agent composer's chooser while it is open (PM-727).
     chooser: Option<agent_chooser::Chooser>,
     layer: metal::MetalLayer,
@@ -8875,6 +8888,7 @@ impl Host {
             timeline_tool: RefCell::new((TOOLS[0].1, TOOLS[0].2.to_owned())),
             studio_flying: Rc::new(Cell::new(false)),
             flowchart: None,
+            versions: None,
             chooser: None,
             layer,
             viewer_transform: None,
@@ -9179,6 +9193,9 @@ impl Host {
                             if chooser_key && chooser.key(&key) {
                                 return std::ptr::null_mut();
                             }
+                            return event.as_ptr();
+                        }
+                        if h.versions.as_ref().is_some_and(|open| open.owns(e)) {
                             return event.as_ptr();
                         }
                         if h.flowchart.as_ref().is_some_and(|p| {

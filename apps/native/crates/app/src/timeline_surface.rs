@@ -9167,6 +9167,10 @@ impl TimelineSurface {
         }
         if review.is_empty() {
             self.review_step = None;
+            self.review_mark = None;
+        }
+        // Its buttons say whose it is.
+        if review.is_empty() || review.by.is_some() != self.review.by.is_some() {
             self.glass_bar = None;
         }
         if self.looking.open.is_none() {
@@ -9175,7 +9179,12 @@ impl TimelineSurface {
         self.review = review.clone();
         let mut overlay = review;
         let now = cx.background_executor().now();
-        let until = now + std::time::Duration::from_secs_f64(self.tokens.motion.note_hold);
+        // What a pull brought stays until it is seen.
+        let hold = match overlay.by {
+            Some(_) => std::time::Duration::from_secs(24 * 60 * 60),
+            None => std::time::Duration::from_secs_f64(self.tokens.motion.note_hold),
+        };
+        let until = now + hold;
         let previous = std::mem::take(&mut self.mark_deadlines);
         Arc::make_mut(&mut overlay).marks.retain(|mark| {
             let deadline = previous
@@ -9311,6 +9320,20 @@ impl TimelineSurface {
                 self.delegate.seek(time, cx);
                 self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
                 self.pump(cx);
+            }
+            Step::Stop(at) => {
+                let Some(stop) = self.review.stops.get(at).cloned() else { return };
+                if self.model.index.comp_id.as_ref() != Some(&stop.composition) {
+                    // Another composition opens at it.
+                    self.delegate
+                        .review_action(serde_json::json!({"type": "openComposition", "id": stop.composition}), cx);
+                }
+                self.review_mark = stop.layer.clone();
+                self.delegate.seek(time, cx);
+                if let Some(layer) = stop.layer {
+                    self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
+                    self.pump(cx);
+                }
             }
         }
         self.follow_playhead(time, cx);
@@ -9526,10 +9549,7 @@ impl TimelineSurface {
         let t = &kit.t;
         let width = f32::from(self.bounds.size.width) as f64;
         let left = at.x.max(self.view.layer_column + 4.).min(width - 420.).max(self.view.layer_column + 4.);
-        let title = match mark.treatment {
-            pm_panel_timeline::changes::Treatment::Added => "Added by the agent",
-            pm_panel_timeline::changes::Treatment::Changed => "Changed by the agent",
-        };
+        let title = mark.title(self.review.by.as_ref());
         let line = |text: String, quiet: bool| {
             faded_line(t, text)
                 .when(quiet, |d| d.text_size(px(t.typography.minimum)).text_color(rgb(t.colors.secondary)))
@@ -9551,13 +9571,20 @@ impl TimelineSurface {
                     .text_role(t, pm_design::Text::Label)
                     .corner(t, t.radius.lg)
                     .elevated(t, pm_design::Elevation::Menu)
-                    .child(line(title.into(), false))
+                    .child(line(title, false))
                     .when(!mark.lines.is_empty(), |d| d.child(line(mark.lines.join(", "), true)))
                     .occlude(),
                 &card_style,
             )
             .into_any_element(),
         )
+    }
+    /// The bar's two answers.
+    fn review_words(&self) -> [&'static str; 2] {
+        match self.review.by {
+            Some(_) => ["Done", "Undo Pull"],
+            None => ["Keep All", "Undo All"],
+        }
     }
     /// While a run's changes wait for review: "Agent changed 17 things · 42 s
     /// removed", ‹ › through them, Keep All and Undo All.
@@ -9583,6 +9610,7 @@ impl TimelineSurface {
         if pm_shell::text::available(window) && !toast_style.wants_flat_native_replacement() {
             use pm_shell::glass_bar::{GlassBar, Item};
             let summary = self.review.summary();
+            let [done, undo] = self.review_words();
             if self.glass_bar.is_none() {
                 let tokens = self.tokens.clone();
                 let bar = cx.new(|cx| {
@@ -9591,8 +9619,8 @@ impl TimelineSurface {
                         &[
                             Item::Symbol("chevron.left", "Previous Change"),
                             Item::Symbol("chevron.right", "Next Change"),
-                            Item::Text("Keep All"),
-                            Item::Text("Undo All"),
+                            Item::Text(done),
+                            Item::Text(undo),
                         ],
                         "timeline.changes",
                         &tokens,
@@ -9639,6 +9667,7 @@ impl TimelineSurface {
             .with_controls(&self.controls);
         let t = &kit.t;
         let ids: Vec<String> = self.review.ghosts.iter().map(|g| g.id.clone()).collect();
+        let [done, undo] = self.review_words();
         let answers = div()
             .id("change-bar-actions")
             .flex()
@@ -9659,7 +9688,7 @@ impl TimelineSurface {
                     })),
             )
             .child(
-                kit.button("change-keep-all", "Keep All", Button::Neutral, None, None)
+                kit.button("change-keep-all", done, Button::Neutral, None, None)
                     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                         s.open_ghost(None, cx);
                         s.delegate.review_action(serde_json::json!({"type": "keepAll", "ids": ids}), cx);
@@ -9667,7 +9696,7 @@ impl TimelineSurface {
                     })),
             )
             .child(
-                kit.button("change-undo-all", "Undo All", Button::Quiet, None, None)
+                kit.button("change-undo-all", undo, Button::Quiet, None, None)
                     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                         s.open_ghost(None, cx);
                         s.delegate.review_action(serde_json::json!({"type": "undoAll"}), cx);

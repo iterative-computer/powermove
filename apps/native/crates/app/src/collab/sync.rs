@@ -55,6 +55,17 @@ pub struct Sync {
     /// Which of those the window said stand in for the person's.
     pub(super) told: BTreeSet<String>,
     pub(crate) footage: Footage,
+    /// What the titlebar's button shows, while it is open.
+    pub(super) panel: Option<super::changes_panel::Panel>,
+    /// When it closed by itself: a press of the button that closed it doesn't
+    /// open it again.
+    pub(super) panel_closed: Option<std::time::Instant>,
+    /// The person's own changes go out once what comes in is here.
+    pub(super) then_push: bool,
+    /// Whose changes the pull that goes on brings.
+    pulling: Vec<String>,
+    /// Who was in the project when its people were last read.
+    pub(super) people: Vec<String>,
     /// The project itself is on its way: its file is empty until it is here,
     /// and the panels stay as they are while a project opens.
     pub(crate) arriving: bool,
@@ -119,7 +130,6 @@ pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: boo
         return if offline { unreached() } else { None };
     };
     let (behind, ahead) = (state.behind.count(), state.ahead + usize::from(edited));
-    let changes = |n| counted(n, "change");
     if conflicts {
         return shown(
             "Conflicts".into(),
@@ -132,19 +142,19 @@ pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: boo
     }
     if behind > 0 {
         let from = from(&state.behind.by);
-        let then = if ahead > 0 { format!(". You have {} to push after", changes(ahead)) } else { String::new() };
+        let then = if ahead > 0 { ". You have changes to push after" } else { "" };
         return shown(
             // Two names would take the titlebar; the tooltip has them.
             match state.behind.by.len() {
-                0 | 1 => format!("Pull {behind}{from}"),
-                people => format!("Pull {behind} from {people} People"),
+                0 | 1 => format!("Pull{from}"),
+                people => format!("Pull from {people} People"),
             },
-            format!("Bring in {}{from}{then}", changes(behind)),
+            format!("See what’s new{from}{then}"),
             "sync.pull",
         );
     }
     if ahead > 0 {
-        return shown(format!("Push {ahead}"), format!("Send {} to everyone in the project", changes(ahead)), "sync.push");
+        return shown("Push".into(), "See what you changed, and send it to everyone in the project".into(), "sync.push");
     }
     let waiting = if state.waiting { "There is a newer version. A member has to let guests read it first" } else { "Everyone has the same version" };
     shown("Up to Date".into(), waiting.into(), "sync.done")
@@ -296,7 +306,11 @@ impl Controller {
     pub(super) fn sharing_status<'a>(&self, cx: &'a App) -> Option<&'a Status> {
         crate::sharing::status(&self.session.as_ref()?.project, cx)
     }
-    fn edited(&self) -> bool {
+    /// Whether nothing about it waits for an answer or runs.
+    pub(super) fn plain(&self, status: &Status) -> bool {
+        status.running.is_none() && stuck(status).is_none() && !status.closed && self.sync.conflicts.is_none()
+    }
+    pub(super) fn edited(&self) -> bool {
         self.published.as_ref().is_some_and(|p| p.dirty)
     }
     /// Puts how the project stands on the titlebar.
@@ -442,6 +456,8 @@ impl Controller {
         self.show_sync(cx);
     }
     fn pull_project(&mut self, cx: &mut Context<Self>) {
+        let state = self.sharing_status(cx).and_then(|status| status.state.as_ref());
+        self.sync.pulling = state.map(|state| state.behind.by.clone()).unwrap_or_default();
         self.share(Ask::Pull(self.sync.answers.clone()), cx);
         self.show_sync(cx);
     }
@@ -531,6 +547,12 @@ impl Controller {
         if matches!(done, Ok(Done::Pushed(_) | Done::Pulled(_))) {
             crate::library_sync::moved(cx);
         }
+        if matches!(done, Ok(Done::Pulled(_))) {
+            self.tell_version(cx);
+        }
+        // A question is answered first, and the pull goes on.
+        let pushes = !matches!(done, Ok(Done::Question(_))) && std::mem::take(&mut self.sync.then_push);
+        let pushes = pushes && matches!(done, Ok(Done::Pulled(_) | Done::UpToDate));
         if matches!(ask, Ask::Render(_)) {
             if done.is_ok() {
                 crate::notifications::others_wait(cx);
@@ -569,6 +591,10 @@ impl Controller {
                 let mut text = pulled(&arrived, state.is_some_and(|state| state.role.is_guest()));
                 if let Some(blocked) = self.newly_blocked(cx) {
                     text += &format!(" {blocked}");
+                }
+                if let (Some(went), Ask::Pull(_)) = (arrived.went, &ask) {
+                    let by = std::mem::take(&mut self.sync.pulling);
+                    self.mark_pulled(went, by, cx);
                 }
                 self.show_arrived(arrived, cx);
                 Some(text)
@@ -613,6 +639,9 @@ impl Controller {
         self.show_sync(cx);
         if let Some(text) = text {
             self.say(text, cx);
+        }
+        if pushes {
+            self.push_project(None, cx);
         }
     }
     pub(crate) fn say(&mut self, text: String, cx: &mut Context<Self>) {
@@ -758,6 +787,7 @@ impl Controller {
         self.show_sync(cx);
     }
     fn conflicts_settled(&mut self, ask: Ask, settled: Settled, cx: &mut Context<Self>) {
+        self.sync.then_push &= matches!(settled, Settled::Choices(_));
         let choices = match settled {
             Settled::Choices(choices) => choices,
             Settled::NotNow => return self.show_sync(cx),
@@ -943,14 +973,14 @@ mod tests {
         let title = |state: &State, offline, conflicts, edited| {
             status(Some(state), offline, conflicts, edited).unwrap().title
         };
-        assert_eq!(title(&state(2, 0, &[]), false, false, false), "Push 2");
-        // What isn't saved yet is one more.
-        assert_eq!(title(&state(2, 0, &[]), false, false, true), "Push 3");
-        assert_eq!(title(&state(0, 3, &["Kit"]), false, false, false), "Pull 3 from Kit");
+        assert_eq!(title(&state(2, 0, &[]), false, false, false), "Push");
+        // What isn't saved yet goes too.
+        assert_eq!(title(&state(0, 0, &[]), false, false, true), "Push");
+        assert_eq!(title(&state(0, 3, &["Kit"]), false, false, false), "Pull from Kit");
         // Pull comes first.
-        assert_eq!(title(&state(2, 3, &["Kit", "Sam"]), false, false, true), "Pull 3 from 2 People");
-        assert_eq!(title(&state(0, 4, &["A", "B", "C"]), false, false, false), "Pull 4 from 3 People");
-        assert_eq!(title(&state(0, 1, &[]), false, false, false), "Pull 1");
+        assert_eq!(title(&state(2, 3, &["Kit", "Sam"]), false, false, true), "Pull from 2 People");
+        assert_eq!(title(&state(0, 4, &["A", "B", "C"]), false, false, false), "Pull from 3 People");
+        assert_eq!(title(&state(0, 1, &[]), false, false, false), "Pull");
         assert_eq!(title(&state(0, 0, &[]), false, false, false), "Up to Date");
         assert_eq!(title(&state(2, 3, &["Kit"]), true, false, true), "Offline");
         assert_eq!(title(&state(0, 3, &["Kit"]), true, true, false), "Conflicts");

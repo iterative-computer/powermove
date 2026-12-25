@@ -81,20 +81,44 @@ pub struct Mark {
     pub lines: Vec<String>,
 }
 impl Mark {
-    pub fn tooltip(&self) -> String {
-        let head = match self.treatment {
-            Treatment::Added => "Added by the agent",
-            Treatment::Changed => "Changed by the agent",
+    /// "Changed by ana": the agent's when it is nobody's.
+    pub fn title(&self, by: Option<&By>) -> String {
+        let done = match self.treatment {
+            Treatment::Added => "Added",
+            Treatment::Changed => "Changed",
         };
+        format!("{done} by {}", by.map_or("the agent", |by| by.name.as_str()))
+    }
+    pub fn tooltip(&self, by: Option<&By>) -> String {
+        let head = self.title(by);
         if self.lines.is_empty() {
-            head.into()
+            head
         } else {
             format!("{head}: {}", self.lines.join(", "))
         }
     }
 }
 
-/// Everything a run left to review, and the joins a cut made.
+/// Whose changes a pull brought in, and the colour they are shown in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct By {
+    /// "ana", or "ana and kit".
+    pub name: String,
+    pub initial: String,
+    pub color: u32,
+}
+/// One change of a pull, wherever in the project it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stop {
+    pub composition: String,
+    /// `None` for what is gone, or no layer.
+    pub layer: Option<String>,
+    /// Where it shows best, in seconds.
+    pub at: f64,
+}
+
+/// Everything a run left to review, or a pull brought in, and the joins a
+/// cut made.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Review {
     pub ghosts: Vec<Ghost>,
@@ -102,16 +126,22 @@ pub struct Review {
     /// Pieces a cut joined: (left, right) layer ids, left ending where right
     /// starts.
     pub seams: Vec<(String, String)>,
+    /// `None`: the agent.
+    pub by: Option<By>,
+    /// What a pull brought, in the order ‹ › goes through it.
+    pub stops: Vec<Stop>,
 }
 /// One change the bar steps to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Ghost(String),
     Mark(String),
+    /// One of the pull's, by its place among them.
+    Stop(usize),
 }
 impl Review {
     pub fn count(&self) -> usize {
-        self.ghosts.len() + self.marks.len()
+        if self.by.is_some() { self.stops.len() } else { self.ghosts.len() + self.marks.len() }
     }
     pub fn is_empty(&self) -> bool {
         self.count() == 0
@@ -124,6 +154,9 @@ impl Review {
     pub fn summary(&self) -> String {
         let n = self.count();
         let things = if n == 1 { "thing" } else { "things" };
+        if let Some(by) = &self.by {
+            return format!("{} changed {n} {things}", by.name);
+        }
         let removed = self.removed();
         if removed > 0. {
             format!("Agent changed {n} {things} · {} removed", seconds(removed))
@@ -140,6 +173,9 @@ impl Review {
     /// The changes in time order (a mark at its layer's start): what ‹ ›
     /// step through.
     pub fn steps(&self, start: impl Fn(&str) -> Option<f64>) -> Vec<(f64, Step)> {
+        if self.by.is_some() {
+            return self.stops.iter().enumerate().map(|(i, stop)| (stop.at, Step::Stop(i))).collect();
+        }
         let mut out: Vec<(f64, Step)> = self
             .ghosts
             .iter()
@@ -182,6 +218,8 @@ pub const MARKER_TALL: f64 = 20.;
 /// Markers whose heads would come closer than this merge into one.
 const MARKER_ROOM: f64 = MARKER + 3.;
 const MARK_DOT: f64 = 6.;
+/// The initial of whoever changed a layer, on its strip.
+const BADGE: f64 = 14.;
 /// An open ghost's glass, against the clip's: footage taken out.
 const GHOST_ALPHA: f64 = 0.55;
 
@@ -542,17 +580,18 @@ pub fn ops(
     // the same colour; the whole strip says what changed.
     for mark in &review.marks {
         let Some(op) = clips.get(mark.layer.as_str()) else { continue };
-        let color = match mark.treatment {
-            Treatment::Added => t.colors.success,
-            Treatment::Changed => t.strip(t.colors.labels.blue, StripState::Rest).bottom,
+        let color = match (&review.by, mark.treatment) {
+            (Some(by), _) => by.color,
+            (None, Treatment::Added) => t.colors.success,
+            (None, Treatment::Changed) => t.strip(t.colors.labels.blue, StripState::Rest).bottom,
         };
-        let b = op.bounds;
+        let (b, strip) = (op.bounds, op.clip);
         let mut rim = Op::new(format!("change:{}", mark.layer), "ring", b, color);
         rim.stroke = 1.;
         rim.radius = op.radius;
         rim.opacity = 0.7;
         rim.clip = op.clip;
-        rim.detail = json!({"tooltip": mark.tooltip(), "treatment": match mark.treatment {
+        rim.detail = json!({"tooltip": mark.tooltip(review.by.as_ref()), "treatment": match mark.treatment {
             Treatment::Added => "added", Treatment::Changed => "changed" }});
         out.push(rim);
         let edges = op.detail["stripEdges"].as_array();
@@ -561,7 +600,26 @@ pub fn ops(
             .and_then(|e| e.as_f64())
             .unwrap_or(b.x + b.width)
             .min(b.x + b.width);
-        if right - b.x > 4. * MARK_DOT {
+        if let Some(by) = &review.by {
+            // Their initial, where there is room for it beside the name.
+            let side = BADGE.min(b.height - 4.);
+            if right - b.x > 3. * side {
+                let r = Rect::new(right - side - 4., b.y + 3., side, side);
+                let mut disc = Op::new(format!("change-dot:{}", mark.layer), "circle", r, color);
+                let ink = [t.colors.text, t.colors.floating];
+                let read = |ink: &u32| pm_design::color::contrast(*ink, color);
+                let ink = if read(&ink[0]) >= read(&ink[1]) { ink[0] } else { ink[1] };
+                let mut initial = Op::new(format!("change-who:{}", mark.layer), "text", r, ink);
+                initial.text = Some(by.initial.clone());
+                initial.font_size = (side * 0.62).round();
+                initial.detail = json!({"align": "center", "weight": 650.});
+                for op in [&mut disc, &mut initial] {
+                    op.clip = strip;
+                    op.decorative = true;
+                }
+                out.extend([disc, initial]);
+            }
+        } else if right - b.x > 4. * MARK_DOT {
             let mut dot = Op::new(
                 format!("change-dot:{}", mark.layer),
                 "circle",
@@ -858,6 +916,7 @@ mod tests {
                 lines: vec!["Scale 100% → 110%".into()],
             }],
             seams: vec![("A".into(), "B".into())],
+            ..Default::default()
         }
     }
 
@@ -1192,5 +1251,24 @@ mod tests {
         let steps = r.steps(|l| (l == "C").then_some(5.));
         assert_eq!(steps.iter().map(|s| s.1.clone()).collect::<Vec<_>>(), vec![Step::Ghost("cut1".into()), Step::Mark("C".into())]);
         assert_eq!(r.ghosts[0].title(), "Pause · 0.8 s");
+    }
+    #[test]
+    fn a_pull_is_marked_in_whose_colour_it_is_and_steps_through_every_change() {
+        let (f, t) = frame();
+        let stop = |layer: Option<&str>, at| Stop { composition: "main".into(), layer: layer.map(Into::into), at };
+        let r = Review {
+            by: Some(By { name: "ana".into(), initial: "A".into(), color: 0x2f8f6b }),
+            stops: vec![stop(None, 9.), stop(Some("C"), 5.)],
+            ghosts: vec![],
+            ..review()
+        };
+        assert_eq!(r.summary(), "ana changed 2 things");
+        // Where one is gone there is no strip to mark, and still a step to it.
+        assert_eq!(r.steps(|_| None), [(9., Step::Stop(0)), (5., Step::Stop(1))]);
+        let ops = ops(&f, &r, &Looking::default(), false, &t);
+        let find = |id: &str| ops.iter().find(|op| op.id == id).unwrap();
+        assert_eq!(find("change:C").color, 0x2f8f6b);
+        assert_eq!(find("change:C").detail["tooltip"], "Changed by ana: Scale 100% → 110%");
+        assert_eq!(find("change-who:C").text.as_deref(), Some("A"));
     }
 }

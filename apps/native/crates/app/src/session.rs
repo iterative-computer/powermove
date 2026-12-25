@@ -6573,7 +6573,9 @@ impl Controller {
             "projectHistory" | "share" | "sync" if self.host.borrow().window.attachedSheet().is_some() => {}
             "projectHistory" => self.project_history(cx),
             "share" => self.share_project(cx),
+            "sync" if cmd.args.first().is_some_and(|how| how == "look") => self.sync_looked(cx),
             "sync" => self.sync_clicked(cx),
+            "sync.panel" => self.changes_panel(&cmd.args, cx),
             "sync.pause" | "sync.resume" | "sync.stop" => self.sync_transfer(&cmd.name, cx),
             "actualSize" => self.step_zoom(1., Some(1.), window, cx),
             "viewer.zoom200" => self.step_zoom(1., Some(2.), window, cx),

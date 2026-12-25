@@ -40,6 +40,24 @@ pub struct Stamp {
     pub role: Role,
     pub at: Option<Time>,
 }
+/// Someone in a project, and the version they last took in or pushed.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct WhoHas {
+    pub user: Who,
+    #[serde(rename = "as")]
+    pub role: Role,
+    /// `None`: not known, as from an app older than this.
+    pub has: Option<Has>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Has {
+    /// `None`: one this account may not read, or that is gone.
+    pub commit: Option<Sha1>,
+    /// `None`: Main. It may be one that was removed since.
+    pub branch: Option<Uuid>,
+    /// Since when.
+    pub at: Time,
+}
 /// An extension version this project holds in place of its library's.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
