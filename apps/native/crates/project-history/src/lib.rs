@@ -55,7 +55,7 @@ mod tests;
 mod touched;
 pub mod undone;
 
-pub use branches::{Branch, BranchId, Entry, Kind, LABEL, MERGED, label};
+pub use branches::{Branch, BranchId, Entry, Kind, LABEL, MERGED, cut, label};
 pub use brought::{At, Brought, Unasked, is_sequence};
 pub use copies::{Placed, new_project_id, place};
 pub use fonts::KeptFonts;

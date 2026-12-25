@@ -257,7 +257,7 @@ impl Shared<'_> {
             new.retain(|sha256, file| file.kind != media::Kind::Small && !known.contains_key(sha256));
         }
         media::keep(&self.history, new.keys())?;
-        self.history.came(&BTreeSet::new(), &new.keys().map(ToString::to_string).collect())?;
+        self.history.came(&Default::default(), &new.keys().map(ToString::to_string).collect())?;
         new.retain(|_, file| file.kind == media::Kind::Footage);
         let at = |(sha256, file): (Sha256, media::Named)| {
             let to = media::footage(self.profile, &sha256, &file.name);
@@ -451,7 +451,7 @@ impl Shared<'_> {
     }
     /// `name`, or `name 2`, whichever nobody else gave a branch.
     fn free_name(&self, name: &str, mut give: impl FnMut(&str) -> Result<Refs>) -> Result<Refs> {
-        let short: String = name.chars().take(pm_project_history::LABEL - 4).collect();
+        let short = pm_project_history::cut(name, pm_project_history::LABEL - 4);
         let mut tried = give(name);
         for n in 2..100 {
             if !is_taken(&tried) {

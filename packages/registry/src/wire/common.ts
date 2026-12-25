@@ -35,3 +35,20 @@ export const VarDecl = z.object({
   hint: z.string().max(200).optional()
 });
 export type VarDecl = z.infer<typeof VarDecl>;
+
+/* Characters that end a line, turn it around, or show nothing: with one, a name could pass for another. */
+const HIDDEN = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800\ufff9-\ufffb]/u;
+/* Where such a one belongs: joining or parting letters, in scripts that write with it; between words, in those that put no
+   space there; in an emoji made of several, or shown as text; in an old form of an ideograph; in a region's flag. */
+const joined = ['Arabic', 'Syriac', 'Nko', 'Mongolian', 'Devanagari', 'Bengali', 'Gurmukhi', 'Gujarati', 'Oriya', 'Tamil', 'Telugu', 'Kannada', 'Malayalam', 'Sinhala', 'Khmer', 'Myanmar'];
+const scripts = (names: string[]) => `[${names.map((name) => `\\p{Script_Extensions=${name}}`).join('')}]`;
+const BELONGS = new RegExp([
+  `(?<=${scripts(joined)})[\\u200c\\u200d]`, `(?<=${scripts(['Khmer', 'Myanmar', 'Thai', 'Lao'])})\\u200b`, String.raw`(?<=\p{Script=Mongolian})[\u180b-\u180d\u180f]`,
+  String.raw`\p{Extended_Pictographic}[\ufe0f\p{Emoji_Modifier}]?(?:\u200d\p{Extended_Pictographic}[\ufe0f\p{Emoji_Modifier}]?)+`, String.raw`(?<=\p{Emoji})[\ufe0e\ufe0f]`,
+  String.raw`(?<=\p{Ideographic})[\ufe00-\ufe02\u{e0100}-\u{e01ef}]`, String.raw`(?<=\u{1f3f4})[\u{e0030}-\u{e0039}\u{e0061}-\u{e007a}]{3,6}\u{e007f}`,
+].join('|'), 'gu');
+/** What a person calls something, as they type it: one line that shows all it says. Only for what comes in: a name from
+    before this is still one. */
+export const typedName = (longest: number) => z.string().trim().min(1).max(longest).refine((name) => !HIDDEN.test(name.replace(BELONGS, '')));
+/** Two names that look the same have the same one of these, whatever their case and their spaces. A flag keeps what tells it from others. */
+export const alike = (name: string): string => name.normalize('NFC').replace(/(?![\u{e0020}-\u{e007f}])\p{Default_Ignorable_Code_Point}/gu, '').replace(/\s+/g, ' ').toLowerCase();

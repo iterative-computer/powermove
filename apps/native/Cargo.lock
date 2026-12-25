@@ -6507,6 +6507,7 @@ dependencies = [
  "pm-kernel",
  "pm-model",
  "pm-text",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

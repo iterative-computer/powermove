@@ -60,7 +60,8 @@ bun run dev:emulate  # seeded Google OAuth emulator on http://localhost:4002
 
 `bun test` runs on an in-memory PGlite database with the checked-in
 migrations. Set `TEST_DATABASE_URL` to run the same suite with node-postgres against a
-disposable Postgres; the helper truncates tables between tests. Files run
+disposable Postgres; the helper truncates tables between tests, and tests that move
+the clock (`setClock`) move that database's too. Files run
 serially because PGlite has one connection, so the "two racing first
 publishes" invariant is exercised through a test hook rather than real
 concurrency. `test/races.test.ts` (owners, invites and signatures used at the
@@ -399,7 +400,8 @@ Remaining setup reference (skip resources already listed above):
    `DATABASE_URL` (see Admins below).
 10. **The `powermove` publisher.** Sign in once from the desktop app with the
    account that will own the built-ins (skip the handle step), find its user
-   id in the `user` table, then seed the reserved handle as an admin:
+   id in the `user` table, then seed the reserved handle as an admin, with the
+   token of a sign-in to the admin panel:
    `curl -X POST https://cloud.trypowermove.com/v1/admin/publishers -H "Authorization: Bearer <admin session token>" -H "content-type: application/json" -d '{"handle":"powermove","userId":"<id>"}'`.
    Reserved handles (`src/handles.ts`) can only be claimed this way.
 11. **Built-ins.** See below.
@@ -477,8 +479,9 @@ token-minting route later); do not commit it anywhere.
 ## Admins
 
 Admin is a row in `admins` for a user, not a shared secret. Every
-`/v1/admin/*` route needs a normal Better Auth session (bearer): 401 signed
-out, 403 for a user without an `admins` row. Requests are rate limited per
+`/v1/admin/*` route needs a Better Auth session (bearer) made by signing in to
+the admin panel (`admin_sessions`): 401 signed out, 403 for a user without an
+`admins` row and for an admin's sign-in from the app. Requests are rate limited per
 admin (`RL_ADMIN`, 120/min) and writes by an hourly budget. Every admin
 action (moderation, verify/unverify, grant/revoke) writes `moderation_log`
 with the acting user's id as `actor`; rows from before this change say
@@ -489,8 +492,10 @@ the session token in an httpOnly cookie on its own origin and calls this API
 server-to-server (a service binding in production), so the browser never
 calls the API cross-origin and no CORS is configured. Google sign-in uses
 `/v1/auth/web`: the desktop's PKCE hand-off, with the one-time token returned
-to `ADMIN_ORIGIN/auth/callback` (a Worker var; locally `.dev.vars`). Email
-codes go through the same `/v1/auth/email` routes as the desktop.
+to `ADMIN_ORIGIN/auth/callback` (a Worker var; locally `.dev.vars`): a sign-in
+whose token went there is the panel's. An email code is sent by the same
+`/v1/auth/email/send` as the desktop's and signs in to the panel at
+`/v1/auth/web/email`.
 
 Admins grant and revoke other admins in the panel (never the last one). The
 first admin, or a way back in, is a script run with `DATABASE_URL` set to the

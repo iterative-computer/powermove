@@ -184,6 +184,13 @@ impl Shared<'_> {
         }
         let going = self.going(&link, &refs, &uses)?;
         if going.versions.is_empty() && going.lines.is_empty() {
+            if !self.there(&refs)? {
+                // Everyone gets the branch, as it was made.
+                return Ok(Round::Done(match self.give_branch(&link, &refs)? {
+                    true => Pushed::Done(Sent::default()),
+                    false => Pushed::PullFirst,
+                }));
+            }
             return self.still_withheld(&link, &refs, push);
         }
         if self.ask_from_here(&going.files, push)? {
@@ -776,14 +783,8 @@ impl Shared<'_> {
         let mut again = true;
         let mut yes = None;
         let branch = Uuid::new(self.history.branch()?.as_str());
-        if branch.is_some() && !self.there(refs)? {
-            match self.start_branch(link, request.from.ok_or(Error::Unexpected)?) {
-                // What it was made from went with a history started again.
-                Err(Error::Refused(no)) if matches!(no.sync.as_deref(), Some(SyncRefusal::NotForward { .. })) => {
-                    return Ok(Round::Done(Pushed::PullFirst));
-                }
-                started => started?,
-            }
+        if !self.there(refs)? && !self.give_branch(link, refs)? {
+            return Ok(Round::Done(Pushed::PullFirst));
         }
         let moved = loop {
             // One whose answer got lost needs no second yes: it landed.
@@ -877,6 +878,19 @@ impl Shared<'_> {
             withheld,
             apart: self.link_joined(push.answers).unwrap_or_default(),
         })))
+    }
+    /// Makes the branch this Mac is on in the cloud. False when what it was
+    /// made from went with a history started again.
+    fn give_branch(&self, link: &Link, refs: &Refs) -> Result<bool> {
+        let from = refs.project.as_ref().ok_or(Error::Unexpected)?.commit;
+        match self.start_branch(link, from) {
+            Err(Error::Refused(no)) if matches!(no.sync.as_deref(), Some(SyncRefusal::NotForward { .. })) => Ok(false),
+            Err(error) => Err(error),
+            Ok(()) => {
+                self.history.set_cloud_head(from.0)?;
+                Ok(true)
+            }
+        }
     }
     /// With nothing left to send, a push is for what an earlier one withheld
     /// from the guests.

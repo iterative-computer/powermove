@@ -26,12 +26,12 @@ test('members reach every project, a guest only theirs, and anything else looks 
   expect((await projectAccess(db, as('owner'), other.id)).as).toBe('owner');
   expect((await projectAccess(db, as('member'), other.id, { hold: true })).as).toBe('member');
   expect(await projectAccess(db, as('guest'), film.id, { hold: true })).toEqual({ projectId: film.id, workspaceId: workspace.id, as: 'guest' });
-  const refused = [
+  const refused = await Promise.all([
     projectAccess(db, as('guest'), other.id), projectAccess(db, as('stranger'), film.id), projectAccess(db, as('owner'), crypto.randomUUID()),
     projectAccess(db, as('owner'), 'film'), memberOf(db, as('guest'), workspace.id), memberOf(db, as('stranger'), workspace.id),
     memberOf(db, as('owner'), crypto.randomUUID()), memberOf(db, as('owner'), "'; drop"), ownerOf(db, as('guest'), workspace.id),
-  ];
-  for (const one of refused) expect(await answer(one)).toEqual([404, 'not_found']);
+  ].map(answer));
+  for (const one of refused) expect(one).toEqual([404, 'not_found']);
   expect(await answer(ownerOf(db, as('member'), workspace.id))).toEqual([403, 'owners_only']);
 }));
 

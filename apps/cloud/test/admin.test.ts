@@ -6,7 +6,7 @@ import { account as authAccount, session as authSession, user as authUser } from
 import { admins, desktopAuth, moderationLog, publishers } from '../src/db/schema';
 import { withData } from './db';
 import { makeEnv } from './env';
-import { seedAdmin, seedSession } from './helpers';
+import { cookieSignIn, onPanel, seedAdmin, seedSession } from './helpers';
 import { files, publisher, publishRequest, uploadTree } from './publish-fixture';
 
 const json = async (res: Response): Promise<any> => res.json();
@@ -145,6 +145,9 @@ test('grant by email, revoke, and never the last admin', () =>
     expect(created.status).toBe(201);
     expect(Admin.Grant.Res.parse(await json(created))).toMatchObject({ user: { id: mara.id, email: 'mara@example.com' }, grantedBy: { id: admin.id } });
     expect((await grant('mara@example.com')).status).toBe(200);
+    // From where they were signed in already they are none: it takes a sign-in to the panel.
+    expect((await app.request('/v1/admin/session', { headers: mara.headers }, env)).status).toBe(403);
+    await onPanel(data, mara.id);
     expect((await app.request('/v1/admin/session', { headers: mara.headers }, env)).status).toBe(200);
     const list = Admin.Admins.Res.parse(await json(await app.request('/v1/admin/admins', { headers: admin.headers }, env)));
     expect(list.items.map((a) => a.user.email)).toEqual(['admin@example.com', 'mara@example.com']);
@@ -167,7 +170,7 @@ test('web sign-in hands its one-time token only to ADMIN_ORIGIN, then the PKCE e
     const state = crypto.randomUUID().replaceAll('-', '');
     await data.db.insert(desktopAuth).values({ state, challenge, expiresAt: new Date(Date.now() + 600000) });
     // The browser signs in after the flow starts, as it does through Google.
-    const browser = await seedSession(data, env);
+    const browser = await cookieSignIn(data, env, 'jude@example.com');
 
     const done = await app.request(`/v1/auth/web/done?state=${state}`, { headers: browser.headers }, env);
     expect(done.status).toBe(302);
@@ -183,13 +186,60 @@ test('web sign-in hands its one-time token only to ADMIN_ORIGIN, then the PKCE e
     expect(exchange.status).toBe(200);
     const session = await json(exchange);
     const me = await app.request('/v1/me', { headers: { Authorization: `Bearer ${session.token}` } }, env);
-    expect((await json(me)).user.id).toBe(browser.id);
+    expect((await json(me)).user.id).toBe(browser.user.id);
 
     const unset = { ...env, ADMIN_ORIGIN: undefined } as unknown as CloudflareBindings;
     expect((await app.request(`/v1/auth/web/done?state=${state}`, { headers: browser.headers }, unset)).status).toBe(404);
     expect((await app.request(`/v1/auth/web?provider=google&state=${'a'.repeat(32)}&challenge=${challenge}`, {}, unset)).status).toBe(404);
   }));
 
+
+test('only a sign-in that came back to the panel opens what admins do', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), app = createApp({ data: () => data });
+    const post = (path: string, body: unknown, headers: Record<string, string> = {}, at = env) => app.request(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) }, at);
+    const opens = async (answer: Response) => {
+      expect(answer.status).toBe(200);
+      const headers = { Authorization: `Bearer ${(await json(answer)).token}` };
+      expect((await app.request('/v1/me', { headers }, env)).status).toBe(200);
+      return Promise.all(['/v1/admin/session', '/v1/admin/users'].map(async (path) => (await app.request(path, { headers }, env)).status));
+    };
+    // Through Google, by which page the token was given to, whatever is asked for around it.
+    const google = async (index: number, page: 'web' | 'desktop', exchange: 'web' | 'desktop', also?: 'web') => {
+      const verifier = b64(crypto.getRandomValues(new Uint8Array(32))), state = crypto.randomUUID().replaceAll('-', '');
+      const challenge = b64(new Uint8Array(await crypto.subtle.digest('SHA-256', Uint8Array.from(atob(verifier.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)))));
+      await data.db.insert(desktopAuth).values({ state, challenge, expiresAt: new Date(Date.now() + 600000) });
+      const browser = await cookieSignIn(data, env, `admin${index}@example.com`);
+      await data.db.insert(admins).values({ userId: browser.user.id });
+      // The same sign-in as an app holds it is no browser's, at either page, nor beside a cookie that is none.
+      for (const at of ['web', 'desktop']) for (const cookie of [{}, { Cookie: 'better-auth.session_token=none' }] as Record<string, string>[]) {
+        const held = await app.request(`/v1/auth/${at}/done?state=${state}`, { headers: { Authorization: `Bearer ${browser.token}`, ...cookie } }, env);
+        expect([held.status, held.headers.get('Location')]).toEqual([401, null]);
+      }
+      const done = await app.request(`/v1/auth/${page}/done?state=${state}&admin=true`, { headers: browser.headers }, env);
+      const token = page === 'web' ? new URL(done.headers.get('Location')!).searchParams.get('token') : (await done.text()).match(/token=([^"&]+)/)![1];
+      if (also) expect((await app.request(`/v1/auth/${also}/done?state=${state}`, { headers: browser.headers }, env)).status).toBe(302);
+      return opens(await post(`/v1/auth/${exchange}/exchange`, { state, verifier, token, admin: true }));
+    };
+    expect(await google(1, 'web', 'web')).toEqual([200, 200]);
+    expect(await google(2, 'desktop', 'desktop')).toEqual([403, 403]);
+    expect(await google(3, 'desktop', 'web')).toEqual([403, 403]);
+    expect(await google(4, 'desktop', 'web', 'web')).toEqual([403, 403]);
+
+    // By a code, which only its address has.
+    const { id } = await seedSession(data, env, 'coded@example.com');
+    await data.db.insert(admins).values({ userId: id });
+    let code = '';
+    const mailing = { ...env, OTP_SENDER: async (_: string, otp: string) => { code = otp; } } as unknown as CloudflareBindings;
+    const coded = async (path: string, at = mailing) => {
+      expect((await post('/v1/auth/email/send', { email: 'coded@example.com' }, {}, mailing)).status).toBe(200);
+      return post(path, { email: 'coded@example.com', otp: code }, {}, at);
+    };
+    expect(await opens(await coded('/v1/auth/web/email'))).toEqual([200, 200]);
+    expect(await opens(await coded('/v1/auth/email/verify'))).toEqual([403, 403]);
+    expect((await post('/v1/auth/web/email', { email: 'coded@example.com', otp: code }, {}, mailing)).status).toBe(400);
+    expect((await coded('/v1/auth/web/email', { ...mailing, ADMIN_ORIGIN: undefined } as unknown as CloudflareBindings)).status).toBe(404);
+  }));
 
 test('users includes non-publishers and admins, filters and paginates, and exposes metadata without credentials', () =>
   withData(async (data) => {

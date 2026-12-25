@@ -23,6 +23,8 @@ export const Auth = {
   WebStart: { Req: Req(Empty, z.object({ provider: z.enum(['google']), state: z.string().regex(/^[a-fA-F0-9]{16,64}$/), challenge: z.string().regex(/^[A-Za-z0-9_-]+$/) })), Res: z.string() },
   WebDone: { Req: Req(Empty, z.object({ state: z.string() })), Res: z.string() },
   WebExchange: { Req: Req(Empty, Empty, z.object({ state: z.string(), token: z.string(), verifier: z.string() })), Res: SessionDto },
+  /** The same sign-in by a code from `EmailSend`. Only sign-ins made in one of these two ways open `/v1/admin`. */
+  WebEmail: { Req: Req(Empty, Empty, z.object({ email: z.email(), otp: z.string() })), Res: SessionDto },
   EmailSend: { Req: Req(Empty, Empty, z.object({ email: z.email() })), Res: Ok },
   EmailVerify: { Req: Req(Empty, Empty, z.object({ email: z.email(), otp: z.string() })), Res: SessionDto },
   SignOut: { Req: Req(), Res: Ok }

@@ -3,12 +3,12 @@
 use super::*;
 use pm_model::shared_tree::{SEQUENCE_MIME, Sequence};
 
-fn stored(who: &MacAt, project: &Uuid, bytes: &str) -> bool {
+pub(super) fn stored(who: &MacAt, project: &Uuid, bytes: &str) -> bool {
     let hash = [Sha256::new(hash(bytes.as_bytes())).unwrap()];
     let found = who.cloud().downloads(project, &hash);
     matches!(found.as_deref(), Ok([Download::Stored { .. }]))
 }
-fn linked(id: &str, path: &Path, size: usize) -> Value {
+pub(super) fn linked(id: &str, path: &Path, size: usize) -> Value {
     json!({ "id": id, "name": format!("{id}.mov"), "kind": "video", "sourcePath": path, "size": size })
 }
 /// Frames in a folder of this Mac's, and the file that says so.

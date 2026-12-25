@@ -17,10 +17,15 @@ use crate::{
 };
 use pm_ext_history::repo::Repo;
 use pm_model::Value;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
+    sync::LazyLock,
+};
 
-/// The most characters of a branch's or a version's name.
+/// The most a branch's or a version's name is, in UTF-16 units as the cloud
+/// counts.
 pub const LABEL: usize = 64;
 const MAIN: &str = "main";
 
@@ -146,9 +151,46 @@ struct Named {
 
 /// `name` as a branch or a version can have it.
 pub fn label(name: &str) -> Option<String> {
-    let line: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    let line = line.chars().filter(|c| !c.is_control()).take(LABEL).collect::<String>();
-    Some(line.trim_end().to_owned()).filter(|line| !line.is_empty())
+    let line = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Cut first: half of an emoji ends in what shows nothing.
+    let line = shown().replace_all(cut(&line, LABEL), "$keep").trim().to_owned();
+    Some(line).filter(|line| !line.is_empty())
+}
+/// The start of `name`, `most` UTF-16 units of it.
+pub fn cut(name: &str, most: usize) -> &str {
+    let mut units = 0;
+    let end = name.char_indices().find(|(_, c)| {
+        units += c.len_utf16();
+        units > most
+    });
+    &name[..end.map_or(name.len(), |(at, _)| at)]
+}
+/// Finds the characters that end a line, turn it around or show nothing, and
+/// as `keep` those that belong where they are: in scripts that join letters
+/// with them, in emoji made of several, in an old form of an ideograph and in
+/// flags. The cloud refuses a name with others (`typedName` in the wire).
+fn shown() -> &'static Regex {
+    static SHOWN: LazyLock<Regex> = LazyLock::new(|| {
+        let scripts = |names: &[&str]| names.iter().map(|name| format!(r"\p{{scx={name}}}")).collect::<String>();
+        let joined = scripts(&[
+            "Arabic", "Syriac", "Nko", "Mongolian", "Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil",
+            "Telugu", "Kannada", "Malayalam", "Sinhala", "Khmer", "Myanmar",
+        ]);
+        let spaceless = scripts(&["Khmer", "Myanmar", "Thai", "Lao"]);
+        let part = r"\p{Extended_Pictographic}[\x{fe0f}\p{Emoji_Modifier}]?";
+        let keep = [
+            format!(r"[{joined}][\x{{200c}}\x{{200d}}]"),
+            format!(r"[{spaceless}]\x{{200b}}"),
+            r"\p{sc=Mongolian}[\x{180b}-\x{180d}\x{180f}]".into(),
+            format!(r"{part}(?:\x{{200d}}{part})+"),
+            r"\x{1f3f4}[\x{e0030}-\x{e0039}\x{e0061}-\x{e007a}]{3,6}\x{e007f}".into(),
+            r"\p{Emoji}[\x{fe0e}\x{fe0f}]".into(),
+            r"\p{Ideographic}[\x{fe00}-\x{fe02}\x{e0100}-\x{e01ef}]".into(),
+        ];
+        let hidden = r"[\p{Cc}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\x{2800}\x{fff9}-\x{fffb}]";
+        Regex::new(&format!("(?P<keep>{})|{hidden}", keep.join("|"))).expect("a pattern")
+    });
+    &SHOWN
 }
 
 impl ProjectHistory {
@@ -588,6 +630,6 @@ fn free(known: &Known, repo: &Repo, name: &str, id: &BranchId) -> String {
     if !taken.contains(&name.to_lowercase()) {
         return name;
     }
-    let short: String = name.chars().take(LABEL - 5).collect();
+    let short = cut(&name, LABEL - 5);
     (2..).map(|n| format!("{short} {n}")).find(|name| !taken.contains(&name.to_lowercase())).expect("one is free")
 }
