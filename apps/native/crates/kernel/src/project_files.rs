@@ -7,6 +7,7 @@
 //! A host that keeps none leaves [`crate::KernelConfig::project_files`] empty
 //! and ids stay as files have them.
 use crate::commands::Origin;
+use crate::library::LibraryStore;
 use crate::project_io::FileVersion;
 use crate::session::Destination;
 use crate::{Kernel, KernelFailure, TransactionError};
@@ -18,6 +19,8 @@ use std::sync::Arc;
 /// Keeps the history of project files. Called on the kernel's thread, so
 /// both answer at once and leave any reading of the file to a worker.
 pub trait ProjectFiles: Send + Sync {
+    /// The library was opened, and none of its projects yet.
+    fn attached(&self, _library: &LibraryStore) {}
     /// The project the file at `path`, whose contents say `id`, is:
     /// another one when it is a copy.
     fn identify(&self, path: &Path, id: &str) -> String;

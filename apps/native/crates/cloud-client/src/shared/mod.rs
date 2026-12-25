@@ -334,6 +334,7 @@ impl<'a> Shared<'a> {
         };
         let mut changed = write(EXTENSIONS, now.bytes());
         if let Some(fonts) = self.mac.fonts().map_err(Error::Here)? {
+            let fonts = self.history.fonts_to_share(fonts)?;
             changed |= write(lock::FONTS, lock::canonical(&fonts.to_value()));
         } else if !files.contains_key(lock::FONTS) {
             files.insert(lock::FONTS.into(), lock::canonical(&FontsLock::default().to_value()));

@@ -812,8 +812,20 @@ impl Shared<'_> {
             wanted.iter().map(|(sha256, file)| small::wanted(sha256, file)).collect();
         let incoming = media::incoming(self.profile);
         let (here, own) = (|x: &Sha256| places.whole(x), |x: &Sha256| places.own(x));
-        let got =
+        let mut got =
             fetch_files(self.cloud, &link.project, &ask, &incoming, &here, &own, self.transfer)?;
+        let fonts = media::fonts(files)?;
+        for ((sha256, file), got) in wanted.iter().zip(&mut got) {
+            if let Fetched::Here(path) = got
+                && file.kind == Kind::Font
+                && !media::is_font(&fonts, sha256, path)
+            {
+                if path.starts_with(&incoming) {
+                    let _ = std::fs::remove_file(path);
+                }
+                *got = Fetched::Unreadable;
+            }
+        }
         let mut not_here = vec![];
         for ((sha256, file), got) in wanted.into_iter().zip(got) {
             if let Fetched::Own(path) = got {
@@ -823,6 +835,12 @@ impl Shared<'_> {
                 continue;
             }
             let Fetched::Here(path) = got else {
+                // It has its place already, for [`Shared::fetch_rest`] to
+                // fill once whoever has it may send it.
+                if file.kind == Kind::Footage && matches!(got, Fetched::Drive(_)) {
+                    let to = media::footage(self.profile, &sha256, &file.name);
+                    at.insert(sha256.clone(), to);
+                }
                 not_here.push(NotHere {
                     sha256,
                     name: file.name,

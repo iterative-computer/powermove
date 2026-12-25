@@ -437,7 +437,7 @@ impl MacAt {
     /// Opens the file of a project that isn't on this Mac, and fills it.
     fn fill(&self, project: Project) -> Desk {
         let folder = self.0.path().join("Projects");
-        let file = receive(&self.profile(), &project, &folder).unwrap();
+        let file = receive(&self.cloud(), &self.profile(), &project, &folder).unwrap().0;
         let desk = self.open(&file);
         assert!(desk.state().arriving);
         let pull = Pull { answers: &Answers::default() };
@@ -445,7 +445,7 @@ impl MacAt {
         assert!(matches!(pulled, Pulled::Done(_)), "{pulled:?}");
         assert!(!desk.state().arriving);
         // Asked for again, it is the file that is here.
-        assert_eq!(receive(&self.profile(), &project, &folder).unwrap(), file);
+        assert_eq!(receive(&self.cloud(), &self.profile(), &project, &folder).unwrap().0, file);
         desk
     }
     fn extension(&self, id: &str, files: &[(&str, &str)]) {
@@ -650,7 +650,8 @@ fn names(project: &Value) -> BTreeMap<String, String> {
 /// What the two would draw from: the edit without what is each Mac's own.
 fn drawn(desk: &Desk) -> Value {
     let project = pm_model::json::parse_bytes(desk.project().to_string().as_bytes()).unwrap();
-    let files = pm_model::shared_tree::split(&project).unwrap().files;
+    let facts = pm_model::shared_tree::Facts { id: Some("shared".into()), ..Default::default() };
+    let files = pm_model::shared_tree::split_with(&project, &facts).unwrap().files;
     let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
     files.into_iter().map(|(name, bytes)| (name, json!(text(bytes)))).collect()
 }
@@ -1217,8 +1218,22 @@ fn small_copies_come_first() {
     let missing = p.two.pull().files;
     assert_eq!(missing.iter().map(|file| &*file.name).collect::<Vec<_>>(), ["odd.mov"]);
     let missing = rest();
-    assert!(matches!(&missing[..], [file] if file.name == "third.mov" && matches!(file.why, Fetched::Drive(_))), "{missing:?}");
+    assert!(missing.iter().all(|file| matches!(file.why, Fetched::Drive(_))), "{missing:?}");
+    let missing: BTreeSet<_> = missing.iter().map(|file| &*file.name).collect();
+    assert_eq!(missing, BTreeSet::from(["odd.mov", "third.mov"]));
     assert_eq!(small("third"), "film t");
+
+    // Until the workspace takes them again: then the next push sends them,
+    // whether it has anything else to send or not.
+    sam.set_proxies_only(workspace, false).unwrap();
+    p.one.push();
+    assert_eq!(rest(), []);
+    for (id, whole) in [("third", "film three"), ("odd", "nothing plays this")] {
+        let path = p.two.project()["assets"][id]["sourcePath"].as_str().unwrap().to_owned();
+        assert_eq!(fs::read_to_string(path).unwrap(), whole);
+    }
+    let again = p.one.try_push(&Answers::default(), None);
+    assert!(matches!(again, Pushed::Nothing), "{again:?}");
 }
 
 /// Someone else's Mac draws exactly what was on the asker's screen, and

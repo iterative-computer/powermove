@@ -800,6 +800,8 @@ pub enum Fetched {
     Removed,
     /// Not this project's: never found by its hash, even if this Mac has it.
     NotShared,
+    /// Given, but not what the project says it is, so nothing kept it.
+    Unreadable,
 }
 /// A download under way: `<sha256>.part` and, beside it, which stretches it
 /// has.

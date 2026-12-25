@@ -82,6 +82,9 @@ struct Going {
     /// Those of `files` that stay on the person's drive. True for one that
     /// has no small copy either.
     stay: BTreeMap<Sha256, bool>,
+    /// What stayed only because the workspace took nothing but small copies,
+    /// and it takes the originals now.
+    give: Vec<Sha256>,
 }
 impl Going {
     /// The extension the cloud means: one whose line starts here, or one only
@@ -191,7 +194,9 @@ impl Shared<'_> {
                     false => Pushed::PullFirst,
                 }));
             }
-            return self.still_withheld(&link, &refs, push);
+            if going.give.is_empty() {
+                return self.still_withheld(&link, &refs, push);
+            }
         }
         if self.ask_from_here(&going.files, push)? {
             // The newest version names them, or says how they stay.
@@ -280,6 +285,7 @@ impl Shared<'_> {
             trees,
             files: BTreeMap::new(),
             stay: BTreeMap::new(),
+            give: vec![],
         })
     }
     fn going(&self, link: &Link, refs: &Refs, uses: &Uses) -> Result<Going> {
@@ -313,6 +319,9 @@ impl Shared<'_> {
         for (unsent, _) in &versions {
             files.extend(named(&unsent.files)?);
         }
+        let owed = self.owed(refs)?;
+        let give = owed.keys().cloned().collect();
+        files.extend(owed);
         let stay = self.staying(refs, &versions, &files)?;
         let newest = versions.last().map(|(unsent, _)| unsent.version.id);
         let to = newest.or(refs.project.as_ref().map(|project| project.commit.0));
@@ -323,6 +332,7 @@ impl Shared<'_> {
             trees,
             files,
             stay,
+            give,
         };
         // Only what the cloud doesn't have is anybody's to say yes to.
         let lacking = self.lacking(
@@ -365,9 +375,12 @@ impl Shared<'_> {
     /// for a yes here. True when there was one.
     fn ask_from_here(&self, files: &BTreeMap<Sha256, Named>, push: Push<'_>) -> Step<bool> {
         let mut found = self.history.unasked()?;
+        if let Some(fonts) = self.mac.fonts().map_err(Error::Here)? {
+            found.extend(self.history.unasked_fonts(&fonts)?);
+        }
         let open = self.mac.open().map_err(Error::Here)?;
         let places = Places::look(self.profile, &self.history, &open.project)?;
-        for (sha256, file) in files.iter().filter(|(_, file)| file.kind != Kind::Font) {
+        for (sha256, file) in files {
             let asked = found.iter().any(|one| one.at.key() == sha256.as_str());
             if asked || places.ours(sha256) || places.left(sha256) {
                 continue;
@@ -381,7 +394,10 @@ impl Shared<'_> {
                     name: file.name.clone(),
                     path,
                     size,
-                    at: At::Original(sha256.to_string()),
+                    at: match file.kind {
+                        Kind::Font => At::Font(sha256.to_string()),
+                        _ => At::Original(sha256.to_string()),
+                    },
                 });
             }
         }
@@ -392,6 +408,7 @@ impl Shared<'_> {
             name: crate::wire::shown(&file.name),
             path: Some(file.path.clone()).filter(|path| !path.starts_with(self.profile)),
             size: file.size,
+            font: matches!(file.at, At::Font(_)),
             names: file.at.key(),
         });
         let question = Question::FromHere(shown.collect());
@@ -506,7 +523,8 @@ impl Shared<'_> {
         }
         let used: BTreeSet<_> = match newest {
             Some(newest) => named(&self.history.files(newest)?)?.into_keys().collect(),
-            None => BTreeSet::new(),
+            // Only what the newest version, sent already, left here.
+            None => going.give.iter().cloned().collect(),
         };
         let files = going.files.iter().filter(|(sha256, _)| !going.stay.contains_key(*sha256));
         found.extend(self.secrets_in_files(files, &used)?);
@@ -552,6 +570,48 @@ impl Shared<'_> {
             kept.contains(*sha256) || left(sha256) || refs.proxies_only && file.kind == Kind::Footage
         });
         Ok(stays.map(|(sha256, _)| (sha256.clone(), !copied.contains(sha256))).collect())
+    }
+    /// What the project still uses of the originals an earlier push left here
+    /// for its workspace's sake alone, once that takes them.
+    fn owed(&self, refs: &Refs) -> Result<BTreeMap<Sha256, Named>> {
+        let (waiting, Some(head)) = (self.waiting()?, self.history.head()?) else {
+            return Ok(BTreeMap::new());
+        };
+        if waiting.is_empty() || refs.proxies_only || refs.role.is_guest() {
+            return Ok(BTreeMap::new());
+        }
+        let (kept, brought) = (self.on_drive()?, self.history.brought());
+        let open = self.mac.open().map_err(Error::Here)?;
+        let places = Places::look(self.profile, &self.history, &open.project)?;
+        let mut files = named(&self.history.files(head)?)?;
+        files.retain(|sha256, _| {
+            waiting.contains(sha256)
+                && !kept.contains(sha256)
+                && (!brought.left.contains(sha256.as_str()) || brought.files.contains(sha256.as_str()))
+                && places.ours(sha256)
+                && places.find(sha256).is_some()
+        });
+        Ok(files)
+    }
+    fn waiting(&self) -> Result<BTreeSet<Sha256>> {
+        let sidecar = self.history.sidecar()?;
+        let list = sidecar.other.get("waiting").and_then(serde_json::Value::as_array);
+        Ok(list.into_iter().flatten().filter_map(|v| Sha256::new(v.as_str()?)).collect())
+    }
+    /// Notes what the push that got there left here, and what it gave.
+    fn note_waiting(&self, refs: &Refs, going: &Going) -> Result<()> {
+        let mut waiting = self.waiting()?;
+        let before = waiting.clone();
+        waiting.retain(|sha256| !going.give.contains(sha256));
+        if refs.proxies_only {
+            waiting.extend(going.stay.keys().cloned());
+        }
+        if waiting != before {
+            self.history.update_sidecar(|sidecar| {
+                sidecar.other.insert("waiting".into(), serde_json::json!(waiting));
+            })?;
+        }
+        Ok(())
     }
     /// Which files of the project are sent to nobody: others see them
     /// missing and relink them.
@@ -774,8 +834,7 @@ impl Shared<'_> {
                     no_proxy,
                 })
                 .collect(),
-            // One kept on the drive before, which the person now shares.
-            give_media: vec![],
+            give_media: going.give.clone(),
             withhold: false,
         };
         let mut withheld = vec![];
@@ -811,7 +870,7 @@ impl Shared<'_> {
                 // Between asking what is missing and this, cleanup took it.
                 Some(SyncRefusal::ObjectsMissing { .. }) if again => {
                     again = false;
-                    self.send_missing(link, going, uses)?;
+                    self.send_missing(link, refs, going, uses)?;
                 }
                 Some(SyncRefusal::Moved { .. }) => return Ok(Round::Again),
                 Some(SyncRefusal::ExtensionExists { extension_id, existing, newest }) => {
@@ -861,6 +920,7 @@ impl Shared<'_> {
             }
         };
         self.accepted(link, &moved, uses, going)?;
+        self.note_waiting(refs, going)?;
         if expose {
             // The versions are there; the guests' reading them is a yes of
             // its own, which one no longer the same is asked for again.
@@ -926,14 +986,15 @@ impl Shared<'_> {
         Ok(())
     }
     /// Sends everything again that the cloud says it lacks now.
-    fn send_missing(&self, link: &Link, going: &Going, uses: &Uses) -> Result<()> {
+    fn send_missing(&self, link: &Link, refs: &Refs, going: &Going, uses: &Uses) -> Result<()> {
         let mut all = Going {
             to: going.to,
             versions: vec![],
             lines: vec![],
             trees: BTreeMap::new(),
-            files: BTreeMap::new(),
+            files: self.owed(refs)?,
             stay: going.stay.clone(),
+            give: going.give.clone(),
         };
         for (unsent, lock) in &going.versions {
             all.files.extend(named(&unsent.files)?);

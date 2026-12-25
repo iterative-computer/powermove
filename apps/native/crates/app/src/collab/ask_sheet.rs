@@ -11,7 +11,7 @@ use pm_ext_history::diff;
 use std::rc::Rc;
 
 /// How many rows a list shows before it says how many more there are.
-const ROWS: usize = 40;
+const ROWS: usize = 200;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
