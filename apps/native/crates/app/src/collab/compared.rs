@@ -273,9 +273,10 @@ pub(super) fn best_seen(items: &[Item]) -> Option<(String, f64)> {
 /// Of the longer side of the frames in a list, on a Retina screen.
 const SMALL: u32 = 192;
 /// The frame that stands for `state` in a list: where `seen` is, or else at
-/// the playhead, `now`.
-pub(super) fn small(state: State, seen: Option<(String, f64)>, now: f64) -> Want {
-    let (composition, time) = seen.map_or((None, now), |(composition, at)| (Some(composition), at));
+/// `stands`, which stays the same wherever the playhead goes, so what was
+/// drawn once is there again.
+pub(super) fn small(state: State, seen: Option<(String, f64)>, stands: f64) -> Want {
+    let (composition, time) = seen.map_or((None, stands), |(composition, at)| (Some(composition), at));
     Want { state, composition, time, longest: SMALL }
 }
 impl Compared {
@@ -501,6 +502,10 @@ impl Controller {
             self.sync.held = None;
             self.show_compared(place);
         }
+    }
+    /// The time in the composition that stands for all of it in a list.
+    pub(super) fn stands(&self) -> f64 {
+        (self.duration() / 3.).floor()
     }
     /// Whether the panel of `place` still waits.
     pub(super) fn held(&mut self, place: Place) -> bool {

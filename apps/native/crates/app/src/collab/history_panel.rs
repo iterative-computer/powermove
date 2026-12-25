@@ -119,16 +119,16 @@ fn changed(versions: &Versions, id: ObjectId, base: Option<ObjectId>) -> Vec<Ite
     sorted(changes.into_iter().map(|change| Item::new(change, None, true)).collect())
 }
 /// A version's own small picture: of what it changed, where that is seen best.
-fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, now: f64) -> Want {
-    small(State::Version(id), best_seen(&changed(versions, id, base)), now)
+fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, stands: f64) -> Want {
+    small(State::Version(id), best_seen(&changed(versions, id, base)), stands)
 }
 /// Draws what the panel opens with; `rooms` are those of a picture alone and
 /// of two.
-pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, now: f64, rooms: [Room; 2], stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, [now, stands]: [f64; 2], rooms: [Room; 2], stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
     let (all, _) = read(history, SHOWN * 2, false, ratio)?;
     for (n, mut one) in all.into_iter().take(SHOWN).enumerate() {
         let items = changed(versions, one.id, one.base);
-        let _ = versions.frame(&small(State::Version(one.id), best_seen(&items), now), stop);
+        let _ = versions.frame(&small(State::Version(one.id), best_seen(&items), stands), stop);
         if n < 2 {
             one.two.read([one.base.map(State::Version), Some(State::Version(one.id))], items);
             one.two.keep(versions, now, rooms[usize::from(one.base.is_some())], stop);
@@ -202,7 +202,7 @@ impl Controller {
         let Some(published) = self.published.clone() else { return };
         let (history, versions) = (history::of(&self.profile, &published), self.versions());
         let (extensions, drawn) = (Loaded::new(self, &published), versions.clone());
-        let (ratio, now) = (self.frame_ratio(), self.time());
+        let (ratio, stands) = (self.frame_ratio(), self.stands());
         let changed = published.dirty;
         let work = {
             cx.background_spawn(async move {
@@ -210,7 +210,7 @@ impl Controller {
                 let stuck = crate::mcp_services::keeper().and_then(|keeper| keeper.trouble(history.id()));
                 let mut read = read(&history, limit, changed || stuck.is_some(), ratio)?;
                 for one in read.0.iter_mut().take(SHOWN) {
-                    one.small = versions.kept_frame(&stands_for(&versions, one.id, one.base, now)).map(|frame| Picture(frame.png));
+                    one.small = versions.kept_frame(&stands_for(&versions, one.id, one.base, stands)).map(|frame| Picture(frame.png));
                 }
                 Ok::<_, String>((read, !extensions.read(&history).is_empty(), stuck.map(|why| history::trouble(&why))))
             })
@@ -290,7 +290,7 @@ impl Controller {
     /// Every version's own small picture, one after another: of what it
     /// changed, where that is seen best.
     fn draw_history(&mut self, cx: &mut Context<Self>) {
-        let time = self.time();
+        let stands = self.stands();
         let Some(open) = &self.sync.history else { return };
         let (versions, stop) = (open.versions.clone(), open.stop.clone());
         let all: Vec<_> = open.known.all.iter().map(|one| (one.id, one.base)).collect();
@@ -298,7 +298,7 @@ impl Controller {
             for (n, (id, base)) in all.into_iter().enumerate() {
                 let (versions, ends) = (versions.clone(), stop.clone());
                 let drawn = cx.background_spawn(async move {
-                    versions.frame(&stands_for(&versions, id, base, time), &|| ends.load(Ordering::Relaxed))
+                    versions.frame(&stands_for(&versions, id, base, stands), &|| ends.load(Ordering::Relaxed))
                 });
                 let drawn = drawn.await;
                 let shown = this.update(cx, |v, _| {

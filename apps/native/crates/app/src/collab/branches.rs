@@ -51,8 +51,8 @@ impl One {
         if self.branch.current { State::Open } else { State::Version(self.branch.newest.id) }
     }
     /// Its own small picture: of what it has that Main doesn't.
-    fn stands_for(&self, now: f64) -> Want {
-        small(self.state(), best_seen(self.two.items()).filter(|_| self.new > 0), now)
+    fn stands_for(&self, stands: f64) -> Want {
+        small(self.state(), best_seen(self.two.items()).filter(|_| self.new > 0), stands)
     }
 }
 /// One that was removed and can be brought back.
@@ -68,8 +68,8 @@ impl Gone {
         two.read([None, branch.newest.map(State::Version)], vec![]);
         Self { branch, two, small: None }
     }
-    fn stands_for(&self, now: f64) -> Option<Want> {
-        Some(small(State::Version(self.branch.newest?), None, now))
+    fn stands_for(&self, stands: f64) -> Option<Want> {
+        Some(small(State::Version(self.branch.newest?), None, stands))
     }
 }
 /// What the list shows, as far as it is known: the ones there are, then the
@@ -310,7 +310,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
 
 /// Draws the list, and what stands beside it for each; `rooms` are those of a
 /// picture alone and of two.
-pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, now: f64, rooms: [Room; 2], stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, [now, stands]: [f64; 2], rooms: [Room; 2], stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
     let all = history.branches().map_err(|e| e.to_string())?;
     if all.len() < 2 {
         return Ok(());
@@ -318,7 +318,7 @@ pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f
     let mut all = read(history, all, versions, ratio)?;
     all.truncate(FEW);
     for one in &all {
-        let _ = versions.frame(&one.stands_for(now), stop);
+        let _ = versions.frame(&one.stands_for(stands), stop);
     }
     for one in &all {
         one.two.keep(versions, now, rooms[usize::from(one.new > 0 || one.branch.newest.parent.is_some())], stop);
@@ -489,7 +489,7 @@ impl Controller {
         };
         let work = {
             let versions = versions.clone();
-            let (ratio, now) = (self.frame_ratio(), self.time());
+            let (ratio, stands) = (self.frame_ratio(), self.stands());
             let seen = seen.clone();
             cx.background_spawn(async move {
                 let all = history.branches().map_err(|e| e.to_string())?;
@@ -498,7 +498,7 @@ impl Controller {
                 }
                 let mut all = read(&history, all, &versions, ratio)?;
                 for one in &mut all {
-                    one.small = versions.kept_frame(&one.stands_for(now)).map(|frame| Picture(frame.png));
+                    one.small = versions.kept_frame(&one.stands_for(stands)).map(|frame| Picture(frame.png));
                 }
                 Ok(all)
             })
@@ -547,13 +547,13 @@ impl Controller {
     /// pictures.
     fn list_removed(&mut self, cx: &mut Context<Self>) {
         let (Some(here), Some(open)) = (self.sharing(cx), &self.sync.branches) else { return };
-        let (stop, ratio, time) = (open.stop.clone(), self.frame_ratio(), self.time());
+        let (stop, ratio, stands) = (open.stop.clone(), self.frame_ratio(), self.stands());
         let (versions, ends) = (open.versions.clone(), stop.clone());
         let work = cx.background_spawn(async move {
             let Ok(removed) = here.shared(pm_compat_runner::shared_mac::By::Person, |shared| shared.removed_branches()) else { return vec![] };
             let mut gone: Vec<Gone> = removed.into_iter().map(|branch| Gone::new(branch, ratio)).collect();
             for gone in gone.iter_mut().take(FEW) {
-                let frame = gone.stands_for(time).and_then(|want| versions.frame(&want, &|| ends.load(Ordering::Relaxed)).ok());
+                let frame = gone.stands_for(stands).and_then(|want| versions.frame(&want, &|| ends.load(Ordering::Relaxed)).ok());
                 gone.small = frame.map(|frame| Picture(frame.png));
             }
             gone
@@ -574,11 +574,11 @@ impl Controller {
     /// Every branch's own small picture from the `first` on, one after another,
     /// and then what each opens on.
     fn draw_small(&mut self, first: usize, cx: &mut Context<Self>) {
-        let time = self.time();
+        let stands = self.stands();
         let Some(open) = &self.sync.branches else { return };
         let (versions, stop) = (open.versions.clone(), open.stop.clone());
-        let there = open.known.all.iter().map(|one| Some(one.stands_for(time)));
-        let gone = open.known.gone.iter().map(|gone| gone.stands_for(time));
+        let there = open.known.all.iter().map(|one| Some(one.stands_for(stands)));
+        let gone = open.known.gone.iter().map(|gone| gone.stands_for(stands));
         let wants: Vec<Option<Want>> = there.chain(gone).collect();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             for (n, want) in wants.into_iter().enumerate().skip(first) {
