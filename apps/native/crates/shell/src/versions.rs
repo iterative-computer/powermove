@@ -1035,7 +1035,8 @@ impl Card<'_> {
     fn list(&self, y: f64, most: f64, kept: Option<NSPoint>) -> f64 {
         let (spec, t, s, state) = (self.spec, self.t, &self.s, self.view.ivars());
         let headings = spec.groups.iter().filter(|group| group.heading.is_some()).count();
-        let between = headings.saturating_sub(1) as f64 * s.gap;
+        // One under another list's end stands apart from it, one at the top doesn't.
+        let between = spec.groups.iter().skip(1).filter(|group| group.heading.is_some()).count() as f64 * s.gap;
         let all = spec.rows() as f64 * s.row + headings as f64 * s.heading + between + 2. * s.lane;
         // Never less than a few rows, however small the window.
         let shown = all.min((most - y).max(3.5 * s.row).floor());
@@ -1115,7 +1116,7 @@ impl Card<'_> {
         let row = s.search + s.heading;
         let under_it = if spec.more.is_some() { s.row + s.lane } else { 0. };
         let headings = spec.entries.iter().filter(|entry| entry.heading.is_some()).count();
-        let between = headings.saturating_sub(1) as f64 * s.gap;
+        let between = spec.entries.iter().skip(1).filter(|entry| entry.heading.is_some()).count() as f64 * s.gap;
         let all = spec.entries.len() as f64 * row + headings as f64 * s.heading + between + 2. * s.lane;
         let shown = all.min((most - y - under_it).max(2.5 * row).floor());
         let list = View::new(self.view.ivars().clone(), NSSize::new(self.w, all), mtm);

@@ -122,7 +122,7 @@ pub mod native {
         Row(Row),
         /// A multi-line editor that is a card of its own, this high.
         Editor(Retained<NSScrollView>, f64),
-        /// A view from the text column on, on no card.
+        /// A view in a card's place, on no card.
         Own(Retained<NSView>, NSSize),
     }
     /// Real AppKit sheet, retained with its controls until the owner closes it.
@@ -233,7 +233,8 @@ pub mod native {
             }, false));
             label
         }
-        /// A view of its own size on the text column, on no card.
+        /// A view of its own size in a card's place, on no card: as wide as
+        /// one, it ends where the buttons do.
         pub fn own(&mut self, view: &NSView) {
             self.items.push(Item::Own(view.into(), view.frame().size));
         }
@@ -746,7 +747,7 @@ pub mod native {
                             cards.push((top, y));
                         }
                         y += space.2;
-                        frames.push((view.clone(), NSRect::new(NSPoint::new(l.text_x(), y), *size)));
+                        frames.push((view.clone(), NSRect::new(NSPoint::new(l.inset, y), *size)));
                         y += size.height;
                         after_line = false;
                     }

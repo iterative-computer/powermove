@@ -1020,7 +1020,11 @@ mod tests {
     #[test]
     fn the_bar_stands_where_no_clip_is_as_near_the_middle_as_there_is_room() {
         let clip = |id: &str, x: f64, y: f64, width: f64| Op::new(format!("clip:{id}"), "clip", Rect::new(x, y, width, 26.), 0);
-        let of = |ops: Vec<Op>| Frame { ops, ..frame().0 };
+        let of = |ops: Vec<Op>| {
+            let (mut f, _) = frame();
+            f.ops = ops;
+            f
+        };
         let (room, down) = ([100., 900.], [160., 200.]);
         let place = |frame: &Frame, only: Option<&Review>| clear_place(frame, room, down, 300., only);
         assert_eq!(place(&of(vec![clip("above", 100., 100., 800.)]), None), Some(350.));

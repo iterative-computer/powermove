@@ -14,9 +14,9 @@ use pm_shell::avatar::{self, Avatar};
 use std::{cell::RefCell, path::Path, rc::Rc};
 
 /// A face to choose, the picture as it will be, and the room beside it: with
-/// the gaps, the sheet's text column.
-const FACE: f64 = 44.;
-const APART: f64 = 28.;
+/// the gaps, a card's width.
+const FACE: f64 = 48.;
+const APART: f64 = 20.;
 
 #[derive(Clone)]
 struct Chosen {

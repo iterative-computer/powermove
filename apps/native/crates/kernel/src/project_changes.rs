@@ -815,7 +815,8 @@ mod tests {
         assert_eq!(line(&|p| p["comps"]["main"]["w"] = json!(1080)), "Main now 1080 × 1080");
         assert_eq!(line(&|p| p["comps"]["main"]["fps"] = json!(25)), "Main now 25 fps");
         // What has no words of its own: what the app calls it, and no numbers.
-        assert_eq!(line(&|p| at(p, 0)["d"]["glow"] = json!(3)), "Title: glow changed");
+        assert_eq!(line(&|p| at(p, 0)["matteMode"] = json!("luma")), "Title: matte mode changed");
+        assert_eq!(line(&|p| at(p, 0)["d"]["fit"] = json!(true)), "Title: fit in box on");
         assert_eq!(line(&|p| at(p, 0)["mblur"] = json!(true)), "Title: motion blur on");
     }
     #[test]
