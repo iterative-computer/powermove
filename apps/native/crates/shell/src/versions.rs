@@ -63,8 +63,6 @@ pub struct Row {
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Group {
-    /// The colour of whoever made them: what they changed is marked in it.
-    pub ink: Option<u32>,
     /// Said where there are more people than one.
     pub heading: Option<String>,
     pub rows: Vec<Row>,
@@ -112,8 +110,11 @@ pub struct Spec {
     /// the list is one of time, so picking another moves nothing.
     pub times: bool,
     pub groups: Vec<Group>,
-    /// The change the pictures show, counted through all groups.
+    /// The change picked, counted through all groups.
     pub lit: Option<usize>,
+    /// The colour of whoever made the one the pictures show, which marks it
+    /// there: they follow a moment later.
+    pub ink: Option<u32>,
     /// Beside the button, where there is something to say.
     pub note: String,
     pub button: Option<String>,
@@ -131,16 +132,6 @@ impl Spec {
     }
     fn rows(&self) -> usize {
         self.groups.iter().map(|group| group.rows.len()).sum()
-    }
-    /// The colour of whoever made the change shown.
-    fn ink(&self) -> Option<u32> {
-        let mut left = self.lit?;
-        let group = self.groups.iter().find(|group| {
-            let here = left < group.rows.len();
-            left -= if here { 0 } else { group.rows.len() };
-            here
-        });
-        group?.ink
     }
     fn ratio(&self) -> f64 {
         if self.ratio > 0. { self.ratio.clamp(0.4, 2.4) } else { 16. / 9. }
@@ -340,7 +331,6 @@ enum Over {
 pub(super) struct OverState {
     over: Over,
     ink: u32,
-    radius: f64,
 }
 define_class!(
     #[unsafe(super(NSView))]
@@ -359,10 +349,10 @@ define_class!(
         }
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _: NSRect) {
-            let OverState { over, ink, radius } = self.ivars();
+            let OverState { over, ink } = self.ivars();
             match over {
                 Over::Outline(picture, corners) => {
-                    let path = outline(*picture, corners, *radius);
+                    let Some(path) = outline(*picture, corners) else { return };
                     // Seen on a picture of the same colour too.
                     let dark = pm_design::color::contrast(*ink, 0xffffff) > pm_design::color::contrast(*ink, 0);
                     let round = if dark { native_color_alpha(0xffffff, 0.7) } else { native_color_alpha(0, 0.4) };
@@ -384,24 +374,23 @@ define_class!(
     unsafe impl NSObjectProtocol for OverView {}
 );
 impl OverView {
-    fn new(over: Over, ink: u32, radius: f64, frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
-        let state = OverState { over, ink, radius };
+    fn new(over: Over, ink: u32, frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let state = OverState { over, ink };
         let view: Retained<Self> = unsafe { msg_send![super(Self::alloc(mtm).set_ivars(state)), initWithFrame: frame] };
         view.setClipsToBounds(true);
         view.setAccessibilityElement(false);
         view
     }
 }
-/// The line round `corners` of `picture`. What reaches past the frame on
-/// every side is outlined along the frame's own edge.
-fn outline(picture: NSRect, corners: &[[f64; 2]; 4], radius: f64) -> Retained<NSBezierPath> {
+/// The line round `corners` of `picture`, none round what fills the frame:
+/// all of the picture is what changed then.
+fn outline(picture: NSRect, corners: &[[f64; 2]; 4]) -> Option<Retained<NSBezierPath>> {
     let (lo, hi) = corners.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), [x, y]| {
         ([lo[0].min(*x), lo[1].min(*y)], [hi[0].max(*x), hi[1].max(*y)])
     });
     let near = 0.01;
     if lo.iter().all(|v| *v <= near) && hi.iter().all(|v| *v >= 1. - near) {
-        let inner = at(picture.origin.x + 1., picture.origin.y + 1., picture.size.width - 2., picture.size.height - 2.);
-        return NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inner, radius - 1., radius - 1.);
+        return None;
     }
     let path = NSBezierPath::bezierPath();
     path.setLineJoinStyle(NSLineJoinStyle::Round);
@@ -410,7 +399,7 @@ fn outline(picture: NSRect, corners: &[[f64; 2]; 4], radius: f64) -> Retained<NS
         if n == 0 { path.moveToPoint(to) } else { path.lineToPoint(to) }
     }
     path.closePath();
-    path
+    Some(path)
 }
 /// A sound's levels as bars along `size`, a line where it is silent.
 fn bars(levels: &[f32], size: NSSize) -> Vec<NSRect> {
@@ -510,7 +499,10 @@ impl Compare {
         let x = (size.width * part).round();
         before.setFrame(at(0., 0., x, size.height));
         line.setFrame(at(x - LINE / 2., 0., LINE, size.height));
-        line.setHidden(state.spec.borrow().look != Look::Wipe);
+        let spec = state.spec.borrow();
+        // Nothing to compare while both are on their way.
+        let empty = spec.sides.iter().all(|side| side.picture.is_none() && side.wave.is_none() && side.missing.is_none());
+        line.setHidden(spec.look != Look::Wipe || empty);
     }
     fn press(&self, event: &NSEvent, down: bool) {
         let Some(state) = self.ivars().state.upgrade() else { return };
@@ -670,12 +662,12 @@ impl Card<'_> {
     fn picture(&self, side: &Side, size: NSSize, radius: f64) -> Retained<NSView> {
         let (t, mtm, ratio) = (self.t, self.mtm, self.spec.ratio());
         let (w, h) = (size.width, size.height);
-        let ink = self.spec.ink().unwrap_or(t.colors.accent);
+        let ink = self.spec.ink.unwrap_or(t.colors.accent);
         let all = Plain::new(at(0., 0., w, h), mtm);
         all.addSubview(&tile(at(0., 0., w, h), t.colors.fill, radius, mtm));
         if let Some(levels) = &side.wave {
             let inside = self.s.pad;
-            all.addSubview(&OverView::new(Over::Wave(levels.clone()), ink, radius, at(inside, 0., w - 2. * inside, h), mtm));
+            all.addSubview(&OverView::new(Over::Wave(levels.clone()), ink, at(inside, 0., w - 2. * inside, h), mtm));
         } else if let Some(image) = side.picture.as_ref().and_then(image) {
             let across = (h * ratio).min(w);
             let down = across / ratio;
@@ -715,7 +707,7 @@ impl Card<'_> {
             }
             all.addSubview(&shown);
             if let Some(corners) = side.outline {
-                all.addSubview(&OverView::new(Over::Outline(frame, corners), ink, radius, at(0., 0., w, h), mtm));
+                all.addSubview(&OverView::new(Over::Outline(frame, corners), ink, at(0., 0., w, h), mtm));
             }
         } else if let Some(why) = &side.missing {
             let label = NSTextField::wrappingLabelWithString(&NSString::from_str(why), mtm);
@@ -800,7 +792,7 @@ impl Card<'_> {
             list.scrollPoint(kept);
         }
         if let Some(lit) = lit {
-            list.scrollRectToVisible(lit);
+            list.scrollRectToVisible(at(lit.origin.x, lit.origin.y - s.lane, lit.size.width, lit.size.height + 2. * s.lane));
         }
         y + shown
     }
@@ -813,7 +805,8 @@ impl Card<'_> {
         list.addSubview(&icon);
         let text = s.inset + s.mark + s.gap;
         let room = self.w - s.inset - text;
-        let detail = popup_label(&row.detail, t.typography.body, t.colors.muted, self.mtm);
+        let quiet = if self.spec.lit == Some(index) { t.colors.selected_secondary } else { t.colors.muted };
+        let detail = popup_label(&row.detail, t.typography.body, quiet, self.mtm);
         let name = popup_label(&row.name, t.typography.body, t.colors.text, self.mtm);
         // Either gives way to the other only past half the row.
         let name_w = wide(&name).min((room - wide(&detail) - s.pad).max(room / 2.));
@@ -909,7 +902,7 @@ impl Card<'_> {
         says: &str,
     ) -> Retained<RowPress> {
         let c = &self.t.colors;
-        let state = RowState { under, rest: lit.then_some(c.fill_strong), over: c.hover, held: c.fill_strong };
+        let state = RowState { under, rest: lit.then_some(c.selected_fill), over: c.hover, held: c.selected_fill };
         let press: Retained<RowPress> =
             unsafe { msg_send![super(RowPress::alloc(self.mtm).set_ivars(state)), initWithFrame: frame] };
         // What it takes the pointer in: AppKit counts a view's surroundings as
@@ -985,6 +978,12 @@ impl Card<'_> {
             let note = self.caption(&spec.note, t.colors.muted);
             line_of(&note, left, y, height, right - left);
             self.view.addSubview(&note);
+        } else if spec.look != Look::Pair && spec.sides.len() > 1 {
+            // When it ran over when it runs.
+            let (thick, w) = (s.pad / 2., (right - left).min(self.w * 0.4));
+            let top = y + ((height - 2. * thick - s.gap / 2.) / 2.).floor();
+            self.runs(spec.sides[0].runs, t.colors.faint, left, top, w);
+            self.runs(spec.sides[1].runs, spec.ink.unwrap_or(t.colors.accent), left, top + thick + s.gap / 2., w);
         }
         y + height
     }
@@ -1019,7 +1018,7 @@ fn build(view: &View, t: &Tokens) -> NSSize {
         move |bottom: f64| ground.setFrame(at(x, shadow, w, bottom - shadow))
     };
     let ratio = spec.ratio();
-    let ink = spec.ink().unwrap_or(t.colors.accent);
+    let ink = spec.ink.unwrap_or(t.colors.accent);
     let nested = |by: f32| f64::from(t.radius.nested(radius as f32, by));
     let two = spec.sides.len() > 1;
     let (width, bottom) = match spec.look {
@@ -1103,12 +1102,6 @@ fn build(view: &View, t: &Tokens) -> NSSize {
             let h = high(w, ratio, list * 1.2);
             c.compare(at(c.x + pad, y, w, h), nested(t.space.md));
             y += h + pad;
-            if spec.times {
-                let small = gap / 2. + pad / 2.;
-                c.runs(spec.sides[0].runs, t.colors.faint, c.x + pad, y, w);
-                c.runs(spec.sides[1].runs, ink, c.x + pad, y + small, w);
-                y += small + pad / 2. + pad;
-            }
             y = c.foot(y);
             done(y);
             if let Some((done, l)) = beside {
@@ -1137,14 +1130,9 @@ fn build(view: &View, t: &Tokens) -> NSSize {
                 over.setFrameOrigin(NSPoint::ZERO);
             }
             view.addSubview(&clip);
-            let mut y = c.rule(shadow + line + h);
-            if spec.times {
-                c.runs(spec.sides[1].runs, ink, c.left(), y + pad, c.inner());
-                y += pad + gap / 2.;
-            }
-            y = c.heading(y);
+            let mut y = c.heading(c.rule(shadow + line + h));
             if spec.rows() > 0 {
-                y = c.list(y - gap / 2., 4.5, kept);
+                y = c.list(c.rule(y), 5.5, kept);
             }
             y = c.foot(y);
             done(y);
@@ -1287,16 +1275,15 @@ mod tests {
     fn the_arrows_step_through_both_peoples_changes_and_stop_at_the_ends() {
         let mut spec = Spec {
             groups: vec![
-                Group { heading: Some("Ana".into()), rows: vec![row("Title"), row("Pier")], ink: Some(1) },
-                Group { heading: Some("You".into()), rows: vec![row("Cranes")], ink: Some(2) },
+                Group { heading: Some("Ana".into()), rows: vec![row("Title"), row("Pier")] },
+                Group { heading: Some("You".into()), rows: vec![row("Cranes")] },
             ],
             ..Spec::default()
         };
         assert_eq!(spec.step(1), Some(0));
         spec.lit = Some(1);
-        assert_eq!((spec.step(1), spec.step(-1), spec.ink()), (Some(2), Some(0), Some(1)));
+        assert_eq!((spec.step(1), spec.step(-1)), (Some(2), Some(0)));
         spec.lit = Some(2);
-        assert_eq!(spec.ink(), Some(2), "in the colour of whoever made it");
         assert_eq!(spec.step(1), None);
         assert_eq!(Spec::default().step(1), None);
     }

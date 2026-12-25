@@ -5064,7 +5064,11 @@ impl Controller {
                         v.save_failed(&crate::lifecycle::reason(other), gone, cx)
                     }
                 }
+                let share = std::mem::take(&mut v.sync.share_saved);
                 v.refresh(cx);
+                if share && saved && close.is_none() {
+                    v.share_project(cx);
+                }
                 if let Some(intent) = close {
                     if saved {
                         v.complete_close(intent, cx);
@@ -5278,7 +5282,7 @@ impl Controller {
     }
     /// Whether the project saves to a file of its own (not only kept in
     /// the library).
-    fn has_file(&self) -> bool {
+    pub(crate) fn has_file(&self) -> bool {
         self.published.as_ref().is_some_and(|p| {
             p.session
                 .as_ref()
@@ -5346,8 +5350,11 @@ impl Controller {
                 }
                 if let Some(path) = path {
                     v.save(Some(path), cx);
-                } else if v.close_after_save.take().is_some() {
-                    v.cancel_close(cx);
+                } else {
+                    v.sync.share_saved = false;
+                    if v.close_after_save.take().is_some() {
+                        v.cancel_close(cx);
+                    }
                 }
             });
         })

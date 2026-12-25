@@ -64,6 +64,8 @@ pub struct Sync {
     /// When it closed by itself: a press of the button that closed it doesn't
     /// open it again.
     pub(super) panel_closed: Option<std::time::Instant>,
+    /// It is shared as soon as the save that goes on is through.
+    pub(crate) share_saved: bool,
     /// The person's own changes go out once what comes in is here.
     pub(super) then_push: bool,
     /// Whose changes the pull that goes on brings.
@@ -156,6 +158,10 @@ pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: boo
     }
     if ahead > 0 {
         return shown("Push".into(), "See what you changed, and send it to everyone in the project".into(), "sync.push");
+    }
+    // A branch is this person's own until it is pushed, changed or not.
+    if !state.there {
+        return shown("Push".into(), "Only you have this branch. Share it with everyone in the project".into(), "sync.push");
     }
     let waiting = if state.waiting { "There is a newer version. A member has to let guests read it first" } else { "Everyone has the same version" };
     shown("Up to Date".into(), waiting.into(), "sync.done")
@@ -392,11 +398,30 @@ impl Controller {
         if let Some(project) = kept.cloud_project {
             return self.share_sheet(&project, cx);
         }
+        if !self.has_file() {
+            return self.save_and_share(cx);
+        }
         // Someone may have shared it already, from another Mac.
         if !self.share(Ask::Find, cx) {
             let window = self.host.borrow().window.clone();
             refused("This project can’t be shared yet.", "Save it as a file first, then share it.", &window);
         }
+    }
+    /// What others get is what its file holds, so it has to have one.
+    fn save_and_share(&mut self, cx: &mut Context<Self>) {
+        let mut words = Words::new("Save this project to share it", "Give it a name and a place on this Mac first.");
+        words.yes = Some(("Save…", Some(())));
+        let (at, this) = (self.at(), cx.entity().downgrade());
+        cx.defer(move |cx| {
+            ask_sheet::open(words, &at, cx, move |said, cx| {
+                if said == Said::Answer(()) {
+                    let _ = this.update(cx, |v, cx| {
+                        v.sync.share_saved = true;
+                        v.save_dialog(cx);
+                    });
+                }
+            });
+        });
     }
     /// A project nobody shared yet: it goes to the workspace it belongs to.
     fn share_first(&mut self, cx: &mut Context<Self>) {
@@ -594,7 +619,8 @@ impl Controller {
                         let _ = this.update(cx, |v, cx| v.share(ask, cx));
                     });
                 }
-                Some(pushed(&sent))
+                let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
+                Some(pushed(&sent, state.is_some_and(|state| !state.there)))
             }
             Ok(Done::Pulled(arrived)) => {
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
@@ -869,8 +895,10 @@ fn no_room(error: &Error, whose: &str, owner: bool) -> Option<String> {
 fn in_settings(ask: &Ask) -> bool {
     matches!(ask, Ask::AddGuestChange(..) | Ask::KeepTogether(..) | Ask::UseNewest(_))
 }
-fn pushed(sent: &Sent) -> String {
+/// `first`: nobody else had the branch until now.
+fn pushed(sent: &Sent, first: bool) -> String {
     let mut text = match sent.changes {
+        0 if first => "Shared the branch.".to_owned(),
         0 => "Pushed.".to_owned(),
         n => format!("Pushed {}.", counted(n, "change")),
     };
@@ -1006,6 +1034,8 @@ mod tests {
         assert_eq!(title(&state(0, 1, &[]), false, false, false), "Pull");
         assert_eq!(title(&state(0, 0, &[]), false, false, false), "Up to Date");
         assert_eq!(title(&state(2, 3, &["Kit"]), true, false, true), "Offline");
+        // A branch made here can go before anything on it changed.
+        assert_eq!(title(&State { there: false, ..state(0, 0, &[]) }, false, false, false), "Push");
         assert_eq!(title(&state(0, 3, &["Kit"]), true, true, false), "Conflicts");
         assert_eq!(status(None, false, false, true), None);
         // Opened without the cloud: only a shared project needs it.
@@ -1020,9 +1050,9 @@ mod tests {
         ]))
         .unwrap();
         let shown = |held| status(Some(&state.clone().at(held)), false, false, true).unwrap();
-        assert_eq!((shown(Some(id("b"))).title, shown(None).title), ("Pull 1 from Ada".into(), "Pull 4 from 2 People".into()));
+        assert_eq!((shown(Some(id("b"))).title, shown(None).title), ("Pull from Ada".into(), "Pull from 2 People".into()));
         // The undo itself is nothing to push.
-        assert_eq!(shown(None).tooltip, "Bring in 4 changes from Ada and Sam");
+        assert_eq!(shown(None).tooltip, "See what’s new from Ada and Sam");
     }
     #[test]
     fn a_project_the_person_was_removed_from_isnt_called_up_to_date() {

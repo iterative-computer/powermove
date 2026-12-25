@@ -364,10 +364,11 @@ impl Controller {
         let (at, this) = (self.at(), cx.entity().downgrade());
         cx.defer(move |cx| {
             Form::present(from_surface(&sheet, &at.tokens), &at.window, Some("name"), &at.tokens, cx, move |form, action, cx| {
-                let name = form.open.text("name").trim().to_owned();
-                match action {
-                    "changed:name" => form.open.enable("apply", !name.is_empty()),
-                    "apply" if !name.is_empty() => {
+                // As everybody will see it: one line, no longer than there is room for.
+                let name = pm_project_history::label(&form.open.text("name"));
+                match (action, name) {
+                    ("changed:name", name) => form.open.enable("apply", name.is_some()),
+                    ("apply", Some(name)) => {
                         form.close();
                         let _ = this.update(cx, |v, cx| v.do_with_branch(ask(name), cx));
                     }

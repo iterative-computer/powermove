@@ -113,13 +113,17 @@ pub struct Known {
     /// `None` while they are read.
     pub theirs: Option<Vec<Item>>,
     pub mine: Option<Vec<Item>>,
+    /// Only this person has the branch so far.
+    pub first: bool,
     /// The cloud can't be reached, so nothing can go or come.
     pub offline: bool,
     pub before: Frame,
     pub after: Frame,
     pub ratio: f64,
-    /// The change shown, counted through both people's.
+    /// The change picked, counted through both people's.
     pub lit: Option<usize>,
+    /// The one `before` and `after` are of: they follow once drawn.
+    pub drawn: Option<usize>,
     /// Said beside the button.
     pub note: String,
     /// What the pictures lack of the versions.
@@ -227,7 +231,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
         Some(count) => format!("{who} changed {}", counted(count, "thing")),
         None => format!("{who} made changes"),
     };
-    let item = known.shown();
+    let item = known.drawn.and_then(|drawn| known.items().nth(drawn));
     let around = item.and_then(|item| stretch(&item.change));
     let side = |caption: &str, frame: &Frame, at: usize| {
         let mut side = side_of(caption, frame);
@@ -249,7 +253,6 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             None => "You, on another Mac".into(),
         };
         Group {
-            ink: known.ink(part.by.as_ref(), t),
             heading: several.then_some(heading),
             rows: part.lines.into_iter().map(|line| line.row).collect(),
         }
@@ -276,6 +279,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
         times: known.items().any(Item::retimed),
         groups: groups.collect(),
         lit,
+        ink: item.and_then(|item| known.ink(item.by.as_ref(), t)),
         note: note.into(),
         aside: known.when.clone(),
         ..Spec::default()
@@ -291,9 +295,16 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             button: does("Pull", " into"),
             ..base
         },
+        // A branch goes to the others as it is, too.
+        Way::Push if known.first && known.mine.as_ref().is_none_or(Vec::is_empty) => Spec {
+            title: "Only you have this branch".into(),
+            sides: vec![side("This version", &known.after, 1)],
+            button: does("Push", " to"),
+            ..base
+        },
         Way::Push => Spec {
             title: changed("You", count(&known.mine, |_| true)),
-            sides: sides(if alone { "Last push" } else { "Everyone’s" }, "Yours"),
+            sides: sides(if known.first { "Before" } else if alone { "Last push" } else { "Everyone’s" }, "Yours"),
             button: does("Push", " to"),
             ..base
         },
@@ -362,7 +373,7 @@ pub fn row(change: &Change) -> Row {
     };
     // What a text says now, and from what to what the only thing changed went.
     let detail = match (value("Text"), value(detail)) {
-        (Some((_, is)), _) if detail.starts_with("new text") => detail.replacen("new text", &format!("“{is}”"), 1),
+        (Some((_, is)), _) if detail.starts_with("new text") => format!("“{is}”"),
         (_, Some((was, is))) if was.len() + is.len() <= 24 => format!("{detail} {was} to {is}"),
         _ => capital(detail),
     };
@@ -556,12 +567,15 @@ impl Controller {
             // What was undone counts as an edit, and isn't theirs to push.
             let ahead = if state.undone() { 0 } else { state.ahead + usize::from(self.edited()) };
             let main = state.branch.is_main().then(|| "Main".to_owned());
-            Some((state.behind.count(), ahead, Whose::is(&state.behind), state.newest, status.offline, main))
+            let way = match Way::of(state.behind.count(), ahead) {
+                Way::Same if !state.there => Way::Push,
+                way => way,
+            };
+            Some((way, !state.there, Whose::is(&state.behind), state.newest, status.offline, main))
         });
-        let Some((behind, ahead, whose, newest, offline, branch)) = looks else {
+        let Some((way, first, whose, newest, offline, branch)) = looks else {
             return acts(self, cx);
         };
-        let way = Way::of(behind, ahead);
         #[cfg(debug_assertions)]
         if super::fake_project::project().is_some() {
             return self.show_made_up(way, whose, offline, cx);
@@ -578,6 +592,7 @@ impl Controller {
             me: avatars::me(cx),
             look: look(),
             branch,
+            first,
             offline,
             ratio: self.frame_ratio(),
             ..Known::default()
@@ -757,7 +772,8 @@ impl Controller {
         known.lit = first;
         known.when = read.when.map_or(String::new(), |at| {
             let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at.max(0) as u64);
-            crate::error_log::age(at)
+            // "Now" is what a picture is called here.
+            Some(crate::error_log::age(at)).filter(|age| age != "Now").unwrap_or_default()
         });
         if read.clashes > 0 {
             known.note = format!("You both changed {}. You choose next.", counted(read.clashes, "thing").replace("1 thing", "the same thing"));
@@ -776,39 +792,43 @@ impl Controller {
             if let Frame::Drawn(picture, _) = &panel.known.before {
                 panel.known.ratio = picture.ratio().unwrap_or_default();
             }
+            panel.known.drawn = panel.known.lit;
             return self.show_changes();
         }
         let (Some((before, after)), Some(versions)) = (panel.states.clone(), panel.versions.clone()) else { return };
         let shown = panel.known.shown().cloned();
         let (composition, time) = shown.as_ref().and_then(|item| item.change.place.clone()).map_or((None, now), |place| (Some(place.composition), place.at));
         panel.turn += 1;
-        let (turn, stop) = (panel.turn, panel.stop.clone());
-        let mut wants = vec![(true, after)];
-        if panel.way != Way::Same {
-            wants.push((false, before));
-        }
-        for (after, state) in wants {
-            let (versions, shown) = (versions.clone(), shown.clone());
+        let (turn, stop, lit) = (panel.turn, panel.stop.clone(), panel.known.lit);
+        let compared = panel.way != Way::Same;
+        let side = |state: State| {
+            let (versions, shown, ends) = (versions.clone(), shown.clone(), stop.clone());
             let want = Want { state, composition: composition.clone(), time, longest: LONGEST };
-            let ends = stop.clone();
-            let work = cx.background_spawn(async move { draw(&versions, &want, shown.as_ref(), &|| ends.load(Ordering::Relaxed)) });
-            cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                let drawn = work.await;
-                let _ = this.update(cx, |v, _| {
-                    let Some(panel) = v.sync.panel.as_mut().filter(|panel| panel.turn == turn) else { return };
-                    let (frame, lacks) = drawn;
+            cx.background_spawn(async move { draw(&versions, &want, shown.as_ref(), &|| ends.load(Ordering::Relaxed)) })
+        };
+        let (after, before) = (side(after), compared.then(|| side(before)));
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            // Shown together: half of a pair compares nothing.
+            let after = after.await;
+            let before = match before {
+                Some(before) => Some(before.await),
+                None => None,
+            };
+            let _ = this.update(cx, |v, _| {
+                let Some(panel) = v.sync.panel.as_mut().filter(|panel| panel.turn == turn) else { return };
+                let known = &mut panel.known;
+                known.drawn = lit;
+                for (at, (frame, lacks)) in [(&mut known.after, Some(after)), (&mut known.before, before)].into_iter().filter_map(|(at, drawn)| Some((at, drawn?))) {
                     if let Frame::Drawn(picture, _) = &frame {
-                        panel.known.ratio = picture.ratio().unwrap_or(panel.known.ratio);
+                        known.ratio = picture.ratio().unwrap_or(known.ratio);
                     }
-                    if let Some(clips) = lacks {
-                        panel.known.lacks = Some(clips);
-                    }
-                    *(if after { &mut panel.known.after } else { &mut panel.known.before }) = frame;
-                    v.show_changes();
-                });
-            })
-            .detach();
-        }
+                    known.lacks = lacks.or(known.lacks.take());
+                    *at = frame;
+                }
+                v.show_changes();
+            });
+        })
+        .detach();
     }
     /// What was pressed in the panel.
     pub(crate) fn changes_panel(&mut self, args: &[serde_json::Value], cx: &mut Context<Self>) {
@@ -948,6 +968,8 @@ mod tests {
         let mut shorter = item("Pier.mov", "ana");
         shorter.change.spans = [Some([0., 10.]), Some([0., 5.])];
         let mut known = Known { theirs: Some(vec![shorter]), lit: Some(0), ..Known::default() };
+        assert_eq!(said(Way::Pull, &known).sides[1].runs, None, "it comes with the picture");
+        known.drawn = Some(0);
         let spec = said(Way::Pull, &known);
         let [was, is] = [0, 1].map(|at| spec.sides[at].runs.unwrap());
         assert!(spec.times && was[0] == 0. && is[1] < was[1] && was[1] < 1., "{was:?} {is:?}");
@@ -971,7 +993,7 @@ mod tests {
         };
         let mut title = change("Title", "Title: new text and Size", "text");
         title.parts = vec![part("Text", "The Garden", "A Quiet Garden"), part("Size", "170", "190")];
-        assert_eq!(said(title.clone()).2, "“A Quiet Garden” and Size");
+        assert_eq!(said(title.clone()).2, "“A Quiet Garden”");
         (title.line, title.parts) = ("Title: Size".into(), title.parts.split_off(1));
         assert_eq!(said(title).2, "Size 170 to 190");
         assert_eq!(said(change("Rig", "Something else", "null")), is("null", "Rig", "Changed"));
