@@ -1613,7 +1613,6 @@ pub(crate) fn cloud_rows(cloud: &Value) -> Vec<Value> {
     account["target"] = json!(identity);
     account["action"] = json!("account.sign-out");
     account["actionLabel"] = json!("Sign Out");
-    account["avatar"] = cloud["avatar"].clone();
     account["secondaryAction"] = json!("account.picture");
     account["secondaryActionLabel"] = json!("Change Picture…");
     if identity != email {

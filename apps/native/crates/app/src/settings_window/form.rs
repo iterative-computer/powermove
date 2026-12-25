@@ -3455,9 +3455,6 @@ impl Render<'_, '_> {
                 let person = || {
                     let avatar = serde_json::from_str(meta["avatar"].as_str()?).unwrap_or_default();
                     let image = pm_shell::avatar::image(&[avatar], agent_app_icons::size());
-                    if let Some(changes) = meta["avatarChanges"].as_str() {
-                        return Some(PictureButton::new(mtm, &image, changes));
-                    }
                     let image = NSImageView::imageViewWithImage(&image, mtm);
                     image.setAccessibilityElement(false);
                     Some(view(image))
@@ -4201,50 +4198,6 @@ impl HelpButton {
             // Closing a popover this button opened, from its own handler.
             unsafe { popover.performClose(None) };
         }
-    }
-}
-
-define_class!(
-    /// A person's own picture, pressed to change it: the same as the button of
-    /// that title in its row, which is the one the keyboard and VoiceOver use.
-    #[unsafe(super(NSButton))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "PMSettingsPicture"]
-    #[ivars = String]
-    struct PictureButton;
-    impl PictureButton {
-        #[unsafe(method(change:))]
-        fn change(&self, _: Option<&NSButton>) {
-            fn named(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
-                let button = view.downcast_ref::<NSButton>().filter(|button| button.title().to_string() == title);
-                button.map(|button| button.retain()).or_else(|| view.subviews().iter().find_map(|view| named(&view, title)))
-            }
-            let mut above = unsafe { self.superview() };
-            while let Some(view) = above {
-                if let Some(button) = named(&view, self.ivars()) {
-                    return unsafe { button.performClick(None) };
-                }
-                above = unsafe { view.superview() };
-            }
-        }
-    }
-);
-impl PictureButton {
-    fn new(mtm: objc2::MainThreadMarker, image: &NSImage, changes: &str) -> Retained<NSView> {
-        let frame = NSRect::new(NSPoint::ZERO, image.size());
-        let button: Retained<Self> =
-            unsafe { msg_send![super(Self::alloc(mtm).set_ivars(changes.to_owned())), initWithFrame: frame] };
-        button.setTitle(&NSString::from_str(""));
-        button.setImage(Some(image));
-        button.setImagePosition(NSCellImagePosition::ImageOnly);
-        button.setBordered(false);
-        button.setToolTip(Some(&NSString::from_str(changes.trim_end_matches('…'))));
-        button.setAccessibilityElement(false);
-        unsafe {
-            button.setTarget(Some(&button));
-            button.setAction(Some(sel!(change:)));
-        }
-        Retained::into_super(Retained::into_super(Retained::into_super(button)))
     }
 }
 
