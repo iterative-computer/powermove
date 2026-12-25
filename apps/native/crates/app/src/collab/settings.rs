@@ -63,6 +63,8 @@ pub struct Blocked {
 pub struct Page {
     /// The workspace chosen on the page; the first until they choose.
     at: Option<String>,
+    /// The one last read, or being read.
+    about: Option<String>,
     read: Option<Read>,
     macs: Option<Macs>,
     /// This Mac's key, to say which row it is.
@@ -106,11 +108,20 @@ pub(super) fn choose(at: Option<String>, cx: &mut App) {
     if page.at != at {
         page.at = at;
         page.read = None;
-        page.failed = None;
+        (page.error, page.failed) = (None, None);
         (page.more, page.all) = (false, false);
     }
     page.read_at = None;
     refresh(cx);
+}
+/// The workspaces were read: the page goes on with the first when the one it
+/// was about was left or deleted.
+pub(super) fn follow(cx: &mut App) {
+    let now = chosen(cx).map(|w| w.id.to_string());
+    let about = &page(cx).about;
+    if now.is_some() && about.is_some() && *about != now {
+        choose(now, cx);
+    }
 }
 pub(super) fn forget(cx: &mut App) {
     *page(cx) = Page::default();
@@ -133,6 +144,7 @@ pub fn refresh(cx: &mut App) {
         return;
     }
     now.reading = true;
+    now.about = Some(workspace.id.to_string());
     let (here, about) = (person::here(cx), workspace.id.clone());
     super::run(
         cx,
@@ -1242,6 +1254,26 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), all);
+    }
+    #[test]
+    fn the_page_goes_on_with_another_when_its_workspace_is_gone() {
+        let all = Cloud::new(Arc::new(Fake::studio())).workspaces().unwrap();
+        let id = |w: &Workspace| Some(w.id.to_string());
+        let gone = all.iter().find(|w| w.id.as_str() == fake::id(STUDIO)).unwrap().clone();
+        let cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            let page = Page { at: id(&gone), about: id(&gone), error: Some("Not shared.".into()), all: true, ..Page::default() };
+            crate::collab::stand_in(all.clone(), page, cx);
+            follow(cx);
+            assert!(self::page(cx).all, "it is still there");
+            let left: Vec<_> = all.iter().filter(|w| w.id != gone.id).cloned().collect();
+            let first = id(&left[0]);
+            crate::collab::stand_in(left, std::mem::take(self::page(cx)), cx);
+            follow(cx);
+            let page = self::page(cx);
+            assert_eq!((&page.at, &page.about, page.all), (&first, &first, false));
+            assert_ne!(page.error.as_deref(), Some("Not shared."));
+        });
     }
     #[test]
     fn a_member_sees_the_workspace_and_changes_nothing_of_it() {
