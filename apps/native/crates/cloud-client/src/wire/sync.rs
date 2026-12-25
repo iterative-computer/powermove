@@ -24,12 +24,7 @@ pub const LINES: usize = 200;
 /// Commits one ObjectList may want, and may say it has.
 pub const WANTS: usize = 500;
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct Who {
-    pub id: String,
-    #[serde(deserialize_with = "name")]
-    pub name: String,
-}
+pub use super::avatar::Who;
 /// Who moved a ref, from the server's record: never a Git author or a word
 /// in a lock. `user` is `None` for someone this account isn't to know ("a
 /// member"), and then `at` is too.
@@ -39,6 +34,24 @@ pub struct Stamp {
     #[serde(rename = "as")]
     pub role: Role,
     pub at: Option<Time>,
+}
+/// Someone in a project, and the version they last took in or pushed.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct WhoHas {
+    pub user: Who,
+    #[serde(rename = "as")]
+    pub role: Role,
+    /// `None`: not known, as from an app older than this.
+    pub has: Option<Has>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Has {
+    /// `None`: one this account may not read, or that is gone.
+    pub commit: Option<Sha1>,
+    /// `None`: Main. It may be one that was removed since.
+    pub branch: Option<Uuid>,
+    /// Since when.
+    pub at: Time,
 }
 /// An extension version this project holds in place of its library's.
 #[derive(Clone, Debug, PartialEq, Deserialize)]

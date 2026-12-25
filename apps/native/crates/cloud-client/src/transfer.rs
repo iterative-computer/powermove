@@ -63,6 +63,15 @@ pub struct Progress {
     pub paused: bool,
     /// The cloud couldn't be reached and is asked again in a moment.
     pub unreached: bool,
+    /// What a pull brought, once the open project has it: its file is still
+    /// being saved.
+    pub took: Option<Took>,
+}
+/// The versions a pull went from and to, and what it is called.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Took {
+    pub went: (ObjectId, ObjectId),
+    pub label: String,
 }
 impl Progress {
     pub fn done(&self) -> u64 {
@@ -138,6 +147,9 @@ impl Transfer {
     }
     pub(crate) fn phase(&self, phase: Phase) {
         self.change(|s| s.progress.phase = phase);
+    }
+    pub(crate) fn took(&self, took: Took) {
+        self.change(|s| s.progress.took = Some(took));
     }
     /// Waits while it is paused. An error once it is cancelled.
     pub(crate) fn go(&self) -> Result<()> {

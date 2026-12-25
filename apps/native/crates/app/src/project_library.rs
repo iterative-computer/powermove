@@ -1108,15 +1108,15 @@ impl ProjectLibrary {
         &mut self.motion
     }
     /// A sidebar row: symbol, label, trailing count.
-    fn nav_row(
+    fn nav_row<'a>(
         &self,
         kit: &Kit,
         id: &'static str,
-        (symbol, label): (&str, String),
+        (mark, label): (impl Into<pm_shell::kit::RowMark<'a>>, String),
         count: Option<usize>,
         selected: bool,
     ) -> Stateful<Div> {
-        kit.nav_row(id, symbol, label, count, selected)
+        kit.nav_row(id, mark, label, count, selected)
             .debug_selector(|| id.into())
     }
     /// The sidebar's first row while signed in: whose projects are listed,
@@ -2309,7 +2309,7 @@ impl Render for ProjectLibrary {
                     .nav_row(
                         &kit,
                         "home-account",
-                        ("person.crop.circle.fill", name),
+                        (&crate::cloud::avatar(cx), name),
                         None,
                         // Held while its menu is open, as a pull-down's button is.
                         self.menu == Some(Menu::Account),

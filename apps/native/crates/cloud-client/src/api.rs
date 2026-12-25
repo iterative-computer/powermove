@@ -6,8 +6,9 @@ use crate::{
     http::refusal,
     library,
     person::{Pair, Proof},
-    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, library::*, people::*, renders::*, sync::*},
+    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, avatar::Avatar, billing::*, library::*, people::*, renders::*, sync::*},
 };
+use base64::Engine as _;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{cmp::Ordering, sync::Arc, time::Duration};
@@ -56,6 +57,17 @@ struct Items<T> {
     items: Vec<T>,
 }
 
+/// What a person chose as their picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewAvatar {
+    Face { face: String, colour: String },
+    /// Any other face.
+    Another,
+    /// A square PNG in sRGB, at most [`PHOTO_SIDE`] across and [`PHOTO_BYTES`].
+    Photo(Vec<u8>),
+}
+pub const PHOTO_SIDE: u32 = 256;
+pub const PHOTO_BYTES: usize = 300 << 10;
 /// A payment page.
 #[derive(Deserialize)]
 struct PayPage {
@@ -69,6 +81,26 @@ impl Cloud {
     /// approved one, the cloud takes a line they sync from no other.
     pub fn from_mac(self, mac: Arc<library::ThisMac>) -> Self {
         Self { mac: Some(mac), ..self }
+    }
+
+    // ── Pictures ────────────────────────────────────────────────────────────
+
+    /// A person's photo, a PNG.
+    pub fn photo(&self, id: &Uuid) -> Result<Vec<u8>> {
+        self.ask(request("GET", format!("/v2/photos/{id}")), &mut |_| true).map(|reply| reply.body)
+    }
+    /// Gives this account another picture; what it is then.
+    pub fn set_avatar(&self, new: NewAvatar) -> Result<Avatar> {
+        #[derive(Deserialize)]
+        struct Now {
+            avatar: Avatar,
+        }
+        let body = match new {
+            NewAvatar::Face { face, colour } => json!({ "face": face, "colour": colour }),
+            NewAvatar::Another => json!({ "shuffle": true }),
+            NewAvatar::Photo(png) => json!({ "photo": base64::engine::general_purpose::STANDARD.encode(png) }),
+        };
+        self.json::<Now>("PUT", "/v1/me/avatar", body, None).map(|now| now.avatar)
     }
 
     // ── Workspaces ──────────────────────────────────────────────────────────
@@ -147,6 +179,19 @@ impl Cloud {
     }
     pub fn project_people(&self, id: &Uuid) -> Result<ProjectPeople> {
         self.get(&format!("/v2/projects/{id}/people"))
+    }
+    /// Which version each of those has, whoever has a newer one first.
+    pub fn who_has(&self, project: &Uuid) -> Result<Vec<WhoHas>> {
+        #[derive(Deserialize)]
+        struct People {
+            people: Vec<WhoHas>,
+        }
+        Ok(self.get::<People>(&format!("/v2/projects/{project}/people/versions"))?.people)
+    }
+    /// Says that this account took in `commit`, on `branch` (`None`: Main).
+    /// A push says it by itself.
+    pub fn say_has(&self, project: &Uuid, commit: &Sha1, branch: Option<&Uuid>) -> Result<()> {
+        self.done("PUT", &format!("/v2/projects/{project}/versions/{commit}/has"), json!({ "branch": branch }), None)
     }
     pub fn rename_project(&self, id: &Uuid, name: &str) -> Result<Project> {
         self.json("PATCH", &format!("/v2/projects/{id}"), json!({ "name": name }), None)

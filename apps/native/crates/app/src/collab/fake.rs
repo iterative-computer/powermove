@@ -52,9 +52,20 @@ fn known(id: &str) -> (&'static str, &'static str) {
 pub(super) fn name(id: &str) -> &'static str {
     known(id).0
 }
+/// Everybody's picture.
+pub fn avatar(id: &str) -> Value {
+    let (face, colour) = match id {
+        ME => ("dizzy", "yellow"),
+        "ana" => ("notch", "blue"),
+        "sam" => ("fiddle", "green"),
+        "kit" => ("pip", "orange"),
+        _ => ("cuppa", "pink"),
+    };
+    json!({"face": face, "colour": colour})
+}
 fn person(id: &str) -> Value {
     let (name, handle) = known(id);
-    json!({"id": id, "name": name, "handle": handle, "email": format!("{handle}@studio.example")})
+    json!({"id": id, "name": name, "handle": handle, "email": format!("{handle}@studio.example"), "avatar": avatar(id)})
 }
 fn at(day: u32) -> String {
     format!("2026-12-{day:02}T09:30:00.000Z")

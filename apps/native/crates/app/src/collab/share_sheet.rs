@@ -425,6 +425,7 @@ fn sheet(project: &Project, people: &ProjectPeople, exposure: Option<&Exposure>,
             };
             sheet.fact(&one.person.name, role);
         }
+        sheet.picture(&super::avatars::of(one.person.avatar.as_ref()));
         let line = match removable {
             true => format!("Guest · {}", verified(&one.person)),
             false => verified(&one.person),

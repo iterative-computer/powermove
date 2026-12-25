@@ -116,7 +116,7 @@ pub fn refused(command: &str) -> Option<Option<&'static str>> {
         "color.importCdl" => Some("run_command color.importCdlFile"),
         "color.exportCdl" => Some("run_command color.exportCdlFile"),
         "store" => Some("store_search"),
-        "share" | "sync" | "projectHistory" => Some("pm.sharing"),
+        "share" | "sync" | "newBranch" | "projectHistory" => Some("pm.sharing"),
         _ => return None,
     })
 }
@@ -370,7 +370,7 @@ mod tests {
     /// They act as the person's own press on the titlebar's button.
     #[test]
     fn sharing_commands_are_the_persons() {
-        for command in ["share", "sync", "projectHistory"] {
+        for command in ["share", "sync", "newBranch", "projectHistory"] {
             assert_eq!(refused(command), Some(Some("pm.sharing")), "{command}");
             let why = check(command, &Default::default()).unwrap_err();
             assert!(why.contains("pm.sharing"), "{why}");

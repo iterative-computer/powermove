@@ -54,7 +54,7 @@ fn an_undone_pull_is_pulled_again() {
             assert!(!has(&p.two, "sam"), "{case}");
 
             let state = p.two.state();
-            assert_eq!((state.behind.count(), state.behind.by), (1, vec!["Sam".to_owned()]), "{case}");
+            assert_eq!((state.behind.count(), state.behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (1, vec!["Sam"]), "{case}");
             assert!(matches!(p.two.try_push(&Answers::default(), None), Pushed::PullFirst), "{case}");
             assert_eq!(p.two.pull().label, "Pulled 1 change from Sam", "{case}");
             assert!(has(&p.two, "sam"), "{case}");

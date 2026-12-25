@@ -470,6 +470,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 sep(),
                 r("Share…", "share"),
                 r("Push or Pull", "sync"),
+                r("New Branch…", "newBranch"),
                 sep(),
                 m("closeWindow"),
             ],

@@ -709,7 +709,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             p.place_easing(geometry.and(easing), bounds);
                         }
                         if let Some(over) = &mut overlay {
-                            over.uncover(v.builtins.natives.cover(), metrics.popover_radius, bounds);
+                            let picker = v.builtins.natives.cover().map(|at| (at, metrics.popover_radius));
+                            let card = || v.builtins.timeline.as_ref().and_then(|t| t.read(cx).cover());
+                            let (cover, radius) = picker.or_else(card).unzip();
+                            over.uncover(cover, radius.unwrap_or_default(), bounds);
                         }
                         let (pps,scroll_time,column)=v.builtins.timeline.as_ref().map_or((100.,0.,0.),|t|t.read(cx).time_mapping());
                         // The playhead ends where the tracks do, above the bottom bar.

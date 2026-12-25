@@ -11,50 +11,53 @@ use gpui::{AppContext as _, Context};
 use pm_compat_runner::shared_mac::OpenProject;
 use pm_kernel::{Call, Caller, KernelHandle, Reply, Request, Snapshot, actor::Published};
 use pm_mcp::extension_lock::{ExtensionLock, Locked};
-use pm_project_history::{Error, ObjectId, ProjectHistory, SAVED, Session};
+use pm_project_history::{Error, ObjectId, ProjectHistory, SAVED};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 
 /// How many versions are read at first, and again for each "Earlier Versions".
 const PAGE: usize = 120;
 const NOT_RESTORED: &str = "The project wasn’t restored.";
-const NO_HISTORY: &str = "The project has no history yet.";
+pub(super) const NO_HISTORY: &str = "The project has no history yet.";
 
-/// What the versions of a project say, newest first. `behind`: the project was
-/// saved since the newest.
-fn entries(sessions: &[Session], behind: bool) -> Vec<Entry> {
-    let entry = |(n, session): (usize, &Session)| {
-        let version = session.newest();
-        let what = version.message.lines().next().unwrap_or_default().trim();
-        Entry {
-            id: version.id.to_string(),
-            at: version.time,
-            by: version.author.clone(),
-            what: match what {
-                SAVED => String::new(),
-                _ if what.starts_with(pm_kernel::project_files::RESTORE) => "Restored an earlier version".into(),
-                _ => what.to_owned(),
-            },
-            now: n == 0 && !behind,
-        }
-    };
-    sessions.iter().enumerate().map(entry).collect()
+/// What a version was, by its message: nothing for a save.
+pub(super) fn what(message: &str) -> String {
+    match message.lines().next().unwrap_or_default().trim() {
+        SAVED => String::new(),
+        what if what.starts_with(pm_kernel::project_files::RESTORE) => "Restored an earlier version".into(),
+        what => what.to_owned(),
+    }
 }
 /// The history the open project's saves are kept in.
 pub(crate) fn of(profile: &Path, published: &Published) -> Option<ProjectHistory> {
     ProjectHistory::open(profile, published.file_project.as_ref()?).ok()
 }
 
-/// Whose versions the sheet lists: the project's, or one's of its extensions.
+/// Whose versions the sheet lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Looking {
-    /// By cloud id.
+    /// By cloud id; the first of them without.
     extension: Option<String>,
     limit: usize,
 }
+/// Reads the extensions the open project loads that can go back on their own.
+pub(super) struct Loaded {
+    inventory: Inventory,
+    published: Arc<Published>,
+}
+impl Loaded {
+    pub(super) fn new(of: &Controller, published: &Arc<Published>) -> Self {
+        Self { inventory: Inventory::new(of, &published.snapshot), published: published.clone() }
+    }
+    pub(super) fn read(&self, history: &ProjectHistory) -> Vec<Locked> {
+        let lock = |now: &Snapshot, before: &Value| self.inventory.lock(now, before).map_err(|e| e.to_string());
+        let list = loaded(history, &self.published, lock);
+        list.map(|list| list.entries.into_iter().filter(held::can_hold).collect()).unwrap_or_default()
+    }
+}
 
 /// Why saves don't become versions, as a person reads it.
-fn trouble(why: &Error) -> String {
+pub(super) fn trouble(why: &Error) -> String {
     let why = match why {
         Error::Storage => "The project itself is saved. Check that your Mac has free space.".to_owned(),
         why => why.to_string(),
@@ -112,58 +115,38 @@ impl Controller {
         })
         .detach();
     }
-    /// File ▸ Project History….
-    pub(crate) fn project_history(&mut self, cx: &mut Context<Self>) {
+    /// The versions of the extensions the project uses.
+    pub(super) fn extension_history(&mut self, cx: &mut Context<Self>) {
         self.list_history(Looking { limit: PAGE, ..Default::default() }, cx);
     }
     fn list_history(&mut self, looking: Looking, cx: &mut Context<Self>) {
         let Some(published) = self.published.clone() else { return };
-        let inventory = Inventory::new(self, &published.snapshot);
+        let extensions = Loaded::new(self, &published);
         let (profile, at, this) = (self.profile.clone(), self.at(), cx.entity().downgrade());
         let asked = looking.clone();
         let read = cx.background_spawn(async move {
-            let Some(history) = of(&profile, &published) else {
-                return Ok((project_listed(&[], false, None), vec![]));
-            };
-            let can: Vec<Locked> = match loaded(&history, &published, |now, before| inventory.lock(now, before).map_err(|e| e.to_string())) {
-                Ok(list) => list.entries.into_iter().filter(held::can_hold).collect(),
-                // Its own versions can still be read.
-                Err(_) => vec![],
-            };
-            let one = can.iter().position(|x| Some(&x.cloud_id) == asked.extension.as_ref());
-            let mut listed = match one {
-                Some(n) => {
-                    let (entries, older) = held::versions(&profile, &can[n], asked.limit)?;
-                    extension_listed(entries, older)
-                }
-                None => {
-                    let sessions = history.sessions(asked.limit).map_err(|e| e.to_string())?;
-                    let read: usize = sessions.iter().map(|s| s.versions.len()).sum();
-                    let stuck = crate::mcp_services::keeper().and_then(|keeper| keeper.trouble(history.id()));
-                    project_listed(&sessions, read >= asked.limit, stuck)
-                }
-            };
-            listed.whose = one.map_or(0, |n| n + 1);
-            listed.of = ["This Project".to_owned()].into_iter().chain(can.iter().map(|x| x.id.clone())).collect();
+            let can = extensions.read(&of(&profile, &published).ok_or(NO_HISTORY)?);
+            let one = can.iter().position(|x| Some(&x.cloud_id) == asked.extension.as_ref()).unwrap_or(0);
+            let extension = can.get(one).ok_or("This project uses no extension of its own.")?;
+            let (entries, older) = held::versions(&profile, extension, asked.limit)?;
+            let mut listed = extension_listed(entries, older);
+            (listed.whose, listed.of) = (one, can.iter().map(|x| called(&x.id)).collect());
             Ok::<_, String>((listed, can))
         });
         cx.spawn(async move |_, cx| {
             let (listed, can) = match read.await {
                 Ok(read) => read,
                 Err(why) => {
-                    return cx.update(|_| refused("The project’s history can’t be read.", &why, &at.window));
+                    return cx.update(|_| refused("The versions can’t be read.", &why, &at.window));
                 }
             };
             cx.update(|cx| {
                 history_sheet::open(&listed, &at, cx, move |chosen, cx| {
                     let _ = this.update(cx, |v, cx| match chosen {
-                        Chosen::Version(id) => match listed.whose.checked_sub(1) {
-                            Some(n) => v.use_here(can[n].clone(), &id, cx),
-                            None => v.ask_to_restore(&id, cx),
-                        },
+                        Chosen::Version(id) => v.use_here(can[listed.whose].clone(), &id, cx),
                         Chosen::Older => v.list_history(Looking { limit: looking.limit + PAGE, ..looking }, cx),
                         Chosen::Of(n) => {
-                            let extension = n.checked_sub(1).map(|n| can[n].cloud_id.clone());
+                            let extension = can.get(n).map(|one| one.cloud_id.clone());
                             v.list_history(Looking { extension, limit: PAGE }, cx);
                         }
                     });
@@ -172,8 +155,9 @@ impl Controller {
         })
         .detach();
     }
-    /// Works out what going back to `version` changes, says it, and does it.
-    fn ask_to_restore(&mut self, version: &str, cx: &mut Context<Self>) {
+    /// Goes back to `version`, which was looked at. Where not all of it can be
+    /// as it was, or extensions were others then, that is asked first.
+    pub(super) fn ask_to_restore(&mut self, version: &str, cx: &mut Context<Self>) {
         let (Some(published), Ok(version)) = (self.published.clone(), ObjectId::from_hex(version.as_bytes())) else {
             return;
         };
@@ -185,6 +169,9 @@ impl Controller {
             prepare(&profile, &history, &published, version, now)
         });
         cx.spawn(async move |_, cx| match prepared.await {
+            Ok((back, call, _)) if back.inexact.is_empty() && back.extensions.is_empty() => {
+                let _ = this.update(cx, |v, cx| v.apply_restore(call, vec![], cx));
+            }
             Ok((back, call, extensions)) => cx.update(|cx| {
                 history_sheet::ask(&back, &at, cx, move |too, cx| {
                     let extensions = if too { extensions } else { vec![] };
@@ -347,25 +334,9 @@ pub fn extension_versions(project: &OpenProject, args: &Value) -> Result<Value, 
         .collect();
     Ok(json!({"more": all.len() > from + versions.len(), "versions": versions, "note": pm_mcp::sharing::NOTE}))
 }
-fn project_listed(sessions: &[Session], older: bool, stuck: Option<Error>) -> Listed {
-    let entries = entries(sessions, stuck.is_some());
-    let text = match (stuck, sessions.is_empty()) {
-        (Some(why), _) => trouble(&why),
-        (None, true) => "Every save of this project becomes a version you can go back to. There are none yet.".into(),
-        (None, false) => "Every save is a version you can go back to.".into(),
-    };
-    Listed {
-        title: "Project History".into(),
-        text,
-        entries,
-        older,
-        back: "Restore…",
-        ..Default::default()
-    }
-}
 fn extension_listed(entries: Vec<Entry>, older: bool) -> Listed {
     Listed {
-        title: "Project History".into(),
+        title: "Versions of Extensions".into(),
         text: "Use an earlier version in this project only. Changes to the extension don’t reach the project from then on, until you choose Use the Newest in Settings › Extensions.".into(),
         entries,
         older,
@@ -468,24 +439,9 @@ mod tests {
         assert_eq!(name(), "Wednesday");
     }
     #[test]
-    fn the_list_says_that_saves_dont_reach_it() {
-        let id = ObjectId::from_hex("1".repeat(40).as_bytes()).unwrap();
-        let version = pm_project_history::Version {
-            id,
-            tree: id,
-            parent: None,
-            author: "Kit".into(),
-            local: true,
-            agent: false,
-            time: 0,
-            message: SAVED.into(),
-        };
-        let sessions = [Session { versions: vec![version] }];
-        let stuck = project_listed(&sessions, false, Some(Error::Storage));
-        assert!(stuck.text.contains("can’t be saved"));
-        // The project has moved on from it, so it can be gone back to.
-        assert!(!stuck.entries[0].now);
-        let right = project_listed(&sessions, false, None);
-        assert!(!right.text.contains("can’t be saved") && right.entries[0].now);
+    fn a_version_says_what_it_was_unless_it_was_a_save() {
+        assert_eq!(what(SAVED), "");
+        assert_eq!(what("Pulled 3 changes\n\nmore"), "Pulled 3 changes");
+        assert_eq!(what(&format!("{} abc", pm_kernel::project_files::RESTORE)), "Restored an earlier version");
     }
 }

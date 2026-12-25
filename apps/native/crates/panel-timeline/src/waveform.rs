@@ -200,7 +200,7 @@ pub fn columns(
 
 /// The native glass fill uses peak heights only. Keep the same quantization
 /// as the wire format without computing RMS or round-tripping through hex.
-pub(crate) fn native_peaks(
+pub fn native_peaks(
     p: &Pyramid,
     rate: f64,
     source: &dyn Fn(f64) -> f64,

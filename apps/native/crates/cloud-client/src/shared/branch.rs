@@ -25,7 +25,10 @@ use pm_kernel::project_merge;
 use pm_model::{Value, shared_tree::{self, Files}};
 use pm_project_history::{BranchId, MERGED, pull::{CROSSED, Pull as Journal}, undone::Brought};
 use pm_text::project_fonts::{self, FontsLock};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 const TRIES: usize = 5;
 
@@ -177,6 +180,7 @@ impl Shared<'_> {
                 let mut brings = Behind::default();
                 brings.again(&new);
                 let Behind { changes, by, .. } = brings;
+                let by = by.into_iter().map(|who| who.name).collect();
                 answers.reply(Question::Undone { branch: name.clone(), into: self.name_of(into)?, changes, by })?;
             }
             other = self.again(&other, &undone, answers, &mut conflicts)?;

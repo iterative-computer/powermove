@@ -1358,7 +1358,7 @@ pub fn run_child() -> Result<()> {
                         Err(e) => e,
                     }
                 }
-                Ok(ParentMessage::Faces { id, agree }) => match agreed.lock().unwrap().take() {
+                Ok(ParentMessage::Faces { id, agree }) => match agreed.lock().unwrap().waiting.take() {
                     Some((asked, answer)) if asked == id => {
                         let _ = answer.send(agree);
                         continue;
@@ -1381,6 +1381,8 @@ pub fn run_child() -> Result<()> {
             break;
         }
         stopped.store(true, Ordering::Release);
+        // A stopped job ends now, not after waiting its answer out.
+        agreed.lock().unwrap().end();
     });
     let emit = |s: JobStatus| -> Result<()> {
         send(
@@ -1975,14 +1977,29 @@ struct JobFonts {
     faces: Option<Faces>,
 }
 /// Where the child waits for the app's [`ParentMessage::Faces`].
-type FaceReplies = Arc<
-    Mutex<
-        Option<(
-            u64,
-            std::sync::mpsc::SyncSender<std::result::Result<(), Dispute>>,
-        )>,
-    >,
->;
+type FaceReplies = Arc<Mutex<FaceReply>>;
+type FaceAnswer = std::result::Result<(), Dispute>;
+#[derive(Default)]
+struct FaceReply {
+    waiting: Option<(u64, std::sync::mpsc::SyncSender<FaceAnswer>)>,
+    /// Nobody reads the app's messages any more (the job was stopped, or
+    /// the app is gone): no answer can come.
+    over: bool,
+}
+impl FaceReply {
+    /// Where the answer to question `id` arrives; at once disconnected when
+    /// none can.
+    fn wait_for(&mut self, id: u64) -> std::sync::mpsc::Receiver<FaceAnswer> {
+        let (answer, answered) = std::sync::mpsc::sync_channel(1);
+        self.waiting = (!self.over).then_some((id, answer));
+        answered
+    }
+    /// Lets go of whoever waits, and of whoever would ask next.
+    fn end(&mut self) {
+        self.over = true;
+        self.waiting = None;
+    }
+}
 /// A job's registry answers and the part of them the app agreed with.
 ///
 /// An interim proof: the job still resolves fonts with a registry of its
@@ -2032,8 +2049,7 @@ impl Faces {
             }
         };
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (answer, answered) = std::sync::mpsc::sync_channel(1);
-        *self.replies.lock().unwrap() = Some((id, answer));
+        let answered = self.replies.lock().unwrap().wait_for(id);
         let message = ChildMessage::Faces {
             id,
             answers: ask.clone(),
@@ -3226,6 +3242,24 @@ mod tests {
         // Already in the batch: not sent twice.
         let both = vec![agreed[0].clone(), answer(fallback('\u{21e7}', 1), Some(4))];
         assert_eq!(with_resolving(both.clone(), &agreed), both);
+    }
+
+    /// A picture nobody wants any more was stopped just before it compared
+    /// its faces: it waited minutes for an answer nobody read, and every
+    /// picture behind it waited too.
+    #[test]
+    fn a_stopped_job_waits_for_no_answer_about_its_faces() {
+        use std::sync::mpsc::RecvTimeoutError::Disconnected;
+        let long = std::time::Duration::from_secs(60);
+        let mut reply = FaceReply::default();
+        let asked = reply.wait_for(1);
+        reply.waiting.take().unwrap().1.send(Ok(())).unwrap();
+        assert!(matches!(asked.recv_timeout(long), Ok(Ok(()))));
+        let before = reply.wait_for(2);
+        reply.end();
+        assert!(matches!(before.recv_timeout(long), Err(Disconnected)));
+        let after = reply.wait_for(3);
+        assert!(matches!(after.recv_timeout(long), Err(Disconnected)));
     }
 
     /// A real mismatch names the character, the font and the text layer.

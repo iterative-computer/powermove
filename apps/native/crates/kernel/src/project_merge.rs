@@ -1955,6 +1955,8 @@ fn moved(conflict: &mut Conflict, sides: [&Files; 3]) -> Result<(), MergeError> 
 /// How a value is shown.
 enum Shown<'a> {
     Unit(&'a str),
+    /// How loud a sound plays.
+    Level,
     /// Named by the effect's own list.
     Choice(&'a [serde_json::Value]),
     /// A word of the app's own, as `color-dodge`.
@@ -1999,6 +2001,7 @@ fn said(conflict: &Conflict, sides: [&Files; 3]) -> Result<[Option<String>; 2], 
         ["value", "parent" | "matteSource" | "group"] => Some(Shown::Layer),
         ["value", "blend" | "matteMode"] | ["value", "d", "align" | "shape" | "fit"] => Some(Shown::Word),
         ["value", "from" | "dur"] => Some(Shown::Unit("s")),
+        ["value", "d", "gain" | "audioGain"] => Some(Shown::Level),
         _ => None,
     };
     let Some(shown) = shown else {
@@ -2007,6 +2010,10 @@ fn said(conflict: &Conflict, sides: [&Files; 3]) -> Result<[Option<String>; 2], 
     let one = |value: &Value| -> Result<Option<String>, MergeError> {
         Ok(match &shown {
             Shown::Unit(unit) => value.as_f64().map(|n| with_unit(n, unit)),
+            Shown::Level => value.as_f64().map(|gain| match (200. * gain.log10()).round() / 10. {
+                db if db.is_finite() => with_unit(db, "dB").replace('-', "−"),
+                _ => "Silent".to_owned(),
+            }),
             Shown::Choice(options) => {
                 let same = |v: &serde_json::Value| {
                     v.as_f64().is_some_and(|v| Some(v) == value.as_f64())

@@ -203,6 +203,8 @@ pub struct Section {
     pub account_name: Option<String>,
     /// The signed-in account's email, under its name on the account row.
     pub account_email: Option<String>,
+    /// Theirs, where somebody is signed in.
+    pub avatar: Option<crate::avatar::Avatar>,
     /// A search is on and nothing in this section matches it.
     pub dim: bool,
 }
@@ -1167,7 +1169,7 @@ fn header_cell(mtm: MainThreadMarker, name: &str) -> Retained<NSView> {
     Retained::into_super(view)
 }
 
-/// The account at the top of the sidebar: the avatar, the name and
+/// The account at the top of the sidebar: their picture, the name and
 /// "Account"; signed out, the account glyph and "Sign In".
 fn account_cell(mtm: MainThreadMarker, section: &Section, dark: bool) -> Retained<NSView> {
     let view = NSTableCellView::new(mtm);
@@ -1200,38 +1202,16 @@ fn account_cell(mtm: MainThreadMarker, section: &Section, dark: bool) -> Retaine
     if section.account_name.is_some() {
         labels.addArrangedSubview(&subtitle);
     }
-    let initial = section
-        .account_name
-        .as_deref()
-        .and_then(|name| name.chars().find(|letter| letter.is_alphanumeric()));
     let avatar = NSImageView::new(mtm);
     avatar.setImageScaling(NSImageScaling::ScaleNone);
-    avatar.setImage(avatar_image(initial.is_some(), dark).as_deref());
+    avatar.setImage(match &section.avatar {
+        Some(theirs) => Some(crate::avatar::image(std::slice::from_ref(theirs), avatar_side())),
+        None => account_glyph(dark),
+    }.as_deref());
     avatar.setAccessibilityElement(false);
     avatar.setTranslatesAutoresizingMaskIntoConstraints(false);
     labels.setTranslatesAutoresizingMaskIntoConstraints(false);
     view.addSubview(&avatar);
-    if let Some(initial) = initial {
-        let letter = NSTextField::labelWithString(
-            &NSString::from_str(&initial.to_uppercase().to_string()),
-            mtm,
-        );
-        letter.setFont(Some(&font(
-            crate::scale().text_size.sm,
-            st().account_weight,
-        )));
-        letter.setTextColor(Some(&NSColor::labelColor()));
-        letter.setTranslatesAutoresizingMaskIntoConstraints(false);
-        view.addSubview(&letter);
-        activate(&[
-            letter
-                .centerXAnchor()
-                .constraintEqualToAnchor(&avatar.centerXAnchor()),
-            letter
-                .centerYAnchor()
-                .constraintEqualToAnchor(&avatar.centerYAnchor()),
-        ]);
-    }
     view.addSubview(&labels);
     activate(&[
         avatar.leadingAnchor().constraintEqualToAnchor_constant(
@@ -1505,37 +1485,14 @@ pub fn tile_image(id: &str, dark: bool, side: f64) -> Option<Retained<NSImage>> 
     Some(image)
 }
 
-/// The account's avatar: the tile's material as a disc (the initial is a
-/// label over it), or, signed out, the account glyph in the secondary grey.
-fn avatar_image(signed_in: bool, dark: bool) -> Option<Retained<NSImage>> {
-    let size = NSSize::new(avatar_side(), avatar_side());
-    if !signed_in {
-        let grey = pm_design::css(look(dark).account_glyph);
-        let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">{}</svg>"#,
-            glyph_body(glyph("account")?, &grey)
-        );
-        return svg_image(&svg, size);
-    }
-    let t = look(dark);
+/// Signed out: the account glyph in the secondary grey.
+fn account_glyph(dark: bool) -> Option<Retained<NSImage>> {
+    let grey = pm_design::css(look(dark).account_glyph);
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
-<defs>
-<linearGradient id="body" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{b0}"/><stop offset="1" stop-color="{b1}"/></linearGradient>
-<radialGradient id="light" cx="0.5" cy="0" r="0.9"><stop offset="0" stop-color="{lc}" stop-opacity="{light}"/><stop offset="1" stop-color="{lc}" stop-opacity="0"/></radialGradient>
-</defs>
-<circle cx="16" cy="16" r="15.5" fill="url(#body)"/>
-<circle cx="16" cy="16" r="15.5" fill="url(#light)"/>
-<circle cx="16" cy="16" r="15.25" fill="none" stroke="{ec}" stroke-opacity="{e0}" stroke-width="0.5"/>
-</svg>"##,
-        b0 = pm_design::css(t.body_top),
-        b1 = pm_design::css(t.body_bottom),
-        lc = pm_design::css(t.light),
-        light = t.light_opacity,
-        ec = pm_design::css(t.edge),
-        e0 = t.edge_top,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">{}</svg>"#,
+        glyph_body(glyph("account")?, &grey)
     );
-    svg_image(&svg, size)
+    svg_image(&svg, NSSize::new(avatar_side(), avatar_side()))
 }
 
 /// A section's tile as PNG bytes at `side` points drawn at `scale` (for a
@@ -1573,8 +1530,7 @@ pub fn tile_image_size(side: f64) -> (f64, f64) {
 pub fn svg_image(svg: &str, size: NSSize) -> Option<Retained<NSImage>> {
     use resvg::{tiny_skia, usvg};
     let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).ok()?;
-    let image = NSImage::initWithSize(NSImage::alloc(), size);
-    for scale in [1., 2.] {
+    bitmap_image(size, |scale| {
         let (w, h) = (
             (size.width * scale).round() as u32,
             (size.height * scale).round() as u32,
@@ -1586,6 +1542,18 @@ pub fn svg_image(svg: &str, size: NSSize) -> Option<Retained<NSImage>> {
             tiny_skia::Transform::from_scale(w as f32 / view.width(), h as f32 / view.height()),
             &mut pixmap.as_mut(),
         );
+        Some(pixmap)
+    })
+}
+/// What `draw` draws at 1× and 2× as one image of `size` points.
+pub(crate) fn bitmap_image(
+    size: NSSize,
+    draw: impl Fn(f64) -> Option<resvg::tiny_skia::Pixmap>,
+) -> Option<Retained<NSImage>> {
+    let image = NSImage::initWithSize(NSImage::alloc(), size);
+    for scale in [1., 2.] {
+        let pixmap = draw(scale)?;
+        let (w, h) = (pixmap.width(), pixmap.height());
         let rep: Retained<NSBitmapImageRep> = unsafe {
             msg_send![
                 NSBitmapImageRep::alloc(),

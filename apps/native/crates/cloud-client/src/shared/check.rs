@@ -14,7 +14,7 @@ use crate::{
 use pm_ext_history::ObjectId;
 use pm_project_history::{
     BranchId,
-    undone::{PastPull, undone},
+    undone::{Maker, PastPull, undone},
 };
 use std::collections::BTreeMap;
 
@@ -56,8 +56,10 @@ pub struct Behind {
     pub changes: usize,
     pub extensions: Vec<ExtensionId>,
     /// Who made them, the newest first, as the server recorded it: nobody
-    /// for someone this account isn't to know.
-    pub by: Vec<String>,
+    /// for someone this account isn't to know, and never this account.
+    pub by: Vec<Who>,
+    /// Some of it is this account's own, from another Mac.
+    pub mine: bool,
 }
 impl State {
     /// The same for a project that says it holds `pulled`.
@@ -76,9 +78,10 @@ impl Behind {
     pub(super) fn again(&mut self, undone: &[&PastPull]) {
         for pull in undone.iter().rev() {
             self.changes += pull.brought.changes;
-            for name in &pull.brought.by {
-                if !self.by.contains(name) {
-                    self.by.push(name.clone());
+            for maker in &pull.brought.by {
+                if !self.by.iter().any(|by| by.id == maker.id) {
+                    let avatar = serde_json::from_value(maker.avatar.clone()).ok();
+                    self.by.push(Who { id: maker.id.clone(), name: maker.name.clone(), avatar });
                 }
             }
         }
@@ -111,7 +114,7 @@ impl Shared<'_> {
         {
             lacking = true;
             let last = self.history.cloud_head()?;
-            (behind.changes, behind.by) = self.behind(&link, last)?;
+            (behind.changes, behind.by, behind.mine) = self.behind(&link, last)?;
         }
         let history = self.extensions();
         let lock = self.lock_of(self.history.head()?)?;
@@ -140,8 +143,10 @@ impl Shared<'_> {
             };
             if !has {
                 behind.extensions.push(line.extension_id.clone());
-                let by = line.by.user.as_ref().map(|who| who.name.clone());
-                behind.by.extend(by.filter(|name| !behind.by.contains(name)));
+                let mine = |id: &str| id == self.account.id;
+                behind.mine |= line.by.user.as_ref().is_some_and(|who| mine(&who.id));
+                let by = line.by.user.as_ref().filter(|who| !mine(&who.id) && !behind.by.iter().any(|by| by.id == who.id));
+                behind.by.extend(by.cloned());
             } else if lock.entries.contains_key(&line.id)
                 && at.tree != line.tree.0
                 && !(refs.role.is_guest() && said(&line.id, at.tree))
@@ -224,17 +229,18 @@ impl Shared<'_> {
         }
         Ok(out)
     }
-    /// How many changes the cloud has after `last`, and by whom.
+    /// How many changes the cloud has after `last`, by whom else, and whether
+    /// some are this account's own.
     pub(super) fn behind(
         &self,
         link: &Link,
         last: Option<ObjectId>,
-    ) -> Result<(usize, Vec<String>)> {
-        let (mut count, mut by) = (0, vec![]);
+    ) -> Result<(usize, Vec<Who>, bool)> {
+        let (mut count, mut by, mut mine) = (0, vec![], false);
         let branch = self.history.branch()?;
         if !branch.is_main() && self.history.cloud_head()?.is_none() {
             // Only this Mac has it: what is new is what Main started with.
-            return Ok((1, by));
+            return Ok((1, by, mine));
         }
         let id = Uuid::new(branch.as_str());
         let mut before = None;
@@ -246,13 +252,13 @@ impl Shared<'_> {
             })?;
             for version in page.commits {
                 if last == Some(version.commit.0) || self.has(version.commit.0)? {
-                    return Ok((count, by));
+                    return Ok((count, by, mine));
                 }
                 count += usize::from(version.made);
-                if let Some(who) = version.by.user
-                    && !by.contains(&who.name)
-                {
-                    by.push(who.name);
+                match version.by.user {
+                    Some(who) if who.id == self.account.id => mine = true,
+                    Some(who) if !by.iter().any(|by: &Who| by.id == who.id) => by.push(who),
+                    _ => {}
                 }
             }
             match page.next {
@@ -260,15 +266,20 @@ impl Shared<'_> {
                 None => break,
             }
         }
-        Ok((count, by))
+        Ok((count, by, mine))
     }
 }
+/// `by` as a pull is remembered to be of.
+pub(super) fn makers(by: &[Who]) -> Vec<Maker> {
+    let maker = |who: &Who| Maker { id: who.id.clone(), name: who.name.clone(), avatar: serde_json::json!(who.avatar) };
+    by.iter().map(maker).collect()
+}
 /// " from Sam", " from Sam and Ada", " from 3 people"; nothing for nobody.
-pub(super) fn from(by: &[String]) -> String {
+pub fn from(by: &[Who]) -> String {
     match by {
         [] => String::new(),
-        [one] => format!(" from {one}"),
-        [one, two] => format!(" from {one} and {two}"),
+        [one] => format!(" from {}", one.name),
+        [one, two] => format!(" from {} and {}", one.name, two.name),
         all => format!(" from {} people", all.len()),
     }
 }

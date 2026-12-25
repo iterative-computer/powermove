@@ -70,7 +70,7 @@ fn status(shared: &Shared<'_>) -> Result<Value, Error> {
         "behind": {
             "changes": state.behind.changes,
             "extensions": state.behind.extensions,
-            "by": state.behind.by,
+            "by": state.behind.by.iter().map(|who| &who.name).collect::<Vec<_>>(),
         },
         "waiting": state.waiting,
         "blocked": state.blocked.iter().map(|extension| &extension.id).collect::<Vec<_>>(),

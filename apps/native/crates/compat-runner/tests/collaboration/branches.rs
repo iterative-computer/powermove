@@ -691,7 +691,7 @@ fn two_people_and_a_branch() {
     one.sets("b", "Sam's on Short");
     one.push();
     let state = two.state();
-    assert_eq!((state.behind.count(), state.behind.by), (1, vec!["Sam".to_owned()]));
+    assert_eq!((state.behind.count(), state.behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (1, vec!["Sam"]));
     // What it would bring can be shown before it is there.
     let (history, newest) = (two.history(), state.newest.unwrap());
     let changes = project_changes::between(
