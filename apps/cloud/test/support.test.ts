@@ -464,12 +464,12 @@ test("a team's storage: what it holds and owes, the unused part of a payment bac
     await data.db.execute(sql`delete from uploads`);
     const file = await t.footage(300), [payment] = await t.payments();
     expect(await team()).toMatchObject({ usedGb: 300, planGb: 250, extra: { limitGb: 100, storedGb: 50, balance: 5, waitingPayment: null }, footageLeaves: null });
-    // 50 GB for 20 days came to a dollar.
+    // 50 GB for 20 days came to 83 cents.
     await t.pass(20);
     expect((await tool('billingHistory', {})).invoices.map(({ id }: { id: string }) => id)).toContain(payment!.invoiceId);
     expect((await call(s, 'refundInvoice', { workspace: t.id, invoiceId: payment!.invoiceId }, as(s, other.id), approved)).error!.message).toContain('Another owner pays');
     const back = await tool('refundInvoice', { invoiceId: payment!.invoiceId });
-    expect([back.ok, Math.round(back.amount * 10)]).toEqual([true, 40]);
+    expect([back.ok, Math.round(back.amount * 10)]).toEqual([true, 42]);
     expect(await tool('refundInvoice', { invoiceId: payment!.invoiceId })).toMatchObject({ ok: false, reason: 'used_up' });
     expect(await tool('keepFootageLonger', { days: 5 })).toEqual({ known: true, ok: false, reason: 'nothing_leaving' });
     await t.pass(1);
@@ -489,7 +489,7 @@ test('support can give back what is left of storage once, whichever payments it 
   const { s } = t, tool = async (invoiceId: string, more: object = {}) => call(s, 'refundInvoice', { workspace: t.id, invoiceId }, as(s), { approvedBy: 'Jude', ...more });
   s.env.MEDIAN_KEY = testKey(); s.env.MEDIAN_TOOLS_URL = 'https://cloud.trypowermove.com/v1/median';
   s.stripe.state.tax = 10;
-  await t.limit(400, 1200); await t.upload(400); await t.upload(150); await data.db.execute(sql`delete from uploads`);
+  await t.limit(400); await t.upload(400); await t.upload(150); await data.db.execute(sql`delete from uploads`);
   await t.footage(550);
   await t.pass(10, { cron: false }); await t.run();
   const paid = await t.payments(), left = async () => Math.round(await storageBalance(data.db, t.id) / 1e7);

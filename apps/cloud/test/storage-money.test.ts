@@ -2,6 +2,7 @@
    who paid to check against. `STORAGE_SEED` and `STORAGE_RUNS` try other orders. */
 import { expect, spyOn, test } from 'bun:test';
 import { sql } from 'drizzle-orm';
+import { monthlyCents } from '../src/billing/storage';
 import type { Data } from '../src/db/client';
 import { rowsOf } from '../src/db/list';
 import { answer, checkout, pay, signer } from './billing-helpers';
@@ -68,7 +69,7 @@ test('coming back each time just before it goes, one month paid in two, costs un
 
 test('extra storage is paid for until it goes, so leaving with a terabyte of it costs no more', quiet(on(async (t, data) => {
   removing(t);
-  await t.limit(750, 2250);
+  await t.limit(750);
   const paid = meter(data);
   expect((await t.upload(1000)).status).toBe(200);
   await data.db.execute(sql`delete from uploads`);
@@ -141,11 +142,11 @@ async function chaos(seed: number, loyal: boolean) {
         if (!seen.has(invoice.id)) {
           seen.add(invoice.id);
           // Only who agreed to it pays, and for no more than that comes to in 45 days.
-          if (ready && invoice.subtotal > Math.ceil(Math.max(agreed, (stored - PLAN) * 10) * 4.5 / 500) * 500) throw new Error(`seed ${seed}: ${invoice.subtotal} cents for ${agreed} GB`);
+          if (ready && invoice.subtotal > Math.ceil(Math.max(agreed, (stored - PLAN) * 10) * 3.75 / 500) * 500) throw new Error(`seed ${seed}: ${invoice.subtotal} cents for ${agreed} GB`);
         }
       }
       if (!paid()) { without++; disputed ||= asked.has(latest().id); }
-      used += Math.max(0, stored * 10 - (planGone && !paid() ? 0 : 250)) * 0.1;
+      used += Math.max(0, stored * 10 - (planGone && !paid() ? 0 : 250)) * 2.5 / 30;
       cents = ofStorage().reduce((sum, { id, subtotal }) => sum + (back.has(id) || asked.has(id) ? 0 : subtotal), 0) - used;
     };
     /** How many files are paid for, or not unpaid for long enough yet. */
@@ -159,7 +160,7 @@ async function chaos(seed: number, loyal: boolean) {
     };
     /** What someone does in the app, whose answers aren't lost on the way. */
     const act = async <T>(what: () => Promise<T>) => { stripe.failRequests(null); through = true; try { return await what(); } finally { through = false; } };
-    const agree = async (gb: number) => { const sign = await signer(t.s, data, holder); return t.s.request('/v2/billing/storage', { json: { limitBytes: gb * GB } }, { ...t.as(holder), ...await sign('raise_storage_limit', { workspaceId: t.id, bytes: String(gb * GB), cents: String(gb * 3) }) }); };
+    const agree = async (gb: number) => { const sign = await signer(t.s, data, holder); return t.s.request('/v2/billing/storage', { json: { limitBytes: gb * GB } }, { ...t.as(holder), ...await sign('raise_storage_limit', { workspaceId: t.id, bytes: String(gb * GB), cents: String(monthlyCents(gb * GB)) }) }); };
     tally(PLAN + EXTRA);
     for (let day = 0; day < 100; day++) {
       deaf = day >= quietFrom && day < quietFrom + 70;

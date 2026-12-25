@@ -1,4 +1,4 @@
-/* Storage past the plan, for workspaces on Aero: 3 cents for a GB stored for 30 days, paid ahead. The balance is what the
+/* Storage past the plan, for workspaces on Aero: 2.5 cents for a GB stored for 30 days, paid ahead. The balance is what the
    cardholder's card was charged, less what each day's storage took from it (the ledger's `storage` rows). It always covers
    the next 30 days of everything past the plan: an upload that would leave it short is paid for before it is let in, and
    the scheduled run tops it up as days go by.
@@ -30,16 +30,18 @@ const INCLUDED = planById('aero').includes.storageBytes;
 export const pastPlan = (used: number) => Math.max(0, used - INCLUDED);
 const NANO = 1e7; // in a cent
 const DAYS = 30;
-/** A day of a byte, in nano-USD, and 30 of them. */
-const DAY = EXTRA_STORAGE.centsPerGb * NANO / 1e9 / DAYS;
-export const monthNano = (bytes: number) => Math.ceil(bytes * DAY * DAYS);
-/** The month's price of so many bytes past the plan, in cents. */
+/** What so many bytes cost for so many days, in nano-USD. Divided once, and last: a price that comes out whole is exactly
+    that, where a rounded price of a day would put it a nano over, and a whole $5 more on the card. */
+const price = (bytes: number, days: number) => bytes * EXTRA_STORAGE.centsPerGb * days / (1e9 / NANO * DAYS);
+export const monthNano = (bytes: number) => Math.ceil(price(bytes, DAYS));
+/** The month's price of so many bytes past the plan, in cents: what is signed for and shown, so a part of one counts whole.
+    The app has the same sum (`collab/paying.rs`). */
 export const monthlyCents = (bytes: number) => Math.ceil(bytes * EXTRA_STORAGE.centsPerGb / 1e9);
 /** How much further than 30 days a renewal pays, so that a large workspace is charged twice a month and not each day. */
 const AHEAD_DAYS = 15;
 
 /** When a balance is used up, with so much stored past the plan. */
-export const untilEmpty = (balance: number, past: number) => new Date(Date.now() + balance / (past * DAY) * 86_400_000);
+export const untilEmpty = (balance: number, past: number) => new Date(Date.now() + balance / price(past, 1) * 86_400_000);
 /** What is left of what was paid, in nano-USD. */
 export async function storageBalance(db: Db, workspaceId: string): Promise<number> {
   const [row] = rowsOf<{ paid: string; spent: string }>(await db.execute(sql`select
@@ -58,7 +60,7 @@ export async function settleStorage(tx: Db, workspaceId: string, used: number): 
   const [account] = rowsOf<{ days: string; past: string }>(await tx.execute(sql`update storage_accounts a set metered_at = greatest(was.metered_at, clock_timestamp()), past_bytes = ${held ? sql`${pastPlan(used)}::bigint` : sql`least(was.past_bytes, ${used}::bigint)`}
     from (select metered_at, past_bytes from storage_accounts where workspace_id = ${workspaceId}::uuid) was where a.workspace_id = ${workspaceId}::uuid returning a.past_bytes as past, extract(epoch from a.metered_at - was.metered_at) / 86400 as days`));
   const past = pastOf(held, Number(account?.past ?? 0));
-  const balance = await storageBalance(tx, workspaceId), cost = Math.min(balance, Math.floor(past(used) * DAY * Number(account?.days ?? 0)));
+  const balance = await storageBalance(tx, workspaceId), cost = Math.min(balance, Math.floor(price(past(used), Number(account?.days ?? 0))));
   if (cost <= 0) return { balance, past };
   const day = new Date().toISOString().slice(0, 10);
   const start = new Date(day);
@@ -71,7 +73,7 @@ const pastOf = (held: boolean, was: number) => (used: number) => held ? pastPlan
 /** The days a plan's part had are up, and nothing was past it: what is left of the money pays for all of it from now
     on, if it does for a week. Whether it did. */
 export async function keepPaid(tx: Db, workspaceId: string, bytes: number): Promise<boolean> {
-  if (await storageBalance(tx, workspaceId) < bytes * DAY * 7) return false;
+  if (await storageBalance(tx, workspaceId) < price(bytes, 7)) return false;
   await tx.update(storageAccounts).set({ pastBytes: bytes }).where(eq(storageAccounts.workspaceId, workspaceId));
   return true;
 }
@@ -146,7 +148,7 @@ export async function topUp(data: Data, env: CloudflareBindings, workspaceId: st
       // Many files at once would be many small charges: each in a day is as large as those before it together, up to what
       // the limit could need.
       const [{ today }] = rowsOf<{ today: string }>(await tx.execute(sql`select coalesce(sum(cents), 0) as today from storage_payments where workspace_id = ${workspaceId}::uuid and state = 'paid' and paid_at > now() - interval '1 day'`)) as [{ today: string }];
-      const want = Math.max(short + bytes * DAY * ahead, ahead ? 0 : Math.min(Number(today) * NANO, monthNano(agreed) - balance));
+      const want = Math.max(short + Math.ceil(price(bytes, ahead)), ahead ? 0 : Math.min(Number(today) * NANO, monthNano(agreed) - balance));
       const [{ holder }] = await tx.select({ holder: stripeCustomers.userId }).from(stripeCustomers).where(eq(stripeCustomers.workspaceId, workspaceId)) as [{ holder: string | null }];
       const [made] = await tx.insert(storagePayments).values({ workspaceId, userId: holder, cents: Math.ceil(want / NANO / EXTRA_STORAGE.stepCents) * EXTRA_STORAGE.stepCents, triedAt: new Date() }).returning();
       return made!;
@@ -307,7 +309,7 @@ export async function renewStorage(data: Data, env: CloudflareBindings): Promise
   }
 }
 
-/** The most a workspace may agree to: a new customer's 1 TB until $30 of storage has been paid for more than 30 days. */
+/** The most a workspace may agree to: a new customer's 1 TB until $25 of storage has been paid for more than 30 days. */
 async function mostBytes(db: Db, workspaceId: string): Promise<number> {
   const [row] = rowsOf<{ cents: string }>(await db.execute(sql`select coalesce(sum(cents - taken_cents), 0) as cents from storage_payments where workspace_id = ${workspaceId}::uuid and state = 'paid' and paid_at < now() - interval '30 days'`));
   return Number(row!.cents) >= monthlyCents(EXTRA_STORAGE.newBytes) ? EXTRA_STORAGE.mostBytes : EXTRA_STORAGE.newBytes;
@@ -334,7 +336,7 @@ export async function setStorageLimit(data: Data, env: CloudflareBindings, payer
 export async function extraStorage(db: Db, env: CloudflareBindings, workspaceId: string, userId: string, used: number) {
   const [account] = await db.select().from(storageAccounts).where(eq(storageAccounts.workspaceId, workspaceId)).limit(1);
   const [limit, balance, open, most, disputed] = [await agreedBytes(db, workspaceId) ?? 0, await storageBalance(db, workspaceId), await paymentUnderWay(db, workspaceId), await mostBytes(db, workspaceId), await storageDisputed(db, workspaceId)];
-  const past = pastOf(await storageLimit(db, workspaceId) >= INCLUDED, account?.pastBytes ?? 0)(used), left = Math.max(0, balance - (account ? Math.floor(past * DAY * Math.max(0, Date.now() - account.meteredAt.getTime()) / 86_400_000) : 0));
+  const past = pastOf(await storageLimit(db, workspaceId) >= INCLUDED, account?.pastBytes ?? 0)(used), left = Math.max(0, balance - (account ? Math.floor(price(past, Math.max(0, Date.now() - account.meteredAt.getTime()) / 86_400_000)) : 0));
   return {
     limit, limitCents: monthlyCents(limit), stored: past, storedCents: monthlyCents(past), balanceCents: Math.round(left / NANO), most, centsPerGb: env.STRIPE_PRICE_STORAGE ? EXTRA_STORAGE.centsPerGb : null,
     paidUntil: past ? untilEmpty(left, past).toISOString() : null, disputed,

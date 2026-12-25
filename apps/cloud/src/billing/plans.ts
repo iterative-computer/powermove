@@ -13,7 +13,7 @@ export const PLANS: readonly Plan[] = [
 ];
 /** More storage than Aero includes, prepaid: this many cents for a GB stored for 30 days, paid in steps of at least $5. A new
     customer may add 1 TB; past 10 TB they talk to us. */
-export const EXTRA_STORAGE = { centsPerGb: 3, stepCents: 500, lookupKey: 'powermove_storage_500', newBytes: 1000 * GB, mostBytes: 10_000 * GB } as const;
+export const EXTRA_STORAGE = { centsPerGb: 2.5, stepCents: 500, lookupKey: 'powermove_storage_500', newBytes: 1000 * GB, mostBytes: 10_000 * GB } as const;
 export const isPlanId = (value: unknown): value is PlanId => PLANS.some(plan => plan.id === value);
 export const isForSale = (value: unknown): value is PlanId => PLANS.some(plan => plan.id === value && plan.forSale);
 export const planById = (id: PlanId): Plan => PLANS.find(plan => plan.id === id)!;
