@@ -1162,6 +1162,24 @@ test("signed out, the panel offers to connect; a stopped service reads as an err
   expect(actions).toEqual([{ type: "connect" }, { type: "retryConnection" }]);
   root.dispose();
 });
+test("why an agent can't start is said by the newest message, not above the thread", async () => {
+  const { root } = mount();
+  const publication = withRows([
+    { id: "history:0", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Make the title larger." } },
+    { id: "history:1", commandId: "", chosen: {}, open: false, value: { role: "assistant", text: "It is larger now." } },
+  ]);
+  Object.assign(publication.native!, { connection: "unavailable", reason: "The team is out of credits." });
+  await root.render(<AgentView publication={publication} send={() => {}} />);
+  const { nodes } = root.inspect();
+  const read = (id: number): string => {
+    const node = nodes.find((one) => one.id === id)!;
+    return JSON.stringify(node.props) + node.text + node.children.map(read).join("");
+  };
+  const shown = read(nodes[0]!.id);
+  expect(shown).toContain("The team is out of credits.");
+  expect(shown.indexOf("The team is out of credits.")).toBeGreaterThan(shown.lastIndexOf("It is larger now."));
+  root.dispose();
+});
 test("a live run keeps its conversation and Stop after its account signs out", async () => {
   const { root } = mount();
   const actions: Action[] = [];

@@ -5628,8 +5628,20 @@ export function AgentView({
   const setup = gate && !harness && empty && !s.draft.text && !s.attachments.length;
   const popover = n.presentation === "popover";
   const welcome = empty && !setup;
+  const cannotRun = gate && !harness ? (
+    <Gate s={s} n={n} send={send} compact={!setup} />
+  ) : fault && (
+    <ErrorNotice
+      raw={n.reason || `${named(s.catalog.providers, s.settings.provider)} couldn’t start.`}
+      fallbackTitle={`${named(s.catalog.providers, s.settings.provider)} couldn’t start`}
+      retry={() => send({ type: "retryConnection" })}
+      id="agent-connect-error"
+    />
+  );
   const after = (
     <>
+            {/* By the newest message, where the person writes. */}
+            {!setup && !empty && cannotRun}
             {!setup && s.runId === null && s.interruptedRun && (
               <InterruptedNotice run={s.interruptedRun} send={send} />
             )}
@@ -5780,15 +5792,7 @@ export function AgentView({
                 </text>
               </div>
             )}
-            {gate && !harness && <Gate s={s} n={n} send={send} compact={!setup} />}
-            {fault && (
-              <ErrorNotice
-                raw={n.reason || `${named(s.catalog.providers, s.settings.provider)} couldn’t start.`}
-                fallbackTitle={`${named(s.catalog.providers, s.settings.provider)} couldn’t start`}
-                retry={() => send({ type: "retryConnection" })}
-                id="agent-connect-error"
-              />
-            )}
+            {(setup || empty) && cannotRun}
             {!setup &&
               (n.loadingHistory ? (
                 <UI.ProgressRow label="Loading earlier messages…" />
