@@ -1027,15 +1027,15 @@ impl EngineHook for PartialSheet {
     fn capture(&self, _: &CaptureRequest) -> Result<Value> {
         unreachable!()
     }
-    fn composition_sheet(
+    fn composition_sheets(
         &self,
-        r: &pm_mcp::media_tools::SheetRequest,
-    ) -> Result<pm_mcp::media_tools::SheetOutput> {
-        assert!(r.cells.len() > 2);
-        Ok(pm_mcp::media_tools::SheetOutput {
+        r: &[pm_mcp::media_tools::SheetRequest],
+    ) -> Result<Vec<pm_mcp::media_tools::SheetOutput>> {
+        assert!(r[0].cells.len() > 2);
+        Ok(vec![pm_mcp::media_tools::SheetOutput {
             image: image("image/jpeg"),
             completed: 2,
-        })
+        }])
     }
 }
 #[test]

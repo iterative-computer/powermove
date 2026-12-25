@@ -1982,7 +1982,6 @@ pub fn command_plan(
                             members: (!convert).then_some(selected),
                             name: None,
                             controls: Value::Array(vec![]),
-                            time,
                         }
                         .into(),
                     ],

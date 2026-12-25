@@ -21,6 +21,8 @@ pub mod scene;
 pub mod validation;
 pub mod sampling;
 pub mod strategy;
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+mod denoise;
 #[cfg(feature = "oidn")]
 pub mod oidn;
 

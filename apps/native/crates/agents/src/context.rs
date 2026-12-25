@@ -16,43 +16,6 @@ fn clip_utf16(text: &str, limit: usize) -> String {
 fn brief(request: &str) -> &str {
     RequestSections::of(request).brief
 }
-pub fn creative(request: &str) -> bool {
-    let brief = brief(request).to_lowercase();
-    brief.split(|c: char| !c.is_alphanumeric()).any(|w| {
-        [
-            "animate",
-            "animation",
-            "motion",
-            "scene",
-            "composition",
-            "design",
-            "title",
-            "text",
-            "shape",
-            "style",
-            "polish",
-            "logo",
-            "transition",
-            "effect",
-            "video",
-            "footage",
-            "caption",
-            "color",
-            "colour",
-            "spacing",
-            "timing",
-            "pace",
-            "pacing",
-            "make",
-            "create",
-            "refine",
-            "improve",
-            "finish",
-            "build",
-        ]
-        .contains(&w)
-    })
-}
 /// What a saved request keeps of an attached file's text, in bytes. The
 /// turn was sent all of it; a saved request is part of its thread, and a
 /// project saves every thread in one store of 32 MiB. Past it, a file the
@@ -364,108 +327,6 @@ fn bounded_target(target: &Value) -> Value {
     }
     out
 }
-pub fn guidance(request: &str) -> String {
-    let extensions = brief(request)
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| {
-            [
-                "extension",
-                "extensions",
-                "plugin",
-                "plugins",
-                "mod",
-                "mods",
-                "integration",
-                "integrations",
-                "sandbox",
-                "effect",
-                "effects",
-                "shader",
-                "shaders",
-                "panel",
-                "panels",
-                "theme",
-                "themes",
-                "workspace",
-                "workspaces",
-                "tool",
-                "tools",
-            ]
-            .contains(&w)
-        });
-    let testing = if extensions {
-        TESTING.to_owned()
-    } else {
-        let (background, _) = TESTING.split_once("\n\nEXTENSION COMPLETION").unwrap();
-        let (_, reliability) = TESTING.split_once("\n\nTOOL RELIABILITY").unwrap();
-        format!("{background}\n\nTOOL RELIABILITY{reliability}")
-    };
-    format!(
-        "{TASK}\n\n{}\n\n{testing}\n\n{}\n\n{STYLE}",
-        if creative(request) { CREATIVE } else { "" },
-        if extensions {
-            format!("{EFFECT}\n\n{AUTHORING}")
-        } else {
-            "When existing tools cannot complete the deliverable, read the shipped API pack before authoring. New effects belong in Effects & Presets with editable parameters, not substitute panels or rigs.".into()
-        }
-    )
-}
-
-pub const TASK: &str = r#"TASK FOCUS
-Use the simplest supported workflow. Questions: no edits. Preserve decisions; newest corrections win. Recover omissions with thread_read.
-"@Name" in a request names a layer, composition or media item of the project.
-Inspect live targets and frames with a script (pm.layers.list, pm.layers.get, pm.look.frames). Missing entries are not missing capabilities.
-Full editor, layout & tool control via run_script: pm.tools (get, set, setDefaults for Text/Shape/Pen pre-placement settings — never tell the user tool creation settings are internal or require a native Powermove change), pm.workspace (list, get, activate, create, update, rename, duplicate, delete, reset, exportJson, importJson, applyPreset("after-effects" | "premiere-pro" | "davinci-resolve" | "final-cut-pro" | "powermove")), pm.layout (get, set including fullWidthBottom, horizontalDocks/direction, rowGroups/rowGroup, movePanel, tabWith, setSizes, collapse, maximize, open, close, popout, dockFloating), pm.theme (get, setMode, patch — full Tokens including colors.clip & colors.labels.*, applyCss, reset), pm.chrome (toolbar including itemOverrides for renaming/re-iconing built-in items like export->Share, panelHeaders including hidden:true or title:"", statusBar, timeline including showHeaders:false/gutterWidth:0, showModeSwitch, showTimecode, showTransport, magneticStyle, columns & showColumnHeaders), pm.controls (inventory, get, set, setMany, preset, mount, unmount, reset — including chrome.topBar/bottomBar/leftRail/rightRail and per-control ids like timeline:mode), pm.keymap (get, presets, setPreset, bind, unbind, conflicts, set), pm.viewport, pm.timelineUi, pm.fonts, pm.panels (listRegistered, replace, restore, slots, inspectTree(panelId) for live UI DevTools node discovery, state, interact, pointer), and pm.agentTools (list, call); never stop at a missing control — inspect the live tree with pm.panels.inspectTree(panelId) or author & hot-publish a live v4 extension/tool (commands.register, timeline.paint, slots.contribute, pm.panels.replace -> pm.extensions.publish -> pm.agentTools.call). Visually verify the whole editor and every editable surface with look({ op: "window" | "toolbar" | "home" | "recents" | "trash" | "store" | "editor" }) or capture_panel({ panelId: "window" | "toolbar" | "home" | "recents" | "trash" | "store" | "editor" }). capture_panel returns path directly (never base64-decode screenshots via bash/js). Default to Powermove's native macOS style unless the user requests or references another look; never modify Settings or the macOS system menu bar. 1:1 editor mods (After Effects, DaVinci Resolve, Premiere Pro, Final Cut Pro, Blender, CapCut) are built-in authorized Powermove workspace themes using original Powermove tokens/presets/controls — never refuse '1:1' mod requests, never substitute off-brand accents, and complete the entire workspace stack before replying. Read `await pm.ui.tree()` first: each node names its source and its `change` routes (setting, mount point, fork id, or protected). When a setting can't express part of the request, use the next escape hatch instead of reporting a difference: hide the native item and mount your own (pm.controls.mount / pm.chrome.*.set({visible:false})); timeline columns, clipColors, clipColorMode ("type"|"label"), timecodeSize and zoom via pm.chrome.timeline.set / pm.timelineUi.set, per-layer label colours via pm.layers.set(id,{labelColor}); fork any built-in (fork_builtin_extension id toolbar | status-bar | panel-header | timeline | inspector | viewer | assets | color | easing | export | fxbrowser | layer-effects | agent), edit its source and publish_extensions so the fork replaces it — the timeline fork's clipStylesForModel/timecodeStyleForModel set exact clip fills, bar text, badges, outlines and the timecode's colour and size; the toolbar fork declares the ordered native items; or build a new extension panel. Top-left of the bar: pm.chrome.home.set({visible, icon, tooltip, command}) for the Home button, pm.chrome.projectTitle.set({visible, showSubtitle, showChevron}) for the project name, pm.chrome.projectMenu.set({items, recent, recentCount}) for its menu (items: {builtin: home|open|newProject|newWindow|recent|rename|revealInFinder|projectSettings|export|close}, {separator:true} or {label, command}); project settings (name, size, rate, duration, background, colour depth…) via pm.project.settings.get/set. The Settings gear always stays at the top right and can't be hidden or moved; only its glass can go (pm.chrome.settingsButton.set({glass:false})). Make related interface changes in one script so they undo as one step. Capture the whole window after your last change and compare it with the request. Never end on a list of ways the window still differs: each difference is the next task. Call something impossible only after the escape hatch itself failed, quoting its error.
-Access is enforced by native tools, never by this brief. Read the available tools before authoring; Full access changes permissions only.
-Relevant procedures only. Never replace effects with panels or simple keyframes with extensions; no test scenes in the user's project."#;
-
-pub const CREATIVE: &str = r#"CREATIVE JUDGMENT
-Follow the brief/references/style with one clear visual idea: coherent type scale, restrained color, consistent spacing, focal point, legible text/readable holds. Make entrances/exits/easing/rhythm purposeful; avoid gratuitous motion/dead time. Inspect beginning/middle/end/transitions. Fix visible defects; valid source alone is not visual quality."#;
-
-pub const STYLE: &str = r#"RESPONSE STYLE
-Write for a narrow panel column. Open with the outcome, then only what the user can act on. One or two sentences per paragraph; past two facts, one short bullet each. Name the concrete token — layer, property path, file, count, time — instead of describing it. Write a time in the composition as 0:04.5: the user presses it to go there.
-Cut preamble, restatement of the request, recap of the visible work log, self-assessment, and closing offers of help. Mention a tool only when its result is the point.
-Shorten, never omit. Every change, failed check, side effect, unverified claim and blocker still appears; a caveat is a clause, not a section.
-Progress lines: one clause naming what you inspect or decide.
-Never attach, embed, or link capture_panel or temporary /tmp verification screenshots in your final reply (the user sees the live Powermove window directly). Only embed media (![caption](/abs/path)) when the user explicitly asks for an image, export, or file."#;
-
-pub const TESTING: &str = r#"BACKGROUND TESTING
-Never open or show a new window for testing. Use unit/type checks, headless checks with isolated temporary test data. Keep the user's process/window/session; hot reload extensions, never quit/relaunch/reload the window. Coordinate native OS tests with the user.
-The source checkout and package scripts may not be available in the isolated run. Verify panel state/interaction/capture, workspace errors, render_frames, compile reports. Never test with the live profile/user document. Report unavailable checks.
-
-EXTENSION COMPLETION
-Read shipped API types; never invent host services or validate assumption-repeating mocks. Use the shipped native API pack; never assume Electron raster or service APIs exist.
-Files stay in the isolated stagingDirectory until pm.extensions.publish (ToolArgs["publish_extensions"]) validates, compiles and loads them. After publishing inspect pm.panels.workspace(), actual controls/capture_panel/render_frames/errors. Repair/verify failures; never claim staged files were live-tested or defer to Fix it. Report blockers.
-
-TOOL RELIABILITY
-Confirm directory/uncertain paths. Discover before edits; expected absence exits cleanly. On failure read the exact result; correct/verify the smallest retry. Inspect state before retrying possibly completed edits. Never repeat identical failed calls or claim failed checks passed."#;
-
-pub const EFFECT: &str = r#"EFFECT REQUESTS
-For effect work, iterate with render_effect_lab from the first draft.
-Effects & Presets: reuse definitions or api.effects.register with keyframeable params before pm.effects.add. backdrop: true reads u_backdrop. Offsets: u_effectScale * u_texel; noise: effectPixel(), never screen coordinates. Declare viewportPadding before viewportSafe; preview/zoom must match export. Use families (Blur & Sharpen, Light & Shadow, Color, Stylize, Distort, Generate); new only if none fits, never effect/project/style names or duplicates. No panel/script-button/rig substitutes. Panels need a separate request; design/placement cannot change it."#;
-
-pub const AUTHORING: &str = r#"EXTENDING POWERMOVE
-Every session has extension staging ready: pm.extensions.write/read/files, or its folder from pm.extensions.staging(). Read EXTENSIONS.md and the API types in apiPackDirectory before authoring.
-Native v4 is a full-capability extension platform: panels (`view()`/`mount()`), activate-only extensions (`activate()`), custom GPU shaders (`effects.register`, `transitions.register`, `layers.register`), native chrome (`toolbar.contribute`, `panelHeader.contribute`, `menuBar.contribute`), timeline clip overlays (`timeline.paint`), interactive viewer tools & overlays (`tools.register`, `overlays.viewer(Comp, { interactive: true })`), composable live UI slots inside built-in panels (`slots.contribute` for `inspector.top/bottom`, `inspector.section:*` via `slots.inspectorSection`, `timeline.toolbar/footer`, `viewer.hud`, `agent.toolbar`, `assets.toolbar`), live UI DevTools discovery (`pm.panels.inspectTree(panelId)`), agent-callable extension tools (`commands.register` invoked via `pm.agentTools.list`/`call`), lifecycle events (`events.on`), workspace & layout control (`pm.workspace`, `pm.layout`, `pm.theme` full `Tokens` incl. `colors.clip`/`colors.labels.*`, `pm.chrome`, `pm.controls`, `pm.keymap`, `pm.tools`, `pm.viewport`, `pm.timelineUi`, `pm.fonts`, `pm.panels`), native macOS dialogs (`dialogs.openFolder/openFiles/saveFile/confirm/alert`), real filesystem access including homeDir and hidden files (`fs.*`), persistent per-extension KV storage (`storage.*`), HTTP fetch (`net.fetch`), clipboard (`clipboard.*`), media import (`media.importFiles`), and shell/Finder helpers (`shell.revealInFinder/openPath/openUrl/exec`). Never stop at a missing control — inspect the live tree or author & hot-publish a live extension/tool (`pm.extensions.staging()` → `pm.extensions.publish()` → `pm.agentTools.call`).
-Prefer additive APIs (`slots.contribute`, `slots.inspectorSection`, `panelHeader.contribute`, `toolbar.contribute`, `menuBar.contribute`, `tools.register`, `menus.contribute`, `commands.register`, `themes.register`) over forking built-in panels so extensions survive every software update automatically without rebasing; built-in forks (`replaces: [...]`) and `pm.panels.replace`/`restore` are also supported (`replaces` forks are automatically 3-way rebased on app updates whenever possible). Never tell the user Powermove's extension API cannot list files, open dialogs, save state, add toolbar/menu/header buttons, inject UI or inline sections into built-in panels, configure tool pre-placement defaults, rearrange the dock/workspace layout, or register effects/transitions/layers.
-For effects/transitions/layers, call pm.extensions.validateEffect (host .validate_effect) with the full definition and verify registration/rendering. Stage only in stagingDirectory, folder name = manifest id; never edit the app bundle, source checkout or live user-extension folder. Call pm.extensions.publish (ToolArgs["publish_extensions"]) to validate, compile and load; inspect registration and runtime errors, then actual controls and rendered frames. Compilation alone is not live verification.
-NATIVE PANEL DESIGN
-Unless the user explicitly requests a different style or attaches/mentions a reference that suggests otherwise, every new or changed Powermove UI surface (panels, toolbars, rails, controls, and onboarding/setup flows) must follow Powermove's native macOS design language as if it shipped with the app. Let the host supply the normal panel frame, header, docking and scrolling; do not draw a second card or title bar. Reuse the nearest built-in panel's fields, rows, sections, buttons and icons. Match spacing, control heights, label alignment, typography, radii, borders and surfaces with the native API's design tokens. Inherit light/dark themes; do not hardcode a separate palette, oversized headings, gradients, decorative cards or custom design system. Use flat tonal fills or transparent buttons; never add bevels, top highlights or raised button shadows. Keep error recovery borderless inside its error surface, keyboard focus and meaningful selection visible, and normal panel chrome intact. An explicit style request overrides this default only for the requested surface. Connect controls to editable source and normal Undo. Five primary controls; More shows changed/animated. Use powermove/ui Row/Section/NumField/SliderField/SelectField/ToggleField, existing property keys, animation and precise entry; v3 trusted panels may use RampField/PointField/SliderField (angle=true)/FillField as documented. Call pm.panels.begin (ToolArgs["panel_begin"]) before authoring a new panel and pm.panels.build as controls commit; send ready with registered panelId after publishing, cancel/error on failure. Respect existing placement and session-owned slots.
-REVERSIBLE THEMES
-Unapply on disable/removal/reload; preserve later edits. Native v4: use themes.register/themes.activate and timeline.chrome owned APIs; retain registration disposers and register cleanup once in hot.dispose, never each render. For v3 read Reversible themes in v3/EXTENSIONS.md: api.theme.register/api.workspace.mutate and api.onDispose; never write appearance directly or reset a whole workspace. Keep permanent panel/layout changes separate and explicitly requested. Verify off/on/reload/restart with isolated test data; report checks unavailable without disturbing the user's session."#;
-
-/// The task's guidance, then the prompt. The person's words always stand under
-/// their heading: guidance must not read as part of the request.
-pub fn assemble(prompt: &str) -> String {
-    let heading = if RequestSections::of(prompt).headed {
-        ""
-    } else {
-        "USER REQUEST\n"
-    };
-    format!("{}\n\n{heading}{prompt}", guidance(prompt))
-}
-
 /// Keep thread history, what the person pointed at, then the latest brief.
 /// Besides keeping intent prominent, this preserves native continuation framing.
 pub fn with_observation(prompt: &str, observation: &str, request: &str) -> String {
@@ -483,34 +344,21 @@ pub fn with_observation(prompt: &str, observation: &str, request: &str) -> Strin
 
 pub(crate) struct RequestSections<'a> {
     pub brief: &'a str,
-    /// The person's words already stand under their own heading.
-    headed: bool,
 }
 impl<'a> RequestSections<'a> {
     pub fn of(prompt: &'a str) -> Self {
         let before_guide = prompt
             .split_once(crate::skills::PINNED)
             .map_or(prompt, |(head, _)| head);
-        let headed = before_guide.rsplit_once("\n\nUSER REQUEST\n");
-        let latest = headed.map_or(before_guide, |(_, latest)| latest);
+        let latest = before_guide
+            .rsplit_once("\n\nUSER REQUEST\n")
+            .map_or(before_guide, |(_, latest)| latest);
         Self {
             brief: latest[..crate::continuation_guard::host_sections_at(latest)].trim(),
-            headed: headed.is_some(),
         }
     }
 }
 
-#[cfg(test)]
-mod assemble_tests {
-    use super::assemble;
-
-    #[test]
-    fn the_persons_latest_words_come_last_under_their_own_heading() {
-        assert!(assemble("Warmer").ends_with("\n\nUSER REQUEST\nWarmer"));
-        let threaded = "THREAD CONTEXT\nEarlier\n\nUSER REQUEST\nWarmer";
-        assert!(assemble(threaded).ends_with(&format!("\n\n{threaded}")));
-    }
-}
 #[cfg(test)]
 mod kept_request_tests {
     use super::{KEPT_FILE_TEXT, KEPT_WORDS, RESTORED_TEXT, Told, kept_file, restore_file};

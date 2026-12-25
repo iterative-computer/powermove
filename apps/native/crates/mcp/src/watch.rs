@@ -13,7 +13,7 @@
 //! so a run on either gets its frames four to a contact sheet, each cell
 //! stamped with its time.
 
-use crate::media_tools::{self, Frame, FrameRequest, MediaSource, SheetRequest, Sound, SoundRequest, Stop, Voice};
+use crate::media_tools::{self, Frame, FrameRequest, MediaSource, SheetOutput, SheetRequest, Sound, SoundRequest, Stop, Voice};
 use crate::services::{FrozenProject, Image, MediaOperation, MediaRequest};
 use crate::{CaptureRequest, EngineHook, Error, Result};
 use serde_json::{Value, json};
@@ -219,10 +219,13 @@ impl Ask {
         };
         let fps = match &args["fps"] {
             Value::Null => None,
+            // Faster than it can watch is watched as fast as it can: the
+            // result says the rate.
             v => Some(
                 v.as_f64()
-                    .filter(|f| f.is_finite() && *f > 0. && *f <= FPS_MAX)
-                    .ok_or_else(|| Error::invalid(format!("pm.watch: fps is frames a second, above 0 and at most {FPS_MAX}; got {v}.")))?,
+                    .filter(|f| f.is_finite() && *f > 0.)
+                    .map(|f| f.min(FPS_MAX))
+                    .ok_or_else(|| Error::invalid(format!("pm.watch: fps is frames a second, above 0; got {v}.")))?,
             ),
         };
         let width = match &args["width"] {
@@ -611,55 +614,56 @@ pub fn frames(
         }
         Layout::Sheets => {
             let aspect = picture.0 / picture.1.max(1.);
-            'sheets: for (k, chunk) in plan.times.chunks(SHEET_CELLS).enumerate() {
-                // A composition sheet may come back with a finished prefix:
-                // the rest of its cells go on another sheet, which counts.
-                let mut from = 0;
-                while from < chunk.len() {
-                    if seen.images.len() >= images {
-                        break 'sheets;
-                    }
-                    if stop.now() {
-                        seen.stopped = true;
-                        break 'sheets;
-                    }
-                    let left = &chunk[from..];
-                    let mut sheet = media_tools::plan_sheet(left.len(), aspect, Some(sheet_columns(aspect).min(left.len())));
-                    if let Some(w) = width.filter(|w| *w < sheet.cell_width) {
-                        sheet.cell_height = ((f64::from(sheet.cell_height) * f64::from(w) / f64::from(sheet.cell_width) / 2.).round().max(1.) * 2.) as u32;
-                        sheet.cell_width = w;
-                    }
-                    seen.size = (sheet.cell_width, sheet.cell_height);
-                    let first = k * SHEET_CELLS + from;
-                    let request = SheetRequest {
-                        request: target.request.clone(),
-                        source: target.source.clone(),
-                        cells: (first..first + left.len()).map(cell).collect(),
-                        plan: sheet,
-                        stop: stop.clone(),
-                    };
-                    let drawn = if target.kind == Kind::Composition {
-                        engine.composition_sheet(&request).map(|out| (out.image, out.completed.clamp(1, left.len())))
-                    } else {
-                        engine.sheet(&request).map(|image| (image, left.len()))
-                    };
-                    let cut = stop.now();
-                    let (png, done) = match drawn {
-                        Ok(drawn) => drawn,
-                        Err(_) if cut => {
-                            seen.stopped = true;
-                            break 'sheets;
+            let mut from = 0;
+            while from < plan.times.len() && seen.images.len() < images && !seen.stopped {
+                if stop.now() {
+                    seen.stopped = true;
+                    break;
+                }
+                let starts = (from..plan.times.len()).step_by(SHEET_CELLS).take(images - seen.images.len());
+                let sheets: Vec<SheetRequest> = starts
+                    .map(|first| {
+                        let count = (plan.times.len() - first).min(SHEET_CELLS);
+                        let mut sheet = media_tools::plan_sheet(count, aspect, Some(sheet_columns(aspect).min(count)));
+                        if let Some(w) = width.filter(|w| *w < sheet.cell_width) {
+                            sheet.cell_height = ((f64::from(sheet.cell_height) * f64::from(w) / f64::from(sheet.cell_width) / 2.).round().max(1.) * 2.) as u32;
+                            sheet.cell_width = w;
                         }
-                        Err(e) => return Err(e),
-                    };
-                    let (jpeg, _) = to_jpeg(&png)?;
-                    seen.images.push((left[..done].to_vec(), jpeg));
+                        SheetRequest {
+                            request: target.request.clone(),
+                            source: target.source.clone(),
+                            cells: (first..first + count).map(cell).collect(),
+                            plan: sheet,
+                            stop: stop.clone(),
+                        }
+                    })
+                    .collect();
+                // The composition's sheets are one look; it may come back
+                // with those finished, and the rest take another.
+                let sheets = if target.kind == Kind::Composition { &sheets[..] } else { &sheets[..1] };
+                let drawn = if target.kind == Kind::Composition {
+                    engine.composition_sheets(sheets)
+                } else {
+                    engine.sheet(&sheets[0]).map(|image| vec![SheetOutput { image, completed: sheets[0].cells.len() }])
+                };
+                let cut = stop.now();
+                let drawn = match drawn {
+                    Ok(drawn) if !drawn.is_empty() => drawn,
+                    Err(_) if cut => vec![],
+                    Ok(_) => return Err(Error::invalid("The composition did not render every frame watched.")),
+                    Err(e) => return Err(e),
+                };
+                for (request, sheet) in sheets.iter().zip(drawn) {
+                    let done = sheet.completed.clamp(1, request.cells.len());
+                    let (jpeg, _) = to_jpeg(&sheet.image)?;
+                    seen.images.push((plan.times[from..from + done].to_vec(), jpeg));
+                    seen.size = (request.plan.cell_width, request.plan.cell_height);
                     from += done;
-                    if cut {
-                        seen.stopped = true;
-                        break 'sheets;
+                    if done < request.cells.len() {
+                        break;
                     }
                 }
+                seen.stopped = cut;
             }
         }
     }
@@ -1038,6 +1042,7 @@ pub fn label(name: &str, start: f64, end: f64, frames: Option<usize>, heard: &st
     let heard = match heard {
         "sound" => "with sound",
         "transcript" => "with transcript",
+        "unheard" => "nothing heard",
         _ => "no sound",
     };
     let frames = match frames {
@@ -1111,11 +1116,28 @@ pub fn watch(
     }
     let images = viewer.layout.images_cap().min(room.images);
     stopped(stop)?;
-    let mut seen = if plan.times.is_empty() || images == 0 {
-        Seen::default()
-    } else {
-        frames(engine, &target, &plan, viewer.layout, ask.width, images, stop)?
-    };
+    // Its frames are drawn while its sound is read, and what was said starts
+    // being transcribed as soon as the sound names the clips: the three take
+    // as long as the slowest.
+    let (seen, listened) = std::thread::scope(|threads| {
+        let drawing = threads.spawn(|| {
+            if plan.times.is_empty() || images == 0 {
+                return Ok(Seen::default());
+            }
+            frames(engine, &target, &plan, viewer.layout, ask.width, images, stop)
+        });
+        let listened = (ask.sound && target.silent.is_none()).then(|| listen(engine, &target, &plan, stop));
+        if let Some(Ok(sound)) = &listened
+            && (viewer.reads || viewer.hears.is_err())
+            && !(sound.speech.is_empty() && plan.end - plan.start >= VOICE_WINDOW)
+            && !stop.now()
+            && let Ok(asked) = Asked::of(&target, &plan, &sound.voices, true)
+        {
+            asked.start(ears);
+        }
+        (drawing.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), listened)
+    });
+    let mut seen = seen?;
     // Stopped (the script's Stop, its time running out) after it began: it
     // hands back what it took by then, marked partial.
     let mut cut_off = seen.stopped;
@@ -1160,12 +1182,7 @@ pub fn watch(
         cut_off = true;
         no_sound = Some(STOPPED_SOUND.into());
     } else {
-        let listened = listen(engine, &target, &plan, stop);
-        if stop.now() {
-            cut_off = true;
-        }
-        match listened {
-            _ if cut_off => no_sound = Some(STOPPED_SOUND.into()),
+        match listened.expect("read beside the frames") {
             // Whether there is sound is the mix's to say: one that sounds
             // where the mixer names none of its clips is still heard.
             Ok(s) if s.voices.is_empty() && target.kind != Kind::Media && !sounds(&s) => {
@@ -1339,7 +1356,9 @@ pub fn watch(
             .collect::<Vec<_>>()
             .join("; "),
     };
-    let watched = label(&target.name, plan.start, plan.end, target.picture.map(|_| shown.len()), heard);
+    // Its words may still be on their way: that is not a clip with no sound.
+    let row = if heard == "nothing" && listened { "unheard" } else { heard };
+    let watched = label(&target.name, plan.start, plan.end, target.picture.map(|_| shown.len()), row);
     let mut summary = json!({
         "watched": watched,
         "of": {"kind": target.kind.name(), "id": target.id, "name": target.name},
@@ -1455,6 +1474,100 @@ fn read_seconds_max(span: f64) -> f64 {
     (span * WATCH_TRANSCRIBES as f64).max(60.)
 }
 
+/// Whether what `asset` says can be read, or why not.
+fn readable(project: &Value, asset: &str) -> std::result::Result<(), String> {
+    if asset.is_empty() || asset.starts_with("file:") {
+        return Err("a file read by path isn't transcribed (import it to read what it says)".into());
+    }
+    if tracks(project, asset) == Tracks::Some {
+        return Err("it plays only some of its audio tracks and its transcript reads the file's main one (pm.media.transcribe)".into());
+    }
+    Ok(())
+}
+
+/// The reads that say what `voices` say in the watched span: only what they
+/// play (windows of each file, those within 30 s of each other as one); a
+/// watch that waits starts at most [`WATCH_TRANSCRIBES`] of them, those
+/// heard longest first, reading at most [`read_seconds_max`] of their media.
+struct Asked<'v> {
+    /// The voices heard, and for how long.
+    heard: Vec<(&'v Voice, f64)>,
+    /// (asset, window, seconds heard).
+    reads: Vec<(String, [f64; 2], f64)>,
+    /// Each voice's reads, and when it plays what each of them holds.
+    read_of: Vec<Vec<usize>>,
+    plays: Vec<Vec<(usize, [f64; 2])>>,
+    started: Vec<usize>,
+    /// Those past `most` seconds of media.
+    over: Vec<usize>,
+    most: f64,
+}
+impl<'v> Asked<'v> {
+    fn of(target: &Target, plan: &Plan, voices: &'v [Voice], wait: bool) -> std::result::Result<Self, String> {
+        let project = &target.request.snapshot.project;
+        // A clip whose file plays more than one audio stream is a voice for
+        // each, on one time map: its words are said once.
+        let mut heard: Vec<(&Voice, f64)> = vec![];
+        for v in voices {
+            let d = sounding(v, plan.start, plan.end);
+            if d > 1e-3 && !heard.iter().any(|(h, _)| h.asset == v.asset && h.runs == v.runs) {
+                heard.push((v, d));
+            }
+        }
+        if heard.is_empty() {
+            return Err(if target.kind == Kind::Composition { "no clip plays sound in this span" } else { "nothing plays sound in this span" }.into());
+        }
+        // The windows read, (asset, window, seconds heard), each file's in
+        // order and those within 30 s of each other as one; and each voice's.
+        let mut stretches: Vec<(usize, [f64; 2], f64, [f64; 2])> = vec![];
+        for (i, (v, _)) in heard.iter().enumerate() {
+            stretches.extend(media_windows(v).into_iter().map(|(window, seconds, played)| (i, window, seconds, played)));
+        }
+        stretches.sort_by(|a, b| heard[a.0].0.asset.cmp(&heard[b.0].0.asset).then(a.1[0].total_cmp(&b.1[0])));
+        let mut reads: Vec<(String, [f64; 2], f64)> = vec![];
+        let mut read_of: Vec<Vec<usize>> = vec![vec![]; heard.len()];
+        // When each voice plays what each of its reads holds.
+        let mut plays: Vec<Vec<(usize, [f64; 2])>> = vec![vec![]; heard.len()];
+        for (i, window, seconds, played) in stretches {
+            let asset = &heard[i].0.asset;
+            if reads.last().is_some_and(|(a, w, _)| a == asset && window[0] <= w[1] + 30.) {
+                let (_, w, total) = reads.last_mut().unwrap();
+                w[1] = w[1].max(window[1]);
+                *total += seconds;
+            } else {
+                reads.push((asset.clone(), window, seconds));
+            }
+            let k = reads.len() - 1;
+            if !read_of[i].contains(&k) {
+                read_of[i].push(k);
+            }
+            plays[i].push((k, played));
+        }
+        let mut longest: Vec<usize> = (0..reads.len()).filter(|k| readable(project, &reads[*k].0).is_ok()).collect();
+        longest.sort_by(|a, b| reads[*b].2.total_cmp(&reads[*a].2));
+        let most = read_seconds_max(plan.end - plan.start);
+        let (mut started, mut over, mut left) = (vec![], vec![], most);
+        for k in longest.into_iter().filter(|_| wait) {
+            let seconds = reads[k].1[1] - reads[k].1[0];
+            if started.len() == WATCH_TRANSCRIBES {
+                break;
+            } else if seconds > left {
+                over.push(k);
+            } else {
+                left -= seconds;
+                started.push(k);
+            }
+        }
+        Ok(Self { heard, reads, read_of, plays, started, over, most })
+    }
+    /// Starts the transcriptions, those already running or kept left alone.
+    fn start(&self, ears: &mut dyn Ears) {
+        if !self.started.is_empty() {
+            ears.start(&self.started.iter().map(|k| (self.reads[*k].0.clone(), self.reads[*k].1)).collect::<Vec<_>>());
+        }
+    }
+}
+
 /// The words said in the watched span, in its seconds: each voice's media's
 /// words where it plays them, and a note when some of it isn't known. Only
 /// what the voices play is read (windows of each file, those within 30 s of
@@ -1462,72 +1575,10 @@ fn read_seconds_max(span: f64) -> f64 {
 /// [`WATCH_TRANSCRIBES`] of them, those heard longest first, reading at most
 /// [`read_seconds_max`] of their media.
 fn said(target: &Target, plan: &Plan, voices: &[Voice], ears: &mut dyn Ears, wait: bool) -> std::result::Result<(Vec<Word>, Option<String>), String> {
-    let project = &target.request.snapshot.project;
-    // A clip whose file plays more than one audio stream is a voice for
-    // each, on one time map: its words are said once.
-    let mut heard: Vec<(&Voice, f64)> = vec![];
-    for v in voices {
-        let d = sounding(v, plan.start, plan.end);
-        if d > 1e-3 && !heard.iter().any(|(h, _)| h.asset == v.asset && h.runs == v.runs) {
-            heard.push((v, d));
-        }
-    }
-    if heard.is_empty() {
-        return Err(if target.kind == Kind::Composition { "no clip plays sound in this span" } else { "nothing plays sound in this span" }.into());
-    }
-    let readable = |asset: &str| -> std::result::Result<(), String> {
-        if asset.is_empty() || asset.starts_with("file:") {
-            return Err("a file read by path isn't transcribed (import it to read what it says)".into());
-        }
-        if tracks(project, asset) == Tracks::Some {
-            return Err("it plays only some of its audio tracks and its transcript reads the file's main one (pm.media.transcribe)".into());
-        }
-        Ok(())
-    };
-    // The windows read, (asset, window, seconds heard), each file's in
-    // order and those within 30 s of each other as one; and each voice's.
-    let mut stretches: Vec<(usize, [f64; 2], f64, [f64; 2])> = vec![];
-    for (i, (v, _)) in heard.iter().enumerate() {
-        stretches.extend(media_windows(v).into_iter().map(|(window, seconds, played)| (i, window, seconds, played)));
-    }
-    stretches.sort_by(|a, b| heard[a.0].0.asset.cmp(&heard[b.0].0.asset).then(a.1[0].total_cmp(&b.1[0])));
-    let mut reads: Vec<(String, [f64; 2], f64)> = vec![];
-    let mut read_of: Vec<Vec<usize>> = vec![vec![]; heard.len()];
-    // When each voice plays what each of its reads holds.
-    let mut plays: Vec<Vec<(usize, [f64; 2])>> = vec![vec![]; heard.len()];
-    for (i, window, seconds, played) in stretches {
-        let asset = &heard[i].0.asset;
-        if reads.last().is_some_and(|(a, w, _)| a == asset && window[0] <= w[1] + 30.) {
-            let (_, w, total) = reads.last_mut().unwrap();
-            w[1] = w[1].max(window[1]);
-            *total += seconds;
-        } else {
-            reads.push((asset.clone(), window, seconds));
-        }
-        let k = reads.len() - 1;
-        if !read_of[i].contains(&k) {
-            read_of[i].push(k);
-        }
-        plays[i].push((k, played));
-    }
-    let mut longest: Vec<usize> = (0..reads.len()).filter(|k| readable(&reads[*k].0).is_ok()).collect();
-    longest.sort_by(|a, b| reads[*b].2.total_cmp(&reads[*a].2));
-    let most = read_seconds_max(plan.end - plan.start);
-    let (mut started, mut over, mut left) = (vec![], vec![], most);
-    for k in longest.into_iter().filter(|_| wait) {
-        let seconds = reads[k].1[1] - reads[k].1[0];
-        if started.len() == WATCH_TRANSCRIBES {
-            break;
-        } else if seconds > left {
-            over.push(k);
-        } else {
-            left -= seconds;
-            started.push(k);
-        }
-    }
-    if !started.is_empty() {
-        ears.start(&started.iter().map(|k| (reads[*k].0.clone(), reads[*k].1)).collect::<Vec<_>>());
-    }
+    let asked = Asked::of(target, plan, voices, wait)?;
+    asked.start(ears);
+    let readable = |asset: &str| readable(&target.request.snapshot.project, asset);
+    let Asked { heard, reads, read_of, plays, started, over, most } = asked;
     let mut known: std::collections::HashMap<usize, std::result::Result<Vec<Word>, String>> = Default::default();
     let mut words = vec![];
     let mut read_any = false;
@@ -1645,7 +1696,8 @@ mod tests {
         assert_eq!(Ask::parse(&json!({})).unwrap(), Ask { sound: true, ..Default::default() });
         let a = Ask::parse(&json!({"start": 1.5, "end": 4, "fps": 2, "width": 1024, "sound": false})).unwrap();
         assert_eq!(a, Ask { start: Some(1.5), end: Some(4.), fps: Some(2.), width: Some(1024), sound: false });
-        assert!(Ask::parse(&json!({"fps": 30})).unwrap_err().message.contains("at most 8"));
+        assert_eq!(Ask::parse(&json!({"fps": 30})).unwrap().fps, Some(FPS_MAX));
+        assert!(Ask::parse(&json!({"fps": 0})).unwrap_err().message.contains("above 0"));
         assert!(Ask::parse(&json!({"width": 4000})).unwrap_err().message.contains("160–1536"));
         assert!(Ask::parse(&json!({"start": -1})).unwrap_err().message.contains("start is seconds"));
         assert!(Ask::parse(&json!({"sound": "yes"})).unwrap_err().message.contains("true or false"));
@@ -2083,6 +2135,7 @@ mod tests {
         assert_eq!(label("IMG_6476.MOV", 0., 9.03, Some(27), "sound"), "IMG_6476.MOV 0:00–0:09 · 27 frames · with sound");
         assert_eq!(label("ENT", 0., 43.5, Some(22), "transcript"), "ENT 0:00–0:44 · 22 frames · with transcript");
         assert_eq!(label("bed.wav", 0., 30., None, "nothing"), "bed.wav 0:00–0:30 · no picture · no sound");
+        assert_eq!(label("talk.mov", 0., 90., Some(30), "unheard"), "talk.mov 0:00–1:30 · 30 frames · nothing heard");
         assert_eq!(label("talk.mov", 200., 300., Some(0), "sound"), "talk.mov 3:20–5:00 · 0 frames · with sound");
         assert_eq!(clock(61.234, true), "1:01.23");
     }

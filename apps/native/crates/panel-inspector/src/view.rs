@@ -459,8 +459,14 @@ impl Inspector {
         {
             return self.initial_weight(&id.layer, &axis, time);
         }
+        // Text saved without an outline still offers one.
+        let unset = matches!(id.path.as_str(), "c.stroke" | "c.strokeColor")
+            && node_text(layer, "type") == "text";
         value
             .map(Node::to_value)
+            .or_else(|| {
+                unset.then(|| pm_kernel::commands::layers::content_default(&id.path[2..])).flatten()
+            })
             .ok_or_else(|| InspectorError::MissingProperty(id.clone()))
     }
     pub(crate) fn key_at(

@@ -777,17 +777,25 @@ impl Drop for ActiveClientGuard {
 }
 
 #[cfg(test)]
-fn connection<T: ToolConnection>(stream: Stream, token: String, session: T) -> Result<()> {
-    connection_with_handoff(stream, token, Some(session), 0, None)
+fn connection<T: ToolConnection + Send + 'static>(
+    stream: Stream,
+    token: String,
+    session: T,
+) -> Result<()> {
+    connection_with_handoff(stream, token, Some(session), 0, None, || unreachable!())
 }
 
-fn connection_with_handoff<T: ToolConnection>(
+fn connection_with_handoff<T: ToolConnection + Send + 'static>(
     mut stream: Stream,
     token: String,
     mut session: Option<T>,
     client_id: u64,
     handoff: Option<Arc<ServerHandoff>>,
+    factory: impl Fn() -> T,
 ) -> Result<()> {
+    let mut provider = None;
+    let mut client = None;
+    let turn = Arc::new(Mutex::new(None::<T>));
     // macOS accepted sockets inherit the listener's nonblocking flag.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -823,12 +831,15 @@ fn connection_with_handoff<T: ToolConnection>(
                 if let Some(run) = m["agentRun"].as_str()
                     && let Some(active) = session.as_mut()
                 {
+                    provider = pm_agents::transport::AgentConnection::claim(run);
                     active.bind_agent_run(run);
                 }
                 if let Some(name) = m["client"]["name"].as_str()
                     && let Some(active) = session.as_mut()
                 {
-                    active.bind_client(name, m["client"]["version"].as_str().unwrap_or_default());
+                    let version = m["client"]["version"].as_str().unwrap_or_default();
+                    client = Some((name.to_owned(), version.to_owned()));
+                    active.bind_client(name, version);
                 }
                 reader.get_ref().set_read_timeout(None)?;
                 write_json(&mut stream, &json!({"id":id,"result":{"connected":true}}))?;
@@ -860,7 +871,9 @@ fn connection_with_handoff<T: ToolConnection>(
                 // The client's own name and version, once it says them.
                 Some("client") => {
                     if let (Some(name), Some(active)) = (m["params"]["name"].as_str(), session.as_mut()) {
-                        active.bind_client(name, m["params"]["version"].as_str().unwrap_or_default());
+                        let version = m["params"]["version"].as_str().unwrap_or_default();
+                        client = Some((name.to_owned(), version.to_owned()));
+                        active.bind_client(name, version);
                     }
                     json!({"id":id,"result":{}})
                 }
@@ -871,9 +884,40 @@ fn connection_with_handoff<T: ToolConnection>(
                     json!({"id":id,"result":active.list()?})
                 }
                 Some("tools/call") => {
-                    let active = session
-                        .as_mut()
-                        .ok_or_else(|| Error::invalid("MCP session closed"))?;
+                    // The socket outlives a turn, but its edits, presence and
+                    // cancellation flag belong to a single grant.
+                    let mut held;
+                    let active = if let Some(provider) = &provider {
+                        held = turn.lock().unwrap();
+                        let ending = turn.clone();
+                        let Some(token) = provider.admit(move || {
+                            // Never wait for a running tool. Retire the process
+                            // instead, letting the socket's lost flag halt it.
+                            let Ok(mut held) = ending.try_lock() else {
+                                return false;
+                            };
+                            held.take()
+                                .is_none_or(|mut session| session.disconnect().is_ok())
+                        }) else {
+                            write_json(
+                                &mut stream,
+                                &json!({"id":id,"error":"This agent run is no longer active."}),
+                            )?;
+                            continue;
+                        };
+                        held.get_or_insert_with(|| {
+                            let mut fresh = factory();
+                            fresh.bind_agent_run(&token);
+                            if let Some((name, version)) = &client {
+                                fresh.bind_client(name, version);
+                            }
+                            fresh
+                        })
+                    } else {
+                        session
+                            .as_mut()
+                            .ok_or_else(|| Error::invalid("MCP session closed"))?
+                    };
                     if let (Some(name), true) = (m["name"].as_str(), m["arguments"].is_object()) {
                         let _watch = active
                             .lost_flag()
@@ -900,6 +944,9 @@ fn connection_with_handoff<T: ToolConnection>(
         }
         Ok(())
     })();
+    if let Some(mut active) = turn.lock().unwrap().take() {
+        let _ = active.disconnect();
+    }
     let cleanup = match session.take() {
         Some(mut active) => active.disconnect(),
         None => Ok(()),
@@ -1084,6 +1131,7 @@ impl LoopbackServer {
                                 Some(factory()),
                                 client_id,
                                 handoff,
+                                || factory(),
                             ) {
                                 eprintln!("MCP connection ended: {e}");
                             }

@@ -26,6 +26,7 @@ pub(crate) fn spawn_project(
     spec: ProcessSpec,
     run: codex::Run,
     before_spawn: Option<BeforeSpawn>,
+    warm: Option<super::Warm>,
     launch_turn: impl FnMut(Option<String>, Vec<Direction>) -> Result<Handle, String> + Send + 'static,
 ) -> Result<Handle, String> {
     let run_id = run.id.clone();
@@ -42,6 +43,7 @@ pub(crate) fn spawn_project(
         initial,
         Some(fallback),
         before_spawn,
+        warm,
     ))
 }
 

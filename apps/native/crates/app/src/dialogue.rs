@@ -205,6 +205,8 @@ pub fn reading(
         return Ok(r);
     }
     let started = std::time::Instant::now();
+    // Someone waits: its second looks don't queue behind another clip's import.
+    let _ahead = background.is_none().then(crate::transcripts::get).flatten().map(|t| t.ahead());
     let pcm = transcription::listen(path, &[])?.ok_or("This file has no audio.")?;
     let sound = Arc::new(Sound::of(Levels::from_pcm(&pcm, RATE)));
     let (levels, room) = (&sound.levels, &sound.room);
@@ -221,10 +223,14 @@ pub fn reading(
     // "a", "uh", "um"), says when a short word is the word itself and not a
     // drawn-out hesitation, and hears nothing where a re-read hole's words
     // were made up of music or noise.
-    let ear: Option<Vec<Word>> = (transcript.timing == "word")
-        .then(transcription::word_aligner)
-        .flatten()
-        .map(|aligner| pm_transcribe::align::greedy(&aligner.emissions(&pcm)));
+    // The transcription heard it on the way; a transcript kept from before
+    // that is heard here.
+    let ear: Option<Vec<Word>> = transcript.ear.clone().or_else(|| {
+        (transcript.timing == "word")
+            .then(transcription::word_aligner)
+            .flatten()
+            .map(|aligner| pm_transcribe::align::greedy(&aligner.emissions(&pcm)))
+    });
     let voiced = pm_transcribe::voice::Voice::read(&pcm, RATE, &heard);
     let quiet = voiced.quiet(levels, &sound.quiet);
     // Word times brought in to the sound, so the waits they covered show.
@@ -788,6 +794,7 @@ mod tests {
             duration: 3.,
             segments: vec![Segment { text: "one two".into(), start: 0.2, end: 2.8, words }],
             timing: "word".into(),
+            ear: None,
         };
         let cancel = Arc::new(AtomicBool::new(true));
         let read = reading(&media, &profile, &transcript, None, cancel, None);

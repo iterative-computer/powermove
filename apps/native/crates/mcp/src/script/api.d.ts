@@ -58,7 +58,7 @@ interface SplitEdit { picture: Seconds; sound: Seconds; kind: "L" | "J" | "cut";
 interface ToLength { duration: Seconds; frames: number; fps: number; trimmed?: { clip: LayerId; from: Seconds; to: Seconds }[]; aligned?: { layer: LayerId; end?: Seconds; removed?: true }[] }
 interface Crossfaded { at: Seconds; duration: Seconds; how: string; clips: [LayerId, LayerId]; audio?: [LayerId, LayerId] }
 interface StatOptions extends GraphicsStyle { at: Seconds; duration?: Seconds; kicker?: string; label?: string; place?: "lowerLeft" | "lowerRight" | "upperLeft" | "upperRight" | "center"; count?: boolean; countFrom?: number }
-interface StatCard { plate: LayerId; bar: LayerId; kicker: LayerId | null; value: LayerId; label: LayerId | null; layers: LayerId[]; start: Seconds; end: Seconds; counts?: { from: string; to: string } }
+interface StatCard { plate: LayerId; kicker: LayerId | null; value: LayerId; label: LayerId | null; layers: LayerId[]; start: Seconds; end: Seconds; counts?: { from: string; to: string } }
 interface EndCardOptions extends GraphicsStyle { at?: Seconds; duration?: Seconds; kicker?: string; cta?: string }
 interface EndCard { backdrop: LayerId; kicker: LayerId | null; headline: LayerId; button: LayerId | null; cta: LayerId | null; fade: LayerId; layers: LayerId[]; start: Seconds; end: Seconds }
 interface CountOptions { to: number; from?: number; start?: Seconds; end?: Seconds; decimals?: number; separator?: string; prefix?: string; suffix?: string; ease?: Ease }
@@ -82,7 +82,7 @@ declare namespace pm {
   function help(topic?: string): string;
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids): each comes back as an image, and the result's `shown` names its label and the file it was written to, to open when images don't reach you. A script that fails still shows them. */
   /** Never fails the script: past 16 images (or a frame not from pm.look/pm.media) the rest are left out, with a `warning` (logged too). Where frames come four to a contact sheet (Claude, Aero), pm.watch's sheets count toward the 16. */
-  function show(...frames: readonly FrameHandle[]): ShowResult;
+  function show(...frames: readonly (FrameHandle | readonly FrameHandle[])[]): ShowResult;
   /** Watch a span as a person does: its frames in time order, handed back with the script's result (each after a line with its time), and its sound. A model that hears gets the sound itself (16 kHz mono WAV after the frames, at most 120 s a watch); one that doesn't, or is handed only part of the span's sound, gets what was said (`transcript`: the clips' words where the mix plays them, read only for what they play, never waited on past 20 s) and where it holds speech, music and silence (`sound`). `heard` and `why` say what reached you. Use it to judge timing, motion, delivery and sound together; pm.look for a still you mean to compare. */
   /** `of`: a clip (composition time: its own picture and sound as it plays there), a media file (source time), or "composition" (what the person sees and hears). Without `fps` it takes the fastest rate whose frames fit (a 9 s clip at 3 fps is 27 frames; a minute at 0.75 fps). At most 48 frames a watch (32 on 8 sheets where frames come four to a contact sheet, as on Claude and Aero, each cell stamped with its time) and 96 frames (48 on 12 sheets, which share pm.show's 16 images) and 240 s of sound a script; at most 10 minutes a watch, and 12 minutes of sound a conversation (then what was said). A file by path needs Project access. Stops with the script (Stop, its time). Never fails on sound or transcription: what it couldn't hear is said in `why` and `left`. */
   function watch(of: MediaSource | "composition", options?: WatchOptions): Promise<Watch>;
@@ -99,16 +99,18 @@ declare namespace pm {
   /** The editor as it is now: active project, open composition, playhead, selection, active tool, workspace, viewport, timelineUi, theme, keymap. `asked`: where the person was as they sent their last message ({ playhead, selection, panel: the panel they last worked in }), null for a session no message started. */
   function context(): Promise<JsonObject>;
 
-  /** Scratchpad for this project and agent run, kept across scripts, sessions and connections (a failed script's changes roll back). Small values share 64 KB and 128 keys; a value over 8 KB (a whole read, a Reel, up to 32 MB) is kept whole by reference and does not count. A set never fails the script: what cannot be kept comes back as `{ ok: false, warning }` (logged too) and the edits stay. */
-  namespace state {
-    /** What was stored (typed reads too: `pm.state.get<DialogueCompact>(key)`). */
-    function get<T = Json>(key: string): T | undefined;
-    /** Store any JSON-serialisable value, typed reads included (a DialogueCompact, a Reel); functions and frames are not stored. */
-    function set(key: string, value: unknown): StateSet;
-    function remove(key: string): void;
-    function keys(): string[];
-    function clear(): void;
-  }
+  /** Values kept for this project and agent run across scripts, sessions and connections: `pm.state.ids = [a, b]`, later `pm.state.ids` (a failed script's changes roll back). Small values share 64 KB and 128 keys; a value over 8 KB (a whole read, a Reel, up to 32 MB) is kept whole by reference and does not count. Keeping one never fails the script: what cannot be kept is logged and the edits stay. Assign a whole value: changing a member of one read back keeps nothing. */
+  const state: {
+    /** A kept value by name, undefined when there is none. Assigning keeps any JSON-serialisable value; functions and frames are not stored. */
+    [key: string]: any;
+    /** What was kept, typed: `pm.state.get<DialogueCompact>(key)`. */
+    get<T = Json>(key: string): T | undefined;
+    /** `pm.state[key] = value`, saying whether it was kept. */
+    set(key: string, value: unknown): StateSet;
+    remove(key: string): void;
+    keys(): string[];
+    clear(): void;
+  };
 
   /** A script returns at most 64 KB with its logs. A bigger value comes back as an outline (each part's size) with its first page. Every returned value is kept with its id (`resultId` in the script's result; the run's last 12): read it here from a later script, in this session or a later one of the same agent run on this project. Keep what you need small (pm.media.words, pm.state) rather than returning whole reads. */
   namespace result {
@@ -143,7 +145,7 @@ declare namespace pm {
   }
 
   namespace project {
-    /** The open composition, its size, rate, duration, playhead, selection and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm follows the open composition: if the person opens another while you work, the next read says so in compositionChanged. */
+    /** The open composition, its size, rate, duration, playhead, selection and the project revision (one counter for the whole project: it jumps when anything changes, in any composition). Without compositions.with, pm works in the open composition. */
     function state(): Promise<ProjectState>;
     /** Start here: the open composition as short text, one line a layer (id, name, type, times, content, and only what differs from the defaults: values, keyframes, effects with their ids, transitions). Enough to edit from; about a tenth of pm.layers.get. The filter is pm.layers.list's. */
     function outline(filter?: LayerFilter): Promise<string>;
@@ -166,6 +168,8 @@ declare namespace pm {
     duplicate(id: CompositionId, newId?: string): Promise<CompositionId>;
     /** Change the composition being worked on (name, size, rate, duration, background, work area, audio gain…). name names this composition; the project keeps its title. */
     set(patch: CompositionPatch): Promise<void>;
+    /** Show a composition in the editor. Do this last when the user's result is a new composition, so they see it; the rest of the script works on it too. */
+    open(id: CompositionId): Promise<void>;
     /** Delete a composition (one Undo step; never the last). */
     remove(id: CompositionId): Promise<void>;
     /** Run `fn` with a composition-scoped `pm` handle (safe under `Promise.all`): every read and edit through that handle (layers, captions, edits, looks, reviews) targets `id`, without opening it in the editor. Use the handle it passes, not the outer `pm`: the outer one stays on the open composition. */
@@ -194,6 +198,9 @@ declare namespace pm {
     function get(id: LayerId): Promise<LayerDetail>;
     /** Batch-read multiple layers in full (one host read instead of scanning per id). */
     function get(ids: readonly LayerId[]): Promise<LayerDetail[]>;
+    /** The box a layer covers in the frame, measured (text by its font, groups by their members; effects and strokes not counted), at `time` or in the middle of its span. null: nothing drawn then. */
+    function bounds(id: LayerId, time?: Seconds): Promise<LayerBox | null>;
+    function bounds(ids: readonly LayerId[], time?: Seconds): Promise<(LayerBox | null)[]>;
     /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.add. Placement: a solid (like an adjustment layer or pre-comp) is placed by its top-left corner, so position (0, 0) with c.w/c.h fills from the frame's top-left, and a bar along the bottom is position.y = height − c.h; shapes and nulls sit centred on their position (default: the frame's centre), and text by its alignment. A solid's or shape's c.w, c.h and c.radius animate like any property (pm.keyframes.set), so a bar can grow without stretching its corners. */
     function add<T extends AddableLayerType>(type: T, options?: AddLayerOptions): Promise<LayerId>;
     /** Name, timing, visibility, lock, blend mode, parent, 3D, fit in the frame… of one or more layers. */
@@ -296,7 +303,7 @@ declare namespace pm {
     function speed(clip: LayerId, speed: number, options?: { ripple?: boolean; keepPitch?: boolean }): Promise<void>;
     /** J and L cuts: the sound's cut at the picture cut at `at` moves by `offset` seconds (+ an L cut: the outgoing sound runs on under the next picture; − a J cut: the next sound starts under the outgoing picture). Each side's sound goes onto its own audio layer (as Separate Audio does) and their cut is rolled; the pictures stay. */
     function ljCut(at: Seconds, offset: Seconds): Promise<SplitEdit>;
-    /** Place an imported asset as a new clip fitted to the composition (scale 100 = the whole picture, letterboxed when its shape differs; pm.layers.reframe fills the frame); returns its layer. Nothing else moves (edit "place", the default). */
+    /** Place an imported asset as a new clip fitted to the composition (scale 100 = the whole picture, letterboxed when its shape differs; pm.layers.reframe fills the frame); returns its layer. Nothing else moves (edit "place", the default); placed at the composition's end or later it makes the composition longer, before that it stops at the end. */
     function insert(asset: MediaId, options?: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds; edit?: "place" }): Promise<LayerId>;
     /** An insert edit: clips playing across `at` are split there and everything from `at` on moves later by the new clip's length (on frames), so the edit grows; the clip goes into the stack of the clips it joins. Layers without media playing across `at` (captions, titles, a bed) stay (`spanning`). An overwrite edit: what the same kind of clip (picture or sound) plays over the new clip's range is cut out and the new clip plays there; nothing moves. */
     function insert(asset: MediaId, options: { at?: Seconds; sourceIn?: Seconds; duration?: Seconds; edit: "insert" | "overwrite" }): Promise<InsertEdit>;
@@ -332,6 +339,8 @@ declare namespace pm {
 
   // #topic properties
   namespace properties {
+    /** A property as it is: its value (at the playhead when animated), keyframes and expression. pm.layers.get(id).properties[path] is the same. */
+    function get(layer: LayerId, path: PropertyPath | EffectParamPath): Promise<PropertyState>;
     /** Set a property now (static) or as a keyframe at `time`. A four-number ease requires a following keyframe. Use pm.keyframes.set to create both together. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Keyframes on unlocked layers can be edited directly, including manually adjusted camera tracks. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: PropertySetOptions): Promise<void>;
     /** Drive a property with an expression (null removes it). */
@@ -365,6 +374,23 @@ declare namespace pm {
     function enable(effect: Effect<EffectId> | AppliedEffect, on: boolean): Promise<void>;
     /** Move an effect in its layer's stack (0 is applied first). */
     function move(effect: Effect<EffectId> | AppliedEffect, index: number): Promise<void>;
+  }
+
+  // #topic shapes
+  /** Vector art as live shape layers: draw it as SVG, then animate its parts. Position, scale, rotation and opacity are pm.keyframes.set on a part; so is its paint: "g.path.fill", "g.path.stroke", "g.path.strokeWidth", "g.path.fillOpacity", "g.path.strokeOpacity". */
+  namespace shapes {
+    /**
+     * SVG markup (or only a path's d) as editable layers in one group, centred in the frame. `layers` has every part by its SVG id, so give ids to what you will animate (without one: path1, rect2, group1, its kind and count in the markup). Each part turns and scales about its own middle. `scale` is percent of the markup's own size: a 24-unit icon needs 2000 to be 480 px.
+     * `notes` says what could not be kept: <text> (use pm.text.add), masks, patterns, most filters. Gradients, strokes, clip paths, transforms and <use> stay live.
+     * `const art = await pm.shapes.svg('<svg viewBox="0 0 200 200"><circle id="ring" cx="100" cy="100" r="80" fill="none" stroke="#fff" stroke-width="6"/><path id="flame" fill="#f50" d="M100 40…Z"/></svg>'); await pm.shapes.draw(art.layers.ring); await pm.keyframes.set(art.layers.flame, "scale.y", […]);`
+     */
+    function svg(markup: string, options?: { at?: Seconds; duration?: Seconds; name?: string; position?: readonly [number, number]; scale?: number }): Promise<SvgArt>;
+    /** Strokes draw themselves on over `duration` (1 s) from `at` (the layer's start), each `stagger` s after the last; a filled part's fill then fades in. A group draws every stroke in it, in markup order; parts without a stroke are left as they are. `reverse` draws them off. Returns the layers drawn. */
+    function draw(layers: LayerId | readonly LayerId[], options?: { at?: Seconds; duration?: Seconds; ease?: Ease; stagger?: Seconds; reverse?: boolean }): Promise<LayerId[]>;
+    /** Turn a shape into another over `duration` (1 s): a path's d in the coordinates the layer was drawn in (a plain shape layer's 0,0 is its middle), or another shape layer's outline. Call again to go on to the next. */
+    function morph(layer: LayerId, to: string, options?: { at?: Seconds; duration?: Seconds; ease?: Ease }): Promise<void>;
+    /** Add a live modifier to a shape's outline, each parameter a number or keyframes. Returns its path: `const w = await pm.shapes.animate(id, "wiggle", { size: 4 }); await pm.keyframes.set(id, `${w}.size`, […])`. */
+    function animate<K extends keyof ShapeAnimators>(layer: LayerId, kind: K, params?: ShapeParams<K>): Promise<`sa.${string}`>;
   }
 
   // #topic masks
@@ -420,13 +446,13 @@ declare namespace pm {
 
   // #topic text
   namespace text {
-    /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name on a bar with an optional second line), with fades, a shadow and safe margins for the frame. `from` slides it in from that edge; `group: true` puts it in one Agent Group with its words and colours as controls. */
+    /** A finished title: "center" (big, centred), "top", or "lowerThird" (a name and an optional second line beside an accent bar; `plate` puts a box behind). Sized to the frame, clear of its edges and of captions, the lines rising in one after the other; `from` slides it in from that edge instead. `group: true` puts it in one Agent Group with its words and colours as controls. */
     function title(content: string, options?: TitleOptions): Promise<Title>;
     /** Move a title or change how long it shows: every layer of it (text, line 2, bar) and its fades in and out at the new edges. `at` and `duration` in seconds; either kept when not given. */
     function retime(title: Title | LayerId, options: { at?: Seconds; duration?: Seconds }): Promise<{ at: Seconds; duration: Seconds; layers: LayerId[] }>;
-    /** A stat card in a corner of the safe area (`place`, default lowerLeft): a plate with an accent bar, an optional `kicker` above the value and `label` under it; it slides in at `at` (on the line that states it) and out after `duration` (5 s). A number in the value counts up to itself (`countFrom`, default 0; `count: false` holds it). Colours and font from the graphics house style unless given. */
+    /** A stat card in a corner of the safe area (`place`, default lowerLeft): a plate with an optional `kicker` above the value and `label` under it, in at `at` (on the line that states it) for `duration` (5 s). A number in the value counts up to itself (`countFrom`, default 0; `count: false` holds it). Colours and font from the graphics house style unless given. */
     function stat(value: string | number, options: StatOptions): Promise<StatCard>;
-    /** An end card over the whole frame: backdrop, optional `kicker`, the headline and an optional call to action (`cta`) in an outlined button, built in and faded to black at its end. By default the last `duration` (5 s) of the composition; put it after the last word (pm.review flags a card over speech). */
+    /** An end card over the whole frame: backdrop, optional `kicker`, the headline and an optional call to action (`cta`) on a button (`accent` colours it), built in and faded to black at its end. By default the last `duration` (5 s) of the composition; put it after the last word (pm.review flags a card over speech). */
     function endCard(headline: string, options?: EndCardOptions): Promise<EndCard>;
     /** Count a text layer's number from `from` (0) to `to` between `start` (its start) and `end` (1.5 s later), eased (`ease`, default easeOut), with `decimals`, a thousands `separator` (",") and a `prefix`/`suffix` ("$", "%"). Its text is keyed (held) on each frame it changes; any text can be keyed the same way: pm.keyframes.set(layer, "c.text", [{ time, value, hold: true }]). */
     function count(layer: LayerId, options: CountOptions): Promise<Counted>;
@@ -485,6 +511,8 @@ declare namespace pm {
     function list(): Promise<MediaAsset[]>;
     /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it at `at`; placed video and audio are fitted to the composition. Folders (keeping their structure) and de-duplication by hash come with drop-off import (w190 phase 1). */
     function add(path: string, options?: { at?: Seconds; place?: boolean; svg?: "editable" | "image"; sequenceFps?: number }): Promise<ImportResult>;
+    /** Cut the subject out of a clip, on this Mac: people, or what stands out when there are none. It comes back as a layer right above the clip, the same picture with everything else transparent; what sits between the two is behind the subject. `behind`: layers to put there (a title behind the speaker), cut out for as long as they show; else `start`/`end` (default the whole clip). Give the subject its own look with effects on `layer` or on the clip under it. About 0.1 s a frame. */
+    function cutout(clip: LayerId, options?: { behind?: LayerId | readonly LayerId[]; start?: Seconds; end?: Seconds; subject?: "person" | "object" }): Promise<Cutout>;
     /** Container, bitrate, codecs, size, rate, alpha, audio channels. Runs in parallel with other reads. */
     function probe(source: MediaSource): Promise<MediaProbe>;
     /** Silent ranges, integrated loudness (LUFS), loudness range, peak and clipping. Runs in parallel with other reads. */
@@ -574,7 +602,7 @@ declare namespace pm {
   // #topic look
   /** Frames to look at, as handles: pm.show them to see them. */
   namespace look {
-    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. `overlay` tints a preview over the frames (never left in the edit): "safe" the platform's unsafe top 12% / bottom 25% in red; "captions" that, each captions band in yellow and the faces and insets captions keep clear of in blue. */
+    /** Render frames of the composition (or the one compositions.with targets) at these times (rendered five at a time). Times at or past the end show the last frame once, and its label says so; width is a maximum (default 720), never above the composition's own. `overlay` tints a preview over the frames (never left in the edit): "safe" the platform's unsafe top 12% / bottom 20% in red; "captions" that, each captions band in yellow and the faces and insets captions keep clear of in blue. */
     function frames(times: readonly Seconds[], options?: FramesOpts): Promise<FrameHandle[]>;
     /** A join card (at: composition time or cut id): levels ±1 s, the cut, the words on their times (one cut into in red) and what listening heard. */
     function join(at: Seconds | string, options?: Listen): Promise<FrameHandle>;
@@ -671,8 +699,45 @@ declare namespace pm {
     function studio(target?: string): Promise<JsonObject>;
   }
 
+  // #topic make3d
+  /** [degrees around, degrees up, distance 1 = fits the model], or places in scene units. */
+  type Cam3 = readonly [number, number, number?] | { from?: Point3; to?: Point3; fov?: number };
+  interface Make3dOptions {
+    at?: Point3; start?: Seconds; duration?: Seconds;
+    /** A list of { t: seconds, … } is a camera move. A new scene gets a camera that fits the model. */
+    cam?: Cam3 | readonly { t: Seconds; angle?: readonly [number, number, number?]; from?: Point3; to?: Point3; fov?: number; ease?: "linear" }[];
+    /** A new scene gets "studio". */
+    light?: "studio" | "dark" | "noon" | "sunset" | "overcast" | "dusk" | "night";
+    bg?: string;
+  }
+  /**
+   * Make or change a 3D model from code: a shape, material, crowd, fur, water, weather, smoke, fire or simulation, animated over time. The same name again changes that model (or gives any 3D layer of that name a new shape, in its place); [["old text", "new text"]] in place of the code edits it. pm.read3d(name) returns the code. Mistakes come back with their line and change nothing.
+   * Maths of t (seconds), JS-like, no loops over time: write where things are at t. A person is ~1.8 high; +y up; radians.
+   * Values: numbers, [x,y,z] with + - * / and .x .xz, #hex, {fields}. for(i of 0..n), if, ?:, helpers (a)=>…
+   * Every shape made is drawn. name=5 or name=#f80 at the top is a slider (path code.name).
+   * Shapes: box(w,h,d,{r}) sphere(r) cyl(r,h,{top}) cone(r,h) torus(R,r) capsule(r,h) plane(w,d) (2000 wide = ground to the horizon) lathe([[r,y]…]) prism([[x,y]…],depth) layer("Name") = another 3D layer
+   *  text("HI",{size,depth,bevel,font,weight,spacing}) solid letters: size = capital height, centred, on y 0; i in looks = which letter
+   *  surf((u,v)=>[x,y,z],{n:[200,200]}) any sheet
+   *  solid(p=>distance,{n:96}) any blob, inside < 0. smin(a,b,k) melts; sdBox(p,[w,h,d],r) sdTorus sdCapsule(p,a,b,r)
+   *  lines((s,i)=>[x,y,z],{n,seg,r}) n strands, s 0..1 along; r may be (s,i)=>
+   *  copies(shape,i=>({at,rot,dir,size,color,glow}),{n}) thousands
+   *  volume(p=>density,{box:[lo,hi],color,glow}) (also p=>) smoke, cloud, fire, god rays
+   *  warp(shape,(p,n,uv,i)=>p) bends anything
+   *  sim(n,i=>({p,v}),(me,i,all,dt)=>({p,v}),{dt:1/60}) steps, then copies(ball,i=>s(i).p); all(j) reads others, sum(n,j=>…) adds over j
+   *  on(shape,i) → {p,n,uv} an even spot on it, inside lines/copies
+   *  sky(d=>color) paints and lights the world by direction; sky(skies({top,low,sun:[around°,up°],power,warm,cover:0..1,cloud,shade,stars,speed})) clouds, storms, sunsets, nights
+   * Options on any shape: at rot size hide; color rough metal glass ior coat sheen glow soft film wet hair opacity bump (0..1 relief, grain its size, flow:t*.2 drifts it: ripples, rock, leather, snow), each a value or (p,n,uv,i)=>value, sharp on any mesh; mat:"gold|chrome|steel|copper|glass|frosted|water|ice|rubber|plastic|lacquer|ceramic|wax|skin|velvet|pearl|matte". shade:s=>color draws the surface your way (cartoon, sketch, x-ray) from s.light 0..1 s.color s.tint s.n s.eye s.to (the light) s.p s.uv s.i. No look = the layer's own material. A flat metal face mirrors one spot of the sky, so bevel deep and film it at an angle.
+   * Maths: sin…, mix clamp smoothstep(a,b,x) noise(p) and fbm(p) -1..1, curl(p) cell(p) 0..1, rnd(i,k) 0..1, rnd3(i,k) rotX/Y/Z(p,a) length normalize dot cross hsv(h,s,v)
+   * Ready, all options optional: fur(shape,{n,len,color,tip,curl,droop,wind}) grass({n,w,d,len,wind}) pine({h,n,color}) tree({h,n,color}) = one tree, n twigs/leaves (500 to copy into a forest); sea({w,d,height,len,speed,foam}) swell(x,z,{same}) = its point, to float things; rain({n,w,h,d,wind}) splashes({w,d}) snow({n,w,h,d,size,wind}) fall around the origin to y 0; smoke({at,h,r,density,color,wind}) fire({at,h,r}) cloud({at,size,density}) bolt(a,b,{seed}) cloth({w,h,wind,color}) hangs from its left edge at x 0
+   */
+  function make3d(name: string, code: string | readonly (readonly [string, string])[], options?: Make3dOptions): Promise<{ id: LayerId; box?: [number[], number[]]; triangles: number; ms: number; sliders?: string[]; notes?: string[]; warning?: string }>;
+  /** The code of a model made with pm.make3d, with its sliders' present values. */
+  function read3d(name: string): Promise<string>;
+
   // #topic scene3d
   namespace scene3d {
+    /** Give a text or shape layer depth, a bevel and a finish, with lights for it when the composition has none: 3D titles in gold, silver, steel. Keyframe rotation.y (−25 to 20, slowly) and the light runs across the faces. geo.depth, geo.bevelDepth and ms.front.color/roughness/metallic (front, bevel, side, back) are ordinary properties after that. */
+    function extrude(layer: LayerId, options?: ExtrudeOptions): Promise<{ layer: LayerId; lights: LayerId[] }>;
     /** 3D model, light and camera layers with geometry and materials. */
     function get(): Promise<JsonObject>;
     /** Create and edit 3D model, light and camera layers (the edit_3d operations). */
@@ -1119,7 +1184,7 @@ declare namespace pm {
   // #topic fonts
   namespace fonts {
     function list(): Promise<string[]>;
-    function measure(spec: { text: string; font?: string; size?: number; weight?: number; lineHeight?: number; maxWidth?: number }): Promise<JsonObject>;
+    function measure(spec: { text: string; font?: string; size?: number; weight?: number; lineHeight?: number; maxWidth?: number }): Promise<TextSize>;
   }
 
   // #topic controls
@@ -1146,11 +1211,22 @@ declare namespace pm {
 // #topic results
 /** One page of an oversized value: `value` is the value with the list named by `part` cut to its `items` (first and last position, of `of`); a dialogue read's page names its first and last word index (`words`). */
 interface StateSet { ok: boolean; /** kept whole beside the state (over 8 KB) */ byReference?: true; bytes?: number; /** why it was not kept (also logged); the script goes on */ warning?: string }
+interface ExtrudeOptions {
+  /** satin (default) keeps the layer's own colour */
+  finish?: "satin" | "gold" | "roseGold" | "silver" | "steel" | "copper";
+  /** a colour for the finish instead of its own */
+  color?: Color;
+  /** pixels; default a fifth of the type size, and a fortieth */
+  depth?: number; bevel?: number;
+  bevelStyle?: "convex" | "angular" | "concave" | "none";
+  /** true adds its lights even when there are some, false never */
+  lights?: boolean;
+}
 interface ShowResult { shown: number; /** frames left out (past 16, or not a frame) */ dropped?: number; warning?: string }
 interface WatchOptions {
   /** where it starts and ends (seconds: composition time for the composition and a clip, source time for media); default the whole of it */
   start?: Seconds; end?: Seconds;
-  /** frames a second, at most 8 (default: the fastest that fits the cap) */
+  /** frames a second; more than 8 is watched at 8 (default: the fastest that fits the cap) */
   fps?: number;
   /** a frame's width in pixels, 160–1536 (default 768 on the long side) */
   width?: number;
@@ -1183,9 +1259,11 @@ interface Watch {
 interface ResultPage<T = Json> { page: number; pages: number; part?: string; items?: [number, number]; of?: number; words?: [number, number]; value: T }
 /** A frame to look at: pm.show(frame) hands it back with the script's result. */
 type FrameHandle = { readonly label: string; readonly time: Seconds | null; readonly __kind: "frame" };
+/** `coverage`: the share of the picture the subject fills (0–1). */
+interface Cutout { layer: LayerId; media: MediaId; subject: "person" | "object"; coverage: number; start: Seconds; end: Seconds }
 interface Take { media: MediaId; in?: Seconds; out?: Seconds }
 type Look = "natural" | "cinematic" | "warm" | "cool" | "punchy" | "muted" | "blackAndWhite";
-interface Title { text: LayerId; subtitle: LayerId | null; bar: LayerId | null; group?: LayerId }
+interface Title { text: LayerId; subtitle: LayerId | null; bar: LayerId | null; plate?: LayerId; group?: LayerId }
 type ColorPrimaries = "bt709" | "bt2020" | "displayP3" | "bt470M" | "genericFilm" | "dciP3" | "ebu3213" | "sGamut3" | "sGamut3Cine" | "vGamut" | "awgGen3" | "awgGen4" | "appleWideGamut" | "unspecified";
 type ColorTransfer = "displayE" | "bt1886" | "sceneReferredBt709" | "linear" | "gamma22" | "log100" | "log316" | "pq" | "hlg" | "appleLog" | "sLog3" | "vLog" | "logC3" | "logC4";
 /** How a file's picture is encoded. `log` names a camera log curve; `hdr` an HDR format (HLG, HDR10, Dolby Vision). */
@@ -1215,7 +1293,7 @@ interface Understanding {
   note?: string;
 }
 /** pm.review: listen hears every join again (the speech model on the rendered mix) and adds a verdict to each (`Join.listen`); transcript: false, loudness: false, frames: false skip those checks. */
-interface ReviewOptions { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; listen?: boolean; rubric?: Rubric; /** true: only joins with a problem in `joins`, the clean ones counted (`joinsClean`); the default when the whole would pass the 64 KB a script returns. false: every join. */ compact?: boolean; /** false: no join cards on heard-join findings */ cards?: boolean; /** hear only these joins again (cut ids, or join times in composition seconds) after a fix: listening is on, and frames and loudness are off unless asked; `joins` lists just these */ joins?: readonly (CutId | Seconds)[] }
+interface ReviewOptions { composition?: CompositionId; frames?: boolean; transcript?: boolean; loudness?: boolean; listen?: boolean; rubric?: Rubric; /** true: only joins with a problem in `joins`, the clean ones counted (`joinsClean`); the default when the whole would pass 8 KB. false: every join. */ compact?: boolean; /** false: no join cards on heard-join findings */ cards?: boolean; /** hear only these joins again (cut ids, or join times in composition seconds) after a fix: listening is on, and frames and loudness are off unless asked; `joins` lists just these */ joins?: readonly (CutId | Seconds)[] }
 /** The targets pm.review checks against (defaults: loudness ±3 LUFS of −14 for a vertical composition, −16 for landscape (the mix's own target once pm.audio.mixLoudness set one), peaks under −1 dBFS, flash frames under 3 frames, jump cuts and vertical caption safe zone checked). */
 interface Rubric { loudnessLufs?: number; loudnessTolerance?: number; peakDb?: number; flashFrames?: number; jumpCuts?: boolean; captionSafeZone?: boolean }
 /** One problem pm.review found: what, when, which layers, the measured value against its target, and frames to look at. */
@@ -1273,7 +1351,7 @@ interface ProjectState {
   projectId: string;
   /** The composition this pm works in: the open one, or the one compositions.with targets. Its id is the one pm.compositions.list() lists. */
   composition: { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; background: string; workArea: [Seconds, Seconds] | null };
-  /** Set when the open composition changed since this session's last read (the person opened another tab, or a command did): which one it was and which it is now, in words. null otherwise. The script's result says it too. */
+  /** Set when the person opened another composition since the last read: which, and where your edits go. null otherwise. The script's result says it too. */
   compositionChanged: string | null;
   /** The person's playhead as they sent their message; a script's transport.seek moves it for this session only. */
   playhead: Seconds;
@@ -1376,8 +1454,13 @@ type ClipFilter = (LayerFilter & { type: ClipType | readonly ClipType[] }) | (La
 /** A clip: a video or audio layer playing media, where it plays in it always known. */
 interface ClipLayer extends Layer { type: ClipType; asset: MediaId; sourceIn: Seconds; sourceOut: Seconds; speed: number }
 interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
+/** pm.fonts.measure. */
+interface TextSize { width: number; height: number; lines: number; ascent: number; descent: number; lineHeight: number; font: string; size: number }
+/** Composition pixels, from the frame's top-left. */
+interface LayerBox { left: number; top: number; right: number; bottom: number; width: number; height: number }
 interface LayerDetail extends Layer {
-  properties: PropertyState[];
+  /** All of them, each also under its path: properties["position.x"].value. */
+  properties: PropertyState[] & { readonly [path: string]: PropertyState };
   /** The transitions on its edges (type, dur, the clip it plays across), when it has any. */
   transitions?: { in?: JsonObject; out?: JsonObject };
   effects: AppliedEffect[];
@@ -1404,7 +1487,8 @@ interface Effect<E extends EffectId> {
   animate<K extends keyof EffectParams[E] & string>(param: K, keys: readonly { time: Seconds; value: Exclude<EffectParams[E][K], undefined>; ease?: Ease }[]): Promise<void>;
   remove(): Promise<void>;
 }
-type EffectParamPath = `${EffectInstanceId}.${string}`;
+/** An effect's parameter, a shape's paint ("g.path.fill") or its animator (`${await pm.shapes.animate(…)}.size`). */
+type EffectParamPath = `${EffectInstanceId}.${string}` | `g.${string}` | `sa.${string}`;
 interface ParamInfo { key: string; label: string; type: "number" | "toggle" | "color" | "layer" | "asset" | "path" | "gradientStops"; default: Json; min?: number; max?: number; unit?: string; step?: number; options?: { value: number; label: string }[] }
 interface EffectInfo { id: EffectId; label: string; category: EffectCategory; description: string; extension: boolean; params: ParamInfo[] }
 interface TransitionInfo { id: TransitionId; label: string; description: string; extension: boolean; params: ParamInfo[] }
@@ -1416,9 +1500,27 @@ interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?
 /** A time remap key: at composition `time` the clip shows its media at `source` seconds; `ease` shapes the speed into the next key. */
 interface RemapKey { time: Seconds; source: Seconds; ease?: Ease }
 interface SimplifyResult { before: number; after: number }
+/** pm.shapes.svg. */
+interface SvgArt { group: LayerId; layers: { [svgId: string]: LayerId }; notes: string[] }
+type ShapeParams<K extends keyof ShapeAnimators> = { [P in keyof ShapeAnimators[K]]?: ShapeAnimators[K][P] | (ShapeAnimators[K][P] extends number ? readonly KeyframeInput[] : never) };
+/** pm.shapes.animate's kinds. Distances are px of the shape's own drawing. Twist and repeater turn about centerX, centerY: by default the shape's middle. */
+interface ShapeAnimators {
+  /** percent of the outline kept; offset in degrees */
+  trim: { start: number; end: number; offset: number; mode: "together" | "individually" };
+  offset: { amount: number; join: "miter" | "round" | "bevel"; miterLimit: number };
+  /** detail: points per 100 px; speed: per second; correlation: 0–100 */
+  wiggle: { size: number; detail: number; speed: number; correlation: number; seed: number };
+  roundCorners: { radius: number };
+  zigZag: { size: number; ridges: number; smooth: boolean };
+  /** −100 to 100 */
+  puckerBloat: { amount: number };
+  twist: { angle: number; centerX: number; centerY: number };
+  /** each copy adds x, y, rotation and scale (percent) to the one before, nothing unless given; fadeStart to fadeEnd is opacity */
+  repeater: { copies: number; x: number; y: number; rotation: number; scale: number; centerX: number; centerY: number; fadeStart: number; fadeEnd: number; delayFrames: number };
+}
 type AddableLayerType = Exclude<LayerType, "video" | "audio" | "image" | "precomp">;
-/** `properties` sets any property by path once the layer exists (position, opacity, a solid's c.w / c.h / c.color, a text's c.size…). `color` is the layer's label colour in the timeline. */
-interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; index?: number;
+/** `properties` sets any property by path once the layer exists (position, opacity, a solid's c.w / c.h / c.color, a text's c.size…). `color` fills a solid or a shape. `content` is what else a shape is: { shape: "rect" | "ellipse" | "polygon" | "star" | "line", radius, points, stroke, strokeColor }; for any other outline, pm.shapes.svg. */
+interface AddLayerOptions { name?: string; x?: number; y?: number; start?: Seconds; duration?: Seconds; index?: number;
   /** Moves with this layer from now on; it shows where its own position puts it (composition pixels) at its start, as pm.layers.set({ parent }) keeps it. Parent before animating the parent. */
   parent?: LayerId; blend?: BlendMode; color?: Color; content?: { [key: string]: Json }; properties?: { [P in PropertyPath]?: number | string | boolean };
   /** Placed in the frame once made, as pm.layers.set({ fit }) places it. */
@@ -1427,6 +1529,8 @@ interface AddLayerOptions { name?: string; start?: Seconds; duration?: Seconds; 
 type FrameFit = "frame" | "fill" | "centre" | "none";
 type LabelColor = "blue" | "violet" | "orange" | "red" | "yellow" | "green" | "teal" | "gray" | `#${string}`;
 interface LayerPatch { labelColor?: LabelColor | null; name?: string; start?: Seconds; duration?: Seconds; visible?: boolean; locked?: boolean; shy?: boolean; solo?: boolean; blend?: BlendMode; motionBlur?: boolean;
+  /** One layer's place in the stack (0 is the top). */
+  index?: number;
   /** Place the picture in the composition frame: a 720×1280 clip in a 1920×1080 frame is 607.5×1080 with "frame", 1920×3413 with "fill", centred either way. */
   fit?: FrameFit;
   /** Reparent keeping where the layer shows at its start (its pose in composition pixels then); null unparents the same way. */
@@ -1693,16 +1797,16 @@ interface WordCut { from: number; to: number; kind?: Exclude<CutKind, "pause"> |
 /** `minPiece` (1 s; false for none): a piece shorter than this between two cuts keeps the air beside it it needs (the pause beside it trimmed less, or kept whole: `folded`), so no fragment plays alone. `breaths`: a join takes a breath whole ("take", default) or keeps it whole ("keep"), never half; false leaves edges as placed. `joined: "take"`: a filler said in one breath with the filler or disposable word beside it ("like um", "uh well") takes that word too (`joinedTaken`); a conjunction (and, but, so, or, because) carries the sentence and stays unless a cut names it (`joinedKept`); "hold" (default) hands it back in review. */
 /** pm.timeline.roughCut's options: tighten's, without word cuts. */
 type RoughCutOptions = Pick<TightenOptions, "leave" | "rhythm" | "minPiece" | "breaths" | "protect" | "structure" | "punchIn" | "shots" | "sound" | "audio" | "voice"> & { /** The shortest pause cut (s), 0.5 by default. */ deadAir?: Seconds; /** true: hide jump cuts as tighten does (punch-ins, dissolves); plain cuts by default. */ jumpCuts?: boolean; /** true: hear every join; "near" (default): only those near speech; false: none. */ listen?: boolean | "near" };
-interface TightenOptions { /** true: pauses measured between the words' voices (their first to last moment at speaking level), not the read's word times, which run into a room or music bed under the speech; reels.make's default. Edges may sit in that bed; listening checks each join. */ voice?: boolean; transcript?: { words: readonly (Word | WordTuple | PlainWordTuple)[] }; cuts?: readonly WordCut[]; /** Word indices locked against every cut: no restart candidate, joined filler or folded strand takes them, and a cut naming one is refused. */ keep?: readonly number[]; minPiece?: Seconds | false; breaths?: "take" | "keep" | false; joined?: "take" | "hold"; pauses?: readonly { after: number; /** The air kept, 0–2 s; more (the whole gap at most) where the gap holds a protected section (a card, music, a fade). */ leave: Seconds; reason?: string; exact?: boolean }[]; /** Source spans kept whole ([[start, end], …] seconds), beside the programme sections pm.media.structure protects by default; false: no protection at all (pauses through cards and music beds are trimmed like any dead air). */ protect?: readonly (readonly [Seconds, Seconds])[] | false; /** false: don't read the programme structure (only `protect` spans are kept). */ structure?: false; /** Pauses this long or longer (s) come down to the air the pacing leaves; shorter ones are the speaker's rhythm and stay. 1 s when not given (tighten on its own); a cleanup pass passes 0.3 (the dialogue-pass skill), so every pause between thoughts is paced. false: no dead-air trims. */ deadAir?: Seconds | false; leave?: { withinSentence?: Seconds; betweenSentences?: Seconds }; /** "natural" (default without `leave`): each join's air from its context (more after a question or a line that lands, less mid-thought, a breath before a new thought) and the speaker's own pauses, around 0.10 / 0.15 s; "even": the fixed `leave` everywhere */ rhythm?: "natural" | "even"; /** Joins where the picture jumps are hidden by default (JoinHidden): false for cuts only. `punchIn: false`: no punch-ins (dissolves only); an object sets the punch-in (scale 101–130, 112 by default; focus where none is found) */ jumpCuts?: false; punchIn?: boolean | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[]; /** false: leave level and room-tone steps at the joins as they are */ sound?: false; audio?: false; exact?: boolean; /** false: keep same-word joins without hearing them first; "near": hear only joins that could clip a word (a word cut, or an edge with little quiet before the voice) */ listen?: false | "near"; /** false: a restart gets only its asked cut (no candidates) */ alternatives?: false }
+interface TightenOptions { /** true: pauses measured between the words' voices (their first to last moment at speaking level), not the read's word times, which run into a room or music bed under the speech; reels.make's default. Edges may sit in that bed; listening checks each join. */ voice?: boolean; transcript?: { words: readonly (Word | WordTuple | PlainWordTuple)[] }; cuts?: readonly WordCut[]; /** Word indices locked against every cut: no restart candidate, joined filler or folded strand takes them, and a cut naming one is refused. */ keep?: readonly number[]; minPiece?: Seconds | false; breaths?: "take" | "keep" | false; joined?: "take" | "hold"; pauses?: readonly { after: number; /** The air kept, 0–2 s; more (the whole gap at most) where the gap holds a protected section (a card, music, a fade). */ leave: Seconds; reason?: string; exact?: boolean }[]; /** Source spans kept whole ([[start, end], …] seconds), beside the programme sections pm.media.structure protects by default; false: no protection at all (pauses through cards and music beds are trimmed like any dead air). */ protect?: readonly (readonly [Seconds, Seconds])[] | false; /** false: don't read the programme structure (only `protect` spans are kept). */ structure?: false; /** Pauses this long or longer (s) come down to the air the pacing leaves; shorter ones are the speaker's rhythm and stay. 1 s when not given (tighten on its own); a cleanup pass passes 0.3 (the dialogue-pass skill), so every pause between thoughts is paced. false: no dead-air trims. */ deadAir?: Seconds | false; leave?: { withinSentence?: Seconds; betweenSentences?: Seconds }; /** "natural" (default without `leave`): each join's air from its context (more after a question or a line that lands, less mid-thought, a breath before a new thought) and the speaker's own pauses, around 0.10 / 0.15 s; "even": the fixed `leave` everywhere */ rhythm?: "natural" | "even"; /** Joins where the picture jumps are hidden by default (JoinHidden): false for cuts only. `punchIn: false`: no punch-ins (dissolves only); an object sets the punch-in (scale 101–130, 112 by default; focus where none is found) */ jumpCuts?: false; punchIn?: boolean | { scale?: number; focus?: readonly [number, number] }; shots?: readonly Seconds[]; /** false: leave level and room-tone steps at the joins as they are */ sound?: false; audio?: false; exact?: boolean; /** false: keep same-word joins without hearing them first; "near": hear only joins that could clip a word (a word cut, or an edge with little quiet before the voice) */ listen?: false | "near"; /** false: a restart gets only its asked cut (no candidates) */ alternatives?: false; /** true: every join's measures and each cut's edges; without it a long clean-up returns each cut, what needs a decision and the joins something was done to (`compact` says so). */ full?: boolean }
 /** One cut: its kind and reason, the words it took (indices and text), composition time before the cut, source seconds, the words either side, the air left at the join, and `nearSpeech` when an edge sits within 0.06 s of speech, closer than the air asked for. */
-interface RemovedRange { kind: CutKind; reason: string; words: [number, number] | null; text: string; /** the media removed (source seconds) */ source: [Seconds, Seconds]; /** where it was in the composition when cut (composition seconds before the cuts closed up) */ compStart: Seconds; compEnd: Seconds; /** @deprecated compStart (composition seconds before the cuts closed up, not source time) */ start: Seconds; /** @deprecated compEnd */ end: Seconds; /** where its join sits now (composition seconds; null when no piece ends there) */ at: Seconds | null; seconds: Seconds; /** dead air trimmed beside a held cut */ besideHeld?: true; /** an edge sits in a word said over another voice (its times are a weak read): listen there */ overlap?: string; /** the air this join was given and why (natural rhythm: "a question lands", "mid-thought", …) */ leave?: Seconds; paced?: string; before: string; after: string; left: Seconds; nearSpeech?: Seconds; parts?: (CutPart & { wordRange: [number, number] })[]; exact?: true; edges?: { edge: "start" | "end"; db: number | null; quiet: boolean; sounding: string | null }[]; keptWords?: { words: number[]; text: string; /** the ones of them that sound at speaking level (also in review) */ sounding: number[]; /** why the others play nothing of themselves */ note?: string }; sameWord?: { word: string; r: number; offset: Seconds } ; /** what listening heard at this join (clean, clipped:<word>, breath-cut, …); null when it couldn't listen */ heard?: string | null; /** the edge moved off a word listening heard clipped */ widened?: { side: "in" | "out"; by: Seconds; was: string }; /** the air asked (leave) that the words beside the join leave no room for */ airShort?: Seconds; /** a restart: the way it was cut and every candidate's verdict */ restart?: RestartChoice }
+interface RemovedRange { kind: CutKind; /** left out for a pause when compact */ reason?: string; words?: [number, number] | null; text?: string; /** the media removed (source seconds) */ source: [Seconds, Seconds]; /** where it was in the composition when cut (composition seconds before the cuts closed up) */ compStart?: Seconds; compEnd?: Seconds; /** @deprecated compStart (composition seconds before the cuts closed up, not source time) */ start?: Seconds; /** @deprecated compEnd */ end?: Seconds; /** where its join sits now (composition seconds; null when no piece ends there) */ at: Seconds | null; seconds: Seconds; /** dead air trimmed beside a held cut */ besideHeld?: true; /** an edge sits in a word said over another voice (its times are a weak read): listen there */ overlap?: string; /** the air this join was given and why (natural rhythm: "a question lands", "mid-thought", …) */ leave?: Seconds; paced?: string; before: string; after: string; left: Seconds; nearSpeech?: Seconds; parts?: (CutPart & { wordRange: [number, number] })[]; exact?: true; edges?: { edge: "start" | "end"; db: number | null; quiet: boolean; sounding: string | null }[]; keptWords?: { words: number[]; text: string; /** the ones of them that sound at speaking level (also in review) */ sounding: number[]; /** why the others play nothing of themselves */ note?: string }; sameWord?: { word: string; r: number; offset: Seconds } ; /** what listening heard at this join (clean, clipped:<word>, breath-cut, …); null when it couldn't listen */ heard?: string | null; /** the edge moved off a word listening heard clipped */ widened?: { side: "in" | "out"; by: Seconds; was: string }; /** the air asked (leave) that the words beside the join leave no room for */ airShort?: Seconds; /** a restart: the way it was cut and every candidate's verdict */ restart?: RestartChoice }
 /** A cut or pause tighten did not apply, why, what was measured (dBFS), and each edge it couldn't place with the nearest quiet either side (source seconds; atNow / quietNow in composition time after the cut): cut there with pm.timeline.cut, or pass exact. */
 /** `options` for a held cut: cut exactly at the lowest point between the words (`source`, and `now` in composition time, with its dB), or take the word it runs into as well (`cut`, a WordCut for tighten). `keptWords`: words a cut named that still play. */
 interface NeedsReview { kind: string; reason: string; words: [number, number] | null; text: string; why: string; /** the media range it is about (source seconds), when known */ source?: [Seconds, Seconds]; /** its id among the project's held cuts (pm.cuts.held()), kept until settled (pm.cuts.apply) or dismissed (pm.cuts.dismiss) */ held?: HeldId; /** a held restart: every way to cut it and its verdict (cut one by its source range) */ alternatives?: RestartTry[]; sameWord?: { word: string; r: number; offset: Seconds; capable: false }; options?: HeldOption[]; keptWords?: { words: number[]; text: string }; parts?: (CutPart & { wordRange: [number, number] })[]; measured?: { startDb: number | null; endDb: number | null; floorDb: number; quietBelowDb: number }; edges?: { edge: "start" | "end"; at: Seconds | null; db: number | null; quietBefore: Seconds | null; quietAfter: Seconds | null; atNow: Seconds | null; quietNow: [Seconds | null, Seconds | null]; dip?: { at: Seconds | null; db: number; belowDb: number } }[] }
 /** What tighten did (tell the person), what it handed back, the pieces in order on the clip's track, the shortest piece, each cut (a jump or a shot change) and the punched-in pieces. */
-interface TightenResult { /** Programme sections kept whole in this clip (pm.media.structure, or protect): kind, source span, seconds, why, and the words either side. */ protected?: { kind: string; source: [Seconds, Seconds]; seconds: Seconds; why: string; after?: string; before?: string }[]; /** short pieces left holding a word you kept (keep), rather than folded into a long pause (source seconds) */ shortKept?: { source: Seconds; piece: Seconds; text: string; why: string }[]; /** what the clip plays less now, from the committed timeline */ removed: Seconds; /** the ranges' own sum, when it differs from removed (an edge moved, a cut put back) */ rangesTotal?: Seconds; cuts: number; clips: LayerId[]; duration: Seconds; cutIds: CutId[]; ranges: RemovedRange[]; review: NeedsReview[]; shortest: Seconds; jumps: { at: Seconds; jump: boolean }[]; punchedIn: LayerId[]; littleDeadSpace: boolean; folded: ({ /** source seconds (as `at`, kept for older scripts); `ranges` are in composition seconds */ source: Seconds; at: Seconds; pause: Seconds; piece: Seconds; text: string; joined: string; /** the pause was trimmed this much less (s), so the piece beside it reaches minPiece, instead of kept whole */ trimmedLess?: Seconds } | { source: Seconds; at: Seconds; piece: Seconds; text: string; /** a piece with no complete word worth keeping went with the cuts either side, as one range of this kind */ into: CutKind; cut: true })[]; joinedTaken: { word: number; text: string; with: string }[]; /** conjunctions said in one breath with a filler and kept (joined: "take" never takes one a cut doesn't name) */ joinedKept?: { word: number; text: string; with: string; why: string }[]; /** how each join between the pieces was hidden, from the picture either side */ joins: JoinHidden[]; /** composition times of the joins dissolved */ dissolved: Seconds[]; /** punch-ins keep an inset baked into the footage whole (scaled about a point that keeps it in frame); this says when none could */ insetKept?: string; /** the sound at each join as the join read hears it, and what was done (clip gain, a bridging crossfade) */ sound?: JoinSound[]; rhythm: "natural" | "even"; /** every join heard before returning: verdict counts, joins widened and put back */ listened?: { joins: number; heard: Record<string, number>; widened: { text: string; side: "in" | "out"; by: Seconds; heard: string }[]; restored: { text: string; heard: string }[] }; summary: string }
+interface TightenResult { /** Programme sections kept whole in this clip (pm.media.structure, or protect): kind, source span, seconds, why, and the words either side. */ protected?: { kind: string; source: [Seconds, Seconds]; seconds: Seconds; why: string; after?: string; before?: string }[]; /** short pieces left holding a word you kept (keep), rather than folded into a long pause (source seconds) */ shortKept?: { source: Seconds; piece: Seconds; text: string; why: string }[]; /** what the clip plays less now, from the committed timeline */ removed: Seconds; /** the ranges' own sum, when it differs from removed (an edge moved, a cut put back) */ rangesTotal?: Seconds; cuts: number; clips: LayerId[]; duration: Seconds; cutIds: CutId[]; ranges: RemovedRange[]; review: NeedsReview[]; shortest: Seconds; /** full only */ jumps?: { at: Seconds; jump: boolean }[]; punchedIn: LayerId[]; littleDeadSpace: boolean; folded?: ({ /** source seconds; `ranges` are in composition seconds */ source: Seconds; at?: Seconds; pause: Seconds; piece: Seconds; text: string; joined: string; /** the pause was trimmed this much less (s), so the piece beside it reaches minPiece, instead of kept whole */ trimmedLess?: Seconds } | { source: Seconds; at?: Seconds; piece: Seconds; text: string; /** a piece with no complete word worth keeping went with the cuts either side, as one range of this kind */ into: CutKind; cut: true })[]; joinedTaken?: { word: number; text: string; with: string }[]; /** conjunctions said in one breath with a filler and kept (joined: "take" never takes one a cut doesn't name) */ joinedKept?: { word: number; text: string; with: string; why: string }[]; /** how each join between the pieces was hidden, from the picture either side */ joins: JoinHidden[]; /** composition times of the joins dissolved */ dissolved: Seconds[]; /** punch-ins keep an inset baked into the footage whole (scaled about a point that keeps it in frame); this says when none could */ insetKept?: string; /** the sound at each join as the join read hears it, and what was done (clip gain, a bridging crossfade) */ sound?: JoinSound[]; rhythm: "natural" | "even"; /** every join heard before returning: verdict counts, joins widened and put back */ listened?: { joins: number; heard: Record<string, number>; widened: { text: string; side: "in" | "out"; by: Seconds; heard: string }[]; restored: { text: string; heard: string }[] }; compact?: string; summary: string }
 /** A join between two pieces and how its picture jump was hidden: a punch-in (or back out) on the face where the jump shows, a 2–4 frame dissolve where the head barely moves on a static frame (or a punch would leave a framing under 1.2 s), or nothing (invisible, a cutaway over it, a new shot). `faceJump`: how far the face moved over its width; `shift`: how far the picture slid (share of the frame); `change`: its 8×8 grid change (0–1). */
-interface JoinHidden { at: Seconds; source: [Seconds, Seconds]; pieces: [LayerId, LayerId]; did: "punch-in" | "punch-out" | "dissolve" | "none"; why: string; faceJump?: number | null; shift?: number | null; change?: number | null; frames?: number }
+interface JoinHidden { at: Seconds; source?: [Seconds, Seconds]; pieces: [LayerId, LayerId]; did: "punch-in" | "punch-out" | "dissolve" | "none"; why?: string; faceJump?: number | null; shift?: number | null; change?: number | null; frames?: number }
 /** The sound at a join: the voice's level step, the room tone's step and its tone (brightness) step either side (dB), and what was done. */
 interface JoinSound { at: Seconds; levelJumpDb: number | null; roomJumpDb: number | null; toneJumpDb: number | null; did: string[]; heard?: string[] }
 /** A [start, end] range in seconds. */
@@ -1710,10 +1814,12 @@ type Span = readonly [Seconds, Seconds];
 interface Snapped { start: Seconds; end: Seconds; sentences: number; first: string; last: string; text: string }
 interface TextOptions extends TextPatch { name?: string; start?: Seconds; duration?: Seconds; x?: number; y?: number; parent?: LayerId }
 interface TextPatch { text?: string; font?: string; weight?: number; size?: number; color?: Color; align?: "left" | "center" | "right"; italic?: boolean;
-  /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. */
+  /** Extra space between letters in pixels (not thousandths of an em): spaced capitals take about 0.1 × size. Added text is a little tighter from 40 px up, unless given. */
   tracking?: number;
   /** Line height as a multiple of the size (1.15 by default), not pixels: 94px lines at size 77 is leading 94 / 77 ≈ 1.22. Values above 10 are refused. */
-  leading?: number; boxWidth?: number }
+  leading?: number; boxWidth?: number;
+  /** Outline width in pixels outside the letters (0: none), and its colour (black by default). Outline-only text: a see-through `color`, "#FFFFFF00". Key them as c.stroke and c.strokeColor. */
+  stroke?: number; strokeColor?: Color }
 type CaptionStyleInput = CaptionPreset | CaptionStyle;
 interface CueInput { start: Seconds; end: Seconds; text: string }
 interface Cue { id: CueId; start: Seconds; end: Seconds; text: string }
@@ -1746,12 +1852,12 @@ interface CaptionGen { style?: CaptionPreset; /** the size in px (the most place
 /** Contrast protection: the picture under the band read per clip; a soft shadow where the words would not read on it, a dark plate where even a shadow would not, nothing where they read (WCAG contrast; thin words need more, a dark outline counts). A shadow or backplate you set is kept. */
 interface CaptionProtection { shadow?: number; backplate?: number; /** the contrast at the lightest picture and what it needs */ readable?: string; /** your own shadow or backplate was kept */ kept?: string; note?: string }
 type CaptionBand = "lower" | "upper" | { y: number };
-interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string; locked: boolean; /** a band asked for ({ y }) kept where asked (it overlaps no face or inset) */ asked?: string; /** a band asked for moved, with the face or inset it overlapped */ askedMoved?: string; /** seconds of cues over a face or inset in the band */ covered?: number; /** cues that glide off the band while a face or inset is in it (not when locked) */ movedCues: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[]; /** a locked lower band too tall for the room under the faces: the size or lines the captions came down to so it fits */ fitted?: { size?: number; maxLines?: number; note: string }; protection?: CaptionProtection }
+interface CaptionPlaced { layer: LayerId; band: [number, number]; placed: string; locked: boolean; /** a band asked for ({ y }) kept where asked (it overlaps no face or inset) */ asked?: string; /** a band asked for moved, with the face or inset it overlapped */ askedMoved?: string; /** seconds of cues over a face or inset in the band */ covered?: number; /** cues that glide off the band while a face or inset is in it (not when locked) */ movedCues: { cue: CueId; at: Seconds; by: number; text: string }[]; over?: { cue: CueId; at: Seconds; text: string }[]; /** a lower band too tall for the room under the faces (or, in a close-up, under the mouth): the size or lines the captions came down to so it fits */ fitted?: { size?: number; maxLines?: number; note: string }; protection?: CaptionProtection }
 /** A range rippleDelete takes out, with its cut's kind and reason. */
 interface RippleRange { start: Seconds; end: Seconds; kind?: CutKind; reason: string; words?: string; check?: "unsure" | "creative" }
-/** A graphics house style: text `color`, second-line `muted`, `accent` (kickers, bars, buttons), `plate` (card fill), `font`, headline `weight`. */
+/** A graphics style: text `color`, second-line `muted`, `accent` (kickers, bars), `plate` (what cards are filled with), `font`, headline `weight`. */
 interface GraphicsStyle { font?: string; color?: Color; muted?: Color; accent?: Color; plate?: Color; weight?: number }
-interface TitleOptions { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; color?: Color; accent?: Color; font?: string; from?: "left" | "right" | "top" | "bottom"; group?: boolean | string }
+interface TitleOptions extends GraphicsStyle { kind?: "center" | "top" | "lowerThird"; subtitle?: string; at?: Seconds; duration?: Seconds; from?: "left" | "right" | "top" | "bottom"; group?: boolean | string }
 interface SkillPage { page?: number }
 /** One clip or several. */
 type Clips = LayerId | readonly LayerId[];
@@ -2250,8 +2356,12 @@ type Command = HandEditOption & (
   | { type: "duplicate_composition"; target: CompositionId; id?: string }
   | { type: "rename_composition"; target: CompositionId; name: string }
   | { type: "delete_composition"; target: CompositionId; fallback?: CompositionId }
+  | { type: "open_composition"; target: CompositionId }
   | { type: "add_captions"; id?: string; name?: string; cues?: readonly CueInput[]; text?: string; format?: "srt" | "vtt" | "auto"; offset?: Seconds; style?: CaptionStyleInput; language?: string; from?: Seconds; duration?: Seconds; index?: number; select?: boolean }
   | ({ type: "edit_captions"; target: LayerId } & (CaptionEdit | { op: "style"; style: CaptionStyleInput }))
+  /** pm.shapes.svg. */
+  | { type: "add_svg"; svg: string; name?: string; from?: Seconds; duration?: Seconds; position?: readonly [number, number]; scale?: number }
+  /** Points of a path, one by one; pm.shapes does the rest. */
   | { type: "edit_vector"; target: LayerId; action: VectorAction; pathId?: string; animatorId?: string; time?: Seconds; patch?: { [key: string]: Json } }
   /** Clip timing as a timeline edits it, checked by the kernel like the built-in timeline's own edits: move (by delta), moveTo / moveEndTo (start or end at time), trimIn / trimOut (an edge to time, the source following), slip (sourceIn), rippleTrim (edge to time, later clips follow), split (at time; newId names the tail of one clip), removeRange (start..end; close: true pulls later clips back), track (each clip's track: lanes { id: n } or track n for targets; 0 is the first video track), roll, slide, speed. `targets` acts on several clips at once. */
   | { type: "edit_timing"; target?: LayerId; targets?: readonly LayerId[]; action: "move" | "moveTo" | "moveEndTo" | "trimIn" | "trimOut" | "slip" | "rippleTrim" | "split" | "removeRange" | "track" | "roll" | "slide" | "speed"; edge?: "in" | "out"; time?: Seconds; delta?: Seconds; sourceIn?: Seconds; newId?: string; start?: Seconds; end?: Seconds; close?: boolean; track?: number; lanes?: { [layer: string]: number }; speed?: number; ripple?: boolean; keepPitch?: boolean }

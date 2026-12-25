@@ -258,6 +258,52 @@ fn crash_recover_edit_crash_again_recovers_in_place() {
     assert!(copies(&root).is_empty(), "no copies: {:?}", copies(&root));
 }
 
+/// The app dies while a card shows the project as it was before an agent's
+/// turn: the work comes back, not what the card showed.
+#[test]
+fn a_crash_during_a_preview_brings_back_the_work_and_not_the_preview() {
+    for ended in [false, true] {
+        let root = TempDir::new("recovery-preview");
+        let path = saved_file(&root, value());
+        let mut k = kernel(&root.0);
+        let (id, _) = launch(&mut k, &path, RecoveryDecision::Recover);
+        let id = id.unwrap();
+        widen(&mut k, &id, 640.);
+        let call = |k: &mut Kernel, call: GestureCall| {
+            let request = Request::new(Caller::native(), Call::Gesture(call));
+            k.handle(&id, request).unwrap().reply.unwrap().reply
+        };
+        let Reply::Gesture(gesture) = call(&mut k, GestureCall::Preview { label: "Before".into() }) else {
+            panic!("no gesture")
+        };
+        let body = WriteBody::Commands(vec![
+            CompCommand::Set {
+                patch: Box::new(pm_kernel::commands::comps::CompPatch { width: Some(320.), ..Default::default() }),
+            }
+            .into(),
+        ]);
+        let shown = call(&mut k, GestureCall::Step { gesture, body, replace: true });
+        assert!(matches!(shown, Reply::Applied { .. }), "{shown:?}");
+        assert_eq!(width(&k, &id), 320.);
+        if ended {
+            call(&mut k, GestureCall::Cancel { gesture });
+            assert_eq!(width(&k, &id), 640.);
+            rename(&mut k, &id, "After");
+        }
+        k.durability_barrier().unwrap();
+        drop(k); // killed
+
+        let mut k = kernel(&root.0);
+        let (id, offered) = launch(&mut k, &path, RecoveryDecision::Recover);
+        let id = id.unwrap_or_else(|| panic!("{offered}"));
+        assert_eq!(offered, "Recovered { truncated: false }");
+        assert_eq!(width(&k, &id), 640., "ended {ended}");
+        if ended {
+            assert_eq!(name(&k, &id), "After");
+        }
+    }
+}
+
 /// The playback lane's journal of 2026-11-14. Work offered as a copy
 /// (here because another program replaced the file while it was pending)
 /// opens with Recover in the file's window: under the file's project id,
