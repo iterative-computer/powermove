@@ -224,6 +224,13 @@ impl Listed {
         (self.at, self.naming) = (at, None);
         self.beside = self.picked().is_none_or(|one| !one.branch.current || one.new > 0 && !one.branch.id.is_main());
     }
+    /// Goes to the `at`th for its menu, which has nothing come up beside the
+    /// list that doesn't stand there.
+    fn point_at(&mut self, at: usize) {
+        let beside = self.beside;
+        self.pick(at);
+        self.beside &= beside;
+    }
     fn picked(&self) -> Option<&One> {
         self.all.get(self.at)
     }
@@ -435,14 +442,14 @@ impl Controller {
                 let name = args.get(1).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
                 self.branch_named(&name, cx);
             }
-            ("go", None) => {
+            ("go" | "back", None) => {
                 if let Some(branch) = gone {
                     self.do_with_branch(Ask::RestoreBranch(branch), cx);
                 }
             }
             ("pick" | "menu", _) => {
                 let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known).filter(|open| at < open.len()) else { return };
-                open.pick(at);
+                if action == "menu" { open.point_at(at) } else { open.pick(at) }
                 self.sync.next = None;
                 if open.beside {
                     self.show_with_pictures(Place::Branch(at), compared::Waits::Picked, cx);
@@ -742,7 +749,13 @@ impl Controller {
         self.show_history();
     }
     fn branch_menu(&self) {
-        let Some(one) = self.sync.branches.as_ref().and_then(|open| open.known.picked()) else { return };
+        let Some(open) = self.sync.branches.as_ref().map(|open| &open.known) else { return };
+        let Some(one) = open.picked() else {
+            if open.picked_gone().is_some() {
+                self.menu_here(&[MenuEntry::item("Bring Back", "branch.back")]);
+            }
+            return;
+        };
         let (main, current) = (one.branch.id.is_main(), one.branch.current);
         let mut rows = vec![];
         if !current {
@@ -760,12 +773,14 @@ impl Controller {
         if !main && !current {
             rows.push(MenuEntry::item("Remove…", "branch.remove"));
         }
-        if rows.is_empty() {
-            return;
+        if !rows.is_empty() {
+            self.menu_here(&rows);
         }
+    }
+    fn menu_here(&self, rows: &[MenuEntry]) {
         let host = self.host.borrow();
         let (x, y) = host.pointer();
-        host.context_menu(&rows, x, y);
+        host.context_menu(rows, x, y);
     }
     /// File ▸ New Branch…: a name, and what is open goes on there.
     pub(crate) fn new_branch(&mut self, cx: &mut Context<Self>) {
@@ -894,6 +909,15 @@ mod tests {
         assert_eq!(said(&open).naming, Some(1));
         open.pick(0);
         assert_eq!(said(&open).naming, None);
+    }
+    #[test]
+    fn a_menu_brings_nothing_up_beside_the_list() {
+        let mut open = listed(0, vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 3), one("Blue", "Kit", false, 1)]);
+        open.point_at(1);
+        assert_eq!((open.at, open.beside), (1, false));
+        open.pick(1);
+        open.point_at(2);
+        assert_eq!((open.at, open.beside), (2, true), "what stands there goes along");
     }
     #[test]
     fn two_branches_of_one_name_say_who_made_them() {

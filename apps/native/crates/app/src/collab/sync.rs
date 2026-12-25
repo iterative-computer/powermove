@@ -133,9 +133,11 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let finishing = share == Some(100);
     let verb = match ask {
         Ask::Push { .. } => "Pushing",
-        Ask::Pull(_) | Ask::Receive(..) => "Pulling",
+        Ask::Pull(_) | Ask::Receive(..) | Ask::Finish => "Pulling",
         Ask::Render(_) => "Asking",
         Ask::Merge { .. } => "Merging",
+        Ask::GoBack(to) if to.to.is_some() => "Restoring",
+        Ask::RemoveBranch(_) => "Removing",
         Ask::RestoreBranch(_) => "Bringing Back",
         Ask::Switch(_) | Ask::NewBranch(..) => "Opening",
         _ => "Working",

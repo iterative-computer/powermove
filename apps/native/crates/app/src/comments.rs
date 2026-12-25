@@ -1580,7 +1580,7 @@ impl CommentsSurface {
                     .px(px(t.space.sm))
                     .aria_label(says)
                     .child(kit.symbol(symbol, t.metrics.symbol_inline, Weight::Regular, t.colors.secondary))
-                    .child(div().flex_1().min_w_0().truncate().text_role(t, Text::Caption).child(label))
+                    .child(crate::timeline_surface::faded_on(t.colors.field, label).flex_1().min_w_0().text_role(t, Text::Caption))
                     .when(!here, |d| {
                         let coming = div().flex_none().text_role(t, Text::Caption);
                         d.child(coming.text_color(rgb(t.colors.muted)).child("Not here yet"))

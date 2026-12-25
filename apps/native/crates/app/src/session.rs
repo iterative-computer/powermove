@@ -6653,7 +6653,7 @@ impl Controller {
             "version.go" | "version.branch" | "version.name" | "version.unname" => {
                 self.history_panel(&[cmd.name.trim_start_matches("version.").into()], cx)
             }
-            "branch.open" | "branch.merge" | "branch.ask" | "branch.rename" | "branch.remove" => {
+            "branch.open" | "branch.merge" | "branch.ask" | "branch.rename" | "branch.remove" | "branch.back" => {
                 self.branches_panel(&[cmd.name.trim_start_matches("branch.").into()], cx)
             }
             "newBranch" => self.new_branch(cx),

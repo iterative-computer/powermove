@@ -9104,10 +9104,13 @@ fn tell_drawn(at: &Drawn, bounds: Option<Bounds<Pixels>>, delegate: &Rc<dyn Dele
     }
 }
 /// One line of a card's text that fades out at its end rather than ending
-/// in an ellipsis, as the timeline's labels do: a wash of the card's own
-/// ground over its last points (cards are solid `floating`).
+/// in an ellipsis, as the timeline's labels do (cards are solid `floating`).
 fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
-    let ground = t.colors.floating;
+    faded_on(t.colors.floating, text)
+}
+/// One that fades into the `ground` it stands on: a wash of that over its
+/// last points.
+pub(crate) fn faded_on(ground: u32, text: impl IntoElement) -> Div {
     div()
         .relative()
         .whitespace_nowrap()
