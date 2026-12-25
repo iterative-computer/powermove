@@ -707,3 +707,92 @@ fn who_changed_a_file_is_who_made_the_change_not_who_pulled_it() {
     assert_eq!(other, [last, ours]);
     assert!(both != last && s.history.touched("nothing", 9).unwrap().is_empty());
 }
+
+#[test]
+fn the_profiles_fonts_stay_while_anything_names_them() {
+    let s = setup();
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let now = std::time::SystemTime::now();
+    let cache = s.profile.path().join("font-cache");
+    fs::create_dir_all(&cache).unwrap();
+    let days = std::cell::Cell::new(40);
+    // Each used a day after the one before it.
+    let font = |text: &str| {
+        let sha256 = pm_text::project_fonts::sha256_hex(text.as_bytes());
+        fs::write(cache.join(&sha256), text).unwrap();
+        let file = fs::File::open(cache.join(&sha256)).unwrap();
+        file.set_modified(now - day * days.get()).unwrap();
+        days.set(days.get().max(1) - 1);
+        sha256
+    };
+    let lock = |sha256: &str| {
+        let text = format!(r#"{{"fonts":{{"A":{{"Regular":{{"sha256":"{sha256}"}}}}}}}}"#);
+        let mut files = project(sha256);
+        files.insert(fonts::LOCK.into(), text.into_bytes());
+        files
+    };
+    let version = |history: &ProjectHistory, sha256: &str| {
+        history.commit(history.head().unwrap(), lock(sha256), &me(), SAVED).unwrap().id()
+    };
+    // An earlier version's, and the newest's, which no push has sent.
+    let earlier = font("an earlier version's font");
+    version(&s.history, &earlier);
+    let unsent = font("a font to send");
+    version(&s.history, &unsent);
+    // From before the project was shared, in another project.
+    let other = ProjectHistory::open(s.profile.path(), "p2").unwrap();
+    let before = font("a font from before it was shared");
+    version(&other, &before);
+    let none = project("shared without it");
+    other.commit(other.head().unwrap(), none, &me(), SAVED).unwrap();
+    other.start_shared(&me(), "Shared").unwrap();
+    // A pull's that isn't finished: no reference leads to it.
+    let arriving = font("a pulled font");
+    let (base, repo) = (s.history.head().unwrap(), s.history.existing().unwrap());
+    let theirs = version(&s.history, &arriving);
+    let back = |to| {
+        let now = repo.named(MAIN).unwrap();
+        repo.point(MAIN, to, now).unwrap();
+    };
+    back(base.unwrap());
+    let pull = s.history.stage().unwrap();
+    pull.ready(theirs, theirs, "Pull", serde_json::Value::Null).unwrap();
+    // The work a crash left, and an export that waits.
+    let write = |folder: &str, sha256: &str| {
+        let folder = s.profile.path().join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("0"), format!(r#"0123 {{"sha256":"{sha256}"}}"#)).unwrap();
+    };
+    let left = font("a font to go back to");
+    write("journals/p3/session", &left);
+    let waits = font("a waiting export's font");
+    write("render-jobs", &waits);
+    let (old, newer) = (font("nobody's"), font("nobody's either"));
+    let unfinished = cache.join(".half");
+    fs::write(&unfinished, "").unwrap();
+    fs::File::open(&unfinished).unwrap().set_modified(now - day * 2).unwrap();
+    fs::write(cache.join("told.json"), "{}").unwrap();
+    days.set(0);
+    let lately = font("just opened");
+
+    let there = |sha256: &String| cache.join(sha256).is_file();
+    let named = [&earlier, &unsent, &before, &arriving, &left, &waits];
+    let tidy = |limit| fonts::tidy(s.profile.path(), limit, now);
+    tidy(fonts::LIMIT).unwrap();
+    assert!(there(&old) && there(&newer) && !unfinished.exists());
+    // Room for one of the two: the one used last stays.
+    tidy("nobody's either".len() as u64).unwrap();
+    assert!(!there(&old) && there(&newer));
+    // What can't be read may name it.
+    let head = s.history.dir().join("pull.json");
+    let pull = fs::read(&head).unwrap();
+    fs::write(&head, "{").unwrap();
+    assert!(tidy(0).is_err() && there(&newer));
+    fs::write(&head, pull).unwrap();
+    tidy(0).unwrap();
+    assert!(!there(&newer));
+    for sha256 in named {
+        assert!(there(sha256));
+    }
+    assert!(there(&lately) && cache.join("told.json").is_file());
+}

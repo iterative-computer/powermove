@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { Handle, IsoDate, Uuid } from './common';
 import { NoContent, Empty, Req } from './req';
+import { RenderState } from './renders';
 
 /* Everything under /v2 fails as `{"error":{"code","reason"?}}`. The people routes' codes:
    unauthorized 401 · not_found 404 (it isn't there, or isn't the caller's to know of) · suspended 403 · owners_only 403 ·
@@ -24,7 +25,7 @@ export const Detail = z.object({
   /** An invite's address or @handle, as it was typed. */
   to: z.string().optional(), role: Role.optional(), from: z.string().optional(),
   extension: z.object({ id: z.string(), tree: z.string() }).optional(), /** Whose change to it was accepted. */ guests: z.array(Named).optional(), reason: z.string().optional(),
-  render: z.object({ id: Uuid }).optional(), branch: Named.optional(),
+  render: z.object({ id: Uuid, /** Where the request is now, in a notice; without it, nobody knows any more. */ state: RenderState.optional() }).optional(), branch: Named.optional(),
   /** Footage that goes, or went: how much, and from when. */
   footage: z.object({ bytes: z.number().int().nonnegative().optional(), at: IsoDate }).optional(),
 });
@@ -37,7 +38,8 @@ export const Activity = z.object({ id: Uuid, action: z.string(), /** Null once t
 export type Activity = z.infer<typeof Activity>;
 
 export const Notices = {
-  /** GET /v2/notices: the caller's own, newest first, kept 90 days. */
+  /** GET /v2/notices: the caller's own, newest first, kept 90 days. A request to render has one, which moves on
+      with it: the latest takes the place of those before, unread. */
   List: { Req: Req(), Res: z.object({ items: z.array(Notice), unread: z.number().int() }) },
   /** POST /v2/notices/read */
   Read: { Req: Req(Empty, Empty, z.object({ ids: z.array(Uuid).min(1).max(200) })), Res: NoContent },

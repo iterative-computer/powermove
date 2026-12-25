@@ -83,6 +83,8 @@ fn from(by: &[String]) -> String {
 fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let (done, total) = (progress.done(), progress.total());
     let share = (total > 0 && progress.phase != Phase::Preparing).then(|| (done.min(total) * 100 / total) as u8);
+    // All of it went over, and is still checked, put together and taken in.
+    let finishing = share == Some(100);
     let verb = match ask {
         Ask::Push { .. } => "Pushing",
         Ask::Pull(_) | Ask::Receive(..) => "Pulling",
@@ -91,18 +93,19 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     };
     let title = match share {
         _ if progress.paused => "Paused".into(),
+        _ if finishing => "Finishing…".into(),
         Some(share) => format!("{verb} {share}%"),
         None => format!("{verb}…"),
     };
     let files = || format!("{}, {}", counted(progress.files.len(), "file"), part(done, total));
     let tooltip = match progress.phase {
         _ if progress.unreached => "Trying to reach the cloud".into(),
+        _ if finishing => format!("{}, {}. Almost done", counted(progress.files.len(), "file"), bytes(total)),
         Phase::Sending | Phase::Fetching if total > 0 => files(),
         Phase::Copying => "Making small copies of footage".into(),
-        Phase::Finishing => "Almost done".into(),
         _ => "Getting ready".into(),
     };
-    SyncStatus { title, tooltip, symbol: "sync.done", moving: Some(share) }
+    SyncStatus { title, tooltip, symbol: "sync.done", moving: Some(share.filter(|_| !finishing)) }
 }
 /// What the titlebar shows, `None` for a project that isn't shared. `edited`:
 /// it has changes no version holds yet, which a push would save and send.
@@ -529,6 +532,9 @@ impl Controller {
             crate::library_sync::moved(cx);
         }
         if matches!(ask, Ask::Render(_)) {
+            if done.is_ok() {
+                crate::notifications::others_wait(cx);
+            }
             return self.asked_someone(done);
         }
         let text = match done {
@@ -877,6 +883,24 @@ fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
 mod tests {
     use super::*;
     use pm_cloud_client::{shared::Behind, wire::people::Role};
+    #[test]
+    fn a_push_whose_bytes_are_up_says_it_finishes() {
+        let ask = Ask::Push { workspace: None, answers: Answers::default() };
+        let at = |phase, done| {
+            let file = pm_cloud_client::transfer::FileProgress {
+                sha256: pm_cloud_client::wire::Sha256::new("0".repeat(64)).unwrap(),
+                name: "Shot.mov".into(),
+                size: 97_000_000,
+                done,
+            };
+            let said = moving(&ask, &Progress { phase, files: vec![file], ..Progress::default() });
+            (said.title, said.tooltip, said.moving)
+        };
+        let said = |title: &str, tooltip: &str, share| (title.to_owned(), tooltip.to_owned(), Some(share));
+        assert_eq!(at(Phase::Sending, 96_000_000), said("Pushing 98%", "1 file, 96 MB of 97 MB", Some(98)));
+        assert_eq!(at(Phase::Sending, 97_000_000), said("Finishing…", "1 file, 97 MB. Almost done", None));
+        assert_eq!(at(Phase::Preparing, 97_000_000), said("Pushing…", "Getting ready", None));
+    }
     #[test]
     fn a_project_is_shared_where_it_belongs_without_asking_which() {
         let one = |n: u32, name: &str, role: &str, plan: Option<&str>| -> Workspace {

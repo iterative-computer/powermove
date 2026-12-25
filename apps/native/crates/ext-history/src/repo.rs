@@ -138,6 +138,14 @@ impl Repo {
         all.retain(|id| !known.contains(id));
         Ok(all)
     }
+    /// Every version any reference or one of `newest` leads to.
+    pub fn versions(&self, mut newest: Vec<ObjectId>) -> Result<HashSet<ObjectId>> {
+        let references = self.0.references().map_err(fail)?;
+        for reference in references.all().map_err(fail)? {
+            newest.extend(reference.map_err(fail)?.target().try_id().map(|id| id.to_owned()));
+        }
+        ancestors(&self.0, newest)
+    }
     /// [`Repo::since`], each version after those it descends from.
     pub fn since_in_order(
         &self,

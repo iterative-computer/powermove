@@ -10,7 +10,7 @@ use read_fonts::tables::fvar::VariationAxisRecord;
 use read_fonts::types::Tag;
 use read_fonts::{FontRef, TableProvider};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub type FaceId = u32;
@@ -201,6 +201,56 @@ pub fn tag(s: &str) -> u32 {
         *d = s;
     }
     u32::from_be_bytes(b)
+}
+
+/// One name of a font.
+pub(crate) struct Name {
+    pub id: u16,
+    /// Windows English, or Macintosh English.
+    pub english: bool,
+    pub text: String,
+}
+
+/// The most text read of one font's names, in bytes: many times what any
+/// font's come to.
+const NAMES: usize = 1 << 20;
+
+/// The names of `font` under the ids `of` takes, in the table's order.
+/// Records may share their text: one that says no more than another is left
+/// out, and what goes past [`NAMES`] is not read.
+pub(crate) fn names(font: &FontRef<'_>, of: impl Fn(u16) -> bool) -> Vec<Name> {
+    let Ok(table) = font.name() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut room = NAMES;
+    let mut out = Vec::new();
+    for record in table.name_record() {
+        let id = record.name_id().to_u16();
+        if !of(id) {
+            continue;
+        }
+        let english = matches!(
+            (record.platform_id(), record.language_id()),
+            (3, 0x409) | (1, 0) | (0, _)
+        );
+        let encoding = (record.platform_id(), record.encoding_id());
+        let length = record.length();
+        let place = record.string_offset().to_u32();
+        if !seen.insert((id, english, encoding, place, length)) {
+            continue;
+        }
+        let Ok(text) = record.string(table.string_data()) else {
+            continue;
+        };
+        let Some(left) = room.checked_sub(usize::from(length)) else {
+            break;
+        };
+        room = left;
+        let text = text.to_string();
+        out.push(Name { id, english, text });
+    }
+    out
 }
 
 /// `typeface->unicharToGlyph(ch) != 0`.

@@ -27,6 +27,12 @@ const inProject = (user: SQL) => sql`(exists (select 1 from project_guests g whe
   or exists (select 1 from projects p join workspace_members m on m.workspace_id = p.workspace_id where p.id = r.project_id and m.user_id = ${user}))`;
 /** Still waiting for something: over once its time is, or once either person is out of the project. */
 export const isOpen = sql`(r.state in ('asked', 'accepted') and r.expires_at > now() and ${inProject(sql`r.asked_by`)} and ${inProject(sql`r.asked_of`)})`;
+/** Where a request is now, its time and its people counted in. */
+const stateNow = sql`case when r.state not in ('asked', 'accepted') or ${isOpen} then r.state::text when r.expires_at <= now() then 'expired' else 'cancelled' end`;
+export async function statesOf(db: Db, ids: string[]): Promise<Map<string, Row['state']>> {
+  if (!ids.length) return new Map();
+  return new Map(rowsOf<Pick<Row, 'id' | 'state'>>(await db.execute(sql`select r.id, ${stateNow} as state from render_requests r where r.id::text in ${list(ids)}`)).map(({ id, state }) => [id, state]));
+}
 /** What a guest may read of a version is all of it, once its commit is theirs. */
 const guestsRead = (projectId: SQL, commit: SQL) => sql`exists (select 1 from project_objects o where o.project_id = ${projectId} and o.sha = ${commit} and o.leased_until is null)`;
 
@@ -40,8 +46,8 @@ async function requests(db: Db, access: ProjectAccess, userId: string, id?: stri
   const party = sql`${userId} in (r.asked_by, r.asked_of)`, guest = access.as === 'guest';
   const known = (user: SQL) => guest ? sql`coalesce(${party} or ${knownTo(access, user)}, false)` : sql`true`;
   return rowsOf<Row>(await db.execute(sql`select r.id, r.project_id, r.commit, r.comp, r.settings, r.extensions, r.asked_by, r.asked_of, to_jsonb(r.drive) as drive, r.drawn, r.failure, r.video,
-      case when r.state not in ('asked', 'accepted') or ${isOpen} then r.state::text when r.expires_at <= now() then 'expired' else 'cancelled' end as state,
-      (select name from "user" where id = r.asked_by) as from_name, (select name from "user" where id = r.asked_of) as to_name, ${known(sql`r.asked_by`)} as from_known, ${known(sql`r.asked_of`)} as to_known,
+      ${stateNow} as state,
+      ${calledSql(sql`r.asked_by`)} as from_name, ${calledSql(sql`r.asked_of`)} as to_name, ${known(sql`r.asked_by`)} as from_known, ${known(sql`r.asked_of`)} as to_known,
       ${iso(sql`r.asked_at`)} as asked_at, ${iso(sql`r.expires_at`)} as expires_at, ${iso(sql`r.answered_at`)} as answered_at, ${iso(sql`r.ended_at`)} as ended_at, m.size as video_size, m.state::text as video_state
     from render_requests r left join project_media m on m.project_id = r.project_id and m.sha256 = r.video
     where r.project_id = ${access.projectId}::uuid ${id === undefined ? sql`` : sql`and r.id = ${id}::uuid`}
@@ -103,13 +109,13 @@ export async function readRender(db: Db, access: ProjectAccess, userId: string, 
 export async function renderPeople(db: Db, access: ProjectAccess, userId: string, branch: Branch) {
   const ref = await projectRef(db, access.projectId, branch), commit = access.as === 'guest' ? ref?.guestCommit : ref?.commit;
   if (!commit) return { commit: null, people: [], absent: [] };
-  const people = rowsOf<{ id: string; name: string; as: Stamp['as']; seen: 'now' | 'day' | 'week' | null }>(await db.execute(sql`select u.id, u.name, p.as,
+  const people = rowsOf<{ id: string; name: string; as: Stamp['as']; seen: 'now' | 'day' | 'week' | null }>(await db.execute(sql`select u.id, ${calledSql(sql`u.id`)} as name, p.as,
       case when s.at > now() - interval '6 minutes' then 'now' when s.at > now() - interval '1 day' then 'day' when s.at > now() - interval '7 days' then 'week' end as seen
     from (select m.user_id, m.role::text as as from workspace_members m where m.workspace_id = ${access.workspaceId}::uuid
       union all select g.user_id, 'guest' from project_guests g where g.project_id = ${access.projectId}::uuid and ${guestsRead(sql`g.project_id`, sql`${commit}`)}
         and not exists (select 1 from workspace_members m where m.workspace_id = ${access.workspaceId}::uuid and m.user_id = g.user_id)) p
     join "user" u on u.id = p.user_id left join account_seen s on s.user_id = u.id
-    where u.id <> ${userId} and (p.as = 'owner' or ${knownTo(access, sql`u.id`)}) order by s.at desc nulls last, u.name, u.id`));
+    where u.id <> ${userId} and (p.as = 'owner' or ${knownTo(access, sql`u.id`)}) order by s.at desc nulls last, name, u.id`));
   return { commit, people: people.map(({ id, name, as, seen }) => ({ user: { id, name }, as, seen })), absent: await absentFrom(db, access, userId, commit) };
 }
 

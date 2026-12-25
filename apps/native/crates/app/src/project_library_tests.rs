@@ -122,6 +122,25 @@ fn names(view: &Entity<ProjectLibrary>, cx: &mut VisualTestContext) -> Vec<Strin
 }
 
 #[::core::prelude::v1::test]
+fn home_opens_where_the_person_left_it() {
+    let fixture = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx, _) = open(&mut cx, &fixture);
+    let there = Place::In("00000000-0000-4000-8000-000000000002".into());
+    view.update(cx, |v, cx| v.set_place(there.clone(), cx));
+    // The next launch reads it from the profile.
+    let start = Instant::now();
+    let kept = || {
+        let state = fixture.actor.handle().state();
+        state.settings.get(HOME_PLACE).and_then(pm_model::Value::as_str).map(Place::from_key)
+    };
+    while kept().as_ref() != Some(&there) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", kept());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[::core::prelude::v1::test]
 fn lists_the_library_filters_by_search_and_escape_clears_then_leaves() {
     let fixture = fixture();
     let mut cx = TestAppContext::single();

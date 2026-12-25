@@ -34,13 +34,19 @@ fn words(clips: &[OfflineClip], not_here: &[NotHere], someone: bool) -> Words<Sa
         [one] => format!("“{}” Is Only Here as a Small Copy", one.name),
         all => format!("{} Clips Are Only Here as Small Copies", all.len()),
     };
-    let mut words = Words::new(title, "Their originals aren’t on this Mac. Small copies are softer and have less color to work with.");
+    let gone = if clips.len() == 1 { "Its original isn’t" } else { "Their originals aren’t" };
+    let text = format!("{gone} on this Mac. Small copies are softer and have less color to work with.");
+    let mut words = Words::new(title, text);
     let places: Vec<_> = clips.iter().map(|clip| whereabouts(&clip.name, not_here)).collect();
     let mut pick = |answer, title: &str, note: &str| {
         words.options.push(Pick { answer, title: title.into(), note: note.into() });
     };
     if places.iter().any(|(_, can)| *can) {
-        pick(Say::Get, "Get the originals", "They come first now. Export again once they’re here.");
+        let (get, note) = match clips.len() {
+            1 => ("Get the original", "It comes first now. Export again once it’s here."),
+            _ => ("Get the originals", "They come first now. Export again once they’re here."),
+        };
+        pick(Say::Get, get, note);
     }
     if someone {
         pick(Say::Someone, "Ask someone to render it", "Someone whose Mac has the originals makes the video for you.");

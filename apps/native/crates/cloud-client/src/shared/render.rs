@@ -35,6 +35,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A version's project as the file that opens it. A version keeps every
+/// composition apart; a file has the open one's layers and size on top.
+pub fn project_file(project: Value, fonts: Value) -> String {
+    let mut whole = Map::new();
+    whole.insert("proj", pm_model::canonical::realize_project(project));
+    whole.insert("fonts", fonts);
+    to_canonical_string(&Value::from(whole))
+}
 /// What asking came to.
 #[derive(Clone, Debug)]
 pub enum Asking {
@@ -219,12 +227,10 @@ impl Renderer<'_> {
             members.insert("id", Value::from(history.id()));
         }
         // Set in the version's fonts, whose files are in the profile's cache.
-        let mut whole = Map::new();
-        whole.insert("proj", project);
         let fonts = canonical(&media::fonts(&files)?.to_value());
-        whole.insert("fonts", pm_model::json::parse_bytes(&fonts).map_err(media::here)?);
+        let fonts = pm_model::json::parse_bytes(&fonts).map_err(media::here)?;
         let file = folder.join("Render.pmv");
-        fs::write(&file, to_canonical_string(&Value::from(whole))).map_err(disk)?;
+        fs::write(&file, project_file(project, fonts)).map_err(disk)?;
         Ok(SetOut {
             file,
             store,
