@@ -87,7 +87,7 @@ fn read(history: &ProjectHistory, versions: &Versions) -> Result<Vec<One>, Strin
     let all = history.branches().map_err(said)?;
     let main = all.iter().find(|branch| branch.id.is_main()).map(|branch| branch.newest.id);
     let one = |branch: Branch| {
-        let mut one = One { by: vec![branch.newest.author.clone()], items: vec![], small: None, branch };
+        let mut one = One { by: vec![pm_project_history::person(&branch.newest.author).to_owned()], items: vec![], small: None, branch };
         let Some(main) = main.filter(|_| !one.branch.id.is_main()) else { return Ok(one) };
         let newest = one.branch.newest.id;
         if let Some(base) = history.merge_base(main, newest).map_err(said)? {
@@ -115,7 +115,7 @@ impl Listed {
 fn spec(open: &Listed) -> Spec {
     let list = open.all.iter().map(|one| shown::Branch {
         name: one.branch.name.clone(),
-        about: format!("{}, {}", one.branch.newest.author, when(&one.branch)),
+        about: format!("{}, {}", pm_project_history::person(&one.branch.newest.author), when(&one.branch)),
         aside: if one.items.is_empty() { String::new() } else { counted(one.items.len(), "change") },
         current: one.branch.current,
         picture: one.small.clone(),

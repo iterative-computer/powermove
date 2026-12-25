@@ -843,6 +843,7 @@ impl CloudHost for Http {
         let account = Account {
             id: me["user"]["id"].as_str().unwrap_or_default().to_owned(),
             email: me["user"]["email"].as_str().unwrap_or_default().to_owned(),
+            name: me["user"]["name"].as_str().unwrap_or_default().to_owned(),
             handle: me["publisher"]["handle"].as_str().map(str::to_owned),
             avatar: me["user"].get("avatar").cloned(),
             remember_installs: me["settings"]["rememberInstalls"].as_bool().unwrap_or(true),
@@ -1346,7 +1347,7 @@ pub fn shared_account(cx: &App) -> Option<pm_cloud_client::shared::Account> {
     let account = cloud.account.as_ref().filter(|a| cloud.signed_in && !a.id.is_empty())?;
     Some(pm_cloud_client::shared::Account {
         id: account.id.clone(),
-        name: account.identity(),
+        name: account.called(),
     })
 }
 /// The picture of who is signed in.
@@ -1370,7 +1371,7 @@ pub fn fact(cx: &App) -> Value {
     };
     let account = cloud.account.as_ref().filter(|_| cloud.signed_in);
     json!({"revision":cloud.revision,"signedIn":account.is_some(),
-        "avatar":account.map(|_| json!(avatar(cx)).to_string()),"identity":account.map(Account::identity),"email":account.map(|a| a.email.clone()),
+        "avatar":account.map(|_| json!(avatar(cx)).to_string()),"identity":account.map(|a| if a.name.trim().is_empty() { a.identity() } else { a.called() }),"email":account.map(|a| a.email.clone()),
         "rememberInstalls":account.map(|a| a.remember_installs),"busy":cloud.busy,
         "sessionEnded":account.is_none() && cloud.ended,
         "billing":account.map(|_| billing_fact(&cloud.billing))})
@@ -2426,6 +2427,7 @@ fn an_install_counts_unless_the_person_said_no() {
         let account = Account {
             id: "person".into(),
             email: "person@example.com".into(),
+            name: String::new(),
             handle: None,
             avatar: None,
             remember_installs: remember,

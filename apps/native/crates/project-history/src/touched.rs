@@ -16,6 +16,11 @@ pub struct Touched {
     pub after: Option<Vec<u8>>,
 }
 
+/// Whose doing a version by `author` is: an agent's is the person's it works for.
+pub fn person(author: &str) -> &str {
+    author.strip_suffix(crate::keeper::S_AGENT).unwrap_or(author)
+}
+
 impl ProjectHistory {
     /// What this Mac had before the merge `id`; `None` when it isn't one.
     pub fn own_side(&self, id: ObjectId) -> Result<Option<ObjectId>> {
@@ -31,7 +36,8 @@ impl ProjectHistory {
         Ok(repo.entries(head)?.into_iter().map(|(path, _)| path).find(|path| path.ends_with(&name)))
     }
     /// Who changed each file last in the versions `to` has and `known`
-    /// hasn't, by its path: whoever made the change, not who pulled it.
+    /// hasn't, by its path: whoever made the change, not who pulled it, and
+    /// for what their agent did the person it did it for.
     pub fn authors(&self, known: Option<ObjectId>, to: ObjectId) -> Result<BTreeMap<String, String>> {
         let repo = self.existing()?;
         let mut out = BTreeMap::new();
@@ -39,7 +45,7 @@ impl ProjectHistory {
             let files = |id| Ok::<BTreeMap<_, _>, crate::Error>(repo.entries(id)?.into_iter().collect());
             let is = files(id)?;
             let before = repo.parents(id)?.into_iter().map(files).collect::<Result<Vec<_>>>()?;
-            let author = repo.version(id)?.author;
+            let author = person(&repo.version(id)?.author).to_owned();
             let paths = is.keys().chain(before.iter().flat_map(|was| was.keys())).collect::<BTreeSet<_>>();
             // What one side of a merge had already is that side's.
             let new = |path: &&String| before.iter().all(|was| was.get(*path) != is.get(*path));

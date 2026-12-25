@@ -64,7 +64,7 @@ pub use media::{PendingMedia, Pinned};
 pub use restore::{Inexact, Restore, Whole};
 pub use share::Unsent;
 pub use small::{SmallCopy, known_as};
-pub use touched::Touched;
+pub use touched::{Touched, person};
 
 /// The profile folder that holds every project's history.
 pub const FOLDER: &str = "project-history";
