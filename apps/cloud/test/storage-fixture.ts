@@ -4,7 +4,7 @@ import { sql } from 'drizzle-orm';
 import type { Data } from '../src/db/client';
 import { rowsOf } from '../src/db/list';
 import { projectGuests, projects, storagePayments } from '../src/db/schema';
-import { renewStorage } from '../src/billing/storage';
+import { monthlyCents, renewStorage } from '../src/billing/storage';
 import { runGc } from '../src/gc';
 import { checkout, pay, selling, signer, stack, team, type Person } from './billing-helpers';
 import { withData } from './db';
@@ -21,7 +21,7 @@ export async function studio(data: Data, options: Parameters<typeof stack>[2] = 
   await data.db.insert(projectGuests).values({ projectId: film!.id, userId: guest.id });
   let n = 0;
   const upload = (gb: number, who: Person = s.user) => s.request(`/v2/projects/${film!.id}/uploads`, { json: { kind: 'media', sha: (++n).toString(16).padStart(64, '0'), size: gb * GB } }, who.headers);
-  const limit = async (gb: number, cents = gb * 3, who = s.user) => s.request('/v2/billing/storage', { json: { limitBytes: gb * GB } }, { ...made.as(who), ...await sign('raise_storage_limit', { workspaceId: made.id, bytes: String(gb * GB), cents: String(cents) }) });
+  const limit = async (gb: number, cents = monthlyCents(gb * GB), who = s.user) => s.request('/v2/billing/storage', { json: { limitBytes: gb * GB } }, { ...made.as(who), ...await sign('raise_storage_limit', { workspaceId: made.id, bytes: String(gb * GB), cents: String(cents) }) });
   const storage = async (who: Person = s.user) => (await s.request(`/v2/workspaces/${made.id}/storage`, {}, who.headers)).json() as any;
   /** So many days go by; `run` is the scheduled run. */
   const days = (by: number) => data.db.execute(sql.raw(`do $$ begin update storage_accounts set metered_at = metered_at - interval '${by} days'; update storage_payments set created_at = created_at - interval '${by} days', tried_at = tried_at - interval '${by} days', paid_at = paid_at - interval '${by} days'; end $$`));
