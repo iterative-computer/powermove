@@ -127,16 +127,26 @@ fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, stands:
     let items = changed(versions, id, base);
     (small(State::Version(id), best_seen(&items), stands), touched(&items))
 }
-/// "Title", "Title and Subtitle", "Title and 3 others"; nothing for nothing.
+/// "Title", "Title and Subtitle", "Low Angle and 3 others"; nothing for
+/// nothing. A clip goes without its file's ending: there is one line for it.
 fn touched(items: &[Item]) -> String {
-    let mut names: Vec<&str> = vec![];
-    for item in items {
-        let name = item.change.name.as_str();
+    /// Two names longer than this say more as one and a number.
+    const BOTH: usize = 22;
+    let short = |name: &str| match name.rsplit_once('.') {
+        Some((name, end)) if !name.is_empty() && (2..=4).contains(&end.len()) && end.chars().all(|c| c.is_ascii_alphanumeric()) && end.contains(|c: char| c.is_ascii_alphabetic()) => name.to_owned(),
+        _ => name.to_owned(),
+    };
+    let mut names: Vec<String> = vec![];
+    for name in items.iter().map(|item| short(&item.change.name)) {
         if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
     }
-    if names.is_empty() { String::new() } else { pm_shell::avatar::names(names) }
+    match &names[..] {
+        [] => String::new(),
+        [one, two] if one.chars().count() + two.chars().count() > BOTH => format!("{one} and 1 other"),
+        all => pm_shell::avatar::names(all.iter().map(String::as_str)),
+    }
 }
 /// Draws what the panel opens with; `rooms` are those of a picture alone and
 /// of two.
@@ -475,5 +485,7 @@ mod tests {
         assert_eq!(touched(&items(&[])), "");
         assert_eq!(touched(&items(&["Title", "Title"])), "Title");
         assert_eq!(touched(&items(&["Title", "Pier", "Cranes"])), "Title and 2 others");
+        assert_eq!(touched(&items(&["Low Angle.mp4", "v1.2 final", "Pier.mov"])), "Low Angle and 2 others");
+        assert_eq!(touched(&items(&["Garden Theme.wav", "Behind the Tree.mp4"])), "Garden Theme and 1 other");
     }
 }
