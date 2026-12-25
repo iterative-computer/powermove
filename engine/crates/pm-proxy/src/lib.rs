@@ -10,10 +10,14 @@ mod manifest;
 #[cfg(feature = "generation")]
 mod scale;
 mod sequence;
+#[cfg(feature = "generation")]
+mod sound;
 mod store;
 
 #[cfg(feature = "generation")]
 pub use sequence::sequence_identity;
+#[cfg(feature = "generation")]
+pub use sound::generate_sound;
 
 #[cfg(feature = "generation")]
 pub use generate::{

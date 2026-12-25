@@ -40,22 +40,61 @@ fn originals(media: &Media) -> Vec<Sha256> {
     };
     hashes.into_iter().filter_map(|sha256| Sha256::new(sha256.as_str())).collect()
 }
+/// The frames of the image sequences `files` names a small copy of.
+pub(super) fn frames(files: &Files) -> Result<BTreeSet<Sha256>> {
+    let small = shared_tree::proxies(files).map_err(media::here)?;
+    let media = shared_tree::media(files).map_err(media::here)?.into_iter();
+    let sequences = media.filter(|(id, media)| {
+        matches!(media, Media::Sequence(_)) && small.contains_key(id)
+    });
+    Ok(sequences.flat_map(|(_, media)| originals(&media)).collect())
+}
+/// Whether the small copy of `media` is the file itself, as small already.
+pub(super) fn itself(media: &Media, small: &str) -> bool {
+    matches!(media, Media::Bytes { sha256, .. } if sha256 == small)
+}
+/// How an original gets to the others where the workspace takes only small
+/// copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Goes {
+    /// As it is: nothing smaller stands in for a still, for a sound without a
+    /// copy, or for what is as small as its copy would be.
+    Whole,
+    /// Not at all: a video no copy could be made of.
+    Not,
+    AsSmall,
+}
+/// For each original an asset of `files` names. One that several do goes as
+/// the strictest of them says, which is how the server reads them.
+pub(super) fn goes(files: &Files) -> Result<BTreeMap<Sha256, Goes>> {
+    let small = shared_tree::proxies(files).map_err(media::here)?;
+    let mut out = BTreeMap::new();
+    for (id, media) in shared_tree::media(files).map_err(media::here)? {
+        // Whatever doesn't say what it is counts as video.
+        let kind = media::asset(files, &id).and_then(|a| Some(a.get("kind")?.as_str()?.to_owned()));
+        let goes = match small.get(&id) {
+            Some((small, _)) if itself(&media, small) => Goes::Whole,
+            Some(_) => Goes::AsSmall,
+            None if kind.is_some_and(|kind| kind != "video") => Goes::Whole,
+            None => Goes::Not,
+        };
+        for sha256 in originals(&media) {
+            let known = out.entry(sha256).or_insert(goes);
+            *known = goes.max(*known);
+        }
+    }
+    Ok(out)
+}
 /// The originals `files` names a small copy of.
 pub(super) fn copied(files: &Files) -> Result<BTreeSet<Sha256>> {
-    let small = shared_tree::proxies(files).map_err(media::here)?;
-    let media = shared_tree::media(files).map_err(media::here)?;
-    let with = media.iter().filter(|(id, _)| small.contains_key(*id));
-    Ok(with.flat_map(|(_, media)| originals(media)).collect())
+    let small = goes(files)?.into_iter().filter(|(_, goes)| *goes == Goes::AsSmall);
+    Ok(small.map(|(sha256, _)| sha256).collect())
 }
-/// The footage of `files` that has none, each by a name for it.
+/// The video of `files` that has none, each by a name for it.
 pub(super) fn without(files: &Files) -> Result<BTreeMap<Sha256, Named>> {
-    let copied = copied(files)?;
-    let media = shared_tree::media(files).map_err(media::here)?;
-    let used: BTreeSet<_> = media.values().flat_map(originals).collect();
+    let goes = goes(files)?;
     let mut named = named(files)?;
-    named.retain(|sha256, file| {
-        file.kind == Kind::Footage && used.contains(sha256) && !copied.contains(sha256)
-    });
+    named.retain(|sha256, _| goes.get(sha256) == Some(&Goes::Not));
     Ok(named)
 }
 
@@ -75,14 +114,14 @@ impl Shared<'_> {
         let small = shared_tree::proxies(&files).map_err(media::here)?;
         let known = self.history.small_copies();
         let open = self.mac.open().map_err(Error::Here)?;
-        let video = |id: &str| {
+        let gets_one = |id: &str| {
             let asset = open.project.get("assets").and_then(|assets| assets.get(id));
-            asset.and_then(|asset| asset.get("kind")?.as_str()) == Some("video")
+            matches!(asset.and_then(|asset| asset.get("kind")?.as_str()), Some("video" | "audio"))
         };
         let (mut named, mut make) = (false, vec![]);
         for (id, media) in shared_tree::media(&files).map_err(media::here)? {
             let of = known_as(&media);
-            if small.contains_key(&id) || sent.contains(&of) || !video(&id) {
+            if small.contains_key(&id) || sent.contains(&of) || !gets_one(&id) {
                 continue;
             }
             match known.get(&of) {
@@ -106,10 +145,13 @@ impl Shared<'_> {
                 self.transfer.go()?;
                 let copy = self.small(&open.project, id, media, &places, n)?;
                 self.transfer.set_done(n, length(media));
-                if let Some(copy) = copy {
-                    self.history.note_small(of, copy.as_deref())?;
-                    named |= copy.is_some();
+                match &copy {
+                    None => continue,
+                    Some(Made::Copy(path)) => self.history.note_small(of, Some(path))?,
+                    Some(Made::Itself) => self.history.note_small_itself(of, length(media))?,
+                    Some(Made::Nothing) => self.history.note_small(of, None)?,
                 }
+                named |= !matches!(copy, Some(Made::Nothing));
             }
         }
         if named {
@@ -126,7 +168,7 @@ impl Shared<'_> {
         media: &Media,
         places: &Places<'_>,
         n: usize,
-    ) -> Result<Option<Option<PathBuf>>> {
+    ) -> Result<Option<Made>> {
         let whole = length(media);
         let going = |share: f64| {
             self.transfer.set_done(n, (share.clamp(0., 1.) * whole as f64) as u64);
@@ -155,15 +197,24 @@ impl Shared<'_> {
         let Some(source) = source else {
             return Ok(None);
         };
-        let made = self.mac.small_copy(&source, &going);
+        // Nobody added the pictures a single file says it is made of.
+        let made = match media {
+            Media::Bytes { .. } if pm_project_history::is_sequence(&source) => Ok(None),
+            _ => self.mac.small_copy(&source, &going),
+        };
         if let Some(taken) = taken {
             let _ = std::fs::remove_file(taken);
         }
         self.transfer.go()?;
         match made {
-            Ok(copy) => Ok(Some(copy.filter(|path| {
-                path.metadata().is_ok_and(|meta| meta.len() > 0 && meta.len() < whole)
-            }))),
+            Ok(copy) => {
+                let copy = copy.and_then(|path| Some((path.metadata().ok()?.len(), path)));
+                Ok(Some(match copy.filter(|(length, _)| *length > 0) {
+                    Some((length, path)) if length < whole => Made::Copy(path),
+                    Some(_) if matches!(media, Media::Bytes { .. }) => Made::Itself,
+                    _ => Made::Nothing,
+                }))
+            }
             Err(error) => {
                 eprintln!("[cloud] no small copy of {source:?}: {error}");
                 Ok(None)
@@ -172,8 +223,9 @@ impl Shared<'_> {
     }
 
     /// Fetches the small copies `files` names of the originals `lacks`: where
-    /// each that is here now is, by its original. Those the cloud `gave`, and
-    /// all it was asked for, are for [`ProjectHistory::came`].
+    /// each that is here now is, by what [`known_as`] says of its original.
+    /// Those the cloud `gave`, and all it was asked for, are for
+    /// [`ProjectHistory::came`].
     ///
     /// [`ProjectHistory::came`]: pm_project_history::ProjectHistory::came
     pub(super) fn bring_small(
@@ -191,12 +243,10 @@ impl Shared<'_> {
         let mut of = BTreeMap::new();
         for (id, (small, _)) in shared_tree::proxies(files).map_err(media::here)? {
             let small = Sha256::new(small.as_str()).ok_or_else(unreadable)?;
-            // A sequence comes frame by frame, and is only whole.
-            if let Some(Media::Bytes { sha256, .. }) = media.get(&id)
-                && let Some(original) = Sha256::new(sha256.as_str())
-                && lacks.contains(&original)
+            if let Some(media) = media.get(&id).filter(|media| !itself(media, small.as_str()))
+                && originals(media).iter().any(|original| lacks.contains(original))
             {
-                of.insert(small, original);
+                of.insert(small, Sha256::new(known_as(media)).ok_or_else(unreadable)?);
             }
         }
         let downloaded = media::kept(self.history.dir());
@@ -272,6 +322,9 @@ impl Shared<'_> {
             return Ok(vec![]);
         }
         let lacks = rest.iter().map(|(sha256, _)| sha256.clone()).collect();
+        // The frames of a sequence come together, with a pull that has them.
+        let frames = frames(&files)?;
+        rest.retain(|(sha256, _)| !frames.contains(sha256));
         let (mut gave, mut asked) = (BTreeSet::new(), BTreeSet::new());
         let small = self.bring_small(&link, &files, &places, &lacks, &mut gave, &mut asked)?;
         self.history.came(&gave, &asked)?;
@@ -283,10 +336,7 @@ impl Shared<'_> {
         .collect();
         rest.sort_by_key(|(sha256, _)| !first.contains(sha256.as_str()));
         let play = media.iter().filter_map(|(id, media)| {
-            let Media::Bytes { sha256, .. } = media else {
-                return None;
-            };
-            Some((id.clone(), small.get(&Sha256::new(sha256.as_str())?)?.clone()))
+            Some((id.clone(), small.get(&Sha256::new(known_as(media))?)?.clone()))
         });
         self.mac.take_small(play.collect());
         let ask: Vec<Wanted> = rest.iter().map(|(sha256, file)| wanted(sha256, file)).collect();
@@ -320,6 +370,13 @@ impl Shared<'_> {
         self.mac.files_arrived().map_err(Error::Here)?;
         Ok(not_here)
     }
+}
+/// What came of making a small copy.
+enum Made {
+    Copy(PathBuf),
+    /// The file is no larger than its copy.
+    Itself,
+    Nothing,
 }
 /// Puts the downloaded file `name` in its place.
 pub(super) fn place(from: &Path, to: &Path, name: &str) -> Result<()> {

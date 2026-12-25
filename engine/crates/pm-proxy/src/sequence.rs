@@ -839,6 +839,7 @@ fn transcode(
         estimated_output_bytes(recipe, manifest.frames.len() as u64),
         disk_space,
         None,
+        None,
     )
 }
 

@@ -34,7 +34,8 @@ pub fn known_as(media: &Media) -> String {
 }
 
 impl ProjectHistory {
-    /// By [`known_as`]. `None` for footage that gets none.
+    /// By [`known_as`]. `None` for footage that gets none; one that is its own
+    /// says nowhere where it is.
     pub fn small_copies(&self) -> BTreeMap<String, Option<SmallCopy>> {
         let bytes = std::fs::read(self.dir().join("small.json")).unwrap_or_default();
         serde_json::from_slice(&bytes).unwrap_or_default()
@@ -53,6 +54,15 @@ impl ProjectHistory {
             }
             None => None,
         };
+        self.note_copy(of, copy)
+    }
+    /// Notes that the file `of`, `length` long, is as small as its copy would
+    /// be: the project's next version names it as its own.
+    pub fn note_small_itself(&self, of: &str, length: u64) -> Result<()> {
+        let _saving = self.pending_media().saving()?;
+        self.note_copy(of, Some(SmallCopy { sha256: of.to_owned(), length, path: PathBuf::new() }))
+    }
+    fn note_copy(&self, of: &str, copy: Option<SmallCopy>) -> Result<()> {
         let mut all = self.small_copies();
         all.insert(of.to_owned(), copy);
         write_whole(

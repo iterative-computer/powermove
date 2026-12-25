@@ -8,7 +8,8 @@ use super::{
     lines::{Outgoing, author},
     lock::Lock,
     media::{Kind, Named, Places, named},
-    secrets, small,
+    secrets,
+    small::{self, Goes},
 };
 use crate::{
     Error, Result,
@@ -553,8 +554,8 @@ impl Shared<'_> {
         }
     }
     /// Those of `files` that stay on the person's own drive: what they keep
-    /// there or didn't want to share, and the originals where the workspace
-    /// takes only small copies.
+    /// there or didn't want to share, and where the workspace takes only small
+    /// copies the originals one stands in for. True for one without.
     fn staying(
         &self,
         refs: &Refs,
@@ -566,14 +567,19 @@ impl Shared<'_> {
         let left = |sha256: &Sha256| {
             brought.left.contains(sha256.as_str()) && !brought.files.contains(sha256.as_str())
         };
-        let mut copied = BTreeSet::new();
+        let mut goes = BTreeMap::new();
         for (unsent, _) in versions {
-            copied.extend(small::copied(&unsent.files)?);
+            for (sha256, how) in small::goes(&unsent.files)? {
+                let known = goes.entry(sha256).or_insert(how);
+                *known = how.max(*known);
+            }
         }
         let stays = files.iter().filter(|(sha256, file)| {
-            kept.contains(*sha256) || left(sha256) || refs.proxies_only && file.kind == Kind::Footage
+            let whole = file.kind != Kind::Footage || goes.get(*sha256) == Some(&Goes::Whole);
+            kept.contains(*sha256) || left(sha256) || refs.proxies_only && !whole
         });
-        Ok(stays.map(|(sha256, _)| (sha256.clone(), !copied.contains(sha256))).collect())
+        let without = |sha256| goes.get(sha256) != Some(&Goes::AsSmall);
+        Ok(stays.map(|(sha256, _)| (sha256.clone(), without(sha256))).collect())
     }
     /// What the project still uses of the originals an earlier push left here
     /// for its workspace's sake alone, once that takes them.

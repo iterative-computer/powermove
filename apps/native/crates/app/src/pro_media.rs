@@ -2379,15 +2379,16 @@ impl ProMedia {
         })
     }
 
-    /// The small copy of the video `source` a shared project sends ahead of
-    /// it, made now, on this thread, or found from before. `None` for what
-    /// isn't video. It waits while the person plays or exports.
+    /// The small copy of the video or sound `source` a shared project sends
+    /// ahead of it, made now, on this thread, or found from before. `None` for
+    /// what gets none. It waits while the person plays or exports.
     pub(crate) fn small_copy(
         &self,
         source: &Path,
         going: &dyn Fn(f64) -> bool,
     ) -> Result<Option<PathBuf>, String> {
-        if picture(source).is_none() {
+        let sound = picture(source).is_none();
+        if sound && is_still_image(source) {
             return Ok(None);
         }
         let inner = &self.inner;
@@ -2414,7 +2415,7 @@ impl ProMedia {
             on_progress(now);
             inner.interactive.load(Ordering::Acquire) && !stop.load(Ordering::Acquire)
         };
-        let generated = pm_proxy::generate(pm_proxy::GenerationRequest {
+        let request = pm_proxy::GenerationRequest {
             source,
             source_hash: &hash,
             format: ProxyFormat::Small,
@@ -2428,8 +2429,12 @@ impl ProMedia {
                 on_pause: &|_| {},
                 on_progress: &on_progress,
             },
-        });
-        Ok(Some(generated.map_err(|e| reason(&e))?.stored.path))
+        };
+        let made = match sound {
+            true => pm_proxy::generate_sound(request),
+            false => pm_proxy::generate(request).map(Some),
+        };
+        Ok(made.map_err(|e| reason(&e))?.map(|made| made.stored.path))
     }
 
     /// Plays `copies` (asset, file) of `project`'s footage where the original

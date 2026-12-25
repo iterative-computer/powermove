@@ -42,3 +42,7 @@ required-features = ["generation"]
 [[test]]
 name = "reading"
 required-features = ["generation"]
+
+[[test]]
+name = "sound"
+required-features = ["generation"]

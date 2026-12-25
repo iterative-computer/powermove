@@ -5907,6 +5907,7 @@ name = "pm-compat-runner"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "blake3",
  "block2 0.6.2",
  "ed25519-dalek",
  "flate2",
@@ -5927,9 +5928,11 @@ dependencies = [
  "pm-ext-history",
  "pm-kernel",
  "pm-mcp",
+ "pm-media",
  "pm-model",
  "pm-project-history",
  "pm-protocol",
+ "pm-proxy",
  "pm-recorder",
  "pm-remote-dom",
  "pm-runtime-v8",

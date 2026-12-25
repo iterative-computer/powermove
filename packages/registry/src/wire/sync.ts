@@ -130,7 +130,7 @@ const RefState = z.object({
   cleared: z.array(ClearedVersion),
 });
 
-/** `render`: a finished video (renders.ts). `other`: fonts, comments' files. */
+/** `render`: a finished video (renders.ts). `other`: fonts, comments' files, and what gets no proxy, like stills. */
 export const MediaKind = z.enum(['original', 'proxy', 'render', 'other']);
 export type MediaKind = z.infer<typeof MediaKind>;
 
@@ -235,7 +235,8 @@ export const Sync = {
    * `"proxy": { "length", "sha256" }` next to `"media"`. Nothing finds one by the original's hash.
    * In a workspace that takes only proxies (`proxiesOnly`), `proxies_only` refuses a push that would give the project an
    * original, or that names one the project didn't know without a stored, smaller proxy. The original goes in `driveMedia`;
-   * `noProxy` says the person was told this one gets none and stays where it is.
+   * `noProxy` says the person was told this one gets none and stays where it is. What nothing smaller stands in for is sent
+   * as it is, there too: an asset without a proxy whose `kind` isn't `video`, or one that names its own file as its proxy.
    *
    * An extension that is new to the workspace, on a line (`from` null) or held in the project, shows its source to everyone
    * in it: with others there, or invited, the push then needs `share_extension` for all of them. Without one it is checked

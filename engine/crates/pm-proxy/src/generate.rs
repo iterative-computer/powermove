@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -134,31 +134,8 @@ pub fn generate_with_disk_probe(
         Ok(None) => (),
         Err(e) => return Err(e),
     }
-    let mut low_disk_reported = false;
-    while !disk_guard_pair(
-        request.store.root(),
-        disk_space,
-        estimated_output_bytes(
-            &recipe,
-            native_source
-                .probe
-                .video
-                .as_ref()
-                .map_or(1, |v| v.frames as u64),
-        ),
-    )? {
-        if request.control.cancel.load(Ordering::Relaxed) {
-            return Err(ProxyError::Cancelled);
-        }
-        if !low_disk_reported {
-            (request.control.on_pause)(Some(PauseReason::LowDisk));
-            low_disk_reported = true;
-        }
-        thread::sleep(Duration::from_secs(2));
-    }
-    if low_disk_reported {
-        (request.control.on_pause)(None);
-    }
+    let frames = native_source.probe.video.as_ref().map_or(1, |v| v.frames as u64);
+    room_for(&request, disk_space, estimated_output_bytes(&recipe, frames))?;
     let temp = NamedTempFile::new_in(request.store.root())?;
     transcode(
         &request,
@@ -189,7 +166,30 @@ pub fn generate_with_disk_probe(
     })
 }
 
-fn verify_source_hash(
+/// Waits until the store's disk has room for `bytes` more.
+pub(crate) fn room_for(
+    request: &GenerationRequest<'_>,
+    disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
+    bytes: u64,
+) -> Result<()> {
+    let mut low_disk_reported = false;
+    while !disk_guard_pair(request.store.root(), disk_space, bytes)? {
+        if request.control.cancel.load(Ordering::Relaxed) {
+            return Err(ProxyError::Cancelled);
+        }
+        if !low_disk_reported {
+            (request.control.on_pause)(Some(PauseReason::LowDisk));
+            low_disk_reported = true;
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    if low_disk_reported {
+        (request.control.on_pause)(None);
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_source_hash(
     source: &Path,
     expected: &str,
     control: &GenerationControl<'_>,
@@ -597,8 +597,12 @@ fn transcode(
         estimated_output_bytes(recipe, frames),
         disk_space,
         total_us.map(|total| (progress.path(), total)),
+        None,
     )
 }
+
+/// Writes the encoder's input, on a thread of its own.
+pub(crate) type Feed<'a> = Box<dyn FnOnce(ChildStdin) -> Result<()> + Send + 'a>;
 
 pub(crate) fn run_encoder(
     request: &GenerationRequest<'_>,
@@ -607,11 +611,30 @@ pub(crate) fn run_encoder(
     estimated: u64,
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
     progress: Option<(&Path, f64)>,
+    feed: Option<Feed<'_>>,
 ) -> Result<()> {
     let log = NamedTempFile::new_in(request.store.root())?;
     let stderr = log.reopen()?;
     cmd.stdout(Stdio::null()).stderr(Stdio::from(stderr));
-    let mut child = ChildGuard::new(cmd.spawn()?);
+    thread::scope(|scope| {
+        // Ended before the scope waits for what feeds it.
+        let mut child = ChildGuard::new(cmd.spawn()?);
+        let fed = feed.zip(child.child.stdin.take()).map(|(feed, to)| scope.spawn(move || feed(to)));
+        watch_encoder(request, &mut child, destination, estimated, disk_space, progress, log.path())?;
+        // It ends well too where its input breaks off.
+        fed.map_or(Ok(()), |fed| fed.join().expect("feeding the encoder"))
+    })
+}
+
+fn watch_encoder(
+    request: &GenerationRequest<'_>,
+    child: &mut ChildGuard,
+    destination: &Path,
+    estimated: u64,
+    disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
+    progress: Option<(&Path, f64)>,
+    log: &Path,
+) -> Result<()> {
     let mut stopped = false;
     let mut last_reason = None;
     loop {
@@ -623,7 +646,7 @@ pub(crate) fn run_encoder(
             if status.success() {
                 return Ok(());
             }
-            let log = std::fs::read_to_string(log.path()).unwrap_or_default();
+            let log = std::fs::read_to_string(log).unwrap_or_default();
             let tail = log
                 .chars()
                 .rev()
