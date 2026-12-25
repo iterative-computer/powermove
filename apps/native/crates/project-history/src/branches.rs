@@ -11,7 +11,7 @@
 //! `branches.json` keeps the names. A branch that was removed keeps its newest
 //! version (`refs/local/removed/<id>`), so nothing made on it is ever lost.
 use crate::{
-    Error, ObjectId, ProjectHistory, Result, Version, loads::LOADS, new_project_id, past::{Past, stands_for}, storage,
+    Error, ObjectId, ProjectHistory, Result, Version, loads::LOADS, new_project_id, past::Past, storage,
     undone::{PULLED, RESTORED},
     write_whole,
 };
@@ -437,14 +437,6 @@ impl ProjectHistory {
         let _held = self.lock()?;
         let repo = self.existing()?;
         let current = self.branch()?;
-        // Started again, always from Main: the first version holds what that
-        // came to.
-        if let Some((main, _, newest)) = there.iter().find(|(id, ..)| id.is_main())
-            && let Some(before) = repo.named(&main.cloud())?
-            && repo.merge_base(before, [*newest])?.is_none()
-        {
-            stands_for(&repo, first(&repo, *newest)?, before)?;
-        }
         for (id, _, newest) in there.iter().filter(|(id, ..)| *id != current) {
             let before = repo.named(&id.cloud())?;
             if before == Some(*newest) {
@@ -630,7 +622,8 @@ impl ProjectHistory {
     }
     /// The version `id`'s history starts with.
     pub fn first(&self, id: ObjectId) -> Result<ObjectId> {
-        first(&self.existing()?, id)
+        let repo = self.existing()?;
+        Ok(repo.log(Some(id), usize::MAX)?.last().map_or(id, |version| version.id))
     }
     /// Whether anything but the branch this Mac is on holds on to `id`, or to
     /// what was made from it.
@@ -649,9 +642,6 @@ impl ProjectHistory {
         }
         Ok(past.all(held)?.contains(&id))
     }
-}
-fn first(repo: &Repo, id: ObjectId) -> Result<ObjectId> {
-    Ok(repo.log(Some(id), usize::MAX)?.last().map_or(id, |version| version.id))
 }
 /// The message of the version that merges a branch starts with this.
 pub const MERGED: &str = "Merged ";

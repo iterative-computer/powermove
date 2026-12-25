@@ -7,64 +7,113 @@ use super::{
 use crate::Result;
 use pm_ext_history::ObjectId;
 use pm_kernel::project_merge;
-use pm_project_history::Files;
-use pm_text::project_fonts;
+use pm_project_history::{Common, Files};
+use pm_text::project_fonts::{self, FontsLock};
 
 impl Shared<'_> {
     /// The last version both `ours` and `theirs` go on from, whatever was
     /// started again in between. Where each had the other's merged before
-    /// there are several; they are made one first, which stays on this Mac
-    /// and which nothing names.
+    /// there are several, and what they have in common may not be here: then
+    /// one is made of what is known, which stays on this Mac and which nothing
+    /// names.
     pub(super) fn base(&self, ours: ObjectId, theirs: ObjectId) -> Result<Option<ObjectId>> {
-        let mut all = self.history.common(ours, theirs)?.into_iter();
-        let Some(mut base) = all.next() else {
-            return Ok(None);
-        };
-        for next in all {
-            let files = self.both(base, next, [ours, theirs])?;
-            base = self.history.commit_merge(files, [base, next], &self.author(), "Both have")?;
+        let Common { here, gone } = self.history.common(ours, theirs)?;
+        if here.len() < 2 && gone.is_none() {
+            return Ok(here.first().copied());
         }
-        Ok(Some(base))
+        let sides = [&self.history.files(ours)?, &self.history.files(theirs)?];
+        let made = |files, from: &[ObjectId]| self.history.commit_merge(files, from, None, &self.author(), "Both have");
+        let mut base = None;
+        for next in here {
+            base = Some(match base {
+                Some(base) => {
+                    let was = self.files_or_none(self.base(base, next)?)?;
+                    let files = self.both(&was, &self.history.files(base)?, &self.history.files(next)?, sides)?;
+                    made(files, &[base, next])?
+                }
+                None => next,
+            });
+        }
+        let Some(mut gone) = gone else {
+            return Ok(base);
+        };
+        // The same whoever merges.
+        gone.sort();
+        let was = self.files_or_none(base)?;
+        let mut each = vec![];
+        for took in gone {
+            let mut files = was.clone();
+            for (version, from) in took.by {
+                let from = from.map(|from| self.history.files(from)).transpose()?;
+                files = self.both(from.as_ref().unwrap_or(&was), &files, &self.history.files(version)?, sides)?;
+            }
+            each.push((took.only, files));
+        }
+        let files = match &each[..] {
+            [(true, files), (false, _)] | [(false, _), (true, files)] => files.clone(),
+            [(_, one), (_, other)] => alike(&was, one, other, sides)?,
+            _ => unreachable!("two sides"),
+        };
+        Ok(Some(made(files, base.as_slice())?))
+    }
+    fn files_or_none(&self, version: Option<ObjectId>) -> Result<Files> {
+        Ok(version.map(|version| self.history.files(version)).transpose()?.unwrap_or_default())
     }
     /// What `one` and `other` come to for a merge of `sides`, which both go on
-    /// from the two of them.
-    fn both(&self, one: ObjectId, other: ObjectId, sides: [ObjectId; 2]) -> Result<Files> {
-        let was = match self.base(one, other)? {
-            Some(was) => self.history.files(was)?,
-            None => Files::new(),
-        };
-        let [one, other] = [self.history.files(one)?, self.history.files(other)?];
-        let [ours, theirs] = [self.history.files(sides[0])?, self.history.files(sides[1])?];
-        let mut files = project_merge::common(&was, &one, &other, [&ours, &theirs]).map_err(media::here)?;
-        // What the two changed apart is as if neither had, but for the files
-        // of a copy, which are merged as they are in any other merge.
-        let lock = |files: &Files| Lock::read(files.get(EXTENSIONS).map(Vec::as_slice));
-        let locks = [lock(&was)?, lock(&one)?, lock(&other)?];
+    /// from the two of them. They last had `was` in common.
+    fn both(&self, was: &Files, one: &Files, other: &Files, sides: [&Files; 2]) -> Result<Files> {
+        let mut files = project_merge::common(was, one, other, sides).map_err(media::here)?;
+        let locks = [lock(was)?, lock(one)?, lock(other)?];
         let mut locked = Lock::merge(&locks[0], &locks[1], &locks[2]);
         locked.entries.retain(|id, _| {
             let [was, one, other] = locks.each_ref().map(|lock| lock.entries.get(id));
             one == other || was == one || was == other
         });
+        // The files of a copy are merged as they are in any other merge.
         for (id, one) in &locks[1].entries {
-            let (was, Some(other)) = (locks[0].entries.get(id), locks[2].entries.get(id)) else {
-                continue;
-            };
-            if locked.entries.contains_key(id) {
-                continue;
+            if let Some(other) = locks[2].entries.get(id).filter(|other| one.hold.is_some() && other.hold.is_some())
+                && !locked.entries.contains_key(id)
+                && let Some(both) = self.both_copies(id, locks[0].entries.get(id), one, other)?
+            {
+                locked.entries.insert(id.clone(), both);
             }
-            let both = match one.hold.is_some() && other.hold.is_some() {
-                true => self.both_copies(id, was, one, other)?,
-                false => was.cloned(),
-            };
-            locked.entries.extend(both.map(|both| (id.clone(), both)));
         }
-        files.insert(EXTENSIONS.into(), locked.bytes());
-        let fonts = [media::fonts(&was)?, media::fonts(&one)?, media::fonts(&other)?];
-        let (mut faces, clashes) = project_fonts::merge(&fonts[0], &fonts[1], &fonts[2]);
+        let faces = [media::fonts(was)?, media::fonts(one)?, media::fonts(other)?];
+        let (mut fonts, clashes) = project_fonts::merge(&faces[0], &faces[1], &faces[2]);
         for clash in clashes {
-            faces.remove(&clash.family, &clash.style);
+            fonts.remove(&clash.family, &clash.style);
         }
-        files.insert(FONTS.into(), canonical(&faces.to_value()));
+        uses(&mut files, locked, &locks, &fonts);
         Ok(files)
     }
+}
+/// What `one` and `other` both had of what isn't here, for the same.
+fn alike(was: &Files, one: &Files, other: &Files, sides: [&Files; 2]) -> Result<Files> {
+    let mut files = project_merge::alike(was, one, other, sides).map_err(media::here)?;
+    let locks = [lock(was)?, lock(one)?, lock(other)?];
+    let mut locked = locks[1].clone();
+    locked.entries.retain(|id, entry| locks[2].entries.get(id) == Some(entry));
+    let (mut fonts, others) = (media::fonts(one)?, media::fonts(other)?);
+    for styles in fonts.fonts.iter_mut() {
+        styles.1.retain(|style, face| others.get(styles.0, style) == Some(face));
+    }
+    uses(&mut files, locked, &locks, &fonts);
+    Ok(files)
+}
+fn lock(files: &Files) -> Result<Lock> {
+    Lock::read(files.get(EXTENSIONS).map(Vec::as_slice))
+}
+/// Has `files` use these extensions and fonts. An extension the last two of
+/// `locks` have apart is as if neither had changed it: whoever has another one
+/// now is asked, or has both merged. Of a copy that isn't said, so that is
+/// asked wherever its files are not the same.
+fn uses(files: &mut Files, mut locked: Lock, locks: &[Lock; 3], fonts: &FontsLock) {
+    for (id, was) in &locks[0].entries {
+        let [one, other] = [&locks[1], &locks[2]].map(|lock| lock.entries.get(id));
+        if one.zip(other).is_some_and(|(one, other)| one.hold.is_none() || other.hold.is_none()) {
+            locked.entries.entry(id.clone()).or_insert_with(|| was.clone());
+        }
+    }
+    files.insert(EXTENSIONS.into(), locked.bytes());
+    files.insert(FONTS.into(), canonical(&fonts.to_value()));
 }

@@ -2,7 +2,8 @@
 //! again, after merges both ways, and after a pull that was undone. Nothing
 //! that was taken back returns, and nothing that was kept goes.
 use super::*;
-use pm_cloud_client::shared::{Asked, Mac as _};
+use pm_cloud_client::shared::{Asked, Conflicts, Mac as _};
+use pm_kernel::project_merge::Choice;
 use pm_project_history::BranchId;
 
 impl Desk {
@@ -229,6 +230,126 @@ fn a_branch_from_before_the_project_was_shared_can_be_pushed_after_a_merge() {
     assert_eq!((one.called_now(), one.state().ahead, one.state().behind.count()), (["Short's", "Main's", "c"].map(str::to_owned), 0, 0));
 }
 
+/// Ada takes back what Sam merged from Ada's branch, and hears of it only
+/// after the history was started again, once or twice.
+#[test]
+fn what_was_taken_back_on_a_branch_stays_so_when_main_with_it_was_started_again() {
+    for times in 1..=2 {
+        let p = pair("film", &three(), |_| {});
+        p.two.branch_off("Short");
+        p.two.sets("a", "Short's");
+        p.two.push();
+        p.two.sets("a", "a");
+        p.one.state();
+        p.one.merges("Short", "Main");
+        for _ in 0..times {
+            p.one.sets("b", &format!("Main's {times}"));
+            p.one.starts_again();
+        }
+        p.two.catches_up();
+        assert_eq!(p.two.called_now(), ["a", &format!("Main's {times}"), "c"], "started again {times} times");
+        p.two.push();
+        p.two.merges("Short", "Main");
+        assert_eq!(p.two.called_now()[0], "a");
+    }
+}
+
+/// A branch that is sent anew after a restart says what it had before to
+/// whoever still has it from then.
+#[test]
+fn a_branch_sent_again_after_a_restart_keeps_what_was_taken_back_on_it() {
+    let p = pair("film", &three(), |_| {});
+    p.two.branch_off("Short");
+    p.two.sets("a", "Short's");
+    p.two.push();
+    p.one.state();
+    p.one.switch("Short");
+    p.one.sets("b", "Sam's");
+    p.one.switch("Main");
+    p.one.starts_again();
+    p.two.sets("a", "a");
+    p.two.catches_up();
+    p.two.push();
+    p.one.state();
+    p.one.switch("Short");
+    p.one.catches_up();
+    assert_eq!(p.one.called_now(), ["a", "Sam's", "c"]);
+}
+
+/// Another Mac of Sam's, which has only what is shared.
+fn fresh(world: &World, sam: &MacAt, one: &Desk) -> (MacAt, Desk) {
+    let other = MacAt::new(world, &sam.1);
+    let desk = other.fill(other.cloud().project(&one.link()).unwrap());
+    desk.state();
+    (other, desk)
+}
+
+/// Main and a branch both went on from work that was never shared: a Mac
+/// without it still doesn't bring back what Main took back of it.
+#[test]
+fn another_mac_knows_that_two_branches_have_the_same_unshared_work() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let one = sam.open(&sam.file("film.pmv", &project("film", &three())));
+    one.branch_off("Short");
+    one.sets("a", "Short's");
+    one.switch("Main");
+    one.push_as(Some(&sam.1.workspace), |_| None);
+    one.sets("c", "Main's");
+    one.merges("Short", "Main");
+    one.sets("a", "a");
+    // It joins the others before Main says what it took in.
+    one.switch("Short");
+    one.catches_up();
+    one.sets("b", "More");
+    one.push();
+    one.switch("Main");
+    one.push();
+    let (_mac, other) = fresh(&world, &sam, &one);
+    for desk in [&other, &one] {
+        assert!(desk.merges("Short", "Main").is_empty());
+        assert_eq!(desk.called_now(), ["a", "More", "Main's"]);
+    }
+}
+
+/// Where it can't tell what the two had in common, it asks.
+#[test]
+fn another_mac_asks_about_what_only_the_unshared_work_would_tell() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let one = sam.open(&sam.file("film.pmv", &project("film", &three())));
+    one.branch_off("Short");
+    one.sets("a", "Short's");
+    one.sets("b", "Short's");
+    one.here.mac.save().unwrap();
+    one.branch_off("Third");
+    one.sets("c", "Third's");
+    one.switch("Main");
+    one.push_as(Some(&sam.1.workspace), |_| None);
+    one.merges("Third", "Main");
+    one.sets("a", "a");
+    one.push();
+    one.switch("Short");
+    one.sets("b", "More");
+    one.catches_up();
+    one.push();
+    one.switch("Main");
+    let (_mac, other) = fresh(&world, &sam, &one);
+    let Pulled::Ask(asked) = other.merge("Short", "Main", &Answers::default()) else { panic!("it picked") };
+    let Question::Conflicts(conflicts) = asked.question else { panic!("{asked:?}") };
+    let mut answers = Answers::default();
+    let about = |id: &str| conflicts.project.iter().find(|conflict| conflict.file.ends_with(&format!("/{id}.json")));
+    assert_eq!((conflicts.project.len(), about("a")), (2, None), "both had it, and Main took it back");
+    answers.project.insert(about("b").unwrap().id.clone(), Choice::Theirs);
+    answers.project.insert(about("c").unwrap().id.clone(), Choice::Ours);
+    assert!(matches!(other.merge("Short", "Main", &answers), Pulled::Done(_)));
+    // The one that has it all knows.
+    assert!(one.merges("Short", "Main").is_empty());
+    for desk in [&other, &one] {
+        assert_eq!(desk.called_now(), ["a", "More", "Third's"]);
+    }
+}
+
 // ── Whatever people do ──────────────────────────────────────────────────────
 
 const LAYERS: usize = 24;
@@ -272,6 +393,8 @@ struct Told {
     cloud: BTreeMap<BranchId, Facts>,
     /// What everyone started from, last.
     root: Facts,
+    /// How often a Mac couldn't tell.
+    asked: usize,
     done: Vec<String>,
 }
 impl Drop for Told {
@@ -320,13 +443,33 @@ impl Told {
     fn pull(&mut self, mac: usize) -> bool {
         let on = self.on(mac);
         let from = self.cloud.get(&on).copied().unwrap_or(self.root);
-        let done = self.macs[mac].0.try_pull(&Answers::default());
+        let (mut answers, ours) = (Answers::default(), self.place(mac).all());
+        let done = loop {
+            match self.macs[mac].0.try_pull(&answers) {
+                Pulled::Ask(Asked { question: Question::Conflicts(conflicts), .. }) => {
+                    self.answers(mac, &conflicts, [ours, from], &mut answers);
+                }
+                done => break done,
+            }
+        };
         self.says(mac, format!("pulls {}", if matches!(done, Pulled::Nothing) { "nothing" } else { "" }));
         assert!(matches!(done, Pulled::Done(_) | Pulled::Nothing), "{done:?}");
         let place = self.place(mac);
         *place = Place::at(both(place.all(), from));
         self.check(mac);
         matches!(done, Pulled::Done(_))
+    }
+    /// As whoever knows what became of each would.
+    fn answers(&mut self, mac: usize, asked: &Conflicts, [ours, theirs]: [Facts; 2], answers: &mut Answers) {
+        assert!(!asked.project.is_empty());
+        for conflict in &asked.project {
+            let layer = conflict.file.rsplit_once("/l").and_then(|(_, layer)| layer.strip_suffix(".json")?.parse::<usize>().ok());
+            let layer = layer.unwrap_or_else(|| panic!("{conflict:?}"));
+            let choice = if ours[layer] < theirs[layer] { Choice::Theirs } else { Choice::Ours };
+            assert!(answers.project.insert(conflict.id.clone(), choice).is_none(), "asked twice");
+        }
+        self.asked += 1;
+        self.says(mac, format!("is asked about {} layers", asked.project.len()));
     }
     fn push(&mut self, mac: usize) {
         for _ in 0..2 {
@@ -368,6 +511,9 @@ impl Told {
                 Pulled::Ask(Asked { id, question: Question::Undone { .. } }) => {
                     assert!(source.pulled.is_some() && answers.replies.insert(id, Reply::Yes).is_none());
                 }
+                Pulled::Ask(Asked { question: Question::Conflicts(conflicts), .. }) => {
+                    self.answers(mac, &conflicts, [target.now, source.all()], &mut answers);
+                }
                 done => break done,
             }
         };
@@ -379,34 +525,13 @@ impl Told {
         }
         self.check(mac);
     }
-    /// Has Main say all that was taken back anywhere. Once the history is
-    /// started again nobody can be told of a change that is only in what was
-    /// before, nor that it was taken back.
-    fn settles(&mut self) {
-        let main = BranchId::default();
-        for mac in 0..self.macs.len() {
-            for branch in self.look(mac) {
-                let has = self.newest(mac, &branch).all();
-                if (0..LAYERS).any(|n| has[n] == 2 && self.cloud[&main][n] != 2) {
-                    self.go(mac, &main);
-                    self.pull(mac);
-                    if branch != main {
-                        self.merge(mac, &branch, &main);
-                    }
-                    self.push(mac);
-                }
-            }
-        }
-        for mac in 0..self.macs.len() {
-            self.look(mac);
-        }
-    }
 }
 
 /// Three Macs of two people change names, take changes back, make branches,
 /// merge them either way, push, pull, undo pulls and start the history again.
-/// After each step the project is what it should be, and in the end everyone
-/// has everything that was kept and nothing that was taken back.
+/// After each step the project is what it should be, and in the end a Mac that
+/// has only what was sent brings all of it together: everything that was kept
+/// and nothing that was taken back.
 fn whatever_people_do(seed: u64) {
     let layers: Vec<_> = (0..LAYERS).map(|n| layer(&format!("l{n}"), None)).collect();
     let p = pair("film", &layers, |_| {});
@@ -414,10 +539,8 @@ fn whatever_people_do(seed: u64) {
     let three = sams.fill(sams.cloud().project(&p.one.link()).unwrap());
     let main = BranchId::default();
     let macs = [p.one, p.two, three].map(|desk| (desk, BTreeMap::from([(main.clone(), Place::at([0; LAYERS]))])));
-    let mut told = Told { macs: macs.into(), cloud: BTreeMap::from([(main.clone(), [0; LAYERS])]), root: [0; LAYERS], done: vec![format!("seed {seed}")] };
+    let mut told = Told { macs: macs.into(), cloud: BTreeMap::from([(main.clone(), [0; LAYERS])]), root: [0; LAYERS], asked: 0, done: vec![format!("seed {seed}")] };
     let (mut dice, mut unused, mut made) = (Dice(seed), 0, 0);
-    // The changes from before it was started again.
-    let mut old = 0;
     for step in 0..36 {
         // Only the project's owner can start it again.
         let what = if step == 22 { 20 } else { dice.below(20) };
@@ -440,10 +563,7 @@ fn whatever_people_do(seed: u64) {
             }
             5..8 => {
                 let place = told.place(mac).clone();
-                // A branch that is sent anew can't say it had what only the
-                // branches had before: someone else's keeps it.
-                let said = |n: &usize| *n >= old || told.root[*n] == 1;
-                let changed: Vec<_> = (0..LAYERS).filter(|n| place.now[*n] == 1 && place.all()[*n] == 1 && said(n)).collect();
+                let changed: Vec<_> = (0..LAYERS).filter(|n| place.now[*n] == 1 && place.all()[*n] == 1).collect();
                 let Some(n) = dice.of(&changed) else { continue };
                 told.says(mac, format!("takes {n} back"));
                 told.sets(mac, n, format!("l{n}"));
@@ -472,45 +592,42 @@ fn whatever_people_do(seed: u64) {
                 }
             }
             20 => {
-                told.settles();
                 told.go(mac, &main);
                 told.push(mac);
                 told.look(mac);
                 told.says(mac, "starts it again");
                 told.macs[mac].0.shared(|shared| shared.start_again(&[])).unwrap();
                 told.root = told.place(mac).now;
-                old = unused;
                 told.cloud = BTreeMap::from([(main.clone(), told.root)]);
             }
             _ => continue,
         }
         told.check(mac);
     }
-    // Everyone brings all they have together.
-    let mut all = told.cloud.values().fold([0; LAYERS], |all, facts| both(all, *facts));
+    // Everyone sends all they have.
     for mac in 0..3 {
-        told.look(mac);
-        all = told.macs[mac].1.values().fold(all, |all, place| both(all, place.all()));
-    }
-    for mac in [0, 1, 2, 0, 1, 2] {
         for branch in told.look(mac) {
             told.go(mac, &branch);
             told.pull(mac);
-            if branch != main {
-                told.merge(mac, &branch, &main);
-            }
+            told.push(mac);
         }
         told.go(mac, &main);
-        told.push(mac);
     }
-    for mac in 0..3 {
+    let all = told.cloud.values().fold([0; LAYERS], |all, facts| both(all, *facts));
+    let new = MacAt::new(&p.world, &p.sam.1);
+    let desk = new.fill(new.cloud().project(&told.macs[0].0.link()).unwrap());
+    told.macs.push((desk, BTreeMap::from([(main.clone(), Place::at(told.cloud[&main]))])));
+    for branch in told.look(3).into_iter().filter(|branch| *branch != main) {
+        told.merge(3, &branch, &main);
+    }
+    told.push(3);
+    for mac in 0..4 {
         told.look(mac);
         told.pull(mac);
-        let now = told.place(mac).now;
-        assert_eq!(now, all);
+        assert_eq!(told.place(mac).now, all);
+        same(&told.macs[0].0, &told.macs[mac].0);
     }
-    same(&told.macs[0].0, &told.macs[1].0);
-    same(&told.macs[0].0, &told.macs[2].0);
+    println!("seed {seed}: {} times a Mac couldn't tell", told.asked);
 }
 #[test]
 fn nothing_taken_back_returns_and_nothing_kept_goes_whatever_people_do() {

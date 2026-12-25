@@ -132,27 +132,111 @@ pub fn common(
     Ok(files)
 }
 
-/// What two sides last had in common where they have the same `now`, and
-/// where they don't something else than either: one of those it `had`, or
-/// nothing.
+/// [`common`], of what isn't here: `one` and `other` each took it in with
+/// changes of their own, and `was` is from before. What they have alike was in
+/// it. Nobody can tell what else was, so the person is asked wherever the
+/// sides differ in that.
+pub fn alike(
+    was: &Files,
+    one: &Files,
+    other: &Files,
+    sides: [&Files; 2],
+) -> Result<Files, MergeError> {
+    let mut files = Files::new();
+    for path in one.keys().chain(other.keys()) {
+        let same = one.get(path) == other.get(path);
+        // A merge takes each side's records of the originals.
+        if same || File::of(path) == Some(File::MediaVersions) {
+            files.extend(
+                one.get_key_value(path)
+                    .map(|(path, file)| (path.clone(), file.clone())),
+            );
+            continue;
+        }
+        let read = |files: &Files| merge::read(files, path);
+        let had = [read(was)?, read(one)?, read(other)?];
+        let now = [read(sides[0])?, read(sides[1])?];
+        let had = had.each_ref().map(Option::as_ref);
+        let Some(mut file) = neither(had, now.each_ref().map(Option::as_ref)) else {
+            continue;
+        };
+        // What is in a list of files follows from the files.
+        for list in ["layers", "assets"] {
+            if let Some(order) = had.into_iter().flatten().find_map(|file| file.get(list)) {
+                merge::put_at(&mut file, &[list.into()], Some(order.clone()));
+            }
+        }
+        files.insert(path.clone(), merge::write(&file));
+    }
+    Ok(files)
+}
+
+/// What two sides last had in common where they have the same `now`, or the
+/// last two of those it `had` agree. Where they don't, something else than
+/// either side has: one of those it had, or what no project has.
 fn neither(had: [Option<&Value>; 3], now: [Option<&Value>; 2]) -> Option<Value> {
     if now[0] == now[1] {
         return now[0].cloned();
     }
-    if let [Some(Value::Object(ours)), Some(Value::Object(theirs))] = now {
-        let mut both = Map::new();
-        for key in ours.keys().chain(theirs.keys()) {
-            let had = had.map(|value| value?.as_object()?.get_key(key));
-            if let Some(value) = neither(had, [ours.get_key(key), theirs.get_key(key)]) {
-                both.insert(key.clone(), value);
+    if had[1] == had[2] {
+        return had[1].cloned();
+    }
+    if let [Some(ours), Some(theirs)] = now
+        && let (Some(in_ours), Some(in_theirs)) = (members(ours), members(theirs))
+        && ours.as_array().is_some() == theirs.as_array().is_some()
+    {
+        let old = had.into_iter().flatten().filter_map(members).flatten();
+        let (mut seen, mut both) = (HashSet::new(), Vec::new());
+        for key in old.chain(in_ours).chain(in_theirs) {
+            if !seen.insert(key) {
+                continue;
+            }
+            let path = [PathPart::Key(key.clone())];
+            let had = had.map(|value| merge::value_at(value?, &path));
+            let now = now.map(|value| merge::value_at(value?, &path));
+            if let Some(value) = neither(had, now) {
+                both.push((key.clone(), value));
             }
         }
-        return Some(Value::Object(both));
+        return Some(match ours {
+            Value::Array(_) => Value::Array(both.into_iter().map(|(_, item)| item).collect()),
+            _ => Value::Object(both.into_iter().collect()),
+        });
     }
-    match had.into_iter().find(|value| !now.contains(value)) {
-        Some(value) => value.cloned(),
-        None if now.contains(&None) => Some(Value::Array(Vec::new())),
-        None => None,
+    let other = had
+        .into_iter()
+        .flatten()
+        .find(|value| !now.contains(&Some(value)));
+    if let Some(other) = other {
+        return Some(other.clone());
+    }
+    match now {
+        // It is there, and not as it is now.
+        [Some(Value::Object(there)), None] | [None, Some(Value::Object(there))] => {
+            let mut there = there.clone();
+            there.insert("?", Value::Bool(true));
+            Some(Value::Object(there))
+        }
+        _ if now
+            .iter()
+            .any(|value| value.is_none_or(|value| value.as_array().is_some())) =>
+        {
+            Some(Value::Object(Map::new()))
+        }
+        _ => None,
+    }
+}
+
+/// The names of an object's members, or the ids of a list's items where each
+/// has one.
+fn members(value: &Value) -> Option<Vec<&JsString>> {
+    match value {
+        Value::Object(object) => Some(object.keys().collect()),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| item.get("id").or_else(|| item.get("i"))?.as_js_string())
+            .collect(),
+        _ => None,
     }
 }
 
