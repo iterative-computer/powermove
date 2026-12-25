@@ -184,6 +184,7 @@ impl Shared<'_> {
                 let mut brings = Behind::default();
                 brings.again(&new);
                 let Behind { changes, by, .. } = brings;
+                let by = by.into_iter().map(|who| who.name).collect();
                 answers.reply(Question::Undone { branch: name.clone(), into: self.name_of(into)?, changes, by })?;
             }
             other = self.again(&other, &undone, answers, &mut conflicts)?;
