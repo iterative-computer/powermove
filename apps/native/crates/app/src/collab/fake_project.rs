@@ -2,7 +2,7 @@
 //! to, takes a moment to push or pull, and asks the question it is told to
 //! ask. `powermove://review/collab/project/<state>` sets it.
 use super::extensions::Used;
-use crate::sharing::{Ask, Done};
+use crate::sharing::{Ask, AskedRender, Done};
 use pm_cloud_client::{
     Error, Result,
     shared::{
@@ -10,9 +10,10 @@ use pm_cloud_client::{
     },
     transfer::{Fetched, Transfer},
     wire::{
-        ExtensionCloudId, ExtensionId, Sha1,
+        ExtensionCloudId, ExtensionId, Sha1, Uuid,
         library::Reaches,
         people::Role,
+        renders::{AskRender, asked as asked_settings},
         sync::{Exposure, Guests, Stamp},
     },
 };
@@ -71,6 +72,22 @@ fn conflict(object: &str, property: &str, path: &str, unit: &str, mine: Value, t
         object: Some(object.into()),
         property: Some(property.into()),
     }
+}
+/// In the made-up cloud.
+pub fn id() -> Uuid {
+    Uuid::new(&super::fake::id(super::fake_renders::PROJECT)).expect("an id")
+}
+fn ask_ana(asked: &AskedRender) -> Result<Done> {
+    let cloud = super::fake::cloud().ok_or(Error::SignedOut)?;
+    let ask = AskRender {
+        id: asked.id.clone(),
+        commit: Sha1(pm_ext_history::ObjectId::from_hex("a".repeat(40).as_bytes()).expect("a hash")),
+        comp: asked.comp.clone(),
+        to: asked.to.clone(),
+        extensions: vec![],
+        settings: asked_settings(&asked.settings).ok_or(Error::Unexpected)?,
+    };
+    Ok(Done::Asked(Box::new(cloud.ask_render(&id(), &ask)?)))
 }
 fn question(state: &str) -> Option<Question> {
     let secret = |latest| Secret {
@@ -221,12 +238,21 @@ impl Made {
             "both" => made(2, 1, &["Ana Reyes", "Sam Okafor"]),
             "push" => made(2, 0, &[]),
             state if ASKS.contains(&state) => made(2, 0, &[]),
-            "up-to-date" | "extensions" => made(0, 0, &[]),
+            "up-to-date" | "extensions" | "small" => made(0, 0, &[]),
             _ => return Ok(None),
         }))
     }
+    /// Whose original can't be had: "small" has a clip that is on Ana's drive.
+    pub fn not_here(&self) -> Vec<NotHere> {
+        let sha256 = pm_cloud_client::wire::Sha256::new(&"b".repeat(64)).expect("a hash");
+        let file = |name: &str| NotHere { sha256, name: name.into(), why: Fetched::Drive(stamp("Ana Reyes")) };
+        (self.state == "small").then(|| file("Drone Over Harbour.mov")).into_iter().collect()
+    }
     /// What comes of `ask`, a moment later.
     pub fn run(&self, ask: &Ask, transfer: &Transfer) -> Result<Done> {
+        if let Ask::Render(asked) = ask {
+            return ask_ana(asked);
+        }
         let answers = match ask {
             Ask::Find => return Ok(Done::Found(vec![])),
             Ask::ReadGuestChanges => return Ok(Done::GuestChanges(vec![changed()])),

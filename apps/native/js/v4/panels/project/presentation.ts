@@ -1,5 +1,5 @@
 /** Copy and semantic values only; geometry and materials belong to the kit. */
-import type { Asset, Availability, Command, Row } from "./contract";
+import type { Asset, Availability, Command, Row, SmallCopy } from "./contract";
 export function clock(seconds: number) {
   const s = Math.max(0, Math.round(seconds));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
@@ -79,6 +79,13 @@ function transcript(state: unknown): string | null {
     return `Transcribing ${(state as { Transcribing: { percent: number } }).Transcribing.percent}%`;
   return null;
 }
+/** Footage that plays from its small copy, and where its original is. */
+function smallCopy(small: SmallCopy | undefined): string | null {
+  if (small === undefined) return null;
+  if (small === "Here") return "Small Copy";
+  if ("Getting" in small) return `Getting Original ${small.Getting.percent}%`;
+  return `Small Copy · ${small.Only}`;
+}
 /** Proxy, optimized media, Always Play Original and a transcript in the
  *  works, as meta text. */
 export function renditions(runtime: {
@@ -113,10 +120,12 @@ export function meta(row: Row): string {
   }
   const [a, runtime] = row.data.Asset;
   const extra = renditions(runtime);
+  const small = smallCopy(runtime.small);
   const detail = status(runtime.availability, a)?.detail;
   if (detail) return [detail, extra].filter(Boolean).join(" · ");
   return (
     [
+      small,
       a.format?.toLowerCase() === "svg" || /\.svg$/i.test(a.name)
         ? "SVG"
         : a.kind === "model"
@@ -127,7 +136,7 @@ export function meta(row: Row): string {
       // A still has no running time (as its tile's badge).
       a.duration === null || a.kind === "image" ? null : clock(a.duration),
       a.kind === "model" && a.triangles !== null ? `${a.triangles} tris` : null,
-      a.bytes === null ? null : mediaSize(a.bytes),
+      a.bytes === null || small ? null : mediaSize(a.bytes),
       extra,
     ]
       .filter(Boolean)
@@ -170,6 +179,8 @@ export function accessibleName(row: Row): string {
       parts.push("changed");
     if (typeof availability === "object" && "Cloud" in availability)
       parts.push("in cloud");
+    const small = smallCopy(row.data.Asset[1].small);
+    if (small) parts.push(small.replaceAll(" · ", ", "));
     const extra = renditions(row.data.Asset[1]);
     if (extra) parts.push(extra.toLowerCase().replaceAll(" · ", ", "));
   }
@@ -212,6 +223,8 @@ export function commandLabel(command: Command, row?: Row, count = 0): string {
   if ("OpenComposition" in command) return "Open in Timeline";
   if ("CompositionSettings" in command) return "Composition Settings…";
   if ("DuplicateComposition" in command) return "Duplicate";
+  if ("GetOriginals" in command)
+    return command.GetOriginals.all || count > 1 ? "Get Originals" : "Get Original";
   if ("Rendition" in command) {
     const r = command.Rendition;
     if (typeof r === "object") return "Always Play Original";
@@ -312,6 +325,8 @@ export function menuEntries(
   row?: Row,
   count = 0,
 ): NativeMenuEntry[] {
+  const gets = (entry?: import("./contract").MenuEntry) =>
+    typeof entry?.command === "object" && "GetOriginals" in entry.command;
   return entries.map((entry, index) => {
     const c = entry.command;
     const boundary =
@@ -322,7 +337,8 @@ export function menuEntries(
         (("Rendition" in c &&
           (c.Rendition === "CreateProxy" ||
             c.Rendition === "CreateOptimized")) ||
-          "Replace" in c ||
+          ("GetOriginals" in c && !c.GetOriginals.all) ||
+          ("Replace" in c && !gets(entries[index - 1])) ||
           "DeleteFolder" in c ||
           "CompositionSettings" in c ||
           "DeleteComposition" in c));

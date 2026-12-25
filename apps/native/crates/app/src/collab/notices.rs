@@ -12,6 +12,8 @@ pub enum Go {
     /// Settings › Approved Macs.
     Macs,
     Account,
+    /// What someone asks to have rendered.
+    Render,
 }
 fn quoted(named: &Option<Named>) -> String {
     named.as_ref().map_or_else(|| "a project".into(), |n| format!("“{}”", n.name))
@@ -57,6 +59,14 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         "unsuspended" => format!("{} works again.", about(detail)),
         "guest_change_accepted" => format!("Your change to an extension in {project} was added."),
         "extension_blocked" => format!("An owner blocked a version of {extension}. It won’t run here."),
+        "render_asked" => format!("{person} asks you to render {project}."),
+        "render_accepted" => format!("{person} is rendering {project} for you."),
+        "render_declined" => format!("{person} can’t render {project} for you."),
+        "render_cancelled" => format!("{person} doesn’t need {project} rendered any more."),
+        "render_failed" => format!("{person} couldn’t finish rendering {project}."),
+        "render_finished" => {
+            format!("{person} finished rendering {project}. The video is in its Export window.")
+        }
         "mac_asking" => format!("{mac} asks to approve things for your account."),
         "mac_recovering" => format!(
             "{mac} is being let in by email. If that isn’t you, refuse it now."
@@ -76,10 +86,22 @@ fn about(detail: &Detail) -> String {
         (_, workspace) => plain(workspace, "A workspace"),
     }
 }
+/// The title of a notice worth a notification while another app is in front:
+/// somebody waits for the person, or what they waited for came.
+pub fn aloud(kind: &str) -> Option<&'static str> {
+    match kind {
+        "render_asked" => Some("Render request"),
+        "render_declined" => Some("Render declined"),
+        "render_failed" => Some("Render failed"),
+        "render_finished" => Some("Render finished"),
+        _ => None,
+    }
+}
 pub fn go(kind: &str) -> Option<(&'static str, Go)> {
     match kind {
         "mac_asking" | "mac_recovering" => Some(("Review…", Go::Macs)),
         "signed_in" => Some(("Account…", Go::Account)),
+        "render_asked" => Some(("Review…", Go::Render)),
         _ => None,
     }
 }
@@ -131,6 +153,8 @@ pub fn activity(line: &Activity, extensions: &[OpenExtension]) -> Option<String>
         "history_started_again" => format!("started the history of {project} again"),
         "media_removed" => "removed clips only old versions used".into(),
         "media_restored" => "put clips of old versions back".into(),
+        "render_asked" => format!("asked {person} to render {project}"),
+        "render_finished" => format!("rendered {project}"),
         "suspended" => return Some(format!("Powermove suspended {}", about(detail))),
         "unsuspended" => return Some(format!("Powermove let {} work again", about(detail))),
         _ => return None,
@@ -173,7 +197,8 @@ mod tests {
             "removed_from_project", "role_changed", "project_deleted", "project_restored",
             "workspace_deleted", "workspace_restored", "owner_closed_account", "suspended",
             "unsuspended", "guest_change_accepted", "extension_blocked", "mac_asking",
-            "mac_approved", "mac_recovering", "mac_removed", "signed_in",
+            "mac_approved", "mac_recovering", "mac_removed", "signed_in", "render_asked",
+            "render_accepted", "render_declined", "render_cancelled", "render_failed", "render_finished",
         ];
         for kind in kinds {
             // With nothing known of it, and with everything.
@@ -197,7 +222,7 @@ mod tests {
             "project_deleted", "project_restored", "guest_invited", "guest_joined", "guest_left",
             "guest_removed", "guest_change_accepted", "guests_may_read", "extension_blocked",
             "extension_unblocked", "extension_updated", "history_started_again", "media_removed",
-            "media_restored", "suspended", "unsuspended",
+            "media_restored", "suspended", "unsuspended", "render_asked", "render_finished",
         ];
         let line = |action: &str, actor: serde_json::Value| -> Activity {
             serde_json::from_value(json!({"id": "00000000-0000-4000-8000-000000000001", "action": action,

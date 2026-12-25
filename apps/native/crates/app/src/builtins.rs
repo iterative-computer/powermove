@@ -560,6 +560,10 @@ pub struct Host {
     /// Projects whose offline clips the person chose to export without, this
     /// session: their later exports go without them and say so, not asking again.
     pub export_without_offline: BTreeSet<String>,
+    /// The next export may draw clips from their small copies: just asked.
+    pub(crate) export_small: bool,
+    /// Asking other people of a shared project to render it.
+    pub(crate) asking: crate::collab::ask_render::Asking,
     pub export_tasks: Arc<std::sync::Mutex<pm_promedia::tasks::BackgroundTasks>>,
     pub media_runtime: pm_panel_media::readiness::ObservedRuntime,
     media_probes: Arc<pm_builtins::delivery::MediaProbes>,
@@ -570,6 +574,9 @@ pub struct Host {
     /// Bumped whenever published readiness changes: what the status line's
     /// offline count is kept by (`FrameFacts::offline`).
     pub media_observed: u64,
+    /// The open project's footage that plays from a small copy, its original
+    /// not on this Mac.
+    pub(crate) small: Arc<BTreeSet<String>>,
     updating: bool,
     // A queued full update takes precedence over a view or clock update.
     again: Option<bool>,
@@ -1083,7 +1090,7 @@ impl Host {
 impl Controller {
     /// The observed media runtime with each video's proxy and optimized
     /// media and Always Play Original, as the pro media service has them.
-    fn rendition_runtime(&self) -> pm_panel_media::readiness::ObservedRuntime {
+    fn rendition_runtime(&self, cx: &gpui::App) -> pm_panel_media::readiness::ObservedRuntime {
         use crate::pro_media::Status;
         use pm_panel_media::ProxyStatus;
         let (Some(project), Some(published)) = (
@@ -1102,6 +1109,7 @@ impl Controller {
             Status::Failed => ProxyStatus::Failed("The task couldn’t be completed.".into()),
         };
         let transcripts = crate::transcripts::get();
+        let small = self.small_copies(cx);
         use crate::collab::sync::Footage;
         let there = match &self.sync.footage {
             Footage::Here => None,
@@ -1132,7 +1140,13 @@ impl Controller {
                 state.proxy = status(proxy, &state.proxy);
                 state.optimized = status(optimized, &state.optimized);
                 state.play_original = self.pro_media.plays_original(&project, id);
-                if state.availability == pm_panel_media::Availability::Offline
+                // Footage that plays from its small copy isn't missing, and
+                // the copy isn't a proxy the person made.
+                if let Some(copy) = small.get(id) {
+                    state.availability = pm_panel_media::Availability::Ready;
+                    state.proxy = ProxyStatus::Absent;
+                    state.small = Some(copy.clone());
+                } else if state.availability == pm_panel_media::Availability::Offline
                     && let Some((provider, download)) = there.clone()
                 {
                     state.availability = pm_panel_media::Availability::Cloud { provider, download };
@@ -2046,7 +2060,7 @@ impl Controller {
                 .map(|(_, seen)| (self.profile.join("mod-extensions.json"), *seen))
         }).flatten();
         let (facts, io) = self.facts_deferred(cx);
-        let media = full.then(|| (self.media.originals.clone(), self.rendition_runtime()));
+        let media = full.then(|| (self.media.originals.clone(), self.rendition_runtime(cx)));
         let show_missing = std::mem::take(&mut self.builtins.show_missing);
         // During a drag or scrub only the panels on screen that show the
         // edited layers publish; the others wait for its end (N2).
@@ -3839,6 +3853,9 @@ impl Controller {
             return;
         }
         self.start_builtins(cx);
+        if id == "export" {
+            self.look_for_renders(cx);
+        }
         if id == "settings" {
             // Settings › Media shows the protected folders as they are now,
             // and Settings › Storage what both folders take now.
@@ -4561,6 +4578,9 @@ impl Controller {
                                 pm_panel_media::Effect::Renditions { action, assets } => {
                                     self.renditions(action, assets, cx)
                                 }
+                                pm_panel_media::Effect::GetOriginals(assets) => {
+                                    self.get_originals(assets, cx)
+                                }
                                 // Space on the selection: Quick Look, as in Finder.
                                 pm_panel_media::Effect::TogglePreview(id)
                                 | pm_panel_media::Effect::ShowPreview(id) => {
@@ -4698,6 +4718,14 @@ impl Controller {
                         request.operation == "export.without",
                         cx,
                     );
+                    Ok(Value::Null)
+                }
+                "export.ask" => {
+                    self.ask_someone(&request.input, cx);
+                    Ok(Value::Null)
+                }
+                "export.ask.press" => {
+                    self.asking_pressed(request.input["action"].as_str().unwrap_or(""), cx);
                     Ok(Value::Null)
                 }
                 "export.destination.choose" => {

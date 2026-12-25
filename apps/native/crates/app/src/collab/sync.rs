@@ -84,6 +84,7 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let verb = match ask {
         Ask::Push { .. } => "Pushing",
         Ask::Pull(_) | Ask::Receive(..) => "Pulling",
+        Ask::Render(_) => "Asking",
         _ => "Working",
     };
     let title = match share {
@@ -525,6 +526,9 @@ impl Controller {
         if matches!(done, Ok(Done::Pushed(_) | Done::Pulled(_))) {
             crate::library_sync::moved(cx);
         }
+        if matches!(ask, Ask::Render(_)) {
+            return self.asked_someone(done);
+        }
         let text = match done {
             Ok(Done::Question(asked)) => {
                 // The pull goes on with the answers.
@@ -539,7 +543,6 @@ impl Controller {
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
             Ok(Done::Settled) => None,
-            // Nothing in the window asks for a render yet.
             Ok(Done::PushFirst | Done::Asked(_)) => None,
             Ok(Done::UpToDate) => Some("Everyone has the same version.".to_owned()),
             Ok(Done::Pushed(sent)) => {

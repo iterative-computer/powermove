@@ -1,0 +1,557 @@
+//! Asking someone in a shared project to render it, from the Export sheet:
+//! who can, how far they are, and the video they send back. The sheet shows
+//! what [`Asking::shown`] says and sends what is pressed back here.
+use super::render_sheet::listed;
+use crate::{
+    session::Controller,
+    sharing::{Ask, AskedRender, Done},
+};
+use gpui::{App, AppContext as _, Context, WeakEntity};
+use pm_cloud_client::{
+    Cloud, Error,
+    shared::render::fetch_video,
+    transfer::Transfer,
+    wire::{
+        Uuid,
+        renders::{LastSeen, RenderFailure, RenderPeople, RenderPerson, RenderRequest, RenderState},
+    },
+};
+use pm_compat_runner::shared_mac::{By, roomy};
+use pm_protocol::priority::ExportFormat;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// How often the open sheet asks how far it is.
+const EVERY: Duration = Duration::from_secs(5);
+
+/// What the Export sheet knows of the open project's renders by others.
+#[derive(Default)]
+pub struct Asking {
+    /// The session's project.
+    project: String,
+    people: Option<Result<RenderPeople, String>>,
+    /// The last one this account asked for, until it is closed.
+    render: Option<RenderRequest>,
+    /// What was pressed last and couldn't be done; true: a push would help.
+    refused: Option<(String, bool)>,
+    /// The press on its way.
+    waits: bool,
+    video: Option<Video>,
+    /// Goes up when something else has the sheet turn to asking someone.
+    wanted: u32,
+    follows: bool,
+    shown: Value,
+}
+enum Video {
+    Getting(Transfer),
+    Saved(PathBuf),
+}
+type Read = Option<(RenderPeople, Option<RenderRequest>)>;
+
+/// Whether `person` has all the version needs, or what they lack.
+fn lacks(person: &RenderPerson, people: &RenderPeople) -> Vec<String> {
+    let theirs = |by: &Option<pm_cloud_client::wire::sync::Who>| {
+        by.as_ref().is_some_and(|who| who.id == person.user.id)
+    };
+    (people.absent.iter())
+        .filter(|file| file.state != "drive" || !theirs(&file.by.user))
+        .map(|file| file.name.clone())
+        .collect()
+}
+fn seen(at: LastSeen) -> &'static str {
+    match at {
+        LastSeen::Now => "Powermove is open on their Mac.",
+        LastSeen::Day => "They had Powermove open in the last day.",
+        LastSeen::Week => "They had Powermove open this week.",
+    }
+}
+fn why_failed(why: RenderFailure) -> &'static str {
+    match why {
+        RenderFailure::FilesMissing => "Some footage isn’t on their Mac.",
+        RenderFailure::FontsMissing => "Their Mac doesn’t have one of the fonts.",
+        RenderFailure::ExtensionMissing => "Their Mac couldn’t get one of the extensions.",
+        RenderFailure::ExtensionFailed => "One of the extensions stopped working there.",
+        RenderFailure::DiskFull => "Their disk is full.",
+        RenderFailure::Stopped => "They stopped it.",
+        RenderFailure::Failed => "Something went wrong on their Mac.",
+    }
+}
+fn percent(share: f64) -> String {
+    format!("{} %", (share.clamp(0., 1.) * 100.).round())
+}
+impl Asking {
+    fn people(&self) -> Value {
+        let Some(Ok(people)) = &self.people else {
+            return json!(self.people.as_ref().map(|_| Vec::<Value>::new()));
+        };
+        let shown = people.people.iter().filter_map(|person| {
+            let (at, lacks) = (person.seen?, lacks(person, people));
+            let note = match &lacks[..] {
+                [] => seen(at).to_owned(),
+                names => format!("Their Mac doesn’t have {}.", listed(names)),
+            };
+            Some(json!({ "id": person.user.id, "name": person.user.name, "note": note, "can": lacks.is_empty() }))
+        });
+        shown.collect()
+    }
+    /// Why nobody can be asked.
+    fn problem(&self) -> Option<String> {
+        Some(match self.people.as_ref()? {
+            Err(why) => why.clone(),
+            Ok(people) if people.commit.is_none() => "Push the project first. Nobody has it yet.".into(),
+            Ok(people) if people.people.is_empty() => "Nobody else is in this project.".into(),
+            Ok(people) if people.people.iter().all(|person| person.seen.is_none()) => {
+                "Nobody else had Powermove open this week.".into()
+            }
+            Ok(_) => return None,
+        })
+    }
+    /// The line under the settings: how the last one goes.
+    fn line(&self) -> Option<Value> {
+        let line = |title: String, note: &str, action: Option<(&str, &str)>, closes: bool| {
+            json!({ "title": title, "note": note, "closes": closes,
+                "action": action.map(|(id, label)| json!({ "id": id, "label": label })) })
+        };
+        let warning = |mut line: Value| {
+            line["warning"] = json!(true);
+            line
+        };
+        if self.waits && self.render.is_none() {
+            return Some(line("Asking…".into(), "", None, false));
+        }
+        if let Some((why, push)) = &self.refused {
+            return Some(warning(line(why.clone(), "", push.then_some(("push", "Push…")), true)));
+        }
+        let render = self.render.as_ref()?;
+        let name = render.to.as_ref().map_or("They", |who| who.name.as_str());
+        let cancel = Some(("cancel", "Cancel"));
+        Some(match render.state {
+            RenderState::Asked => {
+                line(format!("Waiting for {name}"), "They see it in Powermove, and can say no.", cancel, false)
+            }
+            RenderState::Accepted => {
+                let share = f64::from(render.drawn) / 1000.;
+                let mut line = line(format!("{name} is rendering it"), &percent(share), cancel, false);
+                line["value"] = json!(share);
+                line
+            }
+            RenderState::Declined => warning(line(format!("{name} can’t render it"), "", None, true)),
+            RenderState::Expired => {
+                warning(line(format!("{name} didn’t answer in a week"), "", None, true))
+            }
+            RenderState::Failed => {
+                let why = render.failure.as_ref().map_or(RenderFailure::Failed, |failure| failure.reason);
+                warning(line(format!("{name} couldn’t finish it"), why_failed(why), None, true))
+            }
+            RenderState::Done => match &self.video {
+                Some(Video::Getting(transfer)) => {
+                    let progress = transfer.progress();
+                    let share = progress.done() as f64 / progress.total().max(1) as f64;
+                    let mut line = line("Getting the video".into(), &percent(share), Some(("stop", "Stop")), false);
+                    line["value"] = json!(share);
+                    line
+                }
+                Some(Video::Saved(_)) => {
+                    line("The video is saved".into(), "", Some(("show", "Show in Finder")), true)
+                }
+                None if render.video.as_ref().is_some_and(|video| video.state == "stored") => {
+                    line(format!("{name} finished the video"), "", Some(("save", "Save…")), true)
+                }
+                None => {
+                    let note = "It isn’t in the cloud any more. Ask for it again.";
+                    warning(line(format!("{name} finished the video"), note, None, true))
+                }
+            },
+            RenderState::Cancelled => return None,
+        })
+    }
+    fn shown(&self) -> Value {
+        json!({
+            "people": self.people(), "problem": self.problem(), "wanted": self.wanted,
+            "waits": self.waits || matches!(&self.render, Some(render) if !over(render.state)),
+            "line": self.line(),
+        })
+    }
+}
+fn over(state: RenderState) -> bool {
+    !matches!(state, RenderState::Asked | RenderState::Accepted)
+}
+/// The newest one `account` asked for that wasn't closed yet.
+fn newest(all: Vec<RenderRequest>, account: &str, closed: &str) -> Option<RenderRequest> {
+    let mine = all.into_iter().filter(|render| {
+        render.from.as_ref().is_some_and(|who| who.id == account)
+            && render.state != RenderState::Cancelled
+            && !closed.lines().any(|id| id == render.id.as_str())
+    });
+    mine.max_by_key(|render| (!over(render.state), render.asked_at))
+}
+/// The ids of those whose line was closed, one a line, newest last.
+fn closed(profile: &Path) -> PathBuf {
+    profile.join("renders").join("closed")
+}
+fn close(profile: &Path, id: &Uuid) -> std::io::Result<()> {
+    let file = closed(profile);
+    let before = fs::read_to_string(&file).unwrap_or_default();
+    let skip = before.lines().count().saturating_sub(100);
+    let mut now: Vec<_> = before.lines().skip(skip).collect();
+    now.push(id.as_str());
+    fs::create_dir_all(profile.join("renders"))?;
+    fs::write(file, now.join("\n"))
+}
+fn read(cloud: &Cloud, project: &Uuid, account: &str, profile: &Path) -> Result<Read, Error> {
+    let closed = fs::read_to_string(closed(profile)).unwrap_or_default();
+    let mine = newest(cloud.renders(project)?, account, &closed);
+    Ok(Some((cloud.render_people(project)?, mine)))
+}
+impl Controller {
+    /// Has the Export sheet offer other people's Macs, for a shared project,
+    /// and follow what was asked of them while it is open.
+    pub(crate) fn look_for_renders(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.session.as_ref().map(|session| session.project.clone()) else {
+            return;
+        };
+        let asking = &mut self.builtins.asking;
+        if asking.project != project {
+            if let Some(Video::Getting(transfer)) = &asking.video {
+                transfer.cancel();
+            }
+            let (follows, wanted) = (asking.follows, asking.wanted);
+            *asking = Asking { project: project.clone(), follows, wanted, ..Default::default() };
+            self.publish_asking(Value::Null);
+        }
+        if crate::sharing::status(&project, cx).is_some_and(|status| status.state.is_some()) {
+            self.show_asking();
+        }
+        if std::mem::replace(&mut self.builtins.asking.follows, true) {
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                let Ok(work) = this.update(cx, |v, cx| v.read_renders(cx)) else { return };
+                if let Some((project, work)) = work {
+                    let answer = cx.background_spawn(async move { work() }).await;
+                    let _ = this.update(cx, |v, _| v.renders_read(&project, answer));
+                }
+                cx.background_executor().timer(EVERY).await;
+                let open = this.update(cx, |v, _| {
+                    let open = v.builtins.windows.contains_key("export");
+                    v.builtins.asking.follows = open;
+                    open
+                });
+                if !matches!(open, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+    fn read_renders(&self, cx: &mut App) -> Option<(String, Box<dyn FnOnce() -> Result<Read, Error> + Send>)> {
+        let here = self.sharing(cx)?;
+        let (name, profile) = (self.session.as_ref()?.project.clone(), self.profile.clone());
+        let work = move || {
+            #[cfg(debug_assertions)]
+            let made = super::fake_project::project().map(|_| super::fake_project::id());
+            #[cfg(not(debug_assertions))]
+            let made = None;
+            let project = match made {
+                Some(made) => Some(made),
+                None => here.shared(By::Person, |shared| Ok(shared.link()?.map(|link| link.project)))?,
+            };
+            let Some(project) = project else {
+                return Ok(None);
+            };
+            read(&here.cloud, &project, &here.account.id, &profile)
+        };
+        Some((name, Box::new(work)))
+    }
+    fn renders_read(&mut self, project: &str, answer: Result<Read, Error>) {
+        let asking = &mut self.builtins.asking;
+        if asking.project != project {
+            return;
+        }
+        match answer {
+            // Not shared: the sheet stays as it always was.
+            Ok(None) => return self.publish_asking(Value::Null),
+            Ok(Some((people, render))) => {
+                asking.people = Some(Ok(people));
+                // One closed or asked for meanwhile is newer than this answer.
+                if !asking.waits {
+                    asking.render = render;
+                }
+            }
+            // What was known stands until the cloud is there again.
+            Err(why) if !matches!(asking.people, Some(Ok(_))) => {
+                asking.people = Some(Err(super::why(&why)));
+            }
+            Err(_) => {}
+        }
+        self.show_asking();
+    }
+    fn show_asking(&mut self) {
+        let shown = self.builtins.asking.shown();
+        self.publish_asking(shown);
+    }
+    fn publish_asking(&mut self, shown: Value) {
+        if self.builtins.asking.shown == shown {
+            return;
+        }
+        if let Some(runtime) = &self.builtins.runtime {
+            let _ = runtime.observe_export_ask(shown.clone());
+            self.builtins.asking.shown = shown;
+        }
+    }
+    /// Turns the open Export sheet to asking someone.
+    pub(crate) fn turn_to_asking(&mut self) {
+        self.builtins.asking.wanted += 1;
+        self.show_asking();
+    }
+    pub(crate) fn can_ask_someone(&self) -> bool {
+        !self.builtins.asking.shown.is_null()
+    }
+
+    /// Ask was pressed: `to`, their account, and the sheet's `options`.
+    pub(crate) fn ask_someone(&mut self, input: &Value, cx: &mut Context<Self>) {
+        let (Some(published), Some(to)) = (&self.published, input["to"].as_str()) else {
+            return;
+        };
+        let mut options = input["options"].clone();
+        if let Some(options) = options.as_object_mut() {
+            // Made from the originals, whatever this Mac's own exports use.
+            options.remove("useProxies");
+        }
+        let planned = pm_builtins::delivery::options(&options)
+            .and_then(|options| pm_builtins::delivery::plan(&published.snapshot, &options, self.time()));
+        let asked = planned.and_then(|planned| {
+            Ok(AskedRender {
+                id: Uuid::random().map_err(|e| e.to_string())?,
+                to: to.to_owned(),
+                comp: published.snapshot.render_comp(),
+                settings: planned.settings.ok_or("Nothing to render")?,
+            })
+        });
+        self.builtins.asking.refused = None;
+        let busy = "The project is still being pushed or pulled. Ask again when that’s done.";
+        let asked = asked.and_then(|asked| {
+            self.share(Ask::Render(Box::new(asked)), cx).then_some(()).ok_or(busy.to_owned())
+        });
+        match asked {
+            Err(why) => self.builtins.asking.refused = Some((why, false)),
+            Ok(()) => (self.builtins.asking.waits, self.builtins.asking.render) = (true, None),
+        }
+        self.show_asking();
+    }
+    /// What came of it.
+    pub(crate) fn asked_someone(&mut self, done: Result<Done, Error>) {
+        let asking = &mut self.builtins.asking;
+        asking.waits = false;
+        match done {
+            Ok(Done::Asked(render)) => (asking.render, asking.video) = (Some(*render), None),
+            Ok(_) => {
+                let why = "What’s on screen isn’t pushed yet, so nobody else has it.";
+                asking.refused = Some((why.into(), true));
+            }
+            Err(error) => asking.refused = Some((super::why(&error), false)),
+        }
+        self.show_asking();
+    }
+
+    /// A button of the line under the settings.
+    pub(crate) fn asking_pressed(&mut self, action: &str, cx: &mut Context<Self>) {
+        let asking = &mut self.builtins.asking;
+        match action {
+            "push" => {
+                asking.refused = None;
+                self.close_export_sheet(cx);
+                self.sync_clicked(cx);
+            }
+            "close" if asking.refused.take().is_some() => {}
+            "close" => {
+                asking.video = None;
+                if let Some(render) = asking.render.take()
+                    && let Err(error) = close(&self.profile, &render.id)
+                {
+                    eprintln!("[cloud] a render's line comes back: {error}");
+                }
+            }
+            "cancel" => self.cancel_asked(cx),
+            "stop" => {
+                if let Some(Video::Getting(transfer)) = &asking.video {
+                    transfer.cancel();
+                }
+            }
+            "save" => self.save_video(cx),
+            "show" => {
+                if let Some(Video::Saved(path)) = &asking.video {
+                    crate::platform::reveal(path);
+                }
+            }
+            _ => {}
+        }
+        self.show_asking();
+    }
+    fn cancel_asked(&mut self, cx: &mut Context<Self>) {
+        let asking = &mut self.builtins.asking;
+        let Some(render) = asking.render.as_ref().filter(|_| !asking.waits) else {
+            return;
+        };
+        asking.waits = true;
+        let (project, id, this) = (render.project_id.clone(), render.id.clone(), cx.entity().downgrade());
+        cx.defer(move |cx| {
+            super::run(cx, move |cloud| cloud.cancel_render(&project, &id), move |answer, cx| {
+                let _ = this.update(cx, |v, _| {
+                    let asking = &mut v.builtins.asking;
+                    asking.waits = false;
+                    match answer {
+                        // It may have ended just before.
+                        Ok(render) => asking.render = Some(render),
+                        Err(error) => asking.refused = Some((super::why(&error), false)),
+                    }
+                    v.show_asking();
+                });
+            });
+        });
+    }
+    /// Asks where the finished video goes, and brings it there.
+    fn save_video(&mut self, cx: &mut Context<Self>) {
+        let asking = &self.builtins.asking;
+        let (Some(render), None) = (asking.render.clone(), &asking.video) else {
+            return;
+        };
+        let Some(cloud) = super::cloud(cx) else {
+            return;
+        };
+        let extension = match render.settings.format {
+            ExportFormat::ProRes { .. } => "mov",
+            ExportFormat::Webm { .. } => "webm",
+            _ => "mp4",
+        };
+        let root = self.published.as_ref().and_then(|p| p.snapshot.root());
+        let name = root.and_then(|root| crate::node_string(root.get("name")?)).unwrap_or("Untitled");
+        let folder = crate::platform::last_export_folder();
+        let picker = crate::platform::export_destination_in(
+            &self.host.borrow().window,
+            false,
+            &format!("{name}.{extension}"),
+            folder.as_deref(),
+        );
+        let (profile, project) = (self.profile.clone(), asking.project.clone());
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let Some(to) = picker.recv().await.ok().flatten() else { return };
+            crate::platform::exported_to(&to);
+            let transfer = Transfer::default();
+            let shows = |v: &mut Self, video: Option<Video>| {
+                if v.builtins.asking.project == project {
+                    v.builtins.asking.video = video;
+                    v.show_asking();
+                }
+            };
+            let getting = Video::Getting(transfer.clone());
+            let _ = this.update(cx, |v, _| shows(v, Some(getting)));
+            let work = cx.background_spawn({
+                let (to, transfer) = (to.clone(), transfer.clone());
+                let fetch = move || fetch_video(&cloud, &profile, &render, &to, &transfer);
+                async move { roomy(fetch).unwrap_or_else(|e| Err(Error::Here(e.to_string()))) }
+            });
+            while !work.is_ready() {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let _ = this.update(cx, |v, _| v.show_asking());
+            }
+            let ended = work.await;
+            let _ = this.update(cx, |v, cx| {
+                let line = match &ended {
+                    Ok(()) => format!("Saved {}", crate::export_coordinator::shown_name(&to)),
+                    Err(error) => super::why(error),
+                };
+                shows(v, ended.is_ok().then_some(Video::Saved(to)));
+                if matches!(ended, Err(Error::Stopped)) {
+                    return;
+                }
+                if ended.is_err() && v.builtins.asking.project == project {
+                    v.builtins.asking.refused = Some((line.clone(), false));
+                    v.show_asking();
+                }
+                crate::notifications::export_finished(ended.is_ok(), &line, cx);
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn id(n: u32) -> String {
+        format!("00000000-0000-4000-8000-{n:012}")
+    }
+    fn people(absent: Value) -> RenderPeople {
+        let person = |id: &str, name: &str, seen: Option<&str>| json!({ "user": { "id": id, "name": name }, "as": "member", "seen": seen });
+        serde_json::from_value(json!({ "commit": "a".repeat(40), "absent": absent, "people": [
+            person("ana", "Ana", Some("now")), person("sam", "Sam", Some("week")), person("noor", "Noor", None),
+        ] }))
+        .unwrap()
+    }
+    fn request(n: u32, state: &str, asked: u32) -> RenderRequest {
+        serde_json::from_value(json!({
+            "id": id(n), "projectId": id(90), "commit": "a".repeat(40), "comp": "main", "extensions": [],
+            "settings": {
+                "format": { "kind": "proRes", "profile": "hq" }, "alpha": "none", "quality": "high",
+                "size": { "width": 3840, "height": 2160 }, "frameRate": { "num": 24, "den": 1 },
+                "range": { "start": 0, "end": 705_600_000_i64 }, "audio": true, "motionBlur": true,
+                "color": { "kind": "rec709Broadcast" }, "precision": "float16", "dither": true,
+                "draftFromProxies": false, "delivery": { "hideCaptions": false, "withoutDolbyVision": false },
+            },
+            "from": { "id": "me", "name": "Robin" }, "to": { "id": "ana", "name": "Ana" }, "state": state,
+            "askedAt": format!("2026-12-24T10:00:{asked:02}.000Z"), "expiresAt": "2026-12-31T10:00:00.000Z",
+            "answeredAt": null, "endedAt": null, "drive": [], "drawn": 420, "failure": null, "video": null,
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn only_someone_with_all_of_it_can_be_asked() {
+        let file = |by: &str| json!({ "sha256": "b".repeat(64), "size": 9, "state": "drive", "name": "Boat.mov", "yours": false,
+            "by": { "user": { "id": by, "name": by }, "as": "member", "at": null } });
+        let asking = Asking { people: Some(Ok(people(json!([file("ana")])))), ..Default::default() };
+        let shown = asking.people();
+        assert_eq!(shown.as_array().unwrap().len(), 2, "who wasn't there lately isn't offered: {shown}");
+        assert_eq!((&shown[0]["can"], &shown[1]["can"]), (&json!(true), &json!(false)));
+        assert_eq!(shown[1]["note"], "Their Mac doesn’t have “Boat.mov”.");
+        // Not in the cloud, nor here to send: this account's own file.
+        let asking = Asking { people: Some(Ok(people(json!([file("me")])))), ..Default::default() };
+        assert!(asking.people().as_array().unwrap().iter().all(|person| person["can"] == false));
+        let mut nobody = people(json!([]));
+        nobody.people.drain(..2);
+        let asking = Asking { people: Some(Ok(nobody)), ..Default::default() };
+        assert!(asking.problem().unwrap().contains("this week"));
+    }
+    #[test]
+    fn the_newest_ones_own_is_shown_until_it_is_closed() {
+        let mut theirs = request(9, "asked", 50);
+        theirs.from = theirs.to.clone();
+        let all = vec![request(1, "asked", 1), request(2, "declined", 2), request(3, "cancelled", 3), theirs];
+        assert_eq!(newest(all.clone(), "me", "").unwrap().id.as_str(), id(1), "one that goes on comes first");
+        assert_eq!(newest(all[1..].to_vec(), "me", "").unwrap().id.as_str(), id(2));
+        assert!(newest(all[1..].to_vec(), "me", &id(2)).is_none());
+
+        let profile = tempfile::tempdir().unwrap();
+        for n in 0..150 {
+            close(profile.path(), &Uuid::new(id(n)).unwrap()).unwrap();
+        }
+        let kept = fs::read_to_string(closed(profile.path())).unwrap();
+        assert!(kept.lines().count() <= 101 && kept.ends_with(&id(149)));
+    }
+    #[test]
+    fn every_end_says_what_happened() {
+        let line = |state: &str| Asking { render: Some(request(1, state, 1)), ..Default::default() }.line();
+        let going = line("accepted").unwrap();
+        assert_eq!((&going["title"], &going["note"]), (&json!("Ana is rendering it"), &json!("42 %")));
+        assert!(line("cancelled").is_none());
+        for state in ["declined", "expired", "failed", "done"] {
+            let line = line(state).unwrap();
+            assert!(line["closes"] == true && line["warning"] == true, "{state}: {line}");
+        }
+    }
+}

@@ -16,17 +16,17 @@ use pm_cloud_client::{
     shared::{
         Answers, Arrived, Asked, Found, GuestChange, NotHere, Pull, Pulled, Push, Pushed, Sent, Settled,
         Shared, State,
-        render::{Asking, Renderer},
+        render::Asking,
     },
     transfer::{Progress, Transfer},
     wire::{
         ExtensionCloudId, Uuid,
         people::Project,
-        renders::{RenderDetail, RenderRequest, RenderState},
+        renders::RenderRequest,
         sync::Exposure,
     },
 };
-use pm_compat_runner::shared_mac::{By, Here, OpenProject, Window, roomy};
+use pm_compat_runner::shared_mac::{By, Here, OpenProject, Window};
 use pm_kernel::Snapshot;
 use pm_model::Document;
 use pm_project_history::ProjectHistory;
@@ -37,7 +37,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -129,6 +129,8 @@ pub struct Status {
     pub rest: Option<Transfer>,
     /// Those of them nobody could give, as last asked.
     pub not_here: Vec<NotHere>,
+    /// Footage somebody waits for: it is brought first.
+    pub first: BTreeSet<String>,
     /// All that can be had is here, until the next push or pull.
     rested: bool,
     /// The last try to bring the rest came to nothing.
@@ -172,18 +174,8 @@ struct Sharing {
     receiving: BTreeMap<String, Project>,
     /// Whether the person plays or exports: transfers go slow meanwhile.
     busy: Arc<AtomicBool>,
-    /// By the request's id.
-    renders: BTreeMap<String, Render>,
 }
 impl Global for Sharing {}
-/// Someone else's render, made here.
-pub struct Render {
-    /// In thousandths. Sending the video follows, in `transfer`.
-    pub drawn: Arc<AtomicU32>,
-    pub transfer: Transfer,
-    /// How it ended.
-    pub ended: Option<Result<RenderRequest, Error>>,
-}
 
 pub fn init(cx: &mut App) {
     if cx.has_global::<Sharing>() {
@@ -194,15 +186,11 @@ pub fn init(cx: &mut App) {
         keys: BTreeMap::new(),
         receiving: BTreeMap::new(),
         busy: Arc::default(),
-        renders: BTreeMap::new(),
     });
     serve_agents(cx);
     crate::cloud::on_change(cx, |who, cx| {
         if who.is_none() {
             // Nobody signed in: nothing of the account's stays on screen.
-            for (_, render) in std::mem::take(&mut cx.global_mut::<Sharing>().renders) {
-                render.transfer.cancel();
-            }
             for (_, status) in std::mem::take(&mut cx.global_mut::<Sharing>().projects) {
                 let running = status.running.map(|(_, transfer)| transfer);
                 for transfer in running.iter().chain(&status.rest) {
@@ -437,7 +425,9 @@ impl Controller {
     /// Brings the whole files the open project so far plays small copies of.
     pub(crate) fn bring_rest(&mut self, cx: &mut Context<Self>) {
         #[cfg(debug_assertions)]
-        if crate::collab::fake_project::project().is_some() {
+        if let (Some(made), Some(name)) = (crate::collab::fake_project::project(), self.sharing_name()) {
+            let shown = cx.global_mut::<Sharing>().projects.entry(name).or_default();
+            shown.not_here = made.not_here();
             return;
         }
         let Some(name) = self.sharing_name() else {
@@ -452,10 +442,10 @@ impl Controller {
         let shown = cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default();
         shown.rest = Some(here.transfer.clone());
         shown.failed = false;
-        let downloads = shown.downloads.clone();
+        let (downloads, first) = (shown.downloads.clone(), shown.first.clone());
         let work = cx.background_spawn(async move {
             let _one = downloads.lock();
-            here.shared(By::Person, |shared| shared.fetch_rest(&BTreeSet::new()))
+            here.shared(By::Person, |shared| shared.fetch_rest(&first))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let done = work.await;
@@ -488,6 +478,21 @@ impl Controller {
         .detach();
         self.follow_sharing(cx);
     }
+    /// Brings the whole files of `assets` here before any others, again if
+    /// nobody could give them before.
+    pub(crate) fn get_originals(&mut self, assets: Vec<String>, cx: &mut Context<Self>) {
+        let Some(name) = self.sharing_name() else {
+            return;
+        };
+        let shown = cx.global_mut::<Sharing>().projects.entry(name).or_default();
+        shown.first.extend(assets);
+        shown.rested = false;
+        match &shown.rest {
+            // Starts over at once, these first.
+            Some(rest) => rest.cancel(),
+            None => self.bring_rest(cx),
+        }
+    }
     /// Has the window show what moves, and it go slow while the person plays
     /// or exports.
     fn follow_sharing(&mut self, cx: &mut Context<Self>) {
@@ -499,9 +504,16 @@ impl Controller {
             return;
         }
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let mut copies = BTreeMap::new();
             loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
                 let runs = this.update(cx, |this, cx| {
+                    // The Project panel says how far each original is.
+                    let now = this.small_copies(cx);
+                    if now != copies {
+                        copies = now;
+                        this.update_builtins(cx);
+                    }
                     let busy = crate::export_coordinator::exporting()
                         || crate::entry::editors(cx).iter().any(|other| {
                             // This one is being updated: it can't be read.
@@ -700,67 +712,6 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
             }
         }
     })
-}
-
-/// The render asked for as `id`, once [`render`] started it.
-pub fn rendering<'a>(id: &Uuid, cx: &'a App) -> Option<&'a Render> {
-    cx.try_global::<Sharing>()?.renders.get(id.as_str())
-}
-/// Says yes to a render of `project` someone asked this account for, which
-/// the person signs, and makes it. Of one already said yes to, what a quit or
-/// a lost connection left undone.
-pub fn render(profile: PathBuf, project: Project, shown: RenderDetail, cx: &mut App) {
-    let Some(cloud) = crate::cloud::shared_projects(cx) else {
-        return;
-    };
-    let Some(account) = crate::cloud::shared_account(cx) else {
-        return;
-    };
-    let id = shown.request.id.to_string();
-    if rendering(&shown.request.id, cx).is_some_and(|render| render.ended.is_none()) {
-        return;
-    }
-    let key = key(&profile, &account.id, cx);
-    let sharing = cx.global_mut::<Sharing>();
-    let busy = sharing.busy.clone();
-    let (drawn, transfer) = (Arc::<AtomicU32>::default(), Transfer::new(busy.clone()));
-    let render = Render {
-        drawn: drawn.clone(),
-        transfer: transfer.clone(),
-        ended: None,
-    };
-    sharing.renders.insert(id.clone(), render);
-    let render = move || {
-        let renderer = Renderer {
-            cloud: &cloud,
-            profile: &profile,
-            transfer: &transfer,
-            project: &project,
-        };
-        let person = Person {
-            cloud: &cloud,
-            account: &account.id,
-            key: &*key,
-        };
-        let accepted = match shown.request.state {
-            RenderState::Accepted => shown.request,
-            _ => renderer.accept(&person, &shown)?,
-        };
-        crate::render_request::deliver(&renderer, &accepted, &drawn, &busy)
-    };
-    let work = cx.background_spawn(async move {
-        roomy(render).unwrap_or_else(|e| Err(Error::Here(e.to_string())))
-    });
-    cx.spawn(async move |cx| {
-        let ended = work.await;
-        cx.update(|cx| {
-            if let Some(render) = cx.global_mut::<Sharing>().renders.get_mut(&id) {
-                render.ended = Some(ended);
-            }
-            cx.refresh_windows();
-        });
-    })
-    .detach();
 }
 
 /// The same for agents (`pm_mcp::sharing`), called on their workers.
