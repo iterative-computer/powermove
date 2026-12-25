@@ -482,8 +482,8 @@ fn the_queue_waits_while_a_job_in_steps_is_ahead() {
     let (profile, service) = service(&fake);
     let a = media(profile.path(), "a.mov", b"talking");
     let ahead = service.ahead();
-    service.observe("p", vec![]);
-    service.observe("p", vec![clip("v", "video", &a)]);
+    service.observe("p", vec![], |_| false);
+    service.observe("p", vec![clip("v", "video", &a)], |_| false);
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!(service.status("p", "v"), Some(Status::Waiting));
     drop(ahead);
