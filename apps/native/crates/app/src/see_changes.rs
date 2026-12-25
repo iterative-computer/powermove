@@ -584,6 +584,8 @@ impl Controller {
         if let Some(pulled) = self.review.pulled.clone() {
             // Another edit, or its undo: they have moved on.
             if !edited_since(&p, &pulled) {
+                // One still being built would put its own in place of this.
+                self.review.task = None;
                 let comp = p.snapshot.render_comp();
                 let review = Arc::new(pulled_review(&pulled, &comp));
                 if let Some(timeline) = &self.builtins.timeline {
