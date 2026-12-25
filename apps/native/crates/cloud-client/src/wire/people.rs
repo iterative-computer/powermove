@@ -168,7 +168,8 @@ pub struct WorkspaceDetail {
     pub people: Vec<WorkspaceMember>,
     /// Open invites, its projects' included; none for those who aren't owners.
     pub invites: Vec<SentInvite>,
-    /// Those of its Library, which everyone in it reads.
+    /// All that everyone in it reads the source of: its Library, and what only
+    /// its projects hold.
     pub extensions: Vec<OpenExtension>,
 }
 
