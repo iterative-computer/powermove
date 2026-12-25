@@ -26,6 +26,9 @@ fn interactive_size(width: u32, height: u32, dense: bool, reconstruct: bool) -> 
 
 /// Playback trades resolution and path count for pace from this size up.
 const DENSE_TRIANGLES: usize = 250_000;
+/// Samples every pixel of a glance gets, and how long it may refine after them.
+const GLANCE_SAMPLES: u32 = 8;
+const GLANCE_MS: u64 = 1500;
 
 /// A focus blur wider than this many pixels needs the native denoiser.
 const SHALLOW_BLUR_PX: f32 = 2.;
@@ -481,6 +484,13 @@ impl StudioService {
             renderer.release_at_rest();
             self.last_trace_size = None;
         }
+        // Quick to make again, and hundreds of megabytes at 1080p.
+        #[cfg(feature = "oidn")]
+        DENOISER.with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = None;
+            }
+        });
     }
 
     /// See [`pm_render::scene3d::provider::Backend::expect_motion`].
@@ -511,12 +521,7 @@ impl StudioService {
         if self.previous.as_ref().is_none_or(|(r,k)| *r != request || *k != prepared.key) || self.previous_tier != Some(tier) {
             // Querying another view must not let its GPU state masquerade as
             // the previous view's progressive accumulation on the next render.
-            self.previous = None;
-            self.last_instant_export = None;
-            self.last_preview_camera = None;
-            self.last_trace_size = None;
-            self.held_frame = None;
-            self.previous_tier = None;
+            self.forget_frame();
         }
         let Some(hit) = self.renderer.as_mut().unwrap().pick_surface(x,y) else { return Ok(None) };
         let layer = prepared.layers.get(hit.layer as usize).ok_or("Surface pick returned an unknown layer")?.clone();
@@ -694,10 +699,22 @@ impl StudioService {
             return Err("Studio sample count must be positive".into());
         }
         let prepare_start = std::time::Instant::now();
-        let input = source.scene(&request)?;
+        let input = if matches!(tier, Tier::QualityLive | Tier::QualityPlayback) {
+            source.moving_scene(&request)?
+        } else {
+            source.scene(&request)?
+        };
         #[cfg(feature = "yardstick")]
         crate::yardstick::write_if_requested(&input, &request)?;
         let geometry_ms = prepare_start.elapsed().as_secs_f64()*1000.;
+        // A picture at rest is often overtaken while a large scene is made.
+        // What was made is kept, so only the upload is put off.
+        if !matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+            && source.is_cancellable_preview()
+            && source.preview_cancelled(&request)
+        {
+            return Err(pm_studio::SUPERSEDED.into());
+        }
         let compile_start = std::time::Instant::now();
         let failures = source.layer_failures(&request)?;
         let auxiliary = source.auxiliary_layers(&request)?;
@@ -941,7 +958,7 @@ impl StudioService {
             quality.is_some_and(|q| q.fast_denoise),
             instant_cycles,
             instant_export,
-            source.is_video_sequence() && quality.is_some_and(|q| !q.strict_custom()),
+            (source.is_video_sequence() || source.is_glance()) && quality.is_some_and(|q| !q.strict_custom()),
         );
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         {
@@ -1045,6 +1062,8 @@ impl StudioService {
         }
         let r = self.renderer.as_mut().unwrap();
         r.set_timeline_cap_hints(source.timeline_cap_hints(&request));
+        // Pictures made for comparing wait for the pipelines that are theirs.
+        r.moving = matches!(tier, Tier::QualityLive | Tier::QualityPlayback) && !self.synchronous_metalfx_init;
         // Always sync photon-path replay policy for the current tier; skipping
         // this when geometry/scene is unchanged leaks `true` from Tier::Final
         // into QualityPlayback and triggers a full 16M-photon capture stall.
@@ -1375,6 +1394,33 @@ impl StudioService {
         flip_y: bool,
         combined_layers: Option<&[&str]>,
     ) -> Result<RenderedScene, String> {
+        let rendered = self.render_prepared(source, request, tier, flip_y, combined_layers);
+        if rendered.is_err() {
+            // A frame given up partway may have left its own scene on the
+            // GPU. The next one must not take it for the last one finished.
+            self.forget_frame();
+        }
+        rendered
+    }
+
+    /// Nothing drawn before is a starting point for the next frame.
+    fn forget_frame(&mut self) {
+        self.previous = None;
+        self.last_instant_export = None;
+        self.last_preview_camera = None;
+        self.last_trace_size = None;
+        self.held_frame = None;
+        self.previous_tier = None;
+    }
+
+    fn render_prepared(
+        &mut self,
+        source: &dyn SceneSource,
+        request: SceneRequest,
+        tier: Tier,
+        flip_y: bool,
+        combined_layers: Option<&[&str]>,
+    ) -> Result<RenderedScene, String> {
         let frame_start = std::time::Instant::now();
         let mut timings = FrameTimings::default();
         if request.width == 0 || request.height == 0 {return Err("Studio output is empty".into())}
@@ -1642,14 +1688,17 @@ impl StudioService {
                 // (budget_ms = 0) with fast_adaptive enabled so smooth interiors
                 // finish cleanly in ~5-6s at 1080p and stay watchdog-safe at 4K
                 // while specular/edge detail climbs to max_samples.
-                let min_spp = q.min_samples.max(1);
+                // A glance at a heavy scene stops refining after a moment
+                // instead: the denoiser hides the difference at its size.
+                let glance = source.is_glance();
+                let min_spp = q.min_samples.max(1).min(if glance { GLANCE_SAMPLES } else { u32::MAX });
                 let max_spp = q.max_samples.max(min_spp);
                 pm_studio::gpu::AdaptiveConfig {
                     min_samples: min_spp,
                     max_samples: max_spp,
                     relative_error: q.noise_threshold,
                     absolute_error: (q.noise_threshold * 0.15).clamp(0.004, 0.012),
-                    budget_ms: 0,
+                    budget_ms: if glance { GLANCE_MS } else { 0 },
                     fast_adaptive: true,
                 }
             };
@@ -3142,6 +3191,7 @@ mod tests {
             colors: Arc::new(vec![[i as f32 / 1024., 0.25, 0.75, 1.]; 3]),
             secondary_uvs: Arc::new(vec![[0.5, 0.5]; 3]),
             flat_shading: false,
+            ..Default::default()
         };
         let active: Vec<_> = (0..600).map(|i| stream(i).shared().unwrap()).collect();
         for (i, old) in active.iter().enumerate() {
@@ -3164,6 +3214,7 @@ mod tests {
             colors: Arc::new(vec![[0.25, 0.5, 0.75, 1.0]; 4]),
             secondary_uvs: Arc::new(vec![[0.1, 0.2]; 4]),
             flat_shading: false,
+            ..Default::default()
         }
         .shared()
         .unwrap();
@@ -3171,6 +3222,7 @@ mod tests {
             colors: Arc::new(vec![[0.25, 0.5, 0.75, 1.0]; 4]),
             secondary_uvs: Arc::new(vec![[0.1, 0.2]; 4]),
             flat_shading: false,
+            ..Default::default()
         }
         .shared()
         .unwrap();
@@ -3179,6 +3231,7 @@ mod tests {
             colors: Arc::new(vec![[0.25, 0.5, 0.75, 1.0]; 4]),
             secondary_uvs: Arc::new(vec![[0.1, 0.2]; 4]),
             flat_shading: true,
+            ..Default::default()
         }
         .shared()
         .unwrap();

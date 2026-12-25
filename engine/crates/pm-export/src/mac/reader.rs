@@ -19,7 +19,7 @@ use crate::convert::EncoderInput;
 use crate::settings::InputFormat;
 use crate::timescale::VideoTiming;
 
-fn video_track(path: &Path) -> Result<(Retained<AVURLAsset>, Retained<AVAssetTrack>), Error> {
+pub(super) fn video_track(path: &Path) -> Result<(Retained<AVURLAsset>, Retained<AVAssetTrack>), Error> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
     let media = unsafe { AVMediaTypeVideo }.expect("AVMediaTypeVideo");

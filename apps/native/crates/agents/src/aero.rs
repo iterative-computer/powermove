@@ -1630,6 +1630,7 @@ fn drive(
                                 text,
                             });
                         },
+                        &|call, json| crate::live::written(&run, call, json),
                     )
                 }));
             }

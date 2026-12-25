@@ -1976,7 +1976,7 @@ fn placement(
             let place = svg_import::Placement {
                 file,
                 source: asset.get("sourcePath").and_then(Value::as_str).map(Path::new),
-                asset: id,
+                asset: Some(id),
                 at: start,
                 duration: length(asset, start),
                 center: svg.center.unwrap_or((w / 2., h / 2.)),

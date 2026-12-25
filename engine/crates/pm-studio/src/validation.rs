@@ -125,7 +125,7 @@ impl GpuMaterial {
             || (self.policy[1] as u32 & !191) != 0
             || self.policy[1].fract() != 0.
             || !unit(self.policy[2])
-            || !(0. ..=8.).contains(&self.policy[3])
+            || !(0. ..=9.).contains(&self.policy[3])
             || self.policy[3].fract() != 0.
             || self.physical_maps.iter().any(|m| {
                 !map(m.info[0])

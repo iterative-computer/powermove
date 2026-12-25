@@ -107,7 +107,16 @@ fn scatter_sources(
 ) -> Result<std::collections::HashSet<String>> {
     let mut ids = std::collections::HashSet::new();
     for l in layers {
-        let scatter = &l["d"]["data"]["object"]["scatter"];
+        let object = &l["d"]["data"]["object"];
+        if let Some(code) = crate::code::of(object).filter(|c| c.contains("layer"))
+            && ev.active(l, time)?
+        {
+            for name in pm_code3d::layers(code) {
+                let named = layers.iter().find(|l| l["id"] == *name || l["name"] == *name);
+                ids.extend(named.and_then(|l| l["id"].as_str()).map(str::to_owned));
+            }
+        }
+        let scatter = &object["scatter"];
         if schema::role(l) == Some(Role::Object) && scatter.is_object() && ev.active(l, time)? {
             for key in ["model", "surface"] {
                 if let Some(id) = scatter[key].as_str() {
@@ -245,6 +254,7 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
                         }
                     }
                 }
+                crate::code::clock(l, stored, time, ev, &mut o)?;
                 objects.push(o);
             }
             Role::Light => {
@@ -287,7 +297,8 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
     // World). Its background visibility does not disable its illumination.
     let world_lighting = objects.iter().any(|o| {
         o["p"]["visible"] != false
-            && matches!(o["world"]["mode"].as_str(), Some("sky" | "hdri"))
+            && (matches!(o["world"]["mode"].as_str(), Some("sky" | "hdri"))
+                || crate::code::of(o).is_some_and(pm_code3d::paints_sky))
     });
     if lights.is_empty() && !world_lighting {
         let mut id = "default_sun".to_string();

@@ -2483,6 +2483,8 @@ impl Properties {
                         _ => "Mesh",
                     }
                     .into()
+                } else if source["code"].is_string() {
+                    "Written as Code".into()
                 } else {
                     "Mesh".into()
                 };
@@ -2658,6 +2660,14 @@ impl Properties {
                         0.1
                     } else if field.id == "camera.irisAspect" {
                         0.05
+                    } else if field.group == "Controls" {
+                        // A slider made in code has no range: step by its size.
+                        match value.as_f64().unwrap_or_default().abs() {
+                            v if v < 0.1 => 0.001,
+                            v if v < 5. => 0.01,
+                            v if v < 50. => 0.1,
+                            _ => 1.,
+                        }
                     } else if fine {
                         0.01
                     } else {
@@ -4099,7 +4109,7 @@ impl Properties {
         time: f64,
     ) -> Result<Option<Request>, String> {
         if intent["type"] == "row-action" && intent["action"] == "toggle-smart-control" {
-            return self.toggle_control(model, caller, intent, time).map(Some);
+            return self.toggle_control(model, caller, intent).map(Some);
         }
         if intent["type"] == "stagger-curve" {
             return self.stagger_curve(model, caller, intent, time);
@@ -5039,7 +5049,9 @@ fn studio_label(
         (_, Some("terrain")) => "Terrain",
         (_, Some("scatter")) => "Scatter",
         (Role::Object, _) => {
-            if data["object"]["source"].get("nature").is_some() {
+            if data["object"]["source"].get("code").is_some() {
+                "3D Code"
+            } else if data["object"]["source"].get("nature").is_some() {
                 "Nature"
             } else if data["object"]["source"].get("assetId").is_some() {
                 "3D Model"

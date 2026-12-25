@@ -3025,6 +3025,7 @@ mod vector_panels;
 mod trim_paths;
 
 mod precomp_delta;
+mod drawn_svg;
 
 #[test]
 fn project_rows_follow_a_media_observation_that_lands_without_an_edit() {
@@ -10199,4 +10200,36 @@ fn web_fetch_works_locally_and_confined_under_network() {
     );
     panels.close();
     actor.shutdown();
+}
+
+/// A third-party extension that fills its memory used to take the built-in
+/// panels down with it: they ran in the same isolate.
+#[test]
+fn an_extension_that_runs_out_of_memory_leaves_the_apps_panels_alone() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let source = "import { jsx } from 'powermove/jsx-runtime';const rows=[];for(;;)rows.push(new Array(131072).fill(rows.length));export const view = () => jsx('text', {children:'never'});";
+    let graph = json!({
+        "sources": {
+            "powermove:bundle": "export * from './index.tsx';",
+            "index.tsx": source
+        },
+        "edges": {
+            "powermove:bundle": {"./index.tsx":"index.tsx"},
+            "index.tsx": {"powermove/jsx-runtime":"runtime:powermove/jsx-runtime"}
+        }
+    });
+    finish(panels.mount("easing").unwrap());
+    let ticket = panels.mount_extension("synthetic-greedy", &graph, None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let failed = loop {
+        if let Some(result) = ticket.try_take() {
+            break result.is_err();
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(failed, "the extension fails");
+    let easing = panels.realm_of("easing").unwrap();
+    assert_eq!(finish(easing.eval("'still here'").unwrap()).value, "still here");
 }

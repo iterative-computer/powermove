@@ -1474,6 +1474,7 @@ impl GizmoSurface {
             edit.time,
             PathEdit::SetMorph {
                 morph: edit.settings,
+                ease: None,
             },
         );
         self.pen_transact_at(label, vec![command], None, revision, cx);

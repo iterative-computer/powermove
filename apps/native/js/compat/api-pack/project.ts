@@ -168,6 +168,9 @@ export interface TextContent {
   color: string;
   align: 'left' | 'center' | 'right';
   italic: boolean;
+  /** Outline width in pixels outside the letters; none when missing or 0. */
+  stroke?: number;
+  strokeColor?: string;
 }
 
 export interface ShapeContent {

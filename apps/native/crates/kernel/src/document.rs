@@ -1178,12 +1178,22 @@ impl DocumentStore {
     /// bounded agent run becomes a single undo step). `None` if the mark is
     /// gone or steps were undone since.
     pub fn squash_since(&mut self, mark: &HistoryMark, label: &str) -> Option<u64> {
+        self.squash_since_as(mark, label, None)
+    }
+
+    /// [`Self::squash_since`], the step being `origin`'s.
+    pub(crate) fn squash_since_as(
+        &mut self,
+        mark: &HistoryMark,
+        label: &str,
+        origin: Option<Origin>,
+    ) -> Option<u64> {
         if self.gesture.is_some() {
             return None;
         }
         self.ensure_history();
         let before_len = self.history.len();
-        let id = self.history.squash_since(mark, label)?;
+        let id = self.history.squash_since(mark, label, origin)?;
         self.history_owned = true;
         let count = before_len + 1 - self.history.len();
         self.tap(|h| Tap::Squash {
@@ -2970,7 +2980,7 @@ fn same_part(a: &PathPart, b: &PathPart) -> bool {
 
 /// The most an entry's whole-value form may hold. Past it the entry keeps its
 /// operations only: on a 180 MB project, adding a layer must cost that layer.
-pub(crate) const SAVED_FORM_BYTES: usize = 1 << 20;
+pub(crate) const SAVED_FORM_BYTES: usize = 1 << 16;
 
 /// Whether `node`'s serialized size passes `budget`, which it spends. Stops as
 /// soon as it does, so the check is bounded however large the value is.

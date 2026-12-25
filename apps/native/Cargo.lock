@@ -5848,6 +5848,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-code3d"
+version = "0.1.0"
+
+[[package]]
 name = "pm-color"
 version = "0.1.0"
 dependencies = [
@@ -5953,6 +5957,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "pm-audio",
+ "pm-code3d",
  "pm-color",
  "pm-eval",
  "pm-export",
@@ -6180,6 +6185,7 @@ dependencies = [
  "pm-agents",
  "pm-builtins",
  "pm-captions",
+ "pm-code3d",
  "pm-design",
  "pm-ext-history",
  "pm-fx-defs",
@@ -6556,6 +6562,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "oxc_allocator",
+ "oxc_ast",
  "oxc_codegen",
  "oxc_parser",
  "oxc_semantic",
@@ -6576,6 +6583,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "image",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "pm-code3d",
  "pm-geom3d",
  "pm-import-fbx",
  "pm-model",

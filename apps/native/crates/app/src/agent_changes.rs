@@ -49,6 +49,8 @@ pub struct State {
     running: BTreeSet<String>,
     /// Cards whose Undo or Redo is history's Redo ([`Standing::by_redo`]).
     by_redo: HashSet<String>,
+    /// The document and history the cards were last asked about.
+    probed: Option<(u64, pm_kernel::HistorySummary)>,
 }
 
 /// Before's gesture: it holds the project as it was before a turn (or a
@@ -365,7 +367,7 @@ pub(crate) fn ended(before: &BTreeSet<String>, now: &BTreeSet<String>) -> Vec<St
 /// admission leave it.
 pub(crate) fn ends_preview(call: &Call) -> bool {
     match call {
-        Call::History(HistoryCall::TurnBefore { .. }) => false,
+        Call::History(HistoryCall::TurnBefore { .. } | HistoryCall::TurnHolds { .. }) => false,
         Call::History(_)
         | Call::Edit(_)
         | Call::Gesture(_)
@@ -408,18 +410,11 @@ pub(crate) fn holds(kernel: &KernelHandle, project: &str, writers: &[Writer]) ->
     if writers.is_empty() {
         return false;
     }
-    let call = Call::History(HistoryCall::TurnBefore {
+    let call = Call::History(HistoryCall::TurnHolds {
         writers: writers.to_vec(),
     });
-    match kernel
-        .call(project, Request::new(Caller::native(), call))
-        .wait()
-        .and_then(Result::ok)
-        .map(|ack| ack.reply)
-    {
-        Some(Reply::Workspace(answer)) => !matches!(answer, pm_model::Value::Null),
-        _ => false,
-    }
+    let answer = kernel.call(project, Request::new(Caller::native(), call)).wait();
+    matches!(answer, Some(Ok(ack)) if matches!(ack.reply, Reply::Bool(true)))
 }
 
 /// Opens a gesture holding the project as it was before `writers`' turn.
@@ -456,7 +451,7 @@ pub(crate) fn hold(kernel: &KernelHandle, project: &str, body: WriteBody, failed
             .and_then(Result::ok)
             .map(|ack| ack.reply)
     };
-    let Some(Reply::Gesture(gesture)) = call(Call::Gesture(GestureCall::Begin {
+    let Some(Reply::Gesture(gesture)) = call(Call::Gesture(GestureCall::Preview {
         label: BEFORE.into(),
     })) else {
         return Err("The project is busy.".into());
@@ -591,7 +586,8 @@ impl Controller {
             c.doc_id == p.snapshot.doc_id
                 && matches!(c.cause, pm_kernel::ChangeCause::Undo { .. } | pm_kernel::ChangeCause::Redo { .. })
         });
-        if navigated {
+        // The undone step stays in `changes` for many publications.
+        if navigated && self.agent_changes.probed != Some((p.snapshot.doc_id, p.history.clone())) {
             self.probe_change_cards(cx);
         }
     }
@@ -603,6 +599,7 @@ impl Controller {
         let Some(history) = self.kernel.published(&project).map(|p| p.history.clone()) else {
             return;
         };
+        self.agent_changes.probed = Some((document, history.clone()));
         let asks: Vec<(String, Vec<pm_mcp::app_host::RunFrame>)> = self
             .agent_changes
             .cards

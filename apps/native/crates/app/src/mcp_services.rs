@@ -1818,6 +1818,27 @@ impl Capture {
     pub(crate) fn draws_offline_cards(self) -> bool {
         matches!(self, Capture::AgentStill)
     }
+    /// An agent's look: another often follows (a watch's sheets, an edit and
+    /// a look at it), so a job process is kept ready for it.
+    fn keep_ready(self, jobs: &EngineJobs) {
+        if matches!(self, Capture::AgentStill | Capture::Sheet) {
+            pm_engine_service::jobs::keep_ready(&jobs.executable);
+        }
+    }
+    /// How finely a look at the project draws its 3D; the composition's own
+    /// quality for nothing. Home's poster is Draft: a card needs the picture,
+    /// not a clean render. An agent's small still keeps the composition's
+    /// look with fewer samples: past 32 a denoised picture this size gains
+    /// nothing one can see, and the agent waits for it on every edit.
+    fn studio_quality(self, published: &Published, size: Size) -> Option<serde_json::Value> {
+        let (document, comp) = (&published.snapshot.document, published.snapshot.render_comp());
+        let quality = match self {
+            Capture::Poster => serde_json::json!("draft"),
+            Capture::AgentStill if size.width <= AGENT_LOOK_WIDTH => serde_json::json!("look"),
+            _ => return None,
+        };
+        pm_engine_service::draws_studio(document, &comp).then_some(quality)
+    }
 }
 #[allow(clippy::too_many_arguments)]
 fn frame(
@@ -1831,14 +1852,7 @@ fn frame(
     capture: Capture,
     resources: Resources,
 ) -> AnyResult<Vec<u8>> {
-    // Home's poster draws 3D at Draft: a card needs the picture, not a
-    // clean render. A project with no 3D asks for nothing.
-    let studio_quality = (matches!(capture, Capture::Poster)
-        && pm_engine_service::draws_studio(
-            &published.snapshot.document,
-            &published.snapshot.render_comp(),
-        ))
-    .then(|| serde_json::json!("draft"));
+    let studio_quality = capture.studio_quality(published, size);
     frame_with(
         jobs,
         published,
@@ -1852,73 +1866,9 @@ fn frame(
         resources,
     )
 }
-/// How many frames an agent's look renders at once: each is its own engine
-/// job (a child process that opens, seeks and decodes its media), so they
-/// run side by side instead of one after another.
-const FRAMES_AT_ONCE: usize = 4;
-/// Frames of `published` at `times` for an agent's look, in order, rendered
-/// [`FRAMES_AT_ONCE`] at a time. Past `budget` no new frames start and those
-/// finished are returned (at least one round); `stop` cancels the renders,
-/// and those finished before it are returned (an error when none are).
-#[allow(clippy::too_many_arguments)]
-fn frames_side_by_side(
-    jobs: &EngineJobs,
-    published: &Arc<Published>,
-    fps: f64,
-    times: &[f64],
-    size: Size,
-    capture: Capture,
-    resources: &Resources,
-    budget: Option<Duration>,
-    stop: &(dyn Fn() -> bool + Sync),
-) -> AnyResult<Vec<Vec<u8>>> {
-    // Several frames reuse a single warm child process, so effect shaders
-    // (a grade's compiled from source), opened and seeked media, and for 3D
-    // MetalFX, Studio shaders, BLAS acceleration structures and photon maps
-    // are built once across all requested frames instead of once per
-    // timestamp (a child a frame took minutes for an agent's 48 frames of a
-    // graded 4K cut). A budget past one round keeps rounds of children, so
-    // those finished by then can be returned.
-    if times.len() > 1 && (budget.is_none() || times.len() <= FRAMES_AT_ONCE) {
-        return frames_studio_batch(jobs, published, fps, times, size, capture, resources.clone(), stop);
-    }
-    let started = Instant::now();
-    let mut out = Vec::with_capacity(times.len());
-    'rounds: for round in times.chunks(FRAMES_AT_ONCE) {
-        if !out.is_empty() && budget.is_some_and(|b| started.elapsed() > b) {
-            break;
-        }
-        if stop() {
-            break;
-        }
-        let rendered: Vec<AnyResult<Vec<u8>>> = std::thread::scope(|s| {
-            let running: Vec<_> = round
-                .iter()
-                .map(|&time| {
-                    let resources = resources.clone();
-                    s.spawn(move || {
-                        frame(jobs, published, fps, time, size, MCP_LOOK, stop, capture, resources)
-                    })
-                })
-                .collect();
-            running
-                .into_iter()
-                .map(|r| r.join().unwrap_or_else(|_| Err(anyhow::anyhow!("A frame render failed."))))
-                .collect()
-        });
-        for bytes in rendered {
-            match bytes {
-                Ok(bytes) => out.push(bytes),
-                Err(_) if stop() => break 'rounds,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    if out.is_empty() && stop() {
-        anyhow::bail!(CAPTURE_STOPPED);
-    }
-    Ok(out)
-}
+/// How wide a still is still a glance: `run_script`'s frames are 640 px, and
+/// render_frames without a width 720.
+const AGENT_LOOK_WIDTH: u32 = 720;
 #[allow(clippy::too_many_arguments)]
 fn frame_with(
     jobs: &EngineJobs,
@@ -1971,6 +1921,7 @@ fn frame_with(
         None,
         resources,
     )?;
+    capture.keep_ready(jobs);
     while matches!(
         handle.status().state,
         JobState::Queued | JobState::Running | JobState::WaitingForMedia
@@ -2012,15 +1963,23 @@ pub(crate) fn poster_missed_media(project: &str) -> bool {
 /// How long a stopped still batch may take to finish the frame it is
 /// drawing and write those drawn before it is cancelled.
 const STOPPED_BATCH_GRACE: Duration = Duration::from_secs(2);
+/// Frames of `published` at `times` for an agent's look, in order. One job
+/// process draws them all, so effect shaders (a grade's compiled from
+/// source), opened and seeked media, and for 3D MetalFX, Studio shaders,
+/// BLAS acceleration structures and photon maps are built once (a process a
+/// frame took minutes for an agent's 48 frames of a graded 4K cut). Past
+/// `budget` it stops at the frame it is drawing; `stop` too, and those
+/// finished are returned (an error when none are).
 #[allow(clippy::too_many_arguments)]
-fn frames_studio_batch(
+fn frames(
     jobs: &EngineJobs,
     published: &Arc<Published>,
     fps: f64,
     times: &[f64],
     size: Size,
     capture: Capture,
-    resources: Resources,
+    resources: &Resources,
+    budget: Option<Duration>,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> AnyResult<Vec<Vec<u8>>> {
     let rate = pm_time::rate_from_document(None, fps)?.rate;
@@ -2060,16 +2019,22 @@ fn frames_studio_batch(
         true,
         capture.draws_offline_cards(),
         capture == Capture::Poster,
-        None,
+        capture.studio_quality(published, size),
         None,
         Some(still_ticks),
-        resources,
+        resources.clone(),
     )?;
+    capture.keep_ready(jobs);
+    let started = Instant::now();
+    let spent = || budget.is_some_and(|b| started.elapsed() > b);
+    let mut stopped = false;
     while matches!(
         handle.status().state,
         JobState::Queued | JobState::Running | JobState::WaitingForMedia
     ) {
-        if stop() {
+        // Out of time with nothing drawn, it goes on to its first frame.
+        stopped = stop() || (spent() && handle.status().progress > 0.);
+        if stopped {
             // Nothing drawn yet: nothing to keep.
             if handle.status().progress <= 0. {
                 handle.cancel();
@@ -2094,7 +2059,7 @@ fn frames_studio_batch(
         }
         std::thread::sleep(Duration::from_millis(4));
     }
-    let stopped = stop();
+    let stopped = stopped || stop();
     let (directory, _) = match finished(handle) {
         Ok(done) => done,
         Err(_) if stopped => anyhow::bail!(CAPTURE_STOPPED),
@@ -2110,7 +2075,7 @@ fn frames_studio_batch(
     }
     if files.len() != times.len() && !(stopped && files.len() < times.len()) {
         anyhow::bail!(
-            "Studio still batch produced {} frames, expected {}",
+            "The look came to {} frames, not {}",
             files.len(),
             times.len()
         );
@@ -2341,7 +2306,7 @@ impl MediaImporter for EngineJobs {
                 let place = pm_builtins::svg_import::Placement {
                     file: &name,
                     source: Some(path),
-                    asset,
+                    asset: Some(asset),
                     at: options.at,
                     duration: (number("dur", 5.) - options.at).max(1. / number("fps", 30.)),
                     center: (number("w", 1920.) / 2., number("h", 1080.) / 2.),
@@ -3034,6 +2999,39 @@ impl EngineHook for EngineJobs {
         Ok(json!(probes))
     }
 
+    fn layer_boxes(
+        &self,
+        project: &str,
+        document: u64,
+        revision: u64,
+        comp: &str,
+        layers: &[(String, f64)],
+    ) -> Result<Vec<Option<[f64; 4]>>> {
+        let published = self.published_at(project, document, revision)?;
+        let comp = Some(comp);
+        let boxes = layers.iter().map(|(id, time)| {
+            crate::text_host::query(&published, |q| {
+                if !q.active(comp, id, *time)? {
+                    return Ok(None);
+                }
+                let own = match q.bounds(comp, id, *time)? {
+                    Some(own) => Some(own),
+                    None => q.group_bounds(comp, id, *time)?,
+                };
+                Ok(own
+                    .and_then(|own| crate::gizmo::project_box_in(q, comp, id, *time, own))
+                    .map(|(corners, _)| {
+                        corners.iter().fold(
+                            [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+                            |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])],
+                        )
+                    }))
+            })
+            .map_err(|error| Error::invalid(format!("Can't measure {id}: {error}")))
+        });
+        boxes.collect()
+    }
+
     fn measure_frame_time(
         &self,
         project: &str,
@@ -3287,7 +3285,7 @@ impl EngineHook for EngineJobs {
         // Media Offline card. Nothing caches these stills.
         let resources = self.resources(&published, true, &stop).map_err(failed)?;
         let size = Size::new(width, height);
-        let images: Vec<String> = frames_side_by_side(
+        let images: Vec<String> = frames(
             self,
             &published,
             fps,
@@ -3313,6 +3311,29 @@ impl EngineHook for EngineJobs {
             duration: seconds(timing.duration_us),
             proxy: false,
             layer: None,
+        })
+    }
+    fn cut_out(
+        &self,
+        request: &MediaRequest,
+        out: &Path,
+        range: (f64, f64),
+        subject: &str,
+        progress: &dyn Fn(f64),
+        stop: &pm_mcp::media_tools::Stop,
+    ) -> Result<pm_mcp::services::Cutout> {
+        use pm_export::mac::cutout::{Subject, cut_out};
+        let subject = match subject {
+            "person" => Subject::Person,
+            "object" => Subject::Object,
+            _ => Subject::Auto,
+        };
+        let made = cut_out(&self.original(request)?, out, range, subject, progress, &|| stop.now())
+            .map_err(|e| Error::invalid(format!("Cutting out the subject: {e}")))?;
+        Ok(pm_mcp::services::Cutout {
+            person: made.subject == Subject::Person,
+            coverage: made.coverage,
+            frames: made.frames,
         })
     }
     fn probe(&self, request: &MediaRequest, _: &MediaSource) -> Result<Probe> {
@@ -3460,100 +3481,9 @@ impl EngineHook for EngineJobs {
             distinct_states: states.len(),
         })
     }
-    /// Shots and transitions over a window of source footage (w251): small
-    /// frames at about four a second (fewer on long windows) read by
-    /// `pm_mcp::structure`, then the faces and text on each shot from two
-    /// larger frames inside it. Kept per file and window: a programme read
-    /// once serves every script after it.
+    /// Shots and transitions over a window of source footage (`shots`).
     fn structure(&self, r: &pm_mcp::media_tools::StructureRequest) -> Result<pm_mcp::media_tools::Structure> {
-        use pm_mcp::media_tools::{Structure, StructureShot};
-        static KEPT: std::sync::Mutex<Vec<((std::path::PathBuf, u64, u64), Structure)>> = std::sync::Mutex::new(vec![]);
-        let path = self.original(&r.request)?;
-        let key = (path.clone(), r.start.to_bits(), r.end.to_bits());
-        if let Some((_, s)) = KEPT.lock().ok().and_then(|k| k.iter().find(|(k, _)| *k == key).cloned()) {
-            return Ok(s);
-        }
-        let span = (r.end - r.start).max(0.);
-        let step = (span / 720.).max(0.25);
-        let times: Vec<f64> = (0..).map(|i| r.start + i as f64 * step).take_while(|t| *t < r.end - 1e-3).collect();
-        if times.len() < 2 {
-            return Err(Error::invalid("The window is too short to read its structure."));
-        }
-        let small = self.source_frames(&r.request, &times, (64, 36))?;
-        if small.len() != times.len() {
-            return Err(Error::invalid("Engine did not return every requested media frame"));
-        }
-        let looks: Vec<pm_mcp::structure::Look> = small.iter().map(|(p, w, h)| pm_mcp::structure::look(p, *w, *h)).collect();
-        let probe = self.probe(&r.request, &r.source).ok();
-        let fps = probe.as_ref().and_then(|p| p.video.first().and_then(|v| v["fps"].as_f64())).filter(|f| *f > 1.).unwrap_or(30.);
-        // Each hard cut narrowed to the frame (a card's first frame is the
-        // card's, never the shot before): a few more small frames per cut.
-        let mut boundaries = pm_mcp::structure::boundaries(&times, &looks);
-        for b in boundaries.iter_mut().filter(|b| b.kind == pm_mcp::structure::Transition::Cut).take(400) {
-            *b = pm_mcp::structure::refine_cut(b, 1. / fps, |t| {
-                self.source_frames(&r.request, &[t], (64, 36)).ok()?.first().map(|(p, w, h)| pm_mcp::structure::look(p, *w, *h))
-            });
-            // On the frame grid, at the new shot's first frame: the old shot
-            // ends where the new one starts (w263: the old shot's end was its
-            // last frame's start, a frame before the next shot, so a split
-            // between the two, or at their midpoint, landed a frame early).
-            let frame = |t: f64| (t * fps + 1e-6).floor() / fps;
-            let (a, z) = (frame(b.start), frame(b.end));
-            let at = if z > a { z } else { a + 1. / fps };
-            *b = pm_mcp::structure::Boundary { kind: b.kind, start: at, end: at };
-        }
-        let shots = pm_mcp::structure::assemble(&times, &looks, &boundaries, r.start, r.end);
-        // Faces and text on each shot, from frames at a third and two thirds
-        // of it, at the picture's aspect (the first 120 shots).
-        // At the picture's shape as it plays (a phone clip turned 90° reads
-        // taller than wide; squashed, Vision finds no face in it).
-        let (w, h) = probe.as_ref().and_then(|p| {
-            p.video.first().and_then(|v| {
-                let (w, h) = (v["width"].as_f64()?, v["height"].as_f64()?);
-                Some(if (v["rotation"].as_f64().unwrap_or(0.).abs() % 180. - 90.).abs() < 1. { (h, w) } else { (w, h) })
-            })
-        }).unwrap_or((16., 9.));
-        let k = (384f64.powi(2) / (w * h).max(1.)).sqrt();
-        let size = (((w * k / 2.).round().max(8.) as u32) * 2, ((h * k / 2.).round().max(8.) as u32) * 2);
-        const READ: usize = 120;
-        let probes: Vec<f64> = shots
-            .iter()
-            .take(READ)
-            .flat_map(|s| [s.start + (s.end - s.start) / 3., s.start + 2. * (s.end - s.start) / 3.])
-            .collect();
-        let big = if probes.is_empty() { vec![] } else { self.source_frames(&r.request, &probes, size).unwrap_or_default() };
-        let read = big.len() == probes.len();
-        let texts = if read { crate::faces::text(&big) } else { vec![] };
-        let out = Structure {
-            step,
-            boundaries,
-            shots: shots
-                .into_iter()
-                .enumerate()
-                .map(|(i, shot)| {
-                    let here = read && i < READ;
-                    StructureShot {
-                        faces: here.then(|| crate::faces::detect(&big[2 * i..2 * i + 2])),
-                        // The text both frames show (a card holds still; a
-                        // caption over moving footage changes): the frame
-                        // with less of it.
-                        text: here.then(|| {
-                            let (a, b) = (&texts[2 * i], &texts[2 * i + 1]);
-                            let area = |v: &Vec<[f64; 4]>| v.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<f64>();
-                            if area(a) <= area(b) { a.clone() } else { b.clone() }
-                        }),
-                        shot,
-                    }
-                })
-                .collect(),
-        };
-        if let Ok(mut k) = KEPT.lock() {
-            if k.len() >= 16 {
-                k.remove(0);
-            }
-            k.push((key, out.clone()));
-        }
-        Ok(out)
+        crate::shots::read(&self.profile, &self.footage(&r.request)?, r.start, r.end).map_err(failed)
     }
     /// The picture's change between two source moments: small frames, the
     /// mean absolute difference of their 8×8 luma grids (0–1). A still shot
@@ -3662,22 +3592,26 @@ impl EngineHook for EngineJobs {
         }
         sheet(&cells, &request.plan, &cell_labels(request))
     }
-    /// Each cell is a full engine job, so a long sheet returns a finished prefix.
-    fn composition_sheet(&self, request: &SheetRequest) -> Result<SheetOutput> {
-        let frozen = &request.request.snapshot;
+    /// One look for every sheet; out of time, it returns those it finished.
+    fn composition_sheets(&self, sheets: &[SheetRequest]) -> Result<Vec<SheetOutput>> {
+        let Some(first) = sheets.first() else {
+            return Ok(vec![]);
+        };
+        let frozen = &first.request.snapshot;
         let published = self.published(frozen)?;
         let fps = frozen.project["fps"].as_f64().unwrap_or(30.);
-        let size = Size::new(request.plan.cell_width, request.plan.cell_height);
+        // The largest cell; a sheet with smaller ones fits it to them.
+        let cell = sheets.iter().map(|s| (s.plan.cell_width, s.plan.cell_height)).max().unwrap_or((2, 2));
         std::fs::create_dir_all(&self.cache)?;
-        let stop = || request.stop.now();
+        let stop = || first.stop.now();
         let resources = self.resources(&published, true, &stop).map_err(failed)?;
-        let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();
-        let cells = frames_side_by_side(
+        let times: Vec<f64> = sheets.iter().flat_map(|s| s.cells.iter().map(|c| c.source)).collect();
+        let drawn = frames(
             self,
             &published,
             fps,
             &times,
-            size,
+            Size::new(cell.0, cell.1),
             Capture::Sheet,
             &resources,
             Some(Duration::from_secs(45)),
@@ -3688,16 +3622,26 @@ impl EngineHook for EngineJobs {
         .map(|bytes| decode_png(bytes))
         .collect::<AnyResult<Vec<_>>>()
         .map_err(failed)?;
-        let aspect = request.plan.cell_width as f64 / request.plan.cell_height as f64;
-        let plan = pm_mcp::media_tools::plan_sheet(
-            cells.len(),
-            aspect,
-            Some(request.plan.columns).filter(|_| cells.len() == request.cells.len()),
-        );
-        Ok(SheetOutput {
-            image: sheet(&cells, &plan, &cell_labels(request))?,
-            completed: cells.len(),
-        })
+        let mut left = &drawn[..];
+        let mut out = vec![];
+        for request in sheets {
+            let (cells, rest) = left.split_at(request.cells.len().min(left.len()));
+            left = rest;
+            if cells.is_empty() {
+                break;
+            }
+            let aspect = request.plan.cell_width as f64 / request.plan.cell_height as f64;
+            let plan = pm_mcp::media_tools::plan_sheet(
+                cells.len(),
+                aspect,
+                Some(request.plan.columns).filter(|_| cells.len() == request.cells.len()),
+            );
+            out.push(SheetOutput {
+                image: sheet(cells, &plan, &cell_labels(request))?,
+                completed: cells.len(),
+            });
+        }
+        Ok(out)
     }
     /// Where b sounds against a: cross-correlation of their loudness
     /// contours (`pm_audio::align`), at 1 ms.
@@ -4569,69 +4513,22 @@ impl EngineJobs {
         &self,
         request: &MediaRequest,
         times: &[f64],
-        (width, height): (u32, u32),
+        size: (u32, u32),
         stop: &Stop,
     ) -> Result<Vec<Rgba>> {
-        let stopped = || Error::invalid(CAPTURE_STOPPED);
-        let path = self.original(request)?;
-        let id = request
-            .asset
-            .as_ref()
-            .and_then(|a| a["id"].as_str())
-            .unwrap_or_default();
-        let published = self.published(&request.snapshot)?;
-        let record = published
-            .snapshot
-            .root()
-            .and_then(|root| root.get("assets"))
-            .and_then(|assets| assets.get(id));
-        let interpretation = record.and_then(pm_render::footage::interpretation);
-        let sequence = record.is_some_and(pm_render::footage::is_sequence);
-        let mut renderer = pm_render::Renderer::headless().map_err(failed)?;
-        let size = Size::new(width, height);
-        let ticks = |seconds: f64| {
-            Ticks::saturating_from_i128((seconds * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i128)
-        };
-        let unpremultiply = |mut pixels: Vec<u8>| {
-            for px in pixels.chunks_exact_mut(4) {
-                let a = u32::from(px[3]);
-                if a > 0 && a < 255 {
-                    for c in &mut px[..3] {
-                        *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
-                    }
-                }
-            }
-            (pixels, width, height)
-        };
-        // A batch of frames per readback (w255: the structure read waited on
-        // the GPU once per small frame, hundreds of times a clip); a batch
-        // that fails is read a frame at a time.
-        let fit = pm_protocol::snapshot::SourceFit::Stretch;
-        let mut out = Vec::with_capacity(times.len());
-        for chunk in times.chunks(pm_render::Renderer::source_batch_limit(size).max(1)) {
-            if stop.now() {
-                break;
-            }
-            let at: Vec<Ticks> = chunk.iter().map(|t| ticks(*t)).collect();
-            match renderer.source_rgba8_batch(&path, &at, size, fit, interpretation.as_ref(), sequence) {
-                Ok(frames) if frames.len() == chunk.len() => out.extend(frames.into_iter().map(unpremultiply)),
-                _ => {
-                    for &time in &at {
-                        if stop.now() {
-                            break;
-                        }
-                        let pixels = renderer
-                            .source_rgba8_export(&path, time, size, fit, interpretation.as_ref(), sequence)
-                            .map_err(failed)?;
-                        out.push(unpremultiply(pixels));
-                    }
-                }
-            }
-        }
+        let out = crate::shots::read_frames(self.footage(request)?, times, size, &|| !stop.now()).map_err(failed)?;
         if out.is_empty() && stop.now() {
-            return Err(stopped());
+            return Err(Error::invalid(CAPTURE_STOPPED));
         }
         Ok(out)
+    }
+    /// The asset's original file and how its record says it is read.
+    fn footage(&self, request: &MediaRequest) -> Result<crate::shots::Footage> {
+        let path = self.original(request)?;
+        let id = request.asset.as_ref().and_then(|a| a["id"].as_str()).unwrap_or_default();
+        let published = self.published(&request.snapshot)?;
+        let record = published.snapshot.root().and_then(|root| root.get("assets")).and_then(|assets| assets.get(id));
+        Ok(crate::shots::Footage::new(path, record))
     }
 }
 fn seconds(micros: Option<i64>) -> Option<f64> {
@@ -5756,7 +5653,7 @@ mod relink_tests {
             let (jobs, request, plan, stop) = (jobs.clone(), composition.clone(), plan.clone(), stop.clone());
             move || {
                 let request = SheetRequest { request, source: None, cells: vec![cell(0.), cell(0.5)], plan, stop };
-                jobs.composition_sheet(&request).map(|_| ())
+                jobs.composition_sheets(&[request]).map(|_| ())
             }
         });
         while !(capture.is_finished() && sheet.is_finished()) && started.elapsed() < Duration::from_secs(10) {
@@ -5840,14 +5737,15 @@ mod relink_tests {
         let resources: Resources = Arc::new(pm_engine_service::resources::ResourceSnapshot::default());
         let times: Vec<f64> = (0..16).map(|k| k as f64 * 0.48).collect();
         let size = Size::new(768, 432);
-        let draw = |budget| {
-            let began = Instant::now();
-            let frames = frames_side_by_side(&jobs, &published, 25., &times, size, Capture::AgentStill, &resources, budget, &never).unwrap();
-            (began.elapsed(), frames)
-        };
-        let (apart, before) = draw(Some(Duration::from_secs(3600)));
-        let (warm, after) = draw(None);
-        eprintln!("16 frames 768x432 of a graded 1080p composition: a child a frame {apart:?}, one warm child {warm:?}");
+        let began = Instant::now();
+        let before: Vec<_> = times
+            .iter()
+            .map(|t| frame(&jobs, &published, 25., *t, size, MCP_LOOK, &never, Capture::AgentStill, resources.clone()).unwrap())
+            .collect();
+        let apart = began.elapsed();
+        let began = Instant::now();
+        let after = frames(&jobs, &published, 25., &times, size, Capture::AgentStill, &resources, None, &never).unwrap();
+        let warm = began.elapsed();
         assert_eq!(before.len(), after.len());
         for (a, b) in before.iter().zip(&after) {
             let (a, b) = (decode_png(a).unwrap(), decode_png(b).unwrap());

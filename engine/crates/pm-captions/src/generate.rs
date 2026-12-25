@@ -326,19 +326,8 @@ pub fn segment_words_at_joins(
                 || sentence_end(&last.text) && display_length(&text_of(&current)) >= 12
             {
                 groups.push(std::mem::take(&mut current));
-            } else if options.max_words > 0 && current.len() >= options.max_words {
-                // Full: break after the last clause or sentence mark in it,
-                // else after its last word.
-                let at = (0..current.len() - 1)
-                    .rev()
-                    .find(|&i| sentence_end(&current[i].text) || clause_end(&current[i].text));
-                match at {
-                    Some(i) => {
-                        let rest = current.split_off(i + 1);
-                        groups.push(std::mem::replace(&mut current, rest));
-                    }
-                    None => groups.push(std::mem::take(&mut current)),
-                }
+            } else if options.max_words > 0 {
+                // A phrase: split into cues below, once all of it is known.
             } else if (length > capacity || duration > options.max_duration)
                 && !(sentence_end(&word.text)
                     && length <= capacity + capacity / 8
@@ -372,6 +361,9 @@ pub fn segment_words_at_joins(
     if !current.is_empty() {
         groups.push(current);
     }
+    if options.max_words > 0 {
+        groups = groups.into_iter().flat_map(|phrase| short_cues(phrase, options, capacity)).collect();
+    }
     let mut cues: Vec<CaptionCue> = groups
         .into_iter()
         .map(|group| {
@@ -399,6 +391,74 @@ pub fn segment_words_at_joins(
     }
     let raw = serde_json::to_value(&cues).unwrap_or_default();
     crate::normalize_cues(&raw, make_id)
+}
+
+/// Words that lean on the next one: a cue that ends on one reads cut off.
+const LEANING: &[&str] = &[
+    "a", "an", "the", "of", "to", "in", "on", "at", "for", "from", "with", "by", "as", "and", "but", "or", "if",
+    "so", "my", "your", "his", "her", "our", "their", "its", "this", "that", "is", "was", "are", "were", "be",
+    "i", "i'm", "we", "we're", "he", "she", "they", "you", "it", "it's", "not", "very",
+];
+
+/// How badly a cue may end between these two words: below zero is a good
+/// place.
+fn break_cost(before: &CaptionWord, after: &CaptionWord) -> f64 {
+    let gap = (after.start - before.end).max(0.);
+    let mut cost = -(gap * 4.).min(1.5);
+    if sentence_end(&before.text) || clause_end(&before.text) {
+        return cost - 3.;
+    }
+    let capital = |w: &CaptionWord| w.text.chars().next().is_some_and(char::is_uppercase);
+    let bare = before.text.to_lowercase().replace('’', "'");
+    if LEANING.contains(&bare.as_str()) {
+        cost += 1.5;
+    } else if capital(before) && capital(after) {
+        // A name in two halves.
+        cost += 4.;
+    } else if before.text.ends_with(|c: char| c.is_ascii_digit()) {
+        cost += 2.;
+    }
+    cost
+}
+
+/// A phrase as cues of at most `max_words`, split where it reads best as a
+/// whole: at marks and breaths, names and numbers with their units kept
+/// together, no word left to flash by on its own.
+fn short_cues(phrase: Vec<CaptionWord>, options: SegmentOptions, capacity: usize) -> Vec<Vec<CaptionWord>> {
+    let n = phrase.len();
+    // The cheapest way to cue the first `i` words, and where its last cue starts.
+    let mut best = vec![(0., 0); n + 1];
+    for end in 1..=n {
+        best[end].0 = f64::INFINITY;
+        for start in (end.saturating_sub(options.max_words)..end).rev() {
+            let cue = &phrase[start..end];
+            let seconds = cue[cue.len() - 1].end - cue[0].start;
+            let fits = display_length(&text_of(cue)) <= capacity && seconds <= options.max_duration;
+            if !fits && cue.len() > 1 {
+                break;
+            }
+            let mut cost = best[start].0 + 1.;
+            if start > 0 {
+                cost += break_cost(&phrase[start - 1], &phrase[start]);
+            }
+            if cue.len() == 1 {
+                cost += 2.;
+            }
+            // Until the next cue: too short to read.
+            let shown = phrase.get(end).map_or(seconds + options.linger, |next| next.start - cue[0].start);
+            cost += (0.45 - shown).max(0.) * 8.;
+            if cost < best[end].0 {
+                best[end] = (cost, start);
+            }
+        }
+    }
+    let mut cues = vec![];
+    let mut rest = phrase;
+    while !rest.is_empty() {
+        cues.push(rest.split_off(best[rest.len()].1));
+    }
+    cues.reverse();
+    cues
 }
 
 #[cfg(test)]
@@ -495,11 +555,26 @@ mod tests {
             cues.iter().all(|c| c.words.as_ref().unwrap().len() <= 3),
             "{texts:?}"
         );
-        assert_eq!(texts[0], "The most important");
-        assert_eq!(texts[1], "thing,", "a clause mark ends the cue");
+        assert_eq!(texts[..2], ["The most", "important thing,"], "a clause mark ends the cue");
         let all: Vec<_> = cues.iter().flat_map(|c| c.words.clone().unwrap()).collect();
         assert_eq!(all.len(), words.len());
     }
+    #[test]
+    fn short_cues_keep_names_whole_and_leave_no_word_alone() {
+        let cued = |text: &str| -> Vec<String> {
+            let words: Vec<_> = text
+                .split(' ')
+                .enumerate()
+                .map(|(i, t)| w(t, i as f64 * 0.3, i as f64 * 0.3 + 0.28))
+                .collect();
+            let options = SegmentOptions { max_words: 3, ..Default::default() };
+            segment_words(&words, options, &mut ids()).into_iter().map(|c| c.text).collect()
+        };
+        assert_eq!(cued("and it was Chris Cassidy in the backseat"), ["and it was", "Chris Cassidy", "in the backseat"]);
+        assert_eq!(cued("I had wanted to talk to you"), ["I had wanted", "to talk", "to you"]);
+        assert_eq!(cued("it took 25 minutes, then we flew home"), ["it took", "25 minutes,", "then we", "flew home"]);
+    }
+
     #[test]
     fn a_cue_never_spans_or_lingers_past_a_join() {
         // Two pieces cut together at 1.0 s, words running across the join
@@ -507,7 +582,7 @@ mod tests {
         // stops at the join instead of lingering over the next shot.
         let words = [
             w("you", 0.2, 0.4),
-            w("look", 0.45, 0.7),
+            w("look", 0.45, 0.95),
             w("like", 1.02, 1.2),
             w("your", 1.25, 1.4),
         ];
@@ -520,7 +595,8 @@ mod tests {
         assert_eq!(texts, ["you look", "like your"]);
         assert!(cues[0].end <= 1.0 + 1e-9, "{}", cues[0].end);
         // Without joins the first cue reads across the cut.
-        assert_eq!(segment_words(&words, options, &mut ids())[0].text, "you look like");
+        let whole = SegmentOptions { max_words: 4, ..options };
+        assert_eq!(segment_words(&words, whole, &mut ids())[0].text, "you look like your");
     }
     #[test]
     fn misheard_words_and_phrases_are_replaced_keeping_their_times() {

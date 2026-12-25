@@ -952,11 +952,14 @@ fn scene_items(
                 } else {
                     &NoAssets
                 };
-                let local = pm_scene3d::geometry::local_bounds(
-                    source,
+                // Written models can be heavy to build; their box in the viewer
+                // is the one they start with.
+                let from = node::number(layer.get("from")).unwrap_or(0.);
+                let local = pm_scene3d::geometry::object_bounds(
+                    &data["object"],
                     assets,
                     &records,
-                    time - node::number(layer.get("from")).unwrap_or(0.),
+                    if source.get("code").is_some() { 0. } else { time - from },
                 )
                 .unwrap_or(Bounds {
                     min: [-0.5; 3],

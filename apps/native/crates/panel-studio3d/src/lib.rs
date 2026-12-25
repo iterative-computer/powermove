@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// Properties' 3D section (3d-studio.md §8) for one selected 3D layer: its
 /// keyframeable fields and the typed edits behind its pop-ups and checkboxes.
 pub mod properties {
-    pub use crate::fields::{Field, environment};
+    pub use crate::fields::{Field, environment, words};
     pub use crate::view::{
         NATURE, QUALITY, SKIES, about, active_part, add_layer, add_models, dof_focus_options,
         estimate_seconds_per_frame, export_quality, fly_camera, new_menu, part_commands,

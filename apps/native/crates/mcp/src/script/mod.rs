@@ -21,7 +21,7 @@ use std::fmt::Write;
 pub use registry::{Registry, entries as visible};
 
 pub const TOOL: &str = "run_script";
-const API_DTS: &str = include_str!("api.d.ts");
+pub(crate) const API_DTS: &str = include_str!("api.d.ts");
 const API_JS: &str = concat!(include_str!("geometry.js"), "\n", include_str!("api.js"));
 
 /// Everything a run lists besides `run_script`: the seeing tools a script
@@ -74,8 +74,10 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     tools.push(crate::session::SCRIPT_SKILLS.to_owned());
     tools.push(crate::session::SCRIPT_CARD.to_owned());
     tools.push(crate::session::SCRIPT_MODEL.to_owned());
+    tools.push(crate::session::SCRIPT_CODE3D.to_owned());
     tools.push(crate::session::SCRIPT_PROGRESS.to_owned());
     tools.push(crate::session::SCRIPT_WATCH.to_owned());
+    tools.push(crate::session::SCRIPT_CUTOUT.to_owned());
     tools
 }
 
@@ -247,7 +249,7 @@ return { removed: t.summary, findings: review.findings.map((f) => f.message), lo
 pub fn namespace_index() -> Value {
     json!({
         "drillIn": "run_script({ types: [\"compact\"|\"overview\"|\"control\"|\"<namespace>\"|\"effect:<id>\"] })",
-        "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "comments", "model", "scene", "scene3d", "geometry", "exports", "commands", "extensions", "change", "context"],
+        "edit": ["project", "compositions", "layers", "properties", "keyframes", "shapes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "comments", "model", "scene", "scene3d", "geometry", "exports", "commands", "extensions", "change", "context"],
         "control": ["tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport", "timelineUi", "fonts", "panels", "controls", "ui"],
     })
 }
@@ -259,7 +261,7 @@ pub fn compact_overview(registry: &Registry) -> String {
     let lt_count = registry.data["layerTypes"].as_array().map_or(0, Vec::len);
     format!(
         "Powermove `pm` compact index (strict TS; 1 Undo step/script; atomic rollback unless keepPartial:true).\n\
-Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, comments, model, scene, scene3d, geometry, exports(video/status/project), commands, extensions(+staging), change, context.\n\
+Edit: project, compositions, layers, properties, keyframes, shapes(svg/draw/morph/animate), effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, comments, model, scene, scene3d, geometry, exports(video/status/project), commands, extensions(+staging), change, context.\n\
 Control: tools(get/set/list/Defaults), layout(get/set/movePanel/tabWith/setSizes/collapse/maximize/open/close/popout/dockFloating), workspace(list/get/activate/create/update/rename/duplicate/delete/reset/export/import/exportJson/importJson/applyPreset), theme(get/setMode/patch/applyCss/reset), chrome(toolbar/home/projectTitle/projectMenu/settingsButton/panelHeaders/statusBar/timeline), keymap(get/presets/setPreset/bind/unbind/conflicts/set), viewport, timelineUi, fonts(list/measure), panels(+slots/listRegistered/replace/restore), controls(inventory/get/set/setMany/preset/mount/unmount/reset; chrome.* rails/timeline:mode), ui.\n\
 Drill in: run_script({{ types: [\"overview\"|\"control\"|\"effects\"|\"effect:<id>\"|\"<ns>\"] }}) or pm.help(topic). Verify UI: capture_panel(\"window\"|\"toolbar\")."
     )
@@ -286,6 +288,13 @@ pub fn roadmap() -> String {
 /// pm.review's result as the overview names it (every field is in api.d.ts's
 /// `Review`; a test keeps the two together).
 pub const REVIEW_FIELDS: &str = "→ { ok, verdict, findings, joins, loudness: { integratedLufs, deliveryLufs, truePeakDb, loudnessRangeLu, peakDb, target } }";
+
+/// How `pm.make3d` is called; the language's own page follows it, so a 3D
+/// request needs no other read.
+const MAKE3D: &str = r##"pm.make3d(name, code | [["old", "new"]], { cam?: [around°, up°, zoom] | { from, to, fov } | a list of { t, angle, from, to }, light?: "studio"|"dark"|"night"|"noon"|"sunset"|"overcast"|"dusk", bg?, at?, start?, duration? }): any 3D model, effect or simulation, with its camera and lights; no reading first. pm.read3d(name) reads its code.
+  await pm.make3d("Fox", `b = solid(p => smin(length(p) - 1, length(p - [0, .9, .5]) - .55, .3))
+  fur(b, { len: .3, color: #a5521f, tip: #f0c090 })`, { cam: [30, 12] })
+"##;
 
 /// The option interfaces of the editing calls, whose fields the overview
 /// lists.
@@ -365,9 +374,13 @@ pub fn overview(registry: &Registry) -> String {
             break;
         }
         if trimmed.starts_with("// #topic ") {
-            in_modeling = matches!(trimmed, "// #topic model" | "// #topic scene");
+            in_modeling = matches!(trimmed, "// #topic model" | "// #topic scene" | "// #topic make3d");
+            if trimmed == "// #topic make3d" {
+                out.push_str(MAKE3D);
+                pm_code3d::GUIDE.lines().for_each(|line| out.extend(["  ", line, "\n"]));
+            }
             if trimmed == "// #topic model" {
-                out.push_str("pm.model: box, cylinder, sphere, revolve, loft, sweep, tube + modifiers\npm.scene: parts, inspect, preview, build, studio, measure, pick (types [\"model\",\"scene\"])\n");
+                out.push_str("Exact solid parts: pm.model, pm.scene (types [\"model\",\"scene\"])\n");
             }
         }
         if in_modeling { continue; }
@@ -1124,7 +1137,7 @@ pub fn spec_for(registry: &Registry) -> Value {
         "description": format!(
             "Read and edit the project with one TypeScript script against the typed `pm` API: cuts, layers, effects, colour, keyframes, text, captions, audio, transitions, media, exports, the interface, extensions. The usual calls are in the `script` parameter. \
              Pass frames: [seconds] to get the changed composition back as pictures in the same reply. \
-             The script is type-checked first: a wrong name or parameter runs nothing and comes back with the right declarations. Each script is one Undo step, and one that fails rolls back whole. \
+             The script is type-checked first: a wrong name or parameter runs nothing and comes back with the right declarations. Each script is one Undo step; one that fails rolls back whole, and `fix` repairs it without sending it again. \
              Reads run together with Promise.all; `pm.show(...)` returns images; `pm.state` keeps values between scripts; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
              Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 2000 calls, {output_kb} KB of output."
         ),
@@ -1135,12 +1148,13 @@ pub fn spec_for(registry: &Registry) -> Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": format!(
+                "script": {"type": "string", "maxLength": 65536, "description": format!(
                     "The body of an async TypeScript function: await and return work at the top level. The usual calls:\n{}Installed effects: {}. Transitions: {}.",
                     pm_agents::AGENT_CALLS, ids("effects"), ids("transitions")
                 )},
-                "frames": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 1, "maxItems": 5, "description": "Composition seconds to render after the script succeeds."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "Instead of a script: the declarations of these. A namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, model, scene, scene3d, geometry, exports, commands, extensions, panels, controls, ui, results), effect:<id>, transition:<id>, any pm function or type by name (layers.set, CaptionStyle), or compact, overview and roadmap for everything (long)."},
+                "fix": {"type": "array", "minItems": 1, "maxItems": 40, "description": "Instead of sending a script that failed again: what to change in it. Every find is replaced, then it runs.", "items": {"type": "object", "additionalProperties": false, "required": ["find", "replace"], "properties": {"find": {"type": "string", "minLength": 1}, "replace": {"type": "string"}}}},
+                "frames": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 1, "maxItems": 8, "description": "Composition seconds to render after the script succeeds."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "The declarations of these, with a script or alone. A namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, model, scene, scene3d, geometry, exports, commands, extensions, panels, controls, ui, results), effect:<id>, transition:<id>, any pm function or type by name (layers.set, CaptionStyle), or compact, overview and roadmap for everything (long)."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
                 "keepPartial": {"type": "boolean", "default": false, "description": "Keep what ran before an error."}

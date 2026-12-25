@@ -6,6 +6,7 @@
 //! call [`transcribe`] off the main thread.
 use pm_transcribe::{
     pipeline::{self, Audio, Recognizer, Segment, Timing},
+    priority::{self, Class, adopt},
     runtime::{Model, RunResult, Runtime},
     store::{Source, Store, catalog_with_aligner},
 };
@@ -78,10 +79,11 @@ pub struct Request {
     pub background: Option<Gate>,
 }
 /// Holds a background job between audio blocks for as long as it should
-/// wait (playback, an export, a person's job first); it returns when the job
+/// may go on or the cancel flag it is given is set. With it, the job whose
+/// threads rise while a call waits on it.
 /// may go on or the cancel flag it is given is set.
 #[derive(Clone)]
-pub struct Gate(pub Arc<dyn Fn(&AtomicBool) + Send + Sync>);
+pub struct Gate(pub Arc<dyn Fn(&AtomicBool) + Send + Sync>, pub Arc<priority::Job>);
 impl std::fmt::Debug for Gate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Gate")
@@ -97,6 +99,10 @@ pub struct Transcript {
     pub duration: f64,
     pub segments: Vec<Segment>,
     pub timing: String,
+    /// The second ear's words of a whole file ([`pm_transcribe::ear`]), heard
+    /// on the way, so reading the dialogue doesn't hear the file again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ear: Option<Vec<pipeline::Word>>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Failure {
@@ -228,12 +234,13 @@ extern "C" fn release_at_exit() {
         let _ = freed.recv_timeout(std::time::Duration::from_secs(2));
     }
 }
+/// The model runs on the GPU here, and its helper threads only spin beside
+/// it: with six, a 90 s clip took up to 13 s on a busy Mac, with one 2.4 s.
 fn threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .saturating_sub(2)
-        .clamp(1, 6)
+    if cfg!(target_os = "macos") {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 6)
 }
 fn run(
     runtime: &mut Option<&'static Runtime>,
@@ -271,7 +278,7 @@ fn run(
             language: tag,
             cancel: job.cancel.clone(),
         };
-        set_qos(false);
+        adopt(Class::Waited);
         return pipeline::transcribe_aligned(
             &mut recognizer,
             &mut Samples(Some(samples)),
@@ -295,7 +302,13 @@ fn run(
         .background
         .clone()
         .map(|gate| (gate, job.cancel.clone()));
-    set_qos(job.request.background.is_some());
+    let _in = match &job.request.background {
+        Some(gate) => Some(gate.1.enter()),
+        None => {
+            adopt(Class::Waited);
+            None
+        }
+    };
     let seconds = audio
         .duration
         .map(|d| span.end.unwrap_or(d).min(d) - span.start)
@@ -688,23 +701,6 @@ fn fell_back(why: &str) {
     eprintln!("[transcription] cloud fell back to this Mac: {why}");
     pm_builtins::speech::set_note(Some(format!("{why} The last transcription ran on this Mac.")));
 }
-/// The worker's QoS class for the job it starts: utility for a background
-/// job, background class on battery (efficiency cores); default otherwise.
-fn set_qos(background: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        use libc::qos_class_t::*;
-        let class = match (background, background && crate::transcripts::on_battery()) {
-            (false, _) => QOS_CLASS_USER_INITIATED,
-            (true, false) => QOS_CLASS_UTILITY,
-            (true, true) => QOS_CLASS_BACKGROUND,
-        };
-        // SAFETY: sets the calling thread's QoS class; no pointers involved.
-        unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = background;
-}
 /// A file's audio as 16 kHz mono: `spans` of source seconds (all of it when
 /// empty), one after another. `None`: the file has no audio stream.
 pub fn listen(path: &Path, spans: &[(f64, f64)]) -> Result<Option<Vec<f32>>, String> {
@@ -836,6 +832,7 @@ fn transcribe_locally(
         duration: heard.duration,
         segments: heard.segments,
         timing: model.timing.clone(),
+        ear: heard.ear,
     })
 }
 
@@ -1011,7 +1008,7 @@ fn transcribe_in_cloud(
                 }
                 Err(Refusal::SignedOut) => {
                     if let Some(account) = &account {
-                        account.ended();
+                        account.ended_for(&session);
                     }
                     return Err(CloudFailure::Fallback(Refusal::SignedOut.to_string()));
                 }
@@ -1041,6 +1038,7 @@ fn transcribe_in_cloud(
         duration: ((span.start + seconds).min(span.keep_to) - span.keep_from).max(0.),
         segments: pipeline::words_to_segments(words),
         timing: "word".into(),
+        ear: None,
     })
 }
 

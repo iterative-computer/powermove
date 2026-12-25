@@ -446,6 +446,7 @@ pub(crate) fn poll(
                                             request,
                                             resume,
                                             launch::LaunchContext {
+                                                keep_process: true,
                                                 automated: true,
                                                 ..Default::default()
                                             },

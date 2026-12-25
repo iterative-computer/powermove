@@ -171,18 +171,18 @@ export const studioQualities = (saved: string) => [
   { v: "composition", label: `Composition · ${saved}` },
   { v: "draft", label: "Draft", detail: "Check motion and timing" },
   { v: "preview", label: "Preview", detail: "A quicker look for review" },
-  { v: "production", label: "Production", detail: "Clean, final-looking" },
-  { v: "final", label: "Final", detail: "Reference quality" },
+  { v: "final", label: "Final", detail: "Clean frames for delivery" },
 ];
+/** Export settings saved while Production existed mean Final now. */
+export const currentStudioQuality = (saved: string) =>
+  saved === "production" ? "final" : saved;
 /** What each 3D quality promises (owner decision 2026-11-11): the row's
  * second line names the chosen one's speed and look in plain words. */
 export const studioPromises: Record<string, string> = {
   draft:
     "A quick check of motion and timing, about 1 s a frame. It can look soft.",
   preview: "A quicker, cleaner look for review. Not for delivery.",
-  production:
-    "A clean, final-looking picture: about 3 s a frame, up to 8 s with glass or chrome.",
-  final: "Reference quality. It takes as long as it needs.",
+  final: "The finished picture, for delivery.",
   custom: "The composition's own sampling settings.",
 };
 /** Added to the Quality row when this build has no Open Image Denoise. */

@@ -101,6 +101,13 @@ prefiltered before HDR/high-quality filtering with `cleanAux`; `inputScale`
 uses OIDN's automatic HDR scale on linear, pre-exposure radiance. The backdrop's shadow shading is
 denoised too; the screen's emission is added afterwards, so it stays exact.
 
+On Metal, `native/denoise.mm` runs OIDN's networks itself, with the weights
+from OIDN's library: OIDN's own Metal device keeps a heap for every
+convolution, 0.5 to 2.7 GB at 1080p. Layers run in overlapping windows that
+share their buffers, about 150 MB at 1080p, and each value is within one
+half-float step of OIDN's. `PM_STUDIO_DENOISER=oidn` hands the work back to
+OIDN to compare them, as does a version of its library with other networks.
+
 ```sh
 brew install open-image-denoise     # or set OIDN_DIR to an OIDN 2.x install
 cargo run --release -p pm-studio --features oidn --bin studio-spike -- --out /tmp/studio --scene hero --final-spp 16

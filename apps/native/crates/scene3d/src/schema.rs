@@ -436,6 +436,11 @@ pub fn material(mut v: Value) -> Result<Value> {
     Ok(v)
 }
 pub fn source(v: &Value) -> Result<usize> {
+    if v.get("code").is_some() {
+        strict(v, &["code"])?;
+        text(&v["code"], 1, pm_code3d::MAX_SOURCE)?;
+        return Ok(0);
+    }
     if v.get("nature").is_some() {
         strict(v, &["nature", "seed"])?;
         choice(
@@ -612,6 +617,7 @@ pub fn object(mut v: Value) -> Result<Value> {
             "terrain",
             "scatter",
             "materialOptions",
+            "code",
             "materialProperties",
             "sourceMaterialProperties",
             "sourceMaterials",
@@ -866,6 +872,7 @@ pub fn layer_data(r: Role, raw: Value) -> Result<Value> {
                     "terrain",
                     "scatter",
                     "materialOptions",
+                    "code",
                     "materialProperties",
                     "sourceMaterialProperties",
                     "sourceMaterials",
@@ -874,6 +881,9 @@ pub fn layer_data(r: Role, raw: Value) -> Result<Value> {
             )?;
             let mut o = raw["object"].clone();
             o["id"] = json!("model");
+            if let Some(code) = o.get("code") {
+                strict(code, &["p"])?;
+            }
             let mut o = object(o)?;
             for k in ["id", "name", "parent", "p"] {
                 o.as_object_mut().unwrap().remove(k);
@@ -919,9 +929,14 @@ pub fn layer_data(r: Role, raw: Value) -> Result<Value> {
 /// Validate an authored channel without losing keyframe metadata.
 pub fn validate_channel(group: &str, key: &str, mut v: Value) -> Result<Value> {
     if matches!(group,"extrusion"|"surface") && v.is_object() && v.get("kf").is_none(){v["kf"]=json!([]);}
-    let f = fields(group)
-        .into_iter()
-        .find(|f| f.name == key)
-        .ok_or_else(|| Error(format!("Unknown 3D channel: {group}.{key}")))?;
-    normalize_channel(v, f.kind)
+    if group == "code" {
+        let color = v.is_string() || v["v"].is_string();
+        return normalize_channel(v, if color { Kind::Color } else { Kind::Number(-1e9, 1e9) });
+    }
+    let known = fields(group);
+    let Some(f) = known.iter().position(|f| f.name == key) else {
+        let names: Vec<_> = known.iter().map(|f| f.name).collect();
+        return fail(format!("Unknown 3D channel: {group}.{key} (it has {})", names.join(", ")));
+    };
+    normalize_channel(v, known.into_iter().nth(f).unwrap().kind)
 }

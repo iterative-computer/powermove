@@ -391,7 +391,7 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
     paths.dedup();
     let _ = writeln!(
         d,
-        "/** Layer properties: transform channels, and `c.` content channels of the layer's type (c.gain on audio clips, c.audioGain on a video clip's sound, c.color on solids, c.size on text…). */\ntype PropertyPath = {};",
+        "/** Layer properties: transform channels, and `c.` content channels of the layer's type (c.gain on audio clips, c.audioGain on a video clip's sound, c.color on solids, c.size on text…), and on 3D layers m.color, camera.fov, light.intensity, a model's own slider as code.name… */\ntype PropertyPath = {} | `${{\"m\" | \"code\" | \"camera\" | \"light\" | \"environment\" | \"world\" | \"fog\" | \"terrain\" | \"scatter\" | \"materialOptions\"}}.${{string}}`;",
         union(paths.iter().copied())
     );
     let catalog = crate::catalog::catalog();

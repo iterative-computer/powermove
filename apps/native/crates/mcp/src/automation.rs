@@ -33,6 +33,18 @@ pub trait EngineHook: Send + Sync {
         Ok(())
     }
     fn capture(&self, request: &CaptureRequest) -> Result<Value>;
+    /// The box each layer draws in at its time (composition pixels, as
+    /// placed): `[left, top, right, bottom]`, or null when it draws nothing.
+    fn layer_boxes(
+        &self,
+        _project: &str,
+        _document: u64,
+        _revision: u64,
+        _comp: &str,
+        _layers: &[(String, f64)],
+    ) -> Result<Vec<Option<[f64; 4]>>> {
+        Err(Error::unavailable("native layer bounds"))
+    }
     fn extension_probe(
         &self, _project: &str, _document: u64, _revision: u64, _ids: &[String],
     ) -> Result<Value> {
@@ -82,6 +94,20 @@ pub trait EngineHook: Send + Sync {
         Err(Error::unavailable(
             "engine original media resolver and evaluated source timing",
         ))
+    }
+    /// Writes a movie to `out` with only the subject of the source left, from
+    /// `range.0` to `range.1` seconds of it, at the source's own times.
+    /// `subject`: "person", "object" or "auto".
+    fn cut_out(
+        &self,
+        _: &crate::services::MediaRequest,
+        _out: &std::path::Path,
+        _range: (f64, f64),
+        _subject: &str,
+        _progress: &dyn Fn(f64),
+        _stop: &crate::media_tools::Stop,
+    ) -> Result<crate::services::Cutout> {
+        Err(Error::unavailable("engine subject cutout"))
     }
     fn probe(
         &self,
@@ -158,14 +184,19 @@ pub trait EngineHook: Send + Sync {
             "engine labelled contact-sheet assembler",
         ))
     }
-    fn composition_sheet(
+    /// The sheets in order. One may come back with a finished prefix of its
+    /// cells, and the sheets after it not at all: the time ran out there.
+    fn composition_sheets(
         &self,
-        request: &crate::media_tools::SheetRequest,
-    ) -> Result<crate::media_tools::SheetOutput> {
-        Ok(crate::media_tools::SheetOutput {
-            image: self.sheet(request)?,
-            completed: request.cells.len(),
-        })
+        sheets: &[crate::media_tools::SheetRequest],
+    ) -> Result<Vec<crate::media_tools::SheetOutput>> {
+        let whole = |request: &crate::media_tools::SheetRequest| {
+            Ok(crate::media_tools::SheetOutput {
+                image: self.sheet(request)?,
+                completed: request.cells.len(),
+            })
+        };
+        sheets.iter().map(whole).collect()
     }
     fn waveform(
         &self,
@@ -856,10 +887,27 @@ impl Automation {
                 scratch
                     .transact(label, origin, &commands)
                     .map_err(Error::kernel)?;
-                WriteBody::Ops(pm_model::ops::diff_node_ops(
-                    snapshot.root(),
-                    scratch.snapshot().root(),
-                ))
+                let planned = scratch.snapshot();
+                let mut ops =
+                    pm_model::ops::diff_node_ops(snapshot.root(), planned.root());
+                // Opening the targeted composition changes nothing in its own
+                // tree, but it does in the project.
+                let opens = commands.iter().any(|c| {
+                    matches!(
+                        c,
+                        pm_kernel::Command::Comp(pm_kernel::CompCommand::Open { .. })
+                    )
+                });
+                if opens
+                    && planned.open_comp() == snapshot.open_comp()
+                    && let Some(comp) = planned.open_comp()
+                {
+                    ops.push(pm_model::Op::Leaf(pm_model::patch::Patch::set(
+                        vec!["compId".into()],
+                        pm_model::Value::from(comp.as_str()),
+                    )));
+                }
+                WriteBody::Ops(ops)
             }
             (_, body) => body,
         };
@@ -1100,6 +1148,22 @@ impl Automation {
             Request::new(
                 Caller::realm(writer, 1, origin),
                 pm_kernel::HistoryCall::Undo,
+            ),
+        )
+    }
+    /// Takes back what `mark`'s writer changed since it, around the edits
+    /// others made meanwhile. Its answer is a [`Reply::Workspace`] when some of
+    /// it is still there, under an edit someone made to the same thing.
+    pub fn undo_since(&mut self, id: &str, mark: &ActorHistoryMark, label: &str) -> Result<Ack> {
+        let writer = mark.writer();
+        self.call(
+            id,
+            Request::new(
+                Caller::realm(writer.realm, writer.generation, Origin::Mcp),
+                pm_kernel::HistoryCall::UndoSince {
+                    mark: mark.clone(),
+                    label: label.into(),
+                },
             ),
         )
     }

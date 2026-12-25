@@ -21,6 +21,7 @@
 //! reopens: an append that would make the journal after the checkpoint
 //! larger than a reopen loads ([`MAX_TAIL_BYTES`]) is refused.
 
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -382,17 +383,28 @@ fn corrupt(why: String) -> io::Error {
 
 /// Reads `dir`'s checkpoint and events and checks every whole record.
 fn scan(dir: &Path) -> io::Result<Scan> {
+    // A checkpoint covers the previous turn. Recheck the bytes, but don't
+    // parse every old event again. A change or restart forces a full scan.
+    #[derive(Clone)]
+    struct Checked {
+        dir: PathBuf,
+        len: usize,
+        seq: u64,
+        records: usize,
+        digest: [u8; 32],
+    }
+    static RECENT: Mutex<Vec<Checked>> = Mutex::new(Vec::new());
     let mut stored = Stored::default();
     let mut at_seq = 0u64;
     match File::open(dir.join("checkpoint")) {
         Ok(mut file) => {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            if bytes.len() <= 8 {
+            let mut header = [0; 8];
+            if file.metadata()?.len() <= 8 {
                 return Err(corrupt("the checkpoint is shorter than its header".into()));
             }
-            at_seq = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            stored.checkpoint = bytes[8..].to_vec();
+            file.read_exact(&mut header)?;
+            at_seq = u64::from_le_bytes(header);
+            file.read_to_end(&mut stored.checkpoint)?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -406,6 +418,25 @@ fn scan(dir: &Path) -> io::Result<Scan> {
     let mut last: Option<u64> = None;
     let mut valid_len = 0usize;
     let mut number = 0usize;
+    let checked = RECENT
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|c| c.dir == dir && c.seq <= at_seq && c.len <= bytes.len())
+        .cloned();
+    let mut hash = Sha256::new();
+    let mut hashed = 0;
+    if let Some(c) = checked {
+        hash.update(&bytes[..c.len]);
+        if hash.clone().finalize()[..] == c.digest {
+            hashed = c.len;
+            valid_len = c.len;
+            last = Some(c.seq);
+            number = c.records;
+        } else {
+            hash.reset();
+        }
+    }
     while let Some(end) = bytes[valid_len..].iter().position(|&b| b == b'\n') {
         number += 1;
         let raw = &bytes[valid_len..valid_len + end];
@@ -428,6 +459,20 @@ fn scan(dir: &Path) -> io::Result<Scan> {
         return Err(corrupt(format!(
             "the checkpoint covers seq {at_seq}, past the journal's last seq {disk_seq}"
         )));
+    }
+    if valid_len > hashed {
+        hash.update(&bytes[hashed..valid_len]);
+        let checked = Checked {
+            dir: dir.to_owned(),
+            len: valid_len,
+            seq: disk_seq,
+            records: number,
+            digest: hash.finalize().into(),
+        };
+        let mut recent = RECENT.lock().unwrap();
+        recent.retain(|c| c.dir != dir);
+        recent.insert(0, checked);
+        recent.truncate(8);
     }
     stored.last_seq = disk_seq.max(at_seq);
     let tail_records = parts.len();

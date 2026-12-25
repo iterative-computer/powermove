@@ -1,29 +1,110 @@
 //! Translate apply_commands vector operations into the kernel transaction.
 
 use crate::{Error, Result, model};
+use pm_builtins::svg_import;
 use pm_kernel::{
-    Command,
+    Command, LayerCommand,
     commands::{
         masks::MaskCommand,
         vector::{PathEdit, PointEdit, StaggerOrder, VectorCommand, VectorStylePatch},
     },
 };
 use pm_model::schema::{self, Codec};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub(crate) const ACTIONS: &str = "convertShape, addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren";
+
+const DRAW: &str = "To draw a path or a whole SVG, write pm.shapes.svg(\"M0 0 L100 50\"); to turn one shape into another, pm.shapes.morph.";
+
+/// A shape layer's own content is a preset outline; paths come from SVG.
+pub(crate) fn check_shape(content: &Value) -> Result<()> {
+    const SHAPES: [&str; 5] = ["rect", "ellipse", "polygon", "star", "line"];
+    let path = ["path", "d", "svg", "pathData"].iter().any(|key| content.get(key).is_some())
+        || content["points"].is_array();
+    let named = content["shape"].as_str().or(content["shape"]["v"].as_str());
+    if !path && named.is_none_or(|shape| SHAPES.contains(&shape)) {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "A shape layer's content is {{ shape: \"rect\" | \"ellipse\" | \"polygon\" | \"star\" | \"line\" }}, with points a number. {DRAW}"
+    )))
+}
+
+/// `add_svg`: the command and `{ id, layers, notes }`, each part under its
+/// SVG id, or its kind and number (path1, rect2) when it has none.
+pub(crate) fn draw(c: &Value, at: f64, end: f64, frame: (f64, f64)) -> Result<(Command, Value)> {
+    let number = |v: &Value, or: f64| if v.is_null() { Some(or) } else { v.as_f64() };
+    let bad = |what| Error::invalid(format!("add_svg: {what}"));
+    let axis = |i: usize, or| number(&c["position"][i], or).ok_or_else(|| bad("position is [x, y]"));
+    let scale = number(&c["scale"], 100.).ok_or_else(|| bad("scale is a number (100 = as drawn)"))?;
+    let place = svg_import::Placement {
+        file: c["name"].as_str().unwrap_or("SVG"),
+        source: None,
+        asset: None,
+        at,
+        duration: number(&c["duration"], (end - at).max(0.1)).ok_or_else(|| bad("duration is seconds"))?,
+        center: (axis(0, frame.0 / 2.)?, axis(1, frame.1 / 2.)?),
+        index: None,
+        track: None,
+        comp: None,
+        update: None,
+    };
+    let (art, mut command) = svg_import::draw(text(c, "svg")?, place).map_err(Error::invalid)?;
+    let Command::Layer(LayerCommand::Svg(block)) = &mut command else {
+        unreachable!("an SVG draws one block")
+    };
+    for key in ["scale.x", "scale.y"] {
+        block.layers[0].layer.add.properties.insert(key, pm_model::Value::from(scale));
+    }
+    let mut layers = BTreeMap::new();
+    let mut unnamed = vec![];
+    for add in block.layers.iter().map(|part| &part.layer.add) {
+        // `#svg/…` groups are the parser's own (a viewBox's scale).
+        match add.content.get("svgId").and_then(|id| id.as_str()) {
+            Some(id) if id.starts_with("#svg/") => {}
+            Some(id) if id.contains('#') => unnamed.push((id.replace(['#', ' '], "").to_lowercase(), &add.id)),
+            Some(id) => _ = layers.insert(id.to_owned(), &add.id),
+            None => {}
+        }
+    }
+    for (mut key, id) in unnamed {
+        while layers.contains_key(&key) {
+            key.push('_');
+        }
+        layers.insert(key, id);
+    }
+    let data = json!({"id": art.layer, "layers": layers, "notes": art.notes});
+    Ok((command, data))
+}
 
 pub(crate) fn plan(c: &Value, layer_id: String, playhead: f64) -> Result<Command> {
     let input = &c["patch"];
     let action = text(c, "action")?;
     let time = c["time"].as_f64().unwrap_or(playhead);
-    let path = || text(c, "pathId").map(str::to_owned);
+    let path = || {
+        text(c, "pathId").map(str::to_owned).map_err(|_| {
+            Error::invalid(format!(
+                "{action} needs pathId: {} {DRAW}",
+                if action == "convertShape" {
+                    "a new id for the path the shape becomes (\"path\")."
+                } else {
+                    "a path of this layer (pm.layers.get(id) lists them in content.paths)."
+                }
+            ))
+        })
+    };
     let animator = || text(c, "animatorId").map(str::to_owned);
     let contour = || optional_index(input, "contour");
     let fields = |name| {
         input[name]
             .as_array()
-            .ok_or_else(|| Error::invalid(format!("{name} must be an array")))
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "{action} takes patch.{name}: [{{ contour, pointId{} }}], points the path has. {DRAW}",
+                    if action == "editPoints" { ", patch: { x, y }" } else { "" }
+                ))
+            })
     };
     Ok(match action {
         "convertShape" => VectorCommand::ConvertShape {
@@ -52,6 +133,11 @@ pub(crate) fn plan(c: &Value, layer_id: String, playhead: f64) -> Result<Command
             },
         }
         .into(),
+        "addAnimator" if input["kind"].is_null() => {
+            return Err(Error::invalid(
+                "addAnimator takes patch: { kind: \"trim\", … }. pm.shapes.draw(layer) draws strokes on; pm.shapes.animate(layer, kind, params) adds trim, offset, wiggle, roundCorners, zigZag, puckerBloat, twist or repeater.",
+            ));
+        }
         "addAnimator" => VectorCommand::AddAnimator {
             layer_id,
             animator: decode(input, "animator")?,
@@ -158,15 +244,23 @@ pub(crate) fn plan(c: &Value, layer_id: String, playhead: f64) -> Result<Command
                 "reverse" => PathEdit::Reverse,
                 "outlineStroke" => PathEdit::OutlineStroke,
                 "key" => PathEdit::Key,
-                "setMorph" => PathEdit::SetMorph {
-                    morph: decode(input, "morph settings")?,
-                },
+                "setMorph" => {
+                    let mut morph = input.clone();
+                    let ease = morph.as_object_mut().and_then(|m| m.remove("ease"));
+                    PathEdit::SetMorph {
+                        morph: decode(&morph, "morph settings")?,
+                        ease: crate::commands::ease(&ease.unwrap_or_default())?,
+                    }
+                }
                 "morphToLayer" => PathEdit::SetMorphTarget {
                     source_layer_id: text(input, "sourceLayerId")?.to_owned(),
                     source_path_id: input["sourcePathId"].as_str().map(str::to_owned),
                 },
                 "morphToGeometry" => PathEdit::SetMorphGeometry {
-                    geometry: decode(input, "geometry")?,
+                    geometry: match input["geometry"].as_str() {
+                        Some(d) => svg_import::path_geometry(d).map_err(Error::invalid)?,
+                        None => decode(input, "geometry")?,
+                    },
                 },
                 _ => return Err(Error::invalid(format!("Unknown vector action {action}"))),
             };
