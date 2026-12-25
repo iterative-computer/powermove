@@ -65,12 +65,13 @@ pub use copies::{Placed, new_project_id, place};
 pub use fonts::KeptFonts;
 pub use keeper::{AskExtensions, Keeper};
 pub use media::{PendingMedia, Pinned};
+pub use past::{Common, Took};
 pub use restore::{Inexact, Restore, Whole};
 pub use share::Unsent;
 pub use small::{SmallCopy, known_as};
 pub use touched::{Touched, person};
 
-use past::{Past, stands_for};
+use past::{Past, commit_for};
 
 /// The profile folder that holds every project's history.
 pub const FOLDER: &str = "project-history";
@@ -399,9 +400,9 @@ impl ProjectHistory {
                 let commit = match old {
                     Some(old) => {
                         let said = repo.version(old)?.message;
-                        repo.commit(tree, &repo.parents(old)?, author, &said)?
+                        repo.commit(tree, &repo.parents(old)?, author, &said, &[])?
                     }
-                    None => repo.commit(tree, head.as_slice(), author, message)?,
+                    None => repo.commit(tree, head.as_slice(), author, message, &[])?,
                 };
                 repo.flush(tree, head, commit)?;
                 fault(Fault::BeforeNamed);
@@ -429,16 +430,18 @@ impl ProjectHistory {
         Ok(!sent
             && !self.named_elsewhere(repo, head)?
             && repo.parents(head)?.len() < 2
-            && !Past::of(repo)?.stands_for.contains_key(&head))
+            && !Past::of(repo)?.stands(head)?)
     }
     /// Stores the merge of two versions kept here, `parents` being this
     /// Mac's and the cloud's, or only the cloud's when its history was started
-    /// again. It is not the newest version yet: finishing the pull that made
-    /// it moves the history there ([`pull`]).
+    /// again. `whole`: this Mac's, where it isn't one of them. It is not the
+    /// newest version yet: finishing the pull that made it moves the history
+    /// there ([`pull`]).
     pub fn commit_merge(
         &self,
         files: Files,
         parents: impl AsRef<[ObjectId]>,
+        whole: Option<ObjectId>,
         author: &Author,
         message: &str,
     ) -> Result<ObjectId> {
@@ -446,7 +449,7 @@ impl ProjectHistory {
         let repo = self.existing()?;
         let tree = repo.store(&plain(files))?;
         let parents = parents.as_ref();
-        let commit = repo.commit(tree, parents, author, message)?;
+        let commit = commit_for(&repo, whole, tree, parents, author, message)?;
         repo.flush(tree, parents.first().copied(), commit)?;
         Ok(commit)
     }
@@ -475,9 +478,8 @@ impl ProjectHistory {
             return Ok(repo.log(Some(head), usize::MAX)?.last().map_or(head, |v| v.id));
         }
         let tree = repo.version(head)?.tree;
-        let root = repo.commit(tree, &[], author, message)?;
+        let root = commit_for(&repo, Some(head), tree, &[], author, message)?;
         repo.flush(tree, Some(head), root)?;
-        stands_for(&repo, root, head)?;
         // A crash between the two leaves `before-share` in the newest
         // version's past, which starts it again.
         if before != Some(head) {

@@ -68,15 +68,28 @@ impl Repo {
         Ok(tree)
     }
     /// Stores a version of `tree` with `parents`. Nothing names it yet
-    /// ([`Repo::point`]).
+    /// ([`Repo::point`]). `holds`: versions it has everything of that others
+    /// can't find by its parents. It says so by their ids.
     pub fn commit(
         &self,
         tree: ObjectId,
         parents: &[ObjectId],
         author: &Author,
         message: &str,
+        holds: &[ObjectId],
     ) -> Result<ObjectId> {
-        commit(&self.0, tree, parents, author, message)
+        let mut message = message.to_owned();
+        for (n, id) in holds.iter().enumerate() {
+            message += if n == 0 { HOLDS } else { " " };
+            message += &id.to_string();
+        }
+        commit(&self.0, tree, parents, author, &message)
+    }
+    /// The versions `id` says it holds beside those it was made from, here or
+    /// not.
+    pub fn holds(&self, id: ObjectId) -> Result<Vec<ObjectId>> {
+        let commit = self.0.find_commit(id).map_err(fail)?;
+        Ok(said_and_held(commit.message_raw().map_err(fail)?.as_bstr()).1)
     }
     pub fn version(&self, id: ObjectId) -> Result<Version> {
         version(&self.0, id)
@@ -152,13 +165,21 @@ impl Repo {
         all.retain(|id| !known.contains(id));
         Ok(all)
     }
-    /// Every version any reference or one of `newest` leads to.
+    /// Every version here that any reference or one of `newest` leads to, or
+    /// that one of those holds.
     pub fn versions(&self, mut newest: Vec<ObjectId>) -> Result<HashSet<ObjectId>> {
         let references = self.0.references().map_err(fail)?;
         for reference in references.all().map_err(fail)? {
             newest.extend(reference.map_err(fail)?.target().try_id().map(|id| id.to_owned()));
         }
-        ancestors(&self.0, newest)
+        let mut all = HashSet::new();
+        while let Some(id) = newest.pop() {
+            if all.insert(id) {
+                newest.extend(self.parents(id)?);
+                newest.extend(self.holds(id)?.into_iter().filter(|id| self.0.has_object(id)));
+            }
+        }
+        Ok(all)
     }
     /// [`Repo::since`], each version after those it descends from.
     pub fn since_in_order(
@@ -411,6 +432,18 @@ pub(crate) fn create(dir: &Path, folder: Option<&Path>) -> Result<gix::Repositor
     fs::File::open(&making)?.sync_all()?;
     fs::rename(&making, dir)?;
     gix::open_opts(dir, gix::open::Options::isolated()).map_err(fail)
+}
+/// What starts the end of a message that says which versions it holds.
+const HOLDS: &str = "\n\nHolds: ";
+/// What a version's message says, and the versions it says it holds.
+pub(crate) fn said_and_held(message: &BStr) -> (&BStr, Vec<ObjectId>) {
+    if let Some(at) = message.rfind(HOLDS) {
+        let ids = message[at + HOLDS.len()..].split_str(" ").map(ObjectId::from_hex);
+        if let Ok(ids) = ids.collect() {
+            return (&message[..at], ids);
+        }
+    }
+    (message, vec![])
 }
 pub(crate) fn log(
     repo: &gix::Repository,

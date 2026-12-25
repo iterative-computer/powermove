@@ -68,6 +68,8 @@ fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
     };
     let marks = placed().filter(|(_, place, _)| place.composition == comp).filter_map(|(change, _, by)| {
         let said = |part: &project_changes::Part| match &part.values {
+            // Words say themselves what they are.
+            Some([was, is]) if part.name == "Text" => format!("{was} → {is}"),
             Some([was, is]) => format!("{} {was} → {is}", part.name),
             None => part.name.clone(),
         };
