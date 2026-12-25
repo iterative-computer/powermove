@@ -485,7 +485,7 @@ fn receives(what: What) {
         let mac = p.ada.again(folder);
         let projects = mac.0.path().join("Projects");
         let open = || {
-            let file = receive(&mac.profile(), &project, &projects).unwrap();
+            let file = receive(&mac.cloud(), &mac.profile(), &project, &projects).unwrap().0;
             (mac.open(&file), file)
         };
         let ((mut desk, file), answers) = (open(), Answers::default());
@@ -565,7 +565,7 @@ fn a_project_on_its_way_takes_no_edit() {
     let p = pair("film", &[layer("a", None)], |_| {});
     let project = p.ada.cloud().shared_projects().unwrap().remove(0).project;
     let mac = MacAt::new(&p.world, &p.ada.1);
-    let file = receive(&mac.profile(), &project, &mac.0.path().join("Projects")).unwrap();
+    let file = receive(&mac.cloud(), &mac.profile(), &project, &mac.0.path().join("Projects")).unwrap().0;
     let desk = mac.open(&file);
     assert!(!Hand::of(&desk).sets(&["name"], "Too soon"));
     let pull = Pull { answers: &Answers::default() };
@@ -582,7 +582,7 @@ fn a_download_cut_between_two_answers_is_made_whole() {
     let p = pair("many", &many, |_| {});
     let project = p.ada.cloud().shared_projects().unwrap().remove(0).project;
     let mac = MacAt::new(&p.world, &p.ada.1);
-    let file = receive(&mac.profile(), &project, &mac.0.path().join("Projects")).unwrap();
+    let file = receive(&mac.cloud(), &mac.profile(), &project, &mac.0.path().join("Projects")).unwrap().0;
     let mut desk = mac.open(&file);
     let answers = Answers::default();
     let gets = |step: &String| step.ends_with("objects/fetch");

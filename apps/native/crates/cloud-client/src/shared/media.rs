@@ -218,6 +218,7 @@ impl<'a> Places<'a> {
             })
             .or_else(|| file(self.linked.get(hash)?.clone()))
             .or_else(|| file(self.whole(sha256)?))
+            .or_else(|| file(font(self.profile, sha256)))
     }
     /// A whole file of its own that has the bytes.
     pub fn whole(&self, sha256: &Sha256) -> Option<PathBuf> {
@@ -243,8 +244,7 @@ impl<'a> Places<'a> {
                 problem: Problem::Missing,
             })
         };
-        let font = || file(font(self.profile, sha256)).filter(|_| named.kind == Kind::Font);
-        let (source, size) = font().or_else(|| self.find(sha256)).ok_or_else(missing)?;
+        let (source, size) = self.find(sha256).ok_or_else(missing)?;
         if named.size.is_some_and(|said| said != size) {
             return Err(missing());
         }

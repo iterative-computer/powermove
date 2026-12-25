@@ -14,6 +14,7 @@ use pm_cloud_client::{
     Cloud, Error,
     person::Keys,
     shared::{
+        self,
         Answers, Arrived, Asked, Found, GuestChange, NotHere, Pull, Pulled, Push, Pushed, Sent, Settled,
         Shared, State,
         render::Asking,
@@ -171,7 +172,7 @@ struct Sharing {
     /// By the session's project.
     projects: BTreeMap<String, Status>,
     keys: RefCell<BTreeMap<String, Keys>>,
-    /// Shared projects being opened here, by document id.
+    /// Shared projects being opened here, by their id on this Mac.
     receiving: BTreeMap<String, Project>,
     /// Whether the person plays or exports: transfers go slow meanwhile.
     busy: Arc<AtomicBool>,
@@ -539,18 +540,18 @@ impl Controller {
     /// Mac has of it, or a new one in `folder`, which then fills.
     pub fn open_shared(&mut self, project: Project, folder: PathBuf, cx: &mut Context<Self>) {
         let profile = self.profile.clone();
+        let cloud = crate::collab::cloud(cx);
         let work = cx.background_spawn(async move {
-            let file = pm_cloud_client::shared::receive(&profile, &project, &folder);
+            let file = cloud.ok_or(Error::SignedOut);
+            let file = file.and_then(|cloud| shared::receive(&cloud, &profile, &project, &folder));
             (project, file)
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let (project, file) = work.await;
             let _ = this.update(cx, |this, cx| {
                 match file {
-                    Ok(file) => {
-                        cx.global_mut::<Sharing>()
-                            .receiving
-                            .insert(project.document_id.clone(), project);
+                    Ok((file, id)) => {
+                        cx.global_mut::<Sharing>().receiving.insert(id, project);
                         this.open_file(file, cx);
                     }
                     Err(error) => this.message = error.to_string(),

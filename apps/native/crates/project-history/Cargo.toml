@@ -12,11 +12,11 @@ pm-ext-history = { path = "../ext-history" }
 # Says which file a save wrote.
 pm-kernel = { path = "../kernel" }
 pm-model = { path = "../../../../engine/crates/pm-model" }
+pm-text = { path = "../../../../engine/crates/pm-text" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 libc = "0.2"
 
 [dev-dependencies]
-pm-text = { path = "../../../../engine/crates/pm-text" }
 tempfile = "3"

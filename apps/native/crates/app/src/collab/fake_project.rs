@@ -110,12 +110,13 @@ fn question(state: &str) -> Option<Question> {
                 name: name.into(),
                 path: path.map(|path| format!("{home}/{path}").into()),
                 size,
+                font: path.is_none(),
                 names: name.into(),
             };
             Question::FromHere(vec![
                 file("Harbour B-Roll.mov", Some("Movies/Client Footage/Harbour B-Roll.mov"), 1_800_000_000),
                 file("Title Render", Some("Desktop/Renders/title_0001.png"), 96_000_000),
-                file("Logo.svg", None, 14_000),
+                file("Harbour Grotesk", None, 140_000),
             ])
         }
         "secrets" => Question::Secrets(vec![secret(true)]),

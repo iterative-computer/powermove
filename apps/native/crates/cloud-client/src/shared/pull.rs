@@ -976,9 +976,11 @@ fn without_locks(mut files: Files) -> Files {
     files
 }
 /// An open project as its versions hold it: `known` has what the document
-/// doesn't, the hashes of the originals it links to and their small copies.
+/// doesn't: its id there, the hashes of the originals it links to and their
+/// small copies.
 fn as_shared(project: &Value, known: &Files) -> Result<shared_tree::Split> {
     let facts = Facts {
+        id: known.get(shared_tree::PROJECT).and_then(|project| shared_tree::id(project)),
         assets: shared_tree::media(known).map_err(media::here)?,
         proxies: shared_tree::proxies(known).map_err(media::here)?,
         ..Facts::default()

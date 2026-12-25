@@ -2,10 +2,14 @@
 //! and the font files it names in the project's `fonts/` folder. Every
 //! version is kept, so every one of these files is.
 use crate::media::{bring, cut_out, hashes, is_hash, keep_in};
-use crate::{FOLDER, Files, ProjectHistory, Result, all, keeper::put_lock, storage};
+use crate::{
+    At, FOLDER, Files, ProjectHistory, Result, SAVED_OUTSIDE, Unasked, all, keeper::put_lock,
+    storage,
+};
 use pm_kernel::project_fonts::{MAX_FONT_BYTES, RECORD, RestoredFonts};
 use pm_model::container::MediaRecord;
 use pm_model::{Map, Value, json};
+use pm_text::project_fonts::{FileFace, FontsLock, LockedFace};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -81,7 +85,107 @@ impl KeptFonts<'_> {
     }
 }
 
+/// What others wrote of a project: the version the cloud has, and what came
+/// in a file from elsewhere.
+struct Others {
+    fonts: Vec<FontsLock>,
+    text: Vec<String>,
+}
+impl Others {
+    fn of(history: &ProjectHistory, made_here: bool) -> Result<Self> {
+        let log = history.log(usize::MAX)?;
+        let mut versions: BTreeSet<_> = history.cloud_head()?.into_iter().collect();
+        versions.extend(log.iter().filter(|v| v.message.trim() == SAVED_OUTSIDE).map(|v| v.id));
+        versions.extend(log.last().filter(|_| !made_here).map(|v| v.id));
+        let mut out = Self { fonts: vec![], text: vec![] };
+        for files in versions.into_iter().map(|id| history.files(id)) {
+            for (name, bytes) in files? {
+                if name == LOCK {
+                    let lock = serde_json::from_slice(&bytes).unwrap_or_default();
+                    out.fonts.push(FontsLock::from_value(&lock).0);
+                } else {
+                    out.text.push(String::from_utf8_lossy(&bytes).to_lowercase());
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn carry(&self, sha256: &str) -> bool {
+        self.fonts.iter().any(|lock| lock.hashes().contains(sha256))
+    }
+    /// Whether they say `family` anywhere, as a word of its own.
+    fn say(&self, family: &str) -> bool {
+        let written = json::to_canonical_string(&Value::from(family)).to_lowercase();
+        let family = written.trim_matches('"');
+        let apart = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        self.text.iter().any(|text| {
+            text.match_indices(family).any(|(at, _)| {
+                apart(text[..at].chars().next_back())
+                    && apart(text[at + family.len()..].chars().next())
+            })
+        })
+    }
+    /// Whether none of them asked for what `face` draws, and a text did.
+    fn left_to_us(&self, face: &FileFace) -> bool {
+        let drawn = &face.descriptors;
+        let mut names = drawn.asked.iter().map(|asked| &asked.family).chain(&drawn.variable).peekable();
+        !drawn.by_extension && names.peek().is_some() && names.all(|name| !self.say(name))
+    }
+}
+
 impl ProjectHistory {
+    /// The font files `lock` names that this Mac gave only because someone
+    /// else, or an extension, asked for a font by its name; each with a
+    /// family. One this person set text in is theirs to share from then on,
+    /// and one that came with the project is the project's.
+    fn others_fonts(&self, lock: &FontsLock) -> Result<BTreeMap<String, String>> {
+        let brought = self.brought();
+        let mut new: BTreeMap<&str, Vec<(&str, &FileFace)>> = BTreeMap::new();
+        for (family, _, face) in lock.files() {
+            if !brought.files.contains(&face.sha256) {
+                new.entry(&face.sha256).or_default().push((family, face));
+            }
+        }
+        let (mut theirs, mut ours) = (BTreeMap::new(), BTreeSet::new());
+        if new.is_empty() {
+            return Ok(theirs);
+        }
+        let others = Others::of(self, brought.made_here == Some(true))?;
+        for (sha256, faces) in new {
+            let left = brought.left.contains(sha256);
+            if !left && (others.carry(sha256) || faces.iter().any(|(_, face)| others.left_to_us(face))) {
+                ours.insert(sha256.to_owned());
+            } else {
+                theirs.insert(sha256.to_owned(), faces[0].0.to_owned());
+            }
+        }
+        if !ours.is_empty() {
+            self.bring(|brought| brought.files.extend(ours))?;
+        }
+        Ok(theirs)
+    }
+    /// `lock` as a version others get names it: without the fonts of this
+    /// Mac's that nobody here chose to share. They see those missing.
+    pub fn fonts_to_share(&self, mut lock: FontsLock) -> Result<FontsLock> {
+        let theirs = self.others_fonts(&lock)?;
+        lock.fonts.retain(|_, styles| {
+            styles.retain(|_, face| !matches!(face, LockedFace::File(f) if theirs.contains_key(&f.sha256)));
+            !styles.is_empty()
+        });
+        Ok(lock)
+    }
+    /// Those left out that nobody was asked about yet.
+    pub fn unasked_fonts(&self, lock: &FontsLock) -> Result<Vec<Unasked>> {
+        let left = self.brought().left;
+        let theirs = self.others_fonts(lock)?.into_iter().filter(|(sha256, _)| !left.contains(sha256));
+        Ok(theirs
+            .map(|(sha256, name)| {
+                let path = self.fonts().path(&sha256).unwrap_or_default();
+                let size = path.metadata().map_or(0, |meta| meta.len());
+                Unasked { name, path, size, at: At::Font(sha256) }
+            })
+            .collect())
+    }
     /// The font files its versions name.
     pub fn fonts(&self) -> KeptFonts<'_> {
         KeptFonts(self)
@@ -218,7 +322,7 @@ pub(crate) fn of_file(
     records: &[&MediaRecord],
 ) -> Result<()> {
     let lock = match (found.or(carried), locks.get(LOCK)) {
-        (Some(lock), _) => shared(lock),
+        (Some(lock), _) => shared(history, lock)?,
         (None, Some(before)) => {
             let before = json::parse_bytes(before).map_err(|_| storage(LOCK))?;
             only_fonts(&before, |face| face.get("sha256").is_none())
@@ -230,8 +334,18 @@ pub(crate) fn of_file(
     Ok(())
 }
 /// `lock` as a version holds it.
-pub(crate) fn shared(lock: &Value) -> Value {
-    only_fonts(lock, |_| true)
+pub(crate) fn shared(history: &ProjectHistory, lock: &Value) -> Result<Value> {
+    let theirs = match history.sidecar()?.cloud_project {
+        Some(_) => {
+            let lock = serde_json::from_str(&json::to_canonical_string(lock)).map_err(storage)?;
+            history.others_fonts(&FontsLock::from_value(&lock).0)?
+        }
+        None => BTreeMap::new(),
+    };
+    Ok(only_fonts(lock, |face| {
+        let sha256 = face.get("sha256").and_then(Value::as_str);
+        !sha256.is_some_and(|sha256| theirs.contains_key(sha256))
+    }))
 }
 /// The faces of `lock` that `keep` keeps, and nothing beside them: what undo
 /// steps need belongs to this Mac.

@@ -69,6 +69,8 @@ pub struct FromHere {
     /// Where it is; `None` among the app's own. A sequence's first frame.
     pub path: Option<PathBuf>,
     pub size: u64,
+    /// A font, which the project only has the name of.
+    pub font: bool,
     /// How the project names it.
     pub names: String,
 }

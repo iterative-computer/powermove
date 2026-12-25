@@ -53,7 +53,7 @@ pub const FORMAT: u32 = 1;
 /// Files a push adds that belong to others; [`join`] leaves them alone.
 pub const LOCKS: [&str; 2] = ["extensions.lock", "fonts.lock"];
 
-const PROJECT: &str = "project.json";
+pub const PROJECT: &str = "project.json";
 const VERSIONS: &str = "media-versions.json";
 const VERSIONS_FIELD: &str = "nativeMediaVersions";
 
@@ -134,6 +134,9 @@ pub struct Sequence {
 /// What the document doesn't say about the bytes it names.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
+    /// The id the others know the project by ([`id`]), where the document has
+    /// this Mac's own.
+    pub id: Option<String>,
     /// By asset id. The document's own record of an original is used where
     /// it has one, so only what it lacks need be here.
     pub assets: BTreeMap<String, Media>,
@@ -296,12 +299,22 @@ impl Job<'_> {
             Job::Project => {
                 let order: Vec<&JsString> = crate::asset_order::ordered(context.root);
                 let head = [("assets", ids_json(order.into_iter()))];
+                let mut root = context.root;
+                let shared;
+                if let Some(id) = &context.facts.id {
+                    let apart = |key: &str| APART.contains(&key);
+                    let kept = root.iter().filter(|(key, _)| !key.as_str().is_some_and(apart));
+                    let mut all: Map = kept.map(|(key, value)| (key.clone(), value.clone())).collect();
+                    all.insert("id", Value::from(id.as_str()));
+                    shared = all;
+                    root = &shared;
+                }
                 write_file(
                     PROJECT.to_owned(),
                     &head,
                     "project",
                     None,
-                    Source::Object(context.root, &APART),
+                    Source::Object(root, &APART),
                     &fields::PROJECT,
                     &[],
                 )
@@ -1136,6 +1149,12 @@ fn whole(value: &Value, key: &str) -> Option<f64> {
 /// isn't here was shared before its file had been hashed.
 pub fn media(files: &Files) -> Result<BTreeMap<String, Media>, TreeError> {
     of_assets(files, |file| file.media)
+}
+
+/// The id of the project in its [`PROJECT`] file.
+pub fn id(project: &[u8]) -> Option<String> {
+    let file = File::read(PROJECT, project).ok()?;
+    Some(file.value.get("id")?.as_str()?.to_owned())
 }
 
 /// The small copy of each asset of a tree that has one, by asset id: its

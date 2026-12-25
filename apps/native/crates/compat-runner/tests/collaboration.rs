@@ -435,7 +435,7 @@ impl MacAt {
     /// Opens the file of a project that isn't on this Mac, and fills it.
     fn fill(&self, project: Project) -> Desk {
         let folder = self.0.path().join("Projects");
-        let file = receive(&self.profile(), &project, &folder).unwrap();
+        let file = receive(&self.cloud(), &self.profile(), &project, &folder).unwrap().0;
         let desk = self.open(&file);
         assert!(desk.state().arriving);
         let pull = Pull { answers: &Answers::default() };
@@ -443,7 +443,7 @@ impl MacAt {
         assert!(matches!(pulled, Pulled::Done(_)), "{pulled:?}");
         assert!(!desk.state().arriving);
         // Asked for again, it is the file that is here.
-        assert_eq!(receive(&self.profile(), &project, &folder).unwrap(), file);
+        assert_eq!(receive(&self.cloud(), &self.profile(), &project, &folder).unwrap().0, file);
         desk
     }
     fn extension(&self, id: &str, files: &[(&str, &str)]) {
@@ -648,7 +648,8 @@ fn names(project: &Value) -> BTreeMap<String, String> {
 /// What the two would draw from: the edit without what is each Mac's own.
 fn drawn(desk: &Desk) -> Value {
     let project = pm_model::json::parse_bytes(desk.project().to_string().as_bytes()).unwrap();
-    let files = pm_model::shared_tree::split(&project).unwrap().files;
+    let facts = pm_model::shared_tree::Facts { id: Some("shared".into()), ..Default::default() };
+    let files = pm_model::shared_tree::split_with(&project, &facts).unwrap().files;
     let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
     files.into_iter().map(|(name, bytes)| (name, json!(text(bytes)))).collect()
 }

@@ -962,7 +962,8 @@ fn a_copy_knows_what_was_put_in_its_original() {
     std::fs::copy(at("one.pmv"), at("same.pmv")).unwrap();
     let changed = PROJECT.replace("mine", "someone's");
     std::fs::write(at("says so.pmv"), changed).unwrap();
-    for (id, file, known) in [("q", "same.pmv", theirs), ("r", "says so.pmv", Default::default())] {
+    let nothing = pm_project_history::Brought { made_here: Some(false), ..Default::default() };
+    for (id, file, known) in [("q", "same.pmv", theirs), ("r", "says so.pmv", nothing)] {
         let s = open(app.kernel(), id, SessionSource::File(at(file)));
         let copy = app.kernel().file_project(&s.project).unwrap().to_owned();
         app.log(&copy);

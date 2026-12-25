@@ -260,7 +260,15 @@ impl Keeper {
     fn same_files(&self, from: &str, to: &str) {
         let of = |id| ProjectHistory::open(&self.profile, id);
         // Not noted, the person is asked once more.
-        let _ = of(from).and_then(|from| of(to)?.bring(|brought| brought.join(from.brought())));
+        let _ = of(from).and_then(|from| {
+            let (known, was_a_file) = (from.brought(), from.head()?.is_some());
+            of(to)?.bring(|brought| {
+                if was_a_file {
+                    brought.made_here = Some(known.made_here == Some(true));
+                }
+                brought.join(known);
+            })
+        });
     }
     /// A copy belongs to the workspace of what it was copied from, until it
     /// is moved. Best effort: not noted, it is the first workspace's.
@@ -346,6 +354,12 @@ impl ProjectFiles for Keeper {
             if theirs.is_some_and(|theirs| theirs.sha256 == file.version.hash) {
                 self.same_files(from, &file.project);
             }
+        }
+        if file.why == (Seen::Opened { ours: false }) {
+            let history = ProjectHistory::open(&self.profile, &file.project);
+            let _ = history.and_then(|history| {
+                history.bring(|brought| _ = brought.made_here.get_or_insert(false))
+            });
         }
         let mut waiting = self.queue.waiting();
         if waiting.closed {
@@ -494,7 +508,7 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         changed |= put_lock(&mut locks, EXTENSIONS, found);
     }
     if let Some(found) = &seen.locks.fonts {
-        changed |= put_lock(&mut locks, fonts::LOCK, &fonts::shared(found));
+        changed |= put_lock(&mut locks, fonts::LOCK, &fonts::shared(&history, found)?);
     }
     // The file says neither which extensions it uses nor all of its fonts, so
     // the same bytes are a version of their own when those changed.
@@ -524,6 +538,9 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
     };
     if head.is_none() && seen.copy_of.is_some() {
         history.update_sidecar(|s| s.copy_of.clone_from(&seen.copy_of))?;
+    }
+    if head.is_none() && matches!(seen.why, Seen::Saved { .. }) {
+        history.bring(|brought| _ = brought.made_here.get_or_insert(true))?;
     }
     Ok(made)
 }
@@ -609,6 +626,10 @@ fn read(
         .collect();
     let shared = history.sidecar()?.cloud_project.is_some();
     if shared {
+        if let Some(head) = head {
+            let project = history.file(head, shared_tree::PROJECT)?;
+            facts.id = project.and_then(|project| shared_tree::id(&project));
+        }
         theirs.extend(keep_linked(history, project, &seen.version.path, &mut facts));
         let sequences = sequences(history, project, &seen.version.path, embedded(&file, &read));
         theirs.extend(keep_sequences(history, sequences, &mut facts));

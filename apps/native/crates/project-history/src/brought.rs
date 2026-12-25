@@ -29,6 +29,9 @@ pub struct Brought {
     pub found: BTreeSet<String>,
     /// What the person said not to share, by its path or SHA-256.
     pub left: BTreeSet<String>,
+    /// Whether it was begun on this Mac; a file from elsewhere holds the
+    /// words of others from the start. `None`: not known.
+    pub made_here: Option<bool>,
 }
 impl Brought {
     /// Whether the linked file at `path` is theirs to share. One of the app's
@@ -69,7 +72,7 @@ impl Brought {
             links: sources.links.iter().filter(|x| self.links.contains(*x)).cloned().collect(),
             sequences: some(&self.sequences, &sources.originals),
             found: some(&self.found, &sources.originals),
-            left: BTreeSet::new(),
+            ..Brought::default()
         }
     }
 }
@@ -138,13 +141,15 @@ pub enum At {
     Sequence(String),
     /// Among the app's own, by SHA-256.
     Original(String),
+    /// By its name, among the fonts of this Mac: the file, by SHA-256.
+    Font(String),
 }
 impl At {
     /// What it is remembered by once the person said no.
     pub fn key(&self) -> String {
         match self {
             Self::Link(path) => path.to_string_lossy().into_owned(),
-            Self::Sequence(sha256) | Self::Original(sha256) => sha256.clone(),
+            Self::Sequence(sha256) | Self::Original(sha256) | Self::Font(sha256) => sha256.clone(),
         }
     }
     /// The person said to share it.
@@ -152,7 +157,7 @@ impl At {
         match self {
             Self::Link(path) => _ = brought.links.insert(path),
             Self::Sequence(sha256) => _ = brought.sequences.insert(sha256),
-            Self::Original(sha256) => _ = brought.files.insert(sha256),
+            Self::Original(sha256) | Self::Font(sha256) => _ = brought.files.insert(sha256),
         }
     }
 }

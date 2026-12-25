@@ -353,9 +353,12 @@ impl Shared<'_> {
     /// for a yes here. True when there was one.
     fn ask_from_here(&self, files: &BTreeMap<Sha256, Named>, push: Push<'_>) -> Step<bool> {
         let mut found = self.history.unasked()?;
+        if let Some(fonts) = self.mac.fonts().map_err(Error::Here)? {
+            found.extend(self.history.unasked_fonts(&fonts)?);
+        }
         let open = self.mac.open().map_err(Error::Here)?;
         let places = Places::look(self.profile, &self.history, &open.project)?;
-        for (sha256, file) in files.iter().filter(|(_, file)| file.kind != Kind::Font) {
+        for (sha256, file) in files {
             let asked = found.iter().any(|one| one.at.key() == sha256.as_str());
             if asked || places.ours(sha256) || places.left(sha256) {
                 continue;
@@ -369,7 +372,10 @@ impl Shared<'_> {
                     name: file.name.clone(),
                     path,
                     size,
-                    at: At::Original(sha256.to_string()),
+                    at: match file.kind {
+                        Kind::Font => At::Font(sha256.to_string()),
+                        _ => At::Original(sha256.to_string()),
+                    },
                 });
             }
         }
@@ -380,6 +386,7 @@ impl Shared<'_> {
             name: crate::wire::shown(&file.name),
             path: Some(file.path.clone()).filter(|path| !path.starts_with(self.profile)),
             size: file.size,
+            font: matches!(file.at, At::Font(_)),
             names: file.at.key(),
         });
         let question = Question::FromHere(shown.collect());
