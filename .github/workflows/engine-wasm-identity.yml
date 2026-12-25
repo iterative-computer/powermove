@@ -19,6 +19,10 @@ on:
       - '.github/workflows/engine-wasm-identity.yml'
 permissions:
   contents: read
+# A newer push to the pull request makes the older run's answer moot: free its Mac.
+concurrency:
+  group: engine-wasm-identity-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   identity:
     # The reference architecture (aarch64-apple-darwin, section 19).
