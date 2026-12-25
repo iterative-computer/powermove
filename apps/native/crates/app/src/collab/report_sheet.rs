@@ -23,7 +23,7 @@ fn surface(what: &str) -> Surface {
         vec![reason],
         "Send Report",
     );
-    sheet.line = Some(format!("Powermove’s team reads this. {what} isn’t told."));
+    sheet.line = Some(format!("Powermove reads this. {what} isn’t told."));
     if let Some(send) = sheet.buttons.iter_mut().find(|b| b.id == "apply") {
         send.enabled = false;
     }

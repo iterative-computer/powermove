@@ -47,6 +47,8 @@ pub mod share_sheet;
 pub mod sync;
 pub mod team_sheet;
 pub mod told;
+#[cfg(test)]
+mod words_tests;
 
 /// In the profile.
 const FILE: &str = "workspaces.json";
@@ -362,7 +364,7 @@ pub fn why(error: &Error) -> String {
     match (refusal.code.as_str(), refusal.reason.as_deref()) {
         ("no_such_handle", _) => "Nobody has this handle.".into(),
         ("already_in", _) => "They’re already here.".into(),
-        ("last_owner", _) => "A team needs an owner. Make someone else an owner first.".into(),
+        ("last_owner", _) => "A workspace needs an owner. Make someone else an owner first.".into(),
         ("own_workspace", _) => "Your own workspace is only you.".into(),
         ("invite_closed", _) => "This invite isn’t open any more. Ask for a new one.".into(),
         ("project_exists", _) => "This project was shared again since. Open that one.".into(),
@@ -371,7 +373,7 @@ pub fn why(error: &Error) -> String {
         ("not_cardholder", _) => "Another owner’s card pays for this workspace, so only they can change that.".into(),
         ("payment_disputed", _) => "A payment for storage is disputed. Nothing can be added until that is settled.".into(),
         ("limit_too_high", _) => "That’s more than this workspace can have yet. Choose less.".into(),
-        ("limit_reached", Some("teams")) => limit("teams"),
+        ("limit_reached", Some("teams")) => "That’s as many workspaces as an account can have.".into(),
         ("limit_reached", Some("members")) => limit("people"),
         ("limit_reached", Some("guests")) => limit("guests"),
         ("limit_reached", Some("projects")) => limit("projects"),

@@ -684,7 +684,7 @@ impl ProjectLibrary {
         rows.extend(teams.into_iter().map(|(id, name)| go(name.clone(), Place::Team(id.clone()))));
         rows.extend([None, go(WITH_ME.into(), Place::WithMe), None]);
         if crate::collab::can_make_team(cx) {
-            rows.push(Some(("New Team…".into(), PlaceChoice::NewTeam)));
+            rows.push(Some(("New Workspace…".into(), PlaceChoice::NewTeam)));
         }
         rows.push(Some(("Workspace Settings…".into(), PlaceChoice::Settings)));
         rows

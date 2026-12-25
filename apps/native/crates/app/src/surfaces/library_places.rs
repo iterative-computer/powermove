@@ -161,10 +161,6 @@ impl Scope {
             _ => None,
         }
     }
-    /// What the cloud has of `cloud`.
-    pub fn shared(&self, cloud: &str) -> Option<&Shared> {
-        self.shared.iter().find(|s| s.id == cloud)
-    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! New Team…: a name, and Home stands in the new team.
+//! New Workspace…: a name, and Home stands in the new one.
 use super::{form::Form, told::Told};
 use crate::{
     dialogs::{DialogId, Field, NativePiece, Surface, WindowId},
@@ -11,8 +11,8 @@ use pm_design::Tokens;
 use serde_json::json;
 use std::{cell::Cell, rc::Rc};
 
-/// Under the name: a team is no use for sharing before it has a plan.
-const PLAN: &str = "Everyone in a team can work on all its projects. A team has a plan of its own, which its owners choose in Settings.";
+/// Under the name: it is no use for sharing before it has a plan.
+const PLAN: &str = "Everyone in a workspace works on all its projects. Each has a plan of its own, which its owners choose in Settings.";
 
 /// With `called` in it already.
 pub fn surface(called: &str) -> Surface {
@@ -21,7 +21,7 @@ pub fn surface(called: &str) -> Surface {
     let mut sheet = Surface::sheet(
         DialogId("new-team".into()),
         WindowId("library".into()),
-        "New Team",
+        "New Workspace",
         vec![name],
         "Create",
     );
@@ -31,7 +31,7 @@ pub fn surface(called: &str) -> Surface {
     }
     sheet
 }
-/// `made` gets where the team's projects are listed.
+/// `made` gets where the new workspace's projects are listed.
 pub fn open(
     called: &str,
     told: Told,

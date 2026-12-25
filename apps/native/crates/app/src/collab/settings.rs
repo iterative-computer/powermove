@@ -411,8 +411,8 @@ impl Shown<'_> {
         if self.at.personal && !self.at.suspended && self.can_make_team {
             let team = row("team", WORKSPACE, "Work with Others", "action");
             rows.push(said(
-                button(team, "team", "New Team…", Value::Null),
-                "A team’s projects belong to everyone in it.",
+                button(team, "team", "New Workspace…", Value::Null),
+                "Everyone in a workspace works on all its projects.",
             ));
         }
         let Some(read) = &self.page.read else {
@@ -582,7 +582,7 @@ impl Shown<'_> {
             .collect();
         if rows.is_empty() {
             let line = match self.owner() {
-                true => "There is no plan for teams yet. Its projects stay on this Mac.",
+                true => "There is no plan for this workspace yet. Its projects stay on this Mac.",
                 false => "An owner has to choose one before projects can be shared.",
             };
             rows.push(said(row("plan", PLAN, "No Plan", "status"), line));
