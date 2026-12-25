@@ -100,6 +100,20 @@ each('a Library follows its person to a new Mac, and two that were apart merge',
   expect((await desk.push({ extensions: [move(glow, 'glow', both, back)] })).body.extensions[0]).toMatchObject({ commit: back.commit, removed: null });
 });
 
+each('a Mac that joined stands for what its person moved before', async (data, own) => {
+  const s = await studio(data), me = await own(data, s.owner), v1 = await lineOf(source('glow', '1')), v2 = await lineOf(source('glow', '2'), [v1.commit]);
+  await me.send([...v1.objects, ...v2.objects]);
+  for (const [from, to] of [[null, v1], [v1, v2]] as const) expect((await s.owner.ask('POST', `${me.at}/push`, { extensions: [move(glow, 'glow', from, to)] })).status).toBe(200);
+  const desk = await me.joined(), laptop = await me.joined([], await me.newMac('Laptop')), same = { extensions: [move(glow, 'glow', v2, v2)] };
+  expect((await me.state()).extensions[0]).toMatchObject({ commit: v2.commit, mac: null, yours: { commit: v2.commit, mac: null } });
+  // Not with the sign-in alone, and an older version says nothing of the newest.
+  expect(code(await s.owner.ask('POST', `${me.at}/push`, same))).toEqual([403, 'mac_required']);
+  expect((await desk.push({ extensions: [move(glow, 'glow', v1, v1)] })).body.extensions[0].yours).toMatchObject({ commit: v2.commit, mac: null });
+  expect((await desk.push(same)).body.extensions[0]).toMatchObject({ commit: v2.commit, yours: { commit: v2.commit, mac: { id: desk.macId, asks: false } } });
+  // Once one does, it stays that one's.
+  expect((await laptop.push(same)).body.extensions[0].yours.mac.id).toBe(desk.macId);
+});
+
 each('while a Library syncs its lines move only from a Mac that joined, by whichever way', async (data, own) => {
   const s = await studio(data), me = await own(data, s.owner), v1 = await lineOf(source('glow', '1')), v2 = await lineOf(source('glow', '2'), [v1.commit]);
   await me.send([...v1.objects, ...v2.objects]);
