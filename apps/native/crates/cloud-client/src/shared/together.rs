@@ -130,9 +130,10 @@ impl Shared<'_> {
                 extension: name.to_owned(),
                 reaches: reaches.clone(),
             };
-            if self.person.is_none()
-                || (!reaches.is_empty() && answers.reply(question.clone())? != Reply::Yes)
-            {
+            // Those in this workspace were named when it joined.
+            let more = !reaches.readers.is_empty()
+                || reaches.people.iter().any(|x| x.workspace_id != link.workspace && !x.people.is_empty());
+            if self.person.is_none() || (more && answers.reply(question.clone())? != Reply::Yes) {
                 return Err(question.ask().into());
             }
             let readers = reaches.shown();
