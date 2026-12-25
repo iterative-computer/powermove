@@ -285,16 +285,20 @@ pub fn versions(history: &ProjectHistory, args: &Value) -> pm_mcp::Result<Value>
             .collect();
         return Ok(json!({ "versions": versions, "more": touched.len() > limit, "note": NOTE }));
     }
-    let log = history.log(usize::MAX).map_err(invalid)?;
-    let from = match args["before"].as_str() {
-        None => 0,
-        Some(id) => (log.iter().position(|version| version.id.to_string() == id))
-            .map(|at| at + 1)
+    // One more says whether there are more.
+    let most = limit.saturating_add(1);
+    let log = match args["before"].as_str() {
+        None => history.log(most).map_err(invalid)?,
+        Some(id) => (ObjectId::from_hex(id.as_bytes()).ok())
+            .map(|id| history.log_before(id, most))
+            .transpose()
+            .map_err(invalid)?
+            .flatten()
             .ok_or_else(|| pm_mcp::Error::invalid("That version isn’t in the project’s history."))?,
     };
     let sent = history.in_cloud().map_err(invalid)?;
     let names = history.names().map_err(invalid)?;
-    let versions: Vec<Value> = (log[from..].iter().take(limit))
+    let versions: Vec<Value> = (log.iter().take(limit))
         .map(|version| {
             let mut shown = shown(version);
             if let Some(name) = names.get(&version.id) {
@@ -304,8 +308,7 @@ pub fn versions(history: &ProjectHistory, args: &Value) -> pm_mcp::Result<Value>
             shown
         })
         .collect();
-    let more = log.len() > from + versions.len();
-    Ok(json!({ "versions": versions, "more": more, "note": NOTE }))
+    Ok(json!({ "versions": versions, "more": log.len() > limit, "note": NOTE }))
 }
 /// What of a layer differs, as the app calls it.
 fn changed(before: Option<&[u8]>, after: Option<&[u8]>) -> Vec<String> {

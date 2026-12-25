@@ -18,16 +18,23 @@ use pm_project_history::{
 };
 use std::collections::BTreeMap;
 
+/// Who has the branch this Mac is on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Presence {
+    /// Everyone in the project.
+    Shared,
+    /// Only this Mac, until it is pushed.
+    OnlyHere,
+    /// It was taken away for everyone. What this Mac has of it stays.
+    Removed(Removed),
+}
 /// Where a project is against the cloud.
 #[derive(Clone, Debug, PartialEq)]
 pub struct State {
     pub role: Role,
     /// The branch this is about, which this Mac was on.
     pub branch: BranchId,
-    /// The cloud has it. A push gives it one that is only here.
-    pub there: bool,
-    /// It was taken away for everyone. What this Mac has of it stays.
-    pub removed: Option<Removed>,
+    pub presence: Presence,
     /// Its newest version there, which is here to look at.
     pub newest: Option<ObjectId>,
     /// The project isn't here yet: [`Shared::receive`] goes on with it.
@@ -97,16 +104,21 @@ impl Shared<'_> {
         let Some(link) = self.link()? else {
             return Ok(None);
         };
-        let refs = self.look(&link)?;
-        let (branch, there) = (self.history.branch()?, self.there(&refs)?);
         let arriving = self.arriving()?;
-        if !arriving {
-            self.know(&link, &refs)?;
-        }
-        let removed = match there {
-            true => None,
-            false => self.removed_branches()?.into_iter().find(|b| b.id == branch && b.by.is_some()),
+        let refs = match arriving {
+            true => self.look(&link)?,
+            false => self.learn(&link, || self.look(&link))?,
         };
+        let branch = self.history.branch()?;
+        let gone = |b: &Removed| b.id == branch && b.by.is_some();
+        let presence = match self.there(&refs)? {
+            true => Presence::Shared,
+            false => match self.removed_branches()?.into_iter().find(gone) {
+                Some(removed) => Presence::Removed(removed),
+                None => Presence::OnlyHere,
+            },
+        };
+        let there = presence == Presence::Shared;
         let mut behind = Behind::default();
         let mut lacking = false;
         if let Some(project) = &refs.project
@@ -170,8 +182,7 @@ impl Shared<'_> {
         let state = State {
             role: refs.role,
             branch,
-            there,
-            removed,
+            presence,
             newest: refs.project.as_ref().filter(|_| there && !arriving).map(|project| project.commit.0),
             arriving,
             ahead,

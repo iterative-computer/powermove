@@ -10,8 +10,7 @@ use crate::{Author, ObjectId, ProjectHistory, Result, Version};
 use pm_ext_history::repo::Repo;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
-    rc::Rc,
+    collections::{BinaryHeap, HashMap, HashSet},
 };
 
 /// The version of this Mac's that one somebody else sent stands for.
@@ -131,21 +130,84 @@ impl<'r> Past<'r> {
     /// of every merge, and after a version what it stands for that its parent
     /// hasn't.
     pub fn log(&self, from: ObjectId, limit: usize) -> Result<Vec<Version>> {
-        let (mut out, mut seen) = (vec![], HashSet::new());
-        let mut next = vec![(from, Rc::new(HashSet::new()))];
-        while let Some((id, known)) = next.pop().filter(|_| out.len() < limit) {
-            if known.contains(&id) || !seen.insert(id) {
+        self.listed(from).take(limit).collect()
+    }
+    /// [`Past::log`] from after `before` on, if that is in it.
+    pub fn log_before(&self, from: ObjectId, before: ObjectId, limit: usize) -> Result<Option<Vec<Version>>> {
+        let mut listed = self.listed(from);
+        for version in &mut listed {
+            if version?.id == before {
+                return Ok(Some(listed.take(limit).collect::<Result<_>>()?));
+            }
+        }
+        Ok(None)
+    }
+    fn listed(&self, from: ObjectId) -> impl Iterator<Item = Result<Version>> {
+        let mut listing = Listing { past: self, seen: HashSet::new(), next: vec![(from, vec![])], held: vec![] };
+        std::iter::from_fn(move || listing.next().transpose())
+    }
+}
+/// A log, read no further than it is asked for.
+struct Listing<'p, 'r> {
+    past: &'p Past<'r>,
+    seen: HashSet<ObjectId>,
+    /// What comes next, last first, and which of `held` is listed elsewhere.
+    next: Vec<(ObjectId, Vec<usize>)>,
+    held: Vec<Held>,
+}
+/// A version and what is before it, as far back as was read.
+struct Held {
+    read: HashSet<ObjectId>,
+    next: BinaryHeap<(i64, ObjectId)>,
+}
+/// How far the clocks of two Macs may be apart, in seconds.
+const APART: i64 = 24 * 60 * 60;
+impl Listing<'_, '_> {
+    fn next(&mut self) -> Result<Option<Version>> {
+        while let Some((id, elsewhere)) = self.next.pop() {
+            if self.seen.contains(&id) {
                 continue;
             }
-            let version = self.repo.version(id)?;
-            next.extend(version.parent.map(|parent| (parent, known.clone())));
-            if let Some(whole) = self.whole(id)? {
-                let parents = self.all(version.parent)?;
-                next.push((whole, Rc::new(known.union(&parents).copied().collect())));
+            let version = self.past.repo.version(id)?;
+            let mut listed = false;
+            for &held in &elsewhere {
+                listed |= self.held[held].has(self.past, &version)?;
             }
-            out.push(version);
+            if listed {
+                continue;
+            }
+            self.seen.insert(id);
+            self.next.extend(version.parent.map(|parent| (parent, elsewhere.clone())));
+            if let Some(whole) = self.past.whole(id)? {
+                let mut elsewhere = elsewhere;
+                if let Some(parent) = version.parent {
+                    elsewhere.push(self.held.len());
+                    self.held.push(Held::of(self.past, parent)?);
+                }
+                self.next.push((whole, elsewhere));
+            }
+            return Ok(Some(version));
         }
-        Ok(out)
+        Ok(None)
+    }
+}
+impl Held {
+    fn of(past: &Past<'_>, id: ObjectId) -> Result<Self> {
+        Ok(Self { read: [id].into(), next: [(past.repo.version(id)?.time, id)].into() })
+    }
+    fn has(&mut self, past: &Past<'_>, version: &Version) -> Result<bool> {
+        while !self.read.contains(&version.id)
+            && self.next.peek().is_some_and(|(time, _)| *time >= version.time - APART)
+            && let Some((_, id)) = self.next.pop()
+        {
+            // What it says it holds comes with everything before that.
+            let before: Vec<_> = past.before(id)?.into_iter().filter(|id| !self.read.contains(id)).collect();
+            self.read.extend(past.held(id)?);
+            for id in before {
+                self.next.push((past.repo.version(id)?.time, id));
+            }
+        }
+        Ok(self.read.contains(&version.id))
     }
 }
 /// Notes that `one`, which somebody else sent, holds everything `whole` does.

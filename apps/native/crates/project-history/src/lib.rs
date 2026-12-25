@@ -61,7 +61,7 @@ mod tests;
 mod touched;
 pub mod undone;
 
-pub use branches::{Branch, BranchId, Entry, Kind, LABEL, MERGED, cut, label};
+pub use branches::{Branch, BranchId, Entry, InCloud, Kind, LABEL, MERGED, cut, label};
 pub use brought::{At, Brought, Unasked, is_sequence};
 pub use copies::{Placed, new_project_id, place};
 pub use fonts::KeptFonts;
@@ -344,6 +344,7 @@ impl ProjectHistory {
             Some(now) if !repo.contains(commit, now)? => return Ok(false),
             _ => repo.point(&cloud, commit, now)?,
         }
+        self.took()?;
         Ok(true)
     }
 
@@ -509,6 +510,15 @@ impl ProjectHistory {
             return Ok(vec![]);
         };
         Past::of(&repo)?.log(head, limit)
+    }
+    /// The `limit` versions listed after `before`; `None` when it isn't one
+    /// of them.
+    pub fn log_before(&self, before: ObjectId, limit: usize) -> Result<Option<Vec<Version>>> {
+        let repo = self.existing()?;
+        let Some(head) = repo.named(&self.main()?)? else {
+            return Ok(None);
+        };
+        Past::of(&repo)?.log_before(head, before, limit)
     }
     /// The history as a person reads it: the newest `limit` versions, those
     /// one author saved close together as one entry. A version that says

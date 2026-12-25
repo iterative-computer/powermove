@@ -445,7 +445,7 @@ impl Controller {
 mod tests {
     use super::*;
     use pm_cloud_client::{
-        shared::Behind,
+        shared::{Behind, Presence},
         wire::{ExtensionId, Sha1, people::Role, sync::Guests},
     };
     const ID: &str = "ext_00000000-0000-4000-8000-000000000001";
@@ -465,8 +465,7 @@ mod tests {
         State {
             role,
             branch: Default::default(),
-            there: true,
-            removed: None,
+            presence: Presence::Shared,
             newest: None,
             arriving: false,
             ahead: 0,

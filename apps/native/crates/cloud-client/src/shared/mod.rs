@@ -35,7 +35,7 @@ pub use ask::{
 };
 pub use back::{Earlier, GoBack, WentBack};
 pub use branch::{Cross, Removed};
-pub use check::{Behind, State};
+pub use check::{Behind, Presence, State};
 pub use guest::{GuestChange, Settled};
 pub(crate) use lines::{author, fetch_line};
 pub(crate) use secrets::in_extension;

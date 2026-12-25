@@ -5,7 +5,7 @@ use super::{
     interrupted::{STEPS, What, copy_is_its_own, disk_for, layers_of, run},
     *,
 };
-use pm_cloud_client::shared::Mac as _;
+use pm_cloud_client::shared::{Mac as _, Presence};
 use pm_kernel::project_changes;
 use pm_project_history::{BranchId, Kind};
 
@@ -507,7 +507,7 @@ fn a_pull_undone_on_one_branch_is_offered_again_there_only() {
     p.two.branch_off("Short");
     // Everyone gets it before anything is changed there.
     p.two.push();
-    assert!(p.two.state().there);
+    assert_eq!(p.two.state().presence, Presence::Shared);
     p.one.state();
     assert_eq!(p.one.branches(), ["Main", "Short"]);
     p.two.switch("Main");
@@ -663,7 +663,7 @@ fn two_people_and_a_branch() {
     let Pair { sam, one, two, .. } = &p;
     two.branch_off("Short");
     let state = two.state();
-    assert_eq!((state.there, state.ahead, state.behind.count(), state.removed.is_none()), (false, 0, 0, true));
+    assert_eq!((state.presence, state.ahead, state.newer.count()), (Presence::OnlyHere, 0, 0));
     let clip = p.ada.0.path().join("clip.bin");
     fs::write(&clip, "a clip").unwrap();
     two.brings(&[&clip], &[]);
@@ -675,7 +675,7 @@ fn two_people_and_a_branch() {
     });
     two.push();
     let state = two.state();
-    assert_eq!((state.there, state.ahead, state.behind.count()), (true, 0, 0));
+    assert_eq!((state.presence, state.ahead, state.newer.count()), (Presence::Shared, 0, 0));
     // Sam is told of the branch and stays where they are.
     one.sets("a", "Sam's");
     one.push();
@@ -743,6 +743,13 @@ fn two_people_and_a_branch() {
     one.shared(|shared| shared.restore_branch(&shared.removed_branches()?[0])).unwrap();
     two.state();
     assert_eq!((one.branches().len(), two.branches().len()), (2, 2));
+    // Whoever is on it is told who took it away.
+    two.switch("Short");
+    one.shared(|shared| shared.remove_branch(&short)).unwrap();
+    let Presence::Removed(removed) = two.state().presence else { panic!("{:?}", two.state().presence) };
+    assert_eq!((&removed.id, removed.by.unwrap().0.as_str()), (&short, "Sam"));
+    one.shared(|shared| shared.restore_branch(&shared.removed_branches()?[0])).unwrap();
+    assert_eq!(two.state().presence, Presence::Shared);
     // Someone's own cloud says the same.
     assert_eq!(sam.cloud().refs(&one.link()).unwrap().branches.unwrap().len(), 1);
 }
@@ -861,6 +868,68 @@ fn a_name_given_alone_is_the_one_shown_once_back() {
         let here = two.history().names().unwrap().remove(&version);
         assert_eq!((here.as_deref(), there(&two).as_deref()), (name, name));
     }
+}
+
+/// A look at the cloud can take a while. What was named and sent in it is not
+/// what its answer says, and stays.
+#[test]
+fn a_name_sent_while_the_cloud_is_looked_at_stays() {
+    let mut p = pair("film", &[layer("a", None)], |_| {});
+    let version = p.two.history().head().unwrap().unwrap();
+    for at in 1..STEPS {
+        let (history, cloud, project) = (p.two.history(), p.two.here.cloud.clone(), p.two.link());
+        let name = format!("Named {at}");
+        let given = name.clone();
+        let ran = run(
+            &mut p.two,
+            What::Edit,
+            at,
+            None,
+            move |_| {
+                history.name_version(version, Some(&given)).unwrap();
+                cloud.name_version(&project, &pm_cloud_client::wire::Sha1(version), Some(&given)).unwrap();
+                history.sent_name(version, Some(&given)).unwrap();
+                true
+            },
+            |shared| shared.check(),
+        );
+        let step = format!("at {at}, {}", ran.at());
+        ran.done.unwrap().unwrap();
+        if !ran.happened {
+            return;
+        }
+        assert_eq!(p.two.history().names().unwrap().get(&version), Some(&name), "{step}");
+    }
+    panic!("more steps than that");
+}
+
+/// A push gets there and its answer doesn't: the next look finds it.
+#[test]
+fn what_got_there_is_sent_even_when_nobody_heard_so() {
+    let mut p = pair("film", &[layer("a", None)], |_| {});
+    let mut unheard = 0;
+    for at in 1..STEPS {
+        p.two.sets("a", &format!("Ada {at}"));
+        let answers = Answers::default();
+        let ran = run(&mut p.two, What::Offline, at, None, |_| false, |shared| {
+            shared.push(Push { answers: &answers, workspace: None })
+        });
+        p.two.here.mac.save().unwrap();
+        let state = p.two.state();
+        let there = p.two.here.cloud.refs(&p.two.link()).unwrap().project.unwrap().commit.0;
+        let entries = p.two.history().entries(99).unwrap();
+        assert!(entries.iter().find(|entry| entry.version.id == there).unwrap().sent, "at {at}, {}", ran.at());
+        let newest = p.two.history().head().unwrap() == Some(there);
+        assert_eq!(state.ahead == 0, newest, "at {at}, {}", ran.at());
+        unheard += usize::from(newest && matches!(ran.done, Some(Err(_))));
+        let sent = p.two.try_push(&Answers::default(), None);
+        assert_eq!(matches!(sent, Pushed::Nothing), newest, "at {at}, {}: {sent:?}", ran.at());
+        if !ran.happened {
+            assert!(unheard > 0);
+            return;
+        }
+    }
+    panic!("more steps than that");
 }
 
 /// Which versions the others have is the same whoever looks.
@@ -1043,7 +1112,7 @@ fn a_history_started_again_leaves_each_their_branch() {
     p.one.state();
     assert_eq!(p.one.branches(), ["Main"]);
     let state = p.two.state();
-    assert_eq!((state.there, p.two.branch().as_str()), (false, "Short"));
+    assert_eq!((state.presence, p.two.branch().as_str()), (Presence::OnlyHere, "Short"));
     let hers = names(&p.two.project());
     assert_eq!((&*hers["a"], &*hers["b"]), ("Not pushed", "Not pushed either"));
     p.two.pull();

@@ -17,23 +17,20 @@ use crate::{
     Error, Result,
     wire::{
         Sha1, Sha256, Time, Uuid,
-        sync::{ProjectRef, Refs, RemovedBranch, SyncRefusal},
+        sync::{self, ProjectRef, Refs, RemovedBranch, SyncRefusal},
     },
 };
 use pm_ext_history::ObjectId;
 use pm_kernel::project_merge;
 use pm_model::{Value, shared_tree::{self, Files}};
 use pm_project_history::{
-    BranchId, MERGED, ProjectHistory,
+    BranchId, InCloud, MERGED, ProjectHistory,
     loads::{List, Says},
     pull::{CROSSED, Pull as Journal},
     undone::Brought,
 };
 use pm_text::project_fonts::{self, FontsLock};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::{collections::BTreeMap, path::PathBuf};
 
 const TRIES: usize = 5;
 
@@ -340,9 +337,8 @@ impl Shared<'_> {
             return Err(pm_project_history::Error::OnBranch.into());
         }
         if let Some((link, id)) = self.in_cloud(branch)? {
-            let refs = self.transfer.ask(|_| self.cloud.refs(&link.project))?;
             let seen = self.history.branches()?.into_iter().find(|b| b.id == *branch).and_then(|b| b.cloud);
-            self.know(&link, &refs)?;
+            let refs = self.learn(&link, || self.transfer.ask(|_| self.cloud.refs(&link.project)))?;
             let now = refs.branches.iter().flatten().find(|b| b.id == id).map(|b| b.newest.commit);
             if now.is_some_and(|now| Some(now.0) != seen) {
                 return Err(Error::Here("Somebody worked on this branch meanwhile. Look at it again first.".into()));
@@ -383,11 +379,11 @@ impl Shared<'_> {
             let link = self.linked()?;
             let id = Uuid::new(branch.id.as_str()).ok_or(Error::Unexpected)?;
             let mut name = None;
-            let refs = self.free_name(&branch.name, |other| {
+            self.free_name(&branch.name, |other| {
                 name = (other != branch.name).then(|| other.to_owned());
                 self.transfer.ask(|_| self.cloud.restore_branch(&link.project, &id, name.as_deref()))
             })?;
-            self.know(&link, &refs)?;
+            self.learn(&link, || self.transfer.ask(|_| self.cloud.refs(&link.project)))?;
         }
         match self.history.restore_branch(&branch.id) {
             // This Mac never had it.
@@ -447,6 +443,7 @@ impl Shared<'_> {
                 refs => return refs,
             }
         }
+        let since = self.history.changes()?;
         let mut refs = self.transfer.ask(|_| self.cloud.refs(project))?;
         let Some(id) = &id else {
             return Ok(refs);
@@ -455,7 +452,7 @@ impl Shared<'_> {
             return ask(id);
         }
         if let Some(main) = refs.project.take() {
-            self.know(link, &refs)?;
+            self.know(link, &refs, since)?;
             let from = match self.history.sent()? {
                 Some(sent) => sent,
                 // Made before the project was shared: it goes on from what
@@ -469,26 +466,45 @@ impl Shared<'_> {
         }
         Ok(refs)
     }
+    /// Asks what the cloud has and has this Mac know it: again when something
+    /// went there from here meanwhile, which the answer may be from before.
+    pub(super) fn learn(&self, link: &Link, ask: impl Fn() -> Result<Refs>) -> Result<Refs> {
+        for _ in 1..TRIES {
+            let since = self.history.changes()?;
+            let refs = ask()?;
+            if self.know(link, &refs, since)? {
+                return Ok(refs);
+            }
+        }
+        // The next look knows it.
+        ask()
+    }
     /// Has this Mac know every branch the cloud has, with its newest version,
-    /// and what people called versions.
-    pub(super) fn know(&self, link: &Link, refs: &Refs) -> Result<()> {
+    /// and what people called versions. False when what `refs` say may be from
+    /// before something that went there after `since`
+    /// ([`pm_project_history::InCloud`]).
+    fn know(&self, link: &Link, refs: &Refs, since: u64) -> Result<bool> {
         let Some(branches) = &refs.branches else {
-            return Ok(());
+            return Ok(true);
         };
         let main = refs.main.iter().map(|main| (BranchId::default(), String::new(), main.commit.0));
-        let others = branches.iter().filter_map(|b| {
-            Some((BranchId::new(b.id.as_str())?, b.name.clone(), b.newest.commit.0))
-        });
-        let there: Vec<_> = main.chain(others).collect();
-        for (.., newest) in &there {
+        let id = |b: &sync::Branch| BranchId::new(b.id.as_str());
+        let others = branches.iter().filter_map(|b| Some((id(b)?, b.name.clone(), b.newest.commit.0)));
+        let says = InCloud {
+            since,
+            branches: main.chain(others).collect(),
+            makers: branches.iter().filter_map(|b| Some((id(b)?, author(&b.made_by).name))).collect(),
+            names: refs.names.iter().flatten().map(|named| (named.commit.0, named.name.clone())).collect(),
+        };
+        for (.., newest) in &says.branches {
             self.fetch_project(link, *newest)?;
         }
-        self.history.note_cloud_branches(&there)?;
-        self.history.note_makers(branches.iter().filter_map(|b| Some((BranchId::new(b.id.as_str())?, author(&b.made_by).name))))?;
-        // `refs` are from before those that are sent now.
-        let names = refs.names.iter().flatten().map(|named| (named.commit.0, named.name.clone()));
-        self.history.note_cloud_names(&names.collect::<Vec<_>>())?;
-        self.send_names(link)
+        let known = self.history.note_cloud(&says)?;
+        if known {
+            // `refs` are from before those that are sent now.
+            self.send_names(link)?;
+        }
+        Ok(known)
     }
     /// Makes the branch this Mac is on in the cloud, at `from`.
     pub(super) fn start_branch(&self, link: &Link, from: Sha1) -> Result<()> {

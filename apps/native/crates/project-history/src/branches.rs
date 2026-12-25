@@ -100,6 +100,18 @@ pub struct Branch {
     pub was_here: bool,
 }
 
+/// What the cloud said it has.
+#[derive(Clone, Debug, Default)]
+pub struct InCloud {
+    /// What [`ProjectHistory::changes`] was before it was asked.
+    pub since: u64,
+    /// By id, name and newest version.
+    pub branches: Vec<(BranchId, String, ObjectId)>,
+    /// Who made each.
+    pub makers: Vec<(BranchId, String)>,
+    /// What people called versions.
+    pub names: Vec<(ObjectId, String)>,
+}
 /// What a version is, beside what it says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -145,6 +157,9 @@ pub(crate) struct Known {
     /// more goes from here too, whenever that is noticed.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     removing: BTreeSet<String>,
+    /// How often any of this changed, or the cloud took something from here:
+    /// what was read of it before that is out of date.
+    changes: u64,
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
 }
@@ -226,6 +241,7 @@ impl ProjectHistory {
         let before = known.clone();
         let done = change(&mut known);
         if known != before {
+            known.changes = before.changes + 1;
             let bytes = serde_json::to_vec_pretty(&known).map_err(storage)?;
             write_whole(&self.dir().join("branches.json"), &bytes)?;
         }
@@ -397,7 +413,8 @@ impl ProjectHistory {
         if let Some(here) = here {
             repo.unname(&id.here(), here)?;
         }
-        self.change_known(|known| drop(known.removing.remove(id.as_str())))
+        self.change_known(|known| drop(known.removing.remove(id.as_str())))?;
+        self.took()
     }
     /// Keeps `newest`, what this Mac had of `id` when it was taken away once,
     /// as a branch of its own that was.
@@ -462,24 +479,58 @@ impl ProjectHistory {
             repo.point(&id.here(), kept, None)?;
         }
         repo.unname(&id.removed(), kept)?;
-        self.change_known(|known| drop(known.unsent.remove(id.as_str())))
+        self.change_known(|known| drop(known.unsent.remove(id.as_str())))?;
+        self.took()
     }
-    /// Notes the branches the cloud has, whose versions are here already, by
-    /// id, name and newest version. The one this Mac is on moves with a push
-    /// or a pull. One it doesn't have any more, with
-    /// nothing of this Mac's on it, goes; one with work of this Mac's stays,
-    /// as a branch nobody else has.
-    pub fn note_cloud_branches(&self, there: &[(BranchId, String, ObjectId)]) -> Result<()> {
+    /// To ask before the cloud is ([`InCloud::since`]).
+    pub fn changes(&self) -> Result<u64> {
+        Ok(self.known()?.changes)
+    }
+    /// What the cloud has moved, as far as this Mac knows.
+    pub(crate) fn took(&self) -> Result<()> {
+        self.change_known(|known| known.changes += 1)
+    }
+    /// Notes what the cloud has, the versions being here already. False when
+    /// something changed since it was asked: it is to be asked again. The
+    /// branch this Mac is on moves with a push or a pull, unless this Mac's
+    /// has all of it. A branch the cloud doesn't have any more, with nothing
+    /// of this Mac's on it, goes; one with work of this Mac's stays, as a
+    /// branch nobody else has. What was named here and not sent stays.
+    pub fn note_cloud(&self, says: &InCloud) -> Result<bool> {
         let _held = self.lock()?;
+        if self.changes()? != says.since {
+            return Ok(false);
+        }
+        self.note_cloud_branches(&says.branches)?;
+        self.change_known(|known| {
+            known.makers.extend(says.makers.iter().map(|(id, who)| (id.to_string(), who.clone())));
+            known.versions.retain(|_, named| named.unsent);
+            for (id, name) in &says.names {
+                let named = Named { name: Some(name.clone()), unsent: false };
+                known.versions.entry(id.to_string()).or_insert(named);
+            }
+        })?;
+        Ok(true)
+    }
+    fn note_cloud_branches(&self, there: &[(BranchId, String, ObjectId)]) -> Result<()> {
         let repo = self.existing()?;
         let current = self.branch()?;
-        for (id, _, newest) in there.iter().filter(|(id, ..)| *id != current) {
+        for (id, _, newest) in there {
             let before = repo.named(&id.cloud())?;
-            if before == Some(*newest) {
-                self.bring_back(&repo, id)?;
+            if *id == current {
+                // The answer to a push that got there never came.
+                if let Some(here) = repo.named(&id.here())?
+                    && before != Some(*newest)
+                    && repo.contains(here, *newest)?
+                {
+                    self.move_cloud(&repo, *newest)?;
+                }
                 continue;
             }
-            repo.point(&id.cloud(), *newest, before)?;
+            if before != Some(*newest) {
+                repo.point(&id.cloud(), *newest, before)?;
+                self.took()?;
+            }
             self.bring_back(&repo, id)?;
         }
         self.change_known(|known| {
@@ -502,15 +553,10 @@ impl ProjectHistory {
                 self.take_away(&repo, &id)?;
             } else if let Some(cloud) = cloud {
                 repo.unname(&id.cloud(), cloud)?;
+                self.took()?;
             }
         }
         Ok(())
-    }
-
-    /// Notes who made each branch the cloud has.
-    pub fn note_makers(&self, makers: impl IntoIterator<Item = (BranchId, String)>) -> Result<()> {
-        let _held = self.lock()?;
-        self.change_known(|known| known.makers.extend(makers.into_iter().map(|(id, who)| (id.to_string(), who))))
     }
 
     /// Names a version, or takes its name away.
@@ -545,9 +591,10 @@ impl ProjectHistory {
         let Some(repo) = self.repo()? else {
             return Ok(sent);
         };
-        for tip in self.branches()?.into_iter().filter_map(|branch| branch.cloud) {
-            if !sent.contains(&tip) {
-                sent.extend(repo.since_in_order(Some(tip), None)?);
+        let mut next: Vec<_> = self.branches()?.into_iter().filter_map(|branch| branch.cloud).collect();
+        while let Some(id) = next.pop() {
+            if sent.insert(id) {
+                next.extend(repo.parents(id)?);
             }
         }
         Ok(sent)
@@ -563,17 +610,6 @@ impl ProjectHistory {
             }
         }
         Ok(false)
-    }
-    /// Takes the names the cloud has. What was named here and not sent stays.
-    pub fn note_cloud_names(&self, there: &[(ObjectId, String)]) -> Result<()> {
-        let _held = self.lock()?;
-        self.change_known(|known| {
-            known.versions.retain(|_, named| named.unsent);
-            for (id, name) in there {
-                let named = Named { name: Some(name.clone()), unsent: false };
-                known.versions.entry(id.to_string()).or_insert(named);
-            }
-        })
     }
     /// The cloud has this name now.
     pub fn sent_name(&self, id: ObjectId, name: Option<&str>) -> Result<()> {
