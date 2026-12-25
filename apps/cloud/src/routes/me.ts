@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
-import { ApiError, Me, type MeDto } from '@powermove/registry/wire';
+import { ApiError, Me, PHOTO_LIMITS, Uuid, type MeDto } from '@powermove/registry/wire';
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Env } from '../env';
 import { user } from '../db/auth-schema';
@@ -10,6 +10,7 @@ import { apiOf, listingQuery, onlyNewer } from './store';
 import { isReserved } from '../handles';
 import { lineagesFor, toListing } from '../dto';
 import { canViewDetail } from '../lifecycle';
+import { callerOf, notFound } from '../access';
 import { requireSession } from './session';
 import { enforce } from '../abuse';
 import { projectGoneEmail } from '../email';
@@ -17,7 +18,8 @@ import { mail, membersOf, named, tell } from '../people';
 import { cardsOf, release } from '../billing/cardholder';
 import { endPlan, existingCustomer, forgetBilling, orUnavailable } from '../billing/checkout';
 import { outer } from '../db/list';
-import { jsonOf, readLimited } from '../body';
+import { jsonOf, readJsonLimited, readLimited } from '../body';
+import { photoOf, readPhoto, setAvatar } from '../avatar';
 
 /** The workspaces that go with an account: those nobody else owns. With others in one it must be `agreed` to, or handed over
     first. */
@@ -53,7 +55,7 @@ export const me = new Hono<Env>()
     );
     return c.json(
       {
-        user: { id: u.id, name: u.name, email: u.email, image: u.image },
+        user: { id: u.id, name: u.name, email: u.email, image: u.image, avatar: u.avatar },
         publisher: p ? { id: p.id, handle: p.handle, tombstoned: p.tombstonedAt !== null, verified: p.verifiedAt !== null } : null,
         settings: { rememberInstalls: settings?.rememberInstalls ?? true },
       } satisfies MeDto,
@@ -138,6 +140,12 @@ export const me = new Hono<Env>()
       return c.json({ settings: { rememberInstalls: result } });
     },
   )
+  .put('/avatar', async (c) => {
+    const s = requireSession(c);
+    await enforce(c, 'avatar_user', s.userId);
+    const asked = Me.SetAvatar.Req.shape.body.parse(await readJsonLimited(c, PHOTO_LIMITS.bytes * 4 / 3 + 1024));
+    return c.json({ avatar: await setAvatar(c.var.data, s.userId, 'photo' in asked ? { png: readPhoto(asked.photo) } : 'shuffle' in asked ? 'another' : asked) });
+  })
   .delete('/', async (c) => {
     const s = requireSession(c), text = await readLimited(c, 16 * 1024);
     // Shipped apps send none.
@@ -191,3 +199,11 @@ export const me = new Hono<Env>()
     const lineage = await lineagesFor(db, shown.map((row) => row.repo));
     return c.json({ items: shown.map((row) => toListing(row.repo, row.extension, row.owner, row.latest, lineage.get(row.repo.id) ?? null)) });
   });
+
+/** A photo is found by its id alone, which nobody is given who isn't shown its person. */
+export const photoRoutes = new Hono<Env>().get('/:id', async (c) => {
+  callerOf(c);
+  const png = await photoOf(c.var.data.db, Uuid.parse(c.req.param('id')));
+  if (!png) throw notFound();
+  return c.body(png, 200, { 'Content-Type': 'image/png', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store' });
+});

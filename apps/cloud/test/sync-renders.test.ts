@@ -6,16 +6,12 @@ import type { RenderRequest } from '@powermove/registry/wire';
 import { user } from '../src/db/auth-schema';
 import { rowsOf } from '../src/db/list';
 import { withData } from './db';
-import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, source, studio, type Files, type Studio } from './sync-fixture';
+import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, settings, source, studio, type Files, type Studio } from './sync-fixture';
 
 type Who = Studio['owner'];
 const code = (answer: { status: number; body: any }) => [answer.status, answer.body?.error?.code];
 const [glow, rig] = [extensionId(1), extensionId(2)];
 const line = (id: string, name: string, from: string | null, to: string) => ({ id, extensionId: name, from, to });
-const settings = {
-  format: { kind: 'hevc', tenBit: true, container: 'mp4' }, alpha: 'none', quality: 'high', size: { width: 1920, height: 1080 }, frameRate: { num: 24, den: 1 }, range: { start: 0, end: 705_600_000 },
-  audio: true, motionBlur: true, color: { kind: 'rec709Broadcast' }, precision: 'float16', dither: true, draftFromProxies: false, delivery: { hideCaptions: false, withoutDolbyVision: false },
-};
 const asset = (id: string, sha256: string, length = 1): Files => ({ [`assets/${id}.json`]: JSON.stringify({ kind: 'asset', id, media: { sha256, length }, value: { name: `${id}.mov` } }) });
 const running = (id: string, extensionId: string, tree: string) => ({ id, extensionId, tree });
 const notices = async (who: Who) => (await who.ask('GET', '/v2/notices')).body.items.filter((one: any) => one.kind.startsWith('render_')).map((one: any) => one.kind);

@@ -8,7 +8,7 @@ const SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 const BIT_DEPTHS: Record<number, number[]> = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] };
 
 /** True when `bytes` open with the PNG signature and a standard IHDR chunk, no side over `ICON_MAX_SIDE`. */
-function isIconPng(bytes: Uint8Array): boolean {
+export function isIconPng(bytes: Uint8Array): boolean {
   // Signature (8), then the first chunk: length (4), type (4), 13 bytes of IHDR, CRC (4).
   if (bytes.length < 33 || !SIGNATURE.every((value, index) => bytes[index] === value)) return false;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
