@@ -10,7 +10,7 @@ use crate::{
 use gpui::{App, AppContext as _, Context, WeakEntity};
 use pm_cloud_client::{
     Cloud, Error,
-    shared::render::fetch_video,
+    shared::render::{fetch_video, render_people},
     transfer::Transfer,
     wire::{
         Uuid,
@@ -19,6 +19,7 @@ use pm_cloud_client::{
 };
 use pm_compat_runner::shared_mac::{By, roomy};
 use pm_mcp::services::VideoOptions;
+use pm_project_history::BranchId;
 use pm_promedia::export_panel::Options;
 use pm_protocol::priority::ExportFormat;
 use serde_json::{Value, json};
@@ -207,10 +208,10 @@ fn close(profile: &Path, id: &Uuid) -> std::io::Result<()> {
     fs::create_dir_all(profile.join("renders"))?;
     fs::write(file, now.join("\n"))
 }
-fn read(cloud: &Cloud, project: &Uuid, account: &str, profile: &Path) -> Result<Read, Error> {
+fn read(cloud: &Cloud, (project, branch): (&Uuid, &BranchId), account: &str, profile: &Path) -> Result<Read, Error> {
     let closed = fs::read_to_string(closed(profile)).unwrap_or_default();
     let mine = newest(cloud.renders(project)?, account, &closed);
-    Ok(Some((cloud.render_people(project)?, mine)))
+    Ok(Some((render_people(cloud, project, branch)?, mine)))
 }
 impl Controller {
     /// Has the Export sheet offer other people's Macs, for a shared project,
@@ -263,13 +264,16 @@ impl Controller {
             #[cfg(not(debug_assertions))]
             let made = None;
             let project = match made {
-                Some(made) => Some(made),
-                None => here.shared(By::Person, |shared| Ok(shared.link()?.map(|link| link.project)))?,
+                Some(made) => Some((made, BranchId::default())),
+                None => here.shared(By::Person, |shared| {
+                    let branch = shared.history.branch()?;
+                    Ok(shared.link()?.map(|link| (link.project, branch)))
+                })?,
             };
-            let Some(project) = project else {
+            let Some((project, branch)) = project else {
                 return Ok(None);
             };
-            read(&here.cloud, &project, &here.account.id, &profile)
+            read(&here.cloud, (&project, &branch), &here.account.id, &profile)
         };
         Some((name, Box::new(work)))
     }

@@ -526,8 +526,9 @@ mod tests {
     fn titles(text: &str) -> serde_json::Value {
         serde_json::json!({"id": "p", "name": "Titles", "compId": "main", "compName": "Main",
             "w": 320, "h": 180, "fps": 30, "dur": 5, "bg": "#000000", "assets": {},
-            "layers": [{"id": "t", "name": "Title", "type": "text", "from": 1, "dur": 2,
-                "p": {"position.x": {"v": 160, "kf": []}, "position.y": {"v": 90, "kf": []}},
+            "layers": [{"id": "t", "name": "Title", "type": "text", "from": 1, "dur": 2, "on": true,
+                "p": {"position.x": {"v": 160, "kf": []}, "position.y": {"v": 90, "kf": []},
+                    "scale.x": {"v": 100, "kf": []}, "scale.y": {"v": 100, "kf": []}, "opacity": {"v": 100, "kf": []}},
                 "d": {"text": text, "font": "Helvetica", "weight": 400, "size": 60, "color": "#ffffff"}}],
             "comps": {"end": {"id": "end", "name": "End", "w": 640, "h": 360, "fps": 25, "dur": 2, "bg": "#000000", "layers": []}}})
     }
@@ -594,7 +595,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut then = titles("Hello");
         then["assets"] = serde_json::json!({"a": {"id": "a", "name": "gone.mov", "kind": "video", "sourcePath": "/gone.mov", "w": 320, "h": 180, "dur": 5}});
-        let clip = serde_json::json!({"id": "v", "name": "Clip", "type": "video", "from": 3, "dur": 2, "p": {}, "d": {"asset": "a"}});
+        let clip = serde_json::json!({"id": "v", "name": "Clip", "type": "video", "from": 3, "dur": 2, "on": true, "p": {}, "d": {"asset": "a"}});
         then["layers"].as_array_mut().unwrap().push(clip);
         let (actor, versions) = opened(dir.path(), &then);
         let first = versions.0.history.head().unwrap().unwrap();

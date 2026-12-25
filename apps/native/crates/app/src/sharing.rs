@@ -450,6 +450,7 @@ impl Controller {
         Link {
             project: kept.cloud_project.and_then(Uuid::new),
             workspace: kept.workspace.and_then(Uuid::new),
+            branch: kept.branch,
         }
     }
     /// The branch it is on, of a project that is a file.
