@@ -424,6 +424,7 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
             rest = others;
             axes.push(first);
             axes.sort_by(|a, b| a.property.cmp(&b.property));
+            clash.what = name.to_owned();
             if axes.len() > 1 {
                 let all: Vec<Clash> = axes.into_iter().map(one).collect();
                 let side = |side: fn(&Clash) -> &String| {
@@ -431,7 +432,7 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
                     values.dedup();
                     values.join(", ")
                 };
-                (clash.what, clash.mine, clash.theirs) = (name.to_owned(), side(|c| &c.mine), side(|c| &c.theirs));
+                (clash.mine, clash.theirs) = (side(|c| &c.mine), side(|c| &c.theirs));
                 clash.keys = all.into_iter().flat_map(|c| c.keys).collect();
             }
         }

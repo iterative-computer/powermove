@@ -143,10 +143,10 @@ fn parts(items: &[Item], asks: Option<&Asks>, lit: Option<usize>) -> Vec<Part> {
 /// What was done to what, without how much: "Moved later", "Shorter".
 fn kind(change: &Change) -> (String, String) {
     let Row { icon, detail, .. } = row(change);
-    let much = |word: &&str| !word.starts_with(|c: char| c.is_ascii_digit()) && !matches!(*word, "s" | "frame" | "frames");
+    let much = |word: &&str| !word.starts_with(|c: char| c.is_ascii_digit()) && !matches!(*word, "s" | "dB" | "frame" | "frames" | "to" | "over");
     (icon, capital(&detail.split(' ').filter(much).collect::<Vec<_>>().join(" ")))
 }
-fn capital(words: &str) -> String {
+pub(crate) fn capital(words: &str) -> String {
     let mut letters = words.chars();
     letters.next().map_or(String::new(), |first| first.to_uppercase().chain(letters).collect())
 }
@@ -179,14 +179,10 @@ pub fn row(change: &Change) -> Row {
         Kind::Changed => "changed",
         Kind::Removed => "removed",
     });
-    let value = |name: &str| {
-        let part = change.parts.iter().find(|part| part.name == name)?;
-        part.values.as_ref().map(|[was, is]| (was.as_str(), is.as_str()))
-    };
-    // What a text says now, and from what to what the only thing changed went.
-    let detail = match (value("Text"), value(detail)) {
-        (Some((_, is)), _) if detail.starts_with("new text") => format!("“{is}”"),
-        (_, Some((was, is))) if was.len() + is.len() <= 24 => format!("{detail} {was} to {is}"),
+    // What a text says now.
+    let text = change.parts.iter().find(|part| part.name == "Text").and_then(|part| part.values.as_ref());
+    let detail = match text {
+        Some([_, is]) if detail.starts_with("new text") => format!("“{is}”"),
         _ => capital(detail),
     };
     Row { icon: icon.into(), name: change.name.clone(), detail }
@@ -400,7 +396,7 @@ impl Compared {
         let several = parts.len() > 1;
         let group = |part: Part| Group {
             heading: match &self.asks {
-                Some(asks) if part.asked => Some(asks.heading.into()),
+                Some(asks) if part.asked => asks.heading.map(Into::into),
                 _ => several.then(|| heading(&part)),
             },
             rows: part.lines.into_iter().map(|line| line.row).collect(),
@@ -638,6 +634,7 @@ pub mod tests {
             id: name.into(),
             name: name.into(),
             line: line.into(),
+            said: vec![],
             parts: vec![],
             place: None,
             spans: [None; 2],
@@ -724,11 +721,11 @@ pub mod tests {
             name: name.into(),
             values: Some([was.into(), is.into()]),
         };
-        let mut title = change("Title", "Title: new text and Size", "text");
+        let mut title = change("Title", "Title: new text and larger text", "text");
         title.parts = vec![part("Text", "The Garden", "A Quiet Garden"), part("Size", "170", "190")];
         assert_eq!(said(title.clone()).2, "“A Quiet Garden”");
-        (title.line, title.parts) = ("Title: Size".into(), title.parts.split_off(1));
-        assert_eq!(said(title).2, "Size 170 to 190");
+        title.line = "Title: larger text".into();
+        assert_eq!(said(title).2, "Larger text");
         assert_eq!(said(change("Rig", "Something else", "null")), is("null", "Rig", "Changed"));
     }
 }

@@ -305,6 +305,7 @@ pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, Vec<Item>) {
         id: name.into(),
         name: name.into(),
         line: format!("{name}: {did}"),
+        said: vec![],
         parts: vec![],
         place: None,
         spans,
@@ -326,13 +327,13 @@ pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, Vec<Item>) {
             .collect(),
         "long" => vec![
             change("video", "Harbour at dawn, second unit, camera B, take 14, colour checked (final final).mov", "1.2 s shorter", [Some([0., 6.]), Some([0., 4.8])]),
-            change("text", "Opening title with the name of the ferry and the year it was built", "Outline Width 0 → 2.5 and Letter Spacing 0 → 12", stays),
+            change("text", "Opening title with the name of the ferry and the year it was built", "thicker outline and letters further apart", stays),
         ],
         _ => vec![
             change("text", "Title", "new text", stays),
             change("video", "Crossing Wide.mov", "1.2 s shorter", [Some([0., 6.]), Some([0., 4.8])]),
             change("audio", "Harbour Bells", "added", [None, Some([1., 7.])]),
-            change("image", "Logo", "Opacity 80% → 45%", stays),
+            change("image", "Logo", "opacity down to 45%", stays),
         ],
     };
     let mine = [

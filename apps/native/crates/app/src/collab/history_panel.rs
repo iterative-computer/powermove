@@ -54,8 +54,23 @@ struct One {
     small: Option<Picture>,
 }
 impl One {
+    /// Its name, or else what was done, or what it changed.
     fn called(&self) -> String {
-        self.name.clone().unwrap_or_else(|| when(self.time).0)
+        let done = Some(&self.what).filter(|what| !what.is_empty() && !self.pulled());
+        let changed = self.touched.as_ref().filter(|names| !names.is_empty());
+        match (&self.name, done.or(changed), self.base) {
+            (Some(name), ..) => name.clone(),
+            (_, Some(what), _) => what.clone(),
+            (.., None) => "First version".into(),
+            _ if self.pulled() => self.what.clone(),
+            // Not read yet, or nothing that stands anywhere.
+            _ if self.touched.is_none() => String::new(),
+            _ => "Small changes".into(),
+        }
+    }
+    /// What others did came in with it.
+    fn pulled(&self) -> bool {
+        self.what.starts_with("Pulled")
     }
 }
 #[derive(Debug, Default)]
@@ -166,19 +181,20 @@ pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f
     Ok(())
 }
 
+fn said(parts: [&str; 2]) -> String {
+    parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+}
 fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, t: &Tokens) -> Spec {
     let mut under = String::new();
     let list = open.all.iter().map(|one| {
         let (time, day) = when(one.time);
         let heading = (day != under).then(|| day.clone());
         under = day;
-        let what = if one.what.is_empty() { one.touched.as_deref().unwrap_or_default() } else { &one.what };
-        let about = [one.by.as_str(), what].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
         Entry {
             heading,
             name: one.called(),
-            about,
-            aside: if one.name.is_some() { time } else { String::new() },
+            about: said([&one.by, &time]),
+            aside: String::new(),
             current: one.now,
             picture: one.small.clone(),
         }
@@ -196,11 +212,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, 
         more,
         people: vec![person],
         title: one.called(),
-        note: match &one.name {
-            Some(_) => format!("{day}, {time}"),
-            None if one.what.is_empty() => day,
-            None => format!("{day} · {}", one.what),
-        },
+        note: said([by, &format!("{day}, {time}")]),
         sides: match one.base {
             Some(_) => one.two.sides("Before", caption, t),
             None => one.two.one(caption, t),
@@ -470,8 +482,20 @@ mod tests {
         let headings: Vec<bool> = shown.entries.iter().map(|entry| entry.heading.is_some()).collect();
         assert_eq!(headings, [true, false, true]);
         assert_eq!((shown.button, &*shown.sides[1].caption), (None, "Now"));
-        assert_eq!(shown.entries[0].about, "Ana · Title");
-        assert_eq!((&*shown.entries[1].name, &*shown.entries[1].about), ("First Cut", "Ana · Pulled 3 changes"));
+        // What was done stands first, and nothing says when twice.
+        let time = |n: usize| when(open.all[n].time).0;
+        let rows: Vec<_> = shown.entries.iter().map(|entry| (entry.name.clone(), entry.about.clone())).collect();
+        let is = |name: &str, n| (name.to_owned(), format!("Ana · {}", time(n)));
+        assert_eq!(rows, [is("Title", 0), is("First Cut", 1), is("Title", 2)]);
+        assert!(shown.title == "Title" && shown.note.starts_with("Ana · ") && shown.note.ends_with(&time(0)));
+        let called = |change: fn(&mut One)| {
+            let mut one = one(4, 0);
+            change(&mut one);
+            one.called()
+        };
+        assert_eq!(called(|one| one.what = "Pulled 3 changes".into()), "Title");
+        assert_eq!(called(|one| one.what = "Merged Warm Evening".into()), "Merged Warm Evening");
+        assert_eq!(called(|one| (one.touched, one.base) = (Some(String::new()), None)), "First version");
         open.at = 1;
         let shown = spec(&open, &people, None, &t);
         assert_eq!((shown.button.as_deref(), &*shown.title, shown.other.as_deref()), (Some("Restore"), "First Cut", Some("Rename…")));

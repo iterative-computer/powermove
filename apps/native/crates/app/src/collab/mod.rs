@@ -32,7 +32,7 @@ mod branches;
 mod changes_panel;
 mod choices;
 mod clashes;
-mod compared;
+pub(crate) mod compared;
 pub mod conflict_sheet;
 pub mod extensions;
 #[cfg(debug_assertions)]
