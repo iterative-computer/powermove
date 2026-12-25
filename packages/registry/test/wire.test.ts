@@ -69,6 +69,7 @@ test('a name shows all it says, in every script and with every emoji', () => {
     expect(takes.map((type) => [name, type.safeParse(name).success])).toEqual([[name, false], [name, false]]);
   }
   expect(W.alike('MA\u200bin')).toBe('main');
+  for (const space of ['\u00a0', '\u2009', '\u202f', '\u3000', '  ', ' \u00a0']) expect(W.alike(`Rough${space}cut`)).toBe('rough cut');
   expect(W.alike('می‌خواهم')).toBe(W.alike('میخواهم'));
   expect(W.alike('Cafe\u0301')).toBe(W.alike('café'));
   expect(W.alike('🏴󠁧󠁢󠁥󠁮󠁧󠁿')).not.toBe(W.alike('🏴󠁧󠁢󠁳󠁣󠁴󠁿'));
