@@ -1001,7 +1001,7 @@ mod tests {
         let shown = |state: &str| said(&rows(state)[1..]);
         assert_eq!(shown("conflicts"), ["Extensions | Changed on Two Macs | Choose…"]);
         assert_eq!(shown("from-mac"), ["Extensions | Changes from “MacBook Air” | Review…"]);
-        assert_eq!(shown("readers"), ["Extensions | Guests Would See Changes to soft-glow | Review…"]);
+        assert_eq!(shown("readers"), ["Extensions | Guests Would See Changes to Soft Glow | Review…"]);
         assert_eq!(shown("share"), ["Extensions | New for Everyone in Studio | Review…"]);
         assert_eq!(shown("store"), ["Store Extensions on Your Other Macs | Film Grain | Show in Store"]);
         assert_eq!(shown("removed"), [
@@ -1010,7 +1010,7 @@ mod tests {
         ]);
         let kept = shown("stays-here");
         assert_eq!(kept.len(), 4);
-        assert!(kept.contains(&"Not Synced | stock-search | Show…".into()));
+        assert!(kept.contains(&"Not Synced | Stock Search | Show…".into()));
         for state in STATES {
             let rows = [rows(state), on_pages(&status_of(state))].concat();
             let ids: BTreeSet<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
@@ -1040,7 +1040,7 @@ mod tests {
         // Told of once, by who made it.
         let studio = &status_of("others").all[&id(STUDIO)];
         let (text, says, act, key) = of_one(&id(STUDIO), studio, &BTreeSet::new()).unwrap();
-        assert_eq!((&*text, says, &act["action"]), ("Ana Reyes changed “soft-glow”.", "Update", &json!("workspaces.library.take")));
+        assert_eq!((&*text, says, &act["action"]), ("Ana Reyes changed “Soft Glow”.", "Update", &json!("workspaces.library.take")));
         assert!(of_one(&id(STUDIO), studio, &[key].into()).is_none());
     }
     #[test]

@@ -569,10 +569,10 @@ mod tests {
         };
         assert!(!opens(&project, &exposure(&[], &[], &["Kit"])).contains("code"));
         let said = opens(&project, &exposure(&["wave", "glow"], &["type"], &[]));
-        assert!(said.contains("the code of glow, type and wave."), "{said}");
+        assert!(said.contains("the code of Glow, Type and Wave."), "{said}");
         assert!(!said.contains("guests it has"), "{said}");
         let said = opens(&project, &exposure(&["wave"], &["type"], &["Kit"]));
-        assert!(said.contains("the code of type and wave. The guests it has get to read type too."), "{said}");
+        assert!(said.contains("the code of Type and Wave. The guests it has get to read Type too."), "{said}");
         assert!(said.contains("whole history") && said.contains("nothing else in Studio"));
     }
 }

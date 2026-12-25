@@ -1153,7 +1153,8 @@ impl ProjectLibrary {
     /// The sidebar's foot on Free, above the account: Aerolite and the plan the
     /// backend offers, its button straight to Checkout; once dismissed, never
     /// shown again. Nothing when signed out (the Sign In row), on a plan, or
-    /// before the plans are read.
+    /// before the plans are read; nor in another workspace than the one the
+    /// button buys for.
     fn aero_offer(
         &self,
         kit: &Kit,
@@ -1174,6 +1175,7 @@ impl ProjectLibrary {
             || account["signedIn"] != true
             || billing["state"] != "ready"
             || billing["subscribed"] != false
+            || !self.controller.query.scope.as_ref().is_none_or(|scope| scope.in_first())
         {
             return None;
         }

@@ -254,10 +254,19 @@ fn a_copy_in_finder_and_a_save_as_have_histories_of_their_own() {
     let first = app.log("p")[0].id;
     app.kernel().shell(ShellCall::Close(s)).unwrap();
     std::fs::copy(at("one.pmv"), at("one copy.pmv")).unwrap();
+    // A copy is its original's workspace's, until it is moved.
+    let belongs = |id: &str, to: &str| {
+        let to = Some(to.to_owned());
+        history(dir.path(), id).update_sidecar(|s| s.workspace = to).unwrap();
+    };
+    let whose = |id: &str| history(dir.path(), id).sidecar().unwrap().workspace;
+    belongs("p", "studio");
 
     let s = open(app.kernel(), "q", SessionSource::File(at("one copy.pmv")));
     let copy = app.kernel().file_project(&s.project).unwrap().to_owned();
     assert_ne!(copy, "p");
+    assert_eq!(whose(&copy).as_deref(), Some("studio"));
+    belongs(&copy, "mine");
     assert_eq!(app.log(&copy).len(), 1);
     // Reopened before it was ever saved, it is the same copy.
     app.kernel().shell(ShellCall::Close(s)).unwrap();
@@ -271,6 +280,7 @@ fn a_copy_in_finder_and_a_save_as_have_histories_of_their_own() {
     save_as(app.kernel(), &s, &at("two.pmv"));
     let two = app.kernel().file_project(&s.project).unwrap().to_owned();
     assert!(two != copy && two != "p");
+    assert_eq!(whose(&two).as_deref(), Some("mine"));
     assert_eq!(app.log(&two).len(), 1);
     assert_eq!(app.log(&copy).len(), 2);
 

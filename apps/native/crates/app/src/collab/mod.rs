@@ -89,10 +89,8 @@ pub struct Collab {
 }
 impl Global for Collab {}
 
-/// Starts following who is signed in. Once, at launch.
-pub fn init(profile: &std::path::Path, cx: &mut App) {
-    extensions::read_names(profile);
-    cx.set_global(Collab {
+fn signed_out(profile: &std::path::Path) -> Collab {
+    Collab {
         account: None,
         lists: None,
         scope: Scope::default(),
@@ -103,7 +101,17 @@ pub fn init(profile: &std::path::Path, cx: &mut App) {
         profile: profile.to_owned(),
         page: Default::default(),
         library: Default::default(),
-    });
+    }
+}
+#[cfg(test)]
+fn stand_in(workspaces: Vec<Workspace>, page: settings::Page, cx: &mut App) {
+    let lists = Lists { workspaces, shared: vec![], invites: vec![], notices: vec![], unread: 0 };
+    cx.set_global(Collab { lists: Some(lists), page, ..signed_out(std::path::Path::new("")) });
+}
+/// Starts following who is signed in. Once, at launch.
+pub fn init(profile: &std::path::Path, cx: &mut App) {
+    extensions::read_names(profile);
+    cx.set_global(signed_out(profile));
     crate::cloud::on_change(cx, account_changed);
     let who = crate::cloud::identity(cx);
     account_changed(who, cx);
@@ -238,6 +246,7 @@ pub fn refresh(cx: &mut App) {
                 collab.scope.shared = lists.shared.clone();
                 keep(collab, account);
                 collab.lists = Some(lists);
+                settings::follow(cx);
             }
             Err(error) => collab.error = Some(error),
         }

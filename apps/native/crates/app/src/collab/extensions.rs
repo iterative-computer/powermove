@@ -57,9 +57,9 @@ pub fn read_names(profile: &Path) {
     *NAMES.lock().unwrap() = (Some(profile.to_owned()), BTreeMap::new());
 }
 /// What the extension `id` is called: its manifest's name, wherever this Mac
-/// has it, else the id.
+/// has it, else its id as words.
 pub fn called(id: &str) -> String {
-    manifest(id).map_or_else(|| id.to_owned(), |manifest| manifest.name)
+    manifest(id).map_or_else(|| pm_surface::label::humanize(id), |manifest| manifest.name)
 }
 /// The same by its cloud id; "an extension" where this Mac knows none.
 pub fn called_in_cloud(id: &str) -> String {

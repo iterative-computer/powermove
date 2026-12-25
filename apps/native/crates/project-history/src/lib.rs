@@ -545,6 +545,18 @@ fn with_earlier(now: &Value, earlier: &Value) -> Value {
     Value::Object(out)
 }
 
+/// The projects kept as files, and the file each was last read from. Two may
+/// say the same one: the one it still is comes last.
+pub fn files(profile: &Path) -> Vec<(PathBuf, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let kept = all(profile).into_iter();
+    let mut files: Vec<_> = kept.filter_map(|h| Some((h.sidecar().ok()?.file?, h.id))).collect();
+    files.sort_by_cached_key(|(file, _)| {
+        fs::metadata(&file.path).is_ok_and(|now| (now.dev(), now.ino()) == (file.device, file.inode))
+    });
+    files.into_iter().map(|(file, id)| (file.path, id)).collect()
+}
+
 /// Every project of `profile` that has a history folder.
 fn all(profile: &Path) -> Vec<ProjectHistory> {
     let mut out: Vec<_> = fs::read_dir(profile.join(FOLDER))

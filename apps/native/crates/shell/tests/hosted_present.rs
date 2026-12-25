@@ -17,6 +17,7 @@ fn main() {
     macos::paints(mtm);
     macos::rows();
     macos::host_rows();
+    macos::form_value();
     macos::viewer_slot(mtm);
     macos::held_picture();
     macos::hidden_moves(mtm);
@@ -1206,6 +1207,45 @@ mod macos {
         rows.menu_will_show();
         assert_eq!(rows.popup.numberOfItems(), 2);
         assert_eq!(rows.popup.indexOfSelectedItem(), 1);
+    }
+
+    /// A form's pop-up shows the value the tree names, also after someone
+    /// picked another in it and it moved on (the workspace they were on was
+    /// deleted), and when its rows change with it.
+    pub fn form_value() {
+        use pm_shell::native_control::{ControlSpec, FormControl, Kind};
+        let row = |v: &str, label: &str| json!({ "v": v, "label": label });
+        let all = [row("a", "Harbour"), row("b", "Short Stay"), row("c", "Tide")];
+        let (sender, _chosen) = async_channel::unbounded();
+        let tokens = pm_design::Tokens::new(pm_design::Scheme::Light, Default::default());
+        let spec = ControlSpec {
+            kind: Kind::Popup,
+            label: "Workspace",
+            identifier: "which",
+            value: &json!("a"),
+            options: all.to_vec(),
+            disabled: false,
+            default: false,
+            destructive: false,
+            inline: false,
+            quiet: false,
+            pull: false,
+            tint: None,
+            symbol: None,
+            glass: false,
+            well: false,
+        };
+        let control = FormControl::new(&spec, &tokens, sender);
+        let popup = control.view().downcast_ref::<objc2_app_kit::NSPopUpButton>().unwrap();
+        let shown = || popup.titleOfSelectedItem().map(|t| t.to_string()).unwrap_or_default();
+        control.update(&json!("a"), &all, false);
+        popup.selectItemAtIndex(1);
+        control.update(&json!("b"), &all, false);
+        assert_eq!(shown(), "Short Stay");
+        control.update(&json!("c"), &all, false);
+        assert_eq!(shown(), "Tide", "the same rows, another value");
+        control.update(&json!("c"), &[row("a", "Harbour"), row("c", "Tide")], false);
+        assert_eq!(shown(), "Tide", "other rows, the same value");
     }
 
     /// A pop-up's rows while its menu is open.
