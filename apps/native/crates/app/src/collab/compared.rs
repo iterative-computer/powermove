@@ -487,9 +487,11 @@ pub enum Place {
 }
 /// How long a choice is seen before the next clash comes.
 const SEEN: std::time::Duration = std::time::Duration::from_millis(350);
-/// The longest a panel waits for its pictures, before it opens or goes on to
-/// what was picked.
+/// The longest a panel waits for its pictures before it opens without.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(900);
+/// And before it goes on to what was picked: what is shown is whole for as
+/// long, so that is only for a picture that doesn't come at all.
+const LONGEST: std::time::Duration = std::time::Duration::from_secs(6);
 /// What waits for its pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Waits {
@@ -559,7 +561,7 @@ impl Controller {
     /// next is drawn, or without that where it takes long.
     pub(super) fn hold_open(&mut self, place: Place, waits: Waits, cx: &mut Context<Self>) {
         self.sync.held = Some((place, waits, cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            cx.background_executor().timer(PATIENCE).await;
+            cx.background_executor().timer(if waits == Waits::Panel { PATIENCE } else { LONGEST }).await;
             let _ = this.update(cx, |v, _| {
                 if v.sync.held.take_if(|(held, ..)| *held == place).is_some() {
                     if let Some((two, ..)) = v.compared(place).filter(|_| waits != Waits::Panel) {
