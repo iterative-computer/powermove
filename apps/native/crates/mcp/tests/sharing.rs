@@ -1,0 +1,111 @@
+//! `pm.sharing` through an agent's session: each call reaches the app as the
+//! tool it is, and nothing an agent can send answers what the app asks the
+//! person.
+use pm_mcp::{Automation, McpSession, Result, automation::SurfaceHook, sharing::Sharing};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+/// The app: what reached it, and what it says to the next `ask_person`.
+#[derive(Default)]
+struct App {
+    calls: Mutex<Vec<(String, Value)>>,
+    says: Mutex<Value>,
+}
+impl App {
+    fn called(&self) -> Vec<(String, Value)> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+impl Sharing for App {
+    fn call(&self, _: &str, tool: &str, args: &Value) -> Result<Value> {
+        self.calls.lock().unwrap().push((tool.into(), args.clone()));
+        Ok(match tool {
+            "ask_person" => self.says.lock().unwrap().clone(),
+            _ => json!({"tool": tool}),
+        })
+    }
+}
+impl SurfaceHook for App {
+    fn call(&self, tool: &str, _: Option<&str>, args: &Value) -> Result<Value> {
+        self.calls.lock().unwrap().push((tool.into(), args.clone()));
+        Ok(json!({}))
+    }
+}
+/// An agent's session; the last dropped removes the folder.
+fn session() -> (McpSession, Arc<App>, tempfile::TempDir) {
+    let profile = tempfile::tempdir().unwrap();
+    let mut host = Automation::new(profile.path().into(), profile.path().join("exports")).unwrap();
+    host.create_project(&json!({"name": "Synthetic sharing"})).unwrap();
+    let app = Arc::new(App::default());
+    (host.sharing, host.surfaces) = (Some(app.clone()), Some(app.clone()));
+    let mut session = McpSession::new(Arc::new(Mutex::new(host)));
+    session.dispatch("start_session", &json!({"prompt": "Synthetic sharing"})).unwrap();
+    app.called();
+    (session, app, profile)
+}
+fn script(session: &mut McpSession, body: &str) -> Value {
+    let out = session.call("run_script", json!({"script": body}));
+    let text = out["content"][0]["text"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(out["isError"], false, "{text}");
+    let said: Value = serde_json::from_str(&text).unwrap();
+    assert_ne!(said["ok"], false, "{text}");
+    said["value"].clone()
+}
+
+#[test]
+fn each_call_reaches_the_app_as_its_tool() {
+    let (mut session, app, _profile) = session();
+    let id = "a".repeat(40);
+    let restore = format!("restore('{id}', {{ extensions: false }})");
+    let ours = json!({"project": {"title": "ours"}});
+    for (call, tool, args) in [
+        ("status()", "project_history", json!({"op": "status"})),
+        ("versions({ limit: 5 })", "project_history", json!({"op": "versions", "limit": 5})),
+        ("versions({ extension: 'glow' })", "project_history", json!({"op": "versions", "extension": "glow"})),
+        ("guestChanges()", "project_history", json!({"op": "guestChanges"})),
+        ("pull({ project: { title: 'ours' } })", "pull_project", ours),
+        ("push()", "push_project", json!({})),
+        (&restore, "restore_version", json!({"version": id, "extensions": false})),
+        ("library()", "library_sync", json!({})),
+        ("workspaces()", "list_workspaces", json!({})),
+        ("workspace()", "list_workspaces", json!({"workspace": ""})),
+        ("workspace('Studio')", "list_workspaces", json!({"workspace": "Studio"})),
+    ] {
+        script(&mut session, &format!("return await pm.sharing.{call};"));
+        assert_eq!(app.called(), [(tool.to_owned(), args)], "{call}");
+    }
+}
+#[test]
+fn what_the_person_does_comes_back_as_it_is() {
+    let (mut session, app, _profile) = session();
+    for says in [
+        json!({"status": "done", "asked": "Make a team", "result": {"id": "1"}}),
+        json!({"status": "declined", "asked": "Make a team"}),
+        json!({"status": "waiting", "asked": "Make a team", "why": "Powermove isn’t in front."}),
+    ] {
+        *app.says.lock().unwrap() = says.clone();
+        // The same request each time: none is answered from the last one.
+        let heard = script(&mut session, "return await pm.sharing.ask({ do: 'newTeam', name: 'Studio' });");
+        assert_eq!(heard, says);
+        assert_eq!(app.called(), [("ask_person".to_owned(), json!({"do": "newTeam", "name": "Studio"}))]);
+    }
+}
+#[test]
+fn nothing_an_agent_sends_answers_for_the_person() {
+    let (mut session, app, _profile) = session();
+    let mut refused = |tool: &str, args: Value| {
+        let why = session.dispatch(tool, &args).unwrap_err().message;
+        assert_eq!(app.called(), [], "{tool} {args}: {why}");
+    };
+    for key in ["yes", "answer", "confirm", "confirmed", "approved", "signed", "wait"] {
+        refused("ask_person", json!({"do": "deleteTeam", key: true}));
+    }
+    refused("ask_person", json!({"do": "approve"}));
+    refused("pull_project", json!({"yes": true}));
+    refused("push_project", json!({"yes": true}));
+    // Settings' pages say yes too: to people, plans and Macs.
+    for panel in ["settings", "agent", "library"] {
+        refused("interact_panel", json!({"panelId": panel, "ref": "c1", "action": "click"}));
+        refused("computer_use_panel", json!({"panelId": panel, "action": "click", "points": [{"x": 1, "y": 1}]}));
+    }
+}

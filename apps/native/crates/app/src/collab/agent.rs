@@ -446,7 +446,13 @@ impl Request<'_> {
             }
             "push" => {
                 self.project()?;
-                prepared("Push this project".into(), |to, cx| to.project(cx, Controller::agent_pushes))
+                prepared("Push this project".into(), |to, cx| {
+                    let window = to.at.window.clone();
+                    let says = "Everyone it is shared with gets what changed since the last push.";
+                    settings::sure(&window, "Push this project?".into(), says, Button::new("Push", true).default(), cx, |cx| {
+                        to.project(cx, Controller::agent_pushes)
+                    })
+                })
             }
             "pull" => {
                 self.project()?;

@@ -38,6 +38,12 @@ pub(crate) fn refuses(command: &str) -> bool {
     }
     refused
 }
+/// Whether what `fire` did was refused.
+fn fired(fire: impl FnOnce()) -> bool {
+    FIRING.set(Some(false));
+    fire();
+    FIRING.take() == Some(true)
+}
 
 /// A control's name as a person reads it: its tooltip, accessibility label,
 /// title or identifier, on it or the item view holding it.
@@ -112,20 +118,19 @@ pub fn click(window: &NSWindow, x: f64, y: f64) -> Clicked {
                 } else {
                     seg.setSelectedSegment(chosen);
                 }
-                unsafe { control.sendAction_to(control.action(), control.target().as_deref()) };
-                return Clicked::Control {
-                    kind: "segmented",
-                    name: seg.toolTipForSegment(chosen).map(|s| s.to_string()).unwrap_or_else(|| name_of(&view)),
-                    segment: Some(chosen),
-                };
+                let name = seg.toolTipForSegment(chosen).map(|s| s.to_string()).unwrap_or_else(|| name_of(&view));
+                if fired(|| unsafe {
+                    control.sendAction_to(control.action(), control.target().as_deref());
+                }) {
+                    return Clicked::Persons(name);
+                }
+                return Clicked::Control { kind: "segmented", name, segment: Some(chosen) };
             }
             if view.menu().is_some() && !view.isKindOfClass(NSButton::class()) {
                 return Clicked::Menu(name_of(&view));
             }
             let target: &AnyObject = &view;
-            FIRING.set(Some(false));
-            let _: () = unsafe { msg_send![target, performClick: Option::<&AnyObject>::None] };
-            if FIRING.take() == Some(true) {
+            if fired(|| unsafe { msg_send![target, performClick: Option::<&AnyObject>::None] }) {
                 return Clicked::Persons(name_of(&view));
             }
             return Clicked::Control { kind: "button", name: name_of(&view), segment: None };
@@ -134,5 +139,18 @@ pub fn click(window: &NSWindow, x: f64, y: f64) -> Clicked {
             Some(up) if !std::ptr::eq(&*up, &*root) => view = up,
             _ => return Clicked::Nothing,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_made_here_never_pushes() {
+        assert!(!refuses("sync"), "the person's own press");
+        assert!(!fired(|| assert!(!refuses("export"))));
+        assert!(fired(|| assert!(refuses("sync"))));
+        assert!(!refuses("sync"), "the person's next press");
     }
 }

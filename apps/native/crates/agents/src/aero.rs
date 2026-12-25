@@ -165,6 +165,8 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
             Access::Editor => Deny,
             _ => Approve,
         },
+        // Undone as an edit is, or the person's own press.
+        "project" if matches!(op, "restore" | "ask") && access == Access::Editor => Deny,
         "project" | "docs" | "script" | "ask_user_question" | "agent" | "skill" => Allow,
         "look" if op != "effect_lab" || access != Access::Editor => Allow,
         // As over MCP: a caption file is inspection; a render is not.
@@ -248,8 +250,14 @@ mod permission_tests {
             ("look", "probe", Allow, Allow),
             ("project", "check", Allow, Allow),
             ("project", "scene", Allow, Allow),
+            ("project", "history", Allow, Allow),
+            ("project", "workspaces", Allow, Allow),
+            ("project", "restore", Deny, Allow),
+            ("project", "ask", Deny, Allow),
             ("export", "captions", Allow, Allow),
             ("export", "video", Deny, Allow),
+            ("project", "pull", Deny, Approve),
+            ("project", "push", Deny, Approve),
             ("export", "status", Deny, Allow),
             ("edit", "captions", Deny, Allow),
             ("edit", "import", Deny, Allow),

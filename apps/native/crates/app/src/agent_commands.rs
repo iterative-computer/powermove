@@ -367,6 +367,16 @@ mod tests {
         assert!(audio.is_err());
     }
 
+    /// They act as the person's own press on the titlebar's button.
+    #[test]
+    fn sharing_commands_are_the_persons() {
+        for command in ["share", "sync", "projectHistory"] {
+            assert_eq!(refused(command), Some(Some("pm.sharing")), "{command}");
+            let why = check(command, &Default::default()).unwrap_err();
+            assert!(why.contains("pm.sharing"), "{why}");
+        }
+    }
+
     /// Every command a person can reach (menus, the palette, keys) has an
     /// agent route: run_command, or a named tool that does the same job;
     /// only commands that are not edits (windows, the app) have none.

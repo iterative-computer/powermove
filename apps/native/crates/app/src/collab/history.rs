@@ -391,6 +391,81 @@ mod tests {
         assert_eq!(news(&mut told, "o", Ok(true)), None);
         assert!(news(&mut told, "o", Err(Error::Storage)).is_some());
     }
+    /// An open project's window, for one that uses no extensions.
+    struct Bare;
+    impl pm_compat_runner::shared_mac::Window for Bare {
+        fn extensions(&self, _: &Snapshot, _: &Value) -> Result<ExtensionLock, String> {
+            Err("no extensions here".into())
+        }
+        fn fonts(&self, _: u64, _: &pm_model::Document) -> Option<pm_text::project_fonts::FontsLock> {
+            None
+        }
+        fn extensions_changed(&self) {}
+        fn small_copy(&self, _: &Path, _: &dyn Fn(f64) -> bool) -> Result<Option<std::path::PathBuf>, String> {
+            Ok(None)
+        }
+        fn take_small(&self, _: Vec<(String, std::path::PathBuf)>) {}
+        fn files_arrived(&self) {}
+    }
+    #[test]
+    fn an_agent_goes_back_to_a_version_as_one_undo_step() {
+        use pm_cloud_client::shared::Mac as _;
+        use pm_kernel::{KernelActor, KernelConfig, session::{SessionSource, ShellCall, ShellReply}};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let keeper = pm_project_history::Keeper::start(&profile);
+        let actor = KernelActor::spawn(KernelConfig {
+            journal_root: Some(profile.join("journals")),
+            project_files: Some(pm_kernel::project_files::SharedProjectFiles(keeper.clone())),
+            ..Default::default()
+        });
+        crate::mcp::attach(&actor.handle(), &profile).unwrap();
+        let named = |name: &str| {
+            json!({"id": "p", "name": name, "compId": "main", "compName": "Main", "w": 320, "h": 180, "fps": 30,
+                "dur": 5, "bg": "#000000", "layers": [], "assets": {}, "comps": {}})
+        };
+        let file = dir.path().join("Titles.pmv");
+        std::fs::write(&file, named("Monday").to_string()).unwrap();
+        let open = ShellCall::Open { id: "p".into(), source: SessionSource::File(file), electron_profile: None };
+        let ShellReply::Opened { session, .. } = actor.handle().shell(open).wait().unwrap().unwrap() else {
+            panic!("the project opens")
+        };
+        let kernel = actor.handle();
+        let project = kernel.published(&session.project).unwrap().file_project.clone().unwrap();
+        let here = OpenProject { kernel, session, profile, project, keeper, window: Arc::new(Bare) };
+        let published = || here.kernel.published(&here.session.project).unwrap();
+        let name = || crate::node_string(published().snapshot.root().unwrap().get("name").unwrap()).unwrap().to_owned();
+        let rename = |to: &str| {
+            let at = published();
+            let mut project: Value =
+                serde_json::from_str(&pm_model::json::to_canonical_string(&at.snapshot.root().unwrap().to_value())).unwrap();
+            project["name"] = json!(to);
+            apply(&here.kernel, &here.session.project, Call::TakeShared {
+                project: pm_model::json::parse(&project.to_string()).unwrap(),
+                label: "Edit".into(),
+                fonts: None,
+                expected_revision: at.snapshot.revision,
+                expected_document: at.snapshot.doc_id,
+            })
+            .unwrap();
+        };
+        rename("Tuesday");
+        here.save().unwrap();
+        let tuesday = ProjectHistory::open(&here.profile, &here.project).unwrap().head().unwrap().unwrap().to_string();
+        rename("Wednesday");
+        here.save().unwrap();
+        let said = restore_now(&here, &json!({"version": tuesday})).unwrap();
+        assert_eq!((&said["restored"], &said["extensions"]), (&json!(tuesday), &json!([])));
+        assert_eq!(name(), "Tuesday");
+        let undo = Call::History(pm_kernel::HistoryCall::Undo);
+        here.kernel.call_blocking(&here.session.project, Request::new(Caller::native(), undo)).unwrap();
+        assert_eq!(name(), "Wednesday");
+        assert_eq!(restore_now(&here, &json!({"version": "yesterday"})).unwrap_err(), "That isn’t a version.");
+        assert!(restore_now(&here, &json!({"version": "0".repeat(40)})).is_err());
+        let glow = json!({"version": tuesday, "extension": "glow"});
+        assert!(restore_now(&here, &glow).is_err() && extension_versions(&here, &glow).is_err());
+        assert_eq!(name(), "Wednesday");
+    }
     #[test]
     fn the_list_says_that_saves_dont_reach_it() {
         let id = ObjectId::from_hex("1".repeat(40).as_bytes()).unwrap();
