@@ -168,17 +168,18 @@ impl Cloud {
 
     /// `to`: a `@handle` or an address. Each needs
     /// [`crate::person::Action::InviteToWorkspace`] or `InviteToProject`.
+    /// `extensions`: those the person will read, as the owner was shown.
     pub fn invite_to_workspace(
         &self,
         id: &Uuid,
         to: &str,
         role: WorkspaceRole,
+        extensions: &[ExtensionCloudId],
         yes: Proof,
     ) -> Result<Sent> {
-        let body = json!({ "to": to, "role": role });
+        let body = json!({ "to": to, "role": role, "extensions": extensions });
         self.json("POST", &format!("/v2/workspaces/{id}/invites"), body, Some(yes))
     }
-    /// `extensions`: those the person will read, as the owner was shown.
     pub fn invite_to_project(
         &self,
         id: &Uuid,

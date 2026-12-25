@@ -2,7 +2,7 @@
 //! team. An invite needs the person's own yes, so nothing else can let
 //! anyone in.
 use super::{
-    ask_sheet::{self, Pick, Said, Words},
+    ask_sheet::{self, Row, Said, Words},
     extensions::called,
     form::Form,
     notices::verified,
@@ -23,7 +23,7 @@ use pm_cloud_client::{
     person::Action,
     wire::{
         Uuid,
-        people::{Project, ProjectPeople, Role, Sent, Workspace, WorkspaceRole},
+        people::{Project, ProjectPeople, Role, Sent, Workspace, WorkspaceDetail, WorkspaceRole},
         sync::{Exposure, ExtensionTree, OpenExtension},
     },
 };
@@ -75,15 +75,26 @@ pub fn listed<S: AsRef<str>>(names: &[S]) -> String {
         }
     }
 }
-fn gives(role: WorkspaceRole, workspace: &str) -> String {
-    match role {
-        WorkspaceRole::Owner => format!(
-            "An owner can work on every project in {workspace}, and manage its people, plan and deletion."
-        ),
-        WorkspaceRole::Member => {
-            format!("A member can work on every project in {workspace} and use its extensions.")
-        }
+/// `its 12 extensions`, for however many; `None` for none.
+fn its(extensions: usize) -> Option<String> {
+    match extensions {
+        0 => None,
+        1 => Some("its extension".into()),
+        n => Some(format!("its {n} extensions")),
     }
+}
+/// What an invite to the workspace lets `who` do.
+fn gives(who: &str, role: WorkspaceRole, workspace: &str, extensions: usize) -> String {
+    let uses = its(extensions).map(|its| format!(" and use {its}")).unwrap_or_default();
+    let owns = match role {
+        WorkspaceRole::Owner => " They can also manage its people, plan and deletion.",
+        WorkspaceRole::Member => "",
+    };
+    format!("{who} can work on every project in {workspace}{uses}.{owns}")
+}
+/// Whom the line above the field is about, once it is known.
+fn invited(to: &str) -> String {
+    addressed(to).unwrap_or_else(|| "Whoever you invite".into())
 }
 /// What the sheet says once an invite is on its way.
 fn went(sent: &Sent) -> String {
@@ -112,17 +123,31 @@ pub struct Fill {
     pub told: Told,
 }
 
-// ── A team ──────────────────────────────────────────────────────────────────
+// ── A workspace ─────────────────────────────────────────────────────────────
 
-/// Invite… on a workspace's page.
+/// Invite… on a workspace's page: with what everyone in it reads as it is now.
 pub fn invite_to_workspace(workspace: Workspace, fill: Fill, at: At, cx: &mut App) {
+    let id = workspace.id.clone();
+    super::run(cx, move |cloud| cloud.workspace(&id), move |answer, cx| match answer {
+        Ok(detail) => show_invite(detail, fill, at, cx),
+        Err(error) => {
+            fill.told.failed(&super::why(&error));
+            super::invite_sheet::refused("Nobody can be invited now.", &super::why(&error), &at.window)
+        }
+    });
+}
+fn show_invite(detail: WorkspaceDetail, fill: Fill, at: At, cx: &mut App) {
+    let WorkspaceDetail { workspace, extensions, .. } = detail;
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (t, name) = (&at.tokens, workspace.name.clone());
     let (body, secondary) = (t.typography.body.into(), t.colors.secondary);
     let mut sheet = Sheet::new(&format!("Invite to {name}"), t, false, mtm);
-    let longest = gives(WorkspaceRole::Owner, &name);
+    let count = extensions.len();
+    let says = move |who: &str, role| gives(&invited(who), role, &name, count);
+    // Room for the longest address there is likely to be.
+    let longest = says("someone.with.a.long.name@productions.example", WorkspaceRole::Owner);
     let as_ = if fill.owner { WorkspaceRole::Owner } else { WorkspaceRole::Member };
-    let line = sheet.line_reserving(&gives(as_, &name), &longest, body, secondary);
+    let line = sheet.line_reserving(&says(&fill.to, as_), &longest, body, secondary);
     to_field(&mut sheet, "Invite", &fill.to);
     let roles = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
     for role in [WorkspaceRole::Member, WorkspaceRole::Owner] {
@@ -130,6 +155,9 @@ pub fn invite_to_workspace(workspace: Workspace, fill: Fill, at: At, cx: &mut Ap
     }
     roles.selectItemAtIndex(fill.owner.into());
     sheet.control("role", "They Join As", roles.into_super().into_super());
+    if count > 0 {
+        sheet.control("extensions", "Extensions They Can Use", small("Show…", mtm).into_super());
+    }
     sheet.button("cancel", "Done", true, false, true);
     sheet.button("apply", "Invite", addressed(&fill.to).is_some(), true, false);
     sheet.footer(&["cancel", "apply"], None);
@@ -139,21 +167,49 @@ pub fn invite_to_workspace(workspace: Workspace, fill: Fill, at: At, cx: &mut Ap
             Some(1) => WorkspaceRole::Owner,
             _ => WorkspaceRole::Member,
         };
-        let to = addressed(&form.open.text(TO));
+        let typed = form.open.text(TO);
+        let to = addressed(&typed);
+        if matches!(action, "changed:to" | "role") {
+            line.setStringValue(&NSString::from_str(&says(&typed, role)));
+        }
         match (action, to) {
             ("changed:to", to) => form.open.enable("apply", to.is_some()),
-            ("role", _) => line.setStringValue(&NSString::from_str(&gives(role, &name))),
+            ("extensions", _) => {
+                let on = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
+                ask_sheet::open(listing(&workspace.name, &extensions), &on, cx, |_: Said<()>, _| {});
+            }
             ("apply", Some(to)) => {
-                let id = workspace.id.clone();
-                let yes = Action::InviteToWorkspace { workspace: id.clone(), to: to.clone(), role };
-                let reason = format!("invite {to} to {name}");
+                let (id, name) = (workspace.id.clone(), &workspace.name);
+                let extensions: Vec<_> = extensions.iter().map(|e| e.id.clone()).collect();
+                let yes = Action::InviteToWorkspace {
+                    workspace: id.clone(),
+                    to: to.clone(),
+                    role,
+                    extensions: extensions.clone(),
+                };
+                let uses = its(count).map(|its| format!(" and let them use {its}")).unwrap_or_default();
+                let reason = format!("invite {to} to {name}{uses}");
                 invite(form, yes, &reason, &fill.told, cx, move |cloud, yes| {
-                    cloud.invite_to_workspace(&id, &to, role, yes)
+                    let sent = cloud.invite_to_workspace(&id, &to, role, &extensions, yes);
+                    sent.map_err(|error| match error.code() {
+                        Some("changed") => Error::Here(ANOTHER.into()),
+                        _ => error,
+                    })
                 });
             }
             _ => {}
         }
     });
+}
+/// The yes was to a list that is another by now.
+const ANOTHER: &str = "Its extensions changed since you looked. Press Done, then Invite… again to see them.";
+/// The extensions of a workspace, to read before inviting someone.
+fn listing(workspace: &str, extensions: &[OpenExtension]) -> Words<()> {
+    let mut names: Vec<_> = extensions.iter().map(|e| called(e.extension_id.as_str())).collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    let text = "Every member can use these, read their code and change them.";
+    Words::new(format!("{} Extensions", super::whose(workspace)), text)
+        .rows("", names.into_iter().map(|name| Row::new(name, "", "")).collect())
 }
 /// Asks for the yes on the sheet itself, sends the invite, and leaves the
 /// sheet ready for the next; the one an agent asked for was all there was.
@@ -187,39 +243,6 @@ fn invite(
 }
 
 // ── A project ───────────────────────────────────────────────────────────────
-
-/// Share… on a project only this Mac has: which workspace it goes to.
-/// `workspaces`: those that can take it, the likeliest first.
-pub fn first(
-    project: &str,
-    workspaces: &[Workspace],
-    chosen: Option<&Uuid>,
-    at: &At,
-    cx: &mut App,
-    go: impl FnOnce(Uuid, &mut App) + 'static,
-) {
-    let mut words = Words::new(
-        format!("Share “{project}”"),
-        "It goes to the cloud with its files, fonts and extensions, and its history from now on. Undo steps, notes and earlier versions stay on this Mac.",
-    );
-    words.options = (workspaces.iter())
-        .map(|w| Pick {
-            answer: w.id.clone(),
-            title: w.name.clone(),
-            note: match w.personal {
-                true => "Only you have it, until you invite someone.".into(),
-                false => format!("Everyone in {} can open it and work on it.", w.name),
-            },
-        })
-        .collect();
-    words.chosen = workspaces.iter().position(|w| Some(&w.id) == chosen).unwrap_or_default();
-    words.yes = Some(("Share", None));
-    ask_sheet::open(words, at, cx, move |said, cx| {
-        if let Said::Answer(workspace) = said {
-            go(workspace, cx);
-        }
-    });
-}
 
 /// Share… on a project in the cloud.
 pub fn open(project: &Uuid, fill: Fill, at: At, cx: &mut App) {
@@ -370,12 +393,12 @@ fn sheet(project: &Project, people: &ProjectPeople, exposure: Option<&Exposure>,
         to_field(&mut sheet, "Invite", to);
     }
     sheet.heading("Who Has Access");
-    if !project.workspace.personal {
+    let own = people.people.iter().filter(|p| p.role != Role::Guest).count() < 2;
+    if !own {
         sheet.fact(&format!("Everyone in {}", project.workspace.name), "Members");
     }
-    // A team's people are the line above; its owners and guests are named.
-    let team = |role: Role| !project.workspace.personal && role == Role::Member;
-    for one in people.people.iter().filter(|p| !team(p.role)) {
+    // Members are the line above; owners and guests are named.
+    for one in people.people.iter().filter(|p| p.role != Role::Member) {
         let removable = exposure.is_some() && one.role == Role::Guest;
         if removable {
             let remove = small("Remove…", mtm).into_super();
@@ -512,10 +535,18 @@ mod tests {
         }
     }
     #[test]
+    fn an_invite_to_a_workspace_says_all_it_gives() {
+        let member = |to, n| gives(&invited(to), WorkspaceRole::Member, "Studio", n);
+        assert_eq!(member("@jonas", 12), "@jonas can work on every project in Studio and use its 12 extensions.");
+        assert_eq!(member("jon", 1), "Whoever you invite can work on every project in Studio and use its extension.");
+        assert_eq!(member("", 0), "Whoever you invite can work on every project in Studio.");
+        assert!(gives("Jo", WorkspaceRole::Owner, "Studio", 2).ends_with("manage its people, plan and deletion."));
+    }
+    #[test]
     fn an_invite_names_the_code_it_lets_someone_read() {
         let project: Project = serde_json::from_value(json!({
             "id": "00000000-0000-4000-8000-000000000001", "documentId": "P1", "name": "Launch Film", "as": "owner",
-            "workspace": {"id": "00000000-0000-4000-8000-000000000002", "name": "Studio", "personal": false},
+            "workspace": {"id": "00000000-0000-4000-8000-000000000002", "name": "Studio"},
             "guests": 0, "createdAt": "2026-12-24T10:00:00.000Z", "updatedAt": "2026-12-24T10:00:00.000Z",
             "suspended": false, "deletedAt": null, "goneAt": null,
         }))

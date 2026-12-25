@@ -39,7 +39,7 @@ impl KernelLibraryPort {
                 while let Ok(request) = requests.recv() {
                     let completion = Completion {
                         serial: request.serial,
-                        result: service.run(request.command, request.team.as_deref()),
+                        result: service.run(request.command, request.workspace.as_deref()),
                     };
                     if responses.send(completion).is_err() {
                         break;
@@ -115,8 +115,8 @@ impl KernelLibrary {
             .ok_or(Failure::Service(ServiceErrorCode::Unavailable))?
             .map_err(kernel_failure)
     }
-    /// Does `command`; a project it makes is `team`'s.
-    fn run(&mut self, command: Command, team: Option<&str>) -> Result<Outcome, Failure> {
+    /// Does `command`; a project it makes is `workspace`'s.
+    pub(super) fn run(&mut self, command: Command, workspace: Option<&str>) -> Result<Outcome, Failure> {
         let makes = matches!(command, Command::Create(_) | Command::Duplicate { .. });
         let outcome = self.execute(command)?;
         let made = match &outcome {
@@ -124,16 +124,21 @@ impl KernelLibrary {
             Outcome::Duplicated(id) => Some(id),
             _ => None,
         };
-        if let (true, Some(id), Some(team)) = (makes, made, team) {
-            // Not noted, it is listed among the person's own.
-            let noted = ProjectHistory::open(&self.profile, id).and_then(|history| {
-                history.update_sidecar(|kept| kept.workspace = Some(team.to_owned()))
-            });
-            if let Err(e) = noted {
+        if let (true, Some(id), Some(workspace)) = (makes, made, workspace) {
+            // Not noted, it is the first workspace's.
+            if let Err(e) = self.belongs(id, workspace) {
                 eprintln!("Project Library: the workspace of a new project: {e}");
             }
         }
         Ok(outcome)
+    }
+    /// Notes whose `project` is. One shared by now stays where it is shared.
+    fn belongs(&self, project: &str, workspace: &str) -> Result<(), pm_project_history::Error> {
+        ProjectHistory::open(&self.profile, project)?.update_sidecar(|kept| {
+            if kept.cloud_project.is_none() {
+                kept.workspace = Some(workspace.to_owned());
+            }
+        })
     }
     fn kept(&self, id: &str) -> Kept {
         let sidecar = ProjectHistory::open(&self.profile, id).and_then(|h| h.sidecar());
@@ -213,6 +218,14 @@ impl KernelLibrary {
                     name,
                 })?)?;
                 Ok(Outcome::Duplicated(new_id))
+            }
+            Command::Move { id, to } => {
+                validate_id(&id)?;
+                self.belongs(&id, &to.0).map_err(|e| Failure::Kernel {
+                    code: ServiceErrorCode::Unavailable,
+                    detail: e.to_string(),
+                })?;
+                Ok(Outcome::Changed)
             }
             Command::Rename { id, name } => {
                 validate_id(&id)?;

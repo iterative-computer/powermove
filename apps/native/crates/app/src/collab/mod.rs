@@ -1,6 +1,6 @@
 //! Workspaces and shared projects, as everything in the app shows them: what
 //! the cloud last said of who is signed in, read again when it may have
-//! changed, and kept on this Mac so Home lists a team's projects offline.
+//! changed, and kept on this Mac so Home lists their projects offline.
 //!
 //! Calls go through [`run`]: on a thread of their own, one answer back on the
 //! main one. Views read [`Collab`] and say what they need in words from the
@@ -47,6 +47,8 @@ pub mod share_sheet;
 pub mod sync;
 pub mod team_sheet;
 pub mod told;
+#[cfg(test)]
+mod words_tests;
 
 /// In the profile.
 const FILE: &str = "workspaces.json";
@@ -67,17 +69,14 @@ pub struct Lists {
 #[derive(Default, Serialize, Deserialize)]
 struct Kept {
     account: String,
-    /// The name of their own workspace.
     #[serde(default)]
-    own: String,
-    teams: BTreeMap<String, String>,
+    workspaces: Vec<(String, String)>,
     shared: Vec<Shared>,
 }
 pub struct Collab {
     /// `None` signed out.
     account: Option<String>,
     lists: Option<Lists>,
-    own: String,
     scope: Scope,
     reading: bool,
     again: bool,
@@ -96,7 +95,6 @@ pub fn init(profile: &std::path::Path, cx: &mut App) {
     cx.set_global(Collab {
         account: None,
         lists: None,
-        own: String::new(),
         scope: Scope::default(),
         reading: false,
         again: false,
@@ -118,9 +116,9 @@ fn account_changed(who: Option<String>, cx: &mut App) {
     let kept: Kept = (std::fs::read(collab.profile.join(FILE)).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    (collab.own, collab.scope) = match &who {
+    collab.scope = match &who {
         Some(who) if *who == kept.account => {
-            (kept.own, Scope { place: Place::Own, teams: kept.teams, shared: kept.shared })
+            Scope { workspaces: kept.workspaces, shared: kept.shared, ..Default::default() }
         }
         _ => Default::default(),
     };
@@ -149,20 +147,8 @@ pub fn lists(cx: &App) -> Option<&Lists> {
 pub fn scope(place: &Place, cx: &App) -> Option<Arc<Scope>> {
     let collab = cx.try_global::<Collab>()?;
     collab.account.as_ref()?;
-    let known = match place {
-        Place::Team(id) => collab.scope.teams.contains_key(id),
-        _ => true,
-    };
-    Some(Arc::new(Scope {
-        // A team left or deleted is no place to stand in.
-        place: if known { place.clone() } else { Place::Own },
-        ..collab.scope.clone()
-    }))
-}
-/// The name of the person's own workspace, once it was ever read.
-pub fn own_name(cx: &App) -> String {
-    let own = cx.try_global::<Collab>().map(|collab| collab.own.as_str());
-    own.filter(|own| !own.is_empty()).unwrap_or("My Workspace").to_owned()
+    // One left or deleted is no place to stand in.
+    Some(Arc::new(Scope { place: collab.scope.at(place), ..collab.scope.clone() }))
 }
 /// Why nothing is known of the account's workspaces, when a read said so.
 fn unread(cx: &App) -> Option<String> {
@@ -233,11 +219,7 @@ pub fn refresh(cx: &mut App) {
                     lists.shared.iter().map(|p| (p.id.clone(), p.place.clone())).collect()
                 };
                 moved = collab.lists.as_ref().is_some_and(|before| places(before) != places(&lists));
-                let own = lists.workspaces.iter().find(|w| w.personal);
-                collab.own = own.map(|w| w.name.clone()).unwrap_or_default();
-                let teams = lists.workspaces.iter().filter(|w| !w.personal && w.deleted_at.is_none());
-                collab.scope.teams =
-                    teams.map(|w| (w.id.to_string(), w.name.clone())).collect();
+                collab.scope.workspaces = names(&lists.workspaces);
                 collab.scope.shared = lists.shared.clone();
                 keep(collab, account);
                 collab.lists = Some(lists);
@@ -260,8 +242,7 @@ pub fn refresh(cx: &mut App) {
 fn keep(collab: &Collab, account: String) {
     let kept = Kept {
         account,
-        own: collab.own.clone(),
-        teams: collab.scope.teams.clone(),
+        workspaces: collab.scope.workspaces.clone(),
         shared: collab.scope.shared.clone(),
     };
     let written = serde_json::to_vec(&kept)
@@ -271,8 +252,18 @@ fn keep(collab: &Collab, account: String) {
         eprintln!("workspaces.json: {e}");
     }
 }
+/// The one made with the account, then by name.
+fn sort(all: &mut [Workspace]) {
+    all.sort_by_key(|w| (!w.default, w.name.to_lowercase()));
+}
+/// Those the person is in.
+fn names(all: &[Workspace]) -> Vec<(String, String)> {
+    let there = all.iter().filter(|w| w.deleted_at.is_none());
+    there.map(|w| (w.id.to_string(), w.name.clone())).collect()
+}
 fn read(cloud: &Cloud) -> Result<Lists, Error> {
-    let workspaces = cloud.workspaces()?;
+    let mut workspaces = cloud.workspaces()?;
+    sort(&mut workspaces);
     let mut shared = vec![];
     for workspace in workspaces.iter().filter(|w| w.deleted_at.is_none()) {
         shared.extend(cloud.workspace_projects(&workspace.id, false)?);
@@ -297,8 +288,7 @@ fn listed(project: &Project) -> Shared {
         name: project.name.clone(),
         place: match project.role {
             Role::Guest => Place::WithMe,
-            _ if project.workspace.personal => Place::Own,
-            _ => Place::Team(project.workspace.id.to_string()),
+            _ => Place::In(project.workspace.id.to_string()),
         },
         workspace: project.workspace.name.clone(),
         owner: project.role == Role::Owner,
@@ -341,14 +331,19 @@ pub fn read_notices(cx: &mut App) {
         }
     });
 }
-/// A team just made or joined, before the next read says so.
-pub fn joined(team: &Workspace, cx: &mut App) {
+/// A project was moved to another workspace: that one pays from now on.
+pub fn moved(cx: &mut App) {
+    changed(cx);
+}
+/// A workspace just made or joined, before the next read says so.
+pub fn joined(workspace: &Workspace, cx: &mut App) {
     let collab = cx.global_mut::<Collab>();
-    collab.scope.teams.insert(team.id.to_string(), team.name.clone());
     if let Some(lists) = collab.lists.as_mut()
-        && !lists.workspaces.iter().any(|w| w.id == team.id)
+        && !lists.workspaces.iter().any(|w| w.id == workspace.id)
     {
-        lists.workspaces.push(team.clone());
+        lists.workspaces.push(workspace.clone());
+        sort(&mut lists.workspaces);
+        collab.scope.workspaces = names(&lists.workspaces);
     }
     changed(cx);
     refresh(cx);
@@ -362,8 +357,9 @@ pub fn why(error: &Error) -> String {
     match (refusal.code.as_str(), refusal.reason.as_deref()) {
         ("no_such_handle", _) => "Nobody has this handle.".into(),
         ("already_in", _) => "They’re already here.".into(),
-        ("last_owner", _) => "A team needs an owner. Make someone else an owner first.".into(),
-        ("own_workspace", _) => "Your own workspace is only you.".into(),
+        ("last_owner", _) => "A workspace needs an owner. Make someone else an owner first.".into(),
+        ("last_workspace", _) => LAST.into(),
+        ("has_members", _) => "Aerolite is for one person, and others are in this workspace or invited to it.".into(),
         ("invite_closed", _) => "This invite isn’t open any more. Ask for a new one.".into(),
         ("project_exists", _) => "This project was shared again since. Open that one.".into(),
         ("bad_code", _) => "That code isn’t right, or it’s too old. Ask for a new one.".into(),
@@ -371,7 +367,7 @@ pub fn why(error: &Error) -> String {
         ("not_cardholder", _) => "Another owner’s card pays for this workspace, so only they can change that.".into(),
         ("payment_disputed", _) => "A payment for storage is disputed. Nothing can be added until that is settled.".into(),
         ("limit_too_high", _) => "That’s more than this workspace can have yet. Choose less.".into(),
-        ("limit_reached", Some("teams")) => limit("teams"),
+        ("limit_reached", Some("workspaces")) => "That’s as many workspaces as an account can have.".into(),
         ("limit_reached", Some("members")) => limit("people"),
         ("limit_reached", Some("guests")) => limit("guests"),
         ("limit_reached", Some("projects")) => limit("projects"),
@@ -379,20 +375,22 @@ pub fn why(error: &Error) -> String {
         _ => error.to_string(),
     }
 }
-/// Whether a team can be made that could ever share anything: one needs a
-/// plan with teams in it, and it has to be on sale.
-pub fn can_make_team(cx: &App) -> bool {
+/// Why the only one can't go.
+pub const LAST: &str = "You always keep a workspace of your own, and this is the only one.";
+/// Whether another workspace can be made that could ever have others in it:
+/// that needs Aero, and it has to be on sale.
+pub fn can_make_another(cx: &App) -> bool {
     let account = crate::cloud::fact(cx);
     let plans = account["billing"]["plans"].as_array();
-    plans.is_some_and(|plans| plans.iter().any(|plan| plan["id"] == TEAM_PLAN))
+    plans.is_some_and(|plans| plans.iter().any(|plan| plan["id"] == AERO))
 }
 /// “Kit’s”, and “Harbour Films’”.
 pub fn whose(name: &str) -> String {
     let s = if name.ends_with(['s', 'S']) { "" } else { "s" };
     format!("{name}’{s}")
 }
-/// The plan teams are part of.
-const TEAM_PLAN: &str = "aero";
+/// The plan that lets others in.
+const AERO: &str = "aero";
 
 /// `Jan 7`, or `Jan 7, 2028` in another year.
 pub fn day(at: pm_cloud_client::wire::Time) -> String {
@@ -432,7 +430,7 @@ pub fn review(sheet: &str, cx: &mut App) {
             }
         }
         "invite-to-team" => {
-            if let Some(team) = lists.workspaces.into_iter().find(|w| !w.personal) {
+            if let Some(team) = lists.workspaces.into_iter().find(|w| w.members > 1) {
                 share_sheet::invite_to_workspace(team, Default::default(), at, cx);
             }
         }

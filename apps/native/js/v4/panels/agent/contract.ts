@@ -174,12 +174,12 @@ export interface NativeFacts {
     usage: [label: string, value: string][];
     /** Signed in on Free: Aero needs Aerolite (quiet, never a fault). */
     needsPlan?: boolean;
-    /** The team that pays in this project; none: the person's own workspace.
-     *  Only its owners can change its plan and extra usage. */
+    /** The workspace that pays in this project; none: the person's default
+     *  one. Only its owners can change its plan and extra usage. */
     team?: { name: string; owner: boolean } | null;
-    /** A team of theirs with a plan, which would pay if the project was
-     *  shared there. */
-    couldShareIn?: string | null;
+    /** Another of theirs with a plan, which would pay if the project was
+     *  moved there. */
+    couldMoveTo?: string | null;
     /** Running low on credits this period (80%+ warning, 95%+ critical). */
     lowCredits?: {
       remaining: number;

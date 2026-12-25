@@ -61,7 +61,7 @@ pub struct Blocked {
 /// What the page shows and what it waits for.
 #[derive(Default)]
 pub struct Page {
-    /// The workspace chosen on the page; the person's own until they choose.
+    /// The workspace chosen on the page; the first until they choose.
     at: Option<String>,
     read: Option<Read>,
     macs: Option<Macs>,
@@ -77,6 +77,8 @@ pub struct Page {
     /// The payment page open in the browser: whose, and whether it is a checkout.
     paying: Option<(String, bool)>,
     more: bool,
+    /// Every extension, not the first few.
+    all: bool,
 }
 fn page(cx: &mut App) -> &mut Page {
     &mut cx.global_mut::<super::Collab>().page
@@ -86,7 +88,7 @@ fn chosen(cx: &App) -> Option<Workspace> {
     let lists = super::lists(cx)?;
     let at = cx.global::<super::Collab>().page.at.as_deref();
     let named = lists.workspaces.iter().find(|w| Some(w.id.as_str()) == at);
-    named.or_else(|| lists.workspaces.iter().find(|w| w.personal)).cloned()
+    named.or_else(|| lists.workspaces.first()).cloned()
 }
 /// Stands the page on the workspace Home lists.
 pub fn stand_on(place: &Place, cx: &mut App) {
@@ -94,7 +96,7 @@ pub fn stand_on(place: &Place, cx: &mut App) {
         return;
     }
     let at = match place {
-        Place::Team(id) => Some(id.clone()),
+        Place::In(id) if !id.is_empty() => Some(id.clone()),
         _ => None,
     };
     choose(at, cx);
@@ -105,7 +107,7 @@ pub(super) fn choose(at: Option<String>, cx: &mut App) {
         page.at = at;
         page.read = None;
         page.failed = None;
-        page.more = false;
+        (page.more, page.all) = (false, false);
     }
     page.read_at = None;
     refresh(cx);
@@ -200,7 +202,7 @@ pub fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
     if workspace.deleted_at.is_some() || workspace.suspended {
         let (billing, next_plan) = if workspace.suspended { billing(cloud, id)? } else { (None, None) };
         return Ok(Read {
-            detail: WorkspaceDetail { workspace: workspace.clone(), people: vec![], invites: vec![] },
+            detail: WorkspaceDetail { workspace: workspace.clone(), people: vec![], invites: vec![], extensions: vec![] },
             guests: vec![],
             storage: None,
             old: vec![],
@@ -337,7 +339,6 @@ struct Shown<'a> {
     at: &'a Workspace,
     page: &'a Page,
     me: Option<&'a str>,
-    can_make_team: bool,
     day: &'a dyn Fn(pm_cloud_client::wire::Time) -> String,
 }
 /// Every row of the page and the account's Macs. Empty signed out.
@@ -352,7 +353,6 @@ pub fn fact(cx: &App) -> Value {
         at: &at,
         page: &cx.global::<super::Collab>().page,
         me: me.as_deref(),
-        can_make_team: super::can_make_team(cx),
         day: &super::day,
     };
     let mut rows = shown.rows();
@@ -408,13 +408,6 @@ impl Shown<'_> {
             let line = "Its projects can’t be pushed or pulled. Contact support to find out why.";
             rows.push(said(row("suspended", WORKSPACE, "This workspace is suspended", "status"), line));
         }
-        if self.at.personal && !self.at.suspended && self.can_make_team {
-            let team = row("team", WORKSPACE, "Work with Others", "action");
-            rows.push(said(
-                button(team, "team", "New Team…", Value::Null),
-                "A team’s projects belong to everyone in it.",
-            ));
-        }
         let Some(read) = &self.page.read else {
             if let Some(error) = &self.page.error {
                 rows.push(unread("Couldn’t read this workspace", error));
@@ -425,17 +418,15 @@ impl Shown<'_> {
             rows.extend(self.plan(read));
             return rows;
         }
-        if !self.at.personal {
-            rows.extend(self.people(read));
-        }
+        rows.extend(self.people(read));
         rows.extend(self.guests(read));
         rows.extend(self.invites(read));
         rows.extend(self.storage(read));
         rows.extend(self.plan(read));
-        // The person's own are on the account's page.
-        if let Some(billing) = read.billing.as_ref().filter(|b| !self.at.personal && b.subscribed()) {
+        if let Some(billing) = read.billing.as_ref().filter(|b| b.subscribed()) {
             rows.extend(paying::credit_rows(billing, self.owner()));
         }
+        rows.extend(self.extensions(read));
         rows.extend(self.blocked(read));
         rows.extend(self.activity(read));
         rows.extend(self.leaving(read));
@@ -459,13 +450,40 @@ impl Shown<'_> {
             })
             .collect();
         if self.owner() {
-            let invite = row("invite", PEOPLE, "Invite Someone", "action");
-            let mut invite = button(invite, "invite", "Invite…", self.at.id.as_str());
-            if !self.at.hosts {
+            rows.push(self.inviting(read));
+        }
+        rows
+    }
+    /// Invite…, or the plan it takes.
+    fn inviting(&self, read: &Read) -> Value {
+        let invite = row("invite", "People", "Invite Someone", "action");
+        if self.at.takes_members {
+            return button(invite, "invite", "Invite…", self.at.id.as_str());
+        }
+        let invite = said(invite, "That takes Aero, which is for everyone in the workspace.");
+        let sold = |b: &&Billing| b.plans.iter().any(|plan| plan.id == super::AERO);
+        match read.billing.as_ref().filter(sold) {
+            Some(billing) if billing.subscribed() => button(invite, "plan", "Change Plan…", self.at.id.as_str()),
+            Some(_) => button(invite, "buy", "Get Aero", super::AERO),
+            None => {
+                let mut invite = button(invite, "invite", "Invite…", self.at.id.as_str());
                 invite["disabled"] = json!(true);
-                invite = said(invite, "Inviting people needs a plan for this workspace.");
+                invite
             }
-            rows.push(invite);
+        }
+    }
+    /// What everyone in it can use.
+    fn extensions(&self, read: &Read) -> Vec<Value> {
+        const EXTENSIONS: &str = "Extensions";
+        let mut all: Vec<_> = read.detail.extensions.iter().map(|e| (called(e.extension_id.as_str()), &e.id)).collect();
+        all.sort_by_key(|(name, _)| name.to_lowercase());
+        let shown = if self.page.all { all.len() } else { LINES.min(all.len()) };
+        let mut rows: Vec<Value> = (all[..shown].iter())
+            .map(|(name, id)| row(&format!("extension.{id}"), EXTENSIONS, name, "status"))
+            .collect();
+        if shown < all.len() {
+            let more = row("extensions", EXTENSIONS, &format!("{} More", all.len() - shown), "action");
+            rows.push(button(more, "extensions", "Show All", Value::Null));
         }
         rows
     }
@@ -534,23 +552,6 @@ impl Shown<'_> {
     }
     fn plan(&self, read: &Read) -> Vec<Value> {
         const PLAN: &str = "Plan";
-        // The person's own is the account's plan, which has a page.
-        if self.at.personal {
-            let name = read.billing.as_ref().and_then(|b| b.plan.as_ref());
-            let name = name.map_or("Free", |plan| plan.name.as_str());
-            let mut mine = row("plan", PLAN, name, "action");
-            mine["action"] = json!("settings.show-account");
-            mine["actionLabel"] = json!("Show Plan");
-            if read.billing.as_ref().is_some_and(Billing::subscribed) {
-                mine["secondaryAction"] = mine["action"].take();
-                mine["secondaryActionLabel"] = mine["actionLabel"].take();
-                if let Some(coming) = self.coming(read) {
-                    mine["value"] = json!(coming);
-                }
-                mine = button(mine, "plan", "Change…", self.at.id.as_str());
-            }
-            return vec![mine];
-        }
         let Some(billing) = &read.billing else {
             return vec![];
         };
@@ -571,9 +572,11 @@ impl Shown<'_> {
             let waiting = row("waiting", PLAN, "Waiting for checkout in your browser…", "action");
             return vec![button(waiting, "stop-paying", "Cancel", Value::Null)];
         }
-        // Only what the cloud sells to a team, at the price it says.
+        // What the cloud sells, at the price it says; to more than one person
+        // only what is for that many.
+        let alone = read.detail.people.len() < 2;
         let mut rows: Vec<Value> = (billing.plans.iter())
-            .filter(|plan| self.owner() && plan.id == super::TEAM_PLAN)
+            .filter(|plan| self.owner() && (alone || plan.id == super::AERO))
             .map(|plan| {
                 let mut one = row(&format!("buy.{}", plan.id), PLAN, &plan.name, "action");
                 one["value"] = json!(format!("{} a month", dollars(plan.price_cents)));
@@ -582,7 +585,7 @@ impl Shown<'_> {
             .collect();
         if rows.is_empty() {
             let line = match self.owner() {
-                true => "There is no plan for teams yet. Its projects stay on this Mac.",
+                true => "There is no plan for this workspace yet. Its projects stay on this Mac.",
                 false => "An owner has to choose one before projects can be shared.",
             };
             rows.push(said(row("plan", PLAN, "No Plan", "status"), line));
@@ -628,18 +631,24 @@ impl Shown<'_> {
         rows
     }
     fn leaving(&self, read: &Read) -> Vec<Value> {
-        if self.at.personal {
-            return vec![];
-        }
         let owners = read.detail.people.iter().filter(|p| p.role == WorkspaceRole::Owner).count();
         let leave = (!self.owner() || owners > 1).then_some(("leave", "Leave Workspace", "Leave…"));
         let delete = self.owner().then_some(("delete", "Delete Workspace", "Delete…"));
         let both: Vec<_> = leave.into_iter().chain(delete).collect();
         // One card, which needs no title over its first row.
         let first = both.first().map_or("", |(_, label, _)| *label);
-        (both.iter())
+        let mut rows: Vec<Value> = (both.iter())
             .map(|(id, label, says)| button(row(id, first, label, "action"), id, says, self.at.id.as_str()))
-            .collect()
+            .collect();
+        // Everyone keeps one of their own.
+        let own = self.workspaces.iter().filter(|w| w.role == WorkspaceRole::Owner && w.deleted_at.is_none());
+        if self.owner() && own.count() < 2 {
+            for row in &mut rows {
+                row["disabled"] = json!(true);
+            }
+            rows[0] = said(rows[0].take(), super::LAST);
+        }
+        rows
     }
     /// Settings › Account › Approved Macs.
     fn macs(&self) -> Vec<Value> {
@@ -884,10 +893,6 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
     let part = |n: usize| target[n].as_str().unwrap_or_default().to_owned();
     match action {
         "again" => refresh(cx),
-        "team" => {
-            let window = at.window.clone();
-            super::team_sheet::open("", Told::default(), &window, &at.tokens, cx, |place, cx| stand_on(&place, cx));
-        }
         "invite" => share_sheet::invite_to_workspace(workspace, Default::default(), at, cx),
         "restore" => doing(id, cx, move |c| c.restore_workspace(&workspace.id), |_, _| {}),
         "cancel-invite" => {
@@ -944,6 +949,10 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
                 unblock(row, one, workspace, at, cx);
             }
         }
+        "extensions" => {
+            page(cx).all = true;
+            super::changed(cx);
+        }
         "more" => {
             let page = page(cx);
             // Those read already come first.
@@ -978,7 +987,7 @@ pub(super) fn leave(who: For, workspace: Workspace, at: &At, cx: &mut App) {
     confirm(
         &at.window,
         format!("Leave {}?", workspace.name),
-        "You can’t open its projects in the cloud any more. What is on this Mac stays here, among your own.",
+        "You can’t open its projects in the cloud any more. What is on this Mac stays here.",
         "Leave",
         cx,
         move |cx| doing(who, cx, move |c| c.leave_workspace(&workspace.id), |_, cx| gone(cx)),
@@ -1201,13 +1210,13 @@ mod tests {
     fn rows(n: u32, change: impl FnOnce(&Fake, &mut Page, &mut Workspace)) -> Vec<Value> {
         let fake = Arc::new(Fake::studio());
         let cloud = Cloud::new(fake.clone());
-        let workspaces = cloud.workspaces().unwrap();
-        let mut at = workspaces.iter().find(|w| w.id.as_str() == fake::id(n)).unwrap().clone();
+        let mut at = cloud.workspaces().unwrap().iter().find(|w| w.id.as_str() == fake::id(n)).unwrap().clone();
         let mut page = Page { macs: Some(cloud.macs().unwrap()), here: Some("4f09c2a71be3".into()), ..Page::default() };
         change(&fake, &mut page, &mut at);
         page.read = Some(read(&cloud, &at).unwrap());
+        let workspaces = cloud.workspaces().unwrap();
         let day = |t: pm_cloud_client::wire::Time| format!("day {}", t.0 / 86_400_000);
-        let shown = Shown { workspaces: &workspaces, at: &at, page: &page, me: Some(ME), can_make_team: true, day: &day };
+        let shown = Shown { workspaces: &workspaces, at: &at, page: &page, me: Some(ME), day: &day };
         let mut rows = shown.rows();
         rows.extend(shown.macs());
         rows
@@ -1216,7 +1225,7 @@ mod tests {
         rows.iter().find(|r| r["id"] == format!("workspaces.{id}"))
     }
     #[test]
-    fn an_owner_runs_the_team_from_its_page() {
+    fn an_owner_runs_a_workspace_from_its_page() {
         let rows = rows(STUDIO, |_, _, _| {});
         assert_eq!(find(&rows, "name").unwrap()["control"], "text");
         let me = find(&rows, &format!("person.{ME}")).unwrap();
@@ -1235,7 +1244,7 @@ mod tests {
         assert_eq!(ids.len(), all);
     }
     #[test]
-    fn a_member_sees_the_team_and_changes_nothing_of_it() {
+    fn a_member_sees_the_workspace_and_changes_nothing_of_it() {
         let rows = rows(STUDIO, |fake, _, at| {
             fake.set("workspaces", STUDIO, "role", json!("member"));
             at.role = WorkspaceRole::Member;
@@ -1252,16 +1261,43 @@ mod tests {
         assert!(find(&rows, "delete").is_none());
     }
     #[test]
-    fn your_own_has_no_people_and_cannot_be_left() {
-        let rows = rows(OWN, |_, _, _| {});
-        assert!(rows.iter().all(|r| r["group"] != "People"));
-        assert!(find(&rows, "leave").is_none() && find(&rows, "delete").is_none());
-        let plan = find(&rows, "plan").unwrap();
-        assert_eq!((&plan["actionLabel"], &plan["secondaryActionLabel"]), (&json!("Change…"), &json!("Show Plan")));
-        assert_eq!(find(&rows, "extra").unwrap()["actionLabel"], "Change…");
+    fn the_one_made_with_the_account_is_run_as_any_other() {
+        let ids = |rows: &[Value]| -> Vec<String> {
+            let all = rows.iter().filter(|r| r["section"] == "workspaces").map(|r| r["id"].as_str().unwrap());
+            // Which people, guests and extensions differ.
+            all.map(|id| id.split('.').take(2).collect::<Vec<_>>().join(".")).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+        };
+        assert_eq!(ids(&rows(OWN, |_, _, _| {})), {
+            let mut studio = ids(&rows(STUDIO, |_, _, _| {}));
+            // Another owner is there, and an invite is open.
+            studio.retain(|id| !["workspaces.leave", "workspaces.sent"].contains(&id.as_str()));
+            studio
+        });
+        assert!(find(&rows(OWN, |_, _, _| {}), "delete").unwrap()["disabled"].is_null());
+        // Its last can't go, and says why.
+        let rows = rows(OWN, |fake, _, _| fake.set("workspaces", STUDIO, "role", json!("member")));
+        let delete = find(&rows, "delete").unwrap();
+        assert_eq!((&delete["disabled"], &delete["detail"]), (&json!(true), &json!(super::super::LAST)));
     }
     #[test]
-    fn a_deleted_team_only_says_so() {
+    fn inviting_someone_offers_the_plan_it_takes() {
+        let invite = |lite: bool| {
+            let rows = rows(OWN, |fake, _, at| {
+                fake.set("workspaces", OWN, "takesMembers", json!(false));
+                at.takes_members = false;
+                if !lite {
+                    fake.no_plan();
+                }
+            });
+            let one = find(&rows, "invite").unwrap();
+            assert!(one["detail"].as_str().unwrap().contains("Aero"));
+            (one["action"].clone(), one["actionLabel"].clone())
+        };
+        assert_eq!(invite(true), (json!("workspaces.plan"), json!("Change Plan…")));
+        assert_eq!(invite(false), (json!("workspaces.buy"), json!("Get Aero")));
+    }
+    #[test]
+    fn a_deleted_workspace_only_says_so() {
         let rows = rows(STUDIO, |fake, _, at| {
             let id = fake::id(STUDIO);
             fake.answer("DELETE", &format!("/v2/workspaces/{id}"), &Value::Null).unwrap();
@@ -1275,7 +1311,7 @@ mod tests {
         assert_eq!(shown, ["workspaces.which", "workspaces.restore"]);
     }
     #[test]
-    fn a_suspended_team_only_says_so_and_what_it_pays() {
+    fn a_suspended_workspace_only_says_so_and_what_it_pays() {
         let rows = rows(STUDIO, |fake, _, at| {
             fake.set("workspaces", STUDIO, "suspended", json!(true));
             at.suspended = true;

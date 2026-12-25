@@ -52,9 +52,18 @@ const HOME_AEROLITE_OFFER_DISMISSED: &str = "homeAeroliteOfferDismissed";
 /// Profile setting key: the workspace Home lists.
 const HOME_PLACE: &str = "projectsWorkspace";
 const WITH_ME: &str = "Shared with You";
+/// The first workspace, before its name was ever read.
+const UNREAD: &str = "My Workspace";
+/// What a card's menu does with its project.
+#[derive(Clone, Debug, PartialEq)]
+enum RowChoice {
+    Do(MenuAction),
+    /// To the workspace of this id.
+    Move(String),
+}
 enum PlaceChoice {
     Go(Place),
-    NewTeam,
+    New,
     Settings,
 }
 /// The account row's menu: label and command (None, a separator). A
@@ -480,6 +489,10 @@ impl ProjectLibrary {
                     let _ = weak.update(cx, |v, cx| { let _ = v.controller.restore_deleted(id.clone()); cx.notify(); });
                 }, cx)));
             }
+            HostEffect::Moved(text) => {
+                self.say(Some(text), cx);
+                cx.defer(crate::collab::moved);
+            }
             HostEffect::Announce(text) => {
                 if let Some(window) = self.parent() {
                     crate::v4_native::announce(&window, &text);
@@ -677,23 +690,24 @@ impl ProjectLibrary {
         let Some(scope) = self.controller.query.scope.as_ref() else {
             return vec![];
         };
-        let mut teams: Vec<_> = scope.teams.iter().collect();
-        teams.sort_by_key(|(_, name)| name.to_lowercase());
         let go = |label: String, place: Place| Some((label, PlaceChoice::Go(place)));
-        let mut rows = vec![go(crate::collab::own_name(cx), Place::Own)];
-        rows.extend(teams.into_iter().map(|(id, name)| go(name.clone(), Place::Team(id.clone()))));
+        let mut rows: Vec<_> = (scope.workspaces.iter())
+            .map(|(id, name)| go(name.clone(), Place::In(id.clone())))
+            .collect();
+        if rows.is_empty() {
+            rows.push(go(UNREAD.into(), Place::default()));
+        }
         rows.extend([None, go(WITH_ME.into(), Place::WithMe), None]);
-        if crate::collab::can_make_team(cx) {
-            rows.push(Some(("New Team…".into(), PlaceChoice::NewTeam)));
+        if crate::collab::can_make_another(cx) {
+            rows.push(Some(("New Workspace…".into(), PlaceChoice::New)));
         }
         rows.push(Some(("Workspace Settings…".into(), PlaceChoice::Settings)));
         rows
     }
-    fn place_name(&self, cx: &App) -> Option<String> {
+    fn place_name(&self) -> Option<String> {
         let scope = self.controller.query.scope.as_ref()?;
         Some(match &scope.place {
-            Place::Own => crate::collab::own_name(cx),
-            Place::Team(id) => scope.teams.get(id).cloned().unwrap_or_default(),
+            Place::In(id) => scope.name(id).unwrap_or(UNREAD).to_owned(),
             Place::WithMe => WITH_ME.into(),
         })
     }
@@ -716,7 +730,7 @@ impl ProjectLibrary {
     fn open_shared(&mut self, id: String, cx: &mut Context<Self>) {
         (self.sink)(Outbound::OpenShared(id), cx);
     }
-    fn new_team(&mut self, cx: &mut Context<Self>) {
+    fn new_workspace(&mut self, cx: &mut Context<Self>) {
         let Some(window) = self.parent() else {
             return;
         };
@@ -837,31 +851,61 @@ impl ProjectLibrary {
         }
         self.set_text(String::new(), cx);
     }
+    /// What can be done with `row`, as a menu's rows and, as they are numbered,
+    /// what each does. `brief`: the card's "more" menu, which has no
+    /// separators and no Open for the project this window already shows.
+    fn row_options(&self, row: &Row, brief: bool) -> (Vec<Value>, Vec<Option<RowChoice>>) {
+        let here = self.active.as_deref() == Some(row.id.as_str());
+        let (mut options, mut chosen) = (vec![], vec![]);
+        let scope = self.controller.query.scope.as_ref();
+        let moves = scope.map(|scope| scope.moves(row)).unwrap_or_default();
+        for action in context_menu(row) {
+            if action == Some(MenuAction::Trash) && !moves.is_empty() {
+                let to: Vec<_> = moves.iter().map(|(_, name)| json!({"label": name})).collect();
+                options.push(json!({"label": "Move to Workspace", "children": to}));
+                chosen.push(None);
+                chosen.extend(moves.iter().map(|(id, _)| Some(RowChoice::Move(id.clone()))));
+                if !brief {
+                    options.push(json!({"separator": true}));
+                    chosen.push(None);
+                }
+            }
+            let Some(action) = action else {
+                if !brief {
+                    options.push(json!({"separator": true}));
+                    chosen.push(None);
+                }
+                continue;
+            };
+            // v1: the project this window shows is already open here.
+            let open = here && action == MenuAction::Open;
+            if open && brief {
+                continue;
+            }
+            options.push(match open {
+                true => json!({"label": action.label(), "disabled": true}),
+                false => json!({"label": action.label()}),
+            });
+            chosen.push(Some(RowChoice::Do(action)));
+        }
+        (options, chosen)
+    }
+    fn do_with(&mut self, id: &str, choice: RowChoice, cx: &mut Context<Self>) {
+        let _ = match choice {
+            RowChoice::Do(action) => self.controller.menu(id, action),
+            RowChoice::Move(to) => self.controller.move_to(id, &to),
+        };
+        self.pump(cx);
+    }
     fn row_menu(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.controller.rows.iter().find(|r| r.id == id) else {
             return;
         };
-        let actions = context_menu(row);
-        let this_window = self.active.as_deref() == Some(id.as_str());
-        let options: Vec<_> = actions
-            .iter()
-            .map(|action| match action {
-                // v1: the project this window shows is already open here.
-                Some(MenuAction::Open) if this_window => {
-                    serde_json::json!({"label": MenuAction::Open.label(), "disabled": true})
-                }
-                Some(action) => serde_json::json!({"label": action.label()}),
-                None => serde_json::json!({"separator": true}),
-            })
-            .collect();
+        let (options, chosen) = self.row_options(row, false);
         let this = cx.entity().downgrade();
         let choose = move |index: Option<usize>, cx: &mut App| {
-            let chosen = index.and_then(|i| actions.get(i).copied().flatten());
-            if let Some(action) = chosen {
-                let _ = this.update(cx, |v, cx| {
-                    let _ = v.controller.menu(&id, action);
-                    v.pump(cx);
-                });
+            if let Some(choice) = index.and_then(|i| chosen.get(i).cloned().flatten()) {
+                let _ = this.update(cx, |v, cx| v.do_with(&id, choice, cx));
             }
         };
         let project_id = row.id.clone();
@@ -901,14 +945,12 @@ impl ProjectLibrary {
             return;
         };
         let id = row.id.clone();
-        if let Some(action) = context_menu(row)
-            .into_iter()
-            .flatten()
-            .find(|a| a.label() == label)
-        {
+        let (options, chosen) = self.row_options(row, false);
+        let labelled = |i: &usize| crate::v4_native::menu_item(&options, *i).is_some_and(|o| o["label"] == label);
+        let choice = (0..chosen.len()).find(labelled).and_then(|i| chosen[i].clone());
+        if let Some(choice) = choice {
             let _ = self.controller.select(&id);
-            let _ = self.controller.menu(&id, action);
-            self.pump(cx);
+            self.do_with(&id, choice, cx);
         }
     }
 }
@@ -1248,11 +1290,7 @@ impl ProjectLibrary {
                     None => json!({"separator": true}),
                 })
                 .collect(),
-            Menu::Row => self
-                .row_actions()
-                .into_iter()
-                .map(|action| json!({"label": action.label()}))
-                .collect(),
+            Menu::Row => self.more().0,
         };
         self.menu = Some(menu);
         cx.notify();
@@ -1281,22 +1319,10 @@ impl ProjectLibrary {
             .aria_label(label)
             .debug_selector(move || id.into())
     }
-    /// What the open "more" menu offers: the row's right-click actions,
-    /// less Open for the project this window already shows.
-    fn row_actions(&self) -> Vec<MenuAction> {
-        let Some(row) = self
-            .menu_row
-            .as_ref()
-            .and_then(|id| self.controller.rows.iter().find(|r| &r.id == id))
-        else {
-            return vec![];
-        };
-        let here = self.active.as_deref() == Some(row.id.as_str());
-        context_menu(row)
-            .into_iter()
-            .flatten()
-            .filter(|action| !(here && matches!(action, MenuAction::Open)))
-            .collect()
+    /// What the open "more" menu offers.
+    fn more(&self) -> (Vec<Value>, Vec<Option<RowChoice>>) {
+        let row = self.menu_row.as_ref().and_then(|id| self.controller.rows.iter().find(|r| &r.id == id));
+        row.map(|row| self.row_options(row, true)).unwrap_or_default()
     }
     fn stands_in(&self, place: &Place) -> bool {
         self.controller.query.scope.as_ref().is_some_and(|s| s.place == *place)
@@ -1306,7 +1332,7 @@ impl ProjectLibrary {
         match menu {
             Menu::Places => match self.places(cx).into_iter().nth(index).flatten() {
                 Some((_, PlaceChoice::Go(place))) => self.set_place(place, cx),
-                Some((_, PlaceChoice::NewTeam)) => self.new_team(cx),
+                Some((_, PlaceChoice::New)) => self.new_workspace(cx),
                 Some((_, PlaceChoice::Settings)) => {
                     // The page stands where Home does.
                     let place = self.controller.query.scope.as_ref().map(|s| s.place.clone());
@@ -1328,11 +1354,10 @@ impl ProjectLibrary {
                 }
             }
             Menu::Row => {
-                let action = self.row_actions().get(index).copied();
-                if let (Some(id), Some(action)) = (self.menu_row.clone(), action) {
+                let choice = self.more().1.into_iter().nth(index).flatten();
+                if let (Some(id), Some(choice)) = (self.menu_row.clone(), choice) {
                     let _ = self.controller.select(&id);
-                    let _ = self.controller.menu(&id, action);
-                    self.pump(cx);
+                    self.do_with(&id, choice, cx);
                 }
             }
         }
@@ -2223,7 +2248,7 @@ impl Render for ProjectLibrary {
             .pb(px(m.dock_gap))
             .role(Role::Group)
             .aria_label("Home")
-            .children(self.place_name(cx).map(|name| {
+            .children(self.place_name().map(|name| {
                 self.place_row(&kit, name)
                     .child(anchor(Menu::Places))
                     .on_click(cx.listener(|v, _, window, cx| v.open_menu(Menu::Places, window, cx)))

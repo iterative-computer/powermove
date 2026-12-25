@@ -1168,7 +1168,7 @@ test("why an agent can't start is said by the newest message, not above the thre
     { id: "history:0", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Make the title larger." } },
     { id: "history:1", commandId: "", chosen: {}, open: false, value: { role: "assistant", text: "It is larger now." } },
   ]);
-  Object.assign(publication.native!, { connection: "unavailable", reason: "The team is out of credits." });
+  Object.assign(publication.native!, { connection: "unavailable", reason: "Harbour Films is out of credits." });
   await root.render(<AgentView publication={publication} send={() => {}} />);
   const { nodes } = root.inspect();
   const read = (id: number): string => {
@@ -1176,8 +1176,8 @@ test("why an agent can't start is said by the newest message, not above the thre
     return JSON.stringify(node.props) + node.text + node.children.map(read).join("");
   };
   const shown = read(nodes[0]!.id);
-  expect(shown).toContain("The team is out of credits.");
-  expect(shown.indexOf("The team is out of credits.")).toBeGreaterThan(shown.lastIndexOf("It is larger now."));
+  expect(shown).toContain("Harbour Films is out of credits.");
+  expect(shown.indexOf("Harbour Films is out of credits.")).toBeGreaterThan(shown.lastIndexOf("It is larger now."));
   root.dispose();
 });
 test("a live run keeps its conversation and Stop after its account signs out", async () => {
@@ -2761,7 +2761,7 @@ test("Aero on Free says it needs a plan, quietly, with Subscribe… to Settings 
     root.dispose();
   }
 });
-test("In a team's project the team pays: its name is said, and only its owners are offered anything", async () => {
+test("A project's workspace pays: its name is said, and only its owners are offered anything", async () => {
   const shown = async (aero: Partial<NonNullable<ReturnType<typeof fixture>["native"]["aero"]>>, connection = "unavailable") => {
     const { root } = mount();
     const p = fixture();
@@ -2786,9 +2786,16 @@ test("In a team's project the team pays: its name is said, and only its owners a
     rows: [["Harbour Films has no plan. Ask an owner to choose one.", ""]],
     button: false,
   });
-  expect((await shown({ needsPlan: true, couldShareIn: "Harbour Films" })).rows).toEqual([
-    ["Subscribe to Aerolite, or share this project in Harbour Films to use its credits.", ""],
+  const couldMoveTo = "Night Unit";
+  expect((await shown({ needsPlan: true, couldMoveTo })).rows).toEqual([
+    ["Subscribe to Aerolite, or move this project to Night Unit to use its credits.", ""],
     ["Subscribe…", "subscribe:"],
+  ]);
+  expect((await shown({ needsPlan: true, couldMoveTo, ...team(true) })).rows[0]).toEqual([
+    "Harbour Films has no plan. You can also move this project to Night Unit to use its credits.", "",
+  ]);
+  expect((await shown({ needsPlan: true, couldMoveTo, ...team(false) })).rows).toEqual([
+    ["Harbour Films has no plan. Ask an owner to choose one, or move this project to Night Unit to use its credits.", ""],
   ]);
   const outOfCredits = { resets: "Dec 25", upgrade: null, extraUsage: true };
   const out = ["Harbour Films is out of credits until Dec 25.", ""];
