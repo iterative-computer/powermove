@@ -14,8 +14,8 @@ import { dropUnreached } from '../sweep';
 import { syncError, V2Error } from '../v2-error';
 import { settle } from './guests';
 import { pushLock } from './lines';
-import { about, comesFrom, still } from './push';
-import { hasNow, heads, iso, knownTo, libraryOf, reached, refState, stampColumns, stampOf, type Branch, type KnownRow, type RefState } from './refs';
+import { about, still } from './push';
+import { comesFrom, hasNow, heads, iso, knownTo, libraryOf, reached, refState, stampColumns, stampOf, type Branch, type KnownRow, type RefState } from './refs';
 import { isOpen } from './renders';
 
 type Removed = z.infer<typeof RemovedBranch>;
