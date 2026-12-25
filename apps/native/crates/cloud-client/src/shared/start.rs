@@ -332,6 +332,9 @@ impl Shared<'_> {
         let link = self.linked()?;
         let refs = self.refs(&link)?;
         let uses = self.save(&refs)?;
+        if !self.history.branch()?.is_main() {
+            return Err(Error::Here("Switch to Main first. That is what everyone starts from.".into()));
+        }
         let from = refs.project.as_ref().map(|project| project.commit);
         let Some(from) = from.filter(|from| self.history.head().ok() == Some(Some(from.0))) else {
             return Err(Error::Here("Push and pull first, so that this is the newest version.".into()));
@@ -362,14 +365,14 @@ impl Shared<'_> {
             from,
             to: Sha1(to),
             extensions: moves,
-            // With any there, the cloud says that something changed.
-            branches: vec![],
+            branches: refs.branches.iter().flatten().map(|branch| branch.id.clone()).collect(),
         };
         let action = Action::StartHistoryAgain {
             project: link.project.clone(),
             from,
             to: restart.to,
             lines: restart.extensions.clone(),
+            branches: restart.branches.clone(),
         };
         let yes = self.signed(&action, "start this project’s history again")?;
         self.cloud.restart(&link.project, &restart, yes)?;

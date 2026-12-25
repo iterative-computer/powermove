@@ -180,6 +180,8 @@ pub enum Action {
         to: Sha1,
         /// The same for each extension's line that starts again.
         lines: Vec<LineMove>,
+        /// The branches that end with the old one.
+        branches: Vec<Uuid>,
     },
 }
 /// Two copies of an extension: `id` where it is at home, and `other_id`.
@@ -300,11 +302,16 @@ impl Action {
                 from,
                 to,
                 lines,
+                branches,
             } => {
                 // Every line that starts again has a newest commit.
                 let line = |x: &LineMove| Some(format!("{} {} {}", x.id, x.from?, x.to));
                 let lines: Vec<String> = lines.iter().filter_map(line).collect();
-                json!({ "projectId": project, "from": from, "to": to, "extensions": lines })
+                let mut subject = json!({ "projectId": project, "from": from, "to": to, "extensions": lines });
+                if !branches.is_empty() {
+                    subject["branches"] = json!(branches);
+                }
+                subject
             }
         }
     }

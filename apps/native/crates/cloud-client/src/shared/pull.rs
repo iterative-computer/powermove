@@ -4,7 +4,7 @@
 //! finished, now or when the project is next opened.
 use super::{
     Answers, Asked, Link, Loaded, Settled, Shared, Step, Stop, Uses,
-    ask::{Conflicts, Extension, Question, Side, font_clash},
+    ask::{Conflicts, Extension, Question, Side, Sides, font_clash},
     lines::author,
     lock::{EXTENSIONS, FONTS, FromStore, Lock, canonical},
     media::{self, Kind, Named, Places, named},
@@ -23,9 +23,9 @@ use pm_ext_history::{Author, Choices, HELD, Merge, ObjectId};
 use pm_kernel::project_merge;
 use pm_model::{
     Value,
-    shared_tree::{self, Facts, Files, Media},
+    shared_tree::{self, Files, Media},
 };
-use pm_project_history::{SavedFile, pull::Pull as Journal};
+use pm_project_history::{ProjectHistory, SavedFile, pull::Pull as Journal};
 use pm_text::project_fonts::{self, FontsLock, LockedFace};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,6 +54,10 @@ pub enum Pulled {
 pub struct Arrived {
     /// The undo step's name.
     pub label: String,
+    /// The versions the project went between: this Mac's own, with what was
+    /// edited saved, and the one it is at now. `None` for one that wasn't
+    /// here before.
+    pub went: Option<(ObjectId, ObjectId)>,
     /// Extensions with new files, and who made them.
     pub extensions: Vec<(Extension, Stamp)>,
     /// Store extensions the project needs, for the app's own way of
@@ -78,7 +82,14 @@ enum Round {
 /// What the journal carries for the client: checked again when it is read.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Writes {
+pub(super) struct Writes {
+    /// Nothing came from the cloud: a branch was merged or gone over to.
+    #[serde(default)]
+    here: bool,
+    /// The version the branch was at that this one was merged into on the way
+    /// there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) onto: Option<Sha1>,
     extensions: Vec<Write>,
     /// The team's no longer kept together with the person's own.
     #[serde(default)]
@@ -87,7 +98,20 @@ struct Writes {
     ends: Vec<ExtensionCloudId>,
     uses: BTreeMap<String, String>,
     /// Where each arrived file is, by hash.
-    files: BTreeMap<Sha256, PathBuf>,
+    pub(super) files: BTreeMap<Sha256, PathBuf>,
+}
+impl Writes {
+    pub(super) fn here(files: BTreeMap<Sha256, PathBuf>, onto: Option<Sha1>) -> Self {
+        Self { here: true, onto, files, ..Self::default() }
+    }
+}
+fn is_here(pull: &Journal) -> bool {
+    serde_json::from_value::<Writes>(pull.writes.clone()).is_ok_and(|writes| writes.here)
+}
+/// Whether what was cut short is a switch or a merge of branches, which
+/// [`Shared::finish_pull`] finishes with nobody signed in too.
+pub fn left_here(history: &ProjectHistory) -> bool {
+    matches!(history.pull(), Ok(Some(pull)) if is_here(&pull))
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,17 +192,25 @@ impl Shared<'_> {
     pub fn finish_pull(&self) -> Result<Settled> {
         Settled::of(self.finish(&Answers::default()).map(drop))
     }
-    fn finish(&self, answers: &Answers) -> Step<Option<Arrived>> {
+    pub(super) fn finish(&self, answers: &Answers) -> Step<Option<Arrived>> {
         let Some(pull) = self.history.pull()? else {
             return Ok(None);
         };
+        if !self.signed_in() && !is_here(&pull) {
+            return Err(Error::SignedOut.into());
+        }
         let mut finish = Finish {
             shared: self,
             answers,
             asked: Conflicts::default(),
             edited: false,
+            back: false,
         };
         let done = self.history.finish(&mut finish);
+        if finish.back {
+            self.history.set_aside()?;
+            return Ok(None);
+        }
         if !finish.asked.is_empty() {
             return Err(Question::Conflicts(finish.asked).ask().into());
         }
@@ -188,6 +220,7 @@ impl Shared<'_> {
         }
         Ok(Some(Arrived {
             label: pull.label,
+            went: pull.from.map(|from| (from, pull.to)),
             store: self.lock_of(Some(pull.to))?.store(),
             ..Arrived::default()
         }))
@@ -211,6 +244,7 @@ impl Shared<'_> {
             }
             return Ok(Round::Done(Pulled::Nothing));
         };
+        let there = self.there(&refs)?;
         let links = self.links(&link, &refs)?;
         let arriving = self.arriving()?;
         if arriving && !self.mac.open().map_err(Error::Here)?.arriving {
@@ -225,14 +259,16 @@ impl Shared<'_> {
 
         // One that is still arriving has nothing of its own.
         let ours = from.map_or(Ok(Files::new()), |from| self.history.files(from))?;
-        let base = match from {
-            Some(from) => self.history.merge_base(from, cloud)?,
+        let parting = match from {
+            Some(from) => self.history.parting(from, cloud)?,
             None => None,
         };
         // Started again since this Mac last looked: both go on from the old
-        // history's newest, and nothing of that history goes along.
-        let old = self.history.cloud_head()?.filter(|_| from.is_some() && base.is_none());
-        let base = base.or(old);
+        // history's newest. Nothing of a history the others don't have goes
+        // along.
+        let old = self.history.cloud_head()?.filter(|_| from.is_some() && parting.is_none());
+        let related = from.is_none() || parting.is_some_and(|(_, related)| related);
+        let base = parting.map(|(base, _)| base).or(old);
         let theirs = match base {
             // Nothing new in the project itself.
             Some(base) if base == cloud => None,
@@ -271,6 +307,7 @@ impl Shared<'_> {
                 .map_err(media::here)?;
             files = merged.files;
             conflicts.project = merged.conflicts;
+            conflicts.sides = from.map(|ours| Sides { base, ours, theirs: cloud });
             let ours = media::fonts(&ours)?;
             let (both, clashes) = project_fonts::merge(&media::fonts(&base_files)?, &ours, &fonts);
             fonts = settle_fonts(both, clashes, pull.answers, &mut conflicts);
@@ -281,7 +318,9 @@ impl Shared<'_> {
         let ends = self.ends(&locked, &refs)?;
         if base == Some(cloud) && plans.is_empty() && ends.is_empty() {
             self.part(&link, &links.ended)?;
-            self.history.set_cloud_head(cloud)?;
+            if there {
+                self.history.set_cloud_head(cloud)?;
+            }
             return Ok(Round::Done(Pulled::Nothing));
         }
 
@@ -291,7 +330,7 @@ impl Shared<'_> {
             known.entries.retain(|id, _| !uses.joining.contains(id));
             files.insert(EXTENSIONS.into(), known.bytes());
             files.insert(FONTS.into(), canonical(&fonts.to_value()));
-            let parents = if old.is_some() { vec![cloud] } else { vec![from, cloud] };
+            let parents = if related { vec![from, cloud] } else { vec![cloud] };
             self.history.commit_merge(files.clone(), parents, &self.author(), &label)?
         } else if let Some(from) = from.filter(|_| base != from) {
             files.clone_from(&ours);
@@ -299,6 +338,9 @@ impl Shared<'_> {
         } else {
             cloud
         };
+        if let Some(from) = from.filter(|_| !related) {
+            self.history.stands_for(to, from)?;
+        }
         let (arrived, not_here) = self.bring_files(&link, &ours, &files)?;
 
         // Everything is here. From the last look on, nothing may have moved.
@@ -319,14 +361,16 @@ impl Shared<'_> {
             ends,
             uses: uses_now,
             files: arrived,
+            ..Writes::default()
         };
         let choices = serde_json::to_vec(&pull.answers.extensions).map_err(media::here)?;
         std::fs::write(stage.dir().join(CHOICES), choices).map_err(media::here)?;
         let writes = serde_json::to_value(writes).map_err(media::here)?;
-        stage.ready(to, cloud, &label, writes)?;
+        stage.ready(to, there.then_some(cloud), &label, writes)?;
         self.finish(pull.answers)?;
         Ok(Round::Done(Pulled::Done(Arrived {
             label,
+            went: from.map(|from| (from, to)),
             extensions: (plans.into_iter())
                 .map(|plan| {
                     let extension = Extension {
@@ -635,9 +679,7 @@ impl Shared<'_> {
             let open = self.mac.open().map_err(Error::Here)?;
             let split = shared_tree::split(&open.project).map_err(media::here)?;
             let local = self.history.with_local(&split.local)?;
-            let mut project = shared_tree::join(&files, &local).map_err(media::here)?;
-            keep_own(&mut project, &open.project);
-            media::point(&mut project, &files, &arrived, self.profile, self.id())?;
+            let project = joined(self, &files, &local, &open.project, &arrived)?;
             let label = "Open the shared version";
             let fonts = media::fonts(&files)?;
             if self.mac.replace(project, &fonts, label, open.at).map_err(Error::Here)? {
@@ -648,15 +690,32 @@ impl Shared<'_> {
         Err(Error::Here("The project keeps changing. Try again in a moment.".into()))
     }
 
+    /// What this Mac has of the project: `ours`, and each branch as it was
+    /// left here. A file only these name was seen to before.
+    pub(super) fn left_here(&self, ours: &Files) -> Result<Vec<Files>> {
+        let tips: BTreeSet<_> = self.history.made_here()?.into_iter().map(|(tip, _)| tip).collect();
+        let mut out = vec![ours.clone()];
+        for tip in tips {
+            out.push(self.history.files(tip)?);
+        }
+        Ok(out)
+    }
     /// Fetches the files the project now names that this Mac can't find.
     /// Where each is, and those nobody could give.
-    fn bring_files(
+    pub(super) fn bring_files(
         &self,
         link: &Link,
         ours: &Files,
         files: &Files,
     ) -> Result<(BTreeMap<Sha256, PathBuf>, Vec<NotHere>)> {
-        let (before, now) = (named(ours)?, named(files)?);
+        let (mut before, now) = (named(ours)?, named(files)?);
+        let mut had = vec![shared_tree::media(ours).map_err(media::here)?];
+        if now.keys().any(|sha256| !before.contains_key(sha256)) {
+            for left in &self.left_here(ours)?[1..] {
+                before.extend(named(left)?);
+                had.push(shared_tree::media(left).map_err(media::here)?);
+            }
+        }
         let open = self.mac.open().map_err(Error::Here)?;
         let places = Places::look(self.profile, &self.history, &open.project)?;
         let downloaded = media::kept(self.history.dir());
@@ -723,9 +782,8 @@ impl Shared<'_> {
         }
         // A sequence with other frames gets a folder of its own with all of
         // them.
-        let had = shared_tree::media(ours).map_err(media::here)?;
         for (asset, media) in shared_tree::media(files).map_err(media::here)? {
-            let changed = had.get(&asset) != Some(&media);
+            let changed = !had.iter().any(|had| had.get(&asset) == Some(&media));
             let Media::Sequence(sequence) = media else {
                 continue;
             };
@@ -746,7 +804,7 @@ impl Shared<'_> {
         Ok((at, not_here))
     }
 }
-fn settle_fonts(
+pub(super) fn settle_fonts(
     mut both: FontsLock,
     clashes: Vec<project_fonts::Clash>,
     answers: &Answers,
@@ -767,20 +825,22 @@ fn settle_fonts(
 
 /// The steps of a pull that is ready. Each finds its own work done when it
 /// is run again.
-struct Finish<'a, 'b> {
-    shared: &'a Shared<'b>,
+pub(super) struct Finish<'a, 'b> {
+    pub(super) shared: &'a Shared<'b>,
     answers: &'a Answers,
     /// What was changed here since the pull was ready and clashes with it.
     asked: Conflicts,
     /// The project has edits of the person's that the pulled version hasn't.
-    edited: bool,
+    pub(super) edited: bool,
+    /// It was changed before any of this was done: it stays as it is.
+    pub(super) back: bool,
 }
-type Done<T> = std::result::Result<T, String>;
-fn said(error: impl Into<Error>) -> String {
+pub(super) type Done<T> = std::result::Result<T, String>;
+pub(super) fn said(error: impl Into<Error>) -> String {
     error.into().to_string()
 }
 impl Finish<'_, '_> {
-    fn writes(&self, pull: &Journal) -> Done<Writes> {
+    pub(super) fn writes(&self, pull: &Journal) -> Done<Writes> {
         serde_json::from_value(pull.writes.clone())
             .map_err(|_| "What was pulled can’t be read any more.".into())
     }
@@ -793,6 +853,9 @@ impl Finish<'_, '_> {
 impl pm_project_history::pull::Steps for Finish<'_, '_> {
     fn extensions(&mut self, pull: &Journal, stage: &Path) -> Done<()> {
         let writes = self.writes(pull)?;
+        if writes.here {
+            return self.load(pull.to);
+        }
         let choices = std::fs::read(stage.join(CHOICES)).unwrap_or_default();
         let mut choices: Choices = serde_json::from_slice(&choices).unwrap_or_default();
         choices.extend(self.answers.extensions.clone());
@@ -827,6 +890,9 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
         Ok(())
     }
     fn document(&mut self, pull: &Journal, _: &Path) -> Done<()> {
+        if pull.switch.is_some() {
+            return self.cross(pull);
+        }
         if pull.from == Some(pull.to) {
             return Ok(());
         }
@@ -846,7 +912,8 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
         // The person may have gone on working: what they did since is theirs.
         for _ in 0..TRIES {
             let open = shared.mac.open()?;
-            let live = as_shared(&open.project, from.as_ref().unwrap_or(&to)).map_err(said)?;
+            let live = shared_tree::split_known(&open.project, from.as_ref().unwrap_or(&to))
+                .map_err(|e| e.to_string())?;
             let files = match &from {
                 // Nobody has had anything of it here yet.
                 None if open.arriving => to.clone(),
@@ -872,10 +939,7 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
                 }
             };
             let local = history.with_local(&live.local).map_err(said)?;
-            let mut project = shared_tree::join(&files, &local).map_err(|e| e.to_string())?;
-            keep_own(&mut project, &open.project);
-            media::point(&mut project, &files, &writes.files, shared.profile, shared.id())
-                .map_err(said)?;
+            let project = joined(shared, &files, &local, &open.project, &writes.files).map_err(said)?;
             if shared.mac.replace(project, &fonts, &pull.label, open.at)? {
                 return Ok(());
             }
@@ -886,7 +950,7 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
         let file = self.shared.mac.save()?;
         // Nothing stops the person between the document and its file.
         let to = without_locks(self.shared.history.files(pull.to).map_err(said)?);
-        let live = as_shared(&self.shared.mac.open()?.project, &to).map_err(said)?;
+        let live = shared_tree::split_known(&self.shared.mac.open()?.project, &to).map_err(|e| e.to_string())?;
         self.edited |= live.files != to;
         Ok(file)
     }
@@ -897,20 +961,24 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
         self.edited
     }
 }
-fn without_locks(mut files: Files) -> Files {
+/// `files` as the open project, with what this Mac says of it: `local`, and
+/// where the files that `arrived` are.
+pub(super) fn joined(
+    shared: &Shared<'_>,
+    files: &Files,
+    local: &Value,
+    open: &Value,
+    arrived: &BTreeMap<Sha256, PathBuf>,
+) -> Result<Value> {
+    let mut project = shared_tree::join(files, local).map_err(media::here)?;
+    keep_own(&mut project, open);
+    media::point(&mut project, files, arrived, shared.profile, shared.id())?;
+    Ok(project)
+}
+pub(super) fn without_locks(mut files: Files) -> Files {
     files.remove(EXTENSIONS);
     files.remove(FONTS);
     files
-}
-/// An open project as its versions hold it: `known` has what the document
-/// doesn't, the hashes of the originals it links to and their small copies.
-fn as_shared(project: &Value, known: &Files) -> Result<shared_tree::Split> {
-    let facts = Facts {
-        assets: shared_tree::media(known).map_err(media::here)?,
-        proxies: shared_tree::proxies(known).map_err(media::here)?,
-        ..Facts::default()
-    };
-    shared_tree::split_with(project, &facts).map_err(media::here)
 }
 /// What the project is on this Mac stays: its id.
 fn keep_own(project: &mut Value, open: &Value) {
