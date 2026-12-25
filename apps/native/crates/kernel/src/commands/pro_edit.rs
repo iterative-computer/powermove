@@ -2,7 +2,7 @@
 use super::pro_links;
 pub use super::pro_support::TrackTarget;
 use super::pro_support::{Clip, EPS, invalid, number, same_comp, set_content};
-use super::{Cx, LayerCommand, layers, values};
+use super::{Cx, LayerCommand, layers, timing, values};
 use crate::CommandError;
 use pm_model::Value;
 use std::collections::HashSet;
@@ -526,6 +526,7 @@ fn split(
         let mut tail = head.clone();
         tail.value = layers::clone_layer(&head.value, tail_id, &cx.layers(head.comp.as_deref()));
         tail.id = tail_id.clone();
+        timing::mark_cut(&mut tail.value, &head.value, offset);
         tail.trim_in(offset)?;
         if let Some(link) = tail_link_id {
             let metadata = values::obj(&mut tail.value)

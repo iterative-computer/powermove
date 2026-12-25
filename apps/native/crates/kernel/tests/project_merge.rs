@@ -1,6 +1,8 @@
 //! Merging two copies of a project the kernel edited.
 
 mod common;
+#[path = "project_merge/cuts.rs"]
+mod cuts;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -18,7 +20,7 @@ use pm_kernel::{
     Command, CommentCommand, DocumentStore, EffectCommand, GroupCommand, LayerCommand, Origin,
 };
 use pm_model::json::{Value, parse, parse_bytes, to_canonical_string};
-use pm_model::merge::value_at;
+use pm_model::merge::{align, value_at};
 use pm_model::shared_tree::{Files, join, split};
 use pm_model::{Map, PathPart, canonical::project_of};
 
@@ -282,10 +284,16 @@ impl Case {
         let theirs = other
             .conflicts
             .iter()
-            .map(|c| (c.id.clone(), Choice::Theirs))
+            .map(|c| (c.id.clone(), c.chosen.clone().unwrap_or(Choice::Theirs)))
             .collect();
-        let theirs = swapped.with(&theirs);
-        assert_eq!(differs(&theirs.files, &merged.files), Vec::<String>::new());
+        // Until its cuts are chosen a clip is as one side has it, whole.
+        let cut = |c: &Conflict| c.property.as_deref() == Some("Cut");
+        if !merged.conflicts.iter().any(cut) {
+            let theirs = swapped.with(&theirs);
+            assert_eq!(differs(&theirs.files, &merged.files), Vec::<String>::new());
+        }
+        let (ours, theirs) = (self.all(Choice::Ours), swapped.all(Choice::Theirs));
+        assert_eq!(differs(&ours.files, &theirs.files), Vec::<String>::new());
         assert_eq!(self.with(&BTreeMap::new()), merged, "the same every time");
         (merged, project)
     }
@@ -325,7 +333,15 @@ impl Case {
 
 fn differs(a: &Files, b: &Files) -> Vec<String> {
     let keys: HashSet<&String> = a.keys().chain(b.keys()).collect();
-    let text = |f: &Files, k: &String| f.get(k).map(|b| String::from_utf8_lossy(b).into_owned());
+    // From where the two part.
+    let text = |f: &Files, k: &String| {
+        let [this, a, b] = [f, a, b].map(|f| f.get(k).map_or("", |b| str::from_utf8(b).unwrap()));
+        let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
+        this.chars()
+            .skip(same.saturating_sub(80))
+            .take(200)
+            .collect::<String>()
+    };
     let mut out: Vec<String> = keys
         .into_iter()
         .filter(|k| a.get(*k) != b.get(*k))
@@ -719,13 +735,21 @@ fn a_value_is_said_as_the_app_shows_it() {
     );
     let (merged, _) = case.check();
     let mut said: Vec<_> = (merged.conflicts.iter())
-        .map(|c| (c.property.clone().unwrap(), c.said.clone().map(Option::unwrap)))
+        .map(|c| {
+            (
+                c.property.clone().unwrap(),
+                c.said.clone().map(Option::unwrap),
+            )
+        })
         .collect();
     said.sort();
     let both = |a: &str, b: &str| [a.to_owned(), b.to_owned()];
     assert_eq!(
         said,
-        [("Opacity".to_owned(), both("80%", "45%")), ("Rotation".to_owned(), both("5°", "12°"))]
+        [
+            ("Opacity".to_owned(), both("80%", "45%")),
+            ("Rotation".to_owned(), both("5°", "12°"))
+        ]
     );
 }
 
@@ -733,7 +757,14 @@ fn a_value_is_said_as_the_app_shows_it() {
 fn a_place_is_said_by_what_it_comes_after() {
     let to = |index: usize| {
         let layer_id = "c".to_owned();
-        vec![LayerCommand::Reorder { layer_id, index, time: 0. }.into()]
+        vec![
+            LayerCommand::Reorder {
+                layer_id,
+                index,
+                time: 0.,
+            }
+            .into(),
+        ]
     };
     let case = Case::new(to(0), to(3));
     let (merged, _) = case.check();
@@ -742,14 +773,29 @@ fn a_place_is_said_by_what_it_comes_after() {
     };
     let there = parse_bytes(&case.theirs[&conflict.file]).unwrap();
     let there = there.get("layers").unwrap();
-    let there: Vec<_> = there.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let there: Vec<_> = there
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     let at = there.iter().position(|id| *id == "c").unwrap();
     let before = there[at - 1].to_uppercase();
     assert_eq!(
-        (conflict.object.as_deref(), conflict.composition.as_deref(), conflict.property.as_deref()),
+        (
+            conflict.object.as_deref(),
+            conflict.composition.as_deref(),
+            conflict.property.as_deref()
+        ),
         (Some("C"), Some("Main"), Some("Order"))
     );
-    assert_eq!(conflict.said, [Some("At the front".to_owned()), Some(format!("After {before}"))]);
+    assert_eq!(
+        conflict.said,
+        [
+            Some("At the front".to_owned()),
+            Some(format!("After {before}"))
+        ]
+    );
 }
 
 #[test]
@@ -1058,7 +1104,7 @@ fn leaves(files: &Files) -> BTreeMap<String, String> {
 }
 
 /// What only `side` changed is in the merge. A thread resolved while it was
-/// answered is open.
+/// answered is open, and a clip that would be over another gets its own track.
 fn nothing_lost(base: &Files, [side, other]: [&Files; 2], merged: &Files) {
     let [b, s, o, m] = [base, side, other, merged].map(leaves);
     let paths: HashSet<&String> = b.keys().chain(s.keys()).chain(o.keys()).collect();
@@ -1066,7 +1112,8 @@ fn nothing_lost(base: &Files, [side, other]: [&Files; 2], merged: &Files) {
         let [b, s, o, m] = [&b, &s, &o, &m].map(|side| side.get(path));
         let status = path.starts_with("comments/")
             && (path.contains("/status") || path.contains("/resolved"));
-        if (s == o || o == b) && !status {
+        let track = path.ends_with(".json/value/track");
+        if (s == o || o == b) && !status && !track {
             assert_eq!(m, s, "{path}");
         }
     }
@@ -1092,6 +1139,7 @@ fn as_asked(open: &Merged, done: &Files, files: &Files, side: fn(&Conflict) -> &
         if let Some(value) = value {
             walk(value, "", &mut out);
         }
+        out.remove("/value/track");
         out
     };
     let mut places: Vec<(&str, &[PathPart], HashSet<String>)> = Vec::new();
@@ -1205,9 +1253,11 @@ fn random(
             as_asked(&merged, &merged.files, &case.ours, |c| &c.ours);
             as_asked(&merged, &ours.files, &case.ours, |c| &c.ours);
             as_asked(&merged, &theirs.files, &case.theirs, |c| &c.theirs);
-            nothing_lost(&case.base, [&case.ours, &case.theirs], &merged.files);
-            nothing_lost(&case.base, [&case.ours, &case.theirs], &ours.files);
-            nothing_lost(&case.base, [&case.theirs, &case.ours], &theirs.files);
+            // What both added alike has one id.
+            let sides = align(&case.base, &case.ours, &case.theirs).unwrap();
+            nothing_lost(&case.base, [&sides[0], &sides[1]], &merged.files);
+            nothing_lost(&case.base, [&sides[0], &sides[1]], &ours.files);
+            nothing_lost(&case.base, [&sides[1], &sides[0]], &theirs.files);
             let mixed = merged.conflicts.iter().enumerate();
             let mixed = mixed.map(|(i, c)| {
                 (

@@ -16,6 +16,12 @@
 //! What meets what depends on which side the open conflicts are held as. The
 //! rules are asked of the merge held as ours and held as theirs, so both
 //! people are asked the same questions.
+//!
+//! What a cut and a ripple mean on the timeline is worked out before any
+//! field is merged ([`cuts`], [`ripple`]).
+
+mod cuts;
+mod ripple;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -42,16 +48,38 @@ pub fn merge(
     theirs: &Files,
     choices: &BTreeMap<String, Choice>,
 ) -> Result<Merged, MergeError> {
-    let theirs = &*merge::separate(base, ours, theirs)?;
-    let mut check = Check::new([base, ours, theirs]);
+    let whole = |files: &Files| {
+        Ok(Merged {
+            files: files.clone(),
+            conflicts: Vec::new(),
+        })
+    };
+    if ours == theirs || theirs == base {
+        return whole(ours);
+    }
+    if ours == base {
+        return whole(theirs);
+    }
+    let sides = merge::align(base, ours, theirs)?;
+    let mut cut = cuts::align(base, &sides[0], &sides[1], choices)?;
+    let open = cut.open.iter().flat_map(|open| &open.layers);
+    let open = open.cloned().collect();
+    let trees = [&mut cut.base, &mut cut.ours, &mut cut.theirs];
+    let gaps = ripple::settle(trees, &open, choices)?;
+    let (base, ours, theirs) = (&*cut.base, &*cut.ours, &*cut.theirs);
+    let mut check = Check::new([base, ours, theirs], cut.open, cut.deleted);
     // The questions first, then what the answers to some of them do.
     if !choices.is_empty() {
         check.run(&BTreeMap::new())?;
     }
     let merged = check.run(choices)?;
     let mut merged = check.finish(merged)?;
+    merged.conflicts.extend(gaps);
+    ripple::apart(&sides, &mut merged.files)?;
     merge::name(base, ours, theirs, &mut merged.conflicts)?;
-    for conflict in &mut merged.conflicts {
+    // The others say it themselves.
+    let plain = |conflict: &&mut Conflict| conflict.said == [None, None];
+    for conflict in merged.conflicts.iter_mut().filter(plain) {
         conflict.property = property(conflict, [ours, theirs, base])?;
         if conflict.kind == ConflictKind::Moved {
             moved(conflict, [ours, theirs, base])?;
@@ -151,6 +179,8 @@ struct Group {
     /// Empty until everything a round found is in one group or another. All
     /// those of the field merge are shown, or else the first.
     asks: BTreeSet<Ask>,
+    /// Asked once more, as one, where the answers to those don't go together.
+    again: Option<Ask>,
 }
 
 impl Group {
@@ -158,24 +188,59 @@ impl Group {
         self.asks.first().is_some_and(|ask| !ask.here)
     }
 
-    /// The side the answers pick: theirs when they all do.
+    /// The side the answers pick, where there are all of them and they agree.
     fn answer(&self, choices: &BTreeMap<String, Choice>) -> Option<Side> {
-        let shown = if self.asked() { self.asks.len() } else { 1 };
-        let mut side = Side::Theirs;
-        for ask in self
-            .asks
-            .iter()
-            .take(shown)
-            .filter(|ask| ask.here != self.asked())
-        {
-            match choices.get(&ask.id)? {
-                Choice::Theirs => {}
-                Choice::Value(value)
-                    if pm_model::json::to_canonical_string(value) == ask.theirs => {}
-                Choice::Ours | Choice::Value(_) => side = Side::Ours,
+        match &self.again {
+            Some(again) => again.side(choices),
+            None => {
+                let mut sides = self.answers(choices)?.into_iter();
+                let first = sides.next()?;
+                sides.all(|side| side == first).then_some(first)
             }
         }
-        Some(side)
+    }
+
+    /// Every answer given to it; `None` while one is missing.
+    fn answers(&self, choices: &BTreeMap<String, Choice>) -> Option<Vec<Side>> {
+        let shown = if self.asked() { self.asks.len() } else { 1 };
+        let mut sides = Vec::new();
+        for (n, ask) in self.asks.iter().enumerate() {
+            match ask.side(choices) {
+                Some(side) => sides.push(side),
+                None if n < shown && ask.here != self.asked() => return None,
+                None => {}
+            }
+        }
+        Some(sides)
+    }
+
+    fn disagrees(&self, choices: &BTreeMap<String, Choice>) -> bool {
+        self.again.is_none()
+            && self
+                .answers(choices)
+                .is_some_and(|sides| sides.windows(2).any(|two| two[0] != two[1]))
+    }
+
+    /// The conflict of this check that has no answer.
+    fn open(&self, choices: &BTreeMap<String, Choice>) -> Option<&String> {
+        let ask = match &self.again {
+            Some(again) => again,
+            None if self.asked() => return None,
+            None => self.asks.first()?,
+        };
+        ask.side(choices).is_none().then_some(&ask.id)
+    }
+}
+
+impl Ask {
+    fn side(&self, choices: &BTreeMap<String, Choice>) -> Option<Side> {
+        Some(match choices.get(&self.id)? {
+            Choice::Theirs => Side::Theirs,
+            Choice::Value(value) if pm_model::json::to_canonical_string(value) == self.theirs => {
+                Side::Theirs
+            }
+            Choice::Ours | Choice::Value(_) => Side::Ours,
+        })
     }
 }
 
@@ -186,6 +251,10 @@ struct Check<'a> {
     choices: BTreeMap<String, Choice>,
     /// Layers whose id is in more than one composition of one tree.
     repeated: HashSet<String>,
+    /// Clips cut in different places, with their pieces: held whole.
+    open: Vec<cuts::Open>,
+    /// Clips one side cut and the other deleted, with their pieces.
+    deleted: Vec<BTreeSet<String>>,
     groups: Vec<Group>,
     conflicts: Vec<Conflict>,
     /// The merge held as ours, and as theirs where that is another.
@@ -434,7 +503,11 @@ fn layer(path: &str, bytes: &[u8]) -> Result<Layer, MergeError> {
 }
 
 impl<'a> Check<'a> {
-    fn new([base, ours, theirs]: [&'a Files; 3]) -> Check<'a> {
+    fn new(
+        [base, ours, theirs]: [&'a Files; 3],
+        open: Vec<cuts::Open>,
+        deleted: Vec<BTreeSet<String>>,
+    ) -> Check<'a> {
         let repeated = repeated([base, ours, theirs]);
         let tree = |files: &'a Files| Tree::new(Cow::Borrowed(files), &repeated);
         Check {
@@ -443,6 +516,8 @@ impl<'a> Check<'a> {
             theirs: tree(theirs),
             choices: BTreeMap::new(),
             repeated,
+            open,
+            deleted,
             groups: Vec::new(),
             conflicts: Vec::new(),
             held: Vec::new(),
@@ -453,7 +528,7 @@ impl<'a> Check<'a> {
     /// merge; where it isn't one side as it is, its files are in `held`.
     fn run(&mut self, choices: &BTreeMap<String, Choice>) -> Result<Merged, MergeError> {
         let [base, ours, theirs] = [&self.base, &self.ours, &self.theirs].map(|tree| &*tree.files);
-        let mut merged = merge::merge(base, ours, theirs, choices)?;
+        let mut merged = merge::fields(base, ours, theirs, choices)?;
         let swapped = if merged.conflicts.is_empty() {
             None
         } else {
@@ -465,13 +540,22 @@ impl<'a> Check<'a> {
                 };
                 (id.clone(), choice)
             });
-            Some(merge::merge(base, theirs, ours, &swapped.collect())?.files)
+            Some(merge::fields(base, theirs, ours, &swapped.collect())?.files)
         };
         let one_side = |files: &Files| files == ours || files == theirs;
         let known = std::mem::take(&mut self.held);
-        if one_side(&merged.files) && swapped.as_ref().is_none_or(one_side) {
+        if self.open.is_empty() && one_side(&merged.files) && swapped.as_ref().is_none_or(one_side)
+        {
             return Ok(merged);
         }
+        // Which cuts a clip has is asked before anything else about it.
+        merged.conflicts.retain(|conflict| {
+            let layer = layer_at(&conflict.file).map(|(_, layer)| layer);
+            !self
+                .open
+                .iter()
+                .any(|open| layer.is_some_and(|layer| open.layers.contains(layer)))
+        });
         let files = std::mem::take(&mut merged.files);
         let changed = |path: &str| ours.get(path) != theirs.get(path);
         let held = Held::new(Side::Ours, files, &self.repeated, &changed, known.first())?;
@@ -494,6 +578,18 @@ impl<'a> Check<'a> {
 
     /// Conflicts there already are: a rule one of them breaks is part of it.
     fn seed(&mut self, conflicts: &[Conflict]) {
+        for open in std::mem::take(&mut self.open) {
+            let layers = open.layers.iter().cloned();
+            self.groups.push(Group {
+                facts: layers
+                    .map(|layer| Fact::Whole(Thing::Layer(layer)))
+                    .collect(),
+                kind: open.conflict.kind,
+                asks: BTreeSet::from([ask(&open.conflict, true)]),
+                again: None,
+            });
+            self.conflicts.push(open.conflict);
+        }
         for conflict in conflicts {
             if self
                 .groups
@@ -537,6 +633,7 @@ impl<'a> Check<'a> {
                 facts: BTreeSet::from([fact]),
                 kind: conflict.kind,
                 asks: BTreeSet::from([ask(conflict, false)]),
+                again: None,
             });
         }
     }
@@ -604,6 +701,16 @@ impl<'a> Check<'a> {
         }
         self.nesting(held, &changed, &mut out);
         self.folders(held, &mut out)?;
+        // A deleted clip goes with every piece of it.
+        out.extend(self.deleted.iter().map(|layers| {
+            Broken {
+                kind: ConflictKind::Deleted,
+                facts: layers
+                    .iter()
+                    .map(|layer| Fact::There(Thing::Layer(layer.clone())))
+                    .collect(),
+            }
+        }));
         for (path, _) in &changed {
             self.readable(held, path, &mut out)?;
         }
@@ -966,6 +1073,7 @@ impl<'a> Check<'a> {
 
     fn settle(&mut self) -> Result<(), MergeError> {
         loop {
+            self.ask()?;
             if let [held] = self.held.as_slice()
                 && self
                     .groups
@@ -1016,7 +1124,6 @@ impl<'a> Check<'a> {
             if !grew {
                 return Ok(());
             }
-            self.ask()?;
         }
     }
 
@@ -1063,10 +1170,17 @@ impl<'a> Check<'a> {
         }
         // The question a person sees first is the one that stays.
         together.sort_by(|a, b| (a.asks.is_empty(), &a.asks).cmp(&(b.asks.is_empty(), &b.asks)));
+        // An answer to one of them as a whole still stands where the others
+        // say the same.
+        let mut answers = together.iter().map(|group| group.answer(&self.choices));
+        let first = answers.next().flatten();
+        let agree = first.is_some() && answers.all(|answer| answer == first);
+        let again = together.iter().filter(|_| agree);
         let mut group = Group {
             facts,
             kind,
             asks: BTreeSet::new(),
+            again: again.filter_map(|group| group.again.clone()).next(),
         };
         for (i, other) in together.into_iter().enumerate() {
             if i == 0 && !other.asks.is_empty() {
@@ -1081,12 +1195,18 @@ impl<'a> Check<'a> {
         true
     }
 
-    /// Makes each new group a conflict.
+    /// Makes each new group a conflict, and one of a group whose questions
+    /// were answered differently before they were known to be one.
     fn ask(&mut self) -> Result<(), MergeError> {
         for i in 0..self.groups.len() {
             if self.groups[i].asks.is_empty() {
                 let conflict = self.conflict(&self.groups[i])?;
                 self.groups[i].asks.insert(ask(&conflict, true));
+                self.conflicts.push(conflict);
+            }
+            if self.groups[i].disagrees(&self.choices) {
+                let conflict = self.conflict(&self.groups[i])?;
+                self.groups[i].again = Some(ask(&conflict, true));
                 self.conflicts.push(conflict);
             }
         }
@@ -1139,6 +1259,7 @@ impl<'a> Check<'a> {
             object: None,
             property: None,
             said: [None, None],
+            chosen: None,
         })
     }
 
@@ -1161,8 +1282,7 @@ impl<'a> Check<'a> {
         let open: HashSet<&String> = self
             .groups
             .iter()
-            .filter(|group| !group.asked() && group.answer(&self.choices).is_none())
-            .filter_map(|group| Some(&group.asks.first()?.id))
+            .filter_map(|group| group.open(&self.choices))
             .collect();
         self.conflicts
             .retain(|conflict| open.contains(&conflict.id));

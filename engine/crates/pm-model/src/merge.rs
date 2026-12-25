@@ -19,9 +19,11 @@
 //! [`REFERENCES`] is the list it checks.
 
 mod list;
+mod same;
 mod separate;
 mod values;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::hash::sha256;
@@ -31,7 +33,7 @@ use crate::shared_tree::fields::{self, Record, Rule};
 use crate::shared_tree::{Files, encode_name, used_versions};
 use values::Values;
 
-pub use separate::separate;
+pub use separate::{point_layers, separate};
 
 /// What a merge gives: the files, holding ours where a conflict is open.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -65,6 +67,9 @@ pub struct Conflict {
     /// number has a unit, a choice a code, a layer an id, a place what it
     /// comes after (filled in by the kernel).
     pub said: [Option<String>; 2],
+    /// What the merge holds until a person says otherwise, where that isn't
+    /// ours whoever merges.
+    pub chosen: Option<Choice>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -86,6 +91,11 @@ pub enum ConflictKind {
     Cycle,
     /// The two changes make a project the app refuses.
     Invalid,
+    /// One side closed or opened a gap in a composition, and the other put
+    /// something after it. The value of the side that did is the gap (`at`
+    /// and `by` in seconds, and how many `gaps`), and choosing that side
+    /// moves what comes after it along.
+    Gap,
 }
 
 /// A person's answer to a conflict.
@@ -292,6 +302,13 @@ pub const REFERENCES: &[Reference] = &[
     refer(
         File::Layer,
         "value/transitionOut/paired",
+        Object::Layer,
+        0,
+        Loses::Nothing,
+    ),
+    refer(
+        File::Layer,
+        "value/cutFrom/layer",
         Object::Layer,
         0,
         Loses::Nothing,
@@ -835,11 +852,32 @@ pub fn merge(
     if ours == base {
         return whole(theirs);
     }
+    let [ours, theirs] = align(base, ours, theirs)?;
+    fields(base, &ours, &theirs, choices)
+}
+
+/// Both sides with one id for what they both made, and different ids for
+/// what is different.
+pub fn align<'f>(
+    base: &Files,
+    ours: &'f Files,
+    theirs: &'f Files,
+) -> Result<[Cow<'f, Files>; 2], MergeError> {
     let theirs = separate(base, ours, theirs)?;
+    same::unite(base, [Cow::Borrowed(ours), theirs])
+}
+
+/// [`merge`], of sides that are [aligned](align).
+pub fn fields(
+    base: &Files,
+    ours: &Files,
+    theirs: &Files,
+    choices: &BTreeMap<String, Choice>,
+) -> Result<Merged, MergeError> {
     let mut run = Run {
         base,
         ours,
-        theirs: &theirs,
+        theirs,
         choices,
         out: Files::new(),
         conflicts: Vec::new(),
@@ -853,8 +891,8 @@ pub fn merge(
         files: run.out,
         conflicts: run.conflicts,
     };
-    versions([ours, &theirs, base], &mut merged.files)?;
-    name(base, ours, &theirs, &mut merged.conflicts)?;
+    versions([ours, theirs, base], &mut merged.files)?;
+    name(base, ours, theirs, &mut merged.conflicts)?;
     Ok(merged)
 }
 
@@ -960,6 +998,7 @@ impl<'a> Run<'a> {
             object: None,
             property: None,
             said: [None, None],
+            chosen: None,
         });
         Side::Ours
     }

@@ -96,7 +96,7 @@ pub use commands::{
     EffectCommand, GroupCommand,
     KeyframeCommand, LayerCommand, LibraryCommand, MaskCommand, MediaCommand,
     NewComment, Origin, PropertyCommand, Scene3dCommand, TextCommand, TimingCommand,
-    TransformCommand, new_id,
+    TransformCommand, new_id, timing::piece_key,
 };
 pub use document::{
     Change, ChangeCause, Committed, DocumentStore, GestureId, Snapshot, StoreEvent, Subscription,
