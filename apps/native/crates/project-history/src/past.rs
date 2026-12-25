@@ -7,7 +7,7 @@
 //! together, and the one answer to what two versions have in common. What
 //! others may read is a question for the parents alone.
 use crate::{Author, ObjectId, ProjectHistory, Result, Version};
-use pm_ext_history::repo::Repo;
+use pm_ext_history::repo::{Beside, Repo};
 use std::{
     cell::RefCell,
     collections::{BinaryHeap, HashMap, HashSet},
@@ -36,6 +36,14 @@ pub struct Took {
     pub by: Vec<(ObjectId, Option<ObjectId>)>,
     /// They took in nothing the other hasn't.
     pub only: bool,
+}
+
+/// Merges that were undone: what they brought isn't merged.
+#[derive(Debug, Default)]
+pub(crate) struct Undone {
+    pub merges: HashSet<ObjectId>,
+    /// They, and what was made with them.
+    with: HashSet<ObjectId>,
 }
 
 pub(crate) struct Past<'r> {
@@ -95,11 +103,73 @@ impl<'r> Past<'r> {
         }
         Ok(all)
     }
+    /// Which merges are undone in what `from` goes on from.
+    pub fn undone(&self, from: impl IntoIterator<Item = ObjectId>) -> Result<Undone> {
+        let (mut undid, mut redid) = (vec![], vec![]);
+        for id in self.all(from)?.into_iter().filter(|id| self.has(*id)) {
+            let beside = self.repo.beside(id)?;
+            undid.extend(beside.undid.into_iter().map(|merge| (merge, id)));
+            redid.extend(beside.redid.into_iter().map(|merge| (merge, id)));
+        }
+        let mut undone = Undone::default();
+        for (merge, by) in undid {
+            let mut again = false;
+            for (_, later) in redid.iter().filter(|(redone, _)| *redone == merge) {
+                again |= self.holds(*later, by)?;
+            }
+            if again {
+                continue;
+            }
+            undone.merges.insert(merge);
+            // What was made with it, up to where it was undone.
+            let mut after: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+            for id in self.all([by])? {
+                for held in self.held(id)? {
+                    after.entry(held).or_default().push(id);
+                }
+            }
+            let mut next = vec![merge];
+            while let Some(id) = next.pop().filter(|id| *id != by) {
+                if undone.with.insert(id) {
+                    next.extend(after.remove(&id).unwrap_or_default());
+                }
+            }
+        }
+        Ok(undone)
+    }
+    /// What `id` goes on from, but for what it brought if it is a merge that
+    /// is `undone`.
+    fn stands_on(&self, id: ObjectId, undone: &Undone) -> Result<Vec<ObjectId>> {
+        let mut held = self.held(id)?;
+        if undone.merges.contains(&id) {
+            held.truncate(1);
+        }
+        Ok(held)
+    }
+    /// `from` and everything that is merged into it.
+    fn merged(&self, from: ObjectId) -> Result<HashSet<ObjectId>> {
+        let undone = self.undone([from])?;
+        let (mut all, mut next) = (HashSet::new(), vec![from]);
+        while let Some(id) = next.pop() {
+            if all.insert(id) {
+                next.extend(self.stands_on(id, &undone)?);
+            }
+        }
+        all.retain(|id| !undone.with.contains(id));
+        Ok(all)
+    }
     pub fn holds(&self, one: ObjectId, other: ObjectId) -> Result<bool> {
         Ok(self.all([one])?.contains(&other))
     }
     pub fn common(&self, one: ObjectId, other: ObjectId) -> Result<Common> {
-        let each = [self.all([one])?, self.all([other])?];
+        self.both([self.all([one])?, self.all([other])?])
+    }
+    /// The same for merging one branch into another: a merge that was undone
+    /// is in neither.
+    pub fn merged_in_both(&self, one: ObjectId, other: ObjectId) -> Result<Common> {
+        self.both([self.merged(one)?, self.merged(other)?])
+    }
+    fn both(&self, each: [HashSet<ObjectId>; 2]) -> Result<Common> {
         let both: HashSet<_> = each[0].intersection(&each[1]).copied().collect();
         let mut before = vec![];
         for id in &both {
@@ -234,16 +304,39 @@ pub(crate) fn commit_for(
     // What the others find by the parents themselves.
     let known = Past::knowing(repo, HashMap::new()).all(parents.iter().copied())?;
     let past = Past::of(repo)?;
+    let undone = [past.undone(whole)?, past.undone(parents.iter().copied())?];
     let (mut holds, mut seen, mut next) = (vec![], HashSet::new(), Vec::from_iter(whole));
     // Along the first parents first: the newest that somebody still has is
     // then the one it goes on from.
     while let Some(id) = next.pop().filter(|_| holds.len() < MOST) {
         if seen.insert(id) {
             holds.extend((!known.contains(&id)).then_some(id));
-            next.extend(past.held(id)?.into_iter().rev());
+            next.extend(past.stands_on(id, &undone[0])?.into_iter().rev());
         }
     }
-    Ok(repo.commit(tree, parents, author, message, &holds)?)
+    let beside = match whole {
+        Some(_) => {
+            let [now, then] = undone.each_ref().map(|undone| &undone.merges);
+            let [undid, redid] = [now - then, then - now].map(Vec::from_iter);
+            Beside { holds, undid, redid }
+        }
+        None => Beside::default(),
+    };
+    Ok(repo.commit_beside(tree, parents, author, message, &beside)?)
+}
+
+/// The versions merged into `to` that aren't in `known`, each after those it
+/// descends from: also those of a merge that was undone there.
+pub(crate) fn new_in(repo: &Repo, known: Option<ObjectId>, to: ObjectId) -> Result<Vec<ObjectId>> {
+    let past = Past::of(repo)?;
+    if past.undone(known)?.merges.is_empty() {
+        return Ok(repo.since_in_order(Some(to), known)?);
+    }
+    let had = known.map(|known| past.merged(known)).transpose()?.unwrap_or_default();
+    let has = past.merged(to)?;
+    let mut all = repo.since_in_order(Some(to), None)?;
+    all.retain(|id| has.contains(id) && !had.contains(id));
+    Ok(all)
 }
 
 impl ProjectHistory {
@@ -251,6 +344,19 @@ impl ProjectHistory {
     /// again in between.
     pub fn common(&self, ours: ObjectId, theirs: ObjectId) -> Result<Common> {
         Past::of(&self.existing()?)?.common(ours, theirs)
+    }
+    /// The same for merging a branch into another.
+    pub fn merged_in_both(&self, ours: ObjectId, theirs: ObjectId) -> Result<Common> {
+        Past::of(&self.existing()?)?.merged_in_both(ours, theirs)
+    }
+    /// The newest version two branches of one history have in common, for
+    /// merging them.
+    pub fn branched(&self, ours: ObjectId, theirs: ObjectId) -> Result<Option<ObjectId>> {
+        let Some(base) = self.merge_base(ours, theirs)? else {
+            return Ok(None);
+        };
+        let times = self.merged_in_both(ours, theirs)?.here.into_iter().map(|id| Ok((self.version(id)?.time, id)));
+        Ok(Some(times.collect::<Result<Vec<_>>>()?.into_iter().max().map_or(base, |(_, id)| id)))
     }
     /// Whether `one` goes on from `other`, or is it.
     pub fn holds(&self, one: ObjectId, other: ObjectId) -> Result<bool> {

@@ -343,7 +343,9 @@ impl ProjectHistory {
             Some(from) => self.said_in(repo, from)?,
             None => Said::default(),
         };
-        if pull.brought.changes > 0 {
+        if pull.brought.changes == 0 {
+            said.merged = Some(pull.to.to_string());
+        } else {
             said.pulled = Some(pull.to.to_string());
             (said.last, said.branch) = (self.pulls()?.last().map(|pull| pull.to), self.branch()?);
         }

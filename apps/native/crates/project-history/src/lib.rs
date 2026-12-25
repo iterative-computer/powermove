@@ -32,7 +32,7 @@
 //! Every version saved is kept. A person sees them grouped
 //! ([`ProjectHistory::sessions`]), so many small saves read as one entry.
 pub use pm_ext_history::{Author, ObjectId, Version};
-use pm_ext_history::{File, Limits, Lock, repo::Repo};
+use pm_ext_history::{File, Limits, Lock, repo::{Beside, Repo}};
 use pm_model::{Value, json::to_canonical_string};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -389,8 +389,13 @@ impl ProjectHistory {
             return Err(Error::Moved);
         }
         let tree = repo.store(&plain(files))?;
+        let [undid, redid] = match (&said, head) {
+            (Some(said), Some(head)) => self.steps(&repo, head, said)?,
+            _ => Default::default(),
+        };
+        let stands = undid.is_empty() && redid.is_empty();
         let done = match head {
-            Some(head) if repo.version(head)?.tree == tree => {
+            Some(head) if stands && repo.version(head)?.tree == tree => {
                 if let Some(said) = said.filter(|said| self.said_in(&repo, head).as_ref() != Ok(said)) {
                     self.note_said(head, &said)?;
                 }
@@ -398,7 +403,7 @@ impl ProjectHistory {
             }
             _ => {
                 let old = match head {
-                    Some(head) if instead && self.replaceable(&repo, head)? => Some(head),
+                    Some(head) if instead && stands && self.replaceable(&repo, head)? => Some(head),
                     _ => None,
                 };
                 let commit = match old {
@@ -406,7 +411,10 @@ impl ProjectHistory {
                         let said = repo.version(old)?.message;
                         repo.commit(tree, &repo.parents(old)?, author, &said, &[])?
                     }
-                    None => repo.commit(tree, head.as_slice(), author, message, &[])?,
+                    None => {
+                        let beside = Beside { undid, redid, ..Beside::default() };
+                        repo.commit_beside(tree, head.as_slice(), author, message, &beside)?
+                    }
                 };
                 repo.flush(tree, head, commit)?;
                 if let Some(said) = said {

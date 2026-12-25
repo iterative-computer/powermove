@@ -166,6 +166,11 @@ impl Versions {
             drawing: Mutex::default(),
         }))
     }
+    /// The merge the open project says it holds.
+    pub(crate) fn merged(&self) -> Result<Option<ObjectId>, String> {
+        let open = self.open().map_err(|e| e.to_string())?;
+        Ok(pm_project_history::undone::merged_into(&open.snapshot))
+    }
     #[cfg(test)]
     pub(crate) fn history(&self) -> &ProjectHistory {
         &self.0.history

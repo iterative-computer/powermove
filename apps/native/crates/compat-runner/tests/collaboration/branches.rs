@@ -1031,7 +1031,178 @@ fn a_merge_with_a_clash_asks_before_anything_changes() {
     // One undo takes it back, and Main is Main again.
     two.does(HistoryCall::Undo);
     assert_eq!(names(&two.project())["a"], "Main's");
-    assert!(matches!(two.merge("Short", "Main", &answers), Pulled::Nothing), "it was merged");
+    // Then it isn't merged, and asks the same again.
+    assert!(matches!(two.merge("Short", "Main", &Answers::default()), Pulled::Ask(_)));
+    assert!(matches!(two.merge("Short", "Main", &answers), Pulled::Done(_)));
+    assert_eq!(names(&two.project())["a"], "Short's");
+}
+
+/// What others did on Main meanwhile is theirs, also where a look from a branch
+/// knew of it first.
+#[test]
+fn what_came_to_main_while_on_a_branch_is_said_to_be_whose_it_is() {
+    let p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
+    let two = &p.two;
+    two.branch_off("Short");
+    two.push();
+    for (layer, to) in [("a", "One"), ("b", "Two")] {
+        p.one.sets(layer, to);
+        p.one.push();
+        two.state();
+    }
+    two.switch("Main");
+    let behind = two.state().behind;
+    assert_eq!((behind.changes, behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (2, vec!["Sam"]));
+    assert_eq!(two.pull().label, "Pulled 2 changes from Sam");
+    same(&p.one, two);
+}
+
+/// Undoing the merge of a branch means it isn't merged, for everyone who has
+/// the two: it can be merged again, whoever does, and what it brought is
+/// nothing that Main took out.
+#[test]
+fn a_merge_that_was_undone_can_be_made_again() {
+    // Undone before anyone had it, or after; and with something done to Main
+    // since, saved with the undo as one version or not.
+    for sent in [false, true] {
+        for edit in [None, Some(false), Some(true)] {
+            let case = format!("sent {sent}, edit {edit:?}");
+            let p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
+            let two = &p.two;
+            two.branch_off("Short");
+            two.sets("a", "Short's");
+            two.push();
+            two.switch("Main");
+            assert!(matches!(two.merge("Short", "Main", &Answers::default()), Pulled::Done(_)));
+            assert_eq!(two.state().ahead, 1, "{case}");
+            if sent {
+                two.push();
+                p.one.pull();
+                assert_eq!(names(&p.one.project())["a"], "Short's", "{case}");
+            }
+            two.does(HistoryCall::Undo);
+            if edit != Some(true) {
+                two.here.mac.save().unwrap();
+                assert_eq!(two.state().ahead, usize::from(sent), "{case}");
+            }
+            if edit.is_some() {
+                two.sets("b", "Main's");
+            }
+            if sent || edit.is_some() {
+                two.push();
+                p.one.pull();
+                same(&p.one, two);
+            }
+            assert_eq!(two.state().ahead, 0, "{case}");
+            for desk in [&p.one, two] {
+                desk.state();
+                let has = names(&desk.project());
+                assert_eq!((&*has["a"], &*has["b"]), ("a", if edit.is_some() { "Main's" } else { "b" }), "{case}");
+            }
+            // Taking Main into the branch takes out nothing of it either.
+            assert!(!matches!(two.merge("Main", "Short", &Answers::default()), Pulled::Ask(_)), "{case}");
+            assert_eq!(names(&two.project())["a"], "Short's", "{case}");
+            let head = || p.one.history().head().unwrap().unwrap();
+            let was = head();
+            assert!(matches!(p.one.merge("Short", "Main", &Answers::default()), Pulled::Done(_)), "{case}");
+            let made = p.one.history().authors(Some(was), head()).unwrap();
+            let who: Vec<_> = made.iter().filter(|(path, _)| path.ends_with("/a.json")).map(|(_, who)| who.as_str()).collect();
+            assert_eq!(who, ["Ada"], "{case}");
+            let has = names(&p.one.project());
+            assert_eq!((&*has["a"], &*has["b"]), ("Short's", if edit.is_some() { "Main's" } else { "b" }), "{case}");
+            assert!(matches!(p.one.merge("Short", "Main", &Answers::default()), Pulled::Nothing), "{case}");
+        }
+    }
+}
+/// What Main lacks of a branch is told from the open project, also before an
+/// undo is saved.
+#[test]
+fn a_merge_is_undone_in_the_open_project_before_that_is_saved() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    let one = &p.one;
+    one.branch_off("Short");
+    one.sets("a", "Short's");
+    one.here.mac.save().unwrap();
+    one.switch("Main");
+    let short = one.history().newest_on(&one.called("Short")).unwrap().unwrap();
+    let before = one.history().head().unwrap();
+    assert!(matches!(one.merge("Short", "Main", &Answers::default()), Pulled::Done(_)));
+    let both = || {
+        let history = one.history();
+        let mac = &one.here.mac;
+        let open = pm_project_history::undone::merged_into(&mac.kernel.published(&mac.session.project).unwrap().snapshot);
+        history.branched(history.as_open(history.head().unwrap().unwrap(), open).unwrap(), short).unwrap()
+    };
+    assert_eq!(both(), Some(short));
+    one.does(HistoryCall::Undo);
+    assert_eq!(both(), before);
+    one.does(HistoryCall::Redo);
+    assert_eq!(both(), Some(short));
+}
+
+/// A branch made while a merge stood has what that brought, and brings it
+/// along when it is merged after the undo.
+#[test]
+fn a_branch_made_with_a_merge_that_is_undone_since_brings_it_along() {
+    let p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
+    let two = &p.two;
+    two.branch_off("Short");
+    two.sets("a", "Short's");
+    two.switch("Main");
+    assert!(matches!(two.merge("Short", "Main", &Answers::default()), Pulled::Done(_)));
+    let merged = two.history().head().unwrap().unwrap();
+    two.does(HistoryCall::Undo);
+    two.shared(|shared| shared.make_branch("Long", Some(merged))).unwrap();
+    two.switch("Long");
+    two.sets("b", "Long's");
+    assert!(matches!(two.merge("Long", "Main", &Answers::default()), Pulled::Done(_)));
+    let has = names(&two.project());
+    assert_eq!((two.branch().as_str(), &*has["a"], &*has["b"]), ("Main", "Short's", "Long's"));
+}
+
+/// Redone it is merged again, also after a save in between, and with another
+/// merge undone and redone on top of it.
+#[test]
+fn a_merge_that_was_redone_is_merged() {
+    let p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
+    let two = &p.two;
+    for (branch, layer) in [("Short", "a"), ("Long", "b")] {
+        two.branch_off(branch);
+        two.sets(layer, branch);
+        two.push();
+        two.switch("Main");
+    }
+    for branch in ["Short", "Long"] {
+        assert!(matches!(two.merge(branch, "Main", &Answers::default()), Pulled::Done(_)));
+    }
+    let save = || _ = two.here.mac.save().unwrap();
+    for saved in [true, false] {
+        for _ in 0..2 {
+            two.does(HistoryCall::Undo);
+            if saved {
+                save();
+            }
+        }
+        save();
+        assert_eq!(two.state().ahead, 0);
+        for _ in 0..2 {
+            two.does(HistoryCall::Redo);
+            if saved {
+                save();
+            }
+        }
+        save();
+        for branch in ["Short", "Long"] {
+            assert!(matches!(two.merge(branch, "Main", &Answers::default()), Pulled::Nothing), "{branch}, {saved}");
+        }
+    }
+    two.push();
+    p.one.pull();
+    same(&p.one, two);
+    p.one.state();
+    for branch in ["Short", "Long"] {
+        assert!(matches!(p.one.merge(branch, "Main", &Answers::default()), Pulled::Nothing), "{branch}");
+    }
 }
 
 /// Two make a branch of one name, one of them before the project is shared.
@@ -1122,24 +1293,4 @@ fn a_history_started_again_leaves_each_their_branch() {
     same(&p.one, &p.two);
     let shared = names(&p.one.project());
     assert_eq!((&*shared["a"], &*shared["b"]), ("Not pushed", "Not pushed either"));
-}
-
-/// What others did on Main meanwhile is theirs, also where a look from a branch
-/// knew of it first.
-#[test]
-fn what_came_to_main_while_on_a_branch_is_said_to_be_whose_it_is() {
-    let p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
-    let two = &p.two;
-    two.branch_off("Short");
-    two.push();
-    for (layer, to) in [("a", "One"), ("b", "Two")] {
-        p.one.sets(layer, to);
-        p.one.push();
-        two.state();
-    }
-    two.switch("Main");
-    let behind = two.state().behind;
-    assert_eq!((behind.changes, behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (2, vec!["Sam"]));
-    assert_eq!(two.pull().label, "Pulled 2 changes from Sam");
-    same(&p.one, two);
 }

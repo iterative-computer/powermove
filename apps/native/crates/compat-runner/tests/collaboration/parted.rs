@@ -632,7 +632,8 @@ impl Told {
         self.macs[mac].1.insert(to.clone(), there);
         self.check(mac);
     }
-    fn merge(&mut self, mac: usize, from: &BranchId, into: &BranchId) {
+    /// Whether that was anything new.
+    fn merge(&mut self, mac: usize, from: &BranchId, into: &BranchId) -> bool {
         let (source, target) = (self.newest(mac, from), self.newest(mac, into));
         self.says(mac, format!("merges {} into {}", &from.to_string()[..4], &into.to_string()[..4]));
         let mut answers = Answers::default();
@@ -648,12 +649,16 @@ impl Told {
             }
         };
         let now = both(target.now, source.all());
-        match done {
-            Pulled::Done(_) => _ = self.macs[mac].1.insert(into.clone(), Place { now, ..target }),
-            Pulled::Nothing => assert_eq!(now, target.now),
+        let new = match done {
+            Pulled::Done(_) => self.macs[mac].1.insert(into.clone(), Place { now, ..target }).is_some(),
+            Pulled::Nothing => {
+                assert_eq!(now, target.now);
+                false
+            }
             other => panic!("{other:?}"),
-        }
+        };
         self.check(mac);
+        new
     }
 }
 
@@ -719,7 +724,13 @@ fn whatever_people_do(seed: u64) {
             15..20 => {
                 let (from, into) = (dice.of(&there).unwrap(), dice.of(&there).unwrap());
                 if from != into && told.newest(mac, &into).pulled.is_none() {
-                    told.merge(mac, &from, &into);
+                    let before = told.newest(mac, &into);
+                    let merged = told.merge(mac, &from, &into);
+                    if merged && dice.below(3) == 0 {
+                        told.says(mac, "undoes it");
+                        told.macs[mac].0.does(HistoryCall::Undo);
+                        *told.place(mac) = before;
+                    }
                 }
             }
             20 => {
