@@ -569,8 +569,8 @@ mod tests {
         // As it is open, before any save, and one kept nowhere.
         let changes = versions.changes(&State::Version(first), &State::Open).unwrap();
         let said: Vec<_> = changes.iter().map(|change| (change.id.as_str(), change.line.as_str())).collect();
-        assert_eq!(said, [("t", "Title: new text"), ("end", "End removed")]);
-        assert_eq!(changes[0].place.as_ref().map(|place| (place.from, place.to)), Some((1., 3.)));
+        assert_eq!(said, [("end", "End removed"), ("t", "Title: new text")]);
+        assert_eq!(changes[1].place.as_ref().map(|place| (place.from, place.to)), Some((1., 3.)));
         let files = versions.files(&State::Version(first)).unwrap();
         assert!(versions.changes(&State::Version(first), &State::Files(files.clone())).unwrap().is_empty());
         let merged = versions.drawable(&open, &want(State::Files(files), None)).unwrap();
