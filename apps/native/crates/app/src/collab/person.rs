@@ -179,7 +179,7 @@ fn code_surface(email: &str) -> Surface {
 fn wait_surface(mac: &Mac) -> Surface {
     let mut sheet = sheet("Approve This Mac", vec![], "Check Again");
     let here = format!(
-        "On a Mac you already use, open Settings › Approved Macs and approve “{}” if it shows {}.",
+        "On a Mac you already use, open Settings › Account and, under Approved Macs, approve “{}” if it shows {}.",
         mac.name,
         fingerprint(&mac.fingerprint)
     );

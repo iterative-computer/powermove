@@ -106,23 +106,32 @@ pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> Str
         0 => "Off".to_owned(),
         limit => format!("Up to {} · {} a month", bytes(limit), dollars(extra.limit_cents)),
     });
-    let line = match (extra.disputed, extra.stored, extra.paid_until) {
-        (true, ..) => "A payment for it is disputed, so nothing more can be added.".to_owned(),
-        (_, 0, _) => "Room past the plan, paid for by what is stored.".to_owned(),
-        (_, stored, until) => {
-            // So little that it lasts for years isn't worth a date.
-            let soon = pm_kernel::locks::now_ms() as i64 + 366 * 24 * 60 * 60 * 1000;
-            let until = until.filter(|at| at.0 < soon).map(|at| format!(" Paid until {}.", day(at)));
-            let until = until.unwrap_or_default();
-            format!("{} of it is used now, {} a month.{until}", bytes(stored), dollars(extra.stored_cents))
-        }
-    };
-    let one = said(one, line);
+    let one = said(one, extra_line(extra, at.plan.is_some(), day));
     rows.push(match sold && !extra.disputed {
         true => button(one, "extra", "Change…", extra.limit),
         false => one,
     });
     rows
+}
+
+/// What is stored past the plan, and who pays for it.
+fn extra_line(extra: &ExtraStorage, plan: bool, day: &dyn Fn(Time) -> String) -> String {
+    if extra.disputed {
+        return "A payment for it is disputed, so nothing more can be added.".into();
+    }
+    if extra.stored == 0 {
+        return "Room past the plan, paid for by what is stored.".into();
+    }
+    let stored = bytes(extra.stored);
+    // Nothing chosen and nothing paid ahead: no card is charged.
+    if extra.limit == 0 && extra.balance_cents == 0 {
+        let past = if plan { "past the plan" } else { "more than fits without a plan" };
+        return format!("{stored} {past} is stored now. Nobody is charged for it.");
+    }
+    // So little that it lasts for years isn't worth a date.
+    let soon = pm_kernel::locks::now_ms() as i64 + 366 * 24 * 60 * 60 * 1000;
+    let until = extra.paid_until.filter(|at| at.0 < soon).map(|at| format!(" Paid until {}.", day(at)));
+    format!("{stored} of it is used now, {} a month.{}", dollars(extra.stored_cents), until.unwrap_or_default())
 }
 
 pub(super) const GB: u64 = 1_000_000_000;
@@ -384,6 +393,15 @@ mod tests {
         assert_eq!(words.options[5].note, "$25 a month when it’s full");
         assert!(words.text.starts_with("2.5¢ a GB a month plus tax"), "{}", words.text);
         assert_eq!(limit_words(&extra(333, 0), 333 * GB, "Studio").options[3].note, "$8.33 a month when it’s full");
+    }
+    #[test]
+    fn what_nobody_pays_for_is_given_no_price() {
+        let day = |_: Time| "Jan 12".to_owned();
+        assert_eq!(extra_line(&extra(0, 3), false, &day), "3 GB more than fits without a plan is stored now. Nobody is charged for it.");
+        assert_eq!(extra_line(&extra(0, 3), true, &day), "3 GB past the plan is stored now. Nobody is charged for it.");
+        let paid = ExtraStorage { balance_cents: 5, ..extra(0, 100) };
+        assert_eq!(extra_line(&paid, true, &day), "100 GB of it is used now, $2.50 a month. Paid until Jan 12.");
+        assert_eq!(extra_line(&extra(300, 0), true, &day), "Room past the plan, paid for by what is stored.");
     }
     /// The server's test reads the same prices.
     #[test]

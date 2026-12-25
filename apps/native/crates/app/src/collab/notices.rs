@@ -1,6 +1,10 @@
 //! What a notice says, and what can be done about it. Its names are other
 //! people's words: shown, never acted on.
-use pm_cloud_client::wire::people::{Activity, Detail, Named, Notice, ReceivedInvite, WorkspaceRole};
+use super::extensions::{called, called_in_cloud};
+use pm_cloud_client::wire::{
+    people::{Activity, Detail, Named, Notice, ReceivedInvite, WorkspaceRole},
+    sync::OpenExtension,
+};
 
 /// Where a notice's button goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +31,8 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
     let workspace = plain(&detail.workspace, "a workspace");
     let project = quoted(&detail.project);
     let mac = plain(&detail.mac, "A Mac");
-    let extension = detail.extension.as_ref().map_or_else(|| "an extension".into(), |e| super::extensions::called_in_cloud(e.id.as_str()));
+    let extension = detail.extension.as_ref().and_then(|e| called_in_cloud(e.id.as_str()));
+    let extension = extension.unwrap_or_else(|| "an extension".into());
     Some(match kind {
         "guest_joined" => format!("{person} joined {project} as a guest."),
         "member_joined" => format!("{person} joined {workspace} as {}.", role(detail.role)),
@@ -79,15 +84,19 @@ pub fn go(kind: &str) -> Option<(&'static str, Go)> {
     }
 }
 /// A line of a workspace's activity. `None` for an action this version
-/// doesn't know.
-pub fn activity(line: &Activity) -> Option<String> {
+/// doesn't know. `extensions`: the workspace's, which this Mac may not have.
+pub fn activity(line: &Activity, extensions: &[OpenExtension]) -> Option<String> {
     let detail = &line.detail;
     let actor = line.actor.as_ref().map_or("Someone", |a| a.name.as_str());
     let person = plain(&detail.person, "someone");
     let workspace = plain(&detail.workspace, "the workspace");
     let project = quoted(&detail.project);
     let to = detail.to.as_deref().unwrap_or("someone");
-    let extension = detail.extension.as_ref().map_or_else(|| "an extension".into(), |e| super::extensions::called_in_cloud(e.id.as_str()));
+    let extension = detail.extension.as_ref().and_then(|e| {
+        let there = || extensions.iter().find(|x| x.id.as_str() == e.id.as_str()).map(|x| called(x.extension_id.as_str()));
+        called_in_cloud(e.id.as_str()).or_else(there)
+    });
+    let extension = extension.unwrap_or_else(|| "an extension".into());
     let did = match line.action.as_str() {
         "workspace_created" => format!("made {workspace}"),
         "workspace_renamed" => match &detail.from {
@@ -197,12 +206,19 @@ mod tests {
         };
         let ana = json!({"id": "u", "name": "Ana Reyes", "handle": null, "email": null});
         for action in actions {
-            let said = activity(&line(action, ana.clone())).unwrap_or_else(|| panic!("{action}"));
+            let said = activity(&line(action, ana.clone()), &[]).unwrap_or_else(|| panic!("{action}"));
             assert!(said.starts_with("Ana Reyes ") || said.starts_with("Powermove "), "{said}");
             // Someone who closed their account since.
-            assert!(activity(&line(action, serde_json::Value::Null)).is_some());
+            assert!(activity(&line(action, serde_json::Value::Null), &[]).is_some());
         }
-        assert_eq!(activity(&line("something_new", ana)), None);
+        assert_eq!(activity(&line("something_new", ana), &[]), None);
+        let id = "ext_00000000-0000-4000-8000-0000000000aa";
+        let mut changed = line("extension_updated", json!({"id": "u", "name": "Ana Reyes", "handle": null, "email": null}));
+        changed.detail = serde_json::from_value(json!({"extension": {"id": id, "tree": "0".repeat(40)}})).unwrap();
+        assert_eq!(activity(&changed, &[]).unwrap(), "Ana Reyes updated an extension");
+        // One only others have is listed on the same page.
+        let listed: OpenExtension = serde_json::from_value(json!({"id": id, "extensionId": "tidal-glow"})).unwrap();
+        assert_eq!(activity(&changed, &[listed]).unwrap(), "Ana Reyes updated Tidal Glow");
     }
     #[test]
     fn an_invite_names_the_address_the_cloud_checked() {

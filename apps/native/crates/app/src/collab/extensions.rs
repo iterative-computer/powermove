@@ -61,19 +61,19 @@ pub fn read_names(profile: &Path) {
 pub fn called(id: &str) -> String {
     manifest(id).map_or_else(|| pm_surface::label::humanize(id), |manifest| manifest.name)
 }
-/// The same by its cloud id; "an extension" where this Mac knows none.
-pub fn called_in_cloud(id: &str) -> String {
+/// The same by its cloud id, once this Mac knows it.
+pub fn called_in_cloud(id: &str) -> Option<String> {
     let (profile, name) = {
         let kept = NAMES.lock().unwrap();
         (kept.0.clone(), kept.1.get(id).map(|found| found.name.clone()))
     };
-    if let Some(name) = name {
+    if name.is_some() {
         return name;
     }
-    let known = profile.and_then(|profile| Registry::read(&profile).ok()?.id_of(id));
-    let name = known.map_or_else(|| "an extension".to_owned(), |id| called(&id));
+    let known = profile.and_then(|profile| Registry::read(&profile).ok()?.id_of(id))?;
+    let name = called(&known);
     NAMES.lock().unwrap().1.insert(id.to_owned(), Manifest { name: name.clone(), ..Manifest::default() });
-    name
+    Some(name)
 }
 /// One that isn't here has none, and one that arrives later has it then.
 fn manifest(id: &str) -> Option<Manifest> {

@@ -641,7 +641,7 @@ impl Shown<'_> {
     fn activity(&self, read: &Read) -> Vec<Value> {
         const ACTIVITY: &str = "Activity";
         let known: Vec<_> = (read.activity.iter())
-            .filter_map(|line| Some((line, super::notices::activity(line)?)))
+            .filter_map(|line| Some((line, super::notices::activity(line, &read.detail.extensions)?)))
             .collect();
         let shown = if self.page.more { known.len() } else { LINES.min(known.len()) };
         let mut rows: Vec<Value> = (known[..shown].iter())
