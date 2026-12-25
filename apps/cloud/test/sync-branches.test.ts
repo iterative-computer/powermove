@@ -289,3 +289,28 @@ test('a version is called one thing, by whoever said it last', () => withData(as
   await name(s.owner, s.one.commit, null);
   expect((await refs(s.member, s.film)).body.names).toEqual([]);
 }));
+
+test('everyone sees who has which version, as far as they may read it', () => withData(async (data) => {
+  const s = await cutting(data), cut = await commitOf({ a: 'cut' }, [s.one.commit]), r1 = await lineOf(source('rig', 'secret')), hidden = await commitOf(lock({ [rig]: { id: 'rig', tree: r1.tree } }), [s.one.commit]);
+  const who = async (as: Who) => Object.fromEntries((await as.ask('GET', `/v2/projects/${s.film}/people/versions`)).body.people.map((one: any) => [one.user.id, one.has && [one.has.commit, one.has.branch]]));
+  const has = (as: Who, commit: string, branch: string | null = null) => as.ask('PUT', `/v2/projects/${s.film}/versions/${commit}/has`, { branch });
+  // A push says it by itself; the others say what they took in. Nobody is said to have what they never opened.
+  expect(await who(s.owner)).toEqual({ [s.owner.id]: [s.one.commit, null], [s.member.id]: null, [s.guest.id]: null });
+  expect((await has(s.member, s.one.commit)).status).toBe(204);
+  await onto(s.member, s.film, CUT, s.one.commit, cut);
+  expect((await has(s.guest, cut.commit, CUT)).status).toBe(204);
+  expect(await who(s.owner)).toEqual({ [s.owner.id]: [s.one.commit, null], [s.member.id]: [cut.commit, CUT], [s.guest.id]: [cut.commit, CUT] });
+  // Said again, it is still since when they had it.
+  const at = async () => (await s.owner.ask('GET', `/v2/projects/${s.film}/people/versions`)).body.people.find((one: any) => one.user.id === s.guest.id).has.at, before = await at();
+  await has(s.guest, cut.commit, CUT);
+  expect(await at()).toBe(before);
+  // A guest is shown the owners and guests, and of a version kept from them only that there is one.
+  await pushed(s.owner, s.film, s.one.commit, hidden, { also: r1.objects, extensions: [line(rig, 'rig', null, r1.commit)], withhold: true });
+  expect(await who(s.member)).toMatchObject({ [s.owner.id]: [hidden.commit, null] });
+  expect(await who(s.guest)).toEqual({ [s.owner.id]: [null, null], [s.guest.id]: [cut.commit, CUT] });
+  expect(code(await has(s.guest, hidden.commit))).toEqual([404, 'not_found']);
+  expect(code(await has(s.member, 'a'.repeat(40)))).toEqual([404, 'not_found']);
+  expect(code(await has(s.member, s.one.commit, SHORT))).toEqual([404, 'not_found']);
+  expect(code(await has(s.stranger, s.one.commit))).toEqual([404, 'not_found']);
+  expect(code(await s.stranger.ask('GET', `/v2/projects/${s.film}/people/versions`))).toEqual([404, 'not_found']);
+}));
