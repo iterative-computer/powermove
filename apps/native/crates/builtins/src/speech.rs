@@ -38,8 +38,27 @@ pub fn set_plan(plan: Plan) {
         changed();
     }
 }
+/// The plan Powermove Cloud spends now: the person's, or the open project's
+/// team's.
 pub fn plan() -> Plan {
+    let own = own_plan();
+    Plan { aerolite: own.aerolite || team().is_some(), ..own }
+}
+fn own_plan() -> Plan {
     *PLAN.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// The team that pays for transcription in the open project, if one does.
+static TEAM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub fn set_team(team: Option<String>) {
+    let mut current = TEAM.lock().unwrap_or_else(|e| e.into_inner());
+    if *current != team {
+        *current = team;
+        drop(current);
+        changed();
+    }
+}
+fn team() -> Option<String> {
+    TEAM.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 /// The transcription worker reports a fallback (or clears it).
 pub fn set_note(note: Option<String>) {
@@ -93,7 +112,8 @@ pub fn migrate(plan_known: bool) {
     };
     let source = store.source();
     if source != Source::Unset || plan_known {
-        store.migrate(effective(source, plan()) == Source::Local);
+        // By their own plan: a team's is only for its projects.
+        store.migrate(effective(source, own_plan()) == Source::Local);
     }
 }
 /// The store's change callback: every Settings host publishes again.
@@ -363,7 +383,7 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
         "Download a model below to transcribe clips with speech as you import them."
     }});
     // Cloud | Local leads: it decides what the rest of the page is for.
-    source_rows(status, plan)
+    source_rows(status, plan, team())
         .into_iter()
         .chain([
         on_import,
@@ -401,14 +421,18 @@ pub(crate) fn local_in_use(status: &Value) -> bool {
 }
 /// Cloud | Local, then Powermove Cloud's row: Recommended, its line, and
 /// Buy Aerolite on Free (Checkout, as Settings › Account's).
-fn source_rows(status: &Value, plan: Plan) -> Vec<Value> {
+fn source_rows(status: &Value, plan: Plan, team: Option<String>) -> Vec<Value> {
     let segment = source_of(status).segment(plan.aerolite);
     // A fallback's quiet note stays in view; otherwise the line is for
     // VoiceOver.
     let note = note_now();
+    let line = match &team {
+        Some(team) => format!("Most accurate. Uses {team} credits in this project."),
+        None => CLOUD_LINE.to_owned(),
+    };
     let detail = match (&note, segment) {
         (Some(note), _) => note.clone(),
-        (None, "cloud") => CLOUD_LINE.to_owned(),
+        (None, "cloud") => line.clone(),
         (None, _) => "Runs on this Mac. Your audio is never uploaded.".to_owned(),
     };
     let mut choice = json!({"id":"speech.source","section":"transcription","group":"Source",
@@ -420,11 +444,12 @@ fn source_rows(status: &Value, plan: Plan) -> Vec<Value> {
     let name = format!("{} · Recommended", pm_transcribe::cloud::POWERMOVE_NAME);
     let offer = if plan.aerolite {
         json!({"id":"speech.powermove","section":"transcription","group":"Source",
-            "label":name,"control":"status","value":"Included with Aerolite","detail":CLOUD_LINE,"reading":true})
+            "label":name,"control":"status","value":team.map_or("Included with Aerolite".into(), |team| format!("{team} pays")),
+            "detail":line,"reading":true})
     } else {
         json!({"id":"speech.powermove","section":"transcription","group":"Source",
             "label":name,"control":"action","action":"speech.buy","actionLabel":"Buy Aerolite",
-            "detail":CLOUD_LINE,"reading":true})
+            "detail":line,"reading":true})
     };
     vec![choice, offer]
 }
@@ -586,21 +611,26 @@ mod tests {
         assert_eq!(effective(Source::Powermove, free), Source::Powermove);
         assert_eq!(effective(Source::Byo, free), Source::Byo);
         let unset = json!({"source":null});
-        let rows = source_rows(&unset, free);
+        let rows = source_rows(&unset, free, None);
         assert_eq!(rows[0]["id"], "speech.source");
         assert_eq!(rows[0]["value"], "local");
         assert_eq!(rows[0]["options"], json!([{"v":"cloud","label":"Cloud"},{"v":"local","label":"Local"}]));
         assert_eq!(rows[1]["label"], "Powermove Cloud · Recommended");
         assert_eq!(rows[1]["detail"], CLOUD_LINE);
         assert_eq!((rows[1]["action"].clone(), rows[1]["actionLabel"].clone()), (json!("speech.buy"), json!("Buy Aerolite")));
-        let rows = source_rows(&unset, aerolite);
+        let rows = source_rows(&unset, aerolite, None);
         assert_eq!(rows[0]["value"], "cloud");
         assert_eq!(rows[0]["detail"], CLOUD_LINE);
         assert_eq!((rows[1]["control"].clone(), rows[1]["value"].clone()), (json!("status"), json!("Included with Aerolite")));
         let local = json!({"source":"local"});
-        assert_eq!(source_rows(&local, aerolite)[0]["value"], "local");
+        assert_eq!(source_rows(&local, aerolite, None)[0]["value"], "local");
+        // In a team's project the team pays, whatever plan they have.
+        let rows = source_rows(&unset, aerolite, Some("Harbour Films".into()));
+        assert_eq!(rows[0]["value"], "cloud");
+        assert_eq!(rows[1]["value"], "Harbour Films pays");
+        assert_eq!(rows[1]["detail"], "Most accurate. Uses Harbour Films credits in this project.");
         // The person's own key counts as Cloud.
-        assert_eq!(source_rows(&json!({"source":"elevenlabs-scribe-v3","cloud":true}), free)[0]["value"], "cloud");
+        assert_eq!(source_rows(&json!({"source":"elevenlabs-scribe-v3","cloud":true}), free, None)[0]["value"], "cloud");
         assert_eq!(source_of(&json!({"source":"powermove"})), Source::Powermove);
     }
     #[test]

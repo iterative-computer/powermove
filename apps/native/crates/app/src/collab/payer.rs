@@ -62,7 +62,11 @@ impl Controller {
         };
         let read = collab.lists.as_ref().map(|lists| &lists.workspaces[..]);
         let known = collab.account.is_none() || read.is_some() || !collab.own.is_empty();
-        payers.set(&project, payer(self.shared_in().as_deref(), &collab.scope.teams, read, known));
+        let payer = payer(self.shared_in().as_deref(), &collab.scope.teams, read, known);
+        let team = payer.as_ref().ok().and_then(|payer| payer.team.as_ref());
+        let hosts = |id: &str| read.is_some_and(|all| all.iter().any(|w| w.id.as_str() == id && w.hosts));
+        pm_builtins::speech::set_team(team.filter(|team| hosts(&team.id)).map(|team| team.name.clone()));
+        payers.set(&project, payer);
         if let Some(accounts) = self.builtins.runtime.as_ref().and_then(|r| r.agent_accounts()) {
             accounts.follow_payer(Some(&project));
         }
