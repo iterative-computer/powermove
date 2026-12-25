@@ -4,8 +4,8 @@
 use crate::{
     Body, Error, Moved, Reply, Request, Result, Transport,
     http::refusal,
-    library::ThisMac,
-    person::Proof,
+    library::Macs,
+    person::{Pair, Proof},
     wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, library::*, people::*, renders::*, sync::*},
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -23,15 +23,15 @@ const ANSWER: usize = 32 << 20;
 #[derive(Clone)]
 pub struct Cloud {
     transport: Arc<dyn Transport>,
-    /// Signs for this Mac while it keeps the person's Library in step.
-    mac: Option<Arc<ThisMac>>,
+    /// Signs for this Mac where it keeps a workspace's Library in step.
+    macs: Option<Arc<Macs>>,
 }
-/// Whose objects a request moves: a shared project's or the person's own
+/// Whose objects a request moves: a shared project's or a workspace's
 /// Library's.
 #[derive(Clone, Copy, Debug)]
 pub enum Objects<'a> {
     Project(&'a Uuid),
-    Library,
+    Library(&'a Uuid),
 }
 impl<'a> From<&'a Uuid> for Objects<'a> {
     fn from(project: &'a Uuid) -> Self {
@@ -42,7 +42,7 @@ impl Objects<'_> {
     fn path(self, what: &str) -> String {
         match self {
             Self::Project(project) => sync(project, what),
-            Self::Library => format!("/v2/library/{what}"),
+            Self::Library(workspace) => library_of(workspace, &format!("/{what}")),
         }
     }
 }
@@ -63,12 +63,12 @@ struct PayPage {
 }
 impl Cloud {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
-        Self { transport, mac: None }
+        Self { transport, macs: None }
     }
-    /// The same, with what this Mac sends signed for the Library it keeps in
-    /// step: the cloud takes no line of a synced Library from another.
-    pub fn from_mac(self, mac: Arc<ThisMac>) -> Self {
-        Self { mac: Some(mac), ..self }
+    /// The same, with what this Mac sends signed for each Library it keeps in
+    /// step: the cloud takes no line a person syncs from another Mac.
+    pub fn from_macs(self, macs: Arc<Macs>) -> Self {
+        Self { macs: Some(macs), ..self }
     }
 
     // ── Workspaces ──────────────────────────────────────────────────────────
@@ -330,8 +330,8 @@ impl Cloud {
     /// to a team is refused with `SyncRefusal::PersonRequired`, once
     /// everything else about it is right: ask for
     /// [`crate::person::Action::ShareExtensions`] and send it again.
-    pub fn push(&self, project: &Uuid, push: &Push, yes: Option<Proof>) -> Result<Refs> {
-        self.move_lines(sync(project, "push"), json!(push), yes)
+    pub fn push(&self, workspace: &Uuid, project: &Uuid, push: &Push, yes: Option<Proof>) -> Result<Refs> {
+        self.move_lines(workspace, sync(project, "push"), json!(push), yes)
     }
     /// Every object of `want` and its history that `have` doesn't cover:
     /// commits, then trees, then files.
@@ -485,8 +485,8 @@ impl Cloud {
         self.json("POST", &sync(project, "accept"), body, Some(yes))
     }
     /// Needs [`crate::person::Action::StartHistoryAgain`].
-    pub fn restart(&self, project: &Uuid, restart: &Restart, yes: Proof) -> Result<Refs> {
-        self.move_lines(sync(project, "restart"), json!(restart), Some(yes))
+    pub fn restart(&self, workspace: &Uuid, project: &Uuid, restart: &Restart, yes: Proof) -> Result<Refs> {
+        self.move_lines(workspace, sync(project, "restart"), json!(restart), Some(yes))
     }
 
     // ── What a workspace pays for: an owner's, whose card it is ─────────────
@@ -601,78 +601,72 @@ impl Cloud {
         self.done("DELETE", &blocked(workspace, version), Value::Null, Some(yes))
     }
 
-    // ── The person's own Library ────────────────────────────────────────────
+    // ── A workspace's Library ───────────────────────────────────────────────
 
-    pub fn library(&self) -> Result<Library> {
-        self.get("/v2/library")
+    pub fn library(&self, workspace: &Uuid) -> Result<Library> {
+        self.get(&library_of(workspace, ""))
     }
     pub fn library_history(
         &self,
+        workspace: &Uuid,
         extension: &ExtensionCloudId,
         before: Option<Sha1>,
     ) -> Result<Page<LibraryVersion>> {
-        self.get(&paged(format!("/v2/library/extensions/{extension}/history"), before))
+        self.get(&paged(library_of(workspace, &format!("/extensions/{extension}/history")), before))
     }
-    /// Whose guests keeping the person's copy `own` together with a team's
-    /// would reach, on both sides.
-    pub fn link_readers(
-        &self,
-        own: &ExtensionCloudId,
-        workspace: &Uuid,
-        team: &ExtensionCloudId,
-    ) -> Result<Vec<LibraryReaders>> {
-        #[derive(Deserialize)]
-        struct Readers {
-            readers: Vec<LibraryReaders>,
-        }
-        let of = format!("workspaceId={workspace}&teamId={team}");
-        self.get::<Readers>(&format!("/v2/library/links/{own}/readers?{of}"))
-            .map(|r| r.readers)
+    /// Whom keeping `pair` together would reach, on both sides.
+    pub fn link_readers(&self, pair: &Pair) -> Result<Reaches> {
+        let of = format!("otherWorkspaceId={}&otherId={}", pair.other_workspace_id, pair.other_id);
+        self.get(&library_of(&pair.workspace_id, &format!("/links/{}/readers?{of}", pair.id)))
     }
     /// Remembers that the two are kept together. A change goes to each side
     /// by a push of its own. Needs [`crate::person::Action::KeepTogether`]
-    /// with the same `readers` ([`shown`]).
-    pub fn keep_together(
-        &self,
-        own: &ExtensionCloudId,
-        workspace: &Uuid,
-        team: &ExtensionCloudId,
-        readers: &[String],
-        yes: Proof,
-    ) -> Result<Library> {
-        let body = json!({ "workspaceId": workspace, "teamId": team, "readers": readers });
-        self.json("PUT", &format!("/v2/library/links/{own}"), body, Some(yes))
+    /// with the same `readers` ([`Reaches::shown`]).
+    pub fn keep_together(&self, pair: &Pair, readers: &[String], yes: Proof) -> Result<Library> {
+        let body = json!({ "otherWorkspaceId": pair.other_workspace_id, "otherId": pair.other_id, "readers": readers });
+        self.json("PUT", &library_of(&pair.workspace_id, &format!("/links/{}", pair.id)), body, Some(yes))
     }
     /// Needs [`crate::person::Action::KeepSeparate`].
-    pub fn keep_separate(&self, own: &ExtensionCloudId, yes: Proof) -> Result<()> {
-        self.done("DELETE", &format!("/v2/library/links/{own}"), Value::Null, Some(yes))
+    pub fn keep_separate(&self, pair: &Pair, yes: Proof) -> Result<()> {
+        self.done("DELETE", &library_of(&pair.workspace_id, &format!("/links/{}", pair.id)), Value::Null, Some(yes))
     }
 
-    /// Has the Mac with this key keep the Library in step. `readers`: as in
-    /// [`Library::readers`], [`shown`]; `changed` when they are others by now.
-    /// Needs [`crate::person::Action::SyncLibrary`].
-    pub fn join_library(&self, public_key: &str, readers: &[String], yes: Proof) -> Result<Joined> {
+    /// Has the Mac with this key keep the person's part of the Library in
+    /// step. `readers`: whom a change reaches ([`Library::reaches`]);
+    /// `changed` when they are others by now. Needs
+    /// [`crate::person::Action::SyncLibrary`].
+    pub fn join_library(&self, workspace: &Uuid, public_key: &str, readers: &[String], yes: Proof) -> Result<Joined> {
         let body = json!({ "publicKey": public_key, "readers": readers });
-        self.json("POST", "/v2/library/macs", body, Some(yes))
+        self.json("POST", &library_of(workspace, "/macs"), body, Some(yes))
     }
-    /// Every Mac leaves. What was synced stays. Needs
+    /// Every Mac of the person's leaves. What was synced stays. Needs
     /// [`crate::person::Action::StopLibrarySync`].
-    pub fn stop_library(&self, yes: Proof) -> Result<Library> {
-        self.json("POST", "/v2/library/stop", json!({}), Some(yes))
+    pub fn stop_library(&self, workspace: &Uuid, yes: Proof) -> Result<Library> {
+        self.json("POST", &library_of(workspace, "/stop"), json!({}), Some(yes))
     }
-    /// From a Mac that joined ([`Cloud::from_mac`]). One that already landed
-    /// answers the same again.
-    pub fn push_library(&self, push: &LibraryPush) -> Result<Library> {
-        self.move_lines("/v2/library/push".into(), json!(push), None)
+    /// From a Mac that joined, while the person syncs there
+    /// ([`Cloud::from_macs`]). One that already landed answers the same again.
+    /// Extensions new to others in the workspace need
+    /// [`crate::person::Action::ShareExtensions`].
+    pub fn push_library(&self, workspace: &Uuid, push: &LibraryPush, yes: Option<Proof>) -> Result<Library> {
+        self.move_lines(workspace, library_of(workspace, "/push"), json!(push), yes)
     }
 
     // ── Sending ─────────────────────────────────────────────────────────────
 
-    /// A request that can move a line of the person's Library, which the
-    /// cloud takes only from a Mac that keeps it in step while any does.
-    fn move_lines<T: DeserializeOwned>(&self, path: String, body: Value, yes: Option<Proof>) -> Result<T> {
+    /// A request that can move a line of `workspace`'s Library, which the
+    /// cloud takes only from a Mac of the person's that keeps it in step while
+    /// any does.
+    fn move_lines<T: DeserializeOwned>(
+        &self,
+        workspace: &Uuid,
+        path: String,
+        body: Value,
+        yes: Option<Proof>,
+    ) -> Result<T> {
         let body = json_body(&body);
-        let mac = self.mac.as_ref().and_then(|mac| mac.signs("POST", &path, &body.bytes));
+        let macs = self.macs.as_ref();
+        let mac = macs.and_then(|macs| macs.at(workspace).signs("POST", &path, &body.bytes));
         let request = Request {
             headers: yes.into_iter().map(Proof::header).chain(mac).collect(),
             body,
@@ -788,6 +782,9 @@ fn paying(workspace: &Uuid) -> (&'static str, String) {
 }
 fn sync(project: &Uuid, what: &str) -> String {
     format!("/v2/projects/{project}/{what}")
+}
+fn library_of(workspace: &Uuid, what: &str) -> String {
+    format!("/v2/workspaces/{workspace}/library{what}")
 }
 fn blocked(workspace: &Uuid, version: &ExtensionTree) -> String {
     format!("/v2/workspaces/{workspace}/blocked/{}/{}", version.id, version.tree)

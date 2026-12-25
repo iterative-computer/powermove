@@ -56,9 +56,18 @@ struct Saved {
     /// Each account's Library: folder (from the profile) to cloud id.
     #[serde(default)]
     library: BTreeMap<String, BTreeMap<String, String>>,
-    /// Each account's own workspace, where its Library's ids are its own.
+    /// The workspace made with each account, where its extensions are at home
+    /// unless `homes` says otherwise.
     #[serde(default)]
     own_workspaces: BTreeMap<String, String>,
+    /// By account and cloud id, the workspace an extension of the Library here
+    /// is at home in; empty: it stays on this Mac.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    homes: BTreeMap<String, BTreeMap<String, String>>,
+    /// By account, the workspace a new extension is at home in, when another
+    /// than its own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    selected: BTreeMap<String, String>,
     /// What each workspace's extensions here are called, by cloud id.
     #[serde(default)]
     shelves: BTreeMap<String, BTreeMap<String, String>>,
@@ -135,6 +144,8 @@ impl Default for Saved {
             account: String::new(),
             library: BTreeMap::new(),
             own_workspaces: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            selected: BTreeMap::new(),
             shelves: BTreeMap::new(),
             projects: BTreeMap::new(),
             kept_together: BTreeMap::new(),
@@ -243,6 +254,43 @@ impl Registry {
     pub fn own_workspace(&self) -> Option<&str> {
         self.saved.own_workspaces.get(&self.saved.account).map(String::as_str)
     }
+    /// The workspace whose Library `cloud_id`, one of this account's Library
+    /// here, is in. `None`: it stays on this Mac, or the cloud hasn't named the
+    /// account's workspace yet.
+    pub fn home(&self, cloud_id: &str) -> Option<&str> {
+        let said = self.saved.homes.get(&self.saved.account).and_then(|homes| homes.get(cloud_id));
+        said.map(String::as_str).or(self.own_workspace()).filter(|home| !home.is_empty())
+    }
+    /// `None`: it stays on this Mac.
+    pub fn set_home(&mut self, cloud_id: &str, home: Option<&str>) {
+        let own = self.own_workspace() == home && home.is_some();
+        let homes = self.saved.homes.entry(self.saved.account.clone()).or_default();
+        if own {
+            homes.remove(cloud_id);
+        } else {
+            homes.insert(cloud_id.into(), home.unwrap_or_default().into());
+        }
+    }
+    /// What is made from now on is at home in `workspace`. What is there
+    /// already stays where it was made.
+    pub fn select(&mut self, workspace: &str) -> Result<()> {
+        if self.selected() == Some(workspace) {
+            return Ok(());
+        }
+        for folder in folders(&self.library_roots()).into_values() {
+            self.record(&folder)?;
+        }
+        let account = self.saved.account.clone();
+        if self.own_workspace() == Some(workspace) {
+            self.saved.selected.remove(&account);
+        } else {
+            self.saved.selected.insert(account, workspace.into());
+        }
+        Ok(())
+    }
+    fn selected(&self) -> Option<&str> {
+        self.saved.selected.get(&self.saved.account).map(String::as_str).or(self.own_workspace())
+    }
     fn library(&self) -> Option<&BTreeMap<String, String>> {
         self.saved.library.get(&self.saved.account)
     }
@@ -290,6 +338,9 @@ impl Registry {
         let account = self.saved.account.clone();
         let library = self.saved.library.entry(account).or_default();
         library.insert(name, made.clone());
+        if let Some(home) = self.saved.selected.get(&self.saved.account).cloned() {
+            self.set_home(&made, Some(&home));
+        }
         Ok(Some(made))
     }
     /// The cloud id of extension `id` that came inside `project`'s file and
@@ -357,15 +408,15 @@ impl Registry {
             None => cloud_id,
         }
     }
-    /// The Library folder that is what `workspace` calls `cloud_id`: a team's
-    /// kept together with one there, or in the account's own workspace (and in
-    /// none) one of its own. Elsewhere the same id is another extension.
+    /// The Library folder that is what `workspace` calls `cloud_id`: one at home
+    /// there (in none: any), or kept together with one of that id. Elsewhere
+    /// the same id is another extension.
     pub fn library_folder(&self, workspace: Option<&str>, cloud_id: &str) -> Option<PathBuf> {
         let kept = workspace.and_then(|at| self.together(at).find(|(team, _)| *team == cloud_id));
         let cloud_id = match kept {
             Some((_, own)) => own,
             // A listing's id is the Store's own, wherever it is named.
-            None if workspace.is_none_or(|at| self.own_workspace() == Some(at))
+            None if workspace.is_none_or(|at| self.home(cloud_id) == Some(at))
                 || cloud_id.starts_with(STORE) => cloud_id,
             None => return None,
         };
@@ -611,7 +662,7 @@ impl Registry {
             Place::Library => {
                 let kept = self.all_together().filter(|(.., own)| *own == found.cloud_id);
                 names.extend(kept.map(|(workspace, team, _)| (workspace, team)));
-                names.extend(self.own_workspace().map(|own| (own, found.cloud_id.as_str())));
+                names.extend(self.home(&found.cloud_id).map(|home| (home, found.cloud_id.as_str())));
             }
             Place::Team { workspace } => names.push((workspace, &found.cloud_id)),
             Place::Project { project } => {
