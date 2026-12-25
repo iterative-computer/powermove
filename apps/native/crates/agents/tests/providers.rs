@@ -484,7 +484,7 @@ fn aero_runs_only_on_the_powermove_session_and_follows_its_plan() {
     // Out of credits: the turn ends in Aero's words.
     control(&f.base, serde_json::json!({"aero": "out"}));
     let model = aero::Model::live(
-        pm_agents::inference::live(env, "pm/anthropic/claude-opus-5.5", "").unwrap(),
+        pm_agents::inference::live(env, "pm/anthropic/claude-opus-5.5", "", None).unwrap(),
     );
     let scope = env.profile.join("turn-spent");
     std::fs::create_dir_all(&scope).unwrap();
@@ -738,7 +738,7 @@ fn an_aero_turn_never_continues_on_another_powermove_session() {
     let mut f = fakes(3600);
     let account = Arc::new(Signed::new(AERO_SESSION));
     f.env.powermove = Some(account.clone());
-    let live = pm_agents::inference::live(&f.env, "pm/anthropic/claude-opus-5.5", "").unwrap();
+    let live = pm_agents::inference::live(&f.env, "pm/anthropic/claude-opus-5.5", "", None).unwrap();
     let (origin, first) = (live.credentials)(None).unwrap();
     assert_eq!(origin, f.base);
     assert!(first.contains(&("authorization".into(), format!("Bearer {DEV}"))));
@@ -883,7 +883,7 @@ fn a_provider_error_that_echoes_the_key_never_reaches_the_core() {
     let mut f = fakes(3600);
     f.env.powermove = Some(Arc::new(Signed::new(AERO_SESSION)));
     control(&f.base, serde_json::json!({"aero": "echo"}));
-    let live = pm_agents::inference::live(&f.env, "pm/anthropic/claude-opus-5.5", "").unwrap();
+    let live = pm_agents::inference::live(&f.env, "pm/anthropic/claude-opus-5.5", "", None).unwrap();
     let scope = f.env.profile.join("aero-session");
     std::fs::create_dir_all(&scope).unwrap();
     let handle = aero::start(

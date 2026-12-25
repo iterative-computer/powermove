@@ -1050,7 +1050,7 @@ mod tests {
     fn this_release_build_never_runs_the_fake_model() {
         assert!(!runs_fake(FAKE_MODEL));
         let env = Environment::default();
-        assert_eq!(live(&env, FAKE_MODEL, "").err().as_deref(), Some(CHOOSE));
+        assert_eq!(live(&env, FAKE_MODEL, "", None).err().as_deref(), Some(CHOOSE));
     }
 
     /// P1 (Sol, PM-750): a model id saved before Aero ran only on Powermove
@@ -1214,7 +1214,7 @@ mod tests {
             )),
             ..Environment::default()
         };
-        assert!(live(&env, "pm/openai/gpt-6-sol", "").is_err());
+        assert!(live(&env, "pm/openai/gpt-6-sol", "", None).is_err());
         assert!(matches!(standing(&env, None), Standing::Unreachable(_)));
     }
 
