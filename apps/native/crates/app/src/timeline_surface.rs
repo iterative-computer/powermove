@@ -812,6 +812,10 @@ pub struct TimelineSurface {
     /// How far the marks and the bar have come in, and the marks that go.
     arrival: pm_panel_timeline::changes::Arrival,
     arrival_clock: pm_design::motion::Clock,
+    /// Where the change bar stands across, for the timeline as it was then.
+    bar_place: Option<BarPlace>,
+    /// The rows' scroll as the bar came, and where they stand clear of it.
+    lift: Option<[f64; 2]>,
     going: Arc<pm_panel_timeline::changes::Review>,
     review_starts: std::collections::HashMap<String, f64>,
     looking: pm_panel_timeline::changes::Looking,
@@ -1024,6 +1028,8 @@ impl TimelineSurface {
             mark_timer: None,
             arrival: Default::default(),
             arrival_clock: Default::default(),
+            bar_place: None,
+            lift: None,
             going: Default::default(),
             review_starts: Default::default(),
             looking: Default::default(),
@@ -1748,7 +1754,9 @@ impl TimelineSurface {
     /// The room past the last row while the change bar floats over the rows'
     /// lower edge: every row can be scrolled clear of it.
     fn foot(&self) -> f32 {
-        if self.review.is_empty() || self.scene.is_none() {
+        // On its way out it takes the room along.
+        let there = if self.review.is_empty() { self.arrival.of(0.) } else { 1. };
+        if there <= 0. || self.scene.is_none() || self.review.is_empty() && self.glass_bar.is_none() {
             return 0.;
         }
         let t = &self.tokens;
@@ -1756,7 +1764,7 @@ impl TimelineSurface {
             .glass_bar
             .as_ref()
             .map_or(t.metrics.control + 2. * t.space.md, |(_, _, height)| *height);
-        bar + 2. * t.space.md
+        (bar + t.space.md + t.space.xs) * there
     }
     /// What of the rows' `height` the change bar leaves clear.
     fn clear_height(&self, height: f64) -> f64 {
@@ -9253,6 +9261,20 @@ mod review_tests {
     }
 }
 
+/// What the change bar's place depends on.
+#[derive(PartialEq)]
+struct BarRoom {
+    /// The surface's width and height, where its tracks begin, the bar's width.
+    size: [f64; 4],
+    mode: pm_panel_timeline::TimelineMode,
+    composition: Option<String>,
+}
+struct BarPlace {
+    room: BarRoom,
+    left: f64,
+    /// The rows' scroll at which no clip is under it.
+    free_at: Option<f64>,
+}
 /// What an agent's run changed, on the timeline (`see_changes`).
 impl TimelineSurface {
     /// Replay both the glass slots and any popup covering native controls.
@@ -9291,6 +9313,7 @@ impl TimelineSurface {
             self.going = Arc::new(pm_panel_timeline::changes::Review {
                 marks: self.review_overlay.marks.clone(),
                 by: self.review_overlay.by.clone(),
+                faces: self.review_overlay.faces.clone(),
                 ..Default::default()
             });
         } else if self.review.is_empty() || review.by.is_some() != self.review.by.is_some() {
@@ -9470,8 +9493,11 @@ impl TimelineSurface {
     fn reveal_row(&mut self, layer: &str, cx: &mut Context<Self>) {
         let Some(scene) = &self.scene else { return };
         let row = pm_panel_timeline::v4::row_id(&pm_panel_timeline::RowId::Layer(layer.into()));
-        let height = self.clear_height(self.row_viewport_height());
-        self.view.scroll_y = scene.reveal_scroll(&row, self.view.scroll_y, height);
+        let height = self.row_viewport_height();
+        let whole = scene.reveal_scroll(&row, self.view.scroll_y, height);
+        // Beside a bar that no clip is under, it is seen where it is.
+        let free = self.bar_place.as_ref().is_some_and(|place| place.free_at == Some(whole));
+        self.view.scroll_y = if free { whole } else { scene.reveal_scroll(&row, self.view.scroll_y, self.clear_height(height)) };
         self.changed(false, cx);
     }
     /// The open ghost's actions under it: what it took, Before, After,
@@ -9715,7 +9741,7 @@ impl TimelineSurface {
                     .corner(t, t.radius.lg)
                     .elevated(t, pm_design::Elevation::Menu)
                     .child(line(title, false))
-                    .when(!mark.lines.is_empty(), |d| d.child(line(mark.lines.join(", "), true)))
+                    .when(!mark.lines.is_empty(), |d| d.child(line(crate::collab::compared::capital(&mark.lines.join(", ")), true)))
                     .child(self.drawn_at(&self.mark_card_at))
                     .occlude(),
                 &card_style,
@@ -9750,15 +9776,73 @@ impl TimelineSurface {
     }
     /// Brings the marks and the bar in as a review comes, and out as it goes.
     fn arrive(&mut self, window: &Window) {
-        // A frame that took long moves them no further than any other: they
+        // A frame that took long moves them little further than any other: they
         // are seen to come.
-        let dt = self.arrival_clock.tick(std::time::Instant::now()).min(1. / 30.);
-        if self.arrival.step(!self.review.is_empty(), dt) {
+        let dt = self.arrival_clock.tick(std::time::Instant::now()).min(1. / 20.);
+        let here = !self.review.is_empty();
+        let moves = self.arrival.step(here, dt);
+        if moves {
             window.request_animation_frame();
         } else {
             self.arrival_clock.rest();
             self.going = Default::default();
         }
+        if here {
+            self.make_room();
+        } else {
+            (self.bar_place, self.lift) = (None, None);
+            let was = self.view.scroll_y;
+            self.clamp_scroll();
+            if self.view.scroll_y != was {
+                (self.frame, self.rows) = (None, None);
+            }
+        }
+    }
+    /// Moves the rows clear of the bar as it comes, where they have to.
+    fn make_room(&mut self) {
+        let Some([from, to]) = self.lift else { return };
+        let there = if self.tokens.accessibility.reduce_motion { 1. } else { self.arrival.of(0.) as f64 };
+        self.view.scroll_y = from + (to - from) * there;
+        self.frame = None;
+        self.rows = None;
+        if there >= 1. {
+            self.lift = None;
+        }
+    }
+    /// Where the bar, `width` by `height`, stands from the tracks' start: clear
+    /// of the clips as it comes, and there it stays while the timeline is as it
+    /// is.
+    fn bar_left(&mut self, width: f64, height: f64, cx: &mut Context<Self>) -> f64 {
+        let column = self.view.layer_column;
+        let (w, h) = (f32::from(self.bounds.size.width) as f64, f32::from(self.bounds.size.height) as f64);
+        let room = BarRoom {
+            size: [w, h, column, width],
+            mode: self.model.mode,
+            composition: self.model.index.comp_id.clone(),
+        };
+        if let Some(place) = self.bar_place.as_ref().filter(|place| place.room == room) {
+            return place.left;
+        }
+        let edge = self.tokens.space.md as f64;
+        let middle = (w - column - width) / 2.;
+        self.ensure_frame(cx);
+        let Some(frame) = self.frame.clone() else { return middle };
+        let across = [column + edge, w - edge];
+        let down = [h - edge - height - self.tokens.space.xs as f64, h - edge];
+        let clear = |only| pm_panel_timeline::changes::clear_place(&frame, across, down, width, only).map(|x| x - column);
+        let free = clear(None);
+        let left = free.unwrap_or_else(|| {
+            let content = self.scene.as_ref().map_or(0., |scene| scene.content_height());
+            let over = content + self.foot() as f64 - self.row_viewport_height();
+            // A few points further up the last row is clear of it.
+            if over > 0. && over <= self.foot() as f64 {
+                self.lift = Some([self.view.scroll_y, over]);
+                return middle;
+            }
+            clear(Some(&self.review)).unwrap_or(middle)
+        });
+        self.bar_place = Some(BarPlace { room, left, free_at: free.map(|_| self.view.scroll_y) });
+        left
     }
     /// The bar's two answers.
     fn review_words(&self) -> [&'static str; 2] {
@@ -9783,8 +9867,11 @@ impl TimelineSurface {
         // of it ([`Self::foot`]).
         let bottom = Self::bar_of(self.body, &self.tokens, self.show_footer, self.header_band) + self.tokens.space.md;
         if pm_shell::text::available(window) && !toast_style.wants_flat_native_replacement() {
-            use pm_shell::glass_bar::{GlassBar, Item};
+            use pm_shell::{avatar::{self, Avatar}, glass_bar::{GlassBar, Item, Lead}};
             let summary = self.review.summary();
+            let faces = self.review.faces.iter().filter_map(|face| serde_json::from_value(face.clone()).ok());
+            // A photo that isn't here yet comes in its own time.
+            let faces: Vec<Avatar> = faces.map(|face| if avatar::missing([&face]).is_empty() { face } else { Avatar::Unknown }).collect();
             let [done, undo] = self.review_words();
             if self.glass_bar.is_none() {
                 let tokens = self.tokens.clone();
@@ -9827,23 +9914,29 @@ impl TimelineSurface {
                 b.set_ground(ground);
                 if !going {
                     b.set_label(&summary);
+                    b.set_status(if faces.is_empty() { Lead::None } else { Lead::Faces(faces) }, None, false);
                 }
                 b.set_there(there);
             });
-            let (_, slot_h) = bar.read(cx).size();
+            let (slot_w, slot_h) = bar.read(cx).size();
             let capsule = bar.read(cx).height();
             // The slot carries a margin round the capsule.
-            let bottom = bottom - (slot_h - capsule) / 2.;
+            let margin = (slot_h - capsule) / 2.;
+            let left = match (&self.bar_place, going) {
+                (Some(place), true) => place.left,
+                _ => self.bar_left((slot_w - 2. * margin) as f64, capsule as f64, cx),
+            };
+            if self.lift.is_some() {
+                window.request_animation_frame();
+            }
+            let bottom = bottom - margin;
             // It rises to its place, and sinks from it.
             let rise = if self.tokens.accessibility.reduce_motion { 0. } else { self.tokens.space.md * (1. - there) };
             return Some(
                 div()
                     .absolute()
-                    .left(px(self.view.layer_column as f32))
-                    .right_0()
+                    .left(px((self.view.layer_column + left) as f32 - margin))
                     .bottom(px(bottom - rise))
-                    .flex()
-                    .justify_center()
                     .child(div().relative().child(bar).children((!going).then(|| self.drawn_at(&self.change_bar_at))))
                     .into_any_element(),
             );

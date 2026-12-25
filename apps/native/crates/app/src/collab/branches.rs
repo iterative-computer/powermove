@@ -117,12 +117,12 @@ impl Branches {
         let picked = self.known.beside && self.known.at == n;
         Some((self.known.two(n)?, Some(self.versions.clone()), picked))
     }
-    /// Puts names and faces to what the merge of each asks.
-    pub(super) fn name_asks(&mut self, me: Option<Person>, people: &BTreeMap<String, Person>) {
+    /// Puts names to what the merge of each asks.
+    pub(super) fn name_asks(&mut self, me: Option<Person>) {
         for one in &mut self.known.all {
             let branches = Some(["Main".into(), one.branch.name.clone()]);
             if let Some(asks) = &mut one.two.asks {
-                asks.name(&Naming { me: me.clone(), by: &[], people, branches });
+                asks.name(&Naming { me: me.clone(), by: &[], branches });
             }
         }
     }
@@ -778,7 +778,7 @@ mod tests {
         use super::super::{clashes::tests::asks, conflict_sheet::Side};
         let mut all = vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 1)];
         let (mut asked, items) = asks(1);
-        asked.name(&Naming { me: None, by: &[], people: &BTreeMap::new(), branches: Some(["Main".into(), "Red Titles".into()]) });
+        asked.name(&Naming { me: None, by: &[], branches: Some(["Main".into(), "Red Titles".into()]) });
         let rest = all[1].two.items().to_vec();
         all[1].two.read_asked([None, None], asked, items, rest);
         let mut open = listed(1, all);

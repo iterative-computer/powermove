@@ -106,6 +106,16 @@ fn first_first(people: &mut [Person], items: &[Item]) {
     people.sort_by_key(|one| items.iter().position(|item| item.by.as_ref() == Some(&one.name)).unwrap_or(usize::MAX));
 }
 
+/// "You and Ana Reyes both changed 3 things".
+fn clashing(by: &[Person], own: bool, n: usize) -> String {
+    let what = if n == 1 { "this".to_owned() } else { format!("{n} things") };
+    match by {
+        _ if own => format!("You changed {what} on both Macs"),
+        [] => format!("You and someone else both changed {what}"),
+        [one] => format!("You and {} both changed {what}", one.name),
+        more => format!("You and {} others changed {}", more.len(), if n == 1 { "this".into() } else { format!("the same {n} things") }),
+    }
+}
 /// The panel for what is `known`.
 pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     // What this person did on another Mac comes in as well, but is no news.
@@ -136,7 +146,8 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     // Offline it only shows: a press couldn't do it.
     let does = |button: &str| (!known.offline).then(|| button.to_owned());
     let me = || known.me.iter().cloned().collect::<Vec<_>>();
-    let asks = known.two.asks.is_some();
+    let clashes = known.two.asks.as_ref().map_or(0, Asks::len);
+    let asks = clashes > 0;
     let base = Spec {
         ratio: known.two.ratio,
         groups,
@@ -171,8 +182,10 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             ..base
         },
         Way::Both => Spec {
-            people: if own { me() } else { known.by.clone() },
+            // Whose is whose stands over the pictures.
+            people: if asks { vec![] } else if own { me() } else { known.by.clone() },
             title: match known.by.as_slice() {
+                by if asks => clashing(by, own, clashes),
                 _ if own => "You, here and on another Mac".into(),
                 [one, two] => format!("{}, {} and you", one.name, two.name),
                 [one, rest @ ..] if !rest.is_empty() => format!("{}, {} others and you", one.name, rest.len()),
@@ -619,17 +632,21 @@ impl Controller {
                     }
                     None => by(me.clone(), "you".into()),
                 };
+                // This person stands among them where some of it is theirs.
+                let mine = items.iter().any(|item| item.by.is_none()) || people.is_empty() && elsewhere;
                 let changes = items.into_iter().map(|item| (item.change, own(&item.by))).collect();
-                let by = match people.first() {
-                    Some(first) => by(first.avatar.clone(), called(&people)),
-                    None if elsewhere => by(me, "You".into()),
-                    None => by(Avatar::Unknown, "Someone".into()),
-                };
+                let you = mine.then(|| Person { name: "You".into(), avatar: me.clone() });
+                let all: Vec<Person> = you.into_iter().chain(people.iter().cloned()).collect();
+                let by = by(all.first().map(|one| one.avatar.clone()).unwrap_or_default(), called(&all));
+                let faces = all.iter().map(|one| serde_json::to_value(&one.avatar).unwrap_or_default()).collect();
                 let this = cx.entity().downgrade();
                 avatars::photos(&people, cx, move |cx| {
-                    let _ = this.update(cx, |_, cx| cx.notify());
+                    let timeline = this.read_with(cx, |v, _| v.builtins.timeline.clone());
+                    if let Ok(Some(timeline)) = timeline {
+                        timeline.update(cx, |_, cx| cx.notify());
+                    }
                 });
-                if !v.show_pulled(Pulled { by, changes: Arc::new(changes), at, merged }, cx) {
+                if !v.show_pulled(Pulled { by, faces, changes: Arc::new(changes), at, merged }, cx) {
                     v.say(format!("{label}."), cx);
                 }
             });
@@ -695,10 +712,10 @@ impl Controller {
         if let Some(Known { by, two, merges, .. }) = sync.panel.as_mut().map(|panel| &mut panel.known)
             && let Some(asks) = &mut two.asks
         {
-            asks.name(&Naming { me: me.clone(), by, people: &sync.people, branches: merges.clone() });
+            asks.name(&Naming { me: me.clone(), by, branches: merges.clone() });
         }
         if let Some(open) = &mut sync.branches {
-            open.name_asks(me, &sync.people);
+            open.name_asks(me);
         }
     }
     /// Puts what `ask` stopped at to the person in the panel. Gives `told` back

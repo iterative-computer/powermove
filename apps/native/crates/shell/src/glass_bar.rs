@@ -48,6 +48,8 @@ const FADE: f64 = 20.;
 const BLOCK_INSET: f64 = 7.;
 /// The room between a lead (spinner or symbol) and the label.
 const LEAD_GAP: f64 = 8.;
+/// The side of a person's picture before the label.
+const FACE: f64 = 20.;
 /// A stacked card's text inset, and its buttons' inset from its edge (the
 /// card's radius is theirs plus this: concentric).
 const CARD_PAD: f64 = 14.;
@@ -72,6 +74,8 @@ pub enum Lead {
     Spinner,
     /// An SF Symbol, in the label's tone.
     Symbol(String),
+    /// The pictures of the people it is about, one over the other.
+    Faces(Vec<crate::avatar::Avatar>),
 }
 
 struct TargetState {
@@ -144,16 +148,21 @@ impl Capsule {
                         };
                         b.setToolTip(Some(&NSString::from_str(name)));
                         b.setAccessibilityLabel(Some(&NSString::from_str(name)));
+                        b.setContentTintColor(Some(&NSColor::labelColor()));
                         b
                     }
-                    Item::Text(title) => unsafe {
-                        NSButton::buttonWithTitle_target_action(
-                            &NSString::from_str(title),
-                            Some(target),
-                            Some(action),
-                            mtm,
-                        )
-                    },
+                    Item::Text(title) => {
+                        let b = unsafe {
+                            NSButton::buttonWithTitle_target_action(
+                                &NSString::from_str(title),
+                                Some(target),
+                                Some(action),
+                                mtm,
+                            )
+                        };
+                        b.setContentTintColor(Some(&NSColor::labelColor()));
+                        b
+                    }
                     Item::Titled(symbol, title) => {
                         // In the title's own ink: a toolbar bezel shown at
                         // rest tints a template symbol with the accent.
@@ -241,7 +250,7 @@ impl Capsule {
                 view.removeFromSuperview();
             }
             let view: Option<Retained<NSView>> = match lead {
-                Lead::None => None,
+                Lead::None | Lead::Faces(_) => None,
                 Lead::Spinner => {
                     let spinner =
                         NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), NSRect::ZERO);
@@ -269,6 +278,14 @@ impl Capsule {
                     })
                 }
             };
+            let view = view.or_else(|| match lead {
+                Lead::Faces(faces) => {
+                    let v = NSImageView::imageViewWithImage(&crate::avatar::image(faces, FACE), mtm);
+                    v.setFrameSize(NSSize::new(crate::avatar::width(faces.len(), FACE), FACE));
+                    Some(Retained::into_super(Retained::into_super(v)))
+                }
+                _ => None,
+            });
             if let Some(view) = view {
                 crate::native::contents(&self.glass).addSubview(&view);
                 self.lead = Some((lead.clone(), view));
@@ -340,7 +357,12 @@ impl Capsule {
         let fitted = sizes.iter().map(|s| s.width.ceil()).fold(0., f64::max);
         let room = fitted.min(room.max(FADE * 3.));
         let block: f64 = sizes.iter().map(|s| s.height).sum();
-        let pad = if stacked { CARD_PAD } else { LEAD };
+        let pad = match &self.lead {
+            _ if stacked => CARD_PAD,
+            // As far from the end as from its top and foot.
+            Some((Lead::Faces(_), _)) => (PILL - FACE) / 2.,
+            _ => LEAD,
+        };
         let text_x = pad + lead_width;
         let (width, height, radius) = if stacked {
             let width = (text_x + room + pad).max(seg.width + 2. * CARD_INSET);

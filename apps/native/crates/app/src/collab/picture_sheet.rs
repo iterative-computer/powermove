@@ -15,9 +15,8 @@ use std::{cell::RefCell, path::Path, rc::Rc};
 
 /// A face to choose, the picture as it will be, and the room beside it: with
 /// the gaps, the sheet's text column.
-const FACE: f64 = 42.;
-const LARGE: f64 = 142.;
-const APART: f64 = 32.;
+const FACE: f64 = 44.;
+const APART: f64 = 28.;
 
 #[derive(Clone)]
 struct Chosen {
@@ -73,22 +72,26 @@ impl Block {
         };
         let faces = all(("face", "Face"), &avatar::faces().collect::<Vec<_>>(), 5);
         let colours = all(("colour", "Color"), &avatar::colours().collect::<Vec<_>>(), 3);
+        let side = colours.frame().size.width;
         let large = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
-            NSRect::new(NSPoint::new(0., colours.frame().size.height + gap), NSSize::new(LARGE, LARGE)),
+            NSRect::new(NSPoint::new(0., colours.frame().size.height + gap), NSSize::new(side, side)),
         );
         large.setAccessibilityLabel(Some(&NSString::from_str("Your picture")));
-        let size = NSSize::new(LARGE + APART + faces.frame().size.width, faces.frame().size.height);
+        let size = NSSize::new(side + APART + faces.frame().size.width, faces.frame().size.height);
         let view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
-        faces.setFrameOrigin(NSPoint::new(LARGE + APART, 0.));
+        faces.setFrameOrigin(NSPoint::new(side + APART, 0.));
         view.addSubview(&large);
         view.addSubview(&colours);
         view.addSubview(&faces);
         Self { view, large, faces, colours }
     }
+    fn show_large(&self, picture: Avatar) {
+        self.large.setImage(Some(&avatar::image(&[picture], self.large.frame().size.width)));
+    }
     /// Has every one show what pressing it gives.
     fn show(&self, chosen: &Chosen) {
-        self.large.setImage(Some(&avatar::image(&[chosen.shown()], LARGE)));
+        self.show_large(chosen.shown());
         let at = |mut all: Box<dyn Iterator<Item = &'static str>>, one: &str| {
             all.position(|name| name == one).filter(|_| chosen.drawn)
         };
@@ -154,7 +157,7 @@ pub fn open(at: At, cx: &mut App) {
     sheet.button("apply", "Save", true, true, false);
     sheet.footer(&["cancel", "apply"], ["photo", "shuffle"]);
     block.show(&chosen.borrow());
-    block.large.setImage(Some(&avatar::image(&[crate::cloud::avatar(cx)], LARGE)));
+    block.show_large(crate::cloud::avatar(cx));
     let window = at.window.clone();
     let first = block.faces.clone();
     let form = Form::present((sheet, Default::default()), &window, None, &at.tokens, cx, move |form, action, cx| {

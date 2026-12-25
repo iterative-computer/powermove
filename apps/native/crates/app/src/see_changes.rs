@@ -51,6 +51,8 @@ pub struct State {
 #[derive(Clone)]
 pub(crate) struct Pulled {
     pub by: By,
+    /// Everybody's pictures.
+    pub faces: Vec<Value>,
     /// Each with whoever made it.
     pub changes: Arc<Vec<(project_changes::Change, By)>>,
     /// The document and revision it made.
@@ -67,13 +69,12 @@ fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
         (change.about == About::Layer && change.kind != Kind::Removed).then(|| change.id.clone())
     };
     let marks = placed().filter(|(_, place, _)| place.composition == comp).filter_map(|(change, _, by)| {
-        let said = |part: &project_changes::Part| match &part.values {
-            // Words say themselves what they are.
-            Some([was, is]) if part.name == "Text" => format!("{was} → {is}"),
-            Some([was, is]) => format!("{} {was} → {is}", part.name),
-            None => part.name.clone(),
+        let text = change.parts.iter().find(|part| part.name == "Text").and_then(|part| part.values.as_ref());
+        let said = |said: &String| match text {
+            Some([was, is]) if said == "new text" => format!("“{was}” → “{is}”"),
+            _ => said.clone(),
         };
-        let mut lines: Vec<String> = change.parts.iter().map(said).collect();
+        let mut lines: Vec<String> = change.said.iter().map(said).collect();
         if lines.len() > 4 {
             let more = lines.len() - 3;
             lines.truncate(3);
@@ -91,7 +92,7 @@ fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
     let compositions: Vec<String> = stops.iter().map(|stop| stop.composition.clone()).collect();
     let nth = |stop: &Stop| compositions.iter().position(|one| *one == stop.composition);
     stops.sort_by(|a, b| nth(a).cmp(&nth(b)).then(a.at.total_cmp(&b.at)));
-    Review { marks: marks.collect(), stops, by: Some(pulled.by.clone()), merged: pulled.merged, ..Review::default() }
+    Review { marks: marks.collect(), stops, by: Some(pulled.by.clone()), faces: pulled.faces.clone(), merged: pulled.merged, ..Review::default() }
 }
 
 fn value(node: Option<&pm_model::Node>) -> Value {

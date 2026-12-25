@@ -131,6 +131,9 @@ pub struct Review {
     pub seams: Vec<(String, String)>,
     /// `None`: the agent.
     pub by: Option<By>,
+    /// Everybody's pictures, for the bar. The layers carry theirs only where
+    /// that says who of several it was.
+    pub faces: Vec<serde_json::Value>,
     /// It came with a branch that was merged, and not with a pull.
     pub merged: bool,
     /// What a pull brought, in the order ‹ › goes through it.
@@ -145,6 +148,10 @@ pub enum Step {
     Stop(usize),
 }
 impl Review {
+    /// Whose picture `mark`'s layer carries.
+    fn face_of<'a>(&'a self, mark: &'a Mark) -> Option<&'a By> {
+        mark.by.as_ref().filter(|_| self.faces.len() > 1)
+    }
     pub fn count(&self) -> usize {
         if self.by.is_some() { self.stops.len() } else { self.ghosts.len() + self.marks.len() }
     }
@@ -434,7 +441,7 @@ fn face(strip: &Op) -> Option<Rect> {
 fn clear_faces(frame: &mut Frame, review: &Review) {
     let ends: HashMap<String, f64> = {
         let clips = clips(frame);
-        let faced = review.marks.iter().filter(|mark| mark.by.is_some() || review.by.is_some());
+        let faced = review.marks.iter().filter(|mark| review.face_of(mark).is_some());
         faced.filter_map(|mark| Some((format!("clip-content:{}", mark.layer), face(clips.get(mark.layer.as_str())?)?.x - NAME_GAP))).collect()
     };
     for op in frame.ops.iter_mut().filter(|op| op.shape == "text") {
@@ -618,6 +625,26 @@ pub fn arrive(ops: &mut [Op], arrival: Arrival, frame: &Frame, still: bool) {
     }
 }
 
+/// What stays between the bar and a clip beside it.
+const BESIDE_BAR: f64 = 8.;
+/// Where a bar `width` wide stands clear of the clips between `top` and
+/// `bottom`, of all of them or of the `only` ones: its left edge, as near to
+/// the middle of `room` as there is such a place.
+pub fn clear_place(frame: &Frame, room: [f64; 2], [top, bottom]: [f64; 2], width: f64, only: Option<&Review>) -> Option<f64> {
+    let taken: Vec<[f64; 2]> = clips(frame)
+        .into_iter()
+        .filter(|(id, op)| op.bounds.y < bottom && op.bounds.y + op.bounds.height > top && only.is_none_or(|review| review.mark(id).is_some()))
+        .map(|(_, op)| [op.bounds.x - BESIDE_BAR, op.bounds.x + op.bounds.width + BESIDE_BAR])
+        .collect();
+    let middle = (room[0] + room[1] - width) / 2.;
+    let beside = taken.iter().flat_map(|[from, to]| [from - width, *to]);
+    std::iter::once(middle)
+        .chain(beside)
+        .filter(|x| *x >= room[0] && x + width <= room[1])
+        .filter(|x| taken.iter().all(|[from, to]| x + width <= *from || x >= to))
+        .min_by(|a, b| (a - middle).abs().total_cmp(&(b - middle).abs()))
+}
+
 /// The review's ops over a prepared (joined, perhaps folded) frame: seams,
 /// marks and ghosts, in paint order. Ids: `seam:<left>`, `change:<layer>`,
 /// `ghost:<cut>` (what takes the pointer) and `ghost-*:<cut>` (its parts).
@@ -672,8 +699,8 @@ pub fn ops(
         rim.detail = json!({"tooltip": mark.tooltip(review.by.as_ref()), "treatment": match mark.treatment {
             Treatment::Added => "added", Treatment::Changed => "changed" }});
         out.push(rim);
-        if let Some(by) = by {
-            if let Some(at) = face(op) {
+        if by.is_some() {
+            if let (Some(by), Some(at)) = (review.face_of(mark), face(op)) {
                 let mut face = Op::new(format!("change-who:{}", mark.layer), "avatar", at, color);
                 face.detail = by.avatar.clone();
                 face.clip = strip;
@@ -990,6 +1017,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_bar_stands_where_no_clip_is_as_near_the_middle_as_there_is_room() {
+        let clip = |id: &str, x: f64, y: f64, width: f64| Op::new(format!("clip:{id}"), "clip", Rect::new(x, y, width, 26.), 0);
+        let of = |ops: Vec<Op>| Frame { ops, ..frame().0 };
+        let (room, down) = ([100., 900.], [160., 200.]);
+        let place = |frame: &Frame, only: Option<&Review>| clear_place(frame, room, down, 300., only);
+        assert_eq!(place(&of(vec![clip("above", 100., 100., 800.)]), None), Some(350.));
+        // One at the right pushes it left, up to its gap.
+        let right = of(vec![clip("a", 600., 170., 300.)]);
+        assert_eq!(place(&right, None), Some(600. - BESIDE_BAR - 300.));
+        let long = of(vec![clip("a", 600., 170., 300.), clip("b", 100., 190., 700.)]);
+        assert_eq!(place(&long, None), None);
+        let a = Review { marks: vec![Mark { layer: "a".into(), treatment: Treatment::Changed, lines: vec![], by: None }], ..Default::default() };
+        assert_eq!(place(&long, Some(&a)), Some(600. - BESIDE_BAR - 300.));
+    }
     #[test]
     fn marks_arrive_from_the_first_to_the_last_and_turn_round_on_the_way() {
         let mut arrival = Arrival::default();
@@ -1341,8 +1383,10 @@ mod tests {
     fn a_pull_is_marked_with_whose_it_is_and_steps_through_every_change() {
         let (f, t) = frame();
         let stop = |layer: Option<&str>, at| Stop { composition: "main".into(), layer: layer.map(Into::into), at };
-        let r = Review {
-            by: Some(By { name: "ana".into(), avatar: json!({"face": "pip"}) }),
+        let ana = By { name: "ana".into(), avatar: json!({"face": "pip"}) };
+        let mut r = Review {
+            by: Some(ana.clone()),
+            faces: vec![ana.avatar.clone()],
             stops: vec![stop(None, 9.), stop(Some("C"), 5.)],
             ghosts: vec![],
             ..review()
@@ -1350,6 +1394,10 @@ mod tests {
         assert_eq!(r.summary(), "ana changed 2 things");
         // Where one is gone there is no strip to mark, and still a step to it.
         assert_eq!(r.steps(|_| None), [(9., Step::Stop(0)), (5., Step::Stop(1))]);
+        r.marks[0].by = Some(ana);
+        let all = ops(&f, &r, &Looking::default(), false, &t);
+        assert!(!all.iter().any(|op| op.shape == "avatar"), "one person's face is in the bar");
+        r.faces.push(json!({"face": "hoot"}));
         let ops = ops(&f, &r, &Looking::default(), false, &t);
         let find = |id: &str| ops.iter().find(|op| op.id == id).unwrap();
         assert_eq!(find("change:C").color, t.colors.text);
