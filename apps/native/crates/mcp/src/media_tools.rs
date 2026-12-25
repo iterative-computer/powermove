@@ -176,6 +176,8 @@ pub struct SheetRequest {
 pub struct SheetOutput {
     pub image: Image,
     pub completed: usize,
+    /// What the composition holds and the cells leave out, each named.
+    pub left_out: Vec<String>,
 }
 #[derive(Clone, Debug)]
 pub struct WaveformRequest {
@@ -835,6 +837,9 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             )
         };
         let mut value = json!({"target":"composition","timeBase":"composition","cells":frame_digest(shown),"columns":plan.columns,"rows":plan.rows,"cellWidth":plan.cell_width,"cellHeight":plan.cell_height,"note":"Cells read left to right, top to bottom, each labelled with its composition time."});
+        if !sheet.left_out.is_empty() {
+            value["leftOut"] = json!(sheet.left_out);
+        }
         if shown.len() < cells.len() {
             value["omitted"] = json!(
                 cells[shown.len()..]

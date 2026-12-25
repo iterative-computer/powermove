@@ -515,6 +515,17 @@ pub struct Seen {
     pub size: (u32, u32),
     /// Stopped before every frame planned was drawn.
     pub stopped: bool,
+    /// What the composition holds and the frames leave out, each named.
+    pub left_out: Vec<String>,
+}
+impl Seen {
+    fn leave_out(&mut self, named: impl IntoIterator<Item = String>) {
+        for what in named {
+            if !self.left_out.contains(&what) {
+                self.left_out.push(what);
+            }
+        }
+    }
 }
 
 /// Renders (the composition) or decodes (a clip, media) the planned frames,
@@ -568,6 +579,7 @@ pub fn frames(
                             stop,
                         )
                         .and_then(|out| {
+                            seen.leave_out(out["leftOut"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
                             out["images"]
                                 .as_array()
                                 .filter(|a| a.len() == times.len() || (stop.now() && a.len() < times.len()))
@@ -644,7 +656,7 @@ pub fn frames(
                 let drawn = if target.kind == Kind::Composition {
                     engine.composition_sheets(sheets)
                 } else {
-                    engine.sheet(&sheets[0]).map(|image| vec![SheetOutput { image, completed: sheets[0].cells.len() }])
+                    engine.sheet(&sheets[0]).map(|image| vec![SheetOutput { image, completed: sheets[0].cells.len(), left_out: vec![] }])
                 };
                 let cut = stop.now();
                 let drawn = match drawn {
@@ -655,6 +667,7 @@ pub fn frames(
                 };
                 for (request, sheet) in sheets.iter().zip(drawn) {
                     let done = sheet.completed.clamp(1, request.cells.len());
+                    seen.leave_out(sheet.left_out);
                     let (jpeg, _) = to_jpeg(&sheet.image)?;
                     seen.images.push((plan.times[from..from + done].to_vec(), jpeg));
                     seen.size = (request.plan.cell_width, request.plan.cell_height);
@@ -1138,6 +1151,7 @@ pub fn watch(
         (drawing.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), listened)
     });
     let mut seen = seen?;
+    left.append(&mut seen.left_out);
     // Stopped (the script's Stop, its time running out) after it began: it
     // hands back what it took by then, marked partial.
     let mut cut_off = seen.stopped;
