@@ -208,7 +208,7 @@ impl Syncing<'_> {
     ) -> Result<(BTreeSet<ExtensionCloudId>, bool)> {
         let mut asking: BTreeMap<Uuid, (String, Vec<&LibraryLine>, bool)> = BTreeMap::new();
         let unknown = |by: &Mover| by.asks && known.mac.as_ref() != Some(&by.id) && !known.accepted.contains(&by.id);
-        for line in library.extensions.iter().filter(|line| !line.removed) {
+        for line in library.extensions.iter().filter(|line| line.removed.is_none()) {
             let here = mine.iter().find(|x| x.id == line.id);
             for by in self.movers(line, here, known)?.into_iter().filter(unknown) {
                 let (_, lines, _) = asking.entry(by.id).or_insert((by.name, vec![], false));

@@ -4,7 +4,7 @@
 use crate::{
     Body, Error, Moved, Reply, Request, Result, Transport,
     http::refusal,
-    library::Macs,
+    library,
     person::{Pair, Proof},
     wire::{ExtensionCloudId, Sha1, Sha256, Uuid, billing::*, library::*, people::*, renders::*, sync::*},
 };
@@ -24,7 +24,7 @@ const ANSWER: usize = 32 << 20;
 pub struct Cloud {
     transport: Arc<dyn Transport>,
     /// Signs for this Mac where it keeps a workspace's Library in step.
-    macs: Option<Arc<Macs>>,
+    macs: Option<Arc<library::Macs>>,
 }
 /// Whose objects a request moves: a shared project's or a workspace's
 /// Library's.
@@ -67,7 +67,7 @@ impl Cloud {
     }
     /// The same, with what this Mac sends signed for each Library it keeps in
     /// step: the cloud takes no line a person syncs from another Mac.
-    pub fn from_macs(self, macs: Arc<Macs>) -> Self {
+    pub fn from_macs(self, macs: Arc<library::Macs>) -> Self {
         Self { macs: Some(macs), ..self }
     }
 
