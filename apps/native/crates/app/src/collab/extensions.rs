@@ -476,6 +476,10 @@ mod tests {
         );
         State {
             role,
+            branch: Default::default(),
+            there: true,
+            removed: None,
+            newest: None,
             arriving: false,
             ahead: 0,
             behind: Behind::default(),

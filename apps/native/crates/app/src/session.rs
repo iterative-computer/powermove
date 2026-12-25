@@ -427,6 +427,8 @@ pub struct Controller {
     pub mcp: Arc<crate::mcp::Host>,
     /// Every open document's override answers, for agents' jobs.
     pub job_overrides: crate::raster_overrides::OverrideWindows,
+    /// The open project's ([`Self::versions`]).
+    pub(crate) versions: Option<crate::versions::Versions>,
     /// The project and revision Home's poster was last written from.
     pub poster_revision: Option<((String, u64), std::time::Instant)>,
     /// This window's slot in `mcp`: the project it shows is its own.
@@ -1958,6 +1960,7 @@ impl Controller {
             mcp,
             job_overrides: Default::default(),
             poster_revision: None,
+            versions: None,
             window_key: 0,
             close_pending: false,
             closed_for_quit: false,

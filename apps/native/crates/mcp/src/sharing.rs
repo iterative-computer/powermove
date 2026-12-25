@@ -4,17 +4,20 @@
 //! The app does the work ([`Sharing`]); here is what an agent may ask for.
 //!
 //! An agent does what touches only this project and can be undone: it pulls,
-//! settles conflicts as it would an edit, and restores versions. What gives
+//! settles conflicts as it would an edit, restores and names versions, and
+//! makes, switches and merges branches. What gives
 //! others access or code, spends money or takes something from someone is the
 //! person's: `ask_person` opens the sheet they would open, and only their
 //! press on it answers.
 use crate::{Error, Result, catalog};
 use serde_json::Value;
 
-pub const TOOLS: [&str; 7] = [
+pub const TOOLS: [&str; 9] = [
     "ask_person",
+    "change_branch",
     "library_sync",
     "list_workspaces",
+    "name_version",
     "project_history",
     "pull_project",
     "push_project",
