@@ -84,6 +84,8 @@ pub struct Branch {
     pub cloud: Option<ObjectId>,
     /// This Mac is on it.
     pub current: bool,
+    /// It is, or was before.
+    pub was_here: bool,
 }
 
 /// What a version is, beside what it says.
@@ -185,6 +187,7 @@ impl ProjectHistory {
                 name: known.branches.get(id.as_str()).cloned().unwrap_or_else(|| "Main".into()),
                 newest: repo.version(newest)?,
                 current: id == current,
+                was_here: here.is_some(),
                 cloud,
                 id,
             });

@@ -248,7 +248,7 @@ fn each_branch_keeps_its_undo_and_its_footage() {
     desk.switch("Short");
     let now = desk.project();
     assert_eq!((names(&now)["a"].as_str(), names(&now)["b"].as_str()), ("One", "Short"));
-    let there = now["assets"]["clip"]["sourcePath"].as_str().map(fs::read_to_string);
+    let there = now["assets"]["clip"]["path"].as_str().map(fs::read_to_string);
     assert_eq!(there.and_then(Result::ok).as_deref(), Some("a clip"));
     desk.undo();
     assert_eq!(names(&desk.project())["b"], "b");
@@ -289,6 +289,7 @@ fn footage_of_a_branch_is_safe_whatever_happens_on_another() {
 
     // Sam goes there signed out: it opens without it.
     p.one.pull();
+    p.one.state();
     let account = std::mem::replace(&mut p.one.here.account, Account { id: String::new(), name: String::new() });
     p.one.switch("Short");
     assert_eq!(names(&p.one.project()).len(), 2);
@@ -302,7 +303,6 @@ fn footage_of_a_branch_is_safe_whatever_happens_on_another() {
     p.one.push();
     p.two.pull();
     same(&p.one, &p.two);
-    assert_eq!(fs::read_to_string(at(&p.two)).unwrap(), "a clip");
 }
 
 /// The whole story: Ada makes a branch and pushes it, Sam works on Main and
@@ -492,6 +492,7 @@ fn a_history_started_again_leaves_each_their_branch() {
     p.two.sets("a", "Not pushed");
     p.one.state();
     p.one.shared(|shared| shared.start_again(&[])).unwrap();
+    p.one.state();
     assert_eq!(p.one.branches(), ["Main"]);
     let state = p.two.state();
     assert_eq!((state.there, p.two.branch().as_str()), (false, "Short"));

@@ -68,7 +68,7 @@ impl Shared<'_> {
     /// Goes on with `to`, the newest version there is of it here. What this
     /// branch has is saved on it first.
     pub fn switch(&self, to: &BranchId) -> Result<Pulled> {
-        let new = self.history.branches()?.iter().any(|b| b.id == *to && Some(b.newest.id) == b.cloud);
+        let new = self.history.branches()?.iter().any(|b| b.id == *to && !b.was_here);
         let done = self.go(&Answers::default(), &|answers| self.switch_once(to, answers))?;
         let Pulled::Done(mut arrived) = done else {
             return Ok(done);
@@ -119,9 +119,9 @@ impl Shared<'_> {
     }
 
     fn switch_once(&self, to: &BranchId, answers: &Answers) -> Step<Round> {
-        self.finish(answers)?;
+        let finished = self.finish(answers)?;
         if self.history.branch()? == *to {
-            return Ok(Round::Done(Pulled::Nothing));
+            return Ok(Round::Done(finished.map_or(Pulled::Nothing, Pulled::Done)));
         }
         let (from, at) = self.saved()?;
         let newest = self.history.newest_on(to)?.ok_or(pm_project_history::Error::NoBranch)?;
@@ -130,14 +130,14 @@ impl Shared<'_> {
         self.change_to(from, at, &files, Some(to), None, newest, &label, answers)
     }
     fn merge_once(&self, from: &BranchId, into: &BranchId, answers: &Answers) -> Step<Round> {
-        self.finish(answers)?;
+        let finished = self.finish(answers)?;
         let (head, at) = self.saved()?;
         let newest = |branch: &BranchId| -> Result<ObjectId> {
             Ok(self.history.newest_on(branch)?.ok_or(pm_project_history::Error::NoBranch)?)
         };
         let (ours, theirs) = (newest(into)?, newest(from)?);
         let Some(both) = self.bring_together(ours, theirs, &self.name_of(from)?, answers)? else {
-            return Ok(Round::Done(Pulled::Nothing));
+            return Ok(Round::Done(finished.map_or(Pulled::Nothing, Pulled::Done)));
         };
         let elsewhere = (self.history.branch()? != *into).then_some(into);
         let onto = elsewhere.map(|_| both.ours);

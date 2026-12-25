@@ -13,7 +13,7 @@ use pm_kernel::{
     KernelHandle,
     actor::Published,
     project_changes::{self, Change},
-    project_merge::{self, Choice, MergeError},
+    project_merge::{self, Choice},
 };
 use pm_model::{Value, shared_tree};
 use pm_project_history::{Files, ObjectId, ProjectHistory, Whole};
@@ -210,8 +210,8 @@ impl Versions {
     /// What is different in `is` from `was`, in an editor's words
     /// ([`project_changes`]).
     pub(crate) fn changes(&self, was: &State, is: &State) -> Result<Vec<Change>, String> {
-        let said = |e: MergeError| e.to_string();
-        project_changes::between(&self.files(was)?, &self.files(is)?).map_err(said)
+        let (was, is) = (self.files(was)?, self.files(is)?);
+        project_changes::between(&was, &is).map_err(|e| e.to_string())
     }
     /// What a merge would come to with `choices` so far; it holds this side
     /// where nothing was chosen. For a clash drawn both ways, once with each.
