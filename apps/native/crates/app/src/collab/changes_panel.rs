@@ -337,10 +337,18 @@ fn picture(drawn: Result<Drawn, NoFrame>) -> (Frame, Option<String>) {
 impl Controller {
     /// The titlebar's button: what would go or come, and the button to do it.
     /// Whatever needs an answer first is asked as before.
-    pub(crate) fn sync_looked(&mut self, cx: &mut Context<Self>) {
+    /// Shows what would go or come. Where there is nothing to show, a press
+    /// does what the menu command does, unless it may `only` look: an agent
+    /// pushes and pulls through its own calls.
+    pub(crate) fn sync_looked(&mut self, only: bool, cx: &mut Context<Self>) {
         if self.host.borrow().versions_open() {
             return self.host.borrow_mut().close_versions();
         }
+        let acts = |v: &mut Self, cx: &mut Context<Self>| {
+            if !only {
+                v.sync_clicked(cx);
+            }
+        };
         let closed = self.sync.panel_closed.take();
         if closed.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(400)) {
             return;
@@ -351,7 +359,7 @@ impl Controller {
             Some((state.behind.count(), ahead, state.behind.by.clone(), state.newest, status.offline))
         });
         let Some((behind, ahead, by, newest, offline)) = looks else {
-            return self.sync_clicked(cx);
+            return acts(self, cx);
         };
         let tokens = self.host.borrow().tokens.clone();
         let way = Way::of(behind, ahead);
@@ -360,10 +368,10 @@ impl Controller {
             return self.show_made_up(way, offline, cx);
         }
         let Some(versions) = self.versions() else {
-            return self.sync_clicked(cx);
+            return acts(self, cx);
         };
         let Some(history) = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published)) else {
-            return self.sync_clicked(cx);
+            return acts(self, cx);
         };
         let me = crate::cloud::shared_account(cx).map(|account| account.name);
         let everyone: Vec<String> = by.iter().chain(&me).cloned().collect();

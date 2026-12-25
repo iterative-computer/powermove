@@ -216,7 +216,10 @@ impl View {
     }
     fn send(&self, action: &str, at: usize) {
         let args = vec![serde_json::json!(action), serde_json::json!(at)];
-        let _ = self.ivars().sender.try_send(Command { name: "sync.panel".into(), args, token: None });
+        let command = Command { name: "sync.panel".into(), args, token: None };
+        if !crate::synthetic_click::refuses(&command) {
+            let _ = self.ivars().sender.try_send(command);
+        }
     }
 }
 
@@ -485,6 +488,38 @@ fn row_view(list: &View, row: &Row, index: usize, y: f64, s: &Shape, t: &Tokens)
     press.setFrame(at(s.pad, y, s.width - 2. * s.pad, s.row));
     press.setAccessibilityLabel(Some(&NSString::from_str(&format!("{}, {}", row.name, row.detail))));
     list.addSubview(&press);
+}
+
+/// Clicks the panel's button as `computer_use_panel` does, then as a person:
+/// what the first found, and how many commands each sent.
+pub fn click_versions_button(mtm: MainThreadMarker) -> (crate::synthetic_click::Clicked, [usize; 2]) {
+    let (sender, sent) = async_channel::unbounded();
+    let spec = Spec { title: "ana made changes".into(), button: Some("Pull".into()), ..Spec::default() };
+    let state = ViewState { spec: RefCell::new(spec), frames: RefCell::default(), highlight: RefCell::default(), sender };
+    let view = View::new(Rc::new(state), NSSize::new(1., 1.), mtm);
+    let size = build(&view, crate::scale());
+    view.setFrameSize(size);
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(-20000., -20000.), size),
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            true,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setContentView(Some(&view));
+    let button = view.subviews().iter().find_map(|v| v.downcast::<NSButton>().ok()).expect("the button");
+    let at = button.frame();
+    let (x, y) = (at.origin.x + at.size.width / 2., at.origin.y + at.size.height / 2.);
+    let clicked = crate::synthetic_click::click(&window, x, y);
+    let agents = std::iter::from_fn(|| sent.try_recv().ok()).count();
+    unsafe { button.performClick(None) };
+    let persons = std::iter::from_fn(|| sent.try_recv().ok()).count();
+    window.setContentView(None);
+    window.close();
+    (clicked, [agents, persons])
 }
 
 impl Host {

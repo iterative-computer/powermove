@@ -1231,6 +1231,17 @@ fn a_render_asked_for_is_drawn_from_what_was_asked() {
     // The answer got lost: the same request.
     let Asking::Asked(again) = ask(&p.two, &id(1), &p.sam) else { panic!() };
     assert_eq!((again.id, asked.state), (asked.id, RenderState::Asked));
+    // Each of their agents can say how far it is.
+    let told = |desk: &Desk| {
+        let status = |shared: &Shared<'_>| {
+            Ok(pm_compat_runner::shared_tools::call(shared, "project_history", &json!({ "op": "status" })).unwrap())
+        };
+        desk.here.shared(By::Agent, status).unwrap()["renders"].clone()
+    };
+    for desk in [&p.one, &p.two] {
+        let renders = told(desk);
+        assert_eq!((&renders[0]["to"], &renders[0]["state"]), (&json!(p.sam.1.account.name), &json!("asked")));
+    }
 
     let (cloud, link, transfer) = (p.sam.cloud(), p.one.link(), Transfer::default());
     let project = cloud.project(&link).unwrap();
@@ -1279,6 +1290,8 @@ fn a_render_asked_for_is_drawn_from_what_was_asked() {
     assert!(matches!(ask(&p.one, &id(2), &p.ada), Asking::Asked(_)));
     theirs.decline_render(&link, &id(2)).unwrap();
     assert_eq!(cloud.render(&link, &id(2)).unwrap().request.state, RenderState::Declined);
+    let renders = told(&p.one);
+    assert_eq!((&renders[0]["state"], &renders[1]["state"]), (&json!("declined"), &json!("done")));
 }
 
 /// Frames in a folder, read from there: the folder stays, the frames travel.

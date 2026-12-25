@@ -112,7 +112,7 @@ pub use macos::{capture_app, smoke};
 #[doc(hidden)]
 pub use native::{
     ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
-    glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
+    click_toolbar_item, glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
 #[cfg(target_os = "macos")]
 pub use native::{

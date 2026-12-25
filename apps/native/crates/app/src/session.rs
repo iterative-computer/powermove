@@ -6576,7 +6576,9 @@ impl Controller {
             "projectHistory" | "share" | "sync" if self.host.borrow().window.attachedSheet().is_some() => {}
             "projectHistory" => self.project_history(cx),
             "share" => self.share_project(cx),
-            "sync" if cmd.args.first().is_some_and(|how| how == "look") => self.sync_looked(cx),
+            "sync" if cmd.args.first().is_some_and(|how| how == "look") => {
+                self.sync_looked(cmd.args.get(1).is_some(), cx)
+            }
             "sync" => self.sync_clicked(cx),
             "sync.panel" => self.changes_panel(&cmd.args, cx),
             "sync.pause" | "sync.resume" | "sync.stop" => self.sync_transfer(&cmd.name, cx),

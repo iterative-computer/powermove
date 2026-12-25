@@ -495,6 +495,10 @@ impl Accounts {
     pub fn aero_payer(&self) -> crate::inference::Payer {
         self.aero.lock().unwrap().payer.clone()
     }
+    /// Who pays for what is done in the project the window shows.
+    pub fn payer(&self) -> crate::inference::Payer {
+        self.aero.lock().unwrap().wanted.clone().and_then(Result::ok).unwrap_or_default()
+    }
     /// The project [`Accounts::aero`] is asked for.
     pub fn aero_project(&self) -> Option<String> {
         self.aero.lock().unwrap().project.clone()
@@ -514,6 +518,7 @@ impl Accounts {
             }
             aero.wanted = Some(payer);
         }
+        self.bump();
         self.refresh_aero();
     }
     /// Reads Aero's plan, credits and models from the Powermove account on a

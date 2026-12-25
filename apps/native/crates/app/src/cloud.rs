@@ -1299,8 +1299,10 @@ pub fn headless_account(profile: PathBuf) {
         .wait_timeout(std::time::Duration::from_secs(10))
         .ok()
         .flatten();
-    let aerolite = matches!(answer, Some(BillingAnswer::Billing(ref b))
-        if b.subscribed() && b.status == Some(pm_agents::inference::Status::Active));
+    let aerolite = match &answer {
+        Some(BillingAnswer::Billing(b)) => pays(b),
+        _ => None,
+    };
     pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in: true, aerolite });
     // The worker lives for the process.
     std::mem::forget(worker);
@@ -1397,6 +1399,14 @@ fn billing_fact(billed: &Billed) -> Value {
             .map(|p| json!({"credits":p.credits,"priceCents":p.price_cents,"maxQuantity":p.max_quantity})),
         "waiting":billed.waiting,"error":billed.error})
 }
+/// Whether the person's own plan pays; `None` for one that needs seeing to,
+/// where the cloud says what is wrong.
+fn pays(billing: &pm_agents::inference::Billing) -> Option<bool> {
+    match billing.subscribed() {
+        true => (billing.status == Some(pm_agents::inference::Status::Active)).then_some(true),
+        false => Some(false),
+    }
+}
 /// Transcription's view of the account: signed in, and on an active paid
 /// plan (Powermove Cloud spends its credits; unset, Cloud is the default).
 fn share_plan(cx: &App) {
@@ -1404,9 +1414,10 @@ fn share_plan(cx: &App) {
         return;
     };
     let signed_in = cloud.signed_in && cloud.account.is_some();
-    let aerolite = signed_in
-        && matches!(&cloud.billing.state, Some(Ok(Some(billing)))
-            if billing.subscribed() && billing.status == Some(pm_agents::inference::Status::Active));
+    let aerolite = match &cloud.billing.state {
+        Some(Ok(Some(billing))) if signed_in => pays(billing),
+        _ => None,
+    };
     pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in, aerolite });
     // The plan is known once the session is looked at and, signed in, its
     // billing read (offline counts): only then may an unset Cloud | Local

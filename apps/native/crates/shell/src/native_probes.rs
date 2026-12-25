@@ -302,6 +302,71 @@ pub fn probe_toolbar_with_controls(
     probe
 }
 
+/// Clicks the toolbar's own `name` item as `computer_use_panel` does, then as
+/// a person: what the first found, and the commands each sent.
+pub fn click_toolbar_item(
+    mtm: MainThreadMarker,
+    registry: &ControlStyleRegistry,
+    name: &str,
+) -> (crate::synthetic_click::Clicked, [Vec<String>; 2]) {
+    let tokens = crate::scale().clone();
+    let (tx, rx) = async_channel::unbounded();
+    let commands = TOOLBAR.iter().map(|s| (s.to_string(), vec![])).collect();
+    let target = Target::new(mtm, commands, Some(tx));
+    let delegate = ToolbarDelegate::new(mtm, target.clone(), tokens.clone());
+    // Toolbars of one name mirror each other, so each press has its own.
+    static PRESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let press = PRESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let toolbar = NSToolbar::initWithIdentifier(
+        NSToolbar::alloc(mtm),
+        &NSString::from_str(&format!("pm.toolbar.click.{press}")),
+    );
+    toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(-20000., -20000.), NSSize::new(1440., 900.)),
+            NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView,
+            NSBackingStoreType::Buffered,
+            true,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    window.setToolbar(Some(&toolbar));
+    window.orderBack(None);
+    let (none, tool) = (Default::default(), (TOOLS[0].1, TOOLS[0].2.to_owned()));
+    apply_toolbar_controls_on_delegate(
+        mtm, &toolbar, &delegate, &target, &tokens, registry, false, "toolSelect", &none, &tool, "rect", None, None,
+    );
+    let item = toolbar.items().into_iter().find(|item| item.itemIdentifier().to_string() == name).expect("the item");
+    item.setHidden(false);
+    let root = window.contentView().and_then(|v| unsafe { v.superview() }).expect("the frame view");
+    root.layoutSubtreeIfNeeded();
+    let tip = item.toolTip().expect("a tooltip").to_string();
+    // The tooltip is on the button, or on what AppKit puts it in.
+    fn find(view: &NSView, tip: &str, inside: bool) -> Option<Retained<NSButton>> {
+        use objc2::Message as _;
+        let inside = inside || view.toolTip().is_some_and(|t| t.to_string() == tip);
+        let own = view.downcast_ref::<NSButton>().filter(|b| inside && !b.isHiddenOrHasHiddenAncestor());
+        own.map(|b| b.retain()).or_else(|| view.subviews().iter().find_map(|v| find(&v, tip, inside)))
+    }
+    let button = find(&root, &tip, false).expect("the item's button");
+    let at = button.convertRect_toView(button.bounds(), None);
+    let (x, y) = (at.origin.x + at.size.width / 2., root.frame().size.height - at.origin.y - at.size.height / 2.);
+    let sent = || std::iter::from_fn(|| rx.try_recv().ok()).map(|command| {
+        let args = command.args.iter().filter_map(|arg| arg.as_str());
+        std::iter::once(command.name.as_str()).chain(args).collect::<Vec<_>>().join(" ")
+    }).collect::<Vec<_>>();
+    let clicked = crate::synthetic_click::click(&window, x, y);
+    let agents = sent();
+    unsafe { button.performClick(None) };
+    let sent = [agents, sent()];
+    window.close();
+    (clicked, sent)
+}
+
 /// Offscreen AppKit verification for locked-console runs. Uses the same
 /// delegate/item factory and reconciler as a real window. No drawing impostor.
 pub fn probe_toolbar_source(mtm: MainThreadMarker, capture_dir: Option<&Path>) {

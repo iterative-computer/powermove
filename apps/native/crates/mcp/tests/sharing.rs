@@ -97,6 +97,25 @@ fn what_the_person_does_comes_back_as_it_is() {
     }
 }
 #[test]
+fn everything_the_api_says_to_ask_for_reaches_the_app() {
+    let api = include_str!("../src/script/api.d.ts");
+    let requests = api.split_once("type SharingRequest =").unwrap().1.split_once("};\n").unwrap().0;
+    let mut said: Vec<&str> = (requests.lines())
+        .filter_map(|line| line.split_once("do: ")?.1.split_once([';', '}']))
+        .flat_map(|(all, _)| all.split('"').skip(1).step_by(2))
+        .collect();
+    let known = pm_mcp::catalog::spec("ask_person").unwrap()["inputSchema"]["properties"]["do"]["enum"].clone();
+    let mut known: Vec<&str> = known.as_array().unwrap().iter().map(|one| one.as_str().unwrap()).collect::<Vec<_>>();
+    said.sort();
+    known.sort();
+    assert_eq!(said, known);
+    let (mut session, app, _profile) = session();
+    let asks = "pm.sharing.ask({ do: 'render', who: 'Ana', video: { format: 'prores', profile: '422hq', range: 'work' } })";
+    script(&mut session, &format!("return await {asks};"));
+    let video = json!({"format": "prores", "profile": "422hq", "range": "work"});
+    assert_eq!(app.called(), [("ask_person".to_owned(), json!({"do": "render", "who": "Ana", "video": video}))]);
+}
+#[test]
 fn nothing_an_agent_sends_answers_for_the_person() {
     let (mut session, app, _profile) = session();
     let mut refused = |tool: &str, args: Value| {

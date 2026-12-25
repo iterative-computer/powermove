@@ -125,6 +125,17 @@ fn unique(root: &Path, id: &str, what: &str) -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ))
 }
+/// Lets a write move things in and out of `folder`. What came from the shipped
+/// app is kept read-only until something changes it.
+fn open(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    match fs::symlink_metadata(folder) {
+        Ok(meta) if meta.is_dir() && meta.permissions().mode() & 0o200 == 0 => {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
+        }
+        _ => Ok(()),
+    }
+}
 /// Where the live folder goes: `<root>/.archive/<id>-<seconds>[-n]` (the
 /// archive folder itself is made when something goes in).
 fn archive_place(root: &Path, id: &str) -> std::io::Result<PathBuf> {
@@ -378,6 +389,9 @@ impl<'a> Group<'a> {
         let root = own.as_deref().unwrap_or(root);
         if self.folders.iter().any(|f| f.id == id) {
             return Err(std::io::Error::other(format!("{id} is changed twice")));
+        }
+        for folder in [root, &root.join(&id), &root.join(".archive")] {
+            open(folder)?;
         }
         let mut place = Place {
             staged: None,

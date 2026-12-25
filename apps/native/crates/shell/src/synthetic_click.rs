@@ -4,6 +4,7 @@
 //! the point in AppKit's own view tree and fires it as a click does: a
 //! segment is chosen and its action sent; a button performs its click.
 //! Nothing goes through the system's input.
+use crate::Command;
 use objc2::runtime::AnyObject;
 use objc2::{ClassType, Message, msg_send};
 use objc2_app_kit::{
@@ -29,10 +30,26 @@ thread_local! {
     /// While a click made here fires; true once it was refused.
     static FIRING: Cell<Option<bool>> = const { Cell::new(None) };
 }
-/// Whether `command` came from a click made here, and is the person's alone:
-/// a press of it sends their work to others.
-pub(crate) fn refuses(command: &str) -> bool {
-    let refused = command == "sync" && FIRING.get().is_some();
+/// Commands that are the person's alone: they send their work to others, or
+/// hold it back.
+const PERSONS: [&str; 5] = ["share", "sync", "sync.pause", "sync.resume", "sync.stop"];
+/// Whether `command` is one of them. Looking at what would go or come isn't:
+/// only the button in the panel that shows it.
+fn persons(command: &Command) -> bool {
+    let first = command.args.first().and_then(|arg| arg.as_str());
+    match command.name.as_str() {
+        "sync" if first == Some("look") => false,
+        "sync.panel" => first == Some("go"),
+        name => PERSONS.contains(&name),
+    }
+}
+/// Whether a click made here fires right now.
+pub(crate) fn firing() -> bool {
+    FIRING.get().is_some()
+}
+/// Whether `command` came from a click made here, and is the person's alone.
+pub(crate) fn refuses(command: &Command) -> bool {
+    let refused = persons(command) && firing();
     if refused {
         FIRING.set(Some(true));
     }
@@ -78,6 +95,15 @@ pub fn click(window: &NSWindow, x: f64, y: f64) -> Clicked {
     let Some(mut view) = root.hitTest(at) else {
         return Clicked::Nothing;
     };
+    // A toolbar item can answer for the button it holds.
+    let holds = |v: &NSView| {
+        v.isKindOfClass(NSControl::class()) && v.mouse_inRect(v.convertPoint_fromView(at, Some(&root)), v.bounds())
+    };
+    if !view.isKindOfClass(NSControl::class())
+        && let Some(held) = view.subviews().iter().find(|v| holds(v))
+    {
+        view = held;
+    }
     loop {
         // An icon or a label inside a button is a control too in AppKit
         // (`NSImageView`, `NSTextField`); the button holding it is the target.
@@ -148,9 +174,16 @@ mod tests {
 
     #[test]
     fn a_click_made_here_never_pushes() {
-        assert!(!refuses("sync"), "the person's own press");
-        assert!(!fired(|| assert!(!refuses("export"))));
-        assert!(fired(|| assert!(refuses("sync"))));
-        assert!(!refuses("sync"), "the person's next press");
+        let command = |name: &str, how: &[&str]| {
+            let args = how.iter().map(|how| (*how).into()).collect();
+            Command { name: name.into(), args, token: None }
+        };
+        let (push, press) = (command("sync", &[]), command("sync.panel", &["go"]));
+        assert!(!refuses(&push), "the person's own press");
+        let free = [command("export", &[]), command("sync", &["look", "only"]), command("sync.panel", &["look"])];
+        assert!(!fired(|| assert!(!free.iter().any(refuses))));
+        assert!(fired(|| assert!(refuses(&push))));
+        assert!(fired(|| assert!(refuses(&press))));
+        assert!(!refuses(&push), "the person's next press");
     }
 }

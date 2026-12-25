@@ -7,8 +7,8 @@ use pm_cloud_client::{
     wire::{Sha1, library::Library, sync::ExtensionTree},
 };
 use pm_compat_runner::library_mac::{OwnLibrary, Running, put_back};
-use pm_ext_history::{Choice, History};
-use std::{ops::Deref, panic::AssertUnwindSafe, sync::atomic::AtomicBool, time::Duration};
+use pm_ext_history::{Choice, History, registry::LIBRARY};
+use std::{ops::Deref, os::unix::fs::PermissionsExt as _, panic::AssertUnwindSafe, sync::atomic::AtomicBool, time::Duration};
 
 type Answers = library::Answers;
 
@@ -164,10 +164,24 @@ impl MacAt {
     fn deletes(&self, id: &str) {
         fs::remove_dir_all(self.profile().join("extensions").join(id)).unwrap();
     }
+    /// Has `id` where the first launch puts what came from the shipped app,
+    /// kept read-only as it does it.
+    fn moved_over(&self, id: &str) {
+        let shared = self.profile().join("extensions-shared");
+        let open = |folder: &Path, mode| fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        open(&shared, 0o700);
+        fs::rename(self.profile().join("extensions").join(id), shared.join(id)).unwrap();
+        for file in fs::read_dir(shared.join(id)).unwrap() {
+            open(&file.unwrap().path(), 0o400);
+        }
+        open(&shared.join(id), 0o500);
+        open(&shared, 0o500);
+    }
     /// Every file of the Library.
     fn all(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        for (id, folder) in pm_ext_history::folders(&[self.profile().join("extensions")]) {
+        for (id, folder) in pm_ext_history::folders(&LIBRARY.map(|root| self.profile().join(root))) {
             for (name, file) in pm_ext_history::read_folder(&folder).unwrap() {
                 out.insert(format!("{id}/{name}"), String::from_utf8(file.data).unwrap());
             }
@@ -194,6 +208,51 @@ fn macs() -> (World, MacAt, MacAt) {
     (world, desk, laptop)
 }
 const TWO: &str = "// one\n\n\n\n// two\n";
+
+#[test]
+fn those_from_the_shipped_app_change_and_go_as_all_others_do() {
+    let (_world, desk, laptop) = macs();
+    for id in ["beam", "glow"] {
+        laptop.extension(id, &[("index.js", TWO)]);
+        laptop.moved_over(id);
+    }
+    laptop.synced();
+    assert_eq!(ids(&desk.synced().arrived), ["beam", "glow"]);
+    for id in ["beam", "glow"] {
+        desk.change(id, "// better\n");
+    }
+    desk.synced();
+    laptop.synced();
+    assert_eq!(laptop.all(), desk.all());
+
+    desk.deletes("glow");
+    desk.synced();
+    let there = laptop.synced();
+    assert_eq!((ids(&there.removed), ids(&there.sent)), (vec!["glow"], vec![]));
+    assert_eq!(ids(there.gone.keys()), ["glow"]);
+    assert!(desk.synced().arrived.is_empty());
+    assert_eq!(laptop.all(), desk.all());
+    assert!(!laptop.all().contains_key("glow/index.js"));
+
+    // One that is still there needs no putting back.
+    for id in ["beam", "glow"] {
+        put_back(&laptop.profile(), id).unwrap();
+    }
+    assert_eq!((laptop.has("beam"), laptop.library("glow", "index.js")), (false, "// better\n".into()));
+    laptop.synced();
+    assert_eq!(ids(&desk.synced().arrived), ["glow"]);
+    assert_eq!(laptop.all(), desk.all());
+
+    // Changed here, it is a copy beside the one that came: both go.
+    laptop.extension("beam", &[("index.js", "// mine\n")]);
+    laptop.synced();
+    desk.synced();
+    desk.deletes("beam");
+    desk.synced();
+    assert_eq!(ids(&laptop.synced().removed), ["beam"]);
+    assert!(desk.synced().arrived.is_empty());
+    assert_eq!(laptop.all(), desk.all());
+}
 
 #[test]
 fn two_libraries_become_one_and_neither_loses_anything() {
@@ -1005,6 +1064,19 @@ fn one_person_deletes_it_from_their_macs_and_the_workspace_keeps_it() {
     // Kept on this Mac, it is nobody else's from here on.
     assert_eq!(library::homes(&sam.profile()).unwrap()[&ExtensionId::new("glow").unwrap()].1, None);
     assert!(sam.sync_in(&studio, &none).sent.is_empty() && left(&sam).is_empty());
+}
+
+#[test]
+fn one_of_that_name_from_the_shipped_app_stays_the_one_that_runs() {
+    let (_world, sam, bo, studio) = studio();
+    sam.extension("glow", &[("index.js", TWO)]);
+    sam.turn_off_in(&sam.1.workspace);
+    sam.sync();
+    sam.bring("glow", &studio, true);
+    bo.extension("glow", &[("index.js", "// Bo's")]);
+    bo.moved_over("glow");
+    let there = bo.sync_in(&studio, &bo.taking(&studio, "glow"));
+    assert_eq!((ids(there.kept.keys()), there.elsewhere.len(), bo.has("glow")), (vec!["glow"], 1, false));
 }
 
 #[test]
