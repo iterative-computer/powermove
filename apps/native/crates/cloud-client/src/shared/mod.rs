@@ -27,7 +27,7 @@ mod together;
 pub(crate) use together::{SHELF, from_shelf, shelve};
 
 pub use ask::{
-    Answers, Asked, Conflicts, Extension, Joining, OldFile, Question, Reply, Secret, Side, Sides, font_clash,
+    Answers, Asked, Conflicts, Extension, FromHere, Joining, OldFile, Question, Reply, Secret, Side, Sides, font_clash,
 };
 pub use branch::{Cross, Removed};
 pub use check::{Behind, State};

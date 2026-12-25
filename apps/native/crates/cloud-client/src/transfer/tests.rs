@@ -155,7 +155,7 @@ impl Setup {
     }
     fn fetch(&self, wanted: &[Wanted], transfer: &Transfer) -> Result<Vec<Fetched>> {
         let into = self.folder.path().join("in");
-        fetch_files(&self.cloud, &self.project, wanted, &into, &|_| None, transfer)
+        fetch_files(&self.cloud, &self.project, wanted, &into, &|_| None, &|_| None, transfer)
     }
 }
 

@@ -19,17 +19,17 @@
 //!
 //! Once per launch, what no history needs is taken from the profile's fonts.
 use crate::{
-    fonts, Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
+    brought::{self, At, Unasked}, fonts, Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
     SAVED_OUTSIDE, SavedFile, media::Saving, new_project_id, place, storage, usable_id,
 };
 use pm_ext_history::{History, registry::Registry};
 use pm_kernel::Origin;
-use pm_kernel::project_files::{Finds, ProjectFileSeen, ProjectFiles, Seen};
+use pm_kernel::project_files::{Finds, ProjectFileSeen, ProjectFiles, Seen, Sources};
 use pm_kernel::project_io::FileVersion;
 use pm_model::shared_tree::{self, Facts, Media, Sequence};
 use pm_model::{Document, Value, asset_order, container};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant, SystemTime},
@@ -108,6 +108,9 @@ pub(crate) enum Look {
     New,
     /// At the same bytes too: what is said of them changed.
     Again,
+    /// At where the place for a project on its way here is. Its bytes are
+    /// nobody's, and no version however late the look comes.
+    Place,
 }
 impl Queue {
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
@@ -137,6 +140,13 @@ impl Keeper {
             queue,
             extensions: OnceLock::new(),
         })
+    }
+    pub(crate) fn look(&self, file: &ProjectFileSeen) -> Look {
+        let opened = matches!(file.why, Seen::Opened { .. });
+        match opened && self.arriving(&file.project, &file.version) {
+            true => Look::Place,
+            false => Look::New,
+        }
     }
     /// Has every save's version say which extensions `ask` found.
     pub fn ask_extensions(&self, ask: Box<AskExtensions>) {
@@ -174,22 +184,35 @@ impl Keeper {
     pub fn versioned(&self, project: &str, within: Duration) -> Result<bool> {
         let mut waiting = self.queue.waiting();
         self.retry(&mut waiting, &[project.to_owned()]);
-        let waiting = self.wait(waiting, within, |waiting| waiting.on_its_way(project));
-        if let Some(why) = waiting.why(project) {
-            return Err(why);
+        for looked in [false, true] {
+            waiting = self.wait(waiting, within, |waiting| waiting.on_its_way(project));
+            if let Some(why) = waiting.why(project) {
+                return Err(why);
+            }
+            if waiting.on_its_way(project) {
+                return Ok(false);
+            }
+            let Some(last) = waiting.last.get(project).map(|file| file.version.clone()) else {
+                return Ok(true);
+            };
+            drop(waiting);
+            let known = ProjectHistory::open(&self.profile, project)?.sidecar()?.file;
+            if known.is_some_and(|file| file.sha256 == last.hash) {
+                return Ok(true);
+            }
+            // Its look is over and the history says another file: once more.
+            waiting = self.queue.waiting();
+            let newest = waiting.last.get(project).cloned();
+            if !looked
+                && !waiting.closed
+                && !waiting.on_its_way(project)
+                && let Some(newest) = newest
+            {
+                waiting.files.push_back((newest, Look::New));
+                self.queue.changed.notify_all();
+            }
         }
-        if waiting.on_its_way(project) {
-            return Ok(false);
-        }
-        let Some(last) = waiting.last.get(project).cloned() else {
-            return Ok(true);
-        };
-        drop(waiting);
-        let known = ProjectHistory::open(&self.profile, project)?.sidecar()?.file;
-        match known.is_some_and(|file| file.sha256 == last.version.hash) {
-            true => Ok(true),
-            false => Err(Error::Storage),
-        }
+        Err(Error::Storage)
     }
     /// Why `project`'s last save isn't in its history, while that is being
     /// tried again.
@@ -233,6 +256,12 @@ impl Drop for Keeper {
     }
 }
 impl Keeper {
+    /// What is known of who put what in `from`, in the project made from it.
+    fn same_files(&self, from: &str, to: &str) {
+        let of = |id| ProjectHistory::open(&self.profile, id);
+        // Not noted, the person is asked once more.
+        let _ = of(from).and_then(|from| of(to)?.bring(|brought| brought.join(from.brought())));
+    }
     /// A copy belongs to the workspace of what it was copied from, until it
     /// is moved. Best effort: not noted, it is the first workspace's.
     fn same_workspace(&self, from: &str, to: &str) {
@@ -270,6 +299,23 @@ impl ProjectFiles for Keeper {
             _ => Finds::All,
         }
     }
+    fn found(&self, path: &Path, id: &str, what: &[String]) {
+        let history = ProjectHistory::open(&self.profile, &self.identify(path, id));
+        let _ = history.and_then(|history| {
+            history.bring(|brought| brought.found.extend(what.iter().cloned()))
+        });
+    }
+    fn brought(&self, project: &str, sources: &Sources) {
+        let history = ProjectHistory::open(&self.profile, project);
+        let _ = history.and_then(|history| history.bring(|brought| brought.add(sources)));
+    }
+    fn copied(&self, from: &str, to: &str, sources: &Sources) {
+        let of = |id| ProjectHistory::open(&self.profile, id);
+        let _ = of(from).and_then(|from| {
+            let theirs = from.brought().of(sources);
+            of(to)?.bring(|brought| brought.join(theirs))
+        });
+    }
     fn new_id(&self) -> String {
         new_project_id()
     }
@@ -278,6 +324,7 @@ impl ProjectFiles for Keeper {
             return;
         }
         self.same_workspace(from, to);
+        self.same_files(from, to);
         // Written down as well: the app may quit before they are copied.
         if let Ok(history) = ProjectHistory::open(&self.profile, to) {
             let _ = history.update_sidecar(|sidecar| {
@@ -290,8 +337,15 @@ impl ProjectFiles for Keeper {
         self.extensions.get()?(project, doc_id, document)
     }
     fn seen(&self, file: ProjectFileSeen) {
+        let look = self.look(&file);
         if let Some(from) = &file.copy_of {
             self.same_workspace(from, &file.project);
+            // Another file that only says it is that project may name anything.
+            let theirs = ProjectHistory::open(&self.profile, from).and_then(|from| from.sidecar());
+            let theirs = theirs.ok().and_then(|sidecar| sidecar.file);
+            if theirs.is_some_and(|theirs| theirs.sha256 == file.version.hash) {
+                self.same_files(from, &file.project);
+            }
         }
         let mut waiting = self.queue.waiting();
         if waiting.closed {
@@ -301,7 +355,7 @@ impl ProjectFiles for Keeper {
         let before = waiting.files.iter_mut().rev().find(|(f, _)| f.project == file.project);
         match before {
             Some((last, Look::New)) if last.why == file.why => *last = file,
-            _ => waiting.files.push_back((file, Look::New)),
+            _ => waiting.files.push_back((file, look)),
         }
         self.queue.changed.notify_all();
     }
@@ -399,6 +453,9 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         inode: version.stat.ino,
     };
     let (known, head) = (history.sidecar()?, history.head()?);
+    if look == Look::Place && head.is_some() {
+        return Err(Error::Arriving);
+    }
     if (known.file.as_ref() != Some(&file) || known.copy_of != seen.copy_of) && head.is_some() {
         // Noted before the version is made only where the bytes are the same.
         let same = known.file.as_ref().is_some_and(|f| f.sha256 == file.sha256);
@@ -412,9 +469,10 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
     if head.is_none() && known.cloud_project.is_some() {
         // What it is comes with the pull. The place for it may have moved;
         // a file the pull wrote is noted by the pull.
-        if known.file.as_ref().is_some_and(|f| f.sha256 == file.sha256) {
-            history.update_sidecar(|s| s.file = Some(file))?;
-        }
+        history.update_sidecar(|s| match &mut s.file {
+            Some(noted) if noted.sha256 == file.sha256 => *noted = file,
+            _ => {}
+        })?;
         return Err(Error::Arriving);
     }
     let mut locks = Files::new();
@@ -515,25 +573,16 @@ fn read(
             file
         }
     };
-    // The bytes were checked when they were written or opened; media isn't
-    // read here.
-    let options = container::ReadOptions {
-        verify_media: false,
-    };
-    let read = container::read_container(&file, options).map_err(storage)?;
-    let mut document = read.document;
+    let mut read = opened(&file)?;
+    let mut document = std::mem::take(&mut read.document);
     let carried = document.get(pm_kernel::project_fonts::MEMBER);
     // No older version of the app knows a font's record, so the container
     // lists it apart.
     let records: Vec<_> = read.media.iter().chain(&read.archived_media).collect();
     let found = seen.locks.fonts.as_ref();
     fonts::of_file(history, locks, found, carried, &file, &records)?;
-    let whole = document.get("proj").is_some_and(Value::is_truthy);
-    let project = match document.as_object_mut() {
-        Some(members) if whole => members.get_mut("proj").unwrap(),
-        _ => &mut document,
-    };
-    asset_order::adopt(project, read.asset_order);
+    let project = in_document(&mut document);
+    asset_order::adopt(project, std::mem::take(&mut read.asset_order));
     let Some(members) = project.as_object_mut() else {
         return Err(storage("the file holds no project"));
     };
@@ -551,20 +600,21 @@ fn read(
             facts.assets.insert(id.to_owned(), media);
         }
     }
+    // Once the file has it, it is theirs also when a later one leaves it out.
+    let brought = history.brought();
+    let mut theirs: BTreeSet<_> = (read.media.iter().chain(&read.archived_media))
+        .filter_map(|item| Some((item.id.as_str(), item.sha256.as_ref()?)))
+        .filter(|(id, sha256)| brought.embedded(*id, sha256))
+        .map(|(_, sha256)| sha256.clone())
+        .collect();
     let shared = history.sidecar()?.cloud_project.is_some();
     if shared {
-        keep_linked(history, project, &seen.version.path, &mut facts);
-        let embedded = |version: &str| {
-            use std::os::unix::fs::FileExt;
-            let item = read.media.iter().find(|item| item.id.as_str() == Some(version))?;
-            let mut bytes = vec![0; usize::try_from(item.length).ok().filter(|n| *n <= SMALL)?];
-            file.read_exact_at(&mut bytes, item.offset).ok()?;
-            Some(bytes)
-        };
-        keep_sequences(history, project, &seen.version.path, embedded, &mut facts);
-        own(history, &facts)?;
+        theirs.extend(keep_linked(history, project, &seen.version.path, &mut facts));
+        let sequences = sequences(history, project, &seen.version.path, embedded(&file, &read));
+        theirs.extend(keep_sequences(history, sequences, &mut facts));
         crate::small::name(history, project, &mut facts);
     }
+    own(history, theirs)?;
     let mut split = shared_tree::split_with(project, &facts).map_err(storage)?;
     if let Some(head) = head
         && known_before(history, head, &split.files, &mut facts)?
@@ -576,6 +626,33 @@ fn read(
         keep_left_out(history, &embedded.collect())?;
     }
     Ok((split.files, split.local))
+}
+/// What the project file `file` holds. The bytes were checked when they were
+/// written or opened; media isn't read here.
+fn opened(file: &std::fs::File) -> Result<container::Container> {
+    let options = container::ReadOptions {
+        verify_media: false,
+    };
+    container::read_container(file, options).map_err(storage)
+}
+fn in_document(document: &mut Value) -> &mut Value {
+    match document.get("proj").is_some_and(Value::is_truthy) {
+        true => document.as_object_mut().and_then(|all| all.get_mut("proj")).expect("just seen"),
+        false => document,
+    }
+}
+/// The bytes of the small original `file` has under an id.
+fn embedded<'a>(
+    file: &'a std::fs::File,
+    read: &'a container::Container,
+) -> impl Fn(&str) -> Option<Vec<u8>> + 'a {
+    use std::os::unix::fs::FileExt;
+    move |version| {
+        let item = read.media.iter().find(|item| item.id.as_str() == Some(version))?;
+        let mut bytes = vec![0; usize::try_from(item.length).ok().filter(|n| *n <= SMALL)?];
+        file.read_exact_at(&mut bytes, item.offset).ok()?;
+        Some(bytes)
+    }
 }
 /// Adds what `head` says about the bytes of assets that are still what they
 /// were and `files` doesn't: an original that isn't on this Mac, and the small
@@ -620,41 +697,67 @@ fn is_sequence(project: &Value, asset: &str) -> bool {
     let asset = project.get("assets").and_then(|a| a.get(asset));
     asset.is_some_and(|a| a.get("imageSequence").is_some())
 }
-/// Keeps every linked original the project names whose bytes aren't in its
-/// file. One that can't be kept (moved, on a disk that is away) is named
-/// without its bytes, which is what a push then reports.
-fn keep_linked(history: &ProjectHistory, project: &Value, file: &Path, facts: &mut Facts) {
+/// The files on this Mac's disks the assets of `project` link to, but for
+/// those `has`.
+fn links<'p>(
+    project: &'p Value,
+    file: &Path,
+    has: impl Fn(&str) -> bool,
+) -> Vec<(&'p str, &'p Value, PathBuf)> {
     let assets = project.get("assets").and_then(Value::as_object);
-    for (id, asset) in assets.into_iter().flat_map(|a| a.iter()) {
-        let Some(id) = id.as_str() else { continue };
-        if facts.assets.contains_key(id) || asset.get("imageSequence").is_some() {
-            continue;
-        }
-        if let Some(source) = linked(asset, file)
-            && !in_the_cloud_only(&source)
+    (assets.into_iter().flat_map(|a| a.iter()))
+        .filter_map(|(id, asset)| Some((id.as_str()?, asset)))
+        .filter(|(id, asset)| !has(id) && asset.get("imageSequence").is_none())
+        .filter_map(|(id, asset)| Some((id, asset, linked(asset, file)?)))
+        .filter(|(_, _, source)| !in_the_cloud_only(source))
+        .collect()
+}
+/// Keeps every linked original of theirs the project names whose bytes aren't
+/// in its file. One that can't be kept (moved, on a disk that is away) is
+/// named without its bytes, which is what a push then reports. Returns the
+/// hashes of those kept.
+fn keep_linked(
+    history: &ProjectHistory,
+    project: &Value,
+    file: &Path,
+    facts: &mut Facts,
+) -> Vec<String> {
+    let (brought, mut kept) = (history.brought(), vec![]);
+    for (id, _, source) in links(project, file, |id| facts.assets.contains_key(id)) {
+        if brought.link(history.profile(), &source)
             && let Ok(Some(pinned)) = history.pending_media().pin_new(&[source])
             && let Some((sha256, length)) = pinned.into_iter().next()
         {
+            kept.push(sha256.clone());
             let media = Media::Bytes { sha256, length };
             facts.assets.insert(id.to_owned(), media);
         }
     }
+    kept
 }
 /// The most a file that names a sequence's folder may be.
 const SMALL: usize = 64 << 10;
-/// Keeps every frame of the image sequences the project reads in place, whose
-/// originals are only small files that say where. One with a frame that can't
-/// be kept is named without its bytes, as other media is.
-fn keep_sequences(
+/// An image sequence the project reads in place, whose original is only a
+/// small file that says where.
+struct InPlace<'p> {
+    id: &'p str,
+    asset: &'p Value,
+    /// That file.
+    says: Vec<u8>,
+    sequence: Sequence,
+    frames: BTreeMap<i64, PathBuf>,
+}
+/// Those with a frame here, but for ones a cloud drive has yet to download.
+fn sequences<'p>(
     history: &ProjectHistory,
-    project: &Value,
+    project: &'p Value,
     file: &Path,
     embedded: impl Fn(&str) -> Option<Vec<u8>>,
-    facts: &mut Facts,
-) {
+) -> Vec<InPlace<'p>> {
+    let mut out = vec![];
     let retained = |version: &str| {
         let sha256 = original(project, version)?.get("sha256")?.as_str()?;
-        std::fs::read(history.dir().ancestors().nth(2)?.join("media/retained").join(sha256)).ok()
+        std::fs::read(history.profile().join("media/retained").join(sha256)).ok()
     };
     let assets = project.get("assets").and_then(Value::as_object);
     for (id, asset) in assets.into_iter().flat_map(|a| a.iter()) {
@@ -667,21 +770,40 @@ fn keep_sequences(
                 .filter(|path| path.metadata().is_ok_and(|m| m.len() <= SMALL as u64))
                 .and_then(|path| std::fs::read(path).ok()),
         };
-        let Some((folder, mut sequence)) = bytes.as_deref().and_then(Sequence::from_local) else {
+        let Some(says) = bytes else { continue };
+        let Some((folder, sequence)) = Sequence::from_local(&says) else {
             continue;
         };
         let frames = frames(Path::new(&folder), &sequence);
-        if frames.is_empty() || frames.iter().any(|(_, path)| in_the_cloud_only(path)) {
+        if !frames.is_empty() && !frames.values().any(|path| in_the_cloud_only(path)) {
+            out.push(InPlace { id, asset, says, sequence, frames });
+        }
+    }
+    out
+}
+/// Keeps every frame of the sequences that are theirs. One with a frame that
+/// can't be kept is named without its bytes, as other media is. Returns the
+/// hashes of what was kept.
+fn keep_sequences(
+    history: &ProjectHistory,
+    all: Vec<InPlace<'_>>,
+    facts: &mut Facts,
+) -> Vec<String> {
+    let (brought, mut kept) = (history.brought(), vec![]);
+    for InPlace { id, says, mut sequence, frames, .. } in all {
+        if !brought.sequence(&says) {
             continue;
         }
         let (numbers, paths): (Vec<_>, Vec<_>) = frames.into_iter().unzip();
         if let Ok(Some(pinned)) = history.pending_media().pin_new(&paths) {
+            kept.extend(pinned.iter().map(|(sha256, _)| sha256.clone()));
             sequence.frames = (numbers.into_iter().zip(pinned))
                 .map(|(number, (sha256, length))| (number, sha256, length))
                 .collect();
             facts.assets.insert(id.to_owned(), Media::Sequence(sequence));
         }
     }
+    kept
 }
 fn original<'a>(project: &'a Value, version: &str) -> Option<&'a Value> {
     project.get("nativeMediaVersions")?.get("originals")?.get(version)
@@ -702,37 +824,74 @@ fn frames(folder: &Path, sequence: &Sequence) -> BTreeMap<i64, PathBuf> {
         })
         .collect()
 }
-/// A file the project has, or links to, is the person's to share: nothing is
-/// put there because someone named it.
-fn own(history: &ProjectHistory, facts: &Facts) -> Result<()> {
-    let mut not = history.not_ours()?;
-    let before = not.len();
-    for media in facts.assets.values() {
-        match media {
-            Media::Bytes { sha256, .. } => _ = not.remove(sha256),
-            Media::Sequence(sequence) => {
-                sequence.frames.iter().for_each(|(_, sha256, _)| _ = not.remove(sha256));
-            }
-        }
+/// What was kept of theirs, and what they put in the file, is theirs to share
+/// whoever named it before.
+fn own(history: &ProjectHistory, own: BTreeSet<String>) -> Result<()> {
+    if !own.is_subset(&history.brought().files) {
+        history.bring(|brought| brought.files.extend(own.iter().cloned()))?;
     }
-    if not.len() < before {
-        history.set_not_ours(&not)?;
+    if !history.not_ours()?.is_disjoint(&own) {
+        history.change_not_ours(&BTreeSet::new(), &own)?;
     }
     Ok(())
 }
-/// Media an earlier unsent version names that this save left out of the
-/// file: the app keeps what it imported, which is where it is taken from.
+/// What the project's file names on this Mac that nobody put in it here, and
+/// nobody said to leave out: linked files, and the folders of sequences.
+pub(crate) fn unasked(history: &ProjectHistory) -> Result<Vec<Unasked>> {
+    let Some(saved) = history.sidecar()?.file else {
+        return Ok(vec![]);
+    };
+    let file = std::fs::File::open(&saved.path)?;
+    let mut read = opened(&file)?;
+    let mut document = std::mem::take(&mut read.document);
+    let project: &Value = in_document(&mut document);
+    let (brought, not) = (history.brought(), history.not_ours()?);
+    let profile = history.profile();
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let size = |path: &Path| path.metadata().map_or(0, |meta| meta.len());
+    let name = |id: &str, asset: &Value| {
+        asset.get("name").and_then(Value::as_str).unwrap_or(id).to_owned()
+    };
+    let inside = |id: &str| read.media.iter().any(|item| item.id.as_str() == Some(id));
+    let mut out: Vec<_> = (links(project, &saved.path, inside).into_iter())
+        .filter(|(_, _, source)| {
+            // Someone else's that didn't come: this Mac's own is another matter.
+            let named = brought::own_copy(profile, source).is_some_and(|sha256| not.contains(sha256));
+            !named && !brought.link(profile, source)
+        })
+        .map(|(id, asset, source)| Unasked {
+            name: name(id, asset),
+            path: real(&source),
+            size: size(&source),
+            at: At::Link(source),
+        })
+        .collect();
+    for one in sequences(history, project, &saved.path, embedded(&file, &read)) {
+        if !brought.sequence(&one.says)
+            && let Some(first) = one.frames.values().next()
+        {
+            out.push(Unasked {
+                name: name(one.id, one.asset),
+                path: real(first),
+                size: one.frames.values().map(|path| size(path)).sum(),
+                at: At::Sequence(brought::hash(&one.says)),
+            });
+        }
+    }
+    out.retain(|file| !brought.left.contains(&file.at.key()));
+    Ok(out)
+}
+/// Media of theirs an earlier unsent version names that this save left out of
+/// the file: the app keeps what it imported, which is where it is taken from.
 fn keep_left_out(
     history: &ProjectHistory,
     embedded: &std::collections::HashSet<&str>,
 ) -> Result<()> {
-    let Some(profile) = history.dir().ancestors().nth(2) else {
-        return Ok(());
-    };
-    let (pending, not) = (history.pending_media(), history.not_ours()?);
+    let (pending, not, brought) = (history.pending_media(), history.not_ours()?, history.brought());
     for sha256 in pending.unsent()? {
-        let kept = profile.join("media/retained").join(&sha256);
-        if !not.contains(&sha256)
+        let kept = history.profile().join("media/retained").join(&sha256);
+        if brought.files.contains(&sha256)
+            && !not.contains(&sha256)
             && !embedded.contains(sha256.as_str())
             && pending.path(&sha256).is_none() && kept.is_file()
         {

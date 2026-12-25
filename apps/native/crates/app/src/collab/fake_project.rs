@@ -6,7 +6,7 @@ use crate::sharing::{Ask, AskedRender, Done};
 use pm_cloud_client::{
     Error, Result,
     shared::{
-        Answers, Arrived, Asked, Behind, Conflicts, Extension, GuestChange, NotHere, OldFile, Joining, Question, Secret, Sent, State,
+        Answers, Arrived, Asked, Behind, Conflicts, Extension, FromHere, GuestChange, NotHere, OldFile, Joining, Question, Secret, Sent, State,
     },
     transfer::{Fetched, Transfer},
     wire::{
@@ -41,8 +41,8 @@ pub fn project() -> Option<Arc<Made>> {
 }
 
 /// The states with a question, and what each asks.
-const ASKS: [&str; 12] = [
-    "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "takes-out", "joins", "keep-together", "exists", "guests-read",
+const ASKS: [&str; 13] = [
+    "from-here", "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "takes-out", "joins", "keep-together", "exists", "guests-read",
     "guest-change", "conflicts",
 ];
 
@@ -114,6 +114,20 @@ fn question(state: &str) -> Option<Question> {
         size,
     };
     Some(match state {
+        "from-here" => {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let file = |name: &str, path: Option<&str>, size| FromHere {
+                name: name.into(),
+                path: path.map(|path| format!("{home}/{path}").into()),
+                size,
+                names: name.into(),
+            };
+            Question::FromHere(vec![
+                file("Harbour B-Roll.mov", Some("Movies/Client Footage/Harbour B-Roll.mov"), 1_800_000_000),
+                file("Title Render", Some("Desktop/Renders/title_0001.png"), 96_000_000),
+                file("Logo.svg", None, 14_000),
+            ])
+        }
         "secrets" => Question::Secrets(vec![secret(true)]),
         "old-secrets" => Question::Secrets(vec![secret(false)]),
         "old-files" => Question::OldFiles(vec![

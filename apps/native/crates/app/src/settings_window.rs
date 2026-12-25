@@ -350,13 +350,7 @@ impl Controller {
                 .collect(),
             None => vec![this],
         };
-        let path = self.path.as_ref().map(|path| {
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-            match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
-                Some(rest) => format!("~/{}", rest.display()),
-                None => path.display().to_string(),
-            }
-        });
+        let path = self.path.as_deref().map(crate::collab::shown_path);
         let header = json!({ "path": path, "poster": Value::Null, "projects": projects });
         (header, Some(poster))
     }

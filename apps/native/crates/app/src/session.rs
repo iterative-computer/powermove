@@ -3011,6 +3011,12 @@ impl Controller {
                 let Some(plan) = self.published.as_ref().and_then(|p| layers.paste(p, time)) else {
                     return false;
                 };
+                if let Some(target) = &self.published
+                    && let Some((from, sources)) = layers.sources(target)
+                    && let Some((files, to)) = self.kernel.project_files().zip(target.kept_as())
+                {
+                    files.0.copied(from, to, &sources);
+                }
                 self.run_layer_plan(plan, cx);
                 true
             }

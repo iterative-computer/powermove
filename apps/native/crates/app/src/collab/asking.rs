@@ -8,7 +8,7 @@ use super::{
     share_sheet::listed,
 };
 use pm_cloud_client::{
-    shared::{self, Answers, Asked, Conflicts, Extension, Joining, NotHere, Question, Reply, Secret, font_clash},
+    shared::{self, Answers, Asked, Conflicts, Extension, FromHere, Joining, NotHere, Question, Reply, Secret, font_clash},
     transfer::Fetched,
     wire::{library::Reaches, sync::{Exposure, Guests, Reader, Stamp}},
 };
@@ -66,6 +66,7 @@ pub fn reply(answers: &mut Answers, asked: &Asked, say: Say) {
 /// of its own ([`super::conflict_sheet`]).
 pub fn words(question: &Question) -> Option<Words<Say>> {
     Some(match question {
+        Question::FromHere(files) => from_here(files),
         Question::Secrets(found) => secrets(found),
         Question::OldFiles(files) => {
             let total: u64 = files.iter().map(|f| f.size).sum();
@@ -166,6 +167,29 @@ pub fn found(found: &[Secret]) -> Vec<Row> {
             Row::new(at, kind(s.kind), old)
         })
         .collect()
+}
+/// Files of this Mac's the project names, each with where it is.
+fn from_here(files: &[FromHere]) -> Words<Say> {
+    let one = files.len() == 1;
+    let row = |file: &FromHere| {
+        let at = file.path.as_deref().map(super::shown_path);
+        Row::new(&file.name, bytes(file.size), at.unwrap_or_else(|| "Among Powermove’s own files".into()))
+    };
+    let (title, text) = match one {
+        true => (
+            "Share a File from Your Mac?",
+            "The project uses a file on this Mac that wasn’t added to it here. If the project came from someone else, check that this file is yours to share.",
+        ),
+        false => (
+            "Share Files from Your Mac?",
+            "The project uses files on this Mac that weren’t added to it here. If the project came from someone else, check that these files are yours to share.",
+        ),
+    };
+    let mut words = Words::new(title, text).rows("", files.iter().map(row).collect());
+    words.yes = Some(("Share", Some(Say::Reply(Reply::Yes))));
+    let without = if one { "Push Without It" } else { "Push Without Them" };
+    words.other = Some((without, Say::Reply(Reply::Withhold)));
+    words
 }
 fn secrets(found: &[Secret]) -> Words<Say> {
     let now = found.iter().any(|s| s.latest);
@@ -438,7 +462,7 @@ pub fn not_here(file: &NotHere) -> String {
         },
         Fetched::Removed => "Taken out of the cloud".into(),
         Fetched::NotShared => "Never shared".into(),
-        Fetched::Here(_) => String::new(),
+        Fetched::Here(_) | Fetched::Own(_) => String::new(),
     }
 }
 

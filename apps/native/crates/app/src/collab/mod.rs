@@ -17,7 +17,7 @@ use pm_cloud_client::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -60,6 +60,14 @@ pub mod told;
 #[cfg(test)]
 mod words_tests;
 
+/// `path` as a row says it: from `~` when it is in the person's home.
+pub(crate) fn shown_path(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home.as_deref().and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
 /// In the profile.
 const FILE: &str = "workspaces.json";
 /// How long what was read stands before Home or the app coming forward asks

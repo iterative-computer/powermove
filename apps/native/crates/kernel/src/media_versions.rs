@@ -571,21 +571,24 @@ pub(crate) fn hydrate_embedded(
     retarget(root, media);
 }
 
+/// Has the project read the originals it names out of `archive`. Returns
+/// their hashes.
 pub(crate) fn hydrate_archive(
     root: &Node,
     media: &mut MediaTable,
     archive: &crate::media_archive::Archive,
     finds: &Finds,
-) {
+) -> Vec<String> {
+    let mut found = vec![];
     hydrate_embedded(root, media, None);
     let Some(manifest) = root.get(FIELD).map(Node::to_value) else {
-        return;
+        return found;
     };
     if manifest.get("version").and_then(Value::as_f64) != Some(1.) {
-        return;
+        return found;
     }
     let Some(originals) = manifest.get("originals").and_then(Value::as_object) else {
-        return;
+        return found;
     };
     for (id, record) in originals.iter() {
         let Some(id) = id.as_str() else { continue };
@@ -609,9 +612,11 @@ pub(crate) fn hydrate_archive(
             record.get("mime").unwrap().as_str().unwrap(),
         ) {
             media.insert(entry);
+            found.extend(record.get("sha256").and_then(Value::as_str).map(str::to_owned));
         }
     }
     retarget(root, media);
+    found
 }
 
 pub(crate) fn redundant_active_original(

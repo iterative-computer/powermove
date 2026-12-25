@@ -778,8 +778,10 @@ pub struct Wanted {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fetched {
-    /// Here, checked, in the folder given.
+    /// Given by the cloud: here, checked, in the folder given.
     Here(PathBuf),
+    /// The project's own file on this Mac. Nobody gives it.
+    Own(PathBuf),
     /// Kept on the drive of whoever pushed it.
     Drive(sync::Stamp),
     /// Taken out of the cloud.
@@ -805,14 +807,19 @@ fn part_path(folder: &Path, sha: &Sha256) -> PathBuf {
     folder.join(format!("{sha}.part"))
 }
 /// Fetches files into `folder`, each under its hash. `here` may say where
-/// this Mac has one already; it is only asked about files the cloud says are
-/// this project's. In the order asked.
+/// this Mac has one already; it is only asked about files the cloud gives.
+/// `own` says where the project's own files are, and is asked about those the
+/// cloud knows and hasn't. In the order asked.
+///
+/// The bytes of a sequence read in place say where files on this Mac are.
+/// Nobody else's do: such a file is as if it had never been shared.
 pub fn fetch_files(
     cloud: &Cloud,
     project: &Uuid,
     files: &[Wanted],
     folder: &Path,
     here: &dyn Fn(&Sha256) -> Option<PathBuf>,
+    own: &dyn Fn(&Sha256) -> Option<PathBuf>,
     transfer: &Transfer,
 ) -> Result<Vec<Fetched>> {
     if files.is_empty() {
@@ -856,14 +863,12 @@ pub fn fetch_files(
                 }
             }
             Some(Download::Stored { .. }) => return Err(Error::Unexpected),
-            Some(Download::Drive { by, .. }) => match here(&file.sha256) {
-                Some(path) => Fetched::Here(path),
-                None => Fetched::Drive(by.clone()),
-            },
-            Some(Download::Removed { .. }) => match here(&file.sha256) {
-                Some(path) => Fetched::Here(path),
-                None => Fetched::Removed,
-            },
+            Some(Download::Drive { by, .. }) => {
+                own(&file.sha256).map_or_else(|| Fetched::Drive(by.clone()), Fetched::Own)
+            }
+            Some(Download::Removed { .. }) => {
+                own(&file.sha256).map_or(Fetched::Removed, Fetched::Own)
+            }
             Some(Download::Unknown { .. }) => Fetched::NotShared,
             None => return Err(Error::Unexpected),
         });
@@ -1007,6 +1012,16 @@ pub fn fetch_files(
             Err(Error::Unexpected)
         }
     })?;
+    for got in &mut out {
+        if let Fetched::Here(path) = got
+            && pm_project_history::is_sequence(path)
+        {
+            if path.starts_with(folder) {
+                let _ = fs::remove_file(path);
+            }
+            *got = Fetched::NotShared;
+        }
+    }
     Ok(out)
 }
 /// Bytes this disk has room for.

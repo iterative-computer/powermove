@@ -1098,6 +1098,7 @@ impl Controller {
                     .published
                     .clone()
                     .ok_or("Open a project before importing media")?;
+                v.kernel.brought(&p.project, &pm_kernel::project_files::Sources::link(&retained));
                 let id = pm_kernel::new_id("lut");
                 let add = pm_kernel::MediaCommand::AddAsset {
                     asset_id: id.clone(),
