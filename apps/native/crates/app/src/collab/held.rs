@@ -5,6 +5,7 @@
 //! says which there are; going there is
 //! [`pm_cloud_client::shared::Shared::go_back`].
 use super::history_sheet::Entry;
+use crate::extension_history::FROM_A_WORKSPACE;
 use pm_ext_history::{
     History, ObjectId,
     registry::{Registry, STORE},
@@ -37,16 +38,19 @@ pub fn versions(profile: &Path, extension: &Locked, limit: usize) -> Said<(Vec<E
     let log = history.log(key, limit).map_err(said)?;
     let older = log.len() >= limit;
     let mut shown: Vec<Entry> = vec![];
-    for (n, version) in log.iter().enumerate() {
-        let before = log.get(n + 1).map(|before| before.tree);
-        if before == Some(version.tree) || history.files(key, version.tree).is_ok_and(|f| f.is_empty()) {
+    for version in crate::extension_history::that_changed(&history, key, &log) {
+        if history.files(key, version.tree).is_ok_and(|f| f.is_empty()) {
             continue;
         }
+        let (by, what) = match version.time {
+            0 => ("", FROM_A_WORKSPACE),
+            _ => (version.author.as_str(), version.message.lines().next().unwrap_or_default().trim()),
+        };
         shown.push(Entry {
             id: version.id.to_string(),
             at: version.time,
-            by: version.author.clone(),
-            what: version.message.lines().next().unwrap_or_default().trim().to_owned(),
+            by: by.to_owned(),
+            what: what.to_owned(),
             now: false,
         });
         if shown.len() == 1 && version.tree == extension.tree {
@@ -136,6 +140,27 @@ mod tests {
         drop(held);
         let tree = history.head(&key).unwrap().unwrap().tree;
         (dir, Locked { cloud_id, id: "glow".into(), folder, key, tree })
+    }
+    /// A workspace's own commits say neither who made them nor when.
+    #[test]
+    fn a_version_from_a_workspace_is_listed_with_who_brought_it_and_when() {
+        let (dir, glow) = library();
+        let (history, folder) = (History::new(dir.path()), dir.path().join("extensions/haze"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("manifest.json"), json!({"id": "haze"}).to_string()).unwrap();
+        let key = pm_ext_history::key(&folder, "haze");
+        let tree = history.store(&key, &folder, &pm_ext_history::read_folder(&folder).unwrap()).unwrap();
+        let line = {
+            let held = history.lock().unwrap();
+            history.follow_tree(&held, &key, "studio", &[], tree, None).unwrap()
+        };
+        let kit = Author { name: "kit".into(), email: "kit@studio.example".into() };
+        history.commit_with_parents(&key, tree, &[line], &kit, "Pulled").unwrap();
+        let haze = Locked { id: "haze".into(), folder: folder.clone(), key: key.clone(), tree, ..glow };
+        let (listed, _) = versions(dir.path(), &haze, 10).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!((listed[0].by.as_str(), listed[0].what.as_str(), listed[0].now), ("kit", "Pulled", true));
+        assert_ne!(listed[0].at, 0);
     }
     #[test]
     fn a_version_names_what_was_different_and_what_cant_come_back() {

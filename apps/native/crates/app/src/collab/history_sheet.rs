@@ -14,7 +14,7 @@ use std::rc::Rc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
-    /// Seconds since 1970.
+    /// Seconds since 1970, or 0 when nothing says when.
     pub at: i64,
     pub by: String,
     /// What it was, when it was more than a save.
@@ -89,7 +89,12 @@ fn sheet(listed: &Listed, tokens: &pm_design::Tokens) -> Sheet {
     sheet.scroll_from_here();
     let mut under = String::new();
     for entry in &listed.entries {
-        let (time, day) = when(entry.at);
+        // Without a time it is under the day of the one above, and read by
+        // what it was.
+        let (time, day) = match entry.at {
+            0 => (entry.what.clone(), under.clone()),
+            at => when(at),
+        };
         if day != under {
             sheet.heading(&day);
             under = day;
@@ -100,7 +105,9 @@ fn sheet(listed: &Listed, tokens: &pm_design::Tokens) -> Sheet {
             sheet.control(&format!("version:{}", entry.id), &time, button(listed.back, mtm));
         }
         let line = meta(entry);
-        sheet.note(&line, &line, c.muted);
+        if entry.at != 0 {
+            sheet.note(&line, &line, c.muted);
+        }
     }
     if listed.older {
         sheet.control("older", "Earlier Versions", button("Show", mtm));
