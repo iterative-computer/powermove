@@ -11,7 +11,7 @@ use pm_kernel::project_merge::Choice;
 use pm_mcp::sharing::NOTE;
 use pm_project_history::{ObjectId, ProjectHistory, Version};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Why an agent gets no further.
 const PERSON: &str = "Only the person can do this, in the app, with Touch ID or their Mac’s password.";
@@ -141,7 +141,7 @@ pub fn versions(history: &ProjectHistory, args: &Value) -> pm_mcp::Result<Value>
 }
 /// What of a layer differs, as the app calls it.
 fn changed(before: Option<&[u8]>, after: Option<&[u8]>) -> Vec<String> {
-    let read = |bytes: &[u8]| pm_model::json::parse_slice(bytes).unwrap_or_default();
+    let read = |bytes: &[u8]| pm_model::json::parse_bytes(bytes).unwrap_or_default();
     match (before, after) {
         (None, _) => vec!["added".into()],
         (_, None) => vec!["removed".into()],
