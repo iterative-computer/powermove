@@ -12,7 +12,7 @@ import { syncError, V2Error } from '../v2-error';
 import { blockedTrees, type Origin } from './blocks';
 import { othersIn, settle } from './guests';
 import { key, Marks } from './marks';
-import { libraryOf, type Line } from './refs';
+import { libraryOf, type Branch, type Line } from './refs';
 
 export type LineMove = z.infer<typeof Wire>;
 
@@ -163,13 +163,13 @@ export abstract class Lines {
   }
 
   /** Brings every project one of these moves matters to up to date for its guests, or asks for the yes that needs. */
-  protected async settle(withhold: boolean): Promise<void> {
+  protected async settle(withhold: boolean, branch: Branch = null): Promise<void> {
     const { tx, access: { projectId, workspaceId } } = this, library = await libraryOf(tx, workspaceId);
     const others = rowsOf<{ id: string }>(await tx.execute(sql`select distinct p.id from projects p join project_extensions pe on pe.project_id = p.id
       where p.workspace_id = ${workspaceId}::uuid and p.deleted_at is null and p.id is distinct from ${projectId}::uuid and pe.used and pe.id in ${list(this.moves.map(({ id }) => id))} order by p.id`)).map(({ id }) => id);
     const exposures: Exposure[] = [];
     for (const id of [...(projectId === null ? [] : [projectId]), ...others]) {
-      const exposure = await settle(tx, id, library);
+      const exposure = await settle(tx, id, library, id === projectId ? branch : undefined);
       // Not a guest's to answer, nor to hear of.
       if (exposure && !this.guest) exposures.push(exposure);
     }

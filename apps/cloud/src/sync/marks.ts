@@ -12,6 +12,7 @@ import { sql } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
 import { closureOf, everything } from '../objects/closure';
+import { heads } from './refs';
 
 export interface Mark { guest: string | null; at: string }
 export const key = ({ id, tree }: { id: string; tree: string }) => `${id} ${tree}`;
@@ -56,7 +57,7 @@ export class Marks {
     return rowsOf<Mark>(await tx.execute(sql`select case when g.workspace_id = ${workspaceId}::uuid then g.guest end as guest, min(g.at)::text as at from guest_content g where g.accepted_at is null and g.sha in ${list(files)}
       and (g.workspace_id = ${workspaceId}::uuid or ${elsewhere(sql`g.workspace_id`, workspaceId, userId)} and g.guest is distinct from ${userId}
         and not exists (select 1 from guest_content a where a.workspace_id = ${workspaceId}::uuid and a.sha = g.sha and a.accepted_at is not null))
-      and (g.extension_id = ${extensionId} or exists (select 1 from projects p join project_refs f on f.project_id = p.id join object_links c on c.sha in (f.commit, f.guest_commit) join object_links t on t.sha = c.tree join object_links l on l.sha = t.facts->>'lock'
+      and (g.extension_id = ${extensionId} or exists (select 1 from projects p join ${heads} f on f.project_id = p.id join object_links c on c.sha in (f.commit, f.guest_commit) join object_links t on t.sha = c.tree join object_links l on l.sha = t.facts->>'lock'
         cross join lateral jsonb_array_elements(l.facts->'extensions') e join project_versions v on v.project_id = p.id and v.id = e->>'id' and v.tree = e->>'tree' and ${unaccepted}
         where p.workspace_id = g.workspace_id and e->>'extensionId' = g.extension_id))
       group by 1 order by min(g.at)`));

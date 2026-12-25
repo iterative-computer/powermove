@@ -110,7 +110,8 @@ export const Renders = {
     extensions: z.array(z.union([z.strictObject(Running), z.strictObject(RunningFromStore)])).max(500), settings: RenderSettings,
   })), Res: RenderRequest },
   /** GET /renders/people: who can be asked to render the newest version the caller reads, last seen first, and which of its
-      files aren't in the cloud (`commit` null: there is no version yet). Someone has a `drive` file when `by` is them. */
+      files aren't in the cloud (`commit` null: there is no version yet). Someone has a `drive` file when `by` is them.
+      GET /branches/:branchId/renders/people is the same for a branch. */
   People: { Req: Req(Project), Res: z.object({ commit: Sha1.nullable(), people: z.array(RenderPerson), absent: z.array(RenderFile) }) },
   /** GET /renders/:renderId, with the version's files that aren't in the cloud. */
   Get: { Req: Req(One), Res: z.object({ request: RenderRequest, absent: z.array(RenderFile) }) },
