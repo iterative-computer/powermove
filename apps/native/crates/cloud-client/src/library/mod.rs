@@ -55,7 +55,7 @@ pub trait Folders {
     /// As [`crate::shared::Mac::take`].
     fn take(&self, take: &Take<'_>) -> std::result::Result<Taken, String>;
     /// Moves the Library's extension `id` to the archive, as deleting it
-    /// does. Nothing to do when it is gone.
+    /// does. An error when it isn't there: it wasn't removed.
     fn remove(&self, id: &str) -> std::result::Result<(), String>;
     /// Folders or the registry changed: what runs is loaded again.
     fn changed(&self);

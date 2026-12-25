@@ -13,6 +13,7 @@ use crate::wire::{
 use pm_ext_history::{Clash, ObjectId};
 use pm_kernel::project_merge::Conflict;
 use pm_model::json::to_canonical_string;
+use pm_project_history::undone::TakenOut;
 use pm_text::project_fonts;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -72,6 +73,9 @@ pub enum Question {
     /// Data this version of the app doesn't know and won't send: the others
     /// won't have it. [`Reply::Yes`].
     StaysHere(Vec<String>),
+    /// The person brought back an earlier version, and this work of others
+    /// isn't in it: they lose it too. [`Reply::Yes`].
+    TakesOut(TakenOut),
     /// The workspace's members will be able to read and use these.
     /// [`Reply::Yes`], which the person signs, gives the workspace a copy of
     /// its own.
@@ -170,6 +174,9 @@ impl Question {
             Self::OldFiles(files) => json!({ "kind": "oldFiles", "files": files }),
             Self::NoSmallCopy(files) => json!({ "kind": "noSmallCopy", "files": files }),
             Self::StaysHere(fields) => json!({ "kind": "staysHere", "fields": fields }),
+            Self::TakesOut(out) => {
+                json!({ "kind": "takesOut", "restore": out.restore, "names": out.names, "others": out.others, "by": out.by })
+            }
             Self::Joins {
                 workspace,
                 extensions,

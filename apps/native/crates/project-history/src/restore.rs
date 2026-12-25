@@ -3,6 +3,7 @@
 //! save. What the project is on this Mac stays: its id, the comments people
 //! made since, notes and paths. What can't come back exactly is named first.
 use crate::keeper::linked;
+use crate::undone::{PULLED, RESTORED};
 use crate::{Files, ObjectId, ProjectHistory, Result, storage};
 use pm_kernel::Call;
 use pm_kernel::media_archive::sampled_fingerprint;
@@ -93,12 +94,16 @@ impl ProjectHistory {
         let current = shared_tree::split(now).map_err(storage)?;
         let Whole { mut project, fonts, gone } = self.whole(&files, &self.with_local(&current.local)?)?;
         let members = project.as_object_mut().expect("a joined project");
-        for kept in ["id", "comments"] {
+        for kept in ["id", "comments", PULLED] {
             match now.get(kept) {
                 Some(value) => members.insert(kept, value.clone()),
                 None => members.remove(kept),
             };
         }
+        match self.restoring(commit)? {
+            Some(restored) => members.insert(RESTORED, restored),
+            None => members.remove(RESTORED),
+        };
         let known = shared_tree::media(&files).map_err(storage)?;
         let mut inexact = inexact(&project, now, &known, file, media);
         inexact.extend(gone.into_iter().map(|family| Inexact::FontMissing { family }));

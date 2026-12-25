@@ -4,7 +4,7 @@
 //! the list of blocked versions.
 use super::{Link, Removed, Shared, ask::Extension, lock::Lock};
 use crate::{
-    Result,
+    Error, Result,
     wire::{
         ExtensionCloudId, ExtensionId, Sha1, Uuid,
         people::Role,
@@ -12,7 +12,10 @@ use crate::{
     },
 };
 use pm_ext_history::ObjectId;
-use pm_project_history::BranchId;
+use pm_project_history::{
+    BranchId,
+    undone::{PastPull, undone},
+};
 use std::collections::BTreeMap;
 
 /// Where a project is against the cloud.
@@ -31,7 +34,12 @@ pub struct State {
     pub arriving: bool,
     /// Versions and extensions changed here that a push would send.
     pub ahead: usize,
+    /// As the open project was then; [`State::at`] for what it is now.
     pub behind: Behind,
+    /// What others changed that was never pulled.
+    pub newer: Behind,
+    /// The pulls there were: one that was undone isn't pulled.
+    pub pulls: Vec<PastPull>,
     /// Newer versions exist that a member has to let guests read first.
     pub waiting: bool,
     /// Extensions held in this project that carry a guest's change no member
@@ -51,7 +59,30 @@ pub struct Behind {
     /// for someone this account isn't to know.
     pub by: Vec<String>,
 }
+impl State {
+    /// The same for a project that says it holds `pulled`.
+    pub fn at(mut self, pulled: Option<ObjectId>) -> Self {
+        self.behind = self.newer.clone();
+        self.behind.again(&undone(&self.pulls, pulled));
+        self
+    }
+    /// Whether some of what is behind was pulled before.
+    pub fn undone(&self) -> bool {
+        self.behind.changes > self.newer.changes
+    }
+}
 impl Behind {
+    /// Adds what `undone` brought, the oldest first.
+    pub(super) fn again(&mut self, undone: &[&PastPull]) {
+        for pull in undone.iter().rev() {
+            self.changes += pull.brought.changes;
+            for name in &pull.brought.by {
+                if !self.by.contains(name) {
+                    self.by.push(name.clone());
+                }
+            }
+        }
+    }
     pub fn count(&self) -> usize {
         self.changes + self.extensions.len()
     }
@@ -131,7 +162,7 @@ impl Shared<'_> {
         if behind.extensions.is_empty() && behind.changes == 0 && lacking {
             behind.changes = 1;
         }
-        Ok(Some(State {
+        let state = State {
             role: refs.role,
             branch,
             there,
@@ -139,14 +170,17 @@ impl Shared<'_> {
             newest: refs.project.as_ref().filter(|_| there && !arriving).map(|project| project.commit.0),
             arriving,
             ahead,
-            behind,
+            behind: Behind::default(),
+            newer: behind,
+            pulls: self.history.pulls()?,
             waiting: refs.project.as_ref().map_or(refs.role.is_guest(), |project| project.waiting),
             guests_changes: (refs.held.iter())
                 .filter(|held| !held.guests.accepted())
                 .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guests.clone()))
                 .collect(),
             blocked: self.blocked(&link, &lock)?,
-        }))
+        };
+        Ok(Some(state.at(self.mac.pulled().map_err(Error::Here)?)))
     }
     fn blocked(&self, link: &Link, lock: &Lock) -> Result<Vec<Extension>> {
         let registry = self.registry()?;

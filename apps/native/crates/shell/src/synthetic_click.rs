@@ -29,10 +29,12 @@ thread_local! {
     /// While a click made here fires; true once it was refused.
     static FIRING: Cell<Option<bool>> = const { Cell::new(None) };
 }
-/// Whether `command` came from a click made here, and is the person's alone:
-/// a press of it sends their work to others.
+/// Commands that are the person's alone: they send their work to others, or
+/// hold it back.
+const PERSONS: [&str; 5] = ["share", "sync", "sync.pause", "sync.resume", "sync.stop"];
+/// Whether `command` came from a click made here, and is the person's alone.
 pub(crate) fn refuses(command: &str) -> bool {
-    let refused = command == "sync" && FIRING.get().is_some();
+    let refused = PERSONS.contains(&command) && FIRING.get().is_some();
     if refused {
         FIRING.set(Some(true));
     }
@@ -78,6 +80,15 @@ pub fn click(window: &NSWindow, x: f64, y: f64) -> Clicked {
     let Some(mut view) = root.hitTest(at) else {
         return Clicked::Nothing;
     };
+    // A toolbar item can answer for the button it holds.
+    let holds = |v: &NSView| {
+        v.isKindOfClass(NSControl::class()) && v.mouse_inRect(v.convertPoint_fromView(at, Some(&root)), v.bounds())
+    };
+    if !view.isKindOfClass(NSControl::class())
+        && let Some(held) = view.subviews().iter().find(|v| holds(v))
+    {
+        view = held;
+    }
     loop {
         // An icon or a label inside a button is a control too in AppKit
         // (`NSImageView`, `NSTextField`); the button holding it is the target.

@@ -15,7 +15,7 @@ use pm_cloud_client::{
     transfer::Transfer,
     wire::{Uuid, people::Workspace},
 };
-use pm_ext_history::History;
+use pm_ext_history::{History, registry};
 use pm_kernel::KernelHandle;
 use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
 
@@ -39,11 +39,11 @@ pub fn put_back(profile: &Path, id: &str) -> Result<(), String> {
     let failed = |e: pm_ext_history::Error| e.0;
     let history = History::new(profile);
     let held = ext_write::hold(&history).map_err(failed)?;
-    let root = profile.join("extensions");
-    let folder = root.join(id);
-    if std::fs::symlink_metadata(&folder).is_ok() {
+    if library_folder(profile, id).is_some() {
         return Ok(());
     }
+    let root = profile.join(registry::LIBRARY[1]);
+    let folder = root.join(id);
     let key = pm_ext_history::key(&folder, id);
     let last = history.log(&key, usize::MAX).map_err(failed)?.into_iter().find(|v| v.tree != pm_ext_history::no_files());
     let tree = last.ok_or("Its files aren’t on this Mac any more.")?.tree;
@@ -58,6 +58,12 @@ pub fn put_back(profile: &Path, id: &str) -> Result<(), String> {
         .and_then(|write| write.complete(&held, |_| Ok(())))
         .map(drop)
         .map_err(|e| store_install::said(e, "It couldn’t be put back. Try again."))
+}
+
+/// The folder the Library loads `id` from.
+fn library_folder(profile: &Path, id: &str) -> Option<PathBuf> {
+    let mut folders = registry::LIBRARY.iter().rev().map(|root| profile.join(root).join(id));
+    folders.find(|folder| std::fs::symlink_metadata(folder).is_ok())
 }
 
 pub struct OwnLibrary {
@@ -126,11 +132,8 @@ impl Folders for OwnLibrary {
         take(&self.profile, wanted)
     }
     fn remove(&self, id: &str) -> Result<(), String> {
-        let folder = self.profile.join("extensions").join(id);
-        if std::fs::symlink_metadata(&folder).is_err() {
-            return Ok(());
-        }
-        let store = store_host::marker(&folder)
+        let store = library_folder(&self.profile, id)
+            .and_then(|folder| store_host::marker(&folder))
             .and_then(|marker| marker["repoId"].as_str().map(str::to_owned));
         store_install::archive(&self.kernel, &self.profile, id).map_err(|e| {
             store_install::said(e, "Its files couldn’t be moved to the archive.")

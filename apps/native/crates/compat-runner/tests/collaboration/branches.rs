@@ -38,11 +38,6 @@ impl Desk {
     fn sets(&self, layer: &str, to: &str) {
         self.edit(|project| layers_of(project, layer, to));
     }
-    fn undo(&self) {
-        let mac = &self.here.mac;
-        let request = Request::new(Caller::native(), Call::History(HistoryCall::Undo));
-        mac.kernel.call_blocking(&mac.session.project, request).unwrap();
-    }
     /// What layer `id` is called in the newest version of branch `name`.
     fn says(&self, name: &str, id: &str) -> String {
         let history = self.history();
@@ -242,7 +237,7 @@ fn each_branch_keeps_its_undo_and_its_footage() {
     let now = desk.project();
     assert_eq!((names(&now)["b"].as_str(), now["assets"].as_object().map_or(0, |all| all.len())), ("b", 0));
     // Main's own steps, not Short's.
-    desk.undo();
+    desk.does(HistoryCall::Undo);
     assert_eq!(names(&desk.project())["a"], "a");
     assert_eq!(desk.undo_label(), None);
     desk.sets("a", "Main");
@@ -251,7 +246,7 @@ fn each_branch_keeps_its_undo_and_its_footage() {
     assert_eq!((names(&now)["a"].as_str(), names(&now)["b"].as_str()), ("One", "Short"));
     let there = now["assets"]["clip"]["path"].as_str().map(fs::read_to_string);
     assert_eq!(there.and_then(Result::ok).as_deref(), Some("a clip"));
-    desk.undo();
+    desk.does(HistoryCall::Undo);
     assert_eq!(names(&desk.project())["b"], "b");
     // A switch says what it was, and what changed in between.
     let history = desk.history();
@@ -265,6 +260,38 @@ fn each_branch_keeps_its_undo_and_its_footage() {
     assert_eq!(desk.branch(), "Short");
     desk.switch("Main");
     assert_eq!(names(&desk.project())["a"], "Main");
+}
+
+/// Which pulls the project holds is each branch's own.
+#[test]
+fn a_pull_undone_on_one_branch_is_offered_again_there_only() {
+    let p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
+    p.two.branch_off("Short");
+    p.two.push();
+    p.two.switch("Main");
+    p.one.sets("a", "Sam's");
+    p.one.push();
+    p.two.pull();
+    p.two.does(HistoryCall::Undo);
+    assert_eq!((names(&p.two.project())["a"].as_str(), p.two.state().behind.count()), ("a", 1));
+    p.two.switch("Short");
+    let state = p.two.state();
+    assert_eq!((state.behind.count(), state.ahead, state.undone()), (0, 0, false));
+    p.two.sets("b", "Short's");
+    p.two.push();
+    p.two.switch("Main");
+    let state = p.two.state();
+    assert_eq!((state.behind.count(), state.undone()), (1, true));
+    assert!(matches!(p.two.try_push(&Answers::default(), None), Pushed::PullFirst));
+    // Merged into it, the branch brings only what is its own.
+    p.two.merge("Short", "Main", &Answers::default());
+    assert_eq!(p.two.state().behind.count(), 1);
+    p.two.pull();
+    let now = names(&p.two.project());
+    assert_eq!((&*now["a"], &*now["b"]), ("Sam's", "Short's"));
+    p.two.push();
+    p.one.pull();
+    same(&p.one, &p.two);
 }
 
 /// Footage only a branch has, which others may not have been given yet.
@@ -420,7 +447,7 @@ fn a_merge_with_a_clash_asks_before_anything_changes() {
     assert!(matches!(two.merge("Short", "Main", &answers), Pulled::Done(_)));
     assert_eq!((names(&two.project())["a"].as_str(), two.branch().as_str()), ("Short's", "Main"));
     // One undo takes it back, and Main is Main again.
-    two.undo();
+    two.does(HistoryCall::Undo);
     assert_eq!(names(&two.project())["a"], "Main's");
     assert!(matches!(two.merge("Short", "Main", &answers), Pulled::Nothing), "it was merged");
 }
@@ -492,18 +519,24 @@ fn a_history_started_again_leaves_each_their_branch() {
     p.two.push();
     p.two.sets("a", "Not pushed");
     p.one.state();
+    // Not over work the person starting it hasn't seen.
+    p.two.push();
+    let refused = p.one.shared(|shared| shared.start_again(&[]));
+    assert_eq!(refused.unwrap_err().to_string(), "Somebody changed this project meanwhile. Look at it again first.");
+    p.two.sets("b", "Not pushed either");
+    p.one.state();
     p.one.shared(|shared| shared.start_again(&[])).unwrap();
     p.one.state();
     assert_eq!(p.one.branches(), ["Main"]);
     let state = p.two.state();
     assert_eq!((state.there, p.two.branch().as_str()), (false, "Short"));
     let hers = names(&p.two.project());
-    assert_eq!((&*hers["a"], &*hers["b"]), ("Not pushed", "Short's"));
+    assert_eq!((&*hers["a"], &*hers["b"]), ("Not pushed", "Not pushed either"));
     p.two.pull();
     p.two.push();
     p.one.state();
     p.one.switch("Short");
     same(&p.one, &p.two);
     let shared = names(&p.one.project());
-    assert_eq!((&*shared["a"], &*shared["b"]), ("Not pushed", "Short's"));
+    assert_eq!((&*shared["a"], &*shared["b"]), ("Not pushed", "Not pushed either"));
 }

@@ -890,10 +890,10 @@ impl Backend {
         if action["action"] == "account.bring-sign-ins" {
             return Ok(true);
         }
-        let latest = self.settings_snapshot()?;
-        let offered = latest["rows"]
-            .as_array()
-            .and_then(|rows| rows.iter().find(|row| row["id"] == action["id"]))
+        let mut latest = self.settings_snapshot()?;
+        let offered = crate::models::shown_rows(&mut latest)
+            .into_iter()
+            .find(|row| row["id"] == action["id"])
             .is_some_and(|row| {
                 ["action", "secondaryAction", "codeAction"].iter().any(|k| row[*k] == action["action"])
                     && row["disabled"] != true

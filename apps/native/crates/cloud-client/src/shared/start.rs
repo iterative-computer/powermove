@@ -12,7 +12,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Sha1, Uuid,
         people::{FoundProject, Project},
-        sync::{LineMove, Newest, Restart},
+        sync::{BranchAt, LineMove, Newest, Restart},
     },
 };
 use pm_ext_history::{Author, Choices, HELD, ObjectId, registry};
@@ -339,6 +339,10 @@ impl Shared<'_> {
         let Some(from) = from.filter(|from| self.history.head().ok() == Some(Some(from.0))) else {
             return Err(Error::Here("Push and pull first, so that this is the newest version.".into()));
         };
+        // As this Mac last saw them, which is what the person was shown.
+        let shown = (self.history.branches()?.into_iter())
+            .filter_map(|b| Some(BranchAt { id: Uuid::new(b.id.as_str())?, commit: Sha1(b.cloud?) }))
+            .collect();
         let history = self.extensions();
         let mut moves = vec![];
         for id in lines {
@@ -365,7 +369,7 @@ impl Shared<'_> {
             from,
             to: Sha1(to),
             extensions: moves,
-            branches: refs.branches.iter().flatten().map(|branch| branch.id.clone()).collect(),
+            branches: shown,
         };
         let action = Action::StartHistoryAgain {
             project: link.project.clone(),
@@ -375,7 +379,12 @@ impl Shared<'_> {
             branches: restart.branches.clone(),
         };
         let yes = self.signed(&action, "start this project’s history again")?;
-        self.cloud.restart(&link.project, &restart, yes)?;
+        self.cloud.restart(&link.project, &restart, yes).map_err(|error| match error {
+            Error::Refused(no) if no.code == "changed" => {
+                Error::Here("Somebody changed this project meanwhile. Look at it again first.".into())
+            }
+            error => error,
+        })?;
         self.pull(Pull { answers: &super::Answers::default() })
     }
     /// Has the history `key` hold the files `loaded` has now.

@@ -112,6 +112,9 @@ pub enum Taken {
 /// What only the app can do for a project, open in a window or not.
 pub trait Mac {
     fn open(&self) -> std::result::Result<Open, String>;
+    /// The last pull the open project holds
+    /// ([`pm_project_history::undone::pulled`]).
+    fn pulled(&self) -> std::result::Result<Option<ObjectId>, String>;
     /// Makes `project` the open one, set in `fonts`, whose files are in the
     /// profile's font cache: in one undo step called `label`, or none where
     /// it is all that already. Unless it changed since `at`: then nothing

@@ -18,7 +18,7 @@ mod probes;
 #[doc(hidden)]
 pub use probes::{
     ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
-    glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
+    click_toolbar_item, glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
 use coedit_presence::CoeditPresence;
 pub use flowchart::FlowchartRow;
@@ -1088,8 +1088,9 @@ define_class!(
                     Some(NSEventType::KeyDown) => pm_telemetry::Via::Shortcut,
                     _ => pm_telemetry::Via::Menu,
                 };
-                crate::telemetry::command(name, via);
-                self.send(Command { name: name.clone(), args: args.clone(), token: None });
+                if self.send(Command { name: name.clone(), args: args.clone(), token: None }) {
+                    crate::telemetry::command(name, via);
+                }
             }
         }
         /// Dynamic menu rows carry their command in `representedObject`.
@@ -1245,7 +1246,9 @@ define_class!(
                     }
                     route(number, format!("showPage:{index}"));
                 }
-                None => self.send(Command { name: format!("showPage:{tag}"), args: vec![], token: None }),
+                None => {
+                    self.send(Command { name: format!("showPage:{tag}"), args: vec![], token: None });
+                }
             }
         }
         #[unsafe(method(closePage:))]
@@ -1255,7 +1258,9 @@ define_class!(
                 Some((number, index)) => {
                     route(number, format!("closePage:{index}"));
                 }
-                None => self.send(Command { name: format!("closePage:{tag}"), args: vec![], token: None }),
+                None => {
+                    self.send(Command { name: format!("closePage:{tag}"), args: vec![], token: None });
+                }
             }
         }
         #[unsafe(method(closeTab:))]
@@ -1496,19 +1501,16 @@ define_class!(
             } else {
                 usize::MAX
             };
-            if let Some((command, _, _)) = TOOLS.get(tool_index)
-                && let Some(tx) = &self.ivars().sender {
+            if let Some((command, _, _)) = TOOLS.get(tool_index) {
                 let double_click = NSApplication::sharedApplication(self.mtm())
                     .currentEvent().is_some_and(|event| {
                         matches!(event.r#type(), NSEventType::LeftMouseDown | NSEventType::LeftMouseUp)
                             && event.clickCount() == 2
                     });
                 let command = toolbar_click_command(command, double_click);
-                if crate::synthetic_click::refuses(command) {
-                    return;
+                if self.send(Command { name: command.to_string(), args: vec![], token: None }) {
+                    crate::telemetry::command(command, pm_telemetry::Via::Toolbar);
                 }
-                crate::telemetry::command(command, pm_telemetry::Via::Toolbar);
-                let _ = tx.try_send(Command { name: command.to_string(), args: vec![], token: None });
             }
         }
         #[unsafe(method(flatTool:))]
@@ -1524,15 +1526,9 @@ define_class!(
                         ) && event.clickCount() == 2
                     });
                 let command = toolbar_click_command(command, double_click);
-                if crate::synthetic_click::refuses(command) {
-                    return;
+                if self.send(Command { name: command.to_string(), args: vec![], token: None }) {
+                    crate::telemetry::command(command, pm_telemetry::Via::Toolbar);
                 }
-                crate::telemetry::command(command, pm_telemetry::Via::Toolbar);
-                self.send(Command {
-                    name: command.to_string(),
-                    args: vec![],
-                    token: None,
-                });
             }
         }
         #[unsafe(method(flatVectorTool:))]
@@ -1572,12 +1568,18 @@ impl Target {
             ]
         }
     }
-    fn send(&self, cmd: Command) {
+    /// Everything the chrome's controls and menus do goes through here. False
+    /// when it is only the person's to press and a click made here pressed it.
+    fn send(&self, cmd: Command) -> bool {
+        if crate::synthetic_click::refuses(&cmd.name) {
+            return false;
+        }
         if let Some(tx) = &self.ivars().sender {
             let _ = tx.try_send(cmd);
         } else {
             active_send(cmd);
         }
+        true
     }
 }
 /// Editor windows share one tab identity (`tab_windows`, Merge All Windows).

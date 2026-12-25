@@ -15,6 +15,8 @@ mod interrupted;
 mod library;
 #[path = "collaboration/steps.rs"]
 mod steps;
+#[path = "collaboration/undone.rs"]
+mod undone;
 
 use pm_agents::inference::{PowermoveAccount, Session};
 use pm_cloud_client::{
@@ -498,6 +500,11 @@ impl Desk {
         let request = Request::new(Caller::native(), call);
         let done = mac.kernel.call_blocking(&mac.session.project, request).unwrap();
         assert!(matches!(done.reply, pm_kernel::Reply::Applied { .. }), "{:?}", done.reply);
+    }
+    fn does(&self, history: HistoryCall) {
+        let mac = &self.here.mac;
+        let request = Request::new(Caller::native(), Call::History(history));
+        mac.kernel.call_blocking(&mac.session.project, request).unwrap();
     }
     fn undo_label(&self) -> Option<String> {
         let mac = &self.here.mac;
@@ -1231,6 +1238,17 @@ fn a_render_asked_for_is_drawn_from_what_was_asked() {
     // The answer got lost: the same request.
     let Asking::Asked(again) = ask(&p.two, &id(1), &p.sam) else { panic!() };
     assert_eq!((again.id, asked.state), (asked.id, RenderState::Asked));
+    // Each of their agents can say how far it is.
+    let told = |desk: &Desk| {
+        let status = |shared: &Shared<'_>| {
+            Ok(pm_compat_runner::shared_tools::call(shared, "project_history", &json!({ "op": "status" })).unwrap())
+        };
+        desk.here.shared(By::Agent, status).unwrap()["renders"].clone()
+    };
+    for desk in [&p.one, &p.two] {
+        let renders = told(desk);
+        assert_eq!((&renders[0]["to"], &renders[0]["state"]), (&json!(p.sam.1.account.name), &json!("asked")));
+    }
 
     let (cloud, link, transfer) = (p.sam.cloud(), p.one.link(), Transfer::default());
     let project = cloud.project(&link).unwrap();
@@ -1279,6 +1297,8 @@ fn a_render_asked_for_is_drawn_from_what_was_asked() {
     assert!(matches!(ask(&p.one, &id(2), &p.ada), Asking::Asked(_)));
     theirs.decline_render(&link, &id(2)).unwrap();
     assert_eq!(cloud.render(&link, &id(2)).unwrap().request.state, RenderState::Declined);
+    let renders = told(&p.one);
+    assert_eq!((&renders[0]["state"], &renders[1]["state"]), (&json!("declined"), &json!("done")));
 }
 
 /// Frames in a folder, read from there: the folder stays, the frames travel.

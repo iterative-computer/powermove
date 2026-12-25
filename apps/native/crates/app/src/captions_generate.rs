@@ -436,7 +436,7 @@ impl Controller {
         let Some(store) = transcription::store() else {
             return self.note("Transcription isn’t available here.".into(), cx);
         };
-        if !transcription::can_transcribe(true) {
+        if !transcription::can_transcribe(true, Some(&published.project)) {
             let reason = if store.active().is_some() {
                 "Captions need a speech model that times each word."
             } else {

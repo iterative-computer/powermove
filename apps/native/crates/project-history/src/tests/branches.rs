@@ -324,7 +324,7 @@ fn merging_a_branch_moves_only_the_one_it_goes_into() {
     let both = s.history.commit_merge(project("short"), [one, two], &me(), "Merged Short").unwrap();
     let stage = s.history.stage().unwrap();
     fs::write(stage.dir().join("document"), "short").unwrap();
-    stage.ready(both, None, "Merged Short", serde_json::Value::Null).unwrap();
+    stage.ready(both, None, "Merged Short", Brought::default(), serde_json::Value::Null).unwrap();
     s.history.finish(&mut Switch(s.profile.path().join("film.pmv"))).unwrap();
     assert_eq!((s.history.head().unwrap(), s.history.cloud_head().unwrap()), (Some(both), None));
     assert_eq!(s.history.newest_on(&short).unwrap(), Some(two));

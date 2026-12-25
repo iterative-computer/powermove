@@ -5,6 +5,7 @@
 use super::{
     Answers, Asked, Link, Loaded, Settled, Shared, Step, Stop, Uses,
     ask::{Conflicts, Extension, Question, Side, Sides, font_clash},
+    check::Behind,
     lines::author,
     lock::{EXTENSIONS, FONTS, FromStore, Lock, canonical},
     media::{self, Kind, Named, Places, named},
@@ -25,7 +26,11 @@ use pm_model::{
     Value,
     shared_tree::{self, Files, Media},
 };
-use pm_project_history::{ProjectHistory, SavedFile, pull::Pull as Journal};
+use pm_project_history::{
+    ProjectHistory, SavedFile,
+    pull::Pull as Journal,
+    undone::{Brought, PULLED, PastPull, pulled},
+};
 use pm_text::project_fonts::{self, FontsLock, LockedFace};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -257,8 +262,13 @@ impl Shared<'_> {
         let at = open.at;
         self.fetch_project(&link, cloud)?;
 
+        let mut conflicts = Conflicts::default();
         // One that is still arriving has nothing of its own.
-        let ours = from.map_or(Ok(Files::new()), |from| self.history.files(from))?;
+        let own = from.map_or(Ok(Files::new()), |from| self.history.files(from))?;
+        // A pull that was undone isn't pulled: what it brought comes again.
+        let held = pulled(&open.project);
+        let undone = self.undone(held)?;
+        let ours = self.again(&own, &undone, pull.answers, &mut conflicts)?;
         let parting = match from {
             Some(from) => self.history.parting(from, cloud)?,
             None => None,
@@ -295,18 +305,18 @@ impl Shared<'_> {
                 locked.entries.insert(id, entry);
             }
         }
-        let mut conflicts = Conflicts::default();
         let (plans, missing) =
             self.plan(&link, &refs, &uses, &links, &before, &mut locked, pull.answers, &mut conflicts)?;
 
         let merges = from.is_some() && base != Some(cloud) && base != from;
+        let again = base == Some(cloud) && !undone.is_empty();
         let mut files = theirs.clone();
         let mut fonts = media::fonts(theirs)?;
         if merges {
             let merged = project_merge::merge(&base_files, &ours, theirs, &pull.answers.project)
                 .map_err(media::here)?;
             files = merged.files;
-            conflicts.project = merged.conflicts;
+            conflicts.project.extend(merged.conflicts);
             conflicts.sides = from.map(|ours| Sides { base, ours, theirs: cloud });
             let ours = media::fonts(&ours)?;
             let (both, clashes) = project_fonts::merge(&media::fonts(&base_files)?, &ours, &fonts);
@@ -316,7 +326,7 @@ impl Shared<'_> {
             return Err(Question::Conflicts(conflicts).ask().into());
         }
         let ends = self.ends(&locked, &refs)?;
-        if base == Some(cloud) && plans.is_empty() && ends.is_empty() {
+        if base == Some(cloud) && !again && plans.is_empty() && ends.is_empty() {
             self.part(&link, &links.ended)?;
             if there {
                 self.history.set_cloud_head(cloud)?;
@@ -324,8 +334,8 @@ impl Shared<'_> {
             return Ok(Round::Done(Pulled::Nothing));
         }
 
-        let label = self.label(&link, base, cloud, &plans)?;
-        let to = if let Some(from) = from.filter(|_| merges) {
+        let (label, behind) = self.label(&link, base, cloud, &undone, &plans)?;
+        let to = if let Some(from) = from.filter(|_| merges || again) {
             let mut known = locked.clone();
             known.entries.retain(|id, _| !uses.joining.contains(id));
             files.insert(EXTENSIONS.into(), known.bytes());
@@ -341,7 +351,7 @@ impl Shared<'_> {
         if let Some(from) = from.filter(|_| !related) {
             self.history.stands_for(to, from)?;
         }
-        let (arrived, not_here) = self.bring_files(&link, &ours, &files)?;
+        let (arrived, not_here) = self.bring_files(&link, &own, &files)?;
 
         // Everything is here. From the last look on, nothing may have moved.
         let stage = self.history.stage()?;
@@ -366,7 +376,8 @@ impl Shared<'_> {
         let choices = serde_json::to_vec(&pull.answers.extensions).map_err(media::here)?;
         std::fs::write(stage.dir().join(CHOICES), choices).map_err(media::here)?;
         let writes = serde_json::to_value(writes).map_err(media::here)?;
-        stage.ready(to, there.then_some(cloud), &label, writes)?;
+        let brought = Brought { before: held, changes: behind.changes.max(1), by: behind.by };
+        stage.ready(to, there.then_some(cloud), &label, brought, writes)?;
         self.finish(pull.answers)?;
         Ok(Round::Done(Pulled::Done(Arrived {
             label,
@@ -653,20 +664,57 @@ impl Shared<'_> {
         link: &Link,
         base: Option<ObjectId>,
         cloud: ObjectId,
+        undone: &[PastPull],
         plans: &[Plan],
-    ) -> Result<String> {
-        if base == Some(cloud) {
+    ) -> Result<(String, Behind)> {
+        let mut behind = Behind::default();
+        if base == Some(cloud) && undone.is_empty() {
             let names: BTreeSet<_> = plans.iter().map(|plan| plan.write.id.as_str()).collect();
-            return Ok(match names.into_iter().collect::<Vec<_>>()[..] {
+            let label = match names.into_iter().collect::<Vec<_>>()[..] {
                 [one] => format!("Updated {one}"),
                 ref all => format!("Updated {} extensions", all.len()),
-            });
+            };
+            return Ok((label, behind));
         }
-        let (count, by) = self.behind(link, base)?;
-        // As the title bar counted them ([`super::check::Behind::count`]).
-        let count = (count + plans.len()).max(1);
+        if base != Some(cloud) {
+            (behind.changes, behind.by) = self.behind(link, base)?;
+        }
+        behind.again(&undone.iter().collect::<Vec<_>>());
+        // As the title bar counted them ([`Behind::count`]).
+        let count = (behind.changes + plans.len()).max(1);
         let changes = if count == 1 { "1 change".to_owned() } else { format!("{count} changes") };
-        Ok(format!("Pulled {changes}{}", super::check::from(&by)))
+        Ok((format!("Pulled {changes}{}", super::check::from(&behind.by)), behind))
+    }
+    /// The pulls a project that says it holds `held` was taken back from, the
+    /// oldest first.
+    pub(super) fn undone(&self, held: Option<ObjectId>) -> Result<Vec<PastPull>> {
+        let last = self.history.pulls()?.last().map(|pull| pull.to);
+        Ok(self.history.undone_since(last, held)?)
+    }
+    /// `ours` with what each of `undone` had brought in it again.
+    fn again(
+        &self,
+        ours: &Files,
+        undone: &[PastPull],
+        answers: &Answers,
+        conflicts: &mut Conflicts,
+    ) -> Result<Files> {
+        let mut ours = ours.clone();
+        for pull in undone {
+            let (was, is) = (self.history.files(pull.from)?, self.history.files(pull.to)?);
+            let lock = |files: &Files| Lock::read(files.get(EXTENSIONS).map(Vec::as_slice));
+            let locked = Lock::merge(&lock(&was)?, &lock(&ours)?, &lock(&is)?);
+            let (both, clashes) =
+                project_fonts::merge(&media::fonts(&was)?, &media::fonts(&ours)?, &media::fonts(&is)?);
+            let merged =
+                project_merge::merge(&was, &ours, &is, &answers.project).map_err(media::here)?;
+            conflicts.project.extend(merged.conflicts);
+            ours = merged.files;
+            ours.insert(EXTENSIONS.into(), locked.bytes());
+            let fonts = settle_fonts(both, clashes, answers, conflicts);
+            ours.insert(FONTS.into(), canonical(&fonts.to_value()));
+        }
+        Ok(ours)
     }
 
     /// Makes the shared version `cloud` the open project, saved, in place of
@@ -675,11 +723,14 @@ impl Shared<'_> {
         let (ours, files) = (self.history.files(from)?, self.history.files(cloud)?);
         shared_tree::check_format(&files).map_err(media::here)?;
         let (arrived, _) = self.bring_files(link, &ours, &files)?;
+        let (changes, by) = self.behind(link, None)?;
         for _ in 0..TRIES {
             let open = self.mac.open().map_err(Error::Here)?;
             let split = shared_tree::split(&open.project).map_err(media::here)?;
             let local = self.history.with_local(&split.local)?;
-            let project = joined(self, &files, &local, &open.project, &arrived)?;
+            let project = joined(self, &files, &local, &open.project, Some(cloud), &arrived)?;
+            let brought = Brought { before: pulled(&open.project), changes, by: by.clone() };
+            self.history.note_pull(from, cloud, &brought)?;
             let label = "Open the shared version";
             let fonts = media::fonts(&files)?;
             if self.mac.replace(project, &fonts, label, open.at).map_err(Error::Here)? {
@@ -904,16 +955,29 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
             Some(from) => Some(history.files(from).map_err(said)?),
             None => None,
         };
-        let same_fonts = match &from {
-            Some(from) => media::fonts(from).map_err(said)? == fonts,
-            None => false,
-        };
         let (from, to) = (from.map(without_locks), without_locks(to));
         // The person may have gone on working: what they did since is theirs.
         for _ in 0..TRIES {
             let open = shared.mac.open()?;
-            let live = shared_tree::split_known(&open.project, from.as_ref().unwrap_or(&to))
+            let held = pulled(&open.project);
+            if held == Some(pull.to) {
+                return Ok(());
+            }
+            let mut live = shared_tree::split_known(&open.project, from.as_ref().unwrap_or(&to))
                 .map_err(|e| e.to_string())?;
+            // An earlier pull was undone since this one was made ready.
+            let undone = history.undone_since(pull.brought.before, held).map_err(said)?;
+            if let Some(from) = pull.from.filter(|_| !undone.is_empty()) {
+                let mut files = history.files(from).map_err(said)?;
+                files.retain(|path, _| path == EXTENSIONS || path == FONTS);
+                files.append(&mut live.files);
+                let mut conflicts = Conflicts::default();
+                let again = shared.again(&files, &undone, self.answers, &mut conflicts);
+                if !conflicts.is_empty() {
+                    return self.ask(conflicts);
+                }
+                live.files = without_locks(again.map_err(said)?);
+            }
             let files = match &from {
                 // Nobody has had anything of it here yet.
                 None if open.arriving => to.clone(),
@@ -922,7 +986,6 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
                     self.edited = live.files != to;
                     return Ok(());
                 }
-                Some(_) if live.files == to && same_fonts => return Ok(()),
                 Some(from) if live.files == *from || live.files == to => to.clone(),
                 Some(from) => {
                     self.edited = true;
@@ -939,7 +1002,9 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
                 }
             };
             let local = history.with_local(&live.local).map_err(said)?;
-            let project = joined(shared, &files, &local, &open.project, &writes.files).map_err(said)?;
+            // A branch merged here is no pull.
+            let holds = if pull.brought.changes == 0 { held } else { Some(pull.to) };
+            let project = joined(shared, &files, &local, &open.project, holds, &writes.files).map_err(said)?;
             if shared.mac.replace(project, &fonts, &pull.label, open.at)? {
                 return Ok(());
             }
@@ -962,16 +1027,17 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
     }
 }
 /// `files` as the open project, with what this Mac says of it: `local`, and
-/// where the files that `arrived` are.
+/// where the files that `arrived` are. `holds`: the last pull it has.
 pub(super) fn joined(
     shared: &Shared<'_>,
     files: &Files,
     local: &Value,
     open: &Value,
+    holds: Option<ObjectId>,
     arrived: &BTreeMap<Sha256, PathBuf>,
 ) -> Result<Value> {
     let mut project = shared_tree::join(files, local).map_err(media::here)?;
-    keep_own(&mut project, open);
+    keep_own(&mut project, open, holds);
     media::point(&mut project, files, arrived, shared.profile, shared.id())?;
     Ok(project)
 }
@@ -981,8 +1047,13 @@ pub(super) fn without_locks(mut files: Files) -> Files {
     files
 }
 /// What the project is on this Mac stays: its id.
-fn keep_own(project: &mut Value, open: &Value) {
-    if let (Some(members), Some(id)) = (project.as_object_mut(), open.get("id")) {
+fn keep_own(project: &mut Value, open: &Value, holds: Option<ObjectId>) {
+    let Some(members) = project.as_object_mut() else { return };
+    if let Some(id) = open.get("id") {
         members.insert("id", id.clone());
     }
+    match holds {
+        Some(holds) => members.insert(PULLED, holds.to_string().into()),
+        None => members.remove(PULLED),
+    };
 }

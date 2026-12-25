@@ -509,13 +509,14 @@ fn cache_name(model: &str, aligned: bool) -> String {
 /// What a request resolved now would be cached under ([`Resolved::cache_id`]),
 /// without reading the cloud key: an agent's job of a clip is reused only
 /// while the model, the aligner and the cloud choice are the same.
-pub fn cache_id_now(word_timestamps: bool) -> String {
+pub fn cache_id_now(word_timestamps: bool, project: Option<&str>) -> String {
     let Some(store) = store() else {
         return String::new();
     };
-    match pm_builtins::speech::effective(store.source(), pm_builtins::speech::plan()) {
+    let plan = plan_in(project);
+    match pm_builtins::speech::effective(store.source(), plan) {
         Source::Byo => return cloud_model().id,
-        Source::Powermove if pm_builtins::speech::plan().signed_in => return powermove_model().id,
+        Source::Powermove if plan.may_send() => return powermove_model().id,
         _ => {}
     }
     let model = store
@@ -524,17 +525,23 @@ pub fn cache_id_now(word_timestamps: bool) -> String {
         .unwrap_or_default();
     cache_name(&model, store.aligner_file().is_some())
 }
+/// The plan Powermove Cloud spends on the media of `project`, whichever others
+/// are open.
+fn plan_in(project: Option<&str>) -> pm_builtins::speech::Plan {
+    let payer = account().map_or_else(|| Ok(Default::default()), |account| account.payer(project));
+    pm_builtins::speech::own_plan().of(payer.ok().as_ref())
+}
 /// Whether a request could run now (without reading the Keychain): in the
 /// cloud (Powermove Cloud signed in, or the person's own key saved), or on
 /// this Mac's model (`word_timestamps`: one that times each word).
-pub fn can_transcribe(word_timestamps: bool) -> bool {
+pub fn can_transcribe(word_timestamps: bool, project: Option<&str>) -> bool {
     let Some(store) = store() else {
         return false;
     };
-    let plan = pm_builtins::speech::plan();
+    let plan = plan_in(project);
     match pm_builtins::speech::effective(store.source(), plan) {
         Source::Byo if pm_builtins::speech::cloud_key().is_some() => true,
-        Source::Powermove if plan.signed_in => true,
+        Source::Powermove if plan.may_send() => true,
         _ => store.model_for(word_timestamps).is_some(),
     }
 }
@@ -620,7 +627,7 @@ pub fn remove_cloud_key() -> Result<(), String> {
     refresh_cloud_key();
     Ok(())
 }
-pub fn resolve(word_timestamps: bool, language: Option<&str>) -> Result<Resolved, Failure> {
+pub fn resolve(word_timestamps: bool, language: Option<&str>, project: Option<&str>) -> Result<Resolved, Failure> {
     let store = store()
         .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
     let cloud_language = || {
@@ -631,7 +638,7 @@ pub fn resolve(word_timestamps: bool, language: Option<&str>) -> Result<Resolved
             .map(str::to_owned);
         (language, setting)
     };
-    let plan = pm_builtins::speech::plan();
+    let plan = plan_in(project);
     match pm_builtins::speech::effective(store.source(), plan) {
         Source::Byo => {
             let key = read_cloud_key().ok_or_else(|| {
@@ -649,9 +656,9 @@ pub fn resolve(word_timestamps: bool, language: Option<&str>) -> Result<Resolved
                 cloud: Some(Cloud::Byo(key)),
             });
         }
-        // Powermove Cloud needs the account; signed out, this Mac's model
-        // stands in (with a quiet note), else it says why.
-        Source::Powermove if plan.signed_in => {
+        // Powermove Cloud needs the account and someone who pays; without,
+        // this Mac's model stands in (with a quiet note), else it says why.
+        Source::Powermove if plan.may_send() => {
             let (language, setting) = cloud_language();
             return Ok(Resolved {
                 model: powermove_model(),
@@ -663,7 +670,10 @@ pub fn resolve(word_timestamps: bool, language: Option<&str>) -> Result<Resolved
             });
         }
         Source::Powermove => {
-            let why = pm_transcribe::cloud::Refusal::SignedOut.to_string();
+            let why = match plan.signed_in {
+                true => no_plan(account().and_then(|account| account.payer(project).ok()).and_then(|payer| payer.team).as_ref()),
+                false => pm_transcribe::cloud::Refusal::SignedOut.to_string(),
+            };
             return resolve_local(store, word_timestamps, language)
                 .inspect(|_| fell_back(&why))
                 .map_err(|_| Failure::ModelMissing(format!("{why} Or download a model in Settings › Transcription to transcribe on this Mac.")));
@@ -671,6 +681,12 @@ pub fn resolve(word_timestamps: bool, language: Option<&str>) -> Result<Resolved
         _ => {}
     }
     resolve_local(store, word_timestamps, language)
+}
+/// Nobody pays: `team`, whose project it is, or the person's own plan.
+fn no_plan(team: Option<&pm_agents::inference::Team>) -> String {
+    let (status, code) = (402, "plan_required");
+    team.and_then(|team| team.refused(status, code))
+        .unwrap_or_else(|| pm_transcribe::cloud::Refusal::Billing(status, code.into()).to_string())
 }
 /// This Mac's model for the request.
 fn resolve_local(
@@ -742,7 +758,7 @@ pub fn transcribe(
             "Transcription needs an absolute path to a media file.".into(),
         ));
     }
-    let resolved = resolve(request.word_timestamps, request.language.as_deref())?;
+    let resolved = resolve(request.word_timestamps, request.language.as_deref(), request.project.as_deref())?;
     match resolved.cloud.clone() {
         Some(Cloud::Byo(key)) => {
             let model_id = resolved.cache_id();
@@ -1096,6 +1112,35 @@ mod tests {
             Err(Failure::Failed(m)) if m == "heard"
         ));
         assert_eq!(asked.get(), 0, "nothing is ahead of a job that has begun");
+    }
+    #[test]
+    fn a_clip_follows_who_pays_for_its_own_project() {
+        use pm_agents::inference::{Payer, PowermoveAccount, Session, Team};
+        #[derive(Debug)]
+        struct Account;
+        impl PowermoveAccount for Account {
+            fn session(&self) -> Option<Session> {
+                None
+            }
+            fn payer(&self, project: Option<&str>) -> Result<Payer, String> {
+                let team = |pays| Team { id: "w".into(), name: "Harbour".into(), owner: false, pays };
+                match project {
+                    Some("theirs") => Ok(Payer { team: Some(team(Some(true))), could_move_to: None }),
+                    Some("ended") => Ok(Payer { team: Some(team(Some(false))), could_move_to: None }),
+                    Some("unread") => Err("Not read yet.".into()),
+                    _ => Ok(Payer::default()),
+                }
+            }
+        }
+        set_account(Arc::new(Account));
+        let own = pm_builtins::speech::own_plan().aerolite;
+        // All of them are open.
+        for (project, pays) in [("theirs", Some(true)), ("mine", own), ("ended", Some(false)), ("unread", None)] {
+            assert_eq!(plan_in(Some(project)).aerolite, pays, "{project}");
+        }
+        let team = Account.payer(Some("ended")).unwrap().team;
+        assert_eq!(no_plan(team.as_ref()), "Harbour has no plan with credits. Ask an owner to choose one.");
+        assert_eq!(no_plan(None), "Cloud transcription needs Aerolite.");
     }
     /// An aligned transcript is named apart from the model's own, so turning
     /// the aligner on never answers with words it didn't time.

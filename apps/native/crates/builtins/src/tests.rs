@@ -5792,6 +5792,40 @@ fn workspace_rows_republish_and_act_on_what_they_showed() {
     assert_eq!(asked.last().unwrap().1["target"], json!(["trailer","kit"]));
     assert!(press("workspaces.delete").is_err());
 }
+/// The buttons an extension's page has for the open project go on working
+/// while something else in Settings changes, for as long as they are about
+/// the same.
+#[test]
+fn an_extensions_rows_for_the_project_outlast_other_changes() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "builtin-application".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", true).unwrap();
+    let facts = |of: &str, skimming: bool| {
+        json!({"skimming": skimming, "workspaces": {
+            "rows": [{"id": "workspaces.extension.add.dusk", "section": "extensions", "extension": "dusk",
+                "label": "Your Library", "control": "action", "action": "workspaces.extension.add",
+                "actionLabel": "Add…", "target": [of, "dusk"]}],
+            "outside": [{"id": "dusk", "name": "Dusk"}]}})
+    };
+    backend.native.facts = facts("film", false).into();
+    let shown = backend.settings_snapshot().unwrap();
+    let dusk = shown["extensions"].as_array().unwrap().iter().find(|e| e["id"] == "dusk").unwrap();
+    assert_eq!((&dusk["project"][0]["label"], &dusk["project"][0]["target"]), (&json!("Your Library"), &Value::Null));
+    let action = json!({"type": "row", "id": "workspaces.extension.add.dusk", "action": "workspaces.extension.add"});
+    let press = json!({"revision": shown["revision"], "action": action});
+    backend.native.facts = facts("film", true).into();
+    backend.native_command("panel.settings", &press).unwrap();
+    assert_ne!(backend.native.settings_sequence, shown["revision"].as_u64().unwrap());
+    let asked = std::mem::take(&mut backend.native.platform);
+    assert_eq!(asked.last().unwrap().1["target"], json!(["film", "dusk"]));
+    // Of another project by now.
+    backend.native.facts = facts("trailer", true).into();
+    assert!(backend.native_command("panel.settings", &press).is_err());
+}
 /// PM-435: Settings › Extensions turns an extension off and then on again,
 /// each time with the revision of the page it was shown on.
 #[test]

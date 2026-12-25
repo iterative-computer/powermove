@@ -1,5 +1,6 @@
 use super::{
     pull::{Pull, Recovery, Steps, unfinished},
+    undone::{Brought, undone},
     *,
 };
 use std::{
@@ -458,6 +459,7 @@ impl Pulling {
             self.merged,
             self.theirs,
             "Pulled 1 change from Sam",
+            Brought { before: None, changes: 1, by: vec!["Sam".into()] },
             serde_json::json!({"extensions": ["glow"]}),
         )
     }
@@ -474,6 +476,11 @@ impl Pulling {
         let film = saved(&self.client.root.join("film.pmv"));
         assert_eq!(h.sidecar().unwrap().file, Some(film));
         assert!(!h.pull_waiting() && unfinished(self.s.profile.path()).is_empty());
+        // Noted once, however often it was tried.
+        let pulls = h.pulls().unwrap();
+        assert_eq!((pulls.len(), pulls[0].from, pulls[0].to), (1, self.ours, self.merged));
+        assert!(undone(&pulls, Some(self.merged)).is_empty());
+        assert_eq!(undone(&pulls, None), [&pulls[0]]);
         self.s.save("after the pull");
     }
 }
@@ -495,7 +502,7 @@ fn a_crash_before_ready_leaves_everything_as_it_was() {
     drop(p.s.history.stage().unwrap());
     let stage = p.s.history.stage().unwrap();
     p.s.save("meanwhile");
-    let moved = stage.ready(p.merged, p.theirs, "x", serde_json::Value::Null);
+    let moved = stage.ready(p.merged, p.theirs, "x", Brought::default(), serde_json::Value::Null);
     assert_eq!(moved.unwrap_err(), Error::Moved);
 }
 
@@ -708,6 +715,80 @@ fn who_changed_a_file_is_who_made_the_change_not_who_pulled_it() {
     assert!(both != last && s.history.touched("nothing", 9).unwrap().is_empty());
 }
 
+/// Which pulls a project was taken back from, by what it says it holds.
+#[test]
+fn what_was_undone_is_told_from_what_the_project_holds() {
+    let s = setup();
+    s.save("{}\n");
+    let id = |n: u8| ObjectId::from_hex(format!("{n:040x}").as_bytes()).unwrap();
+    let brought = |before: Option<u8>| Brought { before: before.map(id), ..Brought::default() };
+    let undone = |held: Option<u8>| -> Vec<ObjectId> {
+        let pulls = s.history.pulls().unwrap();
+        undone(&pulls, held.map(id)).into_iter().map(|pull| pull.to).collect()
+    };
+    assert!(undone(None).is_empty());
+    s.history.note_pull(id(10), id(1), &brought(None)).unwrap();
+    s.history.note_pull(id(20), id(2), &brought(Some(1))).unwrap();
+    assert!(undone(Some(2)).is_empty());
+    assert_eq!(undone(Some(1)), [id(2)]);
+    assert_eq!(undone(None), [id(1), id(2)]);
+    // Something no pull did, as in a copy of another project.
+    assert!(undone(Some(9)).is_empty());
+    // Pulled again after both were undone: they aren't missed on their own.
+    s.history.note_pull(id(30), id(3), &brought(None)).unwrap();
+    assert!(undone(Some(3)).is_empty());
+    assert_eq!(undone(None), [id(3)]);
+    // Redone, and the one after it wasn't.
+    s.history.note_pull(id(40), id(4), &brought(Some(3))).unwrap();
+    assert_eq!(undone(Some(3)), [id(4)]);
+}
+
+/// Alice brings back a version from before Sam's work, or from before hers.
+#[test]
+fn a_restored_version_says_what_of_the_others_it_takes_out() {
+    let s = setup();
+    let h = &s.history;
+    let files = |text: &str, title: Option<&str>, own: Option<&str>| {
+        let mut files = project(text);
+        for (file, name) in [("comps/a/layers/t.json", title), ("comps/a/layers/o.json", own)] {
+            if let Some(name) = name {
+                files.insert(file.into(), format!("{{\"value\":{{\"name\":\"{name}\"}}}}").into_bytes());
+            }
+        }
+        files
+    };
+    let (alice, sam) = (Author::person(Some("@alice")), Author::person(Some("@sam")));
+    let first = s.commit(files("base", None, None), &alice, SAVED).unwrap().id();
+    let theirs = s.commit(files("base", Some("Title"), None), &sam, SAVED).unwrap().id();
+    let before_own = theirs;
+    let over = s.commit(files("base", Some("Title"), Some("Hers")), &alice, SAVED).unwrap().id();
+    h.set_cloud_head(over).unwrap();
+    let restored = |to: ObjectId| {
+        let Some(says) = h.restoring(to).unwrap() else { return None };
+        let mut project = pm_model::Map::new();
+        project.insert(crate::undone::RESTORED, says);
+        Some(pm_model::Value::Object(project))
+    };
+    // Nobody else has it: nothing to say.
+    assert!(restored(first).is_none());
+    h.update_sidecar(|x| (x.cloud_project, x.me) = (Some("c".into()), Some("@alice".into()))).unwrap();
+    let (old, newer) = (restored(first).unwrap(), restored(before_own).unwrap());
+    s.commit(files("base", None, None), &alice, "Restored").unwrap();
+    let out = h.taken_out(&old).unwrap().unwrap();
+    assert_eq!((&out.names[..], out.others, &out.by[..]), (&["Title".to_owned()][..], 0, &["@sam".to_owned()][..]));
+    // What she takes back of her own is hers to take back.
+    s.commit(files("base", Some("Title"), None), &alice, "Restored").unwrap();
+    assert_eq!(h.taken_out(&newer).unwrap(), None);
+    // Undone, or put back by hand.
+    s.commit(files("base", Some("Title"), Some("Hers")), &alice, SAVED).unwrap();
+    assert_eq!(h.taken_out(&old).unwrap(), None);
+    // Deleted without a restore.
+    s.commit(files("base", None, Some("Hers")), &alice, SAVED).unwrap();
+    assert_eq!(h.taken_out(&pm_model::Value::Null).unwrap(), None);
+    // A copy of the project has a history that knows nothing of it.
+    assert_eq!(setup().history.taken_out(&old).unwrap(), None);
+}
+
 #[test]
 fn the_profiles_fonts_stay_while_anything_names_them() {
     let s = setup();
@@ -757,7 +838,7 @@ fn the_profiles_fonts_stay_while_anything_names_them() {
     };
     back(base.unwrap());
     let pull = s.history.stage().unwrap();
-    pull.ready(theirs, Some(theirs), "Pull", serde_json::Value::Null).unwrap();
+    pull.ready(theirs, theirs, "Pull", Brought::default(), serde_json::Value::Null).unwrap();
     // The work a crash left, and an export that waits.
     let write = |folder: &str, sha256: &str| {
         let folder = s.profile.path().join(folder);

@@ -11,7 +11,7 @@ use crate::{
     wire::{
         ExtensionCloudId, Sha1, Uuid,
         people::{CodeApproves, Mac, MacState, WorkspaceRole},
-        sync::{ExposedExtension, ExtensionTree, LineMove, NewToTeam},
+        sync::{BranchAt, ExposedExtension, ExtensionTree, LineMove, NewToTeam},
     },
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -180,8 +180,8 @@ pub enum Action {
         to: Sha1,
         /// The same for each extension's line that starts again.
         lines: Vec<LineMove>,
-        /// The branches that end with the old one.
-        branches: Vec<Uuid>,
+        /// The branches that end with the old one, as they were shown.
+        branches: Vec<BranchAt>,
     },
 }
 /// Two copies of an extension: `id` where it is at home, and `other_id`.
@@ -309,7 +309,8 @@ impl Action {
                 let lines: Vec<String> = lines.iter().filter_map(line).collect();
                 let mut subject = json!({ "projectId": project, "from": from, "to": to, "extensions": lines });
                 if !branches.is_empty() {
-                    subject["branches"] = json!(branches);
+                    let branch = |x: &BranchAt| format!("{} {}", x.id, x.commit);
+                    subject["branches"] = json!(branches.iter().map(branch).collect::<Vec<_>>());
                 }
                 subject
             }

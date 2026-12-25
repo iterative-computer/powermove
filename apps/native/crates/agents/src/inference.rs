@@ -90,6 +90,8 @@ pub struct Team {
     pub name: String,
     /// The person can change what it pays for.
     pub owner: bool,
+    /// Whether it has a plan; `None` where only the cloud can say.
+    pub pays: Option<bool>,
 }
 impl Team {
     /// The header that names it as the one that pays.
@@ -1149,7 +1151,7 @@ mod tests {
                 if project == Some("film") { self.0.lock().unwrap().clone() } else { Ok(Payer::default()) }
             }
         }
-        let team = Team { id: "w1".into(), name: "Harbour".into(), owner: false };
+        let team = Team { id: "w1".into(), name: "Harbour".into(), owner: false, pays: Some(true) };
         let paid = Payer { team: Some(team.clone()), could_move_to: None };
         let account = Arc::new(Signed(Mutex::new(Ok(paid))));
         let env = Environment {

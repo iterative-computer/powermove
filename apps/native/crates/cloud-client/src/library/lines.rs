@@ -23,6 +23,7 @@ use pm_ext_history::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -80,8 +81,10 @@ impl Syncing<'_> {
         let library = out.library.clone().ok_or(Error::Unexpected)?;
         let on = out.standing == Standing::On;
         // An unreadable folder is no removal of everything in it.
-        let root = self.profile.join(registry::LIBRARY[1]);
-        if !known.present.is_empty() && fs::read_dir(&root).is_err() {
+        let [came_with, own] = registry::LIBRARY.map(|root| fs::read_dir(self.profile.join(root)).err());
+        // Only someone who had the shipped app has the first.
+        let unreadable = own.or(came_with.filter(|error| error.kind() != ErrorKind::NotFound));
+        if !known.present.is_empty() && unreadable.is_some() {
             return Err(Error::Here("Your extensions folder can’t be read.".into()).into());
         }
         let mut mine = self.mine(&library, answers, on)?;
@@ -542,7 +545,8 @@ impl Syncing<'_> {
         let folder = self.profile.join(registry::LIBRARY[1]).join(name.as_str());
         let key = format!("local~{name}");
         // Another of that name says nothing of this one.
-        if folder.exists() {
+        let mut there = registry::LIBRARY.iter().rev().map(|root| self.profile.join(root).join(name.as_str()));
+        if let Some(folder) = there.find(|folder| folder.exists()) {
             if folder.join(STORE_MARKER).is_file() {
                 if wanted.is_some() {
                     out.kept.insert(name.clone(), Kept::StoreHasName);
