@@ -651,6 +651,31 @@ fn an_earlier_version_brings_its_extensions_in_the_same_step() {
     assert_eq!(p.two.runs("glow").as_ref(), Some(&main));
 }
 
+/// The library is ahead of the list the project was last saved with, and the
+/// version chosen is the one that list has.
+#[test]
+fn the_version_a_project_was_saved_with_is_held_too() {
+    let p = pair("held", &[layer("a", Some("glow.look")), layer("b", None)], |mac| {
+        mac.extension("glow", &[("index.js", "one")]);
+    });
+    p.one.branch_off("Short");
+    p.sam.extension("glow", &[("index.js", "two")]);
+    p.one.push();
+    p.one.switch("Main");
+    p.one.uses_here(p.one.earlier(false, "one"));
+    assert_eq!(p.one.runs("glow").as_deref(), Some("one"));
+    for (name, says) in [("Short", "two"), ("Main", "one")] {
+        p.one.switch(name);
+        assert_eq!(p.one.runs("glow").as_deref(), Some(says), "{name}");
+    }
+    p.one.push_as(None, yes_to_guests);
+    p.two.pull();
+    assert_eq!(p.two.runs("glow").as_deref(), Some("one"));
+    p.two.state();
+    p.two.switch("Short");
+    assert_eq!(p.two.runs("glow").as_deref(), Some("two"));
+}
+
 /// It was asked for on Main, and the project went to Short before it began.
 #[test]
 fn an_earlier_version_is_never_put_on_another_branch() {
