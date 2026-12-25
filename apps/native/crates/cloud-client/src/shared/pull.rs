@@ -227,6 +227,7 @@ impl Shared<'_> {
             label: pull.label,
             went: pull.from.map(|from| (from, pull.to)),
             store: self.lock_of(Some(pull.to))?.store(),
+            missing: self.not_here(&self.lock_of(Some(pull.to))?)?,
             ..Arrived::default()
         }))
     }
@@ -418,7 +419,16 @@ impl Shared<'_> {
             .for_each(|team| registry.keep_separate(link.workspace.as_str(), team.as_str()));
         let mut plans = vec![];
         let mut held = BTreeSet::new();
+        // A branch only this Mac has goes on from its own.
+        let stands = match self.there(refs)? {
+            true => None,
+            false => Some(self.lock_of(refs.project.as_ref().map(|project| project.commit.0))?),
+        };
         for version in &refs.held {
+            let of = |lock: &Lock| lock.entries.get(&version.id).is_some_and(|entry| entry.tree == version.tree);
+            if stands.as_ref().is_some_and(|lock| !of(lock)) {
+                continue;
+            }
             // One only this Mac let go of, or never held, stays as it is.
             if locked.entries.get(&version.id).is_none_or(|entry| entry.hold.is_none()) {
                 continue;
@@ -436,6 +446,9 @@ impl Shared<'_> {
             };
             let at = self.own_copy(&version.id, &version.extension_id)?;
             self.fetch_held(link, &at.key, HELD, version)?;
+            self.change_registry(|registry| {
+                registry.note_arrival(self.id(), write.cloud_id.as_str(), version.tree.0, write.trust)
+            })?;
             plans.push((write, at, version.by.clone()));
         }
         for line in &refs.extensions {
@@ -622,10 +635,7 @@ impl Shared<'_> {
                 if write.trust && (trusted || now == write.tree.0) {
                     registry.trust_copy(self.id(), cloud_id, now)?;
                 } else {
-                    registry.doubt_copy(self.id(), cloud_id, now)?;
-                }
-                if !write.trust {
-                    registry.doubt_copy(self.id(), cloud_id, write.tree.0)?;
+                    registry.note_arrival(self.id(), cloud_id, now, false)?;
                 }
                 Ok(())
             })?;
@@ -651,9 +661,8 @@ impl Shared<'_> {
             Some(entry) => entry.hold.is_none() && !refs.role.is_guest(),
             None => true,
         };
-        Ok((registry.outside(self.id()).into_iter())
-            .filter(|x| matches!(x.place, pm_ext_history::registry::Place::Project { .. }))
-            .filter_map(|x| ExtensionCloudId::new(x.cloud_id))
+        Ok((registry.own_copies(self.id()))
+            .filter_map(|(id, _)| ExtensionCloudId::new(id))
             .filter(|id| ended(id) && !refs.extensions.iter().any(|x| x.id == *id && refs.role.is_guest()))
             .collect())
     }
@@ -915,7 +924,8 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
     fn extensions(&mut self, pull: &Journal, stage: &Path) -> Done<()> {
         let writes = self.writes(pull)?;
         if writes.here {
-            return self.load(pull.to);
+            // They change with the document.
+            return Ok(());
         }
         let choices = std::fs::read(stage.join(CHOICES)).unwrap_or_default();
         let mut choices: Choices = serde_json::from_slice(&choices).unwrap_or_default();
@@ -1022,6 +1032,9 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
         Err("The project keeps changing. Try again in a moment.".into())
     }
     fn save(&mut self, pull: &Journal, _: &Path) -> Done<SavedFile> {
+        if self.writes(pull)?.here {
+            self.load(pull)?;
+        }
         let file = self.shared.mac.save()?;
         // Nothing stops the person between the document and its file.
         let to = without_locks(self.shared.history.files(pull.to).map_err(said)?);

@@ -102,6 +102,35 @@ pub enum Ask {
     NameVersion(ObjectId, Option<String>),
 }
 impl Ask {
+    /// What the person said to it so far.
+    pub(crate) fn answers_mut(&mut self) -> Option<&mut Answers> {
+        match self {
+            Self::Push { answers, .. }
+            | Self::Pull(answers)
+            | Self::Receive(_, answers)
+            | Self::AddGuestChange(_, answers)
+            | Self::KeepTogether(_, answers)
+            | Self::Merge { answers, .. } => Some(answers),
+            _ => None,
+        }
+    }
+    /// The branch it is about, of a project that is on `now`. `None` for what
+    /// names its own.
+    fn on(&mut self, now: Option<BranchId>) -> Option<BranchId> {
+        match self {
+            Self::Finish | Self::SetAside | Self::Switch(_) | Self::Merge { .. } => None,
+            ask => ask.answers_mut().and_then(|answers| answers.on.clone()).or(now),
+        }
+    }
+    /// What an agent's call of `tool` does, as the window says it.
+    fn of_agent(tool: &str) -> Option<Self> {
+        match tool {
+            "push_project" => Some(Self::Push { answers: Answers::default(), workspace: None }),
+            "pull_project" => Some(Self::Pull(Answers::default())),
+            "change_branch" => Some(Self::Switch(BranchId::default())),
+            _ => None,
+        }
+    }
     /// Whether it needs no account: this Mac's own history has it all.
     fn alone(&self) -> bool {
         matches!(
@@ -155,6 +184,9 @@ pub struct Status {
     pub state: Option<State>,
     /// What runs now, and its transfer to follow, pause or stop.
     pub running: Option<(Ask, Transfer)>,
+    /// That is an agent's, and what the person answered meanwhile goes next.
+    agents: bool,
+    next: Option<Ask>,
     /// The last thing asked for and what came of it, until the next.
     pub last: Option<(Ask, Result<Done, Error>)>,
     /// The last look failed in a way that passes by itself.
@@ -191,6 +223,41 @@ impl Status {
     /// Whether some stayed in the cloud because it couldn't be reached.
     pub(crate) fn left(&self) -> bool {
         !self.rested && (self.offline || self.failed)
+    }
+    /// `ask` runs from here on, before the files that come in the background.
+    fn begin(&mut self, ask: Ask, transfer: Transfer, agents: bool) -> Arc<Mutex<()>> {
+        (self.running, self.agents) = (Some((ask, transfer)), agents);
+        // It goes on after this.
+        if let Some(rest) = &self.rest {
+            rest.cancel();
+        }
+        self.rested = false;
+        self.downloads.clone()
+    }
+    /// The turn of an agent's `ask`, unless something runs.
+    fn turn(&mut self, ask: Ask, transfer: Transfer) -> Option<Arc<Mutex<()>>> {
+        self.running.is_none().then(|| self.begin(ask, transfer, true))
+    }
+    /// An agent's turn is over. What the person answered meanwhile is next.
+    fn over(&mut self, did: bool, saw: Option<Result<Option<State>, Error>>) -> Option<Ask> {
+        (self.running, self.agents) = (None, false);
+        if did {
+            self.last = None;
+        }
+        if let Some(state) = saw {
+            self.saw(state);
+        }
+        self.next.take()
+    }
+    /// Whether `ask` of the person's has to wait, and then whether it does:
+    /// an answer goes after what an agent does.
+    fn waits(&mut self, ask: &mut Ask) -> Option<bool> {
+        self.running.as_ref()?;
+        let kept = self.agents && self.next.is_none() && ask.answers_mut().is_some();
+        if kept {
+            self.next = Some(ask.clone());
+        }
+        Some(kept)
     }
     /// What a look came back with. One that failed leaves what was known.
     pub(crate) fn saw(&mut self, state: Result<Option<State>, Error>) {
@@ -352,6 +419,7 @@ impl Controller {
             cloud: crate::collab::cloud(cx)?,
             keys: keys(&self.profile, &account.id, cx),
             account,
+            on: self.branch(),
             mac: self.open_project()?,
             transfer: Transfer::new(cx.global::<Sharing>().busy.clone()),
         })
@@ -384,23 +452,29 @@ impl Controller {
             workspace: kept.workspace.and_then(Uuid::new),
         }
     }
+    /// The branch it is on, of a project that is a file.
+    pub(crate) fn branch(&self) -> Option<BranchId> {
+        let id = self.published.as_ref()?.file_project.clone()?;
+        ProjectHistory::open(&self.profile, &id).ok()?.branch().ok()
+    }
     pub(crate) fn sharing_name(&self) -> Option<String> {
         Some(self.session.as_ref()?.project.clone())
     }
     /// What does `ask` on a worker and looks again after, and the transfer to
     /// follow it by.
-    fn sharing_work(&self, ask: &Ask, cx: &mut App) -> Option<(Transfer, Box<Work>)> {
+    fn sharing_work(&self, ask: &mut Ask, cx: &mut App) -> Option<(Transfer, Box<Work>)> {
         #[cfg(debug_assertions)]
         if let Some(made) = crate::collab::fake_project::project() {
             let transfer = Transfer::default();
             let follow = transfer.clone();
             return Some((transfer, Box::new(move |ask| (made.run(ask, &follow), made.check()))));
         }
-        let Some(here) = self.sharing(cx) else {
+        let Some(mut here) = self.sharing(cx) else {
             let here = Here::alone(self.open_project().filter(|_| ask.alone())?);
             let work = move |ask: &Ask| (here.shared(By::Agent, |shared| run(shared, ask)), Ok(None));
             return Some((Transfer::default(), Box::new(work)));
         };
+        here.on = ask.on(here.on);
         let transfer = here.transfer.clone();
         let work = move |ask: &Ask| {
             let done = here.shared(By::Person, |shared| run(shared, ask));
@@ -410,25 +484,23 @@ impl Controller {
     }
     /// Starts `ask` for the open project; [`status`] says how it goes. False
     /// when it can't be now: signed out for one that needs the cloud, no file
-    /// yet, or something runs.
-    pub fn share(&mut self, ask: Ask, cx: &mut Context<Self>) -> bool {
+    /// yet, or something runs. An answer waits for what an agent does.
+    pub fn share(&mut self, mut ask: Ask, cx: &mut Context<Self>) -> bool {
         let Some(name) = self.sharing_name() else {
             return false;
         };
-        if status(&name, cx).is_some_and(|status| status.running.is_some()) {
-            return false;
+        if let Some(answers) = ask.answers_mut() {
+            answers.on = answers.on.take().or_else(|| self.branch());
         }
-        let Some((transfer, work)) = self.sharing_work(&ask, cx) else {
+        let shown = cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default();
+        if let Some(waits) = shown.waits(&mut ask) {
+            return waits;
+        }
+        let Some((transfer, work)) = self.sharing_work(&mut ask, cx) else {
             return false;
         };
         let shown = cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default();
-        shown.running = Some((ask.clone(), transfer));
-        // It goes on after this.
-        if let Some(rest) = &shown.rest {
-            rest.cancel();
-        }
-        shown.rested = false;
-        let downloads = shown.downloads.clone();
+        let downloads = shown.begin(ask.clone(), transfer, false);
         self.show_sync(cx);
         self.show_footage(cx);
         cx.notify();
@@ -460,6 +532,17 @@ impl Controller {
         .detach();
         self.follow_sharing(cx);
         true
+    }
+    /// An agent did something to the project's sharing, or tried.
+    fn agent_was_at(&mut self, did: bool, next: Option<Ask>, cx: &mut Context<Self>) {
+        if did {
+            self.sync.conflicts = None;
+        }
+        self.sharing_changed(cx);
+        if !next.is_some_and(|ask| self.share(ask, cx)) {
+            self.bring_rest(cx);
+        }
+        cx.notify();
     }
     /// Brings the whole files the open project so far plays small copies of.
     pub(crate) fn bring_rest(&mut self, cx: &mut Context<Self>) {
@@ -779,7 +862,12 @@ static WANTED: OnceLock<async_channel::Sender<Wanted>> = OnceLock::new();
 /// An agent's call waiting to hear what is open and who is signed in.
 enum Wanted {
     /// The open project with the account, or without one where that will do.
-    Project(String, bool, std::sync::mpsc::SyncSender<Option<(Here, InTurn)>>),
+    Project(String, bool, std::sync::mpsc::SyncSender<Option<(Here, String)>>),
+    /// Asks for its turn at the session's project, for what it does there and
+    /// the transfer to follow it by.
+    Turn(String, Ask, Transfer, std::sync::mpsc::SyncSender<Option<Arc<Mutex<()>>>>),
+    /// That turn is over: whether it did something, and what a look saw.
+    Over(String, bool, Option<Result<Option<State>, Error>>),
     Library(std::sync::mpsc::SyncSender<Option<pm_compat_runner::library_mac::OwnLibrary>>),
     /// The open project alone: its history needs no account.
     Open(String, std::sync::mpsc::SyncSender<Option<OpenProject>>),
@@ -788,11 +876,33 @@ enum Wanted {
     /// A sheet for the person. What they do comes back by its [`Told`].
     Sheet(String, serde_json::Value, Told),
 }
-/// An agent's push, pull or change of branch goes after the person's own of the same project,
-/// and before the files that come in the background, as theirs do.
-struct InTurn {
-    downloads: Arc<Mutex<()>>,
-    rest: Option<Transfer>,
+/// An agent's push, pull or change of branch of the session's project: after
+/// the person's own, and shown in the window as theirs is, until it is dropped.
+struct Turn {
+    project: String,
+    did: bool,
+    saw: Option<Result<Option<State>, Error>>,
+}
+impl Turn {
+    /// Waits for it; nothing else reads or writes the project's downloads
+    /// while the second is locked.
+    fn wait(project: String, ask: &Ask, transfer: &Transfer) -> Option<(Self, Arc<Mutex<()>>)> {
+        loop {
+            let (to, answer) = std::sync::mpsc::sync_channel(1);
+            WANTED.get()?.send_blocking(Wanted::Turn(project.clone(), ask.clone(), transfer.clone(), to)).ok()?;
+            if let Some(downloads) = answer.recv().ok()? {
+                return Some((Self { project, did: false, saw: None }, downloads));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some(to) = WANTED.get() {
+            let _ = to.send_blocking(Wanted::Over(std::mem::take(&mut self.project), self.did, self.saw.take()));
+        }
+    }
 }
 /// Asks the main thread, for a worker.
 fn wanted<T>(of: impl FnOnce(std::sync::mpsc::SyncSender<Option<T>>) -> Wanted) -> Option<T> {
@@ -860,23 +970,32 @@ impl pm_mcp::sharing::Sharing for ForAgents {
         }
         // This Mac's own history has it all for these: they need no account.
         let alone = matches!(tool, "change_branch" | "name_version");
-        let (here, turn) = wanted(|here| Wanted::Project(project.to_owned(), alone, here)).ok_or_else(|| {
+        let (here, name) = wanted(|here| Wanted::Project(project.to_owned(), alone, here)).ok_or_else(|| {
             invalid(match alone {
                 true => NEEDS_FILE.into(),
                 false => "Sharing needs a project saved as a file, open in a window, and a signed-in account.".into(),
             })
         })?;
-        let _one = matches!(tool, "push_project" | "pull_project" | "change_branch").then(|| {
-            if let Some(rest) = &turn.rest {
-                rest.cancel();
+        let (mut turn, downloads) = match Ask::of_agent(tool) {
+            Some(ask) => {
+                let turn = Turn::wait(name, &ask, &here.transfer);
+                let (turn, downloads) = turn.ok_or_else(|| invalid(NEEDS_FILE.into()))?;
+                (Some(turn), Some(downloads))
             }
-            turn.downloads.lock()
-        });
+            None => (None, None),
+        };
+        let _one = downloads.as_ref().map(|downloads| downloads.lock());
         let mut said = None;
         let done = here.shared(By::Agent, |shared| {
             said = Some(pm_compat_runner::shared_tools::call(shared, tool, args));
             Ok(())
         });
+        if let Some(turn) = &mut turn {
+            let status = said.as_ref().and_then(|said| said.as_ref().ok()?["status"].as_str());
+            turn.did = matches!(status, Some("pushed" | "pulled" | "done"));
+            let signed_in = !here.account.id.is_empty();
+            turn.saw = signed_in.then(|| here.shared(By::Person, |shared| shared.check()));
+        }
         done.map_err(|e| pm_mcp::Error::invalid(e.to_string()))?;
         said.expect("called")
     }
@@ -893,18 +1012,38 @@ fn serve_agents(cx: &mut App) {
                 Wanted::Library(to) => {
                     let _ = to.send(crate::library_sync::here(cx));
                 }
-                Wanted::Project(project, alone, to) => {
+                Wanted::Project(project, signed_out, to) => {
                     let editor = agent::editor(&project, cx);
                     let here = editor.and_then(|editor| {
                         let here = editor.update(cx, |c, cx| {
-                            let open = || c.open_project().filter(|_| alone).map(Here::alone);
+                            let alone = |project| Here { on: c.branch(), ..Here::alone(project) };
+                            let open = || c.open_project().filter(|_| signed_out).map(alone);
                             c.sharing(cx).or_else(open)
                         })?;
-                        let name = editor.read(cx).sharing_name()?;
-                        let shown = cx.global_mut::<Sharing>().projects.entry(name).or_default();
-                        Some((here, InTurn { downloads: shown.downloads.clone(), rest: shown.rest.clone() }))
+                        Some((here, editor.read(cx).sharing_name()?))
                     });
                     let _ = to.send(here);
+                }
+                Wanted::Turn(project, ask, transfer, to) => {
+                    let shown = cx.global_mut::<Sharing>().projects.entry(project.clone()).or_default();
+                    let turn = shown.turn(ask, transfer);
+                    if let Some(editor) = agent::editor(&project, cx).filter(|_| turn.is_some()) {
+                        editor.update(cx, |c, cx| {
+                            c.show_sync(cx);
+                            c.show_footage(cx);
+                            c.follow_sharing(cx);
+                            cx.notify();
+                        });
+                    }
+                    let _ = to.send(turn);
+                }
+                Wanted::Over(project, did, saw) => {
+                    // Gone when the account signed out meanwhile.
+                    let Some(status) = cx.global_mut::<Sharing>().projects.get_mut(&project) else { return };
+                    let next = status.over(did, saw);
+                    if let Some(editor) = agent::editor(&project, cx) {
+                        editor.update(cx, |c, cx| c.agent_was_at(did, next, cx));
+                    }
                 }
                 Wanted::Open(project, to) => {
                     let editor = agent::editor(&project, cx);
@@ -921,4 +1060,47 @@ fn serve_agents(cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push() -> Ask {
+        Ask::Push { answers: Answers::default(), workspace: None }
+    }
+    #[test]
+    fn a_window_is_busy_while_an_agent_works_and_what_was_answered_goes_next() {
+        let mut status = Status { rest: Some(Transfer::default()), rested: true, ..Default::default() };
+        status.last = Some((Ask::Finish, Err(Error::Offline)));
+        let of_agent = |tool| Ask::of_agent(tool).unwrap();
+        assert!(status.turn(of_agent("pull_project"), Transfer::default()).is_some());
+        // It is shown, and can be stopped, as the person's own.
+        assert!(matches!(status.running, Some((Ask::Pull(_), _))) && status.coming() && !status.rested);
+        assert!(status.rest.as_ref().unwrap().cancelled());
+        // One thing at a time, whoever asks. Only an answer is kept for later.
+        assert!(status.turn(of_agent("push_project"), Transfer::default()).is_none());
+        assert_eq!(status.waits(&mut Ask::Switch(BranchId::default())), Some(false));
+        assert_eq!(status.waits(&mut push()), Some(true));
+        assert_eq!(status.waits(&mut push()), Some(false));
+        assert!(matches!(status.over(true, Some(Ok(None))), Some(Ask::Push { .. })));
+        assert!(status.running.is_none() && status.next.is_none() && status.last.is_none());
+        assert_eq!(status.waits(&mut push()), None);
+        // The person's own isn't followed by another press of theirs.
+        status.begin(push(), Transfer::default(), false);
+        assert_eq!(status.waits(&mut push()), Some(false));
+    }
+    #[test]
+    fn what_is_asked_again_is_about_the_branch_it_was_first_asked_on() {
+        let (first, now) = (BranchId::default(), BranchId::new("0f7f4c6e-3b0e-4c56-a1f2-6d2f0f0a9b11").unwrap());
+        let answers = || Answers { on: Some(first.clone()), ..Default::default() };
+        for mut ask in [Ask::Pull(answers()), Ask::Push { answers: answers(), workspace: None }] {
+            assert_eq!(ask.on(Some(now.clone())), Some(first.clone()));
+        }
+        assert_eq!(push().on(Some(now.clone())), Some(now.clone()));
+        // These name their own, or finish what was begun on whichever it was.
+        for mut ask in [Ask::Finish, Ask::Switch(first.clone()), Ask::Merge { from: first.clone(), into: now.clone(), answers: answers() }] {
+            assert_eq!(ask.on(Some(now.clone())), None);
+        }
+    }
 }

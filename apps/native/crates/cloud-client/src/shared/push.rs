@@ -124,6 +124,7 @@ impl Shared<'_> {
         brought: &mut Vec<(Extension, sync::Stamp)>,
     ) -> Step<Round> {
         self.transfer.phase(Phase::Preparing);
+        self.still_on()?;
         if self.history.pull_waiting() {
             return Err(pm_project_history::Error::PullUnfinished.into());
         }
@@ -296,11 +297,14 @@ impl Shared<'_> {
                 id: entry.id.clone(),
                 tree: entry.tree,
             };
-            // One this Mac never had is the cloud's already.
-            if let Some(key) = self.key_of(id, uses)?
-                && self.extensions().lacks(&key, &[entry.tree.0])?.is_empty()
-            {
-                trees.insert(extension, key);
+            // A version of another branch's may be the copy's alone. One this
+            // Mac never had is the cloud's already.
+            let keys = self.key_of(id, uses)?.into_iter().chain([self.own_copy(id, &entry.id)?.key]);
+            for key in keys {
+                if self.extensions().lacks(&key, &[entry.tree.0])?.is_empty() {
+                    trees.insert(extension, key);
+                    break;
+                }
             }
         }
         for line in &lines {

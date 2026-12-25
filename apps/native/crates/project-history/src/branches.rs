@@ -87,6 +87,8 @@ impl<'de> Deserialize<'de> for BranchId {
 pub struct Branch {
     pub id: BranchId,
     pub name: String,
+    /// Who made it, as far as this Mac knows: Main is nobody's.
+    pub made_by: Option<String>,
     /// The newest version there is here: this Mac's, or the cloud's where
     /// nobody has worked on the branch at this Mac.
     pub newest: Version,
@@ -130,6 +132,9 @@ pub struct Entry {
 pub(crate) struct Known {
     /// What each branch is called, removed ones too.
     branches: BTreeMap<String, String>,
+    /// Who made those the cloud has.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    makers: BTreeMap<String, String>,
     /// What people called versions, by commit.
     versions: BTreeMap<String, Named>,
     /// What the project of each branch said of the versions it holds when
@@ -228,7 +233,7 @@ impl ProjectHistory {
         let Some(repo) = self.repo()? else {
             return Ok(vec![]);
         };
-        let (known, current) = (self.known()?, self.branch()?);
+        let (known, sidecar) = (self.known()?, self.sidecar()?);
         let mut out = vec![];
         for id in std::iter::once(MAIN).chain(known.branches.keys().map(String::as_str)) {
             let Some(id) = BranchId::new(id) else { continue };
@@ -236,8 +241,10 @@ impl ProjectHistory {
             let Some(newest) = here.or(cloud) else { continue };
             out.push(Branch {
                 name: known.branches.get(id.as_str()).cloned().unwrap_or_else(|| "Main".into()),
+                // One the cloud never had was made here.
+                made_by: known.makers.get(id.as_str()).or(sidecar.me.as_ref()).filter(|_| !id.is_main()).cloned(),
                 newest: repo.version(newest)?,
-                current: id == current,
+                current: id == sidecar.branch,
                 was_here: here.is_some(),
                 cloud,
                 id,
@@ -427,6 +434,12 @@ impl ProjectHistory {
             repo.unname(&id.cloud(), cloud)?;
         }
         Ok(())
+    }
+
+    /// Notes who made each branch the cloud has.
+    pub fn note_makers(&self, makers: impl IntoIterator<Item = (BranchId, String)>) -> Result<()> {
+        let _held = self.lock()?;
+        self.change_known(|known| known.makers.extend(makers.into_iter().map(|(id, who)| (id.to_string(), who))))
     }
 
     /// Names a version, or takes its name away.

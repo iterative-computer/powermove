@@ -133,22 +133,16 @@ impl Origin {
                 if !blocks.is_empty() || (doubted.is_some() && runs == Runs::Freely) {
                     let tree = self.tree(about_to_run)?;
                     let history = History::new(self.profile().ok_or(Refused::Unknown)?);
-                    let from = |blocks: &Blocks, workspace: Option<&str>| {
-                        history.made_from(key, tree, blocks, workspace).map_err(|_| Refused::Unknown)
-                    };
                     for (workspace, blocks) in blocks {
-                        if from(blocks, Some(workspace))? {
+                        let from = history.made_from(key, tree, blocks, Some(workspace));
+                        if from.map_err(|_| Refused::Unknown)? {
                             return Err(Refused::Blocked);
                         }
                     }
-                    if let Some(copy) = doubted.filter(|_| runs == Runs::Freely) {
-                        let blocks = Blocks {
-                            versions: copy.unaccepted.clone(),
-                            cleared: copy.accepted.clone(),
-                        };
-                        if from(&blocks, None)? {
-                            runs = Runs::Unaccepted;
-                        }
+                    if let Some(copy) = doubted.filter(|_| runs == Runs::Freely)
+                        && history.unaccepted(key, tree, copy).map_err(|_| Refused::Unknown)?
+                    {
+                        runs = Runs::Unaccepted;
                     }
                 }
             }
@@ -235,6 +229,15 @@ fn profile_of(folder: &Path) -> Option<&Path> {
 }
 
 impl History {
+    /// Whether `tree`, in the history `key` of a project's own `copy`, is a
+    /// version nobody accepted or was made from one.
+    pub fn unaccepted(&self, key: &str, tree: ObjectId, copy: &registry::Copy) -> Result<bool> {
+        let blocks = Blocks {
+            versions: copy.unaccepted.clone(),
+            cleared: copy.accepted.clone(),
+        };
+        Ok(!blocks.versions.is_empty() && self.made_from(key, tree, &blocks, None)?)
+    }
     /// Whether `tree` is one of `blocks`'s blocked versions or was made from
     /// one: back through this Mac's versions from those with these files,
     /// the first that was cleared, or that the cloud has and nobody blocked

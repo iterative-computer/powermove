@@ -66,6 +66,8 @@ fn each_call_reaches_the_app_as_its_tool() {
         ("guestChanges()", "project_history", json!({"op": "guestChanges"})),
         ("pull({ project: { title: 'ours' } })", "pull_project", ours),
         ("push()", "push_project", json!({})),
+        ("push({ branch: 'main' })", "push_project", json!({"branch": "main"})),
+        ("pull({ branch: 'main' })", "pull_project", json!({"branch": "main"})),
         ("branches()", "project_history", json!({"op": "branches"})),
         ("newBranch('Short')", "change_branch", json!({"op": "new", "name": "Short"})),
         ("switchTo('Main')", "change_branch", json!({"op": "switch", "branch": "Main"})),

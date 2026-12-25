@@ -13,6 +13,7 @@
 mod ask;
 mod branch;
 mod check;
+mod copies;
 mod guest;
 mod lines;
 pub mod lock;
@@ -48,7 +49,7 @@ use crate::{
 use lock::{EXTENSIONS, Lock};
 use pm_ext_history::{Author, Choices, Clash, History, ObjectId, registry::Registry};
 use pm_model::shared_tree::Files;
-use pm_project_history::{ProjectHistory, SavedFile};
+use pm_project_history::{BranchId, ProjectHistory, SavedFile};
 use pm_text::project_fonts::FontsLock;
 use std::{
     collections::BTreeSet,
@@ -101,6 +102,20 @@ pub struct Take<'a> {
     pub by: &'a Author,
     pub message: &'a str,
 }
+/// A version of a project's own copy, in place of the one its folder has.
+#[derive(Clone, Copy, Debug)]
+pub struct Put<'a> {
+    /// The folder its folder is in.
+    pub root: &'a Path,
+    pub id: &'a str,
+    /// The history that has it.
+    pub key: &'a str,
+    /// `None`: it isn't here, and neither is anything in its place.
+    pub tree: Option<ObjectId>,
+    /// The version of others' it has all of.
+    pub with: Option<ObjectId>,
+    pub message: &'a str,
+}
 #[derive(Clone, Debug)]
 pub enum Taken {
     /// The folder already has all of it.
@@ -148,6 +163,9 @@ pub trait Mac {
     /// Takes a line into a folder, through the one writer of extension
     /// folders. Finds nothing to do when it was done before.
     fn take(&self, take: &Take<'_>) -> std::result::Result<Taken, String>;
+    /// Puts a version in a folder, through the same writer. What was edited
+    /// there becomes one first.
+    fn put(&self, put: &Put<'_>) -> std::result::Result<(), String>;
     /// Folders or the registry changed: what is loaded is looked at again.
     fn extensions_changed(&self);
     /// Makes the small copy of the video `source`, or finds the one made
@@ -189,6 +207,10 @@ pub struct Shared<'a> {
     /// needs them stays a question.
     pub person: Option<Person<'a>>,
     pub history: ProjectHistory,
+    /// The branch that is asked about: the one on screen when it was. Where
+    /// the project is on another by now, nothing is done. `None`: whichever
+    /// this Mac is on.
+    pub on: Option<BranchId>,
     pub mac: &'a dyn Mac,
     pub transfer: &'a Transfer,
 }
@@ -261,9 +283,23 @@ impl<'a> Shared<'a> {
     fn author(&self) -> Author {
         Author::person(Some(&self.account.name))
     }
+    /// What was asked for on one branch is never done to another.
+    fn still_on(&self) -> Result<()> {
+        let now = self.history.branch()?;
+        let Some(on) = self.on.as_ref().filter(|on| **on != now) else {
+            return Ok(());
+        };
+        let name = |branch: &BranchId| self.name_of(branch).unwrap_or_else(|_| "a branch that is gone".into());
+        Err(Error::Here(format!("This was for “{}”, and the project is on “{}” now. Nothing was done.", name(on), name(&now))))
+    }
+    /// The refs of the branch that is asked about ([`Shared::look`]).
+    fn refs(&self, link: &Link) -> Result<Refs> {
+        self.still_on()?;
+        self.look(link)
+    }
     /// The refs of the branch this Mac is on ([`Shared::stand`]), and what
     /// they say to refuse from now on.
-    fn refs(&self, link: &Link) -> Result<Refs> {
+    fn look(&self, link: &Link) -> Result<Refs> {
         let refs = self.stand(link)?;
         let known = self.change_registry(|registry| {
             registry.sign_in(&self.account.id);
@@ -313,7 +349,7 @@ impl<'a> Shared<'a> {
         let mut uses = self.mac.uses(&before).map_err(Error::Here)?;
         let mut now = Lock::of(&uses.lock)?;
         let link = self.link()?;
-        self.note_holds(&mut now, &Lock::of(&before)?, &uses, refs, link.as_ref())?;
+        self.note_holds(&mut now, &Lock::of(&before)?, &uses, refs.role.is_guest(), link.as_ref())?;
         uses.lock = now.value();
         if let Some(link) = &link {
             let new = self.newcomers(link, refs, &now, &uses)?;

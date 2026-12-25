@@ -13,7 +13,7 @@ use crate::wire::{
 use pm_ext_history::{Clash, ObjectId};
 use pm_kernel::project_merge::Conflict;
 use pm_model::json::to_canonical_string;
-use pm_project_history::undone::TakenOut;
+use pm_project_history::{BranchId, undone::TakenOut};
 use pm_text::project_fonts;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -171,6 +171,9 @@ pub enum Side {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Answers {
+    /// The branch they are about, for whoever asks again with them
+    /// (`Shared::on`): the one the project was on when it was first asked.
+    pub on: Option<BranchId>,
     /// By [`Asked::id`].
     pub replies: BTreeMap<String, Reply>,
     /// Of those a yes to [`Question::Joins`] is for, the extensions to keep

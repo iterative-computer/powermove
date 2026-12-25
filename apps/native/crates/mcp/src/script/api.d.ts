@@ -833,15 +833,17 @@ declare namespace pm {
   interface SharingConflict { id: string; kind: string; file: string; composition: string | null; object: string | null; property: string | null; base: Json; ours: Json; theirs: Json }
   interface SharingConflicts { project: SharingConflict[]; extensions: { extension: { id: string }; files: { id: string; file: string }[] }[]; fonts: { id: string; family: string; style: string }[] }
   type SharingChoice = Record<string, "ours" | "theirs">;
-  /** `shared`: the others see it. `newest` is its newest version here. */
-  interface ProjectBranch { id: string; name: string; current: boolean; newest: string; author: string; at: string; shared: boolean }
+  /** `shared`: the others see it. `newest` is its newest version here. Two may have one name: say its id, and tell the person who made it. */
+  interface ProjectBranch { id: string; name: string; madeBy: string | null; current: boolean; newest: string; author: string; at: string; shared: boolean }
   /** `line`: "Title: new text". `look`: the composition and second where it shows. */
   interface ProjectChange { line: string; id: string; what: string; look?: { composition: string; at: number } }
+  /** The branch the project is on, by name and by id. An answer to a question goes back with that id: it is about that branch alone. */
+  interface OnBranch { branch: string; id: string }
   /** needsPerson: only the person can answer `question`, in the app. */
-  type PullResult = { status: "nothing" } | { status: "pulled"; undo: string; before: string | null; extensions: string[]; missing: string[]; files: string[] } | { status: "conflicts"; conflicts: SharingConflicts } | { status: "needsPerson"; question: JsonObject };
-  /** `branch`: the one that is open now. */
-  type BranchResult = { status: "nothing"; branch: string } | { status: "done"; branch: string; files: string[] } | { status: "conflicts"; conflicts: SharingConflicts } | { status: "needsPerson"; question: JsonObject };
-  type PushResult = { status: "nothing" | "pullFirst" } | { status: "pushed"; versions: number; extensions: string[]; withheld: number } | { status: "needsPerson"; question: JsonObject };
+  type PullResult = OnBranch & ({ status: "nothing" } | { status: "pulled"; undo: string; before: string | null; extensions: string[]; missing: string[]; files: string[] } | { status: "conflicts"; conflicts: SharingConflicts } | { status: "needsPerson"; question: JsonObject });
+  /** `missing`: extensions at a version that isn't on this Mac, which don't load until a pull brings it. */
+  type BranchResult = OnBranch & ({ status: "nothing" } | { status: "done"; missing: string[]; files: string[] } | { status: "conflicts"; conflicts: SharingConflicts } | { status: "needsPerson"; question: JsonObject });
+  type PushResult = OnBranch & ({ status: "nothing" | "pullFirst" } | { status: "pushed"; versions: number; extensions: string[]; withheld: number } | { status: "needsPerson"; question: JsonObject });
   /** `notSent`: extensions that stay on this Mac, and why. `fromStore`: Store extensions of another Mac's that aren't installed here. `later`: something was in use; it goes on by itself. */
   interface LibrarySynced { workspace: string; id: string; /** newest is someone else's: `takeExtension` */ changed: { id: string; by: string | null }[]; /** in it, not on this Mac */ notHere: string[]; status: "synced" | "off" | "paused" | "conflicts" | "needsPerson"; sent: string[]; arrived: string[]; removed: string[]; notSent: Record<string, Json>; fromStore: number; later: boolean; conflicts: JsonObject[]; questions: JsonObject[] }
   interface SharingPerson { id: string; name: string; email: string | null; handle: string | null; you?: boolean }
@@ -913,10 +915,10 @@ declare namespace pm {
     function versions(options?: { limit?: number; before?: string; layer?: LayerId; extension?: string }): Promise<{ versions: ProjectVersion[]; more: boolean }>;
     /** Bring an earlier version back as one Undo step, with its fonts and, unless `extensions: false`, its extensions. `extension`: only that one, to one of its own versions, for this project alone. */
     function restore(version: string, options?: { extensions?: boolean; extension?: string }): Promise<{ restored: string; extensions: string[]; inexact: string[] }>;
-    /** Bring what others changed, as an Undo step of its own: a script that fails later doesn't take it back. On "conflicts" nothing changed yet: pull again with a choice for every id. Read ids and state again after it. `before` is the version to restore to go back to before it. A pull the person undid is offered again. */
-    function pull(choices?: { project?: SharingChoice; extensions?: SharingChoice; fonts?: SharingChoice }): Promise<PullResult>;
-    /** Save and send this project's versions, only when the person asked for it. On "needsPerson", `ask({ do: "push" })`. */
-    function push(): Promise<PushResult>;
+    /** Bring what others changed, as an Undo step of its own: a script that fails later doesn't take it back. On "conflicts" nothing changed yet: pull again with a choice for every id. Read ids and state again after it. `before` is the version to restore to go back to before it. A pull the person undid is offered again. `branch`: the one it is for, by id; on another nothing is pulled. Choices need it where there are several. */
+    function pull(choices?: { branch?: string; project?: SharingChoice; extensions?: SharingChoice; fonts?: SharingChoice }): Promise<PullResult>;
+    /** Save and send this project's versions, only when the person asked for it. On "needsPerson", `ask({ do: "push" })`. `branch` as for pull. */
+    function push(options?: { branch?: string }): Promise<PushResult>;
     /** The project's branches, the one that is open among them. */
     function branches(): Promise<{ branches: ProjectBranch[] }>;
     /** What is different in `to` (default: what was saved last) from version `from`, layer by layer. */
@@ -925,7 +927,7 @@ declare namespace pm {
     function newBranch(name: string, options?: { from?: string }): Promise<BranchResult>;
     /** Save, and go on with another branch, by name or id. Read ids and state again after it. */
     function switchTo(branch: string): Promise<BranchResult>;
-    /** Bring a branch (default: the open one) into another (default: Main) as one Undo step there, and go there. "ours" in conflicts is the one it goes into. */
+    /** Bring a branch (default: the open one) into another (default: Main) as one Undo step there, and go there. "ours" in conflicts is the one it goes into; say the branch again with the choices. */
     function merge(branch?: string, options?: { into?: string; project?: SharingChoice; fonts?: SharingChoice }): Promise<BranchResult>;
     /** Name a version for everyone in the project, or without a name take its name away. */
     function nameVersion(version: string, name?: string): Promise<{ named: string | null }>;
