@@ -168,6 +168,13 @@ export const Sync = {
   RestoreBranch: { Req: Req(OnBranch, z.object({ name: Label.optional() })), Res: RefState },
   /** PUT /versions/:commit/name. Names a version for everyone in the project; null takes the name away. 204. */
   Name: { Req: Req(Project.extend({ commit: Sha1 }), z.object({ name: Label.nullable() })), Res: z.void() },
+  /** PUT /versions/:commit/has. "This Mac has this version now", of Main or of a branch: after taking one in, and only
+      when it changed. A push says it by itself. 204. */
+  Has: { Req: Req(Project.extend({ commit: Sha1 }), z.object({ branch: Uuid.nullable() })), Res: z.void() },
+  /** GET /people/versions. Which version each person last took in or pushed, and since when: the people the project's
+      `/people` shows the caller, themselves included. `has` null: none yet, or an app from before this. `commit` null:
+      one the caller may not read, or that is gone. `branch` null: Main; it may be one that was removed since. */
+  WhoHas: { Req: Req(Project), Res: z.object({ people: z.array(z.object({ user: z.object({ id: z.string(), name: z.string() }), as: Role, has: z.object({ commit: Sha1.nullable(), branch: Uuid.nullable(), at: IsoDate }).nullable() })) }) },
   /** GET /extensions/:id/history?before=<commit>. The same for an extension's line; a guest gets the versions this project gave them. */
   ExtensionHistory: { Req: Req(Project.extend({ id: ExtensionCloudId }), Empty, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, tree: Sha1, by: Stamp })), next: Sha1.nullable() }) },
 
