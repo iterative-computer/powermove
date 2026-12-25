@@ -99,10 +99,10 @@ real('a Library that was its person’s is their default workspace’s, with the
   expect(await rows('select user_id, items, revision, mac from store_lists')).toEqual([{ user_id: 'ann', items: [{ edited: true }], revision: 3, mac }]);
   expect(await rows('select home_id, workspace_id from library_links')).toEqual([{ home_id: ann, workspace_id: studio }]);
   expect(await rows('select removed_by, removed_role from workspace_extensions order by id')).toEqual([{ removed_by: 'ann', removed_role: 'owner' }, { removed_by: null, removed_role: null }]);
-  // What that Mac moved is its approved key's from then on, and its person's sync is on.
+  // What that Mac moved is its approved key's from then on, and who had turned sync off still has.
   await migrate(own as string);
   expect(await rows('select user_id, revision, mac from store_lists')).toEqual([{ user_id: 'ann', revision: 3, mac: key }]);
-  expect(await rows('select off_at from libraries')).toEqual([{ off_at: null }, { off_at: null }]);
+  expect(await rows('select user_id, off_at is not null as off from libraries order by user_id')).toEqual([{ user_id: 'ann', off: false }, { user_id: 'bo', off: true }]);
   // Out of the workspace, nothing of theirs syncs it or is kept together with it.
   await db.query(`delete from workspace_members where workspace_id = $1`, [ann]);
   expect([await rows(`select 1 from libraries where user_id = 'ann'`), await rows('select 1 from library_links')]).toEqual([[], []]);

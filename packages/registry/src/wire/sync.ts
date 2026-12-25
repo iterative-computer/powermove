@@ -293,9 +293,9 @@ export const Sync = {
   Accept: { Req: Req(Project, z.object({ id: ExtensionCloudId, tree: Sha1, guests: z.array(z.string()) })), Res: RefState },
   /** POST /restart. An owner's signed "start the history again": the project and each line named get a new first commit
       with no parent. Everything before can't be read from then on, videos rendered from it included, and is deleted
-      after 30 days. Every branch ends with it: `branches` are those the owner was shown, and with others there by now it is
-      refused (`changed`). */
-  Restart: { Req: Req(Project, z.object({ from: Sha1, to: Sha1, extensions: z.array(LineMove.extend({ from: Sha1 })).max(SYNC_LIMITS.lines).default([]), branches: z.array(Uuid).default([]) })), Res: RefState },
+      after 30 days. Every branch ends with it: `branches` are those the owner was shown, each at the version it was at, and if
+      that isn't exactly what is there by now it is refused (`changed`). */
+  Restart: { Req: Req(Project, z.object({ from: Sha1, to: Sha1, extensions: z.array(LineMove.extend({ from: Sha1 })).max(SYNC_LIMITS.lines).default([]), branches: z.array(z.object({ id: Uuid, commit: Sha1 })).default([]) })), Res: RefState },
 } as const;
 
 /** What a workspace holds, under `/v2/workspaces/:workspaceId`. */

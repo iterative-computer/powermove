@@ -136,7 +136,8 @@ export const workspaceReports = pgTable('workspace_reports', { id: uuid('id').pr
 
    `leased_until`: sent but in no pushed version yet; a push clears it, and what no push wanted goes when it passes.
    `dropped_at` (`removed_at` for media): reachable from nothing kept any more. It can't be read, still counts, and is
-   deleted after 30 days. Sizes are the bytes stored. */
+   deleted after 30 days. Sent again it has both: it is there while the lease runs, and held as before if that ends
+   (`heldObject`, `heldMedia` in storage.ts). Sizes are the bytes stored. */
 export const objectLinks = pgTable('object_links', { sha: text('sha').primaryKey().references(() => objects.sha, { onDelete: 'cascade' }), /** A commit's. */ tree: text('tree'), parents: text('parents').array().notNull().default([]), /** A tree's. */ folders: text('folders').array().notNull().default([]), files: text('files').array().notNull().default([]), /** SHA-256s a project file names. */ media: text('media').array().notNull().default([]), facts: jsonb('facts').$type<ObjectFacts>() });
 export const workspaceObjects = pgTable('workspace_objects', { workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }), sha: text('sha').notNull().references(() => objects.sha), size: integer('size').notNull(), addedBy: text('added_by').references(() => user.id, { onDelete: 'set null' }), byGuest: boolean('by_guest').notNull().default(false), leasedUntil: time('leased_until'), droppedAt: time('dropped_at') }, t => [primaryKey({ columns: [t.workspaceId, t.sha] }), index('workspace_objects_sha_idx').on(t.sha), index('workspace_objects_leased_idx').on(t.leasedUntil).where(sql`${t.leasedUntil} is not null`), index('workspace_objects_dropped_idx').on(t.droppedAt).where(sql`${t.droppedAt} is not null`)]);
 /* What a project's guests may read, and nothing about its members. */

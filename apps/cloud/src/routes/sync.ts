@@ -181,7 +181,7 @@ export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(ente
   .post('/:projectId/restart', async (c) => {
     const { access: { projectId, workspaceId, as }, caller } = await member(c), { asked, mac } = await signedBody(c, Sync.Restart.Req);
     if (as !== 'owner') throw new V2Error(403, 'owners_only');
-    await requirePerson(c, 'start_history_again', { projectId, from: asked.from, to: asked.to, extensions: asked.extensions.map(({ id, from, to }) => `${id} ${from} ${to}`), ...asked.branches.length && { branches: asked.branches } });
+    await requirePerson(c, 'start_history_again', { projectId, from: asked.from, to: asked.to, extensions: asked.extensions.map(({ id, from, to }) => `${id} ${from} ${to}`), ...asked.branches.length && { branches: asked.branches.map(({ id, commit }) => `${id} ${commit}`) } });
     return c.json(await restart(c.var.data, caller, projectId, asked, mac));
   });
 
