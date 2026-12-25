@@ -60,7 +60,7 @@ function checkExtension(input: SnapshotInput[], dir: string): ExtensionManifest 
   const checked = checkRelease(input);
   if (!checked.ok) throw new Error(`${dir}: ${checked.detail}`);
   const files = textFiles(input);
-  const findings = scanFiles(files);
+  const findings = scanFiles(input);
   if (findings.blocked.length || findings.waived.length) {
     throw new Error(`${dir}: secret scan found ${[...findings.blocked, ...findings.waived].map(f => `${f.path}:${f.line} (${f.kind})`).join(', ')}`);
   }

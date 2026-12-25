@@ -7,7 +7,7 @@
 mod merge;
 mod scan;
 pub use merge::merge_text;
-pub use scan::{scan_extension, scan_text};
+pub use scan::scan_extension;
 
 use crate::{Error, Result};
 use pm_ext_history::{History, Lock};

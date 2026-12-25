@@ -295,7 +295,7 @@ export function publishRoutes(deps: PublishDeps = {}) {
       if (undeclared.length) {
         throw new ApiError({ error: 'permission_undeclared', findings: undeclared, detail: undeclaredCapabilitiesText(undeclared, manifest.apiVersion) });
       }
-      const scan = scanFiles(textFiles);
+      const scan = scanFiles(walked.files);
       const findings = [...scan.blocked, ...scan.waived];
       for (const waiver of body.waivers) {
         if (!findings.some((f) => !f.hard && f.path === waiver.path && f.line === waiver.line)) {

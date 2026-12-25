@@ -3,17 +3,21 @@
 use super::{Ask, Done};
 use pm_cloud_client::{
     Error, Result,
-    library::{Answers, Kept, Question, Standing, Synced},
+    library::{Answers, Kept, Question, Removed, Standing, Synced},
     shared::{Extension, Secret},
-    wire::{ExtensionCloudId, ExtensionId, Sha1, Uuid, library::{LibraryReaders, StoreItem}},
+    wire::{ExtensionCloudId, ExtensionId, Sha1, Uuid, library::{Library, LibraryReaders, StoreItem}, sync::ExtensionTree},
 };
 use pm_ext_history::{Clash, File, ObjectId};
+use pm_compat_runner::store_install::Listed;
 use serde_json::json;
-use std::sync::Mutex;
+use std::{collections::BTreeMap, sync::Mutex};
+#[cfg(test)]
+use std::{cell::RefCell, rc::Rc};
 
 /// The states [`show`] knows; any other is a Library that isn't synced.
-pub const STATES: [&str; 11] = [
-    "off", "elsewhere", "paused", "on", "stays-here", "store", "offline", "failed", "readers", "from-mac", "conflicts",
+pub const STATES: [&str; 14] = [
+    "off", "free", "elsewhere", "paused", "on", "stays-here", "store", "removed", "together", "offline", "failed",
+    "readers", "from-mac", "conflicts",
 ];
 static SHOWN: Mutex<Option<Made>> = Mutex::new(None);
 
@@ -24,8 +28,10 @@ struct Made {
 }
 /// `state` until the next one.
 pub fn show(state: &str) {
-    let on = !matches!(state, "off" | "elsewhere");
-    *SHOWN.lock().unwrap() = Some(Made { state: state.into(), on });
+    *SHOWN.lock().unwrap() = Some(Made { state: state.into(), on: stands_on(state) });
+}
+pub(super) fn stands_on(state: &str) -> bool {
+    !matches!(state, "off" | "free" | "elsewhere" | "together")
 }
 pub(super) fn shown() -> bool {
     SHOWN.lock().unwrap().is_some()
@@ -35,6 +41,35 @@ fn id(n: u32) -> Uuid {
 }
 fn name(id: &str) -> ExtensionId {
     ExtensionId::new(id).expect("a name")
+}
+fn glow() -> Extension {
+    Extension {
+        cloud_id: ExtensionCloudId::new(format!("ext_{}", id(72))).expect("an id"),
+        id: name("soft-glow"),
+        tree: Sha1(ObjectId::from_hex(&[b'7'; 40]).expect("a hash")),
+    }
+}
+fn library(made: &Made) -> Library {
+    let macs = match &*made.state {
+        "elsewhere" => vec![json!({ "id": id(3), "name": "Mac Studio", "fingerprint": "0", "joinedAt": "2026-12-01T09:30:00.000Z", "lastSeenAt": null })],
+        _ => vec![],
+    };
+    let links = match &*made.state {
+        "together" => vec![json!({
+            "id": glow().cloud_id, "extensionId": "soft-glow", "madeAt": "2026-12-01T09:30:00.000Z",
+            "team": { "workspaceId": id(2), "name": "Studio", "id": format!("ext_{}", id(73)) },
+        })],
+        _ => vec![],
+    };
+    serde_json::from_value(json!({
+        "workspaceId": id(1), "on": made.on, "included": !matches!(&*made.state, "free" | "paused"),
+        "macs": macs, "extensions": [], "blocked": [], "cleared": [], "readers": [], "links": links,
+        "store": { "revision": 0, "items": [], "at": null, "mac": null },
+    }))
+    .expect("a library")
+}
+pub(super) fn listed() -> BTreeMap<Uuid, Listed> {
+    [(id(6), Listed { name: "Film Grain".into(), coordinate: "studio/film-grain".into() })].into()
 }
 fn readers() -> Vec<LibraryReaders> {
     vec![
@@ -56,11 +91,6 @@ fn question(state: &str) -> Option<Question> {
             store: false,
         },
         "conflicts" => {
-            let extension = Extension {
-                cloud_id: ExtensionCloudId::new(format!("ext_{}", id(72))).expect("an id"),
-                id: name("soft-glow"),
-                tree: Sha1(ObjectId::from_hex(&[b'7'; 40]).expect("a hash")),
-            };
             let clash = |id: &str, path: &str| Clash {
                 id: id.into(),
                 path: path.into(),
@@ -68,7 +98,7 @@ fn question(state: &str) -> Option<Question> {
                 ours: Some(File { data: b"const glow = 0.4;\n".to_vec(), executable: false }),
                 theirs: Some(File { data: b"const glow = 0.8;\n".to_vec(), executable: false }),
             };
-            Question::Conflicts(vec![(extension, vec![clash("a", "index.js"), clash("b", "manifest.json")])])
+            Question::Conflicts(vec![(glow(), vec![clash("a", "index.js"), clash("b", "manifest.json")])])
         }
         _ => return None,
     })
@@ -82,6 +112,7 @@ fn synced(made: &Made, answers: &Answers) -> Synced {
             "paused" => Standing::Paused,
             _ => Standing::On,
         },
+        library: Some(library(made)),
         ..Synced::default()
     };
     if out.standing != Standing::On {
@@ -98,10 +129,17 @@ fn synced(made: &Made, answers: &Answers) -> Synced {
             };
             out.kept.insert(name("stock-search"), Kept::Secrets(vec![secret]));
             out.kept.insert(name("soft-glow"), Kept::GuestChange);
-            out.kept.insert(name("old-grain"), Kept::Blocked);
+            out.kept.insert(name("old-grain"), Kept::Blocked(ExtensionTree::new(&glow().cloud_id, glow().tree)));
             out.kept.insert(name("bloom"), Kept::StoreHasName);
         }
         "store" => out.install.push(StoreItem { repo_id: id(5), release: id(6), edited: false }),
+        "removed" => {
+            let day = 24 * 60 * 60 * 1000;
+            let now = pm_kernel::locks::now_ms() as i64;
+            out.gone.insert(name("soft-glow"), Removed { name: "Soft Glow".into(), at: now - 60_000, store: false });
+            out.gone.insert(name("film-grain"), Removed { name: "Film Grain".into(), at: now - 3 * day, store: true });
+            out.removed.insert(name("soft-glow"));
+        }
         state => {
             let asked = question(state).map(Question::ask);
             let settled = |asked: &pm_cloud_client::library::Asked| match &asked.question {
@@ -143,8 +181,28 @@ pub(super) fn run(ask: &Ask) -> Result<Done> {
             Done::Off
         }
         Ask::Sync(answers) => settled(made, answers),
-        Ask::KeepSeparate(_) => Done::Separate,
+        Ask::KeepSeparate(_) => {
+            made.state = "off".into();
+            Done::Separate
+        }
+        Ask::Allow(_) | Ask::PutBack(_) => {
+            made.state = "on".into();
+            if matches!(ask, Ask::PutBack(_)) { Done::Back } else { Done::Allowed }
+        }
     })
+}
+
+/// What the app knows once it stands as `state` says.
+#[cfg(test)]
+pub fn status_of(state: &str) -> super::Status {
+    let made = Made { state: state.into(), on: stands_on(state) };
+    super::Status {
+        synced: Some(synced(&made, &Answers::default())),
+        at: Some(0),
+        listed: listed(),
+        offline: state == "offline",
+        ..Default::default()
+    }
 }
 
 /// The tests share what is shown.
@@ -192,18 +250,22 @@ async fn the_app_shows_what_was_asked_and_goes_on_by_itself(cx: &mut gpui::TestA
         cx.executor().advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
     };
+    let said = Rc::new(RefCell::new(vec![]));
+    let run = |ask: Ask, cx: &mut gpui::TestAppContext| {
+        let said = said.clone();
+        cx.update(|cx| super::run(ask, cx, move |done, _| said.borrow_mut().push(done)));
+    };
     show("off");
-    assert!(cx.update(|cx| super::run(Ask::TurnOn(Answers::default()), cx)));
-    // One thing at a time.
-    assert!(!cx.update(|cx| super::run(Ask::TurnOff, cx)));
+    // One thing at a time, and nothing the person asked for is dropped.
+    run(Ask::TurnOn(Answers::default()), cx);
+    run(Ask::TurnOff, cx);
     wait(cx);
-    let asked = cx.update(|cx| match &super::status(cx).unwrap().last {
-        Some((_, Ok(Done::Question(asked)))) => asked.id.clone(),
-        other => panic!("{other:?}"),
-    });
-    let yes = Answers { yes: [asked].into(), ..Answers::default() };
-    cx.update(|cx| super::run(Ask::TurnOn(yes), cx));
+    let Some(Ok(Done::Question(asked))) = said.borrow_mut().pop() else { panic!() };
     wait(cx);
+    assert!(matches!(said.borrow_mut().pop(), Some(Ok(Done::Off))));
+    run(Ask::TurnOn(Answers { yes: [asked.id].into(), ..Answers::default() }), cx);
+    wait(cx);
+    assert!(matches!(said.borrow_mut().pop(), Some(Ok(Done::Synced(_)))));
     assert_eq!(cx.update(|cx| super::status(cx).unwrap().standing()), Standing::On);
     // What it does by itself says so in what is shown, never as an answer.
     show("offline");
@@ -212,7 +274,7 @@ async fn the_app_shows_what_was_asked_and_goes_on_by_itself(cx: &mut gpui::TestA
     cx.update(|cx| {
         let status = super::status(cx).unwrap();
         assert!(status.offline && status.standing() == Standing::On);
-        assert!(matches!(status.last, Some((Ask::TurnOn(_), Ok(_)))));
     });
+    assert!(said.borrow().is_empty());
     *SHOWN.lock().unwrap() = None;
 }

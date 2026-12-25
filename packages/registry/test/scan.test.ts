@@ -1,8 +1,11 @@
 import { expect, test } from 'bun:test';
-import { type CapabilityFinding, declarePermissionsHint, scanCapabilities, scanDynamicImports, type ScanFinding, scanFiles, scanText, undeclaredCapabilities, undeclaredCapabilitiesText } from '../src/scan';
+import { type CapabilityFinding, declarePermissionsHint, scanCapabilities, scanDynamicImports, scanFile, type ScanFinding, scanFiles, undeclaredCapabilities, undeclaredCapabilitiesText } from '../src/scan';
 import { REGISTRY_LIMITS } from '../src/limits';
 import scanCases from './fixtures/scan-cases.json';
+import secretCases from './fixtures/secret-cases.json';
 import v3Permissions from '../src/v3-permissions.json';
+const utf8 = (text: string) => new TextEncoder().encode(text);
+const scanText = (path: string, text: string) => scanFile(path, utf8(text));
 /* Fixtures are assembled at runtime so no provider-shaped literal exists in
    the source: GitHub push protection and our own publish scanner would
    otherwise flag this test file. */
@@ -21,16 +24,14 @@ const samples = {
 for (const [kind, token] of Object.entries(samples)) test(kind, () => expect(scanText('index.ts', `const value = '${token}'`).some((f) => f.kind === kind && f.hard)).toBe(true));
 test('entropy waiver and hard override', () => {
   const entropy = 'q7Az9M2bP4xT8nV6kR3wY5cH1jL0sD4fG9uQ';
-  const result = scanFiles([{ path: 'index.ts', text: `// powermove-secret-ok: test fixture\nconst v = '${entropy}';\nconst key = '${samples.github_token}'; // powermove-secret-ok: test fixture` }]);
+  const result = scanFiles([{ path: 'index.ts', bytes: utf8(`// powermove-secret-ok: test fixture\nconst v = '${entropy}';\nconst key = '${samples.github_token}'; // powermove-secret-ok: test fixture`) }]);
   expect(result.waived.some((f) => f.kind === 'high_entropy' && f.waived === 'test fixture')).toBe(true);
   expect(result.blocked.some((f) => f.kind === 'github_token' && f.hard)).toBe(true);
 });
-test('nonsecret content and binary skipped', () => {
+test('nonsecret content skipped', () => {
   expect(scanText('manifest.json', '{"id":"my-extension","version":"1.2.3"}')).toEqual([]);
   expect(scanText('index.ts', 'const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUAABAAAA"')).toEqual([]);
   expect(scanText('style.css', '.card { content: "flex grow-0 shrink-0 rounded-md border-neutral-200 bg-slate-100 text-center"; }')).toEqual([]);
-  expect(scanText('image.png', samples.aws_access_key)).toEqual([]);
-  expect(scanText('index.ts', `\0${samples.aws_access_key}`)).toEqual([]);
 });
 
 test('inline CSS declaration lists are not credentials', () => {
@@ -95,6 +96,14 @@ test('the shared scan cases', () => {
     expect([item.name, scanDynamicImports(files).map(({ path, line }) => `${path}:${line}`)]).toEqual([item.name, item.dynamicImports ?? []]);
   }
 });
+/** The secrets the Mac's scan and its agents' find too. */
+test('the shared secret cases', () => {
+  for (const { name, path, text, encoding, finds } of secretCases.cases as { name: string; path: string | string[]; text: string | string[]; encoding?: 'latin1' | 'utf16le'; finds: string[] }[]) {
+    const joined = (part: string | string[]) => [part].flat().join('');
+    const found = scanFile(joined(path), Buffer.from(joined(text), encoding ?? 'utf8')).map((f) => [f.line, f.kind, f.waived].filter((part) => part !== undefined).join(' '));
+    expect([name, found.sort()]).toEqual([name, finds]);
+  }
+});
 test('every v3 alias reaches a gated method', () => {
   const methods = Object.values(v3Permissions.methods).flat();
   for (const method of Object.values(v3Permissions.aliases)) expect(methods).toContain(method);
@@ -131,6 +140,12 @@ test('a line of many quoted strings reads its waiver comment once', () => {
   expect(scanText('data.ts', line)).toHaveLength(count);
   const waived = scanText('data.ts', `${line} powermove-secret-ok: generated table`);
   expect([waived.length, waived.every((f) => f.kind === 'high_entropy' && f.waived === 'generated table')]).toEqual([count, true]);
+});
+test('a file-sized line in a settings file is read in its length', () => {
+  for (const unit of ['a:', 'a=', 'a ', ' ', 'export ', 'a:b c', 'TOKEN=1 ', '-----BEGIN A ']) {
+    expect([unit, scanText('app.ini', fileSized(unit)).length]).toEqual([unit, 0]);
+    expect([unit, scanText('app.ini', `x=${fileSized(unit)} y`).length]).toEqual([unit, 0]);
+  }
 });
 test('script and style tags left open cost a file its length, and code in closed elements is still read', () => {
   const v4 = { apiVersion: 4, permissions: [] }, scan = (path: string, text: string) => undeclaredCapabilities([{ path, text }], v4);

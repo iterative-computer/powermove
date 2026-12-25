@@ -196,7 +196,6 @@ fn verify_source_hash(
 ) -> Result<()> {
     let actual = crate::store::hash_file(
         source,
-        &mut vec![0; 1 << 20],
         "source changed while it was hashed",
         || {
             let mut was_paused = false;

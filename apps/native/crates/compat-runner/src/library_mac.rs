@@ -2,7 +2,11 @@
 //! others ([`pm_cloud_client::library`]): its folders through their one
 //! writer, and deleting as Settings does it. What only the running app knows
 //! is a [`Running`].
-use crate::{shared_mac::{By, take}, store_host, store_install};
+use crate::{
+    ext_write::{self, After, Commit, Version, Who},
+    shared_mac::{By, no_thread, roomy, take},
+    store_host, store_install,
+};
 use pm_cloud_client::{
     Cloud,
     library::{Folders, Syncing, ThisMac},
@@ -10,8 +14,9 @@ use pm_cloud_client::{
     shared::{Account, Take, Taken},
     transfer::Transfer,
 };
+use pm_ext_history::History;
 use pm_kernel::KernelHandle;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 /// How long files are left alone before they are sent: past an editor's save
 /// and an agent's edit.
@@ -24,6 +29,34 @@ pub trait Running: Send + Sync {
     fn removed(&self, id: &str, store: Option<&str>);
     /// As [`Folders::changed`].
     fn changed(&self);
+}
+
+/// Puts the person's own extension `id`, which a sync removed from the
+/// Library in `profile`, back as it was. The next sync has every Mac get it
+/// again. Nothing to do when one of that name is there. Blocking.
+pub fn put_back(profile: &Path, id: &str) -> Result<(), String> {
+    let failed = |e: pm_ext_history::Error| e.0;
+    let history = History::new(profile);
+    let held = ext_write::hold(&history).map_err(failed)?;
+    let root = profile.join("extensions");
+    let folder = root.join(id);
+    if std::fs::symlink_metadata(&folder).is_ok() {
+        return Ok(());
+    }
+    let key = pm_ext_history::key(&folder, id);
+    let last = history.log(&key, usize::MAX).map_err(failed)?.into_iter().find(|v| v.tree != pm_ext_history::no_files());
+    let tree = last.ok_or("Its files aren’t on this Mac any more.")?.tree;
+    let fill = |staging: &Path| history.write_tree(&key, tree, staging).map_err(|e| std::io::Error::other(e.0));
+    let after = After {
+        key: key.clone(),
+        version: Some(Version::Folder { who: Who::Person, message: "Put back".into(), always: true }),
+        ..After::default()
+    };
+    ext_write::stage(&history, &held, &root, id, Commit::Swap, Some(&fill), Some(after))
+        .map_err(ext_write::unchanged)
+        .and_then(|write| write.complete(&held, |_| Ok(())))
+        .map(drop)
+        .map_err(|e| store_install::said(e, "It couldn’t be put back. Try again."))
 }
 
 pub struct OwnLibrary {
@@ -40,23 +73,31 @@ pub struct OwnLibrary {
     pub still: Duration,
 }
 impl OwnLibrary {
-    /// Blocks as long as `work` does: never on the main thread.
-    pub fn with<T>(&self, by: By, work: impl FnOnce(&Syncing<'_>) -> T) -> T {
-        let person = Person {
-            cloud: &self.cloud,
-            account: &self.account.id,
-            key: &*self.key,
-        };
-        work(&Syncing {
-            cloud: &self.cloud,
-            profile: &self.profile,
-            account: &self.account,
-            person: (by == By::Person).then_some(person),
-            mac: &self.mac,
-            folders: self,
-            transfer: &self.transfer,
-            still: self.still,
+    /// Blocks as long as `work` does, on a thread of its own: never on the
+    /// main thread.
+    pub fn with<T: Send>(
+        &self,
+        by: By,
+        work: impl FnOnce(&Syncing<'_>) -> pm_cloud_client::Result<T> + Send,
+    ) -> pm_cloud_client::Result<T> {
+        roomy(|| {
+            let person = Person {
+                cloud: &self.cloud,
+                account: &self.account.id,
+                key: &*self.key,
+            };
+            work(&Syncing {
+                cloud: &self.cloud,
+                profile: &self.profile,
+                account: &self.account,
+                person: (by == By::Person).then_some(person),
+                mac: &self.mac,
+                folders: self,
+                transfer: &self.transfer,
+                still: self.still,
+            })
         })
+        .map_err(no_thread)?
     }
 }
 impl Folders for OwnLibrary {
