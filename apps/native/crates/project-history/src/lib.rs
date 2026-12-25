@@ -69,7 +69,7 @@ pub use past::{Common, Took};
 pub use restore::{Inexact, Restore, Whole};
 pub use share::Unsent;
 pub use small::{SmallCopy, known_as};
-pub use touched::Touched;
+pub use touched::{Touched, person};
 
 use past::{Past, commit_for};
 

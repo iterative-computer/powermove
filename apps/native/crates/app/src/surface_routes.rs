@@ -198,6 +198,7 @@ impl Controller {
                 crate::cloud::open_sign_in(window, cx)
             }
             "cloudSignOut" => crate::cloud::sign_out(cx),
+            "accountPicture" => self.account_picture(cx),
             "cloudPortal" => crate::cloud::manage_billing(cx),
             "cloudCheckoutCancel" => crate::cloud::cancel_checkout(cx),
             "cloudExtraUsage" => crate::cloud::add_extra_usage(cx),

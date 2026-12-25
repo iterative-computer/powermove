@@ -6731,6 +6731,7 @@ fn quick_easing_works_while_an_agents_changes_wait_for_review(cx: &mut TestAppCo
             layer: "l0".into(),
             treatment: Treatment::Changed,
             lines: vec!["Opacity".into()],
+            by: None,
         }],
         ..Default::default()
     };

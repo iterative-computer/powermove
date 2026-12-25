@@ -168,6 +168,7 @@ fn main() {
         title: title.into(),
         account_name: None,
         account_email: None,
+        avatar: None,
         dim: false,
     };
     chrome.show(

@@ -39,6 +39,15 @@ pub struct PastPull {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     aside: bool,
 }
+/// Somebody, as the cloud named them when their work came in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Maker {
+    pub id: String,
+    pub name: String,
+    /// Their picture, in the cloud's own words.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub avatar: serde_json::Value,
+}
 /// What a pull brings, and what the project held before it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Brought {
@@ -48,7 +57,7 @@ pub struct Brought {
     /// None when nobody else made them: a branch was merged here.
     pub changes: usize,
     /// Who made them, the newest first.
-    pub by: Vec<String>,
+    pub by: Vec<Maker>,
 }
 
 /// Work of others that a restored version took out.

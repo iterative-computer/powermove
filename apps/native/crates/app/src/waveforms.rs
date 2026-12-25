@@ -31,6 +31,10 @@ static SOURCES: Mutex<Option<std::collections::BTreeMap<String, PathBuf>>> = Mut
 pub fn set_sources(sources: &std::collections::BTreeMap<String, PathBuf>) {
     *SOURCES.lock().unwrap_or_else(|e| e.into_inner()) = Some(sources.clone());
 }
+/// The readable file `asset`'s sound is in.
+pub(crate) fn source(asset: &str) -> Option<PathBuf> {
+    SOURCES.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(asset).cloned()
+}
 /// `asset`'s waveform as `count` peaks (0–1, as a timeline draws them)
 /// across media seconds `from`..`to`: `Ok(None)` while it is read (ask
 /// again), an error when the asset has no readable audio.
@@ -41,12 +45,7 @@ pub fn peaks(
     to: f64,
     count: usize,
 ) -> Result<Option<Vec<f32>>, String> {
-    let path = SOURCES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|s| s.get(asset).cloned())
-        .ok_or("This media has no readable audio (or isn't in the timeline's sources yet)")?;
+    let path = source(asset).ok_or("This media has no readable audio (or isn't in the timeline's sources yet)")?;
     let record = root.and_then(|root| root.get("assets")?.get(asset));
     let key = Key::of(path, record);
     match lookup(&key) {

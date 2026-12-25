@@ -23,9 +23,15 @@ use std::{
 };
 
 pub mod agent;
+mod ahead;
 pub mod ask_render;
 pub mod ask_sheet;
 mod asking;
+pub mod avatars;
+mod branches;
+mod changes_panel;
+mod clash_panel;
+mod compared;
 pub mod conflict_sheet;
 pub mod extensions;
 #[cfg(debug_assertions)]
@@ -37,6 +43,7 @@ mod fake_renders;
 mod form;
 mod held;
 pub(crate) mod history;
+mod history_panel;
 pub mod history_sheet;
 pub mod invite_sheet;
 pub mod library;
@@ -44,6 +51,7 @@ pub mod notices;
 pub mod payer;
 mod paying;
 pub mod person;
+pub mod picture_sheet;
 pub mod render_sheet;
 pub mod renders;
 pub mod report_sheet;

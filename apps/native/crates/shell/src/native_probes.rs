@@ -355,7 +355,10 @@ pub fn click_toolbar_item(
     let button = find(&root, &tip, false).expect("the item's button");
     let at = button.convertRect_toView(button.bounds(), None);
     let (x, y) = (at.origin.x + at.size.width / 2., root.frame().size.height - at.origin.y - at.size.height / 2.);
-    let sent = || std::iter::from_fn(|| rx.try_recv().ok()).map(|command| command.name).collect::<Vec<_>>();
+    let sent = || std::iter::from_fn(|| rx.try_recv().ok()).map(|command| {
+        let args = command.args.iter().filter_map(|arg| arg.as_str());
+        std::iter::once(command.name.as_str()).chain(args).collect::<Vec<_>>().join(" ")
+    }).collect::<Vec<_>>();
     let clicked = crate::synthetic_click::click(&window, x, y);
     let agents = sent();
     unsafe { button.performClick(None) };

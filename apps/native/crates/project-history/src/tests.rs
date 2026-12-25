@@ -1,7 +1,7 @@
 use super::{
     keeper::{Look, record},
     pull::{Pull, Recovery, Steps, unfinished},
-    undone::{Brought, undone},
+    undone::{Brought, Maker, undone},
     *,
 };
 use pm_kernel::{project_files::{ProjectFileSeen, ProjectFiles, Seen}, project_io::FileVersion};
@@ -461,7 +461,7 @@ impl Pulling {
             self.merged,
             self.theirs,
             "Pulled 1 change from Sam",
-            Brought { before: None, changes: 1, by: vec!["Sam".into()] },
+            Brought { before: None, changes: 1, by: vec![Maker { id: "sam".into(), name: "Sam".into(), ..Maker::default() }] },
             serde_json::json!({"extensions": ["glow"]}),
         )
     }
@@ -771,6 +771,11 @@ fn who_changed_a_file_is_who_made_the_change_not_who_pulled_it() {
     assert_eq!(said, [(theirs, "Kit"), (one, "Jo")]);
     assert_eq!((touched[0].before.as_deref(), touched[0].after.as_deref()), (Some(&b"Old"[..]), Some(&b"New"[..])));
     assert_eq!(touched[1].before, None);
+    // What an agent did is the person's it did it for.
+    let robot = Author { name: "Kit’s agent".into(), ..Author::agent("Agent") };
+    let by_agent = commit(&[last], with("Newer", "3"), &robot, SAVED);
+    let authors = s.history.authors(Some(one), by_agent).unwrap();
+    assert_eq!([&authors["title"], &authors["project.json"]], ["Kit", "Jo"]);
     let other: Vec<_> = s.history.touched("project.json", 2).unwrap().iter().map(|t| t.version.id).collect();
     assert_eq!(other, [last, ours]);
     assert!(both != last && s.history.touched("nothing", 9).unwrap().is_empty());

@@ -25,13 +25,30 @@ pub struct Change {
     pub id: String,
     /// As the newer version calls it, or the older one what is gone.
     pub name: String,
-    /// `Station Tour.mp4 trimmed`, `Title: new text`, `Logo added`.
+    /// `Station Tour.mp4: 1.2 s shorter`, `Title: new text`, `Logo added`.
     pub line: String,
     /// Every property that differs, in the order the app lists them. None
     /// for what was added or removed.
     pub parts: Vec<Part>,
     /// Where to look: `None` for what is on no timeline.
     pub place: Option<Place>,
+    /// From when to when a layer runs in each version, in its composition's
+    /// seconds; `None` in one that doesn't have it.
+    pub spans: [Option<[f64; 2]>; 2],
+    pub shows: Shows,
+}
+/// What a look at both versions shows it by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shows {
+    /// Something in the picture is another one or stands elsewhere.
+    #[default]
+    Picture,
+    /// The picture looks another way, by an effect or how see-through it is:
+    /// where the layer stands says nothing about it.
+    Look,
+    /// The layer as the timeline has it: when it runs, what of its file, how
+    /// it sounds.
+    Clip,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
@@ -99,7 +116,34 @@ pub fn between(was: &Files, is: &Files) -> Result<Vec<Change>, MergeError> {
         both.changes(at, [sides[0].as_ref(), sides[1].as_ref()], &mut out)?;
     }
     out.sort_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    Ok(out.into_iter().map(|(_, change)| change).collect())
+    let mut out: Vec<Change> = out.into_iter().map(|(_, change)| change).collect();
+    apart(&mut out);
+    Ok(out)
+}
+/// Looks at a layer that is one way all along where the fewest others changed
+/// too, so that what is seen there is its own change.
+fn apart(changes: &mut [Change]) {
+    let middle = |[from, to]: [f64; 2], part: f64| from + (to - from) * part;
+    for at in 0..changes.len() {
+        let (one, all) = (&changes[at], &*changes);
+        let (Some(place), [was, Some(now)]) = (&one.place, one.spans) else { continue };
+        if was.is_some_and(|was| was != now) || place.at != middle(now, 0.5) {
+            continue;
+        }
+        let others = |time: f64| {
+            let seen = |(n, other): &(usize, &Change)| {
+                let there = other.place.as_ref().is_some_and(|there| there.composition == place.composition);
+                let runs = other.spans.iter().flatten().any(|span| (span[0]..span[1]).contains(&time));
+                *n != at && other.shows != Shows::Clip && there && runs
+            };
+            all.iter().enumerate().filter(seen).count()
+        };
+        let times = [0.5, 0.35, 0.65, 0.2, 0.8, 0.1, 0.9].map(|part| middle(now, part));
+        let best = times.into_iter().min_by_key(|time| others(*time));
+        if let (Some(place), Some(best)) = (&mut changes[at].place, best) {
+            place.at = best;
+        }
+    }
 }
 /// The changes in at most `most` lines, as a small space shows them: what was
 /// added and removed is counted, and the last line says how many more.
@@ -207,6 +251,7 @@ struct Comp {
     /// The files of its layers, top to bottom, in the newest version it is in.
     layers: Vec<String>,
     created: f64,
+    fps: f64,
     /// It is in both versions.
     stays: bool,
 }
@@ -228,6 +273,7 @@ fn comps(was: &Files, is: &Files) -> Result<Vec<(String, Comp)>, MergeError> {
                 name: text(value, "name").unwrap_or_else(|| "Composition".into()),
                 layers: layers.into_iter().flatten().filter_map(name).collect(),
                 created: number(value, "created").unwrap_or(f64::MAX),
+                fps: number(value, "fps").filter(|fps| *fps > 0.).unwrap_or(30.),
                 stays: other.contains_key(path),
             };
             out.push((folder.to_owned(), comp));
@@ -373,7 +419,7 @@ impl Both<'_> {
             Kind::Changed => line(&name, value(sides[0]).filter(|old| *old != name), vec![], &parts),
         };
         let id = text(newest, "id").unwrap_or_default();
-        Ok(Change { kind, about, layer_type: None, id, name, line, parts, place: None })
+        Ok(Change { kind, about, layer_type: None, id, name, line, parts, place: None, spans: [None; 2], shows: Shows::Picture })
     }
     fn composition(&self, path: &str, sides: Sides<'_>, comp: &Comp) -> Result<Option<Change>, MergeError> {
         let mut change = self.plain(About::Composition, path, sides, "Composition")?;
@@ -416,10 +462,11 @@ impl Both<'_> {
         let kind = kind_of(sides);
         let name = text(newest, "name").unwrap_or_else(|| "Layer".into());
         let found = self.parts(at[1], sides)?;
-        let spans: Vec<[f64; 2]> = values.iter().flatten().map(|value| {
-            let from = number(Some(value), "from").unwrap_or(0.);
-            [from, from + number(Some(value), "dur").unwrap_or(0.)]
-        }).collect();
+        let runs = values.map(|value| {
+            let from = number(value, "from").unwrap_or(0.);
+            value.map(|value| [from, from + number(Some(value), "dur").unwrap_or(0.)])
+        });
+        let spans: Vec<[f64; 2]> = runs.into_iter().flatten().collect();
         let place = Place {
             composition: comp.id.clone(),
             composition_name: comp.name.clone(),
@@ -433,21 +480,26 @@ impl Both<'_> {
         if at[0] != at[1] {
             done.push(format!("moved to {}", comp.name));
         }
-        if has(&["dur"]) || content("trim") {
-            done.push("trimmed".to_owned());
-        } else if has(&["from", "track"]) {
-            done.push("moved".to_owned());
+        done.extend(retimed(&spans, comp.fps));
+        if done.is_empty() {
+            if content("trim") {
+                done.push("trimmed".to_owned());
+            } else if has(&["track"]) {
+                done.push("moved".to_owned());
+            }
         }
         if content("text") {
             done.push("new text".to_owned());
         }
+        let louder = louder(values.map(|value| value?.get("d")?.get("gain")));
+        done.extend(louder.clone());
         if has(&["on"]) {
             let on = values[1].and_then(|value| value.get("on")).map(constant);
             done.push(if matches!(on, Some(Value::Bool(false))) { "hidden" } else { "shown" }.to_owned());
         }
         let told = |path: &[String]| match path {
             [_, key] => ["name", "from", "dur", "track", "on"].contains(&key.as_str()),
-            [_, d, key, ..] => d == "d" && ["trim", "text"].contains(&key.as_str()),
+            [_, d, key, ..] => d == "d" && (["trim", "text"].contains(&key.as_str()) || key == "gain" && louder.is_some()),
             _ => false,
         };
         let rest: Vec<Part> = found.iter().filter(|(path, _)| !told(path)).map(|(_, part)| part.clone()).collect();
@@ -456,10 +508,11 @@ impl Both<'_> {
             Kind::Removed => format!("{name} removed"),
             Kind::Changed => line(&name, text(values[0], "name").filter(|old| *old != name), done, &rest),
         };
-        let parts = found.into_iter().map(|(_, part)| part).collect();
         let id = text(sides[1].or(sides[0]), "id").unwrap_or_default();
         let layer_type = text(newest, "type");
-        Ok(Change { kind, about: About::Layer, layer_type, id, name, line, parts, place: Some(place) })
+        let shows = shows(kind, layer_type.as_deref(), found.iter().map(|(path, _)| path.as_slice()));
+        let parts = found.into_iter().map(|(_, part)| part).collect();
+        Ok(Change { kind, about: About::Layer, layer_type, id, name, line, parts, place: Some(place), spans: runs, shows })
     }
     fn comment(&self, sides: Sides<'_>) -> Change {
         let values = sides.map(|file| file.and_then(|file| file.get("value")));
@@ -496,8 +549,31 @@ impl Both<'_> {
                 to: at,
                 at,
             }),
+            spans: [None; 2],
+            shows: Shows::Picture,
         }
     }
+}
+/// How a layer's change shows, by where in its file it is.
+fn shows<'a>(kind: Kind, layer: Option<&str>, paths: impl Iterator<Item = &'a [String]> + Clone) -> Shows {
+    if layer == Some("audio") {
+        return Shows::Clip;
+    }
+    let all = |of: fn(&[&str]) -> bool| {
+        let mut paths = paths.clone().map(|path| path.iter().map(String::as_str).collect::<Vec<_>>()).peekable();
+        kind == Kind::Changed && paths.peek().is_some() && paths.all(|path| of(&path))
+    };
+    let clip = |path: &[&str]| {
+        matches!(path, [_, "from" | "dur" | "name" | "audioFx", ..])
+            || matches!(path, [_, "d", "trim" | "speed" | "timeRemap" | "reverse" | "gain" | "audioMuted" | "pan" | "fadeIn" | "fadeOut" | "preservePitch", ..])
+    };
+    if all(clip) {
+        return Shows::Clip;
+    }
+    if all(|path| matches!(path, [_, "fx" | "blend", ..] | [_, "p", "opacity", ..])) {
+        return Shows::Look;
+    }
+    Shows::Picture
 }
 fn kind_of(sides: Sides<'_>) -> Kind {
     match sides {
@@ -506,7 +582,7 @@ fn kind_of(sides: Sides<'_>) -> Kind {
         _ => Kind::Changed,
     }
 }
-/// `Title trimmed`, `Title: new text`, `Title: Opacity and Glow added`.
+/// `Title moved 3 s later`, `Title: new text`, `Title: Opacity and Glow added`.
 fn line(name: &str, old: Option<String>, done: Vec<String>, parts: &[Part]) -> String {
     let named = |part: &Part| match part.kind {
         Kind::Added if part.values.is_none() => format!("{} added", part.name),
@@ -521,6 +597,45 @@ fn line(name: &str, old: Option<String>, done: Vec<String>, parts: &[Part]) -> S
         [one] if one.starts_with(char::is_lowercase) && one != "new text" => format!("{name} {one}"),
         all => format!("{name}: {}", list(all)),
     }
+}
+/// `moved 3 s later`, `1.2 s shorter`: how a layer runs now that it ran
+/// otherwise before.
+fn retimed(spans: &[[f64; 2]], fps: f64) -> Vec<String> {
+    let &[was, is] = spans else { return vec![] };
+    let long = |by: f64| match by.abs() {
+        by if by < 1. => counted((by * fps).round().max(1.) as usize, "frame"),
+        by if by < 60. => format!("{} s", (by * 10.).round() / 10.),
+        by => format!("{}:{:02}", (by / 60.) as u64, (by % 60.) as u64),
+    };
+    let differs = |by: f64| by.abs() * fps > 0.5;
+    let (start, end) = (is[0] - was[0], is[1] - was[1]);
+    let mut out = vec![];
+    // With one end where it was it is only longer or shorter.
+    if differs(start) && differs(end) {
+        out.push(format!("moved {} {}", long(start), if start > 0. { "later" } else { "earlier" }));
+    }
+    if differs(end - start) {
+        out.push(format!("{} {}", long(end - start), if end > start { "longer" } else { "shorter" }));
+    }
+    out
+}
+/// `6 dB quieter`: how loud a sound plays, unless either version animates it.
+fn louder(gains: Sides<'_>) -> Option<String> {
+    let still = |gain: Option<&Value>| {
+        let gain = gain?;
+        let animates = said(gain) != said(constant(gain));
+        constant(gain).as_f64().filter(|_| !animates)
+    };
+    let (was, is) = (still(gains[0])?, still(gains[1])?);
+    if was == is || was <= 0. || is < 0. {
+        return None;
+    }
+    if is == 0. {
+        return Some("silent".into());
+    }
+    let by = 20. * (is / was).log10();
+    let much = if by.abs() < 10. { (by.abs() * 10.).round() / 10. } else { by.abs().round() };
+    Some(format!("{} dB {}", much.max(0.1), if by > 0. { "louder" } else { "quieter" }))
 }
 /// The middle of what a layer covers in one version and not in the other, or
 /// the first keyframe that differs, or the middle of the layer.
@@ -550,6 +665,7 @@ fn moment(spans: &[[f64; 2]], values: Sides<'_>, found: &[(Vec<String>, Part)]) 
     key.map(|t| now[0] + t).filter(|at| (now[0]..now[1]).contains(at)).unwrap_or_else(|| middle(now))
 }
 /// What differs between two locks: which extensions, or which font families.
+const SYSTEM_FONTS: [&str; 5] = ["system-ui", "ui-sans-serif", "ui-serif", "ui-monospace", "ui-rounded"];
 fn entries(sides: Sides<'_>, member: &'static str, about: About) -> impl Iterator<Item = Change> {
     let all = sides.map(|file| file.and_then(|file| file.get(member)?.as_object().cloned()).unwrap_or_default());
     let mut keys: Vec<String> = vec![];
@@ -568,6 +684,10 @@ fn entries(sides: Sides<'_>, member: &'static str, about: About) -> impl Iterato
         if found[0].map(same) == found[1].map(same) {
             return None;
         }
+        // The system's own font is on every Mac, in the version that Mac has.
+        if about == About::Fonts && SYSTEM_FONTS.contains(&key.as_str()) {
+            return None;
+        }
         let id = text(found[1].or(found[0]), "id").filter(|_| about == About::Extensions);
         let name = id.map_or_else(|| key.clone(), |id| project_merge::words(&id));
         let kind = kind_of(found);
@@ -576,7 +696,7 @@ fn entries(sides: Sides<'_>, member: &'static str, about: About) -> impl Iterato
             Kind::Removed => "removed",
             Kind::Changed => "updated",
         };
-        Some(Change { kind, about, layer_type: None, id: key, line: format!("{name} {done}"), name, parts: vec![], place: None })
+        Some(Change { kind, about, layer_type: None, id: key, line: format!("{name} {done}"), name, parts: vec![], place: None, spans: [None; 2], shows: Shows::Picture })
     })
 }
 
@@ -627,9 +747,35 @@ mod tests {
     fn one_change_reads_as_an_editor_says_it() {
         assert_eq!(after(|_| {}), vec![]);
         assert_eq!(said_of(|p| at(p, 0)["d"]["text"]["v"] = json!("Goodbye")), ["Title: new text"]);
-        assert_eq!(said_of(|p| at(p, 1)["dur"] = json!(8)), ["Tour trimmed"]);
-        assert_eq!(said_of(|p| at(p, 1)["from"] = json!(3)), ["Tour moved"]);
+        assert_eq!(said_of(|p| at(p, 1)["dur"] = json!(8)), ["Tour: 2 s shorter"]);
+        // As loud as an editor counts it.
+        let gain = |was: f64, is: Json| {
+            let mut project = project();
+            at(&mut project, 1)["d"]["gain"] = json!({ "v": was, "kf": [], "expr": null });
+            let before = tree(&project);
+            at(&mut project, 1)["d"]["gain"] = is;
+            between(&before, &tree(&project)).unwrap().remove(0).line
+        };
+        assert_eq!(gain(1., json!({ "v": 0.5, "kf": [], "expr": null })), "Tour: 6 dB quieter");
+        assert_eq!(gain(0.5, json!(0.8)), "Tour: 4.1 dB louder");
+        assert_eq!(gain(1., json!(0)), "Tour silent");
+        assert_eq!(gain(1., json!({ "v": 1, "kf": [{ "t": 0, "v": 0 }, { "t": 1, "v": 1 }], "expr": null })), "Tour: Gain");
+        assert_eq!(said_of(|p| at(p, 1)["dur"] = json!(10.2)), ["Tour: 6 frames longer"]);
+        assert_eq!(said_of(|p| at(p, 1)["from"] = json!(3)), ["Tour moved 3 s later"]);
+        // Cut from the front: it ends where it did.
+        let front = |p: &mut Json| {
+            at(p, 1)["from"] = json!(4);
+            at(p, 1)["dur"] = json!(6);
+        };
+        assert_eq!(said_of(front), ["Tour: 4 s shorter"]);
+        assert_eq!(after(front)[0].spans, [Some([0., 10.]), Some([4., 10.])]);
         assert_eq!(said_of(|p| at(p, 0)["on"] = json!(false)), ["Title hidden"]);
+        // By its picture, but for what the picture says nothing of.
+        assert_eq!(after(front)[0].shows, Shows::Clip);
+        assert_eq!(after(|p| at(p, 1)["d"]["trim"] = json!(2))[0].shows, Shows::Clip);
+        assert_eq!(after(|p| at(p, 0)["on"] = json!(false))[0].shows, Shows::Picture);
+        assert_eq!(after(|p| at(p, 0)["p"]["opacity"]["v"] = json!(50))[0].shows, Shows::Look);
+        assert_eq!(after(|p| at(p, 0)["p"]["position.x"]["v"] = json!(50))[0].shows, Shows::Picture);
         assert_eq!(said_of(|p| at(p, 0)["name"] = json!("Headline")), ["Headline renamed from Title"]);
         assert_eq!(said_of(|p| at(p, 0)["p"]["opacity"]["v"] = json!(50)), ["Title: Opacity"]);
         assert_eq!(said_of(|p| p["comps"]["main"]["layers"].as_array_mut().unwrap().swap(0, 2)), ["Main: Layer Order"]);
@@ -690,6 +836,17 @@ mod tests {
         at(&mut project, 0)["p"]["opacity"]["kf"] = keys;
         let changes = between(&tree(&self::project()), &tree(&project)).unwrap();
         assert_eq!(changes[0].place.as_ref().unwrap().at, 3.5);
+        // Where the title above it, new too, doesn't stand.
+        let both = after(|p| {
+            at(p, 0)["d"]["text"]["v"] = json!("Goodbye");
+            at(p, 1)["p"]["opacity"]["v"] = json!(50);
+        });
+        let of = |name: &str| both.iter().find(|change| change.name == name).unwrap();
+        let (title, tour) = (of("Title"), of("Tour"));
+        assert_eq!(title.place.as_ref().unwrap().at, 4.);
+        let ([_, Some(under)], [_, Some(over)]) = (tour.spans, title.spans) else { panic!("{both:?}") };
+        let at = tour.place.as_ref().unwrap().at;
+        assert!((under[0]..under[1]).contains(&at) && !(over[0]..over[1]).contains(&at), "{at} {under:?} {over:?}");
         assert_eq!(changes[0].parts[0].values.as_ref().unwrap()[1], "1 keyframe");
     }
     #[test]
@@ -701,8 +858,8 @@ mod tests {
             layers.push(layer("One", "solid", 0., 1., json!({})));
             layers.push(layer("Two", "solid", 1., 1., json!({})));
         });
-        assert_eq!(lines(&changes, 5), ["Tour trimmed", "2 layers added", "Title: new text"]);
-        assert_eq!(lines(&changes, 2), ["Tour trimmed", "3 more"]);
+        assert_eq!(lines(&changes, 5), ["Tour: 2 s shorter", "2 layers added", "Title: new text"]);
+        assert_eq!(lines(&changes, 2), ["Tour: 2 s shorter", "3 more"]);
     }
     #[test]
     fn locks_and_comments_say_what_happened() {

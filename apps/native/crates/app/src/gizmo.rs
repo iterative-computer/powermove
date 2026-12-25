@@ -4290,7 +4290,7 @@ fn viewer_pick(
 /// A layer's box in the composition at `time`: its transformed bounds
 /// (perspective-projected through `planeMatrix` for 2.5D 3D layers, or
 /// screen-space union of projected descendants for 3D groups with 3D depth).
-fn outline(p: &pm_kernel::Published, id: &str, time: f64) -> Option<[[f64; 2]; 4]> {
+pub(crate) fn outline(p: &pm_kernel::Published, id: &str, time: f64) -> Option<[[f64; 2]; 4]> {
     let root = p.snapshot.root()?;
     let loc = pm_kernel::model::find_layer(root, id)?;
     let layer = pm_kernel::model::layer_at(root, &loc)?;

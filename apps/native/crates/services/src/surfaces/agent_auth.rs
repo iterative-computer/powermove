@@ -30,11 +30,24 @@ pub struct Account {
     #[serde(default)]
     pub id: String,
     pub email: String,
+    /// As they gave it; empty until they did.
+    #[serde(default)]
+    pub name: String,
     pub handle: Option<String>,
-    pub image: Option<String>,
+    /// The picture the cloud keeps for it (`{"face","colour"}` or `{"photo"}`).
+    #[serde(default)]
+    pub avatar: Option<serde_json::Value>,
     pub remember_installs: bool,
 }
 impl Account {
+    /// What others see them as, by the cloud's own rule: their name, or their
+    /// handle, or how their address starts.
+    pub fn called(&self) -> String {
+        let handle = self.handle.as_deref().unwrap_or_default();
+        let start = self.email.split('@').next().unwrap_or_default();
+        let names = [self.name.trim(), handle, start, &self.email];
+        names.into_iter().find(|name| !name.is_empty()).unwrap_or_default().into()
+    }
     /// Tagged publisher identity, rather than provider display name.
     pub fn identity(&self) -> String {
         self.handle
@@ -341,6 +354,16 @@ mod tests {
             .unwrap();
         (auth, url)
     }
+    #[test]
+    fn an_account_is_called_what_others_see() {
+        let json = r#"{"email":"ana@studio.example","handle":null,"remember_installs":true}"#;
+        let mut account: Account = serde_json::from_str(json).unwrap();
+        assert_eq!(account.called(), "ana");
+        account.handle = Some("anacuts".into());
+        assert_eq!((account.called(), account.identity()), ("anacuts".into(), "@anacuts".into()));
+        account.name = "Ana Reyes".into();
+        assert_eq!((account.called(), account.identity()), ("Ana Reyes".into(), "@anacuts".into()));
+    }
     fn link(url: &Url) -> String {
         let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
         format!("powermove://auth?state={state}&token=test")
@@ -424,8 +447,9 @@ mod tests {
         let a = Account {
             id: "u".into(),
             email: "test@example.com".into(),
+            name: String::new(),
             handle: None,
-            image: None,
+            avatar: None,
             remember_installs: false,
         };
         assert_eq!(a.identity(), "test");

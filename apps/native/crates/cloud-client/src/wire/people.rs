@@ -1,7 +1,7 @@
 //! Workspaces, projects, invites, the account's Macs and what it is told:
 //! `wire/{workspaces,projects,invites,person,people}.ts`.
-use super::{Time, Uuid, name, names, sync::OpenExtension};
-use serde::{Deserialize, Serialize};
+use super::{Time, Uuid, avatar::{Avatar, Who}, name, names, renders::RenderState, sync::OpenExtension};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Someone, as the reader may see them. `email` is a verified address, given
 /// only to people of the same workspace and to whoever they invited.
@@ -12,6 +12,8 @@ pub struct Person {
     pub name: String,
     pub handle: Option<String>,
     pub email: Option<String>,
+    #[serde(default, deserialize_with = "super::avatar::known")]
+    pub avatar: Option<Avatar>,
 }
 /// What someone is to a workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +60,7 @@ pub struct NamedExtension {
 pub struct Detail {
     pub workspace: Option<Named>,
     pub project: Option<Named>,
-    pub person: Option<Named>,
+    pub person: Option<Who>,
     pub mac: Option<Named>,
     /// An invite's address or @handle, as it was typed.
     #[serde(deserialize_with = "names")]
@@ -71,6 +73,8 @@ pub struct Detail {
     pub reason: Option<String>,
     pub render: Option<NamedRender>,
     pub footage: Option<NamedFootage>,
+    /// A version line of the project beside Main.
+    pub branch: Option<Named>,
 }
 /// Footage that goes, or went: how much, and from when.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -81,6 +85,13 @@ pub struct NamedFootage {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct NamedRender {
     pub id: Uuid,
+    /// How it stands as the list is asked for. `None` for one that is gone,
+    /// or stands in a way this app doesn't know.
+    #[serde(default, deserialize_with = "stands")]
+    pub state: Option<RenderState>,
+}
+fn stands<'de, D: Deserializer<'de>>(from: D) -> Result<Option<RenderState>, D::Error> {
+    Ok(RenderState::deserialize(serde_json::Value::deserialize(from)?).ok())
 }
 /// `kind` is an open set: show those this app knows.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
