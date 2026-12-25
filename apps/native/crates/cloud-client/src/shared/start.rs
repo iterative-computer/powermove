@@ -362,6 +362,8 @@ impl Shared<'_> {
             from,
             to: Sha1(to),
             extensions: moves,
+            // With any there, the cloud says that something changed.
+            branches: vec![],
         };
         let action = Action::StartHistoryAgain {
             project: link.project.clone(),
