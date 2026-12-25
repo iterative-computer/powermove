@@ -1,5 +1,5 @@
 use super::*;
-use crate::mcp::agent_scripts::{is_aero_script, script};
+use crate::mcp::agent_scripts::script;
 use pm_model::Op;
 use std::sync::Arc;
 
@@ -158,9 +158,6 @@ fn scripts_are_counted_while_they_run() {
     assert!(during.running >= 1);
     assert!(during.generation > before.generation);
     drop(held);
-    assert!(is_aero_script("script", r#"{"op":"run","args":{}}"#));
-    assert!(!is_aero_script("script", r#"{"op":"types"}"#));
-    assert!(!is_aero_script("edit", r#"{"op":"run"}"#));
 }
 
 #[test]

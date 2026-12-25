@@ -359,7 +359,8 @@ impl Controller {
         }
     }
     /// Transcribe Speech on Import: the project's clips as resolved now; the
-    /// service queues those that are new since it last looked.
+    /// service queues those that are new since it last looked. Their shots
+    /// are read too, so an agent finds both ready.
     fn transcribe_imported(&self) {
         let (Some(service), Some(session)) = (crate::transcripts::get(), self.session.as_ref())
         else {
@@ -382,7 +383,16 @@ impl Controller {
                 (id.clone(), kind.to_owned(), path.clone())
             })
             .collect();
-        service.observe(&session.project, media);
+        let clips: Vec<_> = service
+            .observe(&session.project, media)
+            .into_iter()
+            .filter_map(|id| {
+                let record = assets.and_then(|a| a.get(&id));
+                let video = record.and_then(|r| r.get("kind")).and_then(crate::node_string) == Some("video");
+                video.then(|| crate::shots::Footage::new(self.media_base.originals[&id].clone(), record))
+            })
+            .collect();
+        crate::shots::prepare(&self.profile, clips);
     }
     /// The catalog the viewer reads: the resolver's, with the open
     /// project's proxies, optimized media and Always Play Original.

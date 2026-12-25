@@ -1082,7 +1082,13 @@ impl RuntimePool {
         limits.heap_bytes = crate::host::builtin_heap_bytes(panel).max(512 * 1024 * 1024);
         let shared = {
             let mut slot = self.shared_builtin.lock().unwrap();
-            if let Some(existing) = slot.as_ref().and_then(Weak::upgrade) {
+            // An isolate that ran out of memory stays failed. A panel opened
+            // after that gets a new one, whoever still holds the old.
+            if let Some(existing) = slot
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .filter(|isolate| !isolate.failed())
+            {
                 existing
             } else {
                 let mut host_limits = limits.clone();

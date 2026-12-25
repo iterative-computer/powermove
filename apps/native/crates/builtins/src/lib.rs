@@ -1059,134 +1059,6 @@ impl Builtins {
         link.touch();
         Ok(effect.is_some())
     }
-    /// Onboarding's editor mash (`firstRunInterfaceMash`): a new thread in
-    /// this window's Agent panel, with Project access, on `provider` and
-    /// `model` (the provider's default when the model is empty or this
-    /// install does not list it), asking for `prompt`. Sent at once when the
-    /// provider is signed in; otherwise the request waits in the composer,
-    /// where the panel shows how to connect. Answers whether it was sent.
-    /// Call it off the main thread.
-    pub fn send_agent_request(
-        &self,
-        prompt: &str,
-        provider: &str,
-        model: &str,
-        effort: &str,
-    ) -> std::result::Result<bool, String> {
-        use pm_agents::Provider;
-        let closed = || "Open the Agent panel to send the request.".to_owned();
-        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
-        let provider = match provider {
-            "chatgpt" => Provider::Chatgpt,
-            "claude" => Provider::Claude,
-            "compatible" => Provider::Compatible,
-            _ => Provider::Aero,
-        };
-        let (agent, link) = {
-            let backend = self.backend("agent").map_err(|_| closed())?;
-            let backend = backend.shared();
-            let agent = backend.native.agent.clone().ok_or_else(closed)?;
-            (agent, backend.native.agent_link.clone())
-        };
-        // A window that just opened is still reading its sign-ins: wait for
-        // the answer (off the main thread), so a signed-in agent gets the
-        // request instead of a draft left waiting in its composer.
-        // (Before the accounts load, it reads as signed out too: only a
-        // connection ends the wait early.)
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-        while !link.available(provider) && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-        }
-        let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
-            agent_host::run_effect(
-                &agent,
-                &link,
-                &self.broker.kernel,
-                self.broker.application,
-                effect,
-            )
-        };
-        let now = agent_host::now_ms();
-        let thread = {
-            let mut state = agent.shared();
-            state
-                .panel
-                .new_thread(&pm_kernel::new_id("agent-thread"), now)
-                .map_err(failed)?
-        };
-        let access = agent
-            .shared()
-            .panel
-            .set_access(&thread, "project")
-            .map_err(failed)?;
-        if let Some(effect) = access {
-            run_effect(&effect)?;
-        }
-        let effect = {
-            let mut state = agent.shared();
-            let catalog = link.catalog(provider);
-            // The model asked for, else the provider's own default.
-            if state
-                .panel
-                .set_provider(&thread, provider, model.to_owned(), catalog.clone())
-                .is_err()
-            {
-                let _ = state
-                    .panel
-                    .set_provider(&thread, provider, String::new(), catalog);
-            }
-            // The reasoning level picked in onboarding's composer, when
-            // the model takes it (else the model's own default stays).
-            if !effort.is_empty() {
-                let model = state.panel.session(&thread).ok().map(|s| s.settings.model.clone());
-                if let Some(model) = model {
-                    let _ = state.panel.set_model(&thread, model, effort.to_owned());
-                }
-            }
-            let effect = if link.available(provider)
-                && agent_host::admit_send(&state, &thread).is_ok()
-            {
-                Some(
-                    state
-                        .panel
-                        .send_message(
-                            &thread,
-                            prompt,
-                            &[],
-                            &pm_kernel::new_id("run"),
-                            &pm_kernel::new_id("request"),
-                            now,
-                        )
-                        .map_err(failed)?,
-                )
-            } else {
-                state
-                    .panel
-                    .set_draft_text(&thread, prompt, now)
-                    .map_err(failed)?;
-                None
-            };
-            state
-                .panel
-                .save(
-                    &mut models::KernelStore::new(
-                        self.broker.kernel.clone(),
-                        self.broker.application,
-                    ),
-                    now,
-                )
-                .map_err(failed)?;
-            effect
-        };
-        if let Some(effect) = &effect {
-            run_effect(effect)?;
-        }
-        link.touch();
-        // Onboarding watches this thread work while its steps go on.
-        *INTERFACE_FEED.lock().unwrap_or_else(|p| p.into_inner()) = Some((agent.clone(), thread.clone()));
-        Ok(effect.is_some())
-    }
     /// A panel's button asks the Agent (`agent.ask`): a new thread in this
     /// window's Agent panel, with Project access, on the model the panel
     /// runs now, sending `prompt` at once when that model can run and
@@ -2383,9 +2255,9 @@ impl Builtins {
                 self.pool
                     .confined_realm(id, &store_helper_executable(), confinement)
             }
-            None => self
-                .pool
-                .shared_builtin_panel_realm(id, self.broker.wake.clone()),
+            // Its own isolate: a script that loops or fills its memory stops
+            // this extension, not the app's own panels.
+            None => self.pool.realm(RealmKind::V4Extension(id.into())),
         }
         .inspect_err(|_| {
             self.broker.extensions.shared().remove(id);

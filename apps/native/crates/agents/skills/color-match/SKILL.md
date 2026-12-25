@@ -9,7 +9,7 @@ Good grading disappears: cuts between cameras feel like one room, and skin stays
 
 ## Log first
 - `pm.media.understand()` reports each clip's colour encoding. Log footage (Apple Log, S-Log3, V-Log, LogC) goes back to Rec.709 before anything else: `pm.color.grade(clips, { fromLog: true })`.
-- Flat, grey footage with no log curve named: ask which camera and picture profile it was. Don't guess.
+- Flat, grey footage with no log curve named: grade it by eye on real frames (contrast, white balance, saturation) and say in your reply that knowing the camera and picture profile would make the conversion exact. Don't stop to ask, and don't pick a curve by guess.
 - A LUT the person supplies: `pm.color.lut(layer, file)`, on an adjustment layer when it is for a whole scene.
 
 ## Match cameras

@@ -43,6 +43,7 @@ pub mod history;
 pub mod inference;
 pub mod keys;
 pub mod launch;
+pub mod live;
 pub mod media;
 pub mod monitor;
 pub mod stats;

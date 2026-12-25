@@ -3104,7 +3104,9 @@ impl MediaCache {
     /// decoders for clips no recent plan wants; retain only their cheap index.
     /// Also bounds simultaneously warm clip decoders (beyond the 4 most
     /// recently seen clips) so scrubbing across a 40-clip timeline does not
-    /// pile up gigabytes of VideoToolbox/FFmpeg decoder surfaces.
+    /// pile up gigabytes of VideoToolbox/FFmpeg decoder surfaces. A clip on
+    /// screen in this frame or the one before keeps its decoder however many
+    /// play at once: closing it would open it again on the next frame.
     pub(crate) fn retire_cold_sessions(&mut self) {
         const MAX_WARM_SOURCES: usize = 4;
         let mut cold: Vec<PathBuf> = self
@@ -3114,6 +3116,12 @@ impl MediaCache {
             .map(|(p, _)| p.clone())
             .collect();
         if self.source_seen.len().saturating_sub(cold.len()) > MAX_WARM_SOURCES {
+            let shown: std::collections::HashSet<&PathBuf> = self
+                .video_seen
+                .iter()
+                .filter(|(_, seen)| self.frame_epoch.wrapping_sub(**seen) <= 1)
+                .map(|((path, _), _)| path)
+                .collect();
             let mut recent: Vec<(&PathBuf, std::time::Instant)> = self
                 .source_seen
                 .iter()
@@ -3122,7 +3130,13 @@ impl MediaCache {
                 .collect();
             recent.sort_by_key(|(_, at)| *at);
             let excess = recent.len().saturating_sub(MAX_WARM_SOURCES);
-            cold.extend(recent.into_iter().take(excess).map(|(p, _)| p.clone()));
+            cold.extend(
+                recent
+                    .into_iter()
+                    .filter(|(p, _)| !shown.contains(p))
+                    .take(excess)
+                    .map(|(p, _)| p.clone()),
+            );
         }
         for path in cold {
             self.source_seen.remove(&path);

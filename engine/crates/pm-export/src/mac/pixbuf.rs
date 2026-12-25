@@ -17,6 +17,7 @@ use crate::convert::{EncoderInput, Plane, PlaneData, plane_layout};
 use crate::settings::{AlphaOutput, ChromaLocation, ColorTags, InputFormat};
 
 /// A retained CVPixelBuffer.
+#[derive(Clone)]
 pub struct PixelBuffer(pub CFRetained<CVPixelBuffer>);
 
 // CVPixelBuffers are reference-counted CF objects that may cross threads.
@@ -116,14 +117,22 @@ const WOULD_EXCEED_THRESHOLD: i32 = -6689;
 
 impl Pool {
     pub fn new(format: InputFormat, width: u32, height: u32) -> Result<Self, Error> {
-        let threshold = pool_threshold(format, width, height);
+        Self::with(format.code(), width, height, pool_threshold(format, width, height))
+    }
+
+    /// A pool of any pixel format, for buffers taken with [`Pool::buffer`].
+    pub(super) fn of(format: u32, width: u32, height: u32) -> Result<Self, Error> {
+        Self::with(format, width, height, POOL_MIN_THRESHOLD)
+    }
+
+    fn with(format: u32, width: u32, height: u32, threshold: u32) -> Result<Self, Error> {
         let pool_attrs = Dict::new()
             .cfkey(
                 unsafe { kCVPixelBufferPoolMinimumBufferCountKey },
                 &NSNumber::new_u32(threshold.min(4)),
             )
             .build();
-        let attrs = surface_attrs(Some(format.code()), Some((width, height)));
+        let attrs = surface_attrs(Some(format), Some((width, height)));
         let mut out: *mut CVPixelBufferPool = std::ptr::null_mut();
         let r = unsafe {
             CVPixelBufferPoolCreate(
@@ -136,7 +145,7 @@ impl Pool {
         if r != 0 || out.is_null() {
             return Err(Error::Encode(format!(
                 "CVPixelBufferPoolCreate '{}' {width}×{height}: {r}",
-                cf::fourcc_str(format.code())
+                cf::fourcc_str(format)
             )));
         }
         Ok(Self {
@@ -235,7 +244,7 @@ impl PixelBuffer {
         CVPixelBufferGetIOSurface(Some(&self.0))
     }
 
-    fn with_lock<T>(
+    pub(super) fn with_lock<T>(
         &self,
         read_only: bool,
         f: impl FnOnce(&CVPixelBuffer) -> Result<T, Error>,
@@ -255,7 +264,7 @@ impl PixelBuffer {
     }
 
     /// (base, bytes per row, rows) of a plane; `planar` false means the whole buffer.
-    fn geometry(pb: &CVPixelBuffer, planar: bool, plane: usize) -> (*mut u8, usize, usize) {
+    pub(super) fn geometry(pb: &CVPixelBuffer, planar: bool, plane: usize) -> (*mut u8, usize, usize) {
         if planar {
             (
                 CVPixelBufferGetBaseAddressOfPlane(pb, plane) as *mut u8,
@@ -615,6 +624,13 @@ impl PixelBuffer {
 
     fn attach(&self, key: &CFString, value: &CFType) {
         unsafe { CVBufferSetAttachment(&self.0, key, value, CVAttachmentMode::ShouldPropagate) };
+    }
+
+    /// Says the alpha is straight: colours are kept as they are.
+    pub(super) fn straight_alpha(&self) {
+        self.attach(unsafe { kCVImageBufferAlphaChannelModeKey }, unsafe {
+            kCVImageBufferAlphaChannelMode_StraightAlpha.as_ref()
+        });
     }
 
     /// Sets the color and alpha attachments the encoder sees. `rows_subsampled`:

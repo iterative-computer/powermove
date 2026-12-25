@@ -58,7 +58,6 @@ mod extensions;
 mod figma_paste;
 mod file_coordination;
 mod first_run;
-mod first_run_mash;
 mod star_nudge;
 mod fork_auto_rebase;
 mod library_sync;
@@ -173,6 +172,7 @@ mod shader_panel;
 mod shape_tool;
 mod sheets;
 mod shortcuts;
+mod shots;
 mod shuttle;
 mod skimming;
 mod smoke;
@@ -713,7 +713,7 @@ fn main() -> Result<()> {
             fonts: jobs_broker,
         });
         mcp_services::connect_engine(&tools, engine.export_activity(), agent_overrides)?;
-        tools.keep_for_stills();
+        tools.keep();
         {
             let mut automation = tools.automation.lock().unwrap();
             automation.surfaces = Some(Arc::new(bridge));
@@ -890,6 +890,7 @@ fn main() -> Result<()> {
         drop_directory,
     );
     broker.close();
+    pm_agents::transport::warm::shutdown();
     std::thread::spawn(move || {
         drop(server.lock().map(|mut s| s.take()));
         drop(engine);

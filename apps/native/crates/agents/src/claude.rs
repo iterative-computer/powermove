@@ -34,7 +34,13 @@ struct Tool {
     id: String,
     name: String,
     input: String,
+    /// Its script starts while it is written: nothing it waits for runs.
+    live: bool,
+    /// Its row carries its label already.
+    named: bool,
 }
+/// The tool a run's scripts go through.
+const SCRIPT: &str = "mcp__powermove__run_script";
 pub struct Client {
     run: String,
     authority: Authority,
@@ -46,6 +52,8 @@ pub struct Client {
     text_emitted: bool,
     answer_ended: bool,
     tools: BTreeMap<u64, Tool>,
+    /// The message being streamed has called a tool.
+    called: bool,
     hidden: BTreeSet<String>,
     compact: Option<String>,
     compactions: usize,
@@ -101,6 +109,7 @@ impl Client {
             text_emitted: false,
             answer_ended: false,
             tools: BTreeMap::new(),
+            called: false,
             hidden: BTreeSet::new(),
             compact: None,
             compactions: 0,
@@ -172,7 +181,9 @@ impl Client {
                 }
                 _ => {}
             },
-            "stream_event" => self.stream(&v["event"], &mut e),
+            "stream_event" => {
+                self.stream(&v["event"], v["parent_tool_use_id"].is_string(), &mut e)
+            }
             "assistant" => {
                 for b in v["message"]["content"].as_array().into_iter().flatten() {
                     if !self.streaming {
@@ -194,6 +205,10 @@ impl Client {
                         let tool_use_id = text(b, "tool_use_id");
                         let is_error = b["is_error"] == true;
                         let used = self.tool_uses.remove(&tool_use_id);
+                        if used.as_ref().is_some_and(|(name, _)| name == SCRIPT) {
+                            // Refused before it ran: what it began is taken back.
+                            crate::live::written(&self.run, &tool_use_id, None);
+                        }
                         if let Some((tool_name, tool_input)) = &used {
                             match continuation_guard::classify_tool_call(
                                 tool_name,
@@ -525,11 +540,16 @@ impl Client {
         self.active_text_block = None;
         self.answer_ended = false;
     }
-    fn stream(&mut self, v: &Value, e: &mut Effects) {
+    /// `nested`: a sub-agent's message, whose scripts run only once they arrive.
+    fn stream(&mut self, v: &Value, nested: bool, e: &mut Effects) {
         match v["type"].as_str().unwrap_or("") {
             "message_start" => {
                 self.streaming = true;
-                self.tools.clear();
+                // A message that starts again never finished its calls.
+                for t in std::mem::take(&mut self.tools).values().filter(|t| t.live) {
+                    crate::live::written(&self.run, &t.id, None);
+                }
+                self.called = false;
                 if self.text_emitted {
                     self.answer_ended = true;
                     self.active_text_block = None;
@@ -540,6 +560,9 @@ impl Client {
                 if b["type"] == "tool_use" {
                     let id = text(b, "id");
                     let name = text(b, "name");
+                    let first = !std::mem::replace(&mut self.called, true)
+                        && self.tool_uses.is_empty()
+                        && !nested;
                     if name == "AskUserQuestion" {
                         self.hidden.insert(id.clone());
                         self.end_answer_for_hidden_tool(e);
@@ -554,6 +577,8 @@ impl Client {
                             index,
                             Tool {
                                 id,
+                                live: first && name == SCRIPT,
+                                named: name != SCRIPT,
                                 name,
                                 input: String::new(),
                             },
@@ -579,8 +604,19 @@ impl Client {
                         if let Some(t) = v["index"].as_u64().and_then(|i| self.tools.get_mut(&i))
                             && t.input.len() < 65536
                         {
-                            t.input.push_str(d["partial_json"].as_str().unwrap_or(""));
+                            let json = d["partial_json"].as_str().unwrap_or("");
+                            if t.live {
+                                crate::live::written(&self.run, &t.id, Some(json));
+                            }
+                            t.input.push_str(json);
                             t.input.truncate(t.input.floor_char_boundary(65536));
+                            // Its row says what it does while it is written.
+                            if !t.named && let Some(label) = crate::live::label(&t.input) {
+                                t.named = true;
+                                let detail = crate::trace::detail(&t.name, &json!({ "label": label }));
+                                e.trace(&self.run, json!({"kind":"tool-start","itemId":t.id,
+                                    "toolName":t.name.to_lowercase(),"label":crate::trace::label(&t.name),"detail":detail}));
+                            }
                         }
                     }
                     _ => {}
@@ -709,6 +745,70 @@ mod steering_tests {
             Authority::new(Access::Editor, crate::ApprovalMode::Auto, false).unwrap(),
             0,
         )
+    }
+    /// A script's row carries its label from the moment it is written.
+    #[test]
+    fn a_script_is_named_while_it_is_written() {
+        let mut c = client();
+        let mut rows = |event: Value| {
+            let e = c.receive(json!({"type":"stream_event","event":event}));
+            let traces = e.events.into_iter().filter_map(|e| match e {
+                Event::Trace { value, .. } => value["detail"].as_str().map(str::to_owned),
+                _ => None,
+            });
+            traces.collect::<Vec<_>>()
+        };
+        let piece = |text: &str| json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"input_json_delta","partial_json":text}});
+        rows(json!({"type":"message_start"}));
+        rows(json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":"a","name":SCRIPT}}));
+        assert!(rows(piece("{\"label\":\"Type ")).is_empty());
+        assert_eq!(rows(piece("build\",\"script\":\"")), ["Type build"]);
+        assert!(rows(piece("await pm")).is_empty());
+    }
+    /// Only a script nothing runs before is handed on as it is written.
+    #[test]
+    fn a_messages_first_script_is_heard_as_it_is_written() {
+        let grant = crate::launch::grants::issue_for_workspace(
+            "claude-live", Access::Project, None, None, None, None,
+        )
+        .unwrap();
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let into = heard.clone();
+        let _listening = crate::live::listen(
+            grant.token(),
+            std::sync::Arc::new(move |call: &str, json: Option<&str>| {
+                into.lock().unwrap().push((call.to_owned(), json.map(str::to_owned)));
+            }),
+        );
+        let mut c = Client::new(
+            "claude-live".into(),
+            Authority::new(Access::Project, crate::ApprovalMode::Auto, false).unwrap(),
+            0,
+        );
+        let mut event = |parent: Value, event: Value| {
+            c.receive(json!({"type":"stream_event","parent_tool_use_id":parent,"event":event}));
+            std::mem::take(&mut *heard.lock().unwrap())
+        };
+        let start = |index: u64, id: &str, name: &str| json!({"type":"content_block_start","index":index,
+            "content_block":{"type":"tool_use","id":id,"name":name}});
+        let piece = |index: u64, text: &str| json!({"type":"content_block_delta","index":index,
+            "delta":{"type":"input_json_delta","partial_json":text}});
+        let begin = json!({"type":"message_start"});
+        let said = |id: &str, text: &str| vec![(id.to_owned(), Some(text.to_owned()))];
+        event(Value::Null, begin.clone());
+        event(Value::Null, start(0, "a", SCRIPT));
+        assert_eq!(event(Value::Null, piece(0, "{\"scr")), said("a", "{\"scr"));
+        // The message broke off and starts again.
+        assert_eq!(event(Value::Null, begin.clone()), [("a".to_owned(), None)]);
+        event(Value::Null, start(0, "b", "Read"));
+        event(Value::Null, start(1, "c", SCRIPT));
+        assert_eq!(event(Value::Null, piece(1, "{")), []);
+        // A sub-agent's.
+        event(json!("task"), begin);
+        event(json!("task"), start(0, "d", SCRIPT));
+        assert_eq!(event(json!("task"), piece(0, "{")), []);
     }
     #[test]
     fn steer_during_final_answer_waits_for_last_result() {

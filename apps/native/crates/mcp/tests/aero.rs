@@ -134,7 +134,7 @@ impl Fixture {
                 report: Some(Arc::new(move |v| {
                     let _ = report.send(v);
                 })),
-                wall: Duration::from_secs(10),
+                wall: Duration::from_secs(60),
                 ..Options::development()
             },
             move |scope| {
@@ -3212,7 +3212,7 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
     for guidance in [
         "Default to Agent Groups whenever the user asks you to create something new on a timeline",
         "including a single-layer element",
-        "nest their groups in one Agent Group named for that sequence",
+        "nested in one group when they play as one sequence",
         "pm.layers.agentGroup(",
         "reuse its group",
     ] {

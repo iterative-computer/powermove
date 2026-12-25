@@ -1,5 +1,6 @@
 //! Undoable edits for shape and mask paths, shape styles, and animators.
 
+use super::keyframes::EaseSpec;
 use pm_model::schema::{
     FollowPath, PathGeometry, PathMorph, PathPoint, ShapeAnimator, VectorFillRule, VectorPaint,
     VectorStroke,
@@ -48,8 +49,10 @@ pub enum PathEdit {
     Reverse,
     OutlineStroke,
     Key,
+    /// How the pair starting at this key morphs, and its ease.
     SetMorph {
         morph: PathMorph,
+        ease: Option<EaseSpec>,
     },
     SetMorphGeometry {
         geometry: PathGeometry,
@@ -532,7 +535,7 @@ fn edit_path(
             | PathEdit::Reverse
     );
     match edit {
-        PathEdit::SetMorph { morph } => {
+        PathEdit::SetMorph { morph, ease } => {
             let i = key_index
                 .filter(|i| i + 1 < track::keys_of(&channel).len())
                 .ok_or_else(|| invalid("Choose the earlier key of a pair."))?;
@@ -546,6 +549,10 @@ fn edit_path(
                 settings.insert(k.clone(), v.clone());
             }
             values::obj(keyframe).insert("morph", Value::Object(settings));
+            if let Some(ease) = ease {
+                let id = track::key_id(keyframe);
+                track::apply_easing(track::keys_mut(&mut channel), &[(id, ease.clone(), None)])?;
+            }
         }
         PathEdit::SetMorphTarget {
             source_layer_id,
