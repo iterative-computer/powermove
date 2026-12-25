@@ -1,12 +1,13 @@
 /* Two requests at the same moment. These need a real Postgres (TEST_DATABASE_URL, as in the README): the in-memory one
    runs one transaction at a time. */
 import { expect, test } from 'bun:test';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { projectAccess } from '../src/access';
 import { localData } from '../src/db/client';
-import { creditLedger, projectGuests, projects, subscriptions, workspaceInvites, workspaceMembers, workspaces } from '../src/db/schema';
+import { creditLedger, projectGuests, projects, subscriptions, uploads, workspaceInvites, workspaceMembers, workspaces } from '../src/db/schema';
 import { MAX_TRANSCRIBING, reserve } from '../src/transcribe/meter';
 import { reconcileAll } from '../src/billing/webhook';
+import { sweepStorage } from '../src/sweep';
 import { checkout, selling, stack, team } from './billing-helpers';
 import { withData } from './db';
 import { seedSession } from './helpers';
@@ -175,3 +176,50 @@ race('a plan paid for as its workspace is deleted is not left running', () => wi
     }
   } finally { await s.stop(); }
 })), 60000);
+
+race('what someone gets back, or an admin looks into, as its 30 days end is there whole', () => withData(async (data) => {
+  const { env, someone } = await cloud(data), a = await someone('ann', { plan: 'aero' }), gil = await someone('gil'), long = new Date(Date.now() - 31 * 86400000), other = localData(url!);
+  /** What is there after the sweep came to it while `change` was being made. */
+  const swept = async (at: { film?: string; team: string }, change: { deletedAt: null } | { suspendedAt: Date }) => {
+    let sweep: Promise<void> | undefined;
+    await other.tx(async (tx) => {
+      await tx.execute(sql`select 1 from workspaces where id = ${at.team}::uuid for update`);
+      if (at.film) await tx.update(projects).set(change).where(eq(projects.id, at.film));
+      else await tx.update(workspaces).set(change).where(eq(workspaces.id, at.team));
+      sweep = sweepStorage(data, env.MEDIA);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    await sweep;
+    const many = async (table: typeof projects | typeof workspaceMembers) => (await data.db.select().from(table).where(eq(table.workspaceId, at.team))).length;
+    return [await many(projects), await many(workspaceMembers)];
+  };
+  try {
+    for (const change of [{ deletedAt: null }, { suspendedAt: new Date() }]) {
+      const one = await a.team(), film = await a.project('film', one.id);
+      await data.db.update(projects).set({ deletedAt: long }).where(eq(projects.id, film));
+      expect(await swept({ film, team: one.id }, change)).toEqual([1, 1]);
+      const full = await a.team(), empty = await a.team();
+      await a.project('film', full.id); await join(a, gil, { workspaceId: full.id, role: 'member' });
+      for (const [{ id }, there] of [[full, [1, 2]], [empty, [0, 1]]] as const) {
+        await data.db.update(workspaces).set({ deletedAt: long }).where(eq(workspaces.id, id));
+        expect(await swept({ team: id }, change)).toEqual([...there]);
+      }
+    }
+  } finally { await other.end(); }
+}), 60000);
+
+race('an upload someone goes on with as its time runs out is still theirs', () => withData(async (data) => {
+  const s = await studio(data), other = localData(url!), at = `/v2/projects/${s.film}/uploads`;
+  const { body: { id } } = await s.member.ask('POST', at, { kind: 'media', sha: 'a'.repeat(64), size: 10 });
+  await data.db.update(uploads).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(uploads.id, id));
+  try {
+    let sweep: Promise<void> | undefined;
+    await other.tx(async (tx) => {
+      await tx.update(uploads).set({ expiresAt: new Date(Date.now() + 86400000) }).where(eq(uploads.id, id));
+      sweep = sweepStorage(data, s.env.MEDIA);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    await sweep;
+    expect((await s.member.ask('POST', at, { kind: 'media', sha: 'a'.repeat(64), size: 10 })).body).toMatchObject({ state: 'open', id });
+  } finally { await other.end(); }
+}), 60000);

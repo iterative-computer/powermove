@@ -2,7 +2,7 @@
    that long ago. Runs before the object sweep (gc.ts), which deletes the bytes of what nobody needs any more. */
 import { sql } from 'drizzle-orm';
 import type { Data, Db } from './db/client';
-import { list, rowsOf } from './db/list';
+import { list, rows, rowsOf } from './db/list';
 import { closureOf, everything } from './objects/closure';
 import { dropUpload } from './media/uploads';
 import { HOLD_DAYS } from './storage';
@@ -18,7 +18,7 @@ export async function sweepStorage(data: Data, bucket: R2Bucket): Promise<void> 
   await db.execute(sql`update uploads u set expires_at = now() - interval '1 second' where expires_at > now()
     and not exists (select 1 from workspace_members m where m.workspace_id = u.workspace_id and m.user_id = u.user_id) and not exists (select 1 from project_guests g where g.project_id = u.project_id and g.user_id = u.user_id)`);
   const over = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where expires_at < now() order by expires_at limit 200`));
-  for (const { id, key, multipart_id } of over) await dropUpload(data, bucket, { id, key, multipartId: multipart_id });
+  for (const { id, key, multipart_id } of over) await dropUpload(data, bucket, { id, key, multipartId: multipart_id }, sql`expires_at < now()`);
 
   await batches(() => db.execute(sql`delete from project_objects where leased_until < now() and ctid = any(array(select ctid from project_objects where leased_until < now() limit ${BATCH})) returning 1`));
   // A guest reads nothing their project's workspace doesn't keep.
@@ -53,26 +53,31 @@ async function sweepBlobs(data: Data, bucket: R2Bucket): Promise<void> {
   }
 }
 
+const pastHold = sql`(p.deleted_at < now() - ${held} or w.deleted_at < now() - ${held}) and p.suspended_at is null and w.suspended_at is null`;
 /** Projects and workspaces deleted 30 days ago. A workspace's own row stays, for its billing records. Suspended ones stay
-    whole, for whoever looks into them. */
+    whole, for whoever looks into them. Each is looked at again under the lock a restore takes: one that came back in the
+    last moment stays whole too. */
 async function purgeDeleted(data: Data, bucket: R2Bucket): Promise<void> {
   const { db } = data;
-  const gone = rowsOf<{ id: string; workspace_id: string }>(await db.execute(sql`select p.id, p.workspace_id from projects p join workspaces w on w.id = p.workspace_id
-    where (p.deleted_at < now() - ${held} or w.deleted_at < now() - ${held}) and p.suspended_at is null and w.suspended_at is null limit 50`));
+  const gone = rowsOf<{ id: string; workspace_id: string }>(await db.execute(sql`select p.id, p.workspace_id from projects p join workspaces w on w.id = p.workspace_id where ${pastHold} limit 50`));
   for (const { id, workspace_id } of gone) {
     const open = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where project_id = ${id}::uuid`));
-    for (const upload of open) await dropUpload(data, bucket, { id: upload.id, key: upload.key, multipartId: upload.multipart_id });
+    for (const upload of open) await dropUpload(data, bucket, { id: upload.id, key: upload.key, multipartId: upload.multipart_id }, sql`exists (select 1 from projects p join workspaces w on w.id = p.workspace_id where p.id = uploads.project_id and ${pastHold})`);
     await data.tx(async (tx) => {
       await tx.execute(sql`select 1 from workspaces where id = ${workspace_id}::uuid for update`);
-      await tx.execute(sql`delete from projects where id = ${id}::uuid and not exists (select 1 from uploads where project_id = ${id}::uuid)`);
+      const went = rowsOf(await tx.execute(sql`delete from projects p using workspaces w where w.id = p.workspace_id and p.id = ${id}::uuid and ${pastHold} and not exists (select 1 from uploads where project_id = p.id) returning 1`));
+      if (!went.length) return;
       // They were held as part of the project, for as long as it was.
       await dropUnreached(tx, workspace_id, sql`now() - ${held} - interval '1 minute'`);
     });
   }
-  const empty = sql`(select id from workspaces w where w.deleted_at < now() - ${held} and w.suspended_at is null and not exists (select 1 from projects p where p.workspace_id = w.id))`;
-  for (const table of ['workspace_extensions', 'extension_commits', 'extension_blocks', 'extension_origins', 'guest_content', 'libraries', 'workspace_members', 'workspace_invites', 'workspace_activity']) await db.execute(sql`delete from ${sql.raw(table)} where workspace_id in ${empty}`);
-  await db.execute(sql`update workspace_objects set dropped_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${empty} and dropped_at is null`);
-  await db.execute(sql`update workspace_media set removed_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${empty} and removed_at is null`);
+  await data.tx(async (tx) => {
+    const empty = rowsOf<{ id: string }>(await tx.execute(sql`select id from workspaces w where w.deleted_at < now() - ${held} and w.suspended_at is null
+      and not exists (select 1 from projects p where p.workspace_id = w.id) order by id for update`)), these = sql`(select r.id from ${rows(empty, 'id uuid')})`;
+    for (const table of ['workspace_extensions', 'extension_commits', 'extension_blocks', 'extension_origins', 'guest_content', 'libraries', 'workspace_members', 'workspace_invites', 'workspace_activity']) await tx.execute(sql`delete from ${sql.raw(table)} where workspace_id in ${these}`);
+    await tx.execute(sql`update workspace_objects set dropped_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${these} and dropped_at is null`);
+    await tx.execute(sql`update workspace_media set removed_at = now() - ${held} - interval '1 minute', leased_until = null where workspace_id in ${these} and removed_at is null`);
+  });
 }
 
 /** Drops what no history of the workspace reaches any more: it can't be read from now on, and goes after 30 days. What was
