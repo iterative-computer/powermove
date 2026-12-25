@@ -321,7 +321,7 @@ impl Renderer<'_> {
         let own = self.own()?;
         let places = Places::look(self.profile, &own, &Value::Null)?;
         let mut all = named(files)?;
-        all.retain(|_, file| file.kind != Kind::Small);
+        all.retain(|_, file| !matches!(file.kind, Kind::Small | Kind::Comment));
         let ask: Vec<Wanted> = all.iter().map(|(sha256, file)| small::wanted(sha256, file)).collect();
         let incoming = media::incoming(folder);
         let here = |sha256: &Sha256| places.whole(sha256);

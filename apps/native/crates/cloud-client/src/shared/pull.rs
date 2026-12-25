@@ -845,7 +845,7 @@ impl Shared<'_> {
                 continue;
             }
             let Fetched::Here(path) = got else {
-                if matches!(got, Fetched::Drive(_)) && file.kind == Kind::Footage {
+                if matches!(got, Fetched::Drive(_)) && file.kind != Kind::Font {
                     // A sequence whose frames stay on a drive plays from its
                     // small copy, which comes next.
                     if frames.contains(&sha256) {
@@ -856,6 +856,10 @@ impl Shared<'_> {
                     let to = media::footage(self.profile, &sha256, &file.name);
                     at.insert(sha256.clone(), to);
                 }
+                // The comment itself says that it isn't here yet.
+                if file.kind == Kind::Comment {
+                    continue;
+                }
                 not_here.push(NotHere {
                     sha256,
                     name: file.name,
@@ -865,7 +869,8 @@ impl Shared<'_> {
             };
             let to = match file.kind {
                 Kind::Font => media::font(self.profile, &sha256),
-                _ if path.starts_with(&incoming) => {
+                // By a name that says what kind of file it is.
+                _ if path.starts_with(&incoming) || file.kind == Kind::Comment => {
                     media::footage(self.profile, &sha256, &file.name)
                 }
                 _ => path.clone(),

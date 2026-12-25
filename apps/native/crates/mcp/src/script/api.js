@@ -715,7 +715,7 @@
         layer: t.layer ? { ...t.layer, name: t.layer.name ?? "" } : null,
         createdAt: when(t.createdAt), updatedAt: when(t.updatedAt), resolvedBy: t.resolvedBy ?? null,
         drawing: t.drawing === true,
-        files: (t.files ?? []).map((f) => ({ name: f.name ?? "", type: f.type ?? "", path: f.path ?? "", note: f.note ?? null })),
+        files: (t.files ?? []).map((f) => ({ name: f.name ?? "", type: f.type ?? "", path: f.path ?? null, note: f.note ?? null })),
         messages: (t.messages ?? []).map((m) => ({ id: m.id, author: m.author === "agent" ? "agent" : "user", name: m.name ?? "", text: m.text ?? "", at: when(m.at) })),
       }));
     };

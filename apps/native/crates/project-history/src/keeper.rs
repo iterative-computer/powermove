@@ -642,6 +642,7 @@ fn read(
         theirs.extend(keep_linked(history, project, &seen.version.path, &mut facts));
         let sequences = sequences(history, project, &seen.version.path, embedded(&file, &read));
         theirs.extend(keep_sequences(history, sequences, &mut facts));
+        theirs.extend(keep_attached(history, project, head, &mut facts)?);
         crate::small::name(history, project, &mut facts);
     }
     own(history, theirs)?;
@@ -680,6 +681,7 @@ fn named(history: &ProjectHistory, seen: &ProjectFileSeen) -> Result<Sources> {
     let mut out = Sources::default();
     let assets = project.get("assets").and_then(Value::as_object);
     out.links.extend(assets.into_iter().flat_map(|a| a.iter()).filter_map(|(_, a)| source(a, path)));
+    out.links.extend(attached(project).map(|(_, path)| path));
     let inside = read.media.iter().chain(&read.archived_media);
     out.originals.extend(inside.filter_map(|item| item.sha256.clone()));
     let kept = project.get("nativeMediaVersions").and_then(|v| v.get("originals")?.as_object());
@@ -804,6 +806,55 @@ fn keep_linked(
     }
     kept
 }
+/// The files kept with the comments of `project` that it doesn't say the bytes
+/// of: those written on this Mac, and any an agent or a file brought in. What
+/// each is called, and where it is.
+fn attached(project: &Value) -> impl Iterator<Item = (&str, PathBuf)> {
+    let threads = project.get("comments").and_then(Value::as_array).into_iter().flatten();
+    let files = threads.filter_map(|thread| thread.get("files")?.as_array()).flatten();
+    files.filter(|file| file.get("sha256").is_none()).filter_map(|file| {
+        let path = PathBuf::from(file.get("path")?.as_str()?);
+        path.is_absolute().then_some((file.get("name")?.as_str()?, path))
+    })
+}
+/// Keeps those of theirs no version has named yet, as [`keep_linked`] does.
+fn keep_attached(
+    history: &ProjectHistory,
+    project: &Value,
+    head: Option<ObjectId>,
+    facts: &mut Facts,
+) -> Result<Vec<String>> {
+    if attached(project).next().is_none() {
+        return Ok(vec![]);
+    }
+    let mut said = Files::new();
+    let threads = project.get("comments").and_then(Value::as_array).into_iter().flatten();
+    for id in threads.filter_map(|thread| thread.get("id")?.as_js_string()) {
+        let path = shared_tree::comment_path(id);
+        if let Some(head) = head
+            && let Some(bytes) = history.file(head, &path)?
+        {
+            said.insert(path, bytes);
+        }
+    }
+    facts.comment_files = shared_tree::comment_files(project, &said);
+    let (brought, mut kept) = (history.brought(), vec![]);
+    for (_, source) in attached(project) {
+        let Some(path) = source.to_str().filter(|path| !facts.comment_files.contains_key(*path)) else {
+            continue;
+        };
+        if brought.link(history.profile(), &source)
+            && source.is_file()
+            && !in_the_cloud_only(&source)
+            && let Ok(Some(pinned)) = history.pending_media().pin_new(std::slice::from_ref(&source))
+            && let Some((sha256, length)) = pinned.into_iter().next()
+        {
+            kept.push(sha256.clone());
+            facts.comment_files.insert(path.to_owned(), (sha256, length));
+        }
+    }
+    Ok(kept)
+}
 /// The most a file that names a sequence's folder may be.
 const SMALL: usize = 64 << 10;
 /// An image sequence the project reads in place, whose original is only a
@@ -905,7 +956,8 @@ fn own(history: &ProjectHistory, own: BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 /// What the project's file names on this Mac that nobody put in it here, and
-/// nobody said to leave out: linked files, and the folders of sequences.
+/// nobody said to leave out: linked files, those kept with comments, and the
+/// folders of sequences.
 pub(crate) fn unasked(history: &ProjectHistory) -> Result<Vec<Unasked>> {
     let Some(saved) = history.sidecar()?.file else {
         return Ok(vec![]);
@@ -922,14 +974,17 @@ pub(crate) fn unasked(history: &ProjectHistory) -> Result<Vec<Unasked>> {
         asset.get("name").and_then(Value::as_str).unwrap_or(id).to_owned()
     };
     let inside = |id: &str| read.media.iter().any(|item| item.id.as_str() == Some(id));
-    let mut out: Vec<_> = (links(project, &saved.path, inside).into_iter())
-        .filter(|(_, _, source)| {
+    let linked = links(project, &saved.path, inside).into_iter();
+    let attached = attached(project).filter(|(_, path)| path.is_file() && !in_the_cloud_only(path));
+    let mut out: Vec<_> = (linked.map(|(id, asset, source)| (name(id, asset), source)))
+        .chain(attached.map(|(name, path)| (name.to_owned(), path)))
+        .filter(|(_, source)| {
             // Someone else's that didn't come: this Mac's own is another matter.
             let named = brought::own_copy(profile, source).is_some_and(|sha256| not.contains(sha256));
             !named && !brought.link(profile, source)
         })
-        .map(|(id, asset, source)| Unasked {
-            name: name(id, asset),
+        .map(|(name, source)| Unasked {
+            name,
             path: real(&source),
             size: size(&source),
             at: At::Link(source),
