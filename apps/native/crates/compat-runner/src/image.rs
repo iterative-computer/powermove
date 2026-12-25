@@ -325,6 +325,16 @@ fn raster_size(_: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
+/// A photo or picture file's upright sRGB pixels (straight RGBA8) and its
+/// size: whatever ImageIO reads (HEIC too), turned as its camera says and
+/// out of its own colour space.
+pub fn picture(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height) = raster_size(bytes)?;
+    rgba_bytes(width, height).ok()?;
+    let pixels = decode_raster(bytes, width, height)?;
+    Some((pixels.width(), pixels.height(), pixels.bytes().to_vec()))
+}
+
 #[cfg(target_os = "macos")]
 fn decode_raster(bytes: &[u8], expected_width: u64, expected_height: u64) -> Option<ImageData> {
     use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFString};
