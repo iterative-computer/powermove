@@ -928,6 +928,13 @@ fn publish_refuses_secrets_undeclared_permissions_and_a_signed_out_mac() {
             .unwrap()
             .contains("looks like a secret")
     );
+    // In a picture there is no line to name.
+    std::fs::write(folder.join("src/key.ts"), "").unwrap();
+    std::fs::write(folder.join("logo.png"), format!("\0AKIA{}", "A".repeat(16))).unwrap();
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(())).unwrap().plan;
+    let problem = crate::publish::plan_problem(&plan).unwrap();
+    assert!(problem.starts_with("logo.png holds what looks like a secret"), "{problem}");
+    std::fs::remove_file(folder.join("logo.png")).unwrap();
     std::fs::write(folder.join("src/key.ts"), "await fetch(url)\n").unwrap();
     let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
         .unwrap()
@@ -943,16 +950,16 @@ fn publish_refuses_secrets_undeclared_permissions_and_a_signed_out_mac() {
         "const id = \"Zq8Xw2Lp9Rt4Vn7Ks1Mb6Jh3Gf5Dc0Ae2Bq9Wy\"; // powermove-secret-ok: public sample id\n",
     )
     .unwrap();
-    // The Store finds nothing in this file, so a reason sent with it would be
-    // refused: it has to be in the file.
+    // In a file of any name, which the Store looks in too.
     let random = "\"Zq8Xw2Lp9Rt4Vn7Ks1Mb6Jh3Gf5Dc0Ae2Bq9Wy\"";
     std::fs::write(folder.join("src/more.jsx"), random).unwrap();
     let mut prepare = || {
         crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(())).unwrap().plan
     };
     let plan = prepare();
-    assert!(plan.waivable_findings.iter().all(|f| f.path == "src/key.ts"));
-    assert_eq!(plan.blocked_findings.len(), 1);
+    let paths: Vec<_> = plan.waivable_findings.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["src/key.ts", "src/more.jsx"]);
+    assert!(plan.blocked_findings.is_empty());
     let noted = format!("{random} // powermove-secret-ok: public sample id\n");
     std::fs::write(folder.join("src/more.jsx"), noted).unwrap();
     assert!(prepare().blocked_findings.is_empty());

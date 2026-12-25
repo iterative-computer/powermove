@@ -172,6 +172,22 @@ test('parent, version, author, objects, manifest and scanner failures', () =>
     r = await publishRequest(data, env, a, 'secret', secret.commitSha);
     expect((await r.json() as any).error).toBe('scan_blocked');
   }));
+test('a secret is refused in a file of any name or encoding, and a random value there takes a reason', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), a = await publisher(data, env, 'alice');
+    const key = 'sk-' + 'abcdefghijklmnopqrstuvwxyz123456', random = 'aB9dE8fG7hI6jK5lM4nO3pQ2rS1tU0vW9xY8zZ7aB6cD5';
+    const send = async (slug: string, path: string, bytes: Uint8Array, waivers: object[] = []) => {
+      const built = await uploadTree(data, env, a, files(slug, '1.0.0', [{ path, bytes }]));
+      const r = await publishRequest(data, env, a, slug, built.commitSha, { waivers });
+      return { status: r.status, findings: (await r.json() as any).findings };
+    };
+    const refused = (path: string, line: number, kind: string) => ({ status: 422, findings: [{ path, line, kind }] });
+    expect(await send('jsx', 'panel.jsx', txt(`\nconst key = '${key}'`))).toEqual(refused('panel.jsx', 2, 'openai_key'));
+    expect(await send('latin', 'a.js', Buffer.from(`// caf\xe9 ${key}`, 'latin1'))).toEqual(refused('a.js', 1, 'openai_key'));
+    expect(await send('picture', 'logo.png', Buffer.from(`\x89PNG\0${key}\0`, 'latin1'))).toEqual(refused('logo.png', 0, 'openai_key'));
+    expect(await send('drawing', 'a.svg', txt(`<g id="${random}"/>`))).toEqual(refused('a.svg', 1, 'high_entropy'));
+    expect((await send('drawing', 'a.svg', txt(`<g id="${random}"/>`), [{ path: 'a.svg', line: 1, reason: 'layer id' }])).status).toBe(201);
+  }));
 test('simulated first-publish collision deletes provisional tar', () =>
   withData(async (data) => {
     const env = makeEnv(data), a = await publisher(data, env, 'alice'), built = await uploadTree(data, env, a, files());

@@ -264,48 +264,52 @@ pub struct Finding {
     /// A `// powermove-secret-ok: <reason>` beside it.
     pub waived: Option<String>,
 }
-/// What is a key by its shape alone, in whatever holds it.
-static HARD: LazyLock<Vec<(&'static str, bytes::Regex)>> = LazyLock::new(|| {
-    [
-        ("anthropic_key", r"\bsk-ant-[A-Za-z0-9_-]{16,}\b"),
-        ("stripe_key", r"\b(?:sk_live_|rk_live_)[A-Za-z0-9]{16,}\b"),
-        // The shipped pattern excludes `sk-ant-`/`sk-live_` by lookahead.
-        ("openai_key", r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-        ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
-        (
-            "github_token",
-            r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
-        ),
-        ("gitlab_token", r"\bglpat-[A-Za-z0-9_-]{16,}\b"),
-        ("slack_token", r"\bxox[abpr]-[A-Za-z0-9-]{16,}\b"),
-        ("google_api_key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
-        (
-            "jwt",
-            r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
-        ),
-        (
-            "pem_private_key",
-            r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
-        ),
-        ("npm_token", r"\bnpm_[A-Za-z0-9]{36}\b"),
-        ("huggingface_token", r"\bhf_[A-Za-z0-9]{30,}\b"),
-    ]
-    .into_iter()
-    .map(|(kind, pattern)| (kind, bytes::Regex::new(&format!("(?-u){pattern}")).unwrap()))
-    .collect()
+impl Finding {
+    /// Plainly a key. Anything else can have a reason to be there.
+    pub fn is_key(&self) -> bool {
+        RULES.keys.iter().any(|(kind, _)| *kind == self.kind)
+    }
+}
+/// What a secret looks like: the Store's own list.
+struct Rules {
+    keys: Vec<(&'static str, bytes::Regex)>,
+    quoted: Regex,
+    length: usize,
+    entropy: f64,
+    never: Regex,
+    settings: Regex,
+    setting: Regex,
+    named: Regex,
+    reason: Regex,
+}
+static RULES: LazyLock<Rules> = LazyLock::new(|| {
+    static LIST: LazyLock<Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!(
+            "../../../../../../packages/registry/src/secret-rules.json"
+        ))
+        .unwrap()
+    });
+    let text = |value: &'static Value| value.as_str().unwrap();
+    let regex = |value| Regex::new(text(value)).unwrap();
+    let any_case = |value| Regex::new(&format!("(?i){}", text(value))).unwrap();
+    let key = |pattern| bytes::Regex::new(&format!("(?-u){}", text(pattern))).unwrap();
+    let keys = LIST["keys"].as_object().unwrap();
+    Rules {
+        keys: keys.iter().map(|(kind, pattern)| (kind.as_str(), key(pattern))).collect(),
+        quoted: regex(&LIST["quoted"]),
+        length: LIST["random"]["length"].as_u64().unwrap() as usize,
+        entropy: LIST["random"]["entropy"].as_f64().unwrap(),
+        never: regex(&LIST["random"]["never"]),
+        settings: any_case(&LIST["settings"]),
+        setting: regex(&LIST["setting"]),
+        named: any_case(&LIST["named"]),
+        reason: regex(&LIST["reason"]),
+    }
 });
 /// The kinds of key `text` holds, by their shape.
 pub fn keys_in(text: impl AsRef<[u8]>) -> Vec<&'static str> {
-    HARD.iter()
-        .filter(|(kind, pattern)| {
-            pattern.find_iter(text.as_ref()).any(|m| {
-                let text = m.as_bytes();
-                *kind != "openai_key"
-                    || !(text.starts_with(b"sk-ant-") || text.starts_with(b"sk-live_"))
-            })
-        })
-        .map(|(kind, _)| *kind)
-        .collect()
+    let text = text.as_ref();
+    RULES.keys.iter().filter(|(_, key)| key.is_match(text)).map(|(kind, _)| *kind).collect()
 }
 /// [`keys_in`] a file of any kind and size, also where it has two bytes a
 /// letter.
@@ -347,45 +351,30 @@ fn entropy(s: &str) -> f64 {
     })
 }
 fn waiver(lines: &[&str], index: usize, comment: &str) -> Option<String> {
-    static WAIVER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"powermove-secret-ok:\s*(.{3,200})").unwrap());
     [Some(lines[index]), index.checked_sub(1).map(|i| lines[i])]
         .into_iter()
         .flatten()
         .find_map(|line| {
             let comment = line.find(comment)?;
-            let reason = WAIVER.captures(&line[comment..])?.get(1)?.as_str().trim();
+            let reason = RULES.reason.captures(&line[comment..])?.get(1)?.as_str().trim();
             (reason.chars().count() >= 3).then(|| reason.to_owned())
         })
 }
 /// Whether `value` reads as a credential: long, random, and one word.
 fn random(value: &str) -> bool {
-    value.chars().count() >= 32
-        && value.chars().any(|c| c.is_ascii_alphabetic())
-        && value.chars().any(|c| c.is_ascii_digit())
-        && !(value.starts_with('#') && value[1..].chars().all(|c| c.is_ascii_hexdigit()))
-        && !value.chars().any(|c| c.is_whitespace() || c.is_control() || "/\\;:(),{}<>\u{fffd}".contains(c))
+    value.chars().count() >= RULES.length
+        && value.contains(|c: char| c.is_ascii_alphabetic())
+        && value.contains(|c: char| c.is_ascii_digit())
+        && !RULES.never.is_match(value)
         && keys_in(value).is_empty()
-        && entropy(value) > 4.5
+        && entropy(value) > RULES.entropy
 }
-/// Secrets in a file that leaves this Mac, whatever it is called. One that
-/// has a line 0 is in the file's name, or in a file that has no lines.
-/// What isn't plainly a key, a long random value, needs a reason in a
+/// Secrets in a file that leaves this Mac or that an agent saves, whatever it
+/// is called: what the Store finds (`packages/registry/src/scan.ts`; both
+/// read `secret-rules.json`). One that has a line 0 is in the file's name, or
+/// in a file that has no lines. What isn't plainly a key needs a reason in a
 /// comment beside it.
 pub fn scan_file(path: &str, data: &[u8]) -> Vec<Finding> {
-    static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#""([^"'`\r\n]*?)"|'([^"'`\r\n]*?)'|`([^"'`\r\n]*?)`"#).unwrap()
-    });
-    // `.npmrc`, `.env` and the like quote nothing.
-    static SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|/)(?:\.env[^/]*|\.npmrc|\.netrc|[^/]+\.(?:env|ini|conf|cfg|properties|sh))$")
-            .unwrap()
-    });
-    static SETTING: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^\s*(?:export\s+)?([\w./:@-]+)\s*[=:]\s*([^\s$<{]\S{11,})\s*$").unwrap()
-    });
-    static NAMED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)token|secret|passw|api_?key|private_?key").unwrap());
     let found = |line, kind, waived| Finding { path: path.into(), line, kind, waived };
     let mut out: Vec<_> = keys_in(path).into_iter().map(|kind| found(0, kind, None)).collect();
     if data[..data.len().min(8192)].contains(&0) {
@@ -394,18 +383,22 @@ pub fn scan_file(path: &str, data: &[u8]) -> Vec<Finding> {
         return out;
     }
     let text = String::from_utf8_lossy(data);
-    let settings = SETTINGS.is_match(path);
-    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let settings = RULES.settings.is_match(path);
+    let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     for (i, line) in lines.iter().enumerate() {
         let number = i as u32 + 1;
         out.extend(keys_in(line).into_iter().map(|kind| found(number, kind, None)));
-        let quoted = QUOTED.captures_iter(line).filter_map(|c| (1..=3).find_map(|g| c.get(g)));
+        let quoted = RULES.quoted.captures_iter(line).filter_map(|c| (1..=3).find_map(|g| c.get(g)));
         let mut values = vec!["high_entropy"; quoted.filter(|value| random(value.as_str())).count()];
         if values.is_empty()
             && settings
-            && let Some(setting) = SETTING.captures(line)
-            && (random(&setting[2]) || NAMED.is_match(&setting[1]) && setting[2].contains(|c: char| c.is_ascii_digit()))
-            && keys_in(&setting[2]).is_empty()
+            && let Some(setting) = RULES.setting.captures(line)
+            && let Some(name) = setting.get(1).or(setting.get(2))
+            && (random(&setting[3])
+                || RULES.named.is_match(name.as_str())
+                    && setting[3].contains(|c: char| c.is_ascii_digit()))
+            && keys_in(&setting[3]).is_empty()
         {
             values.push("setting");
         }
@@ -413,14 +406,6 @@ pub fn scan_file(path: &str, data: &[u8]) -> Vec<Finding> {
         out.extend(values.into_iter().map(|kind| found(number, kind, waiver(&lines, i, comment))));
     }
     out
-}
-/// Whether the Store looks for long random values in a file of this name. It
-/// takes no reason for one it didn't find itself.
-pub fn store_reads(path: &str) -> bool {
-    static READS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:\.(?:ts|tsx|js|mjs|svelte|json|md|txt|css|html|frag|vert|glsl|wgsl|yml|yaml|toml)|(?:^|/)\.env[^/]*)$").unwrap()
-    });
-    READS.is_match(path)
 }
 pub use super::publish_scan::{dynamic_imports, permission_findings};
 
@@ -510,5 +495,34 @@ mod tests {
             scan_file("index.ts", waived.as_bytes())[0].waived.as_deref(),
             Some("test fixture id")
         );
+    }
+    /// The Store's scan reads the same cases.
+    #[test]
+    fn the_shared_secret_cases() {
+        let list: Value = serde_json::from_str(include_str!(
+            "../../../../../../packages/registry/test/fixtures/secret-cases.json"
+        ))
+        .unwrap();
+        let joined = |value: &Value| match value {
+            Value::Array(parts) => parts.iter().filter_map(Value::as_str).collect(),
+            one => one.as_str().unwrap().to_owned(),
+        };
+        for case in list["cases"].as_array().unwrap() {
+            let text = joined(&case["text"]);
+            let data: Vec<u8> = match case["encoding"].as_str() {
+                Some("latin1") => text.chars().map(|c| u8::try_from(c).unwrap()).collect(),
+                Some("utf16le") => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                _ => text.into_bytes(),
+            };
+            let mut found: Vec<_> = scan_file(&joined(&case["path"]), &data)
+                .into_iter()
+                .map(|f| {
+                    let reason = f.waived.map(|reason| format!(" {reason}")).unwrap_or_default();
+                    format!("{} {}{reason}", f.line, f.kind)
+                })
+                .collect();
+            found.sort();
+            assert_eq!(serde_json::json!(found), case["finds"], "{}", case["name"]);
+        }
     }
 }

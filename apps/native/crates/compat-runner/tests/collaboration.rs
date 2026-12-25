@@ -423,7 +423,12 @@ impl Desk {
     }
     fn try_push(&self, answers: &Answers, workspace: Option<&Uuid>) -> Pushed {
         let push = Push { answers, workspace };
-        self.here.shared(By::Person, |shared| shared.push(push)).unwrap()
+        // From a dispatch worker, as in the app.
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().stack_size(512 << 10);
+            let push = || self.here.shared(By::Person, |shared| shared.push(push));
+            worker.spawn_scoped(scope, push).unwrap().join().unwrap().unwrap()
+        })
     }
     /// Pushes, answering yes to whatever `yes` says is fine to agree to.
     fn push_as(&self, workspace: Option<&Uuid>, mut yes: impl FnMut(&Question) -> Option<Reply>) -> Sent {

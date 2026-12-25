@@ -2,7 +2,11 @@
 //! others ([`pm_cloud_client::library`]): its folders through their one
 //! writer, and deleting as Settings does it. What only the running app knows
 //! is a [`Running`].
-use crate::{ext_write::{self, After, Commit, Version, Who}, shared_mac::{By, take}, store_host, store_install};
+use crate::{
+    ext_write::{self, After, Commit, Version, Who},
+    shared_mac::{By, no_thread, roomy, take},
+    store_host, store_install,
+};
 use pm_cloud_client::{
     Cloud,
     library::{Folders, Syncing, ThisMac},
@@ -69,23 +73,31 @@ pub struct OwnLibrary {
     pub still: Duration,
 }
 impl OwnLibrary {
-    /// Blocks as long as `work` does: never on the main thread.
-    pub fn with<T>(&self, by: By, work: impl FnOnce(&Syncing<'_>) -> T) -> T {
-        let person = Person {
-            cloud: &self.cloud,
-            account: &self.account.id,
-            key: &*self.key,
-        };
-        work(&Syncing {
-            cloud: &self.cloud,
-            profile: &self.profile,
-            account: &self.account,
-            person: (by == By::Person).then_some(person),
-            mac: &self.mac,
-            folders: self,
-            transfer: &self.transfer,
-            still: self.still,
+    /// Blocks as long as `work` does, on a thread of its own: never on the
+    /// main thread.
+    pub fn with<T: Send>(
+        &self,
+        by: By,
+        work: impl FnOnce(&Syncing<'_>) -> pm_cloud_client::Result<T> + Send,
+    ) -> pm_cloud_client::Result<T> {
+        roomy(|| {
+            let person = Person {
+                cloud: &self.cloud,
+                account: &self.account.id,
+                key: &*self.key,
+            };
+            work(&Syncing {
+                cloud: &self.cloud,
+                profile: &self.profile,
+                account: &self.account,
+                person: (by == By::Person).then_some(person),
+                mac: &self.mac,
+                folders: self,
+                transfer: &self.transfer,
+                still: self.still,
+            })
         })
+        .map_err(no_thread)?
     }
 }
 impl Folders for OwnLibrary {

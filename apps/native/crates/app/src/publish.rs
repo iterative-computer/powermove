@@ -303,13 +303,7 @@ fn check(inputs: &[Input], manifest: &Value) -> Checks {
         .iter()
         .flat_map(|input| publish_tree::scan_file(&input.path, &input.bytes))
         .collect();
-    // The Store takes a reason only for what it finds too; any other needs
-    // its reason in the file.
-    let waivable = |f: &&publish_tree::Finding| {
-        f.kind == "high_entropy"
-            && publish_tree::store_reads(&f.path)
-            && texts.iter().any(|(path, _)| *path == f.path)
-    };
+    let waivable = |f: &&publish_tree::Finding| !f.is_key();
     Checks {
         blocked: secrets
             .iter()
@@ -1150,12 +1144,13 @@ pub fn explain(code: &str) -> String {
 /// The first sentence a plan's problems need the person to fix.
 pub fn plan_problem(plan: &Plan) -> Option<String> {
     if let Some(finding) = plan.blocked_findings.first() {
-        return Some(format!(
-            "{}:{} looks like a secret ({}). Remove it before publishing.",
-            finding["path"].as_str().unwrap_or(""),
-            finding["line"],
-            finding["kind"].as_str().unwrap_or("")
-        ));
+        let path = finding["path"].as_str().unwrap_or("");
+        let kind = finding["kind"].as_str().unwrap_or("");
+        return Some(match finding["line"].as_u64() {
+            // In the file's name, or in a file that has no lines.
+            None | Some(0) => format!("{path} holds what looks like a secret ({kind}). Remove it before publishing."),
+            Some(line) => format!("{path}:{line} looks like a secret ({kind}). Remove it before publishing."),
+        });
     }
     if let Some(finding) = plan.permission_findings.first() {
         return finding["text"].as_str().map(str::to_owned);
