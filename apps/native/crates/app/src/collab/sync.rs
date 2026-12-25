@@ -599,15 +599,19 @@ impl Controller {
             Ok(Done::Pulled(arrived)) => {
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
                 let mut text = pulled(&arrived, state.is_some_and(|state| state.role.is_guest()));
+                // Opened here for the first time: all of it is new.
+                let opened = matches!(ask, Ask::Receive(..)) && arrived.extensions.is_empty();
                 if let Some(blocked) = self.newly_blocked(cx) {
                     text += &format!(" {blocked}");
+                } else if opened {
+                    text.clear();
                 }
                 if let (Some(went), Ask::Pull(_)) = (arrived.went, &ask) {
                     let whose = std::mem::take(&mut self.sync.pulling);
                     self.mark_pulled(went, whose, cx);
                 }
                 self.show_arrived(arrived, cx);
-                Some(text)
+                Some(text).filter(|text| !text.is_empty())
             }
             Err(Error::Stopped) => {
                 self.sync.agent = Told::default();

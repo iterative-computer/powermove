@@ -2678,7 +2678,12 @@ impl Controller {
                 let held = |p: &pm_kernel::Published| pm_project_history::undone::pulled_in(&p.snapshot);
                 before.dirty != p.dirty || before.project != p.project || held(before) != held(&p)
             });
+        let saved = (self.published.as_ref())
+            .is_some_and(|before| before.dirty && !p.dirty && before.project == p.project);
         self.published = Some(p);
+        if saved {
+            self.count_unsent(cx);
+        }
         if push_changed {
             self.show_sync(cx);
         }
