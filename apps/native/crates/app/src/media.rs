@@ -209,23 +209,27 @@ fn prune(objects: &Path, pinned: &BTreeSet<&Path>, budget: u64) -> Result<()> {
     Ok(())
 }
 
-/// Shared footage that is only here as a small copy, by its asset and the
-/// place its original goes to: another version of the project, with other
-/// footage there, has another place.
-static SMALL: Mutex<BTreeMap<(String, PathBuf), PathBuf>> = Mutex::new(BTreeMap::new());
+/// Shared footage that is only here as a small copy, by its asset and which
+/// file its original is: another version of the project may have another.
+static SMALL: Mutex<BTreeMap<(String, String), PathBuf>> = Mutex::new(BTreeMap::new());
+/// Which file the original of an asset is, as its `record` says it: one the
+/// project keeps, or the place of a linked one.
+fn original_of(record: &pm_model::Node) -> Option<&str> {
+    ["originalVersion", "sourcePath", "path"].into_iter().find_map(|key| crate::node_string(record.get(key)?))
+}
 /// Has whatever reads `snapshot`'s media find `copies` (asset, file) where the
 /// original isn't here: not only the window that plays them.
 pub(crate) fn play_small<'a>(snapshot: &Snapshot, copies: impl Iterator<Item = (&'a String, &'a PathBuf)>) {
     let assets = snapshot.root().and_then(|root| root.get("assets"));
     let mut small = SMALL.lock().unwrap_or_else(|e| e.into_inner());
     for (id, copy) in copies {
-        let record = assets.and_then(|assets| assets.get(id));
-        if let Some(original) = record.and_then(|r| r.get("sourcePath")).and_then(crate::node_string) {
-            small.insert((id.clone(), original.into()), copy.clone());
+        if let Some(original) = assets.and_then(|assets| original_of(assets.get(id)?)) {
+            small.insert((id.clone(), original.to_owned()), copy.clone());
         }
     }
 }
-pub(crate) fn small_copy(id: &str, original: &Path) -> Option<PathBuf> {
+pub(crate) fn small_copy(id: &str, record: &pm_model::Node) -> Option<PathBuf> {
+    let original = original_of(record)?;
     let small = SMALL.lock().unwrap_or_else(|e| e.into_inner());
     small.get(&(id.to_owned(), original.to_owned())).filter(|copy| copy.is_file()).cloned()
 }
@@ -334,10 +338,15 @@ fn for_session_within(
             let id = id.to_string();
             // Ownership selects verified bytes; old path metadata is not
             // authority to substitute a different original on failure.
+            if catalog.originals.contains_key(&id) {
+                continue;
+            }
             if value.get("originalVersion").is_some()
                 || owners.and_then(|m| m.get(&id)).is_some()
-                || catalog.originals.contains_key(&id)
             {
+                if let Some(copy) = small_copy(&id, value) {
+                    catalog.proxies.entry(id).or_insert(copy);
+                }
                 continue;
             }
             if let Some(p) = value
@@ -354,7 +363,7 @@ fn for_session_within(
                         .join(p)
                 };
                 if !p.is_file() {
-                    if let Some(copy) = small_copy(&id, &p) {
+                    if let Some(copy) = small_copy(&id, value) {
                         catalog.proxies.insert(id, copy);
                     }
                     continue;
@@ -588,22 +597,26 @@ mod tests {
         let (copy, original) = (directory.path().join("small.mov"), directory.path().join("one/Boat.mov"));
         fs::write(&copy, b"small").unwrap();
         let of = |place: &Path| {
-            let project = serde_json::json!({"assets": {"small-one": {"kind": "video", "sourcePath": place}}});
+            // Kept in the project's file, it has a name there and no place.
+            let kept = place.with_extension("");
+            let project = serde_json::json!({"assets": {
+                "small-one": {"kind": "video", "sourcePath": place}, "small-kept": {"kind": "video", "originalVersion": kept},
+            }});
             let project = pm_model::json::parse(&project.to_string()).unwrap();
             pm_kernel::document::DocumentStore::new_untitled(project).snapshot()
         };
         let found = |snapshot: &Snapshot| for_session(snapshot, &Default::default(), None, &cache).unwrap().catalog;
         let here = of(&original);
         assert!(found(&here).proxies.is_empty());
-        play_small(&here, [(&"small-one".to_owned(), &copy)].into_iter());
-        assert_eq!(found(&here).proxies["small-one"], copy);
+        play_small(&here, [(&"small-one".to_owned(), &copy), (&"small-kept".to_owned(), &copy)].into_iter());
+        assert_eq!(found(&here).proxies.values().collect::<Vec<_>>(), [&copy, &copy]);
         assert_eq!(found(&here).viewer_paths(MediaMode::Automatic)["small-one"], copy);
         assert!(found(&here).originals.is_empty());
         assert!(found(&of(&directory.path().join("two/Boat.mov"))).proxies.is_empty());
         fs::create_dir(directory.path().join("one")).unwrap();
         fs::write(&original, b"whole").unwrap();
         assert_eq!(found(&here).originals["small-one"], original);
-        assert!(found(&here).proxies.is_empty());
+        assert_eq!(found(&here).proxies.keys().collect::<Vec<_>>(), ["small-kept"]);
     }
 
     /// A sequence read in place whose folder was moved or renamed is
