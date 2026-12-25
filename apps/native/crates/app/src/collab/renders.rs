@@ -71,21 +71,36 @@ fn resume(cx: &mut App) {
         .filter(|left: &Left| left.account == account)
         .collect();
     for one in all {
-        let read = {
-            let (project, id) = (one.project.clone(), one.id.clone());
-            move |cloud: &Cloud| Ok((cloud.render(&project, &id)?.request, cloud.project(&project)?))
-        };
-        let profile = profile.clone();
-        super::run(cx, read, move |answer, cx| match answer {
-            Ok((request, project)) if request.state == RenderState::Accepted => {
-                go(profile, project, request, cx);
-            }
-            // Asked again when the app opens next.
-            Err(error) if error.passes() => {}
-            // Over, or no longer this account's to make.
-            _ => forget(&profile, &one.id),
-        });
+        resume_one(profile.clone(), one, cx);
     }
+}
+fn resume_one(profile: PathBuf, one: Left, cx: &mut App) {
+    let read = {
+        let (project, id) = (one.project.clone(), one.id.clone());
+        move |cloud: &Cloud| Ok((cloud.render(&project, &id)?.request, cloud.project(&project)?))
+    };
+    super::run(cx, read, move |answer, cx| match answer {
+        Ok((request, project)) if request.state == RenderState::Accepted => {
+            go(profile, project, request, cx);
+        }
+        // Whoever asked waits for it, so it isn't left for the next launch.
+        Err(error) if error.passes() => {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(AGAIN).await;
+                cx.update(|cx| {
+                    let account = crate::cloud::shared_account(cx).map(|account| account.id);
+                    if account.as_ref() == Some(&one.account) {
+                        resume_one(profile, one, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        // Goes on when they are signed in again.
+        Err(Error::SignedOut) => {}
+        // Over, or no longer this account's to make.
+        _ => forget(&profile, &one.id),
+    });
 }
 fn forget(profile: &Path, id: &Uuid) {
     let _ = fs::remove_file(left(profile, id));

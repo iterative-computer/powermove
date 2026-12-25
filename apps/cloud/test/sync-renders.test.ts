@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test';
 import { sql } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
 import type { RenderRequest } from '@powermove/registry/wire';
+import { user } from '../src/db/auth-schema';
 import { rowsOf } from '../src/db/list';
 import { withData } from './db';
 import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, source, studio, type Files, type Studio } from './sync-fixture';
@@ -206,6 +207,10 @@ test('who can be asked: whoever reads the version, when their app was last there
   expect(shown(await people(s.guest))).toEqual([[s.owner.id, 'owner', 'now']]);
   expect((await s.stranger.ask('GET', `${at}/people`)).status).toBe(404);
   expect(shown(await (async () => (await s.member.ask('GET', `/v2/projects/${s.other}/renders/people`)).body)())).toEqual([]);
+  // Someone who never gave a name is still called something.
+  await data.db.update(user).set({ name: '' });
+  expect((await people(s.guest)).people[0].user.name).toBe('owner');
+  expect((await ask(s.guest, s.owner.id)).body).toMatchObject({ from: { name: 'guest' }, to: { name: 'owner' } });
 
   // How far it is, for whoever draws it to say and only while they do.
   const id = (await ask(s.member, s.owner.id)).body.id;
