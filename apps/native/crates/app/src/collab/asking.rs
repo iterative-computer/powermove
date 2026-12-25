@@ -114,7 +114,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
                 Pick {
                     answer: Say::Reply(Reply::Theirs),
                     title: "Use Theirs".into(),
-                    note: "This project draws with the library’s. Yours stays in your own Library.".into(),
+                    note: "This project draws with the library’s. Yours stays on this Mac.".into(),
                 },
                 Pick {
                     answer: Say::Reply(Reply::Merge),

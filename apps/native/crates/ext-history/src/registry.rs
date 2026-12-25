@@ -953,6 +953,46 @@ mod tests {
     }
 
     #[test]
+    fn a_new_extension_is_at_home_where_the_person_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let made = |id: &str| {
+            let folder = profile.join("extensions").join(id);
+            write(&folder, id);
+            folder
+        };
+        let home = |folder: &Path| {
+            let registry = Registry::read(profile).unwrap();
+            registry.home(&registry.find(folder).unwrap().cloud_id).map(str::to_owned)
+        };
+        change(profile, |r| Ok((r.sign_in("sam"), r.set_own_workspace("own"))));
+        // Never looked at before the person went elsewhere: made here all the
+        // same.
+        let glow = made("glow");
+        change(profile, |r| r.select("studio"));
+        assert_eq!(home(&glow).as_deref(), Some("own"));
+        let rig = made("rig");
+        change(profile, |r| r.record(&rig));
+        change(profile, |r| r.select("own"));
+        let beam = made("beam");
+        let id = change(profile, |r| r.record(&beam)).unwrap();
+        assert_eq!((home(&rig).as_deref(), home(&beam).as_deref()), (Some("studio"), Some("own")));
+        // Moved, kept on this Mac alone, and back.
+        for to in [Some("studio"), None, Some("own")] {
+            change(profile, |r| Ok(r.set_home(&id, to)));
+            assert_eq!(home(&beam).as_deref(), to);
+        }
+        // A project of a workspace loads the one that is at home there.
+        let registry = Registry::read(profile).unwrap();
+        let rig_id = registry.find(&rig).unwrap().cloud_id;
+        assert_eq!(registry.library_folder(Some("studio"), &rig_id), Some(rig.clone()));
+        assert_eq!(registry.library_folder(Some("own"), &rig_id), None);
+        // Another account here has homes of its own.
+        change(profile, |r| Ok(r.sign_in("ada")));
+        assert_eq!(Registry::read(profile).unwrap().home(&rig_id), None);
+    }
+
+    #[test]
     fn a_teams_extension_kept_together_with_ones_own_is_its_folder() {
         const TEAMS: &str = "ext_00000000-0000-4000-8000-000000000001";
         let dir = tempfile::tempdir().unwrap();

@@ -271,7 +271,7 @@ impl MacAt {
     fn cloud(&self) -> Cloud {
         let account = Arc::new(SignedIn(self.2, self.1.token.clone()));
         let calls = AccountTransport::new(self.2, account, "99.0.0");
-        Cloud::new(Arc::new(library::Line(calls, self.5.clone()))).from_mac(self.this_mac())
+        Cloud::new(Arc::new(library::Line(calls, self.5.clone()))).from_macs(self.macs())
     }
     fn person<'a>(&'a self, cloud: &'a Cloud) -> Person<'a> {
         Person {
@@ -1324,11 +1324,11 @@ fn a_teams_copy_moves_with_the_persons_own_only_when_they_say_so() {
     assert_eq!(two.extension("rig", "index.js"), "// one, better\n\n\n\n// two\n");
 
     // Apart again, each stays as it is and goes on alone.
-    let links = sam.cloud().library().unwrap().links;
+    let links = sam.shelf().links;
     let [link] = &links[..] else { panic!("{links:?}") };
     let alone = "// one, better\n\n\n\n// two, not sent\n";
     sam.extension("glow", &[("index.js", alone)]);
-    sam.own().with(By::Person, |library| library.keep_separate(&link.id)).unwrap();
+    sam.with(By::Person, |library| library.keep_separate(&pm_cloud_client::person::Pair::from(link))).unwrap();
     assert_eq!(one.extension("glow", "index.js"), "// one, better\n\n\n\n// two, too\n");
     let state = one.state();
     assert_eq!((state.ahead, state.behind.count()), (0, 0));
@@ -1337,48 +1337,6 @@ fn a_teams_copy_moves_with_the_persons_own_only_when_they_say_so() {
     one.pull();
     assert_eq!(one.extension("glow", "index.js"), "// the team's\n");
     assert_eq!(sam.library("glow", "index.js"), alone);
-}
-
-#[test]
-fn a_teams_extension_can_be_ones_own_too() {
-    let world = World::start();
-    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
-    let bo = MacAt::new(&world, &world.person("Bo", None));
-    let studio = team(&world, &sam, &[&bo]);
-    for id in ["glow", "rig"] {
-        sam.extension(id, &[("index.js", "// one")]);
-    }
-    let layers = [layer("a", Some("glow.look")), layer("b", Some("rig.look"))];
-    let one = sam.open(&sam.file("show.pmv", &project("show", &layers)));
-    join_team(&one, &studio, &[]);
-    let two = bo.receive(&studio, "show");
-    let teams = |id: &str| {
-        let registry = Registry::read(&two.profile).unwrap();
-        let outside = registry.outside(&two.here.mac.project);
-        let found = outside.into_iter().find(|x| x.id == id).unwrap();
-        ExtensionCloudId::new(found.cloud_id).unwrap()
-    };
-    // Not pushed yet, and part of what is copied.
-    two.change_extension("glow", "index.js", "// one, Bo's");
-    for (id, together) in [("glow", true), ("rig", false)] {
-        let (team, answers) = (teams(id), Answers::default());
-        for _ in 0..2 {
-            let add = |shared: &pm_cloud_client::shared::Shared<'_>| {
-                shared.add_to_mine(&team, together, &answers)
-            };
-            let done = two.here.shared(By::Person, add).unwrap();
-            assert!(matches!(done, pm_cloud_client::shared::Settled::Done), "{done:?}");
-        }
-    }
-    assert_eq!(bo.library("glow", "index.js"), "// one, Bo's");
-    assert_eq!(bo.library("rig", "index.js"), "// one");
-    for id in ["glow", "rig"] {
-        fs::write(bo.profile().join("extensions").join(id).join("index.js"), "// two").unwrap();
-    }
-    two.push();
-    one.pull();
-    assert_eq!(one.extension("glow", "index.js"), "// two");
-    assert_eq!(one.extension("rig", "index.js"), "// one");
 }
 
 #[test]

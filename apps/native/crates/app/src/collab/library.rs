@@ -246,9 +246,10 @@ fn on_pages(status: &Status) -> Vec<Value> {
             rows.push(row);
         }
         for line in of.library().into_iter().flat_map(|library| &library.extensions) {
-            let (row, page) = (on(workspace, &format!("extension.{}", line.id), "", &format!("In {name}"), ""), &line.extension_id);
-            let changed = synced.changed.contains(&line.id);
+            let (page, changed) = (&line.extension_id, synced.changed.contains(&line.id));
             if changed || !status.homes.contains_key(page) {
+                let label = if changed { "Newer Version".to_owned() } else { format!("In {name}") };
+                let row = on(workspace, &format!("extension.{}", line.id), "", &label, "");
                 let row = offer(synced, line, &status.homes, row);
                 rows.extend(row.map(|row| on_page_of(page, row)));
             }
@@ -857,7 +858,8 @@ pub fn synced(asked: bool, cx: &mut App) {
     if !cx.has_global::<super::Collab>() {
         return;
     }
-    if library_sync::status(cx).is_some_and(|status| !status.offline && status.failed.is_none()) {
+    let through = |status: &Status| status.all.values().all(|of| !of.offline && of.failed.is_none());
+    if library_sync::status(cx).is_some_and(through) {
         page(cx).failed = None;
     }
     changed(cx);
@@ -905,36 +907,53 @@ pub fn synced(asked: bool, cx: &mut App) {
 /// What to say, the button and what it does, and what it is told by.
 fn news(cx: &App) -> Option<(String, &'static str, Value, String)> {
     let told = &cx.global::<super::Collab>().library.told;
-    let synced = library_sync::status(cx)?.synced.as_ref()?;
-    let press = |row: Value| json!({"id": row["id"], "action": row["action"], "target": row["target"]});
+    let mut all = library_sync::status(cx)?.all.iter();
+    all.find_map(|(workspace, of)| of_one(workspace, of, told))
+}
+fn of_one(workspace: &Uuid, of: &Of, told: &BTreeSet<String>) -> Option<(String, &'static str, Value, String)> {
+    let synced = of.synced.as_ref()?;
+    let pressed = |row: Value| json!({"id": row["id"], "action": row["action"], "target": row["target"]});
     for id in &synced.removed {
         let gone = synced.gone.get(id)?;
         let key = format!("{id} {}", gone.at);
         if !gone.store && !told.contains(&key) {
-            let row = self::press(account(&format!("gone.{id}"), "", "", ""), "put-back", "", id.as_str());
-            return Some((format!("“{}” was removed on another Mac.", gone.name), "Put Back", press(row), key));
+            let row = press(on(workspace, &format!("gone.{id}"), "", "", ""), "put-back", "", id.as_str());
+            return Some((format!("“{}” was removed on another Mac.", gone.name), "Put Back", pressed(row), key));
         }
     }
-    let asked = synced.asks.iter().find(|asked| !told.contains(&asked.id))?;
-    let message = match &asked.question {
-        Question::Conflicts(all) => match &all[..] {
-            [(one, _)] => format!("“{}” changed on two Macs.", called(one.id.as_str())),
-            all => format!("{} extensions changed on two Macs.", all.len()),
-        },
-        Question::FromMac { name, .. } => format!("“{name}” has changes for your Library."),
-        _ => "Guests would see changes in your Library.".into(),
-    };
-    let says = if matches!(asked.question, Question::Conflicts(_)) { "Choose…" } else { "Review…" };
-    Some((message, says, press(asks(asked)), asked.id.clone()))
+    if let Some(asked) = synced.asks.iter().find(|asked| !told.contains(&asked.id)) {
+        let name = of.workspace.as_ref().map_or("the workspace", |x| x.name.as_str());
+        let (message, says) = match &asked.question {
+            Question::Conflicts(all) => match &all[..] {
+                [(one, _)] => (format!("“{}” changed on two Macs.", called(one.id.as_str())), "Choose…"),
+                all => (format!("{} extensions changed on two Macs.", all.len()), "Choose…"),
+            },
+            Question::FromMac { name, .. } => (format!("“{name}” has changes to your extensions."), "Review…"),
+            Question::Share { .. } => (format!("New extensions wait to be shared with everyone in {name}."), "Review…"),
+            _ => ("Guests would see changes to your extensions.".into(), "Review…"),
+        };
+        return Some((message, says, pressed(asks(workspace, asked)), asked.id.clone()));
+    }
+    // What others changed of what is here; what isn't is on the page.
+    let changed = synced.changed.iter().filter_map(|id| line(of, id)).find(|line| !told.contains(&line.commit.to_string()))?;
+    let row = on(workspace, &format!("extension.{}", changed.id), "", "", "");
+    let row = press(row, "take", "", json!([changed.id, changed.commit]));
+    let message = format!("{} changed “{}”.", by(changed), called(changed.extension_id.as_str()));
+    Some((message, "Update", pressed(row), changed.commit.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library_sync::fake::{STATES, status_of};
+    use crate::library_sync::fake::{OWN, STATES, STUDIO, id, status_of, workspace};
+    fn page<T>(status: &Status, page: &Page, read: impl FnOnce(Shown) -> T) -> T {
+        let studio = workspace(STUDIO);
+        let of = &status.all[&studio.id];
+        read(Shown { workspace: &studio, of, status, page, when: &|_| "today at 10:42 AM".into() })
+    }
+    /// The switch and the rest of Studio's page.
     fn rows(state: &str) -> Vec<Value> {
-        let page = Page::default();
-        Shown { status: &status_of(state), page: &page, when: &|_| "today at 10:42 AM".into() }.rows()
+        page(&status_of(state), &Page::default(), |shown| [shown.over(), shown.under()].concat())
     }
     /// The switch, whether it can be pressed, and its line.
     fn switch(state: &str) -> (bool, bool, String) {
@@ -942,55 +961,101 @@ mod tests {
         let line = row["detail"].as_str().unwrap().to_owned();
         (row["value"].as_bool().unwrap(), row["disabled"] != true, line)
     }
+    fn said(rows: &[Value]) -> Vec<String> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        rows.iter().map(|r| [&r["group"], &r["label"], &r["actionLabel"]].map(text).join(" | ")).collect()
+    }
     #[test]
-    fn the_switch_says_how_it_stands() {
+    fn the_switch_says_who_can_use_them_and_how_it_stands() {
         for (state, on, can, line) in [
-            ("off", false, true, "Your own extensions, the same on every Mac you turn this on for."),
+            ("off", false, true, "Yours are then the same on every Mac you turn this on for."),
             ("free", false, false, "Comes with a paid plan."),
             ("elsewhere", false, true, "On for Mac Studio, not for this Mac."),
-            ("paused", true, true, "Paused until your plan includes it again. Nothing is lost."),
+            ("paused", true, true, "Paused until the plan includes it again. Nothing is lost."),
             ("on", true, true, "Last synced today at 10:42 AM."),
             ("offline", true, true, "Offline. Last synced today at 10:42 AM."),
         ] {
-            assert_eq!(switch(state), (on, can, line.into()), "{state}");
+            assert_eq!(switch(state), (on, can, format!("Everyone in Studio can use these. {line}")), "{state}");
         }
+        // Nobody else is in it.
+        let mut status = status_of("on");
+        let studio = status.all.get_mut(&id(STUDIO)).unwrap();
+        studio.synced.as_mut().unwrap().library.as_mut().unwrap().people.clear();
+        let row = page(&status, &Page::default(), |shown| shown.switch());
+        assert!(row["detail"].as_str().unwrap().starts_with("Only you can use these. "));
         // Nothing was heard yet.
-        let row = Shown { status: &Status::default(), page: &Page::default(), when: &|_| String::new() }.switch();
-        assert_eq!(row["disabled"], true);
-        // Over from the press on, until it is closed.
+        status.all.insert(id(STUDIO), Of::default());
+        assert_eq!(page(&status, &Page::default(), |shown| shown.switch())["disabled"], true);
+        // Over from the press on, until it is closed; another's stays.
         for (state, turning, over) in [("off", Turning::Asks, true), ("off", Turning::On, true), ("on", Turning::Off, false)] {
-            let page = Page { turning: Some(turning), ..Page::default() };
-            let row = Shown { status: &status_of(state), page: &page, when: &|_| String::new() }.switch();
-            assert_eq!((&row["value"], &row["disabled"]), (&json!(over), &json!(true)), "{state}");
+            let turned = |n: u32| {
+                let pressed = Page { turning: Some((id(n), turning)), ..Page::default() };
+                let row = page(&status_of(state), &pressed, |shown| shown.switch());
+                (row["value"] == true, row["disabled"] == true)
+            };
+            assert_eq!((turned(STUDIO), turned(OWN)), ((over, true), (!over, false)), "{state}");
         }
     }
     #[test]
     fn every_row_says_what_it_is_and_no_two_are_the_same() {
-        let shown = |state: &str| -> Vec<String> {
-            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-            let rows = rows(state).into_iter().skip(1);
-            rows.map(|r| [&r["section"], &r["group"], &r["label"], &r["actionLabel"]].map(text).join(" | ")).collect()
-        };
-        let library = "Library on All Your Macs";
-        assert_eq!(shown("conflicts"), [format!("account | {library} | Changed on Two Macs | Choose…")]);
-        assert_eq!(shown("from-mac"), [format!("account | {library} | Changes from “MacBook Air” | Review…")]);
-        assert_eq!(shown("readers"), [format!("account | {library} | Guests Would See Changes to soft-glow | Review…")]);
-        assert_eq!(shown("store"), ["account | Store Extensions on Your Other Macs | Film Grain | Show in Store"]);
+        let shown = |state: &str| said(&rows(state)[1..]);
+        assert_eq!(shown("conflicts"), ["Extensions | Changed on Two Macs | Choose…"]);
+        assert_eq!(shown("from-mac"), ["Extensions | Changes from “MacBook Air” | Review…"]);
+        assert_eq!(shown("readers"), ["Extensions | Guests Would See Changes to soft-glow | Review…"]);
+        assert_eq!(shown("share"), ["Extensions | New for Everyone in Studio | Review…"]);
+        assert_eq!(shown("store"), ["Store Extensions on Your Other Macs | Film Grain | Show in Store"]);
         assert_eq!(shown("removed"), [
-            "account | Removed on Another Mac | Soft Glow | Put Back",
-            "account | Removed on Another Mac | Film Grain | ",
+            "Removed on Another Mac | Soft Glow | Put Back",
+            "Removed on Another Mac | Film Grain | ",
         ]);
-        assert_eq!(shown("together"), ["extensions | Library | Kept Together with Studio’s | Keep Separate…"]);
         let kept = shown("stays-here");
-        assert_eq!(kept.len(), 8);
-        assert!(kept.contains(&"account | Not Synced | stock-search | Show…".into()));
-        assert!(kept.contains(&"extensions | Library | Not Synced | Allow…".into()));
+        assert_eq!(kept.len(), 4);
+        assert!(kept.contains(&"Not Synced | stock-search | Show…".into()));
         for state in STATES {
-            let rows = rows(state);
+            let rows = [rows(state), on_pages(&status_of(state))].concat();
             let ids: BTreeSet<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
             assert_eq!(ids.len(), rows.len(), "{state}");
             assert!(ids.iter().all(|id| id.starts_with(ID)));
         }
+    }
+    #[test]
+    fn what_others_made_comes_with_a_press() {
+        let line = |state: &str, n: u32| {
+            let of = format!("ext_{}", id(n));
+            let (waits, row) = page(&status_of(state), &Page::default(), |shown| {
+                shown.listed(&ExtensionCloudId::new(of).unwrap(), "An Extension")
+            });
+            assert_eq!(waits, row["action"].is_string());
+            (row["detail"].as_str().unwrap_or_default().to_owned(), row["actionLabel"].as_str().unwrap_or_default().to_owned())
+        };
+        assert_eq!(line("others", 72), ("Ana Reyes changed it.".into(), "Update".into()));
+        assert_eq!(line("others", 71), ("From Ana Reyes. It isn’t on this Mac.".into(), "Add".into()));
+        assert_eq!(line("others", 73), Default::default());
+        assert_eq!(line("on", 72), Default::default());
+        // One of that name is here already, and this isn't it.
+        let mut status = status_of("others");
+        status.homes.insert(ExtensionId::new("kinetic-type").unwrap(), (ExtensionCloudId::new(format!("ext_{}", id(99))).unwrap(), None));
+        let other = ExtensionCloudId::new(format!("ext_{}", id(71))).unwrap();
+        assert!(!page(&status, &Page::default(), |shown| shown.listed(&other, "Kinetic Type")).0);
+        // Told of once, by who made it.
+        let studio = &status_of("others").all[&id(STUDIO)];
+        let (text, says, act, key) = of_one(&id(STUDIO), studio, &BTreeSet::new()).unwrap();
+        assert_eq!((&*text, says, &act["action"]), ("Ana Reyes changed “soft-glow”.", "Update", &json!("workspaces.library.take")));
+        assert!(of_one(&id(STUDIO), studio, &[key].into()).is_none());
+    }
+    #[test]
+    fn an_extensions_page_says_where_it_is_and_where_else_it_could_go() {
+        let on_page = |state: &str, extension: &str| {
+            let rows: Vec<Value> = on_pages(&status_of(state)).into_iter().filter(|row| row["extension"] == extension).collect();
+            assert!(rows.iter().all(|row| row["section"] == "extensions"));
+            said(&rows)
+        };
+        assert_eq!(on_page("on", "soft-glow"), ["Workspace | In Studio | Remove…"]);
+        assert_eq!(on_page("others", "soft-glow"), ["Workspace | In Studio | Remove…", "Workspace | Newer Version | Update"]);
+        assert_eq!(on_page("on", "light-leaks"), ["Workspace | On This Mac Only | ", "Workspace | Another Workspace | Add to Workspace…"]);
+        assert_eq!(on_page("others", "kinetic-type"), ["Workspace | In Studio | Add"]);
+        assert!(on_page("together", "soft-glow").contains(&"Workspace | Kept Together with Studio’s | Keep Separate…".into()));
+        assert!(on_page("stays-here", "old-grain").contains(&"Workspace | Not Synced | Allow…".into()));
     }
     #[test]
     fn an_older_day_is_written_without_its_time() {
@@ -1000,15 +1065,25 @@ mod tests {
         assert_ne!(when(now), super::super::day(Time(now)));
     }
     #[test]
-    fn turning_it_on_names_the_macs_and_the_guests_it_reaches() {
+    fn a_question_names_the_macs_and_everyone_it_reaches() {
         let status = status_of("readers");
-        let asked = &status.synced.as_ref().unwrap().asks[0];
-        let Question::Readers(guests) = &asked.question else { panic!() };
-        let question = Question::TurnOn { macs: vec!["Mac Studio".into()], extensions: 12, readers: guests.clone() };
+        let studio = &status.all[&id(STUDIO)];
+        let Question::Readers(guests) = &studio.synced.as_ref().unwrap().asks[0].question else { panic!() };
+        let mut reaches = studio.library().unwrap().reaches("Studio");
+        reaches.readers = guests.clone();
+        let question = Question::TurnOn { workspace: "Studio".into(), macs: vec!["Mac Studio".into()], extensions: 12, reaches: reaches.clone() };
         let shown = words(&question).unwrap();
         assert!(shown.text.contains("It’s already on for Mac Studio, with 12 extensions."));
-        assert_eq!((shown.parts[0].heading.as_str(), shown.parts[0].rows.len()), ("Spring Campaign", 2));
-        let alone = words(&Question::TurnOn { macs: vec![], extensions: 0, readers: vec![] }).unwrap();
-        assert!(alone.parts.is_empty() && !alone.text.contains("already"));
+        assert!(shown.text.contains("Everyone in Studio can use them"));
+        let parts: Vec<_> = shown.parts.iter().map(|part| (part.heading.as_str(), part.rows.len())).collect();
+        assert_eq!(parts, [("Studio", 3), ("Spring Campaign", 1)]);
+        let alone = words(&Question::TurnOn { workspace: "Mine".into(), macs: vec![], extensions: 0, reaches: Default::default() }).unwrap();
+        assert!(alone.parts.is_empty() && !alone.text.contains("already") && !alone.text.contains("Everyone"));
+        let both = words(&Question::Together { extension: guests[0].extensions[0].extension_id.clone(), reaches }).unwrap();
+        assert_eq!((both.parts.len(), both.yes), (2, Some(("Keep Together", Some(())))));
+        let status = status_of("share");
+        let shared = words(&status.all[&id(STUDIO)].synced.as_ref().unwrap().asks[0].question).unwrap();
+        assert_eq!((&*shared.title, shared.parts[0].rows.len()), ("Share “light-leaks” with Everyone in Studio?", 3));
+        assert_eq!(shared.parts[0].rows[2].value, "Invited");
     }
 }

@@ -489,10 +489,9 @@ mod tests {
         let shown = fact(&[used(false, false)], Some(&state(Role::Guest, false)), Some("Studio"));
         let outside = json!([{"id": "soft-glow", "name": "soft-glow", "about": null, "contributes": null}]);
         assert_eq!(shown, json!({"rows": [], "from": {"soft-glow": "Studio"}, "outside": outside}));
-        // A member can have it for their other projects, unless they have
-        // one of that name.
+        // Having it for other projects too is on its page, from its workspace.
         let shown = fact(&[used(false, false)], Some(&state(Role::Member, false)), Some("Studio"));
-        assert_eq!(shown["rows"][0]["action"], "workspaces.add-to-mine");
+        assert_eq!(shown["rows"], json!([]));
         let shown = fact(&[used(false, true)], Some(&state(Role::Member, false)), Some("Studio"));
         assert_eq!(shown["rows"].as_array().unwrap().len(), 1);
         assert_eq!(shown["rows"][0]["action"], Value::Null);
