@@ -332,3 +332,17 @@ fn merging_a_branch_moves_only_the_one_it_goes_into() {
     assert_eq!((entries[0].kind, &entries[0].parents[..], entries[0].branch.is_main()), (Kind::Merged, &[one, two][..], true));
     assert_eq!(entries.iter().find(|e| e.version.id == two).unwrap().branch, short);
 }
+
+/// A name goes to the cloud, which refuses one that hides something.
+#[test]
+fn a_name_shows_all_it_says() {
+    let kept = ["Fable’s cut", "نامه\u{200c}ها", "👩‍👩‍👧 family", "❤️‍🔥", "🏴󠁧󠁢󠁥󠁮󠁧󠁿 cut", "क्\u{200d}ष", "葛\u{e0100}"];
+    for name in kept {
+        assert_eq!(label(name).as_deref(), Some(name));
+    }
+    assert_eq!(label(" Short\u{200b}\u{202e} \n cut\u{feff} ").as_deref(), Some("Short cut"));
+    assert_eq!(label("\u{200b}\u{2800}\t"), None);
+    // The cloud counts an emoji as two, and half of one shows nothing.
+    assert_eq!(label(&"🎬".repeat(40)).unwrap().encode_utf16().count(), LABEL);
+    assert_eq!(label(&format!("{}👩‍👧", "x".repeat(61))).unwrap(), format!("{}👩", "x".repeat(61)));
+}

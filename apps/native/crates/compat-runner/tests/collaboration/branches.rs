@@ -269,7 +269,11 @@ fn each_branch_keeps_its_undo_and_its_footage() {
 fn a_pull_undone_on_one_branch_is_offered_again_there_only() {
     let p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
     p.two.branch_off("Short");
+    // Everyone gets it before anything is changed there.
     p.two.push();
+    assert!(p.two.state().there);
+    p.one.state();
+    assert_eq!(p.one.branches(), ["Main", "Short"]);
     p.two.switch("Main");
     p.one.sets("a", "Sam's");
     p.one.push();
@@ -362,8 +366,10 @@ fn files_only_a_branch_names_are_asked_about_there() {
         assert_eq!((asked, stored(&p.ada, &two.link(), says)), (1, reply == Reply::Yes), "{id}");
     }
     p.one.state();
-    let not_here = p.one.switch("Short").files;
-    assert_eq!(not_here.iter().map(|file| &*file.name).collect::<Vec<_>>(), ["letter.mov"]);
+    p.one.switch("Short");
+    let there = p.one.project();
+    let read = |id: &str| fs::read_to_string(there["assets"][id]["sourcePath"].as_str()?).ok();
+    assert_eq!((read("clip").as_deref(), read("letter")), (Some("a clip for the film"), None));
     // Merged, they are what they were.
     let Pulled::Done(_) = two.merge("Short", "Main", &Answers::default()) else { panic!("asked") };
     two.push();
