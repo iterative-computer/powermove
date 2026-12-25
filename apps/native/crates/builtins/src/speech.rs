@@ -2,6 +2,7 @@
 //! catalog model with its facts, download progress and errors, the model in
 //! use, the spoken language and the space models take. The app installs the
 //! store once; each Settings host wakes when it changes.
+use pm_agents::inference::Payer;
 use pm_transcribe::store::{Store, format_bytes};
 use serde_json::{Value, json};
 use std::sync::{
@@ -19,11 +20,27 @@ static CLOUD_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub signed_in: bool,
-    pub aerolite: bool,
+    /// `None` where only the cloud can say.
+    pub aerolite: Option<bool>,
+}
+impl Plan {
+    /// The one spent for what `payer` pays: its workspace's, or the person's
+    /// own. `None`: who pays isn't known yet.
+    pub fn of(self, payer: Option<&Payer>) -> Self {
+        let aerolite = payer.and_then(|payer| payer.team.as_ref().map_or(self.aerolite, |team| team.pays));
+        Self { aerolite, ..self }
+    }
+    fn paid(self) -> bool {
+        self.aerolite == Some(true)
+    }
+    /// Whether audio may go to Powermove Cloud: never where nobody pays.
+    pub fn may_send(self) -> bool {
+        self.signed_in && self.aerolite != Some(false)
+    }
 }
 static PLAN: std::sync::Mutex<Plan> = std::sync::Mutex::new(Plan {
     signed_in: false,
-    aerolite: false,
+    aerolite: None,
 });
 /// The quiet note the last cloud transcription left when it fell back to
 /// this Mac (offline, out of credits), until one succeeds in the cloud.
@@ -38,27 +55,9 @@ pub fn set_plan(plan: Plan) {
         changed();
     }
 }
-/// The plan Powermove Cloud spends now: the person's, or the open project's
-/// team's.
-pub fn plan() -> Plan {
-    let own = own_plan();
-    Plan { aerolite: own.aerolite || team().is_some(), ..own }
-}
-fn own_plan() -> Plan {
+/// The person's own plan. What a project spends is [`Plan::of`] its payer.
+pub fn own_plan() -> Plan {
     *PLAN.lock().unwrap_or_else(|e| e.into_inner())
-}
-/// The team that pays for transcription in the open project, if one does.
-static TEAM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-pub fn set_team(team: Option<String>) {
-    let mut current = TEAM.lock().unwrap_or_else(|e| e.into_inner());
-    if *current != team {
-        *current = team;
-        drop(current);
-        changed();
-    }
-}
-fn team() -> Option<String> {
-    TEAM.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 /// What the person's own workspace is called, once it is known.
 static OWN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -91,7 +90,7 @@ pub fn note_now() -> Option<String> {
 pub fn effective(source: pm_transcribe::store::Source, plan: Plan) -> pm_transcribe::store::Source {
     use pm_transcribe::store::Source;
     match source {
-        Source::Unset if plan.aerolite => Source::Powermove,
+        Source::Unset if plan.paid() => Source::Powermove,
         Source::Unset => Source::Local,
         other => other,
     }
@@ -345,14 +344,15 @@ pub(crate) fn note(status: &Value) -> Option<String> {
         None => format!("Switching to {to} once it’s downloaded."),
     })
 }
-/// Spoken Language and Downloaded Models rows (generic Settings rows).
-pub(crate) fn rows(status: &Value) -> Vec<Value> {
+/// Spoken Language and Downloaded Models rows (generic Settings rows), for the
+/// project `payer` pays for.
+pub(crate) fn rows(status: &Value, payer: &Payer) -> Vec<Value> {
     let models = status["models"].as_array().cloned().unwrap_or_default();
     let active = models
         .iter()
         .find(|m| m["id"].as_str().is_some() && m["id"] == status["activeModelId"]);
     let cloud = status["cloud"] == true;
-    let plan = plan();
+    let plan = own_plan().of(Some(payer));
     let source = effective(source_of(status), plan);
     let in_cloud = source != pm_transcribe::store::Source::Local;
     let language = status["language"].as_str().unwrap_or("auto");
@@ -397,7 +397,7 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
         "Download a model below to transcribe clips with speech as you import them."
     }});
     // Cloud | Local leads: it decides what the rest of the page is for.
-    source_rows(status, plan, &team().unwrap_or_else(own))
+    source_rows(status, plan, &payer.team.as_ref().map_or_else(own, |team| team.name.clone()))
         .into_iter()
         .chain([
         on_import,
@@ -430,18 +430,18 @@ fn source_of(status: &Value) -> pm_transcribe::store::Source {
     }
 }
 /// Whether the Models list is the one in use (Local): greyed out otherwise.
-pub(crate) fn local_in_use(status: &Value) -> bool {
-    effective(source_of(status), plan()) == pm_transcribe::store::Source::Local
+pub(crate) fn local_in_use(status: &Value, payer: &Payer) -> bool {
+    effective(source_of(status), own_plan().of(Some(payer))) == pm_transcribe::store::Source::Local
 }
 /// Cloud | Local, then Powermove Cloud's row: Recommended, its line, and
 /// `payer`, the workspace that pays for it, or
 /// Buy Aerolite on Free (Checkout, as Settings › Account's).
 fn source_rows(status: &Value, plan: Plan, payer: &str) -> Vec<Value> {
-    let segment = source_of(status).segment(plan.aerolite);
+    let segment = source_of(status).segment(plan.paid());
     // A fallback's quiet note stays in view; otherwise the line is for
     // VoiceOver.
     let note = note_now();
-    let line = if plan.aerolite { "Most accurate. Uses the workspace’s credits." } else { CLOUD_LINE };
+    let line = if plan.paid() { "Most accurate. Uses the workspace’s credits." } else { CLOUD_LINE };
     let detail = match (&note, segment) {
         (Some(note), _) => note.clone(),
         (None, "cloud") => line.to_owned(),
@@ -454,7 +454,7 @@ fn source_rows(status: &Value, plan: Plan, payer: &str) -> Vec<Value> {
         choice["reading"] = json!(true);
     }
     let name = format!("{} · Recommended", pm_transcribe::cloud::POWERMOVE_NAME);
-    let offer = if plan.aerolite {
+    let offer = if plan.paid() {
         json!({"id":"speech.powermove","section":"transcription","group":"Source",
             "label":name,"control":"status","value":format!("{payer} pays"),
             "detail":line,"reading":true})
@@ -493,6 +493,7 @@ pub(crate) fn status() -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_agents::inference::Team;
     #[test]
     fn rows_name_facts_progress_and_the_model_in_use() {
         let status = json!({"activeModelId":"a","language":"auto","storageBytes":731_000_000u64,"models":[
@@ -551,7 +552,7 @@ mod tests {
     }
     /// The page's rows after Cloud | Local and Powermove Cloud's.
     fn rows_of(status: &Value) -> Vec<Value> {
-        let rows = rows(status);
+        let rows = rows(status, &Payer::default());
         assert_eq!((rows[0]["id"].as_str(), rows[1]["id"].as_str()), (Some("speech.source"), Some("speech.powermove")));
         rows[2..].to_vec()
     }
@@ -615,8 +616,8 @@ mod tests {
     #[test]
     fn cloud_or_local_follows_the_plan_until_picked() {
         use pm_transcribe::store::Source;
-        let free = Plan { signed_in: true, aerolite: false };
-        let aerolite = Plan { signed_in: true, aerolite: true };
+        let free = Plan { signed_in: true, aerolite: Some(false) };
+        let aerolite = Plan { signed_in: true, aerolite: Some(true) };
         assert_eq!(effective(Source::Unset, free), Source::Local);
         assert_eq!(effective(Source::Unset, aerolite), Source::Powermove);
         assert_eq!(effective(Source::Local, aerolite), Source::Local);
@@ -641,6 +642,18 @@ mod tests {
         assert_eq!(rows[0]["value"], "cloud");
         assert_eq!(rows[1]["value"], "Harbour Films pays");
         assert_eq!(rows[1]["detail"], "Most accurate. Uses the workspace’s credits.");
+        // Another's plan is only for its projects, and nobody's audio is sent
+        // where nobody pays.
+        let of = |pays| Payer { team: Some(Team { id: "w".into(), name: "Harbour".into(), owner: false, pays }), ..Payer::default() };
+        let (mine, harbour) = (Payer::default(), of(Some(true)));
+        assert_eq!(effective(Source::Unset, free.of(Some(&harbour))), Source::Powermove);
+        assert_eq!(effective(Source::Unset, free.of(Some(&mine))), Source::Local);
+        assert!(free.of(Some(&harbour)).may_send() && !free.of(Some(&mine)).may_send());
+        assert!(!aerolite.of(Some(&of(Some(false)))).may_send(), "their own plan isn't for it");
+        for unknown in [Some(&of(None)), None] {
+            assert_eq!(effective(Source::Unset, aerolite.of(unknown)), Source::Local);
+            assert!(aerolite.of(unknown).may_send(), "asked for: the cloud says who pays");
+        }
         // The person's own key counts as Cloud.
         assert_eq!(source_rows(&json!({"source":"elevenlabs-scribe-v3","cloud":true}), free, "Ana’s Workspace")[0]["value"], "cloud");
         assert_eq!(source_of(&json!({"source":"powermove"})), Source::Powermove);

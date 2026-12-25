@@ -93,7 +93,7 @@ pub(super) fn listed(names: &[String]) -> String {
         more => format!("{} and {more} more", shown.join(", ")),
     }
 }
-fn video(settings: &ExportSettings) -> String {
+pub(super) fn video(settings: &ExportSettings) -> String {
     match &settings.format {
         ExportFormat::ProRes { profile } => match profile {
             ProResProfile::Proxy => "ProRes 422 Proxy",
@@ -110,7 +110,7 @@ fn video(settings: &ExportSettings) -> String {
     }
     .into()
 }
-fn size(settings: &ExportSettings) -> String {
+pub(super) fn size(settings: &ExportSettings) -> String {
     let ticks = settings.range.end.get() - settings.range.start.get();
     let seconds = (ticks as f64 / TICKS_PER_SECOND as f64).round() as i64;
     let (minutes, seconds) = (seconds / 60, seconds % 60);

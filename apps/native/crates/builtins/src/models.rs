@@ -13,6 +13,20 @@ use serde_json::{Value, json};
 
 /// Settings publications whose row targets are remembered for stale presses.
 pub(crate) const SETTINGS_TARGETS_KEPT: usize = 16;
+/// Every row a Settings publication shows: its pages', and what each
+/// extension's page has for the open project.
+pub(crate) fn shown_rows(publication: &mut Value) -> Vec<&mut Value> {
+    let mut out = vec![];
+    for (key, value) in publication.as_object_mut().into_iter().flatten() {
+        let all = value.as_array_mut().into_iter().flatten();
+        match key.as_str() {
+            "rows" => out.extend(all),
+            "extensions" => out.extend(all.filter_map(|e| e.get_mut("project")?.as_array_mut()).flatten()),
+            _ => {}
+        }
+    }
+    out
+}
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -1236,7 +1250,8 @@ impl Backend {
         });
         let accounts = self.account_rows();
         let speech = crate::speech::status();
-        let mut speech_rows = speech.as_ref().map(crate::speech::rows).unwrap_or_default();
+        let payer = self.native.agent_link.accounts().map(|a| a.payer()).unwrap_or_default();
+        let mut speech_rows = speech.as_ref().map(|status| crate::speech::rows(status, &payer)).unwrap_or_default();
         for id in ["speech.language", "speech.onImport", "speech.cloud", "speech.source"] {
             if let Some(row) = speech_rows.iter_mut().find(|row| row["id"] == id) {
                 let fields = self.fields(&json!([id]))?;
@@ -1250,7 +1265,7 @@ impl Backend {
             "speech":speech.as_ref().map(crate::speech::models).unwrap_or_default(),
             "speechNote":speech.as_ref().and_then(crate::speech::note),
             // The Models list is in use only while Local is: greyed out otherwise.
-            "speechLocal":speech.as_ref().is_none_or(crate::speech::local_in_use),
+            "speechLocal":speech.as_ref().is_none_or(|status| crate::speech::local_in_use(status, &payer)),
             // Settings › Shortcuts, built by the app from the keymap it uses.
             "shortcuts":self.native.facts["shortcuts"],
             // Settings › Project's header (poster, path, the projects open).
@@ -1312,7 +1327,7 @@ impl Backend {
         }
         // Targets stay here: recorded for this revision, not published.
         let mut targets = serde_json::Map::new();
-        for row in publication["rows"].as_array_mut().into_iter().flatten() {
+        for row in shown_rows(&mut publication) {
             let target = row
                 .as_object_mut()
                 .and_then(|row| row.remove("target"))

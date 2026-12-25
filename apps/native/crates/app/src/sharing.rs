@@ -592,7 +592,7 @@ impl Controller {
         self.sync.arriving =
             name.and_then(|name| status(&name, cx)).is_some_and(|status| status.running.is_some());
     }
-    fn sharing_look(&self, cx: &mut App) -> Option<Box<Look>> {
+    pub(crate) fn sharing_look(&self, cx: &mut App) -> Option<Box<Look>> {
         #[cfg(debug_assertions)]
         if let Some(made) = crate::collab::fake_project::project() {
             return Some(Box::new(move || made.check()));

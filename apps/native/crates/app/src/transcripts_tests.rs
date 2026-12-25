@@ -9,6 +9,8 @@ struct Fake {
     runs: Mutex<Vec<Request>>,
     busy: AtomicBool,
     off: AtomicBool,
+    /// The project nothing can transcribe for.
+    without: Mutex<Option<String>>,
     no_speech: AtomicBool,
     heard: AtomicUsize,
     /// Each run waits for a go when set (a job "running" until released),
@@ -53,7 +55,7 @@ fn service(fake: &Arc<Fake>) -> (tempfile::TempDir, Arc<Transcripts>) {
         fake.clone(),
     );
     let hooks = Hooks {
-        resolve: Box::new(move |_, language| {
+        resolve: Box::new(move |_, language, _| {
             Ok((
                 a.model.lock().unwrap().clone(),
                 language.unwrap_or("auto").into(),
@@ -93,7 +95,9 @@ fn service(fake: &Arc<Fake>) -> (tempfile::TempDir, Arc<Transcripts>) {
             }))
         }),
         busy: Box::new(move || d.busy.load(Ordering::Acquire)),
-        enabled: Box::new(move || !e.off.load(Ordering::Acquire)),
+        enabled: Box::new(move |project| {
+            !e.off.load(Ordering::Acquire) && e.without.lock().unwrap().as_deref() != Some(project)
+        }),
         on_battery: Box::new(|| false),
     };
     *fake.model.lock().unwrap() = "parakeet".into();
@@ -502,6 +506,24 @@ fn with_the_setting_off_nothing_runs() {
     assert_eq!(service.status("p", "a"), None);
     assert!(fake.runs.lock().unwrap().is_empty());
     assert_eq!(fake.heard.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn a_project_nothing_can_transcribe_for_holds_up_no_other() {
+    let fake = Arc::new(Fake::default());
+    let (profile, service) = service(&fake);
+    let (a, b) = (media(profile.path(), "a.mov", b"talking"), media(profile.path(), "b.mov", b"more"));
+    fake.busy.store(true, Ordering::Release);
+    for (project, asset, path) in [("mine", "a", &a), ("p", "b", &b)] {
+        service.observe(project, vec![], |_| false);
+        service.observe(project, vec![clip(asset, "video", path)], |_| false);
+    }
+    *fake.without.lock().unwrap() = Some("mine".into());
+    fake.busy.store(false, Ordering::Release);
+    settle(&service, "b", Status::Ready);
+    assert_eq!(service.status("mine", "a"), Some(Status::Waiting));
+    let runs = fake.runs.lock().unwrap();
+    assert_eq!(runs.iter().map(|run| run.project.as_deref()).collect::<Vec<_>>(), [Some("p")]);
 }
 
 #[test]

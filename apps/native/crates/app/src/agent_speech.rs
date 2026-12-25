@@ -533,8 +533,8 @@ impl AgentSpeech {
                 Error::conflict("The project changed. Read get_project_state before retrying.")
             })
     }
-    fn ready(words: bool) -> bool {
-        transcription::can_transcribe(words)
+    fn ready(words: bool, frozen: &FrozenProject) -> bool {
+        transcription::can_transcribe(words, Some(&frozen.project_id))
     }
     /// The transcription job of `path`'s source `start`–`end`: one already
     /// asked for with the same file, span, language and model, else a new
@@ -554,7 +554,7 @@ impl AgentSpeech {
     ) -> Result<(String, Arc<TranscriptJob>)> {
         // The model as the cache names it: once the aligner lands, a job of
         // the model's own times is not reused.
-        let model = transcription::cache_id_now(word_timed);
+        let model = transcription::cache_id_now(word_timed, Some(project));
         let key = format!("{}|{start:?}|{end:?}|{language:?}|{model}", path.display());
         let mut jobs = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
         // One dropped because the runs that asked for it stopped starts again.
@@ -710,7 +710,7 @@ impl AgentSpeech {
     /// with the words either side when they run together. Source seconds.
     fn locate(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
         use pm_transcribe::{locate as loc, pipeline::Word};
-        if !Self::ready(true) {
+        if !Self::ready(true, frozen) {
             return Err(model_required("read the dialogue"));
         }
         let published = self.published(frozen)?;
@@ -785,7 +785,7 @@ impl AgentSpeech {
         Ok(out)
     }
     fn dialogue(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
-        if !Self::ready(true) {
+        if !Self::ready(true, frozen) {
             return Err(model_required("read the dialogue"));
         }
         let started = std::time::Instant::now();
@@ -851,7 +851,7 @@ impl AgentSpeech {
     /// `perceive: "joins"`: every join of a composition's clips, as heard.
     fn joins(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
         use pm_transcribe::perception as p;
-        if !Self::ready(true) {
+        if !Self::ready(true, frozen) {
             return Err(model_required("read the joins"));
         }
         let started = std::time::Instant::now();
@@ -1773,7 +1773,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
             None => {}
         }
         let window = source_window(args)?;
-        if !Self::ready(false) {
+        if !Self::ready(false, frozen) {
             return Err(model_required("transcribe speech"));
         }
         let published = self.published(frozen)?;
@@ -1837,7 +1837,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
         let language = args["language"].as_str().map(str::to_owned);
         // Word times run on a model that times each word when one is
         // installed, whatever model is active.
-        let word_timed = args["format"] == "words" && Self::ready(true);
+        let word_timed = args["format"] == "words" && Self::ready(true, frozen);
         let (key, job) = self.job(&frozen.project_id, &path, start, end, language, word_timed, stopped)?;
         let header = json!({"asset":{"id":asset,"name":name},"layer":layer});
         match job.wait_unless(wait_limit(args, TRANSCRIBE_WAIT), stopped) {
@@ -2035,7 +2035,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 "generate_captions needs audio or video layer IDs with media, from get_project_state.",
             ));
         }
-        if !Self::ready(true) {
+        if !Self::ready(true, frozen) {
             return Err(model_required("time each word"));
         }
         let profile = self.profile.clone();

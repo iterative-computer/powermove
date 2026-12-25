@@ -825,6 +825,8 @@ declare namespace pm {
     blocked?: string[];
     /** Extensions with a guest's change a member hasn't settled. */
     guestsChanges?: string[];
+    /** Renders the person asked someone for, or was asked for, newest first. The video of a "done" one is saved from Export. */
+    renders?: { from: string | null; to: string | null; at: string; state: "asked" | "accepted" | "declined" | "cancelled" | "expired" | "done" | "failed"; percent?: number; why?: string }[];
   }
   /** `changed`, with a layer: what of it differs from the version before, as the app calls it ("Text", "Gaussian Blur: Radius"); ["added"] when the version made it. */
   interface ProjectVersion { id: string; message: string; author: string; at: string; sent?: boolean; changed?: string[] }
@@ -860,7 +862,7 @@ declare namespace pm {
     blocked: { extension: string; version: string }[];
   }
   interface GuestChange { extension: string; by: string[]; files: { file: string; diff: string | null }[] }
-  /** What ask prepares. `who` to invite: an email or @handle; else someone workspace() shows. `workspace`: a name or id; left out, this project's, else the one made with their account. */
+  /** What ask prepares. `who` to invite: an email or @handle; else someone workspace() shows, for a render in this project. `workspace`: a name or id; left out, this project's, else the one made with their account. */
   type SharingRequest =
     | { do: "newWorkspace"; name: string }
     | { do: "rename"; name: string; workspace?: string }
@@ -872,6 +874,7 @@ declare namespace pm {
     | { do: "remove" | "cancelInvite"; who: string; workspace?: string }
     | { do: "join" | "decline"; invite: string }
     | { do: "leaveProject" | "stopSharing" | "push" | "pull" }
+    | { do: "render"; who: string; video?: ToolArgs["ask_person"]["video"] }
     | { do: "reviewChange" | "useNewest" | "keepTogether" | "keepSeparate" | "block" | "unblock"; extension: string }
     | { do: "takeExtension"; extension: string; workspace?: string }
     | { do: "addToWorkspace"; extension: string; workspace: string; together?: boolean }
@@ -893,6 +896,7 @@ declare namespace pm {
    * - "Who changed the title?": `versions({ layer: id })`, newest first.
    * - "Go back to yesterday's version": find it in `versions()` by `at` (UTC), then `restore(id)`, and say what `inexact` lists.
    * - "Let the studio use my glow": `ask({ do: "addToWorkspace", extension: "glow", workspace: "Studio" })`; an extension is at home in one workspace, and `together` keeps the two copies the same. "Get Ana's grain": `ask({ do: "takeExtension", extension: "grain", workspace: "Studio" })`.
+   * - "Have Ana render this": `ask({ do: "render", who: "Ana" })` asks for the open composition on their Mac, as `video` says; push first. How far they are is in `status().renders`.
    * - "Kit changed our glow, is it fine?": read `guestChanges()`, say what it does, then `ask({ do: "reviewChange", extension })` for them to add or undo it.
    */
   namespace sharing {

@@ -1223,16 +1223,15 @@ pub fn uninstall(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Resul
     }
     let history = History::new(profile);
     let held = locked(&history, kernel, id)?;
-    uninstall_held(kernel, profile, id, &history, &held)
+    uninstall_held(kernel, &profile.join("extensions"), id, &history, &held)
 }
 fn uninstall_held(
     kernel: &dyn StoreAuthority,
-    profile: &Path,
+    root: &Path,
     id: &str,
     history: &History,
     held: &pm_ext_history::Lock,
 ) -> Result<()> {
-    let root = profile.join("extensions");
     let folder = root.join(id);
     if crate::store_host::marker(&folder).is_none() {
         return Err(Error::Host(
@@ -1252,7 +1251,7 @@ fn uninstall_held(
     let write = ext_write::stage(
         history,
         held,
-        &root,
+        root,
         id,
         if active.is_some() {
             Commit::Removed
@@ -1292,34 +1291,34 @@ fn deleted(folder: &Path, id: &str) -> After {
 
 /// Settings › Extensions › Delete…: a Store install is uninstalled as the
 /// Store does; any other extension folder moves to the archive with its files
-/// (manifest, source, fork provenance). Saved values stay in the profile.
+/// (manifest, source, fork provenance). Saved values stay in the profile. It
+/// goes from whichever of the Library's folders have it: one left in the other
+/// would load in its place.
 pub fn archive(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Result<()> {
     if !crate::manifest::extension_id(id) {
         return Err(Error::Invalid("extension id"));
     }
     let history = History::new(profile);
     let held = locked(&history, kernel, id)?;
-    let root = profile.join("extensions");
+    let mut roots = pm_ext_history::registry::LIBRARY.map(|root| profile.join(root)).to_vec();
+    roots.retain(|root| fs::symlink_metadata(root.join(id)).is_ok());
+    // The one that loads is the last.
+    let Some((root, under)) = roots.split_last() else {
+        return Err(Error::Host("That extension isn’t on this Mac.".into()));
+    };
     let folder = root.join(id);
     if crate::store_host::marker(&folder).is_some() {
-        return uninstall_held(kernel, profile, id, &history, &held);
-    }
-    if fs::symlink_metadata(&folder).is_err() {
-        return Err(Error::Host("That extension isn’t on this Mac.".into()));
+        return uninstall_held(kernel, root, id, &history, &held);
     }
     record_edits(&history, &pm_ext_history::key(&folder, id), &folder)?;
-    ext_write::stage(
-        &history,
-        &held,
-        &root,
-        id,
-        Commit::Swap,
-        None,
-        Some(deleted(&folder, id)),
-    )
-    .map_err(host)?
-    .complete(&held, |_| Ok(()))
-    .map(drop)
+    let goes = |root: &Path, after| {
+        let write = ext_write::stage(&history, &held, root, id, Commit::Swap, None, after).map_err(host)?;
+        write.complete(&held, |_| Ok(())).map(drop)
+    };
+    for root in under {
+        goes(root, None)?;
+    }
+    goes(root, Some(deleted(&folder, id)))
 }
 
 /// Where releases come from and the keys that may sign them.

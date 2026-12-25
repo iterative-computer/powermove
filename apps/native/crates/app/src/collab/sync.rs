@@ -303,7 +303,7 @@ impl Controller {
         let held = self.published.as_ref().and_then(|p| pulled_in(&p.snapshot));
         Some(self.sharing_status(cx)?.state.clone()?.at(held))
     }
-    fn edited(&self) -> bool {
+    pub(super) fn edited(&self) -> bool {
         self.published.as_ref().is_some_and(|p| p.dirty)
     }
     /// Puts how the project stands on the titlebar.
