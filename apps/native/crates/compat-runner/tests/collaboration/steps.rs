@@ -3,7 +3,7 @@
 //! call of the project's window. Something else can happen at any one.
 use pm_cloud_client::{
     Failed, Moved, Reply, Request, Transport,
-    shared::{Cross, Mac, Open, Take, Taken, Uses},
+    shared::{Cross, Mac, Open, Put, Take, Taken, Uses},
 };
 use pm_compat_runner::shared_mac::OpenProject;
 use pm_project_history::SavedFile;
@@ -92,6 +92,7 @@ watched! {
     uses(before: &serde_json::Value) -> Said<Uses>;
     fonts() -> Said<Option<FontsLock>>;
     take(take: &Take<'_>) -> Said<Taken>;
+    put(put: &Put<'_>) -> Said<()>;
     extensions_changed();
     small_copy(source: &Path, going: &dyn Fn(f64) -> bool) -> Said<Option<PathBuf>>;
     take_small(copies: Vec<(String, PathBuf)>);

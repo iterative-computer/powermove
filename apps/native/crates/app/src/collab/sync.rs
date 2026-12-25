@@ -36,8 +36,8 @@ use std::collections::BTreeSet;
 pub struct Sync {
     /// The project the rest is about, as the kernel names it.
     project: Option<String>,
-    /// Clashes of a pull the person put off.
-    conflicts: Option<Asked>,
+    /// Clashes of a pull the person put off, and that pull.
+    pub(crate) conflicts: Option<(Ask, Asked)>,
     /// Said to the push or pull that is still going on.
     answers: Answers,
     /// This Mac was approved for the push that goes on.
@@ -474,8 +474,8 @@ impl Controller {
             return self.look_at_sharing(cx);
         }
         let state = self.sharing_state(cx).map(|s| (s.behind.count(), s.ahead));
-        if let Some(asked) = self.sync.conflicts.clone() {
-            return self.asked(Ask::Pull(Answers::default()), asked, cx);
+        if let Some((ask, asked)) = self.sync.conflicts.clone() {
+            return self.asked(ask, asked, cx);
         }
         match state {
             None if !status.offline => self.share_project(cx),
@@ -549,12 +549,12 @@ impl Controller {
             Ok(Done::Question(asked)) => {
                 // The pull goes on with the answers.
                 let ask = match ask {
-                    Ask::Finish => Ask::Pull(Answers::default()),
+                    Ask::Finish => Ask::Pull(Answers { on: self.branch(), ..Default::default() }),
                     ask => ask,
                 };
                 return self.asked(ask, asked, cx);
             }
-            Ok(Done::PullFirst) => return self.pull_first(cx),
+            Ok(Done::PullFirst) => return self.pull_first(ask, cx),
             Ok(Done::Found(found)) => return self.found(found, cx),
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
@@ -631,7 +631,8 @@ impl Controller {
         self.action_toast = Some(cx.new(|cx| crate::action_toast::ToastView::notice(None, text, cx)));
         cx.notify();
     }
-    fn pull_first(&mut self, cx: &mut Context<Self>) {
+    /// `push` waits for that.
+    fn pull_first(&mut self, mut push: Ask, cx: &mut Context<Self>) {
         let told = std::mem::take(&mut self.sync.agent);
         let state = self.sharing_state(cx);
         if state.as_ref().is_some_and(|state| state.ahead == 0) && !self.edited() {
@@ -649,7 +650,9 @@ impl Controller {
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| {
                 if said == Said::Answer(()) {
-                    let _ = this.update(cx, |v, cx| v.telling(told, cx, Self::pull_project));
+                    let on = push.answers_mut().and_then(|answers| answers.on.take());
+                    let pull = Ask::Pull(Answers { on, ..Default::default() });
+                    let _ = this.update(cx, |v, cx| v.telling(told, cx, |v, cx| v.again(pull, cx)));
                 }
             });
         });
@@ -663,7 +666,7 @@ impl Controller {
             let clashes = asking::clashes(conflicts);
             // Only a pull waits for them; anything else is asked for again.
             if matches!(ask, Ask::Pull(_) | Ask::Receive(..)) {
-                self.sync.conflicts = Some(asked.clone());
+                self.sync.conflicts = Some((ask.clone(), asked.clone()));
             }
             cx.defer(move |cx| {
                 conflict_sheet::open(clashes, &Between::people(&who), &at, cx, move |settled, cx| {
@@ -754,17 +757,10 @@ impl Controller {
         });
     }
     /// `ask` once more, with everything the person said to it so far.
-    fn again(&mut self, ask: Ask, cx: &mut Context<Self>) {
-        let answers = self.sync.answers.clone();
-        let ask = match ask {
-            Ask::Push { workspace, .. } => Ask::Push { answers, workspace },
-            Ask::Pull(_) => Ask::Pull(answers),
-            Ask::Receive(project, _) => Ask::Receive(project, answers),
-            Ask::AddGuestChange(id, _) => Ask::AddGuestChange(id, answers),
-            Ask::KeepTogether(id, _) => Ask::KeepTogether(id, answers),
-            Ask::Merge { from, into, .. } => Ask::Merge { from, into, answers },
-            other => other,
-        };
+    fn again(&mut self, mut ask: Ask, cx: &mut Context<Self>) {
+        if let Some(answers) = ask.answers_mut() {
+            *answers = Answers { on: answers.on.take(), ..self.sync.answers.clone() };
+        }
         self.share(ask, cx);
         self.show_sync(cx);
     }

@@ -19,6 +19,8 @@
 //! pulls.json       the pulls that were finished ([`undone`])
 //! ```
 //!
+//! `before.json`, beside them, is what the library had before any of them was.
+//!
 //! It works on a project's shared files ([`Files`]), never on a live
 //! document, and knows nothing of the network. [`Keeper`] makes a version of
 //! every save, and [`ProjectHistory::restore`] brings one back. Extension history
@@ -40,6 +42,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod before;
 mod branches;
 mod brought;
 mod copies;
@@ -234,6 +237,19 @@ pub fn usable_id(id: &str) -> bool {
 }
 
 impl ProjectHistory {
+    /// The project of this Mac's that is the cloud's `project`, if one is.
+    /// `likely` is what it is called unless that was taken.
+    pub fn of_cloud(profile: &Path, project: &str, likely: &str) -> Result<Option<Self>> {
+        let folders = fs::read_dir(profile.join(FOLDER)).into_iter().flatten().flatten();
+        let others = folders.filter_map(|folder| folder.file_name().into_string().ok());
+        for id in std::iter::once(likely.to_owned()).chain(others) {
+            let Ok(history) = Self::open(profile, &id) else { continue };
+            if history.sidecar().is_ok_and(|known| known.cloud_project.as_deref() == Some(project)) {
+                return Ok(Some(history));
+            }
+        }
+        Ok(None)
+    }
     pub fn open(profile: &Path, project_id: &str) -> Result<Self> {
         if !usable_id(project_id) {
             return Err(Error::BadId);
@@ -274,15 +290,25 @@ impl ProjectHistory {
     /// The newest version of this branch the cloud has: its newest, or for a
     /// branch it doesn't have yet the one where that left what it has.
     pub fn sent(&self) -> Result<Option<ObjectId>> {
-        let (Some(repo), Some(head)) = (self.repo()?, self.head()?) else {
+        let Some(head) = self.head()? else {
             return Ok(None);
         };
-        if let Some(cloud) = self.cloud_head()? {
-            return Ok(Some(cloud));
+        match self.cloud_head()? {
+            Some(cloud) => Ok(Some(cloud)),
+            None => self.sent_in(&self.branch()?, head),
+        }
+    }
+    /// The newest version of `branch` the cloud has that `version`, one of
+    /// this Mac's there, was made from ([`ProjectHistory::sent`]).
+    pub fn sent_in(&self, branch: &BranchId, version: ObjectId) -> Result<Option<ObjectId>> {
+        let repo = self.existing()?;
+        let mut clouds: Vec<_> = self.branches()?.into_iter().filter(|known| known.cloud.is_some()).collect();
+        if clouds.iter().any(|known| known.id == *branch) {
+            clouds.retain(|known| known.id == *branch);
         }
         let mut sent: Option<ObjectId> = None;
-        for branch in self.branches()? {
-            let Some(shared) = branch.cloud.map(|cloud| repo.merge_base(head, cloud)).transpose()?.flatten() else {
+        for cloud in clouds.into_iter().filter_map(|known| known.cloud) {
+            let Some(shared) = repo.merge_base(version, cloud)? else {
                 continue;
             };
             if match sent {

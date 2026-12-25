@@ -731,6 +731,20 @@ fn a_version_is_sent_once_any_branch_was_sent_with_it() {
     assert!(sent(mains));
 }
 
+/// Whom to ask to render depends on what of the branch they have.
+#[test]
+fn a_branch_is_rendered_by_those_who_have_it() {
+    use pm_cloud_client::shared::render::render_people;
+    let p = pair("film", &[layer("a", None)], |_| {});
+    let short = p.two.branch_off("Short");
+    let people = || render_people(&p.two.here.cloud, &p.two.link(), &short).unwrap();
+    assert_eq!((people().commit, people().people.len()), (None, 0));
+    p.two.sets("a", "Short's");
+    p.two.push();
+    let head = p.two.history().head().unwrap().unwrap();
+    assert_eq!((people().commit.map(|commit| commit.0), people().people.len()), (Some(head), 1));
+}
+
 /// Main keeps all it had when Short is merged into it: that they are merged
 /// is still something to send.
 #[test]

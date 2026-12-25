@@ -193,8 +193,12 @@ pub fn found(found: &[Secret]) -> Vec<Row> {
 fn from_here(files: &[FromHere]) -> Words<Say> {
     let one = files.len() == 1;
     let row = |file: &FromHere| {
-        let at = file.path.as_deref().map(super::shown_path);
-        Row::new(&file.name, bytes(file.size), at.unwrap_or_else(|| "Among Powermove’s own files".into()))
+        let at = match &file.path {
+            Some(path) => super::shown_path(path),
+            None if file.font => "A font on this Mac".into(),
+            None => "Among Powermove’s own files".into(),
+        };
+        Row::new(&file.name, bytes(file.size), at)
     };
     let (title, text) = match one {
         true => (
@@ -498,6 +502,7 @@ pub fn not_here(file: &NotHere) -> String {
         },
         Fetched::Removed => "Taken out of the cloud".into(),
         Fetched::NotShared => "Never shared".into(),
+        Fetched::Unreadable => "Can’t be read".into(),
         Fetched::Here(_) | Fetched::Own(_) => String::new(),
     }
 }

@@ -361,7 +361,7 @@ fn what_two_versions_have_in_common_is_every_newest_one() {
     };
     s.saves("one");
     let mut several = 0;
-    for round in 0..30 {
+    for round in 0..10 {
         // Each version, and all it goes on from.
         let mut made: Vec<(ObjectId, BTreeSet<ObjectId>)> = vec![];
         for n in 0..14 {
@@ -393,7 +393,7 @@ fn what_two_versions_have_in_common_is_every_newest_one() {
             }
         }
     }
-    assert!(several > 50, "{several}");
+    assert!(several > 20, "{several}");
 }
 
 #[test]

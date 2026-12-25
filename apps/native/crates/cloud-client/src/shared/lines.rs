@@ -61,7 +61,7 @@ impl Shared<'_> {
         now: &mut Lock,
         before: &Lock,
         uses: &Uses,
-        refs: &Refs,
+        guest: bool,
         link: Option<&Link>,
     ) -> Result<()> {
         let (registry, history) = (self.registry()?, self.extensions());
@@ -74,7 +74,7 @@ impl Shared<'_> {
                 registry.find(&loaded.folder).map(|found| found.place),
                 Some(Place::Project { .. })
             );
-            if !own && !refs.role.is_guest() {
+            if !own && !guest {
                 entry.set_hold(None);
                 continue;
             }
@@ -85,7 +85,11 @@ impl Shared<'_> {
                 continue;
             }
             let base = |commit: Option<ObjectId>| Some(Hold { base: commit.map(Sha1) });
-            let hold = if refs.role.is_guest() {
+            let from = registry.copy(self.id(), id.as_str()).and_then(|copy| copy.held.as_deref());
+            let hold = if let Some(from) = from.filter(|_| own) {
+                base(ObjectId::from_hex(from.as_bytes()).ok())
+            } else {
+                // A guest's follows the workspace's line until they change it.
                 let workspace = link.map_or("", |link| link.workspace.as_str());
                 let line = if link.is_some() { history.line(&loaded.key, workspace)? } else { None };
                 match line {
@@ -99,10 +103,6 @@ impl Shared<'_> {
                     }
                     None => base(None),
                 }
-            } else {
-                let copy = registry.copy(self.id(), id.as_str());
-                let from = copy.and_then(|copy| copy.held.as_deref());
-                base(from.and_then(|hex| ObjectId::from_hex(hex.as_bytes()).ok()))
             };
             entry.set_hold(hold);
         }

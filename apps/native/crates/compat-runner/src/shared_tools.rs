@@ -29,7 +29,7 @@ pub fn call(shared: &Shared<'_>, tool: &str, args: &Value) -> pm_mcp::Result<Val
         ("project_history", Some("status")) => status(shared),
         ("project_history", Some("guestChanges")) => guest_changes(shared),
         ("pull_project", _) => pull(shared, args),
-        ("push_project", _) => push(shared),
+        ("push_project", _) => push(shared, args),
         ("change_branch", _) => change_branch(shared, args),
         ("name_version", _) => name_version(shared, args),
         _ => return Err(pm_mcp::Error::invalid(format!("Unknown tool: {tool}"))),
@@ -81,14 +81,7 @@ fn status(shared: &Shared<'_>) -> Result<Value, Error> {
 
 /// Works with nobody signed in too ([`crate::shared_mac::Here::alone`]).
 fn change_branch(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
-    let known = shared.history.branches()?;
-    let named = |key: &str| -> Result<Option<BranchId>, Error> {
-        let Some(asked) = args[key].as_str() else { return Ok(None) };
-        let by_id = known.iter().find(|branch| branch.id.as_str() == asked);
-        let found = by_id.or_else(|| known.iter().find(|branch| branch.name.eq_ignore_ascii_case(asked)));
-        let found = found.ok_or_else(|| Error::Here(format!("This project has no branch “{asked}”.")))?;
-        Ok(Some(found.id.clone()))
-    };
+    let named = |key: &str| args[key].as_str().map(|asked| branch(shared, asked)).transpose();
     let needs = |what: &str| Error::Here(format!("Say {what}."));
     let done = match args["op"].as_str() {
         Some("new") => {
@@ -98,32 +91,82 @@ fn change_branch(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
         }
         Some("switch") => shared.switch(&named("branch")?.ok_or_else(|| needs("which branch"))?)?,
         _ => {
-            let from = named("branch")?.map_or_else(|| shared.history.branch(), Ok)?;
+            let from = match (named("branch")?, &shared.on) {
+                (Some(named), _) => named,
+                _ if answers_something(args) => return Err(needs("which branch the answers are about")),
+                (None, Some(on)) => on.clone(),
+                (None, None) => shared.history.branch()?,
+            };
             let into = named("into")?.unwrap_or_default();
             if from == into {
                 return Err(needs("which two branches to merge"));
             }
-            let answers = Answers {
-                project: sides(&args["project"], Choice::Ours, Choice::Theirs),
-                fonts: sides(&args["fonts"], Side::Ours, Side::Theirs),
-                ..Answers::default()
-            };
-            shared.merge(&from, &into, &answers)?
+            shared.merge(&from, &into, &answers(args))?
         }
     };
-    let on = || -> Result<String, Error> {
-        let on = shared.history.branches()?.into_iter().find(|branch| branch.current);
-        Ok(on.map(|branch| branch.name).unwrap_or_default())
-    };
-    Ok(match done {
-        Pulled::Nothing => json!({ "status": "nothing", "branch": on()? }),
+    let said = match done {
+        Pulled::Nothing => json!({ "status": "nothing" }),
         Pulled::Done(arrived) => json!({
             "status": "done",
-            "branch": on()?,
+            "missing": arrived.missing,
             "files": arrived.files.iter().map(|file| &file.name).collect::<Vec<_>>(),
         }),
         Pulled::Ask(asked) => ask(&asked),
-    })
+    };
+    on(shared, said)
+}
+/// The branch called `asked`, or of that id. A name that several have is
+/// nobody's to guess.
+fn branch(shared: &Shared<'_>, asked: &str) -> Result<BranchId, Error> {
+    let known = shared.history.branches()?;
+    if let Some(found) = known.iter().find(|branch| branch.id.as_str() == asked) {
+        return Ok(found.id.clone());
+    }
+    let named: Vec<_> = known.iter().filter(|branch| branch.name.to_lowercase() == asked.to_lowercase()).collect();
+    match &named[..] {
+        [] => Err(Error::Here(format!("This project has no branch “{asked}”."))),
+        [one] => Ok(one.id.clone()),
+        several => {
+            let each = several.iter().map(|branch| {
+                let by = branch.made_by.as_ref().map(|who| format!(", made by {who}"));
+                format!("{}{}", branch.id, by.unwrap_or_default())
+            });
+            let each = each.collect::<Vec<_>>().join("; ");
+            Err(Error::Here(format!("{} branches are called “{asked}”: {each}. Say which by its id.", several.len())))
+        }
+    }
+}
+/// `said`, with the branch the project is on.
+fn on(shared: &Shared<'_>, mut said: Value) -> Result<Value, Error> {
+    let on = shared.history.branches()?.into_iter().find(|branch| branch.current);
+    if let Some(on) = on {
+        said["branch"] = json!(on.name);
+        said["id"] = json!(on.id.as_str());
+    }
+    Ok(said)
+}
+/// Refuses what was asked for on another branch than the project is on, and
+/// answers that don't say which branch's question they are about.
+fn for_branch(shared: &Shared<'_>, args: &Value) -> Result<(), Error> {
+    let Some(asked) = args["branch"].as_str() else {
+        if answers_something(args) && shared.history.branches()?.len() > 1 {
+            return Err(Error::Here("Say which branch the answers are about: its id came with the question.".into()));
+        }
+        return Ok(());
+    };
+    let (asked, now) = (branch(shared, asked)?, shared.history.branch()?);
+    if asked == now {
+        return Ok(());
+    }
+    let name = |id: &BranchId| -> Result<String, Error> {
+        let known = shared.history.branches()?.into_iter().find(|branch| branch.id == *id);
+        Ok(known.map(|branch| branch.name).unwrap_or_default())
+    };
+    Err(Error::Here(format!(
+        "The project is on “{}”, not on “{}”. Nothing was done. Go to that branch first.",
+        name(&now)?,
+        name(&asked)?
+    )))
 }
 fn name_version(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
     let id = version(args["version"].as_str().unwrap_or_default())?;
@@ -143,6 +186,7 @@ pub fn branches(history: &ProjectHistory) -> pm_mcp::Result<Value> {
         json!({
             "id": branch.id.as_str(),
             "name": branch.name,
+            "madeBy": branch.made_by,
             "current": branch.current,
             "newest": branch.newest.id.to_string(),
             "author": branch.newest.author,
@@ -272,15 +316,21 @@ fn changed(before: Option<&[u8]>, after: Option<&[u8]>) -> Vec<String> {
     }
 }
 
-fn pull(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
-    let answers = Answers {
+fn answers(args: &Value) -> Answers {
+    Answers {
         project: sides(&args["project"], Choice::Ours, Choice::Theirs),
         extensions: sides(&args["extensions"], FileChoice::Ours, FileChoice::Theirs),
         fonts: sides(&args["fonts"], Side::Ours, Side::Theirs),
         ..Answers::default()
-    };
+    }
+}
+fn answers_something(args: &Value) -> bool {
+    ["project", "extensions", "fonts"].iter().any(|kind| args[kind].as_object().is_some_and(|sides| !sides.is_empty()))
+}
+fn pull(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
+    for_branch(shared, args)?;
     let had = shared.history.head()?;
-    Ok(match shared.pull(Pull { answers: &answers })? {
+    let said = match shared.pull(Pull { answers: &answers(args) })? {
         Pulled::Nothing => json!({ "status": "nothing" }),
         Pulled::Done(arrived) => json!({
             "status": "pulled",
@@ -291,7 +341,8 @@ fn pull(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
             "files": arrived.files.iter().map(|file| &file.name).collect::<Vec<_>>(),
         }),
         Pulled::Ask(asked) => ask(&asked),
-    })
+    };
+    on(shared, said)
 }
 /// The version to restore to undo the pull just made: what this Mac's side was.
 fn before(shared: &Shared<'_>, had: Option<ObjectId>) -> Result<Option<String>, Error> {
@@ -306,7 +357,8 @@ fn sides<T: Clone>(choices: &Value, ours: T, theirs: T) -> BTreeMap<String, T> {
         .collect()
 }
 
-fn push(shared: &Shared<'_>) -> Result<Value, Error> {
+fn push(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
+    for_branch(shared, args)?;
     if shared.link()?.is_none() {
         return Err(Error::Here(
             "This project isn’t shared. Only the person can share it, in the app.".into(),
@@ -317,7 +369,7 @@ fn push(shared: &Shared<'_>) -> Result<Value, Error> {
         answers: &answers,
         workspace: None,
     };
-    Ok(match shared.push(push)? {
+    let said = match shared.push(push)? {
         Pushed::Nothing => json!({ "status": "nothing" }),
         Pushed::PullFirst => json!({ "status": "pullFirst" }),
         Pushed::Done(sent) => json!({
@@ -327,7 +379,8 @@ fn push(shared: &Shared<'_>) -> Result<Value, Error> {
             "withheld": sent.withheld.len(),
         }),
         Pushed::Ask(asked) => ask(&asked),
-    })
+    };
+    on(shared, said)
 }
 
 /// The person's own Library: syncs it now, and says where it is.

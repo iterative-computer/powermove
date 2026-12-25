@@ -33,10 +33,36 @@ const TELL: Duration = Duration::from_secs(15);
 /// How long one that lost the cloud waits before it goes on.
 const AGAIN: Duration = Duration::from_secs(60);
 
-/// By the request's id.
+/// Those being made, by the request's id, for whoever is signed in.
 #[derive(Default)]
-struct Going(BTreeMap<String, Transfer>);
+struct Going {
+    account: Option<String>,
+    all: BTreeMap<String, Run>,
+}
 impl Global for Going {}
+struct Run {
+    transfer: Transfer,
+    /// Let go of when the account changed.
+    waits: bool,
+}
+impl Going {
+    /// Those of whoever was signed in before `who` wait for them. Whether it
+    /// is someone else.
+    fn signed_in(&mut self, who: Option<String>) -> bool {
+        if self.account == who {
+            return false;
+        }
+        self.account = who;
+        for run in self.all.values_mut() {
+            run.transfer.cancel();
+            run.waits = true;
+        }
+        true
+    }
+}
+fn signed_in(cx: &App) -> Option<String> {
+    crate::cloud::shared_account(cx).map(|account| account.id)
+}
 /// What a quit leaves of one said yes to: `<profile>/renders/<id>.json`.
 #[derive(Serialize, Deserialize)]
 struct Left {
@@ -49,20 +75,18 @@ fn left(profile: &Path, id: &Uuid) -> PathBuf {
 }
 
 pub fn init(cx: &mut App) {
-    cx.set_global(Going::default());
+    cx.set_global(Going { account: signed_in(cx), ..Going::default() });
     crate::cloud::on_change(cx, |_, cx| {
-        // Signed out, or someone else: those of whoever it was wait for them.
-        for transfer in std::mem::take(&mut cx.global_mut::<Going>().0).into_values() {
-            transfer.cancel();
+        let who = signed_in(cx);
+        if cx.global_mut::<Going>().signed_in(who) {
+            resume(cx);
         }
-        resume(cx);
     });
     resume(cx);
 }
 /// Goes on with what the account said yes to before.
 fn resume(cx: &mut App) {
-    let account = crate::cloud::shared_account(cx).map(|account| account.id);
-    let (Some(account), Some(profile)) = (account, crate::cloud::profile(cx)) else {
+    let (Some(account), Some(profile)) = (signed_in(cx), crate::cloud::profile(cx)) else {
         return;
     };
     let files = fs::read_dir(profile.join("renders")).into_iter().flatten().flatten();
@@ -88,18 +112,17 @@ fn resume_one(profile: PathBuf, one: Left, cx: &mut App) {
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(AGAIN).await;
                 cx.update(|cx| {
-                    let account = crate::cloud::shared_account(cx).map(|account| account.id);
-                    if account.as_ref() == Some(&one.account) {
+                    if signed_in(cx).as_ref() == Some(&one.account) {
                         resume_one(profile, one, cx);
                     }
                 });
             })
             .detach();
         }
-        // Goes on when they are signed in again.
-        Err(Error::SignedOut) => {}
         // Over, or no longer this account's to make.
-        _ => forget(&profile, &one.id),
+        Ok(_) | Err(Error::Refused(_)) => forget(&profile, &one.id),
+        // Goes on when they are signed in again.
+        Err(_) => {}
     });
 }
 fn forget(profile: &Path, id: &Uuid) {
@@ -148,7 +171,7 @@ fn at_work(cx: &App) -> bool {
 }
 fn go(profile: PathBuf, project: Project, request: RenderRequest, cx: &mut App) {
     let id = request.id.to_string();
-    let Some(cloud) = super::cloud(cx).filter(|_| !cx.global::<Going>().0.contains_key(&id)) else {
+    let Some(cloud) = super::cloud(cx).filter(|_| !cx.global::<Going>().all.contains_key(&id)) else {
         return;
     };
     let busy = Arc::new(AtomicBool::new(at_work(cx)));
@@ -156,7 +179,8 @@ fn go(profile: PathBuf, project: Project, request: RenderRequest, cx: &mut App) 
     let Some(row) = Row::start(&project.name, &request, transfer.clone()) else {
         return;
     };
-    cx.global_mut::<Going>().0.insert(id.clone(), transfer.clone());
+    let run = Run { transfer: transfer.clone(), waits: false };
+    cx.global_mut::<Going>().all.insert(id.clone(), run);
     let seen = Arc::downgrade(&busy);
     cx.spawn(async move |cx| {
         while let Some(busy) = seen.upgrade() {
@@ -169,7 +193,7 @@ fn go(profile: PathBuf, project: Project, request: RenderRequest, cx: &mut App) 
     let work = move || {
         let renderer =
             Renderer { cloud: &cloud, profile: &profile, transfer: &transfer, project: &project };
-        let ended = row.follow(&renderer, &request, |drawn| loop {
+        let mut ended = row.follow(&renderer, &request, |drawn| loop {
             match crate::render_request::deliver(&renderer, &request, drawn, &busy) {
                 Err(error) if error.passes() => rest(&transfer, AGAIN)?,
                 ended => return ended.map(drop),
@@ -182,12 +206,16 @@ fn go(profile: PathBuf, project: Project, request: RenderRequest, cx: &mut App) 
                 eprintln!("[cloud] nobody was told a render was stopped: {error}");
             }
         }
-        let goes_on = || {
-            let now = cloud.render(&project.id, &request.id);
-            now.map_or_else(|_| true, |now| now.request.state == RenderState::Accepted)
-        };
-        // Signed out during it: it goes on when they are back.
-        if stopped || !matches!(ended, Err(Error::Stopped)) || !goes_on() {
+        let mut goes_on = false;
+        if !stopped && matches!(ended, Err(Error::Stopped)) {
+            // Signed out during it: it goes on when they are back.
+            let now = cloud.render(&project.id, &request.id).map(|now| now.request.state);
+            goes_on = now.as_ref().map_or(true, |now| *now == RenderState::Accepted);
+            if matches!(now, Ok(RenderState::Done)) {
+                ended = Ok(());
+            }
+        }
+        if !goes_on {
             forget(&profile, &request.id);
         }
         row.end(ended);
@@ -200,7 +228,11 @@ fn go(profile: PathBuf, project: Project, request: RenderRequest, cx: &mut App) 
     cx.spawn(async move |cx| {
         work.await;
         cx.update(|cx| {
-            cx.global_mut::<Going>().0.remove(&id);
+            let run = cx.global_mut::<Going>().all.remove(&id);
+            // Whoever it waited for may be back.
+            if run.is_some_and(|run| run.waits) {
+                resume(cx);
+            }
             super::refresh(cx);
         });
     })
@@ -261,7 +293,7 @@ impl Row {
         let (drawn, over) = (AtomicU32::new(0), AtomicBool::new(false));
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let (mut told, mut said) = (Instant::now(), 0);
+                let mut told = Instant::now();
                 while !over.load(Ordering::Acquire) && !self.transfer.cancelled() {
                     std::thread::sleep(Duration::from_millis(250));
                     let now = drawn.load(Ordering::Relaxed);
@@ -272,8 +304,10 @@ impl Row {
                     if self.stopped() {
                         self.transfer.cancel();
                     }
-                    if now != said && told.elapsed() > TELL {
-                        (told, said) = (Instant::now(), now);
+                    // Also while nothing is drawn: this is how it hears that
+                    // it isn't wanted any more.
+                    if told.elapsed() > TELL {
+                        told = Instant::now();
                         let project = &renderer.project.id;
                         match renderer.cloud.render_progress(project, &request.id, now) {
                             // They no longer want it, or it isn't theirs to ask.
@@ -310,5 +344,23 @@ impl Row {
                 diagnostic: why.to_string(),
             })),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_render_goes_on_until_someone_else_is_signed_in() {
+        let me = || Some("me".to_owned());
+        let transfer = Transfer::default();
+        let mut going = Going { account: me(), ..Going::default() };
+        going.all.insert("one".into(), Run { transfer: transfer.clone(), waits: false });
+        // The plan was read, Settings opened: the account is who it was.
+        assert!(!going.signed_in(me()));
+        assert!(!transfer.cancelled() && !going.all["one"].waits);
+        assert!(going.signed_in(None));
+        assert!(transfer.cancelled() && going.all["one"].waits, "it is there until it ended");
+        assert!(going.signed_in(me()));
     }
 }

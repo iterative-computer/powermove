@@ -8,6 +8,7 @@
 use super::{
     Answers, Arrived, Behind, Link, Pull, Pulled, Shared, Step, Stop, Uses,
     ask::{Conflicts, Question, Sides},
+    lines::author,
     lock::{EXTENSIONS, FONTS, Lock, canonical},
     media,
     pull::{Done, Finish, NotHere, Writes, joined, said, settle_fonts, without_locks},
@@ -95,8 +96,8 @@ impl Shared<'_> {
         let from = match from {
             Some(from) => from,
             None => {
-                self.mac.save().map_err(Error::Here)?;
-                self.history.head()?.ok_or(Error::Unexpected)?
+                self.still_on()?;
+                self.saved()?.0
             }
         };
         let id = self.history.make_branch(name, from)?;
@@ -128,6 +129,7 @@ impl Shared<'_> {
             return Ok(Round::Done(finished.map_or(Pulled::Nothing, Pulled::Done)));
         }
         let (from, at) = self.saved()?;
+        self.bring_copies(to)?;
         let newest = self.history.newest_on(to)?.ok_or(pm_project_history::Error::NoBranch)?;
         let files = self.readable(newest)?;
         let label = format!("Switched to {}", self.name_of(to)?);
@@ -136,6 +138,8 @@ impl Shared<'_> {
     fn merge_once(&self, from: &BranchId, into: &BranchId, answers: &Answers) -> Step<Round> {
         let finished = self.finish(answers)?;
         let (head, at) = self.saved()?;
+        self.bring_copies(from)?;
+        self.bring_copies(into)?;
         let newest = |branch: &BranchId| -> Result<ObjectId> {
             Ok(self.history.newest_on(branch)?.ok_or(pm_project_history::Error::NoBranch)?)
         };
@@ -193,7 +197,8 @@ impl Shared<'_> {
         let fonts = settle_fonts(fonts, clashes, answers, &mut conflicts);
         let lock = |files: &Files| Lock::read(files.get(EXTENSIONS).map(Vec::as_slice));
         let (was_lock, mine_lock, theirs_lock) = (lock(&was)?, lock(&mine)?, lock(&other)?);
-        let lock = Lock::merge(&was_lock, &mine_lock, &theirs_lock);
+        let mut lock = Lock::merge(&was_lock, &mine_lock, &theirs_lock);
+        self.merge_copies(&was_lock, &mine_lock, &theirs_lock, &mut lock, answers, &mut conflicts)?;
         if !conflicts.is_empty() {
             return Err(Question::Conflicts(conflicts).ask().into());
         }
@@ -256,6 +261,7 @@ impl Shared<'_> {
             went: Some((from, to)),
             files: not_here,
             store: self.lock_of(Some(to))?.store(),
+            missing: self.not_here(&self.lock_of(Some(to))?)?,
             ..Arrived::default()
         })))
     }
@@ -263,6 +269,7 @@ impl Shared<'_> {
     /// that changes.
     fn saved(&self) -> Result<(ObjectId, (u64, u64))> {
         self.mac.save().map_err(Error::Here)?;
+        self.keep_copies()?;
         let at = self.mac.open().map_err(Error::Here)?.at;
         let head = self.history.head()?;
         Ok((head.ok_or_else(|| Error::Here("Save the project first.".into()))?, at))
@@ -304,7 +311,7 @@ impl Shared<'_> {
     pub(super) fn signed_in(&self) -> bool {
         !self.account.id.is_empty()
     }
-    fn name_of(&self, branch: &BranchId) -> Result<String> {
+    pub(super) fn name_of(&self, branch: &BranchId) -> Result<String> {
         let all = self.history.branches()?;
         let found = all.into_iter().find(|known| known.id == *branch);
         Ok(found.ok_or(pm_project_history::Error::NoBranch)?.name)
@@ -462,6 +469,7 @@ impl Shared<'_> {
             self.fetch_project(link, *newest)?;
         }
         self.history.note_cloud_branches(&there)?;
+        self.history.note_makers(branches.iter().filter_map(|b| Some((BranchId::new(b.id.as_str())?, author(&b.made_by).name))))?;
         // `refs` are from before those that are sent now.
         let names = refs.names.iter().flatten().map(|named| (named.commit.0, named.name.clone()));
         self.history.note_cloud_names(&names.collect::<Vec<_>>())?;
@@ -513,12 +521,19 @@ fn taken(error: Error) -> Error {
 }
 
 impl Finish<'_, '_> {
-    /// What the project loads from here on, as `to` says.
-    pub(super) fn load(&self, to: ObjectId) -> Done<()> {
+    /// What the project loads from here on, as the version it is at says.
+    pub(super) fn load(&self, pull: &Journal) -> Done<()> {
         let shared = self.shared;
         if shared.link().map_err(said)?.is_some() {
-            let lock = shared.lock_of(Some(to)).map_err(said)?.value();
+            let lock = shared.lock_of(Some(pull.to)).map_err(said)?.value();
             shared.note_uses(&Uses { lock, ..Uses::default() }).map_err(said)?;
+        }
+        let branch = match &pull.switch {
+            Some(branch) => branch.clone(),
+            None => shared.history.branch().map_err(said)?,
+        };
+        if let Some(from) = pull.from {
+            shared.use_versions(&branch, from, pull.to, &pull.label).map_err(said)?;
         }
         shared.mac.extensions_changed();
         Ok(())

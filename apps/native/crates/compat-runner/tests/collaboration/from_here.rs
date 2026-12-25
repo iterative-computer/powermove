@@ -1,10 +1,11 @@
 //! What leaves a Mac is what its person put in the project there. A project
 //! file, a pull or a sequence can name any file of theirs.
 use super::*;
+use pm_cloud_client::shared::Mac as _;
 use pm_model::shared_tree::{SEQUENCE_MIME, Sequence};
 
-pub(super) fn stored(who: &MacAt, project: &Uuid, bytes: &str) -> bool {
-    let hash = [Sha256::new(hash(bytes.as_bytes())).unwrap()];
+pub(super) fn stored(who: &MacAt, project: &Uuid, bytes: impl AsRef<[u8]>) -> bool {
+    let hash = [Sha256::new(hash(bytes.as_ref())).unwrap()];
     let found = who.cloud().downloads(project, &hash);
     matches!(found.as_deref(), Ok([Download::Stored { .. }]))
 }
@@ -96,6 +97,49 @@ fn files_a_project_from_elsewhere_names_are_asked_about_once() {
     }
 }
 
+/// Sam worked on it in an app that kept no record of who put what in.
+#[test]
+fn a_project_from_before_goes_along_without_a_question() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let clip = sam.0.path().join("clip.mov");
+    fs::write(&clip, "a clip of Sam's").unwrap();
+    let file = |name: &str| {
+        let mut made = project(name, &[layer("a", None)]);
+        made["assets"]["clip"] = linked("clip", &clip, 15);
+        sam.file(&format!("{name}.pmv"), &made)
+    };
+    let (mine, sent) = (file("mine"), file("sent"));
+    let old = KernelActor::spawn(KernelConfig::default());
+    let attach = ShellCall::AttachLibrary {
+        profile: sam.profile(),
+        format: DiskFormat::V1_2,
+        electron_profile: None,
+    };
+    old.handle().shell(attach).wait().unwrap().unwrap();
+    let open = ShellCall::Open {
+        id: pm_kernel::new_id("p"),
+        source: SessionSource::File(mine.clone()),
+        electron_profile: None,
+    };
+    old.handle().shell(open).wait().unwrap().unwrap();
+    drop(old);
+
+    // The other came after it, and says the same of the clip.
+    for (file, asked) in [(mine, 0), (sent, 1)] {
+        let (desk, mut asks) = (sam.open(&file), 0);
+        desk.push_as(Some(&sam.1.workspace), |question| match question {
+            Question::FromHere(files) => {
+                asks += files.len();
+                Some(Reply::Withhold)
+            }
+            _ => None,
+        });
+        assert_eq!(asks, asked, "{file:?}");
+        assert_eq!(stored(&sam, &desk.link(), "a clip of Sam's"), asked == 0, "{file:?}");
+    }
+}
+
 /// Sam's clip is a file that says it is frames, in a folder on Ada's Mac.
 #[test]
 fn an_original_that_came_is_never_read_as_a_sequence() {
@@ -175,4 +219,150 @@ fn a_file_kept_on_a_drive_is_matched_to_the_projects_own_only() {
     p.two.edit(|project| project["assets"]["three"]["name"] = json!("Three"));
     p.two.push();
     assert!(!stored(&p.ada, &p.two.link(), shared));
+}
+
+impl Desk {
+    /// The text of the project is drawn with the installed font `family`.
+    fn draws(&self, family: &str, file: &[u8]) {
+        let fonts = self.profile.join("font-cache");
+        fs::create_dir_all(&fonts).unwrap();
+        fs::write(fonts.join(hash(file)), file).unwrap();
+        let mut drawn = self._app.fonts.0.lock().unwrap().take().unwrap_or_default().to_value();
+        drawn["fonts"][family]["Regular"] = json!({
+            "sha256": hash(file), "faceIndex": 0,
+            "descriptors": { "postscriptName": family, "asked": [{ "family": family, "weight": 400.0, "italic": false }] },
+        });
+        let (lock, unread) = FontsLock::from_value(&drawn);
+        assert_eq!(unread, []);
+        *self._app.fonts.0.lock().unwrap() = Some(lock);
+    }
+    /// Those the newest version sends along.
+    fn font_files(&self) -> BTreeSet<String> {
+        let history = self.history();
+        let lock = history.file(history.head().unwrap().unwrap(), "fonts.lock").unwrap().unwrap();
+        let lock = FontsLock::from_value(&serde_json::from_slice(&lock).unwrap()).0;
+        lock.hashes().into_iter().map(str::to_owned).collect()
+    }
+}
+fn set_in(id: &str, family: &str) -> Value {
+    let mut text = layer(id, None);
+    text["type"] = json!("text");
+    text["d"] = json!({ "text": "Title", "font": family });
+    text
+}
+
+/// The file of a font like no other: `name` is past all it says it has.
+fn font(name: &str) -> Vec<u8> {
+    [include_bytes!("../../../recorder/tests/fixtures/recorder-test.ttf"), name.as_bytes()].concat()
+}
+
+/// Ada's Mac keeps the fonts of Sam's text once they are known to be fonts.
+#[test]
+fn only_a_font_is_kept_with_the_fonts() {
+    let p = pair("signs", &[layer("a", None)], |_| {});
+    let (good, not) = (font("Quay Serif"), b"not the file of a font");
+    p.one.draws("Quay Serif", &good);
+    p.one.draws("Harbour Grotesk", not);
+    p.one.edit(|project| {
+        let layers = layers(project).as_array_mut().unwrap();
+        layers.extend([set_in("b", "Quay Serif"), set_in("c", "Harbour Grotesk")]);
+    });
+    p.one.push();
+    let not_here = p.two.pull().files;
+    assert!(matches!(&not_here[..], [file] if file.why == Fetched::Unreadable), "{not_here:?}");
+    let history = p.two.history();
+    let kept = |bytes: &[u8]| {
+        let everywhere = p.ada.profile().join("font-cache").join(hash(bytes));
+        assert_eq!(everywhere.exists(), history.dir().join("fonts").join(hash(bytes)).exists());
+        everywhere.exists()
+    };
+    assert_eq!((kept(&good), kept(not)), (true, false));
+    let left = fs::read_dir(p.ada.profile().join("media-cache/incoming")).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+/// Sam sets a text in a font only Ada has.
+#[test]
+fn a_font_goes_along_when_the_person_who_has_it_chose_it() {
+    let p = pair("titles", &[layer("a", None)], |_| {});
+    let (named, chosen) = (font("Harbour Grotesk"), font("Quay Serif"));
+    p.one.edit(|project| layers(project).as_array_mut().unwrap().push(set_in("b", "Harbour Grotesk")));
+    p.one.push();
+    p.two.pull();
+    p.two.draws("Harbour Grotesk", &named);
+    // Ada's own goes with what Ada set in it.
+    p.two.draws("Quay Serif", &chosen);
+    p.two.edit(|project| layers(project).as_array_mut().unwrap().push(set_in("c", "Quay Serif")));
+    let mut asked = vec![];
+    p.two.push_as(None, |question| match question {
+        Question::FromHere(files) => {
+            asked.extend(files.iter().map(|file| (file.name.clone(), file.font)));
+            Some(Reply::Withhold)
+        }
+        _ => None,
+    });
+    assert_eq!(asked, [("Harbour Grotesk".to_owned(), true)]);
+    let went = |bytes: &[u8]| stored(&p.ada, &p.two.link(), bytes);
+    assert_eq!((went(&named), went(&chosen)), (false, true));
+    assert_eq!(p.two.font_files(), [hash(&chosen)].into());
+    // Later versions leave it out too, without another word.
+    p.two.edit(|project| project["name"] = json!("Titles"));
+    p.two.push();
+    assert_eq!(p.two.font_files(), [hash(&chosen)].into());
+    assert!(!went(&named));
+    // Ada may choose to share it after all.
+    p.two.history().bring(|brought| brought.left.clear()).unwrap();
+    p.two.edit(|project| project["name"] = json!("Titles 2"));
+    p.two.push_as(None, |question| matches!(question, Question::FromHere(_)).then_some(Reply::Yes));
+    assert!(went(&named));
+    p.one.pull();
+    let theirs = p.sam.profile().join("font-cache").join(hash(&named));
+    assert_eq!(fs::read(theirs).unwrap(), named);
+}
+
+/// Two people began with the same file, so both projects have one id.
+#[test]
+fn a_shared_project_never_takes_the_place_of_ones_own_file() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let ada = MacAt::new(&world, &world.person("Ada", Some("aero")));
+    let kit = MacAt::new(&world, &world.person("Kit", Some("aero")));
+    let studio = team(&world, &sam, &[&ada, &kit]);
+    let start = |mac: &MacAt| mac.open(&mac.file("film.pmv", &project("film", &[layer("a", None)])));
+    let (one, own) = (start(&sam), start(&ada));
+    one.push_as(Some(&studio), yes_to_all);
+    own.edit(|project| layers(project)[0]["name"] = json!("Ada's own"));
+    own.here.mac.save().unwrap();
+    let (file, before, was) = (own.file(), own.project(), fs::read(own.file()).unwrap());
+
+    let shared = ada.receive(&studio, "film");
+    assert_ne!((shared.file(), &shared.here.mac.project), (file.clone(), &own.here.mac.project));
+    same(&one, &shared);
+    assert_eq!(own.project(), before);
+    assert_eq!(fs::read(&file).unwrap(), was);
+    assert!(own.history().sidecar().unwrap().cloud_project.is_none());
+    // It is the shared one from now on, which goes by one id for everyone.
+    let id = |desk: &Desk| {
+        let history = desk.history();
+        let project = history.file(history.head().unwrap().unwrap(), "project.json").unwrap().unwrap();
+        pm_model::shared_tree::id(&project).unwrap()
+    };
+    shared.edit(|project| layers(project)[0]["name"] = json!("Together"));
+    shared.push();
+    assert_eq!(id(&shared), "film");
+    one.pull();
+    same(&one, &shared);
+    assert_eq!((id(&one), shared.state().ahead), ("film".to_owned(), 0));
+
+    // A file that is the shared version as it was is that project.
+    let copy = kit.0.path().join("copy.pmv");
+    fs::copy(one.file(), &copy).unwrap();
+    let copy = kit.open(&copy);
+    let all = kit.cloud().workspace_projects(&studio, false).unwrap();
+    let project = all.into_iter().find(|project| project.name == "film").unwrap();
+    let found = receive(&kit.cloud(), &kit.profile(), &project, &kit.0.path().join("Projects")).unwrap();
+    assert_eq!(found, (copy.file(), "film".to_owned()));
+    let pull = Pull { answers: &Answers::default() };
+    copy.here.shared(By::Person, |shared| shared.receive(&project, pull)).unwrap();
+    same(&one, &copy);
 }

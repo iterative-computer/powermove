@@ -240,6 +240,22 @@ fn a_held_copy_runs_in_the_sandbox_until_its_files_are_accepted() {
     drop(plain);
 }
 
+/// The project names a version this Mac doesn't have: the Library's of the
+/// same id doesn't stand in for it.
+#[test]
+fn nothing_loads_in_place_of_a_version_that_isnt_here() {
+    let app = App::new();
+    glow(&app.library("glow"), "mine", &[]);
+    let cloud_id = app.change(|r| r.record(&app.library("glow"))).unwrap();
+    let copy = app.change(|r| r.put_copy("held", &cloud_id, "glow", None));
+    let (plain, held) = (app.window("plain"), app.window("held"));
+    until("yours draws in your own project", || draws(&plain).as_deref() == Some("mine"));
+    assert_eq!(draws(&held), None);
+    glow(&copy, "held", &[]);
+    app.change(|r| r.put_copy("held", &cloud_id, "glow", None));
+    until("it draws once it is here", || draws(&held).as_deref() == Some("held"));
+}
+
 /// What is this person's or this Mac's isn't in the project it is shown.
 #[test]
 fn a_sandboxed_copy_sees_what_the_project_shares() {
@@ -310,7 +326,7 @@ fn an_unaccepted_version_put_back_runs_in_the_sandbox() {
         tree_of(&pm_ext_history::read_folder(&copy).unwrap()).unwrap()
     };
     let guests = keep("guest");
-    app.change(|r| r.doubt_copy("held", STUDIO, guests));
+    app.change(|r| r.note_arrival("held", STUDIO, guests, false));
     let accepted = keep("member");
     app.change(|r| r.trust_copy("held", STUDIO, accepted));
     let held = app.window("held");

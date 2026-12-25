@@ -105,6 +105,9 @@ struct Project {
     /// Set once it is shared: cloud id to extension id of all it uses.
     uses: Option<BTreeMap<String, String>>,
     copies: BTreeMap<String, Copy>,
+    /// What is known of the versions of copies it loads no more, or not yet.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    apart: BTreeMap<String, Copy>,
     /// Extensions that came inside its file and aren't in the Library, by id.
     brought: BTreeMap<String, String>,
     /// Each used extension's tree here when the project was last committed
@@ -485,11 +488,9 @@ impl Registry {
         held: Option<&str>,
     ) -> Result<PathBuf> {
         let folder = self.copies(project)?.join(safe(cloud_id, id)?).join(id);
-        let copy = self
-            .project_mut(project)?
-            .copies
-            .entry(cloud_id.into())
-            .or_default();
+        let project = self.project_mut(project)?;
+        let apart = project.apart.remove(cloud_id);
+        let copy = project.copies.entry(cloud_id.into()).or_insert_with(|| apart.unwrap_or_default());
         copy.id = id.into();
         copy.held = held.map(str::to_owned);
         copy.trusted = false;
@@ -502,9 +503,8 @@ impl Registry {
     /// it. True when it was.
     pub fn trust_copy(&mut self, project: &str, cloud_id: &str, tree: ObjectId) -> Result<bool> {
         let trusted = self.keep_trust(project, cloud_id, tree)?;
-        if let Some(copy) = self.project_mut(project)?.copies.get_mut(cloud_id).filter(|_| trusted) {
-            copy.unaccepted.remove(&tree.to_string());
-            copy.accepted.insert(tree.to_string());
+        if trusted {
+            self.note_arrival(project, cloud_id, tree, true)?;
         }
         Ok(trusted)
     }
@@ -520,21 +520,33 @@ impl Registry {
         copy.trusted = tree_of(&read_folder(&folder)?)? == tree;
         Ok(copy.trusted)
     }
-    /// Version `tree` arrived in `project`'s copy with a change nobody has
-    /// accepted. Put back later, it is still that.
-    pub fn doubt_copy(&mut self, project: &str, cloud_id: &str, tree: ObjectId) -> Result<()> {
-        if let Some(copy) = self.project_mut(project)?.copies.get_mut(cloud_id)
-            && !copy.accepted.contains(&tree.to_string())
-        {
-            copy.unaccepted.insert(tree.to_string());
+    /// Version `tree` of `project`'s copy came here, in its folder or not
+    /// yet. `accepted`: with nothing nobody has accepted. Put back later, it
+    /// is still that.
+    pub fn note_arrival(&mut self, project: &str, cloud_id: &str, tree: ObjectId, accepted: bool) -> Result<()> {
+        let project = self.project_mut(project)?;
+        let copy = match project.copies.get_mut(cloud_id) {
+            Some(copy) => copy,
+            None => project.apart.entry(cloud_id.into()).or_default(),
+        };
+        let tree = tree.to_string();
+        if accepted {
+            copy.unaccepted.remove(&tree);
+            copy.accepted.insert(tree);
+        } else if !copy.accepted.contains(&tree) {
+            copy.unaccepted.insert(tree);
         }
         Ok(())
     }
     /// `project` stops loading its own copy; the folder is the caller's to
-    /// remove.
+    /// remove. Another branch may still have a version of it, which is then
+    /// what it was.
     pub fn end_copy(&mut self, project: &str, cloud_id: &str) {
-        if let Some(project) = self.saved.projects.get_mut(project) {
-            project.copies.remove(cloud_id);
+        if let Some(project) = self.saved.projects.get_mut(project)
+            && let Some(copy) = project.copies.remove(cloud_id)
+            && !(copy.accepted.is_empty() && copy.unaccepted.is_empty())
+        {
+            project.apart.insert(cloud_id.into(), copy);
         }
     }
     /// `copy` was made from `project`'s file: it loads what that one does,
@@ -574,6 +586,11 @@ impl Registry {
     }
     pub fn copy(&self, project: &str, cloud_id: &str) -> Option<&Copy> {
         self.saved.projects.get(project)?.copies.get(cloud_id)
+    }
+    /// The same, also for one it doesn't load now.
+    pub fn known_copy(&self, project: &str, cloud_id: &str) -> Option<&Copy> {
+        let project = self.saved.projects.get(project)?;
+        project.copies.get(cloud_id).or_else(|| project.apart.get(cloud_id))
     }
     /// `project` is shared and uses these (cloud id to extension id).
     pub fn set_uses(&mut self, project: &str, uses: BTreeMap<String, String>) -> Result<()> {
@@ -633,6 +650,26 @@ impl Registry {
                 sandboxed,
             })
             .collect()
+    }
+
+    /// Whether `cloud_id` came inside `project`'s file, and is unpacked while
+    /// it is open.
+    pub fn came_inside(&self, project: &str, cloud_id: &str) -> bool {
+        self.saved.projects.get(project).is_some_and(|known| known.brought.values().any(|id| id == cloud_id))
+    }
+    /// `project`'s own copies by cloud id, those without their files too.
+    pub fn own_copies(&self, project: &str) -> impl Iterator<Item = (&str, &Copy)> {
+        let copies = self.saved.projects.get(project).into_iter().flat_map(|project| &project.copies);
+        copies.map(|(cloud_id, copy)| (cloud_id.as_str(), copy))
+    }
+    /// The ids of those whose version isn't on this Mac. Nothing else loads
+    /// in their place.
+    pub fn away(&self, project: &str) -> BTreeSet<String> {
+        let Ok(copies) = self.copies(project) else {
+            return BTreeSet::new();
+        };
+        let away = self.own_copies(project).filter(|(cloud_id, copy)| !copies.join(cloud_id).join(&copy.id).is_dir());
+        away.map(|(_, copy)| copy.id.clone()).collect()
     }
 
     /// What `workspace` said of the versions of the extensions its answer
