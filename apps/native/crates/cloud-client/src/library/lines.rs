@@ -48,6 +48,15 @@ struct Wanted {
     commit: Sha1,
     tree: Sha1,
 }
+/// What Macs that nobody vouched for moved.
+#[derive(Default)]
+struct Unknown {
+    /// The lines that wait for the person's yes, and those that have it.
+    waits: BTreeSet<ExtensionCloudId>,
+    taken: BTreeSet<ExtensionCloudId>,
+    /// The Store list waits too.
+    store: bool,
+}
 /// What became of what the cloud has of one extension.
 enum Came {
     /// All of it is here, or was before.
@@ -62,6 +71,7 @@ impl Syncing<'_> {
     /// `moved`: see [`Syncing::of_a_pair`]; kept while a sync starts over.
     pub(super) fn round(
         &self,
+        me: Option<&Uuid>,
         known: &mut Known,
         answers: &Answers,
         moved: &mut BTreeSet<ExtensionCloudId>,
@@ -79,15 +89,15 @@ impl Syncing<'_> {
         if pairs {
             moved.extend(self.of_a_pair(&mine)?);
         }
-        let (waits, store_waits) = match on {
-            true => self.from_unknown_macs(&library, &mine, known, answers, out)?,
-            false => Default::default(),
+        let unknown = match on {
+            true => self.from_unknown_macs(me, &library, &mine, known, answers, out)?,
+            false => Unknown::default(),
         };
         let (mut removed, mut held, mut clashes) = (vec![], BTreeSet::new(), vec![]);
         for line in &library.extensions {
             let here = mine.iter().find(|x| x.id == line.id);
-            let wanted = self.wanted(line, answers, on);
-            let came = if waits.contains(&line.id) {
+            let wanted = self.wanted(line, answers, on, unknown.taken.contains(&line.id));
+            let came = if unknown.waits.contains(&line.id) {
                 Came::Waits
             } else {
                 match self.come(line, here, wanted, known, answers, &mut clashes, out) {
@@ -118,8 +128,9 @@ impl Syncing<'_> {
             let there = |id: &ExtensionCloudId| library.extensions.iter().any(|line| line.id == *id && line.removed.is_none());
             mine.retain(|x| moved.contains(&x.id) && there(&x.id) && !held.contains(&x.id));
             return match self.send(&mine, known, answers, out) {
-                // The change stays in the other copy until there is a plan.
-                Err(Stop::Failed(error)) if error.code() == Some("plan_required") => Ok(()),
+                // The change stays in the other copy until there is a plan, or
+                // this Mac is approved.
+                Err(Stop::Failed(error)) if matches!(error.code(), Some("plan_required" | "mac_required")) => Ok(()),
                 done => done,
             };
         }
@@ -137,16 +148,19 @@ impl Syncing<'_> {
         }
         // Those that arrived just now are the same on both sides.
         mine = self.mine(&library, answers, on)?;
-        self.stand_for(&mine, out)?;
+        if me.is_some() {
+            self.stand_for(&mine, out)?;
+        }
         mine.retain(|x| !held.contains(&x.id));
         self.send(&mine, known, answers, out)?;
-        if self.store && !store_waits {
+        // It runs on all their Macs: only one of those has a say.
+        if self.store && me.is_some() && !unknown.store {
             self.store(known, out)?;
         }
         Ok(())
     }
-    /// This Mac stands for what the person moved before a Mac of theirs did,
-    /// with a project say, and it has: their other Macs take it from then on.
+    /// This Mac, now approved, stands for what the person moved with their
+    /// sign-in alone and it has: their other Macs take it from then on.
     fn stand_for(&self, mine: &[Mine], out: &mut Synced) -> Step<()> {
         let library = out.library.as_ref().ok_or(Error::Unexpected)?;
         let mut moves = vec![];
@@ -200,11 +214,11 @@ impl Syncing<'_> {
     }
     /// The version of `line` that comes here in this sync: the newest one
     /// where the person took it, else the newest their own Macs made.
-    fn wanted(&self, line: &LibraryLine, answers: &Answers, on: bool) -> Option<Wanted> {
+    fn wanted(&self, line: &LibraryLine, answers: &Answers, on: bool, taken: bool) -> Option<Wanted> {
         if self.person.is_some() && answers.take.get(&line.id) == Some(&line.commit) {
             return Some(Wanted { commit: line.commit, tree: line.tree });
         }
-        let yours = line.yours.as_ref().filter(|yours| on && yours.mac.is_some());
+        let yours = line.yours.as_ref().filter(|yours| on && (yours.mac.is_some() || taken));
         yours.map(|yours| Wanted { commit: yours.commit, tree: yours.tree })
     }
 
@@ -270,31 +284,46 @@ impl Syncing<'_> {
         })
     }
 
-    /// The lines that wait for a yes to the Mac that moved them, asked once
-    /// for each such Mac, and whether the Store list does.
+    /// What waits for a yes to the Mac that moved it, asked once for each such
+    /// Mac. What one that isn't approved did waits until this one is, and only
+    /// that is said ([`Synced::approve`]).
     fn from_unknown_macs(
         &self,
+        me: Option<&Uuid>,
         library: &Library,
         mine: &[Mine],
         known: &mut Known,
         answers: &Answers,
         out: &mut Synced,
-    ) -> Result<(BTreeSet<ExtensionCloudId>, bool)> {
-        let mut asking: BTreeMap<Uuid, (String, Vec<&LibraryLine>, bool)> = BTreeMap::new();
-        let unknown = |by: &Mover| by.asks && known.mac.as_ref() != Some(&by.id) && !known.accepted.contains(&by.id);
+    ) -> Result<Unknown> {
+        let mut asking: BTreeMap<Option<Uuid>, (String, Vec<&LibraryLine>, bool)> = BTreeMap::new();
+        let unknown = |by: &Mover| by.asks && me != Some(&by.id) && !known.accepted.contains(&by.id);
         for line in library.extensions.iter().filter(|line| line.removed.is_none()) {
             let here = mine.iter().find(|x| x.id == line.id);
-            for by in self.movers(line, here, known)?.into_iter().filter(unknown) {
-                let (_, lines, _) = asking.entry(by.id).or_insert((by.name, vec![], false));
+            let unsigned = line.yours.as_ref().filter(|yours| yours.mac.is_none() && !known.away.contains(&line.id));
+            if let Some(yours) = unsigned {
+                if !here.map_or(Ok(false), |here| self.had(&here.key, yours.commit.0))? {
+                    match me {
+                        Some(_) => asking.entry(None).or_default().1.push(line),
+                        None => {
+                            out.approve = true;
+                            out.waits.insert(line.extension_id.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            for by in self.movers(line, here)?.into_iter().filter(unknown) {
+                let (_, lines, _) = asking.entry(Some(by.id)).or_insert((by.name, vec![], false));
                 if lines.last().is_none_or(|last| last.id != line.id) {
                     lines.push(line);
                 }
             }
         }
         if let Some(by) = library.store.mac.clone().filter(unknown) {
-            asking.entry(by.id).or_insert((by.name, vec![], false)).2 = true;
+            asking.entry(Some(by.id)).or_insert((by.name, vec![], false)).2 = true;
         }
-        let (mut waits, mut store_waits) = (BTreeSet::new(), false);
+        let mut all = Unknown::default();
         for (mac, (name, lines, store)) in asking {
             let question = Question::FromMac {
                 mac: mac.clone(),
@@ -304,23 +333,25 @@ impl Syncing<'_> {
             }
             .ask();
             if self.person.is_some() && answers.yes.contains(&question.id) {
-                known.accepted.insert(mac);
-                self.mac.keep(known)?;
+                match mac {
+                    Some(mac) => {
+                        known.accepted.insert(mac);
+                        self.mac.keep(known)?;
+                    }
+                    None => all.taken.extend(lines.iter().map(|line| line.id.clone())),
+                }
                 continue;
             }
-            waits.extend(lines.iter().map(|line| line.id.clone()));
-            store_waits |= store;
+            all.waits.extend(lines.iter().map(|line| line.id.clone()));
+            all.store |= store;
             out.asks.push(question);
         }
-        Ok((waits, store_waits))
+        Ok(all)
     }
     /// The person's Macs that made what `line` has of theirs and this one
     /// never took.
-    fn movers(&self, line: &LibraryLine, here: Option<&Mine>, known: &Known) -> Result<Vec<Mover>> {
-        let had = |commit: Sha1| -> Result<bool> {
-            Ok(known.had.get(&line.id) == Some(&commit)
-                || here.map_or(Ok(false), |here| self.had(&here.key, commit.0))?)
-        };
+    fn movers(&self, line: &LibraryLine, here: Option<&Mine>) -> Result<Vec<Mover>> {
+        let had = |commit: Sha1| here.map_or(Ok(false), |here| self.had(&here.key, commit.0));
         let Some(yours) = &line.yours else { return Ok(vec![]) };
         if had(yours.commit)? {
             return Ok(vec![]);
@@ -816,7 +847,7 @@ impl Syncing<'_> {
     fn accepted(&self, here: &Mine, to: Sha1, known: &mut Known, out: &mut Synced) -> Result<()> {
         let history = self.history();
         history.line_accepted(&history.lock()?, &here.key, self.workspace.as_str(), to.0)?;
-        if known.mac.is_some() {
+        if known.on {
             known.present.insert(here.id.clone());
             self.mac.keep(known)?;
         }

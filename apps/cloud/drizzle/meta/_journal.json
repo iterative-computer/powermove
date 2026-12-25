@@ -190,6 +190,13 @@
       "when": 1798164333889,
       "tag": "0026_every_workspace_has_a_library",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1798178211108,
+      "tag": "0027_a_mac_is_approved_once",
+      "breakpoints": true
     }
   ]
 }

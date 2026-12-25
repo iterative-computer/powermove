@@ -7,7 +7,7 @@ import { cloud, code, mac, type Mac, type Someone } from './people-helpers';
 
 const codeIn = (text: string) => text.match(/\b\d{6}\b/)![0];
 const add = async (who: Someone, name = 'Studio Mac'): Promise<Mac> => {
-  const key = await mac(), [status, body] = await who.call('POST', '/v2/person/keys', { name, publicKey: key.publicKey });
+  const key = await mac(), [status, body] = await who.call('POST', '/v2/person/keys', { name, publicKey: key.publicKey, syncKey: key.syncKey });
   expect(status).toBe(201);
   expect(PersonKeys.Add.Res.parse(body).state).toBe('asking');
   return { ...key, id: body.id };
@@ -61,7 +61,10 @@ test("the first key needs the mailed code; the sign-in alone can't make one coun
   expect(outbox.at(-1)!.subject).toBe('A Mac can now approve things for you');
   expect(await jude.notices()).toEqual(['mac_approved']);
   // The same key again is the one that is there.
-  expect((await jude.call('POST', '/v2/person/keys', { name: 'Again', publicKey: key.publicKey }))[1].id).toBe(key.id);
+  expect((await jude.call('POST', '/v2/person/keys', { name: 'Again', publicKey: key.publicKey, syncKey: key.syncKey }))[1].id).toBe(key.id);
+  // With another key to sync with it is another Mac, by another fingerprint, and nobody let it in.
+  const [, swapped] = await jude.call('POST', '/v2/person/keys', { name: 'Again', publicKey: key.publicKey, syncKey: (await mac()).syncKey });
+  expect([swapped.state, swapped.id === key.id, swapped.fingerprint === approved.fingerprint]).toEqual(['asking', false, false]);
   expect(code(await jude.call('POST', '/v2/person/keys', { name: 'Bad', publicKey: 'A'.repeat(87) }))).toEqual([400, 'bad_request']);
 }));
 

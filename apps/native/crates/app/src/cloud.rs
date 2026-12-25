@@ -1320,7 +1320,7 @@ pub fn payers(cx: &App) -> Option<crate::collab::payer::Payers> {
 /// `None` until the account service has started.
 pub fn shared_projects(cx: &App) -> Option<pm_cloud_client::Cloud> {
     // What a person syncs moves only from a Mac that keeps it in step.
-    let macs = crate::library_sync::macs(cx);
+    let mac = crate::library_sync::this_mac(cx);
     let cloud = cx.try_global::<Cloud>()?;
     let transport = pm_compat_runner::cloud_transport::AccountTransport::new(
         cloud.origin,
@@ -1328,8 +1328,8 @@ pub fn shared_projects(cx: &App) -> Option<pm_cloud_client::Cloud> {
         env!("CARGO_PKG_VERSION"),
     );
     let calls = pm_cloud_client::Cloud::new(std::sync::Arc::new(transport));
-    Some(match macs {
-        Some(macs) => calls.from_macs(macs),
+    Some(match mac {
+        Some(mac) => calls.from_mac(mac),
         None => calls,
     })
 }
@@ -1888,7 +1888,12 @@ fn apply_account(account: Option<Account>, cx: &mut App) {
 fn complete(done: pm_services::surfaces::agent_auth::CloudCompletion, cx: &mut App) {
     cx.global_mut::<Cloud>().busy = false;
     match &done.result {
-        Ok(CloudReply::Account(account)) => apply_account(account.clone(), cx),
+        Ok(CloudReply::Account(account)) => {
+            if account.is_some() && !cx.global::<Cloud>().signed_in {
+                crate::library_sync::signed_in(cx);
+            }
+            apply_account(account.clone(), cx)
+        }
         Ok(CloudReply::SignedOut) => {
             cx.global_mut::<Cloud>().ended = false;
             apply_account(None, cx);

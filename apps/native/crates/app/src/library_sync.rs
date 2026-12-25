@@ -8,8 +8,8 @@ pub mod fake;
 use gpui::{App, AppContext as _, Global};
 use pm_cloud_client::{
     Error,
-    library::{self, Answers, Asked, Brought, Macs, Standing, Synced, Syncing, Turned},
-    person::{Key, Pair},
+    library::{self, Answers, Asked, Brought, Standing, Synced, Syncing, ThisMac, Turned},
+    person::Pair,
     transfer::Transfer,
     wire::{ExtensionCloudId, ExtensionId, Uuid, library::Library, people::Workspace, sync::ExtensionTree},
 };
@@ -21,7 +21,6 @@ use pm_compat_runner::{
 use pm_ext_history::registry::{LIBRARY, Registry};
 use pm_kernel::KernelHandle;
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{
@@ -121,10 +120,23 @@ impl Status {
     }
 }
 
+/// The person signed in or paid just now: this Mac may ask to be approved.
+#[derive(Default)]
+struct Moment(bool);
+impl Global for Moment {}
+pub fn signed_in(cx: &mut App) {
+    cx.set_global(Moment(true));
+}
+pub(crate) fn is_moment(cx: &App) -> bool {
+    cx.try_global::<Moment>().is_some_and(|moment| moment.0)
+}
+pub(crate) fn moment_passed(cx: &mut App) {
+    cx.set_global(Moment(false));
+}
+
 struct Syncs {
     kernel: KernelHandle,
     status: Status,
-    macs: RefCell<BTreeMap<String, Arc<Macs>>>,
     /// Someone drags, plays or exports.
     busy: Arc<AtomicBool>,
 }
@@ -179,7 +191,6 @@ fn set_up(kernel: KernelHandle, cx: &mut App) {
     cx.set_global(Syncs {
         kernel,
         status: Status::default(),
-        macs: Default::default(),
         busy: Arc::default(),
     });
 }
@@ -201,7 +212,7 @@ pub fn look(cx: &mut App) {
 }
 /// By itself: nothing the person asked for, so nothing they are told of but
 /// in [`Status`].
-fn sync(cx: &mut App) {
+pub(crate) fn sync(cx: &mut App) {
     if status(cx).is_some_and(|status| status.running.is_none()) {
         start(None, cx);
     }
@@ -309,7 +320,7 @@ fn all_of(here: &OwnLibrary, all: Vec<Workspace>, job: Option<&(Uuid, Ask)>) -> 
             let sync = Ask::Sync(Answers::default());
             let ask = job.map_or(&sync, |(_, ask)| ask);
             let done = here.with(By::Person, &workspace, store, |library| one(library, ask));
-            Came { done, joined: here.macs.at(&workspace.id).joined(), workspace }
+            Came { done, joined: here.mac.at(&workspace.id).on(), workspace }
         })
         .collect()
 }
@@ -360,7 +371,7 @@ fn began(transfer: Transfer, asked: Option<&(Uuid, Ask)>, cx: &mut App) {
 fn ended(job: Option<(Uuid, Ask)>, then: Option<Then>, seen: Seen, cx: &mut App) {
     let status = &mut cx.global_mut::<Syncs>().status;
     (status.running, status.asked, status.homes) = (None, None, seen.homes);
-    let mut done = Err(Error::Unexpected);
+    let (mut done, mut paid) = (Err(Error::Unexpected), false);
     match seen.came {
         Ok(all) => {
             if job.is_none() {
@@ -370,7 +381,9 @@ fn ended(job: Option<(Uuid, Ask)>, then: Option<Then>, seen: Seen, cx: &mut App)
             for came in all {
                 let of = status.all.entry(came.workspace.id.clone()).or_default();
                 (of.workspace, of.joined) = (Some(came.workspace), came.joined);
+                let had = of.library().map(|library| library.included);
                 note(of, &came.done, then.is_some());
+                paid |= had == Some(false) && of.library().is_some_and(|library| library.included);
                 done = came.done;
             }
         }
@@ -381,6 +394,9 @@ fn ended(job: Option<(Uuid, Ask)>, then: Option<Then>, seen: Seen, cx: &mut App)
             }
             done = Err(error);
         }
+    }
+    if paid {
+        cx.set_global(Moment(true));
     }
     read_listed(cx);
     crate::collab::library::synced(then.is_some(), cx);
@@ -450,19 +466,11 @@ fn look_busy(cx: &App) {
     cx.global::<Syncs>().busy.store(busy, Ordering::Relaxed);
 }
 
-/// This Mac in the account's Libraries, for whatever moves a line of one. Its
-/// keys ask nobody; debug builds and tests pretend.
-pub(crate) fn macs(cx: &App) -> Option<Arc<Macs>> {
+/// This Mac in the account's Libraries, for whatever moves a line of one.
+pub(crate) fn this_mac(cx: &App) -> Option<Arc<ThisMac>> {
     let (profile, account) = (crate::cloud::profile(cx)?, crate::cloud::shared_account(cx)?.id);
-    let mut all = cx.try_global::<Syncs>()?.macs.borrow_mut();
-    let make = || {
-        let (keys, profile_) = (Mutex::new(BTreeMap::<String, Arc<dyn Key>>::new()), profile.clone());
-        Arc::new(Macs::new(&profile, &account, move |name| {
-            let mut keys = keys.lock().unwrap_or_else(PoisonError::into_inner);
-            keys.entry(name.to_owned()).or_insert_with(|| crate::sharing::library_key(&profile_, name)).clone()
-        }))
-    };
-    Some(all.entry(account.clone()).or_insert_with(make).clone())
+    let keys = crate::sharing::keys(&profile, &account, cx);
+    Some(Arc::new(ThisMac::new(&profile, &account, keys)))
 }
 /// A new extension is at home in `workspace` from now on.
 pub fn select(workspace: &Uuid, cx: &App) {
@@ -499,8 +507,7 @@ pub(crate) fn here(cx: &mut App) -> Option<OwnLibrary> {
     .detach();
     Some(OwnLibrary {
         cloud: crate::cloud::shared_projects(cx)?,
-        key: crate::sharing::key(&profile, &account.id, cx),
-        macs: macs(cx)?,
+        mac: this_mac(cx)?,
         account,
         kernel,
         app,

@@ -10,7 +10,7 @@
 use pm_agents::inference::{PowermoveAccount, Session};
 use pm_cloud_client::{
     Cloud,
-    person::{Action, Person, Pretend},
+    person::{Action, Keys, Person, Pretend},
     shared::{
         Account, Answers, Arrived, Pull, Pulled, Push, Pushed, Question, Reply, Sent,
         State, receive,
@@ -232,17 +232,20 @@ struct MacAt(
     Arc<Pretend>,
     Arc<Mutex<Weak<App>>>,
     Arc<library::Own>,
+    Keys,
 );
 impl MacAt {
     /// One that nobody approved yet.
     fn blank(world: &World, who: &Who) -> Self {
+        let person = Arc::<Pretend>::default();
         let mac = Self(
             Arc::new(tempfile::tempdir().unwrap()),
             who.clone(),
             world.origin,
+            person.clone(),
             Arc::default(),
             Arc::default(),
-            Arc::default(),
+            Keys { person, sync: Arc::new(Pretend::default()) },
         );
         fs::create_dir_all(mac.profile()).unwrap();
         let history = pm_ext_history::History::new(&mac.profile());
@@ -256,14 +259,16 @@ impl MacAt {
     }
     fn new(world: &World, who: &Who) -> Self {
         let mac = Self::blank(world, who);
-        // It may approve things once the code mailed to them is typed here.
-        let cloud = mac.cloud();
-        let person = mac.person(&cloud);
-        let asked = person.add("Mac").unwrap();
-        cloud.send_mac_code(&asked.id).unwrap();
-        let mail = world.does("code", json!({ "email": who.email }));
-        cloud.confirm_mac(&asked.id, mail["code"].as_str().unwrap()).unwrap();
+        mac.lets_itself_in(world);
         mac
+    }
+    /// With the code mailed to its person, typed here.
+    fn lets_itself_in(&self, world: &World) {
+        let cloud = self.cloud();
+        let asked = self.person(&cloud).add("Mac").unwrap();
+        cloud.send_mac_code(&asked.id).unwrap();
+        let mail = world.does("code", json!({ "email": self.1.email }));
+        cloud.confirm_mac(&asked.id, mail["code"].as_str().unwrap()).unwrap();
     }
     fn profile(&self) -> PathBuf {
         self.0.path().join("profile")
@@ -271,13 +276,13 @@ impl MacAt {
     fn cloud(&self) -> Cloud {
         let account = Arc::new(SignedIn(self.2, self.1.token.clone()));
         let calls = AccountTransport::new(self.2, account, "99.0.0");
-        Cloud::new(Arc::new(library::Line(calls, self.5.clone()))).from_macs(self.macs())
+        Cloud::new(Arc::new(library::Line(calls, self.5.clone()))).from_mac(self.this())
     }
     fn person<'a>(&'a self, cloud: &'a Cloud) -> Person<'a> {
         Person {
             cloud,
             account: &self.1.account.id,
-            key: &*self.3,
+            keys: &self.6,
         }
     }
     fn file(&self, name: &str, project: &Value) -> PathBuf {
@@ -341,7 +346,7 @@ impl MacAt {
             here: Here {
                 cloud: self.cloud(),
                 account: self.1.account.clone(),
-                key: self.3.clone(),
+                keys: self.6.clone(),
                 mac: OpenProject {
                     kernel,
                     session,

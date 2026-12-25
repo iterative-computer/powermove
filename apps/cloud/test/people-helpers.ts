@@ -1,4 +1,5 @@
-import { PERSON_HEADER, type PersonAction, type PersonSubject, type WorkspaceDto } from '@powermove/registry/wire';
+import { sha256Hex } from '@powermove/registry/git';
+import { LIBRARY_MAC_HEADER, PERSON_HEADER, type PersonAction, type PersonSubject, type WorkspaceDto } from '@powermove/registry/wire';
 import { createApp } from '../src/app';
 import { base64url } from '../src/base64url';
 import type { Data } from '../src/db/client';
@@ -10,12 +11,17 @@ import { withData } from './db';
 import { type FakeEmail, makeEnv } from './env';
 import { seedSession } from './helpers';
 
-/** A Mac with a key of its own, as the app makes one in the Secure Enclave. */
+/** A Mac with its two keys, as the app makes them in the Secure Enclave. */
 export async function mac() {
-  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']) as CryptoKeyPair;
+  const [person, sync] = await Promise.all([1, 2].map(() => crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']) as Promise<CryptoKeyPair>)) as [CryptoKeyPair, CryptoKeyPair];
+  const made = async ({ publicKey }: CryptoKeyPair) => base64url(new Uint8Array(await crypto.subtle.exportKey('raw', publicKey)));
+  const signs = (pair: CryptoKeyPair) => async (message: string) => base64url(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, new TextEncoder().encode(message))));
+  const syncKey = await made(sync);
   return {
-    publicKey: base64url(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey))),
-    sign: async (message: string) => base64url(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, new TextEncoder().encode(message)))),
+    publicKey: await made(person), syncKey, sign: signs(person),
+    /** The header that says this Mac of `as` sent exactly this, asking nobody. */
+    moves: async (as: string, method: string, path: string, body: unknown, time = Date.now()) =>
+      ({ [LIBRARY_MAC_HEADER]: `${syncKey}.${time}.${await signs(sync)(['powermove-mac', '1', as, time, method, path, await sha256Hex(new TextEncoder().encode(JSON.stringify(body)))].join('\n'))}` }),
   };
 }
 export type Mac = Awaited<ReturnType<typeof mac>> & { id: string };
@@ -36,7 +42,7 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
     await data.db.insert(publishers).values({ handle: `${name}-h`, userId: session.id });
     if (options.plan) await subscribe(session.id, options.plan, session.workspaceId);
     const [own] = await data.db.select().from(workspaces).where(eq(workspaces.defaultOf, session.id));
-    const keyId = options.keyless ? '' : (await data.db.insert(personKeys).values({ userId: session.id, name: `${name}'s Mac`, publicKey: key.publicKey, usableAt: new Date(Date.now() - 1000) }).returning())[0]!.id;
+    const keyId = options.keyless ? '' : (await data.db.insert(personKeys).values({ userId: session.id, name: `${name}'s Mac`, publicKey: key.publicKey, syncKey: key.syncKey, usableAt: new Date(Date.now() - 1000) }).returning())[0]!.id;
     const call = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => request({ ...session.headers, ...headers }, method, path, body);
     /** The header a yes to `action` on `subject` travels in, signed on `by`. */
     const proof = async (action: PersonAction, subject: PersonSubject, by: Mac = { ...key, id: keyId }) => {

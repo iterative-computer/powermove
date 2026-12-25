@@ -699,7 +699,7 @@ impl Shared<'_> {
         let moved = loop {
             // One whose answer got lost needs no second yes: it landed.
             let answer =
-                self.transfer.ask(|_| self.cloud.push(&link.workspace, &link.project, &request, yes.take()));
+                self.transfer.ask(|_| self.cloud.push(&link.project, &request, yes.take()));
             let refused = match answer {
                 Ok(refs) => break refs,
                 Err(Error::Refused(refusal)) => refusal,

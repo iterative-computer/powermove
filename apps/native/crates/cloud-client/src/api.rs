@@ -24,7 +24,7 @@ const ANSWER: usize = 32 << 20;
 pub struct Cloud {
     transport: Arc<dyn Transport>,
     /// Signs for this Mac where it keeps a workspace's Library in step.
-    macs: Option<Arc<library::Macs>>,
+    mac: Option<Arc<library::ThisMac>>,
 }
 /// Whose objects a request moves: a shared project's or a workspace's
 /// Library's.
@@ -63,12 +63,12 @@ struct PayPage {
 }
 impl Cloud {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
-        Self { transport, macs: None }
+        Self { transport, mac: None }
     }
-    /// The same, with what this Mac sends signed for each Library it keeps in
-    /// step: the cloud takes no line a person syncs from another Mac.
-    pub fn from_macs(self, macs: Arc<library::Macs>) -> Self {
-        Self { macs: Some(macs), ..self }
+    /// The same, with what moves a Library signed by this Mac: once the person
+    /// approved one, the cloud takes a line they sync from no other.
+    pub fn from_mac(self, mac: Arc<library::ThisMac>) -> Self {
+        Self { mac: Some(mac), ..self }
     }
 
     // ── Workspaces ──────────────────────────────────────────────────────────
@@ -210,11 +210,11 @@ impl Cloud {
     pub fn macs(&self) -> Result<Macs> {
         self.get("/v2/person/keys")
     }
-    /// `public_key`: the uncompressed point. The same key again answers with
-    /// the one that is there.
-    pub fn add_mac(&self, name: &str, public_key: &[u8; 65]) -> Result<Mac> {
-        let key = crate::person::base64url(public_key);
-        self.post("/v2/person/keys", json!({ "name": name, "publicKey": key }))
+    /// The public halves of its [`crate::person::Keys`], as uncompressed
+    /// points. The same again answer with the one that is there.
+    pub fn add_mac(&self, name: &str, person: &[u8; 65], sync: &[u8; 65]) -> Result<Mac> {
+        let [person, sync] = [person, sync].map(|key| crate::person::base64url(key));
+        self.post("/v2/person/keys", json!({ "name": name, "publicKey": person, "syncKey": sync }))
     }
     /// Emails a code to the account's address, for this Mac only.
     pub fn send_mac_code(&self, id: &Uuid) -> Result<()> {
@@ -331,8 +331,8 @@ impl Cloud {
     /// to a team is refused with `SyncRefusal::PersonRequired`, once
     /// everything else about it is right: ask for
     /// [`crate::person::Action::ShareExtensions`] and send it again.
-    pub fn push(&self, workspace: &Uuid, project: &Uuid, push: &Push, yes: Option<Proof>) -> Result<Refs> {
-        self.move_lines(workspace, sync(project, "push"), json!(push), yes)
+    pub fn push(&self, project: &Uuid, push: &Push, yes: Option<Proof>) -> Result<Refs> {
+        self.move_lines(sync(project, "push"), json!(push), yes)
     }
     /// Every object of `want` and its history that `have` doesn't cover:
     /// commits, then trees, then files.
@@ -486,8 +486,8 @@ impl Cloud {
         self.json("POST", &sync(project, "accept"), body, Some(yes))
     }
     /// Needs [`crate::person::Action::StartHistoryAgain`].
-    pub fn restart(&self, workspace: &Uuid, project: &Uuid, restart: &Restart, yes: Proof) -> Result<Refs> {
-        self.move_lines(workspace, sync(project, "restart"), json!(restart), Some(yes))
+    pub fn restart(&self, project: &Uuid, restart: &Restart, yes: Proof) -> Result<Refs> {
+        self.move_lines(sync(project, "restart"), json!(restart), Some(yes))
     }
 
     // ── What a workspace pays for: an owner's, whose card it is ─────────────
@@ -632,42 +632,36 @@ impl Cloud {
         self.done("DELETE", &library_of(&pair.workspace_id, &format!("/links/{}", pair.id)), Value::Null, Some(yes))
     }
 
-    /// Has the Mac with this key keep the person's part of the Library in
-    /// step. `readers`: whom a change reaches ([`Library::reaches`]);
-    /// `changed` when they are others by now. Needs
-    /// [`crate::person::Action::SyncLibrary`].
-    pub fn join_library(&self, workspace: &Uuid, public_key: &str, readers: &[String], yes: Proof) -> Result<Joined> {
-        let body = json!({ "publicKey": public_key, "readers": readers });
-        self.json("POST", &library_of(workspace, "/macs"), body, Some(yes))
+    /// Sync is on again, on all the person's Macs. `readers`: whom a change
+    /// reaches ([`Library::reaches`]); `changed` when they are others by now.
+    /// Needs [`crate::person::Action::SyncLibrary`] once a Mac of theirs is
+    /// approved.
+    pub fn start_library(&self, workspace: &Uuid, readers: &[String], yes: Option<Proof>) -> Result<Library> {
+        self.json("POST", &library_of(workspace, "/start"), json!({ "readers": readers }), yes)
     }
-    /// Every Mac of the person's leaves. What was synced stays. Needs
-    /// [`crate::person::Action::StopLibrarySync`].
-    pub fn stop_library(&self, workspace: &Uuid, yes: Proof) -> Result<Library> {
-        self.json("POST", &library_of(workspace, "/stop"), json!({}), Some(yes))
+    /// Off, on all the person's Macs. What was synced stays. Needs
+    /// [`crate::person::Action::StopLibrarySync`], as starting does.
+    pub fn stop_library(&self, workspace: &Uuid, yes: Option<Proof>) -> Result<Library> {
+        self.json("POST", &library_of(workspace, "/stop"), json!({}), yes)
     }
-    /// From a Mac that joined, while the person syncs there
-    /// ([`Cloud::from_macs`]). One that already landed answers the same again.
+    /// One that already landed answers the same again.
     /// Extensions new to others in the workspace need
     /// [`crate::person::Action::ShareExtensions`].
     pub fn push_library(&self, workspace: &Uuid, push: &LibraryPush, yes: Option<Proof>) -> Result<Library> {
-        self.move_lines(workspace, library_of(workspace, "/push"), json!(push), yes)
+        self.move_lines(library_of(workspace, "/push"), json!(push), yes)
     }
 
     // ── Sending ─────────────────────────────────────────────────────────────
 
-    /// A request that can move a line of `workspace`'s Library, which the
-    /// cloud takes only from a Mac of the person's that keeps it in step while
-    /// any does.
+    /// A request that can move a line of a Library, signed by this Mac.
     fn move_lines<T: DeserializeOwned>(
         &self,
-        workspace: &Uuid,
         path: String,
         body: Value,
         yes: Option<Proof>,
     ) -> Result<T> {
         let body = json_body(&body);
-        let macs = self.macs.as_ref();
-        let mac = macs.and_then(|macs| macs.at(workspace).signs("POST", &path, &body.bytes));
+        let mac = self.mac.as_ref().and_then(|mac| mac.signs("POST", &path, &body.bytes));
         let request = Request {
             headers: yes.into_iter().map(Proof::header).chain(mac).collect(),
             body,

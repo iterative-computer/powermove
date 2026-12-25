@@ -8,7 +8,7 @@ use crate::{
 };
 use pm_cloud_client::{
     Cloud,
-    person::{Key, Person},
+    person::{Keys, Person},
     shared::{Account, Loaded, Mac, Open, Shared, Take, Taken, Uses},
     transfer::Transfer,
 };
@@ -281,7 +281,7 @@ pub(crate) fn no_thread(error: std::io::Error) -> pm_cloud_client::Error {
 pub struct Here {
     pub cloud: Cloud,
     pub account: Account,
-    pub key: Arc<dyn Key>,
+    pub keys: Keys,
     pub mac: OpenProject,
     pub transfer: Transfer,
 }
@@ -297,7 +297,7 @@ impl Here {
             let person = Person {
                 cloud: &self.cloud,
                 account: &self.account.id,
-                key: &*self.key,
+                keys: &self.keys,
             };
             work(&Shared {
                 cloud: &self.cloud,

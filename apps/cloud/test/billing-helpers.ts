@@ -208,7 +208,7 @@ export function meanwhile(data: Data) {
 /** A Mac of this person's that signs what only a person may do: the header a request for `action` on `subject` needs. */
 export async function signer(s: Stack, data: Data, person: Person) {
   const key = await mac();
-  const [made] = await data.db.insert(personKeys).values({ userId: person.id, name: 'Mac', publicKey: key.publicKey, usableAt: new Date(Date.now() - 1000) }).returning();
+  const [made] = await data.db.insert(personKeys).values({ userId: person.id, name: 'Mac', publicKey: key.publicKey, syncKey: key.syncKey, usableAt: new Date(Date.now() - 1000) }).returning();
   return async (action: PersonAction, subject: PersonSubject): Promise<Record<string, string>> => {
     const asked = await (await s.request('/v2/person/challenges', { json: { action, subject } }, person.headers)).json() as { id: string; message: string };
     return { [PERSON_HEADER]: `${made!.id}.${asked.id}.${await key.sign(asked.message)}` };

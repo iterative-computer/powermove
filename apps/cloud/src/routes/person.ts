@@ -38,14 +38,14 @@ export const personRoutes = new Hono<Env>()
   })
   .post('/keys', async (c) => {
     const { userId } = callerOf(c);
-    const { name, publicKey } = await bodyOf(c, PersonKeys.Add.Req.shape.body);
+    const { name, publicKey, syncKey } = await bodyOf(c, PersonKeys.Add.Req.shape.body);
     await limited(c, 'person_key_user', userId);
     // Refuses anything that isn't a point on the curve.
-    await importKey(publicKey).catch(() => { throw new V2Error(400, 'bad_request'); });
+    await Promise.all([publicKey, syncKey].map(importKey)).catch(() => { throw new V2Error(400, 'bad_request'); });
     const row = await c.var.data.tx(async (tx) => {
-      const [made] = await tx.insert(personKeys).values({ userId, name, publicKey }).onConflictDoNothing().returning();
+      const [made] = await tx.insert(personKeys).values({ userId, name, publicKey, syncKey }).onConflictDoNothing().returning();
       if (!made) {
-        const [there] = await tx.select().from(personKeys).where(and(eq(personKeys.userId, userId), eq(personKeys.publicKey, publicKey), isNull(personKeys.endedAt))).limit(1);
+        const [there] = await tx.select().from(personKeys).where(and(eq(personKeys.userId, userId), eq(personKeys.publicKey, publicKey), eq(personKeys.syncKey, syncKey), isNull(personKeys.endedAt))).limit(1);
         if (!there) throw new V2Error(409, 'changed');
         return there;
       }
@@ -91,14 +91,14 @@ export const personRoutes = new Hono<Env>()
     });
     if (!done) throw new V2Error(400, 'bad_code');
     await mail(c, done.to, done.row.recovered
-      ? messageEmail('A Mac is asking to approve things for you', [`In ${RECOVERY_DAYS} days it can approve invites and sharing on your Powermove account.`, 'If this wasn’t you, open Powermove on a Mac you already use, and refuse it in Settings.'])
-      : messageEmail('A Mac can now approve things for you', ['It can approve invites and sharing on your Powermove account, with Touch ID or its password.', 'If this wasn’t you, tell us at support.trypowermove.com.']), true);
+      ? messageEmail('A Mac is asking to approve things for you', [`In ${RECOVERY_DAYS} days it can approve invites and sharing on your Powermove account, and what you change in your extensions there reaches your other Macs.`, 'If this wasn’t you, open Powermove on a Mac you already use, and refuse it in Settings.'])
+      : messageEmail('A Mac can now approve things for you', ['It can approve invites and sharing on your Powermove account, with Touch ID or its password, and keeps your extensions the same as on your other Macs.', 'If this wasn’t you, tell us at support.trypowermove.com.']), true);
     return c.json(await toKey(done.row));
   })
   .post('/keys/:keyId/approve', async (c) => {
     const { userId } = callerOf(c), { keyId } = PersonKeys.Approve.Req.shape.params.parse(c.req.param());
     const key = await keyOf(c.var.data.db, userId, keyId);
-    const { keyId: by } = await requirePerson(c, 'approve_mac', { keyId, fingerprint: await fingerprint(key.publicKey) });
+    const { keyId: by } = await requirePerson(c, 'approve_mac', { keyId, fingerprint: await fingerprint(key) });
     const { row, to } = await c.var.data.tx(async (tx) => {
       const account = await lockAccount(tx, userId), current = await keyOf(tx, userId, keyId, true);
       if (current.usableAt && current.usableAt <= new Date()) return { row: current, to: null };
@@ -108,13 +108,13 @@ export const personRoutes = new Hono<Env>()
       await tell(tx, [userId], 'mac_approved', { mac: macOf(key) });
       return { row: updated!, to: account.email };
     });
-    if (to) await mail(c, to, messageEmail('A Mac can now approve things for you', ['One of your other Macs let it approve invites and sharing on your Powermove account.', 'If this wasn’t you, remove it in Settings on a Mac you already use.']), true);
+    if (to) await mail(c, to, messageEmail('A Mac can now approve things for you', ['One of your other Macs let it approve invites and sharing on your Powermove account. It also keeps your extensions the same as there.', 'If this wasn’t you, remove it in Settings on a Mac you already use.']), true);
     return c.json(await toKey(row));
   })
   .delete('/keys/:keyId', async (c) => {
     const { userId } = callerOf(c), { keyId } = PersonKeys.Remove.Req.shape.params.parse(c.req.param());
     const key = await keyOf(c.var.data.db, userId, keyId);
-    await requirePerson(c, 'remove_mac', { keyId, fingerprint: await fingerprint(key.publicKey) });
+    await requirePerson(c, 'remove_mac', { keyId, fingerprint: await fingerprint(key) });
     await c.var.data.tx(async (tx) => {
       const ended = await tx.update(personKeys).set({ endedAt: sql`now()` }).where(and(eq(personKeys.id, keyId), isNull(personKeys.endedAt))).returning({ id: personKeys.id });
       if (ended.length) await tell(tx, [userId], 'mac_removed', { mac: macOf(key) });

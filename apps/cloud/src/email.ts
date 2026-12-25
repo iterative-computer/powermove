@@ -42,7 +42,7 @@ const plain = (name: string) => {
 /** The code that lets a Mac speak for the account's person (person.ts). */
 export function macCodeEmail(code: string, mac: string, wait: string | null): Mail {
   const subject = 'Your Powermove approval code';
-  const what = `Enter this code in Powermove on “${plain(mac)}”${wait ? `. ${wait} later, that Mac` : ' and that Mac'} can approve invites and sharing for you, with Touch ID or its password.`;
+  const what = `Enter this code in Powermove on “${plain(mac)}”${wait ? `. ${wait} later, that Mac` : ' and that Mac'} can approve invites and sharing for you, with Touch ID or its password, and keeps your extensions the same as on your other Macs.`;
   const warning = 'It expires in 10 minutes. Type it in yourself: never give it to anyone, or to an agent. If you didn’t ask for it, someone else may be signed in to your account.';
   return { subject, text: `${what}\n\n${code}\n\n${warning}`, html: frame(subject, 'It expires in 10 minutes.', [heading('Your approval code'), paragraph(escapeHtml(what)), codeBox(code), small(warning)].join('\n')) };
 }

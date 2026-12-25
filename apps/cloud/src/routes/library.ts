@@ -1,12 +1,11 @@
 /* A workspace's Library, as the caller syncs it: the routes of wire/library.ts. */
 import { Hono, type Context } from 'hono';
-import { Library, LIBRARY_MAC_HEADER } from '@powermove/registry/wire';
+import { Library, type PersonAction, type PersonSubject } from '@powermove/registry/wire';
 import { libraryAccess } from '../access';
 import type { Env } from '../env';
-import { fingerprint, importKey, requirePerson } from '../person';
-import { macRequired } from '../sync/macs';
-import { join, libraryHistory, libraryState, link, linkOf, linkReaders, pushLibrary, requireSync, stop, unlink, type Pair } from '../sync/library';
-import { V2Error } from '../v2-error';
+import { requirePerson } from '../person';
+import { approvedMacs } from '../sync/macs';
+import { libraryHistory, libraryState, link, linkOf, linkReaders, pushLibrary, requireSync, start, stop, unlink, type Pair } from '../sync/library';
 import { bodyOf } from './session';
 import { objectRoutes, sharing, signedBody, syncing } from './sync';
 
@@ -14,6 +13,12 @@ const BASE = '/:workspaceId/library';
 async function enter(c: Context<Env>) {
   const caller = await syncing(c), access = await libraryAccess(c.var.data.db, caller, Library.Get.Req.shape.params.parse(c.req.param()).workspaceId);
   return { caller, userId: caller.userId, access, workspaceId: access.workspaceId };
+}
+
+/** As `requirePerson`, once they have a Mac that can. Before that none takes anything by itself, so there is nothing to keep
+    from whatever holds their sign-in, and nobody is mailed a code to flip a switch. */
+async function switching(c: Context<Env>, userId: string, action: PersonAction, subject: PersonSubject) {
+  if ((await approvedMacs(c.var.data.db, userId)).length) await requirePerson(c, action, subject);
 }
 
 export const libraryRoutes = new Hono<Env>()
@@ -25,22 +30,19 @@ export const libraryRoutes = new Hono<Env>()
     const { access, userId } = await enter(c), { id } = Library.History.Req.shape.params.parse(c.req.param());
     return c.json(await libraryHistory(c.var.data.db, access, userId, id, Library.History.Req.shape.query.parse(c.req.query()).before));
   })
-  .post(`${BASE}/macs`, async (c) => {
-    const { workspaceId, caller } = await enter(c), asked = await bodyOf(c, Library.Join.Req.shape.body);
-    await importKey(asked.publicKey).catch(() => { throw new V2Error(400, 'bad_request'); });
+  .post(`${BASE}/start`, async (c) => {
+    const { workspaceId, caller, userId } = await enter(c), { readers } = await bodyOf(c, Library.Start.Req.shape.body);
     await requireSync(c.var.data.db, workspaceId);
-    const { keyId } = await requirePerson(c, 'sync_library', { workspaceId, fingerprint: await fingerprint(asked.publicKey), readers: asked.readers });
-    return c.json(await join(c.var.data, caller, workspaceId, keyId, asked));
+    await switching(c, userId, 'sync_library', { workspaceId, readers });
+    return c.json(await start(c.var.data, caller, workspaceId, readers));
   })
   .post(`${BASE}/stop`, async (c) => {
-    const { workspaceId, caller } = await enter(c);
-    await requirePerson(c, 'stop_library_sync', { workspaceId });
+    const { workspaceId, caller, userId } = await enter(c);
+    await switching(c, userId, 'stop_library_sync', { workspaceId });
     return c.json(await stop(c.var.data, caller, workspaceId));
   })
   .post(`${BASE}/push`, async (c) => {
-    const { workspaceId, caller } = await enter(c), { asked, mac } = await signedBody(c, workspaceId, Library.Push.Req);
-    // A Mac that no longer counts here learns it, though its person could push without one.
-    if (mac === null && c.req.header(LIBRARY_MAC_HEADER) !== undefined) throw macRequired();
+    const { workspaceId, caller } = await enter(c), { asked, mac } = await signedBody(c, Library.Push.Req);
     return c.json(await sharing(c, workspaceId, (shared) => pushLibrary(c.var.data, caller, workspaceId, asked, { mac, shared })));
   })
   .get(`${BASE}/links/:id/readers`, async (c) => {

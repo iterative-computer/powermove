@@ -11,7 +11,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use pm_cloud_client::{
     Cloud, Error,
-    person::{Action, Key, NoKey, NoYes, Person, Proof},
+    person::{Action, Keys, NoKey, NoYes, Person, Proof},
     wire::people::{CodeApproves, Mac, MacState},
 };
 use pm_design::Tokens;
@@ -38,17 +38,17 @@ pub fn agreed<T: Send + 'static>(
 ) {
     ask(at, action, reason.to_owned(), Arc::new(call), Box::new(done), true, cx);
 }
-/// This Mac's key, the one a push and a pull sign with, and whose it is.
+/// This Mac's keys, those a push and a pull sign with, and whose they are.
 /// `None` before the account is known.
-pub(super) fn person(cx: &mut App) -> Option<(String, Arc<dyn Key>)> {
+pub(super) fn person(cx: &mut App) -> Option<(String, Keys)> {
     #[cfg(debug_assertions)]
     if super::fake::cloud().is_some() {
-        return Some((super::fake::ME.into(), super::fake::key()));
+        return Some((super::fake::ME.into(), super::fake::keys()));
     }
     let account = crate::cloud::account_id(cx)?;
     let profile = cx.try_global::<super::Collab>()?.profile.clone();
-    let key = crate::sharing::key(&profile, &account, cx);
-    Some((account, key))
+    let keys = crate::sharing::keys(&profile, &account, cx);
+    Some((account, keys))
 }
 /// Who is signed in, by the id the cloud gives them.
 pub fn account(cx: &App) -> Option<String> {
@@ -58,11 +58,10 @@ pub fn account(cx: &App) -> Option<String> {
     }
     crate::cloud::account_id(cx)
 }
-/// The fingerprint of this Mac's key, if it has one. Asks nothing.
+/// What names this Mac to a person, once it asked to be approved. Asks
+/// nothing.
 pub fn here(cx: &mut App) -> Option<String> {
-    let (_, key) = person(cx)?;
-    let public = key.exists().then(|| key.public().ok()).flatten()?;
-    Some(pm_cloud_client::person::fingerprint(&public))
+    person(cx)?.1.fingerprint().ok().flatten()
 }
 /// The answer of one try.
 enum Tried<T> {
@@ -80,13 +79,13 @@ fn ask<T: Send + 'static>(
     may_approve: bool,
     cx: &mut App,
 ) {
-    let Some((account, key)) = person(cx) else {
+    let Some((account, keys)) = person(cx) else {
         return done(Err("Powermove is still reading your account. Try again.".into()), cx);
     };
     let (sent, why, answer) = (action.clone(), reason.clone(), call.clone());
     let name = mac_name();
     let try_it = move |cloud: &Cloud| {
-        let person = Person { cloud, account: &account, key: &*key };
+        let person = Person { cloud, account: &account, keys: &keys };
         Ok(match person.yes(&sent, &why) {
             Ok(proof) => match answer(cloud, proof) {
                 Ok(done) => Tried::Done(done),
@@ -122,23 +121,25 @@ fn ask<T: Send + 'static>(
 /// Makes sure this Mac can approve things, before a push or a pull that will
 /// ask for the yes itself.
 pub fn ready(at: At, cx: &mut App, done: impl FnOnce(Result<(), String>, &mut App) + 'static) {
-    let Some((account, key)) = person(cx) else {
+    let refused = || said(&NoYes::Key(NoKey::Refused));
+    approve(at, cx, move |yes, cx| done(yes.and_then(|yes| yes.then_some(()).ok_or_else(refused)), cx));
+}
+/// Has the person approve this Mac, unless they did. `false`: not now.
+pub fn approve(at: At, cx: &mut App, done: impl FnOnce(Result<bool, String>, &mut App) + 'static) {
+    let Some((account, keys)) = person(cx) else {
         return done(Err("Powermove is still reading your account. Try again.".into()), cx);
     };
     let name = mac_name();
     let look = move |cloud: &Cloud| {
-        let person = Person { cloud, account: &account, key: &*key };
+        let person = Person { cloud, account: &account, keys: &keys };
         Ok(person.mac().and_then(|(mac, code)| match mac {
             Some(mac) => Ok((mac, code)),
             None => Ok((person.add(&name)?, code)),
         }))
     };
     super::run(cx, look, move |answer, cx| match answer {
-        Ok(Ok((mac, _))) if mac.state == MacState::Approved => done(Ok(()), cx),
-        Ok(Ok((mac, code))) => approve_this_mac(at, mac, code, cx, move |yes, cx| {
-            let refused = || said(&NoYes::Key(NoKey::Refused));
-            done(yes.then_some(()).ok_or_else(refused), cx)
-        }),
+        Ok(Ok((mac, _))) if mac.state == MacState::Approved => done(Ok(true), cx),
+        Ok(Ok((mac, code))) => approve_this_mac(at, mac, code, cx, move |yes, cx| done(Ok(yes), cx)),
         Ok(Err(why)) => done(Err(said(&why)), cx),
         Err(error) => done(Err(super::why(&error)), cx),
     });
@@ -163,20 +164,24 @@ pub fn fingerprint(text: &str) -> String {
     digits.chunks(4).map(String::from_iter).collect::<Vec<_>>().join(" ")
 }
 
-const WHY: &str = "Inviting, joining and sharing code need Touch ID or this Mac’s password, so nothing else can do them for you.";
+const WHY: &str = "Inviting, joining and sharing code need Touch ID or this Mac’s password, so nothing else can do them for you. Your extensions stay the same on all the Macs you approve.";
+/// [`WHY`], and `brings`: what comes to this Mac with the yes.
+fn why(brings: &str) -> String {
+    format!("{WHY} {brings}").trim_end().to_owned()
+}
 
 /// The sheet for a Mac an emailed code lets in at once.
-fn code_surface(email: &str) -> Surface {
+fn code_surface(email: &str, brings: &str) -> Surface {
     let mut code = Field::new("code", "Code", NativePiece::TextField, vec![String::new()]);
     code.placeholder = Some("123456");
     code.description = Some(format!("Sent to {email}."));
     let mut sheet = sheet("Approve This Mac", vec![code], "Approve");
-    sheet.line = Some(WHY.into());
+    sheet.line = Some(why(brings));
     enable(&mut sheet, false);
     sheet
 }
 /// The sheet for a Mac that another has to let in.
-fn wait_surface(mac: &Mac) -> Surface {
+fn wait_surface(mac: &Mac, brings: &str) -> Surface {
     let mut sheet = sheet("Approve This Mac", vec![], "Check Again");
     let here = format!(
         "On a Mac you already use, open Settings › Approved Macs and approve “{}” if it shows {}.",
@@ -190,7 +195,7 @@ fn wait_surface(mac: &Mac) -> Surface {
         ),
         None => here,
     };
-    sheet.line = Some(format!("{WHY}\n\n{line}"));
+    sheet.line = Some(format!("{}\n\n{line}", why(brings)));
     if mac.state == MacState::Asking {
         let email = Button {
             id: "email",
@@ -224,11 +229,19 @@ fn approve_this_mac(
     cx: &mut App,
     done: impl FnOnce(bool, &mut App) + 'static,
 ) {
+    let waiting = super::library::waiting(cx);
+    let brings: Rc<str> = super::library::brings(&waiting).into();
+    let done = move |yes: bool, cx: &mut App| {
+        if yes {
+            super::library::approved(waiting, cx);
+        }
+        done(yes, cx)
+    };
     let done = Rc::new(RefCell::new(Some(done)));
     if code == CodeApproves::Now {
-        code_sheet(at, mac, cx, done);
+        code_sheet(at, mac, brings, cx, done);
     } else {
-        wait_sheet(at, mac, cx, done);
+        wait_sheet(at, mac, brings, cx, done);
     }
 }
 type Once<F> = Rc<RefCell<Option<F>>>;
@@ -238,9 +251,9 @@ fn finish<F: FnOnce(bool, &mut App)>(done: &Once<F>, yes: bool, cx: &mut App) {
         done(yes, cx);
     }
 }
-fn code_sheet<F: FnOnce(bool, &mut App) + 'static>(at: At, mac: Mac, cx: &mut App, done: Once<F>) {
+fn code_sheet<F: FnOnce(bool, &mut App) + 'static>(at: At, mac: Mac, brings: Rc<str>, cx: &mut App, done: Once<F>) {
     let email = crate::cloud::identity(cx).unwrap_or_else(|| "your address".into());
-    let parts = from_surface(&code_surface(&email), &at.tokens);
+    let parts = from_surface(&code_surface(&email, &brings), &at.tokens);
     let (id, next) = (mac.id.clone(), at.clone());
     let form = Form::present(parts, &at.window, Some("code"), &at.tokens, cx, move |form, action, cx| {
         let code: String = form.open.text("code").chars().filter(char::is_ascii_digit).collect();
@@ -250,6 +263,7 @@ fn code_sheet<F: FnOnce(bool, &mut App) + 'static>(at: At, mac: Mac, cx: &mut Ap
             "apply" if code.len() == 6 => {
                 form.wait("apply");
                 let (form, done, id, at) = (form.clone(), done.clone(), id.clone(), next.clone());
+                let brings = brings.clone();
                 super::run(cx, move |cloud| cloud.confirm_mac(&id, &code), move |answer, cx| {
                     match answer {
                         Ok(mac) => {
@@ -257,7 +271,7 @@ fn code_sheet<F: FnOnce(bool, &mut App) + 'static>(at: At, mac: Mac, cx: &mut Ap
                             super::refresh(cx);
                             match mac.state {
                                 MacState::Approved => finish(&done, true, cx),
-                                _ => wait_sheet(at, mac, cx, done),
+                                _ => wait_sheet(at, mac, brings, cx, done),
                             }
                         }
                         Err(error) => form.failed("apply", &super::why(&error)),
@@ -273,14 +287,14 @@ fn code_sheet<F: FnOnce(bool, &mut App) + 'static>(at: At, mac: Mac, cx: &mut Ap
         }
     });
 }
-fn wait_sheet<F: FnOnce(bool, &mut App) + 'static>(at: At, mac: Mac, cx: &mut App, done: Once<F>) {
-    let parts = from_surface(&wait_surface(&mac), &at.tokens);
+fn wait_sheet<F: FnOnce(bool, &mut App) + 'static>(at: At, mac: Mac, brings: Rc<str>, cx: &mut App, done: Once<F>) {
+    let parts = from_surface(&wait_surface(&mac, &brings), &at.tokens);
     let next = at.clone();
     Form::present(parts, &at.window, None, &at.tokens, cx, move |form, action, cx| match action {
         "cancel" => finish(&done, false, cx),
         "email" => {
             form.close();
-            code_sheet(next.clone(), mac.clone(), cx, done.clone());
+            code_sheet(next.clone(), mac.clone(), brings.clone(), cx, done.clone());
         }
         "apply" => {
             form.wait("apply");
