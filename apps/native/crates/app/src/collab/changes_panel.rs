@@ -608,7 +608,10 @@ impl Controller {
                 let with = |is: fn(Option<bool>) -> bool| {
                     avatars::people(has.iter().filter(|(who, newest)| Some(&who.id) != me.as_ref() && is(*newest)).map(|(who, _)| who))
                 };
-                panel.known.others = Some(with(|_| true));
+                // By name: the same one is named first on every Mac.
+                let mut others = with(|_| true);
+                others.sort_by_key(|one| one.name.to_lowercase());
+                panel.known.others = Some(others);
                 v.sync.others = panel.known.others.clone();
                 panel.known.have = with(|newest| newest == Some(true));
                 panel.known.older = with(|newest| newest == Some(false));

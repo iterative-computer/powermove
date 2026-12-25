@@ -196,7 +196,9 @@ impl Controller {
             Ok::<_, String>(at.zip(changes.ok()))
         });
         cx.spawn(async move |this, cx| match done.await {
-            Ok(None) if extensions.is_empty() => {}
+            Ok(None) if extensions.is_empty() => {
+                let _ = this.update(cx, |v, cx| v.say(format!("Restored {called}."), cx));
+            }
             Ok(Some((at, changes))) if extensions.is_empty() => {
                 let changes = std::sync::Arc::new(changes.into_iter().map(|change| (change, None)).collect());
                 let said = format!("Restored {called}.");
