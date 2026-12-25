@@ -201,9 +201,15 @@ impl Listed {
 fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     let list = open.all.iter().map(|one| {
         let (branch, when) = (&one.branch, ago(one.branch.newest.time));
+        // Two of one name are told apart by who made them.
+        let twin = open.all.iter().any(|other| other.branch.id != branch.id && other.branch.name == branch.name);
+        let who = match branch.made_by.as_ref().filter(|_| twin) {
+            Some(by) => format!("Made by {}", pm_project_history::person(by)),
+            None => pm_project_history::person(&branch.newest.author).to_owned(),
+        };
         Entry {
             name: branch.name.clone(),
-            about: format!("{} · {when}", pm_project_history::person(&branch.newest.author)),
+            about: format!("{who} · {when}"),
             aside: if one.new > 0 { counted(one.new, "change") } else { String::new() },
             current: branch.current,
             picture: one.small.clone(),
@@ -634,7 +640,7 @@ mod tests {
         let newest = Version { id: none, tree: none, parent: None, author: by.into(), local: true, agent: false, time: 0, message: String::new() };
         let change = |n: usize| change(&format!("Title {n}"), &format!("Title {n}: text changed"), "text");
         One {
-            branch: Branch { id, name: name.into(), newest, cloud: None, current, was_here: true },
+            branch: Branch { id, name: name.into(), newest, made_by: Some(by.into()), cloud: None, current, was_here: true },
             two: {
                 let mut two = Compared::default();
                 two.read([None, None], (0..changes).map(|n| Item { change: change(n), by: None, mine: true }).collect());
@@ -671,6 +677,15 @@ mod tests {
         let done = said(&listed(1, vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 0)]));
         assert_eq!((done.button.as_deref(), done.other, done.note.as_str()), (Some("Open"), None, "Main has all of it"));
         assert!(done.groups.is_empty());
+    }
+    #[test]
+    fn two_branches_of_one_name_say_who_made_them() {
+        let mut twin = one("Red Titles", "Kit", false, 1);
+        twin.branch.id = BranchId::new("0f7f4c6e-3b0e-4c56-a1f2-6d2f0f0a9b11").unwrap();
+        twin.branch.made_by = Some("Sam".into());
+        let both = said(&listed(1, vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 3), twin]));
+        let about: Vec<_> = both.entries.iter().map(|entry| entry.about.split(" · ").next().unwrap()).collect();
+        assert_eq!(about, ["Robin", "Made by Ana", "Made by Sam"]);
     }
     #[test]
     fn one_that_was_removed_stands_under_the_others_and_can_be_brought_back() {
