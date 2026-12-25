@@ -914,6 +914,7 @@ fn what_got_there_is_sent_even_when_nobody_heard_so() {
         let ran = run(&mut p.two, What::Offline, at, None, |_| false, |shared| {
             shared.push(Push { answers: &answers, workspace: None })
         });
+        p.two.here.mac.save().unwrap();
         let state = p.two.state();
         let there = p.two.here.cloud.refs(&p.two.link()).unwrap().project.unwrap().commit.0;
         let entries = p.two.history().entries(99).unwrap();
@@ -921,11 +922,12 @@ fn what_got_there_is_sent_even_when_nobody_heard_so() {
         let newest = p.two.history().head().unwrap() == Some(there);
         assert_eq!(state.ahead == 0, newest, "at {at}, {}", ran.at());
         unheard += usize::from(newest && matches!(ran.done, Some(Err(_))));
+        let sent = p.two.try_push(&Answers::default(), None);
+        assert_eq!(matches!(sent, Pushed::Nothing), newest, "at {at}, {}: {sent:?}", ran.at());
         if !ran.happened {
             assert!(unheard > 0);
             return;
         }
-        p.two.push();
     }
     panic!("more steps than that");
 }
