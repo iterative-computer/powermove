@@ -1,11 +1,17 @@
 //! Two versions of a project beside each other: what changed between them, a
 //! row each, and how each looks before and after. What a push, a pull, a
-//! branch, an old version and a clash show is all this.
+//! branch and an old version show is all this. What both sides changed stands
+//! first: there the two are to choose from.
+use super::{
+    clashes::{self, Asks},
+    conflict_sheet::Side as Keep,
+};
 use crate::{
     session::Controller,
     versions::{Clip, NoFrame, State, Versions, Want},
 };
 use gpui::{AppContext as _, Context, WeakEntity};
+use pm_project_history::BranchId;
 use pm_design::Tokens;
 use pm_kernel::project_changes::{About, Change, Kind, Shows};
 use pm_shell::versions::{Group, Picture, Row, Shown, Side};
@@ -26,6 +32,8 @@ pub enum Frame {
     Drawn(Picture, Option<[[f64; 2]; 4]>),
     /// The layer in the timeline; `None` where it isn't in this version.
     Clip(Option<Clip>),
+    /// What it is, where no picture shows it.
+    Words(String),
     /// Why it can't be drawn.
     Missing(String),
 }
@@ -54,6 +62,13 @@ pub struct Item {
     pub by: Option<String>,
     /// It is what goes out, not what comes in.
     pub mine: bool,
+    /// The two it is shown between, where they aren't the same for all.
+    pub(super) of: Option<[Option<State>; 2]>,
+}
+impl Item {
+    pub fn new(change: Change, by: Option<String>, mine: bool) -> Self {
+        Self { change, by, mine, of: None }
+    }
 }
 /// The stretch of the composition's time both versions of a clip are shown on:
 /// all of both, or, where that is too long for the difference to be seen, what
@@ -85,16 +100,25 @@ struct Line {
 pub struct Part {
     pub by: Option<String>,
     pub mine: bool,
+    /// What both changed.
+    asked: bool,
     lines: Vec<Line>,
 }
-/// `items` as the list shows them: by person, what comes in first.
-fn parts(items: &[Item], lit: Option<usize>) -> Vec<Part> {
-    let many = items.len() > FEW;
+/// `items` as the list shows them: what is asked of the first ones, then by
+/// person, what comes in first.
+fn parts(items: &[Item], asks: Option<&Asks>, lit: Option<usize>) -> Vec<Part> {
+    let first = asks.map_or(0, Asks::len);
+    let many = items.len() - first > FEW;
     let mut out: Vec<Part> = vec![];
     let mut kinds = vec![];
-    for (at, item) in items.iter().enumerate() {
-        let part = out.iter().position(|part| part.mine == item.mine && part.by == item.by).unwrap_or_else(|| {
-            out.push(Part { by: item.by.clone(), mine: item.mine, lines: vec![] });
+    if let Some(asks) = asks {
+        let line = |(at, item): (usize, &Item)| Line { row: asks.row(at, &item.change), items: vec![at] };
+        out.push(Part { by: None, mine: false, asked: true, lines: items.iter().take(first).enumerate().map(line).collect() });
+        kinds.push(vec![]);
+    }
+    for (at, item) in items.iter().enumerate().skip(first) {
+        let part = out.iter().position(|part| !part.asked && part.mine == item.mine && part.by == item.by).unwrap_or_else(|| {
+            out.push(Part { by: item.by.clone(), mine: item.mine, asked: false, lines: vec![] });
             kinds.push(vec![]);
             out.len() - 1
         });
@@ -178,6 +202,7 @@ pub fn side_of(caption: &str, frame: &Frame, t: &Tokens) -> Side {
             strip.fill = clip.label.color(t);
             strip
         })),
+        Frame::Words(words) => Shown::Words(words.clone()),
         Frame::Missing(why) => Shown::Missing(why.clone()),
     };
     Side { caption: caption.into(), shown, ..Side::default() }
@@ -187,8 +212,8 @@ pub fn side_of(caption: &str, frame: &Frame, t: &Tokens) -> Side {
 pub struct Compared {
     /// `None` where there is nothing to compare with.
     states: [Option<State>; 2],
-    /// Of each change its own two, where they aren't the same two for all.
-    each: Vec<[Option<State>; 2]>,
+    /// What both changed: the first of the items, one for each.
+    pub asks: Option<Asks>,
     /// `None` while they are read.
     pub items: Option<Vec<Item>>,
     /// By change; `None` is the project at the playhead.
@@ -259,35 +284,54 @@ impl Compared {
     }
     /// What there is to look at. It opens on what is seen best.
     pub fn read(&mut self, states: [Option<State>; 2], items: Vec<Item>) {
-        (self.states, self.items) = (states, Some(sorted(items)));
+        self.read_asked(states, Asks::default(), vec![], items);
+    }
+    /// The same, with what is asked first: `asked` shows each of `asks`.
+    pub(super) fn read_asked(&mut self, states: [Option<State>; 2], asks: Asks, asked: Vec<Item>, items: Vec<Item>) {
         self.pairs.clear();
+        for (at, _) in asked.iter().enumerate().filter(|(_, item)| matches!(item.of, Some([None, None]))) {
+            let [before, after] = clashes::values(&asks, at).map(Frame::Words);
+            self.pairs.insert(Some(at), Pair { before, after, lacks: None });
+        }
+        self.states = states;
+        self.items = Some(asked.into_iter().chain(sorted(items)).collect());
+        self.asks = (asks.len() > 0).then_some(asks);
         self.lit = self.best();
     }
-    /// Changes that are each between two versions of their own, in this order.
-    pub fn read_each(&mut self, items: Vec<([Option<State>; 2], Item)>) {
-        let (each, items) = items.into_iter().unzip();
-        (self.each, self.items, self.chosen) = (each, Some(items), true);
+    /// The clash the `of`th change is, if it is one.
+    fn asked(&self, of: Option<usize>) -> Option<(&Asks, usize)> {
+        let of = of?;
+        self.asks.as_ref().filter(|asks| of < asks.len()).map(|asks| (asks, of))
+    }
+    /// Said of the picked one, where the pictures can't.
+    pub(super) fn about(&self) -> Option<String> {
+        let (asks, at) = self.asked(self.lit)?;
+        asks.about(at)
+    }
+    /// Whether everything that is asked is chosen.
+    pub(super) fn settled(&self) -> bool {
+        self.asks.as_ref().is_none_or(Asks::all_chosen)
     }
     /// Opened again, it opens where it did at first.
     pub fn afresh(&mut self) {
         (self.lit, self.chosen) = (self.best(), false);
-    }
-    /// Shows the `at`th change, and nothing of any with `None`.
-    pub fn look(&mut self, at: Option<usize>) {
-        self.lit = at;
     }
     /// What is picked is drawn.
     pub fn ready(&self) -> bool {
         self.pairs.contains_key(&self.lit)
     }
     fn states(&self, of: Option<usize>) -> [Option<State>; 2] {
-        of.and_then(|of| self.each.get(of)).unwrap_or(&self.states).clone()
+        of.and_then(|of| self.items().get(of)?.of.as_ref()).unwrap_or(&self.states).clone()
     }
-    /// Draws what it opens on, for it to be there then.
+    /// Draws what it opens on, and the first of what it asks after that, for
+    /// it to be there then.
     pub(super) fn keep(&self, versions: &Versions, now: f64, room: Room, stop: &(dyn Fn() -> bool + Sync)) {
-        let states = self.states(self.lit);
-        if states[1].is_some() {
-            pair(versions, states, self.lit.and_then(|lit| self.items().get(lit)), now, room, stop);
+        let asks = self.asks.as_ref().map_or(0, Asks::len).min(3);
+        for of in std::iter::once(self.lit).chain((0..asks).map(Some)) {
+            let states = self.states(of);
+            if states[1].is_some() {
+                pair(versions, states, of.and_then(|of| self.items().get(of)), now, room, stop);
+            }
         }
     }
     /// Nothing of it can be read.
@@ -298,9 +342,12 @@ impl Compared {
     pub fn items(&self) -> &[Item] {
         self.items.as_deref().unwrap_or_default()
     }
-    /// The change to open on: the first there is, but one that turned out to
-    /// look the same.
+    /// The change to open on: what is still asked, or the first there is, but
+    /// one that turned out to look the same.
     fn best(&self) -> Option<usize> {
+        if let Some(asks) = &self.asks {
+            return asks.open_from(0).or(Some(0));
+        }
         let same = |at: usize| self.pairs.get(&Some(at)).is_some_and(|pair| !pair.differs());
         self.items().iter().enumerate().position(|(at, item)| item.change.place.is_some() && !same(at))
     }
@@ -318,7 +365,7 @@ impl Compared {
         let differs = pair.differs();
         self.pairs.insert(at, pair);
         // It opens on a change there is something to see of.
-        if !self.chosen && self.lit == at && at.is_some() && !differs {
+        if !self.chosen && self.lit == at && at.is_some() && !differs && self.asks.is_none() {
             self.lit = self.best().or(self.lit);
             self.chosen = self.pairs.contains_key(&self.lit);
         }
@@ -326,22 +373,34 @@ impl Compared {
     /// Picks the `line`th row, or the next of the many it stands for; whether
     /// that is another change.
     pub fn pick(&mut self, line: usize) -> bool {
-        let Some(line) = parts(self.items(), self.lit).into_iter().flat_map(|part| part.lines).nth(line) else { return false };
+        let Some(line) = parts(self.items(), self.asks.as_ref(), self.lit).into_iter().flat_map(|part| part.lines).nth(line) else { return false };
         let at = self.lit.and_then(|lit| line.items.iter().position(|one| *one == lit));
         let next = Some(line.items[at.map_or(0, |at| (at + 1) % line.items.len())]);
         self.chosen = true;
         std::mem::replace(&mut self.lit, next) != next
     }
+    /// Keeps `side` of the clash whose pictures show: that clash, and the next
+    /// one nothing is chosen for.
+    fn choose(&mut self, side: Keep) -> Option<(super::conflict_sheet::Clash, Option<usize>)> {
+        let at = self.asked(self.drawn)?.1;
+        let asks = self.asks.as_mut()?;
+        let clash = asks.choose(at, side)?.clone();
+        (self.lit, self.chosen) = (Some(at), true);
+        Some((clash, asks.open_from(at)))
+    }
     /// The rows, each person's under what `heading` calls them where there is
     /// more than one, and which of them is lit.
     pub fn groups(&self, heading: impl Fn(&Part) -> String) -> (Vec<Group>, Option<usize>) {
-        let parts = parts(self.items(), self.lit);
+        let parts = parts(self.items(), self.asks.as_ref(), self.lit);
         let lit = self.lit.and_then(|lit| {
             parts.iter().flat_map(|part| &part.lines).position(|line| line.items.contains(&lit))
         });
         let several = parts.len() > 1;
         let group = |part: Part| Group {
-            heading: several.then(|| heading(&part)),
+            heading: match &self.asks {
+                Some(asks) if part.asked => Some(asks.heading.into()),
+                _ => several.then(|| heading(&part)),
+            },
             rows: part.lines.into_iter().map(|line| line.row).collect(),
         };
         (parts.into_iter().map(group).collect(), lit)
@@ -359,8 +418,13 @@ impl Compared {
     pub fn sides(&self, before: &str, after: &str, t: &Tokens) -> Vec<Side> {
         let none = Pair::default();
         let pair = self.pairs.get(&self.drawn).unwrap_or(&none);
+        let own = self.drawn.and_then(|at| self.items().get(at)).is_some_and(|item| item.mine && item.of.is_some());
+        let (before, after) = if own { ("Before", "Now") } else { (before, after) };
         let mut sides = vec![side_of(before, &pair.before, t), side_of(after, &pair.after, t)];
         sides[1].note = pair.lacks.clone().unwrap_or_default();
+        if let Some((asks, at)) = self.asked(self.drawn) {
+            asks.label(at, &mut sides);
+        }
         sides
     }
     /// The later one alone.
@@ -375,11 +439,11 @@ pub enum Place {
     Sync,
     /// The `n`th branch.
     Branch(usize),
-    /// What both changed.
-    Clash,
     /// The `n`th version of the history.
     Version(usize),
 }
+/// How long a choice is seen before the next clash comes.
+const SEEN: std::time::Duration = std::time::Duration::from_millis(350);
 /// The longest a panel waits for its first pictures before it opens.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(900);
 impl Controller {
@@ -389,7 +453,6 @@ impl Controller {
         match place {
             Place::Sync => self.sync.panel.as_mut().map(|panel| panel.compared()),
             Place::Branch(n) => self.sync.branches.as_mut()?.compared(n),
-            Place::Clash => self.sync.clash.as_mut().map(|clash| clash.compared()),
             Place::Version(n) => self.sync.history.as_mut()?.compared(n),
         }
     }
@@ -397,9 +460,32 @@ impl Controller {
         match place {
             Place::Sync => self.show_changes(),
             Place::Branch(_) => self.show_branches(),
-            Place::Clash => self.show_clash(),
             Place::Version(_) => self.show_history(),
         }
+    }
+    /// Picks the `line`th row of the panel of `place`.
+    pub(super) fn look_in(&mut self, place: Place, line: usize, cx: &mut Context<Self>) {
+        self.sync.next = None;
+        if self.compared(place).is_some_and(|(two, ..)| two.pick(line)) {
+            self.show_compared(place);
+            self.draw_compared(place, cx);
+        }
+    }
+    /// Keeps the first or the `other` side of the clash that is shown there,
+    /// `of` the merge of a branch or of a pull, and goes on to the next one
+    /// once that was seen.
+    pub(super) fn keep_in(&mut self, place: Place, other: bool, of: Option<BranchId>, cx: &mut Context<Self>) {
+        let side = if other { Keep::Theirs } else { Keep::Mine };
+        let Some((clash, next)) = self.compared(place).and_then(|(two, ..)| two.choose(side)) else { return };
+        self.sync.chosen.keep(of, &clash, side);
+        self.sync.next = next.map(|next| {
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                cx.background_executor().timer(SEEN).await;
+                let _ = this.update(cx, |v, cx| v.look_in(place, next, cx));
+            })
+        });
+        self.show_compared(place);
+        self.draw_compared(place, cx);
     }
     /// Has the panel of `place` open with its pictures in it, or without them
     /// where they take long.
@@ -438,12 +524,7 @@ impl Controller {
             return self.show_compared(place);
         }
         let Some(versions) = versions else { return };
-        let Some(next) = of.next(ahead) else {
-            if place == Place::Sync {
-                self.draw_both(cx);
-            }
-            return;
-        };
+        let Some(next) = of.next(ahead) else { return };
         let states = of.states(next);
         if states[1].is_none() {
             return;
@@ -563,7 +644,7 @@ pub mod tests {
         let of = |name: &str, shows| {
             let mut change = change(name, name, "video");
             (change.shows, change.place) = (shows, Some(place(1.)));
-            Item { change, by: None, mine: false }
+            Item::new(change, None, false)
         };
         let drawn = |after: u8| Pair {
             before: Frame::Drawn(Picture(Arc::new(vec![1])), None),

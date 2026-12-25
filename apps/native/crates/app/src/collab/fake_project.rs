@@ -342,9 +342,9 @@ pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, Vec<Item>) {
     // Each person's together, as they are read.
     let several = by.len().max(1);
     let mut theirs: Vec<Item> =
-        theirs.into_iter().enumerate().map(|(n, change)| Item { change, by: by.get(n % several).map(|who| who.name.clone()), mine: false }).collect();
+        theirs.into_iter().enumerate().map(|(n, change)| Item::new(change, by.get(n % several).map(|who| who.name.clone()), false)).collect();
     theirs.sort_by_key(|item| by.iter().position(|who| Some(&who.name) == item.by.as_ref()));
-    let mine: Vec<Item> = mine.into_iter().map(|change| Item { change, by: None, mine: true }).collect();
+    let mine: Vec<Item> = mine.into_iter().map(|change| Item::new(change, None, true)).collect();
     let mut others: Vec<Who> = ["Ana Reyes", "Kit Lindqvist"].map(who).into();
     others.extend(by.iter().filter(|who| who.name == "Sam Okafor").cloned());
     if state == "alone" {

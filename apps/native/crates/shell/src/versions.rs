@@ -7,7 +7,7 @@
 //! Pictures that aren't drawn yet fill in as they are ([`Host::show_versions`]
 //! again with the next [`Spec`]).
 use super::{
-    agent_chooser::{Shape, mark, rule, soft_ends, surface, tile},
+    agent_chooser::{Shape, mark, soft_ends, surface, tile},
     floating::Floating,
     *,
 };
@@ -15,8 +15,8 @@ use crate::{
     appkit::{native_color, native_color_alpha, retrack_pointer},
     avatar::Person,
 };
-use objc2::{AnyThread as _, Message as _};
-use objc2_foundation::{NSData, NSNotification, NSNotificationCenter};
+use objc2::{AnyThread as _, Message as _, runtime::Bool};
+use objc2_foundation::{NSData, NSNotification, NSNotificationCenter, ns_string};
 use pm_design::StripState;
 
 /// A drawn frame, a PNG.
@@ -122,7 +122,6 @@ pub enum Kind {
     Sync,
     Branches,
     History,
-    Clash,
 }
 impl Kind {
     fn command(self) -> &'static str {
@@ -130,7 +129,6 @@ impl Kind {
             Self::Sync => "sync.panel",
             Self::Branches => "sync.branches",
             Self::History => "sync.history",
-            Self::Clash => "sync.clash",
         }
     }
     fn said(self) -> &'static str {
@@ -138,9 +136,17 @@ impl Kind {
             Self::Sync => "Versions",
             Self::Branches => "Branches",
             Self::History => "Project History",
-            Self::Clash => "Conflicts",
         }
     }
+}
+
+/// Which of the two buttons has to wait for a choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Waits {
+    #[default]
+    No,
+    Button,
+    Other,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -158,16 +164,22 @@ pub struct Spec {
     pub groups: Vec<Group>,
     /// The change picked, counted through all groups.
     pub lit: Option<usize>,
-    /// What it does about it, and whether something has to be chosen first.
+    /// What it does about it, and what else can be done.
     pub button: Option<String>,
-    pub waits: bool,
+    pub other: Option<String>,
+    /// Some of it is chosen by its pictures, and one of the two waits for that.
+    pub choices: bool,
+    pub waits: Waits,
+    /// The other one is the one to press now.
+    pub other_leads: bool,
     /// What there is to pick from, in a list beside the picked one.
     pub entries: Vec<Entry>,
     pub at: usize,
     /// The last row of that list, which is no entry.
     pub more: Option<String>,
-    /// What else can be done.
-    pub other: Option<String>,
+    /// The entry whose name is being written; one past them is a new one's, in
+    /// that last row.
+    pub naming: Option<usize>,
     /// It hangs from the branch's name, where it was asked for.
     pub of_branch: bool,
 }
@@ -177,6 +189,10 @@ impl Spec {
     }
     fn ratio(&self) -> f64 {
         if self.ratio > 0. { self.ratio.clamp(0.4, 2.4) } else { 16. / 9. }
+    }
+    /// There is only the list so far.
+    fn alone(&self) -> bool {
+        !self.entries.is_empty() && self.title.is_empty()
     }
     /// The change `by` steps from the one shown.
     fn step(&self, by: isize) -> Option<usize> {
@@ -198,6 +214,8 @@ pub(super) struct ViewState {
     /// As tall as it may get.
     most: Cell<f64>,
     floating: RefCell<Option<Floating>>,
+    /// Where a name is being written: nothing is laid out again meanwhile.
+    field: RefCell<Option<Retained<NSTextField>>>,
     sender: async_channel::Sender<Command>,
 }
 impl ViewState {
@@ -207,11 +225,15 @@ impl ViewState {
             last: RefCell::default(),
             most: Cell::new(most),
             floating: RefCell::default(),
+            field: RefCell::default(),
             sender,
         })
     }
     fn send(&self, action: &str, at: usize) {
-        let args = vec![serde_json::json!(action), serde_json::json!(at)];
+        self.say(action, at.into());
+    }
+    fn say(&self, action: &str, with: serde_json::Value) {
+        let args = vec![serde_json::json!(action), with];
         let command = Command { name: self.spec.borrow().kind.command().into(), args, token: None };
         if !crate::synthetic_click::refuses(&command) {
             let _ = self.sender.try_send(command);
@@ -251,7 +273,7 @@ define_class!(
             let by = match chord(event).as_str() {
                 "up" => -1,
                 "down" => 1,
-                side @ ("left" | "right") if state.spec.borrow().kind == Kind::Clash => {
+                side @ ("left" | "right") if state.spec.borrow().sides.iter().any(|side| side.kept.is_some()) => {
                     return state.send("keep", usize::from(side == "right"));
                 }
                 "escape" => {
@@ -284,6 +306,11 @@ define_class!(
         #[unsafe(method(pick:))]
         fn pick(&self, sender: &NSControl) {
             self.ivars().send("pick", sender.tag() as usize);
+        }
+        /// The second click of two on the same one.
+        #[unsafe(method(open:))]
+        fn open(&self, sender: &NSControl) {
+            self.ivars().send("open", sender.tag() as usize);
         }
         #[unsafe(method(other:))]
         fn other(&self, _: &NSControl) {
@@ -321,6 +348,19 @@ define_class!(
         }
     }
     unsafe impl NSObjectProtocol for View {}
+    unsafe impl NSTextFieldDelegate for View {}
+    unsafe impl NSControlTextEditingDelegate for View {
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn do_command(&self, field: &NSControl, _: &NSTextView, command: objc2::runtime::Sel) -> Bool {
+            let state = self.ivars();
+            match command.name().to_bytes() {
+                b"insertNewline:" => state.say("named", field.stringValue().to_string().into()),
+                b"cancelOperation:" => state.send("unnamed", 0),
+                _ => return Bool::NO,
+            }
+            Bool::YES
+        }
+    }
 );
 impl View {
     fn new(state: Rc<ViewState>, size: NSSize, mtm: MainThreadMarker) -> Retained<Self> {
@@ -369,7 +409,8 @@ fn image(picture: &Picture) -> Option<Retained<NSImage>> {
 }
 
 define_class!(
-    /// Round what changed: a thin white line that reads on any picture.
+    /// Round what changed: four short white corners that read on any picture,
+    /// and strike nothing out beside it.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "PMVersionsMark"]
@@ -389,12 +430,14 @@ define_class!(
             let size = self.bounds().size;
             let path = NSBezierPath::bezierPath();
             path.setLineJoinStyle(NSLineJoinStyle::Round);
-            for (n, [x, y]) in clear_of(self.ivars().map(|[x, y]| [x * size.width, y * size.height])).into_iter().enumerate() {
-                let to = NSPoint::new(x, y);
-                if n == 0 { path.moveToPoint(to) } else { path.lineToPoint(to) }
+            path.setLineCapStyle(NSLineCapStyle::Round);
+            let around = clear_of(self.ivars().map(|[x, y]| [x * size.width, y * size.height]));
+            for [from, corner, to] in short(around).map(|corner| corner.map(|[x, y]| NSPoint::new(x, y))) {
+                path.moveToPoint(from);
+                path.lineToPoint(corner);
+                path.lineToPoint(to);
             }
-            path.closePath();
-            path.setLineWidth(1.);
+            path.setLineWidth(1.5);
             drawn(|| {
                 let shadow = NSShadow::new();
                 shadow.setShadowColor(Some(&native_color_alpha(0, 0.6)));
@@ -420,6 +463,21 @@ fn clear_of(corners: [[f64; 2]; 4]) -> [[f64; 2]; 4] {
         };
         let (one, other) = (away(corners[(n + 3) % 4]), away(corners[(n + 1) % 4]));
         [x + one[0] + other[0], y + one[1] + other[1]]
+    })
+}
+/// Of the lines between `corners`, what is next to each: from one side of it,
+/// over it, to the other.
+fn short(corners: [[f64; 2]; 4]) -> [[[f64; 2]; 3]; 4] {
+    const LONG: f64 = 9.;
+    std::array::from_fn(|n| {
+        let [x, y] = corners[n];
+        let toward = |[to_x, to_y]: [f64; 2]| {
+            let (dx, dy) = (to_x - x, to_y - y);
+            let long = dx.hypot(dy).max(1e-6);
+            let by = LONG.min(long / 3.) / long;
+            [x + dx * by, y + dy * by]
+        };
+        [toward(corners[(n + 3) % 4]), [x, y], toward(corners[(n + 1) % 4])]
     })
 }
 /// Whether `corners` stand round a small part of the frame: a line round most
@@ -537,7 +595,7 @@ impl LaneView {
                 drawn(|| {
                     let inside = 2. * f64::from(t.metrics.border);
                     self.body(on, inside).addClip();
-                    unsafe { NSBezierPath::clipRect(place) };
+                    NSBezierPath::clipRect(place);
                     let size = image.size();
                     // It fills its place, cut at both sides alike.
                     let across = place.size.height * size.width / size.height.max(1.);
@@ -669,6 +727,11 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             self.show(Some(&self.ivars().held));
+            // The first of the two picked it, and built the row again.
+            if event.clickCount() == 2 && self.action() == Some(sel!(pick:)) {
+                unsafe { self.sendAction_to(Some(sel!(open:)), self.target().as_deref()) };
+                return;
+            }
             if self.ivars().at_once {
                 unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
                 return;
@@ -715,10 +778,6 @@ impl Card<'_> {
         label.setAccessibilityElement(true);
         label
     }
-    fn rule(&self, y: f64) -> f64 {
-        self.view.addSubview(&rule(at(self.x, y, self.w, self.s.line), self.t, self.mtm));
-        y + self.s.line
-    }
     /// How high the heading is, whether it says one thing or two.
     fn head(&self) -> f64 {
         self.s.control + 2. * self.s.pad
@@ -735,15 +794,20 @@ impl Card<'_> {
             self.view.addSubview(&faces);
             x += w + s.pad;
         }
-        for (title, action, does) in [(&spec.button, sel!(go:), true), (&spec.other, sel!(other:), false)] {
+        let buttons = [(&spec.button, sel!(go:), Waits::Button), (&spec.other, sel!(other:), Waits::Other)];
+        for (title, action, which) in buttons {
             let Some(title) = title else { continue };
+            let (does, waits) = ((which == Waits::Other) == spec.other_leads, spec.waits == which);
             let title = NSString::from_str(title);
             let button = unsafe { NSButton::buttonWithTitle_target_action(&title, Some(self.view), Some(action), self.mtm) };
             button.setFont(Some(&NSFont::systemFontOfSize(t.typography.body.into())));
-            button.setEnabled(!does || !spec.waits);
+            button.setEnabled(!waits);
+            if waits {
+                button.setToolTip(Some(ns_string!("First choose what to keep of what both changed")));
+            }
             if does {
                 // Not yet: in grey its words can still be read.
-                button.setBezelColor((!spec.waits).then(|| native_color(t.colors.accent)).as_deref());
+                button.setBezelColor((!waits).then(|| native_color(t.colors.accent)).as_deref());
                 button.setKeyEquivalent(&NSString::from_str("\r"));
             }
             let w = wide(&button).max(s.control * 2.5);
@@ -1083,6 +1147,10 @@ impl Card<'_> {
             list.addSubview(&frame);
             let x = s.inset + wide_one + s.pad;
             let end = self.w - s.inset - if entry.current { s.mark + s.gap } else { 0. };
+            if spec.naming == Some(n) {
+                self.write(&list, &entry.name, at(x, y, end - x, row));
+                continue;
+            }
             let name = popup_label(&entry.name, t.typography.body, t.colors.text, mtm);
             let about = popup_label(&entry.about, t.text(pm_design::Text::Caption).size, t.colors.muted, mtm);
             let half = (row / 2. - s.gap).floor();
@@ -1118,11 +1186,35 @@ impl Card<'_> {
         let plus = mark("plus", s.mark, t.colors.secondary, mtm);
         plus.setFrame(at(self.left(), y + ((s.row - s.mark) / 2.).floor(), s.mark, s.mark));
         self.view.addSubview(&plus);
+        if spec.naming == Some(spec.entries.len()) {
+            let x = self.left() + s.mark + s.gap;
+            self.write(self.view, "", at(x, y, self.left() + self.inner() - x, s.row));
+            return y + s.row + s.lane;
+        }
         let words = popup_label(more, t.typography.body, t.colors.text, mtm);
         line_of(&words, self.left() + s.mark + s.gap, y, s.row, self.inner() - s.mark - s.gap);
         self.view.addSubview(&words);
         self.view.addSubview(&self.press((self.view, under), whole, 0, sel!(more:), false, more));
         y + s.row + s.lane
+    }
+    /// The field a name is written in, in the middle of `band`: Return says
+    /// it, Escape leaves it.
+    fn write(&self, on: &View, name: &str, band: NSRect) {
+        let field = NSTextField::new(self.mtm);
+        field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+        field.setFont(Some(&NSFont::systemFontOfSize(self.t.typography.body.into())));
+        field.setStringValue(&NSString::from_str(name));
+        field.setPlaceholderString(Some(ns_string!("Name")));
+        field.setAccessibilityLabel(Some(ns_string!("Name")));
+        if let Some(cell) = field.cell() {
+            cell.setScrollable(true);
+            cell.setUsesSingleLineMode(true);
+        }
+        unsafe { field.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(self.view))) };
+        // Its words stand where the name did.
+        place(&field, band.origin.x - self.s.gap, band.origin.y, band.size.height, band.size.width + self.s.gap);
+        on.addSubview(&field);
+        *self.view.ivars().field.borrow_mut() = Some(field);
     }
     /// The ground of a row in `frame`: put in before its words.
     fn under(&self, on: &View, frame: NSRect) -> Retained<NSBox> {
@@ -1212,6 +1304,13 @@ pub fn room(t: &Tokens, ratio: f64, two: bool, beside: bool) -> ((f64, f64), u32
     ((w - 2. * s.lane, film.max(16.)), longest as u32)
 }
 
+/// Has the name that is to be written written, all of it picked.
+fn write_name(view: &View) {
+    let field = view.ivars().field.borrow().clone();
+    if let (Some(field), Some(window)) = (field, view.window()) {
+        window.makeFirstResponder(Some(&field));
+    }
+}
 /// Everything in the panel; its size with room for the cards' shadows.
 fn build(view: &View, t: &Tokens) -> NSSize {
     let mtm = view.mtm();
@@ -1251,7 +1350,7 @@ fn build(view: &View, t: &Tokens) -> NSSize {
                 y + h + pad
             }
             // Words stand closer to the heading than faces do.
-            sides => c.pair(if sides[0].people.is_empty() { y - pad / 2. } else { y }) + pad,
+            _ => c.pair(if spec.choices { y } else { y - pad / 2. }) + pad,
         };
         let y = if spec.rows() > 0 { c.list(y - lane, most, kept) } else { y };
         done(y);
@@ -1268,8 +1367,17 @@ fn build(view: &View, t: &Tokens) -> NSSize {
         done(lowest);
         // Another one's rows start at the top.
         let same = state.last.borrow().as_ref().is_some_and(|last| last.at == spec.at);
-        let (width, y) = compared(l.x + l.w + gutter, width(t, true), kept.get(1).copied().filter(|_| same));
-        (width, lowest.max(y))
+        if spec.alone() {
+            (l.x + l.w - shadow, lowest)
+        } else {
+            let there = view.subviews().len();
+            let (width, y) = compared(l.x + l.w + gutter, width(t, true), kept.get(1).copied().filter(|_| same));
+            // It comes up beside the list, which stays where it is.
+            if state.last.borrow().as_ref().is_some_and(Spec::alone) {
+                view.subviews().iter().skip(there).for_each(|view| come_up(&view, t));
+            }
+            (width, lowest.max(y))
+        }
     };
     view.soften();
     *state.last.borrow_mut() = Some(spec);
@@ -1277,12 +1385,12 @@ fn build(view: &View, t: &Tokens) -> NSSize {
 }
 
 /// Clicks the panel's button as `computer_use_panel` does, then as a person,
-/// for a pull and for a clash: what the first found, and how many commands
-/// each sent.
+/// for a pull and for a merge that stopped: what the first found, and how many
+/// commands each sent.
 pub fn click_versions_button(mtm: MainThreadMarker) -> Vec<(crate::synthetic_click::Clicked, [usize; 2])> {
     let sides = ["Now", "After"].map(|caption| Side { caption: caption.into(), ..Side::default() }).to_vec();
     let pull = Spec { title: "Ana Reyes".into(), button: Some("Pull".into()), sides, ..Spec::default() };
-    let clash = Spec { kind: Kind::Clash, ..pull.clone() };
+    let merge = Spec { button: Some("Merge into Main".into()), choices: true, of_branch: true, ..pull.clone() };
     let click = |spec: Spec| {
         let (sender, sent) = async_channel::unbounded();
         let state = ViewState::new(spec, 600., sender);
@@ -1311,7 +1419,7 @@ pub fn click_versions_button(mtm: MainThreadMarker) -> Vec<(crate::synthetic_cli
         window.close();
         (clicked, [agents, persons])
     };
-    vec![click(pull), click(clash)]
+    vec![click(pull), click(merge)]
 }
 
 impl Host {
@@ -1346,20 +1454,31 @@ impl Host {
             self.close_versions();
         }
         if let Some(open) = self.versions.as_ref().filter(|open| open.floating.is_open()) {
-            if *open.view.ivars().spec.borrow() == spec {
+            let state = open.view.ivars();
+            if *state.spec.borrow() == spec {
                 return;
             }
-            *open.view.ivars().spec.borrow_mut() = spec;
+            let was = state.spec.replace(spec).naming;
+            let now = state.spec.borrow().naming;
+            if now.is_some() && was == now {
+                return;
+            }
+            state.field.replace(None);
+            if was.is_some() {
+                if let Some(window) = open.view.window() {
+                    window.makeFirstResponder(Some(&open.view));
+                }
+            }
             let size = build(&open.view, &self.tokens);
             open.view.setFrameSize(size);
             open.floating.fit(size);
+            write_name(&open.view);
             return;
         }
         // Off the window's end while its button is in the toolbar's overflow.
         let button = match spec.kind {
-            Kind::Clash if spec.of_branch => self.branch_button().or_else(|| self.sync_button()),
-            Kind::Sync | Kind::Clash => self.sync_button(),
-            Kind::Branches | Kind::History => self.branch_button().or_else(|| self.sync_button()),
+            Kind::Sync if !spec.of_branch => self.sync_button(),
+            _ => self.branch_button().or_else(|| self.sync_button()),
         };
         let from = button.unwrap_or_else(|| {
             let frame = self.window.frame();
@@ -1386,11 +1505,13 @@ impl Host {
         floating.show(&view);
         // Which end is up is known once it is among the others.
         view.soften();
+        write_name(&view);
         self.versions = Some(Versions { floating, view });
     }
     /// Draws what is open again: somebody's photo came.
     pub fn draw_versions_again(&self) {
-        if let Some(open) = self.versions.as_ref().filter(|open| open.floating.is_open()) {
+        let written = |open: &&Versions| open.view.ivars().field.borrow().is_none();
+        if let Some(open) = self.versions.as_ref().filter(|open| open.floating.is_open()).filter(written) {
             build(&open.view, &self.tokens);
         }
     }
@@ -1435,6 +1556,7 @@ mod tests {
     #[test]
     fn what_goes_away_or_comes_is_where_only_the_other_version_runs() {
         assert_eq!(clear_of([[10., 10.], [50., 10.], [50., 20.], [10., 20.]]), [[4., 4.], [56., 4.], [56., 26.], [4., 26.]]);
+        assert_eq!(short([[4., 4.], [56., 4.], [56., 26.], [4., 26.]])[0], [[4., 4. + 22. / 3.], [4., 4.], [13., 4.]]);
         assert_eq!(beside([0., 1.], Some([0., 0.8])), [[0.8, 1.]], "cut from the end");
         assert_eq!(beside([0.1, 0.4], Some([0.5, 0.8])), [[0.1, 0.4]], "moved clear of it");
         assert_eq!(beside([0.1, 0.9], Some([0.3, 0.5])), [[0.1, 0.3], [0.5, 0.9]]);

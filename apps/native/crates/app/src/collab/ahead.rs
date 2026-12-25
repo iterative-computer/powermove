@@ -42,13 +42,12 @@ impl Controller {
                 let versions = v.versions()?;
                 let (ratio, now, seen, t) = (v.frame_ratio(), v.time(), v.sync.drawn.clone(), v.host.borrow().tokens.clone());
                 let beside = [false, true].map(|two| room(&t, ratio, two, true));
-                let clash = room(&t, ratio, true, false);
                 Some(cx.background_spawn(async move {
                     let newest: Vec<_> = history.branches().ok()?.into_iter().map(|branch| branch.newest.id).collect();
                     let stop = || ends.load(Ordering::Relaxed);
                     if newest != seen {
                         // What can't be read now is said when it is opened.
-                        let _ = branches::draw_first(&history, &versions, ratio, now, [beside[0], beside[1], clash], &stop);
+                        let _ = branches::draw_first(&history, &versions, ratio, now, beside, &stop);
                         let _ = history_panel::draw_first(&history, &versions, ratio, now, beside, &stop);
                     }
                     (!stop()).then_some(newest)

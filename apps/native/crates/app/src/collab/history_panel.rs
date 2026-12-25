@@ -8,7 +8,6 @@ use super::{
     history_sheet::when,
 };
 use crate::{
-    dialogs::{Field, NativePiece},
     session::Controller,
     sharing::Ask,
     versions::{State, Versions, Want},
@@ -65,6 +64,8 @@ struct Listed {
 /// The open history.
 pub struct History {
     known: Listed,
+    /// The picked one's name is being written.
+    naming: bool,
     limit: usize,
     /// There are older ones than these.
     older: bool,
@@ -115,7 +116,7 @@ fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64) -> Res
 /// What `of` changed, what is seen best first.
 fn changed(versions: &Versions, id: ObjectId, base: Option<ObjectId>) -> Vec<Item> {
     let changes = base.and_then(|base| versions.changes(&State::Version(base), &State::Version(id)).ok()).unwrap_or_default();
-    sorted(changes.into_iter().map(|change| Item { change, by: None, mine: true }).collect())
+    sorted(changes.into_iter().map(|change| Item::new(change, None, true)).collect())
 }
 /// A version's own small picture: of what it changed, where that is seen best.
 fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, now: f64) -> Want {
@@ -228,6 +229,7 @@ impl Controller {
                 let at = at.min(all.len() - 1);
                 v.sync.history = Some(History {
                     known: Listed { all, at },
+                    naming: false,
                     limit,
                     older,
                     extensions,
@@ -264,7 +266,7 @@ impl Controller {
                 let _ = this.update(cx, |v, cx| {
                     let Some(open) = v.sync.history.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return };
                     let Some(one) = open.known.all.get_mut(n) else { return };
-                    one.two.read(states, changes.into_iter().map(|change| Item { change, by: None, mine: true }).collect());
+                    one.two.read(states, changes.into_iter().map(|change| Item::new(change, None, true)).collect());
                     v.show_history();
                     v.draw_compared(Place::Version(n), cx);
                 });
@@ -281,7 +283,8 @@ impl Controller {
         let Some(open) = &mut self.sync.history else { return };
         open.known.all[at].two.follow();
         let more = open.extensions.then(|| "Versions of Extensions…".to_owned());
-        let spec = spec(&open.known, &self.sync.people, more, &self.host.borrow().tokens);
+        let mut spec = spec(&open.known, &self.sync.people, more, &self.host.borrow().tokens);
+        spec.naming = open.naming.then_some(at);
         self.host.borrow_mut().show_versions(spec);
     }
     /// Every version's own small picture, one after another: of what it
@@ -318,9 +321,13 @@ impl Controller {
         let at = args.get(1).and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
         let Some(open) = &mut self.sync.history else { return };
         let picked = open.known.at;
-        let (id, name) = (open.known.all[picked].id, open.known.all[picked].name.clone());
+        let id = open.known.all[picked].id;
         match args.first().and_then(|action| action.as_str()) {
             Some(action @ ("pick" | "menu")) if at < open.known.all.len() => {
+                if std::mem::take(&mut open.naming) && at == picked {
+                    self.show_history();
+                    return;
+                }
                 if at != picked {
                     open.known.at = at;
                     let (last, limit) = (at + 1 == open.known.all.len() && open.older, open.limit);
@@ -347,8 +354,29 @@ impl Controller {
                 self.host.borrow_mut().close_versions();
                 self.ask_to_restore(&id.to_string(), cx);
             }
-            Some("other" | "name") => self.name_version(id, name, cx),
-            Some("unname") => self.do_with_version(Ask::NameVersion(id, None), cx),
+            Some(how @ ("other" | "name" | "unnamed")) => {
+                open.naming = how != "unnamed";
+                self.show_history();
+            }
+            Some("named") => {
+                open.naming = false;
+                // As everybody will see it: one line, no longer than there is room for.
+                let name = args.get(1).and_then(serde_json::Value::as_str).and_then(pm_project_history::label);
+                let one = &mut open.known.all[picked];
+                let other = name.is_some() && name != one.name;
+                if other {
+                    one.name = name.clone();
+                }
+                self.show_history();
+                if other {
+                    self.share_or_say(Ask::NameVersion(id, name), cx);
+                }
+            }
+            Some("unname") => {
+                open.known.all[picked].name = None;
+                self.show_history();
+                self.share_or_say(Ask::NameVersion(id, None), cx);
+            }
             Some("branch") => {
                 self.host.borrow_mut().close_versions();
                 self.branch_from(Some(id), cx);
@@ -372,17 +400,6 @@ impl Controller {
         let (x, y) = host.pointer();
         host.context_menu(&rows, x, y);
     }
-    fn name_version(&mut self, id: ObjectId, name: Option<String>, cx: &mut Context<Self>) {
-        self.host.borrow_mut().close_versions();
-        let mut field = Field::new("name", "Name", NativePiece::TextField, vec![name.clone().unwrap_or_default()]);
-        field.placeholder = Some("First Cut".into());
-        let title = if name.is_some() { "Rename Version" } else { "Name This Version" };
-        self.ask_for_name(title, "Save", None, field, cx, move |name| Ask::NameVersion(id, Some(name)));
-    }
-    fn do_with_version(&mut self, ask: Ask, cx: &mut Context<Self>) {
-        self.host.borrow_mut().close_versions();
-        self.share_or_say(ask, cx);
-    }
 }
 
 #[cfg(test)]
@@ -392,7 +409,7 @@ mod tests {
 
     fn one(n: u8, time: i64) -> One {
         let mut two = Compared::new(16. / 9.);
-        two.read([None, None], vec![Item { change: change("Title", "Title: new text", "text"), by: None, mine: true }]);
+        two.read([None, None], vec![Item::new(change("Title", "Title: new text", "text"), None, true)]);
         One {
             id: ObjectId::from_hex(format!("{n:040x}").as_bytes()).unwrap(),
             base: Some(ObjectId::from_hex(format!("{:040x}", n + 1).as_bytes()).unwrap()),

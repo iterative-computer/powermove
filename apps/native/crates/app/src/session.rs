@@ -6604,12 +6604,11 @@ impl Controller {
             "sync" => self.sync_clicked(cx),
             "sync.panel" => self.changes_panel(&cmd.args, cx),
             "sync.branches" => self.branches_panel(&cmd.args, cx),
-            "sync.clash" => self.clash_panel(&cmd.args, cx),
             "sync.history" => self.history_panel(&cmd.args, cx),
             "version.go" | "version.branch" | "version.name" | "version.unname" => {
                 self.history_panel(&[cmd.name.trim_start_matches("version.").into()], cx)
             }
-            "branch.rename" | "branch.remove" => {
+            "branch.open" | "branch.merge" | "branch.ask" | "branch.rename" | "branch.remove" => {
                 self.branches_panel(&[cmd.name.trim_start_matches("branch.").into()], cx)
             }
             "newBranch" => self.new_branch(cx),

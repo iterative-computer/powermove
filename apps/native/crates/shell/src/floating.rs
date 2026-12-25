@@ -21,6 +21,9 @@ struct Inner {
     room: NSRect,
     /// Room round the cards for their shadows.
     shadow: f64,
+    /// As wide as it opened: it is about the middle of what it hangs from, and
+    /// what comes beside it later moves none of it.
+    wide: Cell<Option<f64>>,
     gap: f64,
     motion: pm_design::Motion,
     /// Fades only.
@@ -65,6 +68,7 @@ impl Floating {
             from,
             room: inset(agent_chooser::intersection(parent.frame(), visible), shape.gap),
             shadow: shape.shadow,
+            wide: Cell::new(None),
             gap: shape.offset,
             motion: t.motion,
             still: t.accessibility.reduce_motion,
@@ -193,7 +197,9 @@ impl Floating {
     pub(super) fn fit(&self, size: NSSize) {
         let inner = self.0.borrow();
         let cards = NSSize::new(size.width - 2. * inner.shadow, size.height - 2. * inner.shadow);
-        let lead = (cards.width - inner.from.size.width) / 2.;
+        let wide = inner.wide.get().unwrap_or(cards.width);
+        inner.wide.set(Some(wide));
+        let lead = (wide - inner.from.size.width) / 2.;
         let at = agent_chooser::placement(cards, inner.from, lead, inner.room, inner.gap);
         let origin = NSPoint::new((at.origin.x - inner.shadow).round(), (at.origin.y - inner.shadow).round());
         inner.window.setFrame_display(NSRect::new(origin, size), true);
