@@ -1,8 +1,9 @@
 //! Asking someone in a shared project to render it, from the Export sheet:
 //! who can, how far they are, and the video they send back. The sheet shows
 //! what [`Asking::shown`] says and sends what is pressed back here.
-use super::render_sheet::listed;
+use super::{render_sheet::{self, listed}, settings::sure, told::Told};
 use crate::{
+    alert::Button,
     session::Controller,
     sharing::{Ask, AskedRender, Done},
 };
@@ -17,6 +18,8 @@ use pm_cloud_client::{
     },
 };
 use pm_compat_runner::shared_mac::{By, roomy};
+use pm_mcp::services::VideoOptions;
+use pm_promedia::export_panel::Options;
 use pm_protocol::priority::ExportFormat;
 use serde_json::{Value, json};
 use std::{
@@ -27,6 +30,8 @@ use std::{
 
 /// How often the open sheet asks how far it is.
 const EVERY: Duration = Duration::from_secs(5);
+/// What an agent does first: who renders draws what the project's others have.
+const NOT_PUSHED: &str = "What’s on screen isn’t what the others have yet. Pull what is newer, push this project, then ask again.";
 
 /// What the Export sheet knows of the open project's renders by others.
 #[derive(Default)]
@@ -53,7 +58,7 @@ enum Video {
 type Read = Option<(RenderPeople, Option<RenderRequest>)>;
 
 /// Whether `person` has all the version needs, or what they lack.
-fn lacks(person: &RenderPerson, people: &RenderPeople) -> Vec<String> {
+pub(super) fn lacks(person: &RenderPerson, people: &RenderPeople) -> Vec<String> {
     let theirs = |by: &Option<pm_cloud_client::wire::sync::Who>| {
         by.as_ref().is_some_and(|who| who.id == person.user.id)
     };
@@ -315,7 +320,7 @@ impl Controller {
 
     /// Ask was pressed: `to`, their account, and the sheet's `options`.
     pub(crate) fn ask_someone(&mut self, input: &Value, cx: &mut Context<Self>) {
-        let (Some(published), Some(to)) = (&self.published, input["to"].as_str()) else {
+        let Some(to) = input["to"].as_str() else {
             return;
         };
         let mut options = input["options"].clone();
@@ -323,16 +328,73 @@ impl Controller {
             // Made from the originals, whatever this Mac's own exports use.
             options.remove("useProxies");
         }
-        let planned = pm_builtins::delivery::options(&options)
-            .and_then(|options| pm_builtins::delivery::plan(&published.snapshot, &options, self.time()));
-        let asked = planned.and_then(|planned| {
-            Ok(AskedRender {
-                id: Uuid::random().map_err(|e| e.to_string())?,
-                to: to.to_owned(),
-                comp: published.snapshot.render_comp(),
-                settings: planned.settings.ok_or("Nothing to render")?,
-            })
-        });
+        let options = pm_builtins::delivery::options(&options);
+        let asked = options.and_then(|options| self.render_to_ask(to, &options));
+        self.ask_for(asked, cx);
+    }
+    /// The open composition as `options` say it, for `to` to render.
+    fn render_to_ask(&self, to: &str, options: &Options) -> Result<AskedRender, String> {
+        let published = self.published.as_ref().ok_or("Nothing to render")?;
+        let planned = pm_builtins::delivery::plan(&published.snapshot, options, self.time())?;
+        Ok(AskedRender {
+            id: Uuid::random().map_err(|e| e.to_string())?,
+            to: to.to_owned(),
+            comp: published.snapshot.render_comp(),
+            settings: planned.settings.ok_or("Nothing to render")?,
+        })
+    }
+    /// An agent has the person ask `name`, whose account is `to`: they see
+    /// whom and for what, once the others have what is on screen.
+    pub(super) fn agent_asks_for(&mut self, to: String, name: String, video: VideoOptions, told: Told, cx: &mut Context<Self>) {
+        let options = self.agent_options(&video);
+        let asked = match options.and_then(|options| self.render_to_ask(&to, &options)) {
+            Ok(asked) => asked,
+            Err(why) => return told.failed(&why),
+        };
+        let Some(look) = self.sharing_look(cx).filter(|_| !self.edited()) else {
+            return told.failed(NOT_PUSHED);
+        };
+        let title = format!("Ask {name} to render “{}”?", self.composition_name());
+        let says = format!(
+            "{}, {}. {name} sees it in Powermove, and can say no. The video goes to the project when it’s done.",
+            render_sheet::video(&asked.settings),
+            render_sheet::size(&asked.settings)
+        );
+        let look = cx.background_spawn(async move { look() });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let looked = look.await;
+            let window = match looked {
+                Ok(Some(state)) if state.ahead + state.behind.count() == 0 => {
+                    this.update(cx, |v, _| v.at().window)
+                }
+                Ok(_) => return told.failed(NOT_PUSHED),
+                Err(error) => return told.failed(&super::why(&error)),
+            };
+            let Ok(window) = window else { return };
+            cx.update(|cx| {
+                sure(&window, title, says, Button::new("Ask", true).default(), cx, move |cx| {
+                    let _ = this.update(cx, |v, cx| v.telling(told, cx, |v, cx| v.ask_for(Ok(asked), cx)));
+                })
+            });
+        })
+        .detach();
+    }
+    /// An agent's `video` as the Export sheet's options.
+    fn agent_options(&self, video: &VideoOptions) -> Result<Options, String> {
+        let comp = self.composition().ok_or("Nothing to render")?;
+        let number = |key: &str| comp.get(key).and_then(crate::node_number);
+        let frame = json!({ "w": number("w"), "h": number("h"), "fps": number("fps") });
+        crate::mcp_services::sheet_options(&frame, video).map_err(|error| error.message)
+    }
+    fn composition(&self) -> Option<&pm_model::Node> {
+        let snapshot = &self.published.as_ref()?.snapshot;
+        pm_kernel::model::comp_node(snapshot.root()?, Some(&snapshot.render_comp()))
+    }
+    fn composition_name(&self) -> String {
+        let name = self.composition().and_then(|comp| crate::node_string(comp.get("name")?));
+        name.unwrap_or("Untitled").to_owned()
+    }
+    fn ask_for(&mut self, asked: Result<AskedRender, String>, cx: &mut Context<Self>) {
         self.builtins.asking.refused = None;
         let busy = "The project is still being pushed or pulled. Ask again when that’s done.";
         let asked = asked.and_then(|asked| {
@@ -346,15 +408,24 @@ impl Controller {
     }
     /// What came of it.
     pub(crate) fn asked_someone(&mut self, done: Result<Done, Error>) {
+        let told = std::mem::take(&mut self.sync.agent);
         let asking = &mut self.builtins.asking;
         asking.waits = false;
         match done {
-            Ok(Done::Asked(render)) => (asking.render, asking.video) = (Some(*render), None),
+            Ok(Done::Asked(render)) => {
+                told.done(json!({ "asked": render.to.as_ref().map(|who| &who.name) }));
+                (asking.render, asking.video) = (Some(*render), None);
+            }
             Ok(_) => {
+                told.failed(NOT_PUSHED);
                 let why = "What’s on screen isn’t pushed yet, so nobody else has it.";
                 asking.refused = Some((why.into(), true));
             }
-            Err(error) => asking.refused = Some((super::why(&error), false)),
+            Err(error) => {
+                let why = super::why(&error);
+                told.failed(&why);
+                asking.refused = Some((why, false));
+            }
         }
         self.show_asking();
     }

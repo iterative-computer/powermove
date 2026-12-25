@@ -3,9 +3,11 @@
 //! would open themselves, filled in, and hears through [`Told`] what they did
 //! with it: nothing here answers one.
 use super::{
+    ask_render,
     extensions::called,
     invite_sheet, notices, paying,
     person::{self, At},
+    render_sheet,
     settings::{self, For, dollars, role},
     share_sheet::{self, Fill, addressed},
     team_sheet,
@@ -22,6 +24,7 @@ use pm_cloud_client::{
         sync::ExtensionTree,
     },
 };
+use pm_mcp::services::VideoOptions;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -460,6 +463,7 @@ impl Request<'_> {
                 self.project()?;
                 prepared("Pull this project".into(), |to, cx| to.project(cx, Controller::agent_pulls))
             }
+            "render" => self.render(),
             what @ ("reviewChange" | "useNewest" | "keepTogether") => {
                 let (what, id) = (what.to_owned(), self.text("extension")?);
                 let asks = match what.as_str() {
@@ -568,6 +572,31 @@ impl Request<'_> {
             }
             other => Err(format!("“{other}” isn’t something to ask for.")),
         }
+    }
+    /// Someone else in the project whose Mac has what it takes.
+    fn render(&self) -> Prepares<Prepared> {
+        let (who, project) = (self.text("who")?, self.project()?);
+        let video = VideoOptions::parse(&self.request["video"]).map_err(|error| error.message)?;
+        let could = self.cloud.render_people(&project.id).map_err(why)?;
+        if could.commit.is_none() {
+            return Err("Nobody else has this project yet: ask to “push” it first.".into());
+        }
+        let known = self.cloud.project_people(&project.id).map_err(why)?.people;
+        let named = |id: &str| known.iter().any(|one| one.person.id == id && is(&one.person, &who));
+        let one = only(&could.people, "person to ask", |p| p.user.name.clone(), |p| {
+            p.user.id == who || same(&p.user.name, &who) || named(&p.user.id)
+        })?;
+        let name = one.user.name.clone();
+        if one.seen.is_none() {
+            return Err(format!("{name} hasn’t had Powermove open this week."));
+        }
+        match &ask_render::lacks(&one, &could)[..] {
+            [] => {}
+            files => return Err(format!("{name}’s Mac doesn’t have {}.", render_sheet::listed(files))),
+        }
+        prepared(format!("Ask {name} to render “{}”", project.name), move |to, cx| {
+            to.project(cx, |v, told, cx| v.agent_asks_for(one.user.id, name, video, told, cx))
+        })
     }
     fn who(&self) -> Prepares<String> {
         let who = self.text("who")?;
@@ -804,6 +833,7 @@ mod tests {
             (&guest, json!({"do": "leaveProject"}), "Leave “Harbour Documentary”"),
             (&team, json!({"do": "stopSharing"}), "Stop sharing “Spring Campaign”"),
             (&team, json!({"do": "push"}), "Push this project"),
+            (&team, json!({"do": "render", "who": "@ana", "video": {"format": "prores"}}), "Ask Ana Reyes to render “Spring Campaign”"),
             (&team, json!({"do": "reviewChange", "extension": "soft-glow"}), "Add or undo the guest’s change to “Soft Glow”"),
             (&team, json!({"do": "block", "extension": "soft-glow"}), "Block this version of “Soft Glow”?"),
             (&team, json!({"do": "unblock", "extension": "paper-tear"}), "Let the blocked version of “Paper Tear” run again"),
@@ -843,6 +873,11 @@ mod tests {
             (&team, json!({"do": "restoreWorkspace"}), "isn’t deleted"),
             (&team, json!({"do": "storage", "gb": 7}), "gb has to be one of"),
             (&own, json!({"do": "join", "invite": fake::id(9)}), "no such invite"),
+            (&own, json!({"do": "render", "who": "Ana Reyes"}), "isn’t shared yet"),
+            (&team, json!({"do": "render", "who": "me"}), "no such person to ask"),
+            (&team, json!({"do": "render", "who": "Sam Okafor"}), "Sam Okafor’s Mac doesn’t have Interview Take 2.mov"),
+            (&team, json!({"do": "render", "who": "kit"}), "hasn’t had Powermove open"),
+            (&team, json!({"do": "render", "who": "ana", "video": {"width": 640}}), "custom size"),
             (&own, json!({"do": "yes"}), "isn’t something to ask for"),
         ] {
             let asked = asks(&cloud, link, request.clone());

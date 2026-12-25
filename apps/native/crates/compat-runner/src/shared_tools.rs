@@ -5,6 +5,10 @@ use pm_cloud_client::{
     Error,
     library::{self, Kept, Standing, Syncing},
     shared::{Answers, Asked, Extension, Pull, Pulled, Push, Pushed, Question, Shared, Side},
+    wire::{
+        renders::{RenderRequest, RenderState},
+        sync::Who,
+    },
 };
 use pm_ext_history::{Choice as FileChoice, diff};
 use pm_kernel::project_merge::Choice;
@@ -33,10 +37,29 @@ pub fn call(shared: &Shared<'_>, tool: &str, args: &Value) -> pm_mcp::Result<Val
     Ok(said)
 }
 
+/// How many renders asked for are read, the newest first.
+const RENDERS: usize = 10;
+fn render(of: &RenderRequest) -> Value {
+    let name = |who: &Option<Who>| who.as_ref().map(|who| who.name.clone());
+    let mut said = json!({
+        "from": name(&of.from), "to": name(&of.to), "at": pm_mcp::utc((of.asked_at.0 / 1000).max(0) as u64),
+        "state": format!("{:?}", of.state).to_lowercase(),
+    });
+    match of.state {
+        RenderState::Accepted => said["percent"] = json!(of.drawn / 10),
+        RenderState::Failed => said["why"] = json!(of.failure.as_ref().map(|failure| failure.reason)),
+        _ => {}
+    }
+    said
+}
 fn status(shared: &Shared<'_>) -> Result<Value, Error> {
-    let Some(state) = shared.check()? else {
+    let (Some(state), Some(link)) = (shared.check()?, shared.link()?) else {
         return Ok(json!({ "shared": false }));
     };
+    let mut renders = shared.cloud.renders(&link.project)?;
+    let own = |who: &Option<Who>| who.as_ref().is_some_and(|who| who.id == shared.account.id);
+    renders.retain(|one| own(&one.from) || own(&one.to));
+    renders.sort_by_key(|one| std::cmp::Reverse(one.asked_at));
     Ok(json!({
         "shared": true,
         "role": format!("{:?}", state.role).to_lowercase(),
@@ -50,6 +73,7 @@ fn status(shared: &Shared<'_>) -> Result<Value, Error> {
         "waiting": state.waiting,
         "blocked": state.blocked.iter().map(|extension| &extension.id).collect::<Vec<_>>(),
         "guestsChanges": state.guests_changes.iter().map(|change| &change.1).collect::<Vec<_>>(),
+        "renders": renders.iter().take(RENDERS).map(render).collect::<Vec<_>>(),
     }))
 }
 

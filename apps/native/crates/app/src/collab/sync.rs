@@ -293,7 +293,7 @@ impl Controller {
     pub(super) fn sharing_status<'a>(&self, cx: &'a App) -> Option<&'a Status> {
         crate::sharing::status(&self.session.as_ref()?.project, cx)
     }
-    fn edited(&self) -> bool {
+    pub(super) fn edited(&self) -> bool {
         self.published.as_ref().is_some_and(|p| p.dirty)
     }
     /// Puts how the project stands on the titlebar.

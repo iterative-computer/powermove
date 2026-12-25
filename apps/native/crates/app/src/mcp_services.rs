@@ -1259,7 +1259,7 @@ impl EngineJobs {
 /// An agent's export as the Export sheet's options
 /// ([`pm_builtins::delivery::agent_options`]): the composition's size and
 /// rate, with the sheet's options the agent gave laid over them.
-fn sheet_options(
+pub(crate) fn sheet_options(
     project: &serde_json::Value,
     agent: &pm_mcp::services::VideoOptions,
 ) -> Result<pm_promedia::export_panel::Options> {

@@ -349,6 +349,8 @@ pub fn native_tools() -> &'static Vec<Value> {
     NATIVE.get_or_init(|| {
         let mut tools: Vec<Value> = serde_json::from_str(include_str!("../fixtures/native-tools.json"))
             .expect("native tools");
+        let ask = tools.iter_mut().find(|tool| tool["name"] == "ask_person").expect("ask_person");
+        ask["inputSchema"]["properties"]["video"] = asked_video();
         tools.extend(speed_catalog()["tools"].as_array().unwrap().iter().cloned());
         tools.push(serde_json::json!({
             "name": "update_svg_from_file",
@@ -360,6 +362,23 @@ pub fn native_tools() -> &'static Vec<Value> {
         tools.push(serde_json::from_str(include_str!("../fixtures/effect-lab-native-tool.json"))
             .expect("native effect lab tool"));
         tools
+    })
+}
+/// What someone can be asked to render: the video `export_video` makes, but
+/// for what is only this Mac's.
+fn asked_video() -> Value {
+    let export = tools().iter().find(|tool| tool["name"] == "export_video").expect("export_video");
+    let mut properties = serde_json::Map::new();
+    for key in [
+        "format", "range", "audio", "motionBlur", "alpha", "profile", "codec", "quality", "scale", "width", "height",
+        "fps", "dynamicRange", "colorTag", "captionsBurn",
+    ] {
+        properties.insert(key.into(), export["inputSchema"]["properties"][key].clone());
+    }
+    properties["format"] = serde_json::json!({"type": "string", "enum": ["mp4", "prores", "webm"]});
+    serde_json::json!({
+        "type": "object", "additionalProperties": false, "properties": properties,
+        "description": "render: the video asked for, as export_video takes it. Default: an mp4 of the whole composition at its size."
     })
 }
 fn speed_catalog() -> &'static Value {
