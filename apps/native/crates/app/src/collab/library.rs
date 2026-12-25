@@ -615,6 +615,8 @@ fn bring(who: For, id: ExtensionCloudId, to: Option<Workspace>, together: bool, 
             }
         });
     };
+    // One in no workspace goes there itself; there are no two to speak of.
+    let copied = home.and_then(|home| library_sync::of(&home, cx)).is_some_and(|of| line(of, &id).is_some());
     let title = format!("Add “{}” to {}?", called(name.as_str()), to.name);
     let options = asking::together_or_not(&to.name, true, false);
     let go = move |who: For, together: bool, at: At, cx: &mut App| {
@@ -627,8 +629,6 @@ fn bring(who: For, id: ExtensionCloudId, to: Option<Workspace>, together: bool, 
             Err(why) => over(&who, Err(why), cx),
         });
     };
-    // One in no workspace goes there itself; there are no two to speak of.
-    let copied = home.and_then(|home| library_sync::of(&home, cx)).is_some_and(|of| line(of, &id).is_some());
     if !copied {
         return go(who, false, at, cx);
     }
