@@ -89,6 +89,7 @@ impl<'a> Values<'a> {
                     object: None,
                     property: None,
                     said: [None, None],
+                    chosen: None,
                 });
                 ours.cloned()
             }

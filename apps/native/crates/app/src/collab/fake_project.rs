@@ -72,6 +72,25 @@ fn conflict(object: &str, property: &str, path: &str, unit: &str, mine: Value, t
         composition: Some("Main".into()),
         object: Some(object.into()),
         property: Some(property.into()),
+        chosen: None,
+    }
+}
+/// The other closed a gap, and the person added something after it.
+fn gap() -> Conflict {
+    let gap = pm_model::json::parse(r#"{"at": 4, "by": -2, "gaps": 1}"#).ok();
+    Conflict {
+        id: "Gap".into(),
+        kind: ConflictKind::Gap,
+        file: "comps/main/comp.json".into(),
+        path: vec![],
+        base: None,
+        said: ["Leave", "Move"].map(|side| Some(side.into())),
+        ours: None,
+        theirs: gap,
+        composition: Some("Main".into()),
+        object: None,
+        property: None,
+        chosen: Some(pm_kernel::project_merge::Choice::Theirs),
     }
 }
 /// In the made-up cloud.
@@ -179,6 +198,7 @@ fn question(state: &str) -> Option<Question> {
                 conflict("Headline", "Position Y", "value/p/position.y", "", json!(540), json!(600)),
                 conflict("Logo", "Opacity", "value/p/opacity", "%", json!(80), json!(45)),
                 conflict("Logo", "Rotation", "value/p/rotation", "°", json!(0), json!(12)),
+                gap(),
             ],
             ..Default::default()
         }),
@@ -352,18 +372,19 @@ mod tests {
                 ("Position", "960, 540", "1040, 600"),
                 ("Opacity", "80%", "45%"),
                 ("Rotation", "0°", "12°"),
+                ("Later Clips", "Leave", "Move"),
             ]
         );
         // One choice answers both axes.
         let key = |name: &str| Key::Project(name.into());
         assert_eq!(clashes[2].keys, [key("Headline Position X"), key("Headline Position Y")]);
         let mut answers = Answers::default();
-        let sides = [Side::Mine, Side::Theirs, Side::Theirs, Side::Mine, Side::Theirs];
+        let sides = [Side::Mine, Side::Theirs, Side::Theirs, Side::Mine, Side::Theirs, Side::Theirs];
         let chosen = clashes.iter().zip(sides).flat_map(|(c, side)| c.keys.iter().map(move |key| (key.clone(), side)));
         asking::answer(&mut answers, chosen.collect());
         use pm_kernel::project_merge::Choice::{Ours, Theirs};
-        // By id: Fill, Position X, Position Y, Text, then the logo's.
+        // By id: the gap, Fill, Position X, Position Y, Text, then the logo's.
         let chosen: Vec<_> = answers.project.values().cloned().collect();
-        assert_eq!(chosen, [Theirs, Theirs, Theirs, Ours, Ours, Theirs]);
+        assert_eq!(chosen, [Theirs, Theirs, Theirs, Theirs, Ours, Ours, Theirs]);
     }
 }

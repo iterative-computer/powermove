@@ -30,6 +30,17 @@ pub struct Clash {
     pub what: String,
     pub mine: String,
     pub theirs: String,
+    /// One side's gap, where it is asked whether what the other added after
+    /// it moves too: choosing that side moves it.
+    pub gap: Option<Gap>,
+}
+/// Closed where `by` is less than nothing; seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gap {
+    pub side: Side,
+    pub at: f64,
+    pub by: f64,
+    pub gaps: usize,
 }
 pub type Choices = BTreeMap<Key, Side>;
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +117,8 @@ pub struct Between {
     text: String,
     keep: [&'static str; 2],
     sides: [String; 2],
+    /// The other, at the start of a sentence and inside one.
+    other: [String; 2],
     finish: &'static str,
 }
 impl Between {
@@ -121,10 +134,15 @@ impl Between {
             [one] => super::whose(one),
             _ => "Theirs".to_owned(),
         };
+        let other = match who {
+            [one] => [one.clone(), one.clone()],
+            _ => ["They".into(), "they".into()],
+        };
         Self {
             text: format!("{both} changed the same things. Choose what to keep. Everything else is merged."),
             keep: ["Keep Mine", "Keep Theirs"],
             sides: ["Mine".into(), theirs],
+            other,
             finish: "Finish Pull",
         }
     }
@@ -138,8 +156,26 @@ impl Between {
             text: "These changed on this Mac and on another one. Choose what to keep. Everything else is merged.".into(),
             keep: ["Keep This Mac’s", "Keep the Other"],
             sides: ["This Mac".into(), "The other".into()],
+            other: ["They".into(), "they".into()],
             finish: "Finish",
         }
+    }
+    fn about(&self, gap: &Gap) -> String {
+        let number = |n: f64| said(&n.into());
+        let [first, inside] = &self.other;
+        let (who, other) = match gap.side {
+            Side::Mine => ("You", inside.as_str()),
+            Side::Theirs => (first.as_str(), "you"),
+        };
+        let did = if gap.by < 0. { "closed" } else { "opened" };
+        let (at, by) = (number(gap.at), number(gap.by.abs()));
+        if gap.gaps > 1 {
+            let gaps = gap.gaps;
+            return format!("{who} {did} {gaps} gaps from {at} s on, {by} s in all. Move what {other} added after them too?");
+        }
+        let an = matches!(by.split('.').next(), Some("11" | "18")) || by.starts_with('8');
+        let a = if an { "an" } else { "a" };
+        format!("{who} {did} {a} {by}-second gap at {at} s. Move what {other} added after it too?")
     }
 }
 fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sheet {
@@ -148,7 +184,7 @@ fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sh
     let title = counted(clashes.len(), "Conflict");
     let mut sheet = Sheet::new(&title, tokens, true, mtm);
     sheet.line(&between.text, tokens.typography.body.into(), c.secondary);
-    if clashes.len() >= MANY {
+    if clashes.iter().filter(|c| c.gap.is_none()).count() >= MANY {
         sheet.choice(ALL, "All of Them", &between.keep);
     }
     sheet.scroll_from_here();
@@ -158,6 +194,12 @@ fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sh
         if index == 0 || clash.place != place {
             place = &clash.place;
             sheet.heading(place);
+        }
+        if let Some(gap) = &clash.gap {
+            sheet.choice(&row(index), &clash.what, &["Move", "Leave"]);
+            let about = between.about(gap);
+            sheet.note(&about, &about, c.muted);
+            continue;
         }
         sheet.choice(&row(index), &clash.what, &between.keep);
         for (whose, value) in [(mine, &clash.mine), (theirs, &clash.theirs)] {
@@ -172,7 +214,8 @@ fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sh
     }
     sheet.button("agent", "Ask the Agent", true, false, false);
     sheet.button("cancel", "Not Now", true, false, true);
-    sheet.button("apply", between.finish, false, true, false);
+    let chosen = clashes.iter().all(|c| c.gap.is_some());
+    sheet.button("apply", between.finish, chosen, true, false);
     sheet.footer(&["cancel", "apply"], Some("agent"));
     sheet
 }
@@ -188,12 +231,14 @@ pub fn open(
     clashes.sort_by(|a, b| a.place.cmp(&b.place));
     let mut settled = Some(settled);
     let parts = (sheet(&clashes, between, &at.tokens), Default::default());
-    Form::present(parts, &at.window, None, &at.tokens, cx, move |form: &Rc<Form>, action, cx| {
+    let gaps: Vec<usize> = (0..clashes.len()).filter(|i| clashes[*i].gap.is_some()).collect();
+    let form = Form::present(parts, &at.window, None, &at.tokens, cx, move |form: &Rc<Form>, action, cx| {
         let open = &form.open;
         let answer = match action {
             ALL => {
                 if let Some(side) = open.chosen(ALL) {
-                    (0..clashes.len()).for_each(|i| open.choose(&row(i), side));
+                    let sides = (0..clashes.len()).filter(|i| clashes[*i].gap.is_none());
+                    sides.for_each(|i| open.choose(&row(i), side));
                     open.enable("apply", true);
                 }
                 return;
@@ -201,8 +246,10 @@ pub fn open(
             "agent" => Settled::AskTheAgent,
             "cancel" => Settled::NotNow,
             "apply" => {
-                let side = |index| match open.chosen(&row(index)) {
-                    Some(1) => Side::Theirs,
+                let side = |index: usize| match (open.chosen(&row(index)), &clashes[index].gap) {
+                    (Some(1), Some(gap)) if gap.side == Side::Theirs => Side::Mine,
+                    (Some(1), _) => Side::Theirs,
+                    (_, Some(gap)) => gap.side,
                     _ => Side::Mine,
                 };
                 let each = clashes.iter().enumerate();
@@ -219,12 +266,30 @@ pub fn open(
             settled(answer, cx);
         }
     });
+    gaps.into_iter().for_each(|i| form.open.choose(&row(i), 0));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_gap_is_asked_about_as_what_someone_did() {
+        let gap = |side, by| Gap { side, at: 4., by, gaps: 1 };
+        let alice = Between::people(&["Alice".into()]);
+        assert_eq!(
+            alice.about(&gap(Side::Theirs, -2.)),
+            "Alice closed a 2-second gap at 4 s. Move what you added after it too?"
+        );
+        assert_eq!(
+            alice.about(&gap(Side::Mine, 8.5)),
+            "You opened an 8.5-second gap at 4 s. Move what Alice added after it too?"
+        );
+        assert_eq!(
+            Between::people(&[]).about(&Gap { gaps: 3, ..gap(Side::Theirs, -1.5) }),
+            "They closed 3 gaps from 4 s on, 1.5 s in all. Move what you added after them too?"
+        );
+    }
     #[test]
     fn a_value_reads_as_the_app_shows_it() {
         for (value, text) in [

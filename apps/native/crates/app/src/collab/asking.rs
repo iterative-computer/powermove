@@ -2,7 +2,7 @@
 use super::{
     whose,
     ask_sheet::{Part, Pick, Row, Words},
-    conflict_sheet::{Choices, Clash, Key, Side, counted, said},
+    conflict_sheet::{Choices, Clash, Gap, Key, Side, counted, said},
     extensions::called,
     settings::bytes,
     share_sheet::listed,
@@ -356,6 +356,14 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
         }
         (None, None) => "Deleted".into(),
     };
+    let gap = |c: &Conflict| {
+        let (side, gap) = match (&c.ours, &c.theirs) {
+            (Some(gap), _) => (Side::Mine, gap),
+            (_, gap) => (Side::Theirs, gap.as_ref()?),
+        };
+        let number = |key| gap.get(key).and_then(pm_model::Value::as_f64);
+        Some(Gap { side, at: number("at")?, by: number("by")?, gaps: number("gaps")? as usize })
+    };
     let one = |c: &Conflict| {
         let place = match (&c.object, &c.composition) {
             (Some(object), Some(composition)) if object != composition => format!("{object} · {composition}"),
@@ -374,9 +382,14 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
                 let side = |v: &Option<pm_model::Value>| if v.is_some() { "Changed" } else { "Deleted" };
                 (c.property.clone(), side(&c.ours).into(), side(&c.theirs).into())
             }
+            ConflictKind::Gap => {
+                let side = |said: &Option<String>| said.clone().unwrap_or_default();
+                (Some("Later Clips".into()), side(&c.said[0]), side(&c.said[1]))
+            }
         };
+        let gap = gap(c).filter(|_| c.kind == ConflictKind::Gap);
         let what = what.unwrap_or_else(|| "Everything in It".into());
-        Clash { keys: vec![Key::Project(c.id.clone())], place, what, mine, theirs }
+        Clash { keys: vec![Key::Project(c.id.clone())], place, what, mine, theirs, gap }
     };
     let mut project: Vec<Clash> = vec![];
     let mut rest: Vec<&Conflict> = conflicts.project.iter().collect();
@@ -414,6 +427,7 @@ pub fn clashes(conflicts: &Conflicts) -> Vec<Clash> {
             what: format!("{} {}", c.family, c.style),
             mine: side(&c.ours),
             theirs: side(&c.theirs),
+            gap: None,
         }
     });
     project.into_iter().chain(files(&conflicts.extensions)).chain(fonts).collect()
@@ -434,6 +448,7 @@ pub fn files(extensions: &[(Extension, Vec<pm_ext_history::Clash>)]) -> impl Ite
             what: c.path.clone(),
             mine: side(&c.ours),
             theirs: side(&c.theirs),
+            gap: None,
         })
     })
 }
@@ -487,6 +502,7 @@ mod tests {
             object: Some("Headline".into()),
             property: Some(format!("Position {}", axis.to_uppercase())),
             said: [None, None],
+            chosen: None,
         }
     }
     #[test]

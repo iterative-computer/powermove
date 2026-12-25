@@ -83,7 +83,7 @@ pub mod pro_source;
 mod pro_support;
 pub mod pro_transport;
 
-mod channels;
+pub(crate) mod channels;
 mod cx;
 pub(crate) mod hierarchy;
 mod spine;
