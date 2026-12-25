@@ -87,7 +87,7 @@ pub const STATIC_KEYS: [&str; 42] = [
 /// Download Updates Automatically. `timelineSnapping`: the timeline's magnet
 /// (View ▸ Timeline Snapping), the person's for every project.
 /// `agentUserMcpServers`: Settings › Agents › Use My MCP Servers.
-pub const NATIVE_KEYS: [&str; 13] = [
+pub const NATIVE_KEYS: [&str; 14] = [
     "keymap",
     // The extensions a studio workspace turned on (`state::switch_studio`).
     "studioExtensions",
@@ -106,6 +106,8 @@ pub const NATIVE_KEYS: [&str; 13] = [
     // weeks in the Trash): their rows, out of Home; every slot is kept.
     "projectArchive",
     "agentUserMcpServers",
+    // The workspace Home stands in.
+    "projectsWorkspace",
 ];
 
 /// `DYNAMIC_PREFIXES` at v1.2.0.

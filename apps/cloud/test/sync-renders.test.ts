@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test';
 import { sql } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
 import type { RenderRequest } from '@powermove/registry/wire';
+import { user } from '../src/db/auth-schema';
 import { rowsOf } from '../src/db/list';
 import { withData } from './db';
 import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, source, studio, type Files, type Studio } from './sync-fixture';
@@ -67,7 +68,7 @@ test('a render is asked for, said yes to by its person, and comes back as a file
   const done = await act(s.owner, id, 'finish', { sha256 });
   expect(done.body).toMatchObject({ state: 'done', video: { sha256, size: video.length, state: 'stored' } });
   expect((await act(s.owner, id, 'finish', { sha256 })).body).toEqual(done.body);
-  expect((await notices(s.guest)).sort()).toEqual(['render_accepted', 'render_finished']);
+  expect(await notices(s.guest)).toEqual(['render_finished']);
   // Everyone in the project watches it, nobody else, and the workspace counts it for as long as it is there.
   const [file] = (await s.guest.ask('POST', `/v2/projects/${s.film}/downloads`, { media: [sha256] })).body.media;
   expect(file).toMatchObject({ state: 'stored', kind: 'render', size: video.length });
@@ -130,7 +131,7 @@ test('a yes is to a request that still stands', () => withData(async (data) => {
   expect(code(await act(s.owner, stopped, 'fail', { reason: 'files_missing', media: ['a'.repeat(64)] }))).toEqual([400, 'bad_request']);
   expect((await act(s.owner, stopped, 'fail', { reason: 'files_missing', media: [mine] })).body).toMatchObject({ state: 'failed', failure: { reason: 'files_missing', media: [mine] } });
   expect(code(await act(s.owner, stopped, 'finish', { sha256: mine }))).toEqual([409, 'changed']);
-  expect((await notices(s.member)).sort()).toEqual(['render_accepted', 'render_declined', 'render_failed']);
+  expect((await notices(s.member)).sort()).toEqual(['render_declined', 'render_failed']);
 
   // A version blocked since, a person gone since.
   const blocked = await fresh();
@@ -206,6 +207,10 @@ test('who can be asked: whoever reads the version, when their app was last there
   expect(shown(await people(s.guest))).toEqual([[s.owner.id, 'owner', 'now']]);
   expect((await s.stranger.ask('GET', `${at}/people`)).status).toBe(404);
   expect(shown(await (async () => (await s.member.ask('GET', `/v2/projects/${s.other}/renders/people`)).body)())).toEqual([]);
+  // Someone who never gave a name is still called something.
+  await data.db.update(user).set({ name: '' });
+  expect((await people(s.guest)).people[0].user.name).toBe('owner');
+  expect((await ask(s.guest, s.owner.id)).body).toMatchObject({ from: { name: 'guest' }, to: { name: 'owner' } });
 
   // How far it is, for whoever draws it to say and only while they do.
   const id = (await ask(s.member, s.owner.id)).body.id;
@@ -240,4 +245,29 @@ test('a finished request tells a guest of no extension, and no version, they wer
   expect(await seen(s.guest)).toEqual([[], [v1.tree]]);
   expect((await seen(s.member)).flat().sort()).toEqual([v1.tree, v2.tree, secret.tree, secret.tree].sort());
   for (const tree of [v2.tree, secret.tree]) expect((await s.guest.request('POST', `/v2/projects/${s.film}/objects/fetch`, { objects: [tree] })).status).not.toBe(200);
+}));
+
+test('a request is one line in Notices, which moves on and says where it is', () => withData(async (data) => {
+  const { s, at, mine, ask, accept, act } = await scene(data), fresh = async () => (await ask(s.member, s.owner.id)).body.id as string;
+  const lines = async (who: Who) => (await who.ask('GET', '/v2/notices')).body.items.filter((one: any) => one.detail.render), of = async (who: Who, id: string) => (await lines(who)).filter((one: any) => one.detail.render.id === id);
+  const id = await fresh(), other = await fresh();
+  await accept(s.owner, id);
+  const [first] = await of(s.member, id);
+  expect(first).toMatchObject({ kind: 'render_accepted', detail: { render: { id, state: 'accepted' } }, readAt: null });
+  await s.member.ask('POST', '/v2/notices/read', { ids: [first.id] });
+  await act(s.owner, id, 'fail', { reason: 'files_missing', media: [mine] });
+  const after = await of(s.member, id);
+  expect(after).toMatchObject([{ kind: 'render_failed', detail: { render: { id, state: 'failed' } }, readAt: null }]);
+  expect(Date.parse(after[0].createdAt)).toBeGreaterThan(Date.parse(first.createdAt));
+  // The one who was asked has theirs still, and it says how it ended. The other request has its own line.
+  expect(await of(s.owner, id)).toMatchObject([{ kind: 'render_asked', detail: { render: { id, state: 'failed' } } }]);
+  expect(await of(s.owner, other)).toMatchObject([{ kind: 'render_asked', detail: { render: { id: other, state: 'asked' } } }]);
+  await data.db.execute(sql`update render_requests set expires_at = now() - interval '1 second' where id = ${other}::uuid`);
+  expect(await of(s.owner, other)).toMatchObject([{ detail: { render: { state: 'expired' } } }]);
+  await s.member.ask('POST', `${at}/${await fresh()}/cancel`, {});
+  expect((await lines(s.owner)).map((one: any) => [one.kind, one.detail.render.state])[0]).toEqual(['render_cancelled', 'cancelled']);
+  expect(await lines(s.owner)).toHaveLength(3);
+  // Nothing is known of one that is gone.
+  await data.db.execute(sql`delete from render_requests`);
+  expect((await of(s.owner, id))[0].detail.render).toEqual({ id });
 }));

@@ -1,8 +1,8 @@
 //! The fonts a project's versions are set in: `fonts.lock` in every version,
 //! and the font files it names in the project's `fonts/` folder. Every
 //! version is kept, so every one of these files is.
-use crate::media::{bring, cut_out, is_hash, keep_in};
-use crate::{Files, ProjectHistory, Result, keeper::put_lock, storage};
+use crate::media::{bring, cut_out, hashes, is_hash, keep_in};
+use crate::{FOLDER, Files, ProjectHistory, Result, all, keeper::put_lock, storage};
 use pm_kernel::project_fonts::{MAX_FONT_BYTES, RECORD, RestoredFonts};
 use pm_model::container::MediaRecord;
 use pm_model::{Map, Value, json};
@@ -10,10 +10,18 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 /// The shared file.
 pub(crate) const LOCK: &str = "fonts.lock";
+
+/// The font files the profile has for every project, each named by its hash.
+const PROFILES: &str = "font-cache";
+/// What those nothing on this Mac names may come to.
+pub(crate) const LIMIT: u64 = 1_000_000_000;
+/// One used this lately stays: what named it may not be written yet.
+const LATELY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A project's `fonts/` folder.
 pub struct KeptFonts<'a>(pub(crate) &'a ProjectHistory);
@@ -34,7 +42,7 @@ impl KeptFonts<'_> {
     }
     fn of_profile(&self, sha256: &str) -> Option<PathBuf> {
         let profile = self.0.dir().ancestors().nth(2)?;
-        Some(profile.join("font-cache").join(sha256))
+        Some(profile.join(PROFILES).join(sha256))
     }
     /// Keeps the bytes of `source`, which must hash to `sha256`: a file of a
     /// version made elsewhere, before that version is named.
@@ -101,6 +109,100 @@ impl ProjectHistory {
         }
         Ok(Some((RestoredFonts { lock, files: found }, gone)))
     }
+}
+
+/// Takes files from the profile's fonts, those used longest ago first, until
+/// the ones nothing on this Mac names come to no more than `limit`. A
+/// version of any project, a pull that isn't finished, the work a crash left
+/// and an export that waits each keep the files they name; when one of them
+/// can't be read, every file stays.
+pub(crate) fn tidy(profile: &Path, limit: u64, now: SystemTime) -> Result<()> {
+    let mut files = vec![];
+    for entry in here(fs::read_dir(profile.join(PROFILES)))?.into_iter().flatten() {
+        let (entry, name) = entry.map(|e| (e.path(), e.file_name()))?;
+        let name = name.to_string_lossy().into_owned();
+        let Some(used) = used(&entry)?.filter(|(_, used)| {
+            now.duration_since(*used).is_ok_and(|since| since > LATELY)
+        }) else {
+            continue;
+        };
+        if is_hash(&name) {
+            files.push((used, name, entry));
+        } else if name.starts_with('.') {
+            // A copy that was never finished.
+            fs::remove_file(entry)?;
+        }
+    }
+    let size = |files: &[((u64, SystemTime), String, PathBuf)]| -> u64 {
+        files.iter().map(|((size, _), ..)| size).sum()
+    };
+    if size(&files) <= limit {
+        return Ok(());
+    }
+    let named = named(profile)?;
+    files.retain(|(_, name, _)| !named.contains(name));
+    files.sort_by_key(|((_, used), ..)| *used);
+    let mut left = size(&files);
+    for (was, _, path) in files {
+        if left <= limit {
+            break;
+        }
+        // Used meanwhile, it stays.
+        if used(&path)? == Some(was) {
+            fs::remove_file(path)?;
+        }
+        left -= was.0;
+    }
+    Ok(())
+}
+/// The size of the file at `path` and when it was last used.
+fn used(path: &Path) -> Result<Option<(u64, SystemTime)>> {
+    let Some(meta) = here(fs::symlink_metadata(path))?.filter(|meta| meta.is_file()) else {
+        return Ok(None);
+    };
+    Ok(Some((meta.len(), meta.modified()?)))
+}
+/// `None` where there is nothing.
+fn here<T>(found: std::io::Result<T>) -> Result<Option<T>> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+/// The files anything on this Mac names, of all projects.
+fn named(profile: &Path) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    here(fs::read_dir(profile.join(FOLDER)))?;
+    for history in all(profile) {
+        let Some(repo) = history.repo()? else {
+            continue;
+        };
+        let pull = history.pull()?.map(|pull| vec![pull.to, pull.cloud]);
+        for version in repo.versions(pull.unwrap_or_default())? {
+            if let Some(lock) = repo.file(version, LOCK)? {
+                hashes(&lock, &mut out);
+            }
+        }
+    }
+    for folder in ["journals", "render-jobs"] {
+        written(&profile.join(folder), &mut out)?;
+    }
+    Ok(out)
+}
+/// Everything the files in `folder` say that could be a hash.
+fn written(folder: &Path, out: &mut BTreeSet<String>) -> Result<()> {
+    for entry in here(fs::read_dir(folder))?.into_iter().flatten() {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            written(&entry.path(), out)?;
+        } else if let Some(text) = here(fs::read(entry.path()))? {
+            let hex = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+            let words = text.split(|b| !hex(b)).filter(|word| word.len() == 64);
+            out.extend(words.map(|word| String::from_utf8_lossy(word).into_owned()));
+        }
+    }
+    Ok(())
 }
 
 /// Puts the `fonts.lock` of a project file in `locks`, which holds the one

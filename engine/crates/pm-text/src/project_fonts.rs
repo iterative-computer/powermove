@@ -19,18 +19,21 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use read_fonts::types::NameId;
 use read_fonts::{FontRef, TableProvider};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::font::{FaceInfo, FontBytes, WGHT};
+use crate::font::{FaceInfo, FontBytes, Name, WGHT, names};
 
 /// The largest font file a project carries: more than any single family's
 /// collection (Noto Sans CJK's is about 120 MB).
 pub const MAX_FONT_BYTES: usize = 128 << 20;
 /// The most faces one project names.
 pub const MAX_FACES: usize = 1024;
+/// How many times its size a file's faces are checked for in all. The faces
+/// of a collection share tables, and each is checked with all of its own:
+/// Noto Sans CJK's come to about eight times the file.
+const MAX_CHECKED: usize = 32;
 
 /// The lock's file name in a shared project.
 pub const LOCK_FILE: &str = "fonts.lock";
@@ -336,7 +339,8 @@ impl Descriptors {
     /// What a face is, from its own tables: `(family, style, descriptors)`.
     pub fn of(info: &FaceInfo) -> Option<(String, String, Self)> {
         let font = FontRef::from_index(info.data.as_slice(), info.index).ok()?;
-        let name = |id: u16| face_name(&font, id);
+        let mut names = face_names(&font, |id| matches!(id, 1 | 2 | 16 | 17));
+        let mut name = |id: u16| names.remove(&id);
         let family = name(16)
             .or_else(|| name(1))
             .unwrap_or_else(|| info.postscript_name.clone());
@@ -449,32 +453,17 @@ fn tag_name(tag: u32) -> String {
     read_fonts::types::Tag::from_u32(tag).to_string()
 }
 
-/// A name of the face, in English when it has it.
-fn face_name(font: &FontRef<'_>, id: u16) -> Option<String> {
-    let name = font.name().ok()?;
-    let mut first = None;
-    for record in name.name_record() {
-        if record.name_id() != NameId::new(id) {
-            continue;
-        }
-        let Ok(text) = record.string(name.string_data()) else {
-            continue;
-        };
-        let text = text.to_string();
+/// The names of the face under the ids `of` takes, in English where it has
+/// them.
+fn face_names(font: &FontRef<'_>, of: impl Fn(u16) -> bool) -> BTreeMap<u16, String> {
+    let mut out: BTreeMap<u16, (bool, String)> = BTreeMap::new();
+    for Name { id, english, text } in names(font, of) {
         let text = text.trim();
-        if text.is_empty() {
-            continue;
+        if !text.is_empty() && out.get(&id).is_none_or(|(had, _)| english && !had) {
+            out.insert(id, (english, text.to_owned()));
         }
-        // Windows English, or Macintosh English.
-        if matches!(
-            (record.platform_id(), record.language_id()),
-            (3, 0x409) | (1, 0) | (0, _)
-        ) {
-            return Some(text.to_owned());
-        }
-        first.get_or_insert_with(|| text.to_owned());
     }
-    first
+    out.into_iter().map(|(id, (_, text))| (id, text)).collect()
 }
 
 /// The named instance at `coords`, axes it leaves out being at their default.
@@ -492,15 +481,19 @@ fn instance_name(font: &FontRef<'_>, coords: &[(u32, f32)]) -> Option<String> {
         })
         .collect();
     let instances = fvar.instances().ok()?;
-    instances.iter().filter_map(Result::ok).find_map(|i| {
-        let same = i.coordinates.len() == at.len()
-            && i.coordinates
-                .iter()
-                .zip(&at)
-                .all(|(a, b)| (a.get().to_f32() - b).abs() < 0.01);
-        same.then(|| face_name(font, i.subfamily_name_id.to_u16()))
-            .flatten()
-    })
+    let there: Vec<u16> = (instances.iter().filter_map(Result::ok))
+        .filter(|i| {
+            i.coordinates.len() == at.len()
+                && i.coordinates
+                    .iter()
+                    .zip(&at)
+                    .all(|(a, b)| (a.get().to_f32() - b).abs() < 0.01)
+        })
+        .map(|i| i.subfamily_name_id.to_u16())
+        .collect();
+    let ids: HashSet<u16> = there.iter().copied().collect();
+    let mut names = face_names(font, |id| ids.contains(&id));
+    there.iter().find_map(|id| names.remove(id))
 }
 
 /// Whether a face is one of Apple's own, by what the font says of itself:
@@ -522,19 +515,10 @@ pub fn is_apples(data: &[u8], index: u32) -> bool {
     {
         return true;
     }
-    let Ok(name) = font.name() else {
-        return false;
-    };
-    name.name_record().iter().any(|record| {
-        let id = record.name_id().to_u16();
-        if !matches!(id, 0 | 5 | 8 | 11 | 14) {
-            return false;
-        }
-        let Ok(text) = record.string(name.string_data()) else {
-            return false;
-        };
-        let text = text.to_string().to_lowercase();
-        match id {
+    let of_its_maker = names(&font, |id| matches!(id, 0 | 5 | 8 | 11 | 14));
+    of_its_maker.iter().any(|name| {
+        let text = name.text.to_lowercase();
+        match name.id {
             0 => only_apple_holds(&text),
             5 => apple_build(&text),
             8 => names_apple(&text),
@@ -612,7 +596,8 @@ pub fn system_font(data: &[u8], index: u32) -> Option<SystemFont> {
     em[4..6].copy_from_slice(&font.head().ok()?.units_per_em().to_be_bytes());
     tables.push(em);
     tables.sort();
-    let version = face_name(&font, 5)
+    let version = face_names(&font, |id| id == 5)
+        .remove(&5)
         .map(|v| {
             let v = v.strip_prefix("Version ").unwrap_or(&v);
             v.split(';').next().unwrap_or(v).trim().to_owned()
@@ -729,7 +714,8 @@ impl FontSet {
         let mut files: BTreeMap<String, Result<FontBytes, Refusal>> = BTreeMap::new();
         let mut faces: Vec<SetFace> = Vec::new();
         let mut refused = Vec::new();
-        let mut read: BTreeMap<(&str, u32), bool> = BTreeMap::new();
+        let mut read: BTreeMap<(&str, u32), Result<(), Refusal>> = BTreeMap::new();
+        let mut checked_of: BTreeMap<&str, usize> = BTreeMap::new();
         let mut usable = lock.clone();
         for (family, style, file) in lock.files() {
             let checked = if faces.len() >= MAX_FACES {
@@ -749,11 +735,18 @@ impl FontSet {
                     })
                     .clone()
                     .and_then(|data| {
-                        let read = read
-                            .entry((&file.sha256, file.face_index))
-                            .or_insert_with(|| readable(data.as_slice(), file.face_index));
-                        read.then_some(data)
-                            .ok_or(Refusal::Unreadable)
+                        let gate = || {
+                            let bytes = data.as_slice();
+                            let checked = checked_of.entry(&file.sha256).or_default();
+                            if *checked > bytes.len() * MAX_CHECKED {
+                                return Err(Refusal::TooMany);
+                            }
+                            let (size, good) = readable(bytes, file.face_index);
+                            *checked += size;
+                            good.then_some(()).ok_or(Refusal::Unreadable)
+                        };
+                        (*read.entry((&file.sha256, file.face_index)).or_insert_with(gate))
+                            .map(|()| data)
                     })
             };
             match checked {
@@ -947,19 +940,21 @@ impl FontSet {
 
 /// The gate a project's font passes before anything draws with it: the web
 /// font sanitizer, the platform's own reader, and the tables layout reads.
-fn readable(data: &[u8], index: u32) -> bool {
+/// With it, how much there was to check.
+fn readable(data: &[u8], index: u32) -> (usize, bool) {
     std::panic::catch_unwind(|| {
         let Some(clean) = crate::sanitize::sanitize(data, index) else {
-            return false;
+            return (data.len(), false);
         };
         let _ = crate::font::FaceFacts::of(data, index);
         let _ = crate::font::axes(data, index);
         #[cfg(all(target_os = "macos", feature = "system"))]
-        return crate::registry::accepts(&clean);
+        let good = crate::registry::accepts(&clean);
         #[cfg(not(all(target_os = "macos", feature = "system")))]
-        return !clean.is_empty();
+        let good = !clean.is_empty();
+        (clean.len(), good)
     })
-    .unwrap_or(false)
+    .unwrap_or((data.len(), false))
 }
 
 #[cfg(test)]
@@ -1073,5 +1068,144 @@ mod tests {
             "copyright © 2009 apple inc. copyright © 2006 by tavmjong bah. copyright © 2003 by bitstream"
         ));
         assert!(!only_apple_holds("© 2020 pineapple type") && !only_apple_holds(""));
+    }
+
+    /// A font whose directories, one per face, name places in `body` as they
+    /// are given: `(tag, offset, length)`.
+    fn font(faces: &[&[(&[u8; 4], usize, usize)]], body: &[u8]) -> Vec<u8> {
+        let header = if faces.len() > 1 { 12 + 4 * faces.len() } else { 0 };
+        let directories: usize = faces.iter().map(|f| 12 + 16 * f.len()).sum();
+        let mut out = Vec::new();
+        if header > 0 {
+            out.extend(b"ttcf\x00\x01\x00\x00");
+            out.extend((faces.len() as u32).to_be_bytes());
+            let mut at = header;
+            for face in faces {
+                out.extend((at as u32).to_be_bytes());
+                at += 12 + 16 * face.len();
+            }
+        }
+        for face in faces {
+            out.extend([0, 1, 0, 0]);
+            out.extend((face.len() as u16).to_be_bytes());
+            out.extend([0; 6]);
+            for (tag, offset, length) in *face {
+                out.extend(*tag);
+                out.extend([0; 4]);
+                out.extend(((header + directories + offset) as u32).to_be_bytes());
+                out.extend((*length as u32).to_be_bytes());
+            }
+        }
+        out.extend(body);
+        out
+    }
+    const HEAD: (&[u8; 4], usize, usize) = (b"head", 0, 54);
+
+    fn info(data: Vec<u8>) -> FaceInfo {
+        FaceInfo {
+            data: FontBytes::new(data),
+            index: 0,
+            blob: String::new(),
+            coords: Vec::new(),
+            synthetic_bold: false,
+            synthetic_italic: false,
+            custom: false,
+            web: None,
+            synthesized_hyphens: [None; 2],
+            postscript_name: "None".into(),
+            typeface_key: String::new(),
+            fallback_key: None,
+            facts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_table_listed_again_is_taken_once() {
+        let size = 1 << 20;
+        let mut tables = vec![(b"glyf", 0, size); 200];
+        tables.push(HEAD);
+        let data = font(&[&tables], &vec![0; size]);
+        let clean = crate::sanitize::sanitize(&data, 0).unwrap();
+        assert!(clean.len() <= data.len(), "{} of {}", clean.len(), data.len());
+        // Of a collection too, whatever its other faces are.
+        let pair = font(&[&tables, &[HEAD]], &vec![0; size]);
+        let whole = crate::subset::whole_face(&pair, 0).unwrap();
+        assert!(whole.len() <= pair.len(), "{} of {}", whole.len(), pair.len());
+        let (subset, _) = crate::subset::metrics_subset(&data, 0).unwrap();
+        assert!(subset.len() <= data.len());
+    }
+
+    #[test]
+    fn tables_that_come_to_more_than_their_file_are_not_a_font() {
+        let size = 1 << 20;
+        let all = [HEAD, (b"glyf", 0, size), (b"CFF ", 0, size), (b"gvar", 0, size)];
+        let data = font(&[&all], &vec![0; size]);
+        assert!(crate::sanitize::sanitize(&data, 0).is_none());
+        let pair = font(&[&all, &[HEAD]], &vec![0; size]);
+        assert!(crate::subset::whole_face(&pair, 0).is_err());
+        assert!(crate::sanitize::sanitize(&pair, 1).is_some());
+    }
+
+    /// Thousands of names under `id`, none in English, each a long text from
+    /// another place on: the records' own bytes.
+    fn many_names(id: u16) -> Vec<u8> {
+        let count = 20_000u16;
+        let mut table = [0, count, 6].map(u16::to_be_bytes).concat();
+        for n in 0..count {
+            table.extend([3, 1, 0x407, id, 60_000, n].map(u16::to_be_bytes).concat());
+        }
+        let mut body = vec![0; 54];
+        body.extend(&table);
+        font(&[&[HEAD, (b"name", 54, table.len())]], &body)
+    }
+
+    #[test]
+    fn names_that_share_their_text_are_not_read_over_and_over() {
+        let (of_apples, family) = (many_names(0), many_names(1));
+        let started = std::time::Instant::now();
+        assert!(!is_apples(&of_apples, 0));
+        assert!(Descriptors::of(&info(family)).is_some());
+        assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_face_is_found_without_looking_at_those_before_it() {
+        let tags: Vec<[u8; 4]> = (0..4_000u32).map(|n| (0x4141_0000 + n).to_be_bytes()).collect();
+        let long: Vec<_> = tags.iter().map(|tag| (tag, 0, 54)).collect();
+        let one = font(&[&long, &[HEAD]], &[0; 54]);
+        // The same first face, listed again and again.
+        let first = u32::from_be_bytes(one[12..16].try_into().unwrap());
+        let count = 1_000_000u32;
+        let moved = 4 * (count - 2);
+        let mut data = [&one[..8], &count.to_be_bytes()].concat();
+        for _ in 0..count - 1 {
+            data.extend((first + moved).to_be_bytes());
+        }
+        let last = u32::from_be_bytes(one[16..20].try_into().unwrap());
+        data.extend((last + moved).to_be_bytes());
+        data.extend(&one[20..]);
+        let started = std::time::Instant::now();
+        let _ = crate::sanitize::sanitize(&data, count - 1);
+        let _ = crate::subset::metrics_subset(&data, count - 1);
+        assert!(started.elapsed().as_secs() < 1, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn one_files_faces_are_checked_within_its_size() {
+        let size = 1 << 20;
+        let face: &[_] = &[HEAD, (b"glyf", 0, size)];
+        let data = font(&vec![face; 200], &vec![0; size]);
+        let mut lock = FontsLock::default();
+        for index in 0..200 {
+            let mut face = file('0', &[400.]);
+            if let LockedFace::File(f) = &mut face {
+                (f.sha256, f.face_index) = (sha256_hex(&data), index);
+            }
+            lock.insert("Inter", &format!("{index:03}"), face);
+        }
+        let data = FontBytes::new(data);
+        let (_, refused) = FontSet::load(&lock, |_| Some(data.clone()));
+        let too_many = refused.iter().filter(|r| r.why == Refusal::TooMany).count();
+        assert!((100..200).contains(&too_many), "{too_many}");
     }
 }

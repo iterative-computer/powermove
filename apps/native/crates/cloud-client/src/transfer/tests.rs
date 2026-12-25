@@ -184,6 +184,23 @@ fn files_of_every_size_arrive_as_they_are() {
     assert_eq!(s.fetch(&[s.want(&sha(b"other"))], &Transfer::default()).unwrap(), [Fetched::NotShared]);
 }
 #[test]
+fn small_files_count_as_they_go_up() {
+    let transfer = Transfer::default();
+    let file = |size| FileProgress { sha256: sha(b"x"), name: "x".into(), size, done: 0 };
+    transfer.show(vec![file(10), file(7), file(20)]);
+    let done = || transfer.progress().files.iter().map(|f| f.done).collect::<Vec<_>>();
+    let cut: Result<()> = transfer.move_bytes(&[(0, 10), (2, 20)], |m| m.sent, |watch| {
+        for (sent, shown) in [(4, [4, 0, 0]), (15, [10, 0, 5]), (99, [10, 0, 20])] {
+            watch(Moved { sent, received: 0 });
+            assert_eq!(done(), shown);
+        }
+        Err(Error::Unexpected)
+    });
+    assert_eq!((cut, done()), (Err(Error::Unexpected), vec![0, 0, 0]));
+    transfer.move_bytes(&[(0, 10), (2, 20)], |m| m.sent, |_| Ok(())).unwrap();
+    assert_eq!(done(), [10, 0, 20]);
+}
+#[test]
 fn a_panic_in_one_worker_ends_the_others_too() {
     let done = catch_unwind(|| {
         work(&Transfer::default(), (0..20).collect(), |n| {

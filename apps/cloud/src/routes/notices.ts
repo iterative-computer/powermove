@@ -1,11 +1,12 @@
 import { Hono } from 'hono';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
-import { Notices, Reports } from '@powermove/registry/wire';
+import { Notices, Reports, type Detail } from '@powermove/registry/wire';
 import { callerOf, memberOf, notFound, projectAccess } from '../access';
 import { notices, workspaceReports } from '../db/schema';
 import type { Env } from '../env';
 import { inviteFor } from '../invites';
 import { limited } from '../people';
+import { statesOf } from '../sync/renders';
 import { bodyOf } from './session';
 
 export const noticeRoutes = new Hono<Env>()
@@ -18,7 +19,9 @@ export const noticeRoutes = new Hono<Env>()
       db.select({ count: sql<number>`count(*)::int` }).from(notices).where(and(eq(notices.userId, userId), isNull(notices.readAt))),
       seen,
     ]);
-    return c.json({ items: rows.map((row) => ({ id: row.id, kind: row.kind, detail: row.detail, createdAt: row.createdAt.toISOString(), readAt: row.readAt?.toISOString() ?? null })), unread: unread!.count });
+    const states = await statesOf(db, rows.flatMap(({ detail: { render } }) => render?.id ?? []));
+    const now = (detail: Detail): Detail => detail.render ? { ...detail, render: { id: detail.render.id, state: states.get(detail.render.id) } } : detail;
+    return c.json({ items: rows.map((row) => ({ id: row.id, kind: row.kind, detail: now(row.detail), createdAt: row.createdAt.toISOString(), readAt: row.readAt?.toISOString() ?? null })), unread: unread!.count });
   })
   .post('/read', async (c) => {
     const { userId } = callerOf(c), { ids } = await bodyOf(c, Notices.Read.Req.shape.body);

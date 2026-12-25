@@ -47,7 +47,6 @@ pub enum Phase {
     Copying,
     Sending,
     Fetching,
-    Finishing,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileProgress {
@@ -214,29 +213,34 @@ impl Transfer {
     pub(crate) fn set_done(&self, file: usize, done: u64) {
         self.change(|s| s.progress.files[file].done = done);
     }
-    /// [`Transfer::ask`] for bytes of `file`, counted as they move.
+    /// [`Transfer::ask`] for so many bytes of each of `files`, one after the
+    /// other, counted as they move.
     fn move_bytes<T>(
         &self,
-        file: usize,
+        files: &[(usize, u64)],
         of: fn(Moved) -> u64,
-        most: u64,
         mut request: impl FnMut(&mut dyn FnMut(Moved) -> bool) -> Result<T>,
     ) -> Result<T> {
+        let count = |state: &mut State, mut was: u64, mut now: u64| {
+            for &(file, most) in files {
+                let (before, after) = (was.min(most), now.min(most));
+                let done = &mut state.progress.files[file].done;
+                *done = *done - before + after;
+                (was, now) = (was - before, now - after);
+            }
+        };
+        let most = files.iter().map(|(_, most)| most).sum();
         self.ask(|_| {
             let mut counted = 0;
             let done = request(&mut |moved| {
                 let now = of(moved).min(most);
                 let mut state = self.state();
-                let done = &mut state.progress.files[file].done;
-                *done = *done - counted + now;
+                count(&mut state, counted, now);
                 counted = now;
                 !state.cancelled && !state.progress.paused
             });
             let end = if done.is_ok() { most } else { 0 };
-            self.change(|s| {
-                let done = &mut s.progress.files[file].done;
-                *done = *done - counted + end;
-            });
+            self.change(|state| count(state, counted, end));
             done
         })
     }
@@ -500,7 +504,7 @@ pub fn send_files(
         }
     };
     work(transfer, queue, |next| match next {
-        Sending::Small(batch) => {
+        Sending::Small(mut batch) => {
             transfer.go()?;
             let mut whole = vec![];
             for &i in &batch {
@@ -514,13 +518,15 @@ pub fn send_files(
             }
             // Said to be cleaned up just now: sent again.
             for _ in 0..5 {
-                let answer = transfer.ask(|watch| cloud.send_media(project, &whole, watch))?;
+                let parts: Vec<_> = batch.iter().map(|&i| (i, files[i].size)).collect();
+                let answer = transfer.move_bytes(&parts, |m| m.sent, |watch| cloud.send_media(project, &whole, watch))?;
                 whole.retain(|(sha, _)| !answer.stored.contains(sha));
                 if whole.is_empty() {
-                    for &i in &batch {
-                        transfer.set_done(i, files[i].size);
-                    }
                     return Ok(vec![]);
+                }
+                batch.retain(|&i| !answer.stored.contains(&files[i].sha256));
+                for &i in &batch {
+                    transfer.set_done(i, 0);
                 }
                 if answer.rejected.iter().any(|r| r.code != "try_again") {
                     return Err(Error::Unexpected);
@@ -579,9 +585,9 @@ pub fn send_files(
             };
             let length = bytes.len() as u64;
             if large.there.contains(&part) {
-                transfer.move_bytes(large.file, |m| m.sent, length, |_| Ok(()))?;
+                transfer.move_bytes(&[(large.file, length)], |m| m.sent, |_| Ok(()))?;
             } else {
-                transfer.move_bytes(large.file, |m| m.sent, length, |watch| {
+                transfer.move_bytes(&[(large.file, length)], |m| m.sent, |watch| {
                     cloud.send_part(project.into(), &large.upload, part, bytes.clone(), watch)
                 })?;
             }
@@ -941,7 +947,7 @@ pub fn fetch_files(
                 let mut asked = 0;
                 let bytes = loop {
                     let url = incoming.url.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let got = transfer.move_bytes(incoming.file, |m| m.received, length, |watch| {
+                    let got = transfer.move_bytes(&[(incoming.file, length)], |m| m.received, |watch| {
                         cloud.download(&url, at, length, watch)
                     });
                     match got {

@@ -169,17 +169,12 @@ impl CoreTextReference {
         id: Source,
         run: &RefRun<'_>,
     ) -> Option<CFRetained<CTFontDescriptor>> {
-        use skrifa::{MetadataProvider, string::StringId};
-
         let source = (id, run.index);
         if let Some(desc) = self.descriptors.get(&source) {
             return Some(desc.clone());
         }
-        let face = skrifa::FontRef::from_index(run.data, run.index).ok()?;
-        let names: Vec<_> = face
-            .localized_strings(StringId::POSTSCRIPT_NAME)
-            .map(|name| name.to_string())
-            .collect();
+        let face = read_fonts::FontRef::from_index(run.data, run.index).ok()?;
+        let names = crate::font::names(&face, |id| id == 6);
         let axes = crate::font::axes(run.data, run.index);
         let data = CFData::from_bytes(run.data);
         let arr = unsafe { CTFontManagerCreateFontDescriptorsFromData(&data) };
@@ -189,7 +184,8 @@ impl CoreTextReference {
         let desc = arr.iter().find(|desc| {
             unsafe { desc.attribute(kCTFontNameAttribute) }
                 .and_then(|name| name.downcast::<CFString>().ok())
-                .is_some_and(|name| names.contains(&name.to_string()))
+                .map(|name| name.to_string())
+                .is_some_and(|name| names.iter().any(|n| n.text == name))
                 && descriptor_uses_default_axes(desc, &axes)
         })?;
         if run.data.len() <= FONT_SOURCE_BYTES {

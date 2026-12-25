@@ -16,6 +16,8 @@
 //! A version that can't be written, on a full disk, is tried again until it
 //! is; [`Keeper::versioned`] says which project's file is still ahead of its
 //! history.
+//!
+//! Once per launch, what no history needs is taken from the profile's fonts.
 use crate::{
     fonts, Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
     SAVED_OUTSIDE, SavedFile, media::Saving, new_project_id, place, storage, usable_id,
@@ -30,7 +32,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// How soon a version that can't be made yet is tried again: because of a pull
@@ -124,6 +126,12 @@ impl Keeper {
             storage(e);
             queue.waiting().closed = true;
         }
+        let home = profile.to_owned();
+        let _ = std::thread::Builder::new().name("pm-font-cache".into()).spawn(move || {
+            quiet_thread();
+            // What went wrong is logged, and the next launch tries again.
+            let _ = pm_ext_history::quietly(|| fonts::tidy(&home, fonts::LIMIT, SystemTime::now()));
+        });
         Arc::new(Self {
             profile: profile.to_owned(),
             queue,
@@ -300,12 +308,15 @@ impl ProjectFiles for Keeper {
 }
 
 /// The keeper's thread: ends once closed with nothing left to do.
-fn run(profile: &Path, queue: &Queue) {
+fn quiet_thread() {
     #[cfg(target_os = "macos")]
     // SAFETY: sets only this thread's own scheduling class.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
+}
+fn run(profile: &Path, queue: &Queue) {
+    quiet_thread();
     loop {
         let mut waiting = queue.waiting();
         let (file, look) = loop {
