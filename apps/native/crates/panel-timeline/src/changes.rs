@@ -138,6 +138,9 @@ pub struct Review {
     pub merged: bool,
     /// What a pull brought, in the order ‹ › goes through it.
     pub stops: Vec<Stop>,
+    /// The revision that has it, where that is known: before it nothing is
+    /// marked.
+    pub since: Option<u64>,
 }
 /// One change the bar steps to.
 #[derive(Clone, Debug, PartialEq)]

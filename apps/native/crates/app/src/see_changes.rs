@@ -92,7 +92,7 @@ fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
     let compositions: Vec<String> = stops.iter().map(|stop| stop.composition.clone()).collect();
     let nth = |stop: &Stop| compositions.iter().position(|one| *one == stop.composition);
     stops.sort_by(|a, b| nth(a).cmp(&nth(b)).then(a.at.total_cmp(&b.at)));
-    Review { marks: marks.collect(), stops, by: Some(pulled.by.clone()), faces: pulled.faces.clone(), merged: pulled.merged, ..Review::default() }
+    Review { marks: marks.collect(), stops, by: Some(pulled.by.clone()), faces: pulled.faces.clone(), merged: pulled.merged, since: Some(pulled.at.1), ..Review::default() }
 }
 
 fn value(node: Option<&pm_model::Node>) -> Value {

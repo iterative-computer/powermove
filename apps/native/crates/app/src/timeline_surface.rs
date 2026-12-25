@@ -9268,6 +9268,9 @@ struct BarRoom {
     size: [f64; 4],
     mode: pm_panel_timeline::TimelineMode,
     composition: Option<String>,
+    /// Of a pull, whose bar goes with the next edit: the rows it brought may
+    /// be a moment behind it.
+    revision: Option<u64>,
 }
 struct BarPlace {
     room: BarRoom,
@@ -9779,7 +9782,7 @@ impl TimelineSurface {
         // A frame that took long moves them little further than any other: they
         // are seen to come.
         let dt = self.arrival_clock.tick(std::time::Instant::now()).min(1. / 20.);
-        let here = !self.review.is_empty();
+        let here = !self.review.is_empty() && self.review.since.is_none_or(|since| self.model.index.revision >= since);
         let moves = self.arrival.step(here, dt);
         if moves {
             window.request_animation_frame();
@@ -9819,6 +9822,7 @@ impl TimelineSurface {
             size: [w, h, column, width],
             mode: self.model.mode,
             composition: self.model.index.comp_id.clone(),
+            revision: self.review.since.map(|_| self.model.index.revision),
         };
         if let Some(place) = self.bar_place.as_ref().filter(|place| place.room == room) {
             return place.left;

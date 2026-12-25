@@ -843,13 +843,15 @@ impl Card<'_> {
     /// A side's frame, filling `size`; one that `came` while its place was
     /// empty comes up in it.
     fn picture(&self, side: &Side, came: bool, size: NSSize, radius: f64) -> Retained<NSView> {
-        let (t, mtm, ratio) = (self.t, self.mtm, self.spec.ratio());
+        let (t, mtm) = (self.t, self.mtm);
         let (w, h) = (size.width, size.height);
         let all = Plain::new(at(0., 0., w, h), mtm);
         all.addSubview(&tile(at(0., 0., w, h), t.colors.fill, radius, mtm));
         let mut said = side.caption.clone();
         match &side.shown {
             Shown::Picture(picture, around) => {
+                // In its own shape: a change can be to that.
+                let ratio = picture.ratio().unwrap_or_else(|| self.spec.ratio());
                 let across = (h * ratio).min(w);
                 let down = (across / ratio).min(h);
                 let frame = at(((w - across) / 2.).floor(), ((h - down) / 2.).floor(), across, down);
