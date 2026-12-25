@@ -12,3 +12,4 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 regex = "1"
 ryu-js.workspace = true
+pm-text = { path = "../pm-text", default-features = false }

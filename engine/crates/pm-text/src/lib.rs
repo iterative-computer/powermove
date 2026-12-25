@@ -13,6 +13,7 @@
 //!   from recorded answers and metrics-and-shaping subsets (`subset`).
 //! - `served`: a resolver answered synchronously by a registry on another
 //!   thread, over full fonts (the engines' render threads).
+//! - `new_text`: the font new text is set in, on this Mac.
 //! - `project_fonts`: the font files a project carries, and its lock.
 //! - `corpus`: the S4 corpus and its comparison with Canvas2D captures.
 //! - `render` (feature `render`): unhinted glyph outlines, color glyphs,
@@ -32,6 +33,7 @@ pub mod host;
 #[cfg(feature = "level2")]
 pub mod level2;
 pub mod measure;
+pub mod new_text;
 pub mod project_fonts;
 pub mod registry;
 #[cfg(feature = "ink")]

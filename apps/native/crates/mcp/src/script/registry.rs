@@ -480,6 +480,10 @@ fn caption_style() -> String {
         .into_iter()
         .flatten()
     {
+        let value = &match key.as_str() {
+            "font" => Value::from(pm_text::new_text::family()),
+            _ => value.clone(),
+        };
         let ty = CAPTION_CHOICES
             .iter()
             .find(|(k, _)| k == key)

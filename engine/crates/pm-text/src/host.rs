@@ -673,16 +673,22 @@ type Registry = crate::registry::CoreTextRegistry;
 #[cfg(all(target_os = "macos", feature = "system"))]
 pub struct FontService {
     layout: crate::compat::Compat<Registry>,
+    /// The installed fonts new text's font was settled with
+    /// ([`crate::system_fonts::epoch`]).
+    settled: u64,
 }
 
 #[cfg(all(target_os = "macos", feature = "system"))]
 impl FontService {
     /// Creates the registry. Fails off the main thread (AppKit).
     pub fn new() -> Result<Self, String> {
-        let registry =
+        let mut registry =
             Registry::try_new().ok_or("the font registry must be created on the main thread")?;
+        let settled = crate::system_fonts::epoch();
+        crate::new_text::settle(&mut registry);
         Ok(FontService {
             layout: crate::compat::Compat::new(registry),
+            settled,
         })
     }
 
@@ -714,6 +720,14 @@ impl FontSource for FontService {
     }
 
     fn use_fonts(&mut self, project: Option<&Arc<FontSet>>) {
+        // Fonts were installed or removed: every renderer asks again, so
+        // new text's font is looked at again here.
+        let installed = crate::system_fonts::epoch();
+        if self.settled != installed {
+            self.settled = installed;
+            self.registry().use_fonts(None);
+            crate::new_text::settle(self.registry());
+        }
         self.registry().use_fonts(project);
     }
 

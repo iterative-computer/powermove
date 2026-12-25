@@ -21,7 +21,7 @@ use pm_cloud_client::{
     transfer::{Phase, Progress},
     wire::{Uuid, people::Role},
 };
-use pm_kernel::project_fonts::FontNotice;
+use pm_kernel::project_fonts::{FontNotice, Problem};
 use pm_shell::SyncStatus;
 use std::collections::BTreeSet;
 
@@ -678,9 +678,10 @@ fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
     let files: Vec<Row> = arrived.files.iter().map(|f| Row::new(&f.name, "", asking::not_here(f))).collect();
     let extensions: Vec<Row> = arrived.missing.iter().map(|id| Row::new(called(id.as_str()), "", "")).collect();
     let store: Vec<Row> = arrived.store.iter().map(|s| Row::new(&s.id, "Store", "")).collect();
-    let drawn = |f: &FontNotice| match f.drawn == f.family {
-        true => "Can’t be read, drawn in this Mac’s".to_owned(),
-        false => format!("Drawn in {}", f.drawn),
+    let drawn = |f: &FontNotice| match f.problem {
+        Problem::Different => "Different version".to_owned(),
+        _ if f.drawn == f.family => "Can’t be read, drawn in this Mac’s".to_owned(),
+        _ => format!("Drawn in {}", f.drawn),
     };
     let fonts: Vec<Row> = fonts.iter().map(|f| Row::new(&f.family, "", drawn(f))).collect();
     if [&files, &fonts, &extensions, &store].iter().all(|rows| rows.is_empty()) {

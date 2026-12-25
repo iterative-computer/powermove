@@ -157,6 +157,27 @@ test("model factories preserve tagged authored defaults, unknown fields and refr
   expect(cloned.d.unknown).toEqual({ authored: true });
   expect(PM.deserialize(PM.serialize())).toEqual(PM.proj);
 });
+test("new text and captions name the font this Mac draws them in", () => {
+  const host = new FakeHost();
+  let font = "Helvetica";
+  const realm = new CompatRealm({
+    id: "font",
+    generation: 1,
+    host,
+    initial: host.publication(),
+    newTextFont: () => font,
+  });
+  const { PM, globals } = realm as any;
+  const { presetStyle } = globals.__powermove_runtime.powermove;
+  for (font of ["Helvetica", "SF Pro Display"]) {
+    expect(PM.mkLayer("text").d.font).toBe(font);
+    expect(PM.mkLayer("captions").d.style.font).toBe(font);
+    expect(presetStyle("pop", 1080)).toMatchObject({ preset: "pop", font });
+  }
+  const own = { style: { preset: "pop", font: "Georgia" } };
+  expect(PM.mkLayer("captions", { d: own }).d.style.font).toBe("Georgia");
+  expect(PM.mkLayer("text", { d: { font: "Georgia" } }).d.font).toBe("Georgia");
+});
 test("frozen powermove exports populate the shared compiler module table without a DOM", () => {
   const host = new FakeHost(),
     svelte = {};

@@ -1,15 +1,18 @@
 import type { ExtensionPermission } from './manifest';
+import rules from './secret-rules.json';
 import v3Permissions from './v3-permissions.json';
 import v4Permissions from './v4-permissions.json';
 
-export type ScanKind = 'openai_key' | 'anthropic_key' | 'aws_access_key' | 'github_token' | 'gitlab_token' | 'slack_token' | 'stripe_key' | 'google_api_key' | 'jwt' | 'pem_private_key' | 'high_entropy';
+type KeyKind = keyof typeof rules.keys;
+/** Keys by their shape, a password in a line of a settings file, and a long random value. */
+export type ScanKind = KeyKind | 'setting' | 'high_entropy';
+export const SCAN_KINDS: readonly ScanKind[] = [...Object.keys(rules.keys) as KeyKind[], 'setting', 'high_entropy'];
+/** Line 0 is the file's name, or a file that has no lines. */
 export interface ScanFinding { path: string; line: number; kind: ScanKind; hard: boolean; waived?: string }
 export interface ScanResult { blocked: ScanFinding[]; waived: ScanFinding[] }
 /** `assets` names no code: it is declared, never found. */
 export type ScannedPermission = Exclude<ExtensionPermission, 'assets'>;
 export interface CapabilityFinding { path: string; line: number; capability: ScannedPermission }
-export const WAIVER_COMMENT = /powermove-secret-ok:\s*(.{3,200})/;
-const textFile = /(?:\.(?:ts|tsx|js|mjs|svelte|json|md|txt|css|html|frag|vert|glsl|wgsl|yml|yaml|toml)|(?:^|\/)\.env[^/]*)$/i;
 /**
  * A JSON Web Token: three runs of base64url text joined by dots, the first holding `eyJ` at a word boundary and the
  * last a letter, digit or `_`. Each dotted run of the text is cut at its dots once, so a line costs its length
@@ -21,65 +24,67 @@ const jwt = {
     return parts.some((part, i) => i + 2 < parts.length && /(?:^|-)eyJ./.test(part) && parts[i + 1] !== '' && /\w/.test(parts[i + 2]!));
   })
 };
-const hardPatterns: [ScanKind, { test(text: string): boolean }][] = [
-  ['anthropic_key', /\bsk-ant-[A-Za-z0-9_-]{16,}\b/],
-  ['stripe_key', /\b(?:sk_live_|rk_live_)[A-Za-z0-9]{16,}\b/],
-  ['openai_key', /\bsk-(?!ant-|live_)[A-Za-z0-9_-]{16,}\b/],
-  ['aws_access_key', /\bAKIA[0-9A-Z]{16}\b/],
-  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
-  ['gitlab_token', /\bglpat-[A-Za-z0-9_-]{16,}\b/],
-  ['slack_token', /\bxox[abpr]-[A-Za-z0-9-]{16,}\b/],
-  ['google_api_key', /\bAIza[0-9A-Za-z_-]{35}\b/],
-  ['jwt', jwt],
-  ['pem_private_key', /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/]
-];
-function entropy(s: string): number {
+const keys = Object.entries(rules.keys).map(([kind, pattern]): [KeyKind, { test(text: string): boolean }] => [kind as KeyKind, kind === 'jwt' ? jwt : new RegExp(pattern, 'u')]);
+const keysIn = (text: string): KeyKind[] => keys.filter(([, pattern]) => pattern.test(text)).map(([kind]) => kind);
+const quotedValue = new RegExp(rules.quoted, 'gu'), never = new RegExp(rules.random.never, 'u');
+const settingsFile = new RegExp(rules.settings, 'iu'), settingLine = new RegExp(rules.setting, 'u'), named = new RegExp(rules.named, 'iu');
+const reasonComment = new RegExp(rules.reason, 'u');
+function entropy(chars: string[]): number {
   const counts = new Map<string, number>();
-  for (const c of s) counts.set(c, (counts.get(c) ?? 0) + 1);
+  for (const c of chars) counts.set(c, (counts.get(c) ?? 0) + 1);
   let bits = 0;
-  for (const count of counts.values()) { const p = count / s.length; bits -= p * Math.log2(p); }
+  for (const count of counts.values()) { const p = count / chars.length; bits -= p * Math.log2(p); }
   return bits;
 }
-function waiver(lines: string[], index: number): string | undefined {
+/** Whether `value` reads as a credential: long, random, and one word. */
+function random(value: string): boolean {
+  if (value.length < rules.random.length || !/[A-Za-z]/.test(value) || !/\d/.test(value) || never.test(value)) return false;
+  const chars = [...value];
+  return chars.length >= rules.random.length && entropy(chars) > rules.random.entropy && !keysIn(value).length;
+}
+function reasonFor(lines: string[], index: number, comment: string): string | undefined {
   for (const line of [lines[index], lines[index - 1]]) {
-    if (!line) continue;
-    const comment = line.indexOf('//');
-    if (comment < 0) continue;
-    const match = WAIVER_COMMENT.exec(line.slice(comment));
-    if (match && match[1]?.trim().length && match[1].trim().length >= 3) return match[1].trim();
+    const start = line?.indexOf(comment) ?? -1;
+    if (start < 0) continue;
+    const reason = reasonComment.exec(line!.slice(start))?.[1]?.trim();
+    if (reason && reason.length >= 3) return reason;
   }
   return undefined;
 }
-export function scanText(path: string, text: string): ScanFinding[] {
-  if (!textFile.test(path) || text.slice(0, 8192).includes('\0')) return [];
+/**
+ * Secrets in a file, whatever it is called and however it is encoded. A key is one wherever it is; what isn't plainly
+ * a key can have its reason in a comment beside it.
+ */
+export function scanFile(path: string, bytes: Uint8Array): ScanFinding[] {
+  const findings = keysIn(path).map((kind): ScanFinding => ({ path, line: 0, kind, hard: true }));
+  const text = new TextDecoder().decode(bytes);
+  if (bytes.subarray(0, 8192).includes(0)) {
+    // Text with two bytes a letter reads as text once its zeros are out.
+    const found = new Set([...keysIn(text), ...keysIn(text.replaceAll('\0', ''))]);
+    return [...findings, ...[...found].map((kind): ScanFinding => ({ path, line: 0, kind, hard: true }))];
+  }
+  const settings = settingsFile.test(path), comment = settings ? '#' : '//';
   const lines = text.split(/\r?\n/);
-  const findings: ScanFinding[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? '';
-    for (const [kind, pattern] of hardPatterns) {
-      if (pattern.test(line)) findings.push({ path, line: i + 1, kind, hard: true });
+  for (const [i, line] of lines.entries()) {
+    const values: ScanKind[] = [];
+    for (const [, double, single, back] of line.matchAll(quotedValue)) {
+      if (random(double ?? single ?? back ?? '')) values.push('high_entropy');
     }
-    // Read once a line, however many of its strings need it.
-    let waived: { reason: string | undefined } | undefined;
-    const quoted = /(["'`])([^"'`\r\n]*?)\1/g;
-    for (const match of line.matchAll(quoted)) {
-      const value = match[2] ?? '';
-      if (value.length < 32 || /\s/.test(value) || !/[A-Za-z]/.test(value) || !/\d/.test(value)) continue;
-      if (/^(?:https?:\/\/|data:image\/|\.?\.?\/)/i.test(value) || value.includes('/') || value.includes('\\') || /^#[0-9a-f]+$/i.test(value)) continue;
-      // Credentials are single tokens. Punctuation from CSS, code or prose
-      // (`;`, `:`, brackets, commas) means this is not one.
-      if (/[;:(),{}<>]/.test(value)) continue;
-      if (hardPatterns.some(([, pattern]) => pattern.test(value))) continue;
-      if (entropy(value) <= 4.5) continue;
-      const reason = (waived ??= { reason: waiver(lines, i) }).reason;
-      findings.push(reason ? { path, line: i + 1, kind: 'high_entropy', hard: false, waived: reason } : { path, line: i + 1, kind: 'high_entropy', hard: false });
+    const setting = settings && !values.length ? settingLine.exec(line) : null;
+    if (setting) {
+      const value = setting[3]!;
+      if ((random(value) || (named.test(setting[1] ?? setting[2]!) && /\d/.test(value))) && !keysIn(value).length) values.push('setting');
     }
+    for (const kind of keysIn(line)) findings.push({ path, line: i + 1, kind, hard: true });
+    // Read once a line, however many of its values need it.
+    const waived = values.length ? reasonFor(lines, i, comment) : undefined;
+    for (const kind of values) findings.push({ path, line: i + 1, kind, hard: false, ...(waived && { waived }) });
   }
   return findings;
 }
-export function scanFiles(files: { path: string; text: string }[]): ScanResult {
+export function scanFiles(files: { path: string; bytes: Uint8Array }[]): ScanResult {
   const blocked: ScanFinding[] = [], waived: ScanFinding[] = [];
-  for (const file of files) for (const finding of scanText(file.path, file.text)) (finding.waived ? waived : blocked).push(finding);
+  for (const file of files) for (const finding of scanFile(file.path, file.bytes)) (finding.waived ? waived : blocked).push(finding);
   return { blocked, waived };
 }
 const sourceFile = /\.(?:[cm]?[jt]sx?|svelte|html?)$/i;

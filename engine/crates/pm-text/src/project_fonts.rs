@@ -581,15 +581,24 @@ fn apple_build(text: &str) -> bool {
         })
 }
 
+/// Tables no picture depends on: names, signatures, and hinting, which macOS
+/// does not use. `head` counts by its units per em; the rest of it is dates.
+const NOT_DRAWN: [&[u8; 4]; 15] = [
+    b"name", b"meta", b"STAT", b"DSIG", b"post", b"head", b"gasp", b"hdmx", b"VDMX", b"LTSH",
+    b"cvt ", b"cvar", b"fpgm", b"prep", b"FFTM",
+];
+
 /// An installed Apple font as a lock records it. The fingerprint is a hash
 /// of the face's table directory, whose per-table checksums change with any
-/// table: a different font is noticed without reading a file of 100 MB.
+/// table: a font that draws differently is noticed without reading a file of
+/// 100 MB, and one that only says another version is not.
 pub fn system_font(data: &[u8], index: u32) -> Option<SystemFont> {
     let font = FontRef::from_index(data, index).ok()?;
     let mut tables: Vec<[u8; 12]> = font
         .table_directory()
         .table_records()
         .iter()
+        .filter(|t| !NOT_DRAWN.contains(&&t.tag().to_be_bytes()))
         .map(|t| {
             let mut row = [0; 12];
             row[..4].copy_from_slice(&t.tag().to_be_bytes());
@@ -598,6 +607,10 @@ pub fn system_font(data: &[u8], index: u32) -> Option<SystemFont> {
             row
         })
         .collect();
+    let mut em = [0; 12];
+    em[..4].copy_from_slice(b"head");
+    em[4..6].copy_from_slice(&font.head().ok()?.units_per_em().to_be_bytes());
+    tables.push(em);
     tables.sort();
     let version = face_name(&font, 5)
         .map(|v| {
@@ -652,7 +665,7 @@ pub enum Problem {
     Missing,
     /// The project names a file it does not have whole and readable.
     Refused(Refusal),
-    /// One of Apple's fonts, in another version here.
+    /// One of Apple's fonts, in a version that draws differently here.
     Different,
 }
 

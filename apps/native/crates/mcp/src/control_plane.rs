@@ -1329,15 +1329,16 @@ pub fn list_system_fonts() -> Vec<String> {
                             .map(str::to_owned)
                     })
                     .collect();
-                for standard in ["Inter", "SF Pro Display", "Helvetica Neue", "Arial", "Menlo"] {
+                for standard in ["Inter", "Helvetica Neue", "Arial", "Menlo"] {
                     families.push(standard.to_owned());
                 }
+                families.push(pm_text::new_text::family());
                 families
             };
             #[cfg(not(target_os = "macos"))]
             let mut names = vec![
                 "Inter".into(),
-                "SF Pro Display".into(),
+                pm_text::new_text::family(),
                 "Helvetica Neue".into(),
                 "Arial".into(),
                 "Menlo".into(),

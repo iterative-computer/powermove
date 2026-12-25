@@ -5008,7 +5008,7 @@ fn audio_menu() -> Value {
     json!(menu)
 }
 
-/// Apple's system families (new text's font is SF Pro Display), which no
+/// Apple's system families (new text's font was SF Pro Display), which no
 /// installed family carries by name on a Mac without Apple's font
 /// download. v1 lists them among the Mac's own fonts (`legacy/core/fonts.ts`
 /// NATIVE) and never calls them missing; its canvas draws such text in its
