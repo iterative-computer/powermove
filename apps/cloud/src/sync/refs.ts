@@ -41,7 +41,7 @@ const told = (access: ProjectAccess, userId: string, id: SQL): SQL => access.as 
   : sql`exists (select 1 from project_branches t where t.id = ${id} and t.project_id = ${access.projectId}::uuid and t.guest_commit is not null and (t.removed_at is null or t.made_by = ${userId}))`;
 /** The same of the version `sha`: one that only a removed branch has goes with it. A guest who had it can still read it, to
     bring what they made from it into another branch. */
-const stillTold = (access: ProjectAccess, userId: string, sha: SQL): SQL => {
+export const stillTold = (access: ProjectAccess, userId: string, sha: SQL): SQL => {
   if (access.as !== 'guest') return sql`true`;
   const newest = (where: SQL) => reached(sql`select h.commit from ${heads} h where h.project_id = ${access.projectId}::uuid and ${where}`), there = sql`(h.removed_at is null or ${told(access, userId, sql`h.branch`)})`;
   return sql`(${sha} not in ${newest(sql`not ${there}`)} or ${sha} in ${newest(there)})`;

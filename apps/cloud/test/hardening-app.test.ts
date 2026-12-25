@@ -1,7 +1,7 @@
 /* App-level hardening: production refuses development settings, and API routes trust the bearer alone. */
-import { expect, setSystemTime, test } from 'bun:test';
+import { expect, test } from 'bun:test';
 import { makeSignature } from 'better-auth/crypto';
-import { withData } from './db';
+import { setClock, withData } from './db';
 import { type FakeEmail, makeEnv } from './env';
 import { seedSession } from './helpers';
 import { createApp } from '../src/app';
@@ -61,7 +61,7 @@ test('8. sign-in codes have a daily budget per address and a global one below th
       // Five a day to one address, even spread across the short (15-minute) windows.
       const statuses: number[] = [];
       for (let i = 0; i < 6; i++) {
-        setSystemTime(new Date(start + i * 16 * 60_000));
+        await setClock(data, new Date(start + i * 16 * 60_000));
         statuses.push((await send(app, env, 'budget@example.com', `203.0.113.${i + 1}`)).status);
       }
       expect(statuses).toEqual([200, 200, 200, 200, 200, 429]);
@@ -70,7 +70,7 @@ test('8. sign-in codes have a daily budget per address and a global one below th
       expect([limitOf(env, 'email_send_global'), newAddressLimit(limitOf(env, 'email_send_global'))]).toEqual([190, 152]);
       const limited = { ...env, EMAIL_DAILY_LIMIT: '15' };
       const outbox = (env.EMAIL as FakeEmail).outbox;
-      setSystemTime(new Date(start + 3 * 3_600_000));
+      await setClock(data, new Date(start + 3 * 3_600_000));
       const fresh: Array<[number, number]> = [];
       for (let i = 0; i < 9; i++) fresh.push([(await send(app, limited, `someone${i}@example.com`, `198.51.100.${i + 1}`)).status, outbox.length]);
       expect(fresh).toEqual([[200, 6], [200, 7], [200, 8], [200, 9], [200, 10], [200, 11], [200, 12], [429, 12], [429, 12]]);
@@ -87,7 +87,7 @@ test('8. sign-in codes have a daily budget per address and a global one below th
       expect(accounts).toEqual([200, 200, 200, 429]);
       expect(outbox).toHaveLength(15);
       expect((await send(app, limited, 'someone10@example.com', '198.51.100.11')).status).toBe(429);
-    } finally { setSystemTime(); }
+    } finally { await setClock(data); }
   }));
 
 test('8. the direct OAuth routes share the auth routes’ per-IP edge limit', async () =>

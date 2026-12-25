@@ -6,7 +6,7 @@ import { session } from '../src/db/auth-schema';
 import { eq } from 'drizzle-orm';
 import { withData } from './db';
 import { makeEnv } from './env';
-import { seedSession } from './helpers';
+import { cookieSignIn } from './helpers';
 const discoveryURL = 'https://accounts.google.test/.well-known/openid-configuration';
 const originalFetch = globalThis.fetch;
 beforeAll(() => {
@@ -25,7 +25,7 @@ const b64 = (bytes: Uint8Array) =>
 async function setup(
   data: Parameters<typeof makeEnv>[0],
   env: CloudflareBindings,
-  signIn: () => Promise<Record<string, string>> = async () => (await seedSession(data, env, `${crypto.randomUUID()}@example.com`)).headers,
+  signIn: () => Promise<Record<string, string>> = async () => (await cookieSignIn(data, env, `${crypto.randomUUID()}@example.com`)).headers,
   expired = false,
 ) {
   const verifier = b64(crypto.getRandomValues(new Uint8Array(32)));
@@ -50,23 +50,6 @@ async function setup(
   expect(match).not.toBeNull();
   const url = new URL(match![0].replaceAll('&amp;', '&'));
   return { app, state, verifier, token: url.searchParams.get('token')!, headers };
-}
-/** A browser signing in on the cloud origin: its session cookie, as a sign-in's callback sets it. */
-async function cookieSignIn(data: Parameters<typeof makeEnv>[0], env: CloudflareBindings, email: string) {
-  let otp = '';
-  env.OTP_SENDER = async (_email, code) => {
-    otp = code;
-  };
-  await createApp({ data: () => data }).request('/v1/auth/email/send', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email }),
-  }, env);
-  expect(otp).toBeTruthy();
-  const login = await createAuth(data, env).api.signInEmailOTP({ body: { email, otp }, returnHeaders: true });
-  const cookie = login.headers?.get('set-cookie')?.split(';')[0];
-  expect(cookie).toBeDefined();
-  return { headers: { Cookie: cookie! }, ...login.response as { user: { id: string }; token: string } };
 }
 test('desktop exchange creates separate bearer session, consumes state and ends the browser session', async () =>
   withData(async (data) => {
@@ -115,7 +98,7 @@ test('a flow two browser sign-ins finished ends both sessions at its exchange', 
     const env = makeEnv(data);
     const flow = await setup(data, env);
     // The start link loaded twice: a second sign-in, and a second copy of the done page with its own token.
-    const second = await seedSession(data, env, 'second@example.com');
+    const second = await cookieSignIn(data, env, 'second@example.com');
     expect((await flow.app.request(`/v1/auth/desktop/done?state=${flow.state}`, { headers: second.headers }, env)).status).toBe(200);
     const exchanged = await flow.app.request('/v1/auth/desktop/exchange', {
       method: 'POST',
@@ -208,7 +191,7 @@ test('a reloaded start link carries on; a reused state is a page, not JSON; done
     expect((await app.request(path, {}, env)).status).toBe(400);
     const doneState = crypto.randomUUID().replaceAll('-', '');
     await data.db.insert(desktopAuth).values({ state: doneState, challenge, expiresAt: new Date(Date.now() + 600000) });
-    const browser = await seedSession(data, env);
+    const browser = await cookieSignIn(data, env, 'jude@example.com');
     const done = await app.request(`/v1/auth/desktop/done?state=${doneState}`, { headers: browser.headers }, env);
     expect(done.status).toBe(200);
     expect(done.headers.get('Cache-Control')).toBe('no-store');

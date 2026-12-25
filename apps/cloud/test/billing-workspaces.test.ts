@@ -179,7 +179,7 @@ test('members spend the workspace they name, each under their own name, and only
   });
 }));
 
-test('an owner hands a team over and deletes their account: its plan, credits and history stay, and their card is gone', () => withData(async (data) => {
+test('an owner hands a workspace over and deletes their account: its plan, credits and history stay, and their card is gone', () => withData(async (data) => {
   await selling(async () => {
     const s = await stack(data);
     try {

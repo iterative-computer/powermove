@@ -35,7 +35,7 @@ for (const [name, setup] of [
     }));
 }
 
-test("deleting a team ends its plan in Stripe first, and a Stripe failure keeps the team", () => withData(async (data) => {
+test("deleting a workspace ends its plan in Stripe first, and a Stripe failure keeps the workspace", () => withData(async (data) => {
   const s = await stack(data);
   try {
     const { subscriptionId } = await subscribe(s);

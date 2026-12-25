@@ -15,7 +15,7 @@ import { syncError, V2Error } from '../v2-error';
 import { assetsIn } from './proxies';
 import { blockedTrees } from './blocks';
 import { about, still } from './push';
-import { guestsOn, iso, knownTo, projectRef, stampColumns, stampOf, type Branch, type KnownRow } from './refs';
+import { guestsOn, iso, knownTo, projectRef, stampColumns, stampOf, stillTold, type Branch, type KnownRow } from './refs';
 
 type Body<K extends 'Ask' | 'Accept' | 'Fail'> = z.infer<(typeof Renders)[K]['Req']>['body'];
 type Asked = Body<'Ask'>;
@@ -41,7 +41,8 @@ interface Row {
   asked_by: string | null; asked_of: string | null; from_name: string | null; to_name: string | null; from_avatar: Avatar | null; to_avatar: Avatar | null; from_known: boolean; to_known: boolean; drive: string[]; drawn: number; failure: { reason: RenderFailure; media: string[] } | null;
   asked_at: string; expires_at: string; answered_at: string | null; ended_at: string | null; video: string | null; video_size: string | null; video_state: string | null;
 }
-/** The requests the caller may see: a member all of the project's, a guest their own and finished videos of versions they read. */
+/** The requests the caller may see: a member all of the project's, a guest their own and finished videos of versions they read
+    and are still told of. */
 async function requests(db: Db, access: ProjectAccess, userId: string, id?: string): Promise<Row[]> {
   const party = sql`${userId} in (r.asked_by, r.asked_of)`, guest = access.as === 'guest';
   const known = (user: SQL) => guest ? sql`coalesce(${party} or ${knownTo(access, user)}, false)` : sql`true`;
@@ -51,7 +52,7 @@ async function requests(db: Db, access: ProjectAccess, userId: string, id?: stri
       ${iso(sql`r.asked_at`)} as asked_at, ${iso(sql`r.expires_at`)} as expires_at, ${iso(sql`r.answered_at`)} as answered_at, ${iso(sql`r.ended_at`)} as ended_at, m.size as video_size, m.state::text as video_state
     from render_requests r left join project_media m on m.project_id = r.project_id and m.sha256 = r.video
     where r.project_id = ${access.projectId}::uuid ${id === undefined ? sql`` : sql`and r.id = ${id}::uuid`}
-      ${guest ? sql`and (${party} or r.state = 'done' and ${guestsRead(sql`r.project_id`, sql`r.commit`)})` : sql``}
+      ${guest ? sql`and (${party} or r.state = 'done' and ${guestsRead(sql`r.project_id`, sql`r.commit`)} and ${stillTold(access, userId, sql`r.commit`)})` : sql``}
     order by r.asked_at desc, r.id limit 200`));
 }
 

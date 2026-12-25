@@ -119,10 +119,11 @@ async function inBrowser(c: Context<Env>, run: () => Promise<Response>): Promise
 
 /* The browser that just signed in gets a one-time token for the flow's state; the PKCE exchange turns it into a session.
    Only the sign-in this flow sent the browser through finishes it: a session the browser held before the flow started
-   is refused. `admin`: the token goes to the admin panel, and to nobody else. */
+   is refused, and only the browser's cookie says who it is, never a bearer header. `admin`: the token goes to the admin
+   panel, and to nobody else. */
 async function mint(c: Context<Env>, state: string, admin: boolean): Promise<string> {
-  const auth = createAuth(c.var.data, c.env);
-  const browser = await auth.api.getSession({ headers: c.req.raw.headers }).catch(() => null);
+  const auth = createAuth(c.var.data, c.env), headers = new Headers({ cookie: c.req.header('Cookie') ?? '' });
+  const browser = await auth.api.getSession({ headers }).catch(() => null);
   if (!browser) {
     throw new ApiError({ error: 'unauthorized' });
   }
@@ -135,7 +136,7 @@ async function mint(c: Context<Env>, state: string, admin: boolean): Promise<str
   }
   let token: string;
   try {
-    token = (await auth.api.generateOneTimeToken({ headers: c.req.raw.headers })).token;
+    token = (await auth.api.generateOneTimeToken({ headers })).token;
   } catch {
     throw new ApiError({ error: 'unauthorized' });
   }

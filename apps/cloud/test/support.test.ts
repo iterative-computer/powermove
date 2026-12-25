@@ -1,7 +1,7 @@
-import { expect, setSystemTime, spyOn, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { and, eq, like, ne, sql } from 'drizzle-orm';
 import { medianSecret, medianSiteSigningKey, publicKeyFromMedianKey } from '@mediansh/agent-tools';
-import { withData } from './db';
+import { setClock, withData } from './db';
 import { seedSession } from './helpers';
 import { type Stack, buyPack, checkout, invoiceOf, pay, selling, stack, subscribe, team, unheard } from './billing-helpers';
 import { createAuth } from '../src/auth';
@@ -410,19 +410,19 @@ test('browser sign-in for the help site: the page only returns to our own route,
       expect(end - Date.now()).toBeLessThanOrEqual(60_000);
       // A browser that loads the page twice is signed in both times, one load after the other or together; that
       // never puts the end off.
-      setSystemTime(new Date(end - 5000));
+      await setClock(data, new Date(end - 5000));
       for (const again of [await visit('req_email'), ...await Promise.all([visit('req_email'), visit('req_email')])]) {
         expect(await siteToken(s, again.headers.get('location'), 'req_email')).toMatchObject({ sub: mara!.id, email });
       }
       expect(await ends()).toBe(end);
       // Past it, the browser signs in again.
-      setSystemTime(new Date(end + 1000));
+      await setClock(data, new Date(end + 1000));
       const late = await visit('req_late');
       expect(new URL(late.headers.get('location')!).pathname).toBe('/v1/support/sign-in');
-    } finally { setSystemTime(); await s.stop(); }
+    } finally { await setClock(data); await s.stop(); }
   }));
 
-test("a team's paused extra usage is the team's to settle, by an owner, and its payments by who pays", async () => selling(async () => withData(async (data) => {
+test("a workspace's paused extra usage is the workspace's to settle, by an owner, and its payments by who pays", async () => selling(async () => withData(async (data) => {
   const s = await supported(data);
   try {
     const bo = await seedSession(data, s.env, 'bo@example.com'), cy = await seedSession(data, s.env, 'cy@example.com');
@@ -464,7 +464,7 @@ test("a team's paused extra usage is the team's to settle, by an owner, and its 
   } finally { await s.stop(); }
 })));
 
-test("a team's storage: what it holds and owes, the unused part of a payment back, and more days before footage leaves", on(async (t, data) => {
+test("a workspace's storage: what it holds and owes, the unused part of a payment back, and more days before footage leaves", on(async (t, data) => {
   const { s, other } = t, error = spyOn(console, 'warn').mockImplementation(() => {});
   s.env.MEDIAN_KEY = testKey(); s.env.MEDIAN_TOOLS_URL = 'https://cloud.trypowermove.com/v1/median'; (s.env as { STORAGE_REMOVAL?: string }).STORAGE_REMOVAL = '1';
   const team = async (who = s.user.id) => (await call(s, 'accountStatus', {}, as(s, who))).result.otherWorkspaces[0].storage, approved = { approvedBy: 'Jude' };

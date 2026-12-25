@@ -1,5 +1,4 @@
 /* A studio on Aero that stores footage, for the tests of what storage costs and of what happens once nobody pays. */
-import { setSystemTime } from 'bun:test';
 import { sql } from 'drizzle-orm';
 import type { Data } from '../src/db/client';
 import { rowsOf } from '../src/db/list';
@@ -7,7 +6,7 @@ import { projectGuests, projects, storagePayments } from '../src/db/schema';
 import { monthlyCents, renewStorage } from '../src/billing/storage';
 import { runGc } from '../src/gc';
 import { checkout, pay, selling, signer, stack, team, type Person } from './billing-helpers';
-import { withData } from './db';
+import { setClock, withData } from './db';
 import type { FakeEmail } from './env';
 import { seedSession } from './helpers';
 import type { FakeR2 } from './r2';
@@ -49,7 +48,7 @@ export async function studio(data: Data, options: Parameters<typeof stack>[2] = 
   /** Real days: the Worker's clock, the database's and Stripe's go on together, with the scheduled run every `step`. */
   const pass = async (count: number, { step = 1, cron = true, each }: { step?: number; cron?: boolean; each?: () => Promise<unknown> } = {}) => {
     for (let gone = 0; gone < count; gone += step) {
-      setSystemTime(new Date(Date.now() + step * 86_400_000));
+      await setClock(data, new Date(Date.now() + step * 86_400_000));
       await each?.();
       if (cron) { await runGc(data, s.env); await s.stripe.settled(); }
     }
@@ -60,5 +59,5 @@ export async function studio(data: Data, options: Parameters<typeof stack>[2] = 
 export type Studio = Awaited<ReturnType<typeof studio>>;
 export const on = (run: (t: Studio, data: Data) => Promise<void>, options?: Parameters<typeof stack>[2]) => () => withData(async (data) => selling(async () => {
   const t = await studio(data, options);
-  try { await run(t, data); } finally { setSystemTime(); await t.s.stop(); }
+  try { await run(t, data); } finally { await setClock(data); await t.s.stop(); }
 }));
