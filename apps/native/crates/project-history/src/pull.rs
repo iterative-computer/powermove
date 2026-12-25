@@ -19,7 +19,7 @@
 //! must come out the same when it finds its work done already.
 use crate::{
     CLOUD, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, share::squashed, storage,
-    write_whole,
+    undone::Brought, write_whole,
 };
 use pm_ext_history::{Lock, ObjectId};
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,8 @@ pub struct Pull {
     pub cloud: ObjectId,
     /// The undo step's name ("Pulled 3 changes from Sam").
     pub label: String,
+    #[serde(flatten)]
+    pub brought: Brought,
     /// The client's own list of what it staged and where it goes. Paths in
     /// it are checked by the client again when it uses them.
     pub writes: serde_json::Value,
@@ -123,6 +125,7 @@ impl Stage<'_> {
         to: ObjectId,
         cloud: ObjectId,
         label: &str,
+        brought: Brought,
         writes: serde_json::Value,
     ) -> Result<Pull> {
         let history = self.history;
@@ -159,6 +162,7 @@ impl Stage<'_> {
             to,
             cloud,
             label: label.to_owned(),
+            brought,
             writes,
             tries: 0,
             failure: None,
@@ -245,6 +249,7 @@ impl ProjectHistory {
             // when the app quits before it.
             file.sha256.clear();
         }
+        self.note_journal(pull, false)?;
         fault(Fault::BeforeRefs);
         let _held = self.lock()?;
         let repo = self.existing()?;
@@ -297,6 +302,10 @@ impl ProjectHistory {
     pub fn set_aside(&self) -> Result<()> {
         let _pulling = Lock::take(&self.pulling())?;
         if self.pull_waiting() {
+            // Its undo step may be there already.
+            if let Ok(Some(pull)) = self.pull() {
+                self.note_journal(&pull, true)?;
+            }
             fs::rename(self.journal(), self.dir().join("pull-set-aside.json"))?;
             fs::File::open(self.dir())?.sync_all()?;
         }
@@ -333,7 +342,7 @@ fn flush_folder(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-mod id {
+pub(crate) mod id {
     use pm_ext_history::ObjectId;
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
     pub fn serialize<S: Serializer>(id: &ObjectId, s: S) -> Result<S::Ok, S::Error> {

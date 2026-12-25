@@ -26,6 +26,7 @@ use pm_cloud_client::{
     },
 };
 use pm_kernel::project_fonts::{FontNotice, Problem};
+use pm_project_history::undone::pulled_in;
 use pm_shell::SyncStatus;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -129,7 +130,8 @@ pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: boo
     }
     if behind > 0 {
         let from = from(&state.behind.by);
-        let then = if ahead > 0 { format!(". You have {} to push after", changes(ahead)) } else { String::new() };
+        // What was undone counts as an edit, and isn't theirs to push.
+        let then = if ahead > 0 && !state.undone() { format!(". You have {} to push after", changes(ahead)) } else { String::new() };
         return shown(
             // Two names would take the titlebar; the tooltip has them.
             match state.behind.by.len() {
@@ -148,7 +150,7 @@ pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: boo
 }
 
 /// The same for what is known of a project and what runs on it.
-fn shown(status: &Status, conflicts: bool, edited: bool) -> Option<SyncStatus> {
+fn shown(status: &Status, state: Option<&State>, conflicts: bool, edited: bool) -> Option<SyncStatus> {
     if let (Some((ask, _)), Some(progress)) = (&status.running, status.progress())
         // Looking whose project it is comes and goes.
         && !matches!(ask, Ask::Find)
@@ -171,7 +173,7 @@ fn shown(status: &Status, conflicts: bool, edited: bool) -> Option<SyncStatus> {
             moving: None,
         });
     }
-    let mut said = self::status(status.state.as_ref(), status.offline, conflicts, edited)?;
+    let mut said = self::status(state, status.offline, conflicts, edited)?;
     // Small copies play meanwhile, so it is no more than a line.
     if let Some(files) = status.rest.as_ref().and_then(|rest| coming(&rest.progress())) {
         said.tooltip = format!("{}. {files}", said.tooltip);
@@ -293,6 +295,11 @@ impl Controller {
     pub(super) fn sharing_status<'a>(&self, cx: &'a App) -> Option<&'a Status> {
         crate::sharing::status(&self.session.as_ref()?.project, cx)
     }
+    /// Where the project is against the cloud, as it is open now.
+    fn sharing_state(&self, cx: &App) -> Option<State> {
+        let held = self.published.as_ref().and_then(|p| pulled_in(&p.snapshot));
+        Some(self.sharing_status(cx)?.state.clone()?.at(held))
+    }
     fn edited(&self) -> bool {
         self.published.as_ref().is_some_and(|p| p.dirty)
     }
@@ -303,8 +310,9 @@ impl Controller {
             let told = std::mem::take(&mut self.sync.told);
             self.sync = Sync { project, told, ..Default::default() };
         }
+        let state = self.sharing_state(cx);
         let status = self.sharing_status(cx);
-        let status = status.and_then(|status| shown(status, self.sync.conflicts.is_some(), self.edited()));
+        let status = status.and_then(|status| shown(status, state.as_ref(), self.sync.conflicts.is_some(), self.edited()));
         self.host.borrow_mut().set_sync(status);
     }
     /// The project's sharing was looked at, or something was done to it.
@@ -462,7 +470,7 @@ impl Controller {
             );
             return self.look_at_sharing(cx);
         }
-        let state = status.state.as_ref().map(|s| (s.behind.count(), s.ahead));
+        let state = self.sharing_state(cx).map(|s| (s.behind.count(), s.ahead));
         if let Some(asked) = self.sync.conflicts.clone() {
             return self.asked(Ask::Pull(Answers::default()), asked, cx);
         }
@@ -617,8 +625,8 @@ impl Controller {
     }
     fn pull_first(&mut self, cx: &mut Context<Self>) {
         let told = std::mem::take(&mut self.sync.agent);
-        let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
-        if state.is_some_and(|state| state.ahead == 0) && !self.edited() {
+        let state = self.sharing_state(cx);
+        if state.as_ref().is_some_and(|state| state.ahead == 0) && !self.edited() {
             // Nothing of theirs waits: the button says there is something to
             // pull now, and pulling it is another press.
             return told.failed("There are newer changes to pull first.");
@@ -642,7 +650,7 @@ impl Controller {
     fn asked(&mut self, ask: Ask, asked: Asked, cx: &mut Context<Self>) {
         let (at, this, told) = (self.at(), cx.entity().downgrade(), std::mem::take(&mut self.sync.agent));
         if let Question::Conflicts(conflicts) = &asked.question {
-            let by = self.sharing_status(cx).and_then(|s| s.state.as_ref()).map(|s| s.behind.by.clone());
+            let by = self.sharing_state(cx).map(|s| s.behind.by);
             let who = by.unwrap_or_default();
             let clashes = asking::clashes(conflicts);
             // Only a pull waits for them; anything else is asked for again.
@@ -904,11 +912,14 @@ mod tests {
         assert!(words.text.ends_with("Ask an owner to choose one.") && words.yes.is_none());
     }
     fn state(ahead: usize, changes: usize, by: &[&str]) -> State {
+        let behind = Behind { changes, extensions: vec![], by: by.iter().map(|s| (*s).to_owned()).collect() };
         State {
             role: Role::Member,
             arriving: false,
             ahead,
-            behind: Behind { changes, extensions: vec![], by: by.iter().map(|s| (*s).to_owned()).collect() },
+            behind: behind.clone(),
+            newer: behind,
+            pulls: vec![],
             waiting: false,
             guests_changes: vec![],
             blocked: vec![],
@@ -935,8 +946,21 @@ mod tests {
         assert_eq!(status(None, true, false, true).unwrap().title, "Offline");
     }
     #[test]
+    fn a_pull_that_was_undone_is_offered_again() {
+        let id = |n: &str| pm_ext_history::ObjectId::from_hex(n.repeat(40).as_bytes()).unwrap();
+        let mut state = state(0, 1, &["Ada"]);
+        state.pulls = serde_json::from_value(json!([
+            {"from": id("a").to_string(), "to": id("b").to_string(), "before": null, "changes": 3, "by": ["Sam"]},
+        ]))
+        .unwrap();
+        let shown = |held| status(Some(&state.clone().at(held)), false, false, true).unwrap();
+        assert_eq!((shown(Some(id("b"))).title, shown(None).title), ("Pull 1 from Ada".into(), "Pull 4 from 2 People".into()));
+        // The undo itself is nothing to push.
+        assert_eq!(shown(None).tooltip, "Bring in 4 changes from Ada and Sam");
+    }
+    #[test]
     fn a_project_the_person_was_removed_from_isnt_called_up_to_date() {
-        let title = |status: &Status| shown(status, false, false).unwrap().title;
+        let title = |status: &Status| shown(status, status.state.as_ref(), false, false).unwrap().title;
         let gone = pm_cloud_client::Refusal { status: 404, code: "not_found".into(), reason: None, retry_after: None, sync: None };
         let mut seen = Status::default();
         seen.saw(Ok(Some(state(0, 0, &[]))));

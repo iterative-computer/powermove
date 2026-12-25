@@ -12,6 +12,7 @@
 //! fonts/           the font files its versions name ([`KeptFonts`])
 //! pending-media/   verified copies of originals no push has confirmed yet
 //! pull.json, pull/ a pull being finished ([`pull`])
+//! pulls.json       the pulls that were finished ([`undone`])
 //! ```
 //!
 //! It works on a project's shared files ([`Files`]), never on a live
@@ -46,6 +47,7 @@ mod small;
 #[cfg(test)]
 mod tests;
 mod touched;
+pub mod undone;
 
 pub use copies::{Placed, new_project_id, place};
 pub use fonts::KeptFonts;

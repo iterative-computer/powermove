@@ -2916,10 +2916,16 @@ impl Project {
         let arriving = self.store.arriving();
         self.store.set_arriving(arriving && !shared);
         match self.store.restore_project(project, label, origin, fonts) {
-            Ok(commit) => Reply::Applied {
-                revision: self.revision(),
-                changed: commit.is_some(),
-            },
+            Ok(commit) => {
+                if arriving && shared {
+                    // It is what the file is opened with: nothing is before it.
+                    self.store.kernel_clear();
+                }
+                Reply::Applied {
+                    revision: self.revision(),
+                    changed: commit.is_some(),
+                }
+            }
             Err(error) => {
                 self.store.set_arriving(arriving);
                 Reply::Throw(error.into())

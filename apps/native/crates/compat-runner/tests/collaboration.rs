@@ -13,6 +13,8 @@ mod interrupted;
 mod library;
 #[path = "collaboration/steps.rs"]
 mod steps;
+#[path = "collaboration/undone.rs"]
+mod undone;
 
 use pm_agents::inference::{PowermoveAccount, Session};
 use pm_cloud_client::{
@@ -496,6 +498,11 @@ impl Desk {
         let request = Request::new(Caller::native(), call);
         let done = mac.kernel.call_blocking(&mac.session.project, request).unwrap();
         assert!(matches!(done.reply, pm_kernel::Reply::Applied { .. }), "{:?}", done.reply);
+    }
+    fn does(&self, history: HistoryCall) {
+        let mac = &self.here.mac;
+        let request = Request::new(Caller::native(), Call::History(history));
+        mac.kernel.call_blocking(&mac.session.project, request).unwrap();
     }
     fn undo_label(&self) -> Option<String> {
         let mac = &self.here.mac;

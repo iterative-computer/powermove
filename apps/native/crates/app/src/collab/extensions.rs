@@ -479,6 +479,8 @@ mod tests {
             arriving: false,
             ahead: 0,
             behind: Behind::default(),
+            newer: Behind::default(),
+            pulls: vec![],
             waiting: false,
             guests_changes: if change { vec![one] } else { vec![] },
             blocked: vec![],

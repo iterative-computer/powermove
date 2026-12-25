@@ -889,7 +889,7 @@ declare namespace pm {
    *
    * - "Share this with ana@studio.com": if status().shared is false, `ask({ do: "share" })`; then `ask({ do: "inviteGuest", who: "ana@studio.com" })`. Someone who should see every project of a workspace is an `invite` instead.
    * - "Make a workspace (or a team) for the studio": `ask({ do: "newWorkspace", name: "Studio" })`. It needs a plan before it takes projects: `ask({ do: "plan", plan: "aero", workspace: "Studio" })`.
-   * - "Get Chike's changes": `pull()`. On "conflicts" read both sides, choose what fits the edit, and pull again with a choice for every id; ask the person when it isn't clear. "Undo that": `restore(before)`.
+   * - "Get Chike's changes": `pull()`. On "conflicts" read both sides, choose what fits the edit, and pull again with a choice for every id; ask the person when it isn't clear. "Undo that": `restore(before)`; the next push asks the person whether to take that work out for everyone.
    * - "Who changed the title?": `versions({ layer: id })`, newest first.
    * - "Go back to yesterday's version": find it in `versions()` by `at` (UTC), then `restore(id)`, and say what `inexact` lists.
    * - "Let the studio use my glow": `ask({ do: "addToWorkspace", extension: "glow", workspace: "Studio" })`; an extension is at home in one workspace, and `together` keeps the two copies the same. "Get Ana's grain": `ask({ do: "takeExtension", extension: "grain", workspace: "Studio" })`.
@@ -902,7 +902,7 @@ declare namespace pm {
     function versions(options?: { limit?: number; before?: string; layer?: LayerId; extension?: string }): Promise<{ versions: ProjectVersion[]; more: boolean }>;
     /** Bring an earlier version back as one Undo step, with its fonts and, unless `extensions: false`, its extensions. `extension`: only that one, to one of its own versions, for this project alone. */
     function restore(version: string, options?: { extensions?: boolean; extension?: string }): Promise<{ restored: string; extensions: string[]; inexact: string[] }>;
-    /** Bring what others changed, as an Undo step of its own: a script that fails later doesn't take it back. On "conflicts" nothing changed yet: pull again with a choice for every id. Read ids and state again after it. `before` is the version to restore to undo it. */
+    /** Bring what others changed, as an Undo step of its own: a script that fails later doesn't take it back. On "conflicts" nothing changed yet: pull again with a choice for every id. Read ids and state again after it. `before` is the version to restore to go back to before it. A pull the person undid is offered again. */
     function pull(choices?: { project?: SharingChoice; extensions?: SharingChoice; fonts?: SharingChoice }): Promise<PullResult>;
     /** Save and send this project's versions, only when the person asked for it. On "needsPerson", `ask({ do: "push" })`. */
     function push(): Promise<PushResult>;

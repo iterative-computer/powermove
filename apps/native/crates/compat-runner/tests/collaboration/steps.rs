@@ -83,6 +83,7 @@ macro_rules! watched {
 }
 watched! {
     open() -> Said<Open>;
+    pulled() -> Said<Option<pm_ext_history::ObjectId>>;
     replace(project: pm_model::Value, fonts: &FontsLock, label: &str, at: (u64, u64)) -> Said<bool>;
     save() -> Said<SavedFile>;
     write() -> Said<()>;

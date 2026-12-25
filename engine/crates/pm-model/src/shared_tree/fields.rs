@@ -101,6 +101,9 @@ pub static PROJECT: Record = Record {
         ("native3dHistoryIssue", Mac),
         ("native3dHistoryArchive", Mac),
         ("media", Mac),
+        // Which versions of its history it holds here.
+        ("pulled", Mac),
+        ("restored", Mac),
     ],
 };
 

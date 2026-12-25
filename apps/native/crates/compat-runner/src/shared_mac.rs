@@ -12,7 +12,7 @@ use pm_cloud_client::{
     shared::{Account, Loaded, Mac, Open, Shared, Take, Taken, Uses},
     transfer::Transfer,
 };
-use pm_ext_history::History;
+use pm_ext_history::{History, ObjectId};
 use pm_kernel::{
     Caller, KernelError, KernelHandle, Reply, Request, Snapshot,
     actor::Published,
@@ -135,6 +135,9 @@ impl Mac for OpenProject {
             at: (snapshot.doc_id, snapshot.revision),
             arriving: published.arriving,
         })
+    }
+    fn pulled(&self) -> Said<Option<ObjectId>> {
+        Ok(pm_project_history::undone::pulled_in(&self.published()?.snapshot))
     }
     fn replace(
         &self,

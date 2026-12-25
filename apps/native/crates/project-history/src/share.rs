@@ -72,7 +72,14 @@ impl ProjectHistory {
         let Some(repo) = self.repo()? else {
             return Ok((0, false));
         };
-        let unsent = repo.since_in_order(self.head()?, self.cloud_head()?)?;
+        let (head, cloud) = (self.head()?, self.cloud_head()?);
+        let unsent = repo.since_in_order(head, cloud)?;
+        // What was undone and pulled again: they come to what everyone has.
+        if let (Some(head), Some(cloud)) = (head, cloud)
+            && repo.version(head)?.tree == repo.version(cloud)?.tree
+        {
+            return Ok((0, false));
+        }
         let mut changes = 0;
         for id in &unsent {
             changes += usize::from(made(&repo, *id)?);
