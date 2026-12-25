@@ -425,11 +425,11 @@ fn pulling() -> Pulling {
     let repo = s.history.existing().unwrap();
     let tree = repo.store(&plain(project("theirs"))).unwrap();
     let theirs = repo
-        .commit(tree, &[base], &Author::person(Some("Sam")), SAVED)
+        .commit(tree, &[base], &Author::person(Some("Sam")), SAVED, &[])
         .unwrap();
     let merged = s
         .history
-        .commit_merge(project("both"), [ours, theirs], &me(), "Pulled")
+        .commit_merge(project("both"), [ours, theirs], None, &me(), "Pulled")
         .unwrap();
     assert_eq!(s.history.merge_base(ours, theirs).unwrap(), Some(base));
     assert_eq!(s.history.head().unwrap(), Some(ours));
@@ -731,7 +731,7 @@ fn what_is_unsent_counts_what_somebody_changed() {
     assert_eq!(s.history.unsent_made().unwrap(), (1, true));
     noting.insert("more.json".into(), b"{}\n".to_vec());
     // As a pull ends: a version of its own that joins the two.
-    let joined = s.history.commit_merge(noting.clone(), [mine, noted], &me(), "Pulled 1 change").unwrap();
+    let joined = s.history.commit_merge(noting.clone(), [mine, noted], None, &me(), "Pulled 1 change").unwrap();
     s.history.existing().unwrap().point("refs/heads/main", joined, Some(mine)).unwrap();
     assert_eq!(s.history.unsent_made().unwrap(), (1, true));
     noting.remove("more.json");
@@ -752,6 +752,10 @@ fn only_the_newest_version_can_be_sent_and_the_rest_stay_listed() {
     assert!(!objects.contains(&s.history.version(secret).unwrap().tree));
     assert_eq!(s.history.files(sent).unwrap(), project("no key"));
     assert_eq!(ids(s.history.log(9).unwrap()), [sent, clean, secret, cloud]);
+    // It says which it was made of, by their ids, where nobody reads.
+    let repo = s.history.existing().unwrap();
+    assert_eq!((repo.holds(sent).unwrap(), repo.version(sent).unwrap().message.as_str()), (vec![clean, secret], "Saved"));
+    assert!(repo.versions(vec![]).unwrap().contains(&secret), "what they use stays");
     assert_eq!(s.history.send_latest_only(&me(), "Saved").unwrap(), sent, "once");
 }
 
@@ -763,12 +767,12 @@ fn who_changed_a_file_is_who_made_the_change_not_who_pulled_it() {
     let commit = |parents: &[ObjectId], files: Files, author: &Author, message: &str| {
         let repo = s.history.existing().unwrap();
         let tree = repo.store(&plain(files)).unwrap();
-        repo.commit(tree, parents, author, message).unwrap()
+        repo.commit(tree, parents, author, message, &[]).unwrap()
     };
     let one = s.commit(with("Old", "1"), &me(), SAVED).unwrap().id();
     let theirs = commit(&[one], with("New", "1"), &kit, "Kit's");
     let ours = s.commit(with("Old", "2"), &me(), SAVED).unwrap().id();
-    let both = s.history.commit_merge(with("New", "2"), [ours, theirs], &me(), "Pulled").unwrap();
+    let both = s.history.commit_merge(with("New", "2"), [ours, theirs], None, &me(), "Pulled").unwrap();
     s.history.existing().unwrap().point("refs/heads/main", both, Some(ours)).unwrap();
     let last = s.commit(with("New", "3"), &me(), SAVED).unwrap().id();
     let touched = s.history.touched("title", 9).unwrap();

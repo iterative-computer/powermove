@@ -22,7 +22,7 @@
 //! and "undo".
 pub use gix::ObjectId;
 use gix::{
-    bstr::{BString, ByteSlice},
+    bstr::{BStr, BString, ByteSlice},
     object::Kind,
     objs::tree::{Entry, EntryKind},
 };
@@ -1346,7 +1346,7 @@ fn version(repo: &gix::Repository, id: ObjectId) -> Result<Version> {
         local: author.email.ends_with(b"@local.powermove"),
         agent: author.email == AGENT,
         time: author.seconds(),
-        message: decoded.message.to_str_lossy().into_owned(),
+        message: repo::said_and_held(decoded.message).0.to_str_lossy().into_owned(),
     })
 }
 /// Stores `files` as a tree. What the history already has is hashed but
