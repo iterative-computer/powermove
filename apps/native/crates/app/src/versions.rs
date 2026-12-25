@@ -8,7 +8,6 @@
 //! (`caches/version-frames`), limited in size, and never sent anywhere.
 use crate::mcp_services::{EngineJobs, Resources, version_frame};
 use crate::session::Controller;
-use pm_cloud_client::shared::Sides;
 use pm_kernel::{
     KernelHandle,
     actor::Published,
@@ -356,11 +355,6 @@ impl Versions {
         });
         let other = other.collect::<Result<_, _>>()?;
         Ok((kept, other))
-    }
-    /// What a merge brings together: base, ours and theirs.
-    pub(crate) fn three(&self, sides: &Sides) -> Result<[Arc<Files>; 3], String> {
-        let of = |id| self.files(&State::Version(id));
-        Ok([sides.base.map(of).transpose()?.unwrap_or_default(), of(sides.ours)?, of(sides.theirs)?])
     }
     /// A state as versions hold a project.
     pub(crate) fn files(&self, state: &State) -> Result<Arc<Files>, String> {

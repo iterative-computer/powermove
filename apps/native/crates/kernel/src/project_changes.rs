@@ -759,7 +759,7 @@ mod tests {
         assert_eq!(gain(1., json!({ "v": 0.5, "kf": [], "expr": null })), "Tour: 6 dB quieter");
         assert_eq!(gain(0.5, json!(0.8)), "Tour: 4.1 dB louder");
         assert_eq!(gain(1., json!(0)), "Tour silent");
-        assert_eq!(gain(1., json!({ "v": 1, "kf": [{ "t": 0, "v": 0 }, { "t": 1, "v": 1 }], "expr": null })), "Tour: Gain");
+        assert_eq!(gain(1., json!({ "v": 1, "kf": [{ "t": 0, "v": 0 }, { "t": 1, "v": 1 }], "expr": null })), "Tour: Volume");
         assert_eq!(said_of(|p| at(p, 1)["dur"] = json!(10.2)), ["Tour: 6 frames longer"]);
         assert_eq!(said_of(|p| at(p, 1)["from"] = json!(3)), ["Tour moved 3 s later"]);
         // Cut from the front: it ends where it did.

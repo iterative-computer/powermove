@@ -772,7 +772,7 @@ fn how_loud_a_sound_is_is_said_in_decibels() {
         let (base, ours, theirs) = (with(None), with(Some(ours)), with(Some(theirs)));
         let (merged, _) = Case { base, ours, theirs }.check();
         let conflict = one(&merged);
-        assert_eq!(conflict.property.as_deref(), Some("Gain"));
+        assert_eq!(conflict.property.as_deref(), Some("Volume"));
         conflict.said.clone().map(Option::unwrap)
     };
     assert_eq!(said(0.501, 1.396), ["\u{2212}6 dB", "2.9 dB"]);

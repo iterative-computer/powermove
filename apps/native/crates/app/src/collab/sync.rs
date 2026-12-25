@@ -40,7 +40,7 @@ pub struct Sync {
     /// Clashes of a pull the person put off, and that pull.
     pub(crate) conflicts: Option<(Ask, Asked)>,
     /// Said to the push or pull that is still going on.
-    answers: Answers,
+    pub(super) answers: Answers,
     /// This Mac was approved for the push that goes on.
     approved: bool,
     /// The agent that asked for what goes on: with the sheet while there is
@@ -65,16 +65,18 @@ pub struct Sync {
     pub(super) ahead: Option<super::ahead::Ahead>,
     /// The versions that was done for.
     pub(super) drawn: Vec<pm_project_history::ObjectId>,
+    /// The branches that can be brought back, as far as the cloud said.
+    pub(super) removed: Vec<pm_cloud_client::shared::Removed>,
     /// The open list of branches.
     pub(super) branches: Option<super::branches::Branches>,
     /// The open history.
     pub(super) history: Option<super::history_panel::History>,
     /// The panel that opens once its pictures are drawn, or its time is up.
     pub(super) held: Option<(super::compared::Place, gpui::Task<()>)>,
-    /// Clashes there is a choice about, and what was chosen of those the person
-    /// left for later.
-    pub(super) clash: Option<super::clash_panel::Clashing>,
-    pub(super) chosen: Option<super::clash_panel::Chosen>,
+    /// What was chosen of what both changed, until it is brought together.
+    pub(super) chosen: super::clashes::Chosen,
+    /// Goes on to the next of those.
+    pub(super) next: Option<gpui::Task<()>>,
     /// Everybody the list of branches knew, by name.
     pub(super) people: std::collections::BTreeMap<String, pm_shell::avatar::Person>,
     /// When it closed by itself: a press of the button that closed it doesn't
@@ -372,9 +374,11 @@ impl Controller {
         let status = self.sharing_status(cx);
         let status = status.and_then(|status| {
             let edited = self.edited() && took(status).is_none();
-            let mut said = shown(status, state.as_ref(), self.sync.conflicts.is_some(), edited, self.sync.then_push)?;
-            // The panel under it says more.
-            if self.sync.clash.is_some() {
+            // The panel under it says more, and does it.
+            let open = self.sync.panel.as_ref().is_some_and(|panel| panel.is_open());
+            let half = self.sync.conflicts.is_some() || self.sync.panel.as_ref().is_some_and(|panel| panel.half());
+            let mut said = shown(status, state.as_ref(), half && !open, edited, self.sync.then_push)?;
+            if open {
                 said.tooltip.clear();
             }
             Some(said)
@@ -657,7 +661,11 @@ impl Controller {
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
             // It stands among the others again.
-            Ok(Done::Settled) if matches!(ask, Ask::RestoreBranch(_)) => return self.open_branches(cx),
+            Ok(Done::Settled) if matches!(ask, Ask::RestoreBranch(_)) => return self.open_branches(None, cx),
+            Ok(Done::Settled) if matches!(ask, Ask::RemoveBranch(_)) => {
+                self.read_removed(cx);
+                None
+            }
             Ok(Done::Settled) => None,
             Ok(Done::UpToDate) if matches!(ask, Ask::Switch(_)) => None,
             Ok(Done::UpToDate) if matches!(ask, Ask::Merge { .. }) => Some("There is nothing new to merge.".to_owned()),
@@ -734,6 +742,11 @@ impl Controller {
         std::mem::take(&mut self.sync.agent).done(json!({"said": text}));
         (self.sync.answers, self.sync.approved) = (Answers::default(), false);
         self.sync.conflicts = None;
+        match &ask {
+            Ask::Merge { from, .. } => self.sync.chosen.forget(Some(from)),
+            Ask::Pull(_) => self.sync.chosen.forget(None),
+            _ => {}
+        }
         self.show_sync(cx);
         match text {
             Some(text) if seen => crate::v4_native::announce(&self.host.borrow().window, &text),
@@ -779,24 +792,15 @@ impl Controller {
     /// Puts `asked` to the person, and goes on with what they say.
     fn asked(&mut self, ask: Ask, asked: Asked, cx: &mut Context<Self>) {
         let (at, this, told) = (self.at(), cx.entity().downgrade(), std::mem::take(&mut self.sync.agent));
-        if let Question::Conflicts(conflicts) = &asked.question {
+        if let Question::Conflicts(_) = &asked.question {
             // Only a pull waits for them; anything else is asked for again.
             if matches!(ask, Ask::Pull(_) | Ask::Receive(..)) {
                 self.sync.conflicts = Some((ask.clone(), asked.clone()));
             }
-            let Err(told) = self.open_clash(&ask, &asked, told, cx) else { return self.show_sync(cx) };
-            let by = self.sharing_state(cx).map(|s| s.behind.by);
-            let who = by.unwrap_or_default();
-            let clashes = asking::clashes(conflicts);
-            cx.defer(move |cx| {
-                conflict_sheet::open(clashes, &Between::people(&who.iter().map(|who| who.name.clone()).collect::<Vec<_>>()), &at, cx, move |settled, cx| {
-                    let _ = this.update(cx, |v, cx| match settled {
-                        Settled::Choices(_) => v.telling(told, cx, |v, cx| v.conflicts_settled(ask, settled, cx)),
-                        _ => v.conflicts_settled(ask, settled, cx),
-                    });
-                });
-            });
-            return;
+            match self.ask_in_panel(&ask, &asked, told, cx) {
+                Ok(()) => return self.show_sync(cx),
+                Err(told) => return self.ask_in_sheet(ask, asked, told, cx),
+            }
         }
         let Some(mut words) = asking::words(&asked.question) else {
             return;
@@ -850,6 +854,21 @@ impl Controller {
                         told.failed(&why);
                         refused("Nothing was changed.", &why, &window)
                     }
+                });
+            });
+        });
+    }
+    /// The same in a sheet, for what no picture shows.
+    pub(super) fn ask_in_sheet(&mut self, ask: Ask, asked: Asked, told: Told, cx: &mut Context<Self>) {
+        let Question::Conflicts(conflicts) = &asked.question else { return };
+        let (at, this, clashes) = (self.at(), cx.entity().downgrade(), asking::clashes(conflicts));
+        let who = self.sharing_state(cx).map(|state| state.behind.by).unwrap_or_default();
+        let between = Between::people(&who.iter().map(|who| who.name.clone()).collect::<Vec<_>>());
+        cx.defer(move |cx| {
+            conflict_sheet::open(clashes, &between, &at, cx, move |settled, cx| {
+                let _ = this.update(cx, |v, cx| match settled {
+                    Settled::Choices(_) => v.telling(told, cx, |v, cx| v.conflicts_settled(ask, settled, cx)),
+                    _ => v.conflicts_settled(ask, settled, cx),
                 });
             });
         });

@@ -1729,25 +1729,18 @@ impl TimelineSurface {
     /// The ruler and the rows: the body less the bottom bar, which a body
     /// too short for both gives up.
     /// The bottom bar's height under the tracks (none in a panel too short).
-    /// `dock` is the band the change bar docks in over the bar's controls
-    /// (see [`Self::dock`]); a body too short for it keeps it floating.
-    fn bar_of(body: Bounds<Pixels>, t: &Tokens, dock: f32, show_footer: bool, band: f32) -> f32 {
-        f32::from(body.size.height - Self::above_bar(body, t, dock, show_footer, band).size.height)
+    fn bar_of(body: Bounds<Pixels>, t: &Tokens, show_footer: bool, band: f32) -> f32 {
+        f32::from(body.size.height - Self::above_bar(body, t, show_footer, band).size.height)
     }
-    fn above_bar(body: Bounds<Pixels>, t: &Tokens, dock: f32, show_footer: bool, band: f32) -> Bounds<Pixels> {
-        if !show_footer && dock <= 0. {
+    fn above_bar(body: Bounds<Pixels>, t: &Tokens, show_footer: bool, band: f32) -> Bounds<Pixels> {
+        if !show_footer || body.size.height < px(t.metrics.ruler) * 4. {
             return body;
         }
-        let bar = if show_footer { px(t.metrics.ruler - band) } else { px(0.) };
-        if body.size.height < px(t.metrics.ruler) * 4. {
-            return body;
-        }
-        let dock = if body.size.height - bar - px(dock) >= px(t.metrics.ruler) * 3. { px(dock) } else { px(0.) };
-        Bounds::new(body.origin, size(body.size.width, body.size.height - bar - dock))
+        Bounds::new(body.origin, size(body.size.width, body.size.height - px(t.metrics.ruler - band)))
     }
-    /// The band the change bar docks in while a run's changes wait for
-    /// review: part of the bottom chrome, so it never covers a row.
-    fn dock(&self) -> f32 {
+    /// The room past the last row while the change bar floats over the rows'
+    /// lower edge: every row can be scrolled clear of it.
+    fn foot(&self) -> f32 {
         if self.review.is_empty() || self.scene.is_none() {
             return 0.;
         }
@@ -1756,7 +1749,11 @@ impl TimelineSurface {
             .glass_bar
             .as_ref()
             .map_or(t.metrics.control + 2. * t.space.md, |(_, _, height)| *height);
-        bar + 2. * t.space.sm
+        bar + 2. * t.space.md
+    }
+    /// What of the rows' `height` the change bar leaves clear.
+    fn clear_height(&self, height: f64) -> f64 {
+        (height - self.foot() as f64).max(height / 2.)
     }
     /// The bottom bar's layout for the view as it stands.
     pub(crate) fn bar(&self) -> Option<pm_panel_timeline::footer::Layout> {
@@ -1780,10 +1777,8 @@ impl TimelineSurface {
             content_height: if self.graph_region().is_some() {
                 0.
             } else {
-                scene.content_height()
+                scene.content_height() + self.foot() as f64
             },
-            // Over the controls, the change bar's band, when one docks there.
-            dock: (height - self.tokens.metrics.ruler as f64).max(0.),
             show_zoom_slider: self.show_zoom_slider,
         })
     }
@@ -2721,6 +2716,7 @@ impl TimelineSurface {
         use pm_panel_timeline::RevealTarget;
 
         let scroll = self.view.scroll_y;
+        let height = self.clear_height(height);
         if height > 0. && model.reveal_serial != self.seen_reveal_serial {
             let target = match &model.reveal_target {
                 Some(RevealTarget::Layer(layer)) => Some(RowId::Layer(layer.clone())),
@@ -6623,6 +6619,9 @@ impl TimelineSurface {
                     });
                 })
             });
+        } else if text.is_none() {
+            // The pointer was over something and went on before its note came.
+            self.tip_wait = None;
         }
         if hover_clip_changed {
             self.invalidate_audio();
@@ -8113,16 +8112,15 @@ impl Render for TimelineSurface {
         let prepared = shown.clone();
         let ruler = self.tokens.metrics.ruler;
         let rows_ruler = ruler;
-        let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock(), self.show_footer, self.header_band);
+        let layout_bar = Self::bar_of(self.body, &self.tokens, self.show_footer, self.header_band);
         {
-            // The layer names stop above the change bar's band, as the rows do.
-            let docked = (layout_bar - ruler).max(0.);
-            let outline = self.outline.clone();
-            cx.defer(move |cx| outline.set_dock(docked, cx));
+            // The layer names have the same room past the last row.
+            let (outline, foot) = (self.outline.clone(), self.foot());
+            cx.defer(move |cx| outline.set_foot(foot, cx));
         }
         let fixed_tokens = self.tokens.clone();
         let fixed_controls = self.controls.clone();
-        let content = self.scene.as_ref().map_or(0., |s| s.content_height()) as f32;
+        let content = self.scene.as_ref().map_or(0., |s| s.content_height()) as f32 + self.foot();
         let scroll_y = self.view.scroll_y as f32;
         self.rows_handle.set_offset(point(px(0.), px(-scroll_y)));
         // A sideways scroll leaves room for the recorded tracks and ruler
@@ -8361,8 +8359,7 @@ impl Render for TimelineSurface {
                             .update(cx, |s, cx| {
                                 let resized = s.body.size != bounds.size;
                                 s.body = bounds;
-                                let dock = s.dock();
-                                if Self::bar_of(bounds, &s.tokens, dock, s.show_footer, s.header_band) != layout_bar
+                                if Self::bar_of(bounds, &s.tokens, s.show_footer, s.header_band) != layout_bar
                                     || (record && resized)
                                 {
                                     // The scroll layers stood over another viewport size.
@@ -8371,7 +8368,7 @@ impl Render for TimelineSurface {
                                         let _ = again.update(cx, |_, cx| cx.notify());
                                     });
                                 }
-                                s.prepared(Self::above_bar(bounds, &s.tokens, dock, s.show_footer, s.header_band), record, cx)
+                                s.prepared(Self::above_bar(bounds, &s.tokens, s.show_footer, s.header_band), record, cx)
                             })
                             .ok()
                             .flatten();
@@ -9103,7 +9100,7 @@ fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
 }
 #[cfg(test)]
 mod review_tests {
-    use gpui::{AppContext, TestAppContext};
+    use gpui::TestAppContext;
     use std::sync::Arc;
     /// The bar and its card stand over the tracks: nothing the pointer had
     /// brought up there stays, and the playhead leaves the card clear.
@@ -9121,17 +9118,28 @@ mod review_tests {
             t.set_review(Arc::new(review), [("l0".to_string(), 0.)].into(), cx)
         });
         s.idle(cx);
-        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.cover()), None);
+        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.covers()[1]), None);
         s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
         s.idle(cx);
         let clip = s.at(0, 1.);
         s.vcx.simulate_mouse_move(clip, None, gpui::Modifiers::default());
         s.vcx.executor().advance_clock(delay);
         s.vcx.run_until_parked();
+        // Only passed over, it says nothing.
+        s.surface.update(&mut s.vcx, |t, cx| t.unhover(cx));
+        s.vcx.simulate_mouse_move(clip, None, gpui::Modifiers::default());
+        let nothing = s.at(1, 30.);
+        s.vcx.simulate_mouse_move(nothing, None, gpui::Modifiers::default());
+        s.vcx.executor().advance_clock(delay);
+        s.vcx.run_until_parked();
+        s.surface.read_with(&s.vcx, |t, _| assert!(t.tip.is_none()));
+        s.vcx.simulate_mouse_move(clip, None, gpui::Modifiers::default());
+        s.vcx.executor().advance_clock(delay);
+        s.vcx.run_until_parked();
         let (card, _) = s.surface.read_with(&s.vcx, |t, _| {
             assert!(t.tip.is_some());
             assert_eq!(t.cursor, gpui::CursorStyle::OpenHand);
-            t.cover().expect("the card is drawn")
+            t.covers()[1].expect("the card is drawn")
         });
         s.vcx.simulate_mouse_move(card.center(), None, gpui::Modifiers::default());
         s.surface.read_with(&s.vcx, |t, _| {
@@ -9140,7 +9148,34 @@ mod review_tests {
         });
         s.surface.update(&mut s.vcx, |t, cx| t.open_ghost(None, cx));
         s.idle(cx);
-        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.cover()), None);
+        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.covers()[1]), None);
+    }
+    /// The change bar moves no row, and none can stay under it.
+    #[gpui::test]
+    fn the_change_bar_floats_and_the_last_row_scrolls_clear_of_it(cx: &mut TestAppContext) {
+        use pm_panel_timeline::changes::{Mark, Review, Treatment};
+        let mut s = crate::timeline_tests::stage(cx, 40);
+        s.idle(cx);
+        let room = s.surface.read_with(&s.vcx, |t, _| t.bounds);
+        let marks = vec![Mark { layer: "l39".into(), treatment: Treatment::Changed, lines: vec![], by: None }];
+        s.surface.update(&mut s.vcx, |t, cx| {
+            t.set_review(Arc::new(Review { marks, ..Default::default() }), [("l39".to_string(), 0.)].into(), cx)
+        });
+        s.idle(cx);
+        s.surface.read_with(&s.vcx, |t, _| assert_eq!((t.bounds, t.view.scroll_y), (room, 0.)));
+        s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
+        s.idle(cx);
+        let last = |t: &super::TimelineSurface| {
+            let scene = t.scene.as_ref().unwrap();
+            t.bounds.origin.y + gpui::px(t.tokens.metrics.ruler + (scene.content_height() - t.view.scroll_y) as f32)
+        };
+        s.surface.read_with(&s.vcx, |t, _| {
+            let (bar, _) = t.covers()[0].expect("the bar is drawn");
+            assert!(last(t) <= bar.top(), "{:?} under {bar:?}", last(t));
+        });
+        s.surface.update(&mut s.vcx, |t, cx| t.set_review(Arc::default(), Default::default(), cx));
+        s.idle(cx);
+        s.surface.read_with(&s.vcx, |t, _| assert_eq!(last(t), room.bottom()));
     }
     #[gpui::test]
     fn layer_marks_expire_independently_without_dismissing_cuts(cx: &mut TestAppContext) {
@@ -9273,6 +9308,7 @@ impl TimelineSurface {
         self.schedule_mark_expiry(cx);
         self.frame = None;
         self.rows = None;
+        self.clamp_scroll();
         cx.notify();
     }
     fn clear_mark_tip(&mut self) {
@@ -9389,6 +9425,7 @@ impl TimelineSurface {
             Step::Mark(layer) => {
                 self.open_ghost(None, cx);
                 self.review_mark = Some(layer.clone());
+                self.reveal_row(&layer, cx);
                 self.delegate.seek(time, cx);
                 self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
                 self.pump(cx);
@@ -9403,6 +9440,7 @@ impl TimelineSurface {
                 self.review_mark = stop.layer.clone();
                 self.delegate.seek(time, cx);
                 if let Some(layer) = stop.layer {
+                    self.reveal_row(&layer, cx);
                     self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
                     self.pump(cx);
                 }
@@ -9410,6 +9448,14 @@ impl TimelineSurface {
         }
         self.follow_playhead(time, cx);
         cx.notify();
+    }
+    /// Scrolls `layer`'s row clear of the change bar.
+    fn reveal_row(&mut self, layer: &str, cx: &mut Context<Self>) {
+        let Some(scene) = &self.scene else { return };
+        let row = pm_panel_timeline::v4::row_id(&pm_panel_timeline::RowId::Layer(layer.into()));
+        let height = self.clear_height(self.row_viewport_height());
+        self.view.scroll_y = scene.reveal_scroll(&row, self.view.scroll_y, height);
+        self.changed(false, cx);
     }
     /// The open ghost's actions under it: what it took, Before, After,
     /// Restore and Keep (the Review Cuts card's, one Undo step each).
@@ -9620,8 +9666,16 @@ impl TimelineSurface {
         let card_style = kit.resolve("card", "timeline", "change-card");
         let t = &kit.t;
         let width = f32::from(self.bounds.size.width) as f64;
-        let left = at.x.max(self.view.layer_column + 4.).min(width - 420.).max(self.view.layer_column + 4.);
+        // From its clip's start, or to its end where the panel's is nearer.
+        let left = at.x.max(self.view.layer_column + 4.);
+        let ends = (left + 412. > width).then(|| (width - at.x - at.width).max(4.));
         let title = mark.title(self.review.by.as_ref());
+        // Under its clip; over it where the change bar or the panel's end
+        // would cut it.
+        let under = at.y + at.height + 6.;
+        let height = (2. * t.space.md + 2. * t.metrics.control) as f64;
+        let over = under + height > f32::from(self.bounds.size.height) as f64 - self.foot() as f64
+            && at.y - 6. - height > t.metrics.ruler as f64;
         let line = |text: String, quiet: bool| {
             faded_line(t, text)
                 .when(quiet, |d| d.text_size(px(t.typography.minimum)).text_color(rgb(t.colors.secondary)))
@@ -9631,8 +9685,8 @@ impl TimelineSurface {
                 div()
                     .id("change-card")
                     .absolute()
-                    .left(px(left as f32))
-                    .top(px((at.y + at.height + 6.) as f32))
+                    .map(|d| if let Some(ends) = ends { d.right(px(ends as f32)) } else { d.left(px(left as f32)) })
+                    .map(|d| if over { d.bottom(self.body.size.height - px(at.y as f32 - 6.)) } else { d.top(px(under as f32)) })
                     .max_w(px(412.))
                     .flex()
                     .flex_col()
@@ -9652,10 +9706,16 @@ impl TimelineSurface {
             .into_any_element(),
         )
     }
-    /// What the playhead leaves clear: the card of the change the bar
-    /// stepped to, and its corners' radius.
-    pub(crate) fn cover(&self) -> Option<(Bounds<Pixels>, f32)> {
-        Some((self.mark_card_at.get()?, self.tokens.radius.lg))
+    /// What the playhead leaves clear, each with its corners' radius: the
+    /// change bar, and the card of the change it stepped to.
+    pub(crate) fn covers(&self) -> [Option<(Bounds<Pixels>, f32)>; 2] {
+        let bar = self.change_bar_at.get().map(|at| match &self.glass_bar {
+            Some((_, _, height)) => {
+                (at.inset((at.size.height - px(*height)) / 2.), height / 2.)
+            }
+            None => (at, self.tokens.radius.lg),
+        });
+        [bar, self.mark_card_at.get().map(|at| (at, self.tokens.radius.lg))]
     }
     /// Whether the change bar or its card is under the pointer.
     fn over_review(&self, at: Point<Pixels>) -> bool {
@@ -9688,18 +9748,9 @@ impl TimelineSurface {
             return None;
         }
         let toast_style = self.controls.resolve(&self.tokens, "card", "timeline", "change-bar");
-        // In its band in the bottom chrome, over the bar's controls; a panel
-        // too short for the band keeps it floating over the rows.
-        let place = |s: &Self, height: f32| {
-            let t = &s.tokens;
-            let bar = Self::bar_of(s.body, t, s.dock(), s.show_footer, s.header_band);
-            let docked = bar - t.metrics.ruler;
-            if docked > 0. {
-                t.metrics.ruler + (docked - height) / 2.
-            } else {
-                bar + t.space.md
-            }
-        };
+        // Over the rows' lower edge: it moves nothing, and they scroll clear
+        // of it ([`Self::foot`]).
+        let bottom = Self::bar_of(self.body, &self.tokens, self.show_footer, self.header_band) + self.tokens.space.md;
         if pm_shell::text::available(window) && !toast_style.wants_flat_native_replacement() {
             use pm_shell::glass_bar::{GlassBar, Item};
             let summary = self.review.summary();
@@ -9741,9 +9792,8 @@ impl TimelineSurface {
             bar.update(cx, |b, _| b.set_label(&summary));
             let (_, slot_h) = bar.read(cx).size();
             let capsule = bar.read(cx).height();
-            // The slot carries a margin round the capsule: the capsule, not
-            // the slot, is centred in the band.
-            let bottom = place(self, capsule) - (slot_h - capsule) / 2.;
+            // The slot carries a margin round the capsule.
+            let bottom = bottom - (slot_h - capsule) / 2.;
             return Some(
                 div()
                     .absolute()
@@ -9796,7 +9846,6 @@ impl TimelineSurface {
                         cx.stop_propagation();
                     })),
             );
-        let bottom = place(self, t.metrics.control + 2. * t.space.md);
         Some(
             div()
                 .absolute()

@@ -1858,6 +1858,7 @@ fn called(path: &[&str], objects: &[&Value]) -> Option<String> {
         ["layers" | "assets", ..] => "Order".to_owned(),
         ["media"] => "File".to_owned(),
         ["value", "p", channel, ..] => properties::channel_label(channel),
+        ["value", "d", "gain", ..] => "Volume".to_owned(),
         ["value", "d", key, ..] => properties::content_label(&kind(&["value"]), key)
             .map_or_else(|| properties::channel_label(key), str::to_owned),
         [

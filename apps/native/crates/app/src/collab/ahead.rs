@@ -40,16 +40,15 @@ impl Controller {
             let Ok(Some(work)) = this.update(cx, |v, cx| {
                 let history = v.published.as_ref().and_then(|published| history::of(&v.profile, published))?;
                 let versions = v.versions()?;
-                let (ratio, now, seen, t) = (v.frame_ratio(), v.time(), v.sync.drawn.clone(), v.host.borrow().tokens.clone());
+                let (ratio, times, seen, t) = (v.frame_ratio(), [v.time(), v.stands()], v.sync.drawn.clone(), v.host.borrow().tokens.clone());
                 let beside = [false, true].map(|two| room(&t, ratio, two, true));
-                let clash = room(&t, ratio, true, false);
                 Some(cx.background_spawn(async move {
                     let newest: Vec<_> = history.branches().ok()?.into_iter().map(|branch| branch.newest.id).collect();
                     let stop = || ends.load(Ordering::Relaxed);
                     if newest != seen {
                         // What can't be read now is said when it is opened.
-                        let _ = branches::draw_first(&history, &versions, ratio, now, [beside[0], beside[1], clash], &stop);
-                        let _ = history_panel::draw_first(&history, &versions, ratio, now, beside, &stop);
+                        let _ = branches::draw_first(&history, &versions, ratio, times, beside, &stop);
+                        let _ = history_panel::draw_first(&history, &versions, ratio, times, beside, &stop);
                     }
                     (!stop()).then_some(newest)
                 }))
@@ -57,7 +56,11 @@ impl Controller {
                 return;
             };
             let Some(newest) = work.await else { return };
-            let _ = this.update(cx, |v, _| v.sync.drawn = newest);
+            let _ = this.update(cx, |v, cx| {
+                if std::mem::replace(&mut v.sync.drawn, newest.clone()) != newest {
+                    v.read_removed(cx);
+                }
+            });
         });
         self.sync.ahead = Some(Ahead { stop, _work: work });
     }

@@ -33,7 +33,7 @@ fn layer_rect(rect: Rect, height: f64) -> NSRect {
 /// colour picker (GPUI's own drawing) is never crossed by it.
 pub struct Overlay {
     layer: Retained<CALayer>,
-    cut: Option<(Rect, NSRect)>,
+    cut: (Vec<(Rect, f32)>, NSRect),
 }
 impl Overlay {
     pub fn new(parent: &AnyObject) -> Self {
@@ -41,31 +41,32 @@ impl Overlay {
         unsafe {
             let _: () = objc2::msg_send![parent, addSublayer: &*layer];
         }
-        Self { layer, cut: None }
+        Self { layer, cut: Default::default() }
     }
     pub fn layer(&self) -> &AnyObject {
         &self.layer
     }
-    /// Leaves `cover` (window points, corners of `radius`) clear.
-    pub fn uncover(&mut self, cover: Option<Rect>, radius: f32, window: NSRect) {
-        let cut = cover.map(|cover| (cover, window));
-        if self.cut == cut {
+    /// Leaves `covers` (window points, each with its corners' radius) clear.
+    pub fn uncover(&mut self, covers: &[(Rect, f32)], window: NSRect) {
+        if self.cut.0 == covers && (covers.is_empty() || self.cut.1 == window) {
             return;
         }
-        self.cut = cut;
-        let Some((cover, window)) = cut else {
+        self.cut = (covers.to_vec(), window);
+        if covers.is_empty() {
             unsafe { self.layer.setMask(None) };
             return;
-        };
-        let hole = layer_rect(cover, window.size.height);
-        // As round as the hole allows: a rounded path panics on more.
-        let radius = f64::from(radius).min(hole.size.width / 2.).min(hole.size.height / 2.);
+        }
         let (mask, path) = (CAShapeLayer::new(), CGMutablePath::new());
         unsafe {
             self.layer.setFrame(window);
             mask.setFrame(self.layer.bounds());
             CGMutablePath::add_rect(Some(&path), std::ptr::null(), self.layer.bounds());
-            CGMutablePath::add_rounded_rect(Some(&path), std::ptr::null(), hole, radius, radius);
+            for (cover, radius) in covers {
+                let hole = layer_rect(*cover, window.size.height);
+                // As round as the hole allows: a rounded path panics on more.
+                let radius = f64::from(*radius).min(hole.size.width / 2.).min(hole.size.height / 2.);
+                CGMutablePath::add_rounded_rect(Some(&path), std::ptr::null(), hole, radius, radius);
+            }
             mask.setFillRule(objc2_quartz_core::kCAFillRuleEvenOdd);
             mask.setPath(Some(&path));
             self.layer.setMask(Some(&mask));
@@ -620,10 +621,10 @@ mod tests {
             gpui::point(gpui::px(100.), gpui::px(200.)),
             gpui::size(gpui::px(300.), gpui::px(100.)),
         );
-        over.uncover(Some(picker), 12., window);
+        over.uncover(&[(picker, 12.)], window);
         assert!(over.layer.mask().is_some());
         assert_eq!(over.layer.frame(), window);
-        over.uncover(None, 12., window);
+        over.uncover(&[], window);
         assert!(over.layer.mask().is_none());
     }
 
