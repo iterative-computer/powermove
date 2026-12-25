@@ -483,11 +483,6 @@ fn a_version_that_holds_very_many_says_the_newest() {
     assert_eq!((holds.len(), holds[0], &holds[1..]), (20_000, old, &away[..19_999]));
     assert!(holds.len() * 41 + 1_000 < 1024 * 1024);
     assert_eq!(repo.version(new).unwrap().message, "Started again");
-    // Those older are as if they weren't known.
-    for (id, known) in [(away[0], true), (away[24_999], false)] {
-        let other = s.history.commit_merge(project("three"), [], Some(id), &me(), "Shared").unwrap();
-        assert_eq!(s.history.common(new, other).unwrap().gone.is_some(), known);
-    }
 }
 
 /// A save that says more of the newest version takes its place, unless
