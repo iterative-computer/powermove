@@ -149,7 +149,7 @@ pub fn read(cloud: &Cloud, me: &str, link: &Link, which: Option<&str>) -> Prepar
         })),
         "billing": read.billing.as_ref().map(|billing| self::billing(billing, read.next_plan.as_deref())),
         "activity": read.activity.iter()
-            .filter_map(|line| Some(json!({"text": notices::activity(line)?, "at": at(line.created_at)})))
+            .filter_map(|line| Some(json!({"text": notices::activity(line, &read.detail.extensions)?, "at": at(line.created_at)})))
             .collect::<Vec<_>>(),
         "blocked": read.blocked.iter()
             .map(|blocked| json!({"extension": blocked.name, "version": blocked.version.tree.to_string()}))

@@ -2,6 +2,7 @@
 //! first, in place of the projects.
 use super::*;
 use crate::collab::{self, notices::{self, Go}};
+use pm_cloud_client::wire::Uuid;
 
 /// Lines of prose are no longer than this.
 const LINE: f32 = 720.;
@@ -80,12 +81,17 @@ impl ProjectLibrary {
             rows.push(self.notice_row(kit, format!("notice-{}", invite.id), text, when, Some(review)));
         }
         for (notice, text) in known {
+            let asked = notice.detail.project.as_ref().zip(notice.detail.render.as_ref());
+            let asked = asked.and_then(|(project, render)| {
+                Some((Uuid::new(project.id.clone())?, render.id.clone()))
+            });
             let action = notices::go(&notice.kind).map(|(label, go)| {
                 kit.button(format!("notice-go-{}", notice.id), label, Button::Neutral, None, None)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         let command = match go {
                             Go::Macs => "approvedMacs",
                             Go::Account => "settings",
+                            Go::Render => return v.review_render(asked.clone(), cx),
                         };
                         (v.sink)(Outbound::Command(command), cx)
                     }))
@@ -130,6 +136,13 @@ impl ProjectLibrary {
                 .child(div().flex_none().text_color(rgb(t.colors.accent)).child("Review…"))
                 .on_click(cx.listener(move |v, _, _, cx| v.review_invite(id.clone(), cx))),
         )
+    }
+    fn review_render(&mut self, asked: Option<(Uuid, Uuid)>, cx: &mut Context<Self>) {
+        let (Some(window), Some((project, render))) = (self.parent(), asked) else {
+            return;
+        };
+        let at = collab::person::At { window, tokens: self.tokens.clone() };
+        cx.defer(move |cx| collab::render_sheet::open(&project, &render, at, cx));
     }
     fn review_invite(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(window) = self.parent() else {

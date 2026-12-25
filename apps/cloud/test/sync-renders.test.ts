@@ -187,6 +187,35 @@ test('a guest who renders sends the video as a guest, and sees no more of others
   expect(seen).toMatchObject({ state: 'done', commit: film.commit, from: null, to: { id: s.owner.id } });
 }));
 
+test('who can be asked: whoever reads the version, when their app was last there, and what is on whose drive', () => withData(async (data) => {
+  const { s, at, film, mine, theirs, ask, accept, act, read } = await scene(data);
+  const people = async (who: Who) => (await who.ask('GET', `${at}/people`)).body, shown = (answer: any) => answer.people.map((one: any) => [one.user.id, one.as, one.seen]);
+  const seen = (who: Who, ago: string) => data.db.execute(sql`update account_seen set at = now() - ${ago}::interval where user_id = ${who.id}`);
+  for (const who of [s.owner, s.guest]) await who.ask('GET', '/v2/notices');
+  await seen(s.owner, '3 hours');
+  const all = await people(s.member);
+  expect(all.commit).toBe(film.commit);
+  expect(shown(all)).toEqual([[s.guest.id, 'guest', 'now'], [s.owner.id, 'owner', 'day']]);
+  expect(all.absent.map((one: any) => [one.sha256, one.by.user.id]).sort()).toEqual([[mine, s.owner.id], [theirs, s.guest.id]].sort());
+  await seen(s.owner, '8 days');
+  expect(shown(await people(s.member))[1]).toEqual([s.owner.id, 'owner', null]);
+  // Asking for one's notices is what says so.
+  await s.owner.ask('GET', '/v2/notices');
+  expect(shown(await people(s.member))).toContainEqual([s.owner.id, 'owner', 'now']);
+  // A guest finds the owner, and no member they were never shown.
+  expect(shown(await people(s.guest))).toEqual([[s.owner.id, 'owner', 'now']]);
+  expect((await s.stranger.ask('GET', `${at}/people`)).status).toBe(404);
+  expect(shown(await (async () => (await s.member.ask('GET', `/v2/projects/${s.other}/renders/people`)).body)())).toEqual([]);
+
+  // How far it is, for whoever draws it to say and only while they do.
+  const id = (await ask(s.member, s.owner.id)).body.id;
+  expect(code(await act(s.owner, id, 'progress', { drawn: 10 }))).toEqual([409, 'changed']);
+  await accept(s.owner, id);
+  expect(code(await act(s.member, id, 'progress', { drawn: 10 }))).toEqual([403, 'not_yours']);
+  expect((await act(s.owner, id, 'progress', { drawn: 412 })).status).toBe(204);
+  expect((await read(s.member, id)).body.request.drawn).toBe(412);
+}));
+
 test('only so many requests of one person’s are open at once', () => withData(async (data) => {
   const { s, ask, act } = await scene(data), ids: string[] = [];
   for (let i = 0; i < 20; i++) ids.push((await ask(s.member, s.owner.id)).body.id);

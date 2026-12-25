@@ -3,7 +3,7 @@
 //! crash leaves the folder as it was or as it should be, and its history
 //! joins the two only when the folder has them.
 use crate::ext_write::{self, After, Commit, Finished, Version, Who};
-use pm_ext_history::{Author, Choices, Clash, History, Lock, STORE_MARKER};
+use pm_ext_history::{Author, Choices, Clash, History, Lock, ObjectId, STORE_MARKER};
 use pm_runtime_v8::{Error, Result};
 use std::{fs, path::Path};
 
@@ -17,6 +17,8 @@ pub struct Pull<'a> {
     /// The folder's history.
     pub key: &'a str,
     pub workspace: &'a str,
+    /// The files the line's replace whole ([`History::incoming_over`]).
+    pub undone: Option<ObjectId>,
     /// The person's answers to an earlier pull's clashes.
     pub choices: &'a Choices,
     /// Who made what it brings, as the workspace says, and what the version
@@ -46,7 +48,7 @@ pub fn pull(history: &History, held: &Lock, pull: &Pull<'_>) -> Result<Pulled> {
             .record(key, &target, &Author::person(None), "Edited on this Mac")
             .map_err(said)?;
         let incoming = history
-            .incoming(held, key, pull.workspace, pull.choices)
+            .incoming_over(held, key, pull.workspace, pull.undone, pull.choices)
             .map_err(said)?;
         let Some(incoming) = incoming else {
             return Ok(Pulled::Nothing);
@@ -122,7 +124,7 @@ pub fn pull(history: &History, held: &Lock, pull: &Pull<'_>) -> Result<Pulled> {
 mod tests {
     use super::*;
     use crate::ext_write::{KILLED, crash};
-    use pm_ext_history::{Choice, LineChange, ObjectId};
+    use pm_ext_history::{Choice, LineChange};
     use std::{collections::HashSet, path::PathBuf};
 
     const KEY: &str = "local~tool";
@@ -205,6 +207,7 @@ mod tests {
                 id: "tool",
                 key: KEY,
                 workspace: WS,
+                undone: None,
                 choices,
                 by: &Author::person(Some("Ada")),
                 message: "Pulled",

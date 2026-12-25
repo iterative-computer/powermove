@@ -1191,8 +1191,11 @@ impl pm_shell::integration::Integration for Bridge {
         let playback =
             c.frame_facts
                 .playback_state(c.playing(), presented, std::time::Instant::now());
+        let small = c.media_mode != pm_engine_service::MediaMode::Originals
+            && c.frame_facts.shows_small(c.published.as_ref(), &c.builtins.small, c.time());
         format!(
-            "{playback} · {}",
+            "{playback}{} · {}",
+            if small { " · Small Copy" } else { "" },
             panels::format_facts(c.dimensions, c.rate.to_f64())
         )
     }

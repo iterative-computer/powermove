@@ -2,6 +2,7 @@
 //! render a version of it.
 use super::{
     ExtensionCloudId, ExtensionId, Sha1, Sha256, Time, Uuid,
+    people::Role,
     sync::{Guests, Stamp, Who},
 };
 use pm_protocol::priority::{DeliveryOptions, ExportSettings};
@@ -94,6 +95,10 @@ pub struct RenderRequest {
     pub ended_at: Option<Time>,
     /// Files whoever said yes gives from their own drive.
     pub drive: Vec<Sha256>,
+    /// While accepted: how much of it is drawn, in thousandths, as the other
+    /// Mac last said.
+    #[serde(default)]
+    pub drawn: u32,
     pub failure: Option<Failure>,
     /// The finished video, a file of the project's.
     pub video: Option<Video>,
@@ -116,6 +121,33 @@ pub struct RenderFile {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct RenderDetail {
     pub request: RenderRequest,
+    pub absent: Vec<RenderFile>,
+}
+/// How long ago a person's app was last there, and no closer than that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LastSeen {
+    Now,
+    Day,
+    Week,
+}
+/// Someone who could be asked.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RenderPerson {
+    pub user: Who,
+    #[serde(rename = "as")]
+    pub role: Role,
+    /// `None`: longer than a week ago, or never.
+    pub seen: Option<LastSeen>,
+}
+/// Who can be asked to render the newest version this account reads, last
+/// seen first.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RenderPeople {
+    /// `None`: there is no version yet.
+    pub commit: Option<Sha1>,
+    pub people: Vec<RenderPerson>,
+    /// Someone has a `drive` one when it is `by` them.
     pub absent: Vec<RenderFile>,
 }
 

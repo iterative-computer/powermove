@@ -350,6 +350,9 @@ pub struct DocumentStore {
     /// enabled (the kernel journal).
     tap: Option<Vec<Tap>>,
     upgraded_on_open: bool,
+    /// Only the place for a shared project that isn't here yet: an edit now
+    /// would be of nothing anyone made.
+    arriving: bool,
     /// Pre-upgrade document snapshot kept only while deferred history has not
     /// yet been hydrated & upgraded (dropped as soon as `ensure_history` runs).
     pre_upgrade_doc: Option<Arc<Document>>,
@@ -522,8 +525,22 @@ impl DocumentStore {
             save_ticket: Weak::new(),
             tap: None,
             upgraded_on_open,
+            arriving: false,
             pre_upgrade_doc: None,
         }
+    }
+
+    pub(crate) fn set_arriving(&mut self, arriving: bool) {
+        self.arriving = arriving;
+    }
+    pub(crate) fn arriving(&self) -> bool {
+        self.arriving
+    }
+    fn takes_edits(&self) -> Result<(), TransactionError> {
+        if self.arriving {
+            return Err(TransactionError::Arriving);
+        }
+        Ok(())
     }
 
     /// Opening upgraded the document or its history (old 3D objects), so it
@@ -742,8 +759,10 @@ impl DocumentStore {
 
     /// Anything a save would write that its destination lacks: unsaved
     /// edits, or workspace and metadata changes since the last save.
+    /// The place for a project that isn't here yet has nothing to save.
     pub fn needs_save(&self) -> bool {
-        self.is_dirty() || self.metadata_token != self.saved_metadata_token
+        !self.arriving
+            && (self.is_dirty() || self.metadata_token != self.saved_metadata_token)
     }
 
     /// Nothing a save would write differs from what was last read or
@@ -920,6 +939,7 @@ impl DocumentStore {
         commands: &[Command],
         options: TransactOptions,
     ) -> Result<Option<Committed>, TransactionError> {
+        self.takes_edits()?;
         if self.gesture.is_some() {
             return Err(TransactionError::GestureInProgress);
         }
@@ -960,6 +980,7 @@ impl DocumentStore {
         origin: Origin,
         fonts: Option<RestoredFonts>,
     ) -> Result<Option<Committed>, TransactionError> {
+        self.takes_edits()?;
         if self.gesture.is_some() {
             return Err(TransactionError::GestureInProgress);
         }
@@ -1323,6 +1344,7 @@ impl DocumentStore {
         label: &str,
         origin: Origin,
     ) -> Result<GestureId, TransactionError> {
+        self.takes_edits()?;
         if self.gesture.is_some() {
             return Err(TransactionError::GestureInProgress);
         }
@@ -2524,6 +2546,7 @@ impl DocumentStore {
         admission: crate::MediaAdmission,
         origin: Origin,
     ) -> Result<Option<Committed>, TransactionError> {
+        self.takes_edits()?;
         if self.gesture.is_some() {
             return Err(TransactionError::GestureInProgress);
         }
@@ -2658,6 +2681,7 @@ impl DocumentStore {
         origin: Origin,
         cause: ChangeCause,
     ) -> Result<Option<Applied>, TransactionError> {
+        self.takes_edits()?;
         let staged = match body {
             WriteBody::Commands(commands) => self.stage_commands(commands, origin)?,
             WriteBody::Ops(ops) => self.stage_ops(ops, true)?,
@@ -2692,6 +2716,7 @@ impl DocumentStore {
         origin: Origin,
         cause: ChangeCause,
     ) -> Result<Option<Applied>, TransactionError> {
+        self.takes_edits()?;
         let revision = self.revision() + 1;
         let mut root = self.current.root().cloned();
         for op in prev_inverse {

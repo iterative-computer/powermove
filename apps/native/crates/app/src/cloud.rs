@@ -1673,7 +1673,7 @@ mod review {
             }
             ("GET", "/v1/me") => {
                 let handle = HANDLE.lock().unwrap().clone();
-                Ok(json!({"user":{"id":"review","email":EMAIL.lock().unwrap().clone()},
+                Ok(json!({"user":{"id":crate::collab::fake::ME,"email":EMAIL.lock().unwrap().clone()},
                     "publisher":{"handle":(!handle.is_empty()).then_some(handle)}}))
             }
             // A new account's handle; "taken" is someone else's.

@@ -92,6 +92,9 @@ pub enum TransactionError {
     },
     /// The store holds no project tree.
     NoDocument,
+    /// A shared project that isn't on this Mac yet
+    /// ([`crate::project_files::ProjectFiles::arriving`]).
+    Arriving,
     /// Nothing to undo / redo.
     NothingToUndo,
     NothingToRedo,
@@ -115,6 +118,9 @@ impl fmt::Display for TransactionError {
                 "The project changed (expected revision {expected}, now {current})"
             ),
             TransactionError::NoDocument => f.write_str("No project is open"),
+            TransactionError::Arriving => {
+                f.write_str("This project is still arriving. It can be edited once it’s here")
+            }
             TransactionError::NothingToUndo => f.write_str("Nothing to undo"),
             TransactionError::NothingToRedo => f.write_str("Nothing to redo"),
             TransactionError::ExternalEntry => {

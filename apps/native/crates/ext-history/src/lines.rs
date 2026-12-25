@@ -223,6 +223,47 @@ impl History {
                 merge,
             }));
         };
+        self.incoming_on(key, ours, workspace, choices)
+    }
+    /// [`History::incoming`], but where the newest version still is `undone`,
+    /// a change the project took back, the line's files take its place.
+    pub fn incoming_over(
+        &self,
+        held: &Lock,
+        key: &str,
+        workspace: &str,
+        undone: Option<ObjectId>,
+        choices: &Choices,
+    ) -> Result<Option<Incoming>> {
+        if let (Some(undone), Some(theirs), Some(head)) =
+            (undone, self.line(key, workspace)?, self.head(key)?)
+        {
+            let tree = self.version(key, theirs)?.tree;
+            if head.tree == undone && tree != undone {
+                return Ok(Some(Incoming {
+                    ours: Some(head.id),
+                    theirs,
+                    merge: Merge {
+                        tree: Some(tree),
+                        clashes: vec![],
+                    },
+                }));
+            }
+        }
+        self.incoming(held, key, workspace, choices)
+    }
+    /// [`History::incoming`] for `ours` in place of the newest version.
+    pub fn incoming_on(
+        &self,
+        key: &str,
+        ours: ObjectId,
+        workspace: &str,
+        choices: &Choices,
+    ) -> Result<Option<Incoming>> {
+        let repo = self.existing(key)?;
+        let Some(theirs) = self.line(key, workspace)? else {
+            return Ok(None);
+        };
         if ancestors(&repo, [ours])?.contains(&theirs) {
             return Ok(None);
         }

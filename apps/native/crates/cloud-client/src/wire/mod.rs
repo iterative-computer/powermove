@@ -46,6 +46,12 @@ macro_rules! checked {
         }
     };
 }
+impl Uuid {
+    pub fn random() -> pm_ext_history::Result<Self> {
+        let id = pm_ext_history::registry::new_id()?;
+        Ok(Self(id.trim_start_matches("ext_").to_owned()))
+    }
+}
 fn hex(text: &str) -> bool {
     text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

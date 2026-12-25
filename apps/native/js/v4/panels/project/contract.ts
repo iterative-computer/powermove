@@ -82,6 +82,8 @@ export interface Row {
             hdr?: string;
             /** Transcribe Speech on Import, while it works on the clip. */
             transcript?: "Waiting" | { Transcribing: { percent: number } };
+            /** It plays from a shared project's small copy. */
+            small?: SmallCopy;
           },
         ];
       }
@@ -121,6 +123,7 @@ export type Command =
   | { NestComposition: string }
   | { CompositionSettings: string }
   | { Rendition: RenditionAction }
+  | { GetOriginals: { all: boolean } }
   | { DuplicateComposition: string }
   | { DeleteComposition: string };
 export type Key =
@@ -191,6 +194,9 @@ export type Input =
         direction: "Before" | "After";
       };
     };
+/** Where the original of footage is that plays from its small copy: it can be
+ *  fetched, is on its way, or can't be had and why. */
+export type SmallCopy = "Here" | { Getting: { percent: number } } | { Only: string };
 export type RenditionAction =
   | "CreateProxy"
   | "RebuildProxy"

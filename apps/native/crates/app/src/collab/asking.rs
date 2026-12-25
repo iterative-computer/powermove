@@ -218,29 +218,33 @@ fn joins(workspace: &str, extensions: &[Joining]) -> Words<Say> {
         format!("The project uses {these}. Everyone in {workspace} will be able to read the code and use {them}."),
     );
     if extensions.iter().any(|x| x.can_keep_together) {
-        words.options = together_or_not(workspace, Say::Together, Say::Reply(Reply::Yes));
+        words.options = together_or_not(Say::Together, Say::Reply(Reply::Yes));
         words.yes = Some(("Push", None));
     } else {
-        words.text.push_str(&format!(" {workspace} gets a copy of its own, and nothing passes between that and yours."));
+        if extensions.iter().all(|x| !x.itself) {
+            words.text.push_str(&format!(" {workspace} gets a copy of its own, and nothing passes between the two."));
+        }
         words.yes = Some(("Push", Some(Say::Reply(Reply::Yes))));
     }
-    let some = !words.options.is_empty();
+    let (some, mixed) = (!words.options.is_empty(), extensions.iter().any(|x| x.itself));
     let row = |x: &Joining| {
-        let apart = some && !x.can_keep_together;
-        Row::new(called(x.extension.id.as_str()), "", if apart { "Stays separate either way" } else { "" })
+        let note = match x {
+            x if x.itself || x.can_keep_together => "",
+            _ if some => "Stays separate either way",
+            _ if mixed => "A copy, separate from yours",
+            _ => "",
+        };
+        Row::new(called(x.extension.id.as_str()), "", note)
     };
     words.rows("Extensions", extensions.iter().map(row).collect())
 }
-/// The person's copy of an extension and `workspace`'s: one, or two.
-pub fn together_or_not<A>(workspace: &str, together: A, separate: A) -> Vec<Pick<A>> {
+/// An extension and its copy in another workspace: one, or two.
+pub fn together_or_not<A>(together: A, separate: A) -> Vec<Pick<A>> {
     vec![
         Pick {
             answer: together,
             title: "Keep Together".into(),
-            note: format!(
-                "A change to yours or {} reaches the other, and everyone who can use either one.",
-                whose(workspace)
-            ),
+            note: "A change to either one reaches the other, and everyone who can use one of them.".into(),
         },
         Pick {
             answer: separate,
@@ -452,6 +456,18 @@ mod tests {
         assert_eq!(clash.keys, [Key::Project("x".into()), Key::Project("y".into())]);
         let one = Conflicts { project: vec![moved("y", 540., 600.)], ..Default::default() };
         assert_eq!((&*clashes(&one)[0].what, &*clashes(&one)[0].mine), ("Position Y", "540"));
+    }
+    #[test]
+    fn one_from_the_workspace_itself_is_no_copy() {
+        let joining = |n: u32, can_keep_together, itself| {
+            let extension = super::super::fake_project::extension(n, "glow");
+            Joining { extension, can_keep_together, itself }
+        };
+        let (itself, choice, copy) = (joining(1, false, true), joining(2, true, false), joining(3, false, false));
+        let shown = joins("Studio", std::slice::from_ref(&itself));
+        assert!(shown.options.is_empty() && !shown.text.contains("copy"), "{}", shown.text);
+        assert!(joins("Studio", std::slice::from_ref(&copy)).text.contains("a copy of its own"));
+        assert_eq!(joins("Studio", &[itself, choice, copy]).options.len(), 2);
     }
     #[test]
     fn what_the_app_shows_is_said_before_the_value() {

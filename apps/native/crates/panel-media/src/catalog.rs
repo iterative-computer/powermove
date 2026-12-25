@@ -157,6 +157,19 @@ pub struct RuntimeState {
     pub hdr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<TranscriptStatus>,
+    /// It plays from a shared project's small copy: the original isn't here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small: Option<SmallCopy>,
+}
+
+/// Where the original of footage is that plays from its small copy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SmallCopy {
+    /// It can be fetched.
+    Here,
+    Getting { percent: u8 },
+    /// It can't be fetched, and why.
+    Only(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

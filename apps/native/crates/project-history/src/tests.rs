@@ -349,6 +349,7 @@ use std::collections::BTreeSet;
 struct Client {
     root: PathBuf,
     stop: Rc<RefCell<Option<(usize, bool, bool)>>>,
+    edited: bool,
 }
 impl Client {
     /// Step `n`: `write` its result, stopping `(n, after, crash)`.
@@ -399,6 +400,9 @@ impl Steps for Client {
         assert_eq!(pull.label, "Pulled 1 change from Sam");
         Ok(saved(&path))
     }
+    fn edited(&self) -> bool {
+        self.edited
+    }
 }
 struct Pulling {
     s: Setup,
@@ -432,6 +436,7 @@ fn pulling() -> Pulling {
     let client = Client {
         root,
         stop: Rc::default(),
+        edited: false,
     };
     Pulling {
         s,
@@ -490,6 +495,19 @@ fn a_crash_before_ready_leaves_everything_as_it_was() {
     p.s.save("meanwhile");
     let moved = stage.ready(p.merged, p.theirs, "x", serde_json::Value::Null);
     assert_eq!(moved.unwrap_err(), Error::Moved);
+}
+
+/// The next look at the file makes it a version, after a crash too.
+#[test]
+fn a_file_with_more_in_it_than_the_pull_is_no_version_yet() {
+    let p = pulling();
+    p.ready().unwrap();
+    let mut client = Client { edited: true, ..p.client.clone() };
+    p.s.history.finish(&mut client).unwrap();
+    let noted = p.s.history.sidecar().unwrap().file.unwrap();
+    let film = saved(&p.client.root.join("film.pmv"));
+    assert_eq!((&noted.path, noted.inode), (&film.path, film.inode));
+    assert_ne!(noted.sha256, film.sha256);
 }
 
 #[test]

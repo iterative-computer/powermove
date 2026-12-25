@@ -19,7 +19,7 @@ use pm_cloud_client::{
     person::Pair,
     shared::Extension,
     wire::{
-        ExtensionCloudId, ExtensionId, Sha1, Time, Uuid,
+        ExtensionCloudId, ExtensionId, Time, Uuid,
         library::{Library, LibraryLine, LibraryLink, LibraryReaders},
         people::Workspace,
     },
@@ -305,7 +305,7 @@ fn at_home(status: &Status, name: &ExtensionId, id: &ExtensionCloudId, home: Opt
             let row = on(home, &format!("home.{id}"), "", &format!("In {called}"), used_by(of.library(), called, "it"));
             rows.push(press(row, "take-out", "Remove…", id.as_str()));
         }
-        None => rows.push(on(HERE, &format!("home.{id}"), "", "On This Mac Only", "It’s in no workspace, so nobody else has it.")),
+        None => rows.push(on(HERE, &format!("home.{id}"), "", "On This Mac Only", "It’s in none of your workspaces.")),
     }
     if !could_go(status, name).is_empty() {
         let row = on(HERE, &format!("bring.{id}"), "", "Another Workspace", "Everyone there can use it then.");
@@ -665,7 +665,7 @@ fn bring(who: For, id: ExtensionCloudId, to: Option<Workspace>, together: bool, 
     // One in no workspace goes there itself; there are no two to speak of.
     let copied = home.and_then(|home| library_sync::of(&home, cx)).is_some_and(|of| line(of, &id).is_some());
     let title = format!("Add “{}” to {}?", called(name.as_str()), to.name);
-    let options = asking::together_or_not(&to.name, true, false);
+    let options = asking::together_or_not(true, false);
     let go = move |who: For, together: bool, at: At, cx: &mut App| {
         let then = at.clone();
         person::ready(at, cx, move |ready, cx| match ready {
@@ -822,7 +822,7 @@ fn separate(who: For, is: impl Fn(&LibraryLink) -> bool, at: At, cx: &mut App) {
         return who.told().failed("That extension isn’t kept together with another workspace’s.");
     };
     let mut words = Words::new(
-        format!("Keep Your “{}” and {} Separate?", called(link.extension_id.as_str()), super::whose(&link.other.name)),
+        format!("Keep “{}” and {} Separate?", called(link.extension_id.as_str()), super::whose(&link.other.name)),
         "Both stay as they are now. Nothing passes between them any more.",
     );
     words.yes = Some(("Keep Separate", Some(())));

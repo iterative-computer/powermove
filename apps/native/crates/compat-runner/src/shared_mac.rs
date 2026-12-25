@@ -68,9 +68,15 @@ pub struct OpenProject {
     pub window: Arc<dyn Window>,
 }
 impl OpenProject {
+    /// What is open, while it is still this project: one saved as another
+    /// file is that one from then on, and none of this one's business.
     fn published(&self) -> Said<Arc<Published>> {
         let published = self.kernel.published(&self.session.project);
-        published.ok_or_else(|| "The project was closed.".into())
+        let published = published.ok_or("The project was closed.")?;
+        if published.file_project.as_ref() != Some(&self.project) {
+            return Err("The project was saved as another file meanwhile.".into());
+        }
+        Ok(published)
     }
     fn history(&self) -> Said<ProjectHistory> {
         ProjectHistory::open(&self.profile, &self.project).map_err(|e| e.to_string())
@@ -92,6 +98,7 @@ impl OpenProject {
         })
     }
     fn written(&self) -> Said<()> {
+        self.published()?;
         let closed = || "The project was closed.".to_owned();
         let save = self.kernel.prepare_save(self.session.clone(), None);
         let save = save.wait().ok_or_else(closed)?.map_err(|e| e.to_string())?;
@@ -120,11 +127,13 @@ impl OpenProject {
 }
 impl Mac for OpenProject {
     fn open(&self) -> Said<Open> {
-        let snapshot = &self.published()?.snapshot;
+        let published = self.published()?;
+        let snapshot = &published.snapshot;
         let project = snapshot.root().ok_or("The project is empty.")?.to_value();
         Ok(Open {
             project,
             at: (snapshot.doc_id, snapshot.revision),
+            arriving: published.arriving,
         })
     }
     fn replace(
@@ -151,6 +160,7 @@ impl Mac for OpenProject {
             std::thread::sleep(Duration::from_millis(50));
         }
         let call = pm_kernel::Call::TakeShared {
+            file_project: Some(self.project.clone()),
             project: pm_kernel::project_io::canonical_with_vectors(project),
             label: label.to_owned(),
             fonts: lock.ok().map(|lock| RestoredFonts {
@@ -246,6 +256,7 @@ pub(crate) fn take(profile: &Path, take: &Take<'_>) -> Said<Taken> {
         id: take.id,
         key: take.key,
         workspace: take.line,
+        undone: take.undone,
         choices: take.choices,
         by: take.by,
         message: take.message,

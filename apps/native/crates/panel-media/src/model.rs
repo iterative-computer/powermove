@@ -70,6 +70,11 @@ pub enum MenuCommand {
     DeleteComposition(String),
     /// Proxy and optimized media for the selected videos.
     Rendition(RenditionAction),
+    /// Fetches the originals of the selected clips that play from small
+    /// copies, or of all of them.
+    GetOriginals {
+        all: bool,
+    },
 }
 /// What the selected videos' renditions get (Project panel, plan section 1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +158,7 @@ pub enum Effect {
         action: RenditionAction,
         assets: Vec<String>,
     },
+    GetOriginals(Vec<String>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScrollDirection {
@@ -664,6 +670,12 @@ impl MediaPanel {
                     (NewFolder(self.folder.clone()), true),
                     (ImportFiles, true),
                     (ImportFolder(self.folder.clone()), true),
+                ]);
+                if c.assets.keys().any(|id| r.state(&c.stamp, id).small.is_some()) {
+                    let some = !self.small_copies(c, r, true).is_empty();
+                    commands.push((GetOriginals { all: true }, some));
+                }
+                commands.extend([
                     (SelectUnusedMedia, has_unused),
                     (RemoveUnusedMedia, has_unused),
                 ]);
@@ -675,7 +687,12 @@ impl MediaPanel {
                 if !self.is_selected(&id) {
                     self.select(&id, crate::Modifiers::default(), &mut effects);
                 }
+                let small = self.selected_assets().iter().any(|id| r.state(&c.stamp, id).small.is_some());
+                let get = small.then(|| {
+                    (GetOriginals { all: false }, !self.small_copies(c, r, false).is_empty())
+                });
                 if self.selected_count() > 1 {
+                    commands.extend(get);
                     renditions(c, r, &self.rendition_targets(c, r), false, &mut commands);
                     commands.push((DeleteAssets, true));
                 } else {
@@ -707,11 +724,12 @@ impl MediaPanel {
                             !matches!(download, crate::Download::Downloading),
                         ));
                     }
+                    commands.extend(get);
                     commands.push((Replace(id.clone()), true));
                     if self.folder.is_some() {
                         commands.push((MoveOut(ItemId::Asset(id.clone())), true));
                     }
-                    if a.source_path.is_some() && state.availability.can_reveal() {
+                    if a.source_path.is_some() && state.small.is_none() && state.availability.can_reveal() {
                         commands.push((Reveal(id.clone()), true));
                     }
                     if matches!(a.kind.as_str(), "video" | "image") {
@@ -769,6 +787,15 @@ impl MediaPanel {
                 .collect(),
         })
     }
+    /// The clips, selected or `all`, whose originals can be fetched in place
+    /// of their small copies.
+    pub(crate) fn small_copies(&self, c: &Catalog, r: &dyn MediaRuntime, all: bool) -> Vec<String> {
+        let gets = |id: &&String| r.state(&c.stamp, id).small == Some(crate::SmallCopy::Here);
+        if all {
+            return c.assets.keys().filter(gets).cloned().collect();
+        }
+        self.selected_assets().iter().filter(gets).cloned().collect()
+    }
     /// The selected videos rendition commands act on.
     pub(crate) fn rendition_targets(&self, c: &Catalog, _r: &dyn MediaRuntime) -> Vec<String> {
         self.selected_assets()
@@ -811,7 +838,7 @@ fn renditions(
     let states: Vec<_> = videos.iter().map(|id| r.state(&c.stamp, id)).collect();
     let online = states
         .iter()
-        .any(|s| matches!(s.availability, Availability::Ready));
+        .any(|s| matches!(s.availability, Availability::Ready) && s.small.is_none());
     let ready = |p: &ProxyStatus| matches!(p, ProxyStatus::Ready { .. });
     let proxied = states.iter().any(|s| ready(&s.proxy));
     let optimized = states.iter().any(|s| ready(&s.optimized));

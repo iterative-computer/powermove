@@ -86,6 +86,7 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let verb = match ask {
         Ask::Push { .. } => "Pushing",
         Ask::Pull(_) | Ask::Receive(..) => "Pulling",
+        Ask::Render(_) => "Asking",
         _ => "Working",
     };
     let title = match share {
@@ -524,14 +525,26 @@ impl Controller {
     /// What came of something asked of the project.
     pub(crate) fn shared_done(&mut self, ask: Ask, done: Result<Done, Error>, cx: &mut Context<Self>) {
         self.sharing_changed(cx);
+        if matches!(done, Ok(Done::Pushed(_) | Done::Pulled(_))) {
+            crate::library_sync::moved(cx);
+        }
+        if matches!(ask, Ask::Render(_)) {
+            return self.asked_someone(done);
+        }
         let text = match done {
-            Ok(Done::Question(asked)) => return self.asked(ask, asked, cx),
+            Ok(Done::Question(asked)) => {
+                // The pull goes on with the answers.
+                let ask = match ask {
+                    Ask::Finish => Ask::Pull(Answers::default()),
+                    ask => ask,
+                };
+                return self.asked(ask, asked, cx);
+            }
             Ok(Done::PullFirst) => return self.pull_first(cx),
             Ok(Done::Found(found)) => return self.found(found, cx),
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
             Ok(Done::Settled) => None,
-            // Nothing in the window asks for a render yet.
             Ok(Done::PushFirst | Done::Asked(_)) => None,
             Ok(Done::UpToDate) => Some("Everyone has the same version.".to_owned()),
             Ok(Done::Pushed(sent)) => {

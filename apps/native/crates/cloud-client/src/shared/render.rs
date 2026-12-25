@@ -9,7 +9,7 @@ use super::{
     small,
 };
 use crate::{
-    Cloud, Error, Result,
+    Cloud, Error, FileError, Problem, Result,
     person::{Action, NoYes, Person},
     transfer::{Fetched, Outgoing, Phase, Source, Transfer, Wanted, fetch_files, fetch_objects, send_files},
     wire::{
@@ -100,6 +100,37 @@ impl Shared<'_> {
     }
 }
 
+/// Brings the finished video of `request` to `to`, which isn't there yet or
+/// is replaced.
+pub fn fetch_video(
+    cloud: &Cloud,
+    profile: &Path,
+    request: &RenderRequest,
+    to: &Path,
+    transfer: &Transfer,
+) -> Result<()> {
+    let video = request.video.as_ref().ok_or(Error::Unexpected)?;
+    let name = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let (folder, wanted) = (
+        media::incoming(profile),
+        Wanted { sha256: video.sha256.clone(), name: name.clone(), size: Some(video.size) },
+    );
+    let got = fetch_files(cloud, &request.project_id, &[wanted], &folder, &|_| None, transfer)?.pop();
+    let Some(Fetched::Here(path)) = got else {
+        return Err(Error::Here("The video isn’t in the cloud any more. Ask for it again.".into()));
+    };
+    // Beside it first: one that is replaced stays until the new one is whole.
+    let bringing = to.with_file_name(format!(".{name}.bringing"));
+    let put = fs::copy(&path, &bringing).and_then(|_| fs::rename(&bringing, to));
+    put.map_err(|e| {
+        eprintln!("[cloud] a video can't be saved: {e}");
+        let _ = fs::remove_file(&bringing);
+        Error::File(FileError { name, problem: Problem::Disk })
+    })?;
+    let _ = fs::remove_file(path);
+    Ok(())
+}
+
 /// Renders for others, on the Mac of the account asked.
 pub struct Renderer<'a> {
     pub cloud: &'a Cloud,
@@ -122,6 +153,22 @@ pub struct SetOut {
 impl Renderer<'_> {
     pub fn read(&self, id: &Uuid) -> Result<RenderDetail> {
         self.transfer.ask(|_| self.cloud.render(&self.project.id, id))
+    }
+    /// What each absent file of `shown` that is the person's own is called on
+    /// this Mac; `None` where it isn't here.
+    pub fn names_here(&self, shown: &RenderDetail) -> Result<Vec<Option<String>>> {
+        let own = ProjectHistory::open(self.profile, &self.project.document_id)?;
+        let places = Places::look(self.profile, &own, &Value::Null)?;
+        let yours = shown.absent.iter().filter(|file| file.yours);
+        Ok(yours
+            .map(|file| match places.find(&file.sha256)?.0 {
+                // The app's own copies are called by their hash.
+                Source::File(path) if !path.starts_with(self.profile) => {
+                    Some(path.file_name()?.to_string_lossy().into_owned())
+                }
+                _ => Some(file.name.clone()),
+            })
+            .collect())
     }
     /// Says yes to `shown`, which the person signs, giving those of its
     /// absent files that are the person's own.

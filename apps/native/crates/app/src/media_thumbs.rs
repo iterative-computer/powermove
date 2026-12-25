@@ -351,7 +351,7 @@ pub struct Thumbs {
     running: usize,
     /// A republish is due for thumbnails made since the last one.
     flush_due: bool,
-    inputs: Option<(u64, u64, u64)>,
+    inputs: Option<(u64, u64, u64, usize)>,
     /// Bumped when a project opens: thumbnails finishing for the last one
     /// are dropped (asset ids are per project).
     generation: u64,
@@ -1142,6 +1142,7 @@ impl crate::session::Controller {
             published.snapshot.doc_id,
             assets.rev(),
             self.media_refresh.observation_epoch(),
+            self.builtins.small.len(),
         );
         if self.thumbs.inputs == Some(stamp) {
             return;
@@ -1154,7 +1155,10 @@ impl crate::session::Controller {
             .iter()
             .filter_map(|(id, record)| {
                 let id = id.as_str()?;
-                item_of(id, record, self.media_base.originals.get(id)?.clone())
+                // Footage that is only here as a small copy shows that one.
+                let small = || self.media.proxies.get(id).filter(|_| self.builtins.small.contains(id));
+                let file = self.media_base.originals.get(id).or_else(small)?;
+                item_of(id, record, file.clone())
             })
             .collect();
         self.thumbs.want(items);

@@ -182,6 +182,10 @@ pub enum Call {
     /// brings the originals its versions of media are, which a restore
     /// leaves as they are here.
     TakeShared {
+        /// Of the project this file is ([`crate::Kernel::file_project`]), and
+        /// no other: one saved as another file since isn't theirs.
+        /// `None`: whichever is open.
+        file_project: Option<String>,
         project: Value,
         label: String,
         fonts: Option<RestoredFonts>,
@@ -1112,6 +1116,7 @@ impl Project {
                 Handled::reply(self.ack(txid, None, None, reply))
             }
             Call::TakeShared {
+                file_project: _,
                 project,
                 label,
                 fonts,
@@ -2908,12 +2913,17 @@ impl Project {
         if shared && let Err(error) = self.store.take_versions(&project) {
             return Reply::Throw(error.into());
         }
+        let arriving = self.store.arriving();
+        self.store.set_arriving(arriving && !shared);
         match self.store.restore_project(project, label, origin, fonts) {
             Ok(commit) => Reply::Applied {
                 revision: self.revision(),
                 changed: commit.is_some(),
             },
-            Err(error) => Reply::Throw(error.into()),
+            Err(error) => {
+                self.store.set_arriving(arriving);
+                Reply::Throw(error.into())
+            }
         }
     }
 

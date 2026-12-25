@@ -5,6 +5,7 @@ The export window: settings, destination, progress and the render queue (panel `
 - `spec.ts`: formats, profiles, choices and their copy. `model.ts`: `ExportModel`, the options being edited, the plan and the current run. `panel.tsx`: the settings page. `queue.tsx`: the queue page. `trigger.tsx`: the toolbar button.
 - The host publishes the project's facts and the run on the `project` query's `export` channel. Every change asks for a new `export.plan`; the plan says what will be written and what stops it.
 - Commands: `export.begin`, `export.cancel`, `export.retry`, `export.without`, `export.reveal`, `export.destination.choose`, `export.preset.save`, `export.reset`, `export.queue.add`, `export.queue.list`, `export.queue.action`, `export.dismiss`.
+- In a shared project `ask` says who else could render it and how the last one asked for goes: `export.ask` asks, `export.ask.press` is a button of its line.
 - The engine writes the file. The panel never claims a result the host has not published.
 
 ## Customizing a fork

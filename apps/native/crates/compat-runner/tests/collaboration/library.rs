@@ -1050,7 +1050,7 @@ fn one_made_in_the_projects_workspace_goes_there_as_itself() {
             Pushed::Ask(question) => {
                 // Once, and nothing to choose: there is only this one.
                 let crate::Question::Joins { extensions, .. } = &question.question else { panic!("{question:?}") };
-                assert!(extensions.iter().all(|x| !x.can_keep_together), "{extensions:?}");
+                assert!(extensions.iter().all(|x| x.itself && !x.can_keep_together), "{extensions:?}");
                 asked.push(question.id.clone());
                 assert!(asked.len() < 4, "asked again and again");
                 answers.replies.insert(question.id, Reply::Yes);

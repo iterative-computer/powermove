@@ -133,7 +133,13 @@ impl Shared<'_> {
             None => Refs::none(),
         };
         if let Some(link) = &link {
-            self.follow_links(link, &refs, push.answers)?;
+            let links = self.links(link, &refs)?;
+            if refs.project.is_none() {
+                self.follow_links(link, &refs, push.answers)?;
+            } else if !links.new.is_empty() || !links.ended.is_empty() {
+                // It changes the person's own Library.
+                return Ok(Round::Done(Pushed::PullFirst));
+            }
         }
         let uses = self.save(&refs)?;
         let head = self.history.head()?.ok_or(pm_project_history::Error::Storage)?;

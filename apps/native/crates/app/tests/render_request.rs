@@ -45,6 +45,14 @@ fn set_out(folder: &Path, comp: &str, source: &str) {
     });
     fs::write(folder.join("order.json"), order.to_string()).unwrap();
 }
+/// Sets the same out with `more` done to its file.
+fn set_out_with(folder: &Path, more: impl FnOnce(&mut Value)) {
+    set_out(folder, "main", EFFECT);
+    let file = folder.join("Render.pmv");
+    let mut whole = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    more(&mut whole);
+    fs::write(file, whole.to_string()).unwrap();
+}
 /// Everything the copy said, one value a line.
 fn draw(folder: &Path) -> Vec<Value> {
     let mut copy = Command::new(env!("CARGO_BIN_EXE_powermove-native"))
@@ -81,4 +89,82 @@ fn a_request_is_drawn_with_its_own_extensions_or_says_why_not() {
     let said = draw(folder.path());
     assert!(said.last().unwrap()["failed"].is_array(), "{said:?}");
     assert!(!folder.path().join("Reel.mp4").exists());
+}
+
+#[test]
+fn a_request_with_footage_that_isnt_here_fails_by_name() {
+    let clip = json!({
+        "id": "l", "name": "Shot", "type": "video", "from": 0, "dur": 1, "parent": null, "p": {},
+        "fx": [], "masks": [], "d": { "asset": "asset_night", "speed": 1, "trim": 0 },
+    });
+    let grade = json!({
+        "id": "lut", "type": "applyColorLut", "on": true, "p": {},
+        "inputs": { "lut": { "kind": "asset", "assetId": "asset_look" } },
+    });
+    let assets = json!({
+        // Neither has a hash: they were never read whole where they were added.
+        "asset_night": { "id": "asset_night", "name": "Night.mov", "kind": "video" },
+        "asset_look": { "id": "asset_look", "name": "Look.cube", "kind": "lut" },
+    });
+    let nested = json!({ "id": "in", "name": "In", "w": 320, "h": 180, "fps": 30, "dur": 1, "layers": [clip] });
+    let within = json!({
+        "id": "p", "name": "In", "type": "precomp", "from": 0, "dur": 1, "parent": null, "p": {},
+        "fx": [], "masks": [], "d": { "comp": "in" },
+    });
+    let cases: [(&str, Option<&str>, &dyn Fn(&mut Value)); 4] = [
+        ("a clip", Some("Night.mov"), &|project| project["layers"][0] = clip.clone()),
+        ("a clip in a composition", Some("Night.mov"), &|project| {
+            project["comps"]["in"] = nested.clone();
+            project["layers"][0] = within.clone();
+        }),
+        ("an effect", Some("Look.cube"), &|project| project["layers"][0]["fx"][0] = grade.clone()),
+        // What it has but doesn't draw stands in nobody's way.
+        ("nothing", None, &|project| project["comps"]["in"] = nested.clone()),
+    ];
+    for (what, name, change) in cases {
+        let folder = tempfile::tempdir().unwrap();
+        set_out_with(folder.path(), |whole| {
+            whole["proj"]["assets"] = assets.clone();
+            change(&mut whole["proj"]);
+        });
+        let said = draw(folder.path());
+        match name {
+            Some(name) => {
+                let failed = &said.last().unwrap()["failed"];
+                assert_eq!(failed[0], "files_missing", "{what}: {said:?}");
+                assert!(failed[1].as_str().unwrap().contains(name), "{what}: {said:?}");
+                assert!(!folder.path().join("Reel.mp4").exists(), "{what}");
+            }
+            None => assert_eq!(said.last(), Some(&json!("done")), "{what}: {said:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_request_set_in_another_version_of_apples_font_or_one_that_isnt_here_says_so() {
+    let title = |font: &str| json!({
+        "id": "t", "name": "Title", "type": "text", "from": 0, "dur": 1, "parent": null, "p": {},
+        "fx": [], "masks": [], "d": { "text": "Reel", "font": font, "weight": 400, "size": 40, "color": "#ffffff" },
+    });
+    let other = json!({ "system": { "version": "1.0", "fingerprint": "another" } });
+    for (font, lock, says) in [
+        ("Helvetica", json!({}), None),
+        ("Helvetica", json!({ "Helvetica": { "400": other } }), Some("another version")),
+        ("Nobody Has This", json!({}), Some("isn’t on this Mac")),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        set_out_with(folder.path(), |whole| {
+            whole["proj"]["layers"][0] = title(font);
+            whole["fonts"] = json!({ "fonts": lock });
+        });
+        let said = draw(folder.path());
+        match says {
+            Some(says) => {
+                let failed = &said.last().unwrap()["failed"];
+                assert_eq!(failed[0], "fonts_missing", "{font}: {said:?}");
+                assert!(failed[1].as_str().unwrap().contains(says), "{font}: {said:?}");
+            }
+            None => assert_eq!(said.last(), Some(&json!("done")), "{font}: {said:?}"),
+        }
+    }
 }

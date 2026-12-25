@@ -637,6 +637,7 @@ impl Syncing<'_> {
             id: name.as_str(),
             key,
             line: workspace,
+            undone: None,
             choices,
             by: &by,
             message: &message,

@@ -210,6 +210,11 @@ pub fn look(cx: &mut App) {
         sync(cx);
     }
 }
+/// A project was pushed or pulled, which can bring its extensions up to date
+/// or change them for others.
+pub fn moved(cx: &mut App) {
+    cx.defer(sync);
+}
 /// By itself: nothing the person asked for, so nothing they are told of but
 /// in [`Status`].
 pub(crate) fn sync(cx: &mut App) {
@@ -458,12 +463,15 @@ fn read_listed(cx: &mut App) {
     .detach();
 }
 fn look_busy(cx: &App) {
-    let busy = crate::export_coordinator::exporting()
+    cx.global::<Syncs>().busy.store(at_work(cx), Ordering::Relaxed);
+}
+/// Whether the person plays, exports or has an edit under way.
+pub(crate) fn at_work(cx: &App) -> bool {
+    crate::export_coordinator::exporting()
         || crate::entry::editors(cx).iter().any(|editor| {
             let editor = editor.read(cx);
             editor.playing() || editor.published.as_ref().is_some_and(|p| p.entry.is_some())
-        });
-    cx.global::<Syncs>().busy.store(busy, Ordering::Relaxed);
+        })
 }
 
 /// This Mac in the account's Libraries, for whatever moves a line of one.

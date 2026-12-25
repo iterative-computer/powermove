@@ -1,6 +1,6 @@
 {
-  "id": "049c8b3a-9d25-4c5b-8c2c-6ef3ad8321e7",
-  "prevId": "2dc1b955-3eba-41ce-91c7-58ad7a558b20",
+  "id": "1f47f085-b548-43fa-9abd-b5ea480b6686",
+  "prevId": "4e2fc5ca-9be4-4a35-b94f-64a7114baa0a",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -917,10 +917,10 @@
           "onDelete": "set null",
           "onUpdate": "no action"
         },
-        "extension_commits_mac_person_keys_id_fk": {
-          "name": "extension_commits_mac_person_keys_id_fk",
+        "extension_commits_mac_library_macs_id_fk": {
+          "name": "extension_commits_mac_library_macs_id_fk",
           "tableFrom": "extension_commits",
-          "tableTo": "person_keys",
+          "tableTo": "library_macs",
           "columnsFrom": [
             "mac"
           ],
@@ -1667,8 +1667,8 @@
           "primaryKey": false,
           "notNull": true
         },
-        "off_at": {
-          "name": "off_at",
+        "on_since": {
+          "name": "on_since",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -1850,6 +1850,121 @@
           ]
         }
       },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.library_macs": {
+      "name": "library_macs",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "workspace_id": {
+          "name": "workspace_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "person_key_id": {
+          "name": "person_key_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "public_key": {
+          "name": "public_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "joined_at": {
+          "name": "joined_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "ended_at": {
+          "name": "ended_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "library_macs_active_unique": {
+          "name": "library_macs_active_unique",
+          "columns": [
+            {
+              "expression": "workspace_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "public_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"library_macs\".\"ended_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "library_macs_person_key_id_person_keys_id_fk": {
+          "name": "library_macs_person_key_id_person_keys_id_fk",
+          "tableFrom": "library_macs",
+          "tableTo": "person_keys",
+          "columnsFrom": [
+            "person_key_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "library_macs_member_fk": {
+          "name": "library_macs_member_fk",
+          "tableFrom": "library_macs",
+          "tableTo": "workspace_members",
+          "columnsFrom": [
+            "workspace_id",
+            "user_id"
+          ],
+          "columnsTo": [
+            "workspace_id",
+            "user_id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
@@ -2483,12 +2598,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "sync_key": {
-          "name": "sync_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
         "code_hash": {
           "name": "code_hash",
           "type": "text",
@@ -2553,12 +2662,6 @@
             },
             {
               "expression": "public_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "sync_key",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -4072,6 +4175,13 @@
           "notNull": true,
           "default": "'{}'"
         },
+        "drawn": {
+          "name": "drawn",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "failure": {
           "name": "failure",
           "type": "jsonb",
@@ -4866,10 +4976,10 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
-        "store_lists_mac_person_keys_id_fk": {
-          "name": "store_lists_mac_person_keys_id_fk",
+        "store_lists_mac_library_macs_id_fk": {
+          "name": "store_lists_mac_library_macs_id_fk",
           "tableFrom": "store_lists",
-          "tableTo": "person_keys",
+          "tableTo": "library_macs",
           "columnsFrom": [
             "mac"
           ],
@@ -6854,6 +6964,46 @@
         }
       },
       "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.account_seen": {
+      "name": "account_seen",
+      "schema": "",
+      "columns": {
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "at": {
+          "name": "at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "account_seen_user_id_user_id_fk": {
+          "name": "account_seen_user_id_user_id_fk",
+          "tableFrom": "account_seen",
+          "tableTo": "user",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},

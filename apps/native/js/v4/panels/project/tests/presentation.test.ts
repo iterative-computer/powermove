@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import type { SmallCopy } from "../contract";
 import {
+  accessibleName,
   cardActions,
   menuEntries,
+  meta,
   projectMenuOptions,
   renditions,
 } from "../presentation";
@@ -12,6 +15,38 @@ test("queued and generating previews use quiet per-clip preparation text", () =>
   expect(renditions({ proxy: { Generating: { percent: 42 } } })).toBe("Preparing preview 42%");
   expect(renditions({ proxy: { Ready: {} } })).toBe("Proxy");
   expect(renditions({ proxy: null, optimized: "Queued" })).toBe("Optimized Waiting");
+});
+
+test("footage that plays from a small copy says so, and where its original is", () => {
+  const says = (small: SmallCopy) => {
+    const row = asset();
+    if (!("Asset" in row.data)) throw new Error("An asset expected");
+    row.data.Asset[1].small = small;
+    return [meta(row), accessibleName(row)];
+  };
+  // Without a size: that is the original's, which isn't here.
+  expect(says("Here")[0]).toBe("Small Copy · MOV · 1920×1080 · 0:12");
+  expect(says({ Getting: { percent: 40 } })[0]).toStartWith("Getting Original 40% · ");
+  const [shown, spoken] = says({ Only: "On Ana’s drive" });
+  expect(shown).toStartWith("Small Copy · On Ana’s drive · ");
+  expect(spoken).toContain("Small Copy, On Ana’s drive");
+  const labels = (command: import("../contract").Command, count = 0) =>
+    menuEntries(
+      [
+        { command: { AddAsset: "a" }, enabled: true },
+        { command, enabled: true },
+        { command: { Replace: "a" }, enabled: true },
+      ],
+      undefined,
+      count,
+    ).map(({ label, separatorBefore }) => [label, separatorBefore]);
+  expect(labels({ GetOriginals: { all: false } })).toEqual([
+    ["Add Layer from Asset", false],
+    ["Get Original", true],
+    ["Replace File…", false],
+  ]);
+  expect(labels({ GetOriginals: { all: false } }, 2)[1]).toEqual(["Get Originals", true]);
+  expect(labels({ GetOriginals: { all: true } })[1]).toEqual(["Get Originals", false]);
 });
 
 test("project menu renders unused media commands and preserves their enabled state", () => {

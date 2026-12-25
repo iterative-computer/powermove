@@ -1,6 +1,10 @@
 //! What a notice says, and what can be done about it. Its names are other
 //! people's words: shown, never acted on.
-use pm_cloud_client::wire::people::{Activity, Detail, Named, Notice, ReceivedInvite, WorkspaceRole};
+use super::extensions::{called, called_in_cloud};
+use pm_cloud_client::wire::{
+    people::{Activity, Detail, Named, Notice, ReceivedInvite, WorkspaceRole},
+    sync::OpenExtension,
+};
 
 /// Where a notice's button goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,6 +12,8 @@ pub enum Go {
     /// Settings › Approved Macs.
     Macs,
     Account,
+    /// What someone asks to have rendered.
+    Render,
 }
 fn quoted(named: &Option<Named>) -> String {
     named.as_ref().map_or_else(|| "a project".into(), |n| format!("“{}”", n.name))
@@ -27,7 +33,8 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
     let workspace = plain(&detail.workspace, "a workspace");
     let project = quoted(&detail.project);
     let mac = plain(&detail.mac, "A Mac");
-    let extension = detail.extension.as_ref().map_or_else(|| "an extension".into(), |e| super::extensions::called_in_cloud(e.id.as_str()));
+    let extension = detail.extension.as_ref().and_then(|e| called_in_cloud(e.id.as_str()));
+    let extension = extension.unwrap_or_else(|| "an extension".into());
     Some(match kind {
         "guest_joined" => format!("{person} joined {project} as a guest."),
         "member_joined" => format!("{person} joined {workspace} as {}.", role(detail.role)),
@@ -52,6 +59,24 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         "unsuspended" => format!("{} works again.", about(detail)),
         "guest_change_accepted" => format!("Your change to an extension in {project} was added."),
         "extension_blocked" => format!("An owner blocked a version of {extension}. It won’t run here."),
+        "render_asked" => format!("{person} asks you to render {project}."),
+        "render_accepted" => format!("{person} is rendering {project} for you."),
+        "render_declined" => format!("{person} can’t render {project} for you."),
+        "render_cancelled" => format!("{person} doesn’t need {project} rendered any more."),
+        "render_failed" => format!("{person} couldn’t finish rendering {project}."),
+        "render_finished" => {
+            format!("{person} finished rendering {project}. The video is in its Export window.")
+        }
+        "footage_ending" => {
+            format!("Footage of {workspace} leaves the cloud{}. Until then it can all be downloaded.", on(detail))
+        }
+        "footage_removed" => {
+            format!("Footage of {workspace} left the cloud. An owner can bring it back by paying for it{}.", until(detail))
+        }
+        "footage_back" => format!("The footage of {workspace} is back in the cloud."),
+        "project_finished" => {
+            format!("{person} finished {project}. Its footage left the cloud; the edit and its history stay.")
+        }
         "mac_asking" => format!("{mac} asks to approve things for your account."),
         "mac_recovering" => format!(
             "{mac} is being let in by email. If that isn’t you, refuse it now."
@@ -65,29 +90,53 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         _ => return None,
     })
 }
+fn on(detail: &Detail) -> String {
+    detail.footage.as_ref().map_or_else(|| " soon".into(), |f| format!(" on {}", super::day(f.at)))
+}
+fn until(detail: &Detail) -> String {
+    detail.footage.as_ref().map_or_else(String::new, |f| format!(" by {}", super::day(f.at)))
+}
 fn about(detail: &Detail) -> String {
     match (&detail.project, &detail.workspace) {
         (Some(_), _) => quoted(&detail.project),
         (_, workspace) => plain(workspace, "A workspace"),
     }
 }
+/// The title of a notice worth a notification while another app is in front:
+/// somebody waits for the person, what they waited for came, or footage goes
+/// unless something is done.
+pub fn aloud(kind: &str) -> Option<&'static str> {
+    match kind {
+        "footage_ending" => Some("Footage leaves the cloud"),
+        "render_asked" => Some("Render request"),
+        "render_declined" => Some("Render declined"),
+        "render_failed" => Some("Render failed"),
+        "render_finished" => Some("Render finished"),
+        _ => None,
+    }
+}
 pub fn go(kind: &str) -> Option<(&'static str, Go)> {
     match kind {
         "mac_asking" | "mac_recovering" => Some(("Review…", Go::Macs)),
         "signed_in" => Some(("Account…", Go::Account)),
+        "render_asked" => Some(("Review…", Go::Render)),
         _ => None,
     }
 }
 /// A line of a workspace's activity. `None` for an action this version
-/// doesn't know.
-pub fn activity(line: &Activity) -> Option<String> {
+/// doesn't know. `extensions`: the workspace's, which this Mac may not have.
+pub fn activity(line: &Activity, extensions: &[OpenExtension]) -> Option<String> {
     let detail = &line.detail;
     let actor = line.actor.as_ref().map_or("Someone", |a| a.name.as_str());
     let person = plain(&detail.person, "someone");
     let workspace = plain(&detail.workspace, "the workspace");
     let project = quoted(&detail.project);
     let to = detail.to.as_deref().unwrap_or("someone");
-    let extension = detail.extension.as_ref().map_or_else(|| "an extension".into(), |e| super::extensions::called_in_cloud(e.id.as_str()));
+    let extension = detail.extension.as_ref().and_then(|e| {
+        let there = || extensions.iter().find(|x| x.id.as_str() == e.id.as_str()).map(|x| called(x.extension_id.as_str()));
+        called_in_cloud(e.id.as_str()).or_else(there)
+    });
+    let extension = extension.unwrap_or_else(|| "an extension".into());
     let did = match line.action.as_str() {
         "workspace_created" => format!("made {workspace}"),
         "workspace_renamed" => match &detail.from {
@@ -122,6 +171,13 @@ pub fn activity(line: &Activity) -> Option<String> {
         "history_started_again" => format!("started the history of {project} again"),
         "media_removed" => "removed clips only old versions used".into(),
         "media_restored" => "put clips of old versions back".into(),
+        "footage_removed" => return Some(format!("Footage past what is paid for left {workspace}")),
+        "footage_back" => return Some(format!("The footage of {workspace} came back")),
+        "project_finished" => format!("finished {project} and took its footage out of the cloud"),
+        "proxies_only" => "chose to keep full-size footage out of the cloud".into(),
+        "originals_too" => "chose to send full-size footage to the cloud again".into(),
+        "render_asked" => format!("asked {person} to render {project}"),
+        "render_finished" => format!("rendered {project}"),
         "suspended" => return Some(format!("Powermove suspended {}", about(detail))),
         "unsuspended" => return Some(format!("Powermove let {} work again", about(detail))),
         _ => return None,
@@ -164,14 +220,16 @@ mod tests {
             "removed_from_project", "role_changed", "project_deleted", "project_restored",
             "workspace_deleted", "workspace_restored", "owner_closed_account", "suspended",
             "unsuspended", "guest_change_accepted", "extension_blocked", "mac_asking",
-            "mac_approved", "mac_recovering", "mac_removed", "signed_in",
+            "mac_approved", "mac_recovering", "mac_removed", "signed_in", "render_asked",
+            "render_accepted", "render_declined", "render_cancelled", "render_failed", "render_finished",
+            "footage_ending", "footage_removed", "footage_back", "project_finished",
         ];
         for kind in kinds {
             // With nothing known of it, and with everything.
             for of in [detail(json!({})), detail(json!({
                 "workspace": {"id": "w", "name": "Studio"}, "project": {"id": "p", "name": "Launch Film"},
                 "person": {"id": "u", "name": "Sam"}, "mac": {"id": "m", "name": "Sam’s Mac"},
-                "role": "owner", "from": "Safari on a Mac",
+                "role": "owner", "from": "Safari on a Mac", "footage": {"bytes": 5, "at": "2026-12-24T10:00:00.000Z"},
             }))] {
                 let said = text(kind, &of).unwrap_or_else(|| panic!("{kind}"));
                 assert!(said.ends_with('.') && said.chars().next().is_some_and(|c| !c.is_lowercase()), "{said}");
@@ -188,7 +246,8 @@ mod tests {
             "project_deleted", "project_restored", "guest_invited", "guest_joined", "guest_left",
             "guest_removed", "guest_change_accepted", "guests_may_read", "extension_blocked",
             "extension_unblocked", "extension_updated", "history_started_again", "media_removed",
-            "media_restored", "suspended", "unsuspended",
+            "media_restored", "suspended", "unsuspended", "render_asked", "render_finished",
+            "footage_removed", "footage_back", "project_finished", "proxies_only", "originals_too",
         ];
         let line = |action: &str, actor: serde_json::Value| -> Activity {
             serde_json::from_value(json!({"id": "00000000-0000-4000-8000-000000000001", "action": action,
@@ -197,12 +256,19 @@ mod tests {
         };
         let ana = json!({"id": "u", "name": "Ana Reyes", "handle": null, "email": null});
         for action in actions {
-            let said = activity(&line(action, ana.clone())).unwrap_or_else(|| panic!("{action}"));
-            assert!(said.starts_with("Ana Reyes ") || said.starts_with("Powermove "), "{said}");
+            let said = activity(&line(action, ana.clone()), &[]).unwrap_or_else(|| panic!("{action}"));
+            assert!(said.starts_with("Ana Reyes ") || said.starts_with("Powermove ") || action.starts_with("footage"), "{said}");
             // Someone who closed their account since.
-            assert!(activity(&line(action, serde_json::Value::Null)).is_some());
+            assert!(activity(&line(action, serde_json::Value::Null), &[]).is_some());
         }
-        assert_eq!(activity(&line("something_new", ana)), None);
+        assert_eq!(activity(&line("something_new", ana), &[]), None);
+        let id = "ext_00000000-0000-4000-8000-0000000000aa";
+        let mut changed = line("extension_updated", json!({"id": "u", "name": "Ana Reyes", "handle": null, "email": null}));
+        changed.detail = serde_json::from_value(json!({"extension": {"id": id, "tree": "0".repeat(40)}})).unwrap();
+        assert_eq!(activity(&changed, &[]).unwrap(), "Ana Reyes updated an extension");
+        // One only others have is listed on the same page.
+        let listed: OpenExtension = serde_json::from_value(json!({"id": id, "extensionId": "tidal-glow"})).unwrap();
+        assert_eq!(activity(&changed, &[listed]).unwrap(), "Ana Reyes updated Tidal Glow");
     }
     #[test]
     fn an_invite_names_the_address_the_cloud_checked() {
