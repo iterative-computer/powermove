@@ -1,6 +1,38 @@
 //! sfnt assembly shared by the subsetter, the web font sanitizer model, and
 //! the registry (fonts CoreText serves only as tables).
 
+use read_fonts::FontRef;
+use read_fonts::types::Tag;
+use std::collections::BTreeSet;
+
+/// The most tables a directory's own search fields can count.
+const MAX_TABLES: usize = 4095;
+
+/// The tables of `font` that `keep` takes, each once however often the
+/// directory lists it. `None` when they come to more than the whole file:
+/// tables that lie over each other, which no font tool writes.
+pub(crate) fn tables(
+    font: &FontRef<'_>,
+    keep: impl Fn(&[u8; 4]) -> bool,
+) -> Option<Vec<(u32, Vec<u8>)>> {
+    let records = font.table_directory().table_records();
+    if records.len() > MAX_TABLES {
+        return None;
+    }
+    let tags: BTreeSet<_> = (records.iter().map(|r| r.tag().to_be_bytes()))
+        .filter(keep)
+        .collect();
+    let mut room = font.data().len();
+    let mut out = Vec::with_capacity(tags.len());
+    for tag in tags {
+        if let Some(bytes) = font.table_data(Tag::new(&tag)) {
+            room = room.checked_sub(bytes.len())?;
+            out.push((u32::from_be_bytes(tag), bytes.as_bytes().to_vec()));
+        }
+    }
+    Some(out)
+}
+
 /// Assembles a single-face sfnt from (tag, data) pairs. Tables are sorted by
 /// tag and padded to four bytes; checksums are computed per table. The
 /// `head` checksum adjustment is left as the font had it: no consumer of
@@ -65,7 +97,7 @@ fn checksum(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use read_fonts::{FontRef, TableProvider};
+    use read_fonts::TableProvider;
 
     #[test]
     fn round_trips_through_read_fonts() {
