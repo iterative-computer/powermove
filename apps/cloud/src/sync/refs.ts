@@ -128,6 +128,20 @@ export async function refState(db: Db, access: ProjectAccess, branch: Branch = n
   };
 }
 
+/** Notes that a person has this version now. Said again, it is still since when they had it. */
+export const hasNow = (projectId: string, userId: string, commit: string, branch: Branch): SQL => sql`insert into project_has (project_id, user_id, commit, branch) values (${projectId}::uuid, ${userId}, ${commit}, ${branch}::uuid)
+  on conflict (project_id, user_id) do update set commit = excluded.commit, branch = excluded.branch, at = now() where (project_has.commit, project_has.branch) is distinct from (excluded.commit, excluded.branch)`;
+/** Which version everyone has whom the caller is shown (`/people`): a guest the owners and the other guests. */
+export async function whoHas(db: Db, access: ProjectAccess) {
+  const rows = rowsOf<{ id: string; name: string; as: Role; commit: string | null; branch: string | null; at: string | null }>(await db.execute(sql`select p.user_id as id, ${calledSql(sql`p.user_id`)} as name, p.as, c.sha as commit, case when c.sha is not null then h.branch end as branch, ${iso(sql`h.at`)} as at
+    from (select user_id, role::text as as from workspace_members where workspace_id = ${access.workspaceId}::uuid ${access.as === 'guest' ? sql`and role = 'owner'` : sql``}
+      union all select g.user_id, 'guest' from project_guests g where g.project_id = ${access.projectId}::uuid and not exists (select 1 from workspace_members m where m.workspace_id = ${access.workspaceId}::uuid and m.user_id = g.user_id)) p
+    left join project_has h on h.project_id = ${access.projectId}::uuid and h.user_id = p.user_id
+    left join project_commits c on c.project_id = h.project_id and c.sha = h.commit and c.retired_at is null and ${readable(access, sql`c.sha`)}
+    order by h.at desc nulls last, name, p.user_id`));
+  return rows.map(({ id, name, as, commit, branch, at }) => ({ user: { id, name }, as, has: at === null ? null : { commit, branch, at } }));
+}
+
 export const PAGE = 200;
 /** One page of what `rows` finds, newest first, and where the next begins. */
 export function page<T extends { sha: string }, U>(rows: T[], of: (row: T) => U): { commits: U[]; next: string | null } {

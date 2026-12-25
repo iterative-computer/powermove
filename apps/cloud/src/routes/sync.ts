@@ -17,7 +17,7 @@ import { objectFrames } from '../objects/frames';
 import { requirePerson } from '../person';
 import { usage } from '../storage';
 import { block, clear } from '../sync/blocks';
-import { branchAt, createBranch, nameVersion, removeBranch, removedBranches, renameBranch, restoreBranch } from '../sync/branches';
+import { branchAt, createBranch, nameVersion, removeBranch, removedBranches, renameBranch, restoreBranch, takeIn } from '../sync/branches';
 import { accept, expose, restart } from '../sync/decide';
 import { downloads, listObjects, mediaKey, objectsFor, readLink } from '../sync/fetch';
 import { endingOf } from '../lapse';
@@ -25,7 +25,7 @@ import { finishProject, oldMedia, removeMedia, restoreMedia } from '../sync/foot
 import { exposureOf } from '../sync/guests';
 import { signingMac } from '../sync/macs';
 import { push } from '../sync/push';
-import { extensionHistory, libraryOf, projectHistory, refState, type Branch } from '../sync/refs';
+import { extensionHistory, libraryOf, projectHistory, refState, whoHas, type Branch } from '../sync/refs';
 import { V2Error } from '../v2-error';
 
 /** The largest JSON body: the most hashes a request may name, and room around them. */
@@ -147,6 +147,12 @@ export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(ente
     await nameVersion(c.var.data, caller, access.projectId, Sync.Name.Req.shape.params.parse(c.req.param()).commit, (await body(c, Sync.Name.Req)).name);
     return c.body(null, 204);
   })
+  .put('/:projectId/versions/:commit/has', async (c) => {
+    const { access, userId } = await enter(c), { branch } = await body(c, Sync.Has.Req);
+    await takeIn(c.var.data.db, access, userId, Sync.Has.Req.shape.params.parse(c.req.param()).commit, branch);
+    return c.body(null, 204);
+  })
+  .get('/:projectId/people/versions', async (c) => c.json({ people: await whoHas(c.var.data.db, (await enter(c)).access) }))
   .get('/:projectId/extensions/:id/history', async (c) => {
     const { access } = await enter(c), { id } = Sync.ExtensionHistory.Req.shape.params.parse(c.req.param());
     return c.json(await extensionHistory(c.var.data.db, access, id, Sync.ExtensionHistory.Req.shape.query.parse(c.req.query()).before));
