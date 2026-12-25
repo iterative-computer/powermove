@@ -60,6 +60,8 @@ pub struct Progress {
     /// The project's files, in the order they were asked for.
     pub files: Vec<FileProgress>,
     pub paused: bool,
+    /// The cloud couldn't be reached and is asked again in a moment.
+    pub unreached: bool,
 }
 impl Progress {
     pub fn done(&self) -> u64 {
@@ -184,7 +186,12 @@ impl Transfer {
         let mut tries = 0;
         loop {
             self.go()?;
-            match request(&mut |_| self.going()) {
+            let answer = request(&mut |_| self.going());
+            let unreached = matches!(answer, Err(Error::Offline));
+            if self.state().progress.unreached != unreached {
+                self.change(|s| s.progress.unreached = unreached);
+            }
+            match answer {
                 Err(Error::Stopped) => {}
                 Err(e) if e.passes() && tries < 6 => {
                     let after = match &e {

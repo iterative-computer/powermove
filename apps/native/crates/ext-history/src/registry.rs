@@ -220,6 +220,10 @@ impl Registry {
         Ok(answer)
     }
 
+    /// The account whose Library this Mac's is.
+    pub fn account(&self) -> &str {
+        &self.saved.account
+    }
     /// `account` signed in. The first ever takes on the ids made before
     /// anyone had; another account's Library starts with none.
     pub fn sign_in(&mut self, account: &str) {
@@ -401,6 +405,19 @@ impl Registry {
         let shelf = self.saved.shelves.entry(workspace.into()).or_default();
         shelf.insert(cloud_id.into(), id.into());
         Ok(folder)
+    }
+    /// The id an extension's folder has, whoever's it is, by its cloud id
+    /// alone: enough to say its name, not to load it.
+    pub fn id_of(&self, cloud_id: &str) -> Option<String> {
+        let mut shelves = self.saved.shelves.values();
+        let own = || {
+            let mut kept = self.all_together().filter(|(_, team, _)| *team == cloud_id);
+            let folder = self.library_folder(kept.next().map(|(workspace, ..)| workspace), cloud_id)?;
+            Some(folder.file_name()?.to_str()?.to_owned())
+        };
+        let used = || self.saved.projects.values().flat_map(|p| p.uses.iter().flatten()).find(|(id, _)| *id == cloud_id);
+        let team = shelves.find_map(|shelf| shelf.get(cloud_id)).cloned();
+        team.or_else(own).or_else(|| used().map(|(_, id)| id.clone()))
     }
     /// What `workspace`'s extension is called.
     pub fn team(&self, workspace: &str, cloud_id: &str) -> Option<&str> {

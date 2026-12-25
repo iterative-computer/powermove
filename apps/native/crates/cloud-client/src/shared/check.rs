@@ -54,15 +54,23 @@ impl Shared<'_> {
         };
         let refs = self.refs(&link)?;
         let mut behind = Behind::default();
+        let mut lacking = false;
         if let Some(project) = &refs.project
             && !self.has(project.commit.0)?
         {
+            lacking = true;
             let last = self.history.cloud_head()?;
             (behind.changes, behind.by) = self.behind(&link, last)?;
         }
         let history = self.extensions();
         let lock = self.lock_of(self.history.head()?)?;
-        let mut ahead = self.history.unsent_versions()?.len();
+        let (mut ahead, unsent) = self.history.unsent_made()?;
+        let registry = self.registry()?;
+        // A guest whose change was undone still has it, and has sent it.
+        let said = |id: &ExtensionCloudId, tree: ObjectId| {
+            let last = registry.trees(self.id()).and_then(|trees| trees.get(id.as_str()));
+            last.is_some_and(|last| *last == tree.to_string())
+        };
         for line in &refs.extensions {
             if lock.entries.get(&line.id).is_some_and(|entry| entry.hold.is_some()) {
                 continue;
@@ -83,19 +91,32 @@ impl Shared<'_> {
                 behind.extensions.push(line.extension_id.clone());
                 let by = line.by.user.as_ref().map(|who| who.name.clone());
                 behind.by.extend(by.filter(|name| !behind.by.contains(name)));
-            } else if !refs.role.is_guest()
-                && lock.entries.contains_key(&line.id)
+            } else if lock.entries.contains_key(&line.id)
                 && at.tree != line.tree.0
+                && !(refs.role.is_guest() && said(&line.id, at.tree))
             {
                 ahead += 1;
             }
+        }
+        // One the project holds: edited here, or let go for the library's.
+        for (id, entry) in lock.entries.iter().filter(|(_, entry)| entry.hold.is_some()) {
+            let at = self.own_copy(id, &entry.id)?;
+            let gone = !refs.role.is_guest() && registry.copy(self.id(), id.as_str()).is_none();
+            if gone || (history.head(&at.key)?.is_some() && at.tree != entry.tree.0) {
+                ahead += 1;
+            }
+        }
+        // What only joins versions still has to go.
+        ahead = ahead.max(usize::from(unsent));
+        if behind.extensions.is_empty() && behind.changes == 0 && lacking {
+            behind.changes = 1;
         }
         Ok(Some(State {
             role: refs.role,
             arriving: self.arriving()?,
             ahead,
             behind,
-            waiting: refs.project.as_ref().is_some_and(|project| project.waiting),
+            waiting: refs.project.as_ref().map_or(refs.role.is_guest(), |project| project.waiting),
             guests_changes: (refs.held.iter())
                 .filter(|held| !held.guests.accepted())
                 .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guests.clone()))
@@ -118,7 +139,7 @@ impl Shared<'_> {
         }
         Ok(out)
     }
-    /// How many versions the cloud has after `last`, and by whom.
+    /// How many changes the cloud has after `last`, and by whom.
     pub(super) fn behind(
         &self,
         link: &Link,
@@ -133,7 +154,7 @@ impl Shared<'_> {
                 if last == Some(version.commit.0) || self.has(version.commit.0)? {
                     return Ok((count, by));
                 }
-                count += 1;
+                count += usize::from(version.made);
                 if let Some(who) = version.by.user
                     && !by.contains(&who.name)
                 {

@@ -304,7 +304,7 @@ impl PowermoveAccount for Signed {
 }
 /// One Aero core turn on `model` (no tools: the evaluator path).
 fn powermove_says(env: &Environment, model: &str, effort: &str) -> Result<String, String> {
-    let live = pm_agents::inference::live(env, model, effort)?;
+    let live = pm_agents::inference::live(env, model, effort, None)?;
     let scope = env
         .profile
         .join(format!("turn-{}", model.replace('/', "-")));
@@ -413,8 +413,8 @@ fn aero_runs_only_on_the_powermove_session_and_follows_its_plan() {
         !accounts.anthropic().models.is_empty()
     });
 
-    let Standing::Ready { billing, models } = pm_agents::inference::standing(env) else {
-        panic!("a plan: {:?}", pm_agents::inference::standing(env));
+    let Standing::Ready { billing, models } = pm_agents::inference::standing(env, None) else {
+        panic!("a plan: {:?}", pm_agents::inference::standing(env, None));
     };
     assert_eq!(billing.plan.as_ref().unwrap().name, "Aerolite");
     assert_eq!(billing.facts()[0].1, "812 of 1,000 left");
@@ -466,25 +466,25 @@ fn aero_runs_only_on_the_powermove_session_and_follows_its_plan() {
     // Free (and a cancelled plan), no route yet: honest, no models; signed out: none.
     control(&f.base, serde_json::json!({"aero": "free"}));
     assert!(matches!(
-        pm_agents::inference::standing(env),
+        pm_agents::inference::standing(env, None),
         Standing::Free(b) if b.plans.len() == 2 && b.daily.is_empty()
     ));
     control(&f.base, serde_json::json!({"aero": "missing"}));
     assert!(matches!(
-        pm_agents::inference::standing(env),
+        pm_agents::inference::standing(env, None),
         Standing::Unreachable(_)
     ));
     for state in ["cancelling", "past_due", "aero"] {
         control(&f.base, serde_json::json!({ "aero": state }));
         assert!(
-            matches!(pm_agents::inference::standing(env), Standing::Ready { .. }),
+            matches!(pm_agents::inference::standing(env, None), Standing::Ready { .. }),
             "{state}"
         );
     }
     // Out of credits: the turn ends in Aero's words.
     control(&f.base, serde_json::json!({"aero": "out"}));
     let model = aero::Model::live(
-        pm_agents::inference::live(env, "pm/anthropic/claude-opus-5.5", "").unwrap(),
+        pm_agents::inference::live(env, "pm/anthropic/claude-opus-5.5", "", None).unwrap(),
     );
     let scope = env.profile.join("turn-spent");
     std::fs::create_dir_all(&scope).unwrap();
@@ -505,7 +505,7 @@ fn aero_runs_only_on_the_powermove_session_and_follows_its_plan() {
         ..env.clone()
     };
     assert_eq!(
-        pm_agents::inference::standing(&signed_out),
+        pm_agents::inference::standing(&signed_out, None),
         Standing::SignedOut
     );
     assert!(powermove_says(&signed_out, "pm/anthropic/claude-opus-5.5", "").is_err());
@@ -738,7 +738,7 @@ fn an_aero_turn_never_continues_on_another_powermove_session() {
     let mut f = fakes(3600);
     let account = Arc::new(Signed::new(AERO_SESSION));
     f.env.powermove = Some(account.clone());
-    let live = pm_agents::inference::live(&f.env, "pm/anthropic/claude-opus-5.5", "").unwrap();
+    let live = pm_agents::inference::live(&f.env, "pm/anthropic/claude-opus-5.5", "", None).unwrap();
     let (origin, first) = (live.credentials)(None).unwrap();
     assert_eq!(origin, f.base);
     assert!(first.contains(&("authorization".into(), format!("Bearer {DEV}"))));
@@ -883,7 +883,7 @@ fn a_provider_error_that_echoes_the_key_never_reaches_the_core() {
     let mut f = fakes(3600);
     f.env.powermove = Some(Arc::new(Signed::new(AERO_SESSION)));
     control(&f.base, serde_json::json!({"aero": "echo"}));
-    let live = pm_agents::inference::live(&f.env, "pm/anthropic/claude-opus-5.5", "").unwrap();
+    let live = pm_agents::inference::live(&f.env, "pm/anthropic/claude-opus-5.5", "", None).unwrap();
     let scope = f.env.profile.join("aero-session");
     std::fs::create_dir_all(&scope).unwrap();
     let handle = aero::start(
@@ -958,7 +958,7 @@ fn the_test_endpoint_is_sent_a_development_credential_never_the_session() {
     }
     let f = fakes(3600);
     assert!(matches!(
-        pm_agents::inference::standing(&f.env),
+        pm_agents::inference::standing(&f.env, None),
         Standing::Ready { .. }
     ));
     powermove_says(&f.env, "pm/anthropic/claude-opus-5.5", "high").unwrap();

@@ -400,6 +400,10 @@ impl AgentLink {
         self.accounts()
             .is_some_and(|a| matches!(a.aero(), pm_agents::inference::Standing::Free(_)))
     }
+    /// Whose plan and credits Aero spends in the open project.
+    pub fn aero_payer(&self) -> pm_agents::inference::Payer {
+        self.accounts().map(|a| a.aero_payer()).unwrap_or_default()
+    }
     /// The usage monitor's lines for Aero's picker card (nothing until the
     /// backend answers), and the reset day and bigger plan for an
     /// out-of-credits turn.

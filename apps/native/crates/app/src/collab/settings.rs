@@ -148,6 +148,16 @@ pub fn refresh(cx: &mut App) {
                 page.here = here;
                 page.macs = Some(macs);
             }
+            // Its plan ended, someone was made an owner, they were removed: the
+            // rest of the app is behind too.
+            let listed = super::lists(cx).and_then(|l| l.workspaces.iter().find(|w| w.id == about));
+            if match &read {
+                Ok(read) => listed.is_some_and(|w| *w != read.detail.workspace),
+                Err(error) => listed.is_some() && error.code() == Some("not_found"),
+            } {
+                super::refresh(cx);
+            }
+            let page = self::page(cx);
             // Another was chosen meanwhile: it is read next.
             if still.as_ref() != Some(&about) {
                 again = still.is_some();
@@ -415,6 +425,10 @@ impl Shown<'_> {
         rows.extend(self.invites(read));
         rows.extend(self.storage(read));
         rows.extend(self.plan(read));
+        // The person's own are on the account's page.
+        if let Some(billing) = read.billing.as_ref().filter(|b| !self.at.personal && b.subscribed()) {
+            rows.extend(paying::credit_rows(billing, self.owner()));
+        }
         rows.extend(self.blocked(read));
         rows.extend(self.activity(read));
         rows.extend(self.leaving(read));
@@ -717,7 +731,7 @@ fn agreeing(
     agreed(at, action, reason, cx, call, move |answer, cx| finished(&id, answer, cx, |(), _| {}));
 }
 /// `message`, and `then` if the person says yes.
-fn confirm(
+pub(super) fn confirm(
     window: &NSWindow,
     message: String,
     informative: String,
@@ -837,7 +851,7 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
         "old" => remove_old(row, workspace, at, cx),
         "buy" => {
             let plan = target.as_str().unwrap_or_default().to_owned();
-            pay(row, workspace, "checkout", Some(plan), cx)
+            pay(row, workspace, Buying::Plan(plan), cx)
         }
         "plan" => {
             let read = cx.global::<super::Collab>().page.read.as_ref();
@@ -852,7 +866,8 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
             }
         }
         "pay-storage" => paying::visit(id, target.as_str().unwrap_or_default(), cx),
-        "portal" => pay(row, workspace, "portal", None, cx),
+        "portal" => pay(row, workspace, Buying::Portal, cx),
+        "extra-usage" => pay(row, workspace, Buying::Credits, cx),
         "stop-paying" => {
             stop_waiting(cx);
             super::changed(cx);
@@ -1024,21 +1039,34 @@ fn offer_back(
     })
     .detach();
 }
+/// What a payment page in the browser is for.
+enum Buying {
+    Plan(String),
+    Credits,
+    /// How it is paid.
+    Portal,
+}
 /// Opens the workspace's checkout or billing page in the browser.
-fn pay(row: String, workspace: Workspace, what: &'static str, plan: Option<String>, cx: &mut App) {
+fn pay(row: String, workspace: Workspace, what: Buying, cx: &mut App) {
     let id = workspace.id.to_string();
+    let plan = matches!(what, Buying::Plan(_));
+    let failed = row.clone();
     let call = move |cloud: &Cloud| {
-        let url = cloud.billing_page(&workspace.id, plan.as_deref())?;
+        let url = match &what {
+            Buying::Plan(plan) => cloud.billing_page(&workspace.id, Some(plan))?,
+            Buying::Credits => cloud.extra_usage_page(&workspace.id)?,
+            Buying::Portal => cloud.billing_page(&workspace.id, None)?,
+        };
         crate::cloud::billing_url(&url).ok_or(Error::Unexpected)
     };
     doing(&row, cx, call, move |url, cx| {
         let opened = crate::platform::open_url(&url);
         let page = page(cx);
         if opened {
-            page.paying = Some((id, what == "checkout"));
+            page.paying = Some((id, plan));
         } else {
             let why = "Powermove couldn’t open your browser. Try again.".to_owned();
-            page.failed = Some(("workspaces.plan".into(), why));
+            page.failed = Some((failed, why));
         }
     });
 }
@@ -1050,6 +1078,11 @@ pub(crate) fn look_for_plan(cx: &mut App) -> bool {
         super::refresh(cx);
     }
     waiting
+}
+/// Settings › Workspaces at workspace `id`.
+pub(super) fn show(id: String, cx: &mut App) {
+    choose(Some(id), cx);
+    crate::settings_window::show_page("workspaces", cx);
 }
 /// Another payment page was opened: the next return isn't this page's.
 pub(crate) fn stop_waiting(cx: &mut App) {
@@ -1064,7 +1097,8 @@ pub(crate) fn paid(status: &str, cx: &mut App) -> bool {
     let Some((id, buying)) = cx.try_global::<super::Collab>().and_then(|c| c.page.paying.clone()) else {
         return false;
     };
-    let wait = buying && status == "success";
+    // Credits show themselves, with nothing said to be waited for.
+    let wait = (buying && status == "success") || status == "extra";
     if !wait {
         page(cx).paying = None;
     }
@@ -1120,7 +1154,7 @@ mod tests {
         let me = find(&rows, &format!("person.{ME}")).unwrap();
         assert_eq!((&me["control"], me["label"].as_str().unwrap().ends_with("(you)")), (&json!("status"), true));
         assert_eq!(find(&rows, "person.sam").unwrap()["options"].as_array().unwrap().len(), 3);
-        for id in ["invite", "used", "old", "leave", "delete"] {
+        for id in ["invite", "used", "old", "credits", "extra-usage", "leave", "delete"] {
             assert!(find(&rows, id).is_some(), "{id}");
         }
         let plan = find(&rows, "plan").unwrap();

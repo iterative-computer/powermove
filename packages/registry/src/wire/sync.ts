@@ -113,7 +113,7 @@ export const Sync = {
   /** GET /refs. The routine check, on focus and on a slow timer. */
   Refs: { Req: Req(Project), Res: RefState },
   /** GET /history?before=<commit>. The project's versions, newest first, 200 at a time, with who pushed each. */
-  History: { Req: Req(Project, Empty, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, by: Stamp })), next: Sha1.nullable() }) },
+  History: { Req: Req(Project, Empty, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, /** Somebody changed something: false for a pull's own version, and for one that only notes which extensions and fonts are used. */ made: z.boolean(), by: Stamp })), next: Sha1.nullable() }) },
   /** GET /extensions/:id/history?before=<commit>. The same for an extension's line; a guest gets the versions this project gave them. */
   ExtensionHistory: { Req: Req(Project.extend({ id: ExtensionCloudId }), Empty, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, tree: Sha1, by: Stamp })), next: Sha1.nullable() }) },
 

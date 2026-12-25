@@ -321,7 +321,7 @@ impl Net for Loopback {
             .nth(1)
             .and_then(|s| s.parse().ok())
             .ok_or("No HTTP status line.")?;
-        let mut chunked = false;
+        let (mut chunked, mut left) = (false, usize::MAX);
         loop {
             let mut h = String::new();
             reader.read_line(&mut h).map_err(|e| e.to_string())?;
@@ -329,11 +329,13 @@ impl Net for Loopback {
             if h.is_empty() {
                 break;
             }
-            if let Some((k, v)) = h.split_once(':')
-                && k.eq_ignore_ascii_case("transfer-encoding")
-                && v.trim().eq_ignore_ascii_case("chunked")
-            {
-                chunked = true;
+            let Some((k, v)) = h.split_once(':') else {
+                continue;
+            };
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                chunked |= v.trim().eq_ignore_ascii_case("chunked");
+            } else if k.eq_ignore_ascii_case("content-length") {
+                left = v.trim().parse().map_err(|_| "Bad content length.")?;
             }
         }
         on(Chunk::Status(status))?;
@@ -363,12 +365,16 @@ impl Net for Loopback {
             }
             return Ok(());
         }
-        while !stop.load(Ordering::Acquire) {
-            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        // Not until the other side closes when it said how much there is: it
+        // may do so with a reset.
+        while left > 0 && !stop.load(Ordering::Acquire) {
+            let size = left.min(buf.len());
+            let n = reader.read(&mut buf[..size]).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
             }
             on(Chunk::Data(&buf[..n]))?;
+            left -= n;
         }
         Ok(())
     }

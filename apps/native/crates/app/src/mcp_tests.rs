@@ -128,7 +128,7 @@ fn local_aero_multi_turn_smoke() {
         .map_err(|e| e.to_string())
     })));
     assert!(matches!(
-        inference::standing(&env),
+        inference::standing(&env, None),
         inference::Standing::Ready { .. }
     ));
     let workspace = f._root.path().join("workspace");

@@ -209,6 +209,9 @@ pub struct LineMove {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ProjectVersion {
     pub commit: Sha1,
+    /// Somebody changed something in it: false for a pull's own version, and
+    /// for one that only notes which extensions and fonts are used.
+    pub made: bool,
     pub by: Stamp,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]

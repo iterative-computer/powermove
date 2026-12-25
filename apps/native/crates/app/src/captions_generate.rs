@@ -282,6 +282,7 @@ pub fn generate(
                 language: None,
                 word_timestamps: true,
                 background: None,
+                project: Some(published.project.clone()),
             },
             cancel.clone(),
             move |p| report((i as f64 + p.clamp(0., 1.)) / total),

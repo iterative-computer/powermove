@@ -22,6 +22,7 @@ mod secrets;
 mod small;
 mod start;
 mod together;
+pub(crate) use together::shelve;
 
 pub use ask::{
     Answers, Asked, Conflicts, Extension, Joining, OldFile, Question, Reply, Secret, Side, font_clash,

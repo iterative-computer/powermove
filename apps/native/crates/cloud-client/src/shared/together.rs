@@ -3,7 +3,7 @@
 //! Kept together, a change to either goes to both, which is the person's to
 //! sign: it puts a team's code on their Macs, and theirs in front of a team.
 use super::{
-    Answers, Joining, Link, Loaded, Settled, Shared, Step,
+    Answers, Joining, Link, Loaded, Settled, Shared, Step, Take, Taken,
     ask::{Conflicts, Extension, Question, Reply},
     lines::author,
     media::here,
@@ -14,11 +14,11 @@ use crate::{
     wire::{ExtensionCloudId, ExtensionId, Sha1, Uuid, library::shown, sync::{ExtensionLine, Refs}},
 };
 use pm_ext_history::{
-    Author, Choices,
-    registry::{self, Place},
+    Author, Choices, History,
+    registry::{self, Place, Registry},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 /// The person's copy a team's was made from, until its line is there and
 /// the two are linked if that is what they chose.
@@ -249,6 +249,9 @@ impl Shared<'_> {
             .filter(|(team, _)| !links.iter().any(|link| link.team.id.as_str() == *team))
             .map(|(team, _)| team)
             .collect();
+        for team in &ended {
+            shelve(self.profile, &registry, workspace, team, &|take| self.mac.take(take))?;
+        }
         self.change_registry(|registry| {
             ended.iter().for_each(|team| registry.keep_separate(workspace, team));
             // One made from another workspace's still means that one's by
@@ -339,6 +342,36 @@ impl Shared<'_> {
         self.mac.extensions_changed();
         Ok(())
     }
+}
+
+/// The person's copy is about to be no longer kept together with the team's
+/// `team` of `workspace`: nothing changed the team's own folder meanwhile, so it gets the
+/// version of the team's line the person's has, and projects go on with that.
+pub(crate) fn shelve(
+    profile: &Path,
+    registry: &Registry,
+    workspace: &str,
+    team: &str,
+    take: &dyn Fn(&Take<'_>) -> std::result::Result<Taken, String>,
+) -> Result<()> {
+    let own = registry.library_folder(Some(workspace), team).and_then(|own| registry.find(&own));
+    let (Some(id), Some(own)) = (registry.team(workspace, team), own) else {
+        return Ok(());
+    };
+    let history = History::new(profile);
+    let Some(newest) = history.line(&own.key, workspace)? else {
+        return Ok(());
+    };
+    let folder = registry.shelf(workspace, team, id)?;
+    let root = folder.parent().ok_or(Error::Unexpected)?;
+    let key = pm_ext_history::key(&folder, id);
+    if history.line(&key, workspace)? != Some(newest) {
+        history.copy_history(&history.lock()?, &own.key, newest, &key, workspace)?;
+    }
+    let choices = Choices::default();
+    let taken = take(&Take { root, id, key: &key, line: workspace, choices: &choices, by: &Author::app(), message: "Pulled" });
+    // One edited there before the two were one: the next pull asks about it.
+    taken.map(|_| ()).map_err(Error::Here)
 }
 
 /// `loaded`'s own id, as the cloud names it.

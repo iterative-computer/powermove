@@ -11,13 +11,13 @@ pub fn scopes(v: &mut Controller, id: &str, cx: &mut Context<Controller>) -> Opt
 /// Whether panel `id` shows its ghost now (`opening`).
 pub fn ghost_shows(v: &Controller, id: &str) -> bool {
     crate::ghost::shows(crate::ghost::Open {
-        chosen: v.opening_name.is_some() || v.reopening,
+        chosen: v.opening_name.is_some() || v.reopening || v.sync.arriving,
         landed: v.session.is_some(),
         settling: v.settling.is_some(),
         ready: v.builtins.ready.contains(id),
         // The viewer stays opening while the project waits for effects its
         // extensions are still loading: it never shows them bypassed.
-        waiting: id == "viewer" && v.extensions.settle_after.is_some(),
+        waiting: v.sync.arriving || id == "viewer" && v.extensions.settle_after.is_some(),
         // An extension's own page draws below GPUI: a ghost would sit under it.
         native: v.extensions.owns_panel(id),
     })

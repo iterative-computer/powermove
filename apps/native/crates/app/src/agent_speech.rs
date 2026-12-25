@@ -542,6 +542,7 @@ impl AgentSpeech {
     /// perception (its holes read again) before it answers.
     fn job(
         &self,
+        project: &str,
         path: &std::path::Path,
         start: Option<f64>,
         end: Option<f64>,
@@ -572,6 +573,7 @@ impl AgentSpeech {
             language: language.clone(),
             word_timestamps: word_timed,
             background: None,
+            project: Some(project.to_owned()),
         };
         let (file, profile) = (path.to_path_buf(), self.profile.clone());
         let whole = word_timed && start.is_none() && end.is_none();
@@ -667,11 +669,12 @@ impl AgentSpeech {
     /// `transcribing` while it runs (it starts if nobody asked for it yet).
     fn heard_whole(
         &self,
+        project: &str,
         path: &std::path::Path,
         language: Option<String>,
         args: &Value,
     ) -> Result<std::result::Result<Arc<crate::dialogue::Reading>, Value>> {
-        let (key, job) = self.job(path, None, None, language.clone(), true, &Stop::default())?;
+        let (key, job) = self.job(project, path, None, None, language.clone(), true, &Stop::default())?;
         match job.wait(wait_limit(args, TRANSCRIBE_WAIT)) {
             None => Ok(Err(
                 json!({"status":"transcribing","progress":job.progress(),
@@ -714,7 +717,7 @@ impl AgentSpeech {
         let path = captions_generate::originals(&published, &self.profile)
             .remove(asset)
             .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
-        let reading = match self.heard_whole(&path, args["language"].as_str().map(str::to_owned), args)? {
+        let reading = match self.heard_whole(&frozen.project_id, &path, args["language"].as_str().map(str::to_owned), args)? {
             Ok(r) => r,
             Err(waiting) => return Ok(waiting),
         };
@@ -822,7 +825,7 @@ impl AgentSpeech {
             .remove(&asset)
             .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
         let language = args["language"].as_str().map(str::to_owned);
-        let reading = match self.heard_whole(&path, language, args)? {
+        let reading = match self.heard_whole(&frozen.project_id, &path, language, args)? {
             Ok(r) => r,
             Err(waiting) => return Ok(waiting),
         };
@@ -918,7 +921,7 @@ impl AgentSpeech {
                     continue;
                 }
                 let language = args["language"].as_str().map(str::to_owned);
-                let reading = match self.heard_whole(path, language, args)? {
+                let reading = match self.heard_whole(&frozen.project_id, path, language, args)? {
                     Ok(r) => r,
                     Err(waiting) => return Ok(waiting),
                 };
@@ -1833,7 +1836,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
         // Word times run on a model that times each word when one is
         // installed, whatever model is active.
         let word_timed = args["format"] == "words" && Self::ready(true);
-        let (key, job) = self.job(&path, start, end, language, word_timed, stopped)?;
+        let (key, job) = self.job(&frozen.project_id, &path, start, end, language, word_timed, stopped)?;
         let header = json!({"asset":{"id":asset,"name":name},"layer":layer});
         match job.wait_unless(wait_limit(args, TRANSCRIBE_WAIT), stopped) {
             None => Ok(

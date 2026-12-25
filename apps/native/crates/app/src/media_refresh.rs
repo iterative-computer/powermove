@@ -1,7 +1,7 @@
 //! Media workers publish only against the exact document and asset inputs they
 //! consumed. Tree/table clones are cheap; no project hashing runs on the UI.
 use crate::session::Controller;
-use gpui::Context;
+use gpui::{App, Context};
 use pm_kernel::{Published, project_io::MediaTable};
 use pm_model::{Node, NodeKind};
 use std::{collections::BTreeSet, sync::Arc};
@@ -218,7 +218,7 @@ fn retire_catalog(
 }
 
 impl Controller {
-    fn publish_media_catalog(&mut self) {
+    pub(crate) fn publish_media_catalog(&mut self) {
         if let Some(viewer) = &self.viewer
             && let Err(error) = viewer.media(self.media.clone())
         {
@@ -333,7 +333,7 @@ impl Controller {
         if !imported.is_empty() {
             self.proxies_on_import(&imported);
         }
-        self.transcribe_imported();
+        self.transcribe_imported(cx);
         self.answer_cataloged_imports(false);
     }
     /// Extension imports are answered with their asset once the catalog is
@@ -360,7 +360,7 @@ impl Controller {
     }
     /// Transcribe Speech on Import: the project's clips as resolved now; the
     /// service queues those that are new since it last looked.
-    fn transcribe_imported(&self) {
+    fn transcribe_imported(&self, cx: &App) {
         let (Some(service), Some(session)) = (crate::transcripts::get(), self.session.as_ref())
         else {
             return;
@@ -382,15 +382,20 @@ impl Controller {
                 (id.clone(), kind.to_owned(), path.clone())
             })
             .collect();
-        service.observe(&session.project, media);
+        service.observe(&session.project, media, |asset| self.brought(asset, cx));
     }
     /// The catalog the viewer reads: the resolver's, with the open
     /// project's proxies, optimized media and Always Play Original.
     pub(crate) fn decorate_media(&mut self, cx: &mut Context<Self>) {
         let mut media = self.media_base.clone();
         if let Some(project) = self.session.as_ref().map(|s| s.project.clone()) {
-            self.pro_media
-                .decorate(&project, &mut media, &self.project_assets());
+            let assets = self.project_assets();
+            self.pro_media.decorate(&project, &mut media, &assets);
+            // A shared project's footage on its way here isn't offline.
+            if matches!(self.sync.footage, crate::collab::sync::Footage::Coming(_)) {
+                let coming = assets.into_iter().filter(|id| !media.originals.contains_key(id));
+                media.resolving.extend(coming);
+            }
         }
         self.media = media;
         self.publish_offline_media(cx);
@@ -404,7 +409,7 @@ impl Controller {
         let readable = self.media.viewer_paths(self.media_mode);
         self.project_assets()
             .into_iter()
-            .filter(|id| !readable.contains_key(id))
+            .filter(|id| !readable.contains_key(id) && !self.media.resolving.contains(id))
             .collect()
     }
     pub(crate) fn publish_offline_media(&self, cx: &mut Context<Self>) {

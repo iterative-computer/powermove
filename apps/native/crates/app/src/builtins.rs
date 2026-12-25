@@ -1105,6 +1105,12 @@ impl Controller {
             Status::Failed => ProxyStatus::Failed("The task couldn’t be completed.".into()),
         };
         let transcripts = crate::transcripts::get();
+        use crate::collab::sync::Footage;
+        let there = match &self.sync.footage {
+            Footage::Here => None,
+            Footage::Coming(workspace) => Some((workspace.clone(), pm_panel_media::Download::Downloading)),
+            Footage::There(workspace) => Some((workspace.clone(), pm_panel_media::Download::Stored)),
+        };
         let observed = if self.builtins.media_observation_current {
             self.builtins.media_runtime.clone()
         } else {
@@ -1129,6 +1135,11 @@ impl Controller {
                 state.proxy = status(proxy, &state.proxy);
                 state.optimized = status(optimized, &state.optimized);
                 state.play_original = self.pro_media.plays_original(&project, id);
+                if state.availability == pm_panel_media::Availability::Offline
+                    && let Some((provider, download)) = there.clone()
+                {
+                    state.availability = pm_panel_media::Availability::Cloud { provider, download };
+                }
                 // Transcribe Speech on Import, while it works on the clip.
                 use crate::transcripts::Status as Heard;
                 use pm_panel_media::TranscriptStatus;
@@ -4598,6 +4609,7 @@ impl Controller {
                                     as_folder,
                                     cx,
                                 ),
+                                pm_panel_media::Effect::Download(_) => self.bring_rest(cx),
                                 pm_panel_media::Effect::Renditions { action, assets } => {
                                     self.renditions(action, assets, cx)
                                 }
@@ -4849,7 +4861,7 @@ impl Controller {
                 }
                 // Aero on Free: Checkout for the plan the backend offers.
                 "agent.subscribe" => {
-                    crate::cloud::subscribe_offered(cx);
+                    self.show_payer(cx);
                     Ok(Value::Null)
                 }
                 "agent.settings" => {
