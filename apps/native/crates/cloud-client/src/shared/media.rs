@@ -17,7 +17,10 @@ use pm_model::{
     shared_tree::{self, Files, Media, Sequence},
 };
 use pm_project_history::{Brought, ProjectHistory};
-use pm_text::project_fonts::FontsLock;
+use pm_text::{
+    font::FontBytes,
+    project_fonts::{FontSet, FontsLock, LockedFace, MAX_FONT_BYTES},
+};
 use sha2::{Digest, Sha256 as Sha256Hasher};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -98,6 +101,19 @@ pub fn fonts(files: &Files) -> Result<FontsLock> {
     };
     let value = serde_json::from_slice(bytes).map_err(|_| unreadable())?;
     Ok(FontsLock::from_value(&value).0)
+}
+/// Whether the file at `path` is a font text can be set in, as one of the
+/// faces `lock` says `sha256` has.
+pub(super) fn is_font(lock: &FontsLock, sha256: &Sha256, path: &Path) -> bool {
+    let mut its = FontsLock::default();
+    for (family, style, face) in lock.files().filter(|(_, _, face)| face.sha256 == sha256.as_str()) {
+        its.insert(family, style, LockedFace::File(face.clone()));
+    }
+    let read = |_: &str| {
+        let size = path.metadata().ok()?.len();
+        (size <= MAX_FONT_BYTES as u64).then(|| fs::read(path).ok().map(FontBytes::new))?
+    };
+    FontSet::load(&its, read).0.is_some_and(|set| !set.faces().is_empty())
 }
 /// The record in one file of the tree.
 fn value(files: &Files, path: &str) -> Option<Value> {

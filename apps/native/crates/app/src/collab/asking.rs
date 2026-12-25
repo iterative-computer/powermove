@@ -466,6 +466,7 @@ pub fn not_here(file: &NotHere) -> String {
         },
         Fetched::Removed => "Taken out of the cloud".into(),
         Fetched::NotShared => "Never shared".into(),
+        Fetched::Unreadable => "Can’t be read".into(),
         Fetched::Here(_) | Fetched::Own(_) => String::new(),
     }
 }

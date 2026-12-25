@@ -4,8 +4,8 @@ use super::*;
 use pm_cloud_client::shared::Mac as _;
 use pm_model::shared_tree::{SEQUENCE_MIME, Sequence};
 
-fn stored(who: &MacAt, project: &Uuid, bytes: &str) -> bool {
-    let hash = [Sha256::new(hash(bytes.as_bytes())).unwrap()];
+fn stored(who: &MacAt, project: &Uuid, bytes: impl AsRef<[u8]>) -> bool {
+    let hash = [Sha256::new(hash(bytes.as_ref())).unwrap()];
     let found = who.cloud().downloads(project, &hash);
     matches!(found.as_deref(), Ok([Download::Stored { .. }]))
 }
@@ -208,17 +208,47 @@ fn set_in(id: &str, family: &str) -> Value {
     text
 }
 
+/// The file of a font like no other: `name` is past all it says it has.
+fn font(name: &str) -> Vec<u8> {
+    [include_bytes!("../../../recorder/tests/fixtures/recorder-test.ttf"), name.as_bytes()].concat()
+}
+
+/// Ada's Mac keeps the fonts of Sam's text once they are known to be fonts.
+#[test]
+fn only_a_font_is_kept_with_the_fonts() {
+    let p = pair("signs", &[layer("a", None)], |_| {});
+    let (good, not) = (font("Quay Serif"), b"not the file of a font");
+    p.one.draws("Quay Serif", &good);
+    p.one.draws("Harbour Grotesk", not);
+    p.one.edit(|project| {
+        let layers = layers(project).as_array_mut().unwrap();
+        layers.extend([set_in("b", "Quay Serif"), set_in("c", "Harbour Grotesk")]);
+    });
+    p.one.push();
+    let not_here = p.two.pull().files;
+    assert!(matches!(&not_here[..], [file] if file.why == Fetched::Unreadable), "{not_here:?}");
+    let history = p.two.history();
+    let kept = |bytes: &[u8]| {
+        let everywhere = p.ada.profile().join("font-cache").join(hash(bytes));
+        assert_eq!(everywhere.exists(), history.dir().join("fonts").join(hash(bytes)).exists());
+        everywhere.exists()
+    };
+    assert_eq!((kept(&good), kept(not)), (true, false));
+    let left = fs::read_dir(p.ada.profile().join("media-cache/incoming")).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
 /// Sam sets a text in a font only Ada has.
 #[test]
 fn a_font_goes_along_when_the_person_who_has_it_chose_it() {
     let p = pair("titles", &[layer("a", None)], |_| {});
-    let (named, chosen) = ("the file of Harbour Grotesk", "the file of Quay Serif");
+    let (named, chosen) = (font("Harbour Grotesk"), font("Quay Serif"));
     p.one.edit(|project| layers(project).as_array_mut().unwrap().push(set_in("b", "Harbour Grotesk")));
     p.one.push();
     p.two.pull();
-    p.two.draws("Harbour Grotesk", named.as_bytes());
+    p.two.draws("Harbour Grotesk", &named);
     // Ada's own goes with what Ada set in it.
-    p.two.draws("Quay Serif", chosen.as_bytes());
+    p.two.draws("Quay Serif", &chosen);
     p.two.edit(|project| layers(project).as_array_mut().unwrap().push(set_in("c", "Quay Serif")));
     let mut asked = vec![];
     p.two.push_as(None, |question| match question {
@@ -229,22 +259,22 @@ fn a_font_goes_along_when_the_person_who_has_it_chose_it() {
         _ => None,
     });
     assert_eq!(asked, [("Harbour Grotesk".to_owned(), true)]);
-    let went = |bytes: &str| stored(&p.ada, &p.two.link(), bytes);
-    assert_eq!((went(named), went(chosen)), (false, true));
-    assert_eq!(p.two.font_files(), [hash(chosen.as_bytes())].into());
+    let went = |bytes: &[u8]| stored(&p.ada, &p.two.link(), bytes);
+    assert_eq!((went(&named), went(&chosen)), (false, true));
+    assert_eq!(p.two.font_files(), [hash(&chosen)].into());
     // Later versions leave it out too, without another word.
     p.two.edit(|project| project["name"] = json!("Titles"));
     p.two.push();
-    assert_eq!(p.two.font_files(), [hash(chosen.as_bytes())].into());
-    assert!(!went(named));
+    assert_eq!(p.two.font_files(), [hash(&chosen)].into());
+    assert!(!went(&named));
     // Ada may choose to share it after all.
     p.two.history().bring(|brought| brought.left.clear()).unwrap();
     p.two.edit(|project| project["name"] = json!("Titles 2"));
     p.two.push_as(None, |question| matches!(question, Question::FromHere(_)).then_some(Reply::Yes));
-    assert!(went(named));
+    assert!(went(&named));
     p.one.pull();
-    let theirs = p.sam.profile().join("font-cache").join(hash(named.as_bytes()));
-    assert_eq!(fs::read_to_string(theirs).unwrap(), named);
+    let theirs = p.sam.profile().join("font-cache").join(hash(&named));
+    assert_eq!(fs::read(theirs).unwrap(), named);
 }
 
 /// Two people began with the same file, so both projects have one id.
