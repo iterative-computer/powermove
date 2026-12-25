@@ -84,11 +84,13 @@ Everything under `/v2/workspaces`, `/v2/projects`, `/v2/invites`, `/v2/person`,
 - `src/billing/workspace-plan.ts` says what a workspace's plan allows.
 - Plans, credits and extra usage belong to a workspace; the ledger's `user_id`
   is who spent. `/v2/billing`, `/v2/aero` and `/v2/transcribe` are about the
-  workspace named in `X-Powermove-Workspace`, or the caller's own without it
+  workspace named in `X-Powermove-Workspace`, or the caller's default without it
   (`requestWorkspace`). Anyone in it reads its balance and spends it; only its
   owners open Checkout and the Portal, and only the one whose card it is
-  (`src/billing/cardholder.ts`, 403 `not_cardholder`). A team buys a plan that
-  includes teams (Aero), once that is on sale.
+  (`src/billing/cardholder.ts`, 403 `not_cardholder`).
+- Every workspace is alike, the one made with an account too. What one may do
+  comes from its plan alone: members need Aero. `src/ownership.ts` keeps
+  everyone the owner of at least one, and one of theirs the default.
 - `scripts/billing-check.ts` reads a database and says whether every billing
   row has its workspace and still says what it said before.
 

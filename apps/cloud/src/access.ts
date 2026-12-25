@@ -6,7 +6,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
 import type { PlanId } from './billing/plans';
-import { canShare, canTeam, workspacePlan } from './billing/workspace-plan';
+import { canHaveMembers, canShare, workspacePlan } from './billing/workspace-plan';
 import type { Db } from './db/client';
 import { projectGuests, projects, workspaceMembers, workspaces } from './db/schema';
 import type { Env } from './env';
@@ -17,8 +17,8 @@ import { V2Error } from './v2-error';
     request it took and no other, to read that version (`versionOf`) with the request's extensions and to finish it. */
 export type Caller = { kind: 'person'; userId: string };
 export type Role = 'owner' | 'member';
-export interface Member { workspaceId: string; role: Role; /** The person's own workspace, which only ever has them. */ personal: boolean }
-/** Where someone is at work, and as what: a project, or without one the Library of their own workspace. */
+export interface Member { workspaceId: string; role: Role }
+/** Where someone is at work, and as what: a project, or without one the workspace's Library. */
 export interface Place { projectId: string | null; workspaceId: string; as: Role | 'guest' }
 export interface ProjectAccess extends Place { projectId: string }
 export interface Hold {
@@ -46,16 +46,16 @@ export const lockWorkspace = (tx: Db, workspaceId: string) => tx.execute(sql`sel
 export const shareWorkspace = (tx: Db, workspaceId: string) => tx.execute(sql`select 1 from workspaces where id = ${workspaceId}::uuid for share`);
 export const lockProject = (tx: Db, projectId: string) => tx.execute(sql`select 1 from projects where id = ${projectId}::uuid for update`);
 
-/** The person's own workspace: what a request that names no workspace is about. */
-export async function ownWorkspace(db: Db, userId: string): Promise<string> {
-  const [row] = await db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.personalOf, userId)).limit(1);
+/** The workspace a request that names none is about. */
+export async function defaultWorkspace(db: Db, userId: string): Promise<string> {
+  const [row] = await db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.defaultOf, userId)).limit(1);
   if (!row) throw new V2Error(401, 'unauthorized');
   return row.id;
 }
 
-/** The caller's own Library. Only ever theirs, so no request names it. */
-export async function ownLibrary(tx: Db, caller: Caller, hold?: Hold): Promise<Place> {
-  const { workspaceId, role } = await memberOf(tx, caller, await ownWorkspace(tx, caller.userId), hold);
+/** A workspace's Library, for whoever is in it. */
+export async function libraryAccess(tx: Db, caller: Caller, workspaceId: string, hold?: Hold): Promise<Place> {
+  const { role } = await memberOf(tx, caller, workspaceId, hold);
   return { projectId: null, workspaceId, as: role };
 }
 
@@ -66,11 +66,11 @@ export function atProject({ projectId, ...place }: Place): ProjectAccess {
 }
 
 /** The workspace a request spends from or pays for: the one it names in `X-Powermove-Workspace`, if the caller is in it,
-    else their own (app versions that name none). `suspended` answers for a suspended one too: seeing what it pays for
+    else their default one (app versions that name none). `suspended` answers for a suspended one too: seeing what it pays for
     and ending it is never stopped. */
 export async function requestWorkspace(c: Context<Env>, { suspended }: { suspended?: boolean } = {}): Promise<Member & { userId: string }> {
   const caller = callerOf(c), { db } = c.var.data, named = c.req.header('X-Powermove-Workspace');
-  return { ...await memberOf(db, caller, named ?? await ownWorkspace(db, caller.userId), { suspended }), userId: caller.userId };
+  return { ...await memberOf(db, caller, named ?? await defaultWorkspace(db, caller.userId), { suspended }), userId: caller.userId };
 }
 
 /** The caller's place in a workspace, or a 404. */
@@ -78,12 +78,12 @@ export async function memberOf(tx: Db, caller: Caller, workspaceId: string, { ho
   if (!UUID.test(workspaceId)) throw notFound();
   if (hold === 'change') await lockWorkspace(tx, workspaceId);
   else if (hold) await shareWorkspace(tx, workspaceId);
-  const [row] = await tx.select({ id: workspaces.id, role: workspaceMembers.role, personalOf: workspaces.personalOf, suspendedAt: workspaces.suspendedAt })
+  const [row] = await tx.select({ id: workspaces.id, role: workspaceMembers.role, suspendedAt: workspaces.suspendedAt })
     .from(workspaces).innerJoin(workspaceMembers, and(eq(workspaceMembers.workspaceId, workspaces.id), eq(workspaceMembers.userId, caller.userId)))
     .where(and(eq(workspaces.id, workspaceId), isNull(workspaces.deletedAt))).limit(1);
   if (!row) throw notFound();
   if (row.suspendedAt && !suspended) throw new V2Error(403, 'suspended');
-  return { workspaceId: row.id, role: row.role, personal: row.personalOf !== null };
+  return { workspaceId: row.id, role: row.role };
 }
 
 /** As `memberOf`, for what only an owner does: a member is told so. */
@@ -116,10 +116,14 @@ export async function projectAccess(tx: Db, caller: Caller, projectId: string, {
   return { projectId: row.id, workspaceId: row.workspaceId, as };
 }
 
-/** Refuses with `plan_required` unless the workspace's plan lets it take pushes and invite people: a paid plan for
-    someone's own workspace, one with teams for a team. What it already holds stays open to everyone in it. */
+/** Whether a plan lets a workspace with so many members take pushes and invite people. */
+export const hosts = (plan: PlanId | null, members: number) => members > 1 ? canHaveMembers(plan) : canShare(plan);
+export const hosted = async (tx: Db, workspaceId: string) => hosts(await workspacePlan(tx, workspaceId), await tx.$count(workspaceMembers, eq(workspaceMembers.workspaceId, workspaceId)));
+/** Refuses with `plan_required` unless its plan does. What it already holds stays open to everyone in it. */
 export async function requireHosting(tx: Db, workspaceId: string): Promise<void> {
-  const [row] = await tx.select({ personalOf: workspaces.personalOf }).from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
-  if (!row || !hosts(await workspacePlan(tx, workspaceId), row.personalOf !== null)) throw new V2Error(402, 'plan_required');
+  if (!await hosted(tx, workspaceId)) throw new V2Error(402, 'plan_required');
 }
-export const hosts = (plan: PlanId | null, personal: boolean) => personal ? canShare(plan) : canTeam(plan);
+/** The same for one more member. */
+export async function requireMembers(tx: Db, workspaceId: string): Promise<void> {
+  if (!canHaveMembers(await workspacePlan(tx, workspaceId))) throw new V2Error(402, 'plan_required');
+}

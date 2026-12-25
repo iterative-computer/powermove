@@ -427,9 +427,9 @@ test("a team's paused extra usage is the team's to settle, by an owner, and its 
     const seen = async (userId: string) => (await call(s, 'accountStatus', {}, as(s, userId))).result;
     const mine = await seen(s.user.id);
     expect(mine.extraUsage).toMatchObject({ paused: false, remaining: 1000 });
-    expect(mine.teams).toMatchObject([{ id: studio.id, name: 'Studio', role: 'owner', pays: true, plan: 'Aero', credits: { included: 2000 }, extraUsage: { paused: true, pausedFor: [{ payment }] } }]);
-    expect((await seen(bo.id)).teams).toMatchObject([{ pays: false, extraUsage: { paused: true } }]);
-    expect((await seen(cy.id)).teams).toEqual([{ id: studio.id, name: 'Studio', role: 'member', pays: false, plan: 'Aero', status: 'active' }]);
+    expect(mine.otherWorkspaces).toMatchObject([{ id: studio.id, name: 'Studio', role: 'owner', pays: true, plan: 'Aero', credits: { included: 2000 }, extraUsage: { paused: true, pausedFor: [{ payment }] } }]);
+    expect((await seen(bo.id)).otherWorkspaces).toMatchObject([{ pays: false, extraUsage: { paused: true } }]);
+    expect((await seen(cy.id)).otherWorkspaces).toEqual([{ id: studio.id, name: 'Studio', role: 'member', pays: false, plan: 'Aero', status: 'active' }]);
 
     // The team's, named; the person's own is not touched.
     const settle = { workspace: studio.id, credits: -1000, cause: payment, reason: 'refunded' };
@@ -437,26 +437,26 @@ test("a team's paused extra usage is the team's to settle, by an owner, and its 
     expect((await call(s, 'resumeExtraUsage', { workspace: studio.id, payments: 'all' }, as(s, bo.id), { approvedBy: 'Jude' })).result).toMatchObject({ ok: true, resumed: [payment] });
     expect((await call(s, 'grantCredits', { workspace: studio.id, credits: 50, reason: 'goodwill' }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ ok: true, extraUsage: { remaining: 50 } });
     expect((await call(s, 'aeroUsage', { workspace: studio.id }, as(s))).result).toMatchObject({ plan: 'Aero', extraUsage: { remaining: 50, paused: false } });
-    expect(await seen(s.user.id)).toMatchObject({ plan: 'Aerolite', extraUsage: { remaining: 1000 }, teams: [{ extraUsage: { remaining: 50, paused: false } }] });
+    expect(await seen(s.user.id)).toMatchObject({ plan: 'Aerolite', extraUsage: { remaining: 1000 }, otherWorkspaces: [{ extraUsage: { remaining: 50, paused: false } }] });
 
     // Its payments are the payer's.
     expect((await call(s, 'billingHistory', { workspace: studio.id }, as(s))).result.invoices).toMatchObject([{ id: invoiceOf(s, subscription), amountPaid: 19.99 }]);
     expect((await call(s, 'cancelSubscription', { workspace: studio.id, reason: 'other' }, as(s), { approvedBy: 'Jude' })).result).toMatchObject({ ok: true, cancelAtPeriodEnd: true });
-    expect(await seen(s.user.id)).toMatchObject({ cancelAtPeriodEnd: false, teams: [{ cancelAtPeriodEnd: true }] });
+    expect(await seen(s.user.id)).toMatchObject({ cancelAtPeriodEnd: false, otherWorkspaces: [{ cancelAtPeriodEnd: true }] });
     for (const [tool, input] of [['billingHistory', {}], ['cancelSubscription', { reason: 'other' }], ['resumeSubscription', {}], ['refundInvoice', { invoiceId: invoiceOf(s, subscription) }]] as const)
       expect((await call(s, tool, { workspace: studio.id, ...input }, as(s, bo.id), { approvedBy: 'Jude' })).error!.message).toContain('Another owner pays');
     // Nobody else's, whoever approves it: a member, a stranger's id, someone's own workspace.
-    const [theirs] = await data.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.personalOf, s.user.id));
+    const [theirs] = await data.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.defaultOf, s.user.id));
     for (const [workspace, who] of [[studio.id, cy.id], [crypto.randomUUID(), bo.id], [theirs!.id, bo.id]] as const)
       for (const [tool, input] of [['adjustExtraUsage', { credits: 100, reason: 'x' }], ['resumeExtraUsage', { payments: 'all' }], ['grantCredits', { credits: 1, reason: 'goodwill' }], ['aeroUsage', {}], ['billingPortalLink', {}]] as const)
-        expect((await call(s, tool, { workspace, ...input }, as(s, who), { approvedBy: 'Jude' })).error!.message).toContain('not a team workspace they own');
+        expect((await call(s, tool, { workspace, ...input }, as(s, who), { approvedBy: 'Jude' })).error!.message).toContain('not a workspace they own');
   } finally { await s.stop(); }
 })));
 
 test("a team's storage: what it holds and owes, the unused part of a payment back, and more days before footage leaves", on(async (t, data) => {
   const { s, other } = t, error = spyOn(console, 'warn').mockImplementation(() => {});
   s.env.MEDIAN_KEY = testKey(); s.env.MEDIAN_TOOLS_URL = 'https://cloud.trypowermove.com/v1/median'; (s.env as { STORAGE_REMOVAL?: string }).STORAGE_REMOVAL = '1';
-  const team = async (who = s.user.id) => (await call(s, 'accountStatus', {}, as(s, who))).result.teams[0].storage, approved = { approvedBy: 'Jude' };
+  const team = async (who = s.user.id) => (await call(s, 'accountStatus', {}, as(s, who))).result.otherWorkspaces[0].storage, approved = { approvedBy: 'Jude' };
   const tool = async (name: string, input: object, who = s.user.id, more: object = approved) => (await call(s, name, { workspace: t.id, ...input }, as(s, who), more)).result;
   try {
     await t.limit(100);

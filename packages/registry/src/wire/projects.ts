@@ -9,7 +9,7 @@ export const DocumentId = z.string().min(1).max(128).regex(/^[\x21-\x7e]+$/);
 export const ProjectRole = z.enum(['owner', 'member', 'guest']);
 export const ProjectDto = z.object({
   id: Uuid, documentId: DocumentId, name: z.string(), /** What the caller is to it. */ as: ProjectRole,
-  workspace: z.object({ id: Uuid, name: z.string(), personal: z.boolean() }), guests: z.number().int(),
+  workspace: z.object({ id: Uuid, name: z.string() }), guests: z.number().int(),
   createdAt: IsoDate, updatedAt: IsoDate, suspended: z.boolean(), deletedAt: IsoDate.nullable(), goneAt: IsoDate.nullable(),
 });
 export type ProjectDto = z.infer<typeof ProjectDto>;

@@ -10,7 +10,7 @@ import { ancestry, closureOf, everything, manifestsOf, missingFrom, parentsFirst
 import type { LockEntry } from '../objects/links';
 import { syncError, V2Error } from '../v2-error';
 import { blockedTrees, type Origin } from './blocks';
-import { settle } from './guests';
+import { othersIn, settle } from './guests';
 import { key, Marks } from './marks';
 import { libraryOf, type Line } from './refs';
 
@@ -22,15 +22,15 @@ export const pushLock = (tx: Db, workspaceId: string) => tx.execute(sql`select p
 
 interface Start { id: string; extensionId: string }
 /** Refuses an extension that starts under an id that isn't the workspace's own to give: another workspace has it, on a line
-    or held in a project, or it is someone's own copy that they keep together with a team's. Nor does a line of a person's own
-    start beside that copy, under another id. */
+    or held in a project, or it is at home in another for someone who keeps it together with a copy. Nor does whoever has it
+    at home here, on their Macs alone, start a line beside it under another id. */
 async function refuseTaken(tx: Db, workspaceId: string, userId: string, starts: Start[], lines: Start[]): Promise<void> {
   // Two workspaces that start one at once wait for each other here.
   for (const id of new Set(starts.map((start) => start.id).sort())) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`extension:${id}`}))`);
   const ids = list(starts.map(({ id }) => id)), taken = rowsOf<{ id: string }>(await tx.execute(sql`select id from workspace_extensions where id in ${ids} and workspace_id <> ${workspaceId}::uuid
     union select v.id from project_versions v join projects p on p.id = v.project_id where v.id in ${ids} and p.workspace_id <> ${workspaceId}::uuid
-    union select l.id from library_links l join workspaces w on w.id = ${workspaceId}::uuid and w.personal_of is distinct from l.user_id where l.id in ${ids}
-    union select r.id from ${rows(lines, 'id text, "extensionId" text')} join library_links l on l.user_id = ${userId} and l.extension_id = r."extensionId" and l.id <> r.id join workspaces w on w.id = ${workspaceId}::uuid and w.personal_of = ${userId}`)).map(({ id }) => id);
+    union select id from library_links where id in ${ids} and home_id <> ${workspaceId}::uuid
+    union select r.id from ${rows(lines, 'id text, "extensionId" text')} join library_links l on l.user_id = ${userId} and l.home_id = ${workspaceId}::uuid and l.extension_id = r."extensionId" and l.id <> r.id`)).map(({ id }) => id);
   if (taken.length) throw syncError({ code: 'bad_extension', extensions: taken });
 }
 
@@ -42,7 +42,7 @@ export abstract class Lines {
   /** Commits and files this push needs that the caller hasn't sent, or may not read. */
   protected readonly absent = { objects: new Set<string>(), media: new Set<string>() };
 
-  /** `mac`: the one that signed for a Library that syncs. `restart`: each ref is given one new first commit in place of
+  /** `mac`: the one that signed, for someone who syncs the Library. `restart`: each ref is given one new first commit in place of
       its history, instead of moving forward. */
   constructor(protected readonly tx: Db, protected readonly access: Place, protected readonly userId: string, moves: LineMove[], protected readonly mac: string | null, protected readonly restart = false) {
     this.guest = access.as === 'guest';
@@ -130,8 +130,8 @@ export abstract class Lines {
     return new Map(commits.length ? rowsOf<{ sha: string; tree: string }>(await this.tx.execute(sql`select sha, tree from object_links where sha in ${list(commits)}`)).map(({ sha, tree }) => [sha, tree]) : []);
   }
 
-  /** What this push is the first to bring to the workspace, on a line or held in a project: checked, and for a team's
-      members, who could then read it, named as `share_extension` does. */
+  /** What this push is the first to bring to the workspace, on a line or held in a project: checked, and named as
+      `share_extension` does when others are in the workspace or invited to it, who could then read it. */
   protected async starts(library: Map<string, Line>, entries: LockEntry[] = []): Promise<string[]> {
     const { tx, access: { workspaceId } } = this, lines = this.moves.filter(({ id }) => !library.has(id)), begun = new Set(lines.map(({ id }) => id));
     const off = entries.filter(({ id }) => !library.has(id) && !begun.has(id));
@@ -139,8 +139,7 @@ export abstract class Lines {
     const held = new Map(off.filter(({ id }) => !known.has(id)).map((entry) => [entry.id, entry]));
     if (!lines.length && !held.size) return [];
     await refuseTaken(tx, workspaceId, this.userId, [...lines, ...held.values()], lines);
-    const [workspace] = rowsOf<{ team: boolean }>(await tx.execute(sql`select personal_of is null as team from workspaces where id = ${workspaceId}::uuid`));
-    return workspace!.team && !this.guest ? [...lines.map(({ id, to }) => `${id} ${to}`), ...[...held.values()].map(key)] : [];
+    return !this.guest && (await othersIn(tx, workspaceId, this.userId)).length ? [...lines.map(({ id, to }) => `${id} ${to}`), ...[...held.values()].map(key)] : [];
   }
 
   protected marks(): Promise<Marks> { return Marks.read(this.tx, this.access.workspaceId, this.userId); }

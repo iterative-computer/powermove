@@ -43,7 +43,7 @@ test('an invite is for one account, once, until it is cancelled or expires', () 
   expect(code(await alex.call('GET', `/v2/projects/${film}`))).toEqual([404, 'not_found']);
 }));
 
-test('only owners invite, with a plan that hosts, and never into their own workspace', () => withData(async (data) => {
+test('only owners invite, with a plan that hosts, and nobody who is in already', () => withData(async (data) => {
   const { someone } = await cloud(data);
   const jude = await someone('jude', { plan: 'aero' }), max = await someone('max'), gil = await someone('gil');
   const team = await jude.team(), film = await jude.project('film', team.id);
@@ -52,7 +52,7 @@ test('only owners invite, with a plan that hosts, and never into their own works
   for (const who of [max, gil]) expect(code(await who.invite({ projectId: film }, 'x@example.com'))).toEqual([403, 'owners_only']);
   expect(code(await max.invite({ workspaceId: team.id, role: 'owner' }, 'x@example.com'))).toEqual([403, 'owners_only']);
   expect(code(await gil.invite({ workspaceId: team.id, role: 'member' }, 'x@example.com'))).toEqual([404, 'not_found']);
-  expect(code(await jude.invite({ workspaceId: jude.own, role: 'member' }, 'x@example.com'))).toEqual([409, 'own_workspace']);
+  expect(code(await jude.invite({ workspaceId: jude.own, role: 'member' }, 'jude@example.com'))).toEqual([409, 'already_in']);
   expect(code(await jude.invite({ projectId: film }, '@nobody-here'))).toEqual([404, 'no_such_handle']);
   for (const to of ['max@example.com', '@gil-h', 'jude@example.com']) expect(code(await jude.invite({ projectId: film }, to))).toEqual([409, 'already_in']);
   // A lapsed plan: no invites, and those already out wait for it.

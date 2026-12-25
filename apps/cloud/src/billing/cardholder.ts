@@ -6,7 +6,7 @@
 
    Every change of cardholder, and every page opened for one, is made while the person's membership and the workspace's
    balance are held: nobody stops being an owner, and nobody else takes over, between the look and what is done with it. */
-import { and, asc, eq, inArray, ne, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, inArray, ne, notInArray, sql, type SQL } from 'drizzle-orm';
 import type Stripe from 'stripe';
 import { memberOf } from '../access';
 import type { Data, Db } from '../db/client';
@@ -61,9 +61,9 @@ async function newCustomer(tx: Db, env: CloudflareBindings, { workspaceId, userI
 }
 
 export interface HeldCard { workspaceId: string; customer: string; holder: string }
-/** The cards someone pays with for workspaces other than `own`, for a transaction that deletes their account. */
-export async function cardsOf(tx: Db, userId: string, own: string): Promise<HeldCard[]> {
-  const rows = await tx.select({ workspaceId: stripeCustomers.workspaceId, customer: stripeCustomers.stripeCustomerId }).from(stripeCustomers).where(and(eq(stripeCustomers.userId, userId), ne(stripeCustomers.workspaceId, own)));
+/** The cards someone pays with for workspaces that stay, for a transaction that deletes their account and `going`. */
+export async function cardsOf(tx: Db, userId: string, going: string[]): Promise<HeldCard[]> {
+  const rows = await tx.select({ workspaceId: stripeCustomers.workspaceId, customer: stripeCustomers.stripeCustomerId }).from(stripeCustomers).where(and(eq(stripeCustomers.userId, userId), notInArray(stripeCustomers.workspaceId, going)));
   return rows.map((row) => ({ ...row, holder: userId }));
 }
 

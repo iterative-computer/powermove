@@ -1,20 +1,26 @@
 /* Two requests at the same moment. These need a real Postgres (TEST_DATABASE_URL, as in the README): the in-memory one
    runs one transaction at a time. */
 import { expect, test } from 'bun:test';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { projectAccess } from '../src/access';
 import { localData } from '../src/db/client';
-import { creditLedger, projectGuests, projects, subscriptions, workspaceMembers } from '../src/db/schema';
+import { creditLedger, projectGuests, projects, subscriptions, workspaceInvites, workspaceMembers, workspaces } from '../src/db/schema';
 import { MAX_TRANSCRIBING, reserve } from '../src/transcribe/meter';
+import { reconcileAll } from '../src/billing/webhook';
+import { checkout, selling, stack, team } from './billing-helpers';
 import { withData } from './db';
-import { cloud, code, join } from './people-helpers';
+import { seedSession } from './helpers';
+import { cloud, code, join, type Someone } from './people-helpers';
+import { extensionId, lineOf, objectForm, source, studio } from './sync-fixture';
 
 const url = process.env.TEST_DATABASE_URL, race = test.skipIf(!url), ROUNDS = 12;
 const statuses = (answers: [number, unknown][]) => answers.map(([status]) => status).sort();
 
-race('two owners going at once never leave a team without one', () => withData(async (data) => {
+race('two owners going at once never leave a workspace without one', () => withData(async (data) => {
   const { someone } = await cloud(data, () => localData(url!)), a = await someone('ann', { plan: 'aero' });
   const team = await a.team(), at = `/v2/workspaces/${team.id}`;
+  // With someone else in it, it can't go with whoever closes their account.
+  await join(a, await someone('mel'), { workspaceId: team.id, role: 'member' });
   const owners = async () => (await data.db.select().from(workspaceMembers).where(and(eq(workspaceMembers.workspaceId, team.id), eq(workspaceMembers.role, 'owner')))).length;
   for (let round = 0; round < ROUNDS; round++) {
     const b = await someone(`bob${round}`);
@@ -91,3 +97,81 @@ race('one person starts no more at once by spending from several workspaces', ()
     await Promise.all([own.end(), other.end()]);
   }
 }), 60000);
+
+race('someone’s last two workspaces never both go, whoever ends which, and one that is theirs is the default', () => withData(async (data) => {
+  const { someone } = await cloud(data, () => localData(url!)), statusesOf = async (...asked: Promise<[number, unknown]>[]) => statuses(await Promise.all(asked));
+  const at = (id: string, more = '') => `/v2/workspaces/${id}${more}`, { db } = data;
+  const leaves = (who: Someone, id: string) => who.call('POST', at(id, '/leave')), deletes = (who: Someone, id: string) => who.call('DELETE', at(id)), stepsDown = (who: Someone, id: string) => who.call('PATCH', at(id, `/members/${who.id}`), { role: 'member' });
+  const ways = [
+    (a: Someone, _: Someone, own: string, other: string) => [deletes(a, own), deletes(a, other)], (a: Someone, _: Someone, own: string, other: string) => [leaves(a, own), leaves(a, other)],
+    (a: Someone, _: Someone, own: string, other: string) => [deletes(a, own), leaves(a, other)], (a: Someone, _: Someone, own: string, other: string) => [stepsDown(a, own), deletes(a, other)],
+    // Ended by someone else, it is no fault of theirs: they have a new one, and nobody is refused for it unless it was the last.
+    (a: Someone, b: Someone, own: string, other: string) => [leaves(a, own), b.call('DELETE', at(other, `/members/${a.id}`))], (a: Someone, b: Someone, own: string, other: string) => [deletes(b, own), leaves(a, other)],
+    (a: Someone, b: Someone, own: string, other: string) => [deletes(b, own), b.call('DELETE', at(other, `/members/${a.id}`))],
+  ];
+  let made = 0;
+  for (let round = 0; round < 4; round++) for (const [i, way] of ways.entries()) {
+    const a = await someone(`a${++made}`), b = await someone(`b${made}`), other = (await a.call('POST', '/v2/workspaces', { name: 'Other' }))[1].id as string;
+    await db.insert(workspaceMembers).values([a.own, other].map((workspaceId) => ({ workspaceId, userId: b.id, role: 'owner' as const })));
+    const said = await statusesOf(...way(a, b, a.own, other));
+    if (i < 4) expect([i, said]).toEqual([i, [204, 409]]);
+    else if (i < 6) expect([[204, 204], [204, 409]]).toContainEqual(said);
+    else expect([i, said]).toEqual([i, [204, 204]]);
+    for (const who of [a, b]) {
+      const owned = await db.select({ id: workspaces.id, of: workspaces.defaultOf }).from(workspaces).innerJoin(workspaceMembers, and(eq(workspaceMembers.workspaceId, workspaces.id), eq(workspaceMembers.userId, who.id), eq(workspaceMembers.role, 'owner'))).where(isNull(workspaces.deletedAt));
+      expect(owned.filter((one) => one.of === who.id)).toHaveLength(1);
+      expect(await db.select().from(workspaces).where(eq(workspaces.defaultOf, who.id))).toHaveLength(1);
+      expect((await who.call('GET', '/v2/billing'))[0]).toBe(200);
+    }
+  }
+}), 60000);
+
+race('an invite answered as its workspace goes, or its sender does, lets someone in or doesn’t, and never half', () => withData(async (data) => {
+  const { someone } = await cloud(data, () => localData(url!));
+  for (let round = 0; round < ROUNDS; round++) for (const another of [false, true]) {
+    const name = `${round}${another}`, a = await someone(`a${name}`), b = await someone(`b${name}`), c = await someone(`c${name}`), workspaceId = await a.workspace(another, 'aero');
+    await data.db.insert(workspaceMembers).values({ workspaceId, userId: b.id, role: 'owner' });
+    const [, { invite }] = await a.invite({ workspaceId, role: 'member' }, c.email), yes = await c.proof('accept_invite', { inviteId: invite.id });
+    const goes = round % 2 ? b.call('DELETE', `/v2/workspaces/${workspaceId}`) : b.call('DELETE', `/v2/workspaces/${workspaceId}/members/${a.id}`);
+    const [joined, gone] = await Promise.all([c.call('POST', `/v2/invites/${invite.id}/accept`, undefined, yes), goes]);
+    expect(gone[0]).toBe(204);
+    expect([200, 404, 409]).toContain(joined[0]);
+    const there = await data.db.select().from(workspaceMembers).where(and(eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.userId, c.id)));
+    expect(there).toHaveLength(joined[0] === 200 ? 1 : 0);
+    // Whoever got in before it went heard that it did.
+    expect(await c.notices()).toEqual(round % 2 && joined[0] === 200 ? ['workspace_deleted'] : []);
+    if (!(round % 2)) expect(await data.db.select().from(workspaceInvites).where(and(eq(workspaceInvites.id, invite.id), eq(workspaceInvites.state, 'open')))).toEqual([]);
+  }
+}), 60000);
+
+race('someone invited as an extension comes in reads only what somebody said yes to', () => withData(async (data) => {
+  const s = await studio(data), room = `/v2/workspaces/${s.workspace}`;
+  await data.db.delete(workspaceMembers).where(eq(workspaceMembers.userId, s.member.id));
+  for (let round = 0; round < ROUNDS; round++) {
+    const id = extensionId(100 + round), made = await lineOf(source(`one${round}`, '1')), before = (await s.owner.ask('GET', room)).body.extensions.map((one: { id: string }) => one.id);
+    await s.owner.ask('POST', `${room}/library/objects`, await objectForm(made.objects));
+    const asked = { to: `x${round}@example.com`, role: 'member' as const, extensions: before };
+    const [invited, added] = await Promise.all([
+      s.owner.signed('invite', { workspaceId: s.workspace, ...asked }, 'POST', `${room}/invites`, asked),
+      s.owner.ask('POST', `${room}/library/push`, { extensions: [{ id, extensionId: `one${round}`, from: null, to: made.commit }] }),
+    ]);
+    expect([[201, 403], [409, 200]]).toContainEqual([invited.status, added.status]);
+    expect([invited.body?.error?.code, added.body?.error?.code]).toEqual(invited.status === 201 ? [undefined, 'person_required'] : ['changed', undefined]);
+    await data.db.delete(workspaceInvites);
+  }
+}), 60000);
+
+race('a plan paid for as its workspace is deleted is not left running', () => withData(async (data) => selling(async () => {
+  const s = await stack({ ...data, end: async () => {} });
+  try {
+    for (let round = 0; round < 6; round++) {
+      const a = await seedSession(data, s.env, `a${round}@example.com`), other = await team(data, [[a, 'owner']]), own = { id: a.workspaceId!, as: () => ({ ...a.headers, 'X-Powermove-Workspace': a.workspaceId! }) };
+      const { id, as } = round % 2 ? own : other, session = ((await (await checkout(s, as(a))).json()) as { url: string }).url.split('/').at(-1)!;
+      const [, gone] = await Promise.all([Promise.resolve(s.stripe.pay(session)).catch(() => {}), s.request(`/v2/workspaces/${id}`, { method: 'DELETE' }, a.headers)]);
+      expect(gone.status).toBe(204);
+      await reconcileAll(data, s.env);
+      const { subscription } = s.stripe.state.sessions.get(session)!;
+      if (subscription) expect(s.stripe.state.subscriptions.get(subscription as string)!.status).toBe('canceled');
+    }
+  } finally { await s.stop(); }
+})), 60000);

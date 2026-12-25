@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { Invites } from '@powermove/registry/wire';
-import { callerOf, lockProject, lockWorkspace, notFound, ownerOf, projectAccess, requireHosting, shareWorkspace, type Caller } from '../access';
+import { callerOf, lockProject, lockWorkspace, notFound, ownerOf, projectAccess, requireHosting, requireMembers, shareWorkspace, type Caller } from '../access';
 import { consume } from '../abuse';
 import type { Db } from '../db/client';
 import { user } from '../db/auth-schema';
@@ -13,6 +13,7 @@ import { guestsOf, limited, mail, membersOf, named, record, tell, within } from 
 import { requirePerson } from '../person';
 import { icons, page } from '../page';
 import { openTo } from '../sync/guests';
+import { readBy } from '../sync/refs';
 import { V2Error } from '../v2-error';
 import { bodyOf } from './session';
 
@@ -36,16 +37,23 @@ async function send(c: Context<Env>, caller: Caller, to: { userId: string | null
   return mail(c, address, inviteEmail(from!, what, `${c.env.APP_ORIGIN}/v2/invites/open`));
 }
 
+function sameExtensions(now: { id: string }[], shown: string[]): void {
+  const had = new Set(shown);
+  if (now.length !== had.size || now.some(({ id }) => !had.has(id))) throw new V2Error(409, 'changed');
+}
+
 /** POST /v2/workspaces/:workspaceId/invites */
 export const inviteToWorkspace = async (c: Context<Env>) => {
   const caller = callerOf(c), { workspaceId } = Invites.ToWorkspace.Req.shape.params.parse(c.req.param());
-  const { to, role } = await bodyOf(c, Invites.ToWorkspace.Req.shape.body);
-  if ((await ownerOf(c.var.data.db, caller, workspaceId)).personal) throw new V2Error(409, 'own_workspace');
-  await requirePerson(c, 'invite', { workspaceId, to, role });
+  const { to, role, extensions } = await bodyOf(c, Invites.ToWorkspace.Req.shape.body);
+  await ownerOf(c.var.data.db, caller, workspaceId);
+  await requirePerson(c, 'invite', { workspaceId, to, role, extensions });
   await limited(c, 'invite_user', caller.userId);
   const { id, who, workspace } = await c.var.data.tx(async (tx) => {
     await ownerOf(tx, caller, workspaceId, { hold: 'change' });
-    await requireHosting(tx, workspaceId);
+    await requireMembers(tx, workspaceId);
+    // A yes to letting them read these, and no others. Whatever comes after them is asked about when it does (`share_extension`).
+    sameExtensions(await readBy(tx, workspaceId), extensions);
     const who = await target(tx, to);
     const members = await tx.select({ id: user.id, email: sql<string>`lower(${user.email})`, verified: user.emailVerified }).from(workspaceMembers).innerJoin(user, eq(user.id, workspaceMembers.userId)).where(eq(workspaceMembers.workspaceId, workspaceId));
     if (members.some((member) => member.id === who.userId || (member.verified && member.email === who.email))) throw new V2Error(409, 'already_in');
@@ -79,8 +87,7 @@ export const inviteToProject = async (c: Context<Env>) => {
     const { workspaceId } = await owned(tx, 'change');
     await requireHosting(tx, workspaceId);
     // A yes to letting them read these, and no others.
-    const open = await openTo(tx, projectId);
-    if (open.length !== new Set(extensions).size || open.some(({ id }) => !extensions.includes(id))) throw new V2Error(409, 'changed');
+    sameExtensions(await openTo(tx, projectId), extensions);
     const who = await target(tx, to), guests = await guestsOf(tx, projectId);
     const there = [...await membersOf(tx, workspaceId), ...guests];
     const [account] = who.email ? await tx.select({ id: user.id }).from(user).where(and(sql`lower(${user.email}) = ${who.email}`, user.emailVerified)).limit(1) : [{ id: who.userId! }];
@@ -126,9 +133,9 @@ export const inviteRoutes = new Hono<Env>()
       if (!await close(tx, invite, 'accepted')) throw closed();
       // Still from an owner of something that is still there.
       const inviter: Caller = { kind: 'person', userId: invite.invitedBy };
-      const owner = projectId ? (await projectAccess(tx, inviter, projectId).catch(() => null))?.as === 'owner' : await ownerOf(tx, inviter, workspaceId).then((member) => !member.personal, () => false);
+      const owner = projectId ? (await projectAccess(tx, inviter, projectId).catch(() => null))?.as === 'owner' : await ownerOf(tx, inviter, workspaceId).then(() => true, () => false);
       if (!owner) throw closed();
-      await requireHosting(tx, workspaceId);
+      await (projectId ? requireHosting : requireMembers)(tx, workspaceId);
       const person = await named(tx, caller.userId), members = await membersOf(tx, workspaceId);
       if (members.includes(caller.userId)) return { workspaceId: projectId ? null : workspaceId, projectId };
       if (projectId) {

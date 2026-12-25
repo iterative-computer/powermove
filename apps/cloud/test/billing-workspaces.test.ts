@@ -3,9 +3,10 @@ import { and, eq, sql } from 'drizzle-orm';
 import { withData } from './db';
 import { answer, billing, cards, chat, checkout, invoiceOf, later, pay, periodOf, portal, priceId, selling, stack, state, subscribe, team, type Stack } from './billing-helpers';
 import { seedSession } from './helpers';
+import { each } from './people-helpers';
 import { releaseCards } from '../src/billing/cardholder';
 import { isToday } from '../src/billing/ledger';
-import { creditLedger, stripeCustomers, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { creditLedger, stripeCustomers, subscriptions, workspaceInvites, workspaceMembers, workspaces } from '../src/db/schema';
 import { CREDIT_NANO_USD } from './pricing';
 
 test('what is not AI is paid from the same credits, and is neither AI in the breakdown nor in AI\'s own limits', () => withData(async (data) => {
@@ -86,14 +87,14 @@ test('one person keeps two paid workspaces through every webhook, and nothing th
   });
 }), 60_000);
 
-test('a team is bought a plan by its owners only, one with teams in it, once that is sold; whoever buys holds the card', () => withData(async (data) => {
+test('a workspace is bought a plan by its owners only, one that fits who is in it, once that is sold; whoever buys holds the card', () => withData(async (data) => {
   const s = await stack(data);
   try {
     const [cofounder, member, stranger] = [await seedSession(data, s.env, 'co@example.com'), await seedSession(data, s.env, 'member@example.com'), await seedSession(data, s.env, 'stranger@example.com')];
     const studio = await team(data, [[s.user, 'owner'], [cofounder, 'owner'], [member, 'member']]);
-    // As in production: Aero isn't sold, and Aerolite has no teams.
+    // As in production: Aero isn't sold, and Aerolite has no members.
     expect(await answer(await checkout(s, studio.as(s.user)))).toEqual([400, 'invalid_plan']);
-    expect(await answer(await checkout(s, studio.as(s.user), 'aerolite'))).toEqual([400, 'invalid_plan']);
+    expect(await answer(await checkout(s, studio.as(s.user), 'aerolite'))).toEqual([409, 'has_members']);
     expect(s.stripe.calls).toEqual([]);
     await selling(async () => {
       for (const open of [checkout, portal, (s: Stack, headers: Record<string, string>) => s.request('/v2/billing/extra-usage/checkout', { method: 'POST' }, headers)]) {
@@ -110,7 +111,7 @@ test('a team is bought a plan by its owners only, one with teams in it, once tha
       expect(await data.db.select().from(stripeCustomers)).toMatchObject([{ workspaceId: studio.id, userId: s.user.id, stripeCustomerId: customer }]);
       expect(s.stripe.state.customers.get(customer)!.email).toBe('jude@example.com');
       expect(s.stripe.state.customers.size).toBe(1);
-      // Everyone in it sees the plan; its card is its buyer's alone; nobody's own workspace has any of it.
+      // Everyone in it sees the plan; its card is its buyer's alone; nobody's other workspace has any of it.
       for (const person of [s.user, cofounder, member]) expect((await state(s, studio.as(person))).plan.id).toBe('aero');
       expect((await portal(s, studio.as(s.user))).status).toBe(200);
       expect(await answer(await portal(s, studio.as(cofounder)))).toEqual([403, 'not_cardholder']);
@@ -119,6 +120,37 @@ test('a team is bought a plan by its owners only, one with teams in it, once tha
       expect((await billing(s)).plan).toBeNull();
       expect(await answer(await portal(s, s.user.headers))).toEqual([409, 'no_billing_account']);
     });
+  } finally { await s.stop(); }
+}));
+
+each('any plan is sold for any workspace, if it fits who is in it and is invited to it', (data, another) => selling(async () => {
+  const s = await stack(data);
+  try {
+    const member = await seedSession(data, s.env, 'member@example.com'), room = another ? await team(data, [[s.user, 'owner']]) : { id: s.user.workspaceId!, as: (person: typeof member) => ({ ...person.headers, 'X-Powermove-Workspace': s.user.workspaceId! }) };
+    const now = async () => { const { plan, nextPlan } = await state(s, room.as(s.user)); return [plan?.id ?? null, nextPlan]; }, to = async (plan: string, path = '') => s.request(`/v2/billing/plan${path}`, { json: { plan } }, room.as(s.user));
+    const put = () => data.db.insert(workspaceMembers).values({ workspaceId: room.id, userId: member.id, role: 'member' }), out = () => data.db.delete(workspaceMembers).where(and(eq(workspaceMembers.workspaceId, room.id), eq(workspaceMembers.userId, member.id)));
+    const invited = (state: 'open' | 'cancelled') => data.db.insert(workspaceInvites).values({ workspaceId: room.id, email: 'x@example.com', role: 'member', invitedBy: s.user.id, state, expiresAt: new Date(Date.now() + 60_000) });
+    // Someone who was in it when a plan ended: what they are in is not made smaller around them.
+    await put();
+    expect(await answer(await checkout(s, room.as(s.user), 'aerolite'))).toEqual([409, 'has_members']);
+    expect(await answer(await checkout(s, room.as(member), 'aero'))).toEqual([403, 'owners_only']);
+    await out();
+    const { subscription } = await pay(s, await checkout(s, room.as(s.user), 'aerolite'));
+    expect(await now()).toEqual(['aerolite', null]);
+    await s.stripe.end(subscription);
+    await pay(s, await checkout(s, room.as(s.user), 'aero'));
+    expect(await now()).toEqual(['aero', null]);
+    for (const [come, go] of [[put, out], [() => invited('open'), () => data.db.delete(workspaceInvites)]] as const) {
+      await come();
+      for (const path of ['', '/quote']) expect(await answer(await to('aerolite', path))).toEqual([409, 'has_members']);
+      await go();
+    }
+    await invited('cancelled');
+    expect((await to('aerolite')).status).toBe(200);
+    expect(await now()).toEqual(['aero', 'aerolite']);
+    // Nobody else's workspace has any of it, nor another of theirs.
+    expect((await state(s, member.headers)).plan).toBeNull();
+    if (another) expect((await billing(s)).plan).toBeNull();
   } finally { await s.stop(); }
 }));
 
