@@ -13,12 +13,18 @@ test('every file of a project names the media the app gave it, and nothing else'
   const named = Object.fromEntries(Object.keys(files).map((path) => [path, read(path)]).filter(([, links]) => links));
   const none = { tree: null, parents: [], folders: [], files: [] };
   expect(named).toEqual({
-    'assets/+a%2fb.json': { ...none, media: [hash('2')], facts: { asset: { name: 'b.png', proxy: null, length: 3 } } },
+    'assets/+a%2fb.json': { ...none, media: [hash('2')], facts: { asset: { name: 'b.png', proxy: null, length: 3, whole: true } } },
     // A sequence with a missing frame, and its proxy.
     'assets/z.json': { ...none, media: [hash('b'), hash('a'), hash('d')], facts: { asset: { name: 'z.mov', proxy: hash('d'), length: 15 } } },
     'comments/c2.json': { ...none, media: [hash('c')], facts: null },
     'media-versions.json': { ...none, media: [hash('2')], facts: { originals: true } },
   });
+});
+
+test('only an asset that is one file is its own proxy', () => {
+  const [one, two] = ['1', '2'].map((digit) => ({ sha256: hash(digit), length: 9 })), record = (media: object, more: object = {}) =>
+    linksOf('blob', new TextEncoder().encode(JSON.stringify({ kind: 'asset', id: 'a', media, proxy: one, value: { name: 'a.mov', kind: 'video', ...more } })))!.facts!.asset!.whole;
+  expect([record(one!), record(two!), record({ sequence: { frames: [one, two] } }), record(one!, { poster: two })]).toEqual([true, undefined, undefined, undefined]);
 });
 
 test('the app gives every file a name the server takes', () => {
