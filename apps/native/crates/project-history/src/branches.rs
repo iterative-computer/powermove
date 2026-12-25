@@ -11,7 +11,7 @@
 //! `branches.json` keeps the names. A branch that was removed keeps its newest
 //! version (`refs/local/removed/<id>`), so nothing made on it is ever lost.
 use crate::{
-    BEFORE_SHARE, Error, ObjectId, ProjectHistory, Result, Version, new_project_id, share::squashed, storage,
+    Error, ObjectId, ProjectHistory, Result, Version, new_project_id, past::{Past, stands_for}, storage,
     undone::{PULLED, RESTORED},
     write_whole,
 };
@@ -293,10 +293,20 @@ impl ProjectHistory {
     /// before another branch's takes its place.
     pub fn leave(&self, project: &Value) -> Result<()> {
         let _held = self.lock()?;
+        self.says(&self.branch()?, project)
+    }
+    pub(crate) fn says(&self, branch: &BranchId, project: &Value) -> Result<()> {
         let says = |member: &str| Some((member.to_owned(), project.get(member)?.as_str()?.to_owned()));
         let says = [PULLED, RESTORED].into_iter().filter_map(says).collect();
-        let branch = self.branch()?.to_string();
-        self.change_known(|known| drop(known.holds.insert(branch, says)))
+        self.change_known(|known| drop(known.holds.insert(branch.to_string(), says)))
+    }
+    /// What `branch`'s project says in `member` of the versions it holds.
+    /// `project`: the open one.
+    pub(crate) fn said_on(&self, branch: &BranchId, project: &Value, member: &str) -> Result<Option<String>> {
+        if self.branch()? == *branch {
+            return Ok(project.get(member).and_then(Value::as_str).map(str::to_owned));
+        }
+        Ok(self.known()?.holds.get(branch.as_str()).and_then(|says| says.get(member)).cloned())
     }
     /// Has `project`, `branch`'s, say what it said when this Mac left it.
     pub fn come_back(&self, branch: &BranchId, project: &mut Value) -> Result<()> {
@@ -387,20 +397,18 @@ impl ProjectHistory {
         let _held = self.lock()?;
         let repo = self.existing()?;
         let current = self.branch()?;
+        // Started again, always from Main: the first version holds what that
+        // came to.
+        if let Some((main, _, newest)) = there.iter().find(|(id, ..)| id.is_main())
+            && let Some(before) = repo.named(&main.cloud())?
+            && repo.merge_base(before, *newest)?.is_none()
+        {
+            stands_for(&repo, first(&repo, *newest)?, before)?;
+        }
         for (id, _, newest) in there.iter().filter(|(id, ..)| *id != current) {
             let before = repo.named(&id.cloud())?;
             if before == Some(*newest) {
                 continue;
-            }
-            if let Some(before) = before
-                && repo.merge_base(before, *newest)?.is_none()
-            {
-                // The shared history was started again: its first version
-                // holds what the old one came to.
-                let kept = squashed(first(&repo, *newest)?);
-                if repo.named(&kept)?.is_none() {
-                    repo.point(&kept, before, None)?;
-                }
             }
             repo.point(&id.cloud(), *newest, before)?;
         }
@@ -522,11 +530,7 @@ impl ProjectHistory {
             }
         }
         // Everything the tips lead to, and what each was made from.
-        let mut before = repo.named(BEFORE_SHARE)?;
-        let past: HashSet<_> = match before {
-            Some(before) => repo.since_in_order(Some(before), None)?.into_iter().collect(),
-            None => HashSet::new(),
-        };
+        let past = Past::of(&repo)?;
         let mut made: HashMap<ObjectId, (Version, Vec<ObjectId>)> = HashMap::new();
         let mut after: HashMap<ObjectId, usize> = HashMap::new();
         let mut next: Vec<ObjectId> = [here, cloud, gone].into_iter().flatten().flatten().collect();
@@ -534,15 +538,7 @@ impl ProjectHistory {
             if made.contains_key(&id) {
                 continue;
             }
-            let mut parents = repo.parents(id)?;
-            // What this Mac had before it was shared, or before a version
-            // that was sent in place of it, isn't in the version's own past.
-            let own = match repo.named(&squashed(id))? {
-                Some(old) => Some(old),
-                None if parents.is_empty() && !past.contains(&id) => before.take(),
-                None => None,
-            };
-            parents.extend(own.filter(|old| *old != id && !parents.contains(old)));
+            let parents = past.before(id)?;
             for parent in &parents {
                 *after.entry(*parent).or_default() += 1;
             }
@@ -580,21 +576,22 @@ impl ProjectHistory {
     pub fn first(&self, id: ObjectId) -> Result<ObjectId> {
         first(&self.existing()?, id)
     }
-    /// Whether anything but the branch this Mac is on holds on to `id`.
+    /// Whether anything but the branch this Mac is on holds on to `id`, or to
+    /// what was made from it.
     pub(crate) fn named_elsewhere(&self, repo: &Repo, id: ObjectId) -> Result<bool> {
         let (known, current) = (self.known()?, self.branch()?);
         if known.versions.contains_key(&id.to_string()) {
             return Ok(true);
         }
+        let past = Past::of(repo)?;
+        let mut held: Vec<_> = past.stands_for.values().copied().collect();
         let others = std::iter::once(MAIN).chain(known.branches.keys().map(String::as_str)).filter_map(BranchId::new);
         for other in others.filter(|other| *other != current) {
             for name in [other.here(), other.cloud(), other.removed()] {
-                if repo.named(&name)? == Some(id) {
-                    return Ok(true);
-                }
+                held.extend(repo.named(&name)?);
             }
         }
-        Ok(false)
+        Ok(past.all(held)?.contains(&id))
     }
 }
 fn first(repo: &Repo, id: ObjectId) -> Result<ObjectId> {

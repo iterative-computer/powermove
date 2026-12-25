@@ -14,6 +14,7 @@ use pm_cloud_client::{
 };
 use pm_kernel::project_merge::{self, Conflict, ConflictKind};
 use pm_model::PathPart;
+use pm_project_history::undone::TakenOut;
 use pm_text::project_fonts::LockedFace;
 use std::collections::BTreeSet;
 
@@ -104,18 +105,27 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
             words.yes = Some(("Push the Rest", Some(Say::Reply(Reply::Yes))));
             words
         }
-        Question::TakesOut(out) => {
-            let mut rows: Vec<_> = out.names.iter().map(|name| Row::new(name, "", "")).collect();
-            if out.others > 0 {
-                rows.push(Row::new(counted(out.others, if out.names.is_empty() { "change" } else { "other change" }), "", ""));
-            }
-            let whose: Vec<_> = out.by.iter().map(|name| whose(name)).collect();
+        Question::TakesOut(out) => takes_out(
+            out,
+            "The version you brought back is from before this. Pushing takes it out for everyone. Undo the restore to keep it.",
+            "Take Out and Push",
+        ),
+        Question::MergeTakesOut { branch, into, out } => takes_out(
+            out,
+            format!("The version you brought back on “{branch}” is from before this. Merging takes it out of “{into}” too. Undo the restore to keep it."),
+            "Take Out and Merge",
+        ),
+        Question::Undone { branch, into, changes, by } => {
+            let what = if *changes == 1 { "Change" } else { "Changes" };
+            let title = match &by[..] {
+                [] => format!("Merge With the {what} You Undid?"),
+                by => format!("Merge With {} {what}?", listed(&by.iter().map(|name| whose(name)).collect::<Vec<_>>())),
+            };
             let mut words = Words::new(
-                format!("Take Out {} Work?", listed(&whose)),
-                "The version you brought back is from before this. Pushing takes it out for everyone. Undo the restore to keep it.",
-            )
-            .rows("", rows);
-            words.yes = Some(("Take Out and Push", Some(Say::Reply(Reply::Yes))));
+                title,
+                format!("You undid a pull on “{branch}”, and everyone else still has what it brought. Merging brings that into “{into}”."),
+            );
+            words.yes = Some(("Merge", Some(Say::Reply(Reply::Yes))));
             words
         }
         Question::Joins { workspace, extensions } => joins(workspace, extensions),
@@ -154,6 +164,17 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
         }
         Question::Conflicts(_) => return None,
     })
+}
+/// Others' work that goes with a version that was brought back.
+fn takes_out(out: &TakenOut, text: impl Into<String>, yes: &'static str) -> Words<Say> {
+    let mut rows: Vec<_> = out.names.iter().map(|name| Row::new(name, "", "")).collect();
+    if out.others > 0 {
+        rows.push(Row::new(counted(out.others, if out.names.is_empty() { "change" } else { "other change" }), "", ""));
+    }
+    let whose: Vec<_> = out.by.iter().map(|name| whose(name)).collect();
+    let mut words = Words::new(format!("Take Out {} Work?", listed(&whose)), text).rows("", rows);
+    words.yes = Some((yes, Some(Say::Reply(Reply::Yes))));
+    words
 }
 /// Where each of `found` is, and what it looks like.
 pub fn found(found: &[Secret]) -> Vec<Row> {

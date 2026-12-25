@@ -10,37 +10,37 @@ use pm_kernel::project_changes;
 use pm_project_history::{BranchId, Kind};
 
 impl Desk {
-    fn branch(&self) -> String {
+    pub(super) fn branch(&self) -> String {
         self.history().branches().unwrap().into_iter().find(|b| b.current).unwrap().name
     }
-    fn branches(&self) -> Vec<String> {
+    pub(super) fn branches(&self) -> Vec<String> {
         self.history().branches().unwrap().into_iter().map(|b| b.name).collect()
     }
-    fn called(&self, name: &str) -> BranchId {
+    pub(super) fn called(&self, name: &str) -> BranchId {
         let all = self.history().branches().unwrap();
         all.into_iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no {name}")).id
     }
-    fn branch_off(&self, name: &str) -> BranchId {
+    pub(super) fn branch_off(&self, name: &str) -> BranchId {
         let id = self.shared(|shared| shared.make_branch(name, None)).unwrap();
         self.switch(name);
         id
     }
-    fn switch(&self, name: &str) -> Arrived {
+    pub(super) fn switch(&self, name: &str) -> Arrived {
         let to = self.called(name);
         match self.shared(|shared| shared.switch(&to)).unwrap() {
             Pulled::Done(arrived) => arrived,
             other => panic!("{other:?}"),
         }
     }
-    fn merge(&self, from: &str, into: &str, answers: &Answers) -> Pulled {
+    pub(super) fn merge(&self, from: &str, into: &str, answers: &Answers) -> Pulled {
         let (from, into) = (self.called(from), self.called(into));
         self.shared(|shared| shared.merge(&from, &into, answers)).unwrap()
     }
-    fn sets(&self, layer: &str, to: &str) {
+    pub(super) fn sets(&self, layer: &str, to: &str) {
         self.edit(|project| layers_of(project, layer, to));
     }
     /// What layer `id` is called in the newest version of branch `name`.
-    fn says(&self, name: &str, id: &str) -> String {
+    pub(super) fn says(&self, name: &str, id: &str) -> String {
         let history = self.history();
         let newest = history.newest_on(&self.called(name)).unwrap().unwrap();
         let layer = history.files(newest).unwrap().remove(&format!("comps/main/layers/{id}.json")).unwrap();

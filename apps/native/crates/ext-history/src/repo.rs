@@ -26,6 +26,20 @@ impl Repo {
     pub fn named(&self, name: &str) -> Result<Option<ObjectId>> {
         ref_id(&self.0, name)
     }
+    /// Every name that starts with `prefix`, without it, and what it holds.
+    pub fn names_under(&self, prefix: &str) -> Result<Vec<(String, ObjectId)>> {
+        let references = self.0.references().map_err(fail)?;
+        let mut out = vec![];
+        for reference in references.prefixed(prefix).map_err(fail)? {
+            let reference = reference.map_err(fail)?;
+            if let Some(id) = reference.target().try_id()
+                && let Some(name) = reference.name().as_bstr().to_str().ok().and_then(|name| name.strip_prefix(prefix))
+            {
+                out.push((name.to_owned(), id.to_owned()));
+            }
+        }
+        Ok(out)
+    }
     /// Points `name` at `id`, a version kept here, if it still holds
     /// `expected` (`None`: it must not exist yet).
     pub fn point(&self, name: &str, id: ObjectId, expected: Option<ObjectId>) -> Result<()> {

@@ -18,7 +18,7 @@
 //! A step may be run again after a crash in it, or after it was done, so each
 //! must come out the same when it finds its work done already.
 use crate::{
-    BranchId, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, share::squashed, storage,
+    BranchId, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, past::Past, storage,
     undone::Brought, write_whole,
 };
 use pm_ext_history::{Lock, ObjectId, repo::Repo};
@@ -144,7 +144,7 @@ impl Stage<'_> {
             None => Ok(true),
         };
         // The cloud's history was started again: nothing of the old one leads
-        // to it, and what this Mac had goes on from it.
+        // to it.
         let last = history.cloud_head()?;
         let again = match (last, cloud) {
             (Some(last), Some(cloud)) => history.merge_base(last, cloud)?.is_none(),
@@ -154,8 +154,11 @@ impl Stage<'_> {
             Some(cloud) => forward(cloud, last)?,
             None => true,
         };
-        let goes_on = forward(to, self.from)? || self.from.is_some() && repo.named(&squashed(to))? == self.from;
-        if !forward(to, cloud)? || !again && (!goes_on || !on) {
+        let goes_on = match self.from {
+            Some(from) => Past::of(&repo)?.holds(to, from)?,
+            None => true,
+        };
+        if !goes_on || !forward(to, cloud)? || !again && !on {
             return Err(storage("a pull must move the history forward"));
         }
         let new = |id: ObjectId| -> Result<()> {
@@ -317,12 +320,7 @@ impl ProjectHistory {
             && let Some(old) = repo.named(&name)?
             && !repo.contains(pull.to, old)?
         {
-            // The cloud's history was started again. What this Mac had stays
-            // here, and the log still lists it.
-            if let Some(from) = pull.from {
-                let kept = squashed(cloud);
-                repo.point(&kept, from, repo.named(&kept)?)?;
-            }
+            // The cloud's history was started again.
             repo.point(&name, cloud, Some(old))?;
         }
         fault(Fault::BetweenRefs);

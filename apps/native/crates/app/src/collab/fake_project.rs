@@ -36,8 +36,8 @@ pub fn project() -> Option<Arc<Made>> {
 }
 
 /// The states with a question, and what each asks.
-const ASKS: [&str; 13] = [
-    "from-here", "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "takes-out", "joins", "keep-together", "exists", "guests-read",
+const ASKS: [&str; 15] = [
+    "from-here", "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "takes-out", "merge-takes-out", "undone", "joins", "keep-together", "exists", "guests-read",
     "guest-change", "conflicts",
 ];
 
@@ -151,6 +151,22 @@ fn question(state: &str) -> Option<Question> {
             others: 1,
             by: vec!["Ana Reyes".into(), "Kit Lindqvist".into()],
         }),
+        "merge-takes-out" => Question::MergeTakesOut {
+            branch: "Short Version".into(),
+            into: "Main".into(),
+            out: TakenOut {
+                restore: "1".into(),
+                names: vec!["Lower Third".into()],
+                others: 0,
+                by: vec!["Ana Reyes".into()],
+            },
+        },
+        "undone" => Question::Undone {
+            branch: "Short Version".into(),
+            into: "Main".into(),
+            changes: 2,
+            by: vec!["Ana Reyes".into()],
+        },
         "joins" => Question::Joins {
             workspace: "Studio".into(),
             extensions: vec![

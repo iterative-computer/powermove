@@ -1,6 +1,7 @@
 //! Undoing a pull means it isn't pulled, and a push never takes out what
 //! others made unless the person took it out themselves.
 use super::*;
+use pm_ext_history::ObjectId;
 
 /// What happens between the undo and what comes after it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,6 +132,16 @@ fn edits_after_the_undo_merge_as_usual() {
     same(&p.one, &p.two);
 }
 
+/// Brings the version `to` back, as its command does.
+pub(super) fn restore(desk: &Desk, to: ObjectId) {
+    let mac = &desk.here.mac;
+    let published = mac.kernel.published(&mac.session.project).unwrap();
+    let now = published.snapshot.root().unwrap().to_value();
+    let restore = desk.history().restore(to, &now, &desk.file(), &published.media).unwrap();
+    let call = restore.call(published.revision(), published.snapshot.doc_id);
+    let request = Request::new(Caller::native(), call);
+    mac.kernel.call_blocking(&mac.session.project, request).unwrap();
+}
 /// What was deleted by hand goes, what an old version lacks is asked about.
 #[test]
 fn a_restored_version_asks_once_before_it_takes_out_others_work() {
@@ -140,13 +151,7 @@ fn a_restored_version_asks_once_before_it_takes_out_others_work() {
     let before = p.two.history().head().unwrap().unwrap();
     p.two.pull();
     let restore = |desk: &Desk| {
-        let mac = &desk.here.mac;
-        let published = mac.kernel.published(&mac.session.project).unwrap();
-        let now = published.snapshot.root().unwrap().to_value();
-        let restore = desk.history().restore(before, &now, &desk.file(), &published.media).unwrap();
-        let call = restore.call(published.revision(), published.snapshot.doc_id);
-        let request = Request::new(Caller::native(), call);
-        mac.kernel.call_blocking(&mac.session.project, request).unwrap();
+        restore(desk, before);
         assert!(!has(desk, "sam"));
     };
     restore(&p.two);
