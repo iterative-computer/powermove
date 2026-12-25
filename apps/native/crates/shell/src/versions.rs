@@ -1387,6 +1387,8 @@ pub fn room(t: &Tokens, ratio: f64, two: bool, beside: bool) -> ((f64, f64), u32
 fn write_name(view: &View) {
     let field = view.ivars().field.borrow().clone();
     if let (Some(field), Some(window)) = (field, view.window()) {
+        // A menu that was over the panel leaves the keys with the main window.
+        window.makeKeyWindow();
         window.makeFirstResponder(Some(&field));
     }
 }
