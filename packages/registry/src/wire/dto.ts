@@ -19,7 +19,9 @@ export const ListingDto = z.object({
 });
 export type ListingDto = z.infer<typeof ListingDto>;
 /** A publisher's page: who they say they are, and their public extensions an app can run, most installed first (the first 200). */
-export const ProfileDto = PublisherDto.extend({ bio: z.string().nullable(), link: z.string().nullable(), joinedAt: IsoDate, items: z.array(ListingDto) });
+export const ProfileDto = PublisherDto.extend({ bio: z.string().nullable(), link: z.string().nullable(), joinedAt: IsoDate, items: z.array(ListingDto),
+  /** Their newest releases, of `items` only. */
+  releases: z.array(z.object({ repoId: Uuid, version: Version, notes: z.string().nullable(), publishedAt: IsoDate })) });
 export type ProfileDto = z.infer<typeof ProfileDto>;
 export const ManifestSummaryDto = z.object({
   id: Slug, name: z.string(), version: Version, apiVersion: z.number().int().positive(),

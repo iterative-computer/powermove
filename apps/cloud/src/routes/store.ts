@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, lt, lte, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, ilike, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import { ApiError, Category, clientApi, type ProfileDto, Store } from '@powermove/registry/wire';
 import { EXTENSION_API_VERSION } from '@powermove/registry/manifest';
 import { base64url } from '../base64url';
@@ -21,6 +21,8 @@ type ListingRow = Awaited<ReturnType<typeof listingQuery>>[number];
 const SHELF = 12;
 /** A publisher's page lists at most this many extensions, most installed first. */
 const PROFILE_LISTINGS = 200;
+/** and this many of their releases, newest first. */
+const PROFILE_RELEASES = 8;
 /** The detail page lists at most this many releases, newest first. */
 const DETAIL_RELEASES = 200;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -476,9 +478,15 @@ export const storeRoutes = new Hono<Env>()
     // The page is the same for everyone, its owner included: their unlisted extensions are in Made by You.
     const rows = await listingQuery(db, apiOf(c)).where(and(eq(repos.ownerId, owner.id), browseFilter()))
       .orderBy(desc(extensions.installCount), desc(repos.id)).limit(PROFILE_LISTINGS);
+    const recent = rows.length ? await db.select({
+      repoId: releases.repoId, version: releases.version, notes: releases.notes, publishedAt: releases.publishedAt,
+    }).from(releases).where(and(
+      inArray(releases.repoId, rows.map((row) => row.repo.id)), isNull(releases.yankedAt), lte(releases.apiVersion, apiOf(c)),
+    )).orderBy(desc(releases.publishedAt), desc(releases.id)).limit(PROFILE_RELEASES) : [];
     return c.json({
       ...toPublisher(owner), bio: owner.bio, link: owner.link, joinedAt: owner.claimedAt.toISOString(),
       items: await listings(db, rows),
+      releases: recent.map((release) => ({ ...release, publishedAt: release.publishedAt.toISOString() })),
     } satisfies ProfileDto);
   })
   .get('/x/:handle/:slug', async (c) => {

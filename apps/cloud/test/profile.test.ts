@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
 import { Admin, Me, Store } from '@powermove/registry/wire';
 import { createApp } from '../src/app';
-import { extensions, moderationLog, publishers, repos } from '../src/db/schema';
+import { extensions, moderationLog, publishers, releases, repos } from '../src/db/schema';
 import type { Data } from '../src/db/client';
 import { withData } from './db';
 import { makeEnv } from './env';
@@ -45,6 +45,13 @@ test('a publisher page shows only what they chose, never their account, and thei
     const listed = (await profile('alice')).items.map((item) => item.slug);
     expect(listed[0]).toBe('loved');
     expect([...listed].sort()).toEqual(['loved', 'panel', 'quiet']);
+    // Their releases, newest first, of those same extensions; a withdrawn one is gone.
+    const [quiet] = await data.db.select().from(repos).where(eq(repos.slug, 'quiet'));
+    await data.db.update(releases).set({ notes: 'First.', publishedAt: new Date('2030-01-01') }).where(eq(releases.repoId, quiet!.id));
+    const news = (await profile('alice')).releases;
+    expect(news[0]).toEqual({ repoId: quiet!.id, version: '1.0.0', notes: 'First.', publishedAt: '2030-01-01T00:00:00.000Z' });
+    expect(news.map((release) => release.repoId).sort()).toEqual((await profile('alice')).items.map((item) => item.repoId).sort());
+    expect((await profile('alice', 3)).releases).toHaveLength(2);
     // An app from before apiVersion 4 isn't shown what it can't run.
     expect((await profile('alice', 3)).items.map((item) => item.slug).sort()).toEqual(['loved', 'quiet']);
 
@@ -58,6 +65,8 @@ test('a publisher page shows only what they chose, never their account, and thei
     expect((await json(await send('GET', '/v1/me', alice.headers))).publisher.avatarUrl).toBe(mine.avatarUrl);
     expect((await send('GET', mine.avatarUrl!)).status).toBe(200);
     expect((await profile('bob')).name).toBeNull();
+    await data.db.update(releases).set({ yankedAt: new Date() }).where(eq(releases.repoId, quiet!.id));
+    expect((await profile('alice')).releases.some((release) => release.repoId === quiet!.id)).toBe(false);
 
     expect((await send('GET', '/v1/store/publishers/nobody')).status).toBe(404);
   }));
