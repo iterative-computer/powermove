@@ -2384,6 +2384,11 @@ impl Controller {
         let document_changed = previous.as_ref().is_none_or(|old| {
             old.snapshot.doc_id != p.snapshot.doc_id || old.revision() != p.revision()
         });
+        let loads_changed = document_changed && {
+            let before = previous.as_ref().filter(|old| old.snapshot.doc_id == p.snapshot.doc_id);
+            let said = |of: &pm_kernel::Snapshot| pm_project_history::loads::said_in(of).map(str::to_owned);
+            before.is_none_or(|old| said(&old.snapshot) != said(&p.snapshot))
+        };
         let view_only = !force_panels
             && previous.as_ref().is_some_and(|old| {
                 !Arc::ptr_eq(old, &p)
@@ -2695,6 +2700,9 @@ impl Controller {
         }
         if document_changed {
             self.reconcile_missing_definitions();
+        }
+        if loads_changed {
+            self.loads_follow(cx);
         }
         if let Some(runtime) = &self.builtins.runtime {
             if let Some(payload) = doc_payload {

@@ -160,6 +160,12 @@ fn pick<K: Ord + Clone, V: PartialEq + Clone>(
         .collect()
 }
 impl Entry {
+    pub fn new(id: ExtensionId, tree: Sha1) -> Self {
+        let mut new = Self { id, tree, hold: None, provides: BTreeSet::new(), said: Map::new() };
+        new.said.insert("id".into(), json!(new.id));
+        new.set_tree(tree);
+        new
+    }
     fn of(said: &Value) -> Option<Self> {
         let sha = |v: &Value| serde_json::from_value::<Sha1>(v.clone()).ok();
         let hold = match said.get("held") {

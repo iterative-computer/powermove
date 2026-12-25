@@ -11,7 +11,7 @@
 //! `branches.json` keeps the names. A branch that was removed keeps its newest
 //! version (`refs/local/removed/<id>`), so nothing made on it is ever lost.
 use crate::{
-    Error, ObjectId, ProjectHistory, Result, Version, new_project_id, past::{Past, stands_for}, storage,
+    Error, ObjectId, ProjectHistory, Result, Version, loads::LOADS, new_project_id, past::{Past, stands_for}, storage,
     undone::{PULLED, RESTORED},
     write_whole,
 };
@@ -308,7 +308,7 @@ impl ProjectHistory {
     }
     pub(crate) fn says(&self, branch: &BranchId, project: &Value) -> Result<()> {
         let says = |member: &str| Some((member.to_owned(), project.get(member)?.as_str()?.to_owned()));
-        let says = [PULLED, RESTORED].into_iter().filter_map(says).collect();
+        let says = [PULLED, RESTORED, LOADS].into_iter().filter_map(says).collect();
         self.change_known(|known| drop(known.holds.insert(branch.to_string(), says)))
     }
     /// What `branch`'s project says in `member` of the versions it holds.
@@ -324,7 +324,7 @@ impl ProjectHistory {
         let known = self.known()?;
         let says = known.holds.get(branch.as_str());
         let members = project.as_object_mut().ok_or_else(|| storage("no project"))?;
-        for member in [PULLED, RESTORED] {
+        for member in [PULLED, RESTORED, LOADS] {
             match says.and_then(|says| says.get(member)) {
                 Some(said) => members.insert(member, said.as_str().into()),
                 None => members.remove(member),
@@ -441,7 +441,7 @@ impl ProjectHistory {
         // came to.
         if let Some((main, _, newest)) = there.iter().find(|(id, ..)| id.is_main())
             && let Some(before) = repo.named(&main.cloud())?
-            && repo.merge_base(before, *newest)?.is_none()
+            && repo.merge_base(before, [*newest])?.is_none()
         {
             stands_for(&repo, first(&repo, *newest)?, before)?;
         }

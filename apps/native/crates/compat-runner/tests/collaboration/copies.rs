@@ -5,6 +5,7 @@ use super::{
     interrupted::{STEPS, What, layers_of, run},
     *,
 };
+use pm_cloud_client::shared::{Earlier, GoBack, WentBack};
 use pm_ext_history::{History, origin::Origin};
 use pm_project_history::BranchId;
 
@@ -320,4 +321,402 @@ fn a_name_two_branches_have_is_never_guessed() {
     let mut by: Vec<_> = shown["branches"].as_array().unwrap().iter().map(|b| b["madeBy"].as_str().unwrap_or("")).collect();
     by.sort_unstable();
     assert_eq!(by, ["", "Ada", "Sam"], "{shown}");
+}
+
+impl Desk {
+    /// The window after `call`: what loads follows the document.
+    fn steps_to(&self, call: HistoryCall) {
+        self.does(call);
+        self.follows();
+    }
+    fn follows(&self) {
+        self.shared(Shared::loads_follow).unwrap();
+    }
+    /// Has line `n` of the Glow that loads say `text` when the project gets to
+    /// step `at` from now. Its whole text then comes back.
+    fn changes_glow_at(&self, at: usize, n: usize, text: &str) -> Arc<Mutex<String>> {
+        let (file, text) = (project_folder(self, &self.glow_id()).join("index.js"), format!("// {text}"));
+        let wrote = Arc::<Mutex<String>>::default();
+        let says = wrote.clone();
+        self.steps.at(at, move || {
+            let now = fs::read_to_string(&file).unwrap();
+            let mut lines: Vec<_> = now.lines().collect();
+            lines[n] = &text;
+            let now = lines.join("\n") + "\n";
+            fs::write(&file, &now).unwrap();
+            *says.lock().unwrap() = now;
+        });
+        wrote
+    }
+}
+
+/// Each merges the other's branch at once, and one then takes back what it
+/// had.
+#[test]
+fn what_was_taken_back_in_a_copy_after_merges_both_ways_stays_so() {
+    let p = held();
+    p.one.push_as(None, yes_to_guests);
+    p.one.change_extension("glow", "index.js", &glow("Main", "", ""));
+    p.one.push_as(None, yes_to_guests);
+    p.two.pull();
+    p.two.state();
+    p.two.switch("Short");
+    p.two.change_extension("glow", "index.js", &glow("Main", "", "Short's"));
+    p.two.push();
+    p.one.switch("Main");
+    p.one.change_extension("glow", "index.js", &glow("Main's", "", ""));
+    p.one.push_as(None, yes_to_guests);
+    p.one.state();
+    p.two.switch("Main");
+    p.two.pull();
+    p.two.switch("Short");
+    // Neither has the other's merge.
+    for (desk, from, into) in [(&p.one, "Short", "Main"), (&p.two, "Main", "Short")] {
+        let done = desk.merge(from, into, &Answers::default());
+        assert!(matches!(done, Pulled::Done(_)), "{done:?}");
+        assert_eq!(desk.runs("glow"), Some(glow("Main's", "", "Short's")));
+    }
+    p.one.change_extension("glow", "index.js", &glow("Main", "", "Short's"));
+    p.one.push_as(None, yes_to_guests);
+    p.two.push();
+    p.one.state();
+    let done = p.one.merge("Short", "Main", &Answers::default());
+    assert!(!matches!(done, Pulled::Ask(_)), "{done:?}");
+    assert_eq!(p.one.runs("glow"), Some(glow("Main", "", "Short's")));
+}
+
+/// Someone goes on with a copy while a switch is on its way.
+#[test]
+fn an_edit_to_a_copy_at_any_step_of_a_switch_stays_on_its_branch() {
+    let p = held();
+    let mut says = BTreeMap::from([("Main", glow("Main", "", "")), ("Short", glow("Short", "", ""))]);
+    for at in 1..STEPS {
+        if p.one.branch() != "Main" {
+            p.one.switch("Main");
+        }
+        let short = p.one.called("Short");
+        let wrote = p.one.changes_glow_at(at, 4, &at.to_string());
+        p.one.shared(|shared| shared.switch(&short)).unwrap();
+        let (steps, happened) = p.one.steps.end();
+        let wrote = wrote.lock().unwrap().clone();
+        for (name, text) in &mut says {
+            if happened && wrote.contains(*name) {
+                text.clone_from(&wrote);
+            }
+        }
+        let step = format!("at {at}, {:?}", steps.last());
+        assert_eq!(p.one.branch(), "Short", "{step}");
+        for name in ["Main", "Short"] {
+            p.one.switch(if name == "Main" { "Main" } else { "Short" });
+            assert_eq!(p.one.runs("glow").as_ref(), Some(&says[name]), "{step}, on {name}");
+        }
+        for name in ["Main", "Short"] {
+            assert_eq!(p.one.locked(name, "glow").as_ref(), Some(&says[name]), "{step}, {name}");
+        }
+        if !happened {
+            assert!(at > 4, "{steps:?}");
+            return;
+        }
+    }
+    panic!("more steps than that");
+}
+
+/// The same for a merge of a branch that changed the copy too.
+#[test]
+fn an_edit_to_a_copy_at_any_step_of_a_merge_is_kept() {
+    let p = held();
+    for at in 1..STEPS {
+        if p.one.branch() == "Main" {
+            p.one.switch("Short");
+        }
+        let done = p.one.merge("Main", "Short", &Answers::default());
+        assert!(matches!(done, Pulled::Done(_) | Pulled::Nothing), "{done:?}");
+        p.one.change_extension("glow", "index.js", &{
+            let now = p.one.runs("glow").unwrap();
+            let mut lines: Vec<_> = now.lines().map(str::to_owned).collect();
+            lines[8] = format!("// Short {at}");
+            lines.join("\n") + "\n"
+        });
+        p.one.switch("Main");
+        p.one.changes_glow_at(at, 4, &format!("Main {at}"));
+        let done = p.one.merge("Short", "Main", &Answers::default());
+        let (steps, happened) = p.one.steps.end();
+        let step = format!("at {at}, {:?}", steps.last());
+        assert!(matches!(done, Pulled::Done(_)), "{step}: {done:?}");
+        if !happened {
+            assert!(at > 4, "{steps:?}");
+            return;
+        }
+        assert_eq!(p.one.runs("glow"), Some(glow("Short", &format!("Main {at}"), &format!("Short {at}"))), "{step}");
+    }
+    panic!("more steps than that");
+}
+
+/// The app quits in the middle of a switch and what it hadn't saved is lost;
+/// the person then leaves the switch out.
+#[test]
+fn a_switch_left_out_loads_what_its_file_says() {
+    let mut p = held();
+    for at in 1..STEPS {
+        if p.one.branch() != "Main" {
+            p.one.switch("Main");
+        }
+        let mine = glow("Main", &format!("{at}"), "");
+        p.one.change_extension("glow", "index.js", &mine);
+        pm_cloud_client::shared::Mac::save(&p.one.here.mac).unwrap();
+        let (file, short) = (p.one.file(), p.one.called("Short"));
+        let ran = run(&mut p.one, What::Quit, at, None, |_| false, |shared| shared.switch(&short));
+        let step = ran.at().to_owned();
+        let journals = p.one.profile.join("journals");
+        drop(p.one);
+        fs::remove_dir_all(&journals).unwrap();
+        p.one = p.sam.open(&file);
+        p.one.shared(|shared| shared.set_aside()).unwrap();
+        let says = |name: &str| if name == "Main" { mine.clone() } else { glow("Short", "", "") };
+        for _ in 0..3 {
+            let on = p.one.branch();
+            assert_eq!(p.one.runs("glow"), Some(says(&on)), "{step}, on {on}");
+            p.one.switch(if on == "Main" { "Short" } else { "Main" });
+        }
+        if !ran.happened {
+            assert!(at > 4, "{:?}", ran.steps);
+            return;
+        }
+    }
+    panic!("more steps than that");
+}
+
+#[test]
+fn undoing_a_merge_loads_what_was_there_before_it() {
+    for titles in [false, true] {
+        let p = held();
+        if titles {
+            p.one.sets("b", "Short's");
+        }
+        p.one.switch("Main");
+        p.one.sets("a", "Main's");
+        // Not said by any version yet.
+        p.one.change_extension("glow", "index.js", &glow("Main", "Main's", ""));
+        let done = p.one.merge("Short", "Main", &Answers::default());
+        assert!(matches!(done, Pulled::Done(_)), "{done:?}");
+        let both = glow("Short", "Main's", "");
+        assert_eq!(p.one.runs("glow").as_ref(), Some(&both));
+        assert_eq!(p.one.undo_label().as_deref(), Some("Merged Short"));
+        p.one.steps_to(HistoryCall::Undo);
+        assert_eq!(p.one.runs("glow"), Some(glow("Main", "Main's", "")));
+        assert_eq!(p.one.undo_label().as_deref(), Some("Edit"));
+        assert_eq!(names(&p.one.project())["b"], "b");
+        p.one.steps_to(HistoryCall::Redo);
+        assert_eq!(p.one.runs("glow").as_ref(), Some(&both));
+        // What is done to it afterwards is there again after both.
+        let more = glow("Short", "Main's", "more");
+        p.one.change_extension("glow", "index.js", &more);
+        p.one.steps_to(HistoryCall::Undo);
+        assert_eq!(p.one.runs("glow"), Some(glow("Main", "Main's", "")));
+        p.one.steps_to(HistoryCall::Redo);
+        assert_eq!(p.one.runs("glow").as_ref(), Some(&more));
+        // Undone, another branch still has its own, and this one its undo.
+        p.one.steps_to(HistoryCall::Undo);
+        p.one.switch("Short");
+        assert_eq!(p.one.runs("glow"), Some(glow("Short", "", "")));
+        p.one.switch("Main");
+        assert_eq!(p.one.runs("glow"), Some(glow("Main", "Main's", "")));
+        assert_eq!(p.one.locked("Main", "glow"), p.one.runs("glow"));
+    }
+}
+
+/// The agent asked on Main; what the switch brings afterwards is Short's.
+#[test]
+fn an_agents_switch_brings_what_only_that_branch_uses() {
+    let mut p = pair("first", &[layer("a", None)], |_| {});
+    p.one.branch_off("Short");
+    p.sam.extension("rays", &[("index.js", "// rays")]);
+    p.one.edit(|project| layers(project).as_array_mut().unwrap().push(layer("b", Some("rays.look"))));
+    p.one.push_as(None, yes_to_guests);
+    p.two.state();
+    p.two.here.on = Some(BranchId::default());
+    let args = json!({ "op": "switch", "branch": "Short" });
+    let said = p.two.here.shared(By::Agent, |shared| Ok(pm_compat_runner::shared_tools::call(shared, "change_branch", &args)));
+    let said = said.unwrap().unwrap();
+    assert_eq!((&said["status"], &said["missing"]), (&json!("done"), &json!([])), "{said}");
+    assert_eq!(p.two.runs("rays").as_deref(), Some("// rays"));
+}
+
+impl Desk {
+    fn glow_id(&self) -> ExtensionCloudId {
+        let all = list(&self.history(), self.history().head().unwrap().unwrap());
+        let (id, _) = all["extensions"].as_object().unwrap().iter().find(|(_, entry)| entry["id"] == "glow").unwrap();
+        ExtensionCloudId::new(id).unwrap()
+    }
+    /// The version whose Glow says `text`, of the copy's history or the
+    /// library's.
+    fn earlier(&self, own: bool, text: &str) -> Earlier {
+        let (cloud_id, history) = (self.glow_id(), History::new(&self.profile));
+        let folder = match own {
+            true => project_folder(self, &cloud_id),
+            false => self.profile.join("extensions/glow"),
+        };
+        let key = pm_ext_history::key(&folder, "glow");
+        let log = history.log(&key, usize::MAX).unwrap();
+        let says = |tree| history.files(&key, tree).unwrap()["index.js"].data == text.as_bytes();
+        let version = log.iter().find(|version| says(version.tree)).unwrap().id;
+        Earlier { cloud_id, id: ExtensionId::new("glow").unwrap(), key, version }
+    }
+    /// The version `to` of the project, as it is asked for now.
+    fn back_to(&self, to: pm_project_history::ObjectId, extensions: Vec<Earlier>) -> GoBack {
+        let mac = &self.here.mac;
+        let published = mac.kernel.published(&mac.session.project).unwrap();
+        let project = published.snapshot.root().unwrap().to_value();
+        let file = published.path.clone().unwrap();
+        let restore = self.history().restore(to, &project, &file, &published.media).unwrap();
+        let at = (published.snapshot.doc_id, published.revision());
+        GoBack { label: String::new(), to: Some((restore, at)), extensions }
+    }
+    fn uses_here(&self, extension: Earlier) -> WentBack {
+        let to = GoBack { to: None, label: "Use the earlier “Glow”".into(), extensions: vec![extension] };
+        self.shared(|shared| shared.go_back(&to)).unwrap()
+    }
+}
+fn project_folder(desk: &Desk, id: &ExtensionCloudId) -> PathBuf {
+    desk.profile.join("project-extensions").join(&desk.here.mac.project).join(id.as_str()).join("glow")
+}
+
+/// The project and what it loads go back in one step, which one Undo takes
+/// back.
+#[test]
+fn an_earlier_version_brings_its_extensions_in_the_same_step() {
+    let mut p = held();
+    p.one.switch("Main");
+    let monday = p.one.history().head().unwrap().unwrap();
+    p.one.sets("a", "Tuesday");
+    let tuesday = glow("Main", "Tuesday", "");
+    p.one.change_extension("glow", "index.js", &tuesday);
+    let to = p.one.back_to(monday, vec![p.one.earlier(true, &glow("Main", "", ""))]);
+    let went = p.one.shared(|shared| shared.go_back(&to)).unwrap();
+    assert_eq!((went.held.len(), went.not.len()), (1, 0));
+    let is = |desk: &Desk, name: &str, text: &str| {
+        assert_eq!((names(&desk.project())["a"].as_str(), desk.runs("glow").as_deref()), (name, Some(text)));
+        assert!(desk.trusts("glow"));
+    };
+    let main = glow("Main", "", "");
+    is(&p.one, "a", &main);
+    p.one.steps_to(HistoryCall::Undo);
+    is(&p.one, "Tuesday", &tuesday);
+    p.one.steps_to(HistoryCall::Redo);
+    is(&p.one, "a", &main);
+    // It is this branch's, and stays that once the file is opened again.
+    p.one.switch("Short");
+    assert_eq!(p.one.runs("glow"), Some(glow("Short", "", "")));
+    p.one.switch("Main");
+    is(&p.one, "a", &main);
+    let file = p.one.file();
+    pm_cloud_client::shared::Mac::save(&p.one.here.mac).unwrap();
+    drop(p.one);
+    p.one = p.sam.open(&file);
+    p.one.follows();
+    is(&p.one, "a", &main);
+    p.one.push_as(None, yes_to_guests);
+    p.two.pull();
+    assert_eq!(p.two.runs("glow").as_ref(), Some(&main));
+}
+
+/// It was asked for on Main, and the project went to Short before it began.
+#[test]
+fn an_earlier_version_is_never_put_on_another_branch() {
+    let mut p = held();
+    p.one.switch("Main");
+    let monday = p.one.history().head().unwrap().unwrap();
+    p.one.change_extension("glow", "index.js", &glow("Main", "Tuesday", ""));
+    p.one.sets("a", "Tuesday");
+    let to = p.one.back_to(monday, vec![p.one.earlier(true, &glow("Main", "", ""))]);
+    let alone = GoBack { to: None, ..to.clone() };
+    p.one.here.on = Some(BranchId::default());
+    p.one.shared(|shared| {
+        let there = shared.history.branches()?.into_iter().find(|branch| branch.name == "Short").unwrap().id;
+        shared.switch(&there)
+    })
+    .unwrap();
+    let was = p.one.project();
+    for to in [&to, &alone] {
+        assert!(p.one.shared(|shared| shared.go_back(to)).is_err());
+        assert_eq!((p.one.project(), p.one.runs("glow")), (was.clone(), Some(glow("Short", "", ""))));
+    }
+    // Nor once it is on Main again and something else.
+    p.one.here.on = None;
+    p.one.switch("Main");
+    assert!(p.one.shared(|shared| shared.go_back(&to)).is_err());
+    assert_eq!(p.one.runs("glow"), Some(glow("Main", "Tuesday", "")));
+}
+
+#[test]
+fn one_project_goes_back_and_the_library_stays() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    for text in ["one", "two", "three"] {
+        sam.extension("glow", &[("index.js", text)]);
+        let history = History::new(&sam.profile());
+        let folder = sam.profile().join("extensions/glow");
+        history.record(&pm_ext_history::key(&folder, "glow"), &folder, &pm_ext_history::Author::person(None), text).unwrap();
+    }
+    let desk = sam.open(&sam.file("alone.pmv", &project("alone", &[layer("a", Some("glow.look"))])));
+    pm_cloud_client::shared::Mac::save(&desk.here.mac).unwrap();
+    let (one, two) = (desk.earlier(false, "one"), desk.earlier(false, "two"));
+    let held = || Registry::read(&desk.profile).unwrap().copy(&desk.here.mac.project, one.cloud_id.as_str()).cloned();
+    desk.uses_here(one.clone());
+    assert_eq!((desk.runs("glow").as_deref(), &*sam.library("glow", "index.js")), (Some("one"), "three"));
+    assert!(desk.trusts("glow"));
+    assert_eq!(held().unwrap().held, Some(one.version.to_string()));
+    assert_eq!(Registry::read(&desk.profile).unwrap().outside(&desk.here.mac.project)[0].folder, project_folder(&desk, &one.cloud_id));
+    assert!(Registry::read(&desk.profile).unwrap().outside("another").is_empty());
+
+    // An edit made to the copy stays in its history when it goes to another
+    // version, and what it was held from stays known.
+    desk.change_extension("glow", "index.js", "mine");
+    desk.uses_here(two);
+    assert_eq!(desk.runs("glow").as_deref(), Some("two"));
+    desk.earlier(true, "mine");
+    assert_eq!(held().unwrap().held, Some(one.version.to_string()));
+    // And back within the copy's own versions.
+    desk.uses_here(desk.earlier(true, "one"));
+    assert_eq!(desk.runs("glow").as_deref(), Some("one"));
+    for text in ["two", "mine"] {
+        desk.steps_to(HistoryCall::Undo);
+        assert_eq!(desk.runs("glow").as_deref(), Some(text));
+    }
+    desk.steps_to(HistoryCall::Redo);
+    assert_eq!(desk.runs("glow").as_deref(), Some("two"));
+
+    // The library's again, which Undo takes back too.
+    desk.shared(|shared| shared.follow_library(&one.cloud_id, "Use the newest “Glow”")).unwrap();
+    assert_eq!((held(), desk.runs("glow").as_deref()), (None, Some("three")));
+    desk.steps_to(HistoryCall::Undo);
+    assert_eq!(desk.runs("glow").as_deref(), Some("two"));
+    desk.steps_to(HistoryCall::Redo);
+    assert_eq!((held(), desk.runs("glow").as_deref()), (None, Some("three")));
+}
+/// Going back is no way to accept what a guest changed.
+#[test]
+fn a_guests_version_put_back_is_still_nobodys_to_trust() {
+    let p = held();
+    p.one.switch("Main");
+    let (project, id) = (p.one.here.mac.project.clone(), p.one.glow_id());
+    let folder = project_folder(&p.one, &id);
+    let (history, key) = (History::new(&p.one.profile), pm_ext_history::key(&folder, "glow"));
+    let keep = |text: &str| {
+        fs::write(folder.join("index.js"), text).unwrap();
+        history.record(&key, &folder, &pm_ext_history::Author::person(None), text).unwrap();
+        history.head(&key).unwrap().unwrap().tree
+    };
+    let change = |f: &dyn Fn(&mut Registry) -> pm_ext_history::Result<()>| {
+        Registry::change(&p.one.profile, &history.lock().unwrap(), f).unwrap();
+    };
+    let tree = keep("guest");
+    change(&|r| r.note_arrival(&project, id.as_str(), tree, false));
+    keep("guest, and mine");
+    let tree = keep("accepted");
+    change(&|r| r.trust_copy(&project, id.as_str(), tree).map(|_| ()));
+    for (text, trusted) in [("guest", false), ("accepted", true), ("guest, and mine", false), ("accepted", true)] {
+        p.one.uses_here(p.one.earlier(true, text));
+        assert_eq!((p.one.runs("glow").as_deref(), p.one.trusts("glow")), (Some(text), trusted));
+    }
 }

@@ -36,8 +36,8 @@ impl Shared<'_> {
         let [one, other] = [self.history.files(one)?, self.history.files(other)?];
         let [ours, theirs] = [self.history.files(sides[0])?, self.history.files(sides[1])?];
         let mut files = project_merge::common(&was, &one, &other, [&ours, &theirs]).map_err(media::here)?;
-        // What the two changed apart is as if neither had: whoever has another
-        // one now is asked, or has both merged.
+        // What the two changed apart is as if neither had, but for the files
+        // of a copy, which are merged as they are in any other merge.
         let lock = |files: &Files| Lock::read(files.get(EXTENSIONS).map(Vec::as_slice));
         let locks = [lock(&was)?, lock(&one)?, lock(&other)?];
         let mut locked = Lock::merge(&locks[0], &locks[1], &locks[2]);
@@ -45,10 +45,18 @@ impl Shared<'_> {
             let [was, one, other] = locks.each_ref().map(|lock| lock.entries.get(id));
             one == other || was == one || was == other
         });
-        for (id, was) in &locks[0].entries {
-            if locks[1..].iter().all(|lock| lock.entries.contains_key(id)) {
-                locked.entries.entry(id.clone()).or_insert_with(|| was.clone());
+        for (id, one) in &locks[1].entries {
+            let (was, Some(other)) = (locks[0].entries.get(id), locks[2].entries.get(id)) else {
+                continue;
+            };
+            if locked.entries.contains_key(id) {
+                continue;
             }
+            let both = match one.hold.is_some() && other.hold.is_some() {
+                true => self.both_copies(id, was, one, other)?,
+                false => was.cloned(),
+            };
+            locked.entries.extend(both.map(|both| (id.clone(), both)));
         }
         files.insert(EXTENSIONS.into(), locked.bytes());
         let fonts = [media::fonts(&was)?, media::fonts(&one)?, media::fonts(&other)?];

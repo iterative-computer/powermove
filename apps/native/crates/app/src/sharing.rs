@@ -15,8 +15,8 @@ use pm_cloud_client::{
     person::Keys,
     shared::{
         self,
-        Answers, Arrived, Asked, Found, GuestChange, NotHere, Pull, Pulled, Push, Pushed, Removed, Sent,
-        Settled, Shared, State,
+        Answers, Arrived, Asked, Found, GoBack, GuestChange, NotHere, Pull, Pulled, Push, Pushed, Removed, Sent,
+        Settled, Shared, State, WentBack,
         render::Asking,
     },
     transfer::{Progress, Transfer},
@@ -101,6 +101,12 @@ pub enum Ask {
     RestoreBranch(Removed),
     /// Names a version for everyone in the project; `None` takes its name.
     NameVersion(ObjectId, Option<String>),
+    /// Brings an earlier version back, of the project or of an extension in
+    /// it, as an edit of the branch that is open.
+    GoBack(Box<GoBack>),
+    /// Has a project nobody shared load the Library's version of one again,
+    /// in an undo step of that name.
+    LetGo(ExtensionCloudId, String),
 }
 impl Ask {
     /// What the person said to it so far.
@@ -129,11 +135,12 @@ impl Ask {
             "push_project" => Some(Self::Push { answers: Answers::default(), workspace: None }),
             "pull_project" => Some(Self::Pull(Answers::default())),
             "change_branch" => Some(Self::Switch(BranchId::default())),
+            "restore_version" => Some(Self::GoBack(Box::default())),
             _ => None,
         }
     }
     /// Whether it needs no account: this Mac's own history has it all.
-    fn alone(&self) -> bool {
+    pub(crate) fn alone(&self) -> bool {
         matches!(
             self,
             Self::Finish
@@ -145,6 +152,8 @@ impl Ask {
                 | Self::ReadRemovedBranches
                 | Self::RestoreBranch(_)
                 | Self::NameVersion(..)
+                | Self::GoBack(_)
+                | Self::LetGo(..)
         )
     }
 }
@@ -172,6 +181,7 @@ pub enum Done {
     Reconnected,
     GuestChanges(Vec<GuestChange>),
     RemovedBranches(Vec<Removed>),
+    WentBack(WentBack),
     Settled,
     /// Asked of the person; ask again with the answers.
     Question(Asked),
@@ -483,6 +493,17 @@ impl Controller {
             (done, here.shared(By::Person, |shared| shared.check()))
         };
         Some((transfer, Box::new(work)))
+    }
+    /// Has what loads of its extensions follow, now that the project says
+    /// something else: by Undo, Redo, or as its file is opened.
+    pub(crate) fn loads_follow(&self, cx: &mut Context<Self>) {
+        let Some(project) = self.open_project() else { return };
+        cx.background_spawn(async move {
+            if let Err(error) = Here::alone(project).shared(By::Agent, Shared::loads_follow) {
+                eprintln!("[project] its extensions aren't as it says yet: {error}");
+            }
+        })
+        .detach();
     }
     /// Starts `ask` for the open project; [`status`] says how it goes. False
     /// when it can't be now: signed out for one that needs the cloud, no file
@@ -879,6 +900,11 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
             shared.name_version(*version, name.as_deref())?;
             Done::Settled
         }
+        Ask::GoBack(to) => Done::WentBack(shared.go_back(to)?),
+        Ask::LetGo(id, label) => {
+            shared.follow_library(id, label)?;
+            Done::Settled
+        }
     })
 }
 
@@ -973,7 +999,6 @@ impl pm_mcp::sharing::Sharing for ForAgents {
                 said["note"] = serde_json::json!(pm_mcp::sharing::NOTE);
                 return Ok(said);
             }
-            "restore_version" => return crate::collab::history::restore_now(&self.open(project)?, args).map_err(invalid),
             "project_history" if matches!(args["op"].as_str(), Some("versions" | "branches" | "changes")) => {
                 let open = self.open(project)?;
                 if args["extension"].is_string() {
@@ -995,7 +1020,7 @@ impl pm_mcp::sharing::Sharing for ForAgents {
             return crate::library_sync::for_agent(library, args);
         }
         // This Mac's own history has it all for these: they need no account.
-        let alone = matches!(tool, "change_branch" | "name_version");
+        let alone = matches!(tool, "change_branch" | "name_version" | "restore_version");
         let (here, name) = wanted(|here| Wanted::Project(project.to_owned(), alone, here)).ok_or_else(|| {
             invalid(match alone {
                 true => NEEDS_FILE.into(),
@@ -1013,7 +1038,10 @@ impl pm_mcp::sharing::Sharing for ForAgents {
         let _one = downloads.as_ref().map(|downloads| downloads.lock());
         let mut said = None;
         let done = here.shared(By::Agent, |shared| {
-            said = Some(pm_compat_runner::shared_tools::call(shared, tool, args));
+            said = Some(match tool {
+                "restore_version" => crate::collab::history::restore_now(shared, &here.mac, args).map_err(invalid),
+                _ => pm_compat_runner::shared_tools::call(shared, tool, args),
+            });
             Ok(())
         });
         if let Some(turn) = &mut turn {

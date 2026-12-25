@@ -559,6 +559,12 @@ impl Controller {
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
             Ok(Done::Settled | Done::RemovedBranches(_)) => None,
+            Ok(Done::WentBack(went)) => {
+                if let Ask::GoBack(to) = &ask {
+                    self.went_back(to, &went, cx);
+                }
+                None
+            }
             Ok(Done::UpToDate) if matches!(ask, Ask::Switch(_)) => None,
             Ok(Done::UpToDate) if matches!(ask, Ask::Merge { .. }) => Some("There is nothing new to merge.".to_owned()),
             Ok(Done::PushFirst | Done::Asked(_)) => None,
@@ -577,6 +583,9 @@ impl Controller {
             Ok(Done::Pulled(arrived)) => {
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
                 let mut text = pulled(&arrived, state.is_some_and(|state| state.role.is_guest()));
+                if let Some(rest) = &arrived.rest {
+                    text += &format!(" What it uses isn’t all here yet. {}", super::why(rest));
+                }
                 if let Some(blocked) = self.newly_blocked(cx) {
                     text += &format!(" {blocked}");
                 }
@@ -603,6 +612,7 @@ impl Controller {
                 let not = match ask {
                     Ask::Push { .. } => "Nothing was pushed.",
                     Ask::Pull(_) | Ask::Receive(..) => "Nothing was pulled.",
+                    Ask::GoBack(to) if to.to.is_some() => super::history::NOT_RESTORED,
                     _ => "Nothing was changed.",
                 };
                 let window = match in_settings(&ask) {
@@ -829,7 +839,7 @@ fn no_room(error: &Error, whose: &str, owner: bool) -> Option<String> {
 /// Whether `ask` comes from an extension's page: what it asks and says does
 /// too.
 fn in_settings(ask: &Ask) -> bool {
-    matches!(ask, Ask::AddGuestChange(..) | Ask::KeepTogether(..) | Ask::UseNewest(_))
+    matches!(ask, Ask::AddGuestChange(..) | Ask::KeepTogether(..) | Ask::UseNewest(_) | Ask::LetGo(..))
 }
 fn pushed(sent: &Sent) -> String {
     let mut text = match sent.changes {

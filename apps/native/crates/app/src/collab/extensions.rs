@@ -394,37 +394,25 @@ impl Controller {
                 let _ = this.update(cx, |v, cx| match (add, shared) {
                     (true, _) => v.telling(told, cx, |v, cx| v.ask_cloud(Ask::AddGuestChange(id, Answers::default()), cx)),
                     (_, true) => v.telling(told, cx, |v, cx| v.ask_cloud(Ask::UseNewest(id), cx)),
-                    _ => v.let_go(id, told, cx),
+                    // A project nobody shared needs no account.
+                    _ => {
+                        let label = format!("Use the newest “{}”", v.called(&id));
+                        v.telling(told, cx, |v, cx| v.ask_cloud(Ask::LetGo(id, label), cx))
+                    }
                 });
             });
         });
     }
-    /// The same for a project nobody shared, which needs no account.
-    fn let_go(&mut self, id: ExtensionCloudId, told: Told, cx: &mut Context<Self>) {
-        let Some(project) = self.shared_file() else { return };
-        let (profile, window) = (self.profile.clone(), self.at_extensions(&told, cx).window);
-        let done = cx.background_spawn(async move { super::held::let_go(&profile, &project, id.as_str()) });
-        cx.spawn(async move |this, cx| {
-            let done = done.await;
-            let _ = this.update(cx, |v, cx| match done {
-                Ok(()) => {
-                    told.done(Value::Null);
-                    v.read_used(cx)
-                }
-                Err(why) => {
-                    told.failed(&why);
-                    refused("Nothing was changed.", &why, &window)
-                }
-            });
-        })
-        .detach();
-    }
     fn ask_cloud(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        let alone = ask.alone();
         if !self.share(ask, cx) {
-            const WHY: &str = "Sign in, and wait for a push or a pull of this project to end. Then try again.";
+            let why = match alone {
+                true => super::history::BUSY,
+                false => "Sign in, and wait for a push or a pull of this project to end. Then try again.",
+            };
             let told = std::mem::take(&mut self.sync.agent);
-            told.failed(WHY);
-            refused("Nothing was changed.", WHY, &self.at_extensions(&told, cx).window);
+            told.failed(why);
+            refused("Nothing was changed.", why, &self.at_extensions(&told, cx).window);
         }
     }
     /// Reads the guests' changes, to then ask about the one of `id`.
