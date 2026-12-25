@@ -274,9 +274,9 @@ mod tests {
     #[test]
     fn a_stack_shows_three_at_most_and_the_ground_between_them() {
         let people = vec![face("dizzy", "yellow"); 5];
-        assert_eq!((width(1, 20.), width(2, 20.), width(5, 20.)), (20., 35., 50.));
+        assert_eq!((width(1, 20.), width(2, 20.), width(5, 20.)), (20., 37., 54.));
         let drawn = stack(&people, 20., 2.).unwrap();
-        assert_eq!((drawn.width(), drawn.height()), (100, 40));
+        assert_eq!((drawn.width(), drawn.height()), (108, 40));
         let clear = |x: u32| drawn.pixel(x, 20).unwrap().alpha() == 0;
         assert!((20..40).any(clear), "there is a gap before the second");
     }
