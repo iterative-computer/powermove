@@ -43,7 +43,7 @@ export async function expose(data: Data, caller: Caller, projectId: string, { gu
     await settle(tx, projectId, library);
     const project = await about(tx, projectId);
     for (const extension of extensions) await record(tx, access.workspaceId, caller.userId, 'guests_may_read', { project, extension });
-    return refState(tx, access);
+    return refState(tx, access, caller.userId);
   });
 }
 
@@ -55,7 +55,7 @@ export async function accept(data: Data, caller: Caller, projectId: string, { id
     const [marked] = rowsOf<{ guests: string[]; accepted: boolean }>(await tx.execute(sql`select coalesce((select jsonb_agg(g.guest order by g.at) from version_guests g where g.project_id = v.project_id and g.id = v.id and g.tree = v.tree and g.guest is not null), '[]') as guests,
       v.accepted_at is not null as accepted from project_versions v where v.project_id = ${projectId}::uuid and v.id = ${id} and v.tree = ${tree} and v.guest_mark`));
     if (!held || !marked) throw changed();
-    if (marked.accepted) return refState(tx, access);
+    if (marked.accepted) return refState(tx, access, caller.userId);
     const content = await closureOf(tx, access, [tree]);
     if ((await missingFrom(tx, access, content)).length) throw changed();
     // The version, wherever in the workspace it is named, and the files it is made of. Others a guest brought stay theirs.
@@ -67,7 +67,7 @@ export async function accept(data: Data, caller: Caller, projectId: string, { id
     const detail = { project: await about(tx, projectId), extension: { id, tree } };
     await tell(tx, marked.guests, 'guest_change_accepted', detail, caller.userId);
     await record(tx, workspaceId, caller.userId, 'guest_change_accepted', { ...detail, guests: await Promise.all(marked.guests.map((guest) => named(tx, guest))) });
-    return refState(tx, access);
+    return refState(tx, access, caller.userId);
   });
 }
 
@@ -94,6 +94,6 @@ export async function restart(data: Data, caller: Caller, projectId: string, ask
       await dropUnreached(tx, workspaceId);
       await record(tx, workspaceId, caller.userId, 'history_started_again', { project: await about(tx, projectId) });
     }
-    return refState(tx, access);
+    return refState(tx, access, caller.userId);
   });
 }

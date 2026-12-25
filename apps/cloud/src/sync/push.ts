@@ -54,7 +54,7 @@ export async function push(data: Data, caller: Caller, projectId: string, branch
       requireShared(await new Move(tx, access, branch, caller.userId, asked, await movingMac(tx, access, caller.userId, asked.extensions, vouched.mac)).run(), vouched);
     }
     await give(tx, access, caller.userId, asked.giveMedia);
-    return refState(tx, access, branch);
+    return refState(tx, access, caller.userId, branch);
   });
 }
 
@@ -82,7 +82,7 @@ async function give(tx: Db, access: ProjectAccess, userId: string, media: string
 export class Move extends Lines {
   constructor(tx: Db, protected override readonly access: ProjectAccess, private readonly branch: Branch, userId: string, private readonly asked: Asked, mac: string | null, restart = false) { super(tx, access, userId, asked.extensions, mac, restart); }
 
-  protected async moved(): Promise<V2Error> { return syncError({ code: 'moved', refs: await refState(this.tx, this.access, this.branch) }); }
+  protected async moved(): Promise<V2Error> { return syncError({ code: 'moved', refs: await refState(this.tx, this.access, this.userId, this.branch) }); }
 
   /** Answers with what others in the workspace would read for the first time. */
   async run(): Promise<string[]> {

@@ -59,3 +59,17 @@ test('changing a workspace asks for something to change', () => {
   expect(body.parse({ proxiesOnly: true })).toEqual({ proxiesOnly: true });
   expect(body.safeParse({}).success).toBe(false);
 });
+
+test('a name shows all it says, in every script and with every emoji', () => {
+  const takes = [W.Name, W.Label];
+  for (const name of ['👨‍👩‍👧‍👦', '👩🏽‍🦰 hair', '🏳️‍🌈', '❤️‍🔥 cut', '1️⃣ first', '🏴󠁧󠁢󠁥󠁮󠁧󠁿 dub', 'می‌خواهم', 'र्‍य', 'ന്‍', 'ভাষ্‌য', 'ශ්‍රී', '葛󠄀城', 'ភាសា\u200bខ្មែរ', 'café', '☎︎ call']) {
+    expect(takes.map((type) => [name, type.safeParse(name).success])).toEqual([[name, true], [name, true]]);
+  }
+  for (const name of ['Ma\u200bin', '\u200bMain', 'M\u200dain', 'Main\u200c', 'Main\ufe0f', '\u202eniaM', 'Main\u200e', 'Main\nx', 'a\u2028b', 'Ma\u00adin', 'Main\u2060', '\u3164', '\u2800', 'a\ud800', '😀\u200dMain', '\u200d😀', 'Main\u{e0041}', '🏴\u{e0041}', 'می\u200c\u200c']) {
+    expect(takes.map((type) => [name, type.safeParse(name).success])).toEqual([[name, false], [name, false]]);
+  }
+  expect(W.alike('MA\u200bin')).toBe('main');
+  expect(W.alike('می‌خواهم')).toBe(W.alike('میخواهم'));
+  expect(W.alike('Cafe\u0301')).toBe(W.alike('café'));
+  expect(W.alike('🏴󠁧󠁢󠁥󠁮󠁧󠁿')).not.toBe(W.alike('🏴󠁧󠁢󠁳󠁣󠁴󠁿'));
+});

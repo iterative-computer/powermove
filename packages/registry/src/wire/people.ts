@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { Avatar, Someone } from './avatar';
-import { Handle, IsoDate, Uuid } from './common';
+import { Handle, IsoDate, typedName, Uuid } from './common';
 import { NoContent, Empty, Req } from './req';
 import { RenderState } from './renders';
 
@@ -16,8 +16,8 @@ export const Person = z.object({ id: z.string().min(1), name: z.string(), handle
 export type Person = z.infer<typeof Person>;
 export const Role = z.enum(['owner', 'member']);
 export type Role = z.infer<typeof Role>;
-/** A name people type: one line, no control or direction-changing characters. */
-export const Name = z.string().trim().min(1).max(120).regex(/^[^\p{Cc}\p{Zl}\p{Zp}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]*$/u);
+/** What people call a workspace or a project. */
+export const Name = typedName(120);
 
 const Named = z.object({ id: z.string(), name: z.string() });
 /** What an activity line or a notice is about, by the names it had then. People come with the avatar they have now. */

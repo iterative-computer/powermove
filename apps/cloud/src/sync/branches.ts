@@ -3,7 +3,7 @@
    they use is shared with the rest. Moving one on is a push like any (push.ts), and so is bringing one into Main. */
 import { sql, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
-import type { RemovedBranch } from '@powermove/registry/wire';
+import { alike, type RemovedBranch } from '@powermove/registry/wire';
 import { notFound, lockWorkspace, requireHosting, type Caller, type ProjectAccess } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
@@ -15,7 +15,7 @@ import { syncError, V2Error } from '../v2-error';
 import { settle } from './guests';
 import { pushLock } from './lines';
 import { about, comesFrom, still } from './push';
-import { hasNow, heads, iso, libraryOf, reached, refState, stampColumns, stampOf, type Branch, type RefState, type StampRow } from './refs';
+import { hasNow, heads, iso, knownTo, libraryOf, reached, refState, stampColumns, stampOf, type Branch, type KnownRow, type RefState } from './refs';
 import { isOpen } from './renders';
 
 type Removed = z.infer<typeof RemovedBranch>;
@@ -36,19 +36,20 @@ export async function branchAt(db: Db, access: ProjectAccess, id: string): Promi
 }
 
 /** The removed ones that can still come back. */
-const removed = async (db: Db, access: ProjectAccess, which: SQL): Promise<Removed[]> => rowsOf<StampRow & { id: string; name: string; commit: string; gone_at: string }>(await db.execute(sql`select b.id, b.name, ${access.as === 'guest' ? sql`b.guest_commit` : sql`b.commit`} as commit,
-    ${stampColumns(sql`b.removed_by`, sql`b.removed_as`, sql`b.removed_at`)}, ${iso(sql`(b.removed_at + make_interval(days => ${HOLD_DAYS}))`)} as gone_at from project_branches b
+const removed = async (db: Db, access: ProjectAccess, which: SQL): Promise<Removed[]> => rowsOf<KnownRow & { id: string; name: string; commit: string; gone_at: string }>(await db.execute(sql`select b.id, b.name, ${access.as === 'guest' ? sql`b.guest_commit` : sql`b.commit`} as commit,
+    ${knownTo(access, sql`b.removed_by`)} as known, ${stampColumns(sql`b.removed_by`, sql`b.removed_as`, sql`b.removed_at`)}, ${iso(sql`(b.removed_at + make_interval(days => ${HOLD_DAYS}))`)} as gone_at from project_branches b
   where b.project_id = ${access.projectId}::uuid and b.removed_at > ${held} and ${which} order by b.removed_at desc, b.id`))
-  .map((row) => ({ id: row.id, name: row.name, commit: row.commit, removedBy: stampOf(row), goneAt: row.gone_at }));
+  .map((row) => ({ id: row.id, name: row.name, commit: row.commit, removedBy: stampOf(row, row.known), goneAt: row.gone_at }));
 /** For whoever may put them back: a guest those they made. */
 export const removedBranches = (db: Db, access: ProjectAccess, userId: string) => removed(db, access, access.as === 'guest' ? sql`b.made_by = ${userId} and b.guest_commit is not null` : sql`true`);
 
-/** Refuses a name one of them has, or Main's. Told to a guest too, of one they see nothing of: two of a name would confuse
-    everyone once they do. */
+/** Refuses a name one of them has, or Main's, also one that only looks the same. Told to a guest too, of one they see
+    nothing of, but not which: two of a name would confuse everyone once they do. */
 async function freeName(tx: Db, access: ProjectAccess, name: string, id: string): Promise<void> {
-  if (name.toLowerCase() === 'main') throw new V2Error(400, 'bad_request');
-  const [branch] = rowsOf<{ id: string; name: string }>(await tx.execute(sql`select id, name from project_branches where project_id = ${access.projectId}::uuid and removed_at is null and lower(name) = lower(${name}) and id <> ${id}::uuid`));
-  if (branch) throw syncError({ code: 'branch_exists', branch });
+  if (alike(name) === 'main') throw new V2Error(400, 'bad_request');
+  const taken = rowsOf<{ id: string; name: string; same: boolean; hidden: boolean }>(await tx.execute(sql`select id, name, lower(name) = lower(${name}) as same, guest_commit is null as hidden from project_branches
+    where project_id = ${access.projectId}::uuid and removed_at is null and id <> ${id}::uuid`)).find((one) => one.same || alike(one.name) === alike(name));
+  if (taken) throw syncError({ code: 'branch_exists', branch: access.as === 'guest' && taken.hidden ? { id, name } : { id: taken.id, name: taken.name } });
 }
 /** Members look after every branch, a guest after those they made. */
 function requireTheirs(access: ProjectAccess, userId: string, { made_by }: Row): void {
@@ -65,7 +66,7 @@ export async function createBranch(data: Data, caller: Caller, projectId: string
       if (!before.here) throw new V2Error(400, 'bad_request');
       const { id, name, commit } = await branchAt(tx, access, asked.id);
       if (!await comesFrom(tx, commit, asked.from)) throw syncError({ code: 'branch_exists', branch: { id, name } });
-      return refState(tx, access, id);
+      return refState(tx, access, caller.userId, id);
     }
     await requireHosting(tx, access.workspaceId);
     const given = (sha: SQL) => sql`exists (select 1 from project_objects o where o.project_id = ${projectId}::uuid and o.sha = ${sha} and o.leased_until is null)`;
@@ -77,7 +78,7 @@ export async function createBranch(data: Data, caller: Caller, projectId: string
       (select c.sha from project_commits c where c.project_id = ${projectId}::uuid and c.sha in ${reached(sql`select ${asked.from}::text`)} and ${given(sql`c.sha`)} order by c.seq desc limit 1), ${userId}, ${access.as})`);
     await settle(tx, projectId, await libraryOf(tx, access.workspaceId));
     await touch(tx, projectId);
-    return refState(tx, access, asked.id);
+    return refState(tx, access, userId, asked.id);
   });
 }
 
@@ -86,7 +87,7 @@ export const renameBranch = (data: Data, caller: Caller, projectId: string, id: 
   requireTheirs(access, caller.userId, await branchAt(tx, access, id));
   await freeName(tx, access, name, id);
   await tx.execute(sql`update project_branches set name = ${name} where id = ${id}::uuid`);
-  return refState(tx, access, id);
+  return refState(tx, access, caller.userId, id);
 });
 
 /** Takes a branch away, for everyone, as whoever does it last saw it. */
@@ -95,7 +96,7 @@ export const removeBranch = (data: Data, caller: Caller, projectId: string, id: 
   if (!row) throw notFound();
   requireTheirs(access, caller.userId, row);
   if (row.removed) return;
-  if (row.commit !== commit) throw syncError({ code: 'moved', refs: await refState(tx, access, id) });
+  if (row.commit !== commit) throw syncError({ code: 'moved', refs: await refState(tx, access, caller.userId, id) });
   await tx.execute(sql`update project_branches set removed_at = now(), removed_by = ${caller.userId}, removed_as = ${access.as} where id = ${id}::uuid`);
   await settle(tx, projectId, await libraryOf(tx, access.workspaceId));
   await record(tx, access.workspaceId, caller.userId, 'branch_removed', { project: await about(tx, projectId), branch: { id, name: row.name } });
@@ -113,7 +114,7 @@ export const restoreBranch = (data: Data, caller: Caller, projectId: string, id:
     await touch(tx, projectId);
     await record(tx, access.workspaceId, caller.userId, 'branch_restored', { project: await about(tx, projectId), branch: { id, name: name ?? row.name } });
   }
-  return refState(tx, access, id);
+  return refState(tx, access, caller.userId, id);
 });
 
 /** Refuses a version the project doesn't have, or that isn't the caller's to read. */
