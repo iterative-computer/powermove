@@ -2928,6 +2928,11 @@ impl Builtins {
             "runtime.engine('export.destinationObserve',{});__pmBuiltin.publish()", destination
         ))
     }
+    /// Who else could render the open project, and how what was asked of them
+    /// goes; null where it isn't shared.
+    pub fn observe_export_ask(&self, ask: Value) -> Result<Ticket<Evaluation>> {
+        self.realm_of("export")?.eval(format!("runtime.engine('export.askObserve',{ask});__pmBuiltin.publish()"))
+    }
     /// Native shell facts, scoped to this window. Changes wake only the chrome realm.
     pub fn update_status_bar(&self, state: Value) {
         {
@@ -4437,6 +4442,15 @@ impl EngineProxy for Broker {
                     backend.native.export["destination"] = input.clone();
                 }
                 backend.native.export["destinationChoosing"] = json!(false);
+                backend.native.export["sequence"] = json!(backend.native.export["sequence"].as_u64().unwrap_or(0) + 1);
+                Ok(Value::Null)
+            }
+            "export.askObserve" => {
+                let mut backend = entry.backend.shared();
+                match input {
+                    Value::Null => _ = backend.native.export.as_object_mut().map(|export| export.remove("ask")),
+                    ask => backend.native.export["ask"] = ask.clone(),
+                }
                 backend.native.export["sequence"] = json!(backend.native.export["sequence"].as_u64().unwrap_or(0) + 1);
                 Ok(Value::Null)
             }

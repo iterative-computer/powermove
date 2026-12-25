@@ -2458,6 +2458,13 @@ impl ProMedia {
             let _ = inner.events.try_send(Event::Renditions);
         });
     }
+    /// The assets of `project` this Mac has only a shared project's small
+    /// copy of.
+    pub(crate) fn only_small(&self, project: &str) -> BTreeSet<String> {
+        let state = self.inner.state.lock().unwrap();
+        let assets = state.index.assets.get(project).into_iter().flatten();
+        assets.filter(|(_, content)| content.starts_with("small:")).map(|(id, _)| id.clone()).collect()
+    }
     /// Originals open projects name are on this Mac since.
     pub(crate) fn originals_arrived(&self) {
         let _ = self.inner.events.try_send(Event::Originals);
@@ -2686,9 +2693,10 @@ impl crate::session::Controller {
         else {
             return 0;
         };
+        let small = &self.builtins.small;
         self.builtins
             .media_runtime
-            .missing(assets.keys().filter_map(|k| k.as_str()))
+            .missing(assets.keys().filter_map(|k| k.as_str()).filter(|id| !small.contains(*id)))
     }
     /// The status line's offline count, pressed: the Project panel lists the
     /// missing files.

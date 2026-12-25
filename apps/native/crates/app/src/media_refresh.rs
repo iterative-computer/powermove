@@ -401,9 +401,19 @@ impl Controller {
         if let Some(project) = self.session.as_ref().map(|s| s.project.clone()) {
             let assets = self.project_assets();
             self.pro_media.decorate(&project, &mut media, &assets);
-            // A shared project's footage on its way here isn't offline.
+            let mut small = self.pro_media.only_small(&project);
+            small.retain(|id| !media.originals.contains_key(id) && media.proxies.contains_key(id));
+            if small != *self.builtins.small {
+                self.builtins.small = small.into();
+                self.builtins.media_observed += 1;
+            }
+            // A shared project's footage on its way here isn't offline, and
+            // what plays from its small copy is here.
             if matches!(self.sync.footage, crate::collab::sync::Footage::Coming(_)) {
-                let coming = assets.into_iter().filter(|id| !media.originals.contains_key(id));
+                let small = &self.builtins.small;
+                let coming = assets
+                    .into_iter()
+                    .filter(|id| !media.originals.contains_key(id) && !small.contains(id));
                 media.resolving.extend(coming);
             }
         }

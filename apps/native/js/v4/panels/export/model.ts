@@ -118,8 +118,29 @@ export type ProjectExtension = {
   bytes: number;
   status: "included" | "excluded" | "storeOnly" | "unavailable" | "invalid";
 };
+/** Who else could render a shared project, and how the last one asked for
+ * goes. Absent for any other project. */
+export interface Asking {
+  /** Null while they are looked up. */
+  people: { id: string; name: string; note: string; can: boolean }[] | null;
+  /** Why nobody can be asked. */
+  problem: string | null;
+  /** Something is asked for already. */
+  waits: boolean;
+  /** Goes up when the host turns the sheet to asking someone. */
+  wanted: number;
+  line: null | {
+    title: string;
+    note: string;
+    value?: number;
+    warning?: boolean;
+    action: null | { id: string; label: string };
+    closes: boolean;
+  };
+}
 export interface ExportSnapshot {
   queue?: QueueJob[];
+  ask?: Asking;
   destination?: { path: string; format: Format };
   destinationChoosing?: boolean;
   version: 1;
@@ -197,6 +218,33 @@ function validOptions(x: unknown): x is Options {
       audioCodings.some((c) => c.v === x.audioCoding))
   );
 }
+function validAsking(x: unknown): x is Asking {
+  if (!object(x)) return false;
+  const { people, problem, line } = x;
+  return (
+    (people === null ||
+      (Array.isArray(people) &&
+        people.every(
+          (p) =>
+            object(p) &&
+            [p.id, p.name, p.note].every((v) => typeof v === "string") &&
+            typeof p.can === "boolean",
+        ))) &&
+    (problem === null || typeof problem === "string") &&
+    typeof x.waits === "boolean" &&
+    Number.isSafeInteger(x.wanted) &&
+    (line === null ||
+      (object(line) &&
+        typeof line.title === "string" &&
+        typeof line.note === "string" &&
+        typeof line.closes === "boolean" &&
+        (line.value === undefined || typeof line.value === "number") &&
+        (line.action === null ||
+          (object(line.action) &&
+            typeof line.action.id === "string" &&
+            typeof line.action.label === "string"))))
+  );
+}
 export function snapshot(value: unknown): ExportSnapshot {
   json(value);
   if (
@@ -263,6 +311,8 @@ export function snapshot(value: unknown): ExportSnapshot {
     typeof value.destinationChoosing !== "boolean"
   )
     throw new TypeError("Invalid destination picker state");
+  if (value.ask !== undefined && !validAsking(value.ask))
+    throw new TypeError("Invalid export asking state");
   const p = value.project;
   if (
     p !== null &&
@@ -388,6 +438,9 @@ export class ExportModel {
   chosenPreset = "";
   open = false;
   queueOpen = false;
+  /** Rendered here, or by someone else in the project. */
+  by: "here" | "someone" = "here";
+  private chosenPerson = "";
   error?: string;
   planningError?: string;
   presetError = false;
@@ -408,6 +461,49 @@ export class ExportModel {
   }
   get kind() {
     return kindOf(this.options.format);
+  }
+  /** Someone else is to render this. */
+  get asking() {
+    return (
+      this.by === "someone" && !!this.current.ask && this.kind === "video"
+    );
+  }
+  /** Who is asked: the one chosen, or the first who can. */
+  get person() {
+    const people = this.current.ask?.people ?? [];
+    return (
+      people.find((p) => p.can && p.id === this.chosenPerson) ??
+      people.find((p) => p.can)
+    );
+  }
+  choosePerson(id: string) {
+    this.chosenPerson = id;
+    this.changed();
+  }
+  renderBy(by: "here" | "someone") {
+    if (this.locked || this.disposed) return;
+    this.by = by;
+    this.changed();
+  }
+  get canAsk() {
+    return this.canExport && !!this.person && !this.current.ask?.waits;
+  }
+  async ask() {
+    if (!this.asking || !this.canAsk) return;
+    this.busy = true;
+    this.changed();
+    try {
+      await this.command("export.ask", {
+        to: this.person!.id,
+        options: json(this.options),
+      });
+    } finally {
+      this.busy = false;
+      this.changed();
+    }
+  }
+  async pressAsked(action: string) {
+    await this.command("export.ask.press", { action });
   }
   get destination() {
     return this.current.destination?.format === this.options.format
@@ -513,8 +609,13 @@ export class ExportModel {
     if (this.current.project?.id !== next.project?.id) {
       this.open = false;
       this.queueOpen = false;
+      this.by = "here";
       this.draftVersion++;
       replaceDraft = true;
+    }
+    if (next.ask && next.ask.wanted > (this.current.ask?.wanted ?? 0)) {
+      this.by = "someone";
+      this.queueOpen = false;
     }
     this.current = next;
     if (replaceDraft) {
@@ -869,7 +970,7 @@ export class ExportModel {
       return true;
     }
     if (key === "Enter" && !isProgress(this.current.run)) {
-      await this.start();
+      await (this.asking ? this.ask() : this.start());
       return true;
     }
     if (key === "Enter" && this.current.run.phase === "failed") {

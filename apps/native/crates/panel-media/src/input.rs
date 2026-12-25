@@ -914,6 +914,13 @@ impl MediaPanel {
                 }
                 out.effects.push(Effect::Renditions { action, assets });
             }
+            GetOriginals { all } => {
+                let assets = self.small_copies(c, r, all);
+                if assets.is_empty() {
+                    return Err(Error::InvalidTarget);
+                }
+                out.effects.push(Effect::GetOriginals(assets));
+            }
             NewComposition => out.effects.push(Effect::NewComposition),
             ImportFiles => out.effects.push(Effect::PickFiles { replace: None }),
             ImportFolder(folder) => {

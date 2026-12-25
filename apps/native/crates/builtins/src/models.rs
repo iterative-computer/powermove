@@ -3558,6 +3558,14 @@ impl Backend {
                 self.native.platform.push((command.into(), args.clone()));
                 self.export_snapshot()?
             }
+            // Someone else renders it: asked on the host, which says how it goes.
+            "export.ask" | "export.ask.press" => {
+                if command == "export.ask" {
+                    crate::delivery::options(&args["options"])?.validate()?;
+                }
+                self.native.platform.push((command.into(), args.clone()));
+                self.export_snapshot()?
+            }
             "export.reveal" | "export.dismiss" => {
                 self.native.export_open = command == "export.reveal";
                 self.native.platform.push((command.into(), args.clone()));

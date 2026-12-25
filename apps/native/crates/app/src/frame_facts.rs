@@ -4,17 +4,26 @@
 //! effect registry, the media observations), so a frame never walks the
 //! project: a walk of Paper's 867 layers in every frame made each one take
 //! 40 ms (PM-430).
+use pm_kernel::model;
+use pm_model::Node;
 use pm_shell::integration::Names;
-use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 type Registries = Arc<BTreeMap<String, Vec<pm_kernel::state::Registration>>>;
 type Publication = Arc<pm_kernel::Published>;
+type Assets = Arc<BTreeSet<String>>;
 
 #[derive(Default)]
 pub(crate) struct FrameFacts {
     layers: RefCell<Option<(Publication, Names)>>,
     effects: RefCell<Option<(Registries, Names)>>,
     offline: RefCell<Option<((Publication, u64), usize)>>,
+    /// When the open composition shows footage of the set: from, to.
+    small: RefCell<Option<((Publication, Assets), Vec<(f64, f64)>)>>,
     /// The preview rate measured while playing: since when, the frames
     /// presented then, and the last second's rate.
     preview: RefCell<Option<(std::time::Instant, u64, Option<u32>)>>,
@@ -93,6 +102,52 @@ impl FrameFacts {
         *kept = Some(((published.clone(), observed), n));
         n
     }
+    /// Whether the open composition shows any of `small` at `time`, itself or
+    /// in a composition nested in it.
+    pub fn shows_small(&self, published: Option<&Publication>, small: &Assets, time: f64) -> bool {
+        let Some(published) = published.filter(|_| !small.is_empty()) else {
+            return false;
+        };
+        let mut kept = self.small.borrow_mut();
+        let current = kept.as_ref().is_some_and(|((at, set), _)| {
+            Arc::ptr_eq(at, published) && Arc::ptr_eq(set, small)
+        });
+        if !current {
+            *kept = Some(((published.clone(), small.clone()), small_spans(&published.snapshot, small)));
+        }
+        let shown = |(from, to): &(f64, f64)| time >= *from && time < *to;
+        kept.as_ref().is_some_and(|(_, spans)| spans.iter().any(shown))
+    }
+}
+fn small_spans(snapshot: &pm_kernel::Snapshot, small: &BTreeSet<String>) -> Vec<(f64, f64)> {
+    let Some(root) = snapshot.root() else {
+        return vec![];
+    };
+    let open = model::open_comp_id(root);
+    let Some(comp) = model::comp_node(root, open.as_deref()) else {
+        return vec![];
+    };
+    let nodes: Vec<_> = model::layers_of(comp).collect();
+    let layers = snapshot.layers(None);
+    let shown = layers.iter().filter(|layer| {
+        let mut seen: BTreeSet<String> = open.iter().cloned().collect();
+        layer.visible
+            && nodes.get(layer.index).is_some_and(|node| draws(root, node, small, &mut seen))
+    });
+    shown.map(|layer| (layer.in_time, layer.out_time)).collect()
+}
+/// Whether the picture of `layer` is made from any of `small`.
+fn draws(root: &Node, layer: &Node, small: &BTreeSet<String>, seen: &mut BTreeSet<String>) -> bool {
+    let text = |key: &str| layer.get("d")?.get(key).and_then(crate::node_string);
+    if text("asset").is_some_and(|asset| small.contains(asset)) {
+        return true;
+    }
+    let Some(comp) = text("comp").filter(|comp| seen.insert((*comp).to_owned())) else {
+        return false;
+    };
+    model::comp_node(root, Some(comp)).is_some_and(|comp| {
+        model::layers_of(comp).any(|layer| draws(root, layer, small, seen))
+    })
 }
 
 #[cfg(test)]
@@ -146,6 +201,28 @@ mod tests {
         let second = start + std::time::Duration::from_secs(1);
         assert_eq!(facts.playback_state(true, 124, second), "Preview 24 fps");
         assert_eq!(facts.playback_state(false, 124, second), "Playback paused");
+    }
+    #[test]
+    fn the_viewer_says_when_what_it_shows_is_a_small_copy() {
+        let project = serde_json::json!({"id":"P","name":"Copies","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000",
+            "assets":{"boat":{"name":"Boat.mov","kind":"video"},"pier":{"name":"Pier.mov","kind":"video"}},
+            "comps":{"inner":{"name":"Inner","w":10,"h":10,"fps":30,"dur":1,"layers":[
+                {"id":"x","type":"video","name":"X","from":0,"dur":1,"on":true,"d":{"asset":"boat"}}]}},
+            "layers":[
+                {"id":"n","type":"precomp","name":"Nested","from":1,"dur":2,"on":true,"d":{"comp":"inner"}},
+                {"id":"b","type":"video","name":"Boat","from":5,"dur":1,"on":true,"d":{"asset":"boat"}},
+                {"id":"o","type":"video","name":"Off","from":8,"dur":1,"on":false,"d":{"asset":"boat"}},
+                {"id":"p","type":"video","name":"Pier","from":0,"dur":10,"on":true,"d":{"asset":"pier"}}]});
+        let desk = crate::parity_tests::Desk::new(project);
+        let facts = FrameFacts::default();
+        let published = desk.published();
+        let small = Assets::new(BTreeSet::from(["boat".to_owned()]));
+        let at = |time| facts.shows_small(Some(&published), &small, time);
+        assert_eq!([0., 1., 2.9, 3., 5.5, 6., 8.5].map(at), [false, true, true, false, true, false, false]);
+        assert!(!facts.shows_small(Some(&published), &Assets::default(), 1.));
+        let before = layer_walks();
+        (0..100).for_each(|n| _ = at(f64::from(n) / 10.));
+        assert!(layer_walks() - before <= 1);
     }
     #[test]
     fn frames_on_a_large_document_never_walk_its_layers_again() {

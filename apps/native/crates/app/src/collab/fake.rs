@@ -10,11 +10,17 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 /// The review launch's cloud; `None` in any other.
 pub fn cloud() -> Option<Cloud> {
-    static REVIEW: LazyLock<Option<Cloud>> = LazyLock::new(|| {
-        std::env::var_os("PM_NATIVE_REVIEW_CLOUD")?;
-        Some(Cloud::new(Arc::new(Fake::studio())))
-    });
-    REVIEW.clone()
+    REVIEW.clone().map(|fake| Cloud::new(fake))
+}
+static REVIEW: LazyLock<Option<Arc<Fake>>> = LazyLock::new(|| {
+    std::env::var_os("PM_NATIVE_REVIEW_CLOUD")?;
+    Some(Arc::new(Fake::studio()))
+});
+/// Has the renders of the review launch's cloud stand as `shown` says.
+pub fn show_render(shown: &str) {
+    if let Some(fake) = &*REVIEW {
+        super::fake_renders::show(&mut fake.0.lock().unwrap(), shown);
+    }
 }
 /// The person's key in a review launch: it signs without Touch ID.
 pub fn key() -> Arc<dyn Key> {
@@ -33,14 +39,20 @@ pub const ME: &str = "me";
 
 pub struct Fake(Mutex<Value>);
 
-fn person(id: &str) -> Value {
-    let (name, handle) = match id {
+fn known(id: &str) -> (&'static str, &'static str) {
+    match id {
         ME => ("Robin Vale", "robin"),
         "ana" => ("Ana Reyes", "ana"),
         "sam" => ("Sam Okafor", "sam"),
         "kit" => ("Kit Lindqvist", "kit"),
         _ => ("Noor Haddad", "noor"),
-    };
+    }
+}
+pub(super) fn name(id: &str) -> &'static str {
+    known(id).0
+}
+fn person(id: &str) -> Value {
+    let (name, handle) = known(id);
     json!({"id": id, "name": name, "handle": handle, "email": format!("{handle}@studio.example")})
 }
 fn at(day: u32) -> String {
@@ -57,11 +69,11 @@ fn project(n: u32, name: &str, of: &Value, role: &str, guests: u32, day: u32) ->
         "guests": guests, "createdAt": at(2), "updatedAt": at(day), "suspended": false,
         "deletedAt": null, "goneAt": null})
 }
-fn notice(n: u32, kind: &str, detail: Value, day: u32, read: bool) -> Value {
+pub(super) fn notice(n: u32, kind: &str, detail: Value, day: u32, read: bool) -> Value {
     json!({"id": id(n), "kind": kind, "detail": detail, "createdAt": at(day),
         "readAt": read.then(|| at(day))})
 }
-type Answer = Result<Value, (u16, &'static str)>;
+pub(super) type Answer = Result<Value, (u16, &'static str)>;
 
 impl Fake {
     /// The person's own workspace with one shared project, a team they own
@@ -497,6 +509,7 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             Ok(DONE)
         }
         ("POST", ["reports"]) => Ok(DONE),
+        (method, ["projects", _, "renders", rest @ ..]) => super::fake_renders::answer(state, method, rest, body),
         _ => Err((404, "not_found")),
     }
 }

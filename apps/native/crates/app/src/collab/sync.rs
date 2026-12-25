@@ -81,6 +81,7 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let verb = match ask {
         Ask::Push { .. } => "Pushing",
         Ask::Pull(_) | Ask::Receive(..) => "Pulling",
+        Ask::Render(_) => "Asking",
         _ => "Working",
     };
     let title = match share {
@@ -463,6 +464,9 @@ impl Controller {
     /// What came of something asked of the project.
     pub(crate) fn shared_done(&mut self, ask: Ask, done: Result<Done, Error>, cx: &mut Context<Self>) {
         self.sharing_changed(cx);
+        if matches!(ask, Ask::Render(_)) {
+            return self.asked_someone(done);
+        }
         let text = match done {
             Ok(Done::Question(asked)) => {
                 // The pull goes on with the answers.
@@ -478,7 +482,6 @@ impl Controller {
             Ok(Done::Reconnected) => return self.pull_project(cx),
             Ok(Done::Settled) if matches!(ask, Ask::AddToMine(..)) => Some("It’s in your Library now.".to_owned()),
             Ok(Done::Settled) => None,
-            // Nothing in the window asks for a render yet.
             Ok(Done::PushFirst | Done::Asked(_)) => None,
             Ok(Done::UpToDate) => Some("Everyone has the same version.".to_owned()),
             Ok(Done::Pushed(sent)) => {

@@ -46,6 +46,8 @@ pub struct Frozen {
     replace: bool,
     /// The person chose Export Without Them: offline clips are left out.
     without_offline: bool,
+    /// Clips it draws from their small copies, as the person chose, by name.
+    small: Vec<String>,
 }
 #[derive(Default)]
 pub struct Run {
@@ -304,6 +306,7 @@ impl Controller {
         if retry {
             self.message.clear();
         }
+        let from_small = std::mem::take(&mut self.builtins.export_small);
         let saved = if retry {
             self.builtins.export_retry.clone().map(|mut frozen| {
                 frozen.without_offline |= without;
@@ -335,6 +338,17 @@ impl Controller {
             };
             (p, typed, self.media.clone(), self.time())
         };
+        let (mut media, mut small) = (media, saved.as_ref().map(|f| f.small.clone()).unwrap_or_default());
+        if saved.is_none() {
+            let clips = self.small_clips(&p, &media, &typed);
+            if !clips.is_empty() && !from_small {
+                return self.ask_about_small(clips, options, enqueue, cx);
+            }
+            for clip in clips {
+                media.originals.insert(clip.asset.clone(), media.proxies[&clip.asset].clone());
+                small.push(clip.name);
+            }
+        }
         // Export Without Them is asked once per project in a session.
         if without {
             self.builtins
@@ -618,6 +632,7 @@ impl Controller {
                 destination,
                 replace,
                 without_offline,
+                small,
             };
             if enqueue {
                 let queue_runtime = runtime.clone();
@@ -741,6 +756,14 @@ impl Controller {
             });
         })
         .detach();
+    }
+}
+/// What the file says of clips drawn from small copies.
+fn small_note(clips: &[String]) -> Option<String> {
+    match clips {
+        [] => None,
+        [one] => Some(format!("“{one}” is from its small copy.")),
+        all => Some(format!("{} clips are from small copies.", all.len())),
     }
 }
 async fn observe(runtime: &pm_builtins::Builtins, run: Value) {
@@ -1278,10 +1301,9 @@ async fn execute_inner(
                         );
                         write_sidecars(&files, frozen.replace)?;
                     }
-                    Ok(Finished {
-                        path,
-                        notes: final_status.notes,
-                    })
+                    let mut notes = final_status.notes;
+                    notes.extend(small_note(&frozen.small));
+                    Ok(Finished { path, notes })
                 }
                 JobState::Cancelled => Err("cancelled".into()),
                 _ => Err(final_status.error.map_or_else(
@@ -1636,7 +1658,7 @@ impl Frozen {
             "options": self.options, "originals": self.media.originals, "proxies":self.media.proxies,
             "resources":self.resources, "extensionBundle":self.extensions.queued(),
             "playhead":self.playhead, "destination":self.destination,
-            "replace": self.replace, "withoutOffline":self.without_offline, "fonts":self.fonts}))
+            "replace": self.replace, "withoutOffline":self.without_offline, "small":self.small, "fonts":self.fonts}))
     }
     fn restore(record: &Value, template: &pm_kernel::Published, id: u64) -> Result<Self, String> {
         let mut publication = template.clone();
@@ -1653,7 +1675,9 @@ impl Frozen {
             playhead: record["playhead"].as_f64().unwrap_or(0.), destination:serde_json::from_value(record["destination"].clone()).map_err(|e|e.to_string())?,
             fonts: serde_json::from_value::<Option<pm_engine_service::project_fonts::JobFontSet>>(record["fonts"].clone())
                 .map_err(|e|e.to_string())?.map(|fonts| fonts.reopened()).transpose()?,
-            replace:record["replace"] == true, without_offline:record["withoutOffline"] == true })
+            replace:record["replace"] == true, without_offline:record["withoutOffline"] == true,
+            // One queued by an older version never drew from them.
+            small: serde_json::from_value(record["small"].clone()).unwrap_or_default() })
     }
 }
 impl Controller {
@@ -1843,6 +1867,7 @@ mod frozen_queue_tests {
             destination: directory.path().join("launch-video.mp4"),
             replace: false,
             without_offline: false,
+            small: vec![],
         };
         let run = Arc::new(Run::default());
         let (result, history) = start_tracked_export(
@@ -1910,7 +1935,7 @@ mod frozen_queue_tests {
         let frozen = Frozen { publication:publication.clone(), queue:None, options,
             media, resources:Arc::default(), extensions:Arc::new(extensions),
             playhead:1.25, fonts:None, destination:PathBuf::from("/exports/Film.pmv"),
-            replace:false, without_offline:false };
+            replace:false, without_offline:false, small:vec!["Boat.mov".into()] };
         let record = frozen.record().unwrap();
         let mut changed = (*publication).clone();
         changed.snapshot.document = Arc::new(pm_model::Document::new(Some(pm_model::json::parse(r#"{"name":"Other project","layers":[]}"#).unwrap()), 99));

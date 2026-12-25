@@ -16,13 +16,14 @@ use pm_cloud_client::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 pub mod agent;
+pub mod ask_render;
 pub mod ask_sheet;
 mod asking;
 pub mod conflict_sheet;
@@ -31,6 +32,8 @@ pub mod extensions;
 pub mod fake;
 #[cfg(debug_assertions)]
 pub mod fake_project;
+#[cfg(debug_assertions)]
+mod fake_renders;
 mod form;
 mod held;
 pub(crate) mod history;
@@ -41,9 +44,12 @@ pub mod notices;
 pub mod payer;
 mod paying;
 pub mod person;
+pub mod render_sheet;
+pub mod renders;
 pub mod report_sheet;
 pub mod settings;
 pub mod share_sheet;
+mod small_sheet;
 pub mod sync;
 pub mod team_sheet;
 pub mod told;
@@ -55,6 +61,9 @@ const FILE: &str = "workspaces.json";
 /// How long what was read stands before Home or the app coming forward asks
 /// again.
 const FRESH: Duration = Duration::from_secs(30);
+/// How often who shares projects is asked for in the background: somebody may
+/// wait for them.
+const LOOK: Duration = Duration::from_secs(120);
 
 /// What the cloud says of the person's workspaces, all at once.
 #[derive(Clone, Debug, Default)]
@@ -84,6 +93,8 @@ pub struct Collab {
     reading: bool,
     again: bool,
     read_at: Option<Instant>,
+    /// The notices there were at the last read: a newer one is news.
+    seen: Option<BTreeSet<String>>,
     error: Option<Error>,
     profile: PathBuf,
     page: settings::Page,
@@ -103,6 +114,7 @@ pub fn init(profile: &std::path::Path, cx: &mut App) {
         reading: false,
         again: false,
         read_at: None,
+        seen: None,
         error: None,
         profile: profile.to_owned(),
         page: Default::default(),
@@ -111,6 +123,18 @@ pub fn init(profile: &std::path::Path, cx: &mut App) {
     crate::cloud::on_change(cx, account_changed);
     let who = crate::cloud::identity(cx);
     account_changed(who, cx);
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(LOOK).await;
+            cx.update(|cx| {
+                let shares = |c: &Collab| !(c.scope.shared.is_empty() && c.scope.teams.is_empty());
+                if cx.try_global::<Collab>().is_some_and(shares) {
+                    refresh_if_old(cx);
+                }
+            });
+        }
+    })
+    .detach();
 }
 fn account_changed(who: Option<String>, cx: &mut App) {
     let collab = cx.global_mut::<Collab>();
@@ -129,6 +153,7 @@ fn account_changed(who: Option<String>, cx: &mut App) {
     collab.account = who;
     collab.lists = None;
     collab.read_at = None;
+    collab.seen = None;
     collab.error = None;
     cx.global_mut::<Collab>().library = Default::default();
     settings::forget(cx);
@@ -242,7 +267,18 @@ pub fn refresh(cx: &mut App) {
                     teams.map(|w| (w.id.to_string(), w.name.clone())).collect();
                 collab.scope.shared = lists.shared.clone();
                 keep(collab, account);
+                let now = lists.notices.iter().map(|notice| notice.id.to_string()).collect();
+                let seen = collab.seen.replace(now);
+                let news: Vec<_> = (lists.notices.iter())
+                    .filter(|notice| seen.as_ref().is_some_and(|seen| !seen.contains(notice.id.as_str())))
+                    .filter_map(|notice| {
+                        Some((notices::aloud(&notice.kind)?, notices::text(&notice.kind, &notice.detail)?))
+                    })
+                    .collect();
                 collab.lists = Some(lists);
+                for (title, body) in news {
+                    crate::notifications::background(title, &body, cx);
+                }
             }
             Err(error) => collab.error = Some(error),
         }
@@ -423,8 +459,20 @@ pub fn review(sheet: &str, cx: &mut App) {
         fake_project::show(state);
         return editor.update(cx, |v, cx| {
             v.sync = Default::default();
+            if state == "small" {
+                v.review_small(cx);
+            }
             crate::sharing::look_afresh(v, cx)
         });
+    }
+    if let Some(state) = sheet.strip_prefix("render/") {
+        fake::show_render(state);
+        if state.starts_with("to-me")
+            && let (Ok(project), Ok(render)) = (id(&fake::id(fake_renders::PROJECT)), id(&fake::id(fake_renders::THEIRS)))
+        {
+            render_sheet::open(&project, &render, at, cx);
+        }
+        return;
     }
     match sheet {
         "team" => team_sheet::open("", Default::default(), &at.window, &at.tokens, cx, |_, _| {}),

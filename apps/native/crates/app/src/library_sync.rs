@@ -368,12 +368,15 @@ fn read_listed(cx: &mut App) {
     .detach();
 }
 fn look_busy(cx: &App) {
-    let busy = crate::export_coordinator::exporting()
+    cx.global::<Syncs>().busy.store(at_work(cx), Ordering::Relaxed);
+}
+/// Whether the person plays, exports or has an edit under way.
+pub(crate) fn at_work(cx: &App) -> bool {
+    crate::export_coordinator::exporting()
         || crate::entry::editors(cx).iter().any(|editor| {
             let editor = editor.read(cx);
             editor.playing() || editor.published.as_ref().is_some_and(|p| p.entry.is_some())
-        });
-    cx.global::<Syncs>().busy.store(busy, Ordering::Relaxed);
+        })
 }
 
 /// This Mac's key for `account`'s Library, which asks nobody. Debug builds

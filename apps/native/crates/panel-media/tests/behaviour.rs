@@ -754,6 +754,39 @@ fn batch_context_menu_manages_the_selected_videos_renditions_and_deletes() {
     }));
 }
 #[test]
+fn the_originals_of_small_copies_are_got_for_the_selection_or_all() {
+    let (c, mut p, mut r) = setup();
+    let get = |all| MenuCommand::GetOriginals { all };
+    let entry = |p: &mut MediaPanel, r: &Runtime, id: Option<ItemId>, all| {
+        let entries = p.menu(&c, r, id).unwrap().entries;
+        entries.into_iter().find(|e| e.command == get(all)).map(|e| e.enabled)
+    };
+    // Nothing plays from a small copy: nothing is said about it.
+    assert_eq!(entry(&mut p, &r, Some(asset("a")), false), None);
+    assert_eq!(entry(&mut p, &r, None, true), None);
+    r.states.get_mut("a").unwrap().small = Some(SmallCopy::Here);
+    r.states.get_mut("e").unwrap().small = Some(SmallCopy::Here);
+    assert_eq!(entry(&mut p, &r, Some(asset("a")), false), Some(true));
+    let o = invoke(&mut p, &c, &r, get(false));
+    assert!(o.effects.contains(&Effect::GetOriginals(vec!["a".into()])));
+    let o = invoke(&mut p, &c, &r, get(true));
+    assert!(o.effects.contains(&Effect::GetOriginals(vec!["a".into(), "e".into()])));
+    // No proxy can be made from a small copy, and it isn't a file of theirs.
+    let commands = p.menu(&c, &r, Some(asset("a"))).unwrap().entries;
+    assert!(commands.iter().all(|e| !matches!(e.command, MenuCommand::Reveal(_))));
+    assert!(commands.contains(&MenuEntry {
+        command: MenuCommand::Rendition(RenditionAction::CreateProxy),
+        enabled: false,
+        checked: false,
+    }));
+    // On its way, or nowhere to be had.
+    r.states.get_mut("a").unwrap().small = Some(SmallCopy::Getting { percent: 4 });
+    r.states.get_mut("e").unwrap().small = Some(SmallCopy::Only("On Ana’s drive".into()));
+    assert_eq!(entry(&mut p, &r, Some(asset("a")), false), Some(false));
+    assert_eq!(entry(&mut p, &r, None, true), Some(false));
+    assert!(p.dispatch(&c, &r, Input::Invoke(get(true))).is_err());
+}
+#[test]
 fn context_menu_selection_emits_preview_cleanup() {
     let (c, mut p, r) = setup();
     double(&mut p, &c, &r, "a");

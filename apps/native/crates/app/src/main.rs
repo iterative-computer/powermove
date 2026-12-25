@@ -871,6 +871,7 @@ fn main() -> Result<()> {
                 cloud::init(profile.clone(), cx);
                 collab::init(&profile, cx);
                 sharing::init(cx);
+                collab::renders::init(cx);
                 library_sync::init(entity.read(cx).kernel.clone(), cx);
                 let opening = entry::take_for_new_window(cx)
                     .or_else(|| launch.take().map(entry::Pending::File));

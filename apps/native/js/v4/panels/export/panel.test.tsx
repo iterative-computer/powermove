@@ -1312,3 +1312,69 @@ test("interrupted exports offer Retry and Remove without enabling Render Pending
   expect(named(f.root, "export.queue.render").props.disabled).toBe(true);
   await f.root.dispose();
 });
+
+const people = [
+  { id: "ana", name: "Ana Reyes", note: "Their Mac doesn’t have “Boat.mov”.", can: false },
+  { id: "sam", name: "Sam Okafor", note: "Powermove is open on their Mac.", can: true },
+];
+const asking = (more: Partial<NonNullable<ExportSnapshot["ask"]>> = {}) => ({
+  people,
+  problem: null,
+  waits: false,
+  wanted: 0,
+  line: null,
+  ...more,
+});
+test("a shared project can be rendered by someone who has all of it", async () => {
+  const s = initial();
+  s.ask = asking();
+  const f = await mounted(s);
+  // Until the person turns to them, the sheet is only one row longer.
+  expect(read(f.commits).lines.filter((l) => !ready.lines.includes(l))).toEqual([
+    'RadioGroup "Rendered By"',
+    'RadioButton "This Mac" on',
+    'RadioButton "Ask Someone" off',
+  ]);
+  f.model.renderBy("someone");
+  await Bun.sleep(5);
+  const now = read(f.commits).lines;
+  expect(now).toContain('ComboBox "Person" = "Sam Okafor": Ana Reyes (disabled) | Sam Okafor');
+  expect(now).toContain('"Powermove is open on their Mac."');
+  // What is this Mac's own business isn't asked of theirs.
+  for (const gone of ["Destination", "Use Proxies", "Caption File", "Add to Queue", "Export\""])
+    expect(now.filter((l) => l.startsWith("Button") || l.startsWith("Switch") || l.startsWith("Group") || l.startsWith("ComboBox")).some((l) => l.includes(gone))).toBe(false);
+  await event(f.root, named(f.root, "export.ask").id, "click");
+  await Bun.sleep(0);
+  const sent = f.requests.map((r) => r.operation as any).find((op) => op.command === "export.ask");
+  expect(sent.args.to).toBe("sam");
+  expect(sent.args.options.format).toBe("mp4");
+  await f.root.dispose();
+});
+test("how it goes stays in the sheet, whoever renders the next one", async () => {
+  const s = initial();
+  s.ask = asking({
+    waits: true,
+    line: { title: "Sam Okafor is rendering it", note: "42 %", value: 0.42, action: { id: "cancel", label: "Cancel" }, closes: false },
+  });
+  const f = await mounted(s);
+  expect(read(f.commits).lines).toContain('"Sam Okafor is rendering it"');
+  await event(f.root, named(f.root, "export.asked.cancel").id, "click");
+  expect(f.requests.some((r) => JSON.stringify(r).includes('"action":"cancel"'))).toBe(true);
+  f.model.renderBy("someone");
+  await Bun.sleep(5);
+  expect(f.model.canAsk).toBe(false);
+  await f.root.dispose();
+});
+test("nobody who can: the sheet says why, and the host can turn it to them", async () => {
+  const s = initial();
+  s.ask = asking({ people: [], problem: "Nobody else had Powermove open this week." });
+  const f = await mounted(s);
+  await f.model.connect("export.fixture");
+  s.ask = { ...s.ask, wanted: 1 };
+  await f.publish(s);
+  await Bun.sleep(5);
+  expect(f.model.by).toBe("someone");
+  expect(read(f.commits).lines).toContain('"Nobody else had Powermove open this week."');
+  expect(f.model.canAsk).toBe(false);
+  await f.root.dispose();
+});

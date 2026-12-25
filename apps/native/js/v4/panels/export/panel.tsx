@@ -117,6 +117,102 @@ function Action(props: {
   const { primary, ...rest } = props;
   return <UI.PushButton {...rest} role={primary ? "default" : "normal"} />;
 }
+/** Who is asked, with what is known of their Mac. */
+function Person({ model, busy }: { model: ExportModel; busy: boolean }) {
+  const ask = model.state.ask!;
+  const people = ask.people ?? [];
+  // Nobody can: what the first of them lacks says why.
+  const person = model.person ?? people[0];
+  return (
+    <UI.FormRow
+      id="export.row.person"
+      label="Person"
+      detail={ask.problem ?? person?.note ?? "Looking for who can…"}
+      control={
+        people.length ? (
+          <UI.PopUpButton
+            id="export.person"
+            label="Person"
+            title={person?.note}
+            value={model.person?.id ?? ""}
+            options={[
+              ...(model.person
+                ? []
+                : [{ v: "", label: "Nobody Can Now", disabled: true }]),
+              ...people.map((p) => ({
+                v: p.id,
+                label: p.name,
+                disabled: !p.can,
+                ...(p.can ? {} : { detail: p.note }),
+              })),
+            ]}
+            disabled={busy || !model.person}
+            onChange={(e) => model.choosePerson(String(e.value))}
+          />
+        ) : null
+      }
+    />
+  );
+}
+/** How the last one asked for goes. */
+function AskedLine(props: {
+  model: ExportModel;
+  watch: (job: Promise<unknown>) => void;
+}) {
+  const { model, watch } = props;
+  const asked = model.state.ask?.line;
+  if (!asked) return null;
+  const { action } = asked;
+  return (
+    <div
+      id="export.asked"
+      role="status"
+      label={`${asked.title}. ${asked.note}`}
+      style={{ ...stack, gap: token("space.sm"), flexShrink: 0 }}
+    >
+      {asked.value !== undefined ? (
+        <UI.ProgressRow
+          id="export.asked.progress"
+          label={asked.title}
+          value={asked.value}
+          children={[]}
+        />
+      ) : null}
+      <div style={{ ...line, gap: token("space.md") }}>
+        <div style={{ ...stack, flexGrow: 1, overflow: "hidden" }}>
+          <text
+            style={
+              asked.warning
+                ? { ...detail, color: token("colors.warning") }
+                : text
+            }
+          >
+            {asked.title}
+          </text>
+          {asked.note ? <text style={detail}>{asked.note}</text> : null}
+        </div>
+        <div style={actions}>
+          {asked.closes ? (
+            <Action
+              id="export.asked.close"
+              label="Close"
+              disabled={model.pending}
+              onClick={() => watch(model.pressAsked("close"))}
+            />
+          ) : null}
+          {action ? (
+            <Action
+              id={`export.asked.${action.id}`}
+              label={action.label}
+              disabled={model.pending}
+              onClick={() => watch(model.pressAsked(action.id))}
+            />
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
 export interface ExportSheetProps {
   model: ExportModel;
   anchor: number;
@@ -519,6 +615,33 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
             }}
           >
             <Group label="Output">
+              {s.ask && model.kind === "video" ? (
+                <UI.FormRow
+                  id="export.row.by"
+                  label="Rendered By"
+                  detail={
+                    model.asking
+                      ? "They see your version and these settings, and say yes with Touch ID. The video comes back here."
+                      : undefined
+                  }
+                  control={
+                    <UI.SegmentedControl
+                      id="export.by"
+                      label="Rendered By"
+                      value={model.by}
+                      disabled={busy}
+                      options={[
+                        { id: "here", label: "This Mac" },
+                        { id: "someone", label: "Ask Someone" },
+                      ]}
+                      onChange={(by) =>
+                        model.renderBy(by as "here" | "someone")
+                      }
+                    />
+                  }
+                />
+              ) : null}
+              {model.asking ? <Person model={model} busy={busy} /> : null}
               {select(
                 "format",
                 formats
@@ -665,34 +788,36 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                 </FormRow>
               ) : null}
               {shows(o, "fps") ? select("fps", rateOptions(o.fps)) : null}
-              <UI.FormRow
-                id="export.row.destination"
-                label="Destination"
-                control={
-                  <div style={{ ...cluster, flexGrow: 1, overflow: "hidden" }}>
-                    <text
-                      id="export.destination"
-                      title={model.destination?.path}
-                      style={{
-                        ...detail,
-                        flexGrow: 1,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {model.destination?.path.split(/[\\/]/).at(-1) ??
-                        `${p.name}.${extensions[o.format]}`}
-                    </text>
-                    <Action
-                      id="export.destination.choose"
-                      label={s.destinationChoosing ? "Choosing…" : "Choose…"}
-                      disabled={busy}
-                      onClick={() => watch(model.chooseDestination())}
-                    />
-                  </div>
-                }
-              />
+              {model.asking ? null : (
+                <UI.FormRow
+                  id="export.row.destination"
+                  label="Destination"
+                  control={
+                    <div style={{ ...cluster, flexGrow: 1, overflow: "hidden" }}>
+                      <text
+                        id="export.destination"
+                        title={model.destination?.path}
+                        style={{
+                          ...detail,
+                          flexGrow: 1,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {model.destination?.path.split(/[\\/]/).at(-1) ??
+                          `${p.name}.${extensions[o.format]}`}
+                      </text>
+                      <Action
+                        id="export.destination.choose"
+                        label={s.destinationChoosing ? "Choosing…" : "Choose…"}
+                        disabled={busy}
+                        onClick={() => watch(model.chooseDestination())}
+                      />
+                    </div>
+                  }
+                />
+              )}
             </Group>
             {model.kind !== "project" ? (
               <Group label="Rendering">
@@ -734,10 +859,11 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                   </FormRow>
                 ) : null}
 
-                {p.studio && o.format !== "json"
+                {/* Someone else renders with the composition’s own 3D quality. */}
+                {p.studio && o.format !== "json" && !model.asking
                   ? select("studioQuality", studioQualities(p.studio.saved))
                   : null}
-                {p.studio?.estimate && o.format !== "json" ? (
+                {p.studio?.estimate && o.format !== "json" && !model.asking ? (
                   // The estimate is the decision this group exists for: its
                   // own row, in the text colour, beside the preset it prices.
                   <FormRow name="studioTime" help={help("studioTime")}>
@@ -760,7 +886,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                     </text>
                   </FormRow>
                 ) : null}
-                {p.studio && o.format !== "json"
+                {p.studio && o.format !== "json" && !model.asking
                   ? toggle("studioReducedSize")
                   : null}
                 {shows(o, "mblur") ? toggle("mblur") : null}
@@ -769,13 +895,15 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                   ? select("audioCoding", audioCodings)
                   : null}
                 {shows(o, "alpha") ? toggle("alpha") : null}
-                {shows(o, "useProxies") ? toggle("useProxies") : null}
+                {shows(o, "useProxies") && !model.asking
+                  ? toggle("useProxies")
+                  : null}
               </Group>
             ) : null}
             {p.captionLayers && model.kind !== "project" ? (
               <Group label="Captions">
                 {toggle("captionsBurn")}
-                {model.kind === "video"
+                {model.kind === "video" && !model.asking
                   ? select("captionsSidecar", sidecars)
                   : null}
               </Group>
@@ -867,6 +995,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
           >
             {summary}
           </text>
+          <AskedLine model={model} watch={watch} />
           {s.run.phase === "done" && !rendering ? (
             <div
               id="export.completed"
@@ -977,22 +1106,34 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
         </UI.ToolbarItem>
         {!currentProgress ? (
           <div style={actions}>
-            <Action
-              id="export.queue.add"
-              label="Add to Queue"
-              disabled={!model.canExport}
-              onClick={() => watch(model.addToQueue())}
-            />
-            <Action
-              id="export.start"
-              label={model.startWanted ? "Preparing…" : "Export"}
-              primary
-              disabled={!model.canExport && !model.canPress}
-              onClick={() => {
-                model.backToSettings();
-                watch(model.start());
-              }}
-            />
+            {model.asking && !model.queueOpen ? (
+              <Action
+                id="export.ask"
+                label="Ask"
+                primary
+                disabled={!model.canAsk}
+                onClick={() => watch(model.ask())}
+              />
+            ) : (
+              <>
+                <Action
+                  id="export.queue.add"
+                  label="Add to Queue"
+                  disabled={!model.canExport}
+                  onClick={() => watch(model.addToQueue())}
+                />
+                <Action
+                  id="export.start"
+                  label={model.startWanted ? "Preparing…" : "Export"}
+                  primary
+                  disabled={!model.canExport && !model.canPress}
+                  onClick={() => {
+                    model.backToSettings();
+                    watch(model.start());
+                  }}
+                />
+              </>
+            )}
           </div>
         ) : null}
       </div>
