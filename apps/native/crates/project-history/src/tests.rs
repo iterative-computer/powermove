@@ -9,6 +9,8 @@ use std::{
     rc::Rc,
 };
 
+mod branches;
+
 fn me() -> Author {
     Author::person(Some("Jo"))
 }
@@ -657,7 +659,7 @@ fn what_is_unsent_counts_what_somebody_changed() {
     noting.insert("more.json".into(), b"{}\n".to_vec());
     // As a pull ends: a version of its own that joins the two.
     let joined = s.history.commit_merge(noting.clone(), [mine, noted], &me(), "Pulled 1 change").unwrap();
-    s.history.existing().unwrap().point(crate::MAIN, joined, Some(mine)).unwrap();
+    s.history.existing().unwrap().point("refs/heads/main", joined, Some(mine)).unwrap();
     assert_eq!(s.history.unsent_made().unwrap(), (1, true));
     noting.remove("more.json");
     s.commit(noting, &me(), SAVED).unwrap();
@@ -694,7 +696,7 @@ fn who_changed_a_file_is_who_made_the_change_not_who_pulled_it() {
     let theirs = commit(&[one], with("New", "1"), &kit, "Kit's");
     let ours = s.commit(with("Old", "2"), &me(), SAVED).unwrap().id();
     let both = s.history.commit_merge(with("New", "2"), [ours, theirs], &me(), "Pulled").unwrap();
-    s.history.existing().unwrap().point(crate::MAIN, both, Some(ours)).unwrap();
+    s.history.existing().unwrap().point("refs/heads/main", both, Some(ours)).unwrap();
     let last = s.commit(with("New", "3"), &me(), SAVED).unwrap().id();
     let touched = s.history.touched("title", 9).unwrap();
     let said: Vec<_> = touched.iter().map(|t| (t.version.id, t.version.author.as_str())).collect();

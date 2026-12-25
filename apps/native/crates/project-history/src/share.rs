@@ -1,5 +1,5 @@
 //! What a push sends of a history and a pull adds to it.
-use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, MAIN, ObjectId, ProjectHistory, Result, Version, storage};
+use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Version, storage};
 use pm_ext_history::repo::Repo;
 use pm_model::shared_tree::LOCKS;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -61,7 +61,7 @@ impl ProjectHistory {
         let Some(repo) = self.repo()? else {
             return Ok(vec![]);
         };
-        repo.since_in_order(self.head()?, self.cloud_head()?)?
+        repo.since_in_order(self.head()?, self.sent()?)?
             .into_iter()
             .map(|id| Ok(repo.version(id)?))
             .collect()
@@ -72,7 +72,7 @@ impl ProjectHistory {
         let Some(repo) = self.repo()? else {
             return Ok((0, false));
         };
-        let unsent = repo.since_in_order(self.head()?, self.cloud_head()?)?;
+        let unsent = repo.since_in_order(self.head()?, self.sent()?)?;
         let mut changes = 0;
         for id in &unsent {
             changes += usize::from(made(&repo, *id)?);
@@ -87,7 +87,7 @@ impl ProjectHistory {
         };
         let mut known: HashMap<ObjectId, HashSet<(String, ObjectId)>> = HashMap::new();
         let mut out = vec![];
-        for id in repo.since_in_order(self.head()?, self.cloud_head()?)? {
+        for id in repo.since_in_order(self.head()?, self.sent()?)? {
             let parents = repo.parents(id)?;
             for id in parents.iter().chain([&id]) {
                 if !known.contains_key(id) {
@@ -120,7 +120,7 @@ impl ProjectHistory {
     }
     /// Whether everything the cloud's newest version has is in this Mac's.
     pub fn has_cloud(&self) -> Result<bool> {
-        match (self.head()?, self.cloud_head()?) {
+        match (self.head()?, self.sent()?) {
             (Some(head), Some(cloud)) => Ok(self.existing()?.contains(head, cloud)?),
             (None, Some(_)) => Ok(false),
             (_, None) => Ok(true),
@@ -136,10 +136,11 @@ impl ProjectHistory {
             return Err(Error::PullUnfinished);
         }
         let repo = self.existing()?;
+        let main = self.main()?;
         let head = repo
-            .named(MAIN)?
+            .named(&main)?
             .ok_or_else(|| storage("nothing to send"))?;
-        let cloud = self.cloud_head()?;
+        let cloud = self.sent()?;
         if let Some(cloud) = cloud
             && !repo.contains(head, cloud)?
         {
@@ -156,7 +157,7 @@ impl ProjectHistory {
             Some(old) if old == head => {}
             old => repo.point(&kept, head, old)?,
         }
-        repo.point(MAIN, one, Some(head))?;
+        repo.point(&main, one, Some(head))?;
         Ok(one)
     }
     /// Makes the version the shared history starts again from: the files of
@@ -171,10 +172,43 @@ impl ProjectHistory {
         Ok(one)
     }
 
+    /// Says that `one` holds what `whole` came to, whose own past stays on
+    /// this Mac.
+    pub fn stands_for(&self, one: ObjectId, whole: ObjectId) -> Result<()> {
+        let _held = self.lock()?;
+        let repo = self.existing()?;
+        let kept = squashed(one);
+        Ok(repo.point(&kept, whole, repo.named(&kept)?)?)
+    }
+    /// The version two others part at, and whether both were made from it.
+    /// Where the past of one went to the others as a version of its own, that
+    /// was made from the other's.
+    pub fn parting(&self, ours: ObjectId, theirs: ObjectId) -> Result<Option<(ObjectId, bool)>> {
+        let repo = self.existing()?;
+        if let Some(base) = repo.merge_base(ours, theirs)? {
+            return Ok(Some((base, true)));
+        }
+        for (shared, own) in [(theirs, ours), (ours, theirs)] {
+            for one in repo.since_in_order(Some(shared), None)?.into_iter().rev() {
+                let first = repo.parents(one)?.is_empty();
+                let whole = match repo.named(&squashed(one))? {
+                    None if first => repo.named(BEFORE_SHARE)?,
+                    whole => whole,
+                };
+                if let Some(whole) = whole
+                    && let Some(base) = repo.merge_base(own, whole)?
+                {
+                    return Ok(Some((base, false)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// What the versions up to `to` that the cloud doesn't have hold, for a
     /// push. A save made while it goes on waits for the next one.
     pub fn unsent_objects(&self, to: ObjectId) -> Result<Vec<ObjectId>> {
-        Ok(self.existing()?.new_objects(to, self.cloud_head()?)?)
+        Ok(self.existing()?.new_objects(to, self.sent()?)?)
     }
     /// An object as the cloud takes it: a loose Git object.
     pub fn object(&self, id: ObjectId) -> Result<Vec<u8>> {
@@ -197,9 +231,17 @@ impl ProjectHistory {
     /// Checks that `commit` and all it follows are here and whole, and that
     /// its files can be read.
     pub fn received(&self, commit: ObjectId) -> Result<()> {
+        const CHECKED: &str = "refs/local/received";
         let repo = self.existing()?;
-        repo.check(commit, self.cloud_head()?)?;
+        let checked = repo.named(CHECKED)?;
+        if checked == Some(commit) {
+            return Ok(());
+        }
+        repo.check(commit, self.sent()?)?;
         repo.files(commit, LIMITS)?;
+        let _held = self.lock()?;
+        // Another look may have been quicker.
+        let _ = repo.point(CHECKED, commit, checked);
         Ok(())
     }
     /// The newest of `cloud` and the versions before it that holds the project
@@ -227,8 +269,9 @@ impl ProjectHistory {
             return Err(Error::PullUnfinished);
         }
         let repo = self.existing()?;
+        let main = self.main()?;
         let head = repo
-            .named(MAIN)?
+            .named(&main)?
             .ok_or_else(|| storage("nothing to connect"))?;
         if repo.contains(head, shared)? {
             return Ok(());
@@ -240,7 +283,7 @@ impl ProjectHistory {
         if before != Some(head) {
             repo.point(BEFORE_SHARE, head, before)?;
         }
-        repo.point(MAIN, shared, Some(head))?;
+        repo.point(&main, shared, Some(head))?;
         Ok(())
     }
     /// Files the project names that the cloud didn't give as this project's,

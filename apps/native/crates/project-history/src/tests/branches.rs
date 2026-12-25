@@ -1,0 +1,334 @@
+use super::*;
+
+/// Writes the staged document as the project's file.
+struct Switch(PathBuf);
+impl Steps for Switch {
+    fn extensions(&mut self, _: &Pull, _: &Path) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn media(&mut self, _: &Pull, _: &Path) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn document(&mut self, _: &Pull, stage: &Path) -> std::result::Result<(), String> {
+        fs::copy(stage.join("document"), &self.0).map(drop).map_err(|e| e.to_string())
+    }
+    fn save(&mut self, _: &Pull, _: &Path) -> std::result::Result<SavedFile, String> {
+        Ok(saved(&self.0))
+    }
+}
+impl Setup {
+    /// A save of the project's file, and its version.
+    fn saves(&self, text: &str) -> ObjectId {
+        let file = saved(&self.write("film.pmv", text));
+        noted(&self.history, text, SAVED, file).unwrap().id()
+    }
+    fn stage_switch(&self, to: &BranchId) -> Result<Pull> {
+        let newest = self.history.newest_on(to)?.unwrap();
+        let stage = self.history.stage()?;
+        let text = self.history.file(newest, "project.json")?.unwrap();
+        fs::write(stage.dir().join("document"), text).unwrap();
+        stage.switch(to, newest, "Switched", serde_json::Value::Null)
+    }
+    fn go(&self, to: &BranchId) {
+        self.stage_switch(to).unwrap();
+        self.history.finish(&mut Switch(self.profile.path().join("film.pmv"))).unwrap();
+    }
+    fn film(&self) -> String {
+        fs::read_to_string(self.profile.path().join("film.pmv")).unwrap()
+    }
+    /// A version by somebody else, as a pull would bring it.
+    fn theirs(&self, parents: &[ObjectId], text: &str) -> ObjectId {
+        let repo = self.history.existing().unwrap();
+        let tree = repo.store(&plain(project(text))).unwrap();
+        repo.commit(tree, parents, &Author::person(Some("Ana")), SAVED).unwrap()
+    }
+    fn names(&self) -> Vec<(String, bool)> {
+        self.history.branches().unwrap().into_iter().map(|b| (b.name, b.current)).collect()
+    }
+}
+
+#[test]
+fn work_on_a_branch_stays_there_and_main_s_stays_on_main() {
+    let s = setup();
+    assert!(s.history.branches().unwrap().is_empty());
+    let one = s.saves("one");
+    assert_eq!(s.names(), [("Main".to_owned(), true)]);
+    let short = s.history.make_branch("Short version", one).unwrap();
+    // Making one goes nowhere.
+    assert!(s.history.branch().unwrap().is_main());
+    s.go(&short);
+    assert_eq!((s.film().as_str(), s.history.branch().unwrap()), ("one", short.clone()));
+    let two = s.saves("short");
+    assert_eq!(s.history.head().unwrap(), Some(two));
+    assert_eq!(s.history.newest_on(&BranchId::default()).unwrap(), Some(one));
+    s.go(&BranchId::default());
+    assert_eq!((s.film().as_str(), s.history.head().unwrap()), ("one", Some(one)));
+    let main = s.saves("main");
+    s.go(&short);
+    assert_eq!(s.film(), "short");
+    let log: Vec<_> = s.history.log(9).unwrap().iter().map(|v| v.id).collect();
+    assert_eq!(log, [two, one], "a branch's own, then what it was made from");
+    let entries = s.history.entries(9).unwrap();
+    let on = |id| entries.iter().find(|e| e.version.id == id).unwrap().branch.clone();
+    assert_eq!((on(two), on(main).is_main(), on(one).is_main()), (short, true, true));
+}
+
+#[test]
+fn a_crash_anywhere_in_a_switch_leaves_one_branch_or_the_other_whole() {
+    for at in [Fault::BeforeReady, Fault::BeforeRefs, Fault::BeforeSidecar, Fault::BeforeCleared] {
+        for only_in_cloud in [false, true] {
+            let s = setup();
+            let one = s.saves("one");
+            let short = s.history.make_branch("Short", one).unwrap();
+            if only_in_cloud {
+                let theirs = s.theirs(&[one], "short");
+                let repo = s.history.existing().unwrap();
+                repo.unname(&short.here(), one).unwrap();
+                s.history.note_cloud_branches(&[(short.clone(), "Short".into(), theirs)]).unwrap();
+            } else {
+                s.go(&short);
+                s.saves("short");
+                s.go(&BranchId::default());
+            }
+            let main = s.saves("main");
+            let path = s.profile.path().join("film.pmv");
+            crash(at, || {
+                s.stage_switch(&short).unwrap();
+                s.history.finish(&mut Switch(path.clone())).unwrap();
+            });
+            // The next launch, before the project opens.
+            let recovered = s.history.recover(&mut Switch(path.clone())).unwrap();
+            let (branch, film) = (s.history.branch().unwrap(), s.film());
+            if at == Fault::BeforeReady {
+                assert_eq!(recovered, Recovery::Nothing);
+                assert_eq!((branch.is_main(), film.as_str()), (true, "main"), "{at:?}");
+            } else {
+                assert_eq!((branch, film.as_str()), (short.clone(), "short"), "{at:?}");
+                assert_eq!(s.history.head().unwrap(), s.history.newest_on(&short).unwrap());
+            }
+            // Nothing of the other was touched, and the file is noted.
+            assert_eq!(s.history.newest_on(&BranchId::default()).unwrap(), Some(main), "{at:?}");
+            assert_eq!(s.history.sidecar().unwrap().file, Some(saved(&path)), "{at:?}");
+            let next = s.saves("next");
+            assert_eq!(s.history.head().unwrap(), Some(next));
+        }
+    }
+}
+
+#[test]
+fn a_save_on_the_way_out_isn_t_left_behind() {
+    let s = setup();
+    let one = s.saves("one");
+    let short = s.history.make_branch("Short", one).unwrap();
+    let stage = s.history.stage().unwrap();
+    s.saves("more");
+    let late = stage.switch(&short, one, "Switched", serde_json::Value::Null);
+    assert_eq!(late.unwrap_err(), Error::Moved);
+    // Nor what the branch got since it was staged.
+    let stage = s.history.stage().unwrap();
+    let late = stage.switch(&short, s.theirs(&[], "older"), "Switched", serde_json::Value::Null);
+    assert_eq!(late.unwrap_err(), Error::Moved);
+    assert!(s.history.branch().unwrap().is_main());
+    // While a switch waits to be finished, no version goes anywhere.
+    s.stage_switch(&short).unwrap();
+    assert_eq!(s.commit(project("late"), &me(), SAVED).unwrap_err(), Error::PullUnfinished);
+    assert_eq!(s.history.remove_branch(&short).unwrap_err(), Error::OnBranch);
+}
+
+#[test]
+fn names_are_one_line_and_each_its_own() {
+    let s = setup();
+    let one = s.saves("one");
+    let make = |name: &str| s.history.make_branch(name, one).unwrap();
+    let short = make("  Short\n version ");
+    make("short version");
+    make("Main");
+    make("\n");
+    let mut names: Vec<_> = s.names().into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    assert_eq!(names, ["Branch", "Main", "Main 2", "Short version", "short version 2"]);
+    // Its own name is no reason for a number.
+    s.history.rename_branch(&short, "SHORT version").unwrap();
+    s.history.rename_branch(&short, &"x".repeat(200)).unwrap();
+    assert!(s.names().iter().any(|(name, _)| *name == "x".repeat(LABEL)));
+    assert_eq!(s.history.rename_branch(&BranchId::default(), "Trunk").unwrap_err(), Error::NoBranch);
+    let id = short.as_str();
+    assert_eq!((BranchId::new(id), id.as_bytes()[14]), (Some(short.clone()), b'4'));
+    for bad in ["", "Main", "../main", &id[1..], &id.to_uppercase()] {
+        assert_eq!(BranchId::new(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_removed_branch_s_versions_stay_in_the_history() {
+    let s = setup();
+    let one = s.saves("one");
+    let short = s.history.make_branch("Short", one).unwrap();
+    s.go(&short);
+    let two = s.saves("short");
+    assert_eq!(s.history.remove_branch(&short).unwrap_err(), Error::OnBranch);
+    assert_eq!(s.history.remove_branch(&BranchId::default()).unwrap_err(), Error::OnBranch);
+    s.go(&BranchId::default());
+    s.history.remove_branch(&short).unwrap();
+    assert_eq!(s.names(), [("Main".to_owned(), true)]);
+    s.history.remove_branch(&short).unwrap();
+    let entries = s.history.entries(9).unwrap();
+    assert_eq!(entries.iter().map(|e| (e.version.id, &e.branch)).collect::<Vec<_>>(), [(two, &short), (one, &BranchId::default())]);
+    assert_eq!(s.history.files(two).unwrap(), project("short"));
+}
+
+#[test]
+fn a_branch_the_others_removed_goes_unless_there_is_work_on_it_here() {
+    let s = setup();
+    let one = s.saves("one");
+    s.history.set_cloud_head(one).unwrap();
+    let id = |n: u32| BranchId::new(&format!("00000000-0000-4000-a000-00000000000{n}")).unwrap();
+    let theirs = s.theirs(&[one], "theirs");
+    let all: Vec<_> = (1..4).map(|n| (id(n), format!("B{n}"), theirs)).collect();
+    s.history.note_cloud_branches(&all).unwrap();
+    assert_eq!(s.names().len(), 4);
+    s.go(&id(2));
+    let mine = s.saves("mine");
+    s.go(&id(3));
+    s.history.note_cloud_branches(&[]).unwrap();
+    // The first is gone; the second has a version nobody else has; this Mac
+    // is on the third.
+    let mut left = s.names();
+    left.sort();
+    assert_eq!(left, [("B2".to_owned(), false), ("B3".to_owned(), true), ("Main".to_owned(), false)]);
+    assert_eq!(s.history.newest_on(&id(2)).unwrap(), Some(mine));
+    assert!(s.history.branches().unwrap().iter().all(|b| b.id.is_main() || b.cloud.is_none()));
+}
+
+#[test]
+fn a_new_branch_sends_only_what_the_cloud_lacks() {
+    let s = setup();
+    let one = s.saves("one");
+    assert_eq!(s.history.sent().unwrap(), None);
+    s.history.set_cloud_head(one).unwrap();
+    // Made over a version of Main's that wasn't pushed.
+    let main = s.saves("main");
+    let short = s.history.make_branch("Short", main).unwrap();
+    s.go(&short);
+    let two = s.saves("short");
+    let unsent = |s: &Setup| s.history.unsent_versions().unwrap().iter().map(|v| v.id).collect::<Vec<_>>();
+    assert_eq!((s.history.sent().unwrap(), unsent(&s)), (Some(one), vec![main, two]));
+    s.history.set_cloud_head(two).unwrap();
+    assert!(unsent(&s).is_empty());
+    s.go(&BranchId::default());
+    assert_eq!(unsent(&s), [main], "Main's own is still Main's to push");
+    let entries = s.history.entries(9).unwrap();
+    assert!(entries.iter().all(|e| e.sent), "the cloud has them all by the branch");
+}
+
+#[test]
+fn a_version_s_name_goes_to_the_others_and_theirs_come_here() {
+    let s = setup();
+    let (one, two) = (s.saves("one"), s.saves("two"));
+    s.history.set_cloud_head(two).unwrap();
+    s.history.name_version(one, Some(" Sent to the client ")).unwrap();
+    let named = |s: &Setup| -> Vec<Option<String>> {
+        s.history.entries(9).unwrap().into_iter().map(|e| e.name).collect()
+    };
+    assert_eq!(named(&s), [None, Some("Sent to the client".to_owned())]);
+    // What the cloud says doesn't undo what it hasn't heard yet.
+    s.history.note_cloud_names(&[(one, "Old".into()), (two, "Theirs".into())]).unwrap();
+    assert_eq!(named(&s), [Some("Theirs".to_owned()), Some("Sent to the client".to_owned())]);
+    assert_eq!(s.history.unsent_names().unwrap(), [(one, Some("Sent to the client".to_owned()))]);
+    s.history.sent_name(one, Some("Something else")).unwrap();
+    assert_eq!(s.history.unsent_names().unwrap().len(), 1);
+    s.history.sent_name(one, Some("Sent to the client")).unwrap();
+    s.history.note_cloud_names(&[]).unwrap();
+    assert_eq!((named(&s), s.history.unsent_names().unwrap()), (vec![None, None], vec![]));
+    s.history.name_version(two, None).unwrap();
+    // One the cloud doesn't have yet goes there after its version.
+    s.history.name_version(s.saves("three"), Some("Three")).unwrap();
+    assert_eq!(s.history.unsent_names().unwrap(), [(two, None)]);
+}
+
+#[test]
+fn a_removed_branch_comes_back_as_it_was() {
+    let s = setup();
+    let one = s.saves("one");
+    let short = s.history.make_branch("Short", one).unwrap();
+    s.go(&short);
+    let two = s.saves("short");
+    s.go(&BranchId::default());
+    s.history.remove_branch(&short).unwrap();
+    let removed: Vec<_> = s.history.removed_branches().unwrap().into_iter().map(|(id, name, v)| (id, name, v.id)).collect();
+    assert_eq!(removed, [(short.clone(), "Short".to_owned(), two)]);
+    // Its name went to another meanwhile.
+    s.history.make_branch("Short", one).unwrap();
+    s.history.restore_branch(&short).unwrap();
+    assert!(s.history.removed_branches().unwrap().is_empty());
+    assert_eq!(s.history.newest_on(&short).unwrap(), Some(two));
+    assert_eq!(s.names().into_iter().filter(|(name, _)| name == "Short 2").count(), 1);
+    assert_eq!(s.history.restore_branch(&short).unwrap_err(), Error::NoBranch);
+}
+
+#[test]
+fn what_was_made_before_the_project_was_shared_still_has_its_place() {
+    let s = setup();
+    let one = s.saves("one");
+    let short = s.history.make_branch("Short", one).unwrap();
+    let main = s.saves("main");
+    let root = s.history.start_shared(&me(), "Shared").unwrap();
+    s.go(&short);
+    let two = s.saves("short");
+    // The branch parts where it was made, though the others' past starts
+    // later.
+    assert_eq!(s.history.parting(root, two).unwrap(), Some((one, false)));
+    assert_eq!(s.history.parting(two, root).unwrap(), Some((one, false)));
+    assert_eq!(s.history.parting(two, main).unwrap(), Some((one, true)));
+    assert_eq!(s.history.parting(root, s.theirs(&[], "theirs")).unwrap(), None);
+    // A merge that leaves that past here.
+    let both = s.history.commit_merge(project("both"), [root], &me(), "Merged Short").unwrap();
+    s.history.stands_for(both, two).unwrap();
+    let stage = s.history.stage().unwrap();
+    fs::write(stage.dir().join("document"), "both").unwrap();
+    stage.switch(&BranchId::default(), both, "Merged Short", serde_json::Value::Null).unwrap();
+    s.history.finish(&mut Switch(s.profile.path().join("film.pmv"))).unwrap();
+    assert_eq!((s.history.head().unwrap(), s.history.branch().unwrap().is_main()), (Some(both), true));
+    let entries = s.history.entries(9).unwrap();
+    assert_eq!((entries[0].version.id, &entries[0].parents[..]), (both, &[root, two][..]));
+    assert_eq!(entries.len(), 5);
+    // Merged again, only what is new since is.
+    s.go(&short);
+    let more = s.saves("more");
+    assert_eq!(s.history.parting(both, more).unwrap(), Some((two, false)));
+}
+
+#[test]
+fn a_history_started_again_has_every_branch_go_on_from_it() {
+    let s = setup();
+    let one = s.saves("one");
+    s.history.set_cloud_head(one).unwrap();
+    let short = s.history.make_branch("Short", one).unwrap();
+    s.go(&short);
+    let two = s.saves("short");
+    let again = s.theirs(&[], "one");
+    s.history.note_cloud_branches(&[(BranchId::default(), String::new(), again)]).unwrap();
+    assert_eq!(s.history.parting(two, again).unwrap(), Some((one, false)));
+    assert_eq!(s.history.newest_on(&BranchId::default()).unwrap(), Some(one));
+}
+
+#[test]
+fn merging_a_branch_moves_only_the_one_it_goes_into() {
+    let s = setup();
+    let one = s.saves("one");
+    let short = s.history.make_branch("Short", one).unwrap();
+    s.go(&short);
+    let two = s.saves("short");
+    s.go(&BranchId::default());
+    // Also when Main hadn't moved: the merge is a version of its own.
+    let both = s.history.commit_merge(project("short"), [one, two], &me(), "Merged Short").unwrap();
+    let stage = s.history.stage().unwrap();
+    fs::write(stage.dir().join("document"), "short").unwrap();
+    stage.ready(both, None, "Merged Short", serde_json::Value::Null).unwrap();
+    s.history.finish(&mut Switch(s.profile.path().join("film.pmv"))).unwrap();
+    assert_eq!((s.history.head().unwrap(), s.history.cloud_head().unwrap()), (Some(both), None));
+    assert_eq!(s.history.newest_on(&short).unwrap(), Some(two));
+    let entries = s.history.entries(9).unwrap();
+    assert_eq!((entries[0].kind, &entries[0].parents[..], entries[0].branch.is_main()), (Kind::Merged, &[one, two][..], true));
+    assert_eq!(entries.iter().find(|e| e.version.id == two).unwrap().branch, short);
+}

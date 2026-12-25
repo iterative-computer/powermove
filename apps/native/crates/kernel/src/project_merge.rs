@@ -1602,12 +1602,81 @@ fn called(path: &[&str], objects: &[&Value]) -> Option<String> {
         ["value", "masks", _, "p", key, ..] => format!("Mask: {}", properties::channel_label(key)),
         ["value", "masks", ..] => "Mask".to_owned(),
         ["value", key, ..] => properties::layer_label(key)
+            .or_else(|| label(key))
             .map_or_else(|| properties::channel_label(key), str::to_owned),
         [key, ..] => properties::channel_label(key),
     })
 }
+/// What the app calls a member of a layer, a composition or a project that no
+/// row of Properties shows.
+fn label(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "from" => "Start",
+        "dur" => "Duration",
+        "on" => "Visibility",
+        "followPath" => "Follow Path",
+        "smartControls" => "Smart Controls",
+        "transitionIn" => "Transition In",
+        "transitionOut" => "Transition Out",
+        "audioRole" => "Audio Role",
+        "labelColor" => "Label Color",
+        "w" => "Width",
+        "h" => "Height",
+        "fps" | "fpsRational" => "Frame Rate",
+        "bg" | "backgroundFill" => "Background",
+        "work" => "Work Area",
+        "shutter" | "motionBlurSamples" => "Motion Blur",
+        "audioGain" => "Volume",
+        "audioLimit" => "Limiter",
+        "audioSampleRate" => "Sample Rate",
+        "studioQuality" | "render3d" => "3D Quality",
+        "exportDefaults" => "Export Settings",
+        "colorDepth" => "Color Depth",
+        "assetFolders" => "Folders",
+        "interpret" => "Interpretation",
+        "cameraLog" | "videoColor" => "Color",
+        _ => return None,
+    })
+}
 /// What differs between two versions of a layer's file, as the app calls it.
 pub fn differs(was: &Value, is: &Value) -> Vec<String> {
+    let mut said: Vec<String> = vec![];
+    for path in differing(was, is) {
+        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        if let Some(name) = called(&path, &[is, was])
+            && !said.contains(&name)
+        {
+            said.push(name);
+        }
+    }
+    said
+}
+/// The property `path` leads to in a file and how the app shows both of its
+/// values; `sides` has the older version first.
+pub(crate) fn shown(
+    file: &str,
+    path: &[String],
+    values: [Option<&Value>; 2],
+    sides: [&Files; 2],
+) -> Result<(Option<String>, [Option<String>; 2]), MergeError> {
+    let of = Conflict {
+        id: String::new(),
+        kind: ConflictKind::Changed,
+        file: file.to_owned(),
+        path: path.iter().map(|part| PathPart::from(part.as_str())).collect(),
+        base: None,
+        ours: values[0].cloned(),
+        theirs: values[1].cloned(),
+        composition: None,
+        object: None,
+        property: None,
+        said: [None, None],
+    };
+    let sides = [sides[1], sides[0], sides[0]];
+    Ok((property(&of, sides)?, said(&of, sides)?))
+}
+/// The path of every property that two versions of a file differ in.
+pub(crate) fn differing(was: &Value, is: &Value) -> Vec<Vec<String>> {
     fn walk<'a>(was: &'a Value, is: &'a Value, path: &mut Vec<&'a str>, out: &mut Vec<Vec<&'a str>>) {
         // As deep as a property goes: past it are its value and keyframes.
         let on = match path.as_slice() {
@@ -1640,13 +1709,7 @@ pub fn differs(was: &Value, is: &Value) -> Vec<String> {
     }
     let mut paths = vec![];
     walk(was, is, &mut vec![], &mut paths);
-    let mut said: Vec<String> = vec![];
-    for name in paths.iter().filter_map(|path| called(path, &[is, was])) {
-        if !said.contains(&name) {
-            said.push(name);
-        }
-    }
-    said
+    paths.into_iter().map(|path| path.into_iter().map(str::to_owned).collect()).collect()
 }
 
 /// The name of what `path` holds, by the first side that has it.
@@ -1800,7 +1863,7 @@ fn said(conflict: &Conflict, sides: [&Files; 3]) -> Result<[Option<String>; 2], 
     Ok([side(&conflict.ours)?, side(&conflict.theirs)?])
 }
 /// `80%`, `12°`, `1.5 s`; pixels need no unit, as in Properties.
-fn with_unit(n: f64, unit: &str) -> String {
+pub(crate) fn with_unit(n: f64, unit: &str) -> String {
     // Never `-0`.
     let n = (n * 100.).round() / 100. + 0.;
     match unit {
@@ -1810,7 +1873,7 @@ fn with_unit(n: f64, unit: &str) -> String {
     }
 }
 /// `color-dodge` as `Color Dodge`.
-fn words(code: &str) -> String {
+pub(crate) fn words(code: &str) -> String {
     let word = |word: &str| {
         let mut rest = word.chars();
         rest.next().map(|first| first.to_uppercase().chain(rest).collect::<String>())

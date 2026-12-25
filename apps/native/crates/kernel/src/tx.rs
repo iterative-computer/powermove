@@ -158,6 +158,19 @@ impl Request {
     }
 }
 
+/// From one branch of a project to another: the version each is at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Crossing {
+    pub from: String,
+    pub to: String,
+}
+/// What a branch becomes with another merged into it.
+#[derive(Clone, Debug)]
+pub struct Merged {
+    pub project: Value,
+    pub fonts: Option<RestoredFonts>,
+    pub label: String,
+}
 #[derive(Clone, Debug)]
 pub enum Call {
     Extension(crate::extensions::ExtensionCall),
@@ -189,6 +202,19 @@ pub enum Call {
         project: Value,
         label: String,
         fonts: Option<RestoredFonts>,
+        expected_revision: u64,
+        expected_document: u64,
+    },
+    /// [`Call::TakeShared`] of another branch of the project. It is no step:
+    /// each branch has its own, and those of the one it goes to are there
+    /// again as long as nothing changed there since.
+    TakeBranch {
+        file_project: String,
+        project: Value,
+        fonts: Option<RestoredFonts>,
+        crossing: Crossing,
+        /// What is merged into that branch right away, as a step of its own.
+        merged: Option<Merged>,
         expected_revision: u64,
         expected_document: u64,
     },
@@ -1125,6 +1151,29 @@ impl Project {
             } => {
                 let expected = (expected_document, expected_revision);
                 let reply = self.replace((project, fonts), &label, expected, caller.origin, true);
+                Handled::reply(self.ack(txid, None, None, reply))
+            }
+            Call::TakeBranch {
+                file_project: _,
+                project,
+                fonts,
+                crossing,
+                merged,
+                expected_revision,
+                expected_document,
+            } => {
+                let expected = (expected_document, expected_revision);
+                let steps = self.store.steps();
+                let mut reply = self.replace((project, fonts), "Switch", expected, caller.origin, true);
+                if let Reply::Applied { changed, .. } = &mut reply {
+                    self.store.cross(steps, crossing);
+                    if let Some(Merged { project, fonts, label }) = merged {
+                        let expected = (expected_document, self.revision());
+                        reply = self.replace((project, fonts), &label, expected, caller.origin, true);
+                    } else {
+                        *changed = true;
+                    }
+                }
                 Handled::reply(self.ack(txid, None, None, reply))
             }
             Call::History(h) => self.history(caller, txid, h),
