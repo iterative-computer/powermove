@@ -1123,3 +1123,23 @@ fn a_history_started_again_leaves_each_their_branch() {
     let shared = names(&p.one.project());
     assert_eq!((&*shared["a"], &*shared["b"]), ("Not pushed", "Not pushed either"));
 }
+
+/// What others did on Main meanwhile is theirs, also where a look from a branch
+/// knew of it first.
+#[test]
+fn what_came_to_main_while_on_a_branch_is_said_to_be_whose_it_is() {
+    let p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
+    let two = &p.two;
+    two.branch_off("Short");
+    two.push();
+    for (layer, to) in [("a", "One"), ("b", "Two")] {
+        p.one.sets(layer, to);
+        p.one.push();
+        two.state();
+    }
+    two.switch("Main");
+    let behind = two.state().behind;
+    assert_eq!((behind.changes, behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (2, vec!["Sam"]));
+    assert_eq!(two.pull().label, "Pulled 2 changes from Sam");
+    same(&p.one, two);
+}
