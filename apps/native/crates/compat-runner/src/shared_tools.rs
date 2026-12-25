@@ -139,31 +139,13 @@ pub fn versions(history: &ProjectHistory, args: &Value) -> pm_mcp::Result<Value>
     let more = log.len() > from + versions.len();
     Ok(json!({ "versions": versions, "more": more, "note": NOTE }))
 }
-/// What of a layer differs, by name, two deep: `text.content`. `None`: it was
-/// made, or removed.
-fn changed(before: Option<&[u8]>, after: Option<&[u8]>) -> Value {
-    fn walk(was: &Value, is: &Value, at: &str, deep: usize, out: &mut Vec<String>) {
-        let (Some(was), Some(is)) = (was.as_object(), is.as_object()) else {
-            return out.push(at.to_owned());
-        };
-        let keys: BTreeSet<&String> = was.keys().chain(is.keys()).collect();
-        for key in keys.into_iter().filter(|key| was.get(*key) != is.get(*key)) {
-            let at = if at.is_empty() { key.clone() } else { format!("{at}.{key}") };
-            match (was.get(key), is.get(key)) {
-                (Some(was), Some(is)) if deep > 1 => walk(was, is, &at, deep - 1, out),
-                _ => out.push(at),
-            }
-        }
-    }
-    let read = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+/// What of a layer differs, as the app calls it.
+fn changed(before: Option<&[u8]>, after: Option<&[u8]>) -> Vec<String> {
+    let read = |bytes: &[u8]| pm_model::json::parse_slice(bytes).unwrap_or_default();
     match (before, after) {
-        (None, _) => json!(["added"]),
-        (_, None) => json!(["removed"]),
-        (Some(was), Some(is)) => {
-            let mut out = vec![];
-            walk(&read(was), &read(is), "", 2, &mut out);
-            json!(out)
-        }
+        (None, _) => vec!["added".into()],
+        (_, None) => vec!["removed".into()],
+        (Some(was), Some(is)) => pm_kernel::project_merge::differs(&read(was), &read(is)),
     }
 }
 

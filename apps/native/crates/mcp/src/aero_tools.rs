@@ -324,7 +324,12 @@ impl Tools {
         use pm_agents::aero::Permission;
         match pm_agents::aero::permission(self.access, tool, input.op) {
             Permission::Allow => {}
-            Permission::Approve if approve(&format!("Allow Aero to {tool} {}?", input.op)) => {}
+            Permission::Approve
+                if approve(&match (tool, input.op) {
+                    ("project", "push") => "Allow Aero to push this project to everyone it’s shared with?".into(),
+                    ("project", "library") => "Allow Aero to sync your extensions now?".into(),
+                    (tool, op) => format!("Allow Aero to {tool} {op}?"),
+                }) => {}
             Permission::Approve => {
                 return Err(Error::invalid(
                     "This change needs approval. Ask the user to approve it in the Agent panel.",

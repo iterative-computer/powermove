@@ -409,12 +409,13 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
     let (mut files, local) = read(&history, seen, head, &mut locks)?;
     files.extend(locks);
     history.remember_local(&local)?;
+    let me = known.me.as_deref();
     let (author, message) = match &seen.why {
-        Seen::Saved { by } => (author(*by), SAVED),
-        Seen::Restored { by, label } => (author(*by), label.as_str()),
+        Seen::Saved { by } => (author(*by, me), SAVED),
+        Seen::Restored { by, label } => (author(*by, me), label.as_str()),
         Seen::Opened { ours: false } if head.is_some() => (Author::app(), SAVED_OUTSIDE),
         // Before this history was kept, or a save this thread never got to.
-        Seen::Opened { .. } => (Author::person(None), SAVED),
+        Seen::Opened { .. } => (Author::person(me), SAVED),
     };
     let made = match history.make(head, files, &author, message, Some(file), look == Look::Again) {
         // A pull or a push made one since `head` was read: what that one says
@@ -438,10 +439,14 @@ pub(crate) fn put_lock(locks: &mut Files, lock: &str, found: &Value) -> bool {
     let before = locks.insert(lock.into(), list);
     before.as_ref() != locks.get(lock)
 }
-fn author(by: Origin) -> Author {
-    match by {
-        Origin::Agent | Origin::Mcp => Author::agent("Agent"),
-        Origin::Interface | Origin::Extension => Author::person(None),
+/// `me`: who the others know the person here as, once the project is shared.
+fn author(by: Origin, me: Option<&str>) -> Author {
+    match (by, me) {
+        (Origin::Interface | Origin::Extension, me) => Author::person(me),
+        (Origin::Agent | Origin::Mcp, None) => Author::agent("Agent"),
+        (Origin::Agent | Origin::Mcp, Some(me)) => {
+            Author { name: format!("{me}’s agent"), ..Author::agent("Agent") }
+        }
     }
 }
 

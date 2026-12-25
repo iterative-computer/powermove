@@ -669,7 +669,7 @@ fn the_same_thing_changed_twice_waits_for_an_answer() {
     let versions = |args: Value| pm_compat_runner::shared_tools::versions(&history, &args).unwrap();
     let of_layer = versions(json!({ "layer": "a", "limit": 1 }));
     let [last] = &of_layer["versions"].as_array().unwrap()[..] else { panic!("{of_layer}") };
-    assert_eq!((&last["author"], &last["changed"], &of_layer["more"]), (&json!("Sam"), &json!(["name"]), &json!(true)));
+    assert_eq!((&last["author"], &last["changed"], &of_layer["more"]), (&json!("Sam"), &json!(["Name"]), &json!(true)));
     let all = versions(json!({}));
     let before = all["versions"].as_array().unwrap().iter().find(|version| version["id"] == done["before"]);
     assert_eq!(before.unwrap()["author"], "Ada", "{all}");

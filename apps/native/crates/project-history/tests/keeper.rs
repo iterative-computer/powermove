@@ -391,6 +391,14 @@ fn an_extension_that_changed_is_a_version_of_its_own() {
     save(app.kernel(), &s);
     let log = app.log("p");
     assert_eq!((log.len(), list(&log[0])), (4, Some(glow("two") + "\n")));
+
+    // And a save says whose it is, by the name the others know.
+    history.update_sidecar(|s| s.me = Some("@ada".into())).unwrap();
+    for (name, by, said) in [("Hers", Caller::native(), "@ada"), ("Its", agent(), "@ada’s agent")] {
+        rename(app.kernel(), &s, name, by);
+        save(app.kernel(), &s);
+        assert_eq!(app.log("p")[0].author, said);
+    }
 }
 
 #[test]

@@ -160,13 +160,13 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
     match tool {
         // A script's every call is checked again as the op it maps to, so
         // an Editor run's script reads but can't edit.
-        // Others get what a push or a sync sends, and it brings what they did.
-        "project" if matches!(op, "pull" | "push" | "library") => match access {
+        // Others get what a push or a sync sends.
+        "project" if matches!(op, "push" | "library") => match access {
             Access::Editor => Deny,
             _ => Approve,
         },
         // Undone as an edit is, or the person's own press.
-        "project" if matches!(op, "restore" | "ask") && access == Access::Editor => Deny,
+        "project" if matches!(op, "pull" | "restore" | "ask") && access == Access::Editor => Deny,
         "project" | "docs" | "script" | "ask_user_question" | "agent" | "skill" => Allow,
         "look" if op != "effect_lab" || access != Access::Editor => Allow,
         // As over MCP: a caption file is inspection; a render is not.
@@ -256,7 +256,7 @@ mod permission_tests {
             ("project", "ask", Deny, Allow),
             ("export", "captions", Allow, Allow),
             ("export", "video", Deny, Allow),
-            ("project", "pull", Deny, Approve),
+            ("project", "pull", Deny, Allow),
             ("project", "push", Deny, Approve),
             ("export", "status", Deny, Allow),
             ("edit", "captions", Deny, Allow),
