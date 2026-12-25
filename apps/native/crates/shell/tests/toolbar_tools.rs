@@ -23,6 +23,7 @@ fn main() {
     assert_eq!(g.control_size, PINNED_SIZE, "the Tools pill's laid-out size changed");
     verify_after_effects_flat_toolbar(mtm);
     verify_reset_restores_capsule(mtm);
+    verify_shared_project_is_the_persons(mtm);
     verify_custom_component_mount_and_unmount(mtm);
     let capture_dir = std::env::var_os("PM_PANEL_CAPTURE").map(std::path::PathBuf::from);
     let capture = capture_dir.as_ref().map(|d| d.join("glass-bar.png"));
@@ -70,6 +71,22 @@ fn verify_after_effects_flat_toolbar(mtm: objc2::MainThreadMarker) {
     assert!(!probe.settings_item_hidden, "settings must never be hidden");
 }
 
+/// The Shared Project button sends the person's work to others: a click made
+/// for an agent never presses it, whichever style draws it.
+#[cfg(target_os = "macos")]
+fn verify_shared_project_is_the_persons(mtm: objc2::MainThreadMarker) {
+    use pm_shell::synthetic_click::Clicked;
+    let mut flat = pm_design::ControlStyleRegistry::default();
+    flat.apply_preset("after-effects").unwrap();
+    for (style, registry) in [("stock", Default::default()), ("flat", flat)] {
+        let (clicked, [agents, persons]) = pm_shell::click_toolbar_item(mtm, &registry, "sync");
+        assert_eq!((clicked, agents), (Clicked::Persons("Shared Project".into()), vec![]), "{style}");
+        assert_eq!(persons, ["sync"], "{style}: the person's own press");
+        let (clicked, [agents, _]) = pm_shell::click_toolbar_item(mtm, &registry, "panelLibrary");
+        assert!(matches!(clicked, Clicked::Control { kind: "button", .. }), "{style}: {clicked:?}");
+        assert_eq!(agents, ["panelLibrary"], "{style}");
+    }
+}
 #[cfg(target_os = "macos")]
 fn verify_reset_restores_capsule(mtm: objc2::MainThreadMarker) {
     let mut registry = pm_design::ControlStyleRegistry::default();
