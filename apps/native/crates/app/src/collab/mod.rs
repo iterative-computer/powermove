@@ -224,9 +224,15 @@ pub fn refresh(cx: &mut App) {
             return refresh(cx);
         }
         collab.read_at = Some(Instant::now());
+        let mut moved = false;
         match answer {
             Ok(lists) => {
                 collab.error = None;
+                // Let in somewhere, or not any more.
+                let places = |lists: &Lists| -> BTreeMap<_, _> {
+                    lists.shared.iter().map(|p| (p.id.clone(), p.place.clone())).collect()
+                };
+                moved = collab.lists.as_ref().is_some_and(|before| places(before) != places(&lists));
                 let own = lists.workspaces.iter().find(|w| w.personal);
                 collab.own = own.map(|w| w.name.clone()).unwrap_or_default();
                 let teams = lists.workspaces.iter().filter(|w| !w.personal && w.deleted_at.is_none());
@@ -239,6 +245,13 @@ pub fn refresh(cx: &mut App) {
             Err(error) => collab.error = Some(error),
         }
         changed(cx);
+        if moved {
+            cx.defer(|cx| {
+                for editor in crate::entry::editors(cx) {
+                    editor.update(cx, |editor, cx| editor.look_again(cx));
+                }
+            });
+        }
         if again {
             refresh(cx);
         }

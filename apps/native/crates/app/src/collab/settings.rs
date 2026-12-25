@@ -152,6 +152,16 @@ pub fn refresh(cx: &mut App) {
                 page.here = here;
                 page.macs = Some(macs);
             }
+            // Its plan ended, someone was made an owner, they were removed: the
+            // rest of the app is behind too.
+            let listed = super::lists(cx).and_then(|l| l.workspaces.iter().find(|w| w.id == about));
+            if match &read {
+                Ok(read) => listed.is_some_and(|w| *w != read.detail.workspace),
+                Err(error) => listed.is_some() && error.code() == Some("not_found"),
+            } {
+                super::refresh(cx);
+            }
+            let page = self::page(cx);
             // Another was chosen meanwhile: it is read next.
             if still.as_ref() != Some(&about) {
                 again = still.is_some();

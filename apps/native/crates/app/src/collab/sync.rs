@@ -515,9 +515,9 @@ impl Controller {
                     true => self.at_extensions(&told, cx).window,
                     false => self.host.borrow().window.clone(),
                 };
-                let whose = self.shared_workspace(cx);
+                let whose = self.shared_workspace(cx).filter(|_| matches!(ask, Ask::Push { .. }));
                 let role = self.sharing_status(cx).and_then(|s| Some(s.state.as_ref()?.role));
-                let full = whose.and_then(|whose| full(&error, &whose, role == Some(Role::Owner)));
+                let full = whose.and_then(|whose| no_room(&error, &whose, role == Some(Role::Owner)));
                 let why = full.unwrap_or_else(|| super::why(&error));
                 told.failed(&why);
                 return refused(not, &why, &window);
@@ -697,13 +697,22 @@ impl Controller {
         .detach();
     }
 }
-/// Whose storage has no room for a push, and who can do what about it.
-fn full(error: &Error, whose: &str, owner: bool) -> Option<String> {
-    error.code().filter(|code| *code == "storage_full")?;
-    Some(match owner {
-        true => format!("{whose} is out of cloud storage. Make room or allow extra storage in Settings › Workspaces, then push again."),
-        false => format!("{whose} is out of cloud storage. Ask one of its owners to make room, then push again."),
-    })
+/// Whose storage or plan has no room for a push, and who can do what about it.
+fn no_room(error: &Error, whose: &str, owner: bool) -> Option<String> {
+    let (what, own, ask) = match error.code()? {
+        "storage_full" => (
+            "is out of cloud storage.",
+            "Make room or allow extra storage in Settings › Workspaces, then push again.",
+            "Ask one of its owners to make room, then push again.",
+        ),
+        "plan_required" => (
+            "has no plan any more, so nothing new can be pushed. Pulling and exporting still work.",
+            "Get one in Settings › Workspaces, then push again.",
+            "Ask one of its owners to get one, then push again.",
+        ),
+        _ => return None,
+    };
+    Some(format!("{whose} {what} {}", if owner { own } else { ask }))
 }
 /// Whether `ask` comes from an extension's page: what it asks and says does
 /// too.
