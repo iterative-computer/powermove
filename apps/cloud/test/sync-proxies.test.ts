@@ -6,7 +6,7 @@ import type { Data } from '../src/db/client';
 import { projectGuests } from '../src/db/schema';
 import { sweepStorage } from '../src/sweep';
 import { withData } from './db';
-import { bytesOf, commitOf, mediaForm, pushed, studio, type Files, type Studio } from './sync-fixture';
+import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, source, studio, type Files, type Studio } from './sync-fixture';
 
 type Who = Studio['owner'];
 const file = async (text: string) => { const bytes = bytesOf(text); return { bytes, sha256: await sha256Hex(bytes), length: bytes.length }; };
@@ -147,4 +147,26 @@ test('an original whose bytes were taken out and are gone holds up no later vers
   await onlyProxies(s);
   expect((await pushed(s.member, s.film, film.commit, await commitOf({ a: '2', ...asset('clip', named(full)) }, [film.commit]))).status).toBe(200);
   expect(await downloads(s.member, s.film, full)).toMatchObject([{ state: 'removed' }]);
+}));
+
+test('a guest who names footage they weren’t shown is answered as for any other file', () => withData(async (data) => {
+  const s = await studio(data), at = `/v2/projects/${s.film}`, mine = 'c1111111-0000-4000-8000-000000000000', rig = extensionId(2), r1 = await lineOf(source('rig', 'secret'));
+  const [full, small, open, nobodys] = await Promise.all(['the full footage, long', 'small', 'footage of the first cut', 'never sent'].map(file)) as [File, File, File, File];
+  await onlyProxies(s);
+  await send(s.owner, s.film, small);
+  const first = await commitOf({ a: '1', ...asset('open', named(open), small) });
+  expect((await pushed(s.owner, s.film, null, first, { driveMedia: [drive(open)] })).status).toBe(200);
+  const waits = await commitOf({ a: '1', ...asset('open', named(open), small), ...asset('clip', named(full), small), ...lock({ [rig]: { id: 'rig', tree: r1.tree } }) }, [first.commit]);
+  expect((await pushed(s.member, s.film, first.commit, waits, { also: r1.objects, extensions: [{ id: rig, extensionId: 'rig', from: null, to: r1.commit }], withhold: true, driveMedia: [drive(full)] })).status).toBe(200);
+  expect(await downloads(s.guest, s.film, full)).toEqual([{ sha256: full.sha256, state: 'unknown' }]);
+  await s.guest.ask('POST', `${at}/branches`, { id: mine, name: 'Mine', from: first.commit });
+  const start = async ({ sha256, length }: File, who = s.guest) => { const { status, body } = await who.ask('POST', `${at}/uploads`, { kind: 'media', sha: sha256, size: length }); return [status, body.error?.code ?? body.state]; };
+  const names = async (one: File) => { const made = await commitOf(asset('mine', named(one)), [first.commit]); await s.guest.send(s.film, made.objects); return why(await s.guest.ask('POST', `${at}/branches/${mine}/push`, { from: first.commit, to: made.commit })); };
+  expect([await start(full), await names(full)]).toEqual([await start(nobodys), await names(nobodys)]);
+  expect(await names(full)).toEqual([422, 'proxies_only', 'mine.mov original']);
+  // What they were shown they are told of, and a member is told of it all.
+  expect([await start(open), await start(full, s.member)]).toEqual([[422, 'proxies_only'], [422, 'proxies_only']]);
+  expect(await names(open)).toEqual([200, undefined]);
+  // Its bytes are still no way in.
+  expect((await send(s.guest, s.film, full)).body.error.code).toBe('proxies_only');
 }));

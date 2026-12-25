@@ -42,7 +42,7 @@ async function uploadOf(db: Db, access: Place, userId: string, id: string): Prom
 
 export async function startUpload(data: Data, { MEDIA }: Buckets, access: Place, userId: string, asked: { kind: 'media' | 'object'; sha: string; size: number }) {
   if (asked.kind === 'object' && asked.size > SYNC_LIMITS.largeObjectBytes + 1024 * 1024) throw new V2Error(413, 'too_large');
-  if (asked.kind === 'media') await refuseBytes(data.db, atProject(access).projectId, access.workspaceId, [asked.sha]);
+  if (asked.kind === 'media') await refuseBytes(data.db, atProject(access).projectId, access.workspaceId, [asked.sha], undefined, access.as === 'guest');
   const missing = asked.kind === 'media' ? await missingMedia(data.db, atProject(access), [asked.sha]) : await missingObjects(data.db, access, [asked.sha]);
   if (!missing.length) return { state: 'stored' as const };
   const same = and(mine(access, userId), eq(uploads.kind, asked.kind), eq(uploads.sha, asked.sha));

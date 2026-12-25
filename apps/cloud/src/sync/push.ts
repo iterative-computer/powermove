@@ -18,7 +18,7 @@ import { ungrant } from './guests';
 import { Lines, pushLock, type LineMove } from './lines';
 import { movingMac } from './macs';
 import { key, together, type Mark } from './marks';
-import { assetsIn, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
+import { assetsIn, guestsKnow, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
 import { hasNow, libraryOf, projectRef, reached, refState, type Branch, type Line, type Refs, type RefState } from './refs';
 
 export type Asked = z.infer<typeof Sync.Push.Req>['body'];
@@ -179,7 +179,7 @@ export class Move extends Lines {
     const wanted = new Set(named);
     await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role) select ${projectId}::uuid, r.sha256, r.size, 'drive', ${this.userId}, ${as}
       from ${rows([...new Map(driveMedia.filter(({ sha256 }) => wanted.has(sha256)).map((file) => [file.sha256, file])).values()], 'sha256 text, size bigint')} on conflict do nothing`);
-    for (const { sha256 } of rowsOf<{ sha256: string }>(await tx.execute(sql`select n.sha256 from jsonb_array_elements_text(${JSON.stringify(named)}::jsonb) n(sha256) where not exists (select 1 from project_media m where m.project_id = ${projectId}::uuid and m.sha256 = n.sha256 ${this.guest ? sql`and (m.guests or m.state <> 'stored' and m.role = 'guest')` : sql``})`))) this.absent.media.add(sha256);
+    for (const { sha256 } of rowsOf<{ sha256: string }>(await tx.execute(sql`select n.sha256 from jsonb_array_elements_text(${JSON.stringify(named)}::jsonb) n(sha256) where not exists (select 1 from project_media m where m.project_id = ${projectId}::uuid and m.sha256 = n.sha256 ${this.guest ? sql`and ${guestsKnow}` : sql``})`))) this.absent.media.add(sha256);
     this.refuseMissing();
     await keepMedia(tx, workspaceId, named);
     await nameKinds(tx, projectId, assets);

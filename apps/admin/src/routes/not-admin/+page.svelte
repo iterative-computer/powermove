@@ -12,7 +12,7 @@
 <section class="section">
   <div class="group">
     <div class="row">
-      <div class="copy"><b>Use another account</b><span>Sign out, then sign in with an admin account.</span></div>
+      <div class="copy"><b>Sign in again</b><span>Sign out, then sign in here with an admin account.</span></div>
       <form method="POST" action="/sign-out"><button class="btn" type="submit">Sign out</button></form>
     </div>
   </div>
