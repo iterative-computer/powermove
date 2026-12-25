@@ -9,7 +9,7 @@ use pm_model::json::Value;
 use pm_project_history::ProjectHistory;
 use pm_services::ServiceErrorCode;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     sync::{Arc, mpsc},
     thread,
@@ -17,6 +17,20 @@ use std::{
 
 /// How long a project stays in the Trash: two weeks.
 pub const TRASH_RETENTION_MS: f64 = 14. * 24. * 60. * 60. * 1000.;
+
+/// How the id of a project opened from a file starts: the file's, while its
+/// history is kept under the one inside it.
+const FILE: &str = "file-";
+struct Histories<'a> {
+    kernel: &'a KernelHandle,
+    files: HashMap<String, String>,
+}
+impl Histories<'_> {
+    fn of(&self, id: &str) -> String {
+        let open = self.kernel.published(id).and_then(|p| p.file_project.clone());
+        open.or_else(|| self.files.get(id).cloned()).unwrap_or_else(|| id.to_owned())
+    }
+}
 
 pub struct KernelLibraryPort {
     tx: mpsc::SyncSender<Request>,
@@ -134,15 +148,23 @@ impl KernelLibrary {
     }
     /// Notes whose `project` is. One shared by now stays where it is shared.
     fn belongs(&self, project: &str, workspace: &str) -> Result<(), pm_project_history::Error> {
-        ProjectHistory::open(&self.profile, project)?.update_sidecar(|kept| {
+        let project = self.histories(|| project.starts_with(FILE)).of(project);
+        ProjectHistory::open(&self.profile, &project)?.update_sidecar(|kept| {
             if kept.cloud_project.is_none() {
                 kept.workspace = Some(workspace.to_owned());
             }
         })?;
         Ok(())
     }
-    fn kept(&self, id: &str) -> Kept {
-        let sidecar = ProjectHistory::open(&self.profile, id).and_then(|h| h.sidecar());
+    /// Where the projects of Home's rows are noted. `files`: whether one of
+    /// them may be a file's.
+    fn histories(&self, files: impl FnOnce() -> bool) -> Histories<'_> {
+        let files = if files() { pm_project_history::files(&self.profile) } else { vec![] };
+        let files = files.into_iter().map(|(path, id)| (crate::session::stable_id(&path), id));
+        Histories { kernel: &self.kernel, files: files.collect() }
+    }
+    fn kept(&self, histories: &Histories, id: &str) -> Kept {
+        let sidecar = ProjectHistory::open(&self.profile, &histories.of(id)).and_then(|h| h.sidecar());
         let sidecar = sidecar.unwrap_or_default();
         Kept {
             workspace: sidecar.workspace,
@@ -309,23 +331,26 @@ impl KernelLibrary {
         };
         let store = LibraryStore::open(&self.profile);
         let trash = store.trash().map_err(library_failure)?;
+        let mut all = recent.iter().chain(trash.iter().map(|entry| &entry.raw));
+        let file = |raw: &Value| raw.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with(FILE));
+        let histories = self.histories(|| all.any(file));
         let mut rows = Vec::with_capacity(recent.len() + trash.len());
         let mut recents = BTreeSet::new();
         for raw in recent {
             let unsaved_new = raw.get("unsavedNew").and_then(Value::as_bool) == Some(true);
-            let row = self.row(&store, raw, false)?;
+            let row = self.row(&store, &histories, raw, false)?;
             if !unsaved_new {
                 recents.insert(row.id.clone());
             }
             rows.push(row);
         }
         for entry in trash {
-            let row = self.row(&store, entry.raw, true)?;
+            let row = self.row(&store, &histories, entry.raw, true)?;
             rows.push(row);
         }
         Ok(Snapshot { rows, recents })
     }
-    fn row(&self, store: &LibraryStore, raw: Value, trashed: bool) -> Result<Row, Failure> {
+    fn row(&self, store: &LibraryStore, histories: &Histories, raw: Value, trashed: bool) -> Result<Row, Failure> {
         let id = raw
             .get("id")
             .and_then(Value::as_str)
@@ -355,7 +380,7 @@ impl KernelLibrary {
                 height: dimension(&raw, "h"),
                 fps: number(&raw, "fps"),
             }),
-            kept: self.kept(&id),
+            kept: self.kept(histories, &id),
             whereabouts: Default::default(),
             id: id.clone(),
             name,

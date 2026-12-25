@@ -698,6 +698,35 @@ fn a_project_belongs_to_the_workspace_it_was_made_in_until_it_is_moved_or_shared
     actor.shutdown();
 }
 #[test]
+fn a_project_opened_from_a_file_is_noted_under_its_own_id() {
+    use pm_kernel::session::{SessionSource, ShellCall};
+    let (dir, actor, mut service) = service();
+    let session = create_real(&mut service);
+    let path = dir.path().canonicalize().unwrap().join("Launch Film.pmv");
+    let call = |call| actor.handle().shell(call).wait().unwrap().unwrap();
+    call(ShellCall::SaveAs { session: session.clone(), path: path.clone(), replace: false });
+    call(ShellCall::Close(session));
+    let row = crate::session::stable_id(&path);
+    call(ShellCall::Open { id: row.clone(), source: SessionSource::File(path.clone()), electron_profile: None });
+    let history = |id: &str| pm_project_history::ProjectHistory::open(&service.profile, id).unwrap();
+    // The file was another project's before, which still says so.
+    for (id, inode) in [("before", 1), ("film", std::os::unix::fs::MetadataExt::ino(&path.metadata().unwrap()))] {
+        let device = std::os::unix::fs::MetadataExt::dev(&path.metadata().unwrap());
+        let file = pm_project_history::SavedFile { path: path.clone(), sha256: String::new(), device, inode };
+        history(id).update_sidecar(|s| (s.file, s.workspace) = (Some(file), Some(id.into()))).unwrap();
+    }
+    let film = history("film");
+    let whose = |service: &kernel::KernelLibrary| {
+        let rows = service.snapshot().unwrap().rows;
+        rows.into_iter().find(|r| r.id == row).unwrap().kept.workspace
+    };
+    assert_eq!(whose(&service).as_deref(), Some("film"));
+    service.run(Command::Move { id: row.clone(), to: ("studio".into(), "Studio".into()) }, None).unwrap();
+    assert_eq!(whose(&service).as_deref(), Some("studio"));
+    assert_eq!(film.sidecar().unwrap().workspace.as_deref(), Some("studio"));
+    actor.shutdown();
+}
+#[test]
 fn a_moved_project_is_said_to_be_there() {
     let mut c = ready();
     let workspaces = vec![("own".into(), "Mine".into()), ("studio".into(), "Studio".into())];

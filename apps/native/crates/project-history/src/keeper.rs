@@ -223,6 +223,22 @@ impl Drop for Keeper {
         self.queue.changed.notify_all();
     }
 }
+impl Keeper {
+    /// A copy belongs to the workspace of what it was copied from, until it
+    /// is moved. Best effort: not noted, it is the first workspace's.
+    fn same_workspace(&self, from: &str, to: &str) {
+        let of = |id| ProjectHistory::open(&self.profile, id);
+        let theirs = of(from).and_then(|history| history.sidecar());
+        let Some(workspace) = theirs.ok().and_then(|sidecar| sidecar.workspace) else {
+            return;
+        };
+        let _ = of(to).and_then(|history| {
+            history.update_sidecar(|sidecar| {
+                sidecar.workspace.get_or_insert(workspace);
+            })
+        });
+    }
+}
 impl ProjectFiles for Keeper {
     fn identify(&self, path: &Path, id: &str) -> String {
         match place(&self.profile, path, id) {
@@ -246,6 +262,7 @@ impl ProjectFiles for Keeper {
         if from == to {
             return;
         }
+        self.same_workspace(from, to);
         // Written down as well: the app may quit before they are copied.
         if let Ok(history) = ProjectHistory::open(&self.profile, to) {
             let _ = history.update_sidecar(|sidecar| {
@@ -258,6 +275,9 @@ impl ProjectFiles for Keeper {
         self.extensions.get()?(project, doc_id, document)
     }
     fn seen(&self, file: ProjectFileSeen) {
+        if let Some(from) = &file.copy_of {
+            self.same_workspace(from, &file.project);
+        }
         let mut waiting = self.queue.waiting();
         if waiting.closed {
             return;

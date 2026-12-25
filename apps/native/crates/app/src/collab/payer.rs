@@ -5,6 +5,7 @@ use crate::{library_surface::places::Scope, session::Controller};
 use gpui::{App, Context};
 use pm_agents::inference::{Payer, Team};
 use pm_cloud_client::wire::people::{Workspace, WorkspaceRole};
+use pm_project_history::ProjectHistory;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
@@ -75,8 +76,10 @@ impl Controller {
         };
         let read = collab.lists.as_ref().map(|lists| &lists.workspaces[..]);
         let known = collab.account.is_none() || read.is_some() || !collab.scope.workspaces.is_empty();
-        let kept = self.published.as_ref().and_then(|p| super::history::of(&self.profile, p));
-        let kept = kept.and_then(|kept| kept.sidecar().ok()).unwrap_or_default();
+        // One never saved as a file is noted under its own id.
+        let file = self.published.as_ref().and_then(|p| p.file_project.as_ref());
+        let kept = ProjectHistory::open(&self.profile, file.unwrap_or(&project));
+        let kept = kept.and_then(|kept| kept.sidecar()).unwrap_or_default();
         let noted = Noted { workspace: kept.workspace.as_deref(), shared: kept.cloud_project.is_some() };
         let payer = payer(noted, &collab.scope, read, known);
         let team = payer.as_ref().ok().and_then(|payer| payer.team.as_ref());
