@@ -185,7 +185,8 @@ fn billing(state: &Value, _: &Value) -> Value {
         "status": paid.then_some("active"), "cancelAtPeriodEnd": state["ends"], "nextPlan": state["nextPlan"],
         "credits": {"included": 2000, "used": 640, "remaining": 1360},
         "period": paid.then(|| json!({"start": at(1), "end": "2027-01-01T00:00:00.000Z"})),
-        "daily": [], "plans": plans, "extra": null, "extraUsagePack": null})
+        "daily": [], "plans": plans, "extra": {"remaining": 0, "usable": true, "paused": false},
+        "extraUsagePack": {"credits": 1000, "priceCents": 1000, "maxQuantity": 20}})
 }
 fn member(id: &str, role: &str) -> Value {
     let mut member = person(id);
@@ -380,6 +381,9 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         ("GET", ["billing"]) => Ok(billing(state, body)),
         ("POST", ["billing", "checkout"]) => {
             Ok(json!({"url": "https://checkout.stripe.com/c/pay/cs_review_team"}))
+        }
+        ("POST", ["billing", "extra-usage", "checkout"]) => {
+            Ok(json!({"url": "https://checkout.stripe.com/c/pay/cs_review_credits"}))
         }
         ("POST", ["billing", "portal"]) => {
             Ok(json!({"url": "https://billing.stripe.com/p/session/review"}))

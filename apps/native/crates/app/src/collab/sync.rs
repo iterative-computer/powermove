@@ -19,10 +19,11 @@ use pm_cloud_client::{
     Error,
     shared::{Answers, Arrived, Asked, Found, Question, Sent, State},
     transfer::{Phase, Progress},
-    wire::Uuid,
+    wire::{Uuid, people::Role},
 };
 use pm_kernel::project_fonts::FontNotice;
 use pm_shell::SyncStatus;
+use std::collections::BTreeSet;
 
 /// What the person said so far, and what they put off, about one project.
 #[derive(Default)]
@@ -69,7 +70,7 @@ fn from(by: &[String]) -> String {
 }
 fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let (done, total) = (progress.done(), progress.total());
-    let share = (total > 0).then(|| (done.min(total) * 100 / total) as u8);
+    let share = (total > 0 && progress.phase != Phase::Preparing).then(|| (done.min(total) * 100 / total) as u8);
     let verb = match ask {
         Ask::Push { .. } => "Pushing",
         Ask::Pull(_) | Ask::Receive(..) => "Pulling",
@@ -80,8 +81,9 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
         Some(share) => format!("{verb} {share}%"),
         None => format!("{verb}…"),
     };
-    let files = || format!("{}, {} of {}", counted(progress.files.len(), "file"), bytes(done), bytes(total));
+    let files = || format!("{}, {}", counted(progress.files.len(), "file"), part(done, total));
     let tooltip = match progress.phase {
+        _ if progress.unreached => "Trying to reach the cloud".into(),
         Phase::Sending | Phase::Fetching if total > 0 => files(),
         Phase::Copying => "Making small copies of footage".into(),
         Phase::Finishing => "Almost done".into(),
@@ -157,7 +159,15 @@ fn shown(status: &Status, conflicts: bool, edited: bool) -> Option<SyncStatus> {
 }
 fn coming(rest: &Progress) -> Option<String> {
     let (done, total) = (rest.done(), rest.total());
-    (total > done).then(|| format!("Full-size files are still coming, {} of {}", bytes(done), bytes(total)))
+    (total > done).then(|| format!("Full-size files are still coming, {}", part(done, total)))
+}
+/// "19 MB of 97 MB", or all of it before any came.
+fn part(done: u64, total: u64) -> String {
+    match done {
+        // Nothing worth a number yet.
+        ..1_000_000 => bytes(total),
+        done => format!("{} of {}", bytes(done), bytes(total)),
+    }
 }
 /// Why a pull that stopped halfway couldn’t be finished either.
 fn stuck(status: &Status) -> Option<&Error> {
@@ -168,7 +178,7 @@ fn stuck(status: &Status) -> Option<&Error> {
 }
 
 impl Controller {
-    fn sharing_status<'a>(&self, cx: &'a App) -> Option<&'a Status> {
+    pub(super) fn sharing_status<'a>(&self, cx: &'a App) -> Option<&'a Status> {
         crate::sharing::status(&self.session.as_ref()?.project, cx)
     }
     fn edited(&self) -> bool {
@@ -408,7 +418,11 @@ impl Controller {
                 Some(pushed(&sent))
             }
             Ok(Done::Pulled(arrived)) => {
-                let text = pulled(&arrived);
+                let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
+                let mut text = pulled(&arrived, state.is_some_and(|state| state.role.is_guest()));
+                if let Some(blocked) = self.newly_blocked(cx) {
+                    text += &format!(" {blocked}");
+                }
                 self.show_arrived(arrived, cx);
                 Some(text)
             }
@@ -422,8 +436,14 @@ impl Controller {
                     Ask::Pull(_) | Ask::Receive(..) => "Nothing was pulled.",
                     _ => "Nothing was changed.",
                 };
-                let window = self.host.borrow().window.clone();
-                return refused(not, &super::why(&error), &window);
+                let window = match in_settings(&ask) {
+                    true => self.settings_window(cx),
+                    false => self.host.borrow().window.clone(),
+                };
+                let whose = self.shared_workspace(cx);
+                let role = self.sharing_status(cx).and_then(|s| Some(s.state.as_ref()?.role));
+                let full = whose.and_then(|whose| full(&error, &whose, role == Some(Role::Owner)));
+                return refused(not, &full.unwrap_or_else(|| super::why(&error)), &window);
             }
         };
         self.sync.answers = Answers::default();
@@ -433,7 +453,7 @@ impl Controller {
             self.say(text, cx);
         }
     }
-    pub(super) fn say(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn say(&mut self, text: String, cx: &mut Context<Self>) {
         use gpui::AppContext as _;
         crate::v4_native::announce(&self.host.borrow().window, &text);
         self.action_toast = Some(cx.new(|cx| crate::action_toast::ToastView::notice(None, text, cx)));
@@ -483,14 +503,15 @@ impl Controller {
             return;
         };
         let mut at = at;
+        if in_settings(&ask) {
+            at.window = self.settings_window(cx);
+        }
         if let Question::GuestChange { extension, .. } = &asked.question {
             let Some(changes) = self.changed(extension) else {
                 // Changed again since it was read, or not read yet.
                 return self.review_change(extension.cloud_id.clone(), cx);
             };
             words.code = changes;
-            // Asked for on the extension's page.
-            at.window = self.settings_window(cx);
         }
         cx.defer(move |cx| {
             let asks = at.clone();
@@ -592,6 +613,19 @@ impl Controller {
         .detach();
     }
 }
+/// Whose storage has no room for a push, and who can do what about it.
+fn full(error: &Error, whose: &str, owner: bool) -> Option<String> {
+    error.code().filter(|code| *code == "storage_full")?;
+    Some(match owner {
+        true => format!("{whose} is out of cloud storage. Make room or allow extra storage in Settings › Workspaces, then push again."),
+        false => format!("{whose} is out of cloud storage. Ask one of its owners to make room, then push again."),
+    })
+}
+/// Whether `ask` comes from an extension's page: what it asks and says does
+/// too.
+fn in_settings(ask: &Ask) -> bool {
+    matches!(ask, Ask::AddGuestChange(..) | Ask::KeepTogether(..) | Ask::AddToMine(..) | Ask::UseNewest(_))
+}
 fn pushed(sent: &Sent) -> String {
     let mut text = match sent.changes {
         0 => "Pushed.".to_owned(),
@@ -606,15 +640,22 @@ fn pushed(sent: &Sent) -> String {
     }
     text
 }
-fn pulled(arrived: &Arrived) -> String {
-    let mut names: Vec<String> = arrived.extensions.iter().map(|(e, _)| called(e.id.as_str())).collect();
-    names.sort_unstable();
-    names.dedup();
-    match names.as_slice() {
+/// `guest`: the one who pulled is a guest, who can't review what another did.
+fn pulled(arrived: &Arrived, guest: bool) -> String {
+    let named = |guests: bool| -> Vec<String> {
+        let of = arrived.extensions.iter().filter(|(_, by)| guests == (by.role.is_guest() && !guest));
+        of.map(|(e, _)| called(e.id.as_str())).collect::<BTreeSet<_>>().into_iter().collect()
+    };
+    let mut text = match named(false).as_slice() {
         [] => format!("{}.", arrived.label),
         names if names.len() <= 3 => format!("{}, with {}.", arrived.label, listed(names)),
         names => format!("{}, with {} extensions.", arrived.label, names.len()),
+    };
+    let theirs = named(true);
+    if !theirs.is_empty() {
+        text += &format!(" A guest changed {}. You can review that in Settings › Mods & Extensions.", listed(&theirs));
     }
+    text
 }
 /// The report after a pull: what this Mac can't draw yet, `fonts` with it.
 fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {

@@ -204,6 +204,18 @@ pub fn init(cx: &mut App) {
             look_at_all(cx);
         }
     });
+    let edits = crate::extension_history::edits();
+    cx.spawn(async move |cx| {
+        // An extension edited here may be one an open project would push.
+        while edits.recv().await.is_ok() {
+            cx.update(|cx| {
+                for editor in crate::entry::editors(cx) {
+                    editor.update(cx, |c, cx| c.look_again(cx));
+                }
+            });
+        }
+    })
+    .detach();
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(LOOK).await;
@@ -218,7 +230,12 @@ pub fn init(cx: &mut App) {
 }
 /// The app came to the front, or a project opened.
 pub fn look_at_all(cx: &mut App) {
-    for editor in crate::entry::editors(cx) {
+    let editors = crate::entry::editors(cx);
+    // Home has the projects, invites and notices of others.
+    if editors.iter().any(|editor| editor.read(cx).home) {
+        crate::collab::refresh_if_old(cx);
+    }
+    for editor in editors {
         editor.update(cx, |c, cx| c.look_at_sharing(cx));
     }
 }
@@ -552,6 +569,15 @@ impl Controller {
         let here = self.sharing(cx)?;
         Some(Box::new(move || here.shared(By::Person, |shared| shared.check())))
     }
+    /// Asks who is ahead now that something changed, however short ago it
+    /// was asked.
+    pub(crate) fn look_again(&mut self, cx: &mut Context<Self>) {
+        let name = self.sharing_name();
+        if let Some(status) = name.and_then(|name| cx.global_mut::<Sharing>().projects.get_mut(&name)) {
+            status.looked = None;
+        }
+        self.look_at_sharing(cx);
+    }
     /// Asks the cloud who is ahead, unless that was just asked.
     pub(crate) fn look_at_sharing(&mut self, cx: &mut Context<Self>) {
         let Some(name) = self.sharing_name() else {
@@ -580,6 +606,9 @@ impl Controller {
             let _ = this.update(cx, |this, cx| {
                 this.sharing_changed(cx);
                 if this.sharing_name().as_deref() == Some(&*name) {
+                    if let Some(blocked) = this.newly_blocked(cx) {
+                        this.say(blocked, cx);
+                    }
                     this.bring_rest(cx);
                 }
                 cx.notify();

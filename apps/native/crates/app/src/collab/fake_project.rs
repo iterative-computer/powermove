@@ -166,6 +166,8 @@ pub fn used() -> Option<Vec<Used>> {
         own_copy: !team,
         shadows,
         team,
+        own: false,
+        tree: Some(extension(n, id).tree.to_string()),
     };
     Some(vec![
         used(71, "kinetic-type", true, false),

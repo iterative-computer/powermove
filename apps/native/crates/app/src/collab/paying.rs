@@ -6,7 +6,7 @@ use super::{
     settings::{begin, button, bytes, doing, dollars, finished, row, said, show_failure},
 };
 use gpui::App;
-use pm_agents::inference::Billing;
+use pm_agents::inference::{Billing, Status, grouped, short_day};
 use pm_cloud_client::{
     person::Action,
     wire::{
@@ -19,6 +19,50 @@ use pm_cloud_client::{
 use serde_json::{Value, json};
 
 const GROUP: &str = "Cloud Storage";
+
+/// The credits a team's plan gives everyone in it, and what an owner bought
+/// past them.
+pub fn credit_rows(billing: &Billing, owner: bool) -> Vec<Value> {
+    const CREDITS: &str = "Credits";
+    let resets = billing.period.map(|(_, end)| short_day(end)).unwrap_or_default();
+    let extra = billing.extra.filter(|extra| extra.remaining > 0);
+    let usable = extra.is_some_and(|extra| extra.usable);
+    let left = format!("{} of {} left", grouped(billing.remaining), grouped(billing.included));
+    let mut left = row("credits", CREDITS, &left, "status");
+    left["value"] = json!(format!("Resets {resets}"));
+    left["meter"] = json!({"used": billing.used, "included": billing.included});
+    if billing.remaining == 0 && !usable {
+        left["error"] = json!(format!("Out of credits until {resets}."));
+    }
+    let mut rows = vec![left];
+    let pack = billing.extra_pack.filter(|_| owner);
+    if extra.is_none() && pack.is_none() {
+        return rows;
+    }
+    let mut bought = row("extra-usage", CREDITS, "Extra Usage", "status");
+    bought["value"] = json!(match extra {
+        Some(_) if usable && billing.remaining == 0 => "In use".to_owned(),
+        extra => format!("{} left", grouped(extra.map_or(0, |extra| extra.remaining))),
+    });
+    let line = "Never expires. Used after the month’s credits.";
+    bought = said(bought, match pack {
+        Some(pack) => format!("{line} {} for {} credits.", dollars(pack.price_cents.into()), grouped(pack.credits.into())),
+        None => line.to_owned(),
+    });
+    if billing.extra.is_some_and(|extra| extra.paused) {
+        bought["error"] = json!("Paused while we look at a payment. Contact support.");
+    } else if extra.is_some() && !usable {
+        bought["error"] = json!(match billing.status {
+            Some(Status::PastDue) => "It can be used again once the payment goes through.",
+            _ => "It can be used again once the plan is paid.",
+        });
+    }
+    rows.push(match pack {
+        Some(_) => button(bought, "extra-usage", "Add Extra Usage…", Value::Null),
+        None => bought,
+    });
+    rows
+}
 
 /// What past the plan the page says, under what is in use.
 pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> String) -> Vec<Value> {
@@ -66,7 +110,10 @@ pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> Str
         (true, ..) => "A payment for it is disputed, so nothing more can be added.".to_owned(),
         (_, 0, _) => "Room past the plan, paid for by what is stored.".to_owned(),
         (_, stored, until) => {
-            let until = until.map(|at| format!(" Paid until {}.", day(at))).unwrap_or_default();
+            // So little that it lasts for years isn't worth a date.
+            let soon = pm_kernel::locks::now_ms() as i64 + 366 * 24 * 60 * 60 * 1000;
+            let until = until.filter(|at| at.0 < soon).map(|at| format!(" Paid until {}.", day(at)));
+            let until = until.unwrap_or_default();
             format!("{} of it is used now, {} a month.{until}", bytes(stored), dollars(extra.stored_cents))
         }
     };
@@ -211,7 +258,7 @@ fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &st
             }
             rows.push(Row::new("Due Now", exact(quote.due_cents), ""));
             rows.push(Row::new("From Then On", monthly, ""));
-            let text = format!("{name} starts today, with {} credits and {} of storage. Your card is charged now.", grouped(quote.credits), bytes(quote.storage.limit));
+            let text = format!("{name} starts today, with {} credits and {} of storage. Your card is charged now.", grouped(quote.credits as u64), bytes(quote.storage.limit));
             (Words::new(format!("Change to {name} for {}?", exact(quote.due_cents)), text).rows("", rows), "Pay and Change")
         }
         (_, Some(name)) if name == from => {
@@ -228,10 +275,6 @@ fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &st
     };
     words.yes = Some((yes, Some(())));
     words
-}
-fn grouped(credits: f64) -> String {
-    let (thousands, rest) = ((credits as u64) / 1_000, (credits as u64) % 1_000);
-    if thousands > 0 { format!("{thousands},{rest:03}") } else { rest.to_string() }
 }
 /// Plan ▸ Change….
 pub fn ask_plan(id: String, billing: Billing, next: Option<String>, workspace: Workspace, at: At, cx: &mut App) {

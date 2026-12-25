@@ -315,8 +315,9 @@ pub fn read_notices(cx: &mut App) {
         .flat_map(|l| l.notices.iter().filter(unread))
         .map(|n| n.id.clone())
         .collect();
+    // There may be some since the last read.
     if ids.is_empty() {
-        return;
+        return refresh(cx);
     }
     run(cx, move |cloud| cloud.read_notices(&ids), |answer, cx| {
         // Not told, they stay new: the next look tells it again.
