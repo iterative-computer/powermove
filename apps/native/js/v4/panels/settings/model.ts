@@ -80,6 +80,9 @@ export interface Extension {
   source: "Built in" | "Installed" | "AI-created" | "Custom" | `From ${string}`;
   /** Installed from the Store: its row shows the Store's picture of it. */
   store?: boolean;
+  /** Only the open project's, not in the person's Library: no switch, and no
+   *  files of theirs to show. */
+  outside?: boolean;
   enabled: boolean;
   about: string;
   includes: string[];
@@ -722,8 +725,9 @@ export class SettingsModel {
     if (!this.filtered.some((e) => e.id === id)) return;
     this.detailId = id;
     this.changed();
-    // Its History, read by the host for the page now open.
-    void this.perform({ type: "extension.history", id });
+    // Its History, read by the host for the page now open. The Library
+    // keeps none of one it hasn't got.
+    if (!this.detail?.outside) void this.perform({ type: "extension.history", id });
   }
   publish(publication: Publication) {
     if (!this.alive || publication.revision <= this.publication.revision)

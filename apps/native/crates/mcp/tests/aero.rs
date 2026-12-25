@@ -2921,7 +2921,7 @@ mod routes {
         /// requests it sent.
         fn turn_in(&self, env: &Environment, id: &str, effort: &str) -> Vec<Sent> {
             let before = self.wire.sent.lock().unwrap().len();
-            let live = pm_agents::inference::live(env, id, effort).unwrap();
+            let live = pm_agents::inference::live(env, id, effort, None).unwrap();
             let run = format!("{}-{effort}", id.replace(['/', '.'], "-"));
             let scope = self.fixture.profile.path().join("aero/sessions").join(&run);
             let (turn, _notes) = self.fixture.start_choice(
@@ -2995,7 +2995,7 @@ mod routes {
             "chatgpt/gpt-6-sol",
         ] {
             assert_eq!(
-                pm_agents::inference::live(&r.env, saved, "high")
+                pm_agents::inference::live(&r.env, saved, "high", None)
                     .err()
                     .as_deref(),
                 Some(pm_agents::inference::CHOOSE),
@@ -3027,7 +3027,7 @@ mod routes {
             ..r.env.clone()
         };
         assert_eq!(
-            pm_agents::inference::live(&signed_out, "pm/openai/gpt-6-sol", "high")
+            pm_agents::inference::live(&signed_out, "pm/openai/gpt-6-sol", "high", None)
                 .err()
                 .as_deref(),
             Some(pm_agents::inference::SIGN_IN)

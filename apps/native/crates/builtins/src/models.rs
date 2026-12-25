@@ -1192,6 +1192,22 @@ impl Backend {
         // are, and what can be done about it there.
         let shared = &self.native.facts["workspaces"];
         let rows = shared["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+        // One the Library hasn't got is the project's alone: nothing turns
+        // it off here, and its files are the workspace's.
+        for used in shared["outside"].as_array().into_iter().flatten() {
+            if extensions.iter().any(|e| e["id"] == used["id"]) {
+                continue;
+            }
+            let kinds = used["contributes"].as_array().into_iter().flatten();
+            let includes: Vec<String> = kinds.filter_map(|kind| kind.as_str().map(str::to_owned)).collect();
+            let friendly: Vec<String> = includes
+                .iter()
+                .map(|kind| pm_services::surfaces::store::includes_text(std::slice::from_ref(kind)))
+                .collect();
+            extensions.push(json!({"id": used["id"], "name": used["name"], "about": used["about"].as_str().unwrap_or(""),
+                "type": extension_kind(&includes), "source": "From this project", "enabled": true, "outside": true,
+                "includes": friendly, "shortcuts": [], "files": [], "variables": [], "canArchive": false}));
+        }
         for e in &mut extensions {
             let Some(id) = e["id"].as_str().map(str::to_owned) else { continue };
             if let Some(from) = shared["from"][&id].as_str() {
@@ -1206,7 +1222,7 @@ impl Backend {
                 e["project"] = json!(own);
             }
         }
-        for e in &mut extensions {
+        for e in extensions.iter_mut().filter(|e| e["outside"] != true) {
             let name = format!("extension.{}", e["id"].as_str().unwrap_or(""));
             let lease = self.fields(&json!([name]))?;
             e["binding"] = lease[&name].clone();

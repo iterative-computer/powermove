@@ -220,7 +220,7 @@ fn kept(id: &ExtensionId, why: &Kept) -> Value {
     }
 }
 fn together(link: &LibraryLink) -> Value {
-    let label = format!("Kept Together with {}’s", link.team.name);
+    let label = format!("Kept Together with {}", super::whose(&link.team.name));
     let id = format!("together.{}.{}", link.id, link.team.id);
     let row = account(&id, "", &label, "A change to either one reaches both.");
     let target = json!([link.id, link.team.id]);
@@ -490,7 +490,7 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
                 return true;
             };
             let mut words = Words::new(
-                format!("Keep Your “{}” and {}’s Separate?", called(link.extension_id.as_str()), link.team.name),
+                format!("Keep Your “{}” and {} Separate?", called(link.extension_id.as_str()), super::whose(&link.team.name)),
                 "Both stay as they are now. Nothing passes between them any more.",
             );
             words.yes = Some(("Keep Separate", Some(())));
@@ -532,6 +532,17 @@ pub fn synced(asked: bool, cx: &mut App) {
         page(cx).failed = None;
     }
     changed(cx);
+    // Open projects may use other copies now, and have some to send.
+    cx.defer(move |cx| {
+        for editor in crate::entry::editors(cx) {
+            editor.update(cx, |v, cx| {
+                v.read_used(cx);
+                if asked {
+                    v.look_again(cx);
+                }
+            });
+        }
+    });
     if asked {
         return;
     }

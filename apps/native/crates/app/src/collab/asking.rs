@@ -268,7 +268,7 @@ fn keep_together(extension: &str, readers: &[LibraryReaders]) -> Words<Say> {
 fn guests_read(exposures: &[Exposure]) -> Words<Say> {
     let mut words = Words::new(
         "Guests Would Read New Code",
-        "They couldn’t read these extensions until now. Push without them, and guests stay on the last version they could read.",
+        "They couldn’t read these extensions until now. Push without them, and guests stay on the last version they could read, if there was one.",
     );
     for exposure in exposures {
         let mut code: Vec<String> = exposure.extensions.iter().map(|e| called(e.extension_id.as_str())).collect();

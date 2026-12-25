@@ -6027,6 +6027,18 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
     let extensions = publication["extensions"].as_array().unwrap();
     let glow = extensions.iter().find(|e| e["id"] == "com.example.glow").unwrap();
     assert_eq!((&glow["source"], &glow["canArchive"]), (&json!("From Studio"), &json!(false)));
+    // One the Library hasn't got is listed too, with what the project says.
+    std::sync::Arc::make_mut(&mut backend.native.facts)["workspaces"] = json!({
+        "rows": [{"id": "workspaces.extension.add.x", "extension": "dusk", "label": "Your Library"}],
+        "from": {"com.example.glow": "Studio", "dusk": "Studio"},
+        "outside": [{"id": "com.example.glow", "name": "Glow"}, {"id": "dusk", "name": "Dusk", "about": "Tints", "contributes": ["effects"]}]});
+    backend.sync().unwrap();
+    let publication = backend.settings_snapshot().unwrap();
+    let named = |id: &str| publication["extensions"].as_array().unwrap().iter().filter(|e| e["id"] == id).cloned().collect::<Vec<_>>();
+    assert_eq!(named("com.example.glow").len(), 1);
+    let dusk = named("dusk").remove(0);
+    assert_eq!((&dusk["source"], &dusk["type"], &dusk["binding"]), (&json!("From Studio"), &json!("Effects"), &Value::Null));
+    assert_eq!((&dusk["name"], &dusk["about"], &dusk["project"][0]["label"]), (&json!("Dusk"), &json!("Tints"), &json!("Your Library")));
 }
 
 /// The Color panel, mounted as the app mounts it: it lists the layer's grade

@@ -10,12 +10,13 @@ use crate::{session::Controller, sharing::Ask};
 use gpui::{App, AppContext as _, Context};
 use pm_cloud_client::{
     shared::{Answers, Extension, GuestChange, State},
-    wire::{ExtensionCloudId, Time},
+    wire::{ExtensionCloudId, Sha1, Time, Uuid, people::Role, sync::ExtensionTree},
 };
 use pm_ext_history::{
-    History, diff,
+    History, ObjectId, diff,
     registry::{Place, Registry},
 };
+use pm_project_history::Sidecar;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,7 +24,8 @@ use std::{
     sync::Mutex,
 };
 
-/// An extension the project loads from outside the person's Library.
+/// An extension the project loads from outside the person's Library, or a
+/// shared project from it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Used {
     pub cloud_id: String,
@@ -35,9 +37,20 @@ pub struct Used {
     pub shadows: bool,
     /// The team's files are here, for the person's Library too.
     pub team: bool,
+    /// The person's own, which the team's is kept together with.
+    pub own: bool,
+    /// The version everyone in the project has, as far as this Mac knows.
+    pub tree: Option<String>,
 }
 /// The profile [`called`] looks in, and what it found.
-static NAMES: Mutex<(Option<PathBuf>, BTreeMap<String, String>)> = Mutex::new((None, BTreeMap::new()));
+static NAMES: Mutex<(Option<PathBuf>, BTreeMap<String, Manifest>)> = Mutex::new((None, BTreeMap::new()));
+/// What an extension's manifest says of it.
+#[derive(Clone, Default)]
+struct Manifest {
+    name: String,
+    about: Value,
+    contributes: Value,
+}
 /// Looks in `profile` from now on, and afresh.
 pub fn read_names(profile: &Path) {
     *NAMES.lock().unwrap() = (Some(profile.to_owned()), BTreeMap::new());
@@ -45,23 +58,38 @@ pub fn read_names(profile: &Path) {
 /// What the extension `id` is called: its manifest's name, wherever this Mac
 /// has it, else the id.
 pub fn called(id: &str) -> String {
+    manifest(id).map_or_else(|| id.to_owned(), |manifest| manifest.name)
+}
+/// The same by its cloud id; "an extension" where this Mac knows none.
+pub fn called_in_cloud(id: &str) -> String {
+    let (profile, name) = {
+        let kept = NAMES.lock().unwrap();
+        (kept.0.clone(), kept.1.get(id).map(|found| found.name.clone()))
+    };
+    if let Some(name) = name {
+        return name;
+    }
+    let known = profile.and_then(|profile| Registry::read(&profile).ok()?.id_of(id));
+    let name = known.map_or_else(|| "an extension".to_owned(), |id| called(&id));
+    NAMES.lock().unwrap().1.insert(id.to_owned(), Manifest { name: name.clone(), ..Manifest::default() });
+    name
+}
+/// One that isn't here has none, and one that arrives later has it then.
+fn manifest(id: &str) -> Option<Manifest> {
     let mut kept = NAMES.lock().unwrap();
-    let (Some(profile), known) = &mut *kept else { return id.to_owned() };
-    if let Some(name) = known.get(id) {
-        return name.clone();
+    let (Some(profile), known) = &mut *kept else { return None };
+    if let Some(manifest) = known.get(id) {
+        return Some(manifest.clone());
     }
     let own = pm_ext_history::folders(&crate::extensions::roots(profile)).remove(id);
     let theirs = pm_ext_history::registry::outside_folders(profile).into_iter();
     let folders = own.into_iter().chain(theirs.filter(|(theirs, _)| theirs == id).map(|(_, folder)| folder));
-    let mut names = folders.filter_map(|folder| {
-        let manifest: Value = serde_json::from_slice(&std::fs::read(folder.join("manifest.json")).ok()?).ok()?;
-        Some(manifest["name"].as_str()?.trim().to_owned()).filter(|name| !name.is_empty())
-    });
-    match names.next() {
-        Some(name) => known.entry(id.to_owned()).or_insert(name).clone(),
-        // One that arrives later has its name then.
-        None => id.to_owned(),
-    }
+    let found = folders.into_iter().find_map(|folder| {
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(folder.join("manifest.json")).ok()?).ok()?;
+        let name = Some(manifest["name"].as_str()?.trim().to_owned()).filter(|name| !name.is_empty())?;
+        Some(Manifest { name, about: manifest["description"].take(), contributes: manifest["contributes"].take() })
+    })?;
+    Some(known.entry(id.to_owned()).or_insert(found).clone())
 }
 /// When version `tree` of an extension was made, if its history here has it.
 /// Blocking.
@@ -75,20 +103,38 @@ pub fn made(cloud_id: &str, tree: &str) -> Option<Time> {
     let version = log.iter().find(|version| version.tree.to_string() == tree)?;
     Some(Time(version.time * 1000))
 }
-/// Blocking. Empty for a project that loads the person's own alone.
+/// Blocking. Empty for a project nobody shares that loads the person's own.
 pub fn read(profile: &Path, project: &str) -> Vec<Used> {
     let Ok(registry) = Registry::read(profile) else {
         return vec![];
     };
     let library = pm_ext_history::folders(&registry.library_roots());
+    let tree = |id: &str| registry.trees(project)?.get(id).cloned();
     let used = |found: pm_ext_history::registry::Outside| Used {
+        own: false,
+        tree: tree(&found.cloud_id),
         own_copy: matches!(found.place, Place::Project { .. }),
-        shadows: library.contains_key(&found.id),
+        // Theirs, kept together with it, is no other.
+        shadows: library.contains_key(&found.id) && registry.library_folder(&found.cloud_id).is_none(),
         team: matches!(found.place, Place::Team { .. }),
         cloud_id: found.cloud_id,
         id: found.id,
     };
-    registry.outside(project).into_iter().map(used).collect()
+    let outside: Vec<Used> = registry.outside(project).into_iter().map(used).collect();
+    let own = registry.uses(project).into_iter().flatten().filter(|(cloud_id, _)| {
+        outside.iter().all(|used| used.cloud_id != **cloud_id) && registry.library_folder(cloud_id).is_some()
+    });
+    let own = own.map(|(cloud_id, id)| Used {
+        cloud_id: cloud_id.clone(),
+        id: id.clone(),
+        own_copy: false,
+        shadows: false,
+        team: false,
+        own: true,
+        tree: tree(cloud_id),
+    });
+    let own: Vec<Used> = own.collect();
+    outside.into_iter().chain(own).collect()
 }
 fn row(used: &Used, what: &str, label: String, detail: &str) -> Value {
     json!({
@@ -110,23 +156,36 @@ pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Va
     let blocked = |id: &str| state.is_some_and(|state| state.blocked.iter().any(|x| x.id.as_str() == id));
     let changes = state.map_or(&[][..], |state| &state.guests_changes);
     let whose = workspace.unwrap_or("The workspace");
+    let owner = state.is_some_and(|state| state.role == Role::Owner);
     let mut rows = vec![];
     let mut from = serde_json::Map::new();
+    let mut outside = vec![];
     for used in used {
-        if let Some(workspace) = workspace {
-            from.insert(used.id.clone(), json!(workspace));
+        if !used.own {
+            // The Library's list never holds it, so Settings has only this.
+            let manifest = manifest(&used.id).unwrap_or_default();
+            let name = if manifest.name.is_empty() { used.id.clone() } else { manifest.name };
+            outside.push(json!({"id": used.id, "name": name, "about": manifest.about, "contributes": manifest.contributes}));
         }
         let change = changes.iter().find(|(id, ..)| id.as_str() == used.cloud_id);
+        if let Some(workspace) = workspace.filter(|_| !used.own) {
+            // In the list too, where it waits to be reviewed.
+            let by = change.map(|(_, _, _, by)| format!(" · Changed by {}", guests_named(by)));
+            from.insert(used.id.clone(), json!(format!("{workspace}{}", by.unwrap_or_default())));
+        }
         if blocked(&used.id) {
-            let detail = format!("An owner of {whose} blocked this version, so it isn’t loaded.");
+            let again = if owner { " You can unblock it in Settings › Workspaces." } else { "" };
+            let detail = format!("An owner of {whose} blocked this version, so it isn’t loaded.{again}");
             rows.push(row(used, "blocked", "Blocked".into(), &detail));
         } else if let Some((_, _, _, by)) = change {
             let label = format!("Changed by {}", guests_named(by));
-            let detail = "Only this project has the change.";
-            let row = row(used, "change", label, detail);
+            let row = |detail| row(used, "change", label, detail);
             rows.push(match guest {
-                true => row,
-                false => button(row, "see-change", "Review…", &used.cloud_id),
+                true => row("Only this project has the change."),
+                false => {
+                    let row = row("Only this project has the change. It runs in the sandbox until you add it to the library.");
+                    button(row, "see-change", "Review…", &used.cloud_id)
+                }
             });
         } else if used.own_copy && !guest {
             let row = row(used, "held", "An Earlier Version".into(), "This project keeps its own copy. Changes to the library don’t reach it.");
@@ -140,8 +199,12 @@ pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Va
             let detail = format!("You have another “{}” in your Library. This project uses {}.", self::called(&used.id), super::whose(whose));
             rows.push(row(used, "shadows", "Same Name as Yours".into(), &detail));
         }
+        if owner && workspace.is_some() && used.tree.is_some() && !blocked(&used.id) {
+            let detail = format!("Blocked, it stops running for everyone in {whose}.");
+            rows.push(button(row(used, "block", "This Version".into(), &detail), "block", "Block…", &used.cloud_id));
+        }
     }
-    json!({"rows": rows, "from": from})
+    json!({"rows": rows, "from": from, "outside": outside})
 }
 
 impl Controller {
@@ -185,17 +248,34 @@ impl Controller {
         let names: Vec<String> = new.iter().map(|id| self::called(id)).collect();
         self.say(format!("This project uses {} {}, not yours.", super::whose(&whose), super::share_sheet::listed(&names)), cx);
     }
+    /// Said once a window: what an owner blocked, which stops drawing here.
+    pub(crate) fn newly_blocked(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let state = self.sharing_status(cx)?.state.as_ref()?;
+        let blocked: Vec<_> = state.blocked.iter().map(|x| (format!("{} {:?}", x.cloud_id, x.tree), called(x.id.as_str()))).collect();
+        let told = &mut self.sync.told;
+        let new: Vec<String> = blocked.into_iter().filter(|(version, _)| told.insert(version.clone())).map(|(_, name)| name).collect();
+        let whose = self.shared_workspace(cx).filter(|_| !new.is_empty())?;
+        Some(format!("An owner of {whose} blocked {}, so it doesn’t run.", super::share_sheet::listed(&new)))
+    }
     /// The name of the workspace the open project is shared in, if it is.
     pub(super) fn shared_workspace(&self, cx: &App) -> Option<String> {
         #[cfg(debug_assertions)]
         if super::fake_project::used().is_some() {
             return Some("Studio".into());
         }
-        let kept = self.published.as_ref().and_then(|p| super::history::of(&self.profile, p))?;
-        let kept = kept.sidecar().ok()?;
-        kept.cloud_project?;
-        let name = kept.workspace.and_then(|id| super::workspace(&id, cx).map(|w| w.name.clone()));
+        let kept = self.shared_sidecar()?;
+        let theirs = kept.workspace.and_then(|id| super::workspace(&id, cx).map(|w| w.name.clone()));
+        // A guest is in none, and still reads whose the project is.
+        let named = || super::lists(cx)?.shared.iter().find(|x| Some(&x.id) == kept.cloud_project.as_ref()).map(|x| x.workspace.clone());
+        let name = theirs.or_else(named);
         Some(name.unwrap_or_else(|| "The Workspace".into()))
+    }
+    fn shared_with(&self, cx: &App) -> Option<(Uuid, String)> {
+        Some((super::id(&self.shared_sidecar()?.workspace?).ok()?, self.shared_workspace(cx)?))
+    }
+    fn shared_sidecar(&self) -> Option<Sidecar> {
+        let kept = self.published.as_ref().and_then(|p| super::history::of(&self.profile, p))?;
+        kept.sidecar().ok().filter(|kept| kept.cloud_project.is_some())
     }
     /// Settings' facts: the account's workspaces, and what the open project
     /// says of its extensions.
@@ -215,6 +295,7 @@ impl Controller {
             all.append(own);
         }
         fact["from"] = own["from"].take();
+        fact["outside"] = own["outside"].take();
         fact
     }
     /// A button of one of those rows. False: it is another page's.
@@ -228,9 +309,33 @@ impl Controller {
             }
             Some("workspaces.use-newest") => self.ask_for_newest(id, cx),
             Some("workspaces.add-to-mine") => self.ask_to_add(id, cx),
+            Some("workspaces.block") => self.ask_to_block(id, cx),
             _ => return false,
         }
         true
+    }
+    /// Stops the version everyone has now, for the whole workspace.
+    fn ask_to_block(&mut self, id: ExtensionCloudId, cx: &mut Context<Self>) {
+        let used = self.sync.used.iter().find(|x| x.cloud_id == id.as_str());
+        let tree = used.and_then(|used| ObjectId::from_hex(used.tree.as_ref()?.as_bytes()).ok()).map(Sha1);
+        let (Some(tree), Some((workspace, whose))) = (tree, self.shared_with(cx)) else { return };
+        let version = ExtensionTree::new(&id, tree);
+        let window = self.settings_window(cx);
+        let message = format!("Block this version of “{}”?", self.called(&id));
+        let why = format!(
+            "It stops running for everyone in {whose}, in every project, and so does anything made from it. An owner can unblock it in Settings › Workspaces."
+        );
+        let this = cx.entity().downgrade();
+        super::settings::confirm(&window.clone(), message, why, "Block", cx, move |cx| {
+            let block = move |cloud: &pm_cloud_client::Cloud| cloud.block(&workspace, &version);
+            super::run(cx, block, move |answer, cx| match answer {
+                Ok(()) => {
+                    super::settings::refresh(cx);
+                    let _ = this.update(cx, |v, cx| v.look_again(cx));
+                }
+                Err(error) => refused("Nothing was blocked.", &super::why(&error), &window),
+            });
+        });
     }
     fn called(&self, id: &ExtensionCloudId) -> String {
         let used = self.sync.used.iter().find(|x| x.cloud_id == id.as_str());
@@ -344,7 +449,8 @@ mod tests {
     };
     const ID: &str = "ext_00000000-0000-4000-8000-000000000001";
     fn used(own_copy: bool, shadows: bool) -> Used {
-        Used { cloud_id: ID.into(), id: "soft-glow".into(), own_copy, shadows, team: !own_copy }
+        let tree = Some("a".repeat(40));
+        Used { cloud_id: ID.into(), id: "soft-glow".into(), own_copy, shadows, team: !own_copy, own: false, tree }
     }
     fn state(role: Role, change: bool) -> State {
         let stamp = json!({"user": {"id": "kit", "name": "Kit"}, "as": "guest", "at": "2026-12-23T09:30:00.000Z"});
@@ -368,7 +474,8 @@ mod tests {
     #[test]
     fn a_teams_extension_says_whose_it_is_and_no_more() {
         let shown = fact(&[used(false, false)], Some(&state(Role::Guest, false)), Some("Studio"));
-        assert_eq!(shown, json!({"rows": [], "from": {"soft-glow": "Studio"}}));
+        let outside = json!([{"id": "soft-glow", "name": "soft-glow", "about": null, "contributes": null}]);
+        assert_eq!(shown, json!({"rows": [], "from": {"soft-glow": "Studio"}, "outside": outside}));
         // A member can have it for their other projects, unless they have
         // one of that name.
         let shown = fact(&[used(false, false)], Some(&state(Role::Member, false)), Some("Studio"));
@@ -390,9 +497,23 @@ mod tests {
         let row = &shown["rows"][0];
         assert_eq!((row["label"].as_str(), row["action"].as_str()), (Some("Changed by Kit"), Some("workspaces.see-change")));
         assert_eq!(shown["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(shown["from"]["soft-glow"], "Studio · Changed by Kit");
         // The guest reads of it and can't settle it.
         let shown = fact(&[used(true, false)], Some(&state(Role::Guest, true)), Some("Studio"));
         assert_eq!(shown["rows"][0]["action"], Value::Null);
+    }
+    #[test]
+    fn an_owner_can_block_what_a_project_uses_their_own_too() {
+        let shown = fact(&[used(true, false)], Some(&state(Role::Owner, true)), Some("Studio"));
+        let actions: Vec<_> = shown["rows"].as_array().unwrap().iter().map(|row| row["action"].as_str()).collect();
+        assert_eq!(actions, [Some("workspaces.see-change"), Some("workspaces.block")]);
+        let own = Used { team: false, own: true, ..used(false, false) };
+        let shown = fact(std::slice::from_ref(&own), Some(&state(Role::Owner, false)), Some("Studio"));
+        assert_eq!((shown["rows"].as_array().unwrap().len(), &shown["rows"][0]["action"]), (1, &json!("workspaces.block")));
+        assert_eq!((&shown["from"], &shown["outside"]), (&json!({}), &json!([])));
+        // Nothing to block with nobody to stop it for, or for a member.
+        assert_eq!(fact(std::slice::from_ref(&own), None, None)["rows"], json!([]));
+        assert_eq!(fact(&[own], Some(&state(Role::Member, false)), Some("Studio"))["rows"], json!([]));
     }
     #[test]
     fn a_held_version_can_be_let_go_and_a_blocked_one_only_says_so() {

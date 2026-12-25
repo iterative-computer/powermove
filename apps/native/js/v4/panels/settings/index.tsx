@@ -704,21 +704,23 @@ function ExtensionRows({
                     <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>{subtitle}</text>
                   ) : null}
                   <div metadata={{ settingsLayout: "line" }}>
-                    <UI.Switch
-                      {...(item.binding
-                        ? { binding: item.binding, disabled: !model.services || model.pending.has(item.id) }
-                        : { disabled: true as const })}
-                      label={item.name}
-                      value={item.enabled}
-                      onChange={(event) => {
-                        if (typeof event.value === "boolean")
-                          void model.perform({
-                            type: "extension.enabled",
-                            id: item.id,
-                            enabled: event.value,
-                          });
-                      }}
-                    />
+                    {!item.outside && (
+                      <UI.Switch
+                        {...(item.binding
+                          ? { binding: item.binding, disabled: !model.services || model.pending.has(item.id) }
+                          : { disabled: true as const })}
+                        label={item.name}
+                        value={item.enabled}
+                        onChange={(event) => {
+                          if (typeof event.value === "boolean")
+                            void model.perform({
+                              type: "extension.enabled",
+                              id: item.id,
+                              enabled: event.value,
+                            });
+                        }}
+                      />
+                    )}
                     <UI.PushButton
                       label={`Details for ${item.name}`}
                       children={[]}
@@ -772,21 +774,23 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             }}
           >
             <RowCopy title={detail.name} detail={detailMeta || undefined} />
-            <UI.Switch
-              {...(detail.binding
-                ? { binding: detail.binding, disabled: !model.services || model.pending.has(detail.id) }
-                : { disabled: true as const })}
-              label={detail.name}
-              value={detail.enabled}
-              onChange={(event) => {
-                if (typeof event.value === "boolean")
-                  void model.perform({
-                    type: "extension.enabled",
-                    id: detail.id,
-                    enabled: event.value,
-                  });
-              }}
-            />
+            {!detail.outside && (
+              <UI.Switch
+                {...(detail.binding
+                  ? { binding: detail.binding, disabled: !model.services || model.pending.has(detail.id) }
+                  : { disabled: true as const })}
+                label={detail.name}
+                value={detail.enabled}
+                onChange={(event) => {
+                  if (typeof event.value === "boolean")
+                    void model.perform({
+                      type: "extension.enabled",
+                      id: detail.id,
+                      enabled: event.value,
+                    });
+                }}
+              />
+            )}
           </div>
         </Group>
         {[...new Set(detail.project?.map(cardOf))].map((title) => (
@@ -851,21 +855,23 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
               />
             </div>
           )}
-          <div role="group" label="Files" metadata={{ settingsLayout: "row" }}>
-            <RowCopy title="Files" detail={detail.files.join("\n")} />
-            <div metadata={{ settingsLayout: "line" }}>
-              <Button
-                label="Show in Finder"
-                disabled={!model.services}
-                onClick={() => {
-                  void model.perform({
-                    type: "extension.finder",
-                    id: detail.id,
-                  });
-                }}
-              />
+          {!detail.outside && (
+            <div role="group" label="Files" metadata={{ settingsLayout: "row" }}>
+              <RowCopy title="Files" detail={detail.files.join("\n")} />
+              <div metadata={{ settingsLayout: "line" }}>
+                <Button
+                  label="Show in Finder"
+                  disabled={!model.services}
+                  onClick={() => {
+                    void model.perform({
+                      type: "extension.finder",
+                      id: detail.id,
+                    });
+                  }}
+                />
+              </div>
             </div>
-          </div>
+          )}
         </Group>
         {detail.history && detail.history.length > 0 && (
           <Group title="History">
@@ -1137,7 +1143,7 @@ export function versionMeta(
 ): string {
   return [
     version.author,
-    versionDate(version.at, now, offset),
+    version.at ? versionDate(version.at, now, offset) : "",
     ...version.releases.map((release) => `Version ${release}`),
     version.current ? "Current" : "",
   ]
