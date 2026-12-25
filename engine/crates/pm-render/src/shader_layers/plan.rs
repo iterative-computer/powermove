@@ -525,7 +525,7 @@ fn program_plan_resolved(
         }
         Verdict::NeedsFallback(failure) => {
             if !fallback_runner {
-                return Planned::Unsupported(Feature::ShaderFallback(what.to_owned()));
+                return Planned::Unsupported(Feature::of_failure(what, &failure));
             }
             ProgramRef::Fallback(Arc::new(super::fallback::request(
                 js::layer_id(layer),
@@ -780,7 +780,9 @@ pub(crate) fn shader_layer_feature(layer: &Node) -> Option<Feature> {
     let text: JsString = node::js_value_opt(code).to_js_string();
     let (source, offset) = super::shader_layer_program(&text.to_string_lossy());
     match translate::verdict(&source, offset).1 {
-        Verdict::NeedsFallback(_) => Some(Feature::ShaderFallback("shader layer".into())),
+        Verdict::NeedsFallback(f) if !f.stage.retryable() => {
+            Some(Feature::ShaderFallback("shader layer".into()))
+        }
         _ => None,
     }
 }

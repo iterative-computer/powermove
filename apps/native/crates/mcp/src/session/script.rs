@@ -1420,6 +1420,7 @@ impl McpSession {
         };
         // render_frames takes five times a call.
         let (mut images, mut shown, mut past) = (vec![], vec![], Value::Null);
+        let mut left_out: Vec<Value> = vec![];
         for times in times.chunks(5) {
             let parts = match call(self, "render_frames", json!({"times": times, "width": FRAME_WIDTH})) {
                 Ok(Value::Array(parts)) => parts,
@@ -1438,6 +1439,11 @@ impl McpSession {
                 .find_map(|t| serde_json::from_str::<Value>(t).ok())
                 .unwrap_or(Value::Null);
             shown.extend(said["times"].as_array().cloned().unwrap_or_else(|| times.to_vec()));
+            for what in said["leftOut"].as_array().into_iter().flatten() {
+                if !left_out.contains(what) {
+                    left_out.push(what.clone());
+                }
+            }
             if let Some(more) = said.get("pastEnd") {
                 let mut asked = past["asked"].as_array().cloned().unwrap_or_default();
                 asked.extend(more["asked"].as_array().cloned().unwrap_or_default());
@@ -1448,6 +1454,9 @@ impl McpSession {
         }
         if !shown.is_empty() {
             result["frames"] = json!(shown);
+        }
+        if !left_out.is_empty() {
+            result["framesLeftOut"] = json!(left_out);
         }
         if !past.is_null() {
             result["framesPastEnd"] = past;

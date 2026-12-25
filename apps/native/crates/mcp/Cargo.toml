@@ -41,7 +41,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 pm-compat-runner = { path = "../compat-runner" }
 flate2 = "1"
 tar = "0.4"
-pm-glsl = { path = "../../../../engine/crates/pm-glsl", features = ["test-admission"] }
 
 [features]
 # Synthetic large projects for the scale bench (pm_kernel::synthetic).
