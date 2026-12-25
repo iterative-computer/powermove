@@ -13,6 +13,20 @@ use serde_json::{Value, json};
 
 /// Settings publications whose row targets are remembered for stale presses.
 pub(crate) const SETTINGS_TARGETS_KEPT: usize = 16;
+/// Every row a Settings publication shows: its pages', and what each
+/// extension's page has for the open project.
+pub(crate) fn shown_rows(publication: &mut Value) -> Vec<&mut Value> {
+    let mut out = vec![];
+    for (key, value) in publication.as_object_mut().into_iter().flatten() {
+        let all = value.as_array_mut().into_iter().flatten();
+        match key.as_str() {
+            "rows" => out.extend(all),
+            "extensions" => out.extend(all.filter_map(|e| e.get_mut("project")?.as_array_mut()).flatten()),
+            _ => {}
+        }
+    }
+    out
+}
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -1312,7 +1326,7 @@ impl Backend {
         }
         // Targets stay here: recorded for this revision, not published.
         let mut targets = serde_json::Map::new();
-        for row in publication["rows"].as_array_mut().into_iter().flatten() {
+        for row in shown_rows(&mut publication) {
             let target = row
                 .as_object_mut()
                 .and_then(|row| row.remove("target"))
