@@ -278,13 +278,14 @@ pub fn refresh(cx: &mut App) {
                 let news: Vec<_> = (lists.notices.iter())
                     .filter(|notice| seen.as_ref().is_some_and(|seen| !seen.contains(notice.id.as_str())))
                     .filter_map(|notice| {
-                        Some((notices::aloud(&notice.kind)?, notices::text(&notice.kind, &notice.detail)?))
+                        let title = notices::aloud(&notice.kind)?;
+                        Some((notice.id.to_string(), title, notices::text(&notice.kind, &notice.detail)?))
                     })
                     .collect();
                 collab.lists = Some(lists);
                 settings::follow(cx);
-                for (title, body) in news {
-                    crate::notifications::background(title, &body, cx);
+                for (id, title, body) in news {
+                    crate::notifications::from_others(&id, title, &body, cx);
                 }
             }
             Err(error) => collab.error = Some(error),

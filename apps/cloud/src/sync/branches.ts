@@ -15,7 +15,7 @@ import { syncError, V2Error } from '../v2-error';
 import { settle } from './guests';
 import { pushLock } from './lines';
 import { about, comesFrom, still } from './push';
-import { heads, iso, libraryOf, reached, refState, stampColumns, stampOf, type RefState, type StampRow } from './refs';
+import { hasNow, heads, iso, libraryOf, reached, refState, stampColumns, stampOf, type Branch, type RefState, type StampRow } from './refs';
 
 type Removed = z.infer<typeof RemovedBranch>;
 const held = sql`now() - make_interval(days => ${HOLD_DAYS})`;
@@ -115,10 +115,21 @@ export const restoreBranch = (data: Data, caller: Caller, projectId: string, id:
   return refState(tx, access, id);
 });
 
+/** Refuses a version the project doesn't have, or that isn't the caller's to read. */
+async function requireVersion(db: Db, access: ProjectAccess, commit: string): Promise<void> {
+  if (!rowsOf(await db.execute(sql`select 1 from project_commits c where c.project_id = ${access.projectId}::uuid and c.sha = ${commit} and c.retired_at is null and ${readable(access, sql`c.sha`)}`)).length) throw notFound();
+}
+/** The caller's app has this version now. */
+export async function takeIn(db: Db, access: ProjectAccess, userId: string, commit: string, branch: Branch): Promise<void> {
+  await requireVersion(db, access, commit);
+  if (branch !== null) await branchAt(db, access, branch);
+  await db.execute(hasNow(access.projectId, userId, commit, branch));
+}
+
 /** Gives a version the caller reads a name for everyone, or takes it away. The last one given counts. */
 export const nameVersion = (data: Data, caller: Caller, projectId: string, commit: string, name: string | null): Promise<void> => data.tx(async (tx) => {
   const access = await still(tx, caller, projectId), { userId } = caller;
-  if (!rowsOf(await tx.execute(sql`select 1 from project_commits c where c.project_id = ${projectId}::uuid and c.sha = ${commit} and c.retired_at is null and ${readable(access, sql`c.sha`)}`)).length) throw notFound();
+  await requireVersion(tx, access, commit);
   if (name === null) { await tx.execute(sql`delete from version_names where project_id = ${projectId}::uuid and commit = ${commit}`); return; }
   within('names', rowsOf<{ there: number }>(await tx.execute(sql`select count(*)::int as there from version_names where project_id = ${projectId}::uuid and commit <> ${commit}`))[0]!.there);
   await tx.execute(sql`insert into version_names (project_id, commit, name, by, role) values (${projectId}::uuid, ${commit}, ${name}, ${userId}, ${access.as})

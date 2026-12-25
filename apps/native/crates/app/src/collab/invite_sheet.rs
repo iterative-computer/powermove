@@ -121,6 +121,7 @@ pub fn show(
                 super::refresh(cx);
                 match answer {
                     Ok(accepted) => {
+                        crate::notifications::others_wait(cx);
                         told.done(json!({"workspace": accepted.workspace_id, "project": accepted.project_id}));
                         form.close();
                         if let Some(joined) = joined.take() {

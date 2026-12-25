@@ -336,14 +336,32 @@ impl Delegate {
 
 /// Export notices share the native center and only appear in the background.
 pub fn export_finished(success: bool, body: &str, cx: &mut App) {
-    background(if success { "Export complete" } else { "Export failed" }, body, cx);
+    if !frontmost() {
+        say("export", if success { "Export complete" } else { "Export failed" }, body, cx);
+    }
 }
-/// Says something while another app is in front.
-pub fn background(title: &str, body: &str, cx: &mut App) {
-    if frontmost() { return; }
-    let Some(center) = cx.global::<State>().center.as_ref() else { return; };
-    let mut notice = CompletionNotice::finished(
-        "export".into(), "export".into(), "export".into(), String::new());
+/// From here on others may wait for this person: asks to send notifications,
+/// unless that was answered before.
+pub fn others_wait(cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let state = cx.global_mut::<State>();
+    if let Some(center) = state.center.as_ref() {
+        center.refresh();
+        let _ = state.policy.run_sent(&mut Host(center));
+    }
+}
+/// Says what someone else did. In front too, unless Home is up, which has it.
+pub fn from_others(id: &str, title: &str, body: &str, cx: &mut App) {
+    if !frontmost() || !crate::entry::editors(cx).iter().any(|editor| editor.read(cx).home) {
+        say(id, title, body, cx);
+    }
+}
+/// Another of the same `id` takes the place of the one before.
+fn say(id: &str, title: &str, body: &str, cx: &mut App) {
+    let Some(center) = cx.try_global::<State>().and_then(|state| state.center.as_ref()) else { return; };
+    let mut notice = CompletionNotice::finished(id.into(), id.into(), id.into(), String::new());
     notice.title = title.into();
     notice.body = body.into();
     center.deliver(&notice);

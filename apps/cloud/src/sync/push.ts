@@ -19,7 +19,7 @@ import { Lines, pushLock, type LineMove } from './lines';
 import { movingMac } from './macs';
 import { key, together, type Mark } from './marks';
 import { assetsIn, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
-import { libraryOf, projectRef, reached, refState, type Branch, type Line, type Refs, type RefState } from './refs';
+import { hasNow, libraryOf, projectRef, reached, refState, type Branch, type Line, type Refs, type RefState } from './refs';
 
 export type Asked = z.infer<typeof Sync.Push.Req>['body'];
 /** What came with the request: the Mac that signed it, and the extensions its person agreed to show to the others in the
@@ -273,7 +273,7 @@ export class Move extends Lines {
   private async recordCommits(commits: CommitNode[]): Promise<void> {
     const { tx, access: { projectId, as }, branch, asked } = this;
     // The order they are inserted in is the order they came in.
-    await tx.execute(sql`insert into project_commits (project_id, sha, by, role) select ${projectId}::uuid, n.sha, ${this.userId}, ${as} from jsonb_array_elements_text(${JSON.stringify(commits.map(({ sha }) => sha))}::jsonb) with ordinality n(sha, place) order by n.place`);
+    await tx.execute(sql`with has as (${hasNow(projectId, this.userId, asked.to, branch)}) insert into project_commits (project_id, sha, by, role) select ${projectId}::uuid, n.sha, ${this.userId}, ${as} from jsonb_array_elements_text(${JSON.stringify(commits.map(({ sha }) => sha))}::jsonb) with ordinality n(sha, place) order by n.place`);
     if (branch !== null) await tx.execute(sql`update project_branches set commit = ${asked.to} where id = ${branch}::uuid`);
     else await tx.execute(sql`insert into project_refs (project_id, commit) values (${projectId}::uuid, ${asked.to}) on conflict (project_id) do update set commit = excluded.commit`);
   }

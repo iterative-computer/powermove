@@ -31,8 +31,13 @@ fn set_out(folder: &Path, comp: &str, source: &str) {
         "id": "reel", "name": "Reel", "compId": "main", "compName": "Main", "w": 320, "h": 180,
         "fps": 30, "dur": 1, "bg": "#000000", "layers": [layer], "assets": {}, "comps": {},
     });
+    // Set out from how a version keeps it: every composition apart.
+    let project = pm_model::json::parse(&project.to_string()).unwrap();
+    let project = pm_model::canonical::canonical_project(project);
+    assert!(project.get("layers").is_none());
     let file = folder.join("Render.pmv");
-    fs::write(&file, json!({ "proj": project, "fonts": {} }).to_string()).unwrap();
+    let whole = pm_cloud_client::shared::render::project_file(project, pm_model::Value::Object(Default::default()));
+    fs::write(&file, whole).unwrap();
     let settings = json!({
         "format": { "kind": "h264" }, "alpha": "none", "quality": "high",
         "size": { "width": 320, "height": 180 }, "frameRate": { "num": 30, "den": 1 },
