@@ -14,9 +14,8 @@ import { calledSql, named, record, tell, within, type NoticeKind } from '../peop
 import { syncError, V2Error } from '../v2-error';
 import { assetsIn } from './proxies';
 import { blockedTrees } from './blocks';
-import { pushLock } from './lines';
-import { about } from './push';
-import { guestsOn, iso, knownTo, projectRef, stampColumns, stampOf, type StampRow } from './refs';
+import { about, still } from './push';
+import { guestsOn, iso, knownTo, projectRef, stampColumns, stampOf, type Branch, type StampRow } from './refs';
 
 type Body<K extends 'Ask' | 'Accept' | 'Fail'> = z.infer<(typeof Renders)[K]['Req']>['body'];
 type Asked = Body<'Ask'>;
@@ -101,8 +100,8 @@ export async function readRender(db: Db, access: ProjectAccess, userId: string, 
 }
 
 /** Whom the caller can ask to render the newest version they read, and its files that aren't in the cloud. */
-export async function renderPeople(db: Db, access: ProjectAccess, userId: string) {
-  const ref = await projectRef(db, access.projectId), commit = access.as === 'guest' ? ref?.guestCommit : ref?.commit;
+export async function renderPeople(db: Db, access: ProjectAccess, userId: string, branch: Branch) {
+  const ref = await projectRef(db, access.projectId, branch), commit = access.as === 'guest' ? ref?.guestCommit : ref?.commit;
   if (!commit) return { commit: null, people: [], absent: [] };
   const people = rowsOf<{ id: string; name: string; as: Stamp['as']; seen: 'now' | 'day' | 'week' | null }>(await db.execute(sql`select u.id, ${calledSql(sql`u.id`)} as name, p.as,
       case when s.at > now() - interval '6 minutes' then 'now' when s.at > now() - interval '1 day' then 'day' when s.at > now() - interval '7 days' then 'week' end as seen
@@ -135,18 +134,13 @@ async function troubles(db: Db, access: ProjectAccess, extensions: Asked['extens
   ];
 }
 
-/** The caller at the project with everything about it standing still, as a push has it. */
-async function enter(tx: Db, caller: Caller, projectId: string): Promise<ProjectAccess> {
-  await pushLock(tx, (await projectAccess(tx, caller, projectId)).workspaceId);
-  return projectAccess(tx, caller, projectId, { hold: true });
-}
 /** What someone else is to the project, or null. */
 const accessOf = (tx: Db, projectId: string, userId: string | null) => userId === null ? null
   : projectAccess(tx, { kind: 'person', userId }, projectId).catch((error: unknown) => { if (error instanceof V2Error && error.status === 404) return null; throw error; });
 
 export async function askRender(data: Data, caller: Caller, projectId: string, asked: Asked): Promise<RenderRequest> {
   return data.tx(async (tx) => {
-    const access = await enter(tx, caller, projectId), { userId } = caller;
+    const access = await still(tx, caller, projectId), { userId } = caller;
     const [before] = rowsOf<{ mine: boolean }>(await tx.execute(sql`select project_id = ${projectId}::uuid and asked_by = ${userId} as mine from render_requests where id = ${asked.id}::uuid`));
     if (before && !before.mine) throw new V2Error(400, 'bad_request');
     if (before) return dto(tx, access, userId, asked.id);
@@ -189,7 +183,7 @@ export async function mine(db: Db, access: ProjectAccess, userId: string, id: st
     one of `states`, but the same step taken again. */
 async function step(data: Data, caller: Caller, projectId: string, id: string, part: Part, states: RenderRequest['state'][], again: (row: Row) => boolean, news: NoticeKind, work: (tx: Db, access: ProjectAccess, row: Row) => Promise<SQL>): Promise<RenderRequest> {
   return data.tx(async (tx) => {
-    const access = await enter(tx, caller, projectId), { userId } = caller, row = await mine(tx, access, userId, id, part);
+    const access = await still(tx, caller, projectId), { userId } = caller, row = await mine(tx, access, userId, id, part);
     if (again(row)) return dto(tx, access, userId, id);
     if (!states.includes(row.state)) throw changed();
     await tx.execute(sql`update render_requests set ${await work(tx, access, row)} where id = ${id}::uuid`);

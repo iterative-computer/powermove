@@ -8,11 +8,13 @@ import { creditLedger, projectGuests, projects, subscriptions, uploads, workspac
 import { MAX_TRANSCRIBING, reserve } from '../src/transcribe/meter';
 import { reconcileAll } from '../src/billing/webhook';
 import { sweepStorage } from '../src/sweep';
+import { purgeBranches } from '../src/sync/branches';
+import { pushLock } from '../src/sync/lines';
 import { checkout, selling, stack, team } from './billing-helpers';
 import { withData } from './db';
 import { seedSession } from './helpers';
 import { cloud, code, join, type Someone } from './people-helpers';
-import { extensionId, lineOf, objectForm, source, studio } from './sync-fixture';
+import { commitOf, extensionId, lineOf, objectForm, pushed, source, studio } from './sync-fixture';
 
 const url = process.env.TEST_DATABASE_URL, race = test.skipIf(!url), ROUNDS = 12;
 const statuses = (answers: [number, unknown][]) => answers.map(([status]) => status).sort();
@@ -221,5 +223,48 @@ race('an upload someone goes on with as its time runs out is still theirs', () =
     });
     await sweep;
     expect((await s.member.ask('POST', at, { kind: 'media', sha: 'a'.repeat(64), size: 10 })).body).toMatchObject({ state: 'open', id });
+  } finally { await other.end(); }
+}), 60000);
+
+race('people on one branch at the same moment never lose each other’s work', () => withData(async (data) => {
+  const s = await studio(data), one = await commitOf({ a: '1' }), project = `/v2/projects/${s.film}`;
+  await pushed(s.owner, s.film, null, one);
+  for (let round = 0; round < ROUNDS; round++) {
+    const id = crypto.randomUUID(), at = `${project}/branches/${id}`, make = () => s.owner.ask('POST', `${project}/branches`, { id, name: `Cut ${round}`, from: one.commit });
+    // Made twice, it is one.
+    expect((await Promise.all([make(), make()])).map(({ status }) => status)).toEqual([200, 200]);
+    const [a, b] = await Promise.all([commitOf({ a: `a${round}` }, [one.commit]), commitOf({ a: `b${round}` }, [one.commit])]), both = [[s.owner, a], [s.member, b]] as const;
+    await Promise.all(both.map(([who, made]) => who.send(s.film, made.objects)));
+    const push = ([who, made]: typeof both[number], from = one.commit) => who.ask('POST', `${at}/push`, { from, to: made.commit });
+    const answers = await Promise.all(both.map((one) => push(one))), first = answers.findIndex(({ status }) => status === 200), won = both[first]![1];
+    expect(answers.map(({ status }) => status).sort()).toEqual([200, 409]);
+    expect(answers[1 - first]!.body.error).toMatchObject({ code: 'moved', refs: { project: { commit: won.commit } } });
+    // The other's goes on from it. Taken away meanwhile, it is taken away as it was seen, or not at all.
+    const merge = await commitOf({ a: `both${round}` }, [won.commit, both[1 - first]![1].commit]);
+    await s.member.send(s.film, merge.objects);
+    const [on, off] = await Promise.all([push([s.member, merge], won.commit), s.owner.ask('DELETE', `${at}?commit=${won.commit}`)]);
+    if (on.status === 200) { expect(off.body.error).toMatchObject({ code: 'moved', refs: { project: { commit: merge.commit } } }); await s.owner.ask('DELETE', `${at}?commit=${merge.commit}`); }
+    else { expect(on.body.error).toMatchObject({ code: 'branch_removed' }); expect(off.status).toBe(204); }
+  }
+}), 60000);
+
+race('a branch put back as its 30 days end is there whole', () => withData(async (data) => {
+  const s = await studio(data), one = await commitOf({ a: '1' }), cut = await commitOf({ a: 'cut' }, [one.commit]), project = `/v2/projects/${s.film}`, id = crypto.randomUUID(), other = localData(url!);
+  await pushed(s.owner, s.film, null, one);
+  await s.owner.ask('POST', `${project}/branches`, { id, name: 'Cut', from: one.commit });
+  await s.owner.send(s.film, cut.objects);
+  await s.owner.ask('POST', `${project}/branches/${id}/push`, { from: one.commit, to: cut.commit });
+  await data.db.execute(sql`update project_branches set removed_at = now() - interval '31 days' where id = ${id}::uuid`);
+  try {
+    let purge: Promise<void> | undefined;
+    await other.tx(async (tx) => {
+      await pushLock(tx, s.workspace);
+      await tx.execute(sql`update project_branches set removed_at = null where id = ${id}::uuid`);
+      purge = purgeBranches(data);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    await purge;
+    expect((await s.owner.ask('GET', `${project}/branches/${id}/refs`)).body.project).toMatchObject({ commit: cut.commit });
+    expect((await s.owner.request('POST', `${project}/objects/fetch`, { objects: [cut.commit] })).status).toBe(200);
   } finally { await other.end(); }
 }), 60000);

@@ -13,14 +13,15 @@ import { lockStorage } from '../billing/storage';
 import { storageLimit } from '../billing/workspace-plan';
 import { syncError, V2Error } from '../v2-error';
 import { pushLock } from './lines';
+import { heads } from './refs';
 import { isOpen } from './renders';
 
-/** What the newest version of any project names, the one its guests are still on, and any someone was asked to render. A project that was deleted may be
-    restored, so it counts. */
+/** What the newest version of any project's branches names, the one its guests are still on, and any someone was asked to
+    render. A project or a branch that was deleted may be restored, so it counts. */
 export async function inUse(db: Db, workspaceId: string): Promise<Set<string>> {
-  const heads = rowsOf<{ tree: string }>(await db.execute(sql`select l.tree from projects p join object_links l on l.sha in (select unnest(array[f.commit, f.guest_commit]) from project_refs f where f.project_id = p.id
+  const newest = rowsOf<{ tree: string }>(await db.execute(sql`select l.tree from projects p join object_links l on l.sha in (select unnest(array[f.commit, f.guest_commit]) from ${heads} f where f.project_id = p.id
     union select r.commit from render_requests r where r.project_id = p.id and ${isOpen}) where p.workspace_id = ${workspaceId}::uuid`));
-  return new Set(await mediaIn(db, null, (await closureOf(db, null, heads.map(({ tree }) => tree))).files));
+  return new Set(await mediaIn(db, null, (await closureOf(db, null, newest.map(({ tree }) => tree))).files));
 }
 
 export async function oldMedia(db: Db, workspaceId: string) {

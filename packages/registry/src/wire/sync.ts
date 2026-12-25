@@ -11,6 +11,11 @@ import { IsoDate, Sha1, Sha256, Uuid } from './common';
    Naming a hash never gives access to it. An object or a file is `missing` until the caller may read it: a member what
    the workspace holds, a guest what the project gives guests. What was only named must be sent.
 
+   A project's versions are on Main and on the branches people make. Every path under a project means Main, as it did
+   before there were branches; a branch's are under `/branches/:branchId`, so a server that knows none refuses them
+   instead of taking them for Main's. Objects and media belong to the project, whatever branch brought them. A branch's
+   extensions are its workspace's, as Main's are: a push there moves their lines for everyone.
+
    The server reads what a commit needs from the objects themselves (trees, `extensions.lock`, `fonts.lock`, assets,
    comments, media versions), so a push names refs and nothing else. */
 
@@ -44,6 +49,7 @@ export const LINE_IDENTITY = { name: 'Powermove', email: 'library@users.trypower
 const Role = z.enum(['owner', 'member', 'guest']);
 const Empty = z.object({});
 const Project = z.object({ projectId: Uuid });
+const OnBranch = Project.extend({ branchId: Uuid });
 const Upload = Project.extend({ uploadId: Uuid });
 const Workspace = z.object({ workspaceId: Uuid });
 const Size = z.number().int().nonnegative();
@@ -90,12 +96,32 @@ export const Exposure = z.object({
 });
 export type Exposure = z.infer<typeof Exposure>;
 
+/** The newest version of Main or of a branch. For a guest, the newest one there they may read; `waiting` as in
+    `ExtensionLine`. */
+const ProjectRef = z.object({ commit: Sha1, by: Stamp, waiting: z.boolean() });
+
+/** What a person calls a branch or a version. */
+export const Label = z.string().trim().min(1).max(64);
+/** A branch beside Main. `id` is made by the Mac that makes the branch; `name` can change, and is one of its own in the
+    project whatever its case, never "Main". `by`: who moved it last, or made it. */
+export const Branch = ProjectRef.extend({ id: Uuid, name: z.string(), madeBy: Stamp });
+export type Branch = z.infer<typeof Branch>;
+/** One that was removed. It can be put back until `goneAt`; the versions no other branch has are deleted then. */
+export const RemovedBranch = z.object({ id: Uuid, name: z.string(), commit: Sha1, removedBy: Stamp, goneAt: IsoDate });
+
+/** Where Main is, or the branch asked about. */
 const RefState = z.object({
   as: Role,
   /** The workspace takes proxies in place of originals (`Push`). */
   proxiesOnly: z.boolean(),
-  /** Null until the first push. For a guest, the newest version they may read; `waiting` as in `ExtensionLine`. */
-  project: z.object({ commit: Sha1, by: Stamp, waiting: z.boolean() }).nullable(),
+  /** Null until the first push. */
+  project: ProjectRef.nullable(),
+  /** The same of Main and of every branch, whichever was asked about. A guest is told of those they may read something of.
+      Without `branches`, the server has none to offer. */
+  main: ProjectRef.nullable().optional(),
+  branches: z.array(Branch).optional(),
+  /** Versions somebody gave a name (`Name`), of those the caller may read, newest name first. */
+  names: z.array(z.object({ commit: Sha1, name: z.string(), by: Stamp })).optional(),
   extensions: z.array(ExtensionLine),
   held: z.array(HeldExtension),
   blocked: z.array(BlockedVersion),
@@ -109,11 +135,39 @@ export type MediaKind = z.infer<typeof MediaKind>;
 /** Moves one extension's line in the project's library. `from` is what this Mac last saw: null starts the line. */
 export const LineMove = z.object({ id: ExtensionCloudId, extensionId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/), from: Sha1.nullable(), to: Sha1 });
 
+const History = z.object({
+  /** `made`: somebody changed something: false for a pull's own version, and for one that only notes which extensions and fonts are used. */
+  commits: z.array(z.object({ commit: Sha1, made: z.boolean(), by: Stamp })), next: Sha1.nullable(),
+});
+const PushBody = z.object({
+  from: Sha1.nullable(), to: Sha1,
+  extensions: z.array(LineMove).max(SYNC_LIMITS.lines).default([]),
+  driveMedia: z.array(z.object({ sha256: Sha256, size: Size, noProxy: z.boolean().optional() })).max(SYNC_LIMITS.missing).default([]),
+  giveMedia: z.array(Sha256).max(SYNC_LIMITS.missing).default([]),
+  withhold: z.boolean().default(false),
+});
+
 export const Sync = {
   /** GET /refs. The routine check, on focus and on a slow timer. */
   Refs: { Req: Req(Project), Res: RefState },
   /** GET /history?before=<commit>. The project's versions, newest first, 200 at a time, with who pushed each. */
-  History: { Req: Req(Project, Empty, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, /** Somebody changed something: false for a pull's own version, and for one that only notes which extensions and fonts are used. */ made: z.boolean(), by: Stamp })), next: Sha1.nullable() }) },
+  History: { Req: Req(Project, Empty, z.object({ before: Sha1.optional() })), Res: History },
+  /** GET /branches/:branchId/refs and /branches/:branchId/history. The same for a branch: its history goes on into Main's
+      where it left it, and Main's holds a branch's versions once they are merged. */
+  BranchRefs: { Req: Req(OnBranch), Res: RefState },
+  BranchHistory: { Req: Req(OnBranch, Empty, z.object({ before: Sha1.optional() })), Res: History },
+  /** POST /branches. Makes a branch at `from`, a version the project has and the caller may read. Made again with the same
+      id it is the same branch. What it has that nobody was sent comes with a push. */
+  MakeBranch: { Req: Req(Project, z.object({ id: Uuid, name: Label, from: Sha1 })), Res: RefState },
+  /** PATCH /branches/:branchId. A guest's own only, as with removing. */
+  RenameBranch: { Req: Req(OnBranch, z.object({ name: Label })), Res: RefState },
+  /** DELETE /branches/:branchId?commit=<newest>. `moved` if that isn't its newest: someone's work would go unseen. 204. */
+  RemoveBranch: { Req: Req(OnBranch, Empty, z.object({ commit: Sha1 })), Res: z.void() },
+  /** GET /branches/removed, and POST /branches/:branchId/restore, with another name if its own was taken meanwhile. */
+  RemovedBranches: { Req: Req(Project), Res: z.object({ branches: z.array(RemovedBranch) }) },
+  RestoreBranch: { Req: Req(OnBranch, z.object({ name: Label.optional() })), Res: RefState },
+  /** PUT /versions/:commit/name. Names a version for everyone in the project; null takes the name away. 204. */
+  Name: { Req: Req(Project.extend({ commit: Sha1 }), z.object({ name: Label.nullable() })), Res: z.void() },
   /** GET /extensions/:id/history?before=<commit>. The same for an extension's line; a guest gets the versions this project gave them. */
   ExtensionHistory: { Req: Req(Project.extend({ id: ExtensionCloudId }), Empty, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, tree: Sha1, by: Stamp })), next: Sha1.nullable() }) },
 
@@ -180,15 +234,13 @@ export const Sync = {
    * While the caller syncs the workspace's Library, moving its lines needs their Mac's signature (library.ts).
    */
   Push: {
-    Req: Req(Project, z.object({
-      from: Sha1.nullable(), to: Sha1,
-      extensions: z.array(LineMove).max(SYNC_LIMITS.lines).default([]),
-      driveMedia: z.array(z.object({ sha256: Sha256, size: Size, noProxy: z.boolean().optional() })).max(SYNC_LIMITS.missing).default([]),
-      giveMedia: z.array(Sha256).max(SYNC_LIMITS.missing).default([]),
-      withhold: z.boolean().default(false),
-    })),
+    Req: Req(Project, PushBody),
     Res: RefState,
   },
+  /** POST /branches/:branchId/push. The same onto a branch that was made (`MakeBranch`). Merging one into another is a push
+      of the merge: its first parent is the newest version of where it goes, the second that of what was merged. `to` may be
+      a version the project has already, for a branch that only catches up. */
+  PushBranch: { Req: Req(OnBranch, PushBody), Res: RefState },
 
   /** POST /objects/list. Every object of `want` (project commits, line commits, or the tree of an extension version)
       and their history that the caller may read and `have` doesn't cover: commits, then trees, then blobs. An extension's
@@ -233,8 +285,9 @@ export const Sync = {
   Accept: { Req: Req(Project, z.object({ id: ExtensionCloudId, tree: Sha1, guests: z.array(z.string()) })), Res: RefState },
   /** POST /restart. An owner's signed "start the history again": the project and each line named get a new first commit
       with no parent. Everything before can't be read from then on, videos rendered from it included, and is deleted
-      after 30 days. */
-  Restart: { Req: Req(Project, z.object({ from: Sha1, to: Sha1, extensions: z.array(LineMove.extend({ from: Sha1 })).max(SYNC_LIMITS.lines).default([]) })), Res: RefState },
+      after 30 days. Every branch ends with it: `branches` are those the owner was shown, and with others there by now it is
+      refused (`changed`). */
+  Restart: { Req: Req(Project, z.object({ from: Sha1, to: Sha1, extensions: z.array(LineMove.extend({ from: Sha1 })).max(SYNC_LIMITS.lines).default([]), branches: z.array(Uuid).default([]) })), Res: RefState },
 } as const;
 
 /** What a workspace holds, under `/v2/workspaces/:workspaceId`. */
@@ -277,8 +330,12 @@ export const Storage = {
     `owners_only`, `bad_request`, `rate_limited`, `changed` (what a yes was for is no longer what is there), `waiting` (a
     guest's push while the project waits for a member's yes), `hash_mismatch` (a finished upload wasn't what it said). */
 export const SyncError = z.discriminatedUnion('code', [
-  /** 409. Someone else moved a ref: pull, then push. The refs as they are now. */
+  /** 409. Someone else moved a ref: pull, then push. The refs as they are now, of the branch it was about. */
   z.object({ code: z.literal('moved'), refs: RefState }),
+  /** 409. The project has a branch of that name, or of that id at another version. */
+  z.object({ code: z.literal('branch_exists'), branch: z.object({ id: Uuid, name: z.string() }) }),
+  /** 409. The branch was removed: put it back first (`RestoreBranch`). A branch nobody ever made is `not_found`. */
+  z.object({ code: z.literal('branch_removed'), branch: RemovedBranch }),
   /** 409. Not a continuation of what is there: a commit whose parent the server doesn't have, or one from before the
       history was started again (`restarted`), which this Mac must take first. */
   z.object({ code: z.literal('not_forward'), reason: z.enum(['parents', 'restarted']), commits: z.array(Sha1) }),

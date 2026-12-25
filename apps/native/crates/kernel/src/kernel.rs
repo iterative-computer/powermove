@@ -207,6 +207,28 @@ fn settle_preview(
     }
 }
 
+/// Journals the changes no call did (a save giving the project an id) and
+/// those a preview holds back: before a save point names a state, and before
+/// a new journal starts from one.
+fn journal_waiting(
+    project: &Project,
+    preview: &mut Option<(std::sync::Arc<Document>, Vec<Tap>)>,
+    taps: Vec<Tap>,
+    journal: &mut Journal,
+    durability: &Durability,
+) -> std::io::Result<()> {
+    let taps = settle_preview(project, preview, taps, true);
+    journal.append(durability, &taps, None, || {
+        let store = project.store();
+        CheckpointState {
+            revision: store.revision(),
+            document: store.current().clone(),
+            history: store.history().snapshot(),
+            workspace: project.workspace().clone(),
+        }
+    })
+}
+
 /// Every open project. See the module docs.
 pub struct Kernel {
     config: KernelConfig,
@@ -954,21 +976,10 @@ impl Kernel {
         let Some(journal) = &mut slot.journal else {
             return Ok(());
         };
+        let taps = slot.project.store_mut().take_tap();
+        journal_waiting(&slot.project, &mut slot.preview, taps, journal, durability)
+            .map_err(|e| KernelFailure::Storage(e.to_string()))?;
         let project = &slot.project;
-        if let Some((_, held)) = slot.preview.take() {
-            let state = || {
-                let store = project.store();
-                CheckpointState {
-                    revision: store.revision(),
-                    document: store.current().clone(),
-                    history: store.history().snapshot(),
-                    workspace: project.workspace().clone(),
-                }
-            };
-            journal
-                .append(durability, &held, None, state)
-                .map_err(|e| KernelFailure::Storage(e.to_string()))?;
-        }
         let store = project.store();
         let current = store.current();
         // Reuse the worker's proof only for the exact state it examined.
@@ -1088,8 +1099,10 @@ impl Kernel {
             reopened.unwrap_or_else(|| current.canonical_hash().unwrap_or_default())
         });
         if let (Some(d), Some(dir)) = (&self.durability, dir) {
-            if let Some(j) = &slot.journal {
-                j.sync_now()
+            let taps = slot.project.store_mut().take_tap();
+            if let Some(j) = &mut slot.journal {
+                journal_waiting(&slot.project, &mut slot.preview, taps, j, d)
+                    .and_then(|()| j.sync_now())
                     .map_err(|e| KernelFailure::Journal(e.to_string()))?;
             }
             let store = slot.project.store();
