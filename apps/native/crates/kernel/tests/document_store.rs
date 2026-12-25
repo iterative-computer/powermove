@@ -1,7 +1,7 @@
 //! DocumentStore semantics: atomic transactions, validation, undo/redo at new
 //! revisions, gestures, selection by id, events, and the query mirror.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

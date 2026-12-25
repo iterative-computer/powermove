@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use pm_kernel::commands::{
     keyframes::{CopiedKey, KeyframeSpec, ReplaceKeyframes},
     layers::LayerPatch,

@@ -1,5 +1,4 @@
-#[path = "pro_fixture.rs"]
-mod fixture;
+use crate::pro_fixture as fixture;
 use fixture::*;
 use pm_kernel::commands::pro_edit::{Edge, ProEditCommand as Edit, SplitTail, TrackTarget};
 use pm_kernel::commands::pro_links::{ProLinkCommand as Link, linked_selection, sync_badges};

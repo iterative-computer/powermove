@@ -2,7 +2,7 @@
 //! Settings › General › Open Projects In, Settings › Privacy's sharing
 //! switch): accepted as settings, kept in the
 //! store, read back on the next launch.
-mod common;
+use crate::common;
 use pm_kernel::library::{NATIVE_KEYS, StoreKey, parse_key};
 use pm_kernel::persistence::{DiskFormat, LibraryWriter};
 use pm_kernel::state::{StateOp, StateSnapshot, StateTransaction, is_setting};
