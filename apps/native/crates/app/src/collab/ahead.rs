@@ -56,7 +56,11 @@ impl Controller {
                 return;
             };
             let Some(newest) = work.await else { return };
-            let _ = this.update(cx, |v, _| v.sync.drawn = newest);
+            let _ = this.update(cx, |v, cx| {
+                if std::mem::replace(&mut v.sync.drawn, newest.clone()) != newest {
+                    v.read_removed(cx);
+                }
+            });
         });
         self.sync.ahead = Some(Ahead { stop, _work: work });
     }

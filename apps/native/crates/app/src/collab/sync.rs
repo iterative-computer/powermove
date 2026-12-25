@@ -65,6 +65,8 @@ pub struct Sync {
     pub(super) ahead: Option<super::ahead::Ahead>,
     /// The versions that was done for.
     pub(super) drawn: Vec<pm_project_history::ObjectId>,
+    /// The branches that can be brought back, as far as the cloud said.
+    pub(super) removed: Vec<pm_cloud_client::shared::Removed>,
     /// The open list of branches.
     pub(super) branches: Option<super::branches::Branches>,
     /// The open history.
@@ -660,6 +662,10 @@ impl Controller {
             Ok(Done::Reconnected) => return self.pull_project(cx),
             // It stands among the others again.
             Ok(Done::Settled) if matches!(ask, Ask::RestoreBranch(_)) => return self.open_branches(None, cx),
+            Ok(Done::Settled) if matches!(ask, Ask::RemoveBranch(_)) => {
+                self.read_removed(cx);
+                None
+            }
             Ok(Done::Settled) => None,
             Ok(Done::UpToDate) if matches!(ask, Ask::Switch(_)) => None,
             Ok(Done::UpToDate) if matches!(ask, Ask::Merge { .. }) => Some("There is nothing new to merge.".to_owned()),
