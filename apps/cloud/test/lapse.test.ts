@@ -135,10 +135,10 @@ test('storage past the plan lasts as long as what was paid for it; the plan keep
   expect((await t.upload(60)).status).toBe(200);
   await data.db.execute(sql`delete from uploads`);
   const past = await t.footage(60, older!.id);
-  // $5 for 50 GB is a hundred days. The card declines from now on.
+  // $5 for 50 GB is 120 days. The card declines from now on.
   t.s.stripe.setCard(t.customer, 'declines');
   const each = renews(t);
-  await t.pass(90, { each });
+  await t.pass(110, { each });
   expect(await fates(t, [kept, past])).toEqual(['stored', 'stored']);
   expect(await ending(t)).toEqual(['extra', 10]);
   expect(await answer(await t.upload(1))).toEqual([402, 'payment_needed']);
@@ -253,11 +253,11 @@ test('what is still prepaid outlives the plan: only the plan\'s part goes with i
   await data.db.execute(sql`delete from uploads`);
   const [older] = await data.db.insert(projects).values({ documentId: 'older', name: 'Older', workspaceId: t.id, createdBy: t.s.user.id, updatedAt: new Date(0) }).returning();
   const planned = [await t.footage(150, older!.id), await t.footage(100, older!.id)], extra = await t.footage(50);
-  // $5 for 50 GB is a hundred days.
+  // $5 for 50 GB is 120 days.
   await leave(t); await t.pass(36);
   expect([...await fates(t, planned), await t.fate(extra)]).toEqual(['gone', 'gone', 'stored']);
   expect((await ending(t))?.[0]).toBe('extra');
-  await t.pass(60);
+  await t.pass(80);
   expect(await t.fate(extra)).toBe('stored');
   await t.pass(14);
   expect(await t.fate(extra)).toBe('gone');
@@ -269,11 +269,11 @@ test('money left for storage pays for footage the plan held, once the plan\'s da
   expect((await t.upload(300)).status).toBe(200);
   await data.db.execute(sql`delete from uploads`);
   const file = await t.footage(100);
-  // $5 for 100 GB is fifty days, and the plan's own days cost none of it.
+  // $5 for 100 GB is sixty days, and the plan's own days cost none of it.
   await t.run(); await leave(t); await t.pass(60);
   expect(await t.fate(file)).toBe('stored');
   expect((await ending(t))?.[0]).toBe('extra');
-  await t.pass(16);
+  await t.pass(26);
   expect(await t.fate(file)).toBe('stored');
   await t.pass(10);
   expect(await t.fate(file)).toBe('gone');
@@ -292,7 +292,7 @@ test('a dispute we won keeps everything, though word of it was lost', on(async (
   await unheard(t.s, async () => { await t.s.stripe.closeDispute(plan, 'won'); await t.s.stripe.closeDispute(storage!.invoiceId!, 'won'); }); await t.pass(12);
   expect(await fates(t, files)).toEqual(['stored', 'stored']);
   // What it brought lasts for as long as it did. After a dispute the cardholder agrees again before more is charged.
-  expect(await ending(t)).toEqual(['extra', 89]);
+  expect(await ending(t)).toEqual(['extra', 109]);
   await t.s.stripe.dispute(plan); await t.pass(8);
   expect(await t.fate(files[0]!)).toBe('removed');
   await unheard(t.s, () => t.s.stripe.closeDispute(plan, 'won')); await t.pass(1);
@@ -317,7 +317,7 @@ test('extra storage that isn\'t sold any more isn\'t charged for, and ends when 
   const [older] = await data.db.insert(projects).values({ documentId: 'older', name: 'Older', workspaceId: t.id, createdBy: t.s.user.id, updatedAt: new Date(0) }).returning();
   const kept = await t.footage(250), past = await t.footage(50, older!.id), each = renews(t);
   // A payment that failed is under way as the price goes.
-  t.s.stripe.setCard(t.customer, 'declines'); await t.pass(75, { each });
+  t.s.stripe.setCard(t.customer, 'declines'); await t.pass(95, { each });
   expect((await t.payments()).map(({ state }) => state)).toEqual(['paid', 'open']);
   t.s.stripe.setCard(t.customer, 'pays'); t.s.env.STRIPE_PRICE_STORAGE = undefined;
   await t.pass(40, { each });
