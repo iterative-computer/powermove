@@ -238,7 +238,7 @@ fn admit_for(
     active_project: Option<&str>,
     wait: bool,
 ) -> Result<Option<Operation>> {
-    const UNFENCED: [&str; 14] = [
+    const UNFENCED: [&str; 17] = [
         "run_script",
         "export_video",
         "apply_commands",
@@ -253,6 +253,9 @@ fn admit_for(
         "project_history",
         "pull_project",
         "push_project",
+        "list_workspaces",
+        "restore_version",
+        "ask_person",
     ];
     const EXCLUSIVE: [&str; 4] = [
         "open_project",

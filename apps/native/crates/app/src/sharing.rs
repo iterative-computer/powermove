@@ -2,10 +2,16 @@
 //! show of each open one ([`Status`]), and the push, pull and look they ask
 //! for. The work itself is `pm_cloud_client::shared`, off the main thread;
 //! one thing at a time per project.
-use crate::session::Controller;
+use crate::{
+    collab::{
+        agent::{self, Link},
+        told::{Asks, Told},
+    },
+    session::Controller,
+};
 use gpui::{App, AppContext as _, Context, Global, WeakEntity};
 use pm_cloud_client::{
-    Error,
+    Cloud, Error,
     person::{Key, Person},
     shared::{
         Answers, Arrived, Asked, Found, GuestChange, NotHere, Pull, Pulled, Push, Pushed, Sent, Settled,
@@ -30,7 +36,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -323,6 +329,16 @@ impl Controller {
     /// for a project that isn't a file of its own.
     pub(crate) fn sharing(&self, cx: &mut App) -> Option<Here> {
         let account = crate::cloud::shared_account(cx)?;
+        Some(Here {
+            cloud: crate::collab::cloud(cx)?,
+            key: key(&self.profile, &account.id, cx),
+            account,
+            mac: self.open_project()?,
+            transfer: Transfer::new(cx.global::<Sharing>().busy.clone()),
+        })
+    }
+    /// The open project alone, which needs no account.
+    fn open_project(&self) -> Option<OpenProject> {
         let (session, published) = (self.session.clone()?, self.published.clone()?);
         let project = published.file_project.clone()?;
         let window = Editor {
@@ -330,22 +346,26 @@ impl Controller {
             media: self.pro_media.clone(),
             project: session.project.clone(),
         };
-        Some(Here {
-            cloud: crate::collab::cloud(cx)?,
-            key: key(&self.profile, &account.id, cx),
-            account,
-            mac: OpenProject {
-                kernel: self.kernel.clone(),
-                session,
-                profile: self.profile.clone(),
-                project,
-                keeper: crate::mcp_services::keeper()?,
-                window: Arc::new(window),
-            },
-            transfer: Transfer::new(cx.global::<Sharing>().busy.clone()),
+        Some(OpenProject {
+            kernel: self.kernel.clone(),
+            session,
+            profile: self.profile.clone(),
+            project,
+            keeper: crate::mcp_services::keeper()?,
+            window: Arc::new(window),
         })
     }
-    fn sharing_name(&self) -> Option<String> {
+    /// Which project of the cloud's it is, if any.
+    pub(crate) fn cloud_link(&self) -> Link {
+        let history = self.published.as_ref().and_then(|p| p.file_project.clone());
+        let history = history.and_then(|id| ProjectHistory::open(&self.profile, &id).ok());
+        let kept = history.and_then(|history| history.sidecar().ok()).unwrap_or_default();
+        Link {
+            project: kept.cloud_project.and_then(Uuid::new),
+            workspace: kept.workspace.and_then(Uuid::new),
+        }
+    }
+    pub(crate) fn sharing_name(&self) -> Option<String> {
         Some(self.session.as_ref()?.project.clone())
     }
     /// What does an [`Ask`] on a worker and looks again after, and the
@@ -764,12 +784,28 @@ static WANTED: OnceLock<async_channel::Sender<Wanted>> = OnceLock::new();
 enum Wanted {
     Project(String, std::sync::mpsc::SyncSender<Option<Here>>),
     Library(std::sync::mpsc::SyncSender<Option<pm_compat_runner::library_mac::OwnLibrary>>),
+    /// The open project alone: its history needs no account.
+    Open(String, std::sync::mpsc::SyncSender<Option<OpenProject>>),
+    /// The account's calls, who they are and the project they have open.
+    Account(String, std::sync::mpsc::SyncSender<Option<(Cloud, String, Link)>>),
+    /// A sheet for the person. What they do comes back by its [`Told`].
+    Sheet(String, serde_json::Value, Told),
 }
 /// Asks the main thread, for a worker.
 fn wanted<T>(of: impl FnOnce(std::sync::mpsc::SyncSender<Option<T>>) -> Wanted) -> Option<T> {
     let (here, answer) = std::sync::mpsc::sync_channel(1);
     WANTED.get()?.send_blocking(of(here)).ok()?;
     answer.recv_timeout(Duration::from_secs(30)).ok()?
+}
+/// What agents wait to hear from the person.
+static ASKS: LazyLock<Asks> = LazyLock::new(Asks::default);
+/// How long one call waits for them; it can be made again.
+const ANSWER: Duration = Duration::from_secs(40);
+impl ForAgents {
+    fn open(&self, project: &str) -> pm_mcp::Result<OpenProject> {
+        wanted(|to| Wanted::Open(project.to_owned(), to))
+            .ok_or_else(|| pm_mcp::Error::invalid("This needs a project saved as a file and open in a window."))
+    }
 }
 impl pm_mcp::sharing::Sharing for ForAgents {
     fn call(
@@ -778,6 +814,36 @@ impl pm_mcp::sharing::Sharing for ForAgents {
         tool: &str,
         args: &serde_json::Value,
     ) -> pm_mcp::Result<serde_json::Value> {
+        let invalid = |why: String| pm_mcp::Error::invalid(why);
+        match tool {
+            "ask_person" => {
+                let open = |told| {
+                    if let Some(to) = WANTED.get() {
+                        let _ = to.send_blocking(Wanted::Sheet(project.to_owned(), args.clone(), told));
+                    }
+                };
+                return ASKS.ask(project, args, ANSWER, open).map_err(invalid);
+            }
+            "list_workspaces" => {
+                let account = wanted(|to| Wanted::Account(project.to_owned(), to));
+                let (cloud, me, link) =
+                    account.ok_or_else(|| invalid("Workspaces need a signed-in Powermove account.".into()))?;
+                let mut said =
+                    crate::collab::agent::read(&cloud, &me, &link, args["workspace"].as_str()).map_err(invalid)?;
+                said["note"] = serde_json::json!(pm_mcp::sharing::NOTE);
+                return Ok(said);
+            }
+            "restore_version" => return crate::collab::history::restore_now(&self.open(project)?, args).map_err(invalid),
+            "project_history" if args["op"] == "versions" => {
+                let open = self.open(project)?;
+                if args["extension"].is_string() {
+                    return crate::collab::history::extension_versions(&open, args).map_err(invalid);
+                }
+                let history = ProjectHistory::open(&open.profile, &open.project).map_err(|e| invalid(e.to_string()))?;
+                return pm_compat_runner::shared_tools::versions(&history, args);
+            }
+            _ => {}
+        }
         if tool == "library_sync" {
             let library = wanted(Wanted::Library).ok_or_else(|| {
                 pm_mcp::Error::invalid("Keeping the Library on all Macs needs a signed-in account.")
@@ -812,15 +878,20 @@ fn serve_agents(cx: &mut App) {
                     let _ = to.send(crate::library_sync::here(cx));
                 }
                 Wanted::Project(project, to) => {
-                    let here = crate::entry::editors(cx).into_iter().find_map(|editor| {
-                        editor.update(cx, |c, cx| {
-                            (c.sharing_name().as_deref() == Some(project.as_str()))
-                                .then(|| c.sharing(cx))
-                                .flatten()
-                        })
-                    });
-                    let _ = to.send(here);
+                    let editor = agent::editor(&project, cx);
+                    let _ = to.send(editor.and_then(|editor| editor.update(cx, |c, cx| c.sharing(cx))));
                 }
+                Wanted::Open(project, to) => {
+                    let editor = agent::editor(&project, cx);
+                    let _ = to.send(editor.and_then(|editor| editor.read(cx).open_project()));
+                }
+                Wanted::Account(project, to) => {
+                    let link = agent::editor(&project, cx).map(|editor| editor.read(cx).cloud_link());
+                    let me = crate::collab::person::account(cx);
+                    let account = crate::collab::cloud(cx).zip(me);
+                    let _ = to.send(account.map(|(cloud, me)| (cloud, me, link.unwrap_or_default())));
+                }
+                Wanted::Sheet(project, request, told) => agent::ask(&project, request, told, cx),
             });
         }
     })

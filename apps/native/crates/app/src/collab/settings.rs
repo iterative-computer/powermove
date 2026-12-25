@@ -6,12 +6,14 @@ use super::{
     paying,
     person::{self, At, agreed},
     share_sheet,
+    told::Told,
 };
 use crate::{
     alert::{Alert, Button},
     library_surface::places::Place,
 };
 use gpui::App;
+use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use pm_agents::inference::{Billing, BillingAnswer, Status, parse_billing};
 use pm_cloud_client::{
@@ -19,7 +21,7 @@ use pm_cloud_client::{
     person::Action,
     wire::{
         Sha256, Time, Uuid,
-        people::{Activity, Mac, MacState, Macs, Person, Project, Role, Workspace, WorkspaceDetail, WorkspaceRole},
+        people::{Activity, Mac, MacState, Macs, Person, Project, Role, Workspace, WorkspaceDetail, WorkspaceMember, WorkspaceRole},
         sync::{ExtensionTree, OldMedia, Storage},
     },
 };
@@ -47,8 +49,10 @@ pub struct Read {
 /// A version that isn't loaded for anyone in the workspace.
 #[derive(Clone, Debug)]
 pub struct Blocked {
-    version: ExtensionTree,
-    name: String,
+    pub version: ExtensionTree,
+    /// What the project's files call it, and its name.
+    pub extension: String,
+    pub name: String,
     /// When it was made, where that is known.
     made: Option<Time>,
     /// No owner blocked it, but one it was made from.
@@ -95,7 +99,7 @@ pub fn stand_on(place: &Place, cx: &mut App) {
     };
     choose(at, cx);
 }
-fn choose(at: Option<String>, cx: &mut App) {
+pub(super) fn choose(at: Option<String>, cx: &mut App) {
     let page = page(cx);
     if page.at != at {
         page.at = at;
@@ -180,20 +184,21 @@ pub fn refresh(cx: &mut App) {
         },
     );
 }
-fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
+/// What a workspace pays, and the plan it moves to when this month ends.
+pub fn billing(cloud: &Cloud, id: &Uuid) -> Result<(Option<Billing>, Option<String>), Error> {
+    let billing = cloud.billing_now(id)?;
+    let next = billing["nextPlan"].as_str().map(str::to_owned);
+    Ok(match parse_billing(200, billing.to_string().as_bytes()) {
+        Ok(BillingAnswer::Billing(billing)) => (Some(billing), next),
+        _ => (None, None),
+    })
+}
+pub fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
     let id = &workspace.id;
-    let billing = || -> Result<(Option<Billing>, Option<String>), Error> {
-        let billing = cloud.billing_now(id)?;
-        let next = billing["nextPlan"].as_str().map(str::to_owned);
-        Ok(match parse_billing(200, billing.to_string().as_bytes()) {
-            Ok(BillingAnswer::Billing(billing)) => (Some(billing), next),
-            _ => (None, None),
-        })
-    };
     // The cloud answers nothing about a deleted one but that it can be
     // restored, and of a suspended one only what it pays.
     if workspace.deleted_at.is_some() || workspace.suspended {
-        let (billing, next_plan) = if workspace.suspended { billing()? } else { (None, None) };
+        let (billing, next_plan) = if workspace.suspended { billing(cloud, id)? } else { (None, None) };
         return Ok(Read {
             detail: WorkspaceDetail { workspace: workspace.clone(), people: vec![], invites: vec![] },
             guests: vec![],
@@ -216,11 +221,13 @@ fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
         blocked = (refs.blocked.iter())
             .map(|version| {
                 let line = refs.extensions.iter().find(|line| line.id == version.id);
-                let name = line.map(|line| called(line.extension_id.as_str()));
+                let extension = line.map(|line| line.extension_id.to_string());
+                let name = extension.as_deref().map(called);
                 let newest = line.filter(|line| line.tree == version.tree).and_then(|line| line.by.at);
                 let made = newest.or_else(|| made(version.id.as_str(), &version.tree.to_string()));
                 Blocked {
                     version: ExtensionTree::new(&version.id, version.tree),
+                    extension: extension.unwrap_or_default(),
                     name: name.unwrap_or_else(|| "An extension".into()),
                     made,
                     derived: version.derived,
@@ -239,7 +246,7 @@ fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
         true => cloud.activity(id, None).map(|page| (page.items, page.before))?,
         false => (vec![], None),
     };
-    let (billing, next_plan) = billing()?;
+    let (billing, next_plan) = billing(cloud, id)?;
     Ok(Read {
         detail,
         guests,
@@ -584,7 +591,7 @@ impl Shown<'_> {
     }
     fn blocked(&self, read: &Read) -> Vec<Value> {
         (read.blocked.iter())
-            .map(|Blocked { version, name, made, derived }| {
+            .map(|Blocked { version, name, made, derived, .. }| {
                 let tree = version.tree.to_string();
                 let id = format!("blocked.{}.{tree}", version.id);
                 let which = match made {
@@ -680,69 +687,120 @@ fn old_target(old: &[OldMedia]) -> Value {
 
 // ── What pressing them does ─────────────────────────────────────────────────
 
-/// Does `call` for the row `id`, which waits meanwhile and says why it
-/// couldn't.
+/// Who something is done for: the row that waits meanwhile and says why it
+/// couldn't, or an agent.
+#[derive(Clone, Default)]
+pub struct For {
+    row: String,
+    told: Told,
+    /// Where it is said why it couldn't, with no row to say it under.
+    window: Option<Retained<NSWindow>>,
+    more: bool,
+}
+impl For {
+    pub fn agent(told: Told, window: Retained<NSWindow>) -> Self {
+        Self { told, window: Some(window), ..Self::default() }
+    }
+    pub fn told(&self) -> &Told {
+        &self.told
+    }
+    /// Tells an agent why it couldn't; for a row, what goes under it.
+    pub fn failed(&self, why: &str) -> Option<(String, String)> {
+        self.told.failed(why);
+        match &self.window {
+            Some(window) => super::invite_sheet::refused("Nothing was changed.", why, window),
+            None => return Some((self.row.clone(), why.to_owned())),
+        }
+        None
+    }
+    pub fn row(&self) -> &str {
+        &self.row
+    }
+    /// The same for a step on the way: that it worked is no answer yet.
+    pub fn step(&self) -> Self {
+        Self { more: true, ..self.clone() }
+    }
+}
+impl From<&str> for For {
+    fn from(row: &str) -> Self {
+        Self { row: row.to_owned(), ..Self::default() }
+    }
+}
+
+/// Does `call` for `who`, who waits meanwhile and hears why it couldn't.
 pub(super) fn doing<T: Send + 'static>(
-    id: &str,
+    who: impl Into<For>,
     cx: &mut App,
     call: impl FnOnce(&Cloud) -> Result<T, Error> + Send + 'static,
     done: impl FnOnce(T, &mut App) + 'static,
 ) {
-    let id = id.to_owned();
-    begin(&id, cx);
+    let who = who.into();
+    begin(&who, cx);
     super::run(cx, call, move |answer, cx| {
         let answer = answer.map_err(|error| super::why(&error));
-        finished(&id, answer, cx, done)
+        finished(&who, answer, cx, done)
     });
 }
-pub(super) fn begin(id: &str, cx: &mut App) {
+pub(super) fn begin(who: &For, cx: &mut App) {
     let page = page(cx);
-    page.busy = Some(id.to_owned());
+    page.busy = Some(who.row.clone());
     page.failed = None;
     super::changed(cx);
 }
-pub(super) fn finished<T>(id: &str, answer: Result<T, String>, cx: &mut App, done: impl FnOnce(T, &mut App)) {
-    let page = page(cx);
-    page.busy = None;
+pub(super) fn finished<T>(who: &For, answer: Result<T, String>, cx: &mut App, done: impl FnOnce(T, &mut App)) {
+    page(cx).busy = None;
     match answer {
-        Ok(answer) => done(answer, cx),
-        Err(why) => page.failed = Some((id.to_owned(), why)),
+        Ok(answer) => {
+            done(answer, cx);
+            if !who.more {
+                who.told.done(Value::Null);
+            }
+        }
+        Err(why) => show_failure(who, &why, cx),
     }
     super::changed(cx);
     super::refresh(cx);
     refresh(cx);
 }
-/// Says under the row `id` that it didn't work.
-pub(super) fn show_failure(id: &str, why: &str, cx: &mut App) {
-    page(cx).failed = Some((id.to_owned(), why.to_owned()));
+/// Says to `who` that it didn't work.
+pub(super) fn show_failure(who: &For, why: &str, cx: &mut App) {
+    page(cx).failed = who.failed(why);
     super::changed(cx);
 }
 /// `doing`, for what only the person can agree to.
 fn agreeing(
-    id: &str,
+    who: impl Into<For>,
     at: At,
     action: Action,
     reason: &str,
     cx: &mut App,
     call: impl Fn(&Cloud, pm_cloud_client::person::Proof) -> Result<(), Error> + Send + Sync + 'static,
 ) {
-    let id = id.to_owned();
-    begin(&id, cx);
-    agreed(at, action, reason, cx, call, move |answer, cx| finished(&id, answer, cx, |(), _| {}));
+    let who = who.into();
+    begin(&who, cx);
+    agreed(at, action, reason, cx, call, move |answer, cx| finished(&who, answer, cx, |(), _| {}));
 }
 /// `message`, and `then` if the person says yes.
 pub(super) fn confirm(
     window: &NSWindow,
     message: String,
-    informative: String,
+    informative: impl Into<String>,
     yes: &'static str,
     cx: &mut App,
     then: impl FnOnce(&mut App) + 'static,
 ) {
-    let buttons = vec![
-        Button::new(yes, true).destructive(),
-        Button::new("Cancel", false).cancel(),
-    ];
+    sure(window, message, informative, Button::new(yes, true).destructive(), cx, then)
+}
+/// The same with `yes` for a button.
+pub(super) fn sure(
+    window: &NSWindow,
+    message: String,
+    informative: impl Into<String>,
+    yes: Button<bool>,
+    cx: &mut App,
+    then: impl FnOnce(&mut App) + 'static,
+) {
+    let buttons = vec![yes, Button::new("Cancel", false).cancel()];
     let answer = Alert::new(message, informative, buttons).sheet(window);
     cx.spawn(async move |cx| {
         if answer.recv().await.ok().flatten() == Some(true) {
@@ -787,50 +845,50 @@ fn set(id: &str, value: &Value, workspace: Workspace, at: At, cx: &mut App) {
             let Some(user) = person.strip_prefix("person.").map(str::to_owned) else {
                 return;
             };
-            change_person(id, user, value, workspace, at, cx);
+            let read = cx.global::<super::Collab>().page.read.as_ref();
+            let people = read.map(|r| r.detail.people.as_slice()).unwrap_or_default();
+            if let Some(member) = people.iter().find(|m| m.person.id == user).cloned() {
+                change_person(id.into(), member, value, workspace, at, cx);
+            }
         }
     }
 }
-fn change_person(id: &str, user: String, to: &str, workspace: Workspace, at: At, cx: &mut App) {
-    let read = cx.global::<super::Collab>().page.read.as_ref();
-    let people = read.map(|r| r.detail.people.as_slice()).unwrap_or_default();
-    let Some(member) = people.iter().find(|m| m.person.id == user).cloned() else {
-        return;
-    };
-    let (name, row) = (member.person.name.clone(), id.to_owned());
+/// Makes `member` what `to` says, or removes them.
+pub(super) fn change_person(who: For, member: WorkspaceMember, to: &str, workspace: Workspace, at: At, cx: &mut App) {
+    let (name, user) = (member.person.name.clone(), member.person.id.clone());
     let set = |cloud: &Cloud, w: &Uuid, user: &str, role, yes| cloud.set_member_role(w, user, role, yes);
     match to {
         "owner" if member.role != WorkspaceRole::Owner => {
             let reason = format!("make {} an owner of {}", verified(&member.person), workspace.name);
             let action = Action::MakeOwner { workspace: workspace.id.clone(), user: user.clone() };
-            agreeing(id, at, action, &reason, cx, move |cloud, yes| {
+            agreeing(who, at, action, &reason, cx, move |cloud, yes| {
                 set(cloud, &workspace.id, &user, WorkspaceRole::Owner, Some(yes))
             });
         }
         "member" if member.role != WorkspaceRole::Member => {
-            doing(id, cx, move |c| set(c, &workspace.id, &user, WorkspaceRole::Member, None), |_, _| {});
+            doing(who, cx, move |c| set(c, &workspace.id, &user, WorkspaceRole::Member, None), |_, _| {});
         }
         "remove" => confirm(
             &at.window,
             format!("Remove {name} from {}?", workspace.name),
-            "They can’t open its projects in the cloud any more. What is already on their Mac stays there.".into(),
+            "They can’t open its projects in the cloud any more. What is already on their Mac stays there.",
             "Remove",
             cx,
-            move |cx| doing(&row, cx, move |c| c.remove_member(&workspace.id, &user), |_, _| {}),
+            move |cx| doing(who, cx, move |c| c.remove_member(&workspace.id, &user), |_, _| {}),
         ),
         _ => {}
     }
 }
 fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, cx: &mut App) {
-    let row = id.to_owned();
+    let row = For::from(id);
     let part = |n: usize| target[n].as_str().unwrap_or_default().to_owned();
     match action {
         "again" => refresh(cx),
         "team" => {
             let window = at.window.clone();
-            super::team_sheet::open(&window, &at.tokens, cx, |place, cx| stand_on(&place, cx));
+            super::team_sheet::open("", Told::default(), &window, &at.tokens, cx, |place, cx| stand_on(&place, cx));
         }
-        "invite" => share_sheet::invite_to_workspace(workspace, at, cx),
+        "invite" => share_sheet::invite_to_workspace(workspace, Default::default(), at, cx),
         "restore" => doing(id, cx, move |c| c.restore_workspace(&workspace.id), |_, _| {}),
         "cancel-invite" => {
             if let Ok(invite) = super::id(target.as_str().unwrap_or_default()) {
@@ -845,10 +903,14 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
                 return;
             };
             share_sheet::remove_guest(&name, &from, &at.window, cx, move |cx| {
-                doing(&row, cx, move |c| c.remove_guest(&project, &user), |_, _| {})
+                doing(row, cx, move |c| c.remove_guest(&project, &user), |_, _| {})
             });
         }
-        "old" => remove_old(row, workspace, at, cx),
+        "old" => {
+            if let Some(old) = page_read(cx).map(|read| read.old.clone()) {
+                remove_old(row, old, workspace, at, cx);
+            }
+        }
         "buy" => {
             let plan = target.as_str().unwrap_or_default().to_owned();
             pay(row, workspace, Buying::Plan(plan), cx)
@@ -856,16 +918,18 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
         "plan" => {
             let read = cx.global::<super::Collab>().page.read.as_ref();
             if let Some((billing, next)) = read.and_then(|r| Some((r.billing.clone()?, r.next_plan.clone()))) {
-                paying::ask_plan(row, billing, next, workspace, at, cx);
+                paying::ask_plan(row, billing, next, None, workspace, at, cx);
             }
         }
         "extra" => {
             let read = cx.global::<super::Collab>().page.read.as_ref();
             if let Some(extra) = read.and_then(|r| r.storage.as_ref()?.extra.clone()) {
-                paying::ask_limit(row, extra, workspace, at, cx);
+                paying::ask_limit(row, extra, None, workspace, at, cx);
             }
         }
-        "pay-storage" => paying::visit(id, target.as_str().unwrap_or_default(), cx),
+        "pay-storage" => {
+            paying::visit(&row, target.as_str().unwrap_or_default(), cx);
+        }
         "portal" => pay(row, workspace, Buying::Portal, cx),
         "extra-usage" => pay(row, workspace, Buying::Credits, cx),
         "stop-paying" => {
@@ -876,12 +940,9 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
             let read = cx.global::<super::Collab>().page.read.as_ref();
             let all = read.map(|r| r.blocked.as_slice()).unwrap_or_default();
             let named = |v: &ExtensionTree| v.id.to_string() == part(0) && v.tree.to_string() == part(1);
-            let Some(Blocked { version, name, .. }) = all.iter().find(|b| named(&b.version)).cloned() else {
-                return;
-            };
-            let action = Action::UnblockExtension { workspace: workspace.id.clone(), version: version.clone() };
-            let reason = format!("let the blocked version of {name} run in {} again", workspace.name);
-            agreeing(id, at, action, &reason, cx, move |c, yes| c.unblock(&workspace.id, &version, yes));
+            if let Some(one) = all.iter().find(|b| named(&b.version)).cloned() {
+                unblock(row, one, workspace, at, cx);
+            }
         }
         "more" => {
             let page = page(cx);
@@ -901,22 +962,8 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
                 });
             }
         }
-        "leave" => confirm(
-            &at.window,
-            format!("Leave {}?", workspace.name),
-            "You can’t open its projects in the cloud any more. What is on this Mac stays here, among your own.".into(),
-            "Leave",
-            cx,
-            move |cx| doing(&row, cx, move |c| c.leave_workspace(&workspace.id), |_, cx| gone(cx)),
-        ),
-        "delete" => confirm(
-            &at.window,
-            format!("Delete {}?", workspace.name),
-            "Its projects leave the cloud for everyone. What is on people’s Macs stays there. An owner can restore it for 30 days.".into(),
-            "Delete",
-            cx,
-            move |cx| doing(&row, cx, move |c| c.delete_workspace(&workspace.id), |_, cx| gone(cx)),
-        ),
+        "leave" => leave(row, workspace, &at, cx),
+        "delete" => delete(row, workspace, &at, cx),
         "approve-mac" | "remove-mac" => {
             let macs = cx.global::<super::Collab>().page.macs.as_ref();
             let mac = macs.and_then(|m| m.items.iter().find(|m| m.id.as_str() == part(0) && m.fingerprint == part(1)));
@@ -927,6 +974,32 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
         _ => {}
     }
 }
+pub(super) fn leave(who: For, workspace: Workspace, at: &At, cx: &mut App) {
+    confirm(
+        &at.window,
+        format!("Leave {}?", workspace.name),
+        "You can’t open its projects in the cloud any more. What is on this Mac stays here, among your own.",
+        "Leave",
+        cx,
+        move |cx| doing(who, cx, move |c| c.leave_workspace(&workspace.id), |_, cx| gone(cx)),
+    )
+}
+pub(super) fn delete(who: For, workspace: Workspace, at: &At, cx: &mut App) {
+    confirm(
+        &at.window,
+        format!("Delete {}?", workspace.name),
+        "Its projects leave the cloud for everyone. What is on people’s Macs stays there. An owner can restore it for 30 days.",
+        "Delete",
+        cx,
+        move |cx| doing(who, cx, move |c| c.delete_workspace(&workspace.id), |_, cx| gone(cx)),
+    )
+}
+pub(super) fn unblock(who: For, blocked: Blocked, workspace: Workspace, at: At, cx: &mut App) {
+    let version = blocked.version;
+    let action = Action::UnblockExtension { workspace: workspace.id.clone(), version: version.clone() };
+    let reason = format!("let the blocked version of {} run in {} again", blocked.name, workspace.name);
+    agreeing(who, at, action, &reason, cx, move |c, yes| c.unblock(&workspace.id, &version, yes));
+}
 fn page_read(cx: &mut App) -> Option<&mut Read> {
     page(cx).read.as_mut()
 }
@@ -936,7 +1009,7 @@ fn gone(cx: &mut App) {
     page.at = None;
     page.read = None;
 }
-fn change_mac(row: String, mac: Mac, approve: bool, at: At, cx: &mut App) {
+fn change_mac(row: For, mac: Mac, approve: bool, at: At, cx: &mut App) {
     let (key, code) = (mac.id.clone(), mac.fingerprint.clone());
     let shown = person::fingerprint(&code);
     if approve {
@@ -952,7 +1025,7 @@ fn change_mac(row: String, mac: Mac, approve: bool, at: At, cx: &mut App) {
         cx.spawn(async move |cx| {
             if answer.recv().await.ok().flatten() == Some(true) {
                 cx.update(|cx| {
-                    agreeing(&row, at, action, &reason, cx, move |c, yes| c.approve_mac(&key, yes).map(drop))
+                    agreeing(row, at, action, &reason, cx, move |c, yes| c.approve_mac(&key, yes).map(drop))
                 });
             }
         })
@@ -968,21 +1041,17 @@ fn change_mac(row: String, mac: Mac, approve: bool, at: At, cx: &mut App) {
     confirm(
         &window,
         message,
-        "It can’t invite, join or share code for your account. It stays signed in, and can ask again.".into(),
+        "It can’t invite, join or share code for your account. It stays signed in, and can ask again.",
         yes,
         cx,
         move |cx| {
             let action = Action::RemoveMac { key: key.clone(), fingerprint: code };
             let reason = format!("stop “{}” approving things for your account", mac.name);
-            agreeing(&row, at, action, &reason, cx, move |c, yes| c.remove_mac(&key, yes));
+            agreeing(row, at, action, &reason, cx, move |c, yes| c.remove_mac(&key, yes));
         },
     );
 }
-fn remove_old(row: String, workspace: Workspace, at: At, cx: &mut App) {
-    let Some(read) = page_read(cx) else {
-        return;
-    };
-    let old = read.old.clone();
+pub(super) fn remove_old(who: For, old: Vec<OldMedia>, workspace: Workspace, at: At, cx: &mut App) {
     let size: u64 = old.iter().map(|m| m.size).sum();
     let mut projects: BTreeMap<&str, ()> = BTreeMap::new();
     for of in old.iter().flat_map(|m| &m.projects) {
@@ -1009,7 +1078,7 @@ fn remove_old(row: String, workspace: Workspace, at: At, cx: &mut App) {
         move |cx| {
             let id = workspace.id.clone();
             let window = at.window.clone();
-            doing(&row, cx, move |c| c.remove_media(&workspace.id, &media), move |removed, cx| {
+            doing(who, cx, move |c| c.remove_media(&workspace.id, &media), move |removed, cx| {
                 offer_back(removed, id, window, cx)
             });
         },
@@ -1019,7 +1088,7 @@ fn remove_old(row: String, workspace: Workspace, at: At, cx: &mut App) {
 fn offer_back(
     removed: pm_cloud_client::wire::sync::RemovedMedia,
     workspace: Uuid,
-    window: objc2::rc::Retained<NSWindow>,
+    window: Retained<NSWindow>,
     cx: &mut App,
 ) {
     let buttons = vec![Button::new("OK", false).default(), Button::new("Put Back", true)];
@@ -1039,18 +1108,19 @@ fn offer_back(
     })
     .detach();
 }
+/// What an agent hears of a page the person goes on with.
+pub(super) const PAYMENT_PAGE: &str = "The payment page is open in the browser. Nothing is paid until the person pays there.";
 /// What a payment page in the browser is for.
-enum Buying {
+pub(super) enum Buying {
     Plan(String),
     Credits,
     /// How it is paid.
     Portal,
 }
 /// Opens the workspace's checkout or billing page in the browser.
-fn pay(row: String, workspace: Workspace, what: Buying, cx: &mut App) {
+pub(super) fn pay(who: For, workspace: Workspace, what: Buying, cx: &mut App) {
     let id = workspace.id.to_string();
     let plan = matches!(what, Buying::Plan(_));
-    let failed = row.clone();
     let call = move |cloud: &Cloud| {
         let url = match &what {
             Buying::Plan(plan) => cloud.billing_page(&workspace.id, Some(plan))?,
@@ -1059,14 +1129,12 @@ fn pay(row: String, workspace: Workspace, what: Buying, cx: &mut App) {
         };
         crate::cloud::billing_url(&url).ok_or(Error::Unexpected)
     };
-    doing(&row, cx, call, move |url, cx| {
-        let opened = crate::platform::open_url(&url);
-        let page = page(cx);
-        if opened {
-            page.paying = Some((id, plan));
+    doing(who.step(), cx, call, move |url, cx| {
+        if crate::platform::open_url(&url) {
+            page(cx).paying = Some((id, plan));
+            who.told.done(json!({"opened": PAYMENT_PAGE}));
         } else {
-            let why = "Powermove couldn’t open your browser. Try again.".to_owned();
-            page.failed = Some((failed, why));
+            show_failure(&who, "Powermove couldn’t open your browser. Try again.", cx);
         }
     });
 }

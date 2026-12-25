@@ -45,6 +45,7 @@ mod share;
 mod small;
 #[cfg(test)]
 mod tests;
+mod touched;
 
 pub use copies::{Placed, new_project_id, place};
 pub use fonts::KeptFonts;
@@ -53,6 +54,7 @@ pub use media::{PendingMedia, Pinned};
 pub use restore::{Inexact, Restore};
 pub use share::Unsent;
 pub use small::{SmallCopy, known_as};
+pub use touched::Touched;
 
 /// The profile folder that holds every project's history.
 pub const FOLDER: &str = "project-history";

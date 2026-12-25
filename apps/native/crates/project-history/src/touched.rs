@@ -1,0 +1,83 @@
+//! Who changed one thing of a project: a layer's file, or any other.
+use crate::{BEFORE_SHARE, MAIN, ObjectId, ProjectHistory, Result, Version};
+use pm_model::shared_tree::encode_name;
+use std::collections::{BTreeSet, BinaryHeap};
+
+/// How far back one question reads.
+const FAR: usize = 5_000;
+
+/// A version that changed a file.
+#[derive(Clone, Debug)]
+pub struct Touched {
+    pub version: Version,
+    /// The file before it; `None`: it made it.
+    pub before: Option<Vec<u8>>,
+    /// `None`: it removed it.
+    pub after: Option<Vec<u8>>,
+}
+
+impl ProjectHistory {
+    /// What this Mac had before the merge `id`; `None` when it isn't one.
+    pub fn own_side(&self, id: ObjectId) -> Result<Option<ObjectId>> {
+        let parents = self.existing()?.parents(id)?;
+        Ok(parents.first().copied().filter(|_| parents.len() > 1))
+    }
+    /// The file the newest version has the layer `id` in.
+    pub fn layer_file(&self, id: &str) -> Result<Option<String>> {
+        let (Some(repo), Some(head)) = (self.repo()?, self.head()?) else {
+            return Ok(None);
+        };
+        let name = format!("/layers/{}.json", encode_name(&id.into()));
+        Ok(repo.entries(head)?.into_iter().map(|(path, _)| path).find(|path| path.ends_with(&name)))
+    }
+    /// The newest `limit` versions that changed the file at `path`, everyone's:
+    /// a pull names whoever made the change, not who pulled it.
+    pub fn touched(&self, path: &str, limit: usize) -> Result<Vec<Touched>> {
+        let Some(repo) = self.repo()? else {
+            return Ok(vec![]);
+        };
+        let mut heap = BinaryHeap::new();
+        let mut seen = BTreeSet::<ObjectId>::new();
+        if let Some(head) = repo.named(MAIN)? {
+            seen.insert(head);
+            heap.push((repo.version(head)?.time, head));
+        }
+        // What came before it was shared goes on from the first shared one.
+        let mut earlier = repo.named(BEFORE_SHARE)?;
+        let mut out = vec![];
+        for _ in 0..FAR {
+            let Some((_, id)) = heap.pop().filter(|_| out.len() < limit) else {
+                break;
+            };
+            let after = repo.file(id, path)?;
+            let mut parents = repo.parents(id)?;
+            if parents.is_empty() {
+                parents.extend(earlier.take().filter(|earlier| *earlier != id));
+            }
+            let mut before = None;
+            let mut same = None;
+            for (n, parent) in parents.iter().enumerate() {
+                let file = repo.file(*parent, path)?;
+                if file == after {
+                    same = Some(*parent);
+                    break;
+                }
+                if n == 0 {
+                    before = file;
+                }
+            }
+            match same {
+                // It came from there; the other sides only had it older.
+                Some(parent) => parents = vec![parent],
+                None if after == before => {}
+                None => out.push(Touched { version: repo.version(id)?, before, after }),
+            }
+            for parent in parents {
+                if seen.insert(parent) {
+                    heap.push((repo.version(parent)?.time, parent));
+                }
+            }
+        }
+        Ok(out)
+    }
+}

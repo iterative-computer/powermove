@@ -8,6 +8,7 @@ use super::{
     notices::verified,
     person::{At, agreed},
     settings,
+    told::Told,
 };
 use crate::{
     alert::{Alert, Button},
@@ -27,6 +28,7 @@ use pm_cloud_client::{
     },
 };
 use pm_design::Tokens;
+use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 /// The field that says who.
@@ -95,31 +97,41 @@ fn small(title: &str, mtm: MainThreadMarker) -> Retained<NSButton> {
     let title = NSString::from_str(title);
     unsafe { NSButton::buttonWithTitle_target_action(&title, None, None, mtm) }
 }
-fn to_field(sheet: &mut Sheet, label: &str) {
-    sheet.text(TO, label, "", false, true);
+fn to_field(sheet: &mut Sheet, label: &str, to: &str) {
+    sheet.text(TO, label, to, false, true);
     if let Some(field) = sheet.fields.get(TO) {
         field.setPlaceholderString(Some(&NSString::from_str(HOW)));
     }
 }
 
+/// What an invite sheet starts with, and who hears how it went.
+#[derive(Default)]
+pub struct Fill {
+    pub to: String,
+    pub owner: bool,
+    pub told: Told,
+}
+
 // ── A team ──────────────────────────────────────────────────────────────────
 
 /// Invite… on a workspace's page.
-pub fn invite_to_workspace(workspace: Workspace, at: At, cx: &mut App) {
+pub fn invite_to_workspace(workspace: Workspace, fill: Fill, at: At, cx: &mut App) {
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (t, name) = (&at.tokens, workspace.name.clone());
     let (body, secondary) = (t.typography.body.into(), t.colors.secondary);
     let mut sheet = Sheet::new(&format!("Invite to {name}"), t, false, mtm);
     let longest = gives(WorkspaceRole::Owner, &name);
-    let line = sheet.line_reserving(&gives(WorkspaceRole::Member, &name), &longest, body, secondary);
-    to_field(&mut sheet, "Invite");
+    let as_ = if fill.owner { WorkspaceRole::Owner } else { WorkspaceRole::Member };
+    let line = sheet.line_reserving(&gives(as_, &name), &longest, body, secondary);
+    to_field(&mut sheet, "Invite", &fill.to);
     let roles = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
     for role in [WorkspaceRole::Member, WorkspaceRole::Owner] {
         roles.addItemWithTitle(&NSString::from_str(settings::role(role)));
     }
+    roles.selectItemAtIndex(fill.owner.into());
     sheet.control("role", "They Join As", roles.into_super().into_super());
     sheet.button("cancel", "Done", true, false, true);
-    sheet.button("apply", "Invite", false, true, false);
+    sheet.button("apply", "Invite", addressed(&fill.to).is_some(), true, false);
     sheet.footer(&["cancel", "apply"], None);
     let window = at.window.clone();
     Form::present((sheet, Default::default()), &window, Some(TO), &at.tokens, cx, move |form, action, cx| {
@@ -135,7 +147,7 @@ pub fn invite_to_workspace(workspace: Workspace, at: At, cx: &mut App) {
                 let id = workspace.id.clone();
                 let yes = Action::InviteToWorkspace { workspace: id.clone(), to: to.clone(), role };
                 let reason = format!("invite {to} to {name}");
-                invite(form, yes, &reason, cx, move |cloud, yes| {
+                invite(form, yes, &reason, &fill.told, cx, move |cloud, yes| {
                     cloud.invite_to_workspace(&id, &to, role, yes)
                 });
             }
@@ -144,25 +156,33 @@ pub fn invite_to_workspace(workspace: Workspace, at: At, cx: &mut App) {
     });
 }
 /// Asks for the yes on the sheet itself, sends the invite, and leaves the
-/// sheet ready for the next.
+/// sheet ready for the next; the one an agent asked for was all there was.
 fn invite(
     form: &Rc<Form>,
     action: Action,
     reason: &str,
+    told: &Told,
     cx: &mut App,
     call: impl Fn(&Cloud, pm_cloud_client::person::Proof) -> Result<Sent, Error> + Send + Sync + 'static,
 ) {
     form.wait("apply");
-    let form = form.clone();
+    let (form, told) = (form.clone(), told.clone());
     let at = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
     agreed(at, action, reason, cx, call, move |answer, cx| match answer {
         Ok(sent) => {
+            if told.agent() {
+                told.done(json!({"to": sent.invite.to, "emailed": sent.emailed}));
+                form.close();
+            }
             form.open.set_text(TO, "");
             form.said(&went(&sent));
             super::refresh(cx);
             settings::refresh(cx);
         }
-        Err(why) => form.failed("apply", &why),
+        Err(why) => {
+            told.failed(&why);
+            form.failed("apply", &why);
+        }
     });
 }
 
@@ -173,6 +193,7 @@ fn invite(
 pub fn first(
     project: &str,
     workspaces: &[Workspace],
+    chosen: Option<&Uuid>,
     at: &At,
     cx: &mut App,
     go: impl FnOnce(Uuid, &mut App) + 'static,
@@ -191,6 +212,7 @@ pub fn first(
             },
         })
         .collect();
+    words.chosen = workspaces.iter().position(|w| Some(&w.id) == chosen).unwrap_or_default();
     words.yes = Some(("Share", None));
     ask_sheet::open(words, at, cx, move |said, cx| {
         if let Said::Answer(workspace) = said {
@@ -200,7 +222,7 @@ pub fn first(
 }
 
 /// Share… on a project in the cloud.
-pub fn open(project: &Uuid, at: At, cx: &mut App) {
+pub fn open(project: &Uuid, fill: Fill, at: At, cx: &mut App) {
     let id = project.clone();
     let read = move |cloud: &Cloud| {
         let project = cloud.project(&id)?;
@@ -212,14 +234,15 @@ pub fn open(project: &Uuid, at: At, cx: &mut App) {
         Ok((project, people, exposure))
     };
     super::run(cx, read, move |answer, cx| match answer {
-        Ok((project, people, exposure)) => show(project, people, exposure, at, cx),
+        Ok((project, people, exposure)) => show(project, people, exposure, fill, at, cx),
         Err(error) => {
+            fill.told.failed(&super::why(&error));
             super::invite_sheet::refused("Who has this project can’t be shown.", &super::why(&error), &at.window)
         }
     });
 }
-fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, at: At, cx: &mut App) {
-    let sheet = sheet(&project, &people, exposure.as_ref(), &at.tokens);
+fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fill: Fill, at: At, cx: &mut App) {
+    let sheet = sheet(&project, &people, exposure.as_ref(), &fill.to, &at.tokens);
     let first = exposure.is_some().then_some(TO);
     let exposure = exposure.map(|exposure| Rc::new(RefCell::new(exposure)));
     let (window, tokens) = (at.window.clone(), at.tokens.clone());
@@ -231,7 +254,7 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, at:
                 let (Some(to), Some(exposure)) = (to, &exposure) else {
                     return;
                 };
-                let (project, open) = (project.clone(), exposure.clone());
+                let (project, open, told) = (project.clone(), exposure.clone(), fill.told.clone());
                 let send = move |form: &Rc<Form>, cx: &mut App| {
                     let id = project.id.clone();
                     let extensions: Vec<_> = open.borrow().open.iter().map(|e| e.id.clone()).collect();
@@ -241,25 +264,25 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, at:
                         extensions: extensions.clone(),
                     };
                     let reason = format!("invite {to} to “{}”", project.name);
-                    invite(form, yes, &reason, cx, move |cloud, yes| {
+                    invite(form, yes, &reason, &told, cx, move |cloud, yes| {
                         cloud.invite_to_project(&id, &to, &extensions, yes)
                     });
                 };
-                open_to_guests(form, exposure, cx, send);
+                open_to_guests(form, exposure, &fill.told, cx, send);
             }
             "leave" => {
                 form.close();
-                leave(project.clone(), at.clone(), cx);
+                leave(project.clone(), Told::default(), at.clone(), cx);
             }
             "delete" => {
                 form.close();
-                delete(project.clone(), at.clone(), cx);
+                delete(project.clone(), Told::default(), at.clone(), cx);
             }
             _ => {
                 // What a row's button did shows once the sheet is read again.
                 let again = {
                     let (id, at) = (project.id.clone(), at.clone());
-                    move |cx: &mut App| open(&id, at, cx)
+                    move |cx: &mut App| open(&id, Fill::default(), at, cx)
                 };
                 if let Some(user) = action.strip_prefix("guest:").map(str::to_owned) {
                     let Some(guest) = people.people.iter().find(|p| p.person.id == user) else {
@@ -283,6 +306,7 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, at:
 fn open_to_guests(
     form: &Rc<Form>,
     exposure: &Rc<RefCell<Exposure>>,
+    told: &Told,
     cx: &mut App,
     then: impl FnOnce(&Rc<Form>, &mut App) + 'static,
 ) {
@@ -301,7 +325,7 @@ fn open_to_guests(
     let names: BTreeSet<_> = shown.extensions.iter().map(|e| called(e.extension_id.as_str())).collect();
     let reason = format!("let guests of “{}” read {}", shown.name, listed(&names.iter().collect::<Vec<_>>()));
     form.wait("apply");
-    let (form, exposure) = (form.clone(), exposure.clone());
+    let (form, exposure, told) = (form.clone(), exposure.clone(), told.clone());
     let at = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
     let call = move |cloud: &Cloud, yes| cloud.expose(&project, &guests, &extensions, yes);
     agreed(at, yes, &reason, cx, call, move |answer, cx| match answer {
@@ -316,7 +340,10 @@ fn open_to_guests(
             }
             then(&form, cx);
         }
-        Err(why) => form.failed("apply", &why),
+        Err(why) => {
+            told.failed(&why);
+            form.failed("apply", &why);
+        }
     });
 }
 fn change(
@@ -334,13 +361,13 @@ fn change(
         Err(error) => form.failed("", &super::why(&error)),
     });
 }
-fn sheet(project: &Project, people: &ProjectPeople, exposure: Option<&Exposure>, tokens: &Tokens) -> Sheet {
+fn sheet(project: &Project, people: &ProjectPeople, exposure: Option<&Exposure>, to: &str, tokens: &Tokens) -> Sheet {
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (body, c) = (tokens.typography.body.into(), &tokens.colors);
     let mut sheet = Sheet::new(&format!("Share “{}”", project.name), tokens, false, mtm);
     if let Some(exposure) = exposure {
         sheet.line(&opens(project, exposure), body, c.secondary);
-        to_field(&mut sheet, "Invite");
+        to_field(&mut sheet, "Invite", to);
     }
     sheet.heading("Who Has Access");
     if !project.workspace.personal {
@@ -396,7 +423,7 @@ fn sheet(project: &Project, people: &ProjectPeople, exposure: Option<&Exposure>,
     };
     if exposure.is_some() {
         sheet.button("cancel", "Done", true, false, true);
-        sheet.button("apply", "Invite", false, true, false);
+        sheet.button("apply", "Invite", addressed(to).is_some(), true, false);
         sheet.footer(&["cancel", "apply"], leading);
     } else {
         sheet.button("cancel", "Done", true, true, true);
@@ -435,7 +462,7 @@ pub fn remove_guest(
     );
     ask(window, alert, cx, then);
 }
-fn leave(project: Project, at: At, cx: &mut App) {
+pub(super) fn leave(project: Project, told: Told, at: At, cx: &mut App) {
     let alert = sure(
         format!("Leave “{}”?", project.name),
         "You can’t get its new versions any more. What is on this Mac stays here, among your own projects.",
@@ -444,11 +471,11 @@ fn leave(project: Project, at: At, cx: &mut App) {
     let window = at.window.clone();
     ask(&window, alert, cx, move |cx| {
         super::run(cx, move |cloud| cloud.leave_project(&project.id), move |answer, cx| {
-            done("You’re still in this project.", answer, &at, cx)
+            done("You’re still in this project.", answer, &told, &at, cx)
         });
     });
 }
-fn delete(project: Project, at: At, cx: &mut App) {
+pub(super) fn delete(project: Project, told: Told, at: At, cx: &mut App) {
     let alert = sure(
         format!("Stop sharing “{}”?", project.name),
         "It leaves the cloud, and nobody can push or pull it. Every Mac that has it keeps its copy. You can restore it from the Trash for 30 days.",
@@ -457,13 +484,17 @@ fn delete(project: Project, at: At, cx: &mut App) {
     let window = at.window.clone();
     ask(&window, alert, cx, move |cx| {
         super::run(cx, move |cloud| cloud.delete_project(&project.id), move |answer, cx| {
-            done("The project is still shared.", answer, &at, cx)
+            done("The project is still shared.", answer, &told, &at, cx)
         });
     });
 }
-fn done(not: &str, answer: Result<(), Error>, at: &At, cx: &mut App) {
-    if let Err(error) = answer {
-        super::invite_sheet::refused(not, &super::why(&error), &at.window);
+fn done(not: &str, answer: Result<(), Error>, told: &Told, at: &At, cx: &mut App) {
+    match answer {
+        Ok(()) => told.done(Value::Null),
+        Err(error) => {
+            told.failed(&super::why(&error));
+            super::invite_sheet::refused(not, &super::why(&error), &at.window);
+        }
     }
     super::refresh(cx);
 }
@@ -471,7 +502,6 @@ fn done(not: &str, answer: Result<(), Error>, at: &At, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     #[test]
     fn an_invite_goes_to_an_address_or_a_handle() {
         for good in ["jo@studio.example", " @jo ", "a.b+c@mail.studio.example"] {

@@ -5,6 +5,7 @@ use super::{
     ask_sheet::{self, Said, Words},
     asking::guests_named,
     invite_sheet::refused,
+    told::Told,
 };
 use crate::{session::Controller, sharing::Ask};
 use gpui::{App, AppContext as _, Context};
@@ -19,7 +20,7 @@ use pm_ext_history::{
 use pm_project_history::Sidecar;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -308,11 +309,51 @@ impl Controller {
                 self.review_change(id, cx);
             }
             Some("workspaces.use-newest") => self.ask_for_newest(id, cx),
-            Some("workspaces.add-to-mine") => self.ask_to_add(id, cx),
+            Some("workspaces.add-to-mine") => self.ask_to_add(id, true, cx),
             Some("workspaces.block") => self.ask_to_block(id, cx),
             _ => return false,
         }
         true
+    }
+    /// The extension called `id` that `is`, for `ask` to put to the person.
+    fn for_agent(
+        &mut self,
+        id: Option<ExtensionCloudId>,
+        not: &str,
+        told: Told,
+        cx: &mut Context<Self>,
+        ask: impl FnOnce(&mut Self, ExtensionCloudId, &mut Context<Self>),
+    ) {
+        match id {
+            Some(id) => self.telling(told, cx, |v, cx| ask(v, id, cx)),
+            None => told.failed(not),
+        }
+    }
+    fn used_as(&self, id: &str, is: impl Fn(&Used) -> bool) -> Option<ExtensionCloudId> {
+        let used = self.sync.used.iter().find(|used| used.id == id && is(used))?;
+        ExtensionCloudId::new(&used.cloud_id)
+    }
+    pub(super) fn agent_reviews(&mut self, id: &str, told: Told, cx: &mut Context<Self>) {
+        let changes = self.sharing_status(cx).and_then(|status| Some(&status.state.as_ref()?.guests_changes));
+        let change = changes.and_then(|all| all.iter().find(|(_, name, ..)| name.as_str() == id));
+        let change = change.map(|(cloud_id, ..)| cloud_id.clone());
+        self.for_agent(change, "No guest’s change to that extension waits here.", told, cx, Self::review_change);
+    }
+    pub(super) fn agent_uses_newest(&mut self, id: &str, told: Told, cx: &mut Context<Self>) {
+        let held = self.used_as(id, |used| used.own_copy);
+        self.for_agent(held, "This project already uses the newest version of that extension.", told, cx, Self::ask_for_newest);
+    }
+    pub(super) fn agent_adds(&mut self, id: &str, together: bool, told: Told, cx: &mut Context<Self>) {
+        let theirs = self.used_as(id, |used| used.team && !used.shadows);
+        self.for_agent(theirs, "This project has no extension of its workspace’s with that id that could be added.", told, cx, |v, id, cx| {
+            v.ask_to_add(id, together, cx)
+        });
+    }
+    pub(super) fn agent_keeps_together(&mut self, id: &str, told: Told, cx: &mut Context<Self>) {
+        let theirs = self.used_as(id, |used| used.team);
+        self.for_agent(theirs, "This project uses no extension of its workspace’s with that id.", told, cx, |v, id, cx| {
+            v.ask_cloud(Ask::KeepTogether(id, Answers::default()), cx)
+        });
     }
     /// Stops the version everyone has now, for the whole workspace.
     fn ask_to_block(&mut self, id: ExtensionCloudId, cx: &mut Context<Self>) {
@@ -353,68 +394,80 @@ impl Controller {
         );
         words.yes = Some(("Use the Newest", Some(false)));
         words.other = shared.then_some(("Add to Library First", true));
-        let (mut at, this) = (self.at(), cx.entity().downgrade());
-        at.window = self.settings_window(cx);
+        let told = std::mem::take(&mut self.sync.agent);
+        let (at, this) = (self.at_extensions(&told, cx), cx.entity().downgrade());
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| {
                 let Said::Answer(add) = said else { return };
                 let _ = this.update(cx, |v, cx| match (add, shared) {
-                    (true, _) => v.ask_cloud(Ask::AddGuestChange(id, Answers::default()), cx),
-                    (_, true) => v.ask_cloud(Ask::UseNewest(id), cx),
-                    _ => v.let_go(id, cx),
+                    (true, _) => v.telling(told, cx, |v, cx| v.ask_cloud(Ask::AddGuestChange(id, Answers::default()), cx)),
+                    (_, true) => v.telling(told, cx, |v, cx| v.ask_cloud(Ask::UseNewest(id), cx)),
+                    _ => v.let_go(id, told, cx),
                 });
             });
         });
     }
     /// The same for a project nobody shared, which needs no account.
-    fn let_go(&mut self, id: ExtensionCloudId, cx: &mut Context<Self>) {
+    fn let_go(&mut self, id: ExtensionCloudId, told: Told, cx: &mut Context<Self>) {
         let Some(project) = self.shared_file() else { return };
-        let (profile, window) = (self.profile.clone(), self.settings_window(cx));
+        let (profile, window) = (self.profile.clone(), self.at_extensions(&told, cx).window);
         let done = cx.background_spawn(async move { super::held::let_go(&profile, &project, id.as_str()) });
         cx.spawn(async move |this, cx| {
             let done = done.await;
             let _ = this.update(cx, |v, cx| match done {
-                Ok(()) => v.read_used(cx),
-                Err(why) => refused("Nothing was changed.", &why, &window),
+                Ok(()) => {
+                    told.done(Value::Null);
+                    v.read_used(cx)
+                }
+                Err(why) => {
+                    told.failed(&why);
+                    refused("Nothing was changed.", &why, &window)
+                }
             });
         })
         .detach();
     }
     /// A team's extension for the person's other projects too.
-    fn ask_to_add(&mut self, id: ExtensionCloudId, cx: &mut Context<Self>) {
+    fn ask_to_add(&mut self, id: ExtensionCloudId, together: bool, cx: &mut Context<Self>) {
         let whose = self.shared_workspace(cx).unwrap_or_else(|| "The workspace".into());
         let mut words = Words::new(
             format!("Add “{}” to Your Library?", self.called(&id)),
             "You get a copy of your own, for all your projects.",
         );
         words.options = super::asking::together_or_not(&whose, true, false);
+        words.chosen = words.options.iter().position(|option| option.answer == together).unwrap_or_default();
         words.yes = Some(("Add", None));
-        let (mut at, this) = (self.at(), cx.entity().downgrade());
-        at.window = self.settings_window(cx);
+        let told = std::mem::take(&mut self.sync.agent);
+        let (at, this) = (self.at_extensions(&told, cx), cx.entity().downgrade());
         cx.defer(move |cx| {
             let asks = at.clone();
             ask_sheet::open(words, &at, cx, move |said, cx| {
                 let Said::Answer(together) = said else { return };
-                let add = move |cx: &mut App| {
+                let add = move |told: Told, cx: &mut App| {
                     let ask = Ask::AddToMine(id, together, Answers::default());
-                    let _ = this.update(cx, |v, cx| v.ask_cloud(ask, cx));
+                    let _ = this.update(cx, |v, cx| v.telling(told, cx, |v, cx| v.ask_cloud(ask, cx)));
                 };
                 if !together {
-                    return add(cx);
+                    return add(told, cx);
                 }
                 // The person signs for what then reaches both.
                 let window = asks.window.clone();
                 super::person::ready(asks, cx, move |ready, cx| match ready {
-                    Ok(()) => add(cx),
-                    Err(why) => refused("Nothing was changed.", &why, &window),
+                    Ok(()) => add(told, cx),
+                    Err(why) => {
+                        told.failed(&why);
+                        refused("Nothing was changed.", &why, &window)
+                    }
                 });
             });
         });
     }
     fn ask_cloud(&mut self, ask: Ask, cx: &mut Context<Self>) {
         if !self.share(ask, cx) {
-            let window = self.settings_window(cx);
-            refused("Nothing was changed.", "Sign in, and wait for a push or a pull of this project to end. Then try again.", &window);
+            const WHY: &str = "Sign in, and wait for a push or a pull of this project to end. Then try again.";
+            let told = std::mem::take(&mut self.sync.agent);
+            told.failed(WHY);
+            refused("Nothing was changed.", WHY, &self.at_extensions(&told, cx).window);
         }
     }
     /// Reads the guests' changes, to then ask about the one of `id`.
@@ -423,10 +476,15 @@ impl Controller {
         self.ask_cloud(Ask::ReadGuestChanges, cx);
     }
     pub(super) fn guest_changes(&mut self, changes: Vec<GuestChange>, cx: &mut Context<Self>) {
-        let Some(id) = self.sync.reviewing.take() else { return };
+        let Some(id) = self.sync.reviewing.take() else {
+            self.sync.agent = Told::default();
+            return;
+        };
         self.sync.change = changes.into_iter().find(|change| change.extension.cloud_id == id);
         if self.sync.change.is_none() {
-            return self.say("Someone has settled that change already.".into(), cx);
+            const SETTLED: &str = "Someone has settled that change already.";
+            std::mem::take(&mut self.sync.agent).failed(SETTLED);
+            return self.say(SETTLED.into(), cx);
         }
         self.ask_cloud(Ask::AddGuestChange(id, Answers::default()), cx);
     }
@@ -437,8 +495,6 @@ impl Controller {
         Some(diff::changes(&change.before, &change.after))
     }
 }
-/// The ids told of so far, kept while the window is.
-pub type Told = BTreeSet<String>;
 
 #[cfg(test)]
 mod tests {

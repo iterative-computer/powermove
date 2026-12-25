@@ -1160,8 +1160,10 @@ async fn handle(
                 .and_then(|p| p.first())
                 .and_then(|p| Some((p["x"].as_f64()?, p["y"].as_f64()?)))
                 .ok_or_else(|| Error::invalid("Give one point: points: [{ x, y }]."))?;
-            let (ns_window, _) =
-                target.with(cx, |c, _, _, cx| Ok(c.read(cx).host.borrow().synthetic_key_target()))?;
+            let (ns_window, _) = target.with(cx, |c, _, _, cx| {
+                uncovered(c, cx)?;
+                Ok(c.read(cx).host.borrow().synthetic_key_target())
+            })?;
             let clicked = pm_shell::synthetic_click::click(&ns_window, point.0, point.1);
             cx.background_executor().timer(EVENT_PACING * 4).await;
             use pm_shell::synthetic_click::Clicked;
@@ -1180,6 +1182,9 @@ async fn handle(
                     return Err(Error::invalid(format!(
                         "{name} opens a menu, which waits for a person; use its menu bar command or key instead."
                     )));
+                }
+                Clicked::Persons(name) => {
+                    return Err(Error::invalid(format!("Only the person presses {name}. Use pm.sharing.")));
                 }
             };
             Ok(json!([{ "type": "text", "text": facts.to_string() }]))
@@ -1238,6 +1243,12 @@ async fn handle(
                     continue;
                 }
                 if let Step::Press(chord) = &step {
+                    if let Some((command, _)) = chord_command(chord)
+                        && crate::agent_commands::refused(&command) == Some(Some("pm.sharing"))
+                    {
+                        outcome = Err(Error::invalid(format!("{chord} runs {command}, which only the person does. Use pm.sharing.")));
+                        break;
+                    }
                     gpui_macos::feel::note_now("key");
                     // As a real press: the shell's keys first (the person's
                     // keymap and every extension's keys). A Command chord they
@@ -1438,6 +1449,15 @@ impl MenuWatch {
     }
 }
 
+/// A sheet is the person's to answer, and takes the window with it.
+fn uncovered(c: &Entity<Controller>, cx: &App) -> Result<()> {
+    match c.read(cx).host.borrow().window.attachedSheet() {
+        Some(_) => Err(Error::invalid(
+            "The panel is covered by a sheet or menu. Close it, capture the panel again, then retry.",
+        )),
+        None => Ok(()),
+    }
+}
 /// Main's `preparePanelInput` checks on what lies under each point: nothing
 /// covers the panel, no protected, disabled or link target, and typing or
 /// keys need an editable field.
@@ -1448,14 +1468,7 @@ fn check_points(
     points: &[Point<Pixels>],
     cx: &App,
 ) -> Result<()> {
-    let covered = || {
-        Error::invalid(
-            "The panel is covered by a sheet or menu. Close it, capture the panel again, then retry.",
-        )
-    };
-    if c.read(cx).host.borrow().window.attachedSheet().is_some() {
-        return Err(covered());
-    }
+    uncovered(c, cx)?;
     // Typing needs a field; a key press goes where a person's would (the
     // panel's keys, then the window's keymap).
     let typing = args["action"].as_str() == Some("type");

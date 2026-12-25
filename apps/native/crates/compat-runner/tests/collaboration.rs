@@ -663,6 +663,19 @@ fn the_same_thing_changed_twice_waits_for_an_answer() {
     assert_eq!(done["status"], "pulled", "{done}");
     assert_eq!(names(&p.two.project())["a"], "Sam's");
     assert_eq!(tool("project_history", json!({ "op": "status" }))["behind"]["changes"], 0);
+
+    // It can tell whose the name is, and what there was before the pull.
+    let history = p.two.history();
+    let versions = |args: Value| pm_compat_runner::shared_tools::versions(&history, &args).unwrap();
+    let of_layer = versions(json!({ "layer": "a", "limit": 1 }));
+    let [last] = &of_layer["versions"].as_array().unwrap()[..] else { panic!("{of_layer}") };
+    assert_eq!((&last["author"], &last["changed"], &of_layer["more"]), (&json!("Sam"), &json!(["name"]), &json!(true)));
+    let all = versions(json!({}));
+    let before = all["versions"].as_array().unwrap().iter().find(|version| version["id"] == done["before"]);
+    assert_eq!(before.unwrap()["author"], "Ada", "{all}");
+    let id = pm_ext_history::ObjectId::from_hex(done["before"].as_str().unwrap().as_bytes()).unwrap();
+    let was = history.files(id).unwrap();
+    assert!(was.iter().any(|(path, file)| path.ends_with("/a.json") && String::from_utf8_lossy(file).contains("Ada's")));
 }
 
 #[test]
@@ -701,6 +714,17 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     let [(id, ..)] = &waiting[..] else {
         panic!("{waiting:?}")
     };
+    // Sam's agent can read it and no more.
+    let agent = |name: &str, args: Value| {
+        p.one.here.shared(By::Agent, |shared| Ok(pm_compat_runner::shared_tools::call(shared, name, &args).unwrap()))
+    };
+    let read = agent("project_history", json!({ "op": "guestChanges" })).unwrap();
+    let change = &read["changes"][0];
+    assert_eq!((&change["extension"], &change["by"]), (&json!("glow"), &json!(["Ada"])));
+    assert_eq!(change["files"].as_array().unwrap().len(), 1, "{read}");
+    let diff = change["files"][0]["diff"].as_str().unwrap();
+    assert!(diff.contains("- // two\n+ // two, brighter\n"), "{diff}");
+    assert!(p.one.confined("glow"));
     // Sam reads it and adds it.
     let settle = |answers: &Answers| {
         p.one.here.shared(By::Person, |shared| shared.add_guest_change(id, answers)).unwrap()

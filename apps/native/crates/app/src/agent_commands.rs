@@ -116,6 +116,7 @@ pub fn refused(command: &str) -> Option<Option<&'static str>> {
         "color.importCdl" => Some("run_command color.importCdlFile"),
         "color.exportCdl" => Some("run_command color.exportCdlFile"),
         "store" => Some("store_search"),
+        "share" | "sync" | "projectHistory" => Some("pm.sharing"),
         _ => return None,
     })
 }
@@ -364,6 +365,16 @@ mod tests {
         assert!(refused.starts_with("toneMapping:"), "{refused}");
         let audio = interpret(&[serde_json::json!("tune"), Value::Null], &desk.published());
         assert!(audio.is_err());
+    }
+
+    /// They act as the person's own press on the titlebar's button.
+    #[test]
+    fn sharing_commands_are_the_persons() {
+        for command in ["share", "sync", "projectHistory"] {
+            assert_eq!(refused(command), Some(Some("pm.sharing")), "{command}");
+            let why = check(command, &Default::default()).unwrap_err();
+            assert!(why.contains("pm.sharing"), "{why}");
+        }
     }
 
     /// Every command a person can reach (menus, the palette, keys) has an

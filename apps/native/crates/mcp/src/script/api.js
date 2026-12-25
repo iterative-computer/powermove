@@ -9961,6 +9961,11 @@
         versions: (o) => run("project_history", { op: "versions", ...(o ?? {}) }),
         pull: (o) => run("pull_project", o ?? {}),
         push: () => run("push_project", {}),
+        restore: (version, o) => run("restore_version", { version, ...(o ?? {}) }),
+        guestChanges: () => run("project_history", { op: "guestChanges" }),
+        workspaces: () => run("list_workspaces", {}),
+        workspace: (workspace) => run("list_workspaces", { workspace: workspace ?? "" }),
+        ask: (request) => run("ask_person", request ?? {}),
         library: (o) => run("library_sync", o ?? {}),
       },
       commands: {

@@ -3,7 +3,7 @@
 use super::{
     ask_sheet::{self, Pick, Row, Said, Words},
     person::{At, agreed},
-    settings::{begin, button, bytes, doing, dollars, finished, row, said, show_failure},
+    settings::{For, PAYMENT_PAGE, begin, button, bytes, doing, dollars, finished, row, said, show_failure},
 };
 use gpui::App;
 use pm_agents::inference::{Billing, Status, grouped, short_day};
@@ -125,7 +125,7 @@ pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> Str
     rows
 }
 
-const GB: u64 = 1_000_000_000;
+pub(super) const GB: u64 = 1_000_000_000;
 const SIZES: [u64; 8] = [100, 250, 500, 1_000, 2_000, 3_000, 5_000, 10_000];
 /// A month of `bytes`, as the server's `monthlyCents` has it: the yes to a
 /// limit is signed with it.
@@ -134,7 +134,7 @@ fn monthly_cents(bytes: u64, per_gb: f64) -> u64 {
 }
 /// The limits to choose from, today's first: as the cloud's own sum has
 /// each one's price.
-fn limits(extra: &ExtraStorage) -> Vec<(u64, u64)> {
+pub(super) fn limits(extra: &ExtraStorage) -> Vec<(u64, u64)> {
     let price = |bytes| monthly_cents(bytes, extra.cents_per_gb.unwrap_or_default());
     let mut all: Vec<u64> = SIZES.map(|gb| gb * GB).into_iter().filter(|b| *b <= extra.most).collect();
     all.extend([0, extra.limit]);
@@ -142,14 +142,15 @@ fn limits(extra: &ExtraStorage) -> Vec<(u64, u64)> {
     all.dedup();
     all.into_iter().map(|bytes| (bytes, price(bytes))).collect()
 }
-fn limit_words(extra: &ExtraStorage, workspace: &str) -> Words<(u64, u64)> {
+/// `at`: the one chosen at first.
+fn limit_words(extra: &ExtraStorage, at: u64, workspace: &str) -> Words<(u64, u64)> {
     let each = extra.cents_per_gb.unwrap_or_default();
     let mut words = Words::new(
         format!("Extra Storage for {workspace}"),
         format!("{each}¢ a GB a month plus tax, only for what is stored past the plan. You never pay for more than you choose here."),
     );
     let limits = limits(extra);
-    words.chosen = limits.iter().position(|(bytes, _)| *bytes == extra.limit).unwrap_or_default();
+    words.chosen = limits.iter().position(|(bytes, _)| *bytes == at).unwrap_or_default();
     words.options = (limits.into_iter())
         .map(|(limit, cents)| Pick {
             answer: (limit, cents),
@@ -167,9 +168,9 @@ fn limit_words(extra: &ExtraStorage, workspace: &str) -> Words<(u64, u64)> {
     words.yes = Some(("Save", None));
     words
 }
-/// Extra Storage ▸ Change….
-pub fn ask_limit(id: String, extra: ExtraStorage, workspace: Workspace, at: At, cx: &mut App) {
-    let words = limit_words(&extra, &workspace.name);
+/// Extra Storage ▸ Change…. `chosen`: another than today's to start with.
+pub fn ask_limit(who: For, extra: ExtraStorage, chosen: Option<u64>, workspace: Workspace, at: At, cx: &mut App) {
+    let words = limit_words(&extra, chosen.unwrap_or(extra.limit), &workspace.name);
     let asks = at.clone();
     ask_sheet::open(words, &at, cx, move |said, cx| {
         let Said::Answer((limit, cents)) = said else { return };
@@ -177,7 +178,7 @@ pub fn ask_limit(id: String, extra: ExtraStorage, workspace: Workspace, at: At, 
             return;
         }
         if limit < extra.limit {
-            return doing(&id, cx, move |c| c.set_storage_limit(&workspace.id, limit, None), |_, _| {});
+            return doing(who, cx, move |c| c.set_storage_limit(&workspace.id, limit, None), |_, _| {});
         }
         let action = Action::RaiseStorageLimit { workspace: workspace.id.clone(), bytes: limit, cents };
         let reason = format!(
@@ -186,14 +187,14 @@ pub fn ask_limit(id: String, extra: ExtraStorage, workspace: Workspace, at: At, 
             bytes(limit),
             dollars(cents)
         );
-        begin(&id, cx);
+        begin(&who, cx);
         agreed(
             asks,
             action,
             &reason,
             cx,
             move |c, yes| c.set_storage_limit(&workspace.id, limit, Some(yes)),
-            move |answer, cx| finished(&id, answer, cx, |_, _| {}),
+            move |answer, cx| finished(&who, answer, cx, |_, _| {}),
         );
     });
 }
@@ -281,10 +282,21 @@ fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &st
     words.yes = Some((yes, Some(())));
     words
 }
-/// Plan ▸ Change….
-pub fn ask_plan(id: String, billing: Billing, next: Option<String>, workspace: Workspace, at: At, cx: &mut App) {
-    let words = plan_words(&billing, &workspace, next.as_deref());
+/// Plan ▸ Change…. `chosen`: another than what is coming to start with.
+pub fn ask_plan(
+    who: For,
+    billing: Billing,
+    next: Option<String>,
+    chosen: Option<Option<String>>,
+    workspace: Workspace,
+    at: At,
+    cx: &mut App,
+) {
+    let mut words = plan_words(&billing, &workspace, next.as_deref());
     let coming = words.options.get(words.chosen).and_then(|now| now.answer.clone());
+    if let Some(at) = chosen.and_then(|plan| words.options.iter().position(|o| o.answer == plan)) {
+        words.chosen = at;
+    }
     let asks = at.clone();
     ask_sheet::open(words, &at, cx, move |said, cx| {
         let Said::Answer(plan) = said else { return };
@@ -299,27 +311,27 @@ pub fn ask_plan(id: String, billing: Billing, next: Option<String>, workspace: W
         let from = billing.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default();
         let to = plan.as_deref().and_then(name);
         let (of, wanted) = (workspace.id.clone(), plan.clone());
-        doing(&id.clone(), cx, move |c| c.plan_quote(&of, wanted.as_deref()), move |quote, cx| {
+        doing(who.step(), cx, move |c| c.plan_quote(&of, wanted.as_deref()), move |quote, cx| {
             let words = quote_words(&quote, &from, to.as_deref(), &workspace.name, &super::day);
             let sign = asks.clone();
             cx.defer(move |cx| {
                 ask_sheet::open(words, &asks, cx, move |said, cx| {
                     if said == Said::Answer(()) {
-                        change_plan(id, quote, to, workspace, sign, cx);
+                        change_plan(who, quote, to, workspace, sign, cx);
                     }
                 });
             });
         });
     });
 }
-fn change_plan(id: String, quote: PlanQuote, name: Option<String>, workspace: Workspace, at: At, cx: &mut App) {
+fn change_plan(who: For, quote: PlanQuote, name: Option<String>, workspace: Workspace, at: At, cx: &mut App) {
     let (Some(token), Some(plan)) = (quote.quote, quote.plan.clone()) else {
         let call = move |c: &pm_cloud_client::Cloud| c.change_plan(&workspace.id, quote.plan.as_deref(), None);
-        return doing(&id, cx, call, |_, _| {});
+        return doing(who, cx, call, |_, _| {});
     };
     let action = Action::ChangePlan { workspace: workspace.id.clone(), plan: plan.clone(), cents: quote.due_cents };
     let reason = format!("pay {} and change {} to {}", exact(quote.due_cents), workspace.name, name.unwrap_or_default());
-    begin(&id, cx);
+    begin(&who, cx);
     agreed(
         at,
         action,
@@ -327,22 +339,24 @@ fn change_plan(id: String, quote: PlanQuote, name: Option<String>, workspace: Wo
         cx,
         move |c, yes| c.change_plan(&workspace.id, Some(&plan), Some((&token, yes))),
         move |answer, cx| {
-            let row = id.clone();
-            finished(&id, answer, cx, move |change, cx| {
+            finished(&who, answer, cx, |change, cx| {
                 // The bank wants the person to say so there as well.
-                if let PlanChange::Confirm { url } = change {
-                    visit(&row, &url, cx);
+                if let PlanChange::Confirm { url } = change
+                    && visit(&who, &url, cx)
+                {
+                    who.told().done(json!({"opened": PAYMENT_PAGE}));
                 }
             })
         },
     );
 }
 /// Opens a page of the payment company's in the browser.
-pub fn visit(id: &str, url: &str, cx: &mut App) {
+pub fn visit(who: &For, url: &str, cx: &mut App) -> bool {
     let opened = crate::cloud::billing_url(url).is_some_and(|url| crate::platform::open_url(&url));
     if !opened {
-        show_failure(id, "Powermove couldn’t open your browser. Try again.", cx);
+        show_failure(who, "Powermove couldn’t open your browser. Try again.", cx);
     }
+    opened
 }
 
 #[cfg(test)]
@@ -365,13 +379,13 @@ mod tests {
     }
     #[test]
     fn a_limit_is_space_with_its_price_and_never_past_what_is_allowed() {
-        let words = limit_words(&extra(300, 0), "Studio");
+        let words = limit_words(&extra(300, 0), 300 * GB, "Studio");
         let titles: Vec<&str> = words.options.iter().map(|o| o.title.as_str()).collect();
         assert_eq!(titles, ["None", "Up to 100 GB", "Up to 250 GB", "Up to 300 GB", "Up to 500 GB", "Up to 1 TB"]);
         assert_eq!(words.options[words.chosen].answer, (300 * GB, 750));
         assert_eq!(words.options[5].note, "$25 a month when it’s full");
         assert!(words.text.starts_with("2.5¢ a GB a month plus tax"), "{}", words.text);
-        assert_eq!(limit_words(&extra(333, 0), "Studio").options[3].note, "$8.33 a month when it’s full");
+        assert_eq!(limit_words(&extra(333, 0), 333 * GB, "Studio").options[3].note, "$8.33 a month when it’s full");
     }
     /// The server's test reads the same prices.
     #[test]

@@ -8,13 +8,17 @@ use super::{
 };
 use crate::{project_extensions::Inventory, session::Controller};
 use gpui::{AppContext as _, Context};
-use pm_kernel::{Caller, Reply, Request, actor::Published};
+use pm_compat_runner::shared_mac::OpenProject;
+use pm_kernel::{Call, Caller, KernelHandle, Reply, Request, Snapshot, actor::Published};
 use pm_mcp::extension_lock::{ExtensionLock, Locked};
 use pm_project_history::{Error, ObjectId, ProjectHistory, SAVED, Session};
+use serde_json::{Value, json};
+use std::{path::Path, sync::Arc};
 
 /// How many versions are read at first, and again for each "Earlier Versions".
 const PAGE: usize = 120;
 const NOT_RESTORED: &str = "The project wasn’t restored.";
+const NO_HISTORY: &str = "The project has no history yet.";
 
 /// What the versions of a project say, newest first. `behind`: the project was
 /// saved since the newest.
@@ -37,7 +41,7 @@ fn entries(sessions: &[Session], behind: bool) -> Vec<Entry> {
     sessions.iter().enumerate().map(entry).collect()
 }
 /// The history the open project's saves are kept in.
-pub(super) fn of(profile: &std::path::Path, published: &Published) -> Option<ProjectHistory> {
+pub(super) fn of(profile: &Path, published: &Published) -> Option<ProjectHistory> {
     ProjectHistory::open(profile, published.file_project.as_ref()?).ok()
 }
 
@@ -121,7 +125,7 @@ impl Controller {
             let Some(history) = of(&profile, &published) else {
                 return Ok((project_listed(&[], false, None), vec![]));
             };
-            let can: Vec<Locked> = match loaded(&history, &inventory, &published) {
+            let can: Vec<Locked> = match loaded(&history, &published, |now, before| inventory.lock(now, before).map_err(|e| e.to_string())) {
                 Ok(list) => list.entries.into_iter().filter(held::can_hold).collect(),
                 // Its own versions can still be read.
                 Err(_) => vec![],
@@ -176,23 +180,9 @@ impl Controller {
         let inventory = Inventory::new(self, &published.snapshot);
         let (profile, at, this) = (self.profile.clone(), self.at(), cx.entity().downgrade());
         let prepared = cx.background_spawn(async move {
-            let said = |e: pm_project_history::Error| e.to_string();
-            let history = of(&profile, &published).ok_or("The project has no history yet.")?;
-            let now = published.snapshot.root().ok_or("The project is empty.")?.to_value();
-            let file = published.path.clone().unwrap_or_default();
-            let restore = history.restore(version, &now, &file, &published.media).map_err(said)?;
-            // Without them the project still goes back, and draws with what
-            // it has now.
-            let then = loaded(&history, &inventory, &published)
-                .and_then(|now| held::then(&profile, history.id(), &now, &held::list_of(&history, version)?))
-                .unwrap_or_default();
-            let back = Back {
-                at: history.version(version).map_err(said)?.time,
-                inexact: restore.inexact.iter().map(ToString::to_string).chain(then.not).collect(),
-                extensions: then.back.iter().map(|(x, _)| called(&x.id)).collect(),
-            };
-            let call = restore.call(published.revision(), published.snapshot.doc_id);
-            Ok::<_, String>((back, call, then.back))
+            let history = of(&profile, &published).ok_or(NO_HISTORY)?;
+            let now = loaded(&history, &published, |now, before| inventory.lock(now, before).map_err(|e| e.to_string()));
+            prepare(&profile, &history, &published, version, now)
         });
         cx.spawn(async move |_, cx| match prepared.await {
             Ok((back, call, extensions)) => cx.update(|cx| {
@@ -208,17 +198,7 @@ impl Controller {
     fn apply_restore(&mut self, call: pm_kernel::Call, extensions: Vec<(Locked, ObjectId)>, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return };
         let (kernel, window) = (self.kernel.clone(), self.host.borrow().window.clone());
-        let done = cx.background_spawn(async move {
-            let request = Request::new(Caller::native(), call);
-            match kernel.call_blocking(&session.project, request) {
-                Ok(done) => match done.reply {
-                    Reply::Applied { .. } => Ok(()),
-                    Reply::Throw(error) => Err(error.to_string()),
-                    _ => Err("The project can’t be changed now.".into()),
-                },
-                Err(error) => Err(error.to_string()),
-            }
-        });
+        let done = cx.background_spawn(async move { apply(&kernel, &session.project, call) });
         cx.spawn(async move |this, cx| match done.await {
             Ok(()) if extensions.is_empty() => {}
             Ok(()) => {
@@ -238,17 +218,7 @@ impl Controller {
     fn hold(&mut self, extensions: Vec<(Locked, ObjectId)>, said: Option<String>, cx: &mut Context<Self>) {
         let Some(history) = self.published.as_ref().and_then(|p| of(&self.profile, p)) else { return };
         let (profile, window) = (self.profile.clone(), self.host.borrow().window.clone());
-        let done = cx.background_spawn(async move {
-            let workspace = history.sidecar().ok().and_then(|kept| kept.workspace);
-            let mut not = vec![];
-            for (extension, version) in &extensions {
-                if let Err(why) = held::hold(&profile, history.id(), workspace.as_deref(), extension, *version) {
-                    not.push(format!("“{}”: {why}", called(&extension.id)));
-                }
-            }
-            pm_compat_runner::host::rescan_all();
-            not
-        });
+        let done = cx.background_spawn(async move { hold_all(&profile, &history, &extensions).1 });
         cx.spawn(async move |this, cx| {
             let not = done.await;
             let _ = this.update(cx, |v, cx| {
@@ -263,11 +233,119 @@ impl Controller {
         .detach();
     }
 }
-/// The extensions the open project loads, each at the version it is now.
-fn loaded(history: &ProjectHistory, inventory: &Inventory, published: &Published) -> Result<ExtensionLock, String> {
+/// The extensions the open project loads, each at the version it is now, as
+/// `lock` reads them.
+fn loaded(
+    history: &ProjectHistory,
+    published: &Published,
+    lock: impl FnOnce(&Snapshot, &Value) -> Result<ExtensionLock, String>,
+) -> Result<ExtensionLock, String> {
     let head = history.head().map_err(|e| e.to_string())?;
     let before = head.map(|head| held::list_of(history, head)).transpose()?.unwrap_or_default();
-    inventory.lock(&published.snapshot, &before).map_err(|e| e.to_string())
+    lock(&published.snapshot, &before)
+}
+/// What going back to `version` changes, the edit that does it, and the
+/// extensions that go back with it. `now`: those it loads.
+type Prepared = (Back, Call, Vec<(Locked, ObjectId)>);
+fn prepare(
+    profile: &Path,
+    history: &ProjectHistory,
+    published: &Published,
+    version: ObjectId,
+    now: Result<ExtensionLock, String>,
+) -> Result<Prepared, String> {
+    let said = |e: Error| e.to_string();
+    let project = published.snapshot.root().ok_or("The project is empty.")?.to_value();
+    let file = published.path.clone().unwrap_or_default();
+    let restore = history.restore(version, &project, &file, &published.media).map_err(said)?;
+    // Without them the project still goes back, and draws with what it has
+    // now.
+    let then = now
+        .and_then(|now| held::then(profile, history.id(), &now, &held::list_of(history, version)?))
+        .unwrap_or_default();
+    let back = Back {
+        at: history.version(version).map_err(said)?.time,
+        inexact: restore.inexact.iter().map(ToString::to_string).chain(then.not).collect(),
+        extensions: then.back.iter().map(|(x, _)| called(&x.id)).collect(),
+    };
+    Ok((back, restore.call(published.revision(), published.snapshot.doc_id), then.back))
+}
+fn apply(kernel: &KernelHandle, project: &str, call: Call) -> Result<(), String> {
+    match kernel.call_blocking(project, Request::new(Caller::native(), call)).map_err(|e| e.to_string())?.reply {
+        Reply::Applied { .. } => Ok(()),
+        Reply::Throw(error) => Err(error.to_string()),
+        _ => Err("The project can’t be changed now.".into()),
+    }
+}
+/// Has the project load each at its version: those it does, and why it
+/// doesn't the others.
+fn hold_all(profile: &Path, history: &ProjectHistory, extensions: &[(Locked, ObjectId)]) -> (Vec<String>, Vec<String>) {
+    let workspace = history.sidecar().ok().and_then(|kept| kept.workspace);
+    let (mut held, mut not) = (vec![], vec![]);
+    for (extension, version) in extensions {
+        match held::hold(profile, history.id(), workspace.as_deref(), extension, *version) {
+            Ok(()) => held.push(extension.id.clone()),
+            Err(why) => not.push(format!("“{}”: {why}", called(&extension.id))),
+        }
+    }
+    pm_compat_runner::host::rescan_all();
+    (held, not)
+}
+
+// ── For an agent ────────────────────────────────────────────────────────────
+
+/// The project, its history and the extensions it loads.
+type Opened = (Arc<Published>, ProjectHistory, Result<ExtensionLock, String>);
+fn open(project: &OpenProject) -> Result<Opened, String> {
+    let published = project.kernel.published(&project.session.project).ok_or("The project was closed.")?;
+    let history = of(&project.profile, &published).ok_or(NO_HISTORY)?;
+    let now = loaded(&history, &published, |now, before| project.window.extensions(now, before));
+    Ok((published, history, now))
+}
+/// The extension called `id`, when the project can keep a version of its own.
+fn holdable(now: Result<ExtensionLock, String>, id: &str) -> Result<Locked, String> {
+    let mut can = now?.entries.into_iter().filter(held::can_hold);
+    can.find(|x| x.id == id).ok_or_else(|| "This project uses no such extension of its own.".into())
+}
+/// `restore_version`: as the sheets do it, at once.
+pub fn restore_now(project: &OpenProject, args: &Value) -> Result<Value, String> {
+    let (published, history, now) = open(project)?;
+    let id = args["version"].as_str().unwrap_or_default();
+    let version = ObjectId::from_hex(id.as_bytes()).map_err(|_| "That isn’t a version.")?;
+    let (extensions, mut inexact) = match args["extension"].as_str() {
+        Some(extension) => (vec![(holdable(now, extension)?, version)], vec![]),
+        None => {
+            let (back, call, extensions) = prepare(&project.profile, &history, &published, version, now)?;
+            apply(&project.kernel, &project.session.project, call)?;
+            (if args["extensions"] == false { vec![] } else { extensions }, back.inexact)
+        }
+    };
+    let mut held = vec![];
+    if !extensions.is_empty() {
+        let (done, not) = hold_all(&project.profile, &history, &extensions);
+        if done.is_empty() && !args["extension"].is_null() {
+            return Err(not.join(" "));
+        }
+        held = done;
+        inexact.extend(not);
+    }
+    Ok(json!({"restored": id, "extensions": held, "inexact": inexact}))
+}
+/// `project_history` versions of one `extension`.
+pub fn extension_versions(project: &OpenProject, args: &Value) -> Result<Value, String> {
+    let (_, _, now) = open(project)?;
+    let extension = holdable(now, args["extension"].as_str().unwrap_or_default())?;
+    let (all, _) = held::versions(&project.profile, &extension, usize::MAX)?;
+    let from = match args["before"].as_str() {
+        None => 0,
+        Some(id) => 1 + all.iter().position(|x| x.id == id).ok_or("That version isn’t in the extension’s history.")?,
+    };
+    let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+    let shown = all[from..].iter().take(limit);
+    let versions: Vec<Value> = shown
+        .map(|x| json!({"id": x.id, "message": x.what, "author": x.by, "at": pm_mcp::utc(x.at.max(0) as u64)}))
+        .collect();
+    Ok(json!({"more": all.len() > from + versions.len(), "versions": versions, "note": pm_mcp::sharing::NOTE}))
 }
 fn project_listed(sessions: &[Session], older: bool, stuck: Option<Error>) -> Listed {
     let entries = entries(sessions, stuck.is_some());
@@ -312,6 +390,81 @@ mod tests {
         assert!(news(&mut told, "o", Err(Error::Storage)).is_some());
         assert_eq!(news(&mut told, "o", Ok(true)), None);
         assert!(news(&mut told, "o", Err(Error::Storage)).is_some());
+    }
+    /// An open project's window, for one that uses no extensions.
+    struct Bare;
+    impl pm_compat_runner::shared_mac::Window for Bare {
+        fn extensions(&self, _: &Snapshot, _: &Value) -> Result<ExtensionLock, String> {
+            Err("no extensions here".into())
+        }
+        fn fonts(&self, _: u64, _: &pm_model::Document) -> Option<pm_text::project_fonts::FontsLock> {
+            None
+        }
+        fn extensions_changed(&self) {}
+        fn small_copy(&self, _: &Path, _: &dyn Fn(f64) -> bool) -> Result<Option<std::path::PathBuf>, String> {
+            Ok(None)
+        }
+        fn take_small(&self, _: Vec<(String, std::path::PathBuf)>) {}
+        fn files_arrived(&self) {}
+    }
+    #[test]
+    fn an_agent_goes_back_to_a_version_as_one_undo_step() {
+        use pm_cloud_client::shared::Mac as _;
+        use pm_kernel::{KernelActor, KernelConfig, session::{SessionSource, ShellCall, ShellReply}};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let keeper = pm_project_history::Keeper::start(&profile);
+        let actor = KernelActor::spawn(KernelConfig {
+            journal_root: Some(profile.join("journals")),
+            project_files: Some(pm_kernel::project_files::SharedProjectFiles(keeper.clone())),
+            ..Default::default()
+        });
+        crate::mcp::attach(&actor.handle(), &profile).unwrap();
+        let named = |name: &str| {
+            json!({"id": "p", "name": name, "compId": "main", "compName": "Main", "w": 320, "h": 180, "fps": 30,
+                "dur": 5, "bg": "#000000", "layers": [], "assets": {}, "comps": {}})
+        };
+        let file = dir.path().join("Titles.pmv");
+        std::fs::write(&file, named("Monday").to_string()).unwrap();
+        let open = ShellCall::Open { id: "p".into(), source: SessionSource::File(file), electron_profile: None };
+        let ShellReply::Opened { session, .. } = actor.handle().shell(open).wait().unwrap().unwrap() else {
+            panic!("the project opens")
+        };
+        let kernel = actor.handle();
+        let project = kernel.published(&session.project).unwrap().file_project.clone().unwrap();
+        let here = OpenProject { kernel, session, profile, project, keeper, window: Arc::new(Bare) };
+        let published = || here.kernel.published(&here.session.project).unwrap();
+        let name = || crate::node_string(published().snapshot.root().unwrap().get("name").unwrap()).unwrap().to_owned();
+        let rename = |to: &str| {
+            let at = published();
+            let mut project: Value =
+                serde_json::from_str(&pm_model::json::to_canonical_string(&at.snapshot.root().unwrap().to_value())).unwrap();
+            project["name"] = json!(to);
+            apply(&here.kernel, &here.session.project, Call::TakeShared {
+                project: pm_model::json::parse(&project.to_string()).unwrap(),
+                label: "Edit".into(),
+                fonts: None,
+                expected_revision: at.snapshot.revision,
+                expected_document: at.snapshot.doc_id,
+            })
+            .unwrap();
+        };
+        rename("Tuesday");
+        here.save().unwrap();
+        let tuesday = ProjectHistory::open(&here.profile, &here.project).unwrap().head().unwrap().unwrap().to_string();
+        rename("Wednesday");
+        here.save().unwrap();
+        let said = restore_now(&here, &json!({"version": tuesday})).unwrap();
+        assert_eq!((&said["restored"], &said["extensions"]), (&json!(tuesday), &json!([])));
+        assert_eq!(name(), "Tuesday");
+        let undo = Call::History(pm_kernel::HistoryCall::Undo);
+        here.kernel.call_blocking(&here.session.project, Request::new(Caller::native(), undo)).unwrap();
+        assert_eq!(name(), "Wednesday");
+        assert_eq!(restore_now(&here, &json!({"version": "yesterday"})).unwrap_err(), "That isn’t a version.");
+        assert!(restore_now(&here, &json!({"version": "0".repeat(40)})).is_err());
+        let glow = json!({"version": tuesday, "extension": "glow"});
+        assert!(restore_now(&here, &glow).is_err() && extension_versions(&here, &glow).is_err());
+        assert_eq!(name(), "Wednesday");
     }
     #[test]
     fn the_list_says_that_saves_dont_reach_it() {

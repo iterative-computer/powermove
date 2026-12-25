@@ -1504,6 +1504,9 @@ define_class!(
                             && event.clickCount() == 2
                     });
                 let command = toolbar_click_command(command, double_click);
+                if crate::synthetic_click::refuses(command) {
+                    return;
+                }
                 crate::telemetry::command(command, pm_telemetry::Via::Toolbar);
                 let _ = tx.try_send(Command { name: command.to_string(), args: vec![], token: None });
             }
@@ -1521,6 +1524,9 @@ define_class!(
                         ) && event.clickCount() == 2
                     });
                 let command = toolbar_click_command(command, double_click);
+                if crate::synthetic_click::refuses(command) {
+                    return;
+                }
                 crate::telemetry::command(command, pm_telemetry::Via::Toolbar);
                 self.send(Command {
                     name: command.to_string(),
