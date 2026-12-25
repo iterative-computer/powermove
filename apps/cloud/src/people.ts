@@ -16,8 +16,8 @@ export const goneAt = (deletedAt: Date | null) => deletedAt && new Date(deletedA
 /** The SQL for "still held": deleted, and not for too long. */
 export const stillHeld = (deletedAt: typeof projects.deletedAt | typeof workspaces.deletedAt) => sql`${deletedAt} > now() - make_interval(days => ${HOLD_DAYS})`;
 
-/** Soft limits: generous for real teams, there to stop abuse. */
-export const LIMITS = { teams: 10, members: 50, guests: 25, openInvites: 50, projects: 1000, renders: 20 } as const;
+/** Soft limits: generous for people at work, there to stop abuse. */
+export const LIMITS = { workspaces: 10, members: 50, guests: 25, openInvites: 50, projects: 1000, renders: 20 } as const;
 export function within(limit: keyof typeof LIMITS, count: number): void {
   if (count >= LIMITS[limit]) throw new V2Error(409, 'limit_reached', undefined, limit);
 }

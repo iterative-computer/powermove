@@ -96,7 +96,7 @@ test('moving down, and ending the plan, wait for the period; each undoes the oth
   } finally { await s.stop(); }
 })));
 
-test('only the cardholder changes a plan; a team has no smaller one; one that failed to pay can only end', () => withData(async (data) => selling(async () => {
+test('only the cardholder changes a plan; one without members needs them gone; one that failed to pay can only end', () => withData(async (data) => selling(async () => {
   const s = await stack(data);
   try {
     const other = await seedSession(data, s.env, 'other@example.com'), member = await seedSession(data, s.env, 'member@example.com');
@@ -105,7 +105,7 @@ test('only the cardholder changes a plan; a team has no smaller one; one that fa
       const ask = async (plan: unknown, who: typeof other) => answer(await s.request(path, { json: { plan } }, studio.as(who)));
       expect(await ask(null, member)).toEqual([403, 'owners_only']);
       expect(await ask(null, other)).toEqual([403, 'not_cardholder']);
-      expect(await ask('aerolite', s.user)).toEqual([400, 'invalid_plan']);
+      expect(await ask('aerolite', s.user)).toEqual([409, 'has_members']);
       expect(await ask('gold', s.user)).toEqual([400, 'invalid_plan']);
       expect(await answer(await s.request(path, { json: { plan: null } }))).toEqual([409, 'plan_required']);
     }

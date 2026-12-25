@@ -39,6 +39,14 @@ export async function libraryOf(db: Db, workspaceId: string): Promise<Map<string
   return new Map(lines.map(({ id, extension_id, commit, tree }) => [id, { id, extensionId: extension_id, commit, tree, dependsOn: manifests.get(tree)?.dependsOn ?? [] }]));
 }
 
+/** Every extension whose source everyone in a workspace reads: in its Library, or held in a project of it. */
+export async function readBy(db: Db, workspaceId: string): Promise<{ id: string; extensionId: string }[]> {
+  return rowsOf<{ id: string; extensionId: string }>(await db.execute(sql`select id, min(extension_id) as "extensionId" from (
+      select id, extension_id from workspace_extensions where workspace_id = ${workspaceId}::uuid
+      union select pe.id, pe.extension_id from project_extensions pe join projects p on p.id = pe.project_id where p.workspace_id = ${workspaceId}::uuid
+    ) read group by id order by 2, 1`));
+}
+
 /** Everyone whose unaccepted change these versions of a project carry, by "<id> <tree>", in the order they made them. */
 export async function guestsOn(db: Db, projectId: string, trees: string[]): Promise<Map<string, StampRow[]>> {
   const found = new Map<string, StampRow[]>();

@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
-import { memberOf, ownerOf, ownWorkspace, projectAccess, type Caller } from '../src/access';
-import { canShare, canTeam, workspacePlan } from '../src/billing/workspace-plan';
+import { memberOf, ownerOf, defaultWorkspace, projectAccess, type Caller } from '../src/access';
+import { canShare, canHaveMembers, workspacePlan } from '../src/billing/workspace-plan';
 import type { Data } from '../src/db/client';
 import { user } from '../src/db/auth-schema';
 import { projectGuests, projects, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
@@ -22,7 +22,7 @@ async function team(data: Data) {
 
 test('members reach every project, a guest only theirs, and anything else looks like it was never there', () => withData(async (data) => {
   const { workspace, film, other } = await team(data), { db } = data;
-  expect(await memberOf(db, as('owner'), workspace.id)).toEqual({ workspaceId: workspace.id, role: 'owner', personal: false });
+  expect(await memberOf(db, as('owner'), workspace.id)).toEqual({ workspaceId: workspace.id, role: 'owner' });
   expect((await projectAccess(db, as('owner'), other.id)).as).toBe('owner');
   expect((await projectAccess(db, as('member'), other.id, { hold: true })).as).toBe('member');
   expect(await projectAccess(db, as('guest'), film.id, { hold: true })).toEqual({ projectId: film.id, workspaceId: workspace.id, as: 'guest' });
@@ -67,11 +67,11 @@ test("a workspace's plan is the one it pays for, never its people's own", () => 
   const { workspace } = await team(data), { db } = data;
   const day = 86400000, now = Date.now();
   const row = (userId: string, plan: string, status: string, workspaceId: string) => ({ id: `${userId}-${plan}-${workspaceId}`, userId, workspaceId, stripeCustomerId: `cus_${userId}`, stripePriceId: 'price', plan, status, currentPeriodStart: new Date(now - day), currentPeriodEnd: new Date(now + day), stripeUpdatedAt: new Date() });
-  await db.insert(subscriptions).values([row('member', 'aero', 'active', await ownWorkspace(db, 'member')), row('owner', 'aerolite', 'active', await ownWorkspace(db, 'owner'))]);
+  await db.insert(subscriptions).values([row('member', 'aero', 'active', await defaultWorkspace(db, 'member')), row('owner', 'aerolite', 'active', await defaultWorkspace(db, 'owner'))]);
   expect(await workspacePlan(db, workspace.id)).toBeNull();
   await db.insert(subscriptions).values(row('owner', 'aero', 'active', workspace.id));
   expect(await workspacePlan(db, workspace.id)).toBe('aero');
   await db.update(subscriptions).set({ status: 'past_due' }).where(eq(subscriptions.workspaceId, workspace.id));
   expect(await workspacePlan(db, workspace.id)).toBeNull();
-  expect([null, 'aerolite', 'aero'].map((plan) => [canShare(plan as 'aero'), canTeam(plan as 'aero')])).toEqual([[false, false], [true, false], [true, true]]);
+  expect([null, 'aerolite', 'aero'].map((plan) => [canShare(plan as 'aero'), canHaveMembers(plan as 'aero')])).toEqual([[false, false], [true, false], [true, true]]);
 }));

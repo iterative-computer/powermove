@@ -30,7 +30,9 @@ export const Me = {
   Get: { Req: Req(), Res: MeDto },
   SetHandle: { Req: Req(Empty, Empty, z.object({ handle: Handle })), Res: z.object({ publisher: PublisherDto }) },
   Settings: { Req: Req(Empty, Empty, z.object({ rememberInstalls: z.boolean().optional() })), Res: z.object({ settings: z.object({ rememberInstalls: z.boolean() }) }) },
-  Delete: { Req: Req(), Res: NoContent },
+  /** DELETE /v1/me. Workspaces nobody but the person is in go with the account. `sole_owner` 409 names those they alone own
+      with others in them: hand each over first, or send it in `workspaces`, and it goes too. */
+  Delete: { Req: Req(Empty, Empty, z.object({ workspaces: z.array(Uuid).max(100).default([]) }).optional()), Res: NoContent },
   Repos: { Req: Req(Empty, Api), Res: repoList }
 } as const;
 export const Objects = {

@@ -5,6 +5,8 @@ import type { Data } from '../src/db/client';
 import { user } from '../src/db/auth-schema';
 import { personKeys, publishers, subscriptions, workspaces } from '../src/db/schema';
 import { eq } from 'drizzle-orm';
+import { test } from 'bun:test';
+import { withData } from './db';
 import { type FakeEmail, makeEnv } from './env';
 import { seedSession } from './helpers';
 
@@ -33,7 +35,7 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
     await data.db.update(user).set({ name }).where(eq(user.id, session.id));
     await data.db.insert(publishers).values({ handle: `${name}-h`, userId: session.id });
     if (options.plan) await subscribe(session.id, options.plan, session.workspaceId);
-    const [own] = await data.db.select().from(workspaces).where(eq(workspaces.personalOf, session.id));
+    const [own] = await data.db.select().from(workspaces).where(eq(workspaces.defaultOf, session.id));
     const keyId = options.keyless ? '' : (await data.db.insert(personKeys).values({ userId: session.id, name: `${name}'s Mac`, publicKey: key.publicKey, usableAt: new Date(Date.now() - 1000) }).returning())[0]!.id;
     const call = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => request({ ...session.headers, ...headers }, method, path, body);
     /** The header a yes to `action` on `subject` travels in, signed on `by`. */
@@ -44,16 +46,30 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
     const signed = async (action: PersonAction, subject: PersonSubject, method: string, path: string, body?: unknown) => call(method, path, body, await proof(action, subject));
     const me = {
       id: session.id, name, email: `${name}@example.com`, own: own!.id, mac: { ...key, id: keyId } as Mac, call, proof, signed,
-      invite: (at: { workspaceId: string; role: 'owner' | 'member' } | { projectId: string }, to: string) => 'workspaceId' in at
-        ? signed('invite', { workspaceId: at.workspaceId, to, role: at.role }, 'POST', `/v2/workspaces/${at.workspaceId}/invites`, { to, role: at.role })
-        : signed('invite', { projectId: at.projectId, to, extensions: [] }, 'POST', `/v2/projects/${at.projectId}/invites`, { to }),
+      invite: async (at: { workspaceId: string; role: 'owner' | 'member' } | { projectId: string }, to: string) => {
+        if ('workspaceId' in at) {
+          const extensions = ((await call('GET', `/v2/workspaces/${at.workspaceId}`))[1].extensions ?? []).map((one: { id: string }) => one.id);
+          return signed('invite', { workspaceId: at.workspaceId, to, role: at.role, extensions }, 'POST', `/v2/workspaces/${at.workspaceId}/invites`, { to, role: at.role, extensions });
+        }
+        return signed('invite', { projectId: at.projectId, to, extensions: [] }, 'POST', `/v2/projects/${at.projectId}/invites`, { to });
+      },
       accept: (inviteId: string) => signed('accept_invite', { inviteId }, 'POST', `/v2/invites/${inviteId}/accept`),
       project: async (name: string, workspaceId = own!.id): Promise<string> => (await call('POST', '/v2/projects', { workspaceId, documentId: `doc-${name}`, name }))[1].id,
-      /** A team of theirs, on a plan of its own. */
+      /** Another workspace of theirs, on a plan of its own. */
       team: async (name = 'Studio') => {
         const made = await call('POST', '/v2/workspaces', { name });
         await subscribe(session.id, 'aero', made[1].id);
         return made[1] as WorkspaceDto;
+      },
+      /** The one made with their account, or `another`, on a plan or none. */
+      workspace: async (another: boolean, plan?: 'aerolite' | 'aero'): Promise<string> => {
+        const id = another ? (await call('POST', '/v2/workspaces', { name: 'Other' }))[1].id : own!.id;
+        if (plan) await subscribe(session.id, plan, id);
+        return id;
+      },
+      plan: async (workspaceId: string, plan: 'aerolite' | 'aero' | null) => {
+        await data.db.delete(subscriptions).where(eq(subscriptions.workspaceId, workspaceId));
+        if (plan) await subscribe(session.id, plan, workspaceId);
       },
       notices: async (): Promise<string[]> => (await call('GET', '/v2/notices'))[1].items.map((notice: { kind: string }) => notice.kind),
     };
@@ -65,6 +81,10 @@ export async function cloud(data: Data, perRequest: () => Data = () => data) {
   });
   return { env, outbox, request, someone };
 }
+/** A rule for every workspace alike: once in the one made with someone's account, and once in another. */
+export const each = (rule: string, run: (data: Data, another: boolean) => Promise<void>) => {
+  for (const another of [false, true]) test(`${rule} (${another ? 'another workspace' : 'the one made with the account'})`, () => withData((data) => run(data, another)));
+};
 /** Puts someone in a project or a workspace by invite, as they would come. */
 export async function join(owner: Someone, who: Someone, at: Parameters<Someone['invite']>[0]) {
   const [, sent] = await owner.invite(at, who.email), [status, body] = await who.accept(sent.invite.id);

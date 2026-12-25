@@ -6,6 +6,7 @@ import { currentSubscription, extraPaused, periodPaid, publicStatus, spendingPer
 import { type Plan, planById, type PlanId } from './plans';
 import { PACK, packPrice } from './packs';
 import { closeCheckout, closeCheckouts, liveSubscriptions, stripeClient, voidStorageInvoices } from './stripe';
+import { requireFits } from './workspace-plan';
 import { V2Error } from '../v2-error';
 
 /** The return page Checkout and the Portal send the browser back to, on the Worker's own origin (APP_ORIGIN: under
@@ -61,6 +62,7 @@ export async function checkoutUrl(data: Data, env: CloudflareBindings, payer: Pa
   }, async (tx) => {
     const status = publicStatus((await currentSubscription(tx, workspaceId))?.status ?? '');
     if (status === 'active' || status === 'past_due') throw new V2Error(409, 'has_plan');
+    await requireFits(tx, workspaceId, planId);
   });
 }
 
@@ -130,7 +132,7 @@ export async function orUnavailable<T>(act: () => Promise<T>): Promise<T> {
   }
 }
 
-/** Deletes everything a workspace was billed, in the transaction that deletes the account it belonged to. */
+/** Deletes everything a workspace was billed, in the transaction that deletes the account of its last owner. */
 export async function forgetBilling(tx: Db, workspaceId: string): Promise<void> {
   for (const table of [checkoutSessions, extraUsageOffers, extraUsagePauses, billingReversals, storagePayments, storageAccounts, creditLedger, subscriptions, stripeCustomers]) await tx.delete(table).where(eq(table.workspaceId, workspaceId));
 }

@@ -8,12 +8,12 @@ import { outer } from './db/list';
 import { goneAt, ownersOf, stillHeld } from './people';
 
 const columns = {
-  project: projects, workspace: { id: workspaces.id, name: workspaces.name, personalOf: workspaces.personalOf, suspendedAt: workspaces.suspendedAt },
+  project: projects, workspace: { id: workspaces.id, name: workspaces.name, suspendedAt: workspaces.suspendedAt },
   guests: sql<number>`(select count(*)::int from project_guests g where g.project_id = ${outer(projects.id)})`,
 };
-type Row = { project: typeof projects.$inferSelect; workspace: { id: string; name: string; personalOf: string | null; suspendedAt: Date | null }; guests: number };
+type Row = { project: typeof projects.$inferSelect; workspace: { id: string; name: string; suspendedAt: Date | null }; guests: number };
 const toProject = ({ project, workspace, guests }: Row, as: Role | 'guest'): ProjectDto => ({
-  id: project.id, documentId: project.documentId, name: project.name, as, workspace: { id: workspace.id, name: workspace.name, personal: workspace.personalOf !== null }, guests,
+  id: project.id, documentId: project.documentId, name: project.name, as, workspace: { id: workspace.id, name: workspace.name }, guests,
   createdAt: project.createdAt.toISOString(), updatedAt: project.updatedAt.toISOString(), suspended: project.suspendedAt !== null || workspace.suspendedAt !== null,
   deletedAt: project.deletedAt?.toISOString() ?? null, goneAt: goneAt(project.deletedAt),
 });

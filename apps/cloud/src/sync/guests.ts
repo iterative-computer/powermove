@@ -89,6 +89,12 @@ export async function readersOf(db: Db, projectId: string): Promise<Exposure['gu
   return [...guests.map((guest) => ({ ...guest, invited: false })), ...(await sentInvites(db, { projectId })).map(({ id, to }) => ({ id: `invite:${id}`, name: to, invited: true }))];
 }
 
+/** Who else reads all of a workspace: everyone in it but `userId`, and whoever is invited to it. */
+export async function othersIn(db: Db, workspaceId: string, userId: string): Promise<Exposure['guests']> {
+  const members = rowsOf<{ id: string; name: string }>(await db.execute(sql`select m.user_id as id, ${calledSql(sql`m.user_id`)} as name from workspace_members m where m.workspace_id = ${workspaceId}::uuid and m.user_id <> ${userId} order by m.user_id`));
+  return [...members.map((member) => ({ ...member, invited: false })), ...(await sentInvites(db, { workspaceId })).flatMap(({ id, to, project }) => project ? [] : [{ id: `invite:${id}`, name: to, invited: true }])];
+}
+
 /** The extensions a project's guests may read, and whoever joins them. */
 export async function openTo(db: Db, projectId: string): Promise<Exposure['open']> {
   return rowsOf<Exposure['open'][number]>(await db.execute(sql`select id, extension_id as "extensionId" from project_extensions where project_id = ${projectId}::uuid and guests order by extension_id, id`));

@@ -6,7 +6,7 @@ import { user } from '../src/db/auth-schema';
 import { projects, publishers, workspaceMembers, workspaces } from '../src/db/schema';
 import { withData } from './db';
 import { seedAdmin } from './helpers';
-import { cloud, code, join } from './people-helpers';
+import { cloud, code, each, join } from './people-helpers';
 
 test('a guest sees their project and nothing else of the workspace', () => withData(async (data) => {
   const { someone } = await cloud(data);
@@ -79,33 +79,97 @@ test('someone removed is out at once, whichever way they came in', () => withDat
   expect(code(await max.call('GET', `/v2/projects/${film}`))).toEqual([404, 'not_found']);
 }));
 
-test('teams: one hosts on its own plan, roles change with a yes, and one owner always stays', () => withData(async (data) => {
+each('a workspace takes guests and members as its own plan says, and its owners alone change it', async (data, another) => {
   const { someone } = await cloud(data);
-  const jude = await someone('jude'), max = await someone('max', { plan: 'aero' });
-  // Its people's own plans are not the team's.
-  const [status, bare] = await max.call('POST', '/v2/workspaces', { name: ' Bare ' });
-  expect([status, Workspaces.Create.Res.parse(bare)]).toMatchObject([201, { name: 'Bare', personal: false, role: 'owner', plan: null, hosts: false, members: 1 }]);
-  expect(code(await max.invite({ workspaceId: bare.id, role: 'member' }, 'jude@example.com'))).toEqual([402, 'plan_required']);
-  expect(code(await max.call('POST', '/v2/projects', { workspaceId: bare.id, documentId: 'd', name: 'Film' }))).toEqual([402, 'plan_required']);
-  const team = await jude.team(), at = `/v2/workspaces/${team.id}`;
-  expect((await jude.call('GET', at))[1].workspace).toMatchObject({ plan: 'aero', hosts: true });
-  await join(jude, max, { workspaceId: team.id, role: 'member' });
+  const jude = await someone('jude'), max = await someone('max', { plan: 'aero' }), id = await jude.workspace(another), at = `/v2/workspaces/${id}`;
+  const invite = async () => code(await jude.invite({ workspaceId: id, role: 'member' }, 'x@example.com')), push = async () => code(await jude.call('POST', '/v2/projects', { workspaceId: id, documentId: 'd', name: 'Film' }));
+  const says = async () => { const { plan, hosts, takesMembers } = Workspaces.Get.Res.parse((await jude.call('GET', at))[1]).workspace; return [plan, hosts, takesMembers]; };
+  // Its people's own plans are not its.
+  expect([await says(), await invite(), await push()]).toEqual([[null, false, false], [402, 'plan_required'], [402, 'plan_required']]);
+  await jude.plan(id, 'aerolite');
+  expect([await says(), await invite(), (await push())[0]]).toEqual([['aerolite', true, false], [402, 'plan_required'], 201]);
+  const film = await jude.project('film', id);
+  expect((await jude.invite({ projectId: film }, 'gil@example.com'))[0]).toBe(201);
+  await jude.plan(id, 'aero');
+  expect([await says(), (await invite())[0]]).toEqual([['aero', true, true], 201]);
+  await join(jude, max, { workspaceId: id, role: 'member' });
   expect(await jude.notices()).toEqual(['member_joined']);
-  expect(Workspaces.List.Res.parse((await jude.call('GET', '/v2/workspaces'))[1]).items.map((one) => [one.name, one.personal, one.members])).toEqual([['Jude’s Workspace', true, 1], ['Studio', false, 2]]);
+  // Someone in a workspace never made any choice for it: its owners do.
+  expect((await max.call('GET', at))[1].workspace).toMatchObject({ role: 'member', default: false, members: 2 });
+  expect((await max.call('GET', `/v2/projects/${film}`))[1].as).toBe('member');
   expect(code(await max.call('PATCH', at, { name: 'Mine' }))).toEqual([403, 'owners_only']);
   expect(code(await max.call('DELETE', at))).toEqual([403, 'owners_only']);
   expect(code(await max.call('GET', `${at}/activity`))).toEqual([403, 'owners_only']);
+  expect((await jude.call('PATCH', at, { name: 'Ours' }))[1]).toMatchObject({ name: 'Ours', role: 'owner' });
+  // A plan that takes no members any more stops it for everyone in it, and keeps it.
+  await jude.plan(id, 'aerolite');
+  expect(await says()).toEqual(['aerolite', false, false]);
+  expect(code(await max.call('POST', '/v2/projects', { workspaceId: id, documentId: 'e', name: 'e' }))).toEqual([402, 'plan_required']);
+  expect((await max.call('GET', `/v2/projects/${film}`))[0]).toBe(200);
+});
+
+each('owners are made with a yes, hand it over and leave, and one always stays', async (data, another) => {
+  const { someone } = await cloud(data);
+  const jude = await someone('jude'), max = await someone('max'), id = await jude.workspace(another, 'aero'), at = `/v2/workspaces/${id}`;
+  const spare = (await jude.call('POST', '/v2/workspaces', { name: ' Spare ' }))[1];
+  expect(Workspaces.Create.Res.parse(spare)).toMatchObject({ name: 'Spare', role: 'owner', default: false, plan: null, hosts: false, takesMembers: false, members: 1 });
+  await join(jude, max, { workspaceId: id, role: 'member' });
   // The last owner can't go by any door.
   for (const answer of [await jude.call('POST', `${at}/leave`), await jude.call('DELETE', `${at}/members/${jude.id}`), await jude.call('PATCH', `${at}/members/${jude.id}`, { role: 'member' })]) expect(code(answer)).toEqual([409, 'last_owner']);
-  expect(code(await max.signed('make_owner', { workspaceId: team.id, userId: max.id }, 'PATCH', `${at}/members/${max.id}`, { role: 'owner' }))).toEqual([403, 'owners_only']);
+  expect(code(await max.signed('make_owner', { workspaceId: id, userId: max.id }, 'PATCH', `${at}/members/${max.id}`, { role: 'owner' }))).toEqual([403, 'owners_only']);
   expect(code(await jude.call('PATCH', `${at}/members/${max.id}`, { role: 'owner' }))).toEqual([403, 'person_required', 'missing']);
-  expect((await jude.signed('make_owner', { workspaceId: team.id, userId: max.id }, 'PATCH', `${at}/members/${max.id}`, { role: 'owner' }))[0]).toBe(204);
+  expect((await jude.signed('make_owner', { workspaceId: id, userId: max.id }, 'PATCH', `${at}/members/${max.id}`, { role: 'owner' }))[0]).toBe(204);
   expect((await jude.call('POST', `${at}/leave`))[0]).toBe(204);
   expect(code(await jude.call('GET', at))).toEqual([404, 'not_found']);
-  // Nobody leaves, deletes or shares their own workspace.
-  for (const answer of [await jude.call('POST', `/v2/workspaces/${jude.own}/leave`), await jude.call('DELETE', `/v2/workspaces/${jude.own}`), await jude.call('DELETE', `/v2/workspaces/${jude.own}/members/${jude.id}`)]) expect(code(answer)).toEqual([409, 'own_workspace']);
+  expect((await max.call('GET', at))[1].people.map((one: { id: string; role: string }) => [one.id, one.role])).toEqual([[max.id, 'owner']]);
   const [, log] = await max.call('GET', `${at}/activity`);
-  expect(Workspaces.Activity.Res.parse(log).items.map((line) => [line.action, line.actor?.name])).toEqual([['member_left', 'jude'], ['role_changed', 'jude'], ['member_joined', 'max'], ['member_invited', 'jude'], ['workspace_created', 'jude']]);
+  expect(Workspaces.Activity.Res.parse(log).items.map((line) => [line.action, line.actor?.name])).toEqual([['member_left', 'jude'], ['role_changed', 'jude'], ['member_joined', 'max'], ['member_invited', 'jude'], ...another ? [['workspace_created', 'jude']] : []]);
+  // Theirs to delete now, and gone for good or back.
+  expect((await max.call('DELETE', at))[0]).toBe(204);
+  expect((await max.call('POST', `${at}/restore`))[1]).toMatchObject({ id, deletedAt: null, default: false });
+});
+
+each('someone always owns a workspace, and the one a request without a name means is one of them', async (data, another) => {
+  const { someone } = await cloud(data);
+  const jude = await someone('jude'), max = await someone('max'), id = await jude.workspace(another, 'aero'), at = `/v2/workspaces/${id}`;
+  const mine = async (who: typeof jude) => Workspaces.List.Res.parse((await who.call('GET', '/v2/workspaces'))[1]).items.filter((one) => !one.deletedAt).map((one) => [one.id, one.role, one.default]);
+  // Whichever is left is the one that is meant: what an app that names none sees and spends from.
+  if (another) expect((await jude.call('DELETE', `/v2/workspaces/${jude.own}`))[0]).toBe(204);
+  expect(await mine(jude)).toEqual([[id, 'owner', true]]);
+  expect((await jude.call('GET', '/v2/billing'))[1].plan.id).toBe('aero');
+  const last = async () => expect(code(await jude.call('DELETE', at))).toEqual([409, 'last_workspace']);
+  await last();
+  // Nor with someone to hand it to, nor as a member of it.
+  await join(jude, max, { workspaceId: id, role: 'member' });
+  await jude.signed('make_owner', { workspaceId: id, userId: max.id }, 'PATCH', `${at}/members/${max.id}`, { role: 'owner' });
+  await last();
+  for (const answer of [await jude.call('POST', `${at}/leave`), await jude.call('DELETE', `${at}/members/${jude.id}`), await jude.call('PATCH', `${at}/members/${jude.id}`, { role: 'member' })]) expect(code(answer)).toEqual([409, 'last_workspace']);
+  expect(await mine(jude)).toEqual([[id, 'owner', true]]);
+  expect(await mine(max)).toEqual([[max.own, 'owner', true], [id, 'owner', false]]);
+  // Made a member or taken out by another owner, they get a new one, as a new account does.
+  expect((await max.call('PATCH', `${at}/members/${jude.id}`, { role: 'member' }))[0]).toBe(204);
+  const fresh = (await mine(jude))[0]![0] as string;
+  expect(await mine(jude)).toEqual([[fresh, 'owner', true], [id, 'member', false]]);
+  expect((await jude.call('GET', '/v2/billing'))[1].plan).toBeNull();
+  expect((await jude.call('GET', `/v2/workspaces/${fresh}`))[1].workspace).toMatchObject({ name: 'jude’s Workspace', members: 1, plan: null });
+  expect((await max.call('DELETE', `${at}/members/${jude.id}`))[0]).toBe(204);
+  expect(await mine(jude)).toEqual([[fresh, 'owner', true]]);
+  // With one more they may leave any, the one meant included: that moves on.
+  const [, next] = await jude.call('POST', '/v2/workspaces', { name: 'Next' });
+  expect((await jude.call('DELETE', `/v2/workspaces/${fresh}`))[0]).toBe(204);
+  expect(await mine(jude)).toEqual([[next.id, 'owner', true]]);
+  expect((await jude.call('POST', `/v2/workspaces/${fresh}/restore`))[1].default).toBe(false);
+});
+
+test('someone whose last workspace another owner deletes has a new one', () => withData(async (data) => {
+  const { someone } = await cloud(data), jude = await someone('jude', { plan: 'aero' }), max = await someone('max');
+  await join(jude, max, { workspaceId: jude.own, role: 'member' });
+  await jude.signed('make_owner', { workspaceId: jude.own, userId: max.id }, 'PATCH', `/v2/workspaces/${jude.own}/members/${max.id}`, { role: 'owner' });
+  expect((await max.call('DELETE', `/v2/workspaces/${jude.own}`))[0]).toBe(204);
+  const [now, held] = (await jude.call('GET', '/v2/workspaces'))[1].items;
+  expect([now, held]).toMatchObject([{ name: 'jude’s Workspace', default: true, deletedAt: null }, { id: jude.own, default: false }]);
+  expect(await jude.notices()).toEqual(['workspace_deleted', 'member_joined']);
+  expect((await jude.call('GET', '/v2/billing'))[0]).toBe(200);
 }));
 
 test('a deleted workspace or project is gone for everyone, comes back within 30 days, and then goes for good', () => withData(async (data) => {
@@ -161,26 +225,40 @@ test('a first push makes a project once, on a plan that hosts', () => withData(a
   expect((await free.call('GET', '/v2/projects/find?documentId=abc1234'))[1].items).toEqual([]);
 }));
 
-test("closing an account: refused while it is a team's only owner; its guests are told", () => withData(async (data) => {
+each('closing an account takes the workspaces nobody else owns, those with others in them by a yes to each, or hands them over', async (data, another) => {
   const { someone, outbox } = await cloud(data);
-  const jude = await someone('jude', { plan: 'aero' }), max = await someone('max'), gil = await someone('gil');
-  const team = await jude.team(), film = await jude.project('film');
-  await join(jude, max, { workspaceId: team.id, role: 'member' });
-  await join(jude, gil, { projectId: film });
-  const [status, refused] = await jude.call('DELETE', '/v1/me');
-  expect([status, ApiErrorBody.parse(refused)]).toEqual([409, { error: 'sole_owner', workspaces: [{ id: team.id, name: 'Studio' }] }]);
-  await jude.signed('make_owner', { workspaceId: team.id, userId: max.id }, 'PATCH', `/v2/workspaces/${team.id}/members/${max.id}`, { role: 'owner' });
+  const jude = await someone('jude'), max = await someone('max'), gil = await someone('gil'), id = await jude.workspace(another, 'aero'), alone = await jude.team('Alone');
+  const film = await jude.project('film', alone.id), shared = await jude.project('shared', id);
+  await join(jude, max, { workspaceId: id, role: 'member' });
+  for (const projectId of [film, shared]) await join(jude, gil, { projectId });
+  const { name } = (await jude.call('GET', `/v2/workspaces/${id}`))[1].workspace;
+  // An app that knows nothing of it is told which; a yes to another is none to this.
+  for (const agreed of [undefined, {}, { workspaces: [alone.id] }, { workspaces: 'all' }]) {
+    const [status, refused] = await jude.call('DELETE', '/v1/me', agreed);
+    expect([status, ApiErrorBody.parse(refused)]).toEqual([409, { error: 'sole_owner', workspaces: [{ id, name }] }]);
+  }
+  const outcome = async () => (await data.db.select().from(workspaces)).filter((one) => [id, alone.id].includes(one.id)).map((one) => [one.id, one.deletedAt !== null, one.defaultOf]).sort();
+  await jude.signed('make_owner', { workspaceId: id, userId: max.id }, 'PATCH', `/v2/workspaces/${id}/members/${max.id}`, { role: 'owner' });
   expect((await jude.call('DELETE', '/v1/me'))[0]).toBe(204);
+  expect(await outcome()).toEqual([[id, false, null], [alone.id, true, null]].sort());
   expect(outbox.at(-1)).toMatchObject({ to: gil.email, subject: 'A project shared with you is gone' });
   const [, told] = await gil.call('GET', '/v2/notices');
   expect(Notices.List.Res.parse(told).items.map((notice) => [notice.kind, notice.detail.project?.name])).toEqual([['owner_closed_account', 'film']]);
   expect((await gil.call('POST', '/v2/notices/read', { ids: [told.items[0].id] }))[0]).toBe(204);
   expect((await gil.call('GET', '/v2/notices'))[1].unread).toBe(0);
   expect(code(await gil.call('GET', `/v2/projects/${film}`))).toEqual([404, 'not_found']);
-  expect((await data.db.select().from(workspaceMembers).where(eq(workspaceMembers.workspaceId, team.id))).map((row) => [row.userId, row.role])).toEqual([[max.id, 'owner']]);
+  expect((await gil.call('GET', `/v2/projects/${shared}`))[0]).toBe(200);
+  expect((await data.db.select().from(workspaceMembers).where(eq(workspaceMembers.workspaceId, id))).map((row) => [row.userId, row.role])).toEqual([[max.id, 'owner']]);
   // Who left stays in the log without a name.
-  expect((await max.call('GET', `/v2/workspaces/${team.id}/activity`))[1].items.at(-1).actor).toBeNull();
-}));
+  expect((await max.call('GET', `/v2/workspaces/${id}/activity`))[1].items.at(-1).actor).toBeNull();
+  // Theirs now, it goes with them by a yes to it, and whoever is in it hears.
+  const ann = await someone('ann');
+  await join(max, ann, { workspaceId: id, role: 'member' });
+  expect((await max.call('DELETE', '/v1/me', { workspaces: [id] }))[0]).toBe(204);
+  expect(await outcome()).toEqual([[id, true, null], [alone.id, true, null]].sort());
+  expect(await ann.notices()).toEqual(['workspace_deleted']);
+  expect((await ann.call('GET', '/v2/workspaces'))[1].items.map((one: { id: string }) => one.id)).toEqual([ann.own]);
+});
 
 test('reports reach admins, who can suspend a project or a workspace and lift it', () => withData(async (data) => {
   const { env, request, someone } = await cloud(data), admin = await seedAdmin(data, env);

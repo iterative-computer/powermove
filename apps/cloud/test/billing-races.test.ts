@@ -25,14 +25,14 @@ test('a delete that is refused has cancelled nothing', () => withData(async (dat
   await selling(async () => {
     const m = meanwhile(data), s = await stack(m.data);
     try {
-      const other = await seedSession(data, s.env, 'other@example.com'), studio = await team(data, [[s.user, 'owner'], [other, 'owner']]);
+      const other = await seedSession(data, s.env, 'other@example.com'), member = await seedSession(data, s.env, 'member@example.com'), studio = await team(data, [[s.user, 'owner'], [other, 'owner'], [member, 'member']]);
       const own = await subscribe(s), { subscription, customer } = await pay(s, await checkout(s, studio.as(s.user)));
       const plans = () => [own.subscriptionId, subscription].map((id) => s.stripe.state.subscriptions.get(id)!.status);
-      // The other owner leaves while the account is being deleted: the team would have nobody.
+      // The other owner leaves while the account is being deleted: its member would have no owner.
       m.before(() => setRole(data, studio.id, other.id, null));
       expect(await (await s.request('/v1/me', { method: 'DELETE' })).json() as unknown).toMatchObject({ error: 'sole_owner' });
       expect([plans(), cards(s, customer)]).toEqual([['active', 'active'], 1]);
-      // They are made a member while they delete the team.
+      // They are made a member while they delete the workspace.
       m.before(() => setRole(data, studio.id, s.user.id, 'member'));
       expect(await answer(await s.request(`/v2/workspaces/${studio.id}`, { method: 'DELETE' }))).toEqual([403, 'owners_only']);
       expect(plans()).toEqual(['active', 'active']);
