@@ -6,7 +6,7 @@ import { limited } from '../people';
 import { requirePerson } from '../person';
 import { acceptRender, askRender, cancelRender, declineRender, driveSubject, failRender, finishRender, listRenders, mine, readRender, renderDrawn, renderPeople } from '../sync/renders';
 import { bodyOf } from './session';
-import { enter } from './sync';
+import { enter, onBranch } from './sync';
 
 /** The caller at the project, and the request the path names. */
 async function at(c: Context<Env>) {
@@ -26,7 +26,11 @@ export const renderRoutes = new Hono<Env>()
   })
   .get('/:projectId/renders/people', async (c) => {
     const { access, userId } = await enter(c);
-    return c.json(await renderPeople(c.var.data.db, access, userId));
+    return c.json(await renderPeople(c.var.data.db, access, userId, null));
+  })
+  .get('/:projectId/branches/:branchId/renders/people', async (c) => {
+    const { access, userId, branch } = await onBranch(c);
+    return c.json(await renderPeople(c.var.data.db, access, userId, branch));
   })
   .get('/:projectId/renders/:renderId', async (c) => {
     const { access, userId, renderId } = await at(c);

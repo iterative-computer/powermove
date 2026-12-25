@@ -24,11 +24,24 @@ export const stampOf = (row: StampRow, known = true): Stamp => known && row.user
 export const knownTo = (access: ProjectAccess, by: SQL): SQL => access.as !== 'guest' ? sql`true`
   : sql`(exists (select 1 from project_guests g where g.project_id = ${access.projectId}::uuid and g.user_id = ${by}) or exists (select 1 from project_commits k where k.project_id = ${access.projectId}::uuid and k.by = ${by}))`;
 
-export interface Refs { commit: string; guestCommit: string | null }
-export async function projectRef(db: Db, projectId: string): Promise<Refs | null> {
-  const [row] = rowsOf<{ commit: string; guest_commit: string | null }>(await db.execute(sql`select commit, guest_commit from project_refs where project_id = ${projectId}::uuid`));
-  return row ? { commit: row.commit, guestCommit: row.guest_commit } : null;
+/** A branch by its id; null is Main. */
+export type Branch = string | null;
+/** The newest versions of every project: Main's, and each branch's. One that was removed is among them for as long as it
+    can come back, so nothing it needs goes. The one place that says what a project still keeps. */
+export const heads = sql`(select project_id, null::uuid as branch, commit, guest_commit, null::timestamptz as removed_at from project_refs
+  union all select project_id, id, commit, guest_commit, removed_at from project_branches)`;
+/** These commits, and all that came before them. */
+export const reached = (commits: SQL): SQL => sql`(with recursive line(sha) as (${commits} union select p.sha from line l join object_links o on o.sha = l.sha cross join lateral unnest(o.parents) p(sha)) select sha from line)`;
+
+export interface Refs { branch: Branch; commit: string; guestCommit: string | null }
+/** Main and the branches that weren't removed, Main first. */
+export async function projectRefs(db: Db, projectId: string): Promise<Refs[]> {
+  return rowsOf<{ branch: string | null; commit: string; guest_commit: string | null }>(await db.execute(sql`select branch, commit, guest_commit from ${heads} h where project_id = ${projectId}::uuid and removed_at is null order by branch nulls first`))
+    .map(({ branch, commit, guest_commit }) => ({ branch, commit, guestCommit: guest_commit }));
 }
+export const projectRef = async (db: Db, projectId: string, branch: Branch): Promise<Refs | null> => (await projectRefs(db, projectId)).find((ref) => ref.branch === branch) ?? null;
+/** Whether it has more than Main, or did in the last 30 days. */
+const branched = async (db: Db, projectId: string): Promise<boolean> => rowsOf(await db.execute(sql`select 1 from project_branches where project_id = ${projectId}::uuid limit 1`)).length > 0;
 
 /** An extension's line in a workspace's library, and what its newest version needs. */
 export interface Line { id: string; extensionId: string; commit: string; tree: string; dependsOn: string[] }
@@ -56,22 +69,56 @@ export async function guestsOn(db: Db, projectId: string, trees: string[]): Prom
   return found;
 }
 
-export async function refState(db: Db, access: ProjectAccess): Promise<RefState> {
-  const guest = access.as === 'guest', ref = await projectRef(db, access.projectId), commit = guest ? ref?.guestCommit ?? null : ref?.commit ?? null;
-  const [pushed] = commit === null ? [] : rowsOf<StampRow>(await db.execute(sql`select ${stampColumns(sql`c.by`, sql`c.role`, sql`c.at`)} from project_commits c where c.project_id = ${access.projectId}::uuid and c.sha = ${commit}`));
+/** Which lines of the library and extensions held in it each of these locks uses. A guest's own copy brings nothing in by
+    what it says it needs: that would be a way to ask what else the library has. */
+export async function usesOf(db: Db, projectId: string, locks: LockEntry[][], library: Map<string, Line>): Promise<Set<string>[]> {
+  const byExtension = new Map([...library.values()].map((line) => [line.extensionId, line.id]));
+  const guests = new Set(rowsOf<{ id: string; tree: string }>(await db.execute(sql`select id, tree from project_versions where project_id = ${projectId}::uuid and guest_mark`)).map(({ id, tree }) => `${id} ${tree}`));
+  const held = (lock: LockEntry[]) => lock.filter((entry) => entry.held && !guests.has(`${entry.id} ${entry.tree}`)), manifests = await manifestsOf(db, new Set(locks.flatMap(held).map(({ tree }) => tree)));
+  return locks.map((lock) => {
+    const lines = new Set<string>(), waiting = [...lock.map(({ id }) => id), ...held(lock).flatMap(({ tree }) => manifests.get(tree)?.dependsOn ?? []).flatMap((id) => byExtension.get(id) ?? [])];
+    for (let id = waiting.pop(); id !== undefined; id = waiting.pop()) {
+      const line = library.get(id);
+      if (!line || lines.has(id)) continue;
+      lines.add(id);
+      waiting.push(...line.dependsOn.flatMap((needed) => byExtension.get(needed) ?? []));
+    }
+    // Held here and on no line yet, an extension is source like any other.
+    return new Set([...lines, ...lock.map(({ id }) => id)]);
+  });
+}
+
+/** What people called versions, of those the caller may read. */
+async function namesOf(db: Db, access: ProjectAccess): Promise<NonNullable<RefState['names']>> {
+  return rowsOf<StampRow & { commit: string; name: string }>(await db.execute(sql`select n.commit, n.name, ${stampColumns(sql`n.by`, sql`n.role`, sql`n.at`)} from version_names n join project_commits c on c.project_id = n.project_id and c.sha = n.commit and c.retired_at is null
+    where n.project_id = ${access.projectId}::uuid and ${readable(access, sql`n.commit`)} order by n.at desc, n.commit`)).map((row) => ({ commit: row.commit, name: row.name, by: stampOf(row) }));
+}
+
+/** Where Main is, or one of the branches, and the newest versions of them all. */
+export async function refState(db: Db, access: ProjectAccess, branch: Branch = null): Promise<RefState> {
+  const guest = access.as === 'guest', stamp = (by: SQL, role: SQL, at: SQL) => sql`(select to_jsonb(s) from (select ${stampColumns(by, role, at)}) s)`;
+  const refs = rowsOf<{ branch: string | null; name: string; newest: string; commit: string | null; pushed: StampRow; made: StampRow }>(await db.execute(sql`select h.branch, b.name, h.commit as newest, c.sha as commit, ${stamp(sql`c.by`, sql`c.role`, sql`c.at`)} as pushed, ${stamp(sql`b.made_by`, sql`b.made_as`, sql`b.made_at`)} as made
+    from ${heads} h left join project_branches b on b.id = h.branch left join project_commits c on c.project_id = h.project_id and c.sha = ${guest ? sql`h.guest_commit` : sql`h.commit`}
+    where h.project_id = ${access.projectId}::uuid and h.removed_at is null order by b.made_at nulls first, b.id`));
+  // One that nobody pushed to yet was last touched by whoever made it.
+  const read = refs.flatMap(({ branch: id, name, newest, commit, pushed, made }) => commit === null ? [] : [{ id, name, madeBy: made, ref: { commit, by: stampOf(id !== null && made.at > pushed.at ? made : pushed), waiting: commit !== newest } }]);
+  const at = (id: Branch) => read.find((one) => one.id === id)?.ref ?? null, project = at(branch), commit = project?.commit ?? null;
   // Guests may still be on a version from before the project let go of an extension.
   const lock = commit === null ? [] : (await locksOf(db, access, [commit])).get(commit) ?? [];
+  const { newest } = refs.find((one) => one.branch === branch) ?? {};
+  const [here] = refs.length > 1 && newest ? await usesOf(db, access.projectId, [(await locksOf(db, null, [newest])).get(newest) ?? []], await libraryOf(db, access.workspaceId)) : [];
+  const used = here ? sql`pe.id in ${list(here)}` : sql`pe.used`;
   const extensions = rowsOf<StampRow & { id: string; extension_id: string; commit: string; tree: string; waiting: boolean; known: boolean }>(await db.execute(sql`
     select e.id, e.extension_id, c.sha as commit, c.tree, c.sha <> e.commit as waiting, ${knownTo(access, sql`c.by`)} as known, ${stampColumns(sql`c.by`, sql`c.role`, sql`c.at`)}
     from project_extensions pe join workspace_extensions e on e.workspace_id = ${access.workspaceId}::uuid and e.id = pe.id
     join extension_commits c on c.workspace_id = e.workspace_id and c.id = e.id and c.sha = ${guest ? sql`pe.guest_commit` : sql`e.commit`}
-    where pe.project_id = ${access.projectId}::uuid and ${guest ? sql`pe.guests and (pe.used or pe.id in ${list(lock.map(({ id }) => id))})` : sql`pe.used`} order by e.extension_id`));
+    where pe.project_id = ${access.projectId}::uuid and ${guest ? sql`pe.guests and (${used} or pe.id in ${list(lock.map(({ id }) => id))})` : used} order by e.extension_id`));
   const held = lock.filter((entry) => entry.held);
   const guests = await guestsOn(db, access.projectId, held.map(({ tree }) => tree)), versions = new Map(rowsOf<StampRow & { id: string; tree: string }>(await db.execute(sql`select v.id, v.tree, ${stampColumns(sql`v.by`, sql`v.role`, sql`v.at`)}
     from project_versions v where v.project_id = ${access.projectId}::uuid and v.tree in ${list(held.map(({ tree }) => tree))}`)).map((row) => [`${row.id} ${row.tree}`, row]));
   return {
     as: access.as, proxiesOnly: await takesOnlyProxies(db, access.workspaceId),
-    project: pushed ? { commit: commit!, by: stampOf(pushed), waiting: ref!.commit !== commit } : null,
+    project, main: at(null), branches: read.flatMap(({ id, name, madeBy, ref }) => id === null ? [] : [{ id, name, madeBy: stampOf(madeBy), ...ref }]), names: await namesOf(db, access),
     extensions: extensions.map((row) => ({ id: row.id, extensionId: row.extension_id, commit: row.commit, tree: row.tree, by: stampOf(row, row.known), waiting: row.waiting })),
     held: held.flatMap(({ id, extensionId, tree, held: hold }) => {
       const version = versions.get(`${id} ${tree}`);
@@ -95,9 +142,10 @@ const madeByHand = () => {
     where t.sha = v.tree and p.sha = v.parents[1] and u.sha = p.tree and t.folders = u.folders and ${rest(sql`t`)} = ${rest(sql`u`)})))`;
 };
 
-export async function projectHistory(db: Db, access: ProjectAccess, before?: string) {
+export async function projectHistory(db: Db, access: ProjectAccess, branch: Branch, before?: string) {
+  const ref = await projectRef(db, access.projectId, branch), some = ref && await branched(db, access.projectId);
   const rows = rowsOf<StampRow & { sha: string; made: boolean }>(await db.execute(sql`select c.sha, ${madeByHand()} as made, ${stampColumns(sql`c.by`, sql`c.role`, sql`c.at`)} from project_commits c
-    where c.project_id = ${access.projectId}::uuid and c.retired_at is null and ${readable(access, sql`c.sha`)}
+    where c.project_id = ${access.projectId}::uuid and c.retired_at is null and ${readable(access, sql`c.sha`)} ${some ? sql`and c.sha in ${reached(sql`select ${ref.commit}::text`)}` : sql``}
       ${before ? sql`and c.seq < (select seq from project_commits b where b.project_id = c.project_id and b.sha = ${before} and b.retired_at is null)` : sql``}
     order by c.seq desc limit ${PAGE + 1}`));
   return page(rows, (row) => ({ commit: row.sha, made: row.made, by: stampOf(row) }));
@@ -112,8 +160,8 @@ export async function extensionHistory(db: Db, access: ProjectAccess, id: string
   return page(rows, (row) => ({ commit: row.sha, tree: row.tree, by: stampOf(row, row.known) }));
 }
 
-/** What the newest version of a project is locked to. A push only takes locks that can be read. */
-export async function headLock(db: Db, projectId: string): Promise<LockEntry[]> {
-  const ref = await projectRef(db, projectId);
-  return ref ? (await locksOf(db, null, [ref.commit])).get(ref.commit) ?? [] : [];
+/** What the newest versions of a project are locked to, by branch. A push only takes locks that can be read. */
+export async function headLocks(db: Db, projectId: string): Promise<(Refs & { lock: LockEntry[] })[]> {
+  const refs = await projectRefs(db, projectId), locks = await locksOf(db, null, new Set(refs.map(({ commit }) => commit)));
+  return refs.map((ref) => ({ ...ref, lock: locks.get(ref.commit) ?? [] }));
 }

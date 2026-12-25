@@ -39,6 +39,8 @@ pub struct Sync {
     conflicts: Option<Asked>,
     /// Said to the push or pull that is still going on.
     answers: Answers,
+    /// This Mac was approved for the push that goes on.
+    approved: bool,
     /// The agent that asked for what goes on: with the sheet while there is
     /// one, and here while something runs. The next step takes it.
     pub(super) agent: Told,
@@ -574,7 +576,12 @@ impl Controller {
                 std::mem::take(&mut self.sync.agent).failed(&super::why(&error));
                 None
             }
+            // The first thing that needs this Mac's approval.
+            Err(error) if error.code() == Some("mac_required") && !std::mem::replace(&mut self.sync.approved, true) => {
+                return self.approve_first(ask, cx);
+            }
             Err(error) => {
+                self.sync.approved = false;
                 let told = std::mem::take(&mut self.sync.agent);
                 self.sync.answers = Answers::default();
                 let not = match ask {
@@ -595,7 +602,7 @@ impl Controller {
             }
         };
         std::mem::take(&mut self.sync.agent).done(json!({"said": text}));
-        self.sync.answers = Answers::default();
+        (self.sync.answers, self.sync.approved) = (Answers::default(), false);
         self.sync.conflicts = None;
         self.show_sync(cx);
         if let Some(text) = text {
@@ -701,6 +708,28 @@ impl Controller {
                 super::person::ready(asks, cx, move |ready, cx| match ready {
                     Ok(()) => go(told, cx),
                     Err(why) => {
+                        told.failed(&why);
+                        refused("Nothing was changed.", &why, &window)
+                    }
+                });
+            });
+        });
+    }
+    /// Does `ask` again once the person approved this Mac.
+    fn approve_first(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        let told = std::mem::take(&mut self.sync.agent);
+        let (at, this) = (self.at_extensions(&told, cx), cx.entity().downgrade());
+        cx.defer(move |cx| {
+            let window = at.window.clone();
+            super::person::approve(at, cx, move |approved, cx| {
+                let _ = this.update(cx, |v, cx| match approved {
+                    Ok(true) => v.telling(told, cx, |v, cx| v.again(ask, cx)),
+                    Ok(false) => {
+                        (v.sync.answers, v.sync.approved) = (Answers::default(), false);
+                        v.show_sync(cx);
+                    }
+                    Err(why) => {
+                        (v.sync.answers, v.sync.approved) = (Answers::default(), false);
                         told.failed(&why);
                         refused("Nothing was changed.", &why, &window)
                     }

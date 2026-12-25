@@ -36,7 +36,8 @@ pub struct Moved {
     pub commit: Sha1,
     pub tree: Sha1,
     pub at: Time,
-    /// `None`: moved while they didn't sync, by a project's push.
+    /// `None`: moved with their sign-in alone, from a Mac they haven't
+    /// approved or while they didn't sync.
     pub mac: Option<Mover>,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -46,7 +47,6 @@ pub struct LibraryMac {
     #[serde(deserialize_with = "name")]
     pub name: String,
     pub fingerprint: String,
-    pub joined_at: Time,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,12 +158,6 @@ impl Library {
         let all = LibraryPeople { workspace_id: self.workspace_id.clone(), name: name.into(), people: self.people.clone() };
         Reaches { people: Some(all).filter(|x| !x.people.is_empty()).into_iter().collect(), readers: self.readers.clone() }
     }
-}
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Joined {
-    pub mac_id: Uuid,
-    pub library: Library,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct LibraryVersion {

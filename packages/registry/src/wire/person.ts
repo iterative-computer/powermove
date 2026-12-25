@@ -23,7 +23,8 @@ export const PersonAction = z.enum([
   'accept_invite',
   /** { workspaceId, userId } */
   'make_owner',
-  /** { keyId, fingerprint } */
+  /** { keyId, fingerprint }: that Mac's two keys, so what it changes in the person's extensions reaches their other Macs from
+      then on too, in each workspace whose Library they sync (library.ts). */
   'approve_mac',
   /** { keyId, fingerprint }: also refuses one that is asking or waiting. */
   'remove_mac',
@@ -46,8 +47,7 @@ export const PersonAction = z.enum([
   /** { projectId, renderId, commit, drive }: `drive` is the SHA-256, in hex, of the accepted files' hashes, sorted and
       joined by newlines */
   'accept_render_request',
-  /** { workspaceId, fingerprint, readers }: of the key that will sign for this Mac there, made as a person key's is, and who
-      a change reaches (`Library.Join`) */
+  /** { workspaceId, readers }: on again, and who a change reaches (`Library.Start`) */
   'sync_library',
   /** { workspaceId } */
   'stop_library_sync',
@@ -61,7 +61,8 @@ export const PersonSubject = z.record(z.string().regex(/^[a-zA-Z]{1,40}$/), z.un
 export type PersonSubject = z.infer<typeof PersonSubject>;
 
 /** One of the account's Macs. `asking` waits for an approved Mac or an emailed code, `waiting` (a recovery) for
-    `usableAt`; only `approved` signs. `fingerprint` is 12 letters and digits, shown on both Macs to compare. */
+    `usableAt`; only `approved` signs. `fingerprint` is 12 letters and digits, shown on both Macs to compare: of the bytes of
+    `publicKey` and then those of `syncKey`. */
 export const PersonKey = z.object({
   id: Uuid, name: z.string(), fingerprint: z.string().regex(/^[0-9a-f]{12}$/), state: z.enum(['asking', 'waiting', 'approved']),
   createdAt: IsoDate, usableAt: IsoDate.nullable(), lastUsedAt: IsoDate.nullable(),
@@ -70,14 +71,16 @@ export const PersonKey = z.object({
 });
 export type PersonKey = z.infer<typeof PersonKey>;
 const KeyId = z.object({ keyId: Uuid });
+const PublicKey = z.string().regex(/^[A-Za-z0-9_-]{87}$/);
 
 export const PersonKeys = {
   /** GET /v2/person/keys. `codeApproves`: an emailed code approves a Mac at once while the account has never had an
       approved one, and only starts a wait after that. */
   List: { Req: Req(), Res: z.object({ items: z.array(PersonKey), codeApproves: z.enum(['now', 'after_wait']) }) },
-  /** POST /v2/person/keys. `publicKey`: base64url of the uncompressed point, 65 bytes. The same key again answers with
-      the one that is there. */
-  Add: { Req: Req(Empty, Empty, z.object({ name: z.string().trim().min(1).max(80), publicKey: z.string().regex(/^[A-Za-z0-9_-]{87}$/) })), Res: PersonKey },
+  /** POST /v2/person/keys. Both keys: base64url of the uncompressed point, 65 bytes. `syncKey` signs without asking anybody,
+      for what this Mac moves in a workspace's Library (library.ts), and counts while `publicKey` does. The same two again
+      answer with the one that is there. */
+  Add: { Req: Req(Empty, Empty, z.object({ name: z.string().trim().min(1).max(80), publicKey: PublicKey, syncKey: PublicKey })), Res: PersonKey },
   /** POST /v2/person/keys/:keyId/code: emails a code to the account's address, for this key only. */
   SendCode: { Req: Req(KeyId), Res: NoContent },
   /** POST /v2/person/keys/:keyId/confirm. A wrong or old code: `bad_code` 400. */

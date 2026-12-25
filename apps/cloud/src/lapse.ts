@@ -13,14 +13,15 @@
    - `STORAGE_REMOVAL` must be `1`. Without it nobody is reminded, so nothing can go: this only logs what it would take, and
      puts back what is on its way out.
    What goes is held for two more days (`sweep.ts` deletes it after), and paying in that time puts it back. */
-import { and, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { forgetPast, keepPaid, lockStorage, renews, settleStorage, storageDisputed, untilEmpty } from './billing/storage';
+import { currentSubscription } from './billing/ledger';
 import { askStripe } from './billing/webhook';
 import { storageLimit } from './billing/workspace-plan';
 import type { Data, Db } from './db/client';
 import { user } from './db/auth-schema';
 import { list, rowsOf } from './db/list';
-import { storageLapses, storageRemovals, workspaceMembers, workspaces } from './db/schema';
+import { billingReversals, storageLapses, storageRemovals, workspaceMembers, workspaces } from './db/schema';
 import { footageEndingEmail } from './email';
 import { guestsIn, mailFrom, membersOf, record, tell } from './people';
 import { HOLD_DAYS, usage } from './storage';
@@ -116,9 +117,9 @@ async function look(tx: Db, env: CloudflareBindings, workspaceId: string): Promi
 
 /** Whether the plan stopped because its payment is disputed. */
 async function planDisputed(db: Db, workspaceId: string): Promise<boolean> {
-  const [row] = rowsOf<{ disputed: boolean }>(await db.execute(sql`select r.reason like 'charge.dispute.%' as disputed from billing_reversals r where r.workspace_id = ${workspaceId}::uuid and r.period_start is not null
-    and r.period_start >= (select max(s.current_period_start) from subscriptions s where s.workspace_id = r.workspace_id) order by r.created_at desc limit 1`));
-  return row?.disputed ?? false;
+  const sub = await currentSubscription(db, workspaceId);
+  const [row] = sub ? await db.select({ reason: billingReversals.reason }).from(billingReversals).where(and(eq(billingReversals.workspaceId, workspaceId), gte(billingReversals.periodStart, sub.currentPeriodStart))).orderBy(desc(billingReversals.createdAt)).limit(1) : [];
+  return row?.reason.startsWith('charge.dispute.') ?? false;
 }
 
 /** Marks files as taken out, with only `BACK_DAYS` of their hold left; or as they were before that. */

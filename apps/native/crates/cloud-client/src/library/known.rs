@@ -1,10 +1,9 @@
-//! What this Mac remembers of the Library it keeps in step, and the key it
-//! signs with. The key asks nobody anything: joining was the person's yes,
-//! and the cloud lets the Mac go when theirs does.
+//! What this Mac remembers of each Library it keeps in step, and how it signs
+//! what it moves there.
 use crate::{
     Error, Result,
-    person::{Key, NoKey, base64url},
-    wire::{ExtensionCloudId, ExtensionId, Sha1, Uuid, library::StoreItem},
+    person::{Keys, NoKey, base64url},
+    wire::{ExtensionCloudId, ExtensionId, Uuid, library::StoreItem},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -13,7 +12,6 @@ use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,8 +20,8 @@ use std::{
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Known {
-    /// This Mac's id while it is one of the Library's.
-    pub mac: Option<Uuid>,
+    /// It is kept in step. What follows is from when that began.
+    pub on: bool,
     /// The Library's extensions that are or were on this Mac: one of them
     /// that is gone was removed here, any other is new.
     pub present: BTreeSet<ExtensionCloudId>,
@@ -32,8 +30,6 @@ pub(super) struct Known {
     pub away: BTreeSet<ExtensionCloudId>,
     /// Since when one of them is missing, in seconds.
     pub missing: BTreeMap<ExtensionCloudId, u64>,
-    /// Where the lines were when this Mac joined: the person took these.
-    pub had: BTreeMap<ExtensionCloudId, Sha1>,
     /// Macs let in by email whose changes the person takes here.
     pub accepted: BTreeSet<Uuid>,
     /// The Store extensions installed here when the list was last the same.
@@ -73,55 +69,50 @@ pub(super) fn now() -> Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
-/// This Mac in each workspace's Library: a key and a memory for every one.
-pub struct Macs {
+/// This Mac in the Libraries of one account.
+#[derive(Debug)]
+pub struct ThisMac {
     profile: PathBuf,
     account: String,
-    key: Box<dyn Fn(&str) -> Arc<dyn Key> + Send + Sync>,
-}
-impl std::fmt::Debug for Macs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Macs")
-    }
-}
-impl Macs {
-    /// `key`: the one kept under a name, which signs without asking
-    /// (`Enclave::quiet`).
-    pub fn new(
-        profile: &Path,
-        account: &str,
-        key: impl Fn(&str) -> Arc<dyn Key> + Send + Sync + 'static,
-    ) -> Self {
-        Self { profile: profile.to_owned(), account: account.to_owned(), key: Box::new(key) }
-    }
-    pub fn at(&self, workspace: &Uuid) -> ThisMac {
-        let name = format!("{}.{workspace}", self.account);
-        let file: String = Sha256::digest(&name).iter().map(|b| format!("{b:02x}")).collect();
-        ThisMac {
-            account: self.account.clone(),
-            file: self.profile.join("cloud/library").join(file + ".json"),
-            key: (self.key)(&name),
-        }
-    }
-}
-/// This Mac, for one workspace's Library.
-pub struct ThisMac {
-    account: String,
-    file: PathBuf,
-    pub(super) key: Arc<dyn Key>,
-}
-impl std::fmt::Debug for ThisMac {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ThisMac")
-    }
+    pub keys: Keys,
 }
 impl ThisMac {
-    /// Whether it joined and wasn't told otherwise since.
-    pub fn joined(&self) -> bool {
-        self.known().is_ok_and(|known| known.mac.is_some())
+    pub fn new(profile: &Path, account: &str, keys: Keys) -> Self {
+        Self { profile: profile.to_owned(), account: account.to_owned(), keys }
+    }
+    pub fn at(&self, workspace: &Uuid) -> Memory {
+        let name = Sha256::digest(format!("{}.{workspace}", self.account));
+        let file: String = name.iter().map(|b| format!("{b:02x}")).collect();
+        Memory(self.profile.join("cloud/library").join(file + ".json"))
+    }
+    /// Whether this Mac may ask to be approved by itself: the first time only,
+    /// whatever the person said then.
+    pub fn asks_once(&self) -> bool {
+        let folder = self.profile.join("cloud/library");
+        let name: String = Sha256::digest(&self.account).iter().map(|b| format!("{b:02x}")).collect();
+        fs::create_dir_all(&folder).and_then(|()| fs::File::create_new(folder.join(name + ".asked"))).is_ok()
+    }
+    /// The header that says this Mac sent exactly this request, good once the
+    /// person approved it.
+    pub(crate) fn signs(&self, method: &str, path: &str, body: &[u8]) -> Option<(&'static str, String)> {
+        let key = Some(&self.keys.sync).filter(|key| key.exists())?;
+        let time = now().as_millis();
+        let body: String = Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect();
+        let message = ["powermove-mac", "1", &self.account, &time.to_string(), method, path, &body].join("\n");
+        let signature = key.sign(message.as_bytes(), "").ok()?;
+        Some(("X-Powermove-Mac", format!("{}.{time}.{}", base64url(&key.public().ok()?), base64url(&signature))))
+    }
+}
+/// What this Mac remembers of one workspace's Library.
+#[derive(Debug)]
+pub struct Memory(PathBuf);
+impl Memory {
+    /// Whether it is kept in step here, by what was last heard.
+    pub fn on(&self) -> bool {
+        self.known().is_ok_and(|known| known.on)
     }
     pub(super) fn known(&self) -> Result<Known> {
-        match fs::read(&self.file) {
+        match fs::read(&self.0) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| Error::Here(e.to_string())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Known::default()),
             Err(e) => Err(Error::Here(e.to_string())),
@@ -129,31 +120,38 @@ impl ThisMac {
     }
     pub(super) fn keep(&self, known: &Known) -> Result<()> {
         let write = || -> std::io::Result<()> {
-            let folder = self.file.parent().unwrap_or(Path::new("."));
+            let folder = self.0.parent().unwrap_or(Path::new("."));
             fs::create_dir_all(folder)?;
-            let writing = self.file.with_extension("writing");
+            let writing = self.0.with_extension("writing");
             let mut file = fs::File::create(&writing)?;
             file.write_all(&serde_json::to_vec_pretty(known)?)?;
             file.sync_all()?;
-            fs::rename(&writing, &self.file)?;
+            fs::rename(&writing, &self.0)?;
             fs::File::open(folder)?.sync_all()
         };
         write().map_err(|e| Error::Here(e.to_string()))
-    }
-    /// The header that says this Mac sent exactly this request, once it
-    /// joined.
-    pub(crate) fn signs(&self, method: &str, path: &str, body: &[u8]) -> Option<(&'static str, String)> {
-        let mac = self.known().ok()?.mac?;
-        let time = now().as_millis();
-        let body: String = Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect();
-        let message = ["powermove-mac", "1", mac.as_str(), &self.account, &time.to_string(), method, path, &body].join("\n");
-        let signature = self.key.sign(message.as_bytes(), "").ok()?;
-        Some(("X-Powermove-Mac", format!("{mac}.{time}.{}", base64url(&signature))))
     }
 }
 impl From<NoKey> for Error {
     fn from(why: NoKey) -> Self {
         eprintln!("[library] this Mac's key: {why:?}");
         Self::Here("This Mac can’t keep a key of its own, so extensions can’t sync here.".into())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::person::Pretend;
+    use std::sync::Arc;
+    #[test]
+    fn a_mac_asks_by_itself_once_for_each_account() {
+        let folder = std::env::temp_dir().join(format!("pm-asks-{}", std::process::id()));
+        let mac = |account: &str| {
+            let keys = Keys { person: Arc::new(Pretend::default()), sync: Arc::new(Pretend::default()) };
+            ThisMac::new(&folder, account, keys)
+        };
+        assert!(mac("sam").asks_once() && mac("ada").asks_once());
+        assert!(!mac("sam").asks_once());
+        fs::remove_dir_all(folder).unwrap();
     }
 }

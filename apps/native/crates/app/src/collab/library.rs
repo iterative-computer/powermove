@@ -19,19 +19,20 @@ use pm_cloud_client::{
     person::Pair,
     shared::Extension,
     wire::{
-        ExtensionCloudId, ExtensionId, Sha1, Time, Uuid,
+        ExtensionCloudId, ExtensionId, Time, Uuid,
         library::{Library, LibraryLine, LibraryLink, LibraryReaders},
         people::Workspace,
     },
 };
 use pm_ext_history::Choice;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The card on a workspace's page.
 pub(super) const EXTENSIONS: &str = "Extensions";
 const SYNC: &str = "Sync Extensions on Your Macs";
 const NOT_SYNCED: &str = "Not Synced";
+const ANOTHER: &str = "Changes from Another Mac";
 /// The rows' ids and actions start so; in an id the workspace is next.
 const ID: &str = "workspaces.library.";
 /// In place of the workspace, for what is about none.
@@ -135,9 +136,33 @@ impl Shown<'_> {
     pub fn over(&self) -> Vec<Value> {
         let mut rows = vec![self.switch()];
         if let Some(synced) = self.of.synced.as_ref() {
+            if synced.approve {
+                let row = on(&self.workspace.id, "approve", EXTENSIONS, "Approve This Mac", brought(&synced.waits));
+                rows.push(press(row, "approve", "Approve…", Value::Null));
+            }
             rows.extend(synced.asks.iter().map(|asked| asks(&self.workspace.id, asked)));
         }
         rows
+    }
+    /// In place of the list, with nothing in it: what the person has works all
+    /// the same.
+    pub fn none(&self) -> Option<Value> {
+        let library = self.of.library()?;
+        // Its own are on their way there, or say why they aren't.
+        let homes = &self.status.homes;
+        let has = homes.values().any(|(_, home)| home.as_ref() == Some(&self.workspace.id));
+        if has && self.of.standing() == Standing::On {
+            return None;
+        }
+        let add = match library.people.is_empty() {
+            _ if !library.included => String::new(),
+            true => " Add one to keep it here.".into(),
+            false => format!(" Add one to share it with everyone in {}.", self.workspace.name),
+        };
+        let line = format!("Your extensions still work here.{add}");
+        let row = row(&format!("library.{}.none", self.workspace.id), EXTENSIONS, &line, "status");
+        // Each one's own page adds it.
+        Some(if add.is_empty() || homes.is_empty() { row } else { press(row, "extensions", "Show Extensions", Value::Null) })
     }
     /// Under it.
     pub fn under(&self) -> Vec<Value> {
@@ -157,7 +182,7 @@ impl Shown<'_> {
     }
     fn switch(&self) -> Value {
         let (of, standing) = (self.of, self.of.standing());
-        let on = matches!(standing, Standing::On | Standing::Paused);
+        let on = standing != Standing::Off;
         let paid = of.library().is_none_or(|library| library.included);
         let turning = self.page.turning.as_ref().filter(|(id, _)| *id == self.workspace.id).map(|(_, turning)| *turning);
         let last = of.at.map(|at| format!("Last synced {}.", (self.when)(at)));
@@ -174,9 +199,9 @@ impl Shown<'_> {
             Standing::Elsewhere => {
                 let macs = of.library().map_or(&[][..], |library| &library.macs);
                 let macs: Vec<&str> = macs.iter().map(|mac| mac.name.as_str()).collect();
-                format!("On for {}, not for this Mac.", listed(&macs))
+                format!("On for {}.", listed(&macs))
             }
-            Standing::Off => "Yours are then the same on every Mac you turn this on for.".into(),
+            Standing::Off => "Yours are then the same on all your Macs.".into(),
         };
         let who = used_by(of.library(), &self.workspace.name, "these");
         let mut row = self::on(&self.workspace.id, "sync", EXTENSIONS, SYNC, format!("{who} {line}").trim_end());
@@ -219,14 +244,17 @@ impl Shown<'_> {
 /// others pushed starts to run on this Mac with a press and never before.
 fn offer(synced: &Synced, line: &LibraryLine, here: &library_sync::Homes, row: Value) -> Option<Value> {
     let target = json!([line.id, line.commit]);
+    let own = line.yours.as_ref().is_some_and(|yours| yours.commit == line.commit);
+    let whose = if own { "Another of your Macs" } else { by(line) };
     if synced.changed.contains(&line.id) {
-        return Some(press(said(row, format!("{} changed it.", by(line))), "take", "Update", target));
+        return Some(press(said(row, format!("{whose} changed it.")), "take", "Update", target));
     }
     synced.elsewhere.contains(&line.id).then(|| {
         if here.contains_key(&line.extension_id) {
             return said(row, "Another one of this name is on this Mac.");
         }
-        press(said(row, format!("From {}. It isn’t on this Mac.", by(line))), "take", "Add", target)
+        let whose = if own { "another of your Macs" } else { whose };
+        press(said(row, format!("From {whose}. It isn’t on this Mac.")), "take", "Add", target)
     })
 }
 /// Where each extension on this Mac is at home, what it is kept together with
@@ -311,6 +339,7 @@ fn asks(workspace: &Uuid, asked: &Asked) -> Value {
             let ids: Vec<_> = all.iter().map(|(extension, _)| extension.id.clone()).collect();
             ("Changed on Two Macs".to_owned(), names(&ids), "Choose…")
         }
+        Question::FromMac { mac: None, extensions, .. } => (ANOTHER.into(), names(extensions), "Review…"),
         Question::FromMac { name, .. } => {
             (format!("Changes from “{name}”"), "It was let in by email, so they wait for you.".into(), "Review…")
         }
@@ -363,11 +392,11 @@ fn words(question: &Question) -> Option<Words<()>> {
     };
     let (words, yes) = match question {
         Question::TurnOn { workspace, macs, extensions, reaches } => {
-            let mut text = format!("Your extensions in {workspace}, and which ones you have from the Store, are kept in the cloud. A change or a removal on one Mac reaches every Mac you turn this on for.");
+            let mut text = format!("Your extensions in {workspace}, and which ones you have from the Store, are kept in the cloud. A change or a removal on one Mac reaches all the others.");
             if !macs.is_empty() {
                 let macs: Vec<&str> = macs.iter().map(String::as_str).collect();
                 let count = conflict_sheet::counted(*extensions, "extension");
-                text.push_str(&format!(" It’s already on for {}, with {count}. Nothing is removed when this Mac joins.", listed(&macs)));
+                text.push_str(&format!(" It’s then on for {}. {workspace} has {count} now, and nothing is removed when it starts.", listed(&macs)));
             }
             if !reaches.people.is_empty() {
                 text.push_str(&format!("\n\nEveryone in {workspace} can use them and read their code. They get your changes when they choose to."));
@@ -400,6 +429,11 @@ fn words(question: &Question) -> Option<Words<()>> {
                 Part { heading: project.name.clone(), rows }
             });
             (with(Words::new("Let Guests See Your Changes?", text), parts.collect()), "Let Them See")
+        }
+        Question::FromMac { mac: None, extensions, .. } => {
+            let text = "They were changed on a Mac you haven’t approved. Take them only if that Mac is yours.";
+            let rows = extensions.iter().map(|id| Row::new(called(id.as_str()), "", "")).collect();
+            (Words::new("Take These Changes from Another Mac?", text).rows("", rows), "Take Changes")
         }
         Question::FromMac { name, extensions, store, .. } => {
             let text = "It was let in by email, not from a Mac you already used. If it isn’t yours, remove it under Approved Macs. If it is, everything it changes from now on comes here too.";
@@ -509,12 +543,13 @@ fn confirm(who: For, workspace: Uuid, words: Words<()>, ask: Ask, at: At, cx: &m
     });
 }
 /// Does what `ask` makes of the answers, which asks first whom it reaches:
-/// once, and again only if that changed. The person signs.
+/// once, and again only if that changed. `signs`: the person does.
 fn asking_first(
     who: For,
     workspace: Uuid,
     ask: impl Fn(Answers) -> Ask + 'static,
     answers: Answers,
+    signs: bool,
     at: At,
     cx: &mut App,
 ) {
@@ -533,21 +568,29 @@ fn asking_first(
                 return over(&who, Ok(false), cx);
             }
             let then = asks.clone();
-            person::ready(asks, cx, move |ready, cx| match ready {
+            let go = move |ready, cx: &mut App| match ready {
                 Ok(()) => {
                     if let Some((_, turning)) = &mut page(cx).turning {
                         *turning = Turning::On;
                     }
-                    asking_first(who, workspace, ask, yes(&asked), then, cx)
+                    asking_first(who, workspace, ask, yes(&asked), signs, then, cx)
                 }
                 Err(why) => over(&who, Err(why), cx),
-            });
+            };
+            if signs { person::ready(asks, cx, go) } else { go(Ok(()), cx) }
         });
     });
 }
+/// Whether the person signs for their Libraries: from their first approved Mac
+/// on.
+fn signs(workspace: &Workspace, cx: &App) -> bool {
+    let library = library_sync::of(&workspace.id, cx).and_then(Of::library);
+    library.is_none_or(|library| !library.macs.is_empty())
+}
 fn turn_on(who: For, workspace: &Workspace, at: At, cx: &mut App) {
+    let signs = signs(workspace, cx);
     page(cx).turning = Some((workspace.id.clone(), Turning::Asks));
-    asking_first(who, workspace.id.clone(), Ask::TurnOn, Answers::default(), at, cx);
+    asking_first(who, workspace.id.clone(), Ask::TurnOn, Answers::default(), signs, at, cx);
 }
 fn turn_off(who: For, workspace: &Workspace, at: At, cx: &mut App) {
     let mut words = Words::new(
@@ -555,10 +598,14 @@ fn turn_off(who: For, workspace: &Workspace, at: At, cx: &mut App) {
         "Every Mac keeps the extensions it has, and nothing passes between them any more. What is in the workspace stays there.",
     );
     words.yes = Some(("Stop Syncing", Some(())));
-    let id = workspace.id.clone();
+    let (id, signs) = (workspace.id.clone(), signs(workspace, cx));
     let page = page(cx);
     (page.turning, page.failed) = (Some((id.clone(), Turning::Off)), None);
     changed(cx);
+    // No Mac is approved: nothing passes between any yet.
+    if !signs {
+        return doing(who, &id, Ask::TurnOff, cx);
+    }
     let asks = at.clone();
     ask_sheet::open(words, &at, cx, move |said, cx| match said {
         Said::Answer(()) => signing(who, id, Ask::TurnOff, asks, cx),
@@ -624,7 +671,7 @@ fn bring(who: For, id: ExtensionCloudId, to: Option<Workspace>, together: bool, 
         person::ready(at, cx, move |ready, cx| match ready {
             Ok(()) => {
                 let ask = move |answers| Ask::Bring(id.clone(), together, answers);
-                asking_first(who, to.id, ask, Answers::default(), then, cx)
+                asking_first(who, to.id, ask, Answers::default(), true, then, cx)
             }
             Err(why) => over(&who, Err(why), cx),
         });
@@ -699,6 +746,18 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
     let synced = of.synced.as_ref();
     let named = target.as_str().and_then(ExtensionId::new);
     match action {
+        "approve" => approve(who, at, cx),
+        "extensions" => {
+            let runtime = crate::entry::editors(cx).into_iter().find_map(|v| v.read(cx).builtins.runtime.clone());
+            if let Some(runtime) = runtime {
+                cx.background_spawn(async move {
+                    if let Ok(shown) = runtime.show_section("settings", "extensions") {
+                        let _ = shown.await;
+                    }
+                })
+                .detach();
+            }
+        }
         "review" => {
             let asked = synced.and_then(|synced| synced.asks.iter().find(|asked| *target == *asked.id)).cloned();
             if let Some(asked) = asked {
@@ -770,6 +829,75 @@ fn separate(who: For, is: impl Fn(&LibraryLink) -> bool, at: At, cx: &mut App) {
     confirm(who, workspace, words, Ask::KeepSeparate(Pair::from(&link)), at, cx);
 }
 
+// ── This Mac's approval ─────────────────────────────────────────────────────
+
+/// By workspace, what comes here once this Mac is approved.
+pub(super) type Waiting = BTreeMap<Uuid, BTreeSet<ExtensionId>>;
+/// The workspaces that wait for it.
+pub(super) fn waiting(cx: &App) -> Waiting {
+    let all = library_sync::status(cx).into_iter().flat_map(|status| &status.all);
+    let waits = |of: &Of| Some(of.synced.as_ref().filter(|synced| synced.approve)?.waits.clone());
+    all.filter_map(|(id, of)| Some((id.clone(), waits(of)?))).collect()
+}
+/// What the sheet that approves this Mac says of them.
+pub(super) fn brings(waiting: &Waiting) -> String {
+    let all: BTreeSet<_> = waiting.values().flatten().cloned().collect();
+    if all.is_empty() { String::new() } else { brought(&all) }
+}
+fn brought(waits: &BTreeSet<ExtensionId>) -> String {
+    match &waits.iter().cloned().collect::<Vec<_>>()[..] {
+        [] => "Your extensions are then the same here as on your other Macs.".into(),
+        [one] => format!("{} then comes here from another of your Macs.", called(one.as_str())),
+        all if all.len() <= 5 => format!("{} then come here from another of your Macs.", names(all)),
+        all => format!("{} extensions then come here from another of your Macs.", all.len()),
+    }
+}
+/// The person approved this Mac: their Libraries go on, and what the sheet
+/// named comes here without another question.
+pub(super) fn approved(waiting: Waiting, cx: &mut App) {
+    for (workspace, named) in waiting {
+        let of = workspace.clone();
+        library_sync::run(&workspace, Ask::Sync(Answers::default()), cx, move |done, cx| {
+            let Ok(Done::Synced(synced)) = done else { return };
+            let was_named = |asked: &&Asked| {
+                let Question::FromMac { mac: None, extensions, .. } = &asked.question else { return false };
+                extensions.iter().all(|id| named.contains(id))
+            };
+            if let Some(asked) = synced.asks.iter().find(was_named) {
+                library_sync::run(&of, Ask::Sync(yes(asked)), cx, |_, _| {});
+            }
+        });
+    }
+}
+/// Approve…: this Mac, for all the person's workspaces at once.
+fn approve(who: For, at: At, cx: &mut App) {
+    person::approve(at, cx, move |yes, cx| over(&who, yes, cx));
+}
+/// The person just signed in or paid: the one time this Mac asks to be
+/// approved by itself, if it has to be. After that there is the row on each
+/// workspace's page.
+fn ask_to_approve(cx: &mut App) {
+    // The first run is still going: it is asked where the person works.
+    let Some(editor) = crate::entry::editors(cx).into_iter().next().map(|editor| editor.downgrade()) else {
+        return;
+    };
+    library_sync::moment_passed(cx);
+    if waiting(cx).is_empty() || !library_sync::this_mac(cx).is_some_and(|mac| mac.asks_once()) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let at = |cx: &mut gpui::AsyncApp| editor.read_with(cx, |v, _| v.at()).ok();
+        // What they signed in or paid with closes first.
+        while at(cx).is_some_and(|at| at.window.attachedSheet().is_some()) {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+        }
+        if let Some(at) = at(cx) {
+            cx.update(|cx| approve(For::default(), at, cx));
+        }
+    })
+    .detach();
+}
+
 // ── What an agent prepares ──────────────────────────────────────────────────
 
 /// Keep Separate…, for the extension `id`.
@@ -796,9 +924,12 @@ pub fn remove_from(who: For, id: &str, at: At, cx: &mut App) {
 }
 /// `workspace`'s switch put to `on`, or the first of what waits for the person.
 pub fn for_agent(on: Option<bool>, workspace: &Workspace, who: For, at: At, cx: &mut App) {
+    let approves = library_sync::of(&workspace.id, cx).and_then(|of| of.synced.as_ref()).is_some_and(|synced| synced.approve);
     match on {
-        Some(true) => return turn_on(who, workspace, at, cx),
         Some(false) => return turn_off(who, workspace, at, cx),
+        // On is what it is, and this is all it waits for.
+        _ if approves => return approve(who, at, cx),
+        Some(true) => return turn_on(who, workspace, at, cx),
         None => {}
     }
     let synced = library_sync::of(&workspace.id, cx).and_then(|of| of.synced.as_ref());
@@ -863,6 +994,9 @@ pub fn synced(asked: bool, cx: &mut App) {
         page(cx).failed = None;
     }
     changed(cx);
+    if library_sync::is_moment(cx) {
+        ask_to_approve(cx);
+    }
     // Open projects may use other copies now, and have some to send.
     cx.defer(move |cx| {
         for editor in crate::entry::editors(cx) {
@@ -928,6 +1062,7 @@ fn of_one(workspace: &Uuid, of: &Of, told: &BTreeSet<String>) -> Option<(String,
                 [(one, _)] => (format!("“{}” changed on two Macs.", called(one.id.as_str())), "Choose…"),
                 all => (format!("{} extensions changed on two Macs.", all.len()), "Choose…"),
             },
+            Question::FromMac { mac: None, .. } => ("Another Mac has changes to your extensions.".into(), "Review…"),
             Question::FromMac { name, .. } => (format!("“{name}” has changes to your extensions."), "Review…"),
             Question::Share { .. } => (format!("New extensions wait to be shared with everyone in {name}."), "Review…"),
             _ => ("Guests would see changes to your extensions.".into(), "Review…"),
@@ -968,9 +1103,9 @@ mod tests {
     #[test]
     fn the_switch_says_who_can_use_them_and_how_it_stands() {
         for (state, on, can, line) in [
-            ("off", false, true, "Yours are then the same on every Mac you turn this on for."),
+            ("off", false, true, "Yours are then the same on all your Macs."),
             ("free", false, false, "Comes with a paid plan."),
-            ("elsewhere", false, true, "On for Mac Studio, not for this Mac."),
+            ("elsewhere", true, true, "On for Mac Studio."),
             ("paused", true, true, "Paused until the plan includes it again. Nothing is lost."),
             ("on", true, true, "Last synced today at 10:42 AM."),
             ("offline", true, true, "Offline. Last synced today at 10:42 AM."),
@@ -1001,6 +1136,15 @@ mod tests {
         let shown = |state: &str| said(&rows(state)[1..]);
         assert_eq!(shown("conflicts"), ["Extensions | Changed on Two Macs | Choose…"]);
         assert_eq!(shown("from-mac"), ["Extensions | Changes from “MacBook Air” | Review…"]);
+        assert_eq!(shown("another-mac"), ["Extensions | Changes from Another Mac | Review…"]);
+        // One row for it, however often the sheet was closed.
+        for (state, says) in [
+            ("approve", "Kinetic Type and Soft Glow then come here from another of your Macs."),
+            ("elsewhere", "Your extensions are then the same here as on your other Macs."),
+        ] {
+            assert_eq!(shown(state), ["Extensions | Approve This Mac | Approve…"]);
+            assert_eq!(rows(state)[1]["detail"], says);
+        }
         assert_eq!(shown("readers"), ["Extensions | Guests Would See Changes to Soft Glow | Review…"]);
         assert_eq!(shown("share"), ["Extensions | New for Everyone in Studio | Review…"]);
         assert_eq!(shown("store"), ["Store Extensions on Your Other Macs | Film Grain | Show in Store"]);
@@ -1017,6 +1161,24 @@ mod tests {
             assert_eq!(ids.len(), rows.len(), "{state}");
             assert!(ids.iter().all(|id| id.starts_with(ID)));
         }
+    }
+    #[test]
+    fn an_empty_library_says_what_the_person_has_still_works() {
+        let none = |status: &Status| {
+            let row = page(status, &Page::default(), |shown| shown.none());
+            row.map(|row| [&row["label"], &row["actionLabel"]].map(|v| v.as_str().unwrap_or_default().to_owned()).join(" | "))
+        };
+        // Its own are on their way there.
+        let mut status = status_of("on");
+        assert_eq!(none(&status), None);
+        let still = "Your extensions still work here.";
+        assert_eq!(none(&status_of("off")).unwrap(), format!("{still} Add one to share it with everyone in Studio. | Show Extensions"));
+        assert_eq!(none(&status_of("free")).unwrap(), format!("{still} | "));
+        status.homes.clear();
+        assert_eq!(none(&status).unwrap(), format!("{still} Add one to share it with everyone in Studio. | "));
+        let studio = status.all.get_mut(&id(STUDIO)).unwrap();
+        studio.synced.as_mut().unwrap().library.as_mut().unwrap().people.clear();
+        assert_eq!(none(&status).unwrap(), format!("{still} Add one to keep it here. | "));
     }
     #[test]
     fn what_others_made_comes_with_a_press() {
@@ -1073,12 +1235,12 @@ mod tests {
         reaches.readers = guests.clone();
         let question = Question::TurnOn { workspace: "Studio".into(), macs: vec!["Mac Studio".into()], extensions: 12, reaches: reaches.clone() };
         let shown = words(&question).unwrap();
-        assert!(shown.text.contains("It’s already on for Mac Studio, with 12 extensions."));
+        assert!(shown.text.contains("It’s then on for Mac Studio. Studio has 12 extensions now"));
         assert!(shown.text.contains("Everyone in Studio can use them"));
         let parts: Vec<_> = shown.parts.iter().map(|part| (part.heading.as_str(), part.rows.len())).collect();
         assert_eq!(parts, [("Studio", 3), ("Spring Campaign", 1)]);
         let alone = words(&Question::TurnOn { workspace: "Mine".into(), macs: vec![], extensions: 0, reaches: Default::default() }).unwrap();
-        assert!(alone.parts.is_empty() && !alone.text.contains("already") && !alone.text.contains("Everyone"));
+        assert!(alone.parts.is_empty() && !alone.text.contains("It’s then on") && !alone.text.contains("Everyone"));
         let both = words(&Question::Together { extension: guests[0].extensions[0].extension_id.clone(), reaches }).unwrap();
         assert_eq!((both.parts.len(), both.yes), (2, Some(("Keep Together", Some(())))));
         let status = status_of("share");

@@ -370,7 +370,7 @@ impl Shared<'_> {
             lines: restart.extensions.clone(),
         };
         let yes = self.signed(&action, "start this project’s history again")?;
-        self.cloud.restart(&link.workspace, &link.project, &restart, yes)?;
+        self.cloud.restart(&link.project, &restart, yes)?;
         self.pull(Pull { answers: &super::Answers::default() })
     }
     /// Has the history `key` hold the files `loaded` has now.

@@ -24,7 +24,7 @@ export const Detail = z.object({
   /** An invite's address or @handle, as it was typed. */
   to: z.string().optional(), role: Role.optional(), from: z.string().optional(),
   extension: z.object({ id: z.string(), tree: z.string() }).optional(), /** Whose change to it was accepted. */ guests: z.array(Named).optional(), reason: z.string().optional(),
-  render: z.object({ id: Uuid }).optional(),
+  render: z.object({ id: Uuid }).optional(), branch: Named.optional(),
   /** Footage that goes, or went: how much, and from when. */
   footage: z.object({ bytes: z.number().int().nonnegative().optional(), at: IsoDate }).optional(),
 });
