@@ -37,6 +37,8 @@ use std::collections::BTreeSet;
 pub struct Sync {
     /// The project the rest is about, as the kernel names it.
     project: Option<String>,
+    /// The last pull's version, and the project as that left it.
+    pub(super) brought: Option<(pm_project_history::ObjectId, u64, u64)>,
     /// Clashes of a pull the person put off, and that pull.
     pub(crate) conflicts: Option<(Ask, Asked)>,
     /// Said to the push or pull that is still going on.
@@ -362,6 +364,16 @@ impl Controller {
     pub(super) fn edited(&self) -> bool {
         self.published.as_ref().is_some_and(|p| p.dirty)
     }
+    /// The same, but for a pull that is still being saved: nobody has that to
+    /// push.
+    pub(crate) fn edited_here(&self) -> bool {
+        self.edited() && !self.only_brought()
+    }
+    /// Whether the project is what the last pull left it as.
+    pub(crate) fn only_brought(&self) -> bool {
+        let brought = self.sync.brought.as_ref();
+        self.published.as_ref().zip(brought).is_some_and(|(p, (_, doc, revision))| *doc == p.snapshot.doc_id && *revision == p.revision())
+    }
     /// Puts how the project stands on the titlebar.
     pub(crate) fn show_sync(&mut self, cx: &App) {
         let project = self.session.as_ref().map(|s| s.project.clone());
@@ -373,7 +385,7 @@ impl Controller {
         let state = self.sharing_state(cx);
         let status = self.sharing_status(cx);
         let status = status.and_then(|status| {
-            let edited = self.edited() && took(status).is_none();
+            let edited = self.edited_here() && took(status).is_none();
             // The panel under it says more, and does it.
             let open = self.sync.panel.as_ref().is_some_and(|panel| panel.is_open());
             let half = self.sync.conflicts.is_some() || self.sync.panel.as_ref().is_some_and(|panel| panel.half());

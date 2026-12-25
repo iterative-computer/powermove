@@ -410,7 +410,7 @@ impl Controller {
         // What was undone counts as an edit, and isn't theirs to push.
         // Nor is what a pull has put in the project and is still saving.
         let own = !state.undone() && super::sync::took(status).is_none();
-        let ahead = if own { state.ahead + usize::from(self.edited()) } else { 0 };
+        let ahead = if own { state.ahead + usize::from(self.edited_here()) } else { 0 };
         let way = match Way::of(state.behind.count(), ahead) {
             Way::Same if !state.there => Way::Push,
             way => way,
@@ -599,13 +599,17 @@ impl Controller {
     /// Marks what came in between two versions on the timeline, as theirs who
     /// made it: with a pull, or a branch that was `merged`.
     pub(crate) fn pull_took(&mut self, took: Took, merged: bool, cx: &mut Context<Self>) {
-        let Some(whose) = self.sync.pulling.take() else { return };
         let Took { went, label } = took;
-        let Some(versions) = self.versions() else { return };
-        let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
         // The window hears of the pull a moment later than the kernel.
         let now = self.session.as_ref().and_then(|session| self.kernel.published(&session.project));
-        let Some(at) = now.map(|now| (now.snapshot.doc_id, now.revision())) else { return };
+        let at = now.map(|now| (now.snapshot.doc_id, now.revision()));
+        // Told more than once, and an edit may follow the first time.
+        if !merged && self.sync.brought.as_ref().is_none_or(|(version, ..)| *version != went.1) {
+            self.sync.brought = at.clone().map(|(doc, revision)| (went.1, doc, revision));
+        }
+        let (Some(whose), Some(at)) = (self.sync.pulling.take(), at) else { return };
+        let Some(versions) = self.versions() else { return };
+        let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
         let work = cx.background_spawn(async move {
             let changes = versions.changes(&State::Version(went.0), &State::Version(went.1))?;
             let authors = || history.and_then(|history| history.authors(Some(went.0), went.1).ok()).unwrap_or_default();
