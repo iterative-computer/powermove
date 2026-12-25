@@ -121,7 +121,7 @@ pub use journal::{JournalConfig, Recovered, Recovery};
 pub use kernel::{Kernel, KernelConfig, KernelFailure, OpenInfo, OpenSource, base_hash_of};
 pub use library::{LibraryProject, LibraryStore};
 pub use tx::{
-    Ack, ActorHistoryMark, Call, Caller, Continuation, Crossing, Direction, EditCall, EditResult,
+    Ack, ActorHistoryMark, BranchAt, Call, Caller, Continuation, Crossing, Direction, EditCall, EditResult,
     GestureCall, HistoryCall, KernelError, Merged, Notice, Project, RealmMessage, Reply, Request,
     SelectionCall, TxId, WorkspaceCall, Writer,
 };

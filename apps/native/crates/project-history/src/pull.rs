@@ -18,8 +18,8 @@
 //! A step may be run again after a crash in it, or after it was done, so each
 //! must come out the same when it finds its work done already.
 use crate::{
-    BranchId, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, past::Past, storage,
-    undone::Brought, write_whole,
+    BranchId, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, loads::Says, past::Past, said::Said,
+    storage, undone::Brought, write_whole,
 };
 use pm_ext_history::{Lock, ObjectId, repo::Repo};
 use pm_model::Value;
@@ -49,6 +49,12 @@ pub struct Pull {
     /// The branch this Mac is on from then on, `to` being its newest version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch: Option<BranchId>,
+    /// What [`CROSSED`] says from the moment this switch's document is in
+    /// place: until then the project is the branch's it is left from, whatever
+    /// is changed in it, and from then on the other's. Every switch has its
+    /// own: two branches can be at one version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossing: Option<String>,
     /// The undo step's name ("Pulled 3 changes from Sam").
     pub label: String,
     #[serde(flatten)]
@@ -65,15 +71,9 @@ pub struct Pull {
 /// ([`Pull::crossed`]).
 pub const CROSSED: &str = "crossed";
 impl Pull {
-    /// What [`CROSSED`] says from the moment this switch's document is in
-    /// place: until then the project is the branch's it is left from, whatever
-    /// is changed in it, and from then on the other's.
-    pub fn crossing(&self) -> Option<String> {
-        Some(format!("{} {}", self.from.filter(|_| self.switch.is_some())?, self.to))
-    }
     /// Whether `project`, the open one, is this switch's already.
     pub fn crossed(&self, project: &Value) -> bool {
-        self.crossing().is_some_and(|crossing| project.get(CROSSED).and_then(Value::as_str) == Some(&*crossing))
+        self.crossing.is_some() && project.get(CROSSED).and_then(Value::as_str) == self.crossing.as_deref()
     }
     /// Why the last try failed (`None`: it was cut short, or never tried).
     pub fn failure(&self) -> Option<&str> {
@@ -214,6 +214,7 @@ impl Stage<'_> {
             from: self.from,
             to,
             cloud,
+            crossing: switch.as_ref().map(|_| BranchId::random().to_string()),
             switch,
             label: label.to_owned(),
             brought,
@@ -244,9 +245,9 @@ impl ProjectHistory {
     /// The pull that is ready and not finished.
     pub fn pull(&self) -> Result<Option<Pull>> {
         match fs::read(self.journal()) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(storage),
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(unreadable),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(unreadable(e)),
         }
     }
     fn write_pull(&self, pull: &Pull) -> Result<()> {
@@ -308,6 +309,7 @@ impl ProjectHistory {
         let _held = self.lock()?;
         let repo = self.existing()?;
         let mut sidecar = self.sidecar()?;
+        self.said_after(&repo, pull)?;
         if let Some(branch) = &pull.switch {
             let now = repo.named(&branch.here())?;
             if now != Some(pull.to) {
@@ -325,6 +327,32 @@ impl ProjectHistory {
         fs::File::open(self.dir())?.sync_all()?;
         let _ = remove_folder(&self.staged());
         Ok(pull.to)
+    }
+    /// Notes what the version a pull or a merge puts in place says of the
+    /// pulls it holds, and which list it loads. One that is only gone over to
+    /// said it before.
+    fn said_after(&self, repo: &Repo, pull: &Pull) -> Result<()> {
+        let from = match &pull.switch {
+            Some(branch) => self.newest_on(branch)?,
+            None => pull.from,
+        };
+        if from == Some(pull.to) {
+            return Ok(());
+        }
+        let mut said = match from {
+            Some(from) => self.said_in(repo, from)?,
+            None => Said::default(),
+        };
+        if pull.brought.changes > 0 {
+            said.pulled = Some(pull.to.to_string());
+            (said.last, said.branch) = (self.pulls()?.last().map(|pull| pull.to), self.branch()?);
+        }
+        let branch = pull.switch.clone().map_or_else(|| self.branch(), Ok)?;
+        let of_its_own = Says { branch, list: pull.to.to_string() };
+        if self.loads()?.list(&of_its_own).is_some() {
+            said.loads = Some(of_its_own.list);
+        }
+        self.note_said(pull.to, &said)
     }
     /// The branch this Mac is on goes to what was pulled or merged.
     fn move_refs(&self, repo: &Repo, pull: &Pull) -> Result<()> {
@@ -363,16 +391,14 @@ impl ProjectHistory {
     /// file is now, and the cloud's version can be pulled again later. What
     /// steps already did stays (each is whole by itself); a file they saved
     /// is noticed at its next open and becomes a version. The journal is kept
-    /// under another name, whatever it holds. Not for a switch whose document
-    /// is in place ([`Pull::crossed`]): the file would be saved on the branch
-    /// it was left from.
+    /// under another name. Not for a switch whose document is in place
+    /// ([`Pull::crossed`]): the file would be saved on the branch it was left
+    /// from. Nor for what can't be read, which may be one.
     pub fn set_aside(&self) -> Result<()> {
         let _pulling = Lock::take(&self.pulling())?;
-        if self.pull_waiting() {
+        if let Some(pull) = self.pull()? {
             // Its undo step may be there already.
-            if let Ok(Some(pull)) = self.pull() {
-                self.note_journal(&pull, true)?;
-            }
+            self.note_journal(&pull, true)?;
             fs::rename(self.journal(), self.dir().join("pull-set-aside.json"))?;
             fs::File::open(self.dir())?.sync_all()?;
         }
@@ -388,6 +414,10 @@ pub fn unfinished(profile: &Path) -> Vec<ProjectHistory> {
         .collect()
 }
 
+fn unreadable(error: impl std::fmt::Display) -> Error {
+    eprintln!("[project history] pull.json: {error}");
+    Error::PullUnreadable
+}
 fn remove_folder(folder: &Path) -> Result<()> {
     match fs::remove_dir_all(folder) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),

@@ -608,12 +608,12 @@ impl Controller {
     }
     /// A pull stopped halfway and couldn't be finished either.
     fn ask_to_finish(&mut self, why: String, cx: &mut Context<Self>) {
-        let mut words = Words::new(
-            "The Last Pull Didn’t Finish",
-            format!("{why} Try again, or leave it out: the project stays as it was before it."),
-        );
+        // Nobody can tell what would be left out.
+        let unread = why == pm_project_history::Error::PullUnreadable.to_string();
+        let more = if unread { "" } else { " Try again, or leave it out: the project stays as it was before it." };
+        let mut words = Words::new("The Last Pull Didn’t Finish", format!("{why}{more}"));
         words.yes = Some(("Try Again", Some(true)));
-        words.other = Some(("Leave It Out", false));
+        words.other = (!unread).then_some(("Leave It Out", false));
         let (at, this, told) = (self.at(), cx.entity().downgrade(), std::mem::take(&mut self.sync.agent));
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| {

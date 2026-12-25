@@ -11,8 +11,8 @@
 //! `branches.json` keeps the names. A branch that was removed keeps its newest
 //! version (`refs/local/removed/<id>`), so nothing made on it is ever lost.
 use crate::{
-    Error, ObjectId, ProjectHistory, Result, Version, loads::LOADS, new_project_id, past::Past, storage,
-    undone::{PULLED, RESTORED},
+    Error, Fault, ObjectId, ProjectHistory, Result, Version, fault, loads::LOADS, new_project_id, past::Past, storage,
+    said::Said, undone::{PULLED, RESTORED},
     write_whole,
 };
 use pm_ext_history::repo::Repo;
@@ -137,14 +137,14 @@ pub(crate) struct Known {
     makers: BTreeMap<String, String>,
     /// What people called versions, by commit.
     versions: BTreeMap<String, Named>,
-    /// What the project of each branch said of the versions it holds when
-    /// this Mac left it, by branch.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    holds: BTreeMap<String, BTreeMap<String, String>>,
     /// The branches taken away with something of this Mac's on them that
     /// nobody else has.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     unsent: BTreeSet<String>,
+    /// Those being taken away for everyone. One the cloud doesn't have any
+    /// more goes from here too, whenever that is noticed.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    removing: BTreeSet<String>,
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
 }
@@ -284,15 +284,16 @@ impl ProjectHistory {
         }
         Ok(out)
     }
-    /// Makes a branch at `from`, a version kept here. This Mac stays where it
-    /// is. Another branch of that name, whatever its case, makes this one
-    /// `Name 2`.
+    /// Makes a branch at `from`, a version kept here, with what that one said
+    /// of its pulls. This Mac stays where it is. Another branch of that name,
+    /// whatever its case, makes this one `Name 2`.
     pub fn make_branch(&self, name: &str, from: ObjectId) -> Result<BranchId> {
         let _held = self.lock()?;
         let repo = self.existing()?;
         repo.version(from)?;
         let id = BranchId::random();
-        // Named before it is there, never there without a name.
+        // It is there last, with all that is known of it.
+        self.starts_as(&id, &self.said_in(&repo, from)?)?;
         self.change_known(|known| {
             let name = free(known, &repo, name, &id);
             known.branches.insert(id.to_string(), name);
@@ -300,32 +301,25 @@ impl ProjectHistory {
         repo.point(&id.here(), from, None)?;
         Ok(id)
     }
-    /// Keeps what `project`, the open one, says of the versions it holds,
-    /// before another branch's takes its place.
-    pub fn leave(&self, project: &Value) -> Result<()> {
-        let _held = self.lock()?;
-        self.says(&self.branch()?, project)
-    }
-    pub(crate) fn says(&self, branch: &BranchId, project: &Value) -> Result<()> {
-        let says = |member: &str| Some((member.to_owned(), project.get(member)?.as_str()?.to_owned()));
-        let says = [PULLED, RESTORED, LOADS].into_iter().filter_map(says).collect();
-        self.change_known(|known| drop(known.holds.insert(branch.to_string(), says)))
-    }
     /// What `branch`'s project says in `member` of the versions it holds.
     /// `project`: the open one.
     pub(crate) fn said_on(&self, branch: &BranchId, project: &Value, member: &str) -> Result<Option<String>> {
-        if self.branch()? == *branch {
-            return Ok(project.get(member).and_then(Value::as_str).map(str::to_owned));
-        }
-        Ok(self.known()?.holds.get(branch.as_str()).and_then(|says| says.get(member)).cloned())
+        let said = if self.branch()? == *branch { self.says(project)? } else { self.said_last(branch)? };
+        Ok(said.of(member).cloned())
     }
-    /// Has `project`, `branch`'s, say what it said when this Mac left it.
+    /// What `branch`'s newest version said.
+    fn said_last(&self, branch: &BranchId) -> Result<Said> {
+        match self.newest_on(branch)? {
+            Some(newest) => self.said_in(&self.existing()?, newest),
+            None => Ok(Said::default()),
+        }
+    }
+    /// Has `project`, `branch`'s newest version, say what it said then.
     pub fn come_back(&self, branch: &BranchId, project: &mut Value) -> Result<()> {
-        let known = self.known()?;
-        let says = known.holds.get(branch.as_str());
+        let said = self.said_last(branch)?;
         let members = project.as_object_mut().ok_or_else(|| storage("no project"))?;
         for member in [PULLED, RESTORED, LOADS] {
-            match says.and_then(|says| says.get(member)) {
+            match said.of(member) {
                 Some(said) => members.insert(member, said.as_str().into()),
                 None => members.remove(member),
             };
@@ -352,27 +346,69 @@ impl ProjectHistory {
         if id.is_main() || *id == self.branch()? || self.pull_waiting() {
             return Err(Error::OnBranch);
         }
-        let here = repo.named(&id.here())?;
-        let cloud = repo.named(&id.cloud())?;
-        let Some(newest) = here.or(cloud) else {
-            return Ok(());
+        self.take_away(&repo, id)
+    }
+    /// Notes that a branch is about to be taken away for everyone, or that it
+    /// wasn't: a quit in between leaves none of it undone.
+    pub fn note_removing(&self, id: &BranchId, removing: bool) -> Result<()> {
+        let _held = self.lock()?;
+        self.change_known(|known| match removing {
+            true => _ = known.removing.insert(id.to_string()),
+            false => _ = known.removing.remove(id.as_str()),
+        })
+    }
+    /// Has a branch be one that was taken away, whose newest version is this
+    /// Mac's where it has something nobody else does. Done again, it goes on
+    /// from wherever it was cut short.
+    fn take_away(&self, repo: &Repo, id: &BranchId) -> Result<()> {
+        let (here, cloud, kept) = (repo.named(&id.here())?, repo.named(&id.cloud())?, repo.named(&id.removed())?);
+        let own = match (here, cloud) {
+            (Some(here), Some(cloud)) => !repo.contains(cloud, here)?,
+            (here, _) => here.is_some(),
         };
-        let sent = match (here, cloud) {
-            (Some(here), Some(cloud)) => repo.contains(cloud, here)?,
-            (here, _) => here.is_none(),
-        };
-        if !sent {
-            self.change_known(|known| known.unsent.insert(id.to_string()))?;
+        if let Some(newest) = if own { here } else { cloud } {
+            let past = Past::of(repo)?;
+            // What was taken away before may have more in it, or something else.
+            let has_all = match kept {
+                Some(kept) => past.holds(kept, newest)?,
+                None => false,
+            };
+            if own {
+                self.change_known(|known| known.unsent.insert(id.to_string()))?;
+            }
+            if !has_all {
+                if let Some(kept) = kept
+                    && !past.holds(newest, kept)?
+                {
+                    self.keep_apart(repo, id, kept)?;
+                }
+                if !own {
+                    self.change_known(|known| known.unsent.remove(id.as_str()))?;
+                }
+                repo.point(&id.removed(), newest, kept)?;
+            }
         }
-        let kept = id.removed();
-        repo.point(&kept, newest, repo.named(&kept)?)?;
-        if let Some(here) = here {
-            repo.unname(&id.here(), here)?;
-        }
+        fault(Fault::BeforeRefs);
+        // What others have goes first: this Mac's never seems to be only that.
         if let Some(cloud) = cloud {
             repo.unname(&id.cloud(), cloud)?;
         }
-        Ok(())
+        fault(Fault::BetweenRefs);
+        if let Some(here) = here {
+            repo.unname(&id.here(), here)?;
+        }
+        self.change_known(|known| drop(known.removing.remove(id.as_str())))
+    }
+    /// Keeps `newest`, what this Mac had of `id` when it was taken away once,
+    /// as a branch of its own that was.
+    fn keep_apart(&self, repo: &Repo, id: &BranchId, newest: ObjectId) -> Result<()> {
+        let apart = BranchId::random();
+        self.change_known(|known| {
+            let name = known.branches.get(id.as_str()).cloned().unwrap_or_default();
+            known.branches.insert(apart.to_string(), name);
+            known.unsent.insert(apart.to_string());
+        })?;
+        Ok(repo.point(&apart.removed(), newest, None)?)
     }
     /// The branches taken off this Mac, with the newest version each had.
     pub fn removed_branches(&self) -> Result<Vec<(BranchId, String, Version)>> {
@@ -449,24 +485,24 @@ impl ProjectHistory {
         self.change_known(|known| {
             for (id, name, _) in there.iter().filter(|(id, ..)| !id.is_main()) {
                 known.branches.insert(id.to_string(), name.clone());
+                known.removing.remove(id.as_str());
             }
         })?;
-        for id in self.known()?.branches.keys().filter_map(|id| BranchId::new(id)) {
-            let Some(cloud) = repo.named(&id.cloud())?.filter(|_| !there.iter().any(|(known, ..)| *known == id)) else {
+        let known = self.known()?;
+        for id in known.branches.keys().filter_map(|id| BranchId::new(id)) {
+            if there.iter().any(|(there, ..)| *there == id) {
                 continue;
-            };
-            let own = match repo.named(&id.here())? {
-                Some(here) => !repo.contains(cloud, here)?,
-                None => false,
-            };
-            if !own && id != current {
-                let kept = id.removed();
-                repo.point(&kept, cloud, repo.named(&kept)?)?;
-                if let Some(here) = repo.named(&id.here())? {
-                    repo.unname(&id.here(), here)?;
-                }
             }
-            repo.unname(&id.cloud(), cloud)?;
+            let (here, cloud) = (repo.named(&id.here())?, repo.named(&id.cloud())?);
+            let own = match (here, cloud) {
+                (Some(here), Some(cloud)) => !repo.contains(cloud, here)?,
+                (here, _) => here.is_some(),
+            };
+            if id != current && (known.removing.contains(id.as_str()) || cloud.is_some() && !own) {
+                self.take_away(&repo, &id)?;
+            } else if let Some(cloud) = cloud {
+                repo.unname(&id.cloud(), cloud)?;
+            }
         }
         Ok(())
     }

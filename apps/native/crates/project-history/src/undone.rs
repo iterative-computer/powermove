@@ -8,7 +8,7 @@
 //! "Restore This Version" isn't an undo: the person asked for the old one,
 //! and [`RESTORED`] says so. [`ProjectHistory::taken_out`] then names what of
 //! the others' work that takes out.
-use crate::{BranchId, ObjectId, ProjectHistory, Result, past::Past, pull::{Pull, id}, storage, write_whole};
+use crate::{BranchId, ObjectId, ProjectHistory, Result, past::Past, pull::{Pull, id}, said::Said, storage, write_whole};
 use pm_model::{NodeKind, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -155,14 +155,21 @@ impl ProjectHistory {
             None => Ok(()),
         }
     }
-    /// Has `branch`, which was made from what is open, say of its pulls what
-    /// `project`, the open one, says: one that is undone here is there too.
-    pub fn starts_as(&self, branch: &BranchId, project: &Value) -> Result<()> {
-        let _held = self.lock()?;
-        for pull in self.pulls()? {
-            self.note(PastPull { branch: branch.clone(), ..pull })?;
+    /// Has `branch`, made from a version that said `said`, start with the
+    /// pulls there had been in that one.
+    pub(crate) fn starts_as(&self, branch: &BranchId, said: &Said) -> Result<()> {
+        let mut pulls = self.all_pulls()?;
+        let mut own: HashMap<_, _> = pulls.iter().filter(|pull| pull.branch == said.branch).map(|pull| (pull.to, pull.clone())).collect();
+        let (mut had, mut next) = (vec![], said.last);
+        while let Some(pull) = next.and_then(|to| own.remove(&to)) {
+            next = pull.brought.before;
+            had.push(PastPull { branch: branch.clone(), ..pull });
         }
-        self.says(branch, project)
+        if had.is_empty() {
+            return Ok(());
+        }
+        pulls.extend(had.into_iter().rev());
+        self.write_pulls(&pulls)
     }
     fn note(&self, mut pull: PastPull) -> Result<()> {
         let mut pulls = self.all_pulls()?;
@@ -174,7 +181,10 @@ impl ProjectHistory {
             }
         }
         pulls.push(pull);
-        let bytes = serde_json::to_vec(&pulls).map_err(storage)?;
+        self.write_pulls(&pulls)
+    }
+    fn write_pulls(&self, pulls: &[PastPull]) -> Result<()> {
+        let bytes = serde_json::to_vec(pulls).map_err(storage)?;
         write_whole(&self.dir.join("pulls.json"), &bytes)
     }
 

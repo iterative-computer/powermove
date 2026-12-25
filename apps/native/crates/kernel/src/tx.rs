@@ -158,11 +158,17 @@ impl Request {
     }
 }
 
-/// From one branch of a project to another: the version each is at.
+/// From one branch of a project to another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Crossing {
-    pub from: String,
-    pub to: String,
+    pub from: BranchAt,
+    pub to: BranchAt,
+}
+/// A branch, and the version it is at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchAt {
+    pub branch: String,
+    pub version: String,
 }
 /// What a branch becomes with another merged into it.
 #[derive(Clone, Debug)]

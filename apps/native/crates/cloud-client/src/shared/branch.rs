@@ -39,9 +39,9 @@ const TRIES: usize = 5;
 
 /// The project of another branch, in place of this one's.
 pub struct Cross<'a> {
-    /// The versions the two branches are at.
-    pub from: ObjectId,
-    pub to: ObjectId,
+    /// The two branches, and the version each is at.
+    pub from: (BranchId, ObjectId),
+    pub to: (BranchId, ObjectId),
     pub project: Value,
     pub fonts: &'a FontsLock,
     /// What is merged into that branch right away, in one undo step of that
@@ -114,11 +114,7 @@ impl Shared<'_> {
                 self.saved()?.0
             }
         };
-        let id = self.history.make_branch(name, from)?;
-        if self.history.head()? == Some(from) {
-            self.history.starts_as(&id, &self.mac.open().map_err(Error::Here)?.project)?;
-        }
-        Ok(id)
+        Ok(self.history.make_branch(name, from)?)
     }
     /// Merges `from` into `into`, which this Mac is on after it: one version
     /// there, and one undo step. The answers' "ours" is `into`.
@@ -352,7 +348,13 @@ impl Shared<'_> {
                 return Err(Error::Here("Somebody worked on this branch meanwhile. Look at it again first.".into()));
             }
             if let Some(now) = now {
-                self.transfer.ask(|_| self.cloud.remove_branch(&link.project, &id, &now))?;
+                // An answer that is lost leaves it to the next look.
+                self.history.note_removing(branch, true)?;
+                let gone = self.transfer.ask(|_| self.cloud.remove_branch(&link.project, &id, &now));
+                if let Err(Error::Refused(_)) = &gone {
+                    self.history.note_removing(branch, false)?;
+                }
+                gone?;
             }
         }
         Ok(self.history.remove_branch(branch)?)
@@ -569,7 +571,6 @@ impl Finish<'_, '_> {
         }
         self.copies_as(from)?;
         let local = history.with_local(&live.local).map_err(said)?;
-        history.leave(&open.project).map_err(said)?;
         let list = |at| {
             let lock = shared.lock_of(Some(at)).map_err(said)?.value();
             Ok::<_, String>(List { at, lock, label: None })
@@ -578,8 +579,8 @@ impl Finish<'_, '_> {
         let project = |files: &Files| -> Done<Value> {
             let mut project = joined(shared, files, &local, &open.project, None, &writes.files).map_err(said)?;
             history.come_back(branch, &mut project).map_err(said)?;
-            if let (Some(members), Some(crossing)) = (project.as_object_mut(), pull.crossing()) {
-                members.insert(CROSSED, crossing.into());
+            if let (Some(members), Some(crossing)) = (project.as_object_mut(), &pull.crossing) {
+                members.insert(CROSSED, crossing.as_str().into());
             }
             Ok(project)
         };
@@ -600,8 +601,8 @@ impl Finish<'_, '_> {
             })
             .map_err(said)?;
         let cross = Cross {
-            from,
-            to: onto,
+            from: (leaves.branch, from),
+            to: (goes.branch, onto),
             project: opened,
             fonts: &fonts_there,
             merged: merged.map(|merged| (merged, &fonts, &*pull.label)),

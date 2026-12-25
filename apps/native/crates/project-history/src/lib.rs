@@ -53,6 +53,7 @@ mod media;
 mod past;
 pub mod pull;
 mod restore;
+mod said;
 mod share;
 mod small;
 #[cfg(test)]
@@ -73,6 +74,7 @@ pub use small::{SmallCopy, known_as};
 pub use touched::{Touched, person};
 
 use past::{Past, commit_for};
+use said::Said;
 
 /// The profile folder that holds every project's history.
 pub const FOLDER: &str = "project-history";
@@ -108,6 +110,8 @@ pub enum Error {
     Moved,
     /// A pull is being finished: nothing else may move the history.
     PullUnfinished,
+    /// What is left of one can't be read.
+    PullUnreadable,
     /// A shared project whose first version is still on its way here.
     Arriving,
     /// An original's bytes are not the ones the project names.
@@ -126,6 +130,9 @@ impl std::fmt::Display for Error {
             Self::Storage => "The project’s history couldn’t be read or saved.",
             Self::Moved => "The project changed in the meantime. Nothing was changed.",
             Self::PullUnfinished => "A pull of this project isn’t finished yet.",
+            Self::PullUnreadable => {
+                "What was left of a pull or a switch can’t be read. Your file is as you saved it, and nothing goes into the project’s history until it can. To go on now, save the project as another file."
+            }
             Self::Arriving => "This project is still arriving.",
             Self::MediaChanged => "The file on disk isn’t the one this project uses any more.",
             Self::NoBranch => "That branch isn’t in this project any more.",
@@ -352,13 +359,14 @@ impl ProjectHistory {
         author: &Author,
         message: &str,
     ) -> Result<Committed> {
-        self.make(on, files, author, message, None, false)
+        self.make(on, files, author, message, None, None, false)
     }
     /// [`ProjectHistory::commit`] of what was read from `file`, which is noted
     /// last, whether or not it made a version: a crash in between leaves a
     /// file that doesn't match, whose next commit finds its version already
-    /// made. `instead`: the files say more of what `on` holds, so they take
-    /// its place while only this Mac has it.
+    /// made. `said`: what the project says that the files don't. `instead`: the
+    /// files say more of what `on` holds, so they take its place while only
+    /// this Mac has it.
     pub(crate) fn make(
         &self,
         on: Option<ObjectId>,
@@ -366,6 +374,7 @@ impl ProjectHistory {
         author: &Author,
         message: &str,
         file: Option<SavedFile>,
+        said: Option<Said>,
         instead: bool,
     ) -> Result<Committed> {
         let _held = self.lock()?;
@@ -380,7 +389,12 @@ impl ProjectHistory {
         }
         let tree = repo.store(&plain(files))?;
         let done = match head {
-            Some(head) if repo.version(head)?.tree == tree => Committed::Already(head),
+            Some(head) if repo.version(head)?.tree == tree => {
+                if let Some(said) = said.filter(|said| self.said_in(&repo, head).as_ref() != Ok(said)) {
+                    self.note_said(head, &said)?;
+                }
+                Committed::Already(head)
+            }
             _ => {
                 let old = match head {
                     Some(head) if instead && self.replaceable(&repo, head)? => Some(head),
@@ -394,6 +408,9 @@ impl ProjectHistory {
                     None => repo.commit(tree, head.as_slice(), author, message, &[])?,
                 };
                 repo.flush(tree, head, commit)?;
+                if let Some(said) = said {
+                    self.note_said(commit, &said)?;
+                }
                 fault(Fault::BeforeNamed);
                 repo.point(&main, commit, head)?;
                 Committed::New(commit)

@@ -1154,19 +1154,49 @@ fn retired_externals_ask_their_realm_for_cleanup() {
     );
 }
 
-fn cross(p: &mut Project, from: &str, to: &str) {
+fn cross(p: &mut Project, from: (&str, &str), to: (&str, &str)) {
+    let side = |(branch, version): (&str, &str)| pm_kernel::BranchAt { branch: branch.into(), version: version.into() };
     let store = p.store();
     let crossing = Call::TakeBranch {
         file_project: "P".into(),
         project: store.root().unwrap().to_value(),
         fonts: None,
-        crossing: pm_kernel::Crossing { from: from.into(), to: to.into() },
+        crossing: pm_kernel::Crossing { from: side(from), to: side(to) },
         merged: None,
         expected_revision: store.revision(),
         expected_document: store.doc_id(),
     };
     let reply = call(p, native(), crossing).reply;
     assert!(matches!(reply, Reply::Applied { .. }), "{reply:?}");
+}
+
+/// Two branches at one version, visited again and again.
+#[test]
+fn equal_branches_each_keep_their_own_steps() {
+    let (main, short) = (("main", "1"), ("short", "1"));
+    let mut p = project();
+    call(&mut p, native(), transact(opacity("layer0", 1.0)));
+    call(&mut p, native(), transact(opacity("layer0", 2.0)));
+    call(&mut p, native(), HistoryCall::Undo);
+    // How many can be undone, and redone.
+    let steps = |p: &Project| {
+        let history = p.store().history();
+        (history.applied(), history.len() - history.applied())
+    };
+    for _ in 0..2 {
+        cross(&mut p, main, short);
+        assert_eq!(steps(&p), (1, 0));
+        cross(&mut p, short, main);
+        assert_eq!(steps(&p), (1, 1));
+    }
+    cross(&mut p, main, short);
+    call(&mut p, native(), HistoryCall::Clear);
+    cross(&mut p, short, main);
+    call(&mut p, native(), HistoryCall::Redo);
+    assert_eq!(steps(&p), (2, 0));
+    call(&mut p, native(), HistoryCall::Undo);
+    cross(&mut p, main, short);
+    assert_eq!(steps(&p), (0, 0));
 }
 
 #[test]
@@ -1177,11 +1207,11 @@ fn an_external_step_two_branches_have_stays_until_both_let_it_go() {
     external(&mut p, page(), 4, true);
     let Reply::Continuation(c) = call(&mut p, page(), HistoryCall::Undo).reply else { panic!() };
     call(&mut p, page(), Call::ExternalDone { ticket: c.ticket, ok: true, message: None });
-    cross(&mut p, "main", "main");
+    cross(&mut p, ("main", "1"), ("short", "1"));
     call(&mut p, native(), transact(opacity("layer0", 1.0)));
     call(&mut p, native(), HistoryCall::Clear);
     assert_eq!(p.take_outbox(), vec![]);
-    cross(&mut p, "short", "main");
+    cross(&mut p, ("short", "2"), ("main", "1"));
     let Reply::Continuation(c) = call(&mut p, page(), HistoryCall::Redo).reply else { panic!() };
     assert_eq!((c.handle, c.direction), (4, Direction::Redo));
     call(&mut p, page(), Call::ExternalDone { ticket: c.ticket, ok: true, message: None });
