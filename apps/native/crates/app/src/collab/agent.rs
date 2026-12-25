@@ -18,6 +18,7 @@ use gpui::{App, WeakEntity};
 use pm_agents::inference::Billing;
 use pm_cloud_client::{
     Cloud, Error,
+    shared::render::render_people,
     wire::{
         Time, Uuid,
         people::{Person, Project, ReceivedInvite, Role, Workspace, WorkspaceMember, WorkspaceRole},
@@ -25,6 +26,7 @@ use pm_cloud_client::{
     },
 };
 use pm_mcp::services::VideoOptions;
+use pm_project_history::BranchId;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -36,6 +38,7 @@ const LOOK: Duration = Duration::from_millis(250);
 pub struct Link {
     pub project: Option<Uuid>,
     pub workspace: Option<Uuid>,
+    pub branch: BranchId,
 }
 type Prepares<T> = Result<T, String>;
 fn why(error: Error) -> String {
@@ -577,7 +580,7 @@ impl Request<'_> {
     fn render(&self) -> Prepares<Prepared> {
         let (who, project) = (self.text("who")?, self.project()?);
         let video = VideoOptions::parse(&self.request["video"]).map_err(|error| error.message)?;
-        let could = self.cloud.render_people(&project.id).map_err(why)?;
+        let could = render_people(self.cloud, &project.id, &self.link.branch).map_err(why)?;
         if could.commit.is_none() {
             return Err("Nobody else has this project yet: ask to “push” it first.".into());
         }
@@ -803,8 +806,8 @@ mod tests {
     /// A project of the team's, one the person is a guest of, and one nobody
     /// shared.
     fn links() -> [Link; 3] {
-        let shared = |project| Link { project: Some(uuid(project)), workspace: Some(uuid(fake::STUDIO)) };
-        [shared(21), Link { project: Some(uuid(31)), workspace: None }, Link::default()]
+        let shared = |project| Link { project: Some(uuid(project)), workspace: Some(uuid(fake::STUDIO)), ..Link::default() };
+        [shared(21), Link { project: Some(uuid(31)), ..Link::default() }, Link::default()]
     }
     fn asks(cloud: &Cloud, link: &Link, request: Value) -> Prepares<String> {
         prepare(cloud, &request, link, fake::ME).map(|prepared| prepared.asks)

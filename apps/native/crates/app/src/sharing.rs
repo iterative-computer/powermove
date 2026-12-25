@@ -382,6 +382,7 @@ impl Controller {
         Link {
             project: kept.cloud_project.and_then(Uuid::new),
             workspace: kept.workspace.and_then(Uuid::new),
+            branch: kept.branch,
         }
     }
     pub(crate) fn sharing_name(&self) -> Option<String> {
