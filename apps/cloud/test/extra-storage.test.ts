@@ -2,7 +2,9 @@ import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { rowsOf } from '../src/db/list';
 import { creditLedger, storageAccounts, workspaces } from '../src/db/schema';
-import { storageBalance } from '../src/billing/storage';
+import { EXTRA_STORAGE } from '../src/billing/plans';
+import { monthlyCents, monthNano, storageBalance } from '../src/billing/storage';
+import prices from '../../../packages/registry/test/fixtures/storage-prices.json';
 import { runGc } from '../src/gc';
 import type { Data } from '../src/db/client';
 import { answer, cards, pay, portal, signer, state, unheard, type Person, type Stack } from './billing-helpers';
@@ -10,29 +12,48 @@ import { GB, on } from './storage-fixture';
 
 /** Another person's yes to so many GB. */
 const signedLimit = async (data: Data, s: Stack, who: Person, workspaceId: string, as: (who: Person) => Record<string, string>, gb: number) => {
-  const sign = await signer(s, data, who), bytes = String(gb * GB), cents = String(gb * 3);
+  const sign = await signer(s, data, who), bytes = String(gb * GB), cents = String(monthlyCents(gb * GB));
   expect((await s.request('/v2/billing/storage', { json: { limitBytes: gb * GB } }, { ...as(who), ...await sign('raise_storage_limit', { workspaceId, bytes, cents }) })).status).toBe(200);
 };
+
+test('half a cent never drifts: a month is exact to the nano, and a limit is signed for in the same cents as in the app', () => {
+  expect(prices.centsPerGb).toBe(EXTRA_STORAGE.centsPerGb);
+  expect(prices.prices.map(([gb]) => [gb!, monthlyCents(gb! * GB)])).toEqual(prices.prices as [number, number][]);
+  // 25 nano-USD for 1000 bytes: only a part of one is rounded up.
+  const exact = (bytes: number) => Number((BigInt(bytes) * 25n + 999n) / 1000n);
+  const wrong = [];
+  for (let gb = 1; gb <= 10_000; gb++) for (const bytes of [gb * GB, gb * GB - 1, gb * GB + 1, gb * 987_654_321]) if (monthNano(bytes) !== exact(bytes)) wrong.push(bytes);
+  expect(wrong).toEqual([]);
+});
+
+test('a month that comes to whole steps is charged those, and not one more: at once, and with the days ahead', on(async ({ upload, limit, payments, days, run }) => {
+  await limit(1000); await upload(250);
+  expect((await upload(800)).status).toBe(200);
+  expect((await payments()).map(({ cents }) => cents)).toEqual([2000]);
+  // All of it used up: 800 GB for 45 days is $30.
+  await days(30); await run();
+  expect((await payments()).map(({ cents }) => cents)).toEqual([2000, 3000]);
+}));
 
 test('nothing past the plan is stored, or paid for, until its cardholder says how much, and signs for it', on(async ({ s, other, upload, limit, storage, as, id, payments }) => {
   expect((await upload(250)).status).toBe(200);
   expect(await answer(await upload(1))).toEqual([413, 'storage_full']);
-  expect(await storage()).toMatchObject({ limit: 250 * GB, extra: { limit: 0, most: 1000 * GB, stored: 0, balanceCents: 0, centsPerGb: 3, payment: null } });
+  expect(await storage()).toMatchObject({ limit: 250 * GB, extra: { limit: 0, most: 1000 * GB, stored: 0, balanceCents: 0, centsPerGb: 2.5, payment: null } });
   const plain = (bytes: unknown, who = s.user) => s.request('/v2/billing/storage', { json: { limitBytes: bytes } }, as(who)).then(answer);
   expect(await plain(100 * GB)).toEqual([403, 'person_required']);
   // Signed for another price than what is asked.
-  expect(await answer(await limit(100, 299))).toEqual([403, 'person_required']);
+  expect(await answer(await limit(100, 249))).toEqual([403, 'person_required']);
   expect(await plain(0, other)).toEqual([403, 'not_cardholder']);
   expect(await plain(-1)).toEqual([400, 'bad_request']);
-  expect(await answer(await limit(1001, 3003))).toEqual([409, 'limit_too_high']);
+  expect(await answer(await limit(1001, 2503))).toEqual([409, 'limit_too_high']);
   // A workspace that isn't on Aero has none to sell.
   expect(await answer(await s.request('/v2/billing/storage', { json: { limitBytes: 0 } }))).toEqual([200, undefined]);
-  expect(await (await limit(100)).json()).toMatchObject({ limit: 100 * GB, limitCents: 300 } as never);
+  expect(await (await limit(100)).json()).toMatchObject({ limit: 100 * GB, limitCents: 250 } as never);
   // Agreed, still nothing is charged until something is stored.
   expect((await payments()).length).toBe(0);
   expect((await upload(10)).status).toBe(200);
   expect((await payments()).map(({ state, cents, workspaceId }) => [state, cents, workspaceId])).toEqual([['paid', 500, id]]);
-  expect(await storage()).toMatchObject({ used: 260 * GB, extra: { stored: 10 * GB, storedCents: 30, balanceCents: 500, payment: null } });
+  expect(await storage()).toMatchObject({ used: 260 * GB, extra: { stored: 10 * GB, storedCents: 25, balanceCents: 500, payment: null } });
   expect((await storage(other)).extra.payment).toBeNull();
   // Less takes no signature.
   expect(await plain(5 * GB)).toEqual([200, undefined]);
@@ -40,9 +61,9 @@ test('nothing past the plan is stored, or paid for, until its cardholder says ho
 }));
 
 test('the balance always covers 30 days: days are charged once however the runs come, and it is topped up before it is short', on(async ({ s, id, upload, limit, days, run, payments, storage }, data) => {
-  await limit(1000, 3000);
-  await upload(250); await upload(400);
-  // 400 GB for a month is $12: three steps.
+  await limit(1000, 2500);
+  await upload(250); await upload(480);
+  // 480 GB for a month is $12: three steps.
   expect((await payments()).map(({ cents }) => cents)).toEqual([1500]);
   const balance = async () => Math.round(await storageBalance(data.db, id) / 1e7);
   await days(5); await run();
@@ -73,9 +94,9 @@ test('many uploads at once are paid for once each byte, by few charges, and neve
   // At the limit, each month costs what is stored, whatever the steps.
   for (let i = 0; i < 24; i++) { await days(5); await run(); }
   const spent = rowsOf<{ nano: string }>(await data.db.execute(sql`select sum(cost_nano_usd) as nano from credit_ledger where pool = 'storage'`))[0]!;
-  expect(Math.round(Number(spent.nano) / 1e7)).toBe(4 * 900);
+  expect(Math.round(Number(spent.nano) / 1e7)).toBe(4 * 750);
   const paid = (await payments()).reduce((sum, { cents }) => sum + cents, 0);
-  expect(paid).toBeGreaterThanOrEqual(3600 + 900); expect(paid).toBeLessThanOrEqual(3600 + 1350 + 500);
+  expect(paid).toBeGreaterThanOrEqual(3000 + 750); expect(paid).toBeLessThanOrEqual(3000 + 1125 + 500);
 }));
 
 test('a guest’s upload is never charged for; a clip can be swapped at the limit, and that frees nothing', on(async ({ guest, upload, limit, payments, storage, hold }, data) => {
@@ -142,7 +163,7 @@ test('refunded or disputed, the balance loses it once, uploads stop, and the car
   for (const event of s.stripe.state.events) await s.stripe.redeliver(event.id);
   expect(await cents()).toBe(250);
   await days(3); await run();
-  expect([await cents(), (await payments()).length]).toEqual([220, 1]);
+  expect([await cents(), (await payments()).length]).toEqual([225, 1]);
   await s.stripe.refund(first!.invoiceId!);
   // What was used can't be taken back out: it ends at nothing, never below.
   expect([await cents(), (await storage()).used]).toEqual([0, 350 * GB]);
@@ -161,7 +182,7 @@ test('refunded or disputed, the balance loses it once, uploads stop, and the car
 }));
 
 test('a payment that stops halfway is taken up again, and charged once', on(async ({ s, upload, limit, payments, days }) => {
-  await limit(1000, 3000); await upload(250);
+  await limit(1000, 2500); await upload(250);
   for (const step of [/POST \/v1\/invoiceitems/, /finalize/, /\/pay$/]) {
     const before = (await payments()).length;
     s.stripe.failRequests(step);
@@ -181,7 +202,7 @@ test('a payment that stops halfway is taken up again, and charged once', on(asyn
 test('the card goes with its holder: nothing more is charged to it, and what is paid still counts', on(async ({ s, id, other, customer, upload, limit, payments, days, run, as }, data) => {
   await limit(100); await upload(250); await upload(100);
   s.stripe.setCard(customer, 'declines');
-  await days(29); await run();
+  await days(31); await run();
   expect((await payments()).at(-1)!.state).toBe('open');
   await data.db.execute(sql`update workspace_members set role = 'member' where user_id = ${s.user.id} and workspace_id = ${id}::uuid`);
   await runGc(data, s.env); await s.stripe.settled();
@@ -196,14 +217,14 @@ test('the card goes with its holder: nothing more is charged to it, and what is 
 }));
 
 test('a payment is only for who agreed to it, and for as much: the next cardholder never pays it, nor the same one after agreeing to less', on(async ({ s, id, other, customer, subscription, upload, limit, payments, days, as }, data) => {
-  await limit(1000, 3000); await upload(250);
+  await limit(1000, 2500); await upload(250);
   const stops = async () => { s.stripe.failRequests(/POST \/v1\/invoiceitems/); expect((await upload(900)).status).toBe(500); s.stripe.failRequests(null); await days(1 / 24); };
   await stops();
-  expect((await payments()).map(({ state, cents }) => [state, cents])).toEqual([['starting', 3000]]);
-  expect((await limit(10, 30)).status).toBe(200);
+  expect((await payments()).map(({ state, cents }) => [state, cents])).toEqual([['starting', 2500]]);
+  expect((await limit(10, 25)).status).toBe(200);
   expect((await upload(1)).status).toBe(200);
-  expect((await payments()).map(({ state, cents }) => [state, cents])).toEqual([['void', 3000], ['paid', 500]]);
-  await limit(1000, 3000); await stops();
+  expect((await payments()).map(({ state, cents }) => [state, cents])).toEqual([['void', 2500], ['paid', 500]]);
+  await limit(1000, 2500); await stops();
   await data.db.execute(sql`update workspace_members set role = 'member' where user_id = ${s.user.id} and workspace_id = ${id}::uuid`);
   expect((await s.request('/v2/billing/portal', { method: 'POST' }, as(other))).status).toBe(200);
   // Their own card, and their own yes to a little.
@@ -212,7 +233,7 @@ test('a payment is only for who agreed to it, and for as much: the next cardhold
   await signedLimit(data, s, other, id, as, 400);
   expect((await upload(300, other)).status).toBe(200);
   expect(cards(s, customer)).toBe(1);
-  expect((await payments()).map(({ state, cents, userId }) => [state, cents, userId === other.id])).toEqual([['void', 3000, false], ['paid', 500, false], ['void', 2500, false], ['paid', 500, true]]);
+  expect((await payments()).map(({ state, cents, userId }) => [state, cents, userId === other.id])).toEqual([['void', 2500, false], ['paid', 500, false], ['void', 2000, false], ['paid', 500, true]]);
   // Nothing of the ones that died can be paid at Stripe either.
   expect([...s.stripe.state.invoices.values()].filter((invoice) => invoice.metadata?.storage_payment && invoice.status === 'open')).toEqual([]);
 }));
@@ -230,7 +251,7 @@ test('a refund we heard of before the payment itself takes back what it was, tax
 test('an old payment sent again gives nothing back once its workspace is deleted; one nobody had anything of is', on(async ({ s, id, customer, upload, limit, payments, days }, data) => {
   await limit(100); await upload(300);
   const [used] = await payments();
-  await days(90); s.stripe.setCard(customer, 'declines'); await upload(1);
+  await days(110); s.stripe.setCard(customer, 'declines'); await upload(1);
   const open = (await payments()).at(-1)!, refunded = (invoice: string) => s.stripe.state.charges.get(s.stripe.state.invoices.get(invoice)!.charge)!.amount_refunded, paid = (invoice: string) => s.stripe.state.events.find(({ type, data }) => type === 'invoice.paid' && data.object.id === invoice)!.id;
   await unheard(s, () => s.stripe.payInvoice(open.invoiceId!));
   await data.db.update(workspaces).set({ deletedAt: new Date() }).where(eq(workspaces.id, id));
