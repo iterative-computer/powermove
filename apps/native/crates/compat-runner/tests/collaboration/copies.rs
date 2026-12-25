@@ -18,7 +18,7 @@ fn held() -> Pair {
     let p = pair("held", &[layer("a", Some("glow.look")), layer("b", None)], |mac| {
         mac.extension("glow", &[("index.js", &glow("library", "", ""))]);
     });
-    p.one.hold("glow", &glow("Main", "", ""));
+    p.one.holds(&glow("Main", "", ""));
     p.one.push_as(None, yes_to_guests);
     p.one.branch_off("Short");
     p.one.change_extension("glow", "index.js", &glow("Short", "", ""));
@@ -26,6 +26,20 @@ fn held() -> Pair {
     p
 }
 impl Desk {
+    /// The project holds a Glow of its own, made from the library's newest.
+    fn holds(&self, text: &str) {
+        let id = self.hold("glow", text);
+        let history = History::new(&self.profile);
+        let key = pm_ext_history::key(&self.profile.join("extensions/glow"), "glow");
+        let project = &self.here.mac.project;
+        let from = |registry: &Registry| history.line(&key, registry.workspace(project).unwrap());
+        let held = history.lock().unwrap();
+        Registry::change(&self.profile, &held, |registry| {
+            let from = from(registry)?.unwrap().to_string();
+            registry.put_copy(project, id.as_str(), "glow", Some(&from))
+        })
+        .unwrap();
+    }
     /// The files of `id` that load.
     fn runs(&self, id: &str) -> Option<String> {
         let registry = Registry::read(&self.profile).unwrap();
@@ -111,7 +125,8 @@ fn an_edit_to_a_copy_stays_on_the_branch_it_was_made_on() {
     // Ada has each of them, in the right place.
     p.two.pull();
     p.two.state();
-    for (name, says) in [("Main", glow("Main", "", "")), ("Short", edited), ("Main", glow("Main", "", ""))] {
+    assert_eq!(p.two.runs("glow"), Some(glow("Main", "", "")));
+    for (name, says) in [("Short", edited), ("Main", glow("Main", "", ""))] {
         p.two.switch(name);
         assert_eq!(p.two.runs("glow"), Some(says), "{name}");
     }
@@ -135,7 +150,7 @@ fn a_guest_goes_back_to_what_everyone_has() {
     assert_eq!((p.two.state().ahead, p.two.state().behind.count()), (0, 0));
 
     // Sam looks at it without saying yes to it, and Main's runs as before.
-    p.one.hold("glow", &glow("Main", "", ""));
+    p.one.holds(&glow("Main", "", ""));
     p.one.push_as(None, yes_to_guests);
     p.one.state();
     for (name, says, trusts) in [("Short", &hers, false), ("Main", &glow("Main", "", ""), true), ("Short", &hers, false)] {
@@ -143,7 +158,6 @@ fn a_guest_goes_back_to_what_everyone_has() {
         assert_eq!((p.one.runs("glow").as_ref(), p.one.trusts("glow")), (Some(says), trusts), "{name}");
     }
     // What the others do to Main's afterwards is added to Main's.
-    p.two.switch("Main");
     p.two.pull();
     p.two.change_extension("glow", "index.js", &glow("Main", "", "Ada's"));
     p.two.push();
@@ -176,7 +190,7 @@ fn a_merge_brings_both_edits_of_a_copy() {
         let answers = Answers { extensions: conflicts.extensions[0].1.iter().map(theirs).collect(), ..Answers::default() };
         let done = desk.merge("Short", "Main", &answers);
         assert!(matches!(done, Pulled::Done(_)), "{done:?}");
-        assert_eq!(desk.runs("glow"), Some(glow("Main", "Main's", "Short again")));
+        assert_eq!(desk.runs("glow"), Some(glow("Main", "", "Short again")));
     });
     p.one.push_as(None, yes_to_guests);
     p.two.pull();
