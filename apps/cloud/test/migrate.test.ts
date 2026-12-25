@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Client } from 'pg';
 import { migrate, pieces, type Progress } from '../scripts/lib/migrate';
 
@@ -79,4 +79,28 @@ real('two runs at once: the second says so', async () => {
   write(things);
   await db.query(`select pg_advisory_lock(hashtext('powermove-migrations'))`);
   await expect(run()).rejects.toThrow('Another migration is running.');
+});
+
+real('a Library that was its person’s is their default workspace’s, with their Macs, their links and their Store list', async () => {
+  await migrate(own as string, { until: '0025_every_guest_and_what_was_blocked' });
+  await db.query(`insert into "user" (id, name, email) values ('ann', 'Ann', 'ann@example.com'), ('bo', 'Bo', 'bo@example.com')`);
+  const [ann, bo] = (await rows(`select id from workspaces order by personal_of`)).map((row) => row.id), glow = 'ext_00000001-0000-4000-8000-000000000000';
+  const [{ id: studio }] = await rows(`insert into workspaces (name) values ('Studio') returning id`);
+  await db.query(`insert into workspace_members (workspace_id, user_id, role) values ($1, 'ann', 'owner')`, [studio]);
+  const [{ id: key }] = await rows(`insert into person_keys (user_id, name, public_key) values ('ann', 'Desk', 'k') returning id`), [{ id: mac }] = await rows(`insert into library_macs (user_id, person_key_id, public_key) values ('ann', '${key}', 'm') returning id`);
+  await db.query(`insert into libraries (workspace_id, on_since, store, store_revision, store_at, store_mac) values ($1, now(), '[{"edited":true}]', 3, '2026-01-02', $2), ($3, null, '[]', 0, null, null)`, [ann, mac, bo]);
+  await db.query(`insert into workspace_extensions (workspace_id, id, extension_id, commit, removed_at) values ($1, $2, 'glow', $3, now())`, [ann, glow, 'a'.repeat(40)]);
+  await db.query(`insert into workspace_extensions (workspace_id, id, extension_id, commit) values ($1, 'ext_t', 'glow', $2)`, [studio, 'b'.repeat(40)]);
+  await db.query(`insert into library_links (user_id, id, extension_id, workspace_id, team_id) values ('ann', $1, 'glow', $2, 'ext_t')`, [glow, studio]);
+
+  await migrate(own as string);
+  expect(await rows('select workspace_id, user_id, on_since is not null as on from libraries order by user_id')).toEqual([{ workspace_id: ann, user_id: 'ann', on: true }, { workspace_id: bo, user_id: 'bo', on: false }]);
+  expect(await rows('select id, workspace_id, user_id from library_macs')).toEqual([{ id: mac, workspace_id: ann, user_id: 'ann' }]);
+  expect(await rows('select user_id, items, revision, mac from store_lists')).toEqual([{ user_id: 'ann', items: [{ edited: true }], revision: 3, mac }]);
+  expect(await rows('select home_id, workspace_id from library_links')).toEqual([{ home_id: ann, workspace_id: studio }]);
+  expect(await rows('select removed_by, removed_role from workspace_extensions order by id')).toEqual([{ removed_by: 'ann', removed_role: 'owner' }, { removed_by: null, removed_role: null }]);
+  // Out of the workspace, nothing of theirs syncs it or is kept together with it.
+  await db.query(`delete from workspace_members where workspace_id = $1`, [ann]);
+  expect([await rows(`select 1 from libraries where user_id = 'ann'`), await rows('select 1 from library_macs'), await rows('select 1 from library_links')]).toEqual([[], [], []]);
+  expect(await rows('select revision, mac from store_lists')).toEqual([{ revision: 3, mac: null }]);
 });

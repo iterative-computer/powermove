@@ -173,11 +173,11 @@ export const Sync = {
    * original, or that names one the project didn't know without a stored, smaller proxy. The original goes in `driveMedia`;
    * `noProxy` says the person was told this one gets none and stays where it is.
    *
-   * An extension a member is the first to bring to a team's workspace, on a line (`from` null) or held in the project, shows
-   * its source to the team: the push then needs `share_extension` for all of them. Without one it is checked first and
-   * refused (`person_required`) only if it would go through, with the `extensions` to name in the subject, so ask the person
-   * then and send it again. Each library's copy has an id of its own: `bad_extension` for one that another library of the
-   * caller's has. A line of the caller's own Library needs the Mac's signature while Library sync is on (library.ts).
+   * An extension that is new to the workspace, on a line (`from` null) or held in the project, shows its source to everyone
+   * in it: with others there, or invited, the push then needs `share_extension` for all of them. Without one it is checked
+   * first and refused (`person_required`) only if it would go through, with the `extensions` to name in the subject, so ask
+   * the person then and send it again. Each workspace's copy has an id of its own: `bad_extension` for one that is another's.
+   * While the caller syncs the workspace's Library, moving its lines needs their Mac's signature (library.ts).
    */
   Push: {
     Req: Req(Project, z.object({

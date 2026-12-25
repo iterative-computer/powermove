@@ -28,7 +28,7 @@ export const ApiErrorBody = z.discriminatedUnion('error', [
   simple('permission_undeclared').extend({ findings: z.array(z.object({ path: z.string(), line: z.number().int().positive(), capability: Permission.extract(['network', 'clipboard', 'project:write', 'full-access']) })) }),
   simple('limit_exceeded').extend({ code: limitCode }),
   simple('client_too_old').extend({ minimum: z.string() }),
-  /** The account is the only owner of these teams: each needs another owner, or to be deleted, first. */
+  /** The account alone owns these workspaces, and others are in them (`Me.Delete`). */
   simple('sole_owner').extend({ workspaces: z.array(z.object({ id: z.string(), name: z.string() })) })
 ]);
 export type ApiErrorBody = z.infer<typeof ApiErrorBody>;

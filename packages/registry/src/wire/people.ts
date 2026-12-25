@@ -5,7 +5,7 @@ import { NoContent, Empty, Req } from './req';
 /* Everything under /v2 fails as `{"error":{"code","reason"?}}`. The people routes' codes:
    unauthorized 401 · not_found 404 (it isn't there, or isn't the caller's to know of) · suspended 403 · owners_only 403 ·
    members_only 403 · person_required 403 (a signature is missing or no good; see person.ts) · plan_required 402 (the
-   workspace's plan doesn't include this) · own_workspace 409 (only ever its person) · last_owner 409 ·
+   workspace's plan doesn't include this) · last_workspace 409 (a person always owns one) · last_owner 409 ·
    limit_reached 409, its `reason` says which · rate_limited 429 · bad_request 400; others are named on their route. */
 
 /** Someone, as the reader may see them. `email` is a verified address, given only to people of the same workspace and to

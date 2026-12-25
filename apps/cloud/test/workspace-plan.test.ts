@@ -8,7 +8,7 @@ import { workspaces } from '../src/db/schema';
 test('a plan gives its storage while it is paid, and nothing once its payment is disputed, fails, or it ends', () => withData(async (data) => {
   const s = await stack(data);
   try {
-    const [own] = await data.db.select().from(workspaces).where(eq(workspaces.personalOf, s.user.id));
+    const [own] = await data.db.select().from(workspaces).where(eq(workspaces.defaultOf, s.user.id));
     const now = async () => [await workspacePlan(data.db, own!.id), await storageLimit(data.db, own!.id)];
     expect(await now()).toEqual([null, 0]);
     const { subscriptionId } = await subscribe(s);

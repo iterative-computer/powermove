@@ -25,8 +25,10 @@ const Sent = z.object({ invite: SentInvite, emailed: z.boolean() });
 
 export const Invites = {
   /** POST /v2/workspaces/:workspaceId/invites, owners, with `invite`. Inviting someone again replaces their open invite.
-      `no_such_handle` 404, `already_in` 409. */
-  ToWorkspace: { Req: Req(z.object({ workspaceId: Uuid }), Empty, z.object({ to: InviteTo, role: Role })), Res: Sent },
+      `extensions`: those everyone in the workspace reads (`Workspaces.Get`), as the owner was shown, since this person will
+      too. `changed` 409 when they are others by now. `no_such_handle` 404, `already_in`
+      409. */
+  ToWorkspace: { Req: Req(z.object({ workspaceId: Uuid }), Empty, z.object({ to: InviteTo, role: Role, extensions: z.array(ExtensionCloudId).max(2000).default([]) })), Res: Sent },
   /** POST /v2/projects/:projectId/invites, owners, with `invite`. `extensions`: those whose source the project's guests
       may read, as the owner was shown (`open` of the project's `Exposure`), since this person will too. `changed` 409 when
       they are others by now. */

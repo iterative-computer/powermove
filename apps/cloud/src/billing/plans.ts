@@ -3,13 +3,13 @@
 export type PlanId = 'aerolite' | 'aero';
 /** `lookupKey` is only what stripe-setup names the price it creates; the Worker never resolves a plan by it. */
 export interface Plan { id: PlanId; name: string; priceCents: number; credits: number; lookupKey: string; envPrice: 'STRIPE_PRICE_AEROLITE' | 'STRIPE_PRICE_AERO'; forSale: boolean; includes: Includes }
-/** What a plan lets a workspace do in the cloud: share its projects with guests, have members (a team), sync its
-    Library between Macs, and hold this many bytes. Joining someone's project as a guest needs no plan. */
-export interface Includes { guests: boolean; teams: boolean; librarySync: boolean; storageBytes: number }
+/** What a plan lets a workspace do in the cloud: share its projects with guests, have members, sync its Library
+    between Macs, and hold this many bytes. Joining someone's project as a guest needs no plan. */
+export interface Includes { guests: boolean; members: boolean; librarySync: boolean; storageBytes: number }
 const GB = 1e9;
 export const PLANS: readonly Plan[] = [
-  { id: 'aerolite', name: 'Aerolite', priceCents: 999, credits: 1000, lookupKey: 'powermove_aerolite_monthly', envPrice: 'STRIPE_PRICE_AEROLITE', forSale: true, includes: { guests: true, teams: false, librarySync: true, storageBytes: 10 * GB } },
-  { id: 'aero', name: 'Aero', priceCents: 1999, credits: 2000, lookupKey: 'powermove_aero_monthly', envPrice: 'STRIPE_PRICE_AERO', forSale: false, includes: { guests: true, teams: true, librarySync: true, storageBytes: 250 * GB } },
+  { id: 'aerolite', name: 'Aerolite', priceCents: 999, credits: 1000, lookupKey: 'powermove_aerolite_monthly', envPrice: 'STRIPE_PRICE_AEROLITE', forSale: true, includes: { guests: true, members: false, librarySync: true, storageBytes: 10 * GB } },
+  { id: 'aero', name: 'Aero', priceCents: 1999, credits: 2000, lookupKey: 'powermove_aero_monthly', envPrice: 'STRIPE_PRICE_AERO', forSale: false, includes: { guests: true, members: true, librarySync: true, storageBytes: 250 * GB } },
 ];
 /** More storage than Aero includes, prepaid: this many cents for a GB stored for 30 days, paid in steps of at least $5. A new
     customer may add 1 TB; past 10 TB they talk to us. */

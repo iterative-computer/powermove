@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { ApiError, Me, type MeDto } from '@powermove/registry/wire';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Env } from '../env';
 import { user } from '../db/auth-schema';
 import type { Db } from '../db/client';
@@ -13,25 +13,30 @@ import { canViewDetail } from '../lifecycle';
 import { requireSession } from './session';
 import { enforce } from '../abuse';
 import { projectGoneEmail } from '../email';
-import { mail, named, tell } from '../people';
+import { mail, membersOf, named, tell } from '../people';
 import { cardsOf, release } from '../billing/cardholder';
 import { endPlan, existingCustomer, forgetBilling, orUnavailable } from '../billing/checkout';
 import { outer } from '../db/list';
-import { ownWorkspace } from '../access';
+import { jsonOf, readLimited } from '../body';
 
-/** Refuses to close an account that is the only owner of a team: it is handed over or deleted first. */
-async function leavesNoTeam(tx: Db, userId: string) {
-  const alone = await tx.select({ id: workspaces.id, name: workspaces.name }).from(workspaceMembers).innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
-    .where(and(eq(workspaceMembers.userId, userId), eq(workspaceMembers.role, 'owner'), isNull(workspaces.personalOf), isNull(workspaces.deletedAt),
+/** The workspaces that go with an account: those nobody else owns. With others in one it must be `agreed` to, or handed over
+    first. */
+async function goingWith(tx: Db, userId: string, agreed: string[]): Promise<{ id: string; name: string }[]> {
+  const others = sql<boolean>`exists (select 1 from workspace_members other where other.workspace_id = ${outer(workspaces.id)} and other.user_id <> ${userId})`;
+  const alone = await tx.select({ id: workspaces.id, name: workspaces.name, others }).from(workspaceMembers).innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
+    .where(and(eq(workspaceMembers.userId, userId), eq(workspaceMembers.role, 'owner'), isNull(workspaces.deletedAt),
       sql`not exists (select 1 from workspace_members other where other.workspace_id = ${outer(workspaces.id)} and other.role = 'owner' and other.user_id <> ${userId})`)).orderBy(workspaces.name);
-  if (alone.length) throw new ApiError({ error: 'sole_owner', workspaces: alone });
+  const asked = alone.filter((one) => one.others && !agreed.includes(one.id));
+  if (asked.length) throw new ApiError({ error: 'sole_owner', workspaces: asked.map(({ id, name }) => ({ id, name })) });
+  return alone.map(({ id, name }) => ({ id, name }));
 }
-/** Tells the guests of the account's own workspace that its projects are going, and answers with who to mail. */
-async function tellGuests(tx: Db, userId: string): Promise<{ email: string; project: string }[]> {
-  const rows = await tx.select({ id: user.id, email: user.email, verified: user.emailVerified, projectId: projects.id, project: projects.name }).from(projectGuests)
-    .innerJoin(projects, and(eq(projects.id, projectGuests.projectId), isNull(projects.deletedAt)))
-    .innerJoin(workspaces, and(eq(workspaces.id, projects.workspaceId), eq(workspaces.personalOf, userId))).innerJoin(user, eq(user.id, projectGuests.userId));
+/** Tells whoever is in these workspaces, and the guests of their projects, that they are going, and answers with who to
+    mail. */
+async function tellOthers(tx: Db, userId: string, going: { id: string; name: string }[]): Promise<{ email: string; project: string }[]> {
   const person = await named(tx, userId);
+  for (const workspace of going) await tell(tx, await membersOf(tx, workspace.id), 'workspace_deleted', { workspace, person }, userId);
+  const rows = await tx.select({ id: user.id, email: user.email, verified: user.emailVerified, projectId: projects.id, project: projects.name }).from(projectGuests)
+    .innerJoin(projects, and(eq(projects.id, projectGuests.projectId), isNull(projects.deletedAt), inArray(projects.workspaceId, going.map(({ id }) => id)))).innerJoin(user, eq(user.id, projectGuests.userId));
   for (const row of rows) await tell(tx, [row.id], 'owner_closed_account', { project: { id: row.projectId, name: row.project }, person });
   return rows.filter((row) => row.verified);
 }
@@ -134,16 +139,22 @@ export const me = new Hono<Env>()
     },
   )
   .delete('/', async (c) => {
-    const s = requireSession(c);
+    const s = requireSession(c), text = await readLimited(c, 16 * 1024);
+    // Shipped apps send none.
+    const agreed = Me.Delete.Req.shape.body.safeParse(jsonOf(text)).data?.workspaces ?? [];
     const guests = await c.var.data.tx(async (tx) => {
       // With its workspaces held: no other owner leaves meanwhile, and nobody opens a Checkout.
+      await tx.execute(sql`select 1 from "user" where id = ${s.userId} for no key update`);
       await tx.execute(sql`select 1 from workspaces where id in (select workspace_id from workspace_members where user_id = ${s.userId}) order by id for no key update`);
-      await leavesNoTeam(tx, s.userId);
-      const own = await ownWorkspace(tx, s.userId), customer = await existingCustomer(tx, own), cards = await cardsOf(tx, s.userId, own);
-      const guests = await tellGuests(tx, s.userId);
-      // The account's own workspace goes with it, and what it was billed; a team's stays the team's.
-      await forgetBilling(tx, own);
-      await tx.update(workspaces).set({ deletedAt: new Date() }).where(eq(workspaces.personalOf, s.userId));
+      // Only now does nobody write to them, or let them in anywhere: whoever holds one of those may be telling them so.
+      await tx.execute(sql`select 1 from "user" where id = ${s.userId} for update`);
+      const going = await goingWith(tx, s.userId, agreed), ids = going.map(({ id }) => id), cards = await cardsOf(tx, s.userId, ids);
+      const customers = [];
+      for (const id of ids) customers.push(await existingCustomer(tx, id));
+      const guests = await tellOthers(tx, s.userId, going);
+      // What it alone owned goes with it, and what that was billed; the rest stays the others'.
+      for (const id of ids) await forgetBilling(tx, id);
+      await tx.update(workspaces).set({ deletedAt: new Date() }).where(inArray(workspaces.id, ids));
       await tx.update(publishers).set({ userId: null, tombstonedAt: new Date() }).where(
         eq(publishers.userId, s.userId),
       );
@@ -159,9 +170,9 @@ export const me = new Hono<Env>()
         }
       }
       await tx.delete(user).where(eq(user.id, s.userId));
-      // Its own plan ends with it, and its card comes off any team's, whose plan stays. Last, when nothing else can refuse
+      // Their plans end with it, and its card comes off the others', whose plan stays. Last, when nothing else can refuse
       // the delete: what Stripe can't do now keeps the account (503 billing_unavailable).
-      await endPlan(c.env, customer);
+      for (const customer of customers) await endPlan(c.env, customer);
       for (const card of cards) await orUnavailable(() => release(tx, c.env, card));
       return guests;
     });

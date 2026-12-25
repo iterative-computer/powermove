@@ -1,7 +1,7 @@
 /* Extra usage: the second credit pool, bought in packs or granted by support, that never expires. Spent after the
    plan's credits, only while a paid plan is active; a refund or dispute of it pauses extra spending until a
    teammate resolves it, and takes nothing back by itself. */
-import { ownWorkspace } from '../src/access';
+import { defaultWorkspace } from '../src/access';
 import { expect, test } from 'bun:test';
 import { and, eq, ne } from 'drizzle-orm';
 import { withData } from './db';
@@ -252,7 +252,7 @@ test('a refund (partial or full, once or twice) or a dispute (opened, won or los
       expect(await buy.json() as unknown).toEqual({ error: { code: 'extra_usage_paused' } });
 
       // A dispute of another pack, then Stripe closing it won or lost: balances never move.
-      await resumeExtra(data.db, await ownWorkspace(data.db, s.user.id), { payments: 'all', by: 'test', call: 'test-resume-1' });
+      await resumeExtra(data.db, await defaultWorkspace(data.db, s.user.id), { payments: 'all', by: 'test', call: 'test-resume-1' });
       const second = await buyPack(s);
       await s.stripe.disputePayment(second.sessionId);
       state = await billing(s);
@@ -465,7 +465,7 @@ test('a pack refunded before it is fulfilled, resumed meanwhile, is paused again
       s.stripe.failRequests(null);
       await s.stripe.refundPayment(sessionId);
       // Support resumes before the credits exist (nothing to settle yet).
-      expect(await resumeExtra(data.db, await ownWorkspace(data.db, s.user.id), { payments: 'all', by: 'test', call: 'early' })).toEqual({ resolved: [paymentIntent], replay: false });
+      expect(await resumeExtra(data.db, await defaultWorkspace(data.db, s.user.id), { payments: 'all', by: 'test', call: 'early' })).toEqual({ resolved: [paymentIntent], replay: false });
       expect((await billing(s)).extra).toEqual({ remaining: 0, usable: true, paused: false });
       const completed = s.stripe.state.events.filter(event => event.type === 'checkout.session.completed').at(-1)!;
       expect(await s.stripe.redeliver(completed.id)).toBe(200);

@@ -183,6 +183,13 @@
       "when": 1798133421501,
       "tag": "0025_every_guest_and_what_was_blocked",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1798164333889,
+      "tag": "0026_every_workspace_has_a_library",
+      "breakpoints": true
     }
   ]
 }

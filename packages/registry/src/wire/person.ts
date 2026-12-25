@@ -17,7 +17,7 @@ import { Empty, NoContent, Req } from './req';
 export const PERSON_HEADER = 'X-Powermove-Person';
 /** Each action, with the subject its route checks. Lists are of account ids. */
 export const PersonAction = z.enum([
-  /** { workspaceId, to, role } or { projectId, to, extensions }: the ids of those the person will read */
+  /** { workspaceId, to, role, extensions } or { projectId, to, extensions }: the ids of those the person will read */
   'invite',
   /** { inviteId } */
   'accept_invite',
@@ -33,7 +33,7 @@ export const PersonAction = z.enum([
   'widen_guest_reading',
   /** { workspaceId, id, tree } */
   'unblock_extension',
-  /** { workspaceId, extensions }: each extension new to a team as "<id> <its line's newest commit>", or "<id> <tree>" for
+  /** { workspaceId, extensions }: each extension new to the others in a workspace as "<id> <its line's newest commit>", or "<id> <tree>" for
       one only held in a project; the `extensions` of the push's `person_required` */
   'share_extension',
   /** { workspaceId, bytes, cents }: storing up to so much past the plan, for up to so much a month before tax */
@@ -46,18 +46,18 @@ export const PersonAction = z.enum([
   /** { projectId, renderId, commit, drive }: `drive` is the SHA-256, in hex, of the accepted files' hashes, sorted and
       joined by newlines */
   'accept_render_request',
-  /** { fingerprint, readers }: of the key that will sign for this Mac's Library, made as a person key's is, and who a
-      change reaches (`Library.Join`) */
+  /** { workspaceId, fingerprint, readers }: of the key that will sign for this Mac there, made as a person key's is, and who
+      a change reaches (`Library.Join`) */
   'sync_library',
-  /** { workspaceId }: the person's own */
+  /** { workspaceId } */
   'stop_library_sync',
-  /** { id, workspaceId, teamId, readers }: the person's own copy and the team's */
+  /** { workspaceId, id, otherWorkspaceId, otherId, readers }: the copy at home and the other */
   'keep_together',
-  /** { id, workspaceId, teamId } */
+  /** { workspaceId, id, otherWorkspaceId, otherId } */
   'keep_separate',
 ]);
 export type PersonAction = z.infer<typeof PersonAction>;
-export const PersonSubject = z.record(z.string().regex(/^[a-zA-Z]{1,40}$/), z.union([z.string().max(400), z.array(z.string().max(200)).max(500)]));
+export const PersonSubject = z.record(z.string().regex(/^[a-zA-Z]{1,40}$/), z.union([z.string().max(400), z.array(z.string().max(200)).max(2000)]));
 export type PersonSubject = z.infer<typeof PersonSubject>;
 
 /** One of the account's Macs. `asking` waits for an approved Mac or an emailed code, `waiting` (a recovery) for

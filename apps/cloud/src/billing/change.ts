@@ -16,6 +16,7 @@ import { priceFor } from './checkout';
 import { currentSubscription, publicStatus } from './ledger';
 import { isForSale, isPlanId, planById, type PlanId } from './plans';
 import { idOf, stripeClient } from './stripe';
+import { requireFits } from './workspace-plan';
 
 const QUOTE_MS = 15 * 60_000;
 /** `to`: the plan from then on, or null to end it. */
@@ -36,6 +37,7 @@ const move = async (env: CloudflareBindings, subscription: string, to: PlanId, a
 /** What a change costs and does, before anyone says yes to it. */
 export async function planQuote(data: Data, env: CloudflareBindings, payer: Payer, to: PlanId | null) {
   return asCardholder(data, env, payer, { suspended: true }, async (tx, customer) => {
+    await requireFits(tx, payer.workspaceId, to);
     const sub = await paidSubscription(tx, payer.workspaceId), limit = to ? planById(to).includes.storageBytes : 0;
     const what = { plan: to, monthlyCents: to ? planById(to).priceCents : 0, credits: to ? planById(to).credits : 0, storage: { used: (await usage(tx, payer.workspaceId)).used, limit } };
     if (!to || !isUp(sub.plan, to)) return { ...what, when: 'period_end' as const, at: sub.currentPeriodEnd.toISOString(), dueCents: 0, creditedCents: 0, taxCents: 0, quote: null };
@@ -88,6 +90,7 @@ export async function atPeriodEnd(data: Data, env: CloudflareBindings, payer: Pa
   await asCardholder(data, env, payer, { suspended: true }, async (tx) => {
     const sub = await paidSubscription(tx, payer.workspaceId);
     if (to && isUp(sub.plan, to)) throw new V2Error(409, 'changed');
+    await requireFits(tx, payer.workspaceId, to);
     if (to && to !== sub.plan && !isForSale(to)) throw new V2Error(400, 'invalid_plan');
     if (to && to !== sub.plan && publicStatus(sub.status) !== 'active') throw new V2Error(409, 'payment_failed');
     const before = (await stripeClient(env).subscriptions.retrieve(sub.id)).cancel_at_period_end ? null : isPlanId(sub.nextPlan) ? sub.nextPlan : sub.plan;

@@ -21,9 +21,13 @@ import { assetsIn, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies
 import { libraryOf, projectRef, refState, type Line, type RefState } from './refs';
 
 export type Asked = z.infer<typeof Sync.Push.Req>['body'];
-/** What came with the request: the Mac that signed it, and the extensions its person agreed to show to a team, as
-    `share_extension` names them. */
+/** What came with the request: the Mac that signed it, and the extensions its person agreed to show to the others in the
+    workspace, as `share_extension` names them. */
 export interface Vouched { mac: string | null; shared: string[] }
+/** Asked for last, so that a person is only asked about what would go through. */
+export function requireShared(shows: string[], { shared }: Vouched): void {
+  if (shows.some((one) => !shared.includes(one))) throw new V2Error(403, 'person_required', undefined, 'missing', { extensions: shows });
+}
 /** Nothing worth calling a guest's: every folder may have an empty file. */
 const EMPTY = ['e69de29bb2d1d6434b8b29ae775ad8c2e48c5391', '4b825dc642cb6eb9a060e54bf8d69288fbee4904'];
 
@@ -40,9 +44,7 @@ export async function push(data: Data, caller: Caller, projectId: string, asked:
     if (access.as === 'guest' && asked.giveMedia.length) throw new V2Error(403, 'members_only');
     if (!await landed(tx, access, asked)) {
       await requireHosting(tx, access.workspaceId);
-      const shows = await new Move(tx, access, caller.userId, asked, await movingMac(tx, access, caller.userId, asked.extensions, vouched.mac)).run();
-      // Asked for last, so that a person is only asked about what would go through.
-      if (shows.some((one) => !vouched.shared.includes(one))) throw new V2Error(403, 'person_required', undefined, 'missing', { extensions: shows });
+      requireShared(await new Move(tx, access, caller.userId, asked, await movingMac(tx, access, caller.userId, asked.extensions, vouched.mac)).run(), vouched);
     }
     await give(tx, access, caller.userId, asked.giveMedia);
     return refState(tx, access);
@@ -70,7 +72,7 @@ export class Move extends Lines {
 
   protected async moved(): Promise<V2Error> { return syncError({ code: 'moved', refs: await refState(this.tx, this.access) }); }
 
-  /** Answers with what a team's members would read for the first time. */
+  /** Answers with what others in the workspace would read for the first time. */
   async run(): Promise<string[]> {
     const { tx, access, asked, moves, lines } = this, { projectId, workspaceId } = access;
     if (this.guest && asked.extensions.length) throw syncError({ code: 'guest_extension', extensions: asked.extensions.map(({ id }) => id) });
