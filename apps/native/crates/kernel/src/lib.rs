@@ -122,7 +122,7 @@ pub use kernel::{Kernel, KernelConfig, KernelFailure, OpenInfo, OpenSource, base
 pub use library::{LibraryProject, LibraryStore};
 pub use tx::{
     Ack, ActorHistoryMark, BranchAt, Call, Caller, Continuation, Crossing, Direction, EditCall, EditResult,
-    GestureCall, HistoryCall, KernelError, Merged, Notice, Project, RealmMessage, Reply, Request,
+    GestureCall, HistoryCall, KernelError, Merged, Notice, Project, RealmMessage, Reply, Request, SWITCHED,
     SelectionCall, TxId, WorkspaceCall, Writer,
 };
 

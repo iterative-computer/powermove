@@ -399,11 +399,15 @@ impl Controller {
         let (Some(history), Some(name)) = (history, self.sharing_name()) else {
             return self.host.borrow().set_branch(None);
         };
+        if self.sharing_status(cx).is_none_or(|status| status.running.is_none()) {
+            self.sync.goes = None;
+        }
         let work = cx.background_spawn(async move { standing(&history) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let branch = work.await;
             let _ = this.update(cx, |v, cx| {
-                if v.sharing_name().as_deref() == Some(&*name) {
+                // The one that opens is named already.
+                if v.sharing_name().as_deref() == Some(&*name) && !matches!(v.sync.goes, Some((_, true))) {
                     v.host.borrow().set_branch(branch);
                     v.draw_ahead(cx);
                 }
@@ -515,9 +519,16 @@ impl Controller {
         }
     }
     fn do_with_branch(&mut self, ask: Ask, cx: &mut Context<Self>) {
-        self.sync.branches = None;
+        let to = match &ask {
+            Ask::Switch(to) | Ask::Merge { into: to, .. } => Some(to),
+            _ => None,
+        };
+        let open = self.sync.branches.take();
+        let to = open.as_ref().and_then(|open| open.known.all.iter().find(|one| Some(&one.branch.id) == to));
+        let name = to.filter(|to| !to.branch.current).map(|to| (to.branch.name.clone(), false));
         self.host.borrow_mut().close_versions();
         self.share_or_say(ask, cx);
+        self.sync.goes = name;
     }
     pub(super) fn share_or_say(&mut self, ask: Ask, cx: &mut Context<Self>) {
         if !self.share(ask, cx) {

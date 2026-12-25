@@ -26,7 +26,7 @@ use pm_cloud_client::{
         people::{Role, Workspace, WorkspaceRole},
     },
 };
-use pm_kernel::project_fonts::{FontNotice, Problem};
+use pm_kernel::{ChangeCause, SWITCHED, project_fonts::{FontNotice, Problem}};
 use pm_project_history::undone::pulled_in;
 use pm_shell::SyncStatus;
 use serde_json::json;
@@ -69,6 +69,8 @@ pub struct Sync {
     pub(super) drawn: Vec<pm_project_history::ObjectId>,
     /// The branches that can be brought back, as far as the cloud said.
     pub(super) removed: Vec<pm_cloud_client::shared::Removed>,
+    /// The branch that opens, and whether its picture is there.
+    pub(super) goes: Option<(String, bool)>,
     /// The open list of branches.
     pub(super) branches: Option<super::branches::Branches>,
     /// The open history.
@@ -416,6 +418,10 @@ impl Controller {
             if open {
                 said.tooltip.clear();
             }
+            // It is open; what it uses is still looked for.
+            if matches!(self.sync.goes, Some((_, true))) && said.moving.is_some() && matches!(status.running, Some((Ask::Switch(_), _))) {
+                said.title = "Checking…".into();
+            }
             if self.sync.pushed.is_some() && said.symbol == "sync.done" && said.moving.is_none() {
                 said.title = "Pushed".into();
             }
@@ -425,6 +431,7 @@ impl Controller {
     }
     /// The project's sharing was looked at, or something was done to it.
     pub(crate) fn sharing_changed(&mut self, cx: &mut Context<Self>) {
+        self.took_in(cx);
         self.show_sync(cx);
         self.warm_changes(cx);
         self.show_branch(cx);
@@ -435,6 +442,25 @@ impl Controller {
         self.tell_payer(cx);
         if self.sharing_status(cx).is_none_or(|s| s.running.is_none()) {
             self.read_used(cx);
+        }
+    }
+    /// Whether something is being put in the open project, which saves itself.
+    pub(crate) fn takes_in(&self, cx: &App) -> bool {
+        let running = self.sharing_status(cx).and_then(|status| status.running.as_ref());
+        matches!(
+            running,
+            Some((Ask::Switch(_) | Ask::NewBranch(..) | Ask::Merge { .. } | Ask::Pull(_) | Ask::Receive(..) | Ask::Finish, _))
+        )
+    }
+    /// The branch that opens is named with its picture, before it is saved.
+    pub(crate) fn branch_came(&mut self, since: u64, now: &pm_kernel::Published) {
+        let Some((name, there)) = self.sync.goes.as_mut().filter(|(_, there)| !there) else { return };
+        let switched = |change: &pm_kernel::Change| {
+            change.revision > since && matches!(&change.cause, ChangeCause::Restore { label, .. } if label == SWITCHED)
+        };
+        if now.changes.iter().any(|change| switched(change)) {
+            *there = true;
+            self.host.borrow().set_branch(Some(name.clone()));
         }
     }
     /// Whether `asset` came with a pull: one that runs now, or the cloud's

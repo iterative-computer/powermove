@@ -605,6 +605,10 @@ pub enum Reply {
     Throw(KernelError),
 }
 
+/// What a change is labelled that puts another branch in the project
+/// ([`Call::TakeBranch`]).
+pub const SWITCHED: &str = "Switch";
+
 /// Something the user should hear about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
@@ -1170,7 +1174,7 @@ impl Project {
             } => {
                 let expected = (expected_document, expected_revision);
                 let steps = self.store.steps();
-                let mut reply = self.replace((project, fonts), "Switch", expected, caller.origin, true);
+                let mut reply = self.replace((project, fonts), SWITCHED, expected, caller.origin, true);
                 if let Reply::Applied { changed, .. } = &mut reply {
                     self.store.cross(steps, crossing);
                     if let Some(Merged { project, fonts, label }) = merged {
