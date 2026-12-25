@@ -154,6 +154,19 @@ pub fn split(project: &Value) -> Result<Split, TreeError> {
     split_with(project, &Facts::default())
 }
 
+/// An open project as its versions hold it: `known` has what the document
+/// doesn't: its id there, the hashes of the originals it links to and their
+/// small copies.
+pub fn split_known(project: &Value, known: &Files) -> Result<Split, TreeError> {
+    let facts = Facts {
+        id: known.get(PROJECT).and_then(|project| id(project)),
+        assets: media(known)?,
+        proxies: proxies(known)?,
+        ..Facts::default()
+    };
+    split_with(project, &facts)
+}
+
 /// [`split`], with the hashes of bytes the document only links to.
 pub fn split_with(project: &Value, facts: &Facts) -> Result<Split, TreeError> {
     let owned;

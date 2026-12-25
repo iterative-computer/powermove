@@ -282,7 +282,7 @@ fn named(profile: &Path) -> Result<BTreeSet<String>> {
         let Some(repo) = history.repo()? else {
             continue;
         };
-        let pull = history.pull()?.map(|pull| vec![pull.to, pull.cloud]);
+        let pull = history.pull()?.map(|pull| [Some(pull.to), pull.cloud].into_iter().flatten().collect());
         for version in repo.versions(pull.unwrap_or_default())? {
             if let Some(lock) = repo.file(version, LOCK)? {
                 hashes(&lock, &mut out);

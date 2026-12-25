@@ -1,5 +1,5 @@
 //! Who changed one thing of a project: a layer's file, or any other.
-use crate::{BEFORE_SHARE, MAIN, ObjectId, ProjectHistory, Result, Version};
+use crate::{ObjectId, ProjectHistory, Result, Version};
 use pm_model::shared_tree::encode_name;
 use std::collections::{BTreeSet, BinaryHeap};
 
@@ -38,12 +38,13 @@ impl ProjectHistory {
         };
         let mut heap = BinaryHeap::new();
         let mut seen = BTreeSet::<ObjectId>::new();
-        if let Some(head) = repo.named(MAIN)? {
+        // What came before it was shared goes on from the first shared one.
+        let mut earlier = None;
+        if let Some(head) = self.head()? {
+            earlier = self.before_share(&repo, head)?;
             seen.insert(head);
             heap.push((repo.version(head)?.time, head));
         }
-        // What came before it was shared goes on from the first shared one.
-        let mut earlier = repo.named(BEFORE_SHARE)?;
         let mut out = vec![];
         for _ in 0..FAR {
             let Some((_, id)) = heap.pop().filter(|_| out.len() < limit) else {

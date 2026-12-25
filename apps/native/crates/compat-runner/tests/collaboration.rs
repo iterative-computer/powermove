@@ -7,6 +7,8 @@
 //!     cargo test -p pm-compat-runner --test collaboration
 //!
 //! `PM_COLLAB_PROJECT`: also share a copy of this `.pmv`, back and forth.
+#[path = "collaboration/branches.rs"]
+mod branches;
 #[path = "collaboration/from_here.rs"]
 mod from_here;
 #[path = "collaboration/interrupted.rs"]

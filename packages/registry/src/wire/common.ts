@@ -50,5 +50,5 @@ const BELONGS = new RegExp([
 /** What a person calls something, as they type it: one line that shows all it says. Only for what comes in: a name from
     before this is still one. */
 export const typedName = (longest: number) => z.string().trim().min(1).max(longest).refine((name) => !HIDDEN.test(name.replace(BELONGS, '')));
-/** Two names that look the same have the same one of these, whatever their case. A flag keeps what tells it from others. */
-export const alike = (name: string): string => name.normalize('NFC').replace(/(?![\u{e0020}-\u{e007f}])\p{Default_Ignorable_Code_Point}/gu, '').toLowerCase();
+/** Two names that look the same have the same one of these, whatever their case and their spaces. A flag keeps what tells it from others. */
+export const alike = (name: string): string => name.normalize('NFC').replace(/(?![\u{e0020}-\u{e007f}])\p{Default_Ignorable_Code_Point}/gu, '').replace(/\s+/g, ' ').toLowerCase();

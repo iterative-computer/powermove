@@ -132,6 +132,9 @@ impl Shared<'_> {
             Some(link) => self.refs(link)?,
             None => Refs::none(),
         };
+        if refs.project.is_none() && !self.history.branch()?.is_main() {
+            return Err(Error::Here("Push Main first: it is what everyone starts from.".into()).into());
+        }
         if let Some(link) = &link {
             let links = self.links(link, &refs)?;
             if refs.project.is_none() {
@@ -148,7 +151,9 @@ impl Shared<'_> {
             if !self.has(cloud.commit.0)? || !undone.is_empty() {
                 return Ok(Round::Done(Pushed::PullFirst));
             }
-            self.history.set_cloud_head(cloud.commit.0)?;
+            if self.there(&refs)? {
+                self.history.set_cloud_head(cloud.commit.0)?;
+            }
         }
         if let Some(link) = &link
             && let Some(round) = self.take_lines(link, &refs, &uses, brought)?
@@ -179,6 +184,13 @@ impl Shared<'_> {
         }
         let going = self.going(&link, &refs, &uses)?;
         if going.versions.is_empty() && going.lines.is_empty() {
+            if !self.there(&refs)? {
+                // Everyone gets the branch, as it was made.
+                return Ok(Round::Done(match self.give_branch(&link, &refs)? {
+                    true => Pushed::Done(Sent::default()),
+                    false => Pushed::PullFirst,
+                }));
+            }
             return self.still_withheld(&link, &refs, push);
         }
         if self.ask_from_here(&going.files, push)? {
@@ -777,10 +789,16 @@ impl Shared<'_> {
         let mut expose = false;
         let mut again = true;
         let mut yes = None;
+        let branch = Uuid::new(self.history.branch()?.as_str());
+        if !self.there(refs)? && !self.give_branch(link, refs)? {
+            return Ok(Round::Done(Pushed::PullFirst));
+        }
         let moved = loop {
             // One whose answer got lost needs no second yes: it landed.
-            let answer =
-                self.transfer.ask(|_| self.cloud.push(&link.project, &request, yes.take()));
+            let answer = self.transfer.ask(|_| match &branch {
+                Some(branch) => self.cloud.push_branch(&link.project, branch, &request, yes.take()),
+                None => self.cloud.push(&link.project, &request, yes.take()),
+            });
             let refused = match answer {
                 Ok(refs) => break refs,
                 Err(Error::Refused(refusal)) => refusal,
@@ -867,6 +885,19 @@ impl Shared<'_> {
             withheld,
             apart: self.link_joined(push.answers).unwrap_or_default(),
         })))
+    }
+    /// Makes the branch this Mac is on in the cloud. False when what it was
+    /// made from went with a history started again.
+    fn give_branch(&self, link: &Link, refs: &Refs) -> Result<bool> {
+        let from = refs.project.as_ref().ok_or(Error::Unexpected)?.commit;
+        match self.start_branch(link, from) {
+            Err(Error::Refused(no)) if matches!(no.sync.as_deref(), Some(SyncRefusal::NotForward { .. })) => Ok(false),
+            Err(error) => Err(error),
+            Ok(()) => {
+                self.history.set_cloud_head(from.0)?;
+                Ok(true)
+            }
+        }
     }
     /// With nothing left to send, a push is for what an earlier one withheld
     /// from the guests.

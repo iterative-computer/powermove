@@ -855,7 +855,8 @@ impl Kernel {
             }
         }
         self.refuse_faulted(id)?;
-        if let Call::TakeShared { file_project: Some(of), .. } = &request.call
+        if let Call::TakeShared { file_project: Some(of), .. } | Call::TakeBranch { file_project: of, .. } =
+            &request.call
             && self.file_project(id) != Some(of)
         {
             return Err(KernelFailure::Storage(
@@ -890,7 +891,7 @@ impl Kernel {
         let workspace_base = workspace_write.then(|| slot.project.workspace().clone());
         let finds = matches!(
             request.call,
-            Call::Restore { .. } | Call::TakeShared { .. } | Call::FindOriginals
+            Call::Restore { .. } | Call::TakeShared { .. } | Call::TakeBranch { .. } | Call::FindOriginals
         );
         let mut handled = slot.project.handle(request);
         if let Some(brings) = brings

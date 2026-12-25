@@ -44,6 +44,11 @@ pub enum Kind {
     Font,
     Comment,
 }
+/// Whether every asset of `files` says which bytes it is.
+pub(super) fn all_said(files: &Files) -> Result<bool> {
+    let assets = files.keys().filter(|path| path.starts_with("assets/")).count();
+    Ok(assets == shared_tree::media(files).map_err(here)?.len())
+}
 /// Every file `files` names, by its hash: the ones the server asks for.
 pub fn named(files: &Files) -> Result<BTreeMap<Sha256, Named>> {
     let mut out = BTreeMap::new();

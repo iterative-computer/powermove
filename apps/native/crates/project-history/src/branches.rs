@@ -1,0 +1,635 @@
+//! Branches: more than one newest version of a project, on this Mac and in the
+//! cloud.
+//!
+//! Main is always there. Each other branch is a random id with a name that can
+//! change: `refs/heads/<id>` is this Mac's newest version on it, and
+//! `refs/remotes/cloud/<id>` the cloud's as last seen. One of them is the one
+//! this Mac is on ([`ProjectHistory::branch`]): it is what `head`, `commit`,
+//! `log`, a push and a pull are about. The sidecar says which, beside the file
+//! its newest version was read from, so both change at once.
+//!
+//! `branches.json` keeps the names. A branch that was removed keeps its newest
+//! version (`refs/local/removed/<id>`), so nothing made on it is ever lost.
+use crate::{
+    BEFORE_SHARE, Error, ObjectId, ProjectHistory, Result, Version, new_project_id, share::squashed, storage,
+    undone::{PULLED, RESTORED},
+    write_whole,
+};
+use pm_ext_history::repo::Repo;
+use pm_model::Value;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
+    sync::LazyLock,
+};
+
+/// The most a branch's or a version's name is, in UTF-16 units as the cloud
+/// counts.
+pub const LABEL: usize = 64;
+const MAIN: &str = "main";
+
+/// Which branch: `main`, or a lowercase UUID.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct BranchId(String);
+impl Default for BranchId {
+    fn default() -> Self {
+        Self(MAIN.into())
+    }
+}
+impl BranchId {
+    /// `None` for what isn't one.
+    pub fn new(id: &str) -> Option<Self> {
+        let uuid = id.len() == 36
+            && id.bytes().enumerate().all(|(n, b)| match n {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+            });
+        (uuid || id == MAIN).then(|| Self(id.into()))
+    }
+    pub(crate) fn random() -> Self {
+        let id = new_project_id();
+        let hex = id.trim_start_matches("project-");
+        // Version 4, as whoever reads one expects.
+        let id = format!("{}-{}-4{}-a{}-{}", &hex[..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..]);
+        Self(id)
+    }
+    pub fn is_main(&self) -> bool {
+        self.0 == MAIN
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    pub(crate) fn here(&self) -> String {
+        format!("refs/heads/{}", self.0)
+    }
+    pub(crate) fn cloud(&self) -> String {
+        format!("refs/remotes/cloud/{}", self.0)
+    }
+    fn removed(&self) -> String {
+        format!("refs/local/removed/{}", self.0)
+    }
+}
+impl std::fmt::Display for BranchId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl<'de> Deserialize<'de> for BranchId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let id = String::deserialize(d)?;
+        Self::new(&id).ok_or_else(|| serde::de::Error::custom("not a branch"))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Branch {
+    pub id: BranchId,
+    pub name: String,
+    /// The newest version there is here: this Mac's, or the cloud's where
+    /// nobody has worked on the branch at this Mac.
+    pub newest: Version,
+    /// The cloud's, as last seen; `None`: nobody else has the branch.
+    pub cloud: Option<ObjectId>,
+    /// This Mac is on it.
+    pub current: bool,
+    /// It is, or was before.
+    pub was_here: bool,
+}
+
+/// What a version is, beside what it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Saved,
+    /// It brought an earlier one back.
+    Restored,
+    Pulled,
+    /// Another branch was merged into this one with it.
+    Merged,
+    /// Anything else that says something of its own.
+    Other,
+}
+/// A version among all branches.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub version: Version,
+    pub kind: Kind,
+    /// First the one on its own branch, then what was pulled or merged.
+    pub parents: Vec<ObjectId>,
+    /// The branch it was made on, as far as this Mac can tell.
+    pub branch: BranchId,
+    /// The name somebody gave it.
+    pub name: Option<String>,
+    /// The cloud has it.
+    pub sent: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Known {
+    /// What each branch is called, removed ones too.
+    branches: BTreeMap<String, String>,
+    /// What people called versions, by commit.
+    versions: BTreeMap<String, Named>,
+    /// What the project of each branch said of the versions it holds when
+    /// this Mac left it, by branch.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    holds: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Named {
+    /// `None`: its name was taken away here.
+    name: Option<String>,
+    /// The cloud doesn't say so yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unsent: bool,
+}
+
+/// `name` as a branch or a version can have it.
+pub fn label(name: &str) -> Option<String> {
+    let line = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Cut first: half of an emoji ends in what shows nothing.
+    let line = shown().replace_all(cut(&line, LABEL), "$keep").trim().to_owned();
+    Some(line).filter(|line| !line.is_empty())
+}
+/// The start of `name`, `most` UTF-16 units of it.
+pub fn cut(name: &str, most: usize) -> &str {
+    let mut units = 0;
+    let end = name.char_indices().find(|(_, c)| {
+        units += c.len_utf16();
+        units > most
+    });
+    &name[..end.map_or(name.len(), |(at, _)| at)]
+}
+/// Finds the characters that end a line, turn it around or show nothing, and
+/// as `keep` those that belong where they are: in scripts that join letters
+/// with them, in emoji made of several, in an old form of an ideograph and in
+/// flags. The cloud refuses a name with others (`typedName` in the wire).
+fn shown() -> &'static Regex {
+    static SHOWN: LazyLock<Regex> = LazyLock::new(|| {
+        let scripts = |names: &[&str]| names.iter().map(|name| format!(r"\p{{scx={name}}}")).collect::<String>();
+        let joined = scripts(&[
+            "Arabic", "Syriac", "Nko", "Mongolian", "Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil",
+            "Telugu", "Kannada", "Malayalam", "Sinhala", "Khmer", "Myanmar",
+        ]);
+        let spaceless = scripts(&["Khmer", "Myanmar", "Thai", "Lao"]);
+        let part = r"\p{Extended_Pictographic}[\x{fe0f}\p{Emoji_Modifier}]?";
+        let keep = [
+            format!(r"[{joined}][\x{{200c}}\x{{200d}}]"),
+            format!(r"[{spaceless}]\x{{200b}}"),
+            r"\p{sc=Mongolian}[\x{180b}-\x{180d}\x{180f}]".into(),
+            format!(r"{part}(?:\x{{200d}}{part})+"),
+            r"\x{1f3f4}[\x{e0030}-\x{e0039}\x{e0061}-\x{e007a}]{3,6}\x{e007f}".into(),
+            r"\p{Emoji}[\x{fe0e}\x{fe0f}]".into(),
+            r"\p{Ideographic}[\x{fe00}-\x{fe02}\x{e0100}-\x{e01ef}]".into(),
+        ];
+        let hidden = r"[\p{Cc}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\x{2800}\x{fff9}-\x{fffb}]";
+        Regex::new(&format!("(?P<keep>{})|{hidden}", keep.join("|"))).expect("a pattern")
+    });
+    &SHOWN
+}
+
+impl ProjectHistory {
+    /// The branch this Mac is on.
+    pub fn branch(&self) -> Result<BranchId> {
+        Ok(self.sidecar()?.branch)
+    }
+    /// Its two refs: this Mac's newest version, and the cloud's.
+    pub(crate) fn main(&self) -> Result<String> {
+        Ok(self.branch()?.here())
+    }
+    pub(crate) fn cloud(&self) -> Result<String> {
+        Ok(self.branch()?.cloud())
+    }
+    fn known(&self) -> Result<Known> {
+        match std::fs::read(self.dir().join("branches.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(storage),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Known::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn change_known<T>(&self, change: impl FnOnce(&mut Known) -> T) -> Result<T> {
+        let mut known = self.known()?;
+        let before = known.clone();
+        let done = change(&mut known);
+        if known != before {
+            let bytes = serde_json::to_vec_pretty(&known).map_err(storage)?;
+            write_whole(&self.dir().join("branches.json"), &bytes)?;
+        }
+        Ok(done)
+    }
+    /// Main, then the others, the one last worked on first. Only Main in a
+    /// project without branches; none before its first version.
+    pub fn branches(&self) -> Result<Vec<Branch>> {
+        let Some(repo) = self.repo()? else {
+            return Ok(vec![]);
+        };
+        let (known, current) = (self.known()?, self.branch()?);
+        let mut out = vec![];
+        for id in std::iter::once(MAIN).chain(known.branches.keys().map(String::as_str)) {
+            let Some(id) = BranchId::new(id) else { continue };
+            let (here, cloud) = (repo.named(&id.here())?, repo.named(&id.cloud())?);
+            let Some(newest) = here.or(cloud) else { continue };
+            out.push(Branch {
+                name: known.branches.get(id.as_str()).cloned().unwrap_or_else(|| "Main".into()),
+                newest: repo.version(newest)?,
+                current: id == current,
+                was_here: here.is_some(),
+                cloud,
+                id,
+            });
+        }
+        out.sort_by_key(|branch| (!branch.id.is_main(), std::cmp::Reverse(branch.newest.time)));
+        Ok(out)
+    }
+    /// This Mac's newest version on `branch`, or the cloud's.
+    pub fn newest_on(&self, branch: &BranchId) -> Result<Option<ObjectId>> {
+        let Some(repo) = self.repo()? else {
+            return Ok(None);
+        };
+        Ok(match repo.named(&branch.here())? {
+            Some(here) => Some(here),
+            None => repo.named(&branch.cloud())?,
+        })
+    }
+    /// The newest version this Mac had on every branch it was on, removed ones
+    /// too, and the cloud's that is counted from there.
+    pub fn made_here(&self) -> Result<Vec<(ObjectId, Option<ObjectId>)>> {
+        let Some(repo) = self.repo()? else {
+            return Ok(vec![]);
+        };
+        let (known, main) = (self.known()?, repo.named(&BranchId::default().cloud())?);
+        let mut out = vec![];
+        for id in std::iter::once(MAIN).chain(known.branches.keys().map(String::as_str)) {
+            let Some(id) = BranchId::new(id) else { continue };
+            let sent = repo.named(&id.cloud())?.or(main);
+            for name in [id.here(), id.removed()] {
+                out.extend(repo.named(&name)?.map(|newest| (newest, sent)));
+            }
+        }
+        Ok(out)
+    }
+    /// Makes a branch at `from`, a version kept here. This Mac stays where it
+    /// is. Another branch of that name, whatever its case, makes this one
+    /// `Name 2`.
+    pub fn make_branch(&self, name: &str, from: ObjectId) -> Result<BranchId> {
+        let _held = self.lock()?;
+        let repo = self.existing()?;
+        repo.version(from)?;
+        let id = BranchId::random();
+        // Named before it is there, never there without a name.
+        self.change_known(|known| {
+            let name = free(known, &repo, name, &id);
+            known.branches.insert(id.to_string(), name);
+        })?;
+        repo.point(&id.here(), from, None)?;
+        Ok(id)
+    }
+    /// Keeps what `project`, the open one, says of the versions it holds,
+    /// before another branch's takes its place.
+    pub fn leave(&self, project: &Value) -> Result<()> {
+        let _held = self.lock()?;
+        let says = |member: &str| Some((member.to_owned(), project.get(member)?.as_str()?.to_owned()));
+        let says = [PULLED, RESTORED].into_iter().filter_map(says).collect();
+        let branch = self.branch()?.to_string();
+        self.change_known(|known| drop(known.holds.insert(branch, says)))
+    }
+    /// Has `project`, `branch`'s, say what it said when this Mac left it.
+    pub fn come_back(&self, branch: &BranchId, project: &mut Value) -> Result<()> {
+        let known = self.known()?;
+        let says = known.holds.get(branch.as_str());
+        let members = project.as_object_mut().ok_or_else(|| storage("no project"))?;
+        for member in [PULLED, RESTORED] {
+            match says.and_then(|says| says.get(member)) {
+                Some(said) => members.insert(member, said.as_str().into()),
+                None => members.remove(member),
+            };
+        }
+        Ok(())
+    }
+    pub fn rename_branch(&self, id: &BranchId, name: &str) -> Result<()> {
+        let _held = self.lock()?;
+        let repo = self.existing()?;
+        if id.is_main() || self.newest_on(id)?.is_none() {
+            return Err(Error::NoBranch);
+        }
+        self.change_known(|known| {
+            let name = free(known, &repo, name, id);
+            known.branches.insert(id.to_string(), name);
+        })
+    }
+    /// Takes a branch off this Mac. What was made on it stays, and
+    /// [`ProjectHistory::entries`] still shows it. Never Main, nor the one
+    /// this Mac is on.
+    pub fn remove_branch(&self, id: &BranchId) -> Result<()> {
+        let _held = self.lock()?;
+        let repo = self.existing()?;
+        if id.is_main() || *id == self.branch()? || self.pull_waiting() {
+            return Err(Error::OnBranch);
+        }
+        let here = repo.named(&id.here())?;
+        let cloud = repo.named(&id.cloud())?;
+        let Some(newest) = here.or(cloud) else {
+            return Ok(());
+        };
+        let kept = id.removed();
+        repo.point(&kept, newest, repo.named(&kept)?)?;
+        if let Some(here) = here {
+            repo.unname(&id.here(), here)?;
+        }
+        if let Some(cloud) = cloud {
+            repo.unname(&id.cloud(), cloud)?;
+        }
+        Ok(())
+    }
+    /// The branches taken off this Mac, with the newest version each had.
+    pub fn removed_branches(&self) -> Result<Vec<(BranchId, String, Version)>> {
+        let Some(repo) = self.repo()? else {
+            return Ok(vec![]);
+        };
+        let mut out = vec![];
+        for (id, name) in self.known()?.branches {
+            if let Some(id) = BranchId::new(&id)
+                && self.newest_on(&id)?.is_none()
+                && let Some(newest) = repo.named(&id.removed())?
+            {
+                out.push((id, name, repo.version(newest)?));
+            }
+        }
+        Ok(out)
+    }
+    /// Puts one of them back, as it was.
+    pub fn restore_branch(&self, id: &BranchId) -> Result<()> {
+        let _held = self.lock()?;
+        let repo = self.existing()?;
+        let kept = repo.named(&id.removed())?.ok_or(Error::NoBranch)?;
+        if self.newest_on(id)?.is_none() {
+            self.change_known(|known| {
+                let name = known.branches.get(id.as_str()).cloned().unwrap_or_default();
+                let name = free(known, &repo, &name, id);
+                known.branches.insert(id.to_string(), name);
+            })?;
+            repo.point(&id.here(), kept, None)?;
+        }
+        repo.unname(&id.removed(), kept)?;
+        Ok(())
+    }
+    /// Notes the branches the cloud has, whose versions are here already, by
+    /// id, name and newest version. The one this Mac is on moves with a push
+    /// or a pull. One it doesn't have any more, with
+    /// nothing of this Mac's on it, goes; one with work of this Mac's stays,
+    /// as a branch nobody else has.
+    pub fn note_cloud_branches(&self, there: &[(BranchId, String, ObjectId)]) -> Result<()> {
+        let _held = self.lock()?;
+        let repo = self.existing()?;
+        let current = self.branch()?;
+        for (id, _, newest) in there.iter().filter(|(id, ..)| *id != current) {
+            let before = repo.named(&id.cloud())?;
+            if before == Some(*newest) {
+                continue;
+            }
+            if let Some(before) = before
+                && repo.merge_base(before, *newest)?.is_none()
+            {
+                // The shared history was started again: its first version
+                // holds what the old one came to.
+                let kept = squashed(first(&repo, *newest)?);
+                if repo.named(&kept)?.is_none() {
+                    repo.point(&kept, before, None)?;
+                }
+            }
+            repo.point(&id.cloud(), *newest, before)?;
+        }
+        self.change_known(|known| {
+            for (id, name, _) in there.iter().filter(|(id, ..)| !id.is_main()) {
+                known.branches.insert(id.to_string(), name.clone());
+            }
+        })?;
+        for id in self.known()?.branches.keys().filter_map(|id| BranchId::new(id)) {
+            let Some(cloud) = repo.named(&id.cloud())?.filter(|_| !there.iter().any(|(known, ..)| *known == id)) else {
+                continue;
+            };
+            let own = match repo.named(&id.here())? {
+                Some(here) => !repo.contains(cloud, here)?,
+                None => false,
+            };
+            if !own && id != current {
+                let kept = id.removed();
+                repo.point(&kept, cloud, repo.named(&kept)?)?;
+                if let Some(here) = repo.named(&id.here())? {
+                    repo.unname(&id.here(), here)?;
+                }
+            }
+            repo.unname(&id.cloud(), cloud)?;
+        }
+        Ok(())
+    }
+
+    /// Names a version, or takes its name away.
+    pub fn name_version(&self, id: ObjectId, name: Option<&str>) -> Result<()> {
+        self.version(id)?;
+        let _held = self.lock()?;
+        let named = Named { name: name.and_then(label), unsent: true };
+        self.change_known(|known| known.versions.insert(id.to_string(), named))?;
+        Ok(())
+    }
+    /// What people called versions.
+    pub fn names(&self) -> Result<BTreeMap<ObjectId, String>> {
+        let named = self.known()?.versions.into_iter();
+        Ok(named.filter_map(|(id, named)| Some((ObjectId::from_hex(id.as_bytes()).ok()?, named.name?))).collect())
+    }
+    /// The names given or taken away here that the cloud doesn't have yet, of
+    /// versions it has.
+    pub fn unsent_names(&self) -> Result<Vec<(ObjectId, Option<String>)>> {
+        let mut out = vec![];
+        for (id, named) in self.known()?.versions.into_iter().filter(|(_, named)| named.unsent) {
+            if let Ok(id) = ObjectId::from_hex(id.as_bytes())
+                && self.cloud_has(id)?
+            {
+                out.push((id, named.name));
+            }
+        }
+        Ok(out)
+    }
+    /// Whether the cloud has version `id`, on any branch.
+    pub fn cloud_has(&self, id: ObjectId) -> Result<bool> {
+        let repo = self.existing()?;
+        for branch in self.branches()? {
+            if let Some(cloud) = branch.cloud
+                && repo.contains(cloud, id)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// Takes the names the cloud has. What was named here and not sent stays.
+    pub fn note_cloud_names(&self, there: &[(ObjectId, String)]) -> Result<()> {
+        let _held = self.lock()?;
+        self.change_known(|known| {
+            known.versions.retain(|_, named| named.unsent);
+            for (id, name) in there {
+                let named = Named { name: Some(name.clone()), unsent: false };
+                known.versions.entry(id.to_string()).or_insert(named);
+            }
+        })
+    }
+    /// The cloud has this name now.
+    pub fn sent_name(&self, id: ObjectId, name: Option<&str>) -> Result<()> {
+        let _held = self.lock()?;
+        self.change_known(|known| {
+            if let Some(named) = known.versions.get_mut(&id.to_string())
+                && named.name.as_deref() == name
+            {
+                named.unsent = false;
+            }
+        })
+    }
+
+    /// The newest `limit` versions of every branch, removed ones too, newest
+    /// first and each before what it was made from.
+    pub fn entries(&self, limit: usize) -> Result<Vec<Entry>> {
+        let Some(repo) = self.repo()? else {
+            return Ok(vec![]);
+        };
+        let known = self.known()?;
+        let ids: Vec<BranchId> = std::iter::once(MAIN)
+            .chain(known.branches.keys().map(String::as_str))
+            .filter_map(BranchId::new)
+            .collect();
+        let tips = |name: fn(&BranchId) -> String| -> Result<Vec<Option<ObjectId>>> {
+            ids.iter().map(|id| Ok(repo.named(&name(id))?)).collect()
+        };
+        let (here, cloud, gone) = (tips(BranchId::here)?, tips(BranchId::cloud)?, tips(BranchId::removed)?);
+        let mut sent: HashSet<ObjectId> = HashSet::new();
+        for tip in cloud.iter().flatten() {
+            if !sent.contains(tip) {
+                sent.extend(repo.since_in_order(Some(*tip), None)?);
+            }
+        }
+        // A version is on the branch whose first parents lead to it, Main
+        // before the others.
+        let mut on: HashMap<ObjectId, usize> = HashMap::new();
+        for (rank, tip) in [&here, &cloud, &gone].iter().flat_map(|tips| tips.iter().enumerate()) {
+            let mut next = *tip;
+            while let Some(id) = next.filter(|id| !on.contains_key(id)) {
+                on.insert(id, rank);
+                next = repo.parents(id)?.first().copied();
+            }
+        }
+        // Everything the tips lead to, and what each was made from.
+        let mut before = repo.named(BEFORE_SHARE)?;
+        let past: HashSet<_> = match before {
+            Some(before) => repo.since_in_order(Some(before), None)?.into_iter().collect(),
+            None => HashSet::new(),
+        };
+        let mut made: HashMap<ObjectId, (Version, Vec<ObjectId>)> = HashMap::new();
+        let mut after: HashMap<ObjectId, usize> = HashMap::new();
+        let mut next: Vec<ObjectId> = [here, cloud, gone].into_iter().flatten().flatten().collect();
+        while let Some(id) = next.pop() {
+            if made.contains_key(&id) {
+                continue;
+            }
+            let mut parents = repo.parents(id)?;
+            // What this Mac had before it was shared, or before a version
+            // that was sent in place of it, isn't in the version's own past.
+            let own = match repo.named(&squashed(id))? {
+                Some(old) => Some(old),
+                None if parents.is_empty() && !past.contains(&id) => before.take(),
+                None => None,
+            };
+            parents.extend(own.filter(|old| *old != id && !parents.contains(old)));
+            for parent in &parents {
+                *after.entry(*parent).or_default() += 1;
+            }
+            next.extend(&parents);
+            made.insert(id, (repo.version(id)?, parents));
+        }
+        // Never one before what was made from it, whatever the clocks of two
+        // Macs say.
+        let tips = made.iter().filter(|(id, _)| !after.contains_key(*id));
+        let mut heap: BinaryHeap<_> = tips.map(|(id, (version, _))| (version.time, *id)).collect();
+        let mut out: Vec<Entry> = vec![];
+        while let Some((time, id)) = heap.pop().filter(|_| out.len() < limit) {
+            let (version, parents) = made.remove(&id).expect("each comes up once");
+            let rank = on.get(&id).copied().unwrap_or_default();
+            for parent in &parents {
+                on.entry(*parent).or_insert(rank);
+                let left = after.get_mut(parent).expect("it was made from it");
+                *left -= 1;
+                if *left == 0 {
+                    heap.push((made[parent].0.time.min(time), *parent));
+                }
+            }
+            out.push(Entry {
+                kind: kind(&version, &parents),
+                branch: ids[rank].clone(),
+                name: known.versions.get(&id.to_string()).and_then(|named| named.name.clone()),
+                sent: sent.contains(&id),
+                parents,
+                version,
+            });
+        }
+        Ok(out)
+    }
+    /// The version `id`'s history starts with.
+    pub fn first(&self, id: ObjectId) -> Result<ObjectId> {
+        first(&self.existing()?, id)
+    }
+    /// Whether anything but the branch this Mac is on holds on to `id`.
+    pub(crate) fn named_elsewhere(&self, repo: &Repo, id: ObjectId) -> Result<bool> {
+        let (known, current) = (self.known()?, self.branch()?);
+        if known.versions.contains_key(&id.to_string()) {
+            return Ok(true);
+        }
+        let others = std::iter::once(MAIN).chain(known.branches.keys().map(String::as_str)).filter_map(BranchId::new);
+        for other in others.filter(|other| *other != current) {
+            for name in [other.here(), other.cloud(), other.removed()] {
+                if repo.named(&name)? == Some(id) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+fn first(repo: &Repo, id: ObjectId) -> Result<ObjectId> {
+    Ok(repo.log(Some(id), usize::MAX)?.last().map_or(id, |version| version.id))
+}
+/// The message of the version that merges a branch starts with this.
+pub const MERGED: &str = "Merged ";
+fn kind(version: &Version, parents: &[ObjectId]) -> Kind {
+    let said = version.message.trim();
+    if said == crate::SAVED || said == crate::SAVED_OUTSIDE {
+        Kind::Saved
+    } else if said.starts_with(pm_kernel::project_files::RESTORE) {
+        Kind::Restored
+    } else if said.starts_with(MERGED) {
+        Kind::Merged
+    } else if said.starts_with("Pulled") || parents.len() > 1 {
+        Kind::Pulled
+    } else {
+        Kind::Other
+    }
+}
+/// `name`, or `name 2`, whichever no other branch has.
+fn free(known: &Known, repo: &Repo, name: &str, id: &BranchId) -> String {
+    let name = label(name).unwrap_or_else(|| "Branch".into());
+    let there = |id: &str| {
+        BranchId::new(id).is_some_and(|id| {
+            [id.here(), id.cloud()].iter().any(|name| repo.named(name).ok().flatten().is_some())
+        })
+    };
+    let others = known.branches.iter().filter(|(other, _)| *other != id.as_str() && there(other));
+    let mut taken: BTreeSet<String> = others.map(|(_, name)| name.to_lowercase()).collect();
+    taken.insert(MAIN.into());
+    if !taken.contains(&name.to_lowercase()) {
+        return name;
+    }
+    let short = cut(&name, LABEL - 5);
+    (2..).map(|n| format!("{short} {n}")).find(|name| !taken.contains(&name.to_lowercase())).expect("one is free")
+}

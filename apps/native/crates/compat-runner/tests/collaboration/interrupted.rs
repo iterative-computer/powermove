@@ -8,10 +8,10 @@ use pm_model::{ops::Op, patch::{Patch, PathPart}};
 use std::{os::fd::AsRawFd as _, sync::atomic::AtomicBool};
 
 /// The most steps any of the three has.
-const STEPS: usize = 400;
+pub const STEPS: usize = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum What {
+pub enum What {
     /// Something nobody else touched.
     Edit,
     /// What the others changed too.
@@ -23,7 +23,7 @@ enum What {
 }
 
 /// A disk small enough to fill.
-struct Disk {
+pub struct Disk {
     at: tempfile::TempDir,
     /// Locked for as long as this process lives.
     _used: fs::File,
@@ -65,6 +65,12 @@ impl Disk {
     fn ballast(&self) -> PathBuf {
         self.path().join("ballast")
     }
+}
+/// A folder, on a disk that can be filled if it is to be.
+pub fn disk_for(what: What) -> (Option<Disk>, tempfile::TempDir) {
+    let disk = (what == What::Full).then(Disk::new);
+    let folder = disk.as_ref().map_or_else(|| tempfile::tempdir().unwrap(), Disk::folder);
+    (disk, folder)
 }
 impl Drop for Disk {
     fn drop(&mut self) {
@@ -109,7 +115,7 @@ fn free(disk: &Path) -> u64 {
 
 /// What someone does in the project's window, from any thread.
 #[derive(Clone)]
-struct Hand {
+pub struct Hand {
     kernel: KernelHandle,
     session: SessionHandle,
 }
@@ -118,7 +124,7 @@ impl Hand {
         let mac = &desk.here.mac;
         Self { kernel: mac.kernel.clone(), session: mac.session.clone() }
     }
-    fn project(&self) -> Value {
+    pub fn project(&self) -> Value {
         let published = self.kernel.published(&self.session.project).unwrap();
         let value = published.snapshot.root().unwrap().to_value();
         serde_json::from_str(&pm_model::json::to_canonical_string(&value)).unwrap()
@@ -135,7 +141,7 @@ impl Hand {
         let done = self.kernel.call_blocking(&self.session.project, Request::new(Caller::native(), call));
         matches!(done.unwrap().reply, pm_kernel::Reply::Applied { changed: true, .. })
     }
-    fn renames(&self, layer: &str, to: &str) -> bool {
+    pub fn renames(&self, layer: &str, to: &str) -> bool {
         let project = self.project();
         let layers = project["comps"]["main"]["layers"].as_array().unwrap();
         let at = layers.iter().position(|l| l["id"] == layer).unwrap().to_string();
@@ -161,32 +167,32 @@ fn in_file(path: &Path) -> Value {
 }
 
 /// A run with something happening in it.
-struct Run<T> {
+pub struct Run<T> {
     /// `None`: the app quit in it.
-    done: Option<pm_cloud_client::Result<T>>,
-    happened: bool,
+    pub done: Option<pm_cloud_client::Result<T>>,
+    pub happened: bool,
     /// The person's edit was taken.
-    edited: bool,
-    steps: Vec<String>,
+    pub edited: bool,
+    pub steps: Vec<String>,
     /// The file saved as another, and what it held.
-    copy: Option<(PathBuf, Value)>,
+    pub copy: Option<(PathBuf, Value)>,
 }
 impl<T> Run<T> {
-    fn at(&self) -> &str {
+    pub fn at(&self) -> &str {
         self.steps.last().map_or("the end", |step| step)
     }
 }
 /// Does `work` on `desk` while, at its step `at`, `what` happens: an edit
 /// sets `edit`'s path to its text.
-fn run<T: Send>(
+pub fn run<T: Send>(
     desk: &mut Desk,
     what: What,
     at: usize,
-    ballast: Option<PathBuf>,
+    disk: Option<&Disk>,
     edit: impl FnOnce(&Hand) -> bool + Send + 'static,
     work: impl FnOnce(&Shared<'_>) -> pm_cloud_client::Result<T> + Send,
 ) -> Run<T> {
-    let hand = Hand::of(desk);
+    let (hand, ballast) = (Hand::of(desk), disk.map(Disk::ballast));
     let edited = Arc::<AtomicBool>::default();
     let copy = Arc::<Mutex<Option<(PathBuf, Value)>>>::default();
     match what {
@@ -242,7 +248,7 @@ fn run<T: Send>(
 }
 /// The copy is what it was when it was saved: another project, which nobody
 /// shares and nothing was brought into. `desk` still has it open.
-fn copy_is_its_own(desk: &Desk, (path, held): &(PathBuf, Value), at: &str) {
+pub fn copy_is_its_own(desk: &Desk, (path, held): &(PathBuf, Value), at: &str) {
     assert_eq!(Hand::of(desk).project(), *held, "the open copy, at {at}");
     assert_eq!(in_file(path), *held, "the copy's file, at {at}");
     let id = held["id"].as_str().unwrap();
@@ -267,8 +273,7 @@ fn go_on(mac: &MacAt, desk: Desk, file: &Path, again: bool) -> Desk {
 /// Sam changes a layer, an extension and brings a file; what Ada did, before
 /// it and in the middle of it, must live beside it.
 fn pulls(what: What) {
-    let disk = (what == What::Full).then(Disk::new);
-    let folder = disk.as_ref().map_or_else(|| tempfile::tempdir().unwrap(), Disk::folder);
+    let (disk, folder) = disk_for(what);
     let layers = [layer("a", Some("glow.look")), layer("b", None), layer("c", None)];
     let mut p = pair_on(folder, "film", &layers, |mac| mac.extension("glow", &[("index.js", "// 0")]));
     let mut late = "c".to_owned();
@@ -299,7 +304,7 @@ fn pulls(what: What) {
             &mut p.two,
             what,
             at,
-            disk.as_ref().map(Disk::ballast),
+            disk.as_ref(),
             move |hand| hand.renames(place, &set),
             |shared| shared.pull(Pull { answers: &answers }),
         );
@@ -368,7 +373,7 @@ fn pulls(what: What) {
     }
     panic!("more steps than that");
 }
-fn layers_of(project: &mut Value, id: &str, name: &str) {
+pub fn layers_of(project: &mut Value, id: &str, name: &str) {
     let all = layers(project).as_array_mut().unwrap();
     all.iter_mut().find(|l| l["id"] == id).unwrap()["name"] = json!(name);
 }
@@ -399,8 +404,7 @@ fn a_disk_full_at_any_step_of_a_pull_loses_nothing() {
 
 /// Ada pushes a layer, a change of a guest's extension and a file.
 fn pushes(what: What) {
-    let disk = (what == What::Full).then(Disk::new);
-    let folder = disk.as_ref().map_or_else(|| tempfile::tempdir().unwrap(), Disk::folder);
+    let (disk, folder) = disk_for(what);
     let layers = [layer("a", Some("glow.look")), layer("b", None), layer("c", None)];
     let mut p = pair_on(folder, "film", &layers, |mac| mac.extension("glow", &[("index.js", "// 0")]));
     let mut late = "c".to_owned();
@@ -428,7 +432,7 @@ fn pushes(what: What) {
             &mut p.two,
             what,
             at,
-            disk.as_ref().map(Disk::ballast),
+            disk.as_ref(),
             move |hand| hand.renames("c", &set),
             |shared| shared.push(Push { answers: &answers, workspace: None }),
         );
@@ -512,7 +516,7 @@ fn receives(what: What) {
             &mut desk,
             what,
             at,
-            disk.as_ref().map(Disk::ballast),
+            disk.as_ref(),
             |hand| hand.sets(&["name"], "Ada's name for it"),
             |shared| shared.receive(&project, Pull { answers: &answers }),
         );

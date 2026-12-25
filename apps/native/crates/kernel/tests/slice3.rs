@@ -1374,3 +1374,86 @@ fn coedit_turn_finish_during_user_drag_groups_after_commit_or_cancel() {
         );
     }
 }
+
+#[test]
+fn each_branch_has_its_own_steps() {
+    use pm_kernel::project_files::{ProjectFileSeen, ProjectFiles, SharedProjectFiles};
+    /// Only files have branches.
+    struct Files;
+    impl ProjectFiles for Files {
+        fn identify(&self, _: &Path, id: &str) -> String {
+            id.into()
+        }
+        fn new_id(&self) -> String {
+            "new".into()
+        }
+        fn seen(&self, _: ProjectFileSeen) {}
+    }
+    let root = common::TempDir::new("branch-steps");
+    let mut k = Kernel::new(KernelConfig {
+        journal_root: Some(root.0.join("journals")),
+        project_files: Some(SharedProjectFiles(std::sync::Arc::new(Files))),
+        ..Default::default()
+    });
+    attach(&mut k, &root.0);
+    let session = new(&mut k);
+    k.shell(ShellCall::SaveAs { session, path: root.path("film.pmv"), replace: false }).unwrap();
+    let at = |opacity: f64| {
+        let text = pm_model::json::to_canonical_string(&value());
+        let mut project: serde_json::Value = serde_json::from_str(&text).unwrap();
+        project["layers"][0]["p"]["opacity"]["v"] = opacity.into();
+        pm_model::json::parse(&project.to_string()).unwrap()
+    };
+    let of = k.file_project("p").unwrap().to_owned();
+    let cross = |k: &mut Kernel, (from, to): (&str, &str), opacity: f64, merged: Option<f64>| {
+        let store = k.project("p").unwrap().store();
+        let (expected_document, expected_revision) = (store.doc_id(), store.revision());
+        let reply = call(k, caller(5), Call::TakeBranch {
+            file_project: of.clone(),
+            project: at(opacity),
+            fonts: None,
+            crossing: Crossing { from: from.into(), to: to.into() },
+            merged: merged.map(|merged| Merged { project: at(merged), fonts: None, label: "Merged Short".into() }),
+            expected_revision,
+            expected_document,
+        })
+        .reply;
+        assert!(matches!(reply, Reply::Applied { changed: true, .. }), "{reply:?}");
+    };
+    let now = |k: &Kernel| common::opacity_of(k.project("p").unwrap().store(), "l").unwrap();
+    let steps = |k: &Kernel| k.project("p").unwrap().store().history().len();
+    edit(&mut k, caller(5), 33.);
+    edit(&mut k, caller(5), 44.);
+    call(&mut k, caller(5), HistoryCall::Undo);
+    // A branch that starts here goes on with the steps that led here.
+    cross(&mut k, ("a", "a"), 33., None);
+    assert_eq!((now(&k), steps(&k)), (33., 1));
+    edit(&mut k, caller(5), 50.);
+    // Nothing is known of the steps of a version nobody left here.
+    cross(&mut k, ("short", "main"), 70., None);
+    assert_eq!((now(&k), steps(&k)), (70., 0));
+    call(&mut k, caller(5), HistoryCall::Undo);
+    assert_eq!(now(&k), 70.);
+    edit(&mut k, caller(5), 71.);
+    cross(&mut k, ("main 2", "short"), 50., None);
+    assert_eq!((now(&k), steps(&k)), (50., 2));
+    call(&mut k, caller(5), HistoryCall::Undo);
+    assert_eq!(now(&k), 33.);
+    call(&mut k, caller(5), HistoryCall::Redo);
+    // The one it started from still has the steps that led to it.
+    cross(&mut k, ("short 2", "a"), 33., None);
+    assert_eq!((now(&k), steps(&k)), (33., 1));
+    cross(&mut k, ("a", "short 2"), 50., None);
+    assert_eq!((now(&k), steps(&k)), (50., 2));
+    // A crash finds the branch it is on, and only that one's steps.
+    k.durability_barrier().unwrap();
+    let Recovery::Recovered(found) = k.recover("p", k.base_hash("p"), None) else { panic!() };
+    assert_eq!(found.history.len(), 2);
+    // Merged into Main: Undo takes the merge back, then Main's own step.
+    cross(&mut k, ("short", "main 2"), 71., Some(90.));
+    assert_eq!((now(&k), steps(&k)), (90., 2));
+    call(&mut k, caller(5), HistoryCall::Undo);
+    assert_eq!(now(&k), 71.);
+    call(&mut k, caller(5), HistoryCall::Undo);
+    assert_eq!(now(&k), 70.);
+}

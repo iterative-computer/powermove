@@ -60,7 +60,8 @@ bun run dev:emulate  # seeded Google OAuth emulator on http://localhost:4002
 
 `bun test` runs on an in-memory PGlite database with the checked-in
 migrations. Set `TEST_DATABASE_URL` to run the same suite with node-postgres against a
-disposable Postgres; the helper truncates tables between tests. Files run
+disposable Postgres; the helper truncates tables between tests, and tests that move
+the clock (`setClock`) move that database's too. Files run
 serially because PGlite has one connection, so the "two racing first
 publishes" invariant is exercised through a test hook rather than real
 concurrency. `test/races.test.ts` (owners, invites and signatures used at the

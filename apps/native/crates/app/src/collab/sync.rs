@@ -558,7 +558,9 @@ impl Controller {
             Ok(Done::Found(found)) => return self.found(found, cx),
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
-            Ok(Done::Settled) => None,
+            Ok(Done::Settled | Done::RemovedBranches(_)) => None,
+            Ok(Done::UpToDate) if matches!(ask, Ask::Switch(_)) => None,
+            Ok(Done::UpToDate) if matches!(ask, Ask::Merge { .. }) => Some("There is nothing new to merge.".to_owned()),
             Ok(Done::PushFirst | Done::Asked(_)) => None,
             Ok(Done::UpToDate) => Some("Everyone has the same version.".to_owned()),
             Ok(Done::Pushed(sent)) => {
@@ -760,6 +762,7 @@ impl Controller {
             Ask::Receive(project, _) => Ask::Receive(project, answers),
             Ask::AddGuestChange(id, _) => Ask::AddGuestChange(id, answers),
             Ask::KeepTogether(id, _) => Ask::KeepTogether(id, answers),
+            Ask::Merge { from, into, .. } => Ask::Merge { from, into, answers },
             other => other,
         };
         self.share(ask, cx);
@@ -939,6 +942,10 @@ mod tests {
         let behind = Behind { changes, extensions: vec![], by: by.iter().map(|s| (*s).to_owned()).collect() };
         State {
             role: Role::Member,
+            branch: Default::default(),
+            there: true,
+            removed: None,
+            newest: None,
             arriving: false,
             ahead,
             behind: behind.clone(),

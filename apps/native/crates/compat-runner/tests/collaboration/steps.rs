@@ -3,7 +3,7 @@
 //! call of the project's window. Something else can happen at any one.
 use pm_cloud_client::{
     Failed, Moved, Reply, Request, Transport,
-    shared::{Mac, Open, Take, Taken, Uses},
+    shared::{Cross, Mac, Open, Take, Taken, Uses},
 };
 use pm_compat_runner::shared_mac::OpenProject;
 use pm_project_history::SavedFile;
@@ -85,6 +85,7 @@ watched! {
     open() -> Said<Open>;
     pulled() -> Said<Option<pm_ext_history::ObjectId>>;
     replace(project: pm_model::Value, fonts: &FontsLock, label: &str, at: (u64, u64)) -> Said<bool>;
+    cross(cross: Cross<'_>) -> Said<bool>;
     save() -> Said<SavedFile>;
     write() -> Said<()>;
     save_again() -> Said<()>;

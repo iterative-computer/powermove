@@ -243,6 +243,10 @@ impl Made {
             let behind = Behind { changes, extensions: vec![], by: by.iter().map(|s| (*s).to_owned()).collect() };
             State {
                 role: Role::Owner,
+                branch: Default::default(),
+                there: true,
+                removed: None,
+                newest: None,
                 arriving: false,
                 ahead,
                 behind: behind.clone(),

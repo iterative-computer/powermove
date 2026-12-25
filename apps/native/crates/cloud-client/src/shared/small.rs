@@ -237,8 +237,9 @@ impl Shared<'_> {
         Ok(out)
     }
 
-    /// Brings the whole files the project so far only has small copies of,
-    /// and first has those played meanwhile. It takes as long as it takes: the
+    /// Brings the whole files the project so far only has small copies of, or
+    /// nothing when a branch opened without them, and first has the small
+    /// copies played meanwhile. It takes as long as it takes: the
     /// app has it go on beside everything else, and again when the project is
     /// next opened.
     pub fn fetch_rest(&self, first: &BTreeSet<String>) -> Result<Vec<NotHere>> {
@@ -253,9 +254,16 @@ impl Shared<'_> {
         let downloaded = media::kept(self.history.dir());
         let open = self.mac.open().map_err(Error::Here)?;
         let places = Places::look(self.profile, &self.history, &open.project)?;
+        let assets = open.project.get("assets").and_then(Value::as_object);
+        let waits: BTreeSet<&str> = (assets.into_iter().flat_map(|assets| assets.iter()))
+            .filter_map(|(_, asset)| asset.get("sourcePath")?.as_str())
+            .collect();
+        let waits = |sha256: &Sha256, file: &Named| {
+            waits.contains(&*media::footage(self.profile, sha256, &file.name).to_string_lossy())
+        };
         let mut rest: Vec<(Sha256, Named)> = (named(&files)?.into_iter())
             .filter(|(sha256, file)| {
-                copied.contains(sha256)
+                (copied.contains(sha256) || waits(sha256, file))
                     && downloaded.contains(sha256.as_str())
                     && places.outgoing(sha256, file).is_err()
             })

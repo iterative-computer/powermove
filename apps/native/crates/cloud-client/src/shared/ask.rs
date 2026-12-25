@@ -10,7 +10,7 @@ use crate::wire::{
     library::Reaches,
     sync::{Exposure, Guests, Reader},
 };
-use pm_ext_history::Clash;
+use pm_ext_history::{Clash, ObjectId};
 use pm_kernel::project_merge::Conflict;
 use pm_model::json::to_canonical_string;
 use pm_project_history::undone::TakenOut;
@@ -136,6 +136,16 @@ pub struct Conflicts {
     pub project: Vec<Conflict>,
     pub extensions: Vec<(Extension, Vec<Clash>)>,
     pub fonts: Vec<project_fonts::Clash>,
+    /// The versions the project's own are between.
+    pub sides: Option<Sides>,
+}
+/// What a merge brings together. All are on this Mac, to be looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sides {
+    /// The last version both had.
+    pub base: Option<ObjectId>,
+    pub ours: ObjectId,
+    pub theirs: ObjectId,
 }
 impl Conflicts {
     pub fn is_empty(&self) -> bool {

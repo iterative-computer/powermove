@@ -244,6 +244,26 @@ test('a finished request tells a guest of no extension, and no version, they wer
   for (const tree of [v2.tree, secret.tree]) expect((await s.guest.request('POST', `/v2/projects/${s.film}/objects/fetch`, { objects: [tree] })).status).not.toBe(200);
 }));
 
+test('a video made of a removed branch goes from a guest’s list with it, and comes back with it', () => withData(async (data) => {
+  const { s, at, first, film, locked, ask, accept, act, read } = await scene(data), branches = `/v2/projects/${s.film}/branches`, video = bytesOf('video'), sha256 = await sha256Hex(video);
+  const cut = await commitOf({ a: 'cut', ...locked }, [film.commit]), [id, main, branch] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+  await s.owner.ask('POST', branches, { id: branch, name: 'Cut', from: film.commit }); await s.owner.send(s.film, cut.objects);
+  expect((await s.owner.ask('POST', `${branches}/${branch}/push`, { from: film.commit, to: cut.commit })).status).toBe(200);
+  await s.owner.ask('POST', `/v2/projects/${s.film}/media`, await mediaForm([video]));
+  for (const [one, commit] of [[id, cut.commit], [main, first.commit]] as const) {
+    expect((await ask(s.member, s.owner.id, { id: one, commit })).status).toBeLessThan(300);
+    expect((await accept(s.owner, one, [], [], commit)).status).toBe(200);
+    expect((await act(s.owner, one, 'finish', { sha256 })).status).toBe(200);
+  }
+  const seen = async (who: Who) => (await who.ask('GET', at)).body.items.map((one: RenderRequest) => one.id).sort(), both = [id, main].sort();
+  expect(await seen(s.guest)).toEqual(both);
+  expect((await s.owner.ask('DELETE', `${branches}/${branch}?commit=${cut.commit}`)).status).toBe(204);
+  expect([await seen(s.guest), (await read(s.guest, id)).status]).toEqual([[main], 404]);
+  expect([await seen(s.member), (await read(s.member, id)).status]).toEqual([both, 200]);
+  expect((await s.owner.ask('POST', `${branches}/${branch}/restore`, {})).status).toBe(200);
+  expect(await seen(s.guest)).toEqual(both);
+}));
+
 test('a request is one line in Notices, which moves on and says where it is', () => withData(async (data) => {
   const { s, at, mine, ask, accept, act } = await scene(data), fresh = async () => (await ask(s.member, s.owner.id)).body.id as string;
   const lines = async (who: Who) => (await who.ask('GET', '/v2/notices')).body.items.filter((one: any) => one.detail.render), of = async (who: Who, id: string) => (await lines(who)).filter((one: any) => one.detail.render.id === id);

@@ -4,7 +4,7 @@
 //! made since, notes and paths. What can't come back exactly is named first.
 use crate::keeper::linked;
 use crate::undone::{PULLED, RESTORED};
-use crate::{ObjectId, ProjectHistory, Result, storage};
+use crate::{Files, ObjectId, ProjectHistory, Result, storage};
 use pm_kernel::Call;
 use pm_kernel::media_archive::sampled_fingerprint;
 use pm_kernel::project_files::RESTORE;
@@ -12,7 +12,7 @@ use pm_kernel::project_fonts::RestoredFonts;
 use pm_kernel::project_io::{MediaSource, MediaTable};
 use pm_model::shared_tree::{self, Media};
 use pm_model::{Map, Value};
-use std::{collections::BTreeMap, ffi::CStr, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, ffi::CStr, path::Path};
 
 /// An earlier version, ready to bring back.
 #[derive(Clone, Debug)]
@@ -60,7 +60,26 @@ impl Restore {
     }
 }
 
+/// A version as a whole project, with nothing said on it.
+#[derive(Clone, Debug)]
+pub struct Whole {
+    pub project: Value,
+    /// As [`Restore::fonts`].
+    pub fonts: Option<RestoredFonts>,
+    /// The families whose files aren't on this Mac.
+    pub gone: BTreeSet<String>,
+}
+
 impl ProjectHistory {
+    /// The project `files` are, with what stays on this Mac (`local`,
+    /// [`Self::with_local`]), without the comments.
+    pub fn whole(&self, files: &Files, local: &Value) -> Result<Whole> {
+        let mut files = files.clone();
+        files.retain(|path, _| !path.starts_with("comments/"));
+        let project = shared_tree::join(&files, local).map_err(storage)?;
+        let (fonts, gone) = self.fonts_of(&files)?.unzip();
+        Ok(Whole { project, fonts, gone: gone.unwrap_or_default() })
+    }
     /// Prepares bringing `commit` back into the project as it is `now`, open
     /// from `file` with the bytes in `media`. Changes nothing. Reads parts of
     /// linked files, so not on the main thread.
@@ -71,11 +90,9 @@ impl ProjectHistory {
         file: &Path,
         media: &MediaTable,
     ) -> Result<Restore> {
-        let mut files = self.files(commit)?;
-        files.retain(|path, _| !path.starts_with("comments/"));
+        let files = self.files(commit)?;
         let current = shared_tree::split(now).map_err(storage)?;
-        let local = crate::with_earlier(&current.local, &self.local()?);
-        let mut project = shared_tree::join(&files, &local).map_err(storage)?;
+        let Whole { mut project, fonts, gone } = self.whole(&files, &self.with_local(&current.local)?)?;
         let members = project.as_object_mut().expect("a joined project");
         for kept in ["id", "comments", PULLED] {
             match now.get(kept) {
@@ -89,9 +106,7 @@ impl ProjectHistory {
         };
         let known = shared_tree::media(&files).map_err(storage)?;
         let mut inexact = inexact(&project, now, &known, file, media);
-        let (fonts, gone) = self.fonts_of(&files)?.unzip();
-        let gone = gone.unwrap_or_default().into_iter();
-        inexact.extend(gone.map(|family| Inexact::FontMissing { family }));
+        inexact.extend(gone.into_iter().map(|family| Inexact::FontMissing { family }));
         Ok(Restore {
             project,
             fonts,

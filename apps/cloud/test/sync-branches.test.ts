@@ -357,7 +357,8 @@ test('a branch’s name shows all it says, and looks like no other', () => withD
   for (const name of ['Ma\u200bin', '\u202eniaM', 'Main\u200e', 'Main\nand more', 'Ma\u200din']) expect([name, await named(name)]).toEqual([name, [400, 'bad_request']]);
   expect(code(await s.guest.ask('PUT', `${at}/versions/${s.one.commit}/name`, { name: 'Final\u202e' }))).toEqual([400, 'bad_request']);
   for (const name of ['👨‍👩‍👧 cut', 'می‌خواهم', 'क्‍ष', 'İzmir']) expect([name, await named(name)]).toEqual([name, [200, undefined]]);
-  for (const name of ['میخواهم', 'क्ष', 'i\u0307zmir']) expect([name, await named(name)]).toEqual([name, [409, 'branch_exists']]);
+  expect(await named('Final cut')).toEqual([200, undefined]);
+  for (const name of ['میخواهم', 'क्ष', 'i\u0307zmir', 'Final\u00a0cut', 'final  CUT']) expect([name, await named(name)]).toEqual([name, [409, 'branch_exists']]);
   // One from before names had to be so is still read, and still taken.
   await data.db.execute(sql`update project_branches set name = ${'Ro\u200bugh'} where name = 'क्‍ष'`);
   const [old] = (await refs(s.guest, s.film)).body.branches.filter((one: any) => one.name === 'Ro\u200bugh');
