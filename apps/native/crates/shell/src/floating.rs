@@ -33,6 +33,16 @@ struct Inner {
 #[derive(Clone)]
 pub(super) struct Floating(Rc<RefCell<Inner>>);
 
+/// `room` with `by` left free along its edges.
+fn inset(room: NSRect, by: f64) -> NSRect {
+    let size = NSSize::new(room.size.width - 2. * by, room.size.height - 2. * by);
+    NSRect::new(NSPoint::new(room.origin.x + by, room.origin.y + by), size)
+}
+/// A development launch for captures (`PM_NATIVE_REVIEW_OPEN`).
+fn reviewing() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_REVIEW_OPEN").is_some()
+}
+
 impl Floating {
     /// Hung from `from`, in `parent`'s screen points, not shown yet.
     pub(super) fn new(parent: &NSWindow, title: &str, from: NSRect, t: &Tokens, closed: impl FnOnce() + 'static) -> Self {
@@ -53,7 +63,7 @@ impl Floating {
             window,
             parent: parent.retain(),
             from,
-            room: agent_chooser::intersection(parent.frame(), visible),
+            room: inset(agent_chooser::intersection(parent.frame(), visible), shape.gap),
             shadow: shape.shadow,
             gap: shape.offset,
             motion: t.motion,
@@ -79,7 +89,8 @@ impl Floating {
                 (NSWindowDidResizeNotification, &parent),
             ]
         };
-        for (name, object) in watched {
+        // A review launch is looked at from behind other apps' windows.
+        for (name, object) in watched.into_iter().skip(usize::from(reviewing())) {
             let weak = Rc::downgrade(&self.0);
             let close = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
                 if let Some(inner) = weak.upgrade() {
@@ -171,6 +182,9 @@ impl Floating {
         gpui_macos::child_window::attach(&window, &parent);
         self.grow(view, true);
         gpui_macos::child_window::show(&window, true);
+        if reviewing() {
+            window.setHidesOnDeactivate(false);
+        }
         window.makeFirstResponder(Some(view));
     }
     /// Stands under what it hangs from, about its middle, for a view of `size`.
@@ -190,11 +204,11 @@ impl Floating {
         self.is_open() && self.0.borrow().window.windowNumber() == event.windowNumber()
     }
     pub(super) fn close(&self) {
-        let (window, parent, watchers, monitor, closed) = {
+        let (window, watchers, monitor, closed) = {
             let mut inner = self.0.borrow_mut();
             let Some(closed) = inner.closed.take() else { return };
             let watchers = std::mem::take(&mut inner.watchers);
-            (inner.window.clone(), inner.parent.clone(), watchers, inner.monitor.take(), closed)
+            (inner.window.clone(), watchers, inner.monitor.take(), closed)
         };
         let center = NSNotificationCenter::defaultCenter();
         for watcher in watchers {
@@ -205,14 +219,14 @@ impl Floating {
         }
         // Gone at once to the pointer; ordered out once it has faded, never in
         // the event that closed it, as the chooser is.
-        gpui_macos::child_window::forget(&window);
+        gpui_macos::child_window::leave(&window);
         window.setIgnoresMouseEvents(true);
-        let seconds = window.contentView().map_or(0., |view| self.grow(&view, false));
+        let active = NSApplication::sharedApplication(window.mtm()).isActive();
+        let seconds = window.contentView().filter(|_| active || reviewing()).map_or(0., |view| self.grow(&view, false));
         if seconds == 0. {
             window.setAlphaValue(0.);
         }
         let out = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
-            parent.removeChildWindow(&window);
             window.orderOut(None);
             window.setContentView(None);
         });
