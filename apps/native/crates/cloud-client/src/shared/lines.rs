@@ -36,7 +36,7 @@ pub(super) struct Outgoing {
 
 /// Whoever moved a ref, as a version here says it. Someone this account
 /// isn't to know has no name.
-pub(super) fn author(by: &Stamp) -> Author {
+pub(crate) fn author(by: &Stamp) -> Author {
     Author::person(Some(by.user.as_ref().map_or("A member", |who| &who.name)))
 }
 

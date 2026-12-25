@@ -1,7 +1,7 @@
-//! An extension of the person's own Library that joined a team's: two copies
+//! An extension at home in one workspace that joined another's: two copies
 //! with an id each. Kept separate, nothing done to one reaches the other.
 //! Kept together, a change to either goes to both, which is the person's to
-//! sign: it puts a team's code on their Macs, and theirs in front of a team.
+//! sign: it puts others' code on their Macs, and theirs in front of others.
 use super::{
     Answers, Joining, Link, Loaded, Settled, Shared, Step, Take, Taken,
     ask::{Conflicts, Extension, Question, Reply},
@@ -10,18 +10,18 @@ use super::{
 };
 use crate::{
     Error, Result,
-    person::Action,
-    wire::{ExtensionCloudId, ExtensionId, Sha1, Uuid, library::shown, sync::{ExtensionLine, Refs}},
+    person::{Action, Pair},
+    wire::{ExtensionCloudId, ExtensionId, Sha1, Uuid, sync::{ExtensionLine, Refs}},
 };
 use pm_ext_history::{
     Author, Choices, History,
-    registry::{self, Place, Registry},
+    registry::{Place, Registry},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
-/// The person's copy a team's was made from, until its line is there and
-/// the two are linked if that is what they chose.
+/// The extension a workspace's copy was made from, until its line is there
+/// and the two are linked if that is what the person chose.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Joined {
     pub own: ExtensionCloudId,
@@ -29,8 +29,8 @@ pub(super) struct Joined {
 }
 /// The sidecar's member for them, by the team copy's id.
 const JOINED: &str = "joined";
-/// The line, here alone, of what was done to a team's copy on this Mac.
-const SHELF: &str = "shelf";
+/// The line, here alone, of what was done to a workspace's copy on this Mac.
+pub(crate) const SHELF: &str = "shelf";
 
 impl Shared<'_> {
     pub(super) fn joined(&self) -> Result<BTreeMap<ExtensionCloudId, Joined>> {
@@ -56,24 +56,31 @@ impl Shared<'_> {
     /// What to ask before `extensions` are a team's to read.
     pub(super) fn joining(&self, link: &Link, extensions: Vec<Extension>) -> Result<Question> {
         let project = self.transfer.ask(|_| self.cloud.project(&link.project))?;
-        let links = self.transfer.ask(|_| self.cloud.library())?.links;
         let (joined, registry) = (self.joined()?, self.registry()?);
-        let extensions = (extensions.into_iter())
-            .map(|extension| {
-                let copied = joined.get(&extension.cloud_id).map(|joined| &joined.own);
-                let own = copied.unwrap_or(&extension.cloud_id);
-                let mine = (registry.library_folder(None, own.as_str()))
-                    .and_then(|folder| registry.find(&folder))
-                    .is_some_and(|found| found.place == Place::Library);
-                Joining {
-                    can_keep_together: mine && !links.iter().any(|link| link.id == *own),
-                    extension,
+        let mut links = BTreeMap::new();
+        let mut out = vec![];
+        for extension in extensions {
+            let copied = joined.get(&extension.cloud_id).map(|joined| &joined.own);
+            let own = copied.unwrap_or(&extension.cloud_id);
+            let here = (registry.library_folder(None, own.as_str()))
+                .and_then(|folder| registry.find(&folder))
+                .is_some_and(|found| found.place == Place::Library);
+            let home = registry.home(own.as_str()).filter(|_| here).and_then(Uuid::new);
+            let can_keep_together = match &home {
+                Some(home) => {
+                    if !links.contains_key(home) {
+                        let library = self.transfer.ask(|_| self.cloud.library(home))?;
+                        links.insert(home.clone(), library.links);
+                    }
+                    !links[home].iter().any(|link| link.id == *own)
                 }
-            })
-            .collect();
+                None => false,
+            };
+            out.push(Joining { can_keep_together, extension });
+        }
         Ok(Question::Joins {
             workspace: project.workspace.name,
-            extensions,
+            extensions: out,
         })
     }
     /// Links the pairs whose team copy the cloud has now. Those that wait,
@@ -100,140 +107,40 @@ impl Shared<'_> {
         }
         Ok(waiting)
     }
-    /// Has the team's copy `team` and the person's own it was made from
-    /// change together from now on. The person signs for it.
+    /// Has the workspace's copy `team` and the extension it was made from change
+    /// together from now on. The person signs for it.
     pub fn keep_together(&self, team: &ExtensionCloudId, answers: &Answers) -> Result<Settled> {
         Settled::of(self.keeping(team, answers))
     }
     fn keeping(&self, team: &ExtensionCloudId, answers: &Answers) -> Step<()> {
         let link = self.linked()?;
         if let Some(joined) = self.joined()?.remove(team) {
-            let workspace = &link.workspace;
-            let readers = self.readers(workspace, team, &joined.own, answers)?;
-            self.link_pair(workspace, team, &joined.own, &readers)?;
+            let registry = self.registry()?;
+            let home = registry.home(joined.own.as_str()).and_then(Uuid::new);
+            let pair = Pair {
+                workspace_id: home.ok_or(Error::Unexpected)?,
+                id: joined.own,
+                other_workspace_id: link.workspace.clone(),
+                other_id: team.clone(),
+            };
+            let reaches = self.transfer.ask(|_| self.cloud.link_readers(&pair))?;
+            let name = registry.team(link.workspace.as_str(), team.as_str()).ok_or(Error::Unexpected)?;
+            let question = Question::KeepTogether {
+                extension: name.to_owned(),
+                reaches: reaches.clone(),
+            };
+            if self.person.is_none()
+                || (!reaches.is_empty() && answers.reply(question.clone())? != Reply::Yes)
+            {
+                return Err(question.ask().into());
+            }
+            let readers = reaches.shown();
+            let action = Action::KeepTogether { pair: pair.clone(), readers: readers.clone() };
+            let yes = self.signed(&action, "keep the two copies of this extension together")?;
+            self.cloud.keep_together(&pair, &readers, yes)?;
             self.set_joined(team, None)?;
         }
         self.follow_links(&link, &self.refs(&link)?, answers)
-    }
-    /// Whom a change to either would reach, once the person agreed to them.
-    fn readers(
-        &self,
-        workspace: &Uuid,
-        team: &ExtensionCloudId,
-        own: &ExtensionCloudId,
-        answers: &Answers,
-    ) -> Step<Vec<String>> {
-        let readers = self.transfer.ask(|_| self.cloud.link_readers(own, workspace, team))?;
-        let registry = self.registry()?;
-        let name = registry.team(workspace.as_str(), team.as_str()).ok_or(Error::Unexpected)?;
-        let question = Question::KeepTogether {
-            extension: name.to_owned(),
-            readers: readers.clone(),
-        };
-        if self.person.is_none()
-            || (!readers.is_empty() && answers.reply(question.clone())? != Reply::Yes)
-        {
-            return Err(question.ask().into());
-        }
-        Ok(shown(&readers))
-    }
-    fn link_pair(
-        &self,
-        workspace: &Uuid,
-        team: &ExtensionCloudId,
-        own: &ExtensionCloudId,
-        readers: &[String],
-    ) -> Result<()> {
-        let action = Action::KeepTogether {
-            own: own.clone(),
-            workspace: workspace.clone(),
-            team: team.clone(),
-            readers: readers.to_vec(),
-        };
-        let yes = self.signed(&action, "keep your extension and the workspace’s together")?;
-        self.cloud.keep_together(own, workspace, team, readers, yes)?;
-        Ok(())
-    }
-    /// Gives the person's own Library a copy of a team's extension on this
-    /// Mac, with its history and an id of its own; `together`: and keeps the
-    /// two together, which is asked and signed for as when one joins a team.
-    /// The same again goes on where a question or a no at the Mac stopped it.
-    pub fn add_to_mine(
-        &self,
-        team: &ExtensionCloudId,
-        together: bool,
-        answers: &Answers,
-    ) -> Result<Settled> {
-        Settled::of(self.adding_to_mine(team, together, answers))
-    }
-    fn adding_to_mine(
-        &self,
-        team: &ExtensionCloudId,
-        together: bool,
-        answers: &Answers,
-    ) -> Step<()> {
-        let (registry, history) = (self.registry()?, self.extensions());
-        let absent = || Error::Here("This extension isn’t on this Mac yet.".into());
-        let link = self.link()?.ok_or_else(absent)?;
-        let workspace = &link.workspace;
-        if registry.library_folder(Some(workspace.as_str()), team.as_str()).is_some() {
-            // The two are one already.
-            return Ok(());
-        }
-        let name = registry.team(workspace.as_str(), team.as_str()).and_then(ExtensionId::new);
-        let name = name.ok_or_else(absent)?;
-        let shelf = self.library(Some(workspace), team, &name)?;
-        if !shelf.folder.is_dir() {
-            return Err(absent().into());
-        }
-        let by = Author::person(None);
-        history.record(&shelf.key, &shelf.folder, &by, "Edited on this Mac")?;
-        let head = history.head(&shelf.key)?.ok_or(Error::Unexpected)?;
-
-        let roots = registry.library_roots();
-        let there = roots.iter().map(|root| root.join(name.as_str())).find(|x| x.exists());
-        let own = match &there {
-            None => ExtensionCloudId::new(registry::new_id()?),
-            // Only one made from this very copy, here, is what is meant.
-            Some(folder) => match registry.find(folder) {
-                Some(found) => match history.line(&found.key, SHELF)? {
-                    Some(from) if history.contains(&shelf.key, head.id, from)? => {
-                        ExtensionCloudId::new(found.cloud_id)
-                    }
-                    _ => None,
-                },
-                None => None,
-            },
-        };
-        let own = own.ok_or_else(|| {
-            Error::Here(format!("Your Library already has an extension called “{name}”."))
-        })?;
-        if together && there.is_some() {
-            let links = self.transfer.ask(|_| self.cloud.library())?.links;
-            if links.iter().any(|link| link.id == own && link.team.id != *team) {
-                let why = "Yours is kept together with another workspace’s already.";
-                return Err(Error::Here(why.into()).into());
-            }
-        }
-        let readers = match together {
-            true => Some(self.readers(workspace, team, &own, answers)?),
-            false => None,
-        };
-        if there.is_none() {
-            let folder = self.profile.join(registry::LIBRARY[1]).join(name.as_str());
-            let mine = self.at(&own, &name, folder)?;
-            let held = history.lock()?;
-            history.copy_history(&held, &shelf.key, head.id, &mine.key, SHELF)?;
-            drop(held);
-            self.take_line(&mine, SHELF, head.tree, &self.author(), &Choices::default())?;
-            self.change_registry(|registry| registry.adopt(&mine.folder, own.as_str()))?;
-            self.mac.extensions_changed();
-        }
-        if let Some(readers) = readers {
-            self.link_pair(workspace, team, &own, &readers)?;
-            self.follow_links(&link, &self.refs(&link)?, answers)?;
-        }
-        Ok(())
     }
     /// Has this Mac do as the account's links say, wherever they were made:
     /// an extension kept together with one of this team's is one folder, in
@@ -243,10 +150,12 @@ impl Shared<'_> {
             return Ok(());
         }
         let workspace = link.workspace.as_str();
-        let links = self.transfer.ask(|_| self.cloud.library())?.links;
+        let mut links = self.transfer.ask(|_| self.cloud.library(&link.workspace))?.links;
+        // The rest are at home here, and followed where their copies are.
+        links.retain(|pair| pair.other.workspace_id == link.workspace);
         let registry = self.registry()?;
         let ended: Vec<_> = (registry.together(workspace))
-            .filter(|(team, _)| !links.iter().any(|link| link.team.id.as_str() == *team))
+            .filter(|(team, _)| !links.iter().any(|link| link.other.id.as_str() == *team))
             .map(|(team, _)| team)
             .collect();
         for team in &ended {
@@ -261,8 +170,8 @@ impl Shared<'_> {
             }
             Ok(())
         })?;
-        for pair in links.iter().filter(|pair| pair.team.workspace_id == link.workspace) {
-            let line = refs.extensions.iter().find(|line| line.id == pair.team.id);
+        for pair in &links {
+            let line = refs.extensions.iter().find(|line| line.id == pair.other.id);
             // The Library holds one of a name, whichever id it had when they
             // were linked.
             let named = || {
@@ -272,7 +181,7 @@ impl Shared<'_> {
             };
             let own = registry.library_folder(None, pair.id.as_str()).or_else(named);
             let own = own.and_then(|own| Some((registry.find(&own)?.cloud_id, own)));
-            let done = registry.together(workspace).any(|(team, _)| team == pair.team.id.as_str());
+            let done = registry.together(workspace).any(|(team, _)| team == pair.other.id.as_str());
             if let (Some(line), Some((id, own)), false) = (line, own, done)
                 && own.file_name().is_some_and(|name| name == line.extension_id.as_str())
                 && let Some(id) = ExtensionCloudId::new(id)
@@ -292,12 +201,7 @@ impl Shared<'_> {
         answers: &Answers,
     ) -> Step<()> {
         let (history, workspace) = (self.extensions(), link.workspace.as_str());
-        let shelf = self.library(Some(&link.workspace), &line.id, &line.extension_id)?;
         let own_folder = self.library(None, own, &line.extension_id)?;
-        let edited = |loaded: &Loaded| {
-            let by = Author::person(None);
-            history.record(&loaded.key, &loaded.folder, &by, "Edited on this Mac")
-        };
         let take = |name: &str, tree, by: &Author| -> Step<()> {
             match self.take_line(&own_folder, name, tree, by, &answers.extensions)? {
                 None => Ok(()),
@@ -316,23 +220,12 @@ impl Shared<'_> {
             }
         };
         self.fetch_line(link, &own_folder.key, line.commit.0)?;
-        edited(&own_folder)?;
+        history.record(&own_folder.key, &own_folder.folder, &Author::person(None), "Edited on this Mac")?;
         history.meet(&history.lock()?, &own_folder.key, workspace)?;
         take(workspace, line.tree.0, &author(&line.by))?;
-        if shelf.folder.is_dir() {
-            edited(&shelf)?;
-            let (head, had) = (history.head(&shelf.key)?, history.line(&shelf.key, workspace)?);
-            if let (Some(head), Some(had)) = (head, had)
-                && !history.line_has(&shelf.key, workspace, head.tree)?
-            {
-                let base = history.merge_base(&shelf.key, head.id, had)?;
-                let objects = history.objects_in(&shelf.key, &[head.tree])?;
-                let frames = history.frames(&shelf.key, &objects)?;
-                let held = history.lock()?;
-                history.follow_tree(&held, &own_folder.key, SHELF, &frames, head.tree, base)?;
-                drop(held);
-                take(SHELF, head.tree, &self.author())?;
-            }
+        let shelf = from_shelf(self.profile, &link.workspace, &line.id, &line.extension_id, &own_folder.key)?;
+        if let Some(tree) = shelf {
+            take(SHELF, tree, &self.author())?;
         }
         self.change_registry(|registry| {
             registry.put_team(workspace, line.id.as_str(), line.extension_id.as_str())?;
@@ -344,6 +237,42 @@ impl Shared<'_> {
     }
 }
 
+/// Brings what was done on this Mac to the folder projects load `workspace`'s
+/// extension from, and is on no line, into the history `to` as [`SHELF`]: its
+/// files, to be merged into the Library's folder. `None`: there is nothing.
+pub(crate) fn from_shelf(
+    profile: &Path,
+    workspace: &Uuid,
+    id: &ExtensionCloudId,
+    name: &ExtensionId,
+    to: &str,
+) -> Result<Option<pm_ext_history::ObjectId>> {
+    let (history, workspace) = (History::new(profile), workspace.as_str());
+    let shelf = Registry::read(profile)?.shelf(workspace, id.as_str(), name.as_str())?;
+    if !shelf.is_dir() {
+        return Ok(None);
+    }
+    let key = pm_ext_history::key(&shelf, name.as_str());
+    history.record(&key, &shelf, &Author::person(None), "Edited on this Mac")?;
+    let (Some(head), Some(had)) = (history.head(&key)?, history.line(&key, workspace)?) else {
+        return Ok(None);
+    };
+    if history.line_has(&key, workspace, head.tree)? {
+        return Ok(None);
+    }
+    let there = match (history.head(to)?, history.line(to, SHELF)?) {
+        (Some(newest), Some(seen)) if history.version(to, seen)?.tree == head.tree => {
+            history.contains(to, newest.id, seen)?
+        }
+        _ => {
+            let base = history.merge_base(&key, head.id, had)?;
+            let frames = history.frames(&key, &history.objects_in(&key, &[head.tree])?)?;
+            history.follow_tree(&history.lock()?, to, SHELF, &frames, head.tree, base)?;
+            false
+        }
+    };
+    Ok((!there).then_some(head.tree))
+}
 /// The person's copy is about to be no longer kept together with the team's
 /// `team` of `workspace`: nothing changed the team's own folder meanwhile, so it gets the
 /// version of the team's line the person's has, and projects go on with that.

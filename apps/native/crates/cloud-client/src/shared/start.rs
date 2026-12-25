@@ -278,15 +278,8 @@ impl Shared<'_> {
         Ok(())
     }
 
-    /// Whether the project is in the person's own workspace: a guest's isn't,
-    /// whoever's it is.
-    pub(super) fn is_own(&self, link: &Link) -> Result<bool> {
-        let project = self.transfer.ask(|_| self.cloud.project(&link.project))?;
-        let _ = project;
-        Ok(false)
-    }
-    /// Gives a team a copy of an extension of this person's own: another one
-    /// from here on.
+    /// Gives the workspace a copy of an extension that is at home elsewhere:
+    /// another one from here on.
     pub(super) fn copy_to_team(
         &self,
         link: &Link,
@@ -382,7 +375,7 @@ impl Shared<'_> {
             lines: restart.extensions.clone(),
         };
         let yes = self.signed(&action, "start this project’s history again")?;
-        self.cloud.restart(&link.project, &restart, yes)?;
+        self.cloud.restart(&link.workspace, &link.project, &restart, yes)?;
         self.pull(Pull { answers: &super::Answers::default() })
     }
     /// Has the history `key` hold the files `loaded` has now.
