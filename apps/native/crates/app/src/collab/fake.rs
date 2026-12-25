@@ -261,7 +261,11 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         }
         ("PATCH", ["workspaces", id]) => {
             let one = find(state, "workspaces", id)?;
-            one["name"] = body["name"].clone();
+            for part in ["name", "proxiesOnly"] {
+                if let Some(asked) = body.get(part) {
+                    one[part] = asked.clone();
+                }
+            }
             Ok(one.clone())
         }
         ("DELETE", ["workspaces", id]) => {

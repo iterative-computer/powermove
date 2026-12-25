@@ -386,6 +386,7 @@ pub fn fact(cx: &App) -> Value {
     json!({"rows": rows})
 }
 const WORKSPACE: &str = "Workspace";
+const SMALL_ONLY: &str = "small-only";
 fn unread(what: &str, why: &str) -> Value {
     said(button(row("again", WORKSPACE, what, "action"), "again", "Try Again", Value::Null), why)
 }
@@ -554,6 +555,7 @@ impl Shown<'_> {
             limit => format!("{} of {}", bytes(storage.used), bytes(limit)),
         });
         let mut rows = vec![used];
+        rows.extend(self.small_only(STORAGE));
         rows.extend(paying::storage_rows(storage, self.at, self.day));
         let old: u64 = read.old.iter().map(|m| m.size).sum();
         if old > 0 {
@@ -565,6 +567,23 @@ impl Shown<'_> {
             ));
         }
         rows
+    }
+    /// Whether full-size footage stays out of the cloud. Members are told when
+    /// it does.
+    fn small_only(&self, group: &str) -> Option<Value> {
+        let on = self.at.proxies_only;
+        if !self.owner() && !on {
+            return None;
+        }
+        let mut one = row(SMALL_ONLY, group, "Keep Full-Size Footage Out", "status");
+        one["value"] = json!("On");
+        if self.owner() {
+            one["control"] = json!("switch");
+            // Over from the press on, and back if it comes to nothing.
+            let turning = self.page.busy.as_deref() == one["id"].as_str();
+            one["value"] = json!(on != turning);
+        }
+        Some(said(one, "New footage goes up as small copies. The originals stay with whoever added them, and what is in the cloud already stays."))
     }
     /// What becomes of the plan when its month ends, if anything does.
     fn coming(&self, read: &Read) -> Option<String> {
@@ -863,6 +882,15 @@ pub fn act(input: &Value, at: At, cx: &mut App) {
     }
 }
 fn set(id: &str, value: &Value, workspace: Workspace, at: At, cx: &mut App) {
+    if let (Some(only), Some(SMALL_ONLY)) = (value.as_bool(), id.strip_prefix("workspaces.")) {
+        let of = workspace.id.clone();
+        return doing(id, cx, move |c| c.set_proxies_only(&of, only), |now, cx| {
+            let lists = cx.global_mut::<super::Collab>().lists.as_mut();
+            if let Some(one) = lists.and_then(|l| l.workspaces.iter_mut().find(|w| w.id == now.id)) {
+                *one = now;
+            }
+        });
+    }
     let Some(value) = value.as_str() else {
         return;
     };
@@ -1306,6 +1334,31 @@ mod tests {
         assert_eq!(can, ["workspaces.leave"]);
         assert!(rows.iter().all(|r| r["control"] != "text"));
         assert!(find(&rows, "delete").is_none());
+    }
+    #[test]
+    fn an_owner_keeps_full_size_footage_out_and_members_are_told() {
+        let shown = |only: bool, member: bool, busy: Option<&str>| {
+            let rows = rows(STUDIO, |fake, page, at| {
+                if member {
+                    fake.set("workspaces", STUDIO, "role", json!("member"));
+                    at.role = WorkspaceRole::Member;
+                }
+                at.proxies_only = only;
+                page.busy = busy.map(str::to_owned);
+            });
+            find(&rows, SMALL_ONLY).map(|row| (row["control"].clone(), row["value"].clone()))
+        };
+        let switch = |on: bool| Some((json!("switch"), json!(on)));
+        assert_eq!((shown(false, false, None), shown(true, false, None)), (switch(false), switch(true)));
+        assert_eq!(shown(false, false, Some("workspaces.small-only")), switch(true));
+        assert_eq!(shown(false, true, None), None);
+        assert_eq!(shown(true, true, None), Some((json!("status"), json!("On"))));
+        // Changing one thing of a workspace leaves the other.
+        let cloud = Cloud::new(Arc::new(Fake::studio()));
+        let id = Uuid::new(&fake::id(STUDIO)).unwrap();
+        let now = cloud.set_proxies_only(&id, true).unwrap();
+        assert!(now.proxies_only && now.name == "Studio");
+        assert!(cloud.rename_workspace(&id, "Atelier").unwrap().proxies_only);
     }
     #[test]
     fn the_one_made_with_the_account_is_run_as_any_other() {

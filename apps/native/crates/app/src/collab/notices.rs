@@ -67,6 +67,16 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         "render_finished" => {
             format!("{person} finished rendering {project}. The video is in its Export window.")
         }
+        "footage_ending" => {
+            format!("Footage of {workspace} leaves the cloud{}. Until then it can all be downloaded.", on(detail))
+        }
+        "footage_removed" => {
+            format!("Footage of {workspace} left the cloud. An owner can bring it back by paying for it{}.", until(detail))
+        }
+        "footage_back" => format!("The footage of {workspace} is back in the cloud."),
+        "project_finished" => {
+            format!("{person} finished {project}. Its footage left the cloud; the edit and its history stay.")
+        }
         "mac_asking" => format!("{mac} asks to approve things for your account."),
         "mac_recovering" => format!(
             "{mac} is being let in by email. If that isn’t you, refuse it now."
@@ -80,6 +90,12 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         _ => return None,
     })
 }
+fn on(detail: &Detail) -> String {
+    detail.footage.as_ref().map_or_else(|| " soon".into(), |f| format!(" on {}", super::day(f.at)))
+}
+fn until(detail: &Detail) -> String {
+    detail.footage.as_ref().map_or_else(String::new, |f| format!(" by {}", super::day(f.at)))
+}
 fn about(detail: &Detail) -> String {
     match (&detail.project, &detail.workspace) {
         (Some(_), _) => quoted(&detail.project),
@@ -87,9 +103,11 @@ fn about(detail: &Detail) -> String {
     }
 }
 /// The title of a notice worth a notification while another app is in front:
-/// somebody waits for the person, or what they waited for came.
+/// somebody waits for the person, what they waited for came, or footage goes
+/// unless something is done.
 pub fn aloud(kind: &str) -> Option<&'static str> {
     match kind {
+        "footage_ending" => Some("Footage leaves the cloud"),
         "render_asked" => Some("Render request"),
         "render_declined" => Some("Render declined"),
         "render_failed" => Some("Render failed"),
@@ -153,6 +171,11 @@ pub fn activity(line: &Activity, extensions: &[OpenExtension]) -> Option<String>
         "history_started_again" => format!("started the history of {project} again"),
         "media_removed" => "removed clips only old versions used".into(),
         "media_restored" => "put clips of old versions back".into(),
+        "footage_removed" => return Some(format!("Footage past what is paid for left {workspace}")),
+        "footage_back" => return Some(format!("The footage of {workspace} came back")),
+        "project_finished" => format!("finished {project} and took its footage out of the cloud"),
+        "proxies_only" => "chose to keep full-size footage out of the cloud".into(),
+        "originals_too" => "chose to send full-size footage to the cloud again".into(),
         "render_asked" => format!("asked {person} to render {project}"),
         "render_finished" => format!("rendered {project}"),
         "suspended" => return Some(format!("Powermove suspended {}", about(detail))),
@@ -199,13 +222,14 @@ mod tests {
             "unsuspended", "guest_change_accepted", "extension_blocked", "mac_asking",
             "mac_approved", "mac_recovering", "mac_removed", "signed_in", "render_asked",
             "render_accepted", "render_declined", "render_cancelled", "render_failed", "render_finished",
+            "footage_ending", "footage_removed", "footage_back", "project_finished",
         ];
         for kind in kinds {
             // With nothing known of it, and with everything.
             for of in [detail(json!({})), detail(json!({
                 "workspace": {"id": "w", "name": "Studio"}, "project": {"id": "p", "name": "Launch Film"},
                 "person": {"id": "u", "name": "Sam"}, "mac": {"id": "m", "name": "Sam’s Mac"},
-                "role": "owner", "from": "Safari on a Mac",
+                "role": "owner", "from": "Safari on a Mac", "footage": {"bytes": 5, "at": "2026-12-24T10:00:00.000Z"},
             }))] {
                 let said = text(kind, &of).unwrap_or_else(|| panic!("{kind}"));
                 assert!(said.ends_with('.') && said.chars().next().is_some_and(|c| !c.is_lowercase()), "{said}");
@@ -223,6 +247,7 @@ mod tests {
             "guest_removed", "guest_change_accepted", "guests_may_read", "extension_blocked",
             "extension_unblocked", "extension_updated", "history_started_again", "media_removed",
             "media_restored", "suspended", "unsuspended", "render_asked", "render_finished",
+            "footage_removed", "footage_back", "project_finished", "proxies_only", "originals_too",
         ];
         let line = |action: &str, actor: serde_json::Value| -> Activity {
             serde_json::from_value(json!({"id": "00000000-0000-4000-8000-000000000001", "action": action,
@@ -232,7 +257,7 @@ mod tests {
         let ana = json!({"id": "u", "name": "Ana Reyes", "handle": null, "email": null});
         for action in actions {
             let said = activity(&line(action, ana.clone()), &[]).unwrap_or_else(|| panic!("{action}"));
-            assert!(said.starts_with("Ana Reyes ") || said.starts_with("Powermove "), "{said}");
+            assert!(said.starts_with("Ana Reyes ") || said.starts_with("Powermove ") || action.starts_with("footage"), "{said}");
             // Someone who closed their account since.
             assert!(activity(&line(action, serde_json::Value::Null), &[]).is_some());
         }
