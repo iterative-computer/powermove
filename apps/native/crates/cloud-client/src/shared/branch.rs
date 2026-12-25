@@ -24,7 +24,10 @@ use pm_kernel::project_merge;
 use pm_model::{Value, shared_tree::{self, Files}};
 use pm_project_history::{BranchId, MERGED, pull::Pull as Journal, undone::Brought};
 use pm_text::project_fonts::{self, FontsLock};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 const TRIES: usize = 5;
 
@@ -254,9 +257,7 @@ impl Shared<'_> {
             new.retain(|sha256, file| file.kind != media::Kind::Small && !known.contains_key(sha256));
         }
         media::keep(&self.history, new.keys())?;
-        let mut not_ours = self.history.not_ours()?;
-        not_ours.extend(new.keys().map(ToString::to_string));
-        self.history.set_not_ours(&not_ours)?;
+        self.history.came(&BTreeSet::new(), &new.keys().map(ToString::to_string).collect())?;
         new.retain(|_, file| file.kind == media::Kind::Footage);
         let at = |(sha256, file): (Sha256, media::Named)| {
             let to = media::footage(self.profile, &sha256, &file.name);
