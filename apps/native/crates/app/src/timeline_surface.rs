@@ -146,6 +146,13 @@ pub trait Delegate: 'static {
     /// The pointer moved onto the row of `layer` (its name or its bar;
     /// `None`: off every layer row): the viewer outlines that layer.
     fn hover_layer(&self, _layer: Option<String>, _cx: &mut App) {}
+    /// The change bar went to what changed on `layer`: the viewer shows where
+    /// that is, and not its handles; nothing for `""`. `None`: they are back.
+    fn look_at(&self, _layer: Option<String>, _cx: &mut App) {}
+    /// Whether the viewer shows the picture of `seconds` by now.
+    fn pictured(&self, _seconds: f64, _cx: &App) -> bool {
+        true
+    }
     /// A ruler scrub starts (`true`) or ends: during it the app publishes
     /// only what follows the time frame by frame.
     fn scrubbing(&self, _on: bool, _cx: &mut App) {}
@@ -820,10 +827,11 @@ pub struct TimelineSurface {
     review_starts: std::collections::HashMap<String, f64>,
     looking: pm_panel_timeline::changes::Looking,
     review_step: Option<usize>,
-    /// The changed layer the bar last stepped to: its card says what changed.
-    review_mark: Option<String>,
-    /// Where that card and the bar were last drawn, in window points.
-    mark_card_at: Drawn,
+    /// The step the bar speaks of: the one gone to, once its picture is there.
+    review_said: Option<usize>,
+    /// Since when that waits.
+    review_went: Option<std::time::Instant>,
+    /// Where the bar was last drawn, in window points.
     change_bar_at: Drawn,
     review_motion: pm_shell::motion::Motion<u64>,
     /// The change bar: the toolbar's glass pill, while a review waits.
@@ -1034,8 +1042,8 @@ impl TimelineSurface {
             review_starts: Default::default(),
             looking: Default::default(),
             review_step: None,
-            review_mark: None,
-            mark_card_at: Default::default(),
+            review_said: None,
+            review_went: None,
             change_bar_at: Default::default(),
             review_motion: Default::default(),
             glass_bar: None,
@@ -1615,6 +1623,7 @@ impl TimelineSurface {
     }
 
     fn start_pointer_gesture(&mut self, cx: &mut Context<Self>) {
+        self.delegate.look_at(None, cx);
         self.cancel_pointer_gesture(cx);
         if self.marquee_selection.take().is_some() {
             self.frame = None;
@@ -2470,9 +2479,11 @@ impl TimelineSurface {
             self.outline.reconcile_timeline(cx);
             // Never let a stale/mismatched outline publication hold `pending_scene`
             // indefinitely and freeze timeline clicks while hovers keep running.
+            // Not sooner than the names of another branch take, or the clips
+            // move a moment before them.
             self.pending_scene_fallback = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(150))
+                    .timer(std::time::Duration::from_millis(600))
                     .await;
                 let _ = this.update(cx, |s, cx| {
                     s.pending_scene_fallback = None;
@@ -6266,7 +6277,9 @@ impl TimelineSurface {
     /// and clips); over the layer column or with skimming off it hides.
     fn skim_to(&mut self, x: f64, cx: &mut Context<Self>) {
         let width = f32::from(self.bounds.size.width) as f64;
-        let at = (self.delegate.skimming(cx) && x >= self.view.layer_column && x <= width)
+        // On the way to the bar's arrows the picture stays what the bar says.
+        let looking = self.review.came.is_some();
+        let at = (!looking && self.delegate.skimming(cx) && x >= self.view.layer_column && x <= width)
             .then(|| frame_time(&self.model, self.time_at(x)).clamp(0., self.model.index.duration));
         self.set_skimmer(at, cx);
     }
@@ -8199,9 +8212,6 @@ impl Render for TimelineSurface {
         let rows_thumb_handle = self.rows_thumb_handle.clone();
         let ghost_card = self.ghost_card(window, cx);
         let change_bar = self.change_bar(window, cx);
-        if ghost_card.is_none() || self.looking.open.is_some() {
-            tell_drawn(&self.mark_card_at, None, &self.delegate, cx);
-        }
         if change_bar.is_none() || self.review.is_empty() {
             tell_drawn(&self.change_bar_at, None, &self.delegate, cx);
         }
@@ -9121,12 +9131,13 @@ fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
 mod review_tests {
     use gpui::TestAppContext;
     use std::sync::Arc;
-    /// The bar and its card stand over the tracks: nothing the pointer had
-    /// brought up there stays, and the playhead leaves the card clear.
+    /// The bar stands over the tracks: nothing the pointer had brought up there
+    /// stays, and the playhead leaves the bar clear.
     #[gpui::test]
-    fn what_followed_the_pointer_goes_as_it_reaches_the_change_card(cx: &mut TestAppContext) {
+    fn what_followed_the_pointer_goes_as_it_reaches_the_change_bar(cx: &mut TestAppContext) {
         use pm_panel_timeline::changes::{Mark, Review, Treatment};
         let mut s = crate::timeline_tests::stage(cx, 2);
+        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.covers()), None);
         let mark = Mark { layer: "l0".into(), treatment: Treatment::Added, lines: vec!["Opacity".into()], by: None };
         let review = Review { marks: vec![mark], ..Default::default() };
         // Longer than a note waits, shorter than the mark itself stays.
@@ -9137,7 +9148,6 @@ mod review_tests {
             t.set_review(Arc::new(review), [("l0".to_string(), 0.)].into(), cx)
         });
         s.idle(cx);
-        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.covers()[1]), None);
         s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
         s.idle(cx);
         let clip = s.at(0, 1.);
@@ -9155,19 +9165,43 @@ mod review_tests {
         s.vcx.simulate_mouse_move(clip, None, gpui::Modifiers::default());
         s.vcx.executor().advance_clock(delay);
         s.vcx.run_until_parked();
-        let (card, _) = s.surface.read_with(&s.vcx, |t, _| {
+        let (bar, _) = s.surface.read_with(&s.vcx, |t, _| {
             assert!(t.tip.is_some());
             assert_eq!(t.cursor, gpui::CursorStyle::OpenHand);
-            t.covers()[1].expect("the card is drawn")
+            t.covers().expect("the bar is drawn")
         });
-        s.vcx.simulate_mouse_move(card.center(), None, gpui::Modifiers::default());
+        s.vcx.simulate_mouse_move(bar.center(), None, gpui::Modifiers::default());
         s.surface.read_with(&s.vcx, |t, _| {
             assert!(t.tip.is_none() && t.tip_wait.is_none());
             assert_eq!(t.cursor, gpui::CursorStyle::Arrow);
         });
-        s.surface.update(&mut s.vcx, |t, cx| t.open_ghost(None, cx));
+    }
+    /// On the way to the arrows nothing else comes to the viewer, and the bar
+    /// goes from one change to the next.
+    #[gpui::test]
+    fn nothing_skims_while_what_came_in_is_looked_through(cx: &mut TestAppContext) {
+        use pm_panel_timeline::changes::{By, Came, Review, Stop};
+        let mut s = crate::timeline_tests::stage(cx, 2);
+        s.recorder.skimming.set(true);
+        let over = s.at(1, 2.);
+        let skims = |s: &mut crate::timeline_tests::Stage| {
+            s.vcx.simulate_mouse_move(over, None, gpui::Modifiers::default());
+            s.surface.read_with(&s.vcx, |t, _| t.skimmer.is_some())
+        };
+        assert!(skims(&mut s));
+        let ana = By { name: "Ana".into(), avatar: Default::default() };
+        let stop = |layer: &str| Stop { layer: Some(layer.into()), at: 1., said: format!("{layer} · Added"), by: Some(ana.clone()), ..Default::default() };
+        let review = Review { came: Some(Came::Pulled), by: Some(ana.clone()), stops: vec![stop("l0"), stop("l1")], since: Some(0), ..Default::default() };
+        s.surface.update(&mut s.vcx, |t, cx| t.set_review(Arc::new(review), Default::default(), cx));
         s.idle(cx);
-        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.covers()[1]), None);
+        assert_eq!(s.surface.read_with(&s.vcx, |t, _| (t.skimmer, t.review_said)), (None, None));
+        s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
+        s.idle(cx);
+        assert!(!skims(&mut s));
+        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.review_said), Some(0));
+        s.surface.update(&mut s.vcx, |t, cx| t.set_review(Arc::default(), Default::default(), cx));
+        s.idle(cx);
+        assert!(skims(&mut s), "it does again");
     }
     /// The change bar moves no row, and none can stay under it.
     #[gpui::test]
@@ -9189,7 +9223,7 @@ mod review_tests {
             t.bounds.origin.y + gpui::px(t.tokens.metrics.ruler + (scene.content_height() - t.view.scroll_y) as f32)
         };
         s.surface.read_with(&s.vcx, |t, _| {
-            let (bar, _) = t.covers()[0].expect("the bar is drawn");
+            let (bar, _) = t.covers().expect("the bar is drawn");
             assert!(last(t) <= bar.top(), "{:?} under {bar:?}", last(t));
         });
         s.surface.update(&mut s.vcx, |t, cx| t.set_review(Arc::default(), Default::default(), cx));
@@ -9308,18 +9342,29 @@ impl TimelineSurface {
                 *id = None;
             }
         }
-        if review.is_empty() {
-            self.review_step = None;
-            self.review_mark = None;
+        let another = (&self.review.came, self.review.since) != (&review.came, review.since);
+        if review.is_empty() || another {
+            (self.review_step, self.review_said) = (None, None);
+        }
+        if another {
+            // None of it is looked at yet, and nothing skims while it is up.
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |s, cx| {
+                    s.set_skimmer(None, cx);
+                    s.delegate.look_at(None, cx);
+                });
+            })
+            .detach();
         }
         if review.is_empty() {
             self.going = Arc::new(pm_panel_timeline::changes::Review {
                 marks: self.review_overlay.marks.clone(),
                 by: self.review_overlay.by.clone(),
+                came: self.review_overlay.came.clone(),
                 faces: self.review_overlay.faces.clone(),
                 ..Default::default()
             });
-        } else if self.review.is_empty() || review.by.is_some() != self.review.by.is_some() {
+        } else if self.review.is_empty() || another {
             // Its buttons say whose it is.
             self.glass_bar = None;
         }
@@ -9330,7 +9375,7 @@ impl TimelineSurface {
         let mut overlay = review;
         let now = cx.background_executor().now();
         // What a pull brought stays until it is seen.
-        let hold = match overlay.by {
+        let hold = match overlay.came {
             Some(_) => std::time::Duration::from_secs(24 * 60 * 60),
             None => std::time::Duration::from_secs_f64(self.tokens.motion.note_hold),
         };
@@ -9424,9 +9469,6 @@ impl TimelineSurface {
     }
     /// Opens ghost `id` (the playhead goes to its join) or closes the open one.
     fn open_ghost(&mut self, id: Option<String>, cx: &mut Context<Self>) {
-        if self.review_mark.take().is_some() {
-            cx.notify();
-        }
         if self.looking.open == id {
             return;
         }
@@ -9462,12 +9504,13 @@ impl TimelineSurface {
             None => n - 1,
         } as usize;
         self.review_step = Some(i);
+        self.review_went = Some(std::time::Instant::now());
         let (time, step) = steps[i].clone();
         match step {
             Step::Ghost(id) => self.open_ghost(Some(id), cx),
             Step::Mark(layer) => {
                 self.open_ghost(None, cx);
-                self.review_mark = Some(layer.clone());
+                self.delegate.look_at(Some(layer.clone()), cx);
                 self.reveal_row(&layer, cx);
                 self.delegate.seek(time, cx);
                 self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
@@ -9480,7 +9523,7 @@ impl TimelineSurface {
                     self.delegate
                         .review_action(serde_json::json!({"type": "openComposition", "id": stop.composition}), cx);
                 }
-                self.review_mark = stop.layer.clone();
+                self.delegate.look_at(Some(stop.layer.clone().unwrap_or_default()), cx);
                 self.delegate.seek(time, cx);
                 if let Some(layer) = stop.layer {
                     self.reveal_row(&layer, cx);
@@ -9509,7 +9552,7 @@ impl TimelineSurface {
         use pm_shell::kit::{Button, Kit, Recipes as _};
         if self.looking.open.is_none() {
             self.ghost_glass = None;
-            return self.mark_card(window, cx);
+            return None;
         }
         let id = self.looking.open.clone()?;
         let ghost = self.review.ghost(&id)?.clone();
@@ -9698,76 +9741,18 @@ impl TimelineSurface {
                 .into_any_element(),
         )
     }
-    /// The changed layer the bar stepped to: what the agent did to it, in
-    /// the ghost card's place and look (the strip's hover says the same).
-    fn mark_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use pm_shell::kit::{Kit, Recipes as _};
-        let layer = self.review_mark.clone()?;
-        let mark = self.review.mark(&layer)?.clone();
-        self.ensure_frame(cx);
-        let frame = self.frame.clone()?;
-        let at = frame.ops.iter().find(|o| o.id == format!("clip:{layer}"))?.bounds;
-        let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx)
-            .with_controls(&self.controls);
-        let card_style = kit.resolve("card", "timeline", "change-card");
-        let t = &kit.t;
-        let width = f32::from(self.bounds.size.width) as f64;
-        // From its clip's start, or to its end where the panel's is nearer.
-        let left = at.x.max(self.view.layer_column + 4.);
-        let ends = (left + 412. > width).then(|| (width - at.x - at.width).max(4.));
-        let title = mark.title(self.review.by.as_ref());
-        // Under its clip; over it where the change bar or the panel's end
-        // would cut it.
-        let under = at.y + at.height + 6.;
-        let height = (2. * t.space.md + 2. * t.metrics.control) as f64;
-        let over = under + height > f32::from(self.bounds.size.height) as f64 - self.foot() as f64
-            && at.y - 6. - height > t.metrics.ruler as f64;
-        let line = |text: String, quiet: bool| {
-            faded_line(t, text)
-                .when(quiet, |d| d.text_size(px(t.typography.minimum)).text_color(rgb(t.colors.secondary)))
-        };
-        Some(
-            pm_shell::kit::apply_resolved_surface(
-                div()
-                    .id("change-card")
-                    .absolute()
-                    .map(|d| if let Some(ends) = ends { d.right(px(ends as f32)) } else { d.left(px(left as f32)) })
-                    .map(|d| if over { d.bottom(self.body.size.height - px(at.y as f32 - 6.)) } else { d.top(px(under as f32)) })
-                    .max_w(px(412.))
-                    .flex()
-                    .flex_col()
-                    .py(px(t.space.md))
-                    .px(px(t.space.md * 2.))
-                    .bg(rgb(t.colors.floating))
-                    .text_color(rgb(t.colors.text))
-                    .text_role(t, pm_design::Text::Label)
-                    .corner(t, t.radius.lg)
-                    .elevated(t, pm_design::Elevation::Menu)
-                    .child(line(title, false))
-                    .when(!mark.lines.is_empty(), |d| d.child(line(crate::collab::compared::capital(&mark.lines.join(", ")), true)))
-                    .child(self.drawn_at(&self.mark_card_at))
-                    .occlude(),
-                &card_style,
-            )
-            .into_any_element(),
-        )
-    }
-    /// What the playhead leaves clear, each with its corners' radius: the
-    /// change bar, and the card of the change it stepped to.
-    pub(crate) fn covers(&self) -> [Option<(Bounds<Pixels>, f32)>; 2] {
-        let bar = self.change_bar_at.get().map(|at| match &self.glass_bar {
+    /// What the playhead leaves clear, with its corners' radius: the change bar.
+    pub(crate) fn covers(&self) -> Option<(Bounds<Pixels>, f32)> {
+        self.change_bar_at.get().map(|at| match &self.glass_bar {
             Some((_, _, height)) => {
                 (at.inset((at.size.height - px(*height)) / 2.), height / 2.)
             }
             None => (at, self.tokens.radius.lg),
-        });
-        [bar, self.mark_card_at.get().map(|at| (at, self.tokens.radius.lg))]
+        })
     }
-    /// Whether the change bar or its card is under the pointer.
+    /// Whether the change bar is under the pointer.
     fn over_review(&self, at: Point<Pixels>) -> bool {
-        [&self.mark_card_at, &self.change_bar_at]
-            .iter()
-            .any(|drawn| drawn.get().is_some_and(|bounds| bounds.contains(&at)))
+        self.change_bar_at.get().is_some_and(|bounds| bounds.contains(&at))
     }
     /// Notes where what it fills is drawn, and has the playhead, which the
     /// playback loop draws, placed again when that moved.
@@ -9848,13 +9833,30 @@ impl TimelineSurface {
         self.bar_place = Some(BarPlace { room, left, free_at: free.map(|_| self.view.scroll_y) });
         left
     }
-    /// The bar's two answers.
-    fn review_words(&self) -> [&'static str; 2] {
-        match self.review.by {
-            Some(_) if self.review.merged => ["Done", "Undo Merge"],
-            Some(_) => ["Done", "Undo Pull"],
-            None => ["Keep All", "Undo All"],
+    /// The bar's two answers, and what the second one does.
+    fn review_words(&self) -> ([&'static str; 2], &'static str) {
+        use pm_panel_timeline::changes::Came;
+        match self.review.came {
+            Some(Came::Pulled) => (["Done", "Undo Pull"], "Takes it back on this Mac only. You can pull it again."),
+            Some(Came::Merged { .. }) => (["Done", "Undo Merge"], "Takes it back on this Mac only. You can merge it again."),
+            Some(Came::Restored(_)) => (["Done", "Undo Restore"], "Goes back to how it was before."),
+            None => (["Keep All", "Undo All"], ""),
         }
+    }
+    /// The step the bar speaks of. A new one waits for its picture, and what
+    /// was said stays until then.
+    fn said_step(&mut self, steps: &[(f64, pm_panel_timeline::changes::Step)], window: &Window, cx: &App) -> Option<usize> {
+        const PATIENCE: std::time::Duration = std::time::Duration::from_millis(700);
+        if self.review_said != self.review_step {
+            let late = self.review_went.is_none_or(|went| went.elapsed() >= PATIENCE);
+            let there = |at: usize| steps.get(at).is_none_or(|(time, _)| self.delegate.pictured(*time, cx));
+            if late || self.review_step.is_none_or(there) {
+                (self.review_said, self.review_went) = (self.review_step, None);
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        self.review_said.filter(|at| *at < steps.len())
     }
     /// While a run's changes wait for review: "Agent changed 17 things · 42 s
     /// removed", ‹ › through them, Keep All and Undo All.
@@ -9872,11 +9874,27 @@ impl TimelineSurface {
         let bottom = Self::bar_of(self.body, &self.tokens, self.show_footer, self.header_band) + self.tokens.space.md;
         if pm_shell::text::available(window) && !toast_style.wants_flat_native_replacement() {
             use pm_shell::{avatar::{self, Avatar}, glass_bar::{GlassBar, Item, Lead}};
-            let summary = self.review.summary();
-            let faces = self.review.faces.iter().filter_map(|face| serde_json::from_value(face.clone()).ok());
+            let starts = &self.review_starts;
+            let steps = self.review.steps(|l| starts.get(l).copied());
+            let said = self.said_step(&steps, window, cx);
+            let index = &self.model.index;
+            let name = |id: &str| index.layers.iter().find(|layer| layer.id == id).map(|layer| layer.name.to_string());
+            // Every step it can be at, and first of all none.
+            let mut all = vec![(self.review.faces.len(), self.review.summary(), String::new())];
+            let mut faces: Vec<&serde_json::Value> = self.review.faces.iter().collect();
+            for (n, (_, step)) in steps.iter().enumerate() {
+                let (text, by) = self.review.says(step, name);
+                let face = by.map(|by| &by.avatar).filter(|_| !self.review.faces.is_empty());
+                all.push((face.iter().count(), text, format!("{} of {}", n + 1, steps.len())));
+                if said == Some(n) {
+                    faces = face.into_iter().collect();
+                }
+            }
+            let (_, summary, tail) = all[said.map_or(0, |n| n + 1)].clone();
+            let faces = faces.into_iter().filter_map(|face| serde_json::from_value(face.clone()).ok());
             // A photo that isn't here yet comes in its own time.
             let faces: Vec<Avatar> = faces.map(|face| if avatar::missing([&face]).is_empty() { face } else { Avatar::Unknown }).collect();
-            let [done, undo] = self.review_words();
+            let ([done, undo], help) = self.review_words();
             if self.glass_bar.is_none() {
                 let tokens = self.tokens.clone();
                 let bar = cx.new(|cx| {
@@ -9910,15 +9928,21 @@ impl TimelineSurface {
                     }
                 });
                 let height = bar.read(cx).height();
+                if !help.is_empty() {
+                    bar.read(cx).set_help(3, help);
+                }
                 self.glass_bar = Some((bar, pressed, height));
             }
             let bar = self.glass_bar.as_ref()?.0.clone();
             let ground = self.tokens.colors.panel;
+            let within = f32::from(self.bounds.size.width) as f64 - self.view.layer_column - 2. * self.tokens.space.md as f64;
             bar.update(cx, |b, _| {
                 b.set_ground(ground);
                 if !going {
                     b.set_label(&summary);
                     b.set_status(if faces.is_empty() { Lead::None } else { Lead::Faces(faces) }, None, false);
+                    b.set_tail(&tail);
+                    b.hold(all, within, 400.);
                 }
                 b.set_there(there);
             });
@@ -9945,11 +9969,21 @@ impl TimelineSurface {
                     .into_any_element(),
             );
         }
+        let starts = &self.review_starts;
+        let steps = self.review.steps(|l| starts.get(l).copied());
+        let text = match self.said_step(&steps, window, cx) {
+            Some(n) => {
+                let index = &self.model.index;
+                let name = |id: &str| index.layers.iter().find(|layer| layer.id == id).map(|layer| layer.name.to_string());
+                format!("{} · {} of {}", self.review.says(&steps[n].1, name).0, n + 1, steps.len())
+            }
+            None => self.review.summary(),
+        };
         let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx)
             .with_controls(&self.controls);
         let t = &kit.t;
         let ids: Vec<String> = self.review.ghosts.iter().map(|g| g.id.clone()).collect();
-        let [done, undo] = self.review_words();
+        let ([done, undo], _) = self.review_words();
         let answers = div()
             .id("change-bar-actions")
             .flex()
@@ -9995,7 +10029,7 @@ impl TimelineSurface {
                 .justify_center()
                 .child(
                     pm_shell::kit::apply_resolved_surface(
-                        kit.action_toast(SharedString::from(self.review.summary()), answers)
+                        kit.action_toast(SharedString::from(text), answers)
                             .occlude()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(self.drawn_at(&self.change_bar_at)),

@@ -1094,12 +1094,11 @@ impl TimelineSurface {
         )
     }
 
-    /// An agent's change is opened on the timeline: its card stands over the
-    /// property lanes (and a cut folds them open). Changes merely waiting for
-    /// Keep All or Undo All leave the lanes free.
+    /// A cut is opened on the timeline: its card stands over the property
+    /// lanes, and it folds them open. Changes merely waiting for Keep All or
+    /// Undo All leave the lanes free.
     fn change_card_open(&self) -> bool {
         self.looking.open.is_some()
-            || self.review_mark.as_ref().is_some_and(|l| self.review.mark(l).is_some())
     }
 
     fn refresh_playhead(&self, cx: &mut Context<Self>) {
@@ -1368,12 +1367,6 @@ impl TimelineSurface {
 
     pub(crate) fn easing_button(&self) -> Option<Bounds<Pixels>> {
         self.quick_ease.button.as_ref().map(|b| b.bounds)
-    }
-
-    /// The change bar's step to `layer`: its card stands over its lanes.
-    pub(crate) fn show_change(&mut self, layer: Option<&str>, cx: &mut Context<Self>) {
-        self.review_mark = layer.map(str::to_owned);
-        cx.notify();
     }
 
     pub(crate) fn easing_graph(&self) -> Option<(ease::Graph, ease::Curve)> {

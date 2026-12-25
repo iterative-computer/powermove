@@ -4,14 +4,14 @@
 //! beside the list once another one is looked at, and merges from there. All
 //! of it is from this Mac's own history.
 use super::{
-    ask_sheet::{self, Said, Words},
     asking, avatars,
     changes_panel::{Whose, ago},
     clashes::{self, Asks, Naming, Two},
-    compared::{Compared, Item, Place, Room, best_seen, small},
+    compared::{self, Compared, Item, Place, Room, best_seen, small},
     conflict_sheet::counted,
 };
 use crate::{
+    alert::Button,
     session::Controller,
     sharing::Ask,
     versions::{State, Versions, Want},
@@ -115,7 +115,7 @@ impl Drop for Branches {
 impl Branches {
     pub(super) fn compared(&mut self, n: usize) -> Option<(&mut Compared, Option<Versions>, bool)> {
         let picked = self.known.beside && self.known.at == n;
-        Some((self.known.two(n)?, Some(self.versions.clone()), picked))
+        Some((self.known.two_mut(n)?, Some(self.versions.clone()), picked))
     }
     /// Puts names to what the merge of each asks.
     pub(super) fn name_asks(&mut self, me: Option<Person>) {
@@ -215,7 +215,13 @@ impl Listed {
     fn len(&self) -> usize {
         self.all.len() + self.gone.len()
     }
-    fn two(&mut self, n: usize) -> Option<&mut Compared> {
+    fn two(&self, n: usize) -> Option<&Compared> {
+        match n.checked_sub(self.all.len()) {
+            None => Some(&self.all.get(n)?.two),
+            Some(n) => Some(&self.gone.get(n)?.two),
+        }
+    }
+    fn two_mut(&mut self, n: usize) -> Option<&mut Compared> {
         match n.checked_sub(self.all.len()) {
             None => Some(&mut self.all.get_mut(n)?.two),
             Some(n) => Some(&mut self.gone.get_mut(n)?.two),
@@ -254,18 +260,20 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         picture: gone.small.clone(),
         ..Entry::default()
     });
+    let from = open.all.iter().find(|one| one.branch.current).map_or("Main", |one| &one.branch.name);
     let base = Spec {
         kind: Kind::Branches,
         entries: list.chain(gone).collect(),
         at: open.at,
-        more: Some("New Branch…".into()),
+        more: Some(format!("New Branch from {from}…")),
         naming: open.naming.as_ref().map(|naming| match naming {
             Written::New(_) => open.len(),
             Written::Of(id) => open.all.iter().position(|one| one.branch.id == *id).unwrap_or(open.len()),
         }),
         ..Spec::default()
     };
-    if !open.beside {
+    // It comes up beside the list with its pictures in it.
+    if !open.beside || !open.two(open.at).is_some_and(Compared::shown) {
         return base;
     }
     if let Some(Gone { branch, two, .. }) = open.picked_gone() {
@@ -311,8 +319,8 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         other: (!one.branch.current && !main && new).then(|| "Merge into Main".into()),
         choices: asks,
         waits: if settled { Waits::No } else { merges },
-        // Once it is chosen what to keep, that is what one is here for.
-        other_leads: asks && settled && merges == Waits::Other,
+        // Bringing it into Main is what one is here for, chosen or not yet.
+        other_leads: merges == Waits::Other && !main && new,
         ..base
     }
 }
@@ -328,6 +336,7 @@ pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f
     all.truncate(FEW);
     for one in &all {
         let _ = versions.frame(&one.stands_for(stands), stop);
+        one.two.draw_small(versions, stop);
     }
     for one in &all {
         one.two.keep(versions, now, rooms[usize::from(one.new > 0 || one.branch.newest.parent.is_some())], stop);
@@ -373,7 +382,11 @@ impl Controller {
         let known = self.sync.branches.as_ref().map(|open| &open.known);
         let picked = known.and_then(Listed::picked).map(|one| (one.branch.clone(), one.new > 0));
         let gone = known.and_then(Listed::picked_gone).map(|gone| gone.branch.clone());
+        let elsewhere = known.is_some_and(|known| known.at != at);
         match (action, picked) {
+            // One is shown and another was picked since: it isn't meant for that.
+            ("go" | "other" | "undecided", _) if elsewhere && args.len() > 1 => {}
+            ("undecided", Some(_)) => self.ask_undecided(Place::Branch(at), cx),
             ("more", _) => self.name_in_list(Some(Written::New(None))),
             ("unnamed", _) => self.name_in_list(None),
             ("named", _) => {
@@ -389,8 +402,11 @@ impl Controller {
                 let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known).filter(|open| at < open.len()) else { return };
                 open.pick(at);
                 self.sync.next = None;
-                self.show_branches();
-                self.draw_compared(Place::Branch(at), cx);
+                if open.beside {
+                    self.show_with_pictures(Place::Branch(at), compared::Waits::Picked, cx);
+                } else {
+                    self.show_branches();
+                }
                 if action == "menu" {
                     self.branch_menu();
                 }
@@ -431,7 +447,7 @@ impl Controller {
                 self.host.borrow_mut().close_versions();
                 self.remove_branch(branch, new, cx);
             }
-            ("closed", _) => (self.sync.branches, self.sync.next) = (None, None),
+            ("closed", _) => (self.sync.branches, self.sync.next, self.sync.held) = (None, None, None),
             _ => {}
         }
     }
@@ -508,6 +524,7 @@ impl Controller {
                 let mut all = read(&history, all, &versions, ratio)?;
                 for one in &mut all {
                     one.small = one.kept(&versions, stands);
+                    one.two.stand_in(&versions);
                 }
                 let back = |gone: &Removed| all.iter().any(|one| one.branch.id == gone.id);
                 let mut gone: Vec<Gone> = removed.into_iter().filter(|gone| !back(gone)).map(|branch| Gone::new(branch, ratio)).collect();
@@ -551,8 +568,12 @@ impl Controller {
         .detach();
     }
     pub(super) fn show_branches(&mut self) {
+        let Some(at) = self.sync.branches.as_ref().map(|open| open.known.at) else { return };
+        if self.held(Place::Branch(at)) {
+            return;
+        }
         let Some(open) = &mut self.sync.branches else { return };
-        if let Some(two) = open.known.two(open.known.at) {
+        if let Some(two) = open.known.two_mut(at) {
             two.follow();
         }
         let spec = spec(&open.known, &self.sync.people, &self.host.borrow().tokens);
@@ -701,20 +722,26 @@ impl Controller {
         self.open_branches(Some(Written::New(version)), cx);
     }
     fn remove_branch(&mut self, branch: Branch, new: bool, cx: &mut Context<Self>) {
-        let lost = if new { " It has changes that aren’t in Main." } else { "" };
-        let mut words = Words::new(
-            format!("Remove “{}”?", branch.name),
-            format!("It goes for everyone in the project.{lost} It can be brought back from the list of branches."),
-        );
-        words.yes = Some(("Remove", Some(())));
-        let (at, this) = (self.at(), cx.entity().downgrade());
+        let shared = branch.cloud.is_some();
+        let until = pm_cloud_client::wire::Time(pm_kernel::locks::now_ms() as i64 + KEPT);
+        let (window, this) = (self.at().window, cx.entity().downgrade());
         cx.defer(move |cx| {
-            ask_sheet::open(words, &at, cx, move |said, cx| {
-                if said == Said::Answer(()) {
-                    let _ = this.update(cx, |v, cx| v.do_with_branch(Ask::RemoveBranch(branch.id), cx));
-                }
+            let sure = Button::new("Remove", true).destructive();
+            super::settings::sure(&window, format!("Remove “{}”?", branch.name), &removing(&branch.name, shared, new, &super::full_day(until)), sure, cx, move |cx| {
+                let _ = this.update(cx, |v, cx| v.do_with_branch(Ask::RemoveBranch(branch.id), cx));
             });
         });
+    }
+}
+
+/// How long the cloud keeps one that was removed, in ms (`HOLD_DAYS`).
+const KEPT: i64 = 30 * 86_400_000;
+/// What removing it does. `shared`: others have it; `new`: Main lacks some of it.
+fn removing(name: &str, shared: bool, new: bool, until: &str) -> String {
+    let lost = if new { " It has changes that aren’t in Main." } else { "" };
+    match shared {
+        true => format!("This removes {name} for everyone.{lost} You can bring it back until {until}."),
+        false => format!("Only you have {name}.{lost} You can bring it back from the list of branches."),
     }
 }
 
@@ -760,6 +787,8 @@ mod tests {
         let red = said(&listed(1, all()));
         assert_eq!(red.title, "Red Titles");
         assert!(red.note.starts_with("Ana · "));
+        assert!(red.other_leads, "bringing it into Main is what one is here for");
+        assert_eq!(red.more.as_deref(), Some("New Branch from Main…"));
         assert_eq!((red.button.as_deref(), red.other.as_deref()), (Some("Open"), Some("Merge into Main")));
         assert_eq!(red.entries[1].aside, "3 changes");
         assert!(red.entries[1].about.starts_with("Ana · "));
@@ -783,13 +812,22 @@ mod tests {
         all[1].two.read_asked([None, None], asked, items, rest);
         let mut open = listed(1, all);
         let waits = said(&open);
-        assert_eq!((waits.waits, waits.other_leads, waits.choices), (Waits::Other, false, true));
+        // The one that merges leads from the start, and waits.
+        assert_eq!((waits.waits, waits.other_leads, waits.choices), (Waits::Other, true, true));
+        assert_eq!(waits.note, "Choose which to keep.");
+        assert_eq!(waits.sides.iter().map(|side| side.kept).collect::<Vec<_>>(), [Some(false); 2]);
         let headings: Vec<_> = waits.groups.iter().filter_map(|group| group.heading.as_deref()).collect();
         assert_eq!(headings, ["Both changed", "Red Titles"]);
         open.all[1].two.asks.as_mut().unwrap().choose(0, Side::Theirs);
         assert_eq!((said(&open).waits, said(&open).other_leads), (Waits::No, true));
         open.all[1].branch.current = true;
         assert!(!said(&open).other_leads, "the button itself merges the open one");
+    }
+    #[test]
+    fn removing_one_says_for_whom_and_until_when() {
+        let said = |shared, new| removing("Golden Evening", shared, new, "January 24, 2027");
+        assert_eq!(said(true, false), "This removes Golden Evening for everyone. You can bring it back until January 24, 2027.");
+        assert_eq!(said(false, true), "Only you have Golden Evening. It has changes that aren’t in Main. You can bring it back from the list of branches.");
     }
     #[test]
     fn a_name_is_written_in_the_list() {

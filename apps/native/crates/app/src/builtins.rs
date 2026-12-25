@@ -6409,6 +6409,15 @@ impl crate::timeline_surface::Delegate for ControllerDelegate {
             gizmos.update(cx, |g, cx| g.timeline_hover(layer, cx));
         }
     }
+    fn look_at(&self, layer: Option<String>, cx: &mut App) {
+        let gizmos = self.0.upgrade().and_then(|c| c.read(cx).builtins.gizmos.clone());
+        if let Some(gizmos) = gizmos {
+            gizmos.update(cx, |g, cx| g.look_at(layer, cx));
+        }
+    }
+    fn pictured(&self, seconds: f64, cx: &App) -> bool {
+        self.0.upgrade().is_none_or(|c| c.read(cx).pictured(seconds))
+    }
     fn scrubbing(&self, on: bool, cx: &mut App) {
         let _ = self.0.update(cx, |v, cx| {
             v.builtins.scrubbing = on;
@@ -6707,7 +6716,7 @@ impl crate::gizmo::Host for ControllerDelegate {
         });
     }
     fn time(&self, cx: &App) -> f64 {
-        self.0.upgrade().map_or(0., |c| c.read(cx).time())
+        self.0.upgrade().map_or(0., |c| c.read(cx).sought())
     }
     fn playing(&self, cx: &App) -> bool {
         self.0.upgrade().is_some_and(|c| c.read(cx).playing())

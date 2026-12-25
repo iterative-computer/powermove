@@ -13,7 +13,7 @@ use std::{
 };
 
 /// How long nothing happened before it starts.
-const QUIET: Duration = Duration::from_secs(4);
+const QUIET: Duration = Duration::from_secs(2);
 pub struct Ahead {
     stop: Arc<AtomicBool>,
     _work: Task<()>,

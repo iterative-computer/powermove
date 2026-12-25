@@ -100,9 +100,11 @@ impl Asks {
         let chosen = self.clashes.iter().zip(&self.chosen);
         chosen.flat_map(|(clash, side)| clash.keys.iter().filter_map(move |key| Some((key.clone(), (*side)?)))).collect()
     }
-    /// Said of the `at`th in the heading: a gap has to be told.
+    /// Said of the `at`th in the heading: what there is to do, and of a gap
+    /// what it is.
     pub fn about(&self, at: usize) -> Option<String> {
-        Some(self.between.as_ref()?.about(self.clashes.get(at)?.gap.as_ref()?))
+        let gap = self.clashes.get(at)?.gap.as_ref();
+        Some(self.between.as_ref().zip(gap).map_or_else(|| "Choose which to keep.".into(), |(between, gap)| between.about(gap)))
     }
     /// Puts whose each of `sides` is over it, and says what the pictures don't.
     pub fn label(&self, at: usize, sides: &mut [pm_shell::versions::Side]) {

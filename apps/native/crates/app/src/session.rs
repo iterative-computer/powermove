@@ -453,6 +453,9 @@ pub struct Controller {
     /// The outline's layers, shown with the picture of the revision they
     /// show (`gizmo_layer::Lock`).
     pub gizmo_lock: crate::gizmo_layer::Lock,
+    /// The last seek: from where, and to where. The viewer's clock gets there
+    /// a moment later.
+    sought: Option<(f64, f64)>,
     /// The document revision the gizmo's next lines show (`set_gizmos`).
     pub gizmo_depicts: crate::gizmo_layer::Depicts,
     /// Where the playhead stood for them.
@@ -1972,6 +1975,7 @@ impl Controller {
             close_window: None,
             close_operation: None,
             gizmo_lock: Default::default(),
+            sought: None,
             gizmo_depicts: crate::gizmo_layer::Depicts::Now,
             gizmo_time: None,
             gizmo_marks: Vec::new(),
@@ -3374,6 +3378,14 @@ impl Controller {
         })
         .detach();
     }
+    /// The time the viewer is on its way to, or else where it stands.
+    pub(crate) fn sought(&self) -> f64 {
+        let now = self.time();
+        match self.sought {
+            Some((from, to)) if from == now && !self.playing() => to,
+            _ => now,
+        }
+    }
     pub fn time(&self) -> f64 {
         self.viewer
             .as_ref()
@@ -3399,6 +3411,7 @@ impl Controller {
     }
     pub fn seek_at(&mut self, seconds: f64, input: f64) {
         let mut target = None;
+        let from = self.time();
         if let Some(v) = &self.viewer
             && let Some(time) = frame_start_at(self.rate, seconds.clamp(0., self.duration()))
         {
@@ -3407,6 +3420,7 @@ impl Controller {
                 self.message = e.to_string();
             }
         }
+        self.sought = target.map(|to| (from, to));
         // The viewer's clock lands later (always so for a viewer bound a
         // moment ago, as on open): record the time asked for, so MCP's
         // playhead and the saved transport never read the old one. A ruler

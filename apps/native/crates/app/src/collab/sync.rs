@@ -73,12 +73,17 @@ pub struct Sync {
     pub(super) branches: Option<super::branches::Branches>,
     /// The open history.
     pub(super) history: Option<super::history_panel::History>,
-    /// The panel that opens once its pictures are drawn, or its time is up.
-    pub(super) held: Option<(super::compared::Place, gpui::Task<()>)>,
+    /// The panel that opens, or goes on, once its pictures are drawn or its
+    /// time is up.
+    pub(super) held: Option<(super::compared::Place, super::compared::Waits, gpui::Task<()>)>,
     /// What was chosen of what both changed, until it is brought together.
     pub(super) chosen: super::clashes::Chosen,
     /// Goes on to the next of those.
     pub(super) next: Option<gpui::Task<()>>,
+    /// Everybody else in the project, as the cloud last said.
+    pub(super) others: Option<Vec<pm_shell::avatar::Person>>,
+    /// What was pushed just now is said by the button, for as long as this.
+    pushed: Option<gpui::Task<()>>,
     /// Everybody the list of branches knew, by name.
     pub(super) people: std::collections::BTreeMap<String, pm_shell::avatar::Person>,
     /// When it closed by itself: a press of the button that closed it doesn't
@@ -113,6 +118,10 @@ fn from(by: &[Who]) -> String {
         all => format!(" from {}", pm_shell::avatar::names(all.iter().map(|who| who.name.as_str()))),
     }
 }
+/// How long the button says that it was pushed.
+const PUSHED: std::time::Duration = std::time::Duration::from_millis(1600);
+/// A push of less than this is over before a number says anything.
+const LONG: u64 = 20_000_000;
 fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     let (done, total) = (progress.done(), progress.total());
     let share = (total > 0 && progress.phase != Phase::Preparing).then(|| (done.min(total) * 100 / total) as u8);
@@ -128,6 +137,7 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
     };
     let title = match share {
         _ if progress.paused => "Paused".into(),
+        Some(_) if total < LONG => format!("{verb}…"),
         _ if finishing => "Finishing…".into(),
         Some(share) => format!("{verb} {share}%"),
         None => format!("{verb}…"),
@@ -392,6 +402,9 @@ impl Controller {
             let mut said = shown(status, state.as_ref(), half && !open, edited, self.sync.then_push)?;
             if open {
                 said.tooltip.clear();
+            }
+            if self.sync.pushed.is_some() && said.symbol == "sync.done" && said.moving.is_none() {
+                said.title = "Pushed".into();
             }
             Some(said)
         });
@@ -694,6 +707,13 @@ impl Controller {
                 }
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
                 seen = sent.brought.is_empty() && sent.withheld.is_empty();
+                self.sync.pushed = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(PUSHED).await;
+                    let _ = this.update(cx, |v: &mut Self, cx| {
+                        v.sync.pushed = None;
+                        v.show_sync(cx);
+                    });
+                }));
                 Some(pushed(&sent, state.is_some_and(|state| !state.there)))
             }
             Ok(Done::Pulled(arrived)) => {
@@ -710,7 +730,10 @@ impl Controller {
                     text.clear();
                 }
                 if let (Some(went), Ask::Pull(_) | Ask::Merge { .. }) = (arrived.went, &ask) {
-                    let merged = matches!(ask, Ask::Merge { .. });
+                    let merged = match &ask {
+                        Ask::Merge { from, into, .. } => Some([from.clone(), into.clone()]),
+                        _ => None,
+                    };
                     self.pull_took(Took { went, label: arrived.label.clone() }, merged, cx);
                     seen = quiet;
                 }

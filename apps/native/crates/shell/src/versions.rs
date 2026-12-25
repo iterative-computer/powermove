@@ -194,8 +194,12 @@ impl Spec {
     fn alone(&self) -> bool {
         !self.entries.is_empty() && self.title.is_empty()
     }
-    /// The change `by` steps from the one shown.
+    /// The entry, or else the change, `by` steps from the one shown.
     fn step(&self, by: isize) -> Option<usize> {
+        if !self.entries.is_empty() {
+            let next = self.at.saturating_add_signed(by).min(self.entries.len() - 1);
+            return (next != self.at).then_some(next);
+        }
         let last = self.rows().checked_sub(1)? as isize;
         let next = self.lit.map_or(0, |lit| (lit as isize + by).clamp(0, last));
         (self.lit != Some(next as usize)).then_some(next as usize)
@@ -216,6 +220,8 @@ pub(super) struct ViewState {
     floating: RefCell<Option<Floating>>,
     /// Where a name is being written: nothing is laid out again meanwhile.
     field: RefCell<Option<Retained<NSTextField>>>,
+    /// Where the arrows got to, while what they picked last isn't shown yet.
+    ahead: Cell<Option<usize>>,
     sender: async_channel::Sender<Command>,
 }
 impl ViewState {
@@ -226,11 +232,27 @@ impl ViewState {
             most: Cell::new(most),
             floating: RefCell::default(),
             field: RefCell::default(),
+            ahead: Cell::default(),
             sender,
         })
     }
     fn send(&self, action: &str, at: usize) {
         self.say(action, at.into());
+    }
+    /// Picks or looks at the one `by` steps from the last one asked for.
+    fn step(&self, by: isize) {
+        let (action, next) = {
+            let mut spec = self.spec.borrow().clone();
+            let list = !spec.entries.is_empty();
+            if let Some(ahead) = self.ahead.get() {
+                if list { spec.at = ahead } else { spec.lit = Some(ahead) }
+            }
+            (if list { "pick" } else { "look" }, spec.step(by))
+        };
+        if let Some(next) = next {
+            self.ahead.set(Some(next));
+            self.send(action, next);
+        }
     }
     fn say(&self, action: &str, with: serde_json::Value) {
         let args = vec![serde_json::json!(action), with];
@@ -289,22 +311,16 @@ define_class!(
                 }
                 _ => return,
             };
-            let (at, entries) = (state.spec.borrow().at, state.spec.borrow().entries.len());
-            if entries > 0 {
-                let next = at.saturating_add_signed(by).min(entries - 1);
-                return if next == at {} else { state.send("pick", next) };
-            }
-            let next = state.spec.borrow().step(by);
-            if let Some(next) = next {
-                state.send("look", next);
-            }
+            state.step(by);
         }
         #[unsafe(method(look:))]
         fn look(&self, sender: &NSControl) {
+            self.ivars().ahead.take();
             self.ivars().send("look", sender.tag() as usize);
         }
         #[unsafe(method(pick:))]
         fn pick(&self, sender: &NSControl) {
+            self.ivars().ahead.take();
             self.ivars().send("pick", sender.tag() as usize);
         }
         /// The second click of two on the same one.
@@ -314,7 +330,11 @@ define_class!(
         }
         #[unsafe(method(other:))]
         fn other(&self, _: &NSControl) {
-            self.ivars().send("other", 0);
+            self.press("other");
+        }
+        #[unsafe(method(undecided:))]
+        fn undecided(&self, _: &NSControl) {
+            self.press("undecided");
         }
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
@@ -340,7 +360,7 @@ define_class!(
         }
         #[unsafe(method(go:))]
         fn go(&self, _: &NSControl) {
-            self.ivars().send("go", 0);
+            self.press("go");
         }
         #[unsafe(method(scrolled:))]
         fn scrolled(&self, _: &NSNotification) {
@@ -366,6 +386,11 @@ impl View {
     fn new(state: Rc<ViewState>, size: NSSize, mtm: MainThreadMarker) -> Retained<Self> {
         let frame = NSRect::new(NSPoint::ZERO, size);
         unsafe { msg_send![super(Self::alloc(mtm).set_ivars(state)), initWithFrame: frame] }
+    }
+    /// One of the heading's buttons, of the entry it stands over.
+    fn press(&self, action: &str) {
+        let at = self.ivars().spec.borrow().at;
+        self.ivars().send(action, at);
     }
     fn lists(&self) -> Vec<Retained<NSScrollView>> {
         self.subviews().iter().filter_map(|view| view.downcast::<NSScrollView>().ok()).collect()
@@ -431,13 +456,13 @@ define_class!(
             let path = NSBezierPath::bezierPath();
             path.setLineJoinStyle(NSLineJoinStyle::Round);
             path.setLineCapStyle(NSLineCapStyle::Round);
-            let around = clear_of(self.ivars().map(|[x, y]| [x * size.width, y * size.height]));
-            for [from, corner, to] in short(around).map(|corner| corner.map(|[x, y]| NSPoint::new(x, y))) {
+            let around = self.ivars().map(|[x, y]| [x * size.width, y * size.height]);
+            for [from, corner, to] in corners_of(around).map(|corner| corner.map(|[x, y]| NSPoint::new(x, y))) {
                 path.moveToPoint(from);
                 path.lineToPoint(corner);
                 path.lineToPoint(to);
             }
-            path.setLineWidth(1.5);
+            path.setLineWidth(MARK);
             drawn(|| {
                 let shadow = NSShadow::new();
                 shadow.setShadowColor(Some(&native_color_alpha(0, 0.6)));
@@ -450,6 +475,13 @@ define_class!(
     }
     unsafe impl NSObjectProtocol for MarkView {}
 );
+/// How thick the corners round what changed are.
+pub const MARK: f64 = 1.5;
+/// The four corners that stand round `corners`, in points: each from one side
+/// of it, over it, to the other.
+pub fn corners_of(corners: [[f64; 2]; 4]) -> [[[f64; 2]; 3]; 4] {
+    short(clear_of(corners))
+}
 /// `corners`, in points, a little outside of what they stand round, so that the
 /// line doesn't run through letters.
 fn clear_of(corners: [[f64; 2]; 4]) -> [[f64; 2]; 4] {
@@ -482,7 +514,7 @@ fn short(corners: [[f64; 2]; 4]) -> [[[f64; 2]; 3]; 4] {
 }
 /// Whether `corners` stand round a small part of the frame: a line round most
 /// of it says nothing.
-fn small(corners: &[[f64; 2]; 4]) -> bool {
+pub fn small(corners: &[[f64; 2]; 4]) -> bool {
     let side = |axis: usize| {
         let at = corners.iter().map(|corner| corner[axis].clamp(0., 1.));
         at.clone().fold(0., f64::max) - at.fold(1., f64::min)
@@ -740,6 +772,11 @@ define_class!(
             unsafe { let _: () = msg_send![super(self), mouseDown: event]; }
             self.show(None);
         }
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            let at = self.convertPoint_fromView(event.locationInWindow(), None);
+            self.show(self.mouse_inRect(at, self.visibleRect()).then(|| &*self.ivars().over));
+        }
     }
     unsafe impl NSObjectProtocol for RowPress {}
 );
@@ -794,20 +831,26 @@ impl Card<'_> {
             self.view.addSubview(&faces);
             x += w + s.pad;
         }
-        let buttons = [(&spec.button, sel!(go:), Waits::Button), (&spec.other, sel!(other:), Waits::Other)];
+        let mut buttons = [(&spec.button, sel!(go:), Waits::Button), (&spec.other, sel!(other:), Waits::Other)];
+        if spec.other_leads {
+            // The one to press stands at the end.
+            buttons.reverse();
+        }
         for (title, action, which) in buttons {
             let Some(title) = title else { continue };
             let (does, waits) = ((which == Waits::Other) == spec.other_leads, spec.waits == which);
+            // Pressed too early it shows what it waits for.
+            let action = if waits { sel!(undecided:) } else { action };
             let title = NSString::from_str(title);
             let button = unsafe { NSButton::buttonWithTitle_target_action(&title, Some(self.view), Some(action), self.mtm) };
             button.setFont(Some(&NSFont::systemFontOfSize(t.typography.body.into())));
-            button.setEnabled(!waits);
             if waits {
-                button.setToolTip(Some(ns_string!("First choose what to keep of what both changed")));
+                button.setAlphaValue(0.45);
+                button.setAccessibilityEnabled(false);
+                button.setToolTip(Some(ns_string!("First choose which to keep")));
             }
             if does {
-                // Not yet: in grey its words can still be read.
-                button.setBezelColor((!waits).then(|| native_color(t.colors.accent)).as_deref());
+                button.setBezelColor(Some(&native_color(t.colors.accent)));
                 button.setKeyEquivalent(&NSString::from_str("\r"));
             }
             let w = wide(&button).max(s.control * 2.5);
@@ -913,6 +956,16 @@ impl Card<'_> {
             // A face stands off the picture below it, and its name beside it.
             let high = s.heading - s.lane;
             line = high;
+        }
+        if let Some(kept) = side.kept {
+            let (glyph, ink) = if kept { ("checkmark.circle.fill", t.colors.text) } else { ("circle", t.colors.muted) };
+            let circle = mark(glyph, s.mark, ink, self.mtm);
+            circle.setFrame(at(x, y + ((line - s.mark) / 2.).floor(), s.mark, s.mark));
+            self.view.addSubview(&circle);
+            (x, w) = (x + s.mark + s.gap, w - s.mark - s.gap);
+        }
+        if !side.people.is_empty() {
+            let high = line;
             let faces = crate::avatar::view(&side.people, high, self.mtm);
             let wide = faces.frame().size.width;
             faces.setFrame(at(x, y, wide, high));
@@ -951,12 +1004,6 @@ impl Card<'_> {
         // Its face and name over it are pressed with it.
         let all = at(frame.origin.x, frame.origin.y - s.heading, frame.size.width, frame.size.height + s.heading);
         self.view.addSubview(&self.press((self.view, under), all, n, sel!(keep:), kept, &format!("Keep {}{what}", side.caption)));
-        if kept {
-            let tick = mark("checkmark", s.mark, t.colors.text, self.mtm);
-            let end = frame.origin.x + frame.size.width;
-            tick.setFrame(at(end - s.mark, frame.origin.y - s.heading + ((s.heading - s.lane - s.mark) / 2.).floor(), s.mark, s.mark));
-            self.view.addSubview(&tick);
-        }
     }
     /// Before and after: two frames beside each other, or the layer's two
     /// strips over each other, in the same room. Where it ends.
@@ -1122,6 +1169,8 @@ impl Card<'_> {
         let all = spec.entries.len() as f64 * row + headings as f64 * s.heading + between + 2. * s.lane;
         let shown = all.min((most - y - under_it).max(2.5 * row).floor());
         let list = View::new(self.view.ivars().clone(), NSSize::new(self.w, all), mtm);
+        // While a name is written nothing else is lit.
+        let named = spec.naming.unwrap_or(spec.at);
         let mut at_y = s.lane;
         let mut lit = 0.;
         for (n, entry) in spec.entries.iter().enumerate() {
@@ -1152,10 +1201,6 @@ impl Card<'_> {
             list.addSubview(&frame);
             let x = s.inset + wide_one + s.pad;
             let end = self.w - s.inset - if entry.current { s.mark + s.gap } else { 0. };
-            if spec.naming == Some(n) {
-                self.write(&list, &entry.name, at(x, y, end - x, row));
-                continue;
-            }
             let name = popup_label(&entry.name, t.typography.body, t.colors.text, mtm);
             let about = popup_label(&entry.about, t.text(pm_design::Text::Caption).size, t.colors.muted, mtm);
             let half = (row / 2. - s.gap).floor();
@@ -1163,9 +1208,9 @@ impl Card<'_> {
             let w = if entry.aside.is_empty() { 0. } else { long(&aside) };
             line_of(&aside, end - w, y + s.gap, half, w);
             list.addSubview(&aside);
-            line_of(&name, x, y + s.gap, half, end - x - if w > 0. { w + s.pad } else { 0. });
+            let name_w = end - x - if w > 0. { w + s.pad } else { 0. };
+            line_of(&name, x, y + s.gap, half, name_w);
             line_of(&about, x, y + s.gap + half, half, end - x);
-            list.addSubview(&name);
             list.addSubview(&about);
             if entry.current {
                 let tick = mark("checkmark", s.mark, t.colors.text, mtm);
@@ -1174,7 +1219,12 @@ impl Card<'_> {
             }
             let here = if entry.current { ", open" } else { "" };
             let says = format!("{}{here}, {}", entry.name, entry.about);
-            list.addSubview(&self.press((&list, under), whole, n, sel!(pick:), n == spec.at, &says));
+            list.addSubview(&self.press((&list, under), whole, n, sel!(pick:), n == named, &says));
+            if spec.naming == Some(n) {
+                self.write(&list, &entry.name, at(x, y + s.gap, name_w, half));
+            } else {
+                list.addSubview(&name);
+            }
         }
         self.scroll(&list, y, shown, all > shown);
         if let Some(kept) = kept {
@@ -1202,11 +1252,14 @@ impl Card<'_> {
         self.view.addSubview(&self.press((self.view, under), whole, 0, sel!(more:), false, more));
         y + s.row + s.lane
     }
-    /// The field a name is written in, in the middle of `band`: Return says
-    /// it, Escape leaves it.
+    /// The field a name is written in, where the name stands in `band`: Return
+    /// says it, Escape leaves it.
     fn write(&self, on: &View, name: &str, band: NSRect) {
         let field = NSTextField::new(self.mtm);
-        field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+        field.setBezeled(false);
+        field.setBordered(false);
+        field.setDrawsBackground(false);
+        field.setTextColor(Some(&native_color(self.t.colors.text)));
         field.setFont(Some(&NSFont::systemFontOfSize(self.t.typography.body.into())));
         field.setStringValue(&NSString::from_str(name));
         field.setFocusRingType(NSFocusRingType::None);
@@ -1217,8 +1270,15 @@ impl Card<'_> {
             cell.setUsesSingleLineMode(true);
         }
         unsafe { field.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(self.view))) };
-        // Its words stand where the name did.
-        place(&field, band.origin.x - self.s.gap, band.origin.y, band.size.height, band.size.width + self.s.gap);
+        // Its words stand where the name did, and its ground round them.
+        place(&field, band.origin.x - ROUND, band.origin.y, band.size.height, band.size.width + 2. * ROUND);
+        let (words, by) = (field.frame(), self.s.lane);
+        let round = at(words.origin.x + ROUND - by, words.origin.y - by / 2., words.size.width - 2. * ROUND + 2. * by, words.size.height + by);
+        let radius = f64::from(self.t.radius.nested(self.t.metrics.inner_radius, self.t.space.hair));
+        let ground = tile(round, self.t.colors.window, radius, self.mtm);
+        ground.setBorderWidth(1.);
+        ground.setBorderColor(&native_color(self.t.colors.separator));
+        on.addSubview(&ground);
         on.addSubview(&field);
         *self.view.ivars().field.borrow_mut() = Some(field);
     }
@@ -1242,14 +1302,15 @@ impl Card<'_> {
     ) -> Retained<RowPress> {
         let c = &self.t.colors;
         let row = action != sel!(keep:);
+        let written = row && self.spec.naming.is_some();
         let shade = |ground: u32, of: f64| if row { native_color(ground) } else { native_color_alpha(c.text, of) };
         let state = RowState {
             at_once: action != sel!(more:),
             under,
             ring: !row,
             rest: (lit && row).then(|| native_color(c.selected_fill)),
-            over: shade(c.hover, 0.4),
-            held: shade(c.selected_fill, 0.7),
+            over: if written { NSColor::clearColor() } else { shade(c.hover, 0.4) },
+            held: if written { NSColor::clearColor() } else { shade(c.selected_fill, 0.7) },
         };
         let press: Retained<RowPress> =
             unsafe { msg_send![super(RowPress::alloc(self.mtm).set_ivars(state)), initWithFrame: frame] };
@@ -1279,6 +1340,18 @@ fn come_up(view: &NSView, t: &Tokens) {
     unsafe { fade.setFromValue(Some(&NSNumber::new_f32(0.))) };
     fade.setDuration(t.motion.exit);
     layer.addAnimation_forKey(&fade, Some(&NSString::from_str("fade")));
+}
+/// Has `view`, which isn't seen, be there for a moment.
+fn go_out(view: &NSView) {
+    use objc2_quartz_core::{CAKeyframeAnimation, CAMediaTiming};
+    view.setWantsLayer(true);
+    let Some(layer) = view.layer() else { return };
+    let show = CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+    let all = |all: [f64; 4]| NSArray::from_retained_slice(&all.map(NSNumber::new_f64));
+    unsafe { show.setValues(Some(&Retained::cast_unchecked::<NSArray>(all([0., 1., 1., 0.])))) };
+    show.setKeyTimes(Some(&all([0., 0.1, 0.7, 1.])));
+    show.setDuration(0.9);
+    layer.addAnimation_forKey(&show, Some(&NSString::from_str("show")));
 }
 /// A tall frame's place is a little taller than wide, and it stands in its
 /// middle.
@@ -1386,6 +1459,10 @@ fn build(view: &View, t: &Tokens) -> NSSize {
         }
     };
     view.soften();
+    let shown = if spec.entries.is_empty() { spec.lit } else { Some(spec.at) };
+    if state.ahead.get() == shown {
+        state.ahead.take();
+    }
     *state.last.borrow_mut() = Some(spec);
     NSSize::new(width + 2. * shadow, bottom + shadow)
 }
@@ -1465,6 +1542,10 @@ impl Host {
             if *state.spec.borrow() == spec {
                 return;
             }
+            let of = |spec: &Spec| (spec.entries.len(), spec.entries.is_empty().then(|| (spec.title.clone(), spec.rows())));
+            if of(&state.spec.borrow()) != of(&spec) {
+                state.ahead.take();
+            }
             let was = state.spec.replace(spec).naming;
             let now = state.spec.borrow().naming;
             if now.is_some() && was == now {
@@ -1516,6 +1597,22 @@ impl Host {
         write_name(&view);
         self.versions = Some(Versions { floating, view });
     }
+    /// Shows that one of the two is to be chosen: both are ringed for a moment.
+    pub fn point_at_choice(&self) {
+        let Some(open) = self.versions.as_ref().filter(|open| open.floating.is_open()) else { return };
+        let views = open.view.subviews();
+        let presses = views.iter().filter_map(|view| view.downcast::<RowPress>().ok());
+        for press in presses.filter(|press| press.action() == Some(sel!(keep:))) {
+            let under = &press.ivars().under;
+            let ring = tile(under.frame(), 0, under.cornerRadius(), self.window.mtm());
+            ring.setFillColor(&NSColor::clearColor());
+            ring.setBorderWidth(under.borderWidth());
+            ring.setBorderColor(&native_color(self.tokens.colors.accent));
+            ring.setAlphaValue(0.);
+            open.view.addSubview_positioned_relativeTo(&ring, NSWindowOrderingMode::Below, Some(&press));
+            go_out(&ring);
+        }
+    }
     /// Draws what is open again: somebody's photo came.
     pub fn draw_versions_again(&self) {
         let written = |open: &&Versions| open.view.ivars().field.borrow().is_none();
@@ -1554,6 +1651,9 @@ mod tests {
         assert_eq!((spec.step(1), spec.step(-1)), (Some(2), Some(0)));
         spec.lit = Some(2);
         assert_eq!(spec.step(1), None);
+        // Of a list it is the next one there.
+        spec.entries = vec![Entry::default(), Entry::default()];
+        assert_eq!((spec.step(1), spec.step(-1)), (Some(1), None));
         assert_eq!(Spec::default().step(1), None);
     }
     #[test]

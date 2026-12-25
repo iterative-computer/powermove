@@ -63,6 +63,8 @@ const FADE: f64 = 20.;
 const BLOCK_INSET: f64 = 7.;
 /// The room between a lead (spinner or symbol) and the label.
 const LEAD_GAP: f64 = 8.;
+/// The room between the label and what is said quietly after it.
+const TAIL_GAP: f64 = 12.;
 /// The side of a person's picture before the label.
 const FACE: f64 = 20.;
 /// A stacked card's text inset, and its buttons' inset from its edge (the
@@ -129,6 +131,10 @@ pub(crate) struct Capsule {
     /// The buttons stand under the lines, in a card.
     stacked: bool,
     body_size: f64,
+    /// Said quietly before the buttons ("1 of 5"), and how wide everything
+    /// before them stands whatever it says: the buttons stay where they are.
+    tail: Retained<NSTextField>,
+    hold: f64,
 }
 
 impl Capsule {
@@ -224,6 +230,12 @@ impl Capsule {
         glass.setContentView(Some(&body));
         body.addSubview(&label);
         body.addSubview(&detail);
+        let tail = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        let digits = NSFont::monospacedDigitSystemFontOfSize_weight(t.typography.body as f64, unsafe { NSFontWeightRegular });
+        tail.setFont(Some(&digits));
+        tail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        tail.setHidden(true);
+        body.addSubview(&tail);
         body.addSubview(&controls);
         let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         root.addSubview(&glass);
@@ -237,7 +249,23 @@ impl Capsule {
             tone: None,
             stacked: false,
             body_size: t.typography.body as f64,
+            tail,
+            hold: 0.,
         }
+    }
+    /// How wide all but the text stands, led by faces.
+    fn around(&self) -> f64 {
+        (PILL - FACE) / 2. + LEAD / 2. + self.controls.frame().size.width + INSET
+    }
+    /// How wide a lead of `faces` (none for 0), `text` and `tail` stand.
+    fn wide(&self, (faces, text, tail): &(usize, String, String)) -> f64 {
+        let ruler = NSTextField::labelWithString(&NSString::from_str(text), self.tail.mtm());
+        ruler.setFont(self.tail.font().as_deref());
+        let text = ruler.fittingSize().width.ceil();
+        ruler.setStringValue(&NSString::from_str(tail));
+        let tail = if tail.is_empty() { 0. } else { ruler.fittingSize().width.ceil() + TAIL_GAP };
+        let lead = if *faces > 0 { crate::avatar::width(*faces, FACE).ceil() + LEAD_GAP } else { 0. };
+        lead + text + tail
     }
 
     /// Makes it a status capsule: `lead` before the label (its digits
@@ -362,7 +390,15 @@ impl Capsule {
         };
         let sizes: Vec<NSSize> = lines.iter().map(|l| l.fittingSize()).collect();
         let fitted = sizes.iter().map(|s| s.width.ceil()).fold(0., f64::max);
-        let room = fitted.min(room.max(FADE * 3.));
+        let after = if self.tail.isHidden() { 0. } else { self.tail.fittingSize().width.ceil() };
+        let taken = lead_width + if after > 0. { after + TAIL_GAP } else { 0. };
+        let room = if self.hold > 0. {
+            fitted.min((self.hold - taken).max(0.))
+        } else {
+            fitted.min(room.max(FADE * 3.))
+        };
+        // What the text and what is after it take, or the room kept for them.
+        let held = (self.hold - lead_width).max(room);
         let block: f64 = sizes.iter().map(|s| s.height).sum();
         let pad = match &self.lead {
             _ if stacked => CARD_PAD,
@@ -383,7 +419,7 @@ impl Capsule {
             let width = if bare {
                 seg.width + 2. * INSET
             } else if seg.width > 0. {
-                text_x + room + LEAD / 2. + seg.width + INSET
+                text_x + held + LEAD / 2. + seg.width + INSET
             } else {
                 text_x + room + LEAD
             };
@@ -416,6 +452,11 @@ impl Capsule {
                     (y + (size.height - own.height) / 2.).round(),
                 ));
             }
+        }
+        if after > 0. {
+            let y = lines.first().map_or(0., |line| line.frame().origin.y);
+            let size = NSSize::new(after, self.tail.fittingSize().height);
+            self.tail.setFrame(NSRect::new(NSPoint::new(text_x + held - after, y), size));
         }
         // Beside the label the buttons centre by what they draw, not their
         // frames: a toolbar bezel keeps more room under it than over it.
@@ -455,6 +496,9 @@ pub struct GlassBar {
     /// The widest the text may stand before it fades.
     room: f64,
     size: (f64, f64),
+    tail: String,
+    /// Everything it has to say, and the width there is for it.
+    all: (Vec<(usize, String, String)>, f64),
     ground: Option<u32>,
     /// How much of it is there, as it comes and goes.
     there: f32,
@@ -498,6 +542,8 @@ impl GlassBar {
             status: Default::default(),
             room: f64::MAX,
             size: (0., 0.),
+            tail: String::new(),
+            all: Default::default(),
             ground: None,
             there: 1.,
         };
@@ -545,6 +591,33 @@ impl GlassBar {
         if (self.room - room).abs() > 0.5 {
             self.room = room;
             self.size = self.capsule.layout(!self.text.1.is_empty(), room);
+        }
+    }
+    /// What is said quietly after the label.
+    pub fn set_tail(&mut self, tail: &str) {
+        if self.tail != tail {
+            self.tail = tail.to_owned();
+            self.capsule.tail.setStringValue(&NSString::from_str(tail));
+            self.capsule.tail.setHidden(tail.is_empty());
+            self.size = self.capsule.layout(!self.text.1.is_empty(), self.room);
+        }
+    }
+    /// One width for `all` it gets to say, each by the faces that lead it, its
+    /// label and its tail: no wider than `within`, and its text no longer than
+    /// `most`.
+    pub fn hold(&mut self, all: Vec<(usize, String, String)>, within: f64, most: f64) {
+        if self.all.0 == all && (self.all.1 - within).abs() < 0.5 {
+            return;
+        }
+        let widest = all.iter().map(|one| self.capsule.wide(one)).fold(0., f64::max);
+        self.capsule.hold = widest.min(most).min(within - self.capsule.around()).max(FADE * 3.);
+        self.all = (all, within);
+        self.size = self.capsule.layout(!self.text.1.is_empty(), self.room);
+    }
+    /// What the button at `index` does, in words.
+    pub fn set_help(&self, index: usize, help: &str) {
+        if let Some(button) = self.capsule.button(index) {
+            button.setToolTip(Some(&NSString::from_str(help)));
         }
     }
     /// The slot's size: the capsule and its margin all round.

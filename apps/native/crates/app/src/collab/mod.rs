@@ -475,11 +475,17 @@ const AERO: &str = "aero";
 
 /// `Jan 7`, or `Jan 7, 2028` in another year.
 pub fn day(at: pm_cloud_client::wire::Time) -> String {
-    use objc2_foundation::{NSDate, NSDateFormatter, NSString};
-    let formatter = NSDateFormatter::new();
     let year = |ms: i64| ms.div_euclid(31_556_952_000);
     let now = pm_kernel::locks::now_ms() as i64;
-    let template = if year(at.0) == year(now) { "MMMd" } else { "MMMdyyyy" };
+    dated(at, if year(at.0) == year(now) { "MMMd" } else { "MMMdyyyy" })
+}
+/// `January 7, 2028`.
+pub fn full_day(at: pm_cloud_client::wire::Time) -> String {
+    dated(at, "MMMMdyyyy")
+}
+fn dated(at: pm_cloud_client::wire::Time, template: &str) -> String {
+    use objc2_foundation::{NSDate, NSDateFormatter, NSString};
+    let formatter = NSDateFormatter::new();
     formatter.setLocalizedDateFormatFromTemplate(&NSString::from_str(template));
     let date = NSDate::dateWithTimeIntervalSince1970(at.0 as f64 / 1000.);
     formatter.stringFromDate(&date).to_string()

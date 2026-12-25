@@ -6,11 +6,12 @@ use super::{
     history_sheet::{self, Back, Chosen, Entry, Listed},
     invite_sheet::refused,
 };
-use crate::{project_extensions::Inventory, session::Controller};
+use crate::{project_extensions::Inventory, see_changes::Pulled, session::Controller, versions::State};
 use gpui::{AppContext as _, Context};
 use pm_compat_runner::shared_mac::OpenProject;
 use pm_kernel::{Call, Caller, KernelHandle, Reply, Request, Snapshot, actor::Published};
 use pm_mcp::extension_lock::{ExtensionLock, Locked};
+use pm_panel_timeline::changes::Came;
 use pm_project_history::{Error, ObjectId, ProjectHistory, SAVED};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
@@ -155,9 +156,10 @@ impl Controller {
         })
         .detach();
     }
-    /// Goes back to `version`, which was looked at. Where not all of it can be
-    /// as it was, or extensions were others then, that is asked first.
-    pub(super) fn ask_to_restore(&mut self, version: &str, cx: &mut Context<Self>) {
+    /// Goes back to `version`, which was looked at and is `called` so. Where
+    /// not all of it can be as it was, or extensions were others then, that is
+    /// asked first.
+    pub(super) fn ask_to_restore(&mut self, version: &str, called: String, cx: &mut Context<Self>) {
         let (Some(published), Ok(version)) = (self.published.clone(), ObjectId::from_hex(version.as_bytes())) else {
             return;
         };
@@ -170,25 +172,42 @@ impl Controller {
         });
         cx.spawn(async move |_, cx| match prepared.await {
             Ok((back, call, _)) if back.inexact.is_empty() && back.extensions.is_empty() => {
-                let _ = this.update(cx, |v, cx| v.apply_restore(call, vec![], cx));
+                let _ = this.update(cx, |v, cx| v.apply_restore(call, called, vec![], cx));
             }
             Ok((back, call, extensions)) => cx.update(|cx| {
                 history_sheet::ask(&back, &at, cx, move |too, cx| {
                     let extensions = if too { extensions } else { vec![] };
-                    let _ = this.update(cx, |v, cx| v.apply_restore(call, extensions, cx));
+                    let _ = this.update(cx, |v, cx| v.apply_restore(call, called, extensions, cx));
                 });
             }),
             Err(why) => cx.update(|_| refused(NOT_RESTORED, &why, &at.window)),
         })
         .detach();
     }
-    fn apply_restore(&mut self, call: pm_kernel::Call, extensions: Vec<(Locked, ObjectId)>, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else { return };
+    fn apply_restore(&mut self, call: pm_kernel::Call, called: String, extensions: Vec<(Locked, ObjectId)>, cx: &mut Context<Self>) {
+        let (Some(session), Some(versions)) = (self.session.clone(), self.versions()) else { return };
         let (kernel, window) = (self.kernel.clone(), self.host.borrow().window.clone());
-        let done = cx.background_spawn(async move { apply(&kernel, &session.project, call) });
+        let done = cx.background_spawn(async move {
+            let was = versions.files(&State::Open);
+            apply(&kernel, &session.project, call)?;
+            // What is different now, to be looked through.
+            let at = kernel.published(&session.project).map(|now| (now.snapshot.doc_id, now.revision()));
+            let changes = was.and_then(|was| versions.changes(&State::Files(was), &State::Open));
+            Ok::<_, String>(at.zip(changes.ok()))
+        });
         cx.spawn(async move |this, cx| match done.await {
-            Ok(()) if extensions.is_empty() => {}
-            Ok(()) => {
+            Ok(None) if extensions.is_empty() => {}
+            Ok(Some((at, changes))) if extensions.is_empty() => {
+                let changes = std::sync::Arc::new(changes.into_iter().map(|change| (change, None)).collect());
+                let said = format!("Restored {called}.");
+                let pulled = Pulled { came: Came::Restored(called), by: None, faces: vec![], changes, at };
+                let _ = this.update(cx, |v, cx| {
+                    if !v.show_pulled(pulled, cx) {
+                        v.say(said, cx);
+                    }
+                });
+            }
+            Ok(_) => {
                 let _ = this.update(cx, |v, cx| v.hold(extensions, None, cx));
             }
             Err(why) => cx.update(|_| refused(NOT_RESTORED, &why, &window)),

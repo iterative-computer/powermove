@@ -677,7 +677,7 @@ impl Controller {
                     this.show_sync(cx);
                     let took = self::status(&name, cx).and_then(crate::collab::sync::took);
                     if let Some(took) = took.filter(|_| this.sharing_name().as_deref() == Some(&*name)) {
-                        this.pull_took(took, false, cx);
+                        this.pull_took(took, None, cx);
                     }
                     this.show_footage(cx);
                     cx.notify();

@@ -1271,7 +1271,7 @@ impl Controller {
         // Of the playhead as it stands. The skimmer's picture is of another
         // time, and one the playhead has left never comes.
         let start = |seconds: f64| crate::session::frame_start_at(self.rate, seconds);
-        let time = self.gizmo_time.filter(|_| self.skimming.at.is_none()).and_then(start).filter(|time| start(self.time()) == Some(*time));
+        let time = self.gizmo_time.filter(|_| self.skimming.at.is_none()).and_then(start).filter(|time| start(self.sought()) == Some(*time));
         self.gizmo_lock.attach(parent);
         self.gizmo_lock.draw(crate::gizmo_layer::Drawing {
             depicts: if at.is_some() {
@@ -1286,6 +1286,13 @@ impl Controller {
             scale,
             since: std::time::Instant::now(),
         });
+    }
+    /// Whether the picture on screen is the one of `seconds`.
+    pub(crate) fn pictured(&self, seconds: f64) -> bool {
+        let Some(viewer) = &self.viewer else { return true };
+        let frame = viewer.status().frame.map(|frame| frame.time.get());
+        let start = crate::session::frame_start_at(self.rate, seconds);
+        frame.zip(start).is_none_or(|(on, own)| (on - own).abs() < pm_protocol::common::TICKS_PER_SECOND / 1000)
     }
     /// The picture on screen finished: outlines waiting for it (or an
     /// earlier one) that its present didn't take show now; one waiting past
