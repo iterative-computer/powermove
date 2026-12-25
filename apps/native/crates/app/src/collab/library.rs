@@ -1083,7 +1083,7 @@ mod tests {
         assert_eq!((both.parts.len(), both.yes), (2, Some(("Keep Together", Some(())))));
         let status = status_of("share");
         let shared = words(&status.all[&id(STUDIO)].synced.as_ref().unwrap().asks[0].question).unwrap();
-        assert_eq!((&*shared.title, shared.parts[0].rows.len()), ("Share “light-leaks” with Everyone in Studio?", 3));
+        assert_eq!((&*shared.title, shared.parts[0].rows.len()), ("Share “Light Leaks” with Everyone in Studio?", 3));
         assert_eq!(shared.parts[0].rows[2].value, "Invited");
     }
 }
