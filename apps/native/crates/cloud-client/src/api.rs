@@ -429,9 +429,13 @@ impl Cloud {
     pub fn renders(&self, project: &Uuid) -> Result<Vec<RenderRequest>> {
         self.get::<Items<_>>(&sync(project, "renders")).map(|r| r.items)
     }
-    /// Who can be asked, and what each would lack.
-    pub fn render_people(&self, project: &Uuid) -> Result<RenderPeople> {
-        self.get(&sync(project, "renders/people"))
+    /// Who can be asked, and what each would lack of the newest version on
+    /// `branch`; `None`: Main.
+    pub fn render_people(&self, project: &Uuid, branch: Option<&Uuid>) -> Result<RenderPeople> {
+        self.get(&match branch {
+            Some(branch) => branch_of(project, branch, "/renders/people"),
+            None => sync(project, "renders/people"),
+        })
     }
     /// The same `id` again answers with the request that is there.
     pub fn ask_render(&self, project: &Uuid, ask: &AskRender) -> Result<RenderRequest> {

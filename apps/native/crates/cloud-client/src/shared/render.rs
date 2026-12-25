@@ -15,7 +15,7 @@ use crate::{
     wire::{
         ExtensionCloudId, ExtensionId, Sha256, Uuid,
         people::Project,
-        renders::{AskRender, RenderDetail, RenderRequest, RenderState, Running, asked},
+        renders::{AskRender, RenderDetail, RenderPeople, RenderRequest, RenderState, Running, asked},
         sync::Guests,
     },
 };
@@ -25,7 +25,7 @@ use pm_model::{
     json::{Map, to_canonical_string},
     shared_tree,
 };
-use pm_project_history::ProjectHistory;
+use pm_project_history::{BranchId, ProjectHistory};
 use pm_protocol::priority::ExportSettings;
 use sha2::Digest;
 use std::{
@@ -49,6 +49,16 @@ pub enum Asking {
     Asked(Box<RenderRequest>),
     /// There are edits or extension changes they don't have.
     PushFirst,
+}
+/// Who can be asked to render the newest version on `branch`: nobody while
+/// only this Mac has it.
+pub fn render_people(cloud: &Cloud, project: &Uuid, branch: &BranchId) -> Result<RenderPeople> {
+    match cloud.render_people(project, Uuid::new(branch.as_str()).as_ref()) {
+        Err(Error::Refused(no)) if !branch.is_main() && matches!(&*no.code, "branch_removed" | "not_found") => {
+            Ok(RenderPeople { commit: None, people: vec![], absent: vec![] })
+        }
+        people => people,
+    }
 }
 impl Shared<'_> {
     /// Asks `to`, someone in the project, to render composition `comp` just
