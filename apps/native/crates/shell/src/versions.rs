@@ -132,6 +132,13 @@ impl Shape {
     }
 }
 
+/// What a popover whose ground reaches under its edge and arrow keeps free on
+/// each side.
+const EDGE: f64 = 13.;
+fn outer(size: NSSize) -> NSSize {
+    NSSize::new(size.width + 2. * EDGE, size.height + 2. * EDGE)
+}
+
 /// The open panel.
 pub(super) struct Versions {
     popover: Retained<NSPopover>,
@@ -492,7 +499,7 @@ impl Host {
             *open.view.ivars().spec.borrow_mut() = spec;
             let size = build(&open.view, &self.tokens);
             open.view.setFrameSize(size);
-            open.popover.setContentSize(size);
+            open.popover.setContentSize(outer(size));
             return;
         }
         let Some(item) = self._delegate.make_cached(objc2_foundation::ns_string!("sync")) else {
@@ -506,15 +513,25 @@ impl Host {
         });
         let view = View::new(state, NSSize::new(1., 1.), mtm);
         let size = build(&view, &self.tokens);
-        view.setFrameSize(size);
+        view.setFrame(at(EDGE, EDGE, size.width, size.height));
         view.setAccessibilityLabel(Some(&NSString::from_str("Versions")));
+        // On the menus' own ground, arrow and all: the panel hangs over the
+        // viewer, whose colours would drown its words.
+        let holder = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, outer(size)));
+        let ground = rounded(holder.bounds(), self.tokens.colors.floating, 0., mtm);
+        ground.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        holder.addSubview(&ground);
+        holder.addSubview(&view);
         let controller = NSViewController::new(mtm);
-        controller.setView(&view);
+        controller.setView(&holder);
         let popover = NSPopover::new(mtm);
         popover.setBehavior(NSPopoverBehavior::Transient);
         popover.setAnimates(!self.tokens.accessibility.reduce_motion);
         popover.setContentViewController(Some(&controller));
-        popover.setContentSize(size);
+        popover.setHasFullSizeContent(true);
+        popover.setContentSize(outer(size));
         popover.showRelativeToToolbarItem(&item);
         if let Some(window) = view.window() {
             window.makeFirstResponder(Some(&view));

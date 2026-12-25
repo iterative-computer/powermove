@@ -80,7 +80,7 @@ pub struct Known {
     pub lit: Option<usize>,
     /// Said beside the button.
     pub note: String,
-    /// The clips the pictures lack, whose files aren't on this Mac.
+    /// What the pictures lack of the versions.
     pub lacks: Option<String>,
     /// "5 min ago"
     pub when: String,
@@ -123,7 +123,7 @@ pub fn spec(way: Way, known: &Known) -> Spec {
     let who = names(&known.by);
     let alone = known.others.as_ref().is_some_and(Vec::is_empty);
     let note = match &known.lacks {
-        Some(clips) if known.note.is_empty() => format!("Without {clips}, which isn’t on this Mac yet."),
+        Some(why) if known.note.is_empty() => why.clone(),
         _ => known.note.clone(),
     };
     let base = Spec { ratio: known.ratio, lit: known.lit, note, ..Spec::default() };
@@ -318,7 +318,16 @@ fn read(way: Way, versions: &Versions, history: &ProjectHistory, newest: Option<
 /// `drawn` for the panel, and what it lacks.
 fn picture(drawn: Result<Drawn, NoFrame>) -> (Frame, Option<String>) {
     match drawn {
-        Ok(frame) => (Frame::Drawn(Picture(frame.png)), frame.clips),
+        Ok(frame) => {
+            let lacks = match (frame.clips, frame.fonts.as_slice()) {
+                (Some(clips), _) if clips.contains(", ") => Some(format!("Without {clips}, which aren’t on this Mac yet.")),
+                (Some(clip), _) => Some(format!("Without {clip}, which isn’t on this Mac yet.")),
+                (None, []) => None,
+                (None, [font]) => Some(format!("Drawn without the font {font}, which isn’t on this Mac.")),
+                (None, _) => Some("Drawn without some fonts, which aren’t on this Mac.".into()),
+            };
+            (Frame::Drawn(Picture(frame.png)), lacks)
+        }
         Err(NoFrame::Stopped) => (Frame::Drawing, None),
         Err(NoFrame::NoComposition) => (Frame::Missing("Not in this version".into()), None),
         Err(NoFrame::Failed(_)) => (Frame::Missing("No picture of this version".into()), None),
