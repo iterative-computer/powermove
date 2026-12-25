@@ -245,6 +245,10 @@ fn a_branch_made_from_an_old_version_starts_with_what_was_undone_in_it() {
         two.shared(|shared| shared.switch(&id)).unwrap();
         assert_eq!(two.called_now(), now, "{name}");
         two.merges(name, "Main");
+        if two.branch() != "Main" {
+            // It had nothing for Main.
+            two.switch("Main");
+        }
         assert_eq!(two.called_now(), ["Sam's", "Ada's", "c"], "{name}");
     }
     two.push();
@@ -626,6 +630,7 @@ fn whatever_people_do(seed: u64) {
                 told.go(mac, &on);
                 told.says(mac, "redoes it");
                 told.macs[mac].0.does(HistoryCall::Redo);
+                told.macs[mac].0.here.mac.save().unwrap();
                 told.place(mac).now[unused] = 1;
                 unused += 1;
             }
