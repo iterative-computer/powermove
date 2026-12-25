@@ -65,6 +65,12 @@ impl Shared<'_> {
         let history = self.extensions();
         let lock = self.lock_of(self.history.head()?)?;
         let (mut ahead, unsent) = self.history.unsent_made()?;
+        let registry = self.registry()?;
+        // A guest whose change was undone still has it, and has sent it.
+        let said = |id: &ExtensionCloudId, tree: ObjectId| {
+            let last = registry.trees(self.id()).and_then(|trees| trees.get(id.as_str()));
+            last.is_some_and(|last| *last == tree.to_string())
+        };
         for line in &refs.extensions {
             if lock.entries.get(&line.id).is_some_and(|entry| entry.hold.is_some()) {
                 continue;
@@ -85,10 +91,18 @@ impl Shared<'_> {
                 behind.extensions.push(line.extension_id.clone());
                 let by = line.by.user.as_ref().map(|who| who.name.clone());
                 behind.by.extend(by.filter(|name| !behind.by.contains(name)));
-            } else if !refs.role.is_guest()
-                && lock.entries.contains_key(&line.id)
+            } else if lock.entries.contains_key(&line.id)
                 && at.tree != line.tree.0
+                && !(refs.role.is_guest() && said(&line.id, at.tree))
             {
+                ahead += 1;
+            }
+        }
+        // One the project holds: edited here, or let go for the library's.
+        for (id, entry) in lock.entries.iter().filter(|(_, entry)| entry.hold.is_some()) {
+            let at = self.own_copy(id, &entry.id)?;
+            let gone = !refs.role.is_guest() && registry.copy(self.id(), id.as_str()).is_none();
+            if gone || (history.head(&at.key)?.is_some() && at.tree != entry.tree.0) {
                 ahead += 1;
             }
         }
@@ -102,7 +116,7 @@ impl Shared<'_> {
             arriving: self.arriving()?,
             ahead,
             behind,
-            waiting: refs.project.as_ref().is_some_and(|project| project.waiting),
+            waiting: refs.project.as_ref().map_or(refs.role.is_guest(), |project| project.waiting),
             guests_changes: (refs.held.iter())
                 .filter(|held| !held.guests.accepted())
                 .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guests.clone()))

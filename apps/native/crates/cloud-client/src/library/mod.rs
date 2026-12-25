@@ -404,12 +404,21 @@ impl Syncing<'_> {
     fn heed(&self, library: &Library) -> Result<()> {
         let lines = library.extensions.iter().map(|line| &line.id);
         let blocked = blocks(lines, &library.blocked, &library.cleared);
-        let changed = self.change_registry(|registry| {
-            registry.sign_in(&self.account.id);
-            let ended: Vec<String> = (registry.all_together())
+        let ended = |registry: &Registry| -> Vec<String> {
+            (registry.all_together())
                 .filter(|(team, _)| !library.links.iter().any(|link| link.team.id.as_str() == *team))
                 .map(|(team, _)| team.to_owned())
-                .collect();
+                .collect()
+        };
+        let known = Registry::read(self.profile)?;
+        if known.account() == self.account.id {
+            for team in ended(&known) {
+                crate::shared::shelve(self.profile, &known, &team, &|take| self.folders.take(take))?;
+            }
+        }
+        let changed = self.change_registry(|registry| {
+            registry.sign_in(&self.account.id);
+            let ended = ended(registry);
             ended.iter().for_each(|team| registry.keep_separate(team));
             Ok(registry.note_blocked(blocked) || !ended.is_empty())
         })?;

@@ -56,6 +56,11 @@ struct Items<T> {
     items: Vec<T>,
 }
 
+/// A payment page.
+#[derive(Deserialize)]
+struct PayPage {
+    url: String,
+}
 impl Cloud {
     pub fn new(transport: Arc<dyn Transport>) -> Self {
         Self { transport, mac: None }
@@ -527,15 +532,15 @@ impl Cloud {
     }
     /// Where to pay for `plan`, or, with none, to change how it is paid.
     pub fn billing_page(&self, workspace: &Uuid, plan: Option<&str>) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Page {
-            url: String,
-        }
         let (what, body) = match plan {
             Some(plan) => ("checkout", json!({ "plan": plan })),
             None => ("portal", json!({})),
         };
-        self.billing::<Page>(workspace, what, body, None).map(|p| p.url)
+        self.billing::<PayPage>(workspace, what, body, None).map(|p| p.url)
+    }
+    /// Where to buy credits past the plan's.
+    pub fn extra_usage_page(&self, workspace: &Uuid) -> Result<String> {
+        self.billing::<PayPage>(workspace, "extra-usage/checkout", json!({}), None).map(|p| p.url)
     }
     fn billing<T: DeserializeOwned>(
         &self,
