@@ -177,8 +177,10 @@ impl Floating {
             let inner = self.0.borrow();
             (inner.window.clone(), inner.parent.clone())
         };
+        // The window makes its content its own size, so the view's is read first.
+        let size = view.frame().size;
         window.setContentView(Some(view));
-        self.fit(view.frame().size);
+        self.fit(size);
         gpui_macos::child_window::attach(&window, &parent);
         self.grow(view, true);
         gpui_macos::child_window::show(&window, true);

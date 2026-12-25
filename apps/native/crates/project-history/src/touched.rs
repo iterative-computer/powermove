@@ -53,6 +53,21 @@ impl ProjectHistory {
         }
         Ok(out)
     }
+    /// When everybody who made one of those versions made their last, in Unix
+    /// seconds, by name.
+    pub fn last_by(&self, known: Option<ObjectId>, to: ObjectId) -> Result<BTreeMap<String, i64>> {
+        let repo = self.existing()?;
+        let mut out = BTreeMap::new();
+        for id in repo.since_in_order(Some(to), known)? {
+            let version = repo.version(id)?;
+            // Bringing others' work in is no news of one's own.
+            if repo.parents(id)?.len() < 2 {
+                let at = out.entry(person(&version.author).to_owned()).or_insert(version.time);
+                *at = version.time.max(*at);
+            }
+        }
+        Ok(out)
+    }
     /// The newest `limit` versions that changed the file at `path`, everyone's:
     /// a pull names whoever made the change, not who pulled it.
     pub fn touched(&self, path: &str, limit: usize) -> Result<Vec<Touched>> {

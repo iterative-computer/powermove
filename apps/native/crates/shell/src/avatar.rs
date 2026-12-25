@@ -55,15 +55,6 @@ pub enum Avatar {
     #[default]
     Unknown,
 }
-impl Avatar {
-    /// What of theirs is marked in: their face's own colour, the one that
-    /// reads on a `dark` or a light ground.
-    pub fn ink(&self, dark: bool) -> Option<u32> {
-        let Self::Face { colour, .. } = self else { return None };
-        let (_, [body, ink, _]) = COLOURS.iter().find(|(name, _)| name == colour)?;
-        u32::from_str_radix(&(if dark { body } else { ink })[1..], 16).ok()
-    }
-}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Person {
     pub name: String,
@@ -100,7 +91,7 @@ pub fn missing<'a>(people: impl IntoIterator<Item = &'a Avatar>) -> Vec<String> 
 /// Of its side: the corner's radius, how far the next one in a stack covers
 /// it, and the gap cut round that one.
 const CORNER: f32 = 0.24;
-const OVERLAP: f64 = 0.3;
+const OVERLAP: f64 = 0.15;
 const GAP: f32 = 0.07;
 /// The most faces a stack shows.
 const MOST: usize = 3;
@@ -283,9 +274,9 @@ mod tests {
     #[test]
     fn a_stack_shows_three_at_most_and_the_ground_between_them() {
         let people = vec![face("dizzy", "yellow"); 5];
-        assert_eq!((width(1, 20.), width(2, 20.), width(5, 20.)), (20., 34., 48.));
+        assert_eq!((width(1, 20.), width(2, 20.), width(5, 20.)), (20., 35., 50.));
         let drawn = stack(&people, 20., 2.).unwrap();
-        assert_eq!((drawn.width(), drawn.height()), (96, 40));
+        assert_eq!((drawn.width(), drawn.height()), (100, 40));
         let clear = |x: u32| drawn.pixel(x, 20).unwrap().alpha() == 0;
         assert!((20..40).any(clear), "there is a gap before the second");
     }
@@ -310,7 +301,6 @@ mod tests {
         assert_eq!(read(serde_json::json!({ "photo": "a" })), Avatar::Photo { photo: "a".into() });
         assert_eq!((read(serde_json::json!(null)), read(serde_json::json!({ "film": 1 }))), (Avatar::Unknown, Avatar::Unknown));
         assert_eq!(serde_json::to_value(face("pip", "blue")).unwrap(), serde_json::json!({ "face": "pip", "colour": "blue" }));
-        assert_eq!((face("pip", "blue").ink(true), face("pip", "blue").ink(false)), (Some(0xa1cad7), Some(0x4486ab)));
     }
     #[test]
     fn several_people_read_as_the_first_and_how_many_more() {

@@ -35,6 +35,20 @@ pub struct Change {
     /// From when to when a layer runs in each version, in its composition's
     /// seconds; `None` in one that doesn't have it.
     pub spans: [Option<[f64; 2]>; 2],
+    pub shows: Shows,
+}
+/// What a look at both versions shows it by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shows {
+    /// Something in the picture is another one or stands elsewhere.
+    #[default]
+    Picture,
+    /// The picture looks another way, by an effect or how see-through it is:
+    /// where the layer stands says nothing about it.
+    Look,
+    /// The layer as the timeline has it: when it runs, what of its file, how
+    /// it sounds.
+    Clip,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
@@ -102,7 +116,34 @@ pub fn between(was: &Files, is: &Files) -> Result<Vec<Change>, MergeError> {
         both.changes(at, [sides[0].as_ref(), sides[1].as_ref()], &mut out)?;
     }
     out.sort_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    Ok(out.into_iter().map(|(_, change)| change).collect())
+    let mut out: Vec<Change> = out.into_iter().map(|(_, change)| change).collect();
+    apart(&mut out);
+    Ok(out)
+}
+/// Looks at a layer that is one way all along where the fewest others changed
+/// too, so that what is seen there is its own change.
+fn apart(changes: &mut [Change]) {
+    let middle = |[from, to]: [f64; 2], part: f64| from + (to - from) * part;
+    for at in 0..changes.len() {
+        let (one, all) = (&changes[at], &*changes);
+        let (Some(place), [was, Some(now)]) = (&one.place, one.spans) else { continue };
+        if was.is_some_and(|was| was != now) || place.at != middle(now, 0.5) {
+            continue;
+        }
+        let others = |time: f64| {
+            let seen = |(n, other): &(usize, &Change)| {
+                let there = other.place.as_ref().is_some_and(|there| there.composition == place.composition);
+                let runs = other.spans.iter().flatten().any(|span| (span[0]..span[1]).contains(&time));
+                *n != at && other.shows != Shows::Clip && there && runs
+            };
+            all.iter().enumerate().filter(seen).count()
+        };
+        let times = [0.5, 0.35, 0.65, 0.2, 0.8, 0.1, 0.9].map(|part| middle(now, part));
+        let best = times.into_iter().min_by_key(|time| others(*time));
+        if let (Some(place), Some(best)) = (&mut changes[at].place, best) {
+            place.at = best;
+        }
+    }
 }
 /// The changes in at most `most` lines, as a small space shows them: what was
 /// added and removed is counted, and the last line says how many more.
@@ -378,7 +419,7 @@ impl Both<'_> {
             Kind::Changed => line(&name, value(sides[0]).filter(|old| *old != name), vec![], &parts),
         };
         let id = text(newest, "id").unwrap_or_default();
-        Ok(Change { kind, about, layer_type: None, id, name, line, parts, place: None, spans: [None; 2] })
+        Ok(Change { kind, about, layer_type: None, id, name, line, parts, place: None, spans: [None; 2], shows: Shows::Picture })
     }
     fn composition(&self, path: &str, sides: Sides<'_>, comp: &Comp) -> Result<Option<Change>, MergeError> {
         let mut change = self.plain(About::Composition, path, sides, "Composition")?;
@@ -467,10 +508,11 @@ impl Both<'_> {
             Kind::Removed => format!("{name} removed"),
             Kind::Changed => line(&name, text(values[0], "name").filter(|old| *old != name), done, &rest),
         };
-        let parts = found.into_iter().map(|(_, part)| part).collect();
         let id = text(sides[1].or(sides[0]), "id").unwrap_or_default();
         let layer_type = text(newest, "type");
-        Ok(Change { kind, about: About::Layer, layer_type, id, name, line, parts, place: Some(place), spans: runs })
+        let shows = shows(kind, layer_type.as_deref(), found.iter().map(|(path, _)| path.as_slice()));
+        let parts = found.into_iter().map(|(_, part)| part).collect();
+        Ok(Change { kind, about: About::Layer, layer_type, id, name, line, parts, place: Some(place), spans: runs, shows })
     }
     fn comment(&self, sides: Sides<'_>) -> Change {
         let values = sides.map(|file| file.and_then(|file| file.get("value")));
@@ -508,8 +550,30 @@ impl Both<'_> {
                 at,
             }),
             spans: [None; 2],
+            shows: Shows::Picture,
         }
     }
+}
+/// How a layer's change shows, by where in its file it is.
+fn shows<'a>(kind: Kind, layer: Option<&str>, paths: impl Iterator<Item = &'a [String]> + Clone) -> Shows {
+    if layer == Some("audio") {
+        return Shows::Clip;
+    }
+    let all = |of: fn(&[&str]) -> bool| {
+        let mut paths = paths.clone().map(|path| path.iter().map(String::as_str).collect::<Vec<_>>()).peekable();
+        kind == Kind::Changed && paths.peek().is_some() && paths.all(|path| of(&path))
+    };
+    let clip = |path: &[&str]| {
+        matches!(path, [_, "from" | "dur" | "name" | "audioFx", ..])
+            || matches!(path, [_, "d", "trim" | "speed" | "timeRemap" | "reverse" | "gain" | "audioMuted" | "pan" | "fadeIn" | "fadeOut" | "preservePitch", ..])
+    };
+    if all(clip) {
+        return Shows::Clip;
+    }
+    if all(|path| matches!(path, [_, "fx" | "blend", ..] | [_, "p", "opacity", ..])) {
+        return Shows::Look;
+    }
+    Shows::Picture
 }
 fn kind_of(sides: Sides<'_>) -> Kind {
     match sides {
@@ -632,7 +696,7 @@ fn entries(sides: Sides<'_>, member: &'static str, about: About) -> impl Iterato
             Kind::Removed => "removed",
             Kind::Changed => "updated",
         };
-        Some(Change { kind, about, layer_type: None, id: key, line: format!("{name} {done}"), name, parts: vec![], place: None, spans: [None; 2] })
+        Some(Change { kind, about, layer_type: None, id: key, line: format!("{name} {done}"), name, parts: vec![], place: None, spans: [None; 2], shows: Shows::Picture })
     })
 }
 
@@ -706,6 +770,12 @@ mod tests {
         assert_eq!(said_of(front), ["Tour: 4 s shorter"]);
         assert_eq!(after(front)[0].spans, [Some([0., 10.]), Some([4., 10.])]);
         assert_eq!(said_of(|p| at(p, 0)["on"] = json!(false)), ["Title hidden"]);
+        // By its picture, but for what the picture says nothing of.
+        assert_eq!(after(front)[0].shows, Shows::Clip);
+        assert_eq!(after(|p| at(p, 1)["d"]["trim"] = json!(2))[0].shows, Shows::Clip);
+        assert_eq!(after(|p| at(p, 0)["on"] = json!(false))[0].shows, Shows::Picture);
+        assert_eq!(after(|p| at(p, 0)["p"]["opacity"]["v"] = json!(50))[0].shows, Shows::Look);
+        assert_eq!(after(|p| at(p, 0)["p"]["position.x"]["v"] = json!(50))[0].shows, Shows::Picture);
         assert_eq!(said_of(|p| at(p, 0)["name"] = json!("Headline")), ["Headline renamed from Title"]);
         assert_eq!(said_of(|p| at(p, 0)["p"]["opacity"]["v"] = json!(50)), ["Title: Opacity"]);
         assert_eq!(said_of(|p| p["comps"]["main"]["layers"].as_array_mut().unwrap().swap(0, 2)), ["Main: Layer Order"]);
@@ -766,6 +836,17 @@ mod tests {
         at(&mut project, 0)["p"]["opacity"]["kf"] = keys;
         let changes = between(&tree(&self::project()), &tree(&project)).unwrap();
         assert_eq!(changes[0].place.as_ref().unwrap().at, 3.5);
+        // Where the title above it, new too, doesn't stand.
+        let both = after(|p| {
+            at(p, 0)["d"]["text"]["v"] = json!("Goodbye");
+            at(p, 1)["p"]["opacity"]["v"] = json!(50);
+        });
+        let of = |name: &str| both.iter().find(|change| change.name == name).unwrap();
+        let (title, tour) = (of("Title"), of("Tour"));
+        assert_eq!(title.place.as_ref().unwrap().at, 4.);
+        let ([_, Some(under)], [_, Some(over)]) = (tour.spans, title.spans) else { panic!("{both:?}") };
+        let at = tour.place.as_ref().unwrap().at;
+        assert!((under[0]..under[1]).contains(&at) && !(over[0]..over[1]).contains(&at), "{at} {under:?} {over:?}");
         assert_eq!(changes[0].parts[0].values.as_ref().unwrap()[1], "1 keyframe");
     }
     #[test]

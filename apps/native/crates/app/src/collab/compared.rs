@@ -1,0 +1,538 @@
+//! Two versions of a project beside each other: what changed between them, a
+//! row each, and how each looks before and after. What a push, a pull, a
+//! branch, an old version and a clash show is all this.
+use crate::{
+    session::Controller,
+    versions::{Clip, NoFrame, State, Versions, Want},
+};
+use gpui::{AppContext as _, Context, WeakEntity};
+use pm_design::Tokens;
+use pm_kernel::project_changes::{About, Change, Kind, Shows};
+use pm_shell::versions::{Group, Picture, Row, Shown, Side};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+/// One side as far as it is known.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Frame {
+    #[default]
+    Drawing,
+    /// And where the change shown stands in it.
+    Drawn(Picture, Option<[[f64; 2]; 4]>),
+    /// The layer in the timeline; `None` where it isn't in this version.
+    Clip(Option<Clip>),
+    /// Why it can't be drawn.
+    Missing(String),
+}
+/// Both sides of one change.
+#[derive(Clone, Debug, Default)]
+pub struct Pair {
+    pub before: Frame,
+    pub after: Frame,
+    /// What the pictures lack of the versions.
+    pub lacks: Option<String>,
+}
+impl Pair {
+    /// Something is different to look at.
+    fn differs(&self) -> bool {
+        match (&self.before, &self.after) {
+            (Frame::Drawn(was, _), Frame::Drawn(is, _)) => was.0 != is.0,
+            _ => true,
+        }
+    }
+}
+/// One change, and who made it.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub change: Change,
+    /// `None`: this person.
+    pub by: Option<String>,
+    /// It is what goes out, not what comes in.
+    pub mine: bool,
+}
+/// The stretch of the composition's time both versions of a clip are shown on:
+/// all of both, or, where that is too long for the difference to be seen, what
+/// is around the end that moved.
+pub(super) fn stretch(change: &Change) -> Option<[f64; 2]> {
+    let spans = || change.spans.iter().flatten();
+    let from = spans().map(|span| span[0]).reduce(f64::min)?;
+    let to = spans().map(|span| span[1]).reduce(f64::max).filter(|to| *to > from)?;
+    if let [Some(was), Some(is)] = change.spans {
+        let ends = [0, 1].map(|end| ((was[end] - is[end]).abs(), (was[end] + is[end]) / 2.));
+        let (moved, at) = if ends[0].0 > ends[1].0 { ends[0] } else { ends[1] };
+        if moved > 0. && moved < (to - from) * 0.15 {
+            let from = (at - moved * 2.5).max(0.);
+            return Some([from, from + moved * 5.]);
+        }
+    }
+    let room = (to - from) * 0.04;
+    Some([(from - room).max(0.), to + room])
+}
+/// How many changes the list shows one by one; past that, the same thing done
+/// to many is one row.
+const FEW: usize = 12;
+/// One row of the list and the changes it stands for.
+struct Line {
+    row: Row,
+    items: Vec<usize>,
+}
+/// One person's part of the list.
+pub struct Part {
+    pub by: Option<String>,
+    pub mine: bool,
+    lines: Vec<Line>,
+}
+/// `items` as the list shows them: by person, what comes in first.
+fn parts(items: &[Item], lit: Option<usize>) -> Vec<Part> {
+    let many = items.len() > FEW;
+    let mut out: Vec<Part> = vec![];
+    let mut kinds = vec![];
+    for (at, item) in items.iter().enumerate() {
+        let part = out.iter().position(|part| part.mine == item.mine && part.by == item.by).unwrap_or_else(|| {
+            out.push(Part { by: item.by.clone(), mine: item.mine, lines: vec![] });
+            kinds.push(vec![]);
+            out.len() - 1
+        });
+        let kind = kind(&item.change);
+        let lines = &mut out[part].lines;
+        match kinds[part].iter().position(|one| *one == kind).filter(|_| many) {
+            Some(line) => lines[line].items.push(at),
+            None => {
+                lines.push(Line { row: row(&item.change), items: vec![at] });
+                kinds[part].push(kind);
+            }
+        }
+    }
+    for line in out.iter_mut().flat_map(|part| &mut part.lines).filter(|line| line.items.len() > 1) {
+        let one = lit.filter(|lit| line.items.contains(lit)).unwrap_or(line.items[0]);
+        let change = &items[one].change;
+        line.row.name = format!("{} and {} more", change.name, line.items.len() - 1);
+        line.row.detail = self::kind(change).1;
+    }
+    out
+}
+/// What was done to what, without how much: "Moved later", "Shorter".
+fn kind(change: &Change) -> (String, String) {
+    let Row { icon, detail, .. } = row(change);
+    let much = |word: &&str| !word.starts_with(|c: char| c.is_ascii_digit()) && !matches!(*word, "s" | "frame" | "frames");
+    (icon, capital(&detail.split(' ').filter(much).collect::<Vec<_>>().join(" ")))
+}
+fn capital(words: &str) -> String {
+    let mut letters = words.chars();
+    letters.next().map_or(String::new(), |first| first.to_uppercase().chain(letters).collect())
+}
+
+/// A change as a row: what it is of, and what was done to it.
+pub fn row(change: &Change) -> Row {
+    let icon = match change.about {
+        About::Layer => match change.layer_type.as_deref() {
+            Some("video") => "film",
+            Some("image") => "photo",
+            Some("audio") => "waveform",
+            Some("text" | "caption" | "captions") => "textformat",
+            Some("camera") => "camera",
+            Some("light") => "lightbulb",
+            Some("null") => "null",
+            Some("adjustment" | "effect" | "shader") => "wand.and.stars",
+            Some("group") => "square.stack",
+            _ => "shape",
+        },
+        About::Composition => "film.stack",
+        About::File => "file",
+        About::Comment => "comment",
+        About::Project => "gearshape",
+        About::Extensions => "square.stack.3d.up",
+        About::Fonts => "textformat.size",
+    };
+    let detail = change.line.strip_prefix(&change.name).map(|rest| rest.trim_start_matches(':').trim());
+    let detail = detail.filter(|rest| !rest.is_empty()).unwrap_or(match change.kind {
+        Kind::Added => "added",
+        Kind::Changed => "changed",
+        Kind::Removed => "removed",
+    });
+    let value = |name: &str| {
+        let part = change.parts.iter().find(|part| part.name == name)?;
+        part.values.as_ref().map(|[was, is]| (was.as_str(), is.as_str()))
+    };
+    // What a text says now, and from what to what the only thing changed went.
+    let detail = match (value("Text"), value(detail)) {
+        (Some((_, is)), _) if detail.starts_with("new text") => format!("“{is}”"),
+        (_, Some((was, is))) if was.len() + is.len() <= 24 => format!("{detail} {was} to {is}"),
+        _ => capital(detail),
+    };
+    Row { icon: icon.into(), name: change.name.clone(), detail }
+}
+
+/// A side as far as it is known, under `caption`.
+pub fn side_of(caption: &str, frame: &Frame, t: &Tokens) -> Side {
+    let shown = match frame {
+        Frame::Drawing => Shown::Nothing,
+        Frame::Drawn(picture, outline) => Shown::Picture(picture.clone(), *outline),
+        Frame::Clip(clip) => Shown::Strip(clip.as_ref().map(|clip| {
+            let mut strip = clip.strip.clone();
+            strip.fill = clip.label.color(t);
+            strip
+        })),
+        Frame::Missing(why) => Shown::Missing(why.clone()),
+    };
+    Side { caption: caption.into(), shown, ..Side::default() }
+}
+/// The two of them, as far as they are read and drawn.
+#[derive(Debug, Default)]
+pub struct Compared {
+    /// `None` where there is nothing to compare with.
+    states: [Option<State>; 2],
+    /// `None` while they are read.
+    pub items: Option<Vec<Item>>,
+    /// By change; `None` is the project at the playhead.
+    pub pairs: BTreeMap<Option<usize>, Pair>,
+    /// Width over height of the pictures.
+    pub ratio: f64,
+    /// The change picked.
+    pub lit: Option<usize>,
+    /// The one whose pair shows: it follows once that is drawn.
+    drawn: Option<usize>,
+    /// The person picked it.
+    chosen: bool,
+    drawing: Option<Drawing>,
+}
+/// What is being drawn; it ends with this.
+#[derive(Debug)]
+struct Drawing {
+    of: Option<usize>,
+    stop: Arc<AtomicBool>,
+}
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+impl Compared {
+    pub fn new(ratio: f64) -> Self {
+        Self { ratio, ..Self::default() }
+    }
+    /// What there is to look at. It opens on what is seen best.
+    pub fn read(&mut self, states: [Option<State>; 2], items: Vec<Item>) {
+        (self.states, self.items) = (states, Some(items));
+        self.lit = self.best();
+    }
+    /// Nothing of it can be read.
+    pub fn failed(&mut self, why: String) {
+        let why = Frame::Missing(why);
+        self.pairs.insert(None, Pair { before: why.clone(), after: why, lacks: None });
+    }
+    pub fn items(&self) -> &[Item] {
+        self.items.as_deref().unwrap_or_default()
+    }
+    /// The change to open on: the first that a picture shows as another one,
+    /// then one that only looks another way, then a clip; none that turned out
+    /// to look the same.
+    fn best(&self) -> Option<usize> {
+        let rank = |(at, item): &(usize, &Item)| match item.change.shows {
+            Shows::Picture if *at < FEW => 0,
+            Shows::Picture | Shows::Look => 1,
+            Shows::Clip => 2,
+        };
+        let same = |at: usize| self.pairs.get(&Some(at)).is_some_and(|pair| !pair.differs());
+        let all = self.items().iter().enumerate().filter(|(at, item)| item.change.place.is_some() && !same(*at));
+        all.min_by_key(rank).map(|(at, _)| at)
+    }
+    /// The change to draw next: the picked one, then with `ahead` the others
+    /// from the top, so that stepping through them never waits.
+    fn next(&self, ahead: bool) -> Option<Option<usize>> {
+        if !self.pairs.contains_key(&self.lit) {
+            return Some(self.lit);
+        }
+        let next = (0..self.items().len().min(FEW)).find(|at| !self.pairs.contains_key(&Some(*at)));
+        next.filter(|_| ahead).map(Some)
+    }
+    fn drew(&mut self, at: Option<usize>, pair: Pair) {
+        self.drawing = None;
+        let differs = pair.differs();
+        self.pairs.insert(at, pair);
+        // It opens on a change there is something to see of.
+        if !self.chosen && self.lit == at && at.is_some() && !differs {
+            self.lit = self.best().or(self.lit);
+            self.chosen = self.pairs.contains_key(&self.lit);
+        }
+    }
+    /// Picks the `line`th row, or the next of the many it stands for; whether
+    /// that is another change.
+    pub fn pick(&mut self, line: usize) -> bool {
+        let Some(line) = parts(self.items(), self.lit).into_iter().flat_map(|part| part.lines).nth(line) else { return false };
+        let at = self.lit.and_then(|lit| line.items.iter().position(|one| *one == lit));
+        let next = Some(line.items[at.map_or(0, |at| (at + 1) % line.items.len())]);
+        self.chosen = true;
+        std::mem::replace(&mut self.lit, next) != next
+    }
+    /// The rows, each person's under what `heading` calls them where there is
+    /// more than one, and which of them is lit.
+    pub fn groups(&self, heading: impl Fn(&Part) -> String) -> (Vec<Group>, Option<usize>) {
+        let parts = parts(self.items(), self.lit);
+        let lit = self.lit.and_then(|lit| {
+            parts.iter().flat_map(|part| &part.lines).position(|line| line.items.contains(&lit))
+        });
+        let several = parts.len() > 1;
+        let group = |part: Part| Group {
+            heading: several.then(|| heading(&part)),
+            rows: part.lines.into_iter().map(|line| line.row).collect(),
+        };
+        (parts.into_iter().map(group).collect(), lit)
+    }
+    /// What the pictures show now follows what is picked, once all of it is
+    /// there: never one change's before beside another's after.
+    pub fn follow(&mut self) {
+        if self.pairs.contains_key(&self.lit) {
+            self.drawn = self.lit;
+        }
+        if let Some(Pair { after: Frame::Drawn(picture, _), .. }) = self.pairs.get(&self.drawn) {
+            self.ratio = picture.ratio().unwrap_or(self.ratio);
+        }
+    }
+    pub fn sides(&self, before: &str, after: &str, t: &Tokens) -> Vec<Side> {
+        let none = Pair::default();
+        let pair = self.pairs.get(&self.drawn).unwrap_or(&none);
+        let mut sides = vec![side_of(before, &pair.before, t), side_of(after, &pair.after, t)];
+        sides[1].note = pair.lacks.clone().unwrap_or_default();
+        sides
+    }
+    /// The later one alone.
+    pub fn one(&self, caption: &str, t: &Tokens) -> Vec<Side> {
+        self.sides("", caption, t).split_off(1)
+    }
+}
+/// Whose the pictures being drawn are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// What a push or a pull changes.
+    Sync,
+    /// The `n`th branch.
+    Branch(usize),
+}
+impl Controller {
+    /// What is compared at `place`, by what it is drawn, and whether all of it
+    /// is wanted and not just what is picked.
+    fn compared(&mut self, place: Place) -> Option<(&mut Compared, Option<Versions>, bool)> {
+        match place {
+            Place::Sync => self.sync.panel.as_mut().map(|panel| panel.compared()),
+            Place::Branch(n) => self.sync.branches.as_mut()?.compared(n),
+        }
+    }
+    fn show_compared(&mut self, place: Place) {
+        match place {
+            Place::Sync => self.show_changes(),
+            Place::Branch(_) => self.show_branches(),
+        }
+    }
+    /// Draws what isn't yet, the picked change first, one pair after another.
+    pub(super) fn draw_compared(&mut self, place: Place, cx: &mut Context<Self>) {
+        let now = self.time();
+        let (t, beside) = (self.host.borrow().tokens.clone(), place != Place::Sync);
+        let Some((of, versions, ahead)) = self.compared(place) else { return };
+        #[cfg(debug_assertions)]
+        if versions.is_none() {
+            let shown = of.lit.and_then(|lit| of.items().get(lit));
+            let pair = super::fake_project::pair(shown, pm_shell::versions::room(&t, 0., true, beside).0);
+            of.pairs.insert(of.lit, pair);
+            return self.show_compared(place);
+        }
+        let (Some(versions), [_, Some(_)]) = (versions, &of.states) else { return };
+        let Some(next) = of.next(ahead) else { return };
+        if of.drawing.as_ref().is_some_and(|drawing| drawing.of == next || next != of.lit) {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        of.drawing = Some(Drawing { of: next, stop: stop.clone() });
+        let (states, shown) = (of.states.clone(), next.and_then(|at| of.items().get(at)).cloned());
+        let room = pm_shell::versions::room(&t, of.ratio, states[0].is_some(), beside);
+        let ends = stop.clone();
+        let work = cx.background_spawn(async move {
+            pair(&versions, states, shown.as_ref(), now, room, &|| ends.load(Ordering::Relaxed))
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let pair = work.await;
+            let _ = this.update(cx, |v, cx| {
+                let Some((of, ..)) = v.compared(place).filter(|_| !stop.load(Ordering::Relaxed)) else { return };
+                of.drew(next, pair);
+                v.show_compared(place);
+                v.draw_compared(place, cx);
+            });
+        })
+        .detach();
+    }
+}
+
+/// The picture `want` asks for, where `shown` stands in it, and what it lacks.
+pub(super) fn draw(versions: &Versions, want: &Want, shown: Option<&Item>, stop: &(dyn Fn() -> bool + Sync)) -> (Frame, Option<String>) {
+    let missing = |why: &str| (Frame::Missing(why.into()), None);
+    let frame = match versions.frame(want, stop) {
+        Ok(frame) => frame,
+        Err(NoFrame::Stopped) => return (Frame::Drawing, None),
+        Err(NoFrame::NoComposition) => return missing("Not in this version"),
+        Err(NoFrame::Failed(_)) => return missing("No picture of this version"),
+    };
+    let lacks = match (frame.clips, frame.fonts.as_slice()) {
+        (Some(clips), _) => Some(format!("without {clips}, not here yet")),
+        (None, []) => None,
+        (None, [font]) => Some(format!("without the font {font}")),
+        (None, _) => Some("without some of its fonts".into()),
+    };
+    let stands = shown.filter(|item| item.change.about == About::Layer && item.change.shows == Shows::Picture);
+    let outline = stands.and_then(|item| versions.outline(want, &item.change.id));
+    (Frame::Drawn(Picture(frame.png), outline), lacks)
+}
+/// What a pair is drawn for: how wide a clip's stretch is and a frame in it, in
+/// points, and the longer side of a picture, in pixels.
+type Room = ((f64, f64), u32);
+/// Both sides of `shown`, or of the project at `now`. One that needn't be
+/// finished has a side that is still drawn.
+fn pair(versions: &Versions, [was, is]: [Option<State>; 2], shown: Option<&Item>, now: f64, (room, longest): Room, stop: &(dyn Fn() -> bool + Sync)) -> Pair {
+    let place = shown.and_then(|item| item.change.place.clone());
+    let (composition, time) = place.map_or((None, now), |place| (Some(place.composition), place.at));
+    let want = |state: State| Want { state, composition: composition.clone(), time, longest };
+    if let (Some(item), Some(was), Some(is)) = (shown.filter(|item| item.change.shows == Shows::Clip), &was, &is)
+        && let Some(around) = stretch(&item.change)
+    {
+        let clip = |state: &State| versions.clip(&want(state.clone()), &item.change.id, around, room, stop);
+        return match (clip(was), clip(is)) {
+            (Ok(mut was), Ok(mut is)) => {
+                apart(&mut was, &mut is);
+                let here = [&was, &is].into_iter().flatten().all(|clip| clip.here);
+                let lacks = (!here).then(|| "its sound isn’t here yet".to_owned());
+                Pair { before: Frame::Clip(was), after: Frame::Clip(is), lacks }
+            }
+            (Err(NoFrame::Stopped), _) | (_, Err(NoFrame::Stopped)) => Pair::default(),
+            (Err(why), _) | (_, Err(why)) => {
+                let why = Frame::Missing(why.to_string());
+                Pair { before: why.clone(), after: why, lacks: None }
+            }
+        };
+    }
+    let (after, lacks) = is.map(|is| draw(versions, &want(is), shown, stop)).unwrap_or_default();
+    let (before, less) = was.map(|was| draw(versions, &want(was), shown, stop)).unwrap_or_default();
+    Pair { before, after, lacks: lacks.or(less) }
+}
+/// How loud each is shows where they aren't the same: by the line of it, and
+/// the louder one's sound stands higher.
+fn apart(was: &mut Option<Clip>, is: &mut Option<Clip>) {
+    use pm_panel_timeline::level::{fader_position, gain_db};
+    let (Some(was), Some(is)) = (was, is) else { return };
+    let loudest = was.gain.max(is.gain);
+    if was.gain == is.gain || loudest <= 0. {
+        return;
+    }
+    for clip in [was, is] {
+        clip.strip.level = Some(fader_position(gain_db(clip.gain)));
+        // As peaks are drawn: by their root.
+        let height = (clip.gain / loudest).sqrt() as f32;
+        clip.strip.wave.iter_mut().flatten().flatten().for_each(|peak| *peak *= height);
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn change(name: &str, line: &str, layer: &str) -> Change {
+        Change {
+            kind: Kind::Changed,
+            about: About::Layer,
+            layer_type: Some(layer.into()),
+            id: name.into(),
+            name: name.into(),
+            line: line.into(),
+            parts: vec![],
+            place: None,
+            spans: [None; 2],
+            shows: Shows::Picture,
+        }
+    }
+    #[test]
+    fn it_opens_on_the_first_change_a_picture_shows() {
+        let place = |at: f64| pm_kernel::project_changes::Place { composition: "main".into(), composition_name: "Main".into(), from: at, to: at + 1., at };
+        let of = |name: &str, shows| {
+            let mut change = change(name, name, "video");
+            (change.shows, change.place) = (shows, Some(place(1.)));
+            Item { change, by: None, mine: false }
+        };
+        let drawn = |after: u8| Pair {
+            before: Frame::Drawn(Picture(Arc::new(vec![1])), None),
+            after: Frame::Drawn(Picture(Arc::new(vec![after])), None),
+            lacks: None,
+        };
+        let mut two = Compared::default();
+        two.read([None, None], vec![of("Theme", Shows::Clip), of("Title", Shows::Picture), of("Grade", Shows::Look)]);
+        assert_eq!(two.next(false), Some(Some(1)));
+        // Nothing is seen of the title, so it goes on to the grade.
+        two.drew(Some(1), drawn(1));
+        assert_eq!(two.next(false), Some(Some(2)));
+        two.drew(Some(2), drawn(2));
+        assert_eq!((two.lit, two.next(false), two.next(true)), (Some(2), None, Some(Some(0))));
+        // What was picked stays, and its pictures come both at once.
+        two.follow();
+        assert!(two.pick(0) && !two.pick(0));
+        two.follow();
+        assert_eq!((two.lit, two.drawn), (Some(0), Some(2)));
+        two.drew(Some(0), drawn(1));
+        two.follow();
+        assert_eq!((two.lit, two.drawn), (Some(0), Some(0)));
+        two.read([None, None], vec![of("Theme", Shows::Clip)]);
+        assert_eq!(two.lit, Some(0));
+    }
+    #[test]
+    fn a_change_of_time_is_shown_on_one_scale_where_it_can_be_seen() {
+        let mut clip = change("Pier.mov", "Pier.mov: shorter", "video");
+        clip.spans = [Some([10., 20.]), Some([10., 15.])];
+        assert_eq!(stretch(&clip), Some([9.6, 20.4]));
+        // A second of ten minutes: around the end that moved.
+        clip.spans = [Some([0., 600.]), Some([0., 599.])];
+        assert_eq!(stretch(&clip), Some([597., 602.]));
+        clip.spans = [Some([0.5, 600.]), Some([0., 600.])];
+        assert_eq!(stretch(&clip), Some([0., 2.5]));
+        clip.spans = [None, Some([1., 1.])];
+        assert_eq!(stretch(&clip), None);
+    }
+    #[test]
+    fn the_quieter_of_two_sounds_stands_lower_and_two_alike_say_nothing() {
+        let clip = |gain| Some(Clip {
+            label: pm_panel_timeline::render::Label::Green,
+            strip: pm_shell::versions::Strip { wave: Some(vec![vec![0.6]]), ..Default::default() },
+            gain,
+            here: true,
+        });
+        let (mut was, mut is) = (clip(1.), clip(0.25));
+        apart(&mut was, &mut is);
+        let (was, is) = (was.unwrap().strip, is.unwrap().strip);
+        assert_eq!((was.wave, is.wave), (Some(vec![vec![0.6]]), Some(vec![vec![0.3]])));
+        assert!(was.level > is.level && is.level > Some(0.));
+        let (mut was, mut is) = (clip(1.), clip(1.));
+        apart(&mut was, &mut is);
+        assert_eq!((was.unwrap().strip.level, is.unwrap().strip.level), (None, None));
+    }
+    #[test]
+    fn a_change_reads_as_what_it_is_of_and_what_was_done() {
+        let said = |change: Change| {
+            let Row { icon, name, detail } = row(&change);
+            (icon, name, detail)
+        };
+        let is = |icon: &str, name: &str, detail: &str| (icon.to_owned(), name.to_owned(), detail.to_owned());
+        assert_eq!(said(change("Pier.mp4", "Pier.mp4: 2 s shorter", "video")), is("film", "Pier.mp4", "2 s shorter"));
+        assert_eq!(said(change("Title", "Title: new text", "text")), is("textformat", "Title", "New text"));
+        let part = |name: &str, was: &str, is: &str| pm_kernel::project_changes::Part {
+            kind: Kind::Changed,
+            name: name.into(),
+            values: Some([was.into(), is.into()]),
+        };
+        let mut title = change("Title", "Title: new text and Size", "text");
+        title.parts = vec![part("Text", "The Garden", "A Quiet Garden"), part("Size", "170", "190")];
+        assert_eq!(said(title.clone()).2, "“A Quiet Garden”");
+        (title.line, title.parts) = ("Title: Size".into(), title.parts.split_off(1));
+        assert_eq!(said(title).2, "Size 170 to 190");
+        assert_eq!(said(change("Rig", "Something else", "null")), is("null", "Rig", "Changed"));
+    }
+}

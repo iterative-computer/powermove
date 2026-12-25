@@ -1,29 +1,26 @@
 //! What a push would send and a pull would bring, as the panel under the
-//! titlebar's button says and shows it: the words at once, what changed and
-//! the pictures as they are read and drawn. All of it is from this Mac's own
-//! history, and nothing is changed by looking.
-use super::{avatars, conflict_sheet::counted};
+//! titlebar's button says and shows it. It is read and drawn as soon as the
+//! button says there is something, so it is all there when it opens. All of it
+//! is from this Mac's own history, and nothing is changed by looking.
+use super::{avatars, compared::{Compared, Item, Part, Place}, conflict_sheet::counted};
 use crate::{
     see_changes::Pulled,
     session::Controller,
-    versions::{NoFrame, State, Versions, Want},
+    versions::{State, Versions},
 };
-use gpui::{AppContext as _, Context, WeakEntity};
+use gpui::{AppContext as _, Context, Task, WeakEntity};
 use pm_cloud_client::{
     shared::Behind,
     wire::{Sha1, Uuid, avatar::Who, sync::WhoHas},
 };
 use pm_design::Tokens;
-use pm_kernel::{
-    project_changes::{About, Change, Kind},
-    project_merge,
-};
+use pm_kernel::{project_changes::Change, project_merge};
 use pm_model::shared_tree::encode_name;
 use pm_panel_timeline::changes::By;
 use pm_project_history::{ObjectId, ProjectHistory};
 use pm_shell::{
     avatar::{Avatar, Person, names},
-    versions::{Group, Look, Picture, Row, Side, Spec},
+    versions::Spec,
 };
 use std::{
     collections::BTreeMap,
@@ -32,9 +29,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-
-/// Of a frame's longer side: what the panel shows it at, on a Retina screen.
-pub const LONGEST: u32 = 1280;
 
 /// What a press of the panel's button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,45 +51,8 @@ impl Way {
     }
 }
 
-/// One side's picture as far as it is known.
-#[derive(Clone, Debug, Default)]
-pub enum Frame {
-    #[default]
-    Drawing,
-    /// And where the change shown stands in it.
-    Drawn(Picture, Option<[[f64; 2]; 4]>),
-    /// Of a sound: how loud it is along the stretch shown.
-    Heard(Vec<f32>),
-    /// Why it can't be drawn.
-    Missing(String),
-}
-/// One change, and who made it.
-#[derive(Clone, Debug)]
-pub struct Item {
-    pub change: Change,
-    /// `None`: this person.
-    pub by: Option<String>,
-}
-impl Item {
-    /// A sound shows as how loud it is: its two pictures would be the same.
-    pub fn heard(&self) -> Option<[f64; 2]> {
-        stretch(&self.change).filter(|_| self.change.layer_type.as_deref() == Some("audio"))
-    }
-    /// It runs at another time, or for longer or shorter.
-    fn retimed(&self) -> bool {
-        matches!(self.change.spans, [Some(was), Some(is)] if was != is)
-    }
-}
-/// The stretch of the composition around when `change` runs in either version.
-fn stretch(change: &Change) -> Option<[f64; 2]> {
-    let spans = || change.spans.iter().flatten();
-    let from = spans().map(|span| span[0]).reduce(f64::min)?;
-    let to = spans().map(|span| span[1]).reduce(f64::max).filter(|to| *to > from)?;
-    let room = (to - from) * 0.08;
-    Some([(from - room).max(0.), to + room])
-}
 /// What is known of the two versions so far; the rest fills in.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Known {
     /// Who else made what a pull brings, the newest first.
     pub by: Vec<Person>,
@@ -107,216 +64,92 @@ pub struct Known {
     pub have: Vec<Person>,
     pub older: Vec<Person>,
     pub me: Option<Person>,
-    /// What the branch is called, once it is read.
-    pub branch: Option<String>,
-    pub look: Look,
-    /// `None` while they are read.
-    pub theirs: Option<Vec<Item>>,
-    pub mine: Option<Vec<Item>>,
+    pub two: Compared,
     /// Only this person has the branch so far.
     pub first: bool,
     /// The cloud can't be reached, so nothing can go or come.
     pub offline: bool,
-    pub before: Frame,
-    pub after: Frame,
-    pub ratio: f64,
-    /// The change picked, counted through both people's.
-    pub lit: Option<usize>,
-    /// The one `before` and `after` are of: they follow once drawn.
-    pub drawn: Option<usize>,
-    /// Said beside the button.
+    /// Said in the heading, where there is more to it than when.
     pub note: String,
-    /// What the pictures lack of the versions.
-    pub lacks: Option<String>,
-    /// "5 min ago"
-    pub when: String,
+    /// When everybody made the last of it, by name, and the newest version.
+    pub last: BTreeMap<String, i64>,
+    pub when: Option<i64>,
 }
-impl Known {
-    fn items(&self) -> impl Iterator<Item = &Item> {
-        self.theirs.iter().chain(&self.mine).flatten()
-    }
-    fn shown(&self) -> Option<&Item> {
-        self.items().nth(self.lit?)
-    }
-    /// The colour `by`'s changes are marked in: their picture's.
-    fn ink(&self, by: Option<&String>, t: &Tokens) -> Option<u32> {
-        let who = match by {
-            Some(name) => self.by.iter().find(|one| one.name == *name),
-            None => self.me.as_ref(),
-        };
-        who?.avatar.ink(t.scheme == pm_design::Scheme::Dark)
+/// "26 min ago"
+pub(super) fn ago(at: i64) -> String {
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at.max(0) as u64);
+    match crate::error_log::age(at) {
+        age if age == "Now" => "just now".into(),
+        age => age,
     }
 }
 fn called(of: &[Person]) -> String {
     names(of.iter().map(|one| one.name.as_str()))
 }
 
-/// How many changes the list shows one by one; past that, the same thing done
-/// to many is one row.
-const FEW: usize = 12;
-/// One row of the list and the changes it stands for.
-struct Line {
-    row: Row,
-    items: Vec<usize>,
-}
-/// One person's part of the list.
-struct Part {
-    by: Option<String>,
-    mine: bool,
-    lines: Vec<Line>,
-}
-/// The list as the panel shows it: by person, theirs first.
-fn parts(known: &Known) -> Vec<Part> {
-    let theirs = known.theirs.as_ref().map_or(0, Vec::len);
-    let many = known.items().count() > FEW;
-    let mut out: Vec<Part> = vec![];
-    let mut kinds = vec![];
-    for (at, item) in known.items().enumerate() {
-        let mine = at >= theirs;
-        let part = out.iter().position(|part| part.mine == mine && part.by == item.by).unwrap_or_else(|| {
-            out.push(Part { by: item.by.clone(), mine, lines: vec![] });
-            kinds.push(vec![]);
-            out.len() - 1
-        });
-        let kind = kind(&item.change);
-        let lines = &mut out[part].lines;
-        match kinds[part].iter().position(|one| *one == kind).filter(|_| many) {
-            Some(line) => lines[line].items.push(at),
-            None => {
-                lines.push(Line { row: row(&item.change), items: vec![at] });
-                kinds[part].push(kind);
-            }
-        }
-    }
-    let items: Vec<&Item> = known.items().collect();
-    for line in out.iter_mut().flat_map(|part| &mut part.lines).filter(|line| line.items.len() > 1) {
-        let one = known.lit.filter(|lit| line.items.contains(lit)).unwrap_or(line.items[0]);
-        let change = &items[one].change;
-        line.row.name = format!("{} and {} more", change.name, line.items.len() - 1);
-        line.row.detail = kind(change).1;
-    }
-    out
-}
-/// What was done to what, without how much: "Moved later", "Shorter".
-fn kind(change: &Change) -> (String, String) {
-    let Row { icon, detail, .. } = row(change);
-    let much = |word: &&str| !word.starts_with(|c: char| c.is_ascii_digit()) && !matches!(*word, "s" | "frame" | "frames");
-    (icon, capital(&detail.split(' ').filter(much).collect::<Vec<_>>().join(" ")))
-}
-fn capital(words: &str) -> String {
-    let mut letters = words.chars();
-    letters.next().map_or(String::new(), |first| first.to_uppercase().chain(letters).collect())
-}
-
-/// A picture as far as it is known, under `caption`.
-pub fn side_of(caption: &str, frame: &Frame) -> Side {
-    let mut side = Side { caption: caption.into(), ..Side::default() };
-    match frame {
-        Frame::Drawing => {}
-        Frame::Drawn(picture, outline) => (side.picture, side.outline) = (Some(picture.clone()), *outline),
-        Frame::Heard(levels) => side.wave = Some(levels.clone()),
-        Frame::Missing(why) => side.missing = Some(why.clone()),
-    }
-    side
-}
 /// The panel for what is `known`.
 pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     // What this person did on another Mac comes in as well, but is no news.
     let own = known.by.is_empty() && known.elsewhere;
-    let who = if own { "You".into() } else { called(&known.by) };
-    let count = |items: &Option<Vec<Item>>, of: fn(&Item) -> bool| {
-        items.as_ref().map(|items| items.iter().filter(|item| of(item)).count())
-    };
-    let changed = |who: &str, count: Option<usize>| match count {
-        Some(count) => format!("{who} changed {}", counted(count, "thing")),
-        None => format!("{who} made changes"),
-    };
-    let item = known.drawn.and_then(|drawn| known.items().nth(drawn));
-    let around = item.and_then(|item| stretch(&item.change));
-    let side = |caption: &str, frame: &Frame, at: usize| {
-        let mut side = side_of(caption, frame);
-        let retimed = item.filter(|item| item.retimed() && item.heard().is_none());
-        let runs = retimed.and_then(|item| item.change.spans[at]).zip(around);
-        side.runs = runs.map(|(runs, [from, to])| runs.map(|at| (at - from) / (to - from)));
-        side
-    };
-    let sides = |before: &str, after: &str| vec![side(before, &known.before, 0), side(after, &known.after, 1)];
-    let parts = parts(known);
-    let lit = known.lit.and_then(|lit| {
-        parts.iter().flat_map(|part| &part.lines).position(|line| line.items.contains(&lit))
-    });
-    let several = parts.len() > 1;
-    let groups = parts.into_iter().map(|part| {
-        let heading = match &part.by {
+    let who = if known.by.is_empty() { "Someone".into() } else { called(&known.by) };
+    let own_name = known.me.as_ref().map(|me| &me.name);
+    let (groups, lit) = known.two.groups(|part: &Part| {
+        let name = match &part.by {
             Some(name) => name.clone(),
             None if part.mine => "You".into(),
             None => "You, on another Mac".into(),
         };
-        Group {
-            heading: several.then_some(heading),
-            rows: part.lines.into_iter().map(|line| line.row).collect(),
-        }
+        let last = part.by.as_ref().or(own_name.filter(|_| !part.mine)).and_then(|name| known.last.get(name));
+        last.map_or(name.clone(), |at| format!("{name} · {}", ago(*at)))
     });
     let alone = way == Way::Push && known.others.as_ref().is_some_and(Vec::is_empty);
-    let note = match (&known.lacks, way) {
-        (_, Way::Push) if known.offline => "You’re offline. Push when you’re back.",
-        (_, Way::Pull | Way::Both) if known.offline => "You’re offline. Pull when you’re back.",
-        (_, Way::Same) if known.offline => "You’re offline, so there may be a newer one.",
-        _ if !known.note.is_empty() => &known.note,
-        (Some(why), _) => why,
-        _ if alone => "Nobody else is in this project yet.",
-        _ => "",
+    let note = match way {
+        Way::Push if known.offline => "You’re offline. Push when you’re back.".into(),
+        Way::Pull | Way::Both if known.offline => "You’re offline. Pull when you’re back.".into(),
+        Way::Same if known.offline => "You’re offline, so there may be a newer one.".into(),
+        _ if !known.note.is_empty() => known.note.clone(),
+        _ if alone => "Nobody else is in this project yet.".into(),
+        // Several people's each stand with their own.
+        Way::Pull if groups.len() < 2 => known.when.map(ago).unwrap_or_default(),
+        _ => String::new(),
     };
     // Offline it only shows: a press couldn't do it.
-    let does = |button: &str, onto: &str| {
-        let onto = known.branch.as_ref().map(|branch| format!("{onto} {branch}")).unwrap_or_default();
-        (!known.offline).then(|| format!("{button}{onto}"))
-    };
+    let does = |button: &str| (!known.offline).then(|| button.to_owned());
     let me = || known.me.iter().cloned().collect::<Vec<_>>();
-    let base = Spec {
-        look: known.look,
-        ratio: known.ratio,
-        times: known.items().any(Item::retimed),
-        groups: groups.collect(),
-        lit,
-        ink: item.and_then(|item| known.ink(item.by.as_ref(), t)),
-        note: note.into(),
-        aside: known.when.clone(),
-        ..Spec::default()
-    };
+    let base = Spec { ratio: known.two.ratio, groups, lit, note, ..Spec::default() };
     match way {
         Way::Pull => Spec {
             people: if own { me() } else { known.by.clone() },
-            title: match changed(&who, count(&known.theirs, if own { |_| true } else { |item| item.by.is_some() })) {
-                title if own => format!("{title} on another Mac"),
-                title => title,
-            },
-            sides: sides("Now", "After"),
-            button: does("Pull", " into"),
+            title: if own { "You, on another Mac".into() } else { who },
+            sides: known.two.sides("Now", "After", t),
+            button: does("Pull"),
             ..base
         },
         // A branch goes to the others as it is, too.
-        Way::Push if known.first && known.mine.as_ref().is_none_or(Vec::is_empty) => Spec {
+        Way::Push if known.first && known.two.items().is_empty() => Spec {
+            people: me(),
             title: "Only you have this branch".into(),
-            sides: vec![side("This version", &known.after, 1)],
-            button: does("Push", " to"),
+            sides: known.two.one("This version", t),
+            button: does("Push"),
             ..base
         },
         Way::Push => Spec {
-            title: changed("You", count(&known.mine, |_| true)),
-            sides: sides(if known.first { "Before" } else if alone { "Last push" } else { "Everyone’s" }, "Yours"),
-            button: does("Push", " to"),
+            people: me(),
+            title: "Your changes".into(),
+            sides: known.two.sides("Before", "Now", t),
+            button: does("Push"),
             ..base
         },
         Way::Both => Spec {
             people: if own { me() } else { known.by.clone() },
             title: match known.by.as_slice() {
-                _ if own => "You changed it here and on another Mac".into(),
-                [one, two] => format!("{}, {} and you changed it", one.name, two.name),
-                _ => format!("{who} and you both changed it"),
+                _ if own => "You, here and on another Mac".into(),
+                [one, two] => format!("{}, {} and you", one.name, two.name),
+                [one, rest @ ..] if !rest.is_empty() => format!("{}, {} others and you", one.name, rest.len()),
+                _ => format!("{who} and you"),
             },
-            sides: sides("Now", "Together"),
-            button: does("Pull and Push", ""),
+            sides: known.two.sides("Now", "Together", t),
+            button: does("Pull and Push"),
             ..base
         },
         Way::Same => Spec {
@@ -333,94 +166,58 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
                 [one] => format!("{} still has an older one.", one.name),
                 older => format!("{} still have an older one.", called(older)),
             },
-            sides: vec![side("This version", &known.after, 1)],
+            sides: known.two.one("This version", t),
             ..base
         },
     }
 }
 
-/// A change as a row: what it is of, and what was done to it.
-pub fn row(change: &Change) -> Row {
-    let icon = match change.about {
-        About::Layer => match change.layer_type.as_deref() {
-            Some("video") => "film",
-            Some("image") => "photo",
-            Some("audio") => "waveform",
-            Some("text" | "caption" | "captions") => "textformat",
-            Some("camera") => "camera",
-            Some("light") => "lightbulb",
-            Some("null") => "null",
-            Some("adjustment" | "effect" | "shader") => "wand.and.stars",
-            Some("group") => "square.stack",
-            _ => "shape",
-        },
-        About::Composition => "film.stack",
-        About::File => "file",
-        About::Comment => "comment",
-        About::Project => "gearshape",
-        About::Extensions => "square.stack.3d.up",
-        About::Fonts => "textformat.size",
-    };
-    let detail = change.line.strip_prefix(&change.name).map(|rest| rest.trim_start_matches(':').trim());
-    let detail = detail.filter(|rest| !rest.is_empty()).unwrap_or(match change.kind {
-        Kind::Added => "added",
-        Kind::Changed => "changed",
-        Kind::Removed => "removed",
-    });
-    let value = |name: &str| {
-        let part = change.parts.iter().find(|part| part.name == name)?;
-        part.values.as_ref().map(|[was, is]| (was.as_str(), is.as_str()))
-    };
-    // What a text says now, and from what to what the only thing changed went.
-    let detail = match (value("Text"), value(detail)) {
-        (Some((_, is)), _) if detail.starts_with("new text") => format!("“{is}”"),
-        (_, Some((was, is))) if was.len() + is.len() <= 24 => format!("{detail} {was} to {is}"),
-        _ => capital(detail),
-    };
-    Row { icon: icon.into(), name: change.name.clone(), detail }
-}
-
-/// How a review launch asks the pictures to stand (`PM_REVIEW_PANEL`).
-fn look() -> Look {
-    #[cfg(debug_assertions)]
-    match std::env::var("PM_REVIEW_PANEL").as_deref() {
-        Ok("wipe") => return Look::Wipe,
-        Ok("caption") => return Look::Caption,
-        _ => {}
-    }
-    Look::default()
-}
-/// The open panel.
-pub struct Panel {
+/// What the panel is of: the same is the same panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Key {
     way: Way,
+    first: bool,
+    newest: Option<ObjectId>,
+    whose: Whose,
+    /// The project as it is open.
+    open: Option<(u64, u64)>,
+    name: Option<String>,
+}
+/// What there is to look at, whether or not the panel is open.
+pub struct Panel {
+    key: Key,
     known: Known,
-    /// What the two pictures are of.
-    states: Option<(State, State)>,
+    /// It is on the screen.
+    open: bool,
     /// `None` in a review launch, whose pictures are made up.
     versions: Option<Versions>,
-    /// Ends what is still drawn for it.
+    /// Ends what is still read for it.
     stop: Arc<AtomicBool>,
-    /// Of the pictures asked for last.
-    turn: u64,
 }
 impl Drop for Panel {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
+impl Panel {
+    pub(super) fn compared(&mut self) -> (&mut Compared, Option<Versions>, bool) {
+        // What one works on changes too often to have all of it ready.
+        let ahead = self.open || self.key.way != Way::Push;
+        (&mut self.known.two, self.versions.clone(), ahead)
+    }
+}
 /// What of the two versions is read before anything is drawn.
 struct Read {
-    states: (State, State),
-    theirs: Vec<Item>,
-    mine: Vec<Item>,
+    states: [Option<State>; 2],
+    /// What comes in, then what goes out.
+    items: Vec<Item>,
     /// How many of the same things both changed.
     clashes: usize,
     when: Option<i64>,
-    /// What the branch is called.
-    branch: Option<String>,
+    last: BTreeMap<String, i64>,
 }
 /// Whose changes come in, as the cloud says it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Whose {
     by: Vec<Who>,
     /// Some are this person's own, from another Mac.
@@ -440,7 +237,7 @@ impl Whose {
             _ => None,
         };
         if let Some(by) = everything {
-            return changes.into_iter().map(|change| Item { change, by: by.clone() }).collect();
+            return changes.into_iter().map(|change| Item { change, by: by.clone(), mine: false }).collect();
         }
         // A thing's file is called after it, and so is a composition's folder.
         let authors = authors();
@@ -458,7 +255,7 @@ impl Whose {
             // Somebody the cloud doesn't name is this person, or can't be told.
             named.or_else(|| first.clone().filter(|_| author.is_none() || !self.elsewhere))
         };
-        let mut items: Vec<Item> = changes.into_iter().map(|change| Item { by: by(&change), change }).collect();
+        let mut items: Vec<Item> = changes.into_iter().map(|change| Item { by: by(&change), change, mine: false }).collect();
         let place = |item: &Item| self.by.iter().position(|who| Some(&who.name) == item.by.as_ref()).unwrap_or(usize::MAX);
         items.sort_by_key(place);
         items
@@ -472,28 +269,29 @@ fn read(
     whose: &Whose,
 ) -> Result<Read, String> {
     let authors = |has: Option<ObjectId>, newest| move || history.authors(has, newest).unwrap_or_default();
-    let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item { change, by: None }).collect();
+    let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item { change, by: None, mine: true }).collect::<Vec<_>>();
     let said = |e: pm_project_history::Error| e.to_string();
     let open = State::Open;
     let newest = || newest.ok_or("The other version isn’t on this Mac yet.");
     let made = |id: ObjectId| Some(history.version(id).ok()?.time);
-    let here = history.branches().ok().and_then(|all| all.into_iter().find(|branch| branch.current));
-    let branch = here.map(|branch| branch.name);
+    let last = |has, newest| history.last_by(has, newest).unwrap_or_default();
     Ok(match way {
         Way::Same => {
             let when = history.head().map_err(said)?.and_then(made);
-            Read { states: (open.clone(), open), theirs: vec![], mine: vec![], clashes: 0, when, branch }
+            Read { states: [None, Some(open)], items: vec![], clashes: 0, when, last: BTreeMap::new() }
         }
         Way::Push => {
             let sent = history.sent().map_err(said)?.ok_or("Nobody else has a version yet.")?;
-            let mine = mine(versions.changes(&State::Version(sent), &open)?);
-            Read { states: (State::Version(sent), open), theirs: vec![], mine, clashes: 0, when: None, branch }
+            let items = mine(versions.changes(&State::Version(sent), &open)?);
+            Read { states: [Some(State::Version(sent)), Some(open)], items, clashes: 0, when: None, last: BTreeMap::new() }
         }
         Way::Pull => {
             let newest = newest()?;
             let theirs = versions.changes(&open, &State::Version(newest))?;
-            let theirs = whose.of(theirs, authors(history.head().map_err(said)?, newest));
-            Read { states: (open, State::Version(newest)), theirs, mine: vec![], clashes: 0, when: made(newest), branch }
+            let head = history.head().map_err(said)?;
+            let theirs = whose.of(theirs, authors(head, newest));
+            let states = [Some(open), Some(State::Version(newest))];
+            Read { states, items: theirs, clashes: 0, when: made(newest), last: last(head, newest) }
         }
         Way::Both => {
             let newest = newest()?;
@@ -503,49 +301,39 @@ fn read(
             let [was, ours, theirs] = [&sides[0], &sides[1], &sides[2]].map(|side| versions.files(side));
             let (was, ours, theirs) = (was?, ours?, theirs?);
             let merged = project_merge::merge(&was, &ours, &theirs, &BTreeMap::new()).map_err(|e| e.to_string())?;
+            let mut items = whose.of(versions.changes(&sides[0], &sides[2])?, authors(Some(head), newest));
+            items.extend(mine(versions.changes(&sides[0], &sides[1])?));
             Read {
-                theirs: whose.of(versions.changes(&sides[0], &sides[2])?, authors(Some(head), newest)),
-                mine: mine(versions.changes(&sides[0], &sides[1])?),
+                items,
                 clashes: merged.conflicts.len(),
-                states: (open, State::Files(Arc::new(merged.files))),
+                states: [Some(open), Some(State::Files(Arc::new(merged.files)))],
                 when: made(newest),
-                branch,
+                last: last(Some(head), newest),
             }
         }
     })
 }
-/// How many bars a sound shows as.
-const BARS: usize = 56;
-/// One side for the change `shown`, and what the picture lacks.
-pub(super) fn draw(versions: &Versions, want: &Want, shown: Option<&Item>, stop: &(dyn Fn() -> bool + Sync)) -> (Frame, Option<String>) {
-    let missing = |why: &str| (Frame::Missing(why.into()), None);
-    if let Some((item, around)) = shown.and_then(|item| Some((item, item.heard()?))) {
-        return match versions.sound(want, &item.change.id, around, BARS, stop) {
-            Ok(levels) => (Frame::Heard(levels), None),
-            Err(NoFrame::Stopped) => (Frame::Drawing, None),
-            Err(NoFrame::NoComposition) => missing("Not in this version"),
-            Err(NoFrame::Failed(why)) => (Frame::Missing(why), None),
-        };
-    }
-    let frame = match versions.frame(want, stop) {
-        Ok(frame) => frame,
-        Err(NoFrame::Stopped) => return (Frame::Drawing, None),
-        Err(NoFrame::NoComposition) => return missing("Not in this version"),
-        Err(NoFrame::Failed(_)) => return missing("No picture of this version"),
-    };
-    let lacks = match (frame.clips, frame.fonts.as_slice()) {
-        (Some(clips), _) if clips.contains(", ") => Some(format!("Without {clips}, which aren’t on this Mac yet.")),
-        (Some(clip), _) => Some(format!("Without {clip}, which isn’t on this Mac yet.")),
-        (None, []) => None,
-        (None, [font]) => Some(format!("Drawn without the font {font}, which isn’t on this Mac.")),
-        (None, _) => Some("Drawn without some fonts, which aren’t on this Mac.".into()),
-    };
-    let layer = shown.filter(|item| item.change.about == About::Layer);
-    let outline = layer.and_then(|item| versions.outline(want, &item.change.id));
-    (Frame::Drawn(Picture(frame.png), outline), lacks)
-}
-
 impl Controller {
+    /// What there is to push or pull; `None` where a press does it itself.
+    fn looks(&self, cx: &gpui::App) -> Option<(Key, bool)> {
+        let status = self.sharing_status(cx).filter(|status| self.plain(status))?;
+        let state = self.sharing_state(cx)?;
+        // What was undone counts as an edit, and isn't theirs to push.
+        let ahead = if state.undone() { 0 } else { state.ahead + usize::from(self.edited()) };
+        let way = match Way::of(state.behind.count(), ahead) {
+            Way::Same if !state.there => Way::Push,
+            way => way,
+        };
+        let key = Key {
+            way,
+            first: !state.there,
+            newest: state.newest,
+            whose: Whose::is(&state.behind),
+            open: self.published.as_ref().map(|published| (published.snapshot.doc_id, published.revision())),
+            name: self.sharing_name().map(|name| name.to_string()),
+        };
+        Some((key, status.offline))
+    }
     /// Shows what would go or come. Where there is nothing to show, a press
     /// does what the menu command does, unless it may `only` look: an agent
     /// pushes and pulls through its own calls.
@@ -553,54 +341,86 @@ impl Controller {
         if self.host.borrow().versions_open() {
             return self.host.borrow_mut().close_versions();
         }
-        let acts = |v: &mut Self, cx: &mut Context<Self>| {
-            if !only {
-                v.sync_clicked(cx);
-            }
-        };
         let closed = self.sync.panel_closed.take();
         if closed.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(400)) {
             return;
         }
-        let looks = self.sharing_status(cx).filter(|status| self.plain(status)).and_then(|status| {
-            let state = self.sharing_state(cx)?;
-            // What was undone counts as an edit, and isn't theirs to push.
-            let ahead = if state.undone() { 0 } else { state.ahead + usize::from(self.edited()) };
-            let main = state.branch.is_main().then(|| "Main".to_owned());
-            let way = match Way::of(state.behind.count(), ahead) {
-                Way::Same if !state.there => Way::Push,
-                way => way,
-            };
-            Some((way, !state.there, Whose::is(&state.behind), state.newest, status.offline, main))
+        let ready = self.looks(cx).is_some_and(|(key, offline)| {
+            #[cfg(debug_assertions)]
+            if super::fake_project::project().is_some() {
+                self.make_up(key, offline, cx);
+                return true;
+            }
+            if self.sync.panel.as_ref().is_none_or(|panel| panel.key != key) && !self.read_changes(key, cx) {
+                return false;
+            }
+            if let Some(panel) = &mut self.sync.panel {
+                panel.known.offline = offline;
+            }
+            true
         });
-        let Some((way, first, whose, newest, offline, branch)) = looks else {
-            return acts(self, cx);
-        };
+        if !ready {
+            if !only {
+                self.sync_clicked(cx);
+            }
+            return;
+        }
+        if let Some(panel) = &mut self.sync.panel {
+            panel.open = true;
+        }
+        self.show_changes();
+        self.draw_compared(Place::Sync, cx);
+        self.read_people(cx);
+    }
+    /// Has what the button would show ready, once nothing changed for a moment.
+    pub(crate) fn warm_changes(&mut self, cx: &mut Context<Self>) {
         #[cfg(debug_assertions)]
         if super::fake_project::project().is_some() {
-            return self.show_made_up(way, whose, offline, cx);
+            return;
         }
-        let Some(versions) = self.versions() else {
-            return acts(self, cx);
-        };
+        if self.sync.panel.as_ref().is_some_and(|panel| panel.open) {
+            return;
+        }
+        let looks = self.looks(cx).map(|(key, _)| key).filter(|key| key.way != Way::Same);
+        if self.sync.panel.as_ref().map(|panel| &panel.key) == looks.as_ref() {
+            return;
+        }
+        (self.sync.panel, self.sync.warming) = (None, None);
+        let Some(key) = looks else { return };
+        let wait = std::time::Duration::from_millis(if key.way == Way::Push { 2500 } else { 300 });
+        self.sync.warming = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.sync.panel.is_none() && v.looks(cx).is_some_and(|(now, _)| now == key) {
+                    v.read_changes(key, cx);
+                }
+            });
+        }));
+    }
+    /// Starts to read and draw what `key` is of; whether there is a history to
+    /// read it from.
+    fn read_changes(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
+        let Some(versions) = self.versions() else { return false };
         let Some(history) = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published)) else {
-            return acts(self, cx);
+            return false;
         };
         let known = Known {
-            by: avatars::people(&whose.by),
-            elsewhere: whose.elsewhere,
+            by: avatars::people(&key.whose.by),
+            elsewhere: key.whose.elsewhere,
             me: avatars::me(cx),
-            look: look(),
-            branch,
-            first,
-            offline,
-            ratio: self.frame_ratio(),
+            first: key.first,
+            two: Compared::new(self.frame_ratio()),
             ..Known::default()
         };
+        let (way, newest, whose) = (key.way, key.newest, key.whose.clone());
         let stop = Arc::new(AtomicBool::new(false));
-        self.sync.panel =
-            Some(Panel { way, known, states: None, versions: Some(versions.clone()), stop: stop.clone(), turn: 0 });
-        self.show_changes();
+        self.sync.panel = Some(Panel {
+            key,
+            known,
+            open: false,
+            versions: Some(versions.clone()),
+            stop: stop.clone(),
+        });
         self.read_photos(cx);
         let work = cx.background_spawn(async move { read(way, &versions, &history, newest, &whose) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -612,7 +432,7 @@ impl Controller {
             });
         })
         .detach();
-        self.read_people(cx);
+        true
     }
     /// Width over height of the open composition: the pictures' places take
     /// it before there is a picture.
@@ -622,27 +442,25 @@ impl Controller {
     }
     /// The panel of a review launch.
     #[cfg(debug_assertions)]
-    fn show_made_up(&mut self, way: Way, whose: Whose, offline: bool, cx: &mut Context<Self>) {
-        let (me, others, [theirs, mine]) = super::fake_project::changes(way, &whose.by);
+    fn make_up(&mut self, key: Key, offline: bool, cx: &mut Context<Self>) {
+        let (me, others, items) = super::fake_project::changes(key.way, &key.whose.by);
         let (me, others) = (avatars::person(&me), avatars::people(&others));
-        let known = Known {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_secs() as i64);
+        let by = avatars::people(&key.whose.by);
+        let mut known = Known {
             me: Some(me),
-            branch: Some("Main".into()),
-            look: look(),
             have: others.iter().take(1).cloned().collect(),
             older: others.iter().skip(1).cloned().collect(),
             others: Some(others),
-            by: avatars::people(&whose.by),
-            lit: (theirs.len() + mine.len() > 0).then_some(0),
-            when: "12 min ago".into(),
+            last: by.iter().zip([12, 47, 125]).map(|(one, ago)| (one.name.clone(), now - ago * 60)).collect(),
+            when: Some(now - 12 * 60),
+            by,
             offline,
-            theirs: Some(theirs),
-            mine: Some(mine),
             ..Known::default()
         };
-        self.sync.panel = Some(Panel { way, known, states: None, versions: None, stop: Arc::default(), turn: 0 });
-        self.show_changes();
-        self.draw_changes(cx);
+        known.two.read([None, None], items);
+        self.sync.panel = Some(Panel { key, known, open: true, versions: None, stop: Arc::default() });
+        self.draw_compared(Place::Sync, cx);
     }
     /// Has everybody's photo in the panel once it came.
     fn read_photos(&self, cx: &mut Context<Self>) {
@@ -700,15 +518,7 @@ impl Controller {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let Ok((items, whose)) = work.await else { return };
             let _ = this.update(cx, |v, cx| {
-                let (dark, text) = {
-                    let host = v.host.borrow();
-                    (host.tokens.scheme == pm_design::Scheme::Dark, host.tokens.colors.text)
-                };
-                let by = |avatar: Avatar, name: String| By {
-                    name,
-                    color: avatar.ink(dark).unwrap_or(text),
-                    avatar: serde_json::to_value(&avatar).unwrap_or_default(),
-                };
+                let by = |avatar: Avatar, name: String| By { name, avatar: serde_json::to_value(&avatar).unwrap_or_default() };
                 let me = crate::cloud::avatar(cx);
                 let people = avatars::people(&whose.by);
                 let own = |name: &Option<String>| match name {
@@ -747,88 +557,28 @@ impl Controller {
         // The next one says it again.
         cx.spawn(async move |_, _| drop(told.await)).detach();
     }
-    fn show_changes(&mut self) {
-        let Some(panel) = &self.sync.panel else { return };
-        let spec = spec(panel.way, &panel.known, &self.host.borrow().tokens);
+    pub(super) fn show_changes(&mut self) {
+        let Some(panel) = self.sync.panel.as_mut().filter(|panel| panel.open) else { return };
+        panel.known.two.follow();
+        let spec = spec(panel.key.way, &panel.known, &self.host.borrow().tokens);
         self.host.borrow_mut().show_versions(spec);
     }
     fn changes_read(&mut self, read: Result<Read, String>, cx: &mut Context<Self>) {
         let Some(panel) = &mut self.sync.panel else { return };
-        let read = match read {
-            Ok(read) => read,
-            // What it would do is still true, and still works.
-            Err(why) => {
-                (panel.known.before, panel.known.after) = (Frame::Missing(why.clone()), Frame::Missing(why));
-                return self.show_changes();
-            }
-        };
         let known = &mut panel.known;
-        known.branch = read.branch.or(known.branch.take());
-        (known.theirs, known.mine) = (Some(read.theirs), Some(read.mine));
-        // The first there is a picture of, so they differ at once.
-        let place = |item: &Item| item.change.place.is_some();
-        let seen = known.items().position(|item| place(item) && item.heard().is_none());
-        let first = seen.or_else(|| known.items().position(place));
-        known.lit = first;
-        known.when = read.when.map_or(String::new(), |at| {
-            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at.max(0) as u64);
-            // "Now" is what a picture is called here.
-            Some(crate::error_log::age(at)).filter(|age| age != "Now").unwrap_or_default()
-        });
-        if read.clashes > 0 {
-            known.note = format!("You both changed {}. You choose next.", counted(read.clashes, "thing").replace("1 thing", "the same thing"));
-        }
-        panel.states = Some(read.states);
-        self.show_changes();
-        self.draw_changes(cx);
-    }
-    /// Draws both pictures where the lit change shows, or at the playhead.
-    fn draw_changes(&mut self, cx: &mut Context<Self>) {
-        let now = self.time();
-        let Some(panel) = &mut self.sync.panel else { return };
-        #[cfg(debug_assertions)]
-        if panel.versions.is_none() {
-            (panel.known.before, panel.known.after) = super::fake_project::frames(panel.known.shown());
-            if let Frame::Drawn(picture, _) = &panel.known.before {
-                panel.known.ratio = picture.ratio().unwrap_or_default();
-            }
-            panel.known.drawn = panel.known.lit;
-            return self.show_changes();
-        }
-        let (Some((before, after)), Some(versions)) = (panel.states.clone(), panel.versions.clone()) else { return };
-        let shown = panel.known.shown().cloned();
-        let (composition, time) = shown.as_ref().and_then(|item| item.change.place.clone()).map_or((None, now), |place| (Some(place.composition), place.at));
-        panel.turn += 1;
-        let (turn, stop, lit) = (panel.turn, panel.stop.clone(), panel.known.lit);
-        let compared = panel.way != Way::Same;
-        let side = |state: State| {
-            let (versions, shown, ends) = (versions.clone(), shown.clone(), stop.clone());
-            let want = Want { state, composition: composition.clone(), time, longest: LONGEST };
-            cx.background_spawn(async move { draw(&versions, &want, shown.as_ref(), &|| ends.load(Ordering::Relaxed)) })
-        };
-        let (after, before) = (side(after), compared.then(|| side(before)));
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            // Shown together: half of a pair compares nothing.
-            let after = after.await;
-            let before = match before {
-                Some(before) => Some(before.await),
-                None => None,
-            };
-            let _ = this.update(cx, |v, _| {
-                let Some(panel) = v.sync.panel.as_mut().filter(|panel| panel.turn == turn) else { return };
-                let known = &mut panel.known;
-                known.drawn = lit;
-                for (at, (frame, lacks)) in [(&mut known.after, Some(after)), (&mut known.before, before)].into_iter().filter_map(|(at, drawn)| Some((at, drawn?))) {
-                    if let Frame::Drawn(picture, _) = &frame {
-                        known.ratio = picture.ratio().unwrap_or(known.ratio);
-                    }
-                    known.lacks = lacks.or(known.lacks.take());
-                    *at = frame;
+        match read {
+            Ok(read) => {
+                known.two.read(read.states, read.items);
+                (known.when, known.last) = (read.when, read.last);
+                if read.clashes > 0 {
+                    known.note = format!("You both changed {}. You choose next.", counted(read.clashes, "thing").replace("1 thing", "the same thing"));
                 }
-                v.show_changes();
-            });
-        })
-        .detach();
+            }
+            // What it would do is still true, and still works.
+            Err(why) => known.two.failed(why),
+        }
+        self.show_changes();
+        self.draw_compared(Place::Sync, cx);
     }
     /// What was pressed in the panel.
     pub(crate) fn changes_panel(&mut self, args: &[serde_json::Value], cx: &mut Context<Self>) {
@@ -836,26 +586,23 @@ impl Controller {
         match args.first().and_then(|action| action.as_str()) {
             Some("look") => {
                 let Some(panel) = &mut self.sync.panel else { return };
-                let Some(line) = parts(&panel.known).into_iter().flat_map(|part| part.lines).nth(at) else { return };
-                // Pressing a row that stands for many goes on to the next.
-                let next = panel.known.lit.and_then(|lit| line.items.iter().position(|one| *one == lit));
-                let next = line.items[next.map_or(0, |at| (at + 1) % line.items.len())];
-                if panel.known.lit == Some(next) {
-                    return;
+                if panel.known.two.pick(at) {
+                    self.show_changes();
+                    self.draw_compared(Place::Sync, cx);
                 }
-                panel.known.lit = Some(next);
-                panel.known.lacks = None;
-                self.show_changes();
-                self.draw_changes(cx);
             }
             Some("go") => {
                 let Some(panel) = self.sync.panel.take() else { return };
                 self.host.borrow_mut().close_versions();
-                self.sync.then_push = panel.way == Way::Both;
+                self.sync.then_push = panel.key.way == Way::Both;
                 self.sync_clicked(cx);
             }
-            Some("closed") if self.sync.panel.take().is_some() => {
+            Some("closed") => {
+                // It stays ready: closed isn't pulled.
+                let Some(panel) = &mut self.sync.panel else { return };
+                panel.open = false;
                 self.sync.panel_closed = Some(std::time::Instant::now());
+                self.warm_changes(cx);
             }
             _ => {}
         }
@@ -864,23 +611,16 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{*, super::compared::{Frame, Pair, tests::change}};
+    use pm_shell::versions::Shown;
 
-    fn change(name: &str, line: &str, layer: &str) -> Change {
-        Change {
-            kind: Kind::Changed,
-            about: About::Layer,
-            layer_type: Some(layer.into()),
-            id: name.into(),
-            name: name.into(),
-            line: line.into(),
-            parts: vec![],
-            place: None,
-            spans: [None; 2],
-        }
-    }
     fn item(name: &str, by: &str) -> Item {
-        Item { change: change(name, &format!("{name} trimmed"), "video"), by: (!by.is_empty()).then(|| by.into()) }
+        Item { change: change(name, &format!("{name} trimmed"), "video"), by: (!by.is_empty()).then(|| by.into()), mine: by.is_empty() }
+    }
+    fn two(items: Vec<Item>) -> Compared {
+        let mut two = Compared::default();
+        two.read([None, None], items);
+        two
     }
     fn who(name: &str) -> Who {
         serde_json::from_value(serde_json::json!({"id": name, "name": name, "avatar": {"face": "pip", "colour": "blue"}})).unwrap()
@@ -898,34 +638,31 @@ mod tests {
             by: people(&["ana"]),
             others: Some(people(&["ana", "kit"])),
             me: people(&["robin"]).pop(),
-            branch: Some("Main".into()),
             ..Known::default()
         };
-        // Before the changes are read nothing is counted: a version isn't a thing.
         let pull = said(Way::of(3, 0), &known);
-        assert_eq!((pull.title.as_str(), pull.button.as_deref()), ("ana made changes", Some("Pull into Main")));
+        assert_eq!((pull.title.as_str(), pull.button.as_deref()), ("ana", Some("Pull")));
         // One place for faces, and never this person's own on a pull.
         assert_eq!(pull.people, people(&["ana"]));
-        known.theirs = Some(vec![item("Title", "ana")]);
-        assert_eq!(said(Way::Pull, &known).title, "ana changed 1 thing");
-        known.mine = Some(vec![item("Pier", ""), item("Cranes", "")]);
+        known.two = two(vec![item("Title", "ana"), item("Pier", ""), item("Cranes", "")]);
         let both = said(Way::of(1, 2), &known);
-        assert_eq!((both.title.as_str(), both.button.as_deref()), ("ana and you both changed it", Some("Pull and Push Main")));
+        assert_eq!((both.title.as_str(), both.button.as_deref()), ("ana and you", Some("Pull and Push")));
         assert_eq!(both.people, people(&["ana"]));
         let headings: Vec<_> = both.groups.iter().filter_map(|group| group.heading.as_deref()).collect();
         assert_eq!(headings, ["ana", "You"]);
-        known.theirs = None;
-        known.branch = Some("Red Titles".into());
+        known.two = two(vec![item("Pier", ""), item("Cranes", "")]);
         let push = said(Way::of(0, 2), &known);
-        assert_eq!((push.title.as_str(), push.button.as_deref()), ("You changed 2 things", Some("Push to Red Titles")));
-        assert_eq!((push.people, push.note.as_str()), (vec![], ""));
+        assert_eq!((push.title.as_str(), push.button.as_deref()), ("Your changes", Some("Push")));
+        assert_eq!((push.people, push.note.as_str()), (people(&["robin"]), ""));
         assert_eq!(said(Way::of(0, 0), &known).button, None);
         // Offline it still shows, and offers nothing it can't do.
         known.offline = true;
         let push = said(Way::Push, &known);
         assert_eq!((push.button, push.note.as_str()), (None, "You’re offline. Push when you’re back."));
         known.by = people(&["ana", "kit", "sam", "lee"]);
-        assert_eq!(said(Way::Pull, &known).title, "ana and 3 others made changes");
+        assert_eq!(said(Way::Pull, &known).title, "ana and 3 others");
+        known.offline = false;
+        assert_eq!(said(Way::Both, &known).title, "ana, 3 others and you");
     }
     #[test]
     fn several_peoples_changes_are_each_theirs_and_mine_are_never_counted_as_news() {
@@ -936,67 +673,37 @@ mod tests {
         let by: Vec<_> = items.iter().map(|item| (item.change.name.as_str(), item.by.as_deref())).collect();
         // Nobody is told apart from who made "d": it goes with the newest.
         assert_eq!(by, [("a", Some("ana")), ("d", Some("ana")), ("b", Some("sam")), ("c", None)]);
-        let mut known = Known { by: avatars::people(&whose.by), elsewhere: true, theirs: Some(items), ..Known::default() };
+        let mut known = Known { by: avatars::people(&whose.by), elsewhere: true, two: two(items), ..Known::default() };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        known.last = [("ana".to_owned(), now - 26 * 60), ("sam".to_owned(), now)].into();
         let pull = said(Way::Pull, &known);
-        assert_eq!(pull.title, "ana and sam changed 3 things");
+        // When stands with each, so the heading has nothing to add.
+        assert_eq!((pull.title.as_str(), pull.note.as_str()), ("ana and sam", ""));
         let headings: Vec<_> = pull.groups.iter().filter_map(|group| group.heading.as_deref()).collect();
-        assert_eq!(headings, ["ana", "sam", "You, on another Mac"]);
+        assert_eq!(headings, ["ana · 26 min ago", "sam · just now", "You, on another Mac"]);
         known.by.clear();
-        known.theirs = Some(vec![item("Title", "")]);
-        assert_eq!(said(Way::Pull, &known).title, "You changed 1 thing on another Mac");
+        known.two = two(vec![]);
+        assert_eq!(said(Way::Pull, &known).title, "You, on another Mac");
     }
     #[test]
     fn many_changes_of_one_kind_are_one_row_that_steps_through_them() {
         let later = |n: usize| {
             let name = format!("Shot {n}.mov");
-            Item { change: change(&name, &format!("{name} moved {n} s later"), "video"), by: Some("ana".into()) }
+            Item { change: change(&name, &format!("{name} moved {n} s later"), "video"), by: Some("ana".into()), mine: false }
         };
         let mut theirs: Vec<Item> = (1..=20).map(later).collect();
-        theirs.push(Item { change: change("Title", "Title: new text", "text"), by: Some("ana".into()) });
-        let mut known = Known { by: people(&["ana"]), theirs: Some(theirs), lit: Some(4), ..Known::default() };
+        theirs.push(Item { change: change("Title", "Title: new text", "text"), by: Some("ana".into()), mine: false });
+        let mut known = Known { by: people(&["ana"]), two: two(theirs.clone()), ..Known::default() };
+        known.two.lit = Some(4);
         let rows = said(Way::Pull, &known).groups.remove(0).rows;
         assert_eq!(rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["Shot 5.mov and 19 more", "Title"]);
         assert_eq!(rows[0].detail, "Moved later");
-        known.lit = Some(20);
+        known.two.lit = Some(20);
         assert_eq!(said(Way::Pull, &known).lit, Some(1));
         // A handful is said one by one, and by how much.
-        known.theirs.as_mut().unwrap().truncate(5);
+        theirs.truncate(5);
+        known.two = two(theirs);
         assert_eq!(said(Way::Pull, &known).groups[0].rows[1].detail, "Moved 2 s later");
-    }
-    #[test]
-    fn a_change_of_time_shows_as_the_clips_bar_before_and_after() {
-        let mut shorter = item("Pier.mov", "ana");
-        shorter.change.spans = [Some([0., 10.]), Some([0., 5.])];
-        let mut known = Known { theirs: Some(vec![shorter]), lit: Some(0), ..Known::default() };
-        assert_eq!(said(Way::Pull, &known).sides[1].runs, None, "it comes with the picture");
-        known.drawn = Some(0);
-        let spec = said(Way::Pull, &known);
-        let [was, is] = [0, 1].map(|at| spec.sides[at].runs.unwrap());
-        assert!(spec.times && was[0] == 0. && is[1] < was[1] && was[1] < 1., "{was:?} {is:?}");
-        known.theirs.as_mut().unwrap()[0].change.spans = [None, Some([0., 5.])];
-        let spec = said(Way::Pull, &known);
-        assert!(spec.sides.iter().all(|side| side.runs.is_none()), "its picture says that it is new");
-    }
-    #[test]
-    fn a_change_reads_as_what_it_is_of_and_what_was_done() {
-        let said = |change: Change| {
-            let Row { icon, name, detail } = row(&change);
-            (icon, name, detail)
-        };
-        let is = |icon: &str, name: &str, detail: &str| (icon.to_owned(), name.to_owned(), detail.to_owned());
-        assert_eq!(said(change("Pier.mp4", "Pier.mp4: 2 s shorter", "video")), is("film", "Pier.mp4", "2 s shorter"));
-        assert_eq!(said(change("Title", "Title: new text", "text")), is("textformat", "Title", "New text"));
-        let part = |name: &str, was: &str, is: &str| pm_kernel::project_changes::Part {
-            kind: Kind::Changed,
-            name: name.into(),
-            values: Some([was.into(), is.into()]),
-        };
-        let mut title = change("Title", "Title: new text and Size", "text");
-        title.parts = vec![part("Text", "The Garden", "A Quiet Garden"), part("Size", "170", "190")];
-        assert_eq!(said(title.clone()).2, "“A Quiet Garden”");
-        (title.line, title.parts) = ("Title: Size".into(), title.parts.split_off(1));
-        assert_eq!(said(title).2, "Size 170 to 190");
-        assert_eq!(said(change("Rig", "Something else", "null")), is("null", "Rig", "Changed"));
     }
     #[test]
     fn up_to_date_says_who_has_it_and_never_guesses() {
@@ -1013,8 +720,11 @@ mod tests {
     }
     #[test]
     fn a_frame_that_cant_be_drawn_says_why_in_its_place() {
-        let known = Known { after: Frame::Missing("Pier Night.mov isn’t here".into()), ..Known::default() };
+        let why = "Pier Night.mov isn’t here".to_owned();
+        let pair = Pair { after: Frame::Missing(why.clone()), lacks: Some("without Pier.mov".into()), ..Pair::default() };
+        let mut known = Known::default();
+        known.two.pairs.insert(None, pair);
         let after = said(Way::Pull, &known).sides.remove(1);
-        assert_eq!((after.picture, after.missing.as_deref()), (None, Some("Pier Night.mov isn’t here")));
+        assert_eq!((after.shown, after.note.as_str()), (Shown::Missing(why), "without Pier.mov"));
     }
 }

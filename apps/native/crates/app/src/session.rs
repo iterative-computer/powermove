@@ -2687,6 +2687,7 @@ impl Controller {
         if push_changed {
             self.show_sync(cx);
         }
+        self.warm_changes(cx);
         if interface_changed {
             // Publication may be delivered while the shell is drawing. Never
             // lease the shell Editor synchronously from that callback.

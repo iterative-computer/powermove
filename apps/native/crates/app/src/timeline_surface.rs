@@ -11813,7 +11813,7 @@ impl Drop for TimelineSurface {
 /// (a time remap, or a speed other than a static 1), as its sound plays them
 /// (`pm_eval`'s `sourceTime`, which the mix follows): its waveform is read
 /// through them (`waveform::mapped`). `None` for a clip at speed 1.
-fn time_map(
+pub(crate) fn time_map(
     published: &pm_kernel::Published,
     layer: &pm_model::Node,
     composition: Option<&str>,

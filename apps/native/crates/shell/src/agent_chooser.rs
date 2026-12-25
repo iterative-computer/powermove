@@ -763,7 +763,10 @@ fn fades(state: &Rc<RefCell<State>>) {
     let Some(scroll) = state.borrow().scroll.clone() else {
         return;
     };
-    let fade_h = Shape::new(&state.borrow().tokens).fade;
+    soft_ends(&scroll, Shape::new(&state.borrow().tokens).fade);
+}
+/// Fades `scroll` out over `fade_h` at either end that has more past it.
+pub(super) fn soft_ends(scroll: &NSScrollView, fade_h: f64) {
     let shown = scroll.contentSize().height;
     let (top, bottom) = scroll.documentView().map_or((false, false), |doc| {
         let y = scroll.contentView().bounds().origin.y;

@@ -57,8 +57,10 @@ pub struct Sync {
     /// Which of those the window said stand in for the person's.
     pub(super) told: BTreeSet<String>,
     pub(crate) footage: Footage,
-    /// What the titlebar's button shows, while it is open.
+    /// What the titlebar's button shows, ready before it is pressed.
     pub(super) panel: Option<super::changes_panel::Panel>,
+    /// Waits for a quiet moment to have that ready.
+    pub(super) warming: Option<gpui::Task<()>>,
     /// The open list of branches.
     pub(super) branches: Option<super::branches::Branches>,
     /// When it closed by itself: a press of the button that closed it doesn't
@@ -340,6 +342,7 @@ impl Controller {
     /// The project's sharing was looked at, or something was done to it.
     pub(crate) fn sharing_changed(&mut self, cx: &mut Context<Self>) {
         self.show_sync(cx);
+        self.warm_changes(cx);
         self.show_branch(cx);
         self.show_footage(cx);
         self.tell_payer(cx);

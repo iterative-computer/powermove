@@ -1,21 +1,23 @@
-//! What a push sends or a pull brings, hung from the titlebar's button: whose
-//! it is, the picture before and after, and what changed by layer. Picking a
-//! change moves both pictures to where it shows. Built as the model picker is.
+//! What a push sends, a pull or a merge brings, hung from the titlebar's
+//! button: whose it is and the button that does it, the project before and
+//! after, and what changed by layer. A change of the picture is two frames; one
+//! of time or sound is the clip itself, as the timeline draws it. Built as the
+//! model picker is.
 //!
-//! The panel opens at once with what is known; pictures fill in as they are
-//! drawn ([`Host::show_versions`] again with the next [`Spec`]).
+//! Pictures that aren't drawn yet fill in as they are ([`Host::show_versions`]
+//! again with the next [`Spec`]).
 use super::{
-    agent_chooser::{Shape, mark, rule, surface, tile},
+    agent_chooser::{Shape, mark, rule, soft_ends, surface, tile},
     floating::Floating,
     *,
 };
 use crate::{
     appkit::{native_color, native_color_alpha, retrack_pointer},
     avatar::Person,
-    native_control::SegmentedControl,
 };
 use objc2::{AnyThread as _, Message as _};
-use objc2_foundation::NSData;
+use objc2_foundation::{NSData, NSNotification, NSNotificationCenter};
+use pm_design::StripState;
 
 /// A drawn frame, a PNG.
 #[derive(Clone)]
@@ -38,20 +40,49 @@ impl std::fmt::Debug for Picture {
     }
 }
 
-/// One side: what it is, and the frame.
+/// A layer in one version as the timeline has it, along the stretch of time
+/// both versions are shown on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Strip {
+    pub name: String,
+    /// Its colour in the timeline.
+    pub fill: u32,
+    /// From where to where it runs, in parts of the stretch; it may go on past
+    /// either end.
+    pub runs: [f64; 2],
+    /// Of a sound: how high it stands, 0 to 1, two columns to a point over what
+    /// of it is shown, one after another by side. Empty while it isn't known.
+    pub wave: Option<Vec<Vec<f32>>>,
+    /// Where the line of its loudness stands, 0 at the foot.
+    pub level: Option<f64>,
+    pub muted: bool,
+    /// Of a video: its frames, from where to where in the stretch.
+    pub film: Vec<([f64; 2], Picture)>,
+}
+/// What a side shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Shown {
+    /// It is still drawn.
+    #[default]
+    Nothing,
+    /// A frame, and round what the change is of, in parts of the frame.
+    Picture(Picture, Option<[[f64; 2]; 4]>),
+    /// The layer in the timeline; `None` where this version doesn't have it.
+    Strip(Option<Strip>),
+    /// Why there is nothing to show.
+    Missing(String),
+}
+/// One side: what it is, and how it looks.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Side {
+    /// Whose it is, where the two are two people's.
+    pub people: Vec<Person>,
     pub caption: String,
-    /// `None` while it is drawn, and when it can't be.
-    pub picture: Option<Picture>,
-    /// Why there is no picture.
-    pub missing: Option<String>,
-    /// Round what the change is of, in parts of the frame's width and height.
-    pub outline: Option<[[f64; 2]; 4]>,
-    /// For a sound: how loud it is along the stretch the panel shows, 0–1.
-    pub wave: Option<Vec<f32>>,
-    /// From where to where what changed runs, in parts of that stretch.
-    pub runs: Option<[f64; 2]>,
+    /// What the picture lacks.
+    pub note: String,
+    pub shown: Shown,
+    /// Of two to choose from: whether it is the one kept.
+    pub kept: Option<bool>,
 }
 
 /// What changed on one layer.
@@ -68,68 +99,75 @@ pub struct Group {
     pub rows: Vec<Row>,
 }
 
-/// One of the project's branches, in the list of them.
+/// One of several to look at: a branch, or a version.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Branch {
+pub struct Entry {
+    /// Said above it: the day a version is of.
+    pub heading: Option<String>,
     pub name: String,
-    /// Who worked on it last and when, and how it stands against Main.
+    /// Who worked on it last and when.
     pub about: String,
-    /// How much of it isn't in Main.
+    /// How much of it isn't in Main, or when it was made.
     pub aside: String,
     /// The one this Mac is on.
     pub current: bool,
     pub picture: Option<Picture>,
 }
-
-/// How the pictures stand.
+/// What the panel is of, and with that the command it speaks by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Look {
-    /// Side by side, the list under them.
+pub enum Kind {
     #[default]
-    Pair,
-    /// One over the other, a line between them that is dragged; the list
-    /// stands beside.
-    Wipe,
-    /// One at a time from edge to edge, the list its caption.
-    Caption,
+    Sync,
+    Branches,
+    History,
+    Clash,
+}
+impl Kind {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Sync => "sync.panel",
+            Self::Branches => "sync.branches",
+            Self::History => "sync.history",
+            Self::Clash => "sync.clash",
+        }
+    }
+    fn said(self) -> &'static str {
+        match self {
+            Self::Sync => "Versions",
+            Self::Branches => "Branches",
+            Self::History => "Project History",
+            Self::Clash => "Conflicts",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Spec {
-    pub look: Look,
-    /// Whose changes they are, and that and what in a line.
+    pub kind: Kind,
+    /// Whose changes they are, and that in words.
     pub people: Vec<Person>,
     pub title: String,
-    /// When.
-    pub aside: String,
+    /// Under it, where there is something to say.
+    pub note: String,
     /// One when there is nothing to compare.
     pub sides: Vec<Side>,
     /// Width over height of the composition's frame.
     pub ratio: f64,
-    /// Under the pictures: when what changed runs. Kept while any change of
-    /// the list is one of time, so picking another moves nothing.
-    pub times: bool,
     pub groups: Vec<Group>,
     /// The change picked, counted through all groups.
     pub lit: Option<usize>,
-    /// The colour of whoever made the one the pictures show, which marks it
-    /// there: they follow a moment later.
-    pub ink: Option<u32>,
-    /// Beside the button, where there is something to say.
-    pub note: String,
+    /// What it does about it, and whether something has to be chosen first.
     pub button: Option<String>,
-    /// The project's branches: the panel hangs from the branch's name then,
-    /// with all of them in a list and the `at`th beside it.
-    pub branches: Vec<Branch>,
+    pub waits: bool,
+    /// What there is to pick from, in a list beside the picked one.
+    pub entries: Vec<Entry>,
     pub at: usize,
-    /// What else can be done with that one.
+    /// The last row of that list, which is no entry.
+    pub more: Option<String>,
+    /// What else can be done.
     pub other: Option<String>,
 }
 impl Spec {
-    /// The command the panel speaks by.
-    fn command(&self) -> &'static str {
-        if self.branches.is_empty() { "sync.panel" } else { "sync.branches" }
-    }
     fn rows(&self) -> usize {
         self.groups.iter().map(|group| group.rows.len()).sum()
     }
@@ -151,49 +189,28 @@ pub(super) struct Versions {
 }
 pub(super) struct ViewState {
     spec: RefCell<Spec>,
-    /// How much of the picture is the one before, from its left: 0 to 1.
-    before: Cell<f64>,
-    over: RefCell<Option<Retained<Compare>>>,
-    switch: RefCell<Option<Retained<SegmentedControl>>>,
+    /// What it showed when it was last laid out.
+    last: RefCell<Option<Spec>>,
+    /// As tall as it may get.
+    most: Cell<f64>,
     floating: RefCell<Option<Floating>>,
-    /// The pictures it showed when it was last laid out, by their side.
-    drawn: RefCell<Vec<Picture>>,
-    sides: RefCell<Vec<Side>>,
     sender: async_channel::Sender<Command>,
 }
 impl ViewState {
-    fn new(spec: Spec, sender: async_channel::Sender<Command>) -> Rc<Self> {
-        let before = if spec.look == Look::Wipe { 0.5 } else { 0. };
+    fn new(spec: Spec, most: f64, sender: async_channel::Sender<Command>) -> Rc<Self> {
         Rc::new(Self {
             spec: RefCell::new(spec),
-            before: Cell::new(before),
-            over: RefCell::default(),
-            switch: RefCell::default(),
+            last: RefCell::default(),
+            most: Cell::new(most),
             floating: RefCell::default(),
-            drawn: RefCell::default(),
-            sides: RefCell::default(),
             sender,
         })
     }
     fn send(&self, action: &str, at: usize) {
         let args = vec![serde_json::json!(action), serde_json::json!(at)];
-        let command = Command { name: self.spec.borrow().command().into(), args, token: None };
+        let command = Command { name: self.spec.borrow().kind.command().into(), args, token: None };
         if !crate::synthetic_click::refuses(&command) {
             let _ = self.sender.try_send(command);
-        }
-    }
-    /// What stood where `side` stands now.
-    fn last(&self, side: &Side) -> Option<Picture> {
-        self.sides.borrow().iter().find(|last| last.caption == side.caption)?.picture.clone()
-    }
-    /// Shows `part` of the picture as it was before.
-    fn compare(&self, part: f64) {
-        self.before.set(part.clamp(0., 1.));
-        if let Some(over) = self.over.borrow().as_ref() {
-            over.lay();
-        }
-        if let Some(switch) = self.switch.borrow().as_ref() {
-            switch.setSelectedSegment(isize::from(part < 0.5));
         }
     }
 }
@@ -227,24 +244,21 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             let state = self.ivars();
-            let (look, before) = (state.spec.borrow().look, state.before.get());
-            let by = match (chord(event).as_str(), look) {
-                ("up", _) => -1,
-                ("down", _) => 1,
-                ("left", Look::Wipe) => return state.compare(before - 0.1),
-                ("right", Look::Wipe) => return state.compare(before + 0.1),
-                ("left", Look::Caption) => return state.compare(1.),
-                ("right", Look::Caption) => return state.compare(0.),
-                ("space", Look::Caption) => return state.compare(1. - before),
-                ("escape", _) => {
+            let by = match chord(event).as_str() {
+                "up" => -1,
+                "down" => 1,
+                side @ ("left" | "right") if state.spec.borrow().kind == Kind::Clash => {
+                    return state.send("keep", usize::from(side == "right"));
+                }
+                "escape" => {
                     let open = state.floating.borrow().clone();
                     return open.iter().for_each(Floating::close);
                 }
                 _ => return,
             };
-            let (at, branches) = (state.spec.borrow().at, state.spec.borrow().branches.len());
-            if branches > 0 {
-                let next = at.saturating_add_signed(by).min(branches - 1);
+            let (at, entries) = (state.spec.borrow().at, state.spec.borrow().entries.len());
+            if entries > 0 {
+                let next = at.saturating_add_signed(by).min(entries - 1);
                 return if next == at {} else { state.send("pick", next) };
             }
             let next = state.spec.borrow().step(by);
@@ -267,7 +281,7 @@ define_class!(
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
             let at = self.convertPoint_fromView(event.locationInWindow(), None);
-            // Only the branches have a menu.
+            // Only what is picked from has a menu.
             let row = self.subviews().iter().find_map(|view| {
                 let button = view.downcast::<NSButton>().ok()?;
                 let frame = button.frame();
@@ -278,17 +292,21 @@ define_class!(
                 self.ivars().send("menu", row as usize);
             }
         }
-        #[unsafe(method(newBranch:))]
-        fn new_branch(&self, _: &NSControl) {
-            self.ivars().send("new", 0);
+        #[unsafe(method(more:))]
+        fn more(&self, _: &NSControl) {
+            self.ivars().send("more", 0);
+        }
+        #[unsafe(method(keep:))]
+        fn keep(&self, sender: &NSControl) {
+            self.ivars().send("keep", sender.tag() as usize);
         }
         #[unsafe(method(go:))]
         fn go(&self, _: &NSControl) {
             self.ivars().send("go", 0);
         }
-        #[unsafe(method(side:))]
-        fn side(&self, sender: &NSSegmentedControl) {
-            self.ivars().compare(if sender.selectedSegment() == 0 { 1. } else { 0. });
+        #[unsafe(method(scrolled:))]
+        fn scrolled(&self, _: &NSNotification) {
+            self.soften();
         }
     }
     unsafe impl NSObjectProtocol for View {}
@@ -297,6 +315,15 @@ impl View {
     fn new(state: Rc<ViewState>, size: NSSize, mtm: MainThreadMarker) -> Retained<Self> {
         let frame = NSRect::new(NSPoint::ZERO, size);
         unsafe { msg_send![super(Self::alloc(mtm).set_ivars(state)), initWithFrame: frame] }
+    }
+    fn lists(&self) -> Vec<Retained<NSScrollView>> {
+        self.subviews().iter().filter_map(|view| view.downcast::<NSScrollView>().ok()).collect()
+    }
+    /// Rows go out softly where there are more.
+    fn soften(&self) {
+        for list in self.lists() {
+            soft_ends(&list, Shape::new(crate::scale()).fade);
+        }
     }
 }
 
@@ -308,37 +335,35 @@ fn place(view: &NSView, x: f64, y: f64, height: f64, width: f64) {
     let h = view.fittingSize().height.ceil();
     view.setFrame(at(x, y + ((height - h) / 2.).floor(), width, h));
 }
-/// `words` in the band `y..y+height`, faded out where they are longer.
+/// What a label keeps clear on either side of its words.
+const ROUND: f64 = 2.;
+/// `words` in the band `y..y+height`, their first letter at `x`, faded out
+/// where they are longer than `width`.
 fn line_of(words: &NSTextField, x: f64, y: f64, height: f64, width: f64) {
-    let cut = wide(words) > width + 0.5;
+    let cut = long(words) > width + 0.5;
     words.setLineBreakMode(NSLineBreakMode::ByClipping);
-    place(words, x, y, height, width);
+    place(words, x - ROUND, y, height, width + 2. * ROUND);
     crate::glass_bar::fade_end(words, cut);
 }
 fn wide(view: &NSView) -> f64 {
     view.fittingSize().width.ceil()
 }
+/// How long a label's words are.
+fn long(words: &NSTextField) -> f64 {
+    wide(words) - 2. * ROUND
+}
 fn image(picture: &Picture) -> Option<Retained<NSImage>> {
     NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&picture.0))
 }
 
-/// What lies over a side's tile.
-enum Over {
-    /// Round what changed, over a picture that fills `0` of the tile.
-    Outline(NSRect, [[f64; 2]; 4]),
-    Wave(Vec<f32>),
-}
-pub(super) struct OverState {
-    over: Over,
-    ink: u32,
-}
 define_class!(
+    /// Round what changed: a thin white line that reads on any picture.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[name = "PMVersionsOver"]
-    #[ivars = OverState]
-    struct OverView;
-    impl OverView {
+    #[name = "PMVersionsMark"]
+    #[ivars = [[f64; 2]; 4]]
+    struct MarkView;
+    impl MarkView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -349,177 +374,227 @@ define_class!(
         }
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _: NSRect) {
-            let OverState { over, ink } = self.ivars();
-            match over {
-                Over::Outline(picture, corners) => {
-                    let Some(path) = outline(*picture, corners) else { return };
-                    // Seen on a picture of the same colour too.
-                    let dark = pm_design::color::contrast(*ink, 0xffffff) > pm_design::color::contrast(*ink, 0);
-                    let round = if dark { native_color_alpha(0xffffff, 0.7) } else { native_color_alpha(0, 0.4) };
-                    for (width, colour) in [(4., round), (2., native_color(*ink))] {
-                        path.setLineWidth(width);
-                        colour.setStroke();
-                        path.stroke();
-                    }
-                }
-                Over::Wave(levels) => {
-                    native_color(*ink).setFill();
-                    for bar in bars(levels, self.bounds().size) {
-                        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bar, bar.size.width / 2., bar.size.width / 2.).fill();
-                    }
-                }
+            let size = self.bounds().size;
+            let path = NSBezierPath::bezierPath();
+            path.setLineJoinStyle(NSLineJoinStyle::Round);
+            for (n, [x, y]) in clear_of(self.ivars().map(|[x, y]| [x * size.width, y * size.height])).into_iter().enumerate() {
+                let to = NSPoint::new(x, y);
+                if n == 0 { path.moveToPoint(to) } else { path.lineToPoint(to) }
             }
+            path.closePath();
+            path.setLineWidth(1.5);
+            drawn(|| {
+                let shadow = NSShadow::new();
+                shadow.setShadowColor(Some(&native_color_alpha(0, 0.6)));
+                shadow.setShadowBlurRadius(3.);
+                shadow.set();
+                native_color(0xffffff).setStroke();
+                path.stroke();
+            });
         }
     }
-    unsafe impl NSObjectProtocol for OverView {}
+    unsafe impl NSObjectProtocol for MarkView {}
 );
-impl OverView {
-    fn new(over: Over, ink: u32, frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
-        let state = OverState { over, ink };
-        let view: Retained<Self> = unsafe { msg_send![super(Self::alloc(mtm).set_ivars(state)), initWithFrame: frame] };
-        view.setClipsToBounds(true);
-        view.setAccessibilityElement(false);
-        view
-    }
+/// `corners`, in points, a little outside of what they stand round, so that the
+/// line doesn't run through letters.
+fn clear_of(corners: [[f64; 2]; 4]) -> [[f64; 2]; 4] {
+    const BY: f64 = 4.;
+    std::array::from_fn(|n| {
+        let [x, y] = corners[n];
+        let away = |[from_x, from_y]: [f64; 2]| {
+            let (dx, dy) = (x - from_x, y - from_y);
+            let long = dx.hypot(dy).max(1e-6);
+            [dx / long * BY, dy / long * BY]
+        };
+        let (one, other) = (away(corners[(n + 3) % 4]), away(corners[(n + 1) % 4]));
+        [x + one[0] + other[0], y + one[1] + other[1]]
+    })
 }
-/// The line round `corners` of `picture`, none round what fills the frame:
-/// all of the picture is what changed then.
-fn outline(picture: NSRect, corners: &[[f64; 2]; 4]) -> Option<Retained<NSBezierPath>> {
-    let (lo, hi) = corners.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), [x, y]| {
-        ([lo[0].min(*x), lo[1].min(*y)], [hi[0].max(*x), hi[1].max(*y)])
-    });
-    let near = 0.01;
-    if lo.iter().all(|v| *v <= near) && hi.iter().all(|v| *v >= 1. - near) {
-        return None;
-    }
-    let path = NSBezierPath::bezierPath();
-    path.setLineJoinStyle(NSLineJoinStyle::Round);
-    for (n, [x, y]) in corners.iter().enumerate() {
-        let to = NSPoint::new(picture.origin.x + x * picture.size.width, picture.origin.y + y * picture.size.height);
-        if n == 0 { path.moveToPoint(to) } else { path.lineToPoint(to) }
-    }
-    path.closePath();
-    Some(path)
-}
-/// A sound's levels as bars along `size`, a line where it is silent.
-fn bars(levels: &[f32], size: NSSize) -> Vec<NSRect> {
-    let step = size.width / levels.len().max(1) as f64;
-    let width = (step * 0.6).max(1.);
-    let bar = |(n, level): (usize, &f32)| {
-        let height = (f64::from(level.clamp(0., 1.)) * size.height * 0.8).max(width);
-        at(n as f64 * step + (step - width) / 2., (size.height - height) / 2., width, height)
+/// Whether `corners` stand round a small part of the frame: a line round most
+/// of it says nothing.
+fn small(corners: &[[f64; 2]; 4]) -> bool {
+    let side = |axis: usize| {
+        let at = corners.iter().map(|corner| corner[axis].clamp(0., 1.));
+        at.clone().fold(0., f64::max) - at.fold(1., f64::min)
     };
-    levels.iter().enumerate().map(bar).collect()
+    (0.0001..0.5).contains(&(side(0) * side(1)))
+}
+/// `draw` with what it sets undone after.
+fn drawn(draw: impl FnOnce()) {
+    NSGraphicsContext::saveGraphicsState_class();
+    draw();
+    NSGraphicsContext::restoreGraphicsState_class();
 }
 
-pub(super) struct CompareState {
-    state: std::rc::Weak<ViewState>,
-    /// What was before, over what is after; cut at the line.
-    before: Retained<NSView>,
-    line: Retained<NSView>,
+struct LaneState {
+    strip: Option<Strip>,
+    /// The layer in the other version: where only that one runs is what goes
+    /// away, or comes.
+    other: Option<Strip>,
+    tokens: Tokens,
+}
+/// Where `other` runs and `strip` doesn't.
+fn beside([from, to]: [f64; 2], strip: Option<[f64; 2]>) -> Vec<[f64; 2]> {
+    let Some([start, end]) = strip.filter(|[start, end]| *start < to && *end > from) else {
+        return vec![[from, to]];
+    };
+    [[from, start], [end, to]].into_iter().filter(|[from, to]| to - from > 1e-6).collect()
 }
 define_class!(
-    /// Two pictures in one place: the line between them follows the pointer
-    /// ([`Look::Wipe`]), or a press shows the one before ([`Look::Caption`]).
+    /// One track of the timeline with the layer on it, painted in its own
+    /// material (`pm_design::Strip`) as the timeline paints it.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[name = "PMVersionsCompare"]
-    #[ivars = CompareState]
-    pub(super) struct Compare;
-    impl Compare {
+    #[name = "PMVersionsLane"]
+    #[ivars = LaneState]
+    struct LaneView;
+    impl LaneView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
         }
-        #[unsafe(method(acceptsFirstMouse:))]
-        fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool {
-            true
-        }
-        #[unsafe(method(hitTest:))]
-        fn hit_test(&self, at: NSPoint) -> *mut NSView {
-            let inside = self.mouse_inRect(at, self.frame());
-            if inside { self as *const Self as *mut NSView } else { std::ptr::null_mut() }
-        }
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &NSEvent) {
-            self.press(event, true);
-        }
-        #[unsafe(method(mouseDragged:))]
-        fn mouse_dragged(&self, event: &NSEvent) {
-            self.press(event, true);
-        }
-        #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, event: &NSEvent) {
-            self.press(event, false);
-        }
-        #[unsafe(method(resetCursorRects))]
-        fn reset_cursor_rects(&self) {
-            let look = self.ivars().state.upgrade().map(|state| state.spec.borrow().look);
-            if look == Some(Look::Wipe) {
-                self.addCursorRect_cursor(self.bounds(), &NSCursor::resizeLeftRightCursor());
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _: NSRect) {
+            let LaneState { strip, other, .. } = self.ivars();
+            for (other, part) in other.iter().flat_map(|other| beside(other.runs, strip.as_ref().map(|strip| strip.runs)).into_iter().map(move |part| (other, part))) {
+                let part = self.span(part);
+                // A frame or two is no more than the edge of the clip.
+                if part.size.width >= 6. {
+                    self.gone(other.fill, part);
+                }
+            }
+            if let Some(strip) = strip {
+                self.strip(strip, self.span(strip.runs));
             }
         }
     }
-    unsafe impl NSObjectProtocol for Compare {}
+    unsafe impl NSObjectProtocol for LaneView {}
 );
-impl Compare {
-    fn new(state: &Rc<ViewState>, frame: NSRect, before: &NSView, after: &NSView, t: &Tokens) -> Retained<Self> {
-        let mtm = before.mtm();
-        let (w, h) = (frame.size.width, frame.size.height);
-        let cut = Plain::new(at(0., 0., w, h), mtm);
-        cut.addSubview(before);
-        let line = Plain::new(at(0., 0., LINE, h), mtm);
-        let white = |frame: NSRect, radius| tile(frame, 0xffffff, radius, mtm);
-        let grip = f64::from(t.metrics.hit);
-        line.setClipsToBounds(false);
-        line.addSubview(&white(at(0., 0., LINE, h), 0.));
-        line.addSubview(&white(at((LINE - GRIP) / 2., (h - grip) / 2., GRIP, grip), GRIP / 2.));
-        line.setShadow(Some(&*{
-            let shadow = NSShadow::new();
-            shadow.setShadowColor(Some(&native_color_alpha(0, 0.45)));
-            shadow.setShadowBlurRadius(3.);
-            shadow
-        }));
-        let ivars = CompareState {
-            state: Rc::downgrade(state),
-            before: Retained::into_super(cut),
-            line: Retained::into_super(line),
-        };
-        let view: Retained<Self> = unsafe { msg_send![super(Self::alloc(mtm).set_ivars(ivars)), initWithFrame: frame] };
+impl LaneView {
+    fn new(state: LaneState, frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let view: Retained<Self> = unsafe { msg_send![super(Self::alloc(mtm).set_ivars(state)), initWithFrame: frame] };
         view.setClipsToBounds(true);
-        view.addSubview(after);
-        view.addSubview(&view.ivars().before);
-        view.addSubview(&view.ivars().line);
         view
     }
-    fn lay(&self) {
-        let CompareState { state, before, line } = self.ivars();
-        let Some(state) = state.upgrade() else { return };
-        let (size, part) = (self.bounds().size, state.before.get());
-        let x = (size.width * part).round();
-        before.setFrame(at(0., 0., x, size.height));
-        line.setFrame(at(x - LINE / 2., 0., LINE, size.height));
-        let spec = state.spec.borrow();
-        // Nothing to compare while both are on their way.
-        let empty = spec.sides.iter().all(|side| side.picture.is_none() && side.wave.is_none() && side.missing.is_none());
-        line.setHidden(spec.look != Look::Wipe || empty);
+    /// The strip's box from `from` to `to`: its corners lie outside where it
+    /// goes on past an end.
+    fn span(&self, [from, to]: [f64; 2]) -> NSRect {
+        let (size, t) = (self.bounds().size, &self.ivars().tokens);
+        let (gap, past) = (f64::from(t.strip_gap()), 2. * f64::from(t.strip_radius(size.height as f32)));
+        let left = (from * size.width + gap / 2.).max(-past);
+        let right = (to * size.width - gap / 2.).min(size.width + past);
+        at(left, 0., (right - left).max(4.), size.height)
     }
-    fn press(&self, event: &NSEvent, down: bool) {
-        let Some(state) = self.ivars().state.upgrade() else { return };
-        let look = state.spec.borrow().look;
-        match look {
-            Look::Wipe if down => {
-                let x = self.convertPoint_fromView(event.locationInWindow(), None).x;
-                state.compare(x / self.bounds().size.width.max(1.));
+    fn body(&self, on: NSRect, inset: f64) -> Retained<NSBezierPath> {
+        let radius = (f64::from(self.ivars().tokens.strip_radius(on.size.height as f32)) - inset).max(0.).min(on.size.width / 2. - inset);
+        let on = at(on.origin.x + inset, on.origin.y + inset, on.size.width - 2. * inset, on.size.height - 2. * inset);
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(on, radius, radius)
+    }
+    /// Where only the other version has it.
+    fn gone(&self, fill: u32, on: NSRect) {
+        let material = self.ivars().tokens.strip(fill, StripState::Rest);
+        native_color_alpha(material.bottom, 0.16).setFill();
+        self.body(on, 0.).fill();
+        let rim = self.body(on, 0.5);
+        rim.setLineWidth(1.);
+        let dash = [3., 3.];
+        unsafe { rim.setLineDash_count_phase(dash.as_ptr(), 2, 0.) };
+        native_color_alpha(material.ring.0, 0.7).setStroke();
+        rim.stroke();
+    }
+    fn strip(&self, strip: &Strip, on: NSRect) {
+        let t = &self.ivars().tokens;
+        let state = if strip.muted && strip.wave.is_none() { StripState::Disabled } else { StripState::Rest };
+        let material = t.strip(strip.fill, state);
+        let ink = |(rgb, alpha): (u32, f32)| native_color_alpha(rgb, alpha.into());
+        let ramp = |from: (u32, f32), to: (u32, f32)| {
+            NSGradient::initWithStartingColor_endingColor(NSGradient::alloc(), &ink(from), &ink(to))
+        };
+        let body = self.body(on, 0.);
+        let (h, rim) = (on.size.height, f64::from(material.ring_width));
+        drawn(|| {
+            body.addClip();
+            if let Some(ramp) = ramp((material.top, material.opacity), (material.bottom, material.opacity)) {
+                ramp.drawInRect_angle(on, 90.);
             }
-            Look::Caption => state.compare(if down { 1. } else { 0. }),
-            _ => {}
+            for ([from, to], picture) in &strip.film {
+                let Some(image) = image(picture) else { continue };
+                let top = f64::from(t.typography.body) + 6.;
+                let width = self.bounds().size.width;
+                let place = at(from * width, top, (to - from) * width, h - top - 2. * f64::from(t.metrics.border));
+                drawn(|| {
+                    let inside = 2. * f64::from(t.metrics.border);
+                    self.body(on, inside).addClip();
+                    unsafe { NSBezierPath::clipRect(place) };
+                    let size = image.size();
+                    // It fills its place, cut at both sides alike.
+                    let across = place.size.height * size.width / size.height.max(1.);
+                    let to = at(place.origin.x + (place.size.width - across) / 2., place.origin.y, across, place.size.height);
+                    unsafe {
+                        image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                            to, NSRect::ZERO, NSCompositingOperation::SourceOver, 1., true, None,
+                        );
+                    }
+                });
+            }
+            if let Some(wave) = &strip.wave {
+                self.wave(wave, on, rim, if strip.muted { 0.4 } else { 1. }, material.wave);
+            }
+            // Light pooled at the foot, and falling on the top edge.
+            let pool = h * f64::from(pm_design::GLOW_REACH);
+            if let Some(ramp) = ramp((material.glow.0, 0.), material.glow).filter(|_| material.glow.1 > 0.) {
+                ramp.drawInRect_angle(at(on.origin.x, h - pool, on.size.width, pool), 90.);
+            }
+            if material.light.1 > 0. {
+                let edge = self.body(on, 0.);
+                edge.appendBezierPath(&self.body(at(on.origin.x, 1., on.size.width, h), 0.));
+                edge.setWindingRule(NSWindingRule::EvenOdd);
+                ink(material.light).setFill();
+                edge.fill();
+            }
+        });
+        let ring = self.body(on, rim / 2.);
+        ring.setLineWidth(rim);
+        ink(material.ring).setStroke();
+        ring.stroke();
+        if let Some(level) = strip.level {
+            let inside = 2. * f64::from(t.metrics.border);
+            ink(material.level).setFill();
+            let y = inside + (1. - level) * (h - 2. * inside);
+            NSBezierPath::fillRect(at(on.origin.x + inside, y - 0.5, on.size.width - 2. * inside, 1.));
+        }
+    }
+    /// Its sound, standing on the strip's floor.
+    fn wave(&self, sides: &[Vec<f32>], on: NSRect, rim: f64, strength: f64, (tone, alpha): (u32, f32)) {
+        let ink = |share: f64| native_color_alpha(tone, f64::from(alpha) * strength * share);
+        let from = on.origin.x.max(0.);
+        let to = (on.origin.x + on.size.width).min(self.bounds().size.width);
+        let lane = (on.size.height - 2. * rim) / sides.len().max(1) as f64;
+        if sides.iter().all(Vec::is_empty) {
+            ink(1.).setFill();
+            return NSBezierPath::fillRect(at(from, (on.size.height / 2.).floor(), to - from, 1.));
+        }
+        for (n, heights) in sides.iter().enumerate() {
+            let floor = rim + (n + 1) as f64 * lane;
+            // A haze along the floor, then the shape over it.
+            ink(0.55).setFill();
+            NSBezierPath::fillRect(at(from, floor - 0.9, to - from, 0.9));
+            let shape = NSBezierPath::bezierPath();
+            shape.moveToPoint(NSPoint::new(from, floor));
+            for (n, height) in heights.iter().enumerate() {
+                shape.lineToPoint(NSPoint::new(from + n as f64 / COLUMNS, floor - f64::from(*height) * lane));
+            }
+            shape.lineToPoint(NSPoint::new(from + heights.len().saturating_sub(1) as f64 / COLUMNS, floor));
+            shape.closePath();
+            if let Some(ramp) = NSGradient::initWithStartingColor_endingColor(NSGradient::alloc(), &ink(0.78), &ink(1.)) {
+                ramp.drawInBezierPath_angle(&shape, 90.);
+            }
         }
     }
 }
-/// The line between two pictures, and what of it is taken hold of.
-const LINE: f64 = 2.;
-const GRIP: f64 = 6.;
+/// Of a sound's shape, to a point.
+const COLUMNS: f64 = 2.;
+
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
@@ -544,6 +619,8 @@ impl Plain {
 /// A press that shows it is one: `under` lies beneath the words it is for, and
 /// takes a colour under the pointer and a stronger one while it is held.
 pub(super) struct RowState {
+    /// It answers as it is pressed, not once it is let go.
+    at_once: bool,
     under: Retained<NSBox>,
     rest: Option<u32>,
     over: u32,
@@ -578,6 +655,10 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             self.show(Some(self.ivars().held));
+            if self.ivars().at_once {
+                unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+                return;
+            }
             // Returns once the button is let go.
             unsafe { let _: () = msg_send![super(self), mouseDown: event]; }
             self.show(None);
@@ -622,31 +703,52 @@ impl Card<'_> {
         self.view.addSubview(&rule(at(self.x, y, self.w, self.s.line), self.t, self.mtm));
         y + self.s.line
     }
-    /// Who and what, in a line from `y`; where it ends.
+    /// How high the heading is, whether it says one thing or two.
+    fn head(&self) -> f64 {
+        self.s.control + 2. * self.s.pad
+    }
+    /// Whose it is and what to do about it, in a line from `y`; where it ends.
     fn heading(&self, y: f64) -> f64 {
-        let (t, s, spec) = (self.t, &self.s, self.spec);
+        let (t, s, spec, high) = (self.t, &self.s, self.spec, self.head());
         let (mut x, mut right) = (self.left(), self.left() + self.inner());
         if !spec.people.is_empty() {
-            let side = f64::from(t.metrics.hit);
+            let side = s.control;
             let faces = crate::avatar::view(&spec.people, side, self.mtm);
             let w = faces.frame().size.width;
-            faces.setFrame(at(x, y + ((s.search - side) / 2.).floor(), w, side));
+            faces.setFrame(at(x, y + (high - side) / 2., w, side));
             self.view.addSubview(&faces);
-            x += w + s.gap;
+            x += w + s.pad;
         }
-        if !spec.aside.is_empty() {
-            let aside = self.caption(&spec.aside, t.colors.muted);
-            let w = wide(&aside);
-            line_of(&aside, right - w, y, s.search, w);
-            self.view.addSubview(&aside);
-            right -= w + s.pad;
+        for (title, action, does) in [(&spec.button, sel!(go:), true), (&spec.other, sel!(other:), false)] {
+            let Some(title) = title else { continue };
+            let title = NSString::from_str(title);
+            let button = unsafe { NSButton::buttonWithTitle_target_action(&title, Some(self.view), Some(action), self.mtm) };
+            button.setFont(Some(&NSFont::systemFontOfSize(t.typography.body.into())));
+            button.setEnabled(!does || !spec.waits);
+            if does {
+                button.setBezelColor(Some(&native_color(t.colors.accent)));
+                button.setKeyEquivalent(&NSString::from_str("\r"));
+            }
+            let w = wide(&button).max(s.control * 2.5);
+            place(&button, right - w, y, high, w);
+            self.view.addSubview(&button);
+            right -= w + s.gap;
         }
         let title = popup_label(&spec.title, t.typography.body, t.colors.text, self.mtm);
         title.setFont(Some(&NSFont::systemFontOfSize_weight(t.typography.body.into(), unsafe { NSFontWeightSemibold })));
         title.setAccessibilityElement(true);
-        line_of(&title, x, y, s.search, right - x);
+        let room = right - s.gap - x;
+        if spec.note.is_empty() {
+            line_of(&title, x, y, high, room);
+        } else {
+            let note = self.caption(&spec.note, t.colors.muted);
+            note.setToolTip(Some(&NSString::from_str(&spec.note)));
+            line_of(&title, x, y + s.pad - 1., s.control / 2. + 1., room);
+            line_of(&note, x, y + s.pad + s.control / 2. + 1., s.control / 2., room);
+            self.view.addSubview(&note);
+        }
         self.view.addSubview(&title);
-        y + s.search
+        y + high
     }
     /// The hairline inside a picture's edge: pure black or white, so it reads
     /// as its edge and not as a frame.
@@ -658,118 +760,204 @@ impl Card<'_> {
         edge.setBorderColor(&native_color_alpha(if dark { 0xffffff } else { 0 }, 0.1));
         edge
     }
-    /// What `side` shows, filling `size`.
-    fn picture(&self, side: &Side, size: NSSize, radius: f64) -> Retained<NSView> {
+    /// A side's frame, filling `size`; one that `came` while its place was
+    /// empty comes up in it.
+    fn picture(&self, side: &Side, came: bool, size: NSSize, radius: f64) -> Retained<NSView> {
         let (t, mtm, ratio) = (self.t, self.mtm, self.spec.ratio());
         let (w, h) = (size.width, size.height);
-        let ink = self.spec.ink.unwrap_or(t.colors.accent);
         let all = Plain::new(at(0., 0., w, h), mtm);
         all.addSubview(&tile(at(0., 0., w, h), t.colors.fill, radius, mtm));
-        if let Some(levels) = &side.wave {
-            let inside = self.s.pad;
-            all.addSubview(&OverView::new(Over::Wave(levels.clone()), ink, at(inside, 0., w - 2. * inside, h), mtm));
-        } else if let Some(image) = side.picture.as_ref().and_then(image) {
-            let across = (h * ratio).min(w);
-            let down = across / ratio;
-            let frame = at((w - across) / 2., ((h - down) / 2.).max(0.), across, down.min(h));
-            let shown = NSImageView::imageViewWithImage(&image, mtm);
-            shown.setImageScaling(NSImageScaling::ScaleAxesIndependently);
-            shown.setFrame(frame);
-            shown.setWantsLayer(true);
-            if let Some(layer) = shown.layer().filter(|_| across + 1. >= w) {
-                layer.setMasksToBounds(true);
-                layer.setCornerRadius(radius);
-            }
-            shown.setAccessibilityElement(false);
-            // One that wasn't there a moment ago comes up over what was.
-            let state = self.view.ivars();
-            let drawn = state.drawn.borrow().clone();
-            if !side.picture.iter().all(|new| drawn.contains(new)) {
-                if let Some(old) = state.last(side).as_ref().and_then(self::image) {
-                    let under = NSImageView::imageViewWithImage(&old, mtm);
-                    under.setImageScaling(NSImageScaling::ScaleAxesIndependently);
-                    under.setFrame(frame);
-                    under.setWantsLayer(true);
-                    if let Some(layer) = under.layer().filter(|_| across + 1. >= w) {
-                        layer.setMasksToBounds(true);
-                        layer.setCornerRadius(radius);
-                    }
-                    under.setAccessibilityElement(false);
-                    all.addSubview(&under);
+        let mut said = side.caption.clone();
+        match &side.shown {
+            Shown::Picture(picture, around) => {
+                let across = (h * ratio).min(w);
+                let down = (across / ratio).min(h);
+                let frame = at(((w - across) / 2.).floor(), ((h - down) / 2.).floor(), across, down);
+                let clip = Plain::new(frame, mtm);
+                clip.setWantsLayer(true);
+                if let Some(layer) = clip.layer().filter(|_| across + 1. >= w) {
+                    layer.setMasksToBounds(true);
+                    layer.setCornerRadius(radius);
                 }
-                if let Some(layer) = shown.layer() {
-                    use objc2_quartz_core::{CABasicAnimation, CAMediaTiming};
-                    let fade = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
-                    unsafe { fade.setFromValue(Some(&NSNumber::new_f32(0.))) };
-                    fade.setDuration(t.motion.exit);
-                    layer.addAnimation_forKey(&fade, Some(&NSString::from_str("fade")));
+                if let Some(image) = image(picture) {
+                    let shown = NSImageView::imageViewWithImage(&image, mtm);
+                    shown.setImageScaling(NSImageScaling::ScaleAxesIndependently);
+                    shown.setFrame(at(0., 0., across, down));
+                    shown.setAccessibilityElement(false);
+                    clip.addSubview(&shown);
                 }
+                if let Some(corners) = around.filter(small) {
+                    let mark: Retained<MarkView> = unsafe {
+                        msg_send![super(MarkView::alloc(mtm).set_ivars(corners)), initWithFrame: at(0., 0., across, down)]
+                    };
+                    clip.addSubview(&mark);
+                }
+                if came {
+                    come_up(&clip, t);
+                }
+                all.addSubview(&clip);
             }
-            all.addSubview(&shown);
-            if let Some(corners) = side.outline {
-                all.addSubview(&OverView::new(Over::Outline(frame, corners), ink, at(0., 0., w, h), mtm));
+            Shown::Missing(why) => {
+                let label = NSTextField::wrappingLabelWithString(&NSString::from_str(why), mtm);
+                label.setFont(Some(&NSFont::systemFontOfSize(t.text(pm_design::Text::Caption).size.into())));
+                label.setTextColor(Some(&native_color(t.colors.muted)));
+                label.setAlignment(NSTextAlignment::Center);
+                label.setPreferredMaxLayoutWidth(w - 2. * self.s.inset);
+                place(&label, self.s.inset, 0., h, w - 2. * self.s.inset);
+                label.setAccessibilityElement(false);
+                all.addSubview(&label);
+                said = format!("{said}: {why}");
             }
-        } else if let Some(why) = &side.missing {
-            let label = NSTextField::wrappingLabelWithString(&NSString::from_str(why), mtm);
-            label.setFont(Some(&NSFont::systemFontOfSize(t.text(pm_design::Text::Caption).size.into())));
-            label.setTextColor(Some(&native_color(t.colors.muted)));
-            label.setAlignment(NSTextAlignment::Center);
-            label.setPreferredMaxLayoutWidth(w - 2. * self.s.inset);
-            place(&label, self.s.inset, 0., h, w - 2. * self.s.inset);
-            all.addSubview(&label);
+            Shown::Nothing | Shown::Strip(_) => {}
         }
-        if radius > 0. {
-            all.addSubview(&self.edge(size, radius));
-        }
-        all.setAccessibilityElement(true);
-        all.setAccessibilityRole(Some(unsafe { NSAccessibilityImageRole }));
-        let said = side.missing.as_ref().map_or(side.caption.clone(), |why| format!("{}: {why}", side.caption));
-        all.setAccessibilityLabel(Some(&NSString::from_str(&said)));
+        all.addSubview(&self.edge(size, radius));
+        self.said(&all, &said);
         Retained::into_super(all)
     }
-    /// When what changed runs, `w` wide from `x`, `y`.
-    fn runs(&self, runs: Option<[f64; 2]>, ink: u32, x: f64, y: f64, w: f64) {
-        let (h, corner) = (self.s.pad / 2., self.s.pad / 4.);
-        if let Some([start, end]) = runs {
-            self.view.addSubview(&tile(at(x, y, w, h), self.t.colors.fill_strong, corner, self.mtm));
-            let bar = at(x + start * w, y, ((end - start) * w).max(corner * 2.), h);
-            self.view.addSubview(&tile(bar, ink, corner, self.mtm));
-        }
+    fn said(&self, view: &NSView, said: &str) {
+        view.setAccessibilityElement(true);
+        view.setAccessibilityRole(Some(unsafe { NSAccessibilityImageRole }));
+        view.setAccessibilityLabel(Some(&NSString::from_str(said)));
     }
-    /// A word on a picture's top corner.
-    fn tag(&self, words: &str, on: &NSView, right: bool) {
+    /// What a side is, over it, and what it lacks.
+    fn named(&self, side: &Side, x: f64, y: f64, w: f64) {
         let (t, s) = (self.t, &self.s);
-        let label = popup_label(words, t.text(pm_design::Text::Caption).size, t.colors.text, self.mtm);
-        let (w, h) = (wide(&label) + 2. * s.gap, f64::from(t.metrics.hit) - s.lane);
-        let x = if right { on.frame().size.width - w - s.gap } else { s.gap };
-        on.addSubview(&tile(at(x, s.gap, w, h), t.colors.floating, t.radius.xs.into(), self.mtm));
-        place(&label, x + s.gap, s.gap, h, w - 2. * s.gap);
-        on.addSubview(&label);
-    }
-    /// Both pictures in one place.
-    fn compare(&self, frame: NSRect, radius: f64) {
-        let [before, after] = [0, 1].map(|n| self.picture(&self.spec.sides[n], frame.size, radius));
-        if self.spec.look == Look::Wipe {
-            self.tag(&self.spec.sides[0].caption, &before, false);
-            self.tag(&self.spec.sides[1].caption, &after, true);
+        let (mut x, mut w) = (x, w);
+        if !side.people.is_empty() {
+            let high = s.heading - s.lane;
+            let faces = crate::avatar::view(&side.people, high, self.mtm);
+            let wide = faces.frame().size.width;
+            faces.setFrame(at(x, y, wide, high));
+            self.view.addSubview(&faces);
+            (x, w) = (x + wide + s.gap, w - wide - s.gap);
         }
-        let state = self.view.ivars();
-        let over = Compare::new(state, frame, &before, &after, self.t);
-        self.view.addSubview(&over);
-        over.lay();
-        *state.over.borrow_mut() = Some(over);
+        let caption = self.caption(&side.caption, t.colors.secondary);
+        let called = long(&caption).min(w);
+        line_of(&caption, x, y, s.heading, called);
+        self.view.addSubview(&caption);
+        if !side.note.is_empty() {
+            let note = self.caption(&side.note, t.colors.muted);
+            note.setToolTip(Some(&NSString::from_str(&side.note)));
+            line_of(&note, x + called + s.gap, y, s.heading, w - called - s.gap);
+            self.view.addSubview(&note);
+        }
     }
-    /// What changed, by layer, `most` rows of it at once; where it ends.
+    /// The press that keeps the `n`th side, shown in `frame`; the other one steps
+    /// back once it is kept.
+    fn choice(&self, n: usize, side: &Side, shown: &NSView, frame: NSRect, radius: f64) {
+        let Some(kept) = side.kept else { return };
+        let (t, s) = (self.t, &self.s);
+        if !kept && self.spec.sides.iter().any(|side| side.kept == Some(true)) {
+            shown.setAlphaValue(0.4);
+        }
+        let ring = tile(frame, 0, radius, self.mtm);
+        ring.setFillColor(&NSColor::clearColor());
+        ring.setBorderWidth(2.);
+        ring.setBorderColor(&native_color(t.colors.text));
+        ring.setHidden(!kept);
+        self.view.addSubview(&ring);
+        let under = tile(frame, t.colors.hover, radius, self.mtm);
+        under.setFillColor(&native_color_alpha(t.colors.text, 0.08));
+        under.setHidden(true);
+        self.view.addSubview(&under);
+        let what = if side.note.is_empty() { String::new() } else { format!(": {}", side.note) };
+        self.view.addSubview(&self.press((self.view, under), frame, n, sel!(keep:), kept, &format!("Keep {}{what}", side.caption)));
+        if kept {
+            let tick = mark("checkmark", s.mark, t.colors.text, self.mtm);
+            let end = frame.origin.x + frame.size.width;
+            tick.setFrame(at(end - s.mark, frame.origin.y - s.heading + ((s.heading - s.lane - s.mark) / 2.).floor(), s.mark, s.mark));
+            self.view.addSubview(&tick);
+        }
+    }
+    /// Before and after: two frames beside each other, or the layer's two
+    /// strips over each other, in the same room. Where it ends.
+    fn pair(&self, y: f64) -> f64 {
+        let (t, s, spec) = (self.t, &self.s, self.spec);
+        let (x, w) = (self.left(), self.inner());
+        let (half, most) = half(w, t);
+        let high = high(half, spec.ratio(), most);
+        let end = y + s.heading + high;
+        let radius = f64::from(t.radius.nested(s.radius as f32, t.space.lg));
+        let last = self.view.ivars().last.borrow();
+        let came = |n: usize| last.as_ref().and_then(|last| last.sides.get(n)).is_some_and(|side| side.shown == Shown::Nothing);
+        let strips = spec.sides.iter().filter_map(|side| match &side.shown {
+            Shown::Strip(strip) => Some(strip.clone()),
+            _ => None,
+        });
+        let [before, after] = match strips.collect::<Vec<_>>().try_into() {
+            Ok(strips) => strips,
+            Err(_) => {
+                for (n, side) in spec.sides.iter().take(2).enumerate() {
+                    let x = x + n as f64 * (half + s.pad);
+                    self.named(side, x, y, half);
+                    let shown = self.picture(side, came(n), NSSize::new(half, high), radius);
+                    let frame = at(x, y + s.heading, half, high);
+                    shown.setFrame(frame);
+                    self.view.addSubview(&shown);
+                    self.choice(n, side, &shown, frame, radius);
+                }
+                return end;
+            }
+        };
+        let tall = ((high - s.heading - s.lane) / 2.).floor().min(s.heading * 4.);
+        let mut y = y + ((high - s.heading - s.lane - 2. * tall) / 2.).floor();
+        for (n, (strip, other)) in [(before.clone(), after.clone()), (after, before)].into_iter().enumerate() {
+            self.named(&spec.sides[n], x, y, w);
+            y += s.heading;
+            let track = tile(at(x, y, w, tall), t.colors.window, radius, self.mtm);
+            self.view.addSubview(&track);
+            let name = strip.as_ref().or(other.as_ref()).map_or_else(String::new, |strip| strip.name.clone());
+            let label = strip.as_ref().filter(|strip| strip.wave.is_none()).cloned();
+            let inside = at(x + s.lane, y + s.lane, w - 2. * s.lane, tall - 2. * s.lane);
+            let lane = LaneView::new(LaneState { strip, other, tokens: t.clone() }, inside, self.mtm);
+            if let Some(strip) = label {
+                self.name(&lane, &strip);
+            }
+            self.said(&lane, &format!("{}: {name}", spec.sides[n].caption));
+            if came(n) {
+                come_up(&lane, t);
+            }
+            self.view.addSubview(&lane);
+            let edge = self.edge(NSSize::new(w, tall), radius);
+            edge.setFrameOrigin(NSPoint::new(x, y));
+            self.view.addSubview(&edge);
+            self.choice(n, &spec.sides[n], &lane, at(x, y, w, tall), radius);
+            y += tall + s.lane;
+        }
+        end
+    }
+    /// The strip's name where the timeline has it: in the middle, or over the
+    /// frames of a video.
+    fn name(&self, lane: &LaneView, strip: &Strip) {
+        let t = self.t;
+        let on = lane.span(strip.runs);
+        let material = t.strip(strip.fill, if strip.muted { StripState::Disabled } else { StripState::Rest });
+        let label = popup_label(&strip.name, t.typography.body, material.foreground, self.mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize_weight(t.typography.body.into(), unsafe { NSFontWeightSemibold })));
+        label.setAccessibilityElement(false);
+        let grip = t.trim_grip();
+        let lead = f64::from(grip.inset + grip.width + t.space.xs);
+        let from = on.origin.x.max(0.) + lead;
+        let to = (on.origin.x + on.size.width).min(lane.bounds().size.width) - lead;
+        let band = if strip.film.is_empty() { on.size.height } else { f64::from(t.typography.body) + 6. };
+        if to - from > lead {
+            line_of(&label, from, 0., band, to - from);
+            lane.addSubview(&label);
+        }
+    }
+    /// What changed, by layer, in the room up to `most`; where it ends.
     fn list(&self, y: f64, most: f64, kept: Option<NSPoint>) -> f64 {
         let (spec, t, s, state) = (self.spec, self.t, &self.s, self.view.ivars());
-        let headings = spec.groups.iter().filter(|group| group.heading.is_some()).count() as f64;
-        let all = spec.rows() as f64 * s.row + headings * s.heading + 2. * s.lane;
-        // Half a row shows that there is more.
-        let shown = if all > most * s.row { (most - 0.5).floor() * s.row + s.row / 2. } else { all };
+        let headings = spec.groups.iter().filter(|group| group.heading.is_some()).count();
+        let between = headings.saturating_sub(1) as f64 * s.gap;
+        let all = spec.rows() as f64 * s.row + headings as f64 * s.heading + between + 2. * s.lane;
+        // Never less than a few rows, however small the window.
+        let shown = all.min((most - y).max(3.5 * s.row).floor());
         let list = View::new(state.clone(), NSSize::new(self.w, all), self.mtm);
         let (mut at_y, mut frames) = (s.lane, vec![]);
-        for group in &spec.groups {
+        for (n, group) in spec.groups.iter().enumerate() {
             if let Some(heading) = &group.heading {
+                at_y += if n > 0 { s.gap } else { 0. };
                 let label = self.caption(heading, t.colors.muted);
                 line_of(&label, s.inset, at_y, s.heading, self.inner());
                 list.addSubview(&label);
@@ -782,19 +970,35 @@ impl Card<'_> {
             }
         }
         let lit = spec.lit.and_then(|lit| frames.get(lit).copied());
-        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(self.mtm), at(self.x, y, self.w, shown));
-        scroll.setDrawsBackground(false);
-        scroll.setHasVerticalScroller(all > shown);
-        scroll.setAutohidesScrollers(true);
-        scroll.setDocumentView(Some(&list));
-        self.view.addSubview(&scroll);
+        self.scroll(&list, y, shown, all > shown);
         if let Some(kept) = kept {
             list.scrollPoint(kept);
         }
-        if let Some(lit) = lit {
-            list.scrollRectToVisible(at(lit.origin.x, lit.origin.y - s.lane, lit.size.width, lit.size.height + 2. * s.lane));
+        if let Some(lit) = lit.filter(|_| all > shown) {
+            // Clear of the soft ends, and with the first one its heading.
+            let room = if spec.lit == Some(0) { lit.origin.y } else { s.fade };
+            list.scrollRectToVisible(at(lit.origin.x, lit.origin.y - room, lit.size.width, lit.size.height + room + s.fade));
         }
         y + shown
+    }
+    /// `list` in the `shown` points from `y`.
+    fn scroll(&self, list: &View, y: f64, shown: f64, more: bool) {
+        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(self.mtm), at(self.x, y, self.w, shown));
+        scroll.setDrawsBackground(false);
+        scroll.setHasVerticalScroller(more);
+        scroll.setAutohidesScrollers(true);
+        if !more {
+            scroll.setVerticalScrollElasticity(NSScrollElasticity::None);
+        }
+        scroll.setDocumentView(Some(list));
+        let clip = scroll.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self.view, sel!(scrolled:), Some(NSViewBoundsDidChangeNotification), Some(&clip),
+            );
+        }
+        self.view.addSubview(&scroll);
     }
     fn row(&self, list: &View, row: &Row, index: usize, y: f64) {
         let (t, s) = (self.t, &self.s);
@@ -809,8 +1013,8 @@ impl Card<'_> {
         let detail = popup_label(&row.detail, t.typography.body, quiet, self.mtm);
         let name = popup_label(&row.name, t.typography.body, t.colors.text, self.mtm);
         // Either gives way to the other only past half the row.
-        let name_w = wide(&name).min((room - wide(&detail) - s.pad).max(room / 2.));
-        let detail_w = wide(&detail).min(room - name_w - s.pad);
+        let name_w = long(&name).min((room - long(&detail) - s.pad).max(room / 2.));
+        let detail_w = long(&detail).min(room - name_w - s.pad);
         line_of(&name, text, y, s.row, name_w);
         line_of(&detail, text + room - detail_w, y, s.row, detail_w);
         list.addSubview(&name);
@@ -819,68 +1023,85 @@ impl Card<'_> {
         let press = self.press((list, under), whole, index, sel!(look:), self.spec.lit == Some(index), &says);
         list.addSubview(&press);
     }
-    /// All branches, the picked one lit, and a row that makes another; where
-    /// it ends.
-    fn branches(&self, y: f64, kept: Option<NSPoint>) -> f64 {
+    /// What there is to pick from, the picked one lit; where it ends.
+    fn entries(&self, y: f64, most: f64, kept: Option<NSPoint>) -> f64 {
         let (t, s, spec, mtm) = (self.t, &self.s, self.spec, self.mtm);
         let row = s.search + s.heading;
-        let all = spec.branches.len() as f64 * row + 2. * s.lane;
-        let shown = if all > s.most { (s.most / row - 0.5).floor() * row + row / 2. } else { all };
+        let under_it = if spec.more.is_some() { s.row + s.lane } else { 0. };
+        let headings = spec.entries.iter().filter(|entry| entry.heading.is_some()).count();
+        let between = headings.saturating_sub(1) as f64 * s.gap;
+        let all = spec.entries.len() as f64 * row + headings as f64 * s.heading + between + 2. * s.lane;
+        let shown = all.min((most - y - under_it).max(2.5 * row).floor());
         let list = View::new(self.view.ivars().clone(), NSSize::new(self.w, all), mtm);
-        for (n, branch) in spec.branches.iter().enumerate() {
-            let y = s.lane + n as f64 * row;
+        let mut at_y = s.lane;
+        let mut lit = 0.;
+        for (n, entry) in spec.entries.iter().enumerate() {
+            if let Some(heading) = &entry.heading {
+                at_y += if n > 0 { s.gap } else { 0. };
+                let label = self.caption(heading, t.colors.muted);
+                line_of(&label, s.inset, at_y, s.heading, self.inner());
+                list.addSubview(&label);
+                at_y += s.heading;
+            }
+            let y = at_y;
+            at_y += row;
+            if n == spec.at {
+                lit = y;
+            }
             let whole = at(s.lane, y, self.w - 2. * s.lane, row);
             let under = self.under(&list, whole);
             let high = row - 2. * s.gap - s.list_gap;
             let wide_one = (high * 16. / 9.).round();
             let radius = f64::from(t.radius.nested(t.metrics.inner_radius, t.space.sm));
-            let side = Side { picture: branch.picture.clone(), caption: branch.name.clone(), ..Side::default() };
-            let frame = self.picture(&side, NSSize::new(wide_one, high), radius);
+            let shown = entry.picture.clone().map_or(Shown::Nothing, |picture| Shown::Picture(picture, None));
+            let side = Side { shown, caption: entry.name.clone(), ..Side::default() };
+            let last = self.view.ivars().last.borrow();
+            let came = last.as_ref().and_then(|last| last.entries.get(n)).is_some_and(|entry| entry.picture.is_none());
+            let frame = self.picture(&side, came, NSSize::new(wide_one, high), radius);
             frame.setFrame(at(s.inset, y + (row - high) / 2., wide_one, high));
             frame.setAccessibilityElement(false);
             list.addSubview(&frame);
             let x = s.inset + wide_one + s.pad;
-            let end = self.w - s.inset - if branch.current { s.mark + s.gap } else { 0. };
-            let name = popup_label(&branch.name, t.typography.body, t.colors.text, mtm);
-            let about = popup_label(&branch.about, t.text(pm_design::Text::Caption).size, t.colors.muted, mtm);
+            let end = self.w - s.inset - if entry.current { s.mark + s.gap } else { 0. };
+            let name = popup_label(&entry.name, t.typography.body, t.colors.text, mtm);
+            let about = popup_label(&entry.about, t.text(pm_design::Text::Caption).size, t.colors.muted, mtm);
             let half = (row / 2. - s.gap).floor();
-            let aside = popup_label(&branch.aside, t.text(pm_design::Text::Caption).size, t.colors.secondary, mtm);
-            let w = if branch.aside.is_empty() { 0. } else { wide(&aside) };
+            let aside = popup_label(&entry.aside, t.text(pm_design::Text::Caption).size, t.colors.secondary, mtm);
+            let w = if entry.aside.is_empty() { 0. } else { long(&aside) };
             line_of(&aside, end - w, y + s.gap, half, w);
             list.addSubview(&aside);
             line_of(&name, x, y + s.gap, half, end - x - if w > 0. { w + s.pad } else { 0. });
             line_of(&about, x, y + s.gap + half, half, end - x);
             list.addSubview(&name);
             list.addSubview(&about);
-            if branch.current {
+            if entry.current {
                 let tick = mark("checkmark", s.mark, t.colors.text, mtm);
                 tick.setFrame(at(end + s.gap, y + ((row - s.mark) / 2.).floor(), s.mark, s.mark));
                 list.addSubview(&tick);
             }
-            let here = if branch.current { ", open" } else { "" };
-            let says = format!("{}{here}, {}", branch.name, branch.about);
+            let here = if entry.current { ", open" } else { "" };
+            let says = format!("{}{here}, {}", entry.name, entry.about);
             list.addSubview(&self.press((&list, under), whole, n, sel!(pick:), n == spec.at, &says));
         }
-        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), at(self.x, y, self.w, shown));
-        scroll.setDrawsBackground(false);
-        scroll.setHasVerticalScroller(all > shown);
-        scroll.setAutohidesScrollers(true);
-        scroll.setDocumentView(Some(&list));
-        self.view.addSubview(&scroll);
+        self.scroll(&list, y, shown, all > shown);
         if let Some(kept) = kept {
             list.scrollPoint(kept);
         }
-        list.scrollRectToVisible(at(0., s.lane + spec.at as f64 * row, self.w, row));
-        let y = self.rule(y + shown) + s.lane;
+        if all > shown {
+            let room = if spec.at == 0 { lit } else { s.fade };
+            list.scrollRectToVisible(at(0., lit - room, self.w, row + room + s.fade));
+        }
+        let y = y + shown;
+        let Some(more) = &spec.more else { return y };
         let whole = at(self.x + s.lane, y, self.w - 2. * s.lane, s.row);
         let under = self.under(self.view, whole);
         let plus = mark("plus", s.mark, t.colors.secondary, mtm);
         plus.setFrame(at(self.left(), y + ((s.row - s.mark) / 2.).floor(), s.mark, s.mark));
         self.view.addSubview(&plus);
-        let words = popup_label("New Branch…", t.typography.body, t.colors.text, mtm);
+        let words = popup_label(more, t.typography.body, t.colors.text, mtm);
         line_of(&words, self.left() + s.mark + s.gap, y, s.row, self.inner() - s.mark - s.gap);
         self.view.addSubview(&words);
-        self.view.addSubview(&self.press((self.view, under), whole, 0, sel!(newBranch:), false, "New Branch…"));
+        self.view.addSubview(&self.press((self.view, under), whole, 0, sel!(more:), false, more));
         y + s.row + s.lane
     }
     /// The ground of a row in `frame`: put in before its words.
@@ -902,7 +1123,14 @@ impl Card<'_> {
         says: &str,
     ) -> Retained<RowPress> {
         let c = &self.t.colors;
-        let state = RowState { under, rest: lit.then_some(c.selected_fill), over: c.hover, held: c.selected_fill };
+        let row = action != sel!(keep:);
+        let state = RowState {
+            at_once: action != sel!(more:),
+            under,
+            rest: lit.then_some(c.selected_fill).filter(|_| row),
+            over: c.hover,
+            held: c.selected_fill,
+        };
         let press: Retained<RowPress> =
             unsafe { msg_send![super(RowPress::alloc(self.mtm).set_ivars(state)), initWithFrame: frame] };
         // What it takes the pointer in: AppKit counts a view's surroundings as
@@ -921,77 +1149,45 @@ impl Card<'_> {
         press.setAccessibilityLabel(Some(&NSString::from_str(says)));
         press
     }
-    /// What to do about it, and what there is to say first; where it ends.
-    fn foot(&self, y: f64) -> f64 {
-        let (t, s, spec) = (self.t, &self.s, self.spec);
-        let switches = spec.look == Look::Caption && spec.sides.len() > 1;
-        if spec.button.is_none() && spec.other.is_none() && spec.note.is_empty() && !switches {
-            return y;
-        }
-        let y = self.rule(y);
-        let height = s.control + 2. * s.gap;
-        let (mut left, mut right) = (self.left(), self.left() + self.inner());
-        if switches {
-            let switch = SegmentedControl::new(self.mtm, NSControlSize::Regular, 2);
-            for (n, side) in spec.sides.iter().take(2).enumerate() {
-                switch.setLabel_forSegment(&NSString::from_str(&side.caption), n as isize);
-            }
-            unsafe {
-                switch.setTarget(Some(self.view));
-                switch.setAction(Some(sel!(side:)));
-            }
-            switch.setSelectedSegment(isize::from(self.view.ivars().before.get() < 0.5));
-            let w = wide(&switch);
-            place(&switch, left, y, height, w);
-            self.view.addSubview(&switch);
-            *self.view.ivars().switch.borrow_mut() = Some(switch);
-            left += w + s.pad;
-        }
-        if let Some(title) = &spec.button {
-            let button = unsafe {
-                NSButton::buttonWithTitle_target_action(
-                    &NSString::from_str(title),
-                    Some(self.view),
-                    Some(sel!(go:)),
-                    self.mtm,
-                )
-            };
-            button.setBezelColor(Some(&native_color(t.colors.accent)));
-            button.setKeyEquivalent(&NSString::from_str("\r"));
-            button.setFont(Some(&NSFont::systemFontOfSize(t.typography.body.into())));
-            let w = wide(&button).max(s.control * 2.5);
-            place(&button, right - w, y, height, w);
-            self.view.addSubview(&button);
-            right -= w + s.pad;
-        }
-        if let Some(title) = &spec.other {
-            let title = NSString::from_str(title);
-            let button =
-                unsafe { NSButton::buttonWithTitle_target_action(&title, Some(self.view), Some(sel!(other:)), self.mtm) };
-            button.setFont(Some(&NSFont::systemFontOfSize(t.typography.body.into())));
-            let w = wide(&button).max(s.control * 2.5);
-            place(&button, right - w, y, height, w);
-            self.view.addSubview(&button);
-            right -= w + s.pad;
-        }
-        if !spec.note.is_empty() {
-            let note = self.caption(&spec.note, t.colors.muted);
-            line_of(&note, left, y, height, right - left);
-            self.view.addSubview(&note);
-        } else if spec.look != Look::Pair && spec.sides.len() > 1 {
-            // When it ran over when it runs.
-            let (thick, w) = (s.pad / 2., (right - left).min(self.w * 0.4));
-            let top = y + ((height - 2. * thick - s.gap / 2.) / 2.).floor();
-            self.runs(spec.sides[0].runs, t.colors.faint, left, top, w);
-            self.runs(spec.sides[1].runs, spec.ink.unwrap_or(t.colors.accent), left, top + thick + s.gap / 2., w);
-        }
-        y + height
-    }
+}
+/// Has `view` come up in a place that was empty.
+fn come_up(view: &NSView, t: &Tokens) {
+    use objc2_quartz_core::{CABasicAnimation, CAMediaTiming};
+    view.setWantsLayer(true);
+    let Some(layer) = view.layer() else { return };
+    let fade = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+    unsafe { fade.setFromValue(Some(&NSNumber::new_f32(0.))) };
+    fade.setDuration(t.motion.exit);
+    layer.addAnimation_forKey(&fade, Some(&NSString::from_str("fade")));
 }
 /// A tall frame's place is a little taller than wide, and it stands in its
 /// middle.
 fn high(w: f64, ratio: f64, most: f64) -> f64 {
     (w / ratio).min(most).round()
+}
+/// How wide what is compared stands, alone or `beside` a list.
+fn width(t: &Tokens, beside: bool) -> f64 {
+    let list = f64::from(t.metrics.chooser_list);
+    if beside { (list * 1.8).round() } else { list * 2. + 3. * f64::from(t.space.md) }
+}
+/// How wide one of two frames is in `w` points, and the tallest it gets.
+fn half(w: f64, t: &Tokens) -> (f64, f64) {
+    let half = ((w - Shape::new(t).pad) / 2.).floor();
+    (half, half * 1.1)
+}
+/// What drawing for the panel has to know of the place: how wide the stretch
+/// both of a clip are shown on is, in points, and one frame of a video in it;
+/// and the longer side of a frame of the composition, in pixels of a Retina
+/// screen, for one of `two` or the only one.
+pub fn room(t: &Tokens, ratio: f64, two: bool, beside: bool) -> ((f64, f64), u32) {
+    let s = Shape::new(t);
+    let w = width(t, beside) - 2. * s.inset;
+    let ratio = Spec { ratio, ..Spec::default() }.ratio();
+    let (one, most) = if two { half(w, t) } else { (w, w * 1.1) };
+    let longest = 2. * one.max(high(one, ratio, most));
+    let tall = (half(w, t).0 * 9. / 16. - s.heading - s.lane) / 2. - 2. * s.lane;
+    let film = (tall - f64::from(t.typography.body) - 6.) * 16. / 9.;
+    ((w - 2. * s.lane, film.max(16.)), longest as u32)
 }
 
 /// Everything in the panel; its size with room for the cards' shadows.
@@ -1000,159 +1196,73 @@ fn build(view: &View, t: &Tokens) -> NSSize {
     let state = view.ivars();
     let spec = state.spec.borrow().clone();
     // A picked row stays where it was pressed.
-    let kept = view.subviews().iter().find_map(|old| {
-        Some(old.downcast::<NSScrollView>().ok()?.contentView().bounds().origin)
-    });
+    let kept: Vec<_> = view.lists().iter().map(|list| list.contentView().bounds().origin).collect();
     for old in view.subviews().to_vec() {
         old.removeFromSuperview();
     }
-    *state.over.borrow_mut() = None;
-    *state.switch.borrow_mut() = None;
     let list = f64::from(t.metrics.chooser_list);
     let card = |x, w| Card { view, spec: &spec, t, s: Shape::new(t), x, w, mtm };
-    let Shape { shadow, gutter, pad, gap, radius, heading, .. } = Shape::new(t);
+    let Shape { shadow, gutter, pad, lane, radius, .. } = Shape::new(t);
+    let most = shadow + state.most.get();
     // The cards' grounds are put in first and take their size last.
     let ground = |x, w| {
         let ground = surface(at(x, shadow, w, 0.), t, &Shape::new(t), mtm);
         view.addSubview(&ground);
         move |bottom: f64| ground.setFrame(at(x, shadow, w, bottom - shadow))
     };
-    let ratio = spec.ratio();
-    let ink = spec.ink.unwrap_or(t.colors.accent);
-    let nested = |by: f32| f64::from(t.radius.nested(radius as f32, by));
-    let two = spec.sides.len() > 1;
-    let (width, bottom) = match spec.look {
-        _ if !spec.branches.is_empty() => {
-            let l = card(shadow, list);
-            let done = ground(l.x, l.w);
-            done(l.branches(shadow, kept));
-            let mut lowest = view.subviews().iter().map(|v| v.frame()).map(|f| f.origin.y + f.size.height).fold(0., f64::max);
-            let c = card(l.x + l.w + gutter, list * 1.6);
-            let done = ground(c.x, c.w);
-            let mut y = c.rule(c.heading(shadow)) + pad;
-            let w = c.w - 2. * pad;
-            let h = high(w, ratio, list);
-            if let Some(side) = spec.sides.first() {
-                let shown = c.picture(side, NSSize::new(w, h), nested(t.space.md));
-                shown.setFrame(at(c.x + pad, y, w, h));
+    let nested = f64::from(t.radius.nested(radius as f32, t.space.lg));
+    // Whose it is, how it looks and what changed, in one card.
+    let compared = |x: f64, w: f64, kept: Option<NSPoint>| {
+        let c = card(x, w);
+        let done = ground(c.x, c.w);
+        let y = c.heading(shadow);
+        let y = match spec.sides.as_slice() {
+            [] => y,
+            [one] => {
+                let w = c.inner();
+                let h = high(w, spec.ratio(), w * 1.1);
+                let last = state.last.borrow();
+                let came = last.as_ref().and_then(|last| last.sides.first()).is_some_and(|side| side.shown == Shown::Nothing);
+                let shown = c.picture(one, came, NSSize::new(w, h), nested);
+                shown.setFrame(at(c.left(), y, w, h));
                 view.addSubview(&shown);
+                y + h + pad
             }
-            y += h + pad;
-            if spec.rows() > 0 {
-                y = c.list(c.rule(y), 4.5, None);
-            }
-            y = c.foot(y);
-            done(y);
-            lowest = lowest.max(y);
-            (c.x + c.w - shadow, lowest)
-        }
-        _ if !two => {
-            let c = card(shadow, list + pad * 2.);
-            let done = ground(c.x, c.w);
-            let mut y = c.heading(shadow);
-            if let Some(side) = spec.sides.first() {
-                y = c.rule(y) + pad;
-                let w = c.w - 2. * pad;
-                let h = high(w, ratio, w);
-                let shown = c.picture(side, NSSize::new(w, h), nested(t.space.md));
-                shown.setFrame(at(c.x + pad, y, w, h));
-                view.addSubview(&shown);
-                y += h + pad;
-            }
-            y = c.foot(y);
-            done(y);
-            (c.w, y)
-        }
-        Look::Pair => {
-            let c = card(shadow, list * 2. + pad * 3.);
-            let done = ground(c.x, c.w);
-            let mut y = c.rule(c.heading(shadow));
-            let w = ((c.w - 3. * pad) / 2.).floor();
-            let h = high(w, ratio, w * 1.1);
-            for (n, side) in spec.sides.iter().take(2).enumerate() {
-                let x = c.x + pad + n as f64 * (w + pad);
-                let caption = c.caption(&side.caption, t.colors.muted);
-                line_of(&caption, x, y + gap / 2., heading, w);
-                view.addSubview(&caption);
-                let shown = c.picture(side, NSSize::new(w, h), nested(t.space.md));
-                shown.setFrame(at(x, y + gap / 2. + heading, w, h));
-                view.addSubview(&shown);
-                if spec.times {
-                    c.runs(side.runs, ink, x, y + gap / 2. + heading + h + gap, w);
-                }
-            }
-            y += gap / 2. + heading + h + pad + if spec.times { gap } else { 0. };
-            if spec.rows() > 0 {
-                y = c.list(c.rule(y), 6.5, kept);
-            }
-            y = c.foot(y);
-            done(y);
-            (c.w, y)
-        }
-        Look::Wipe => {
-            // What changed on its own card, as tall as it needs; the change
-            // picked on the one beside it.
-            let changes = (spec.rows() > 0).then(|| card(shadow, list - f64::from(t.metrics.chooser_rail)));
-            let x = changes.as_ref().map_or(shadow, |c| c.x + c.w + gutter);
-            let c = card(x, list * 2.);
-            let beside = changes.map(|l| (ground(l.x, l.w), l));
-            let done = ground(c.x, c.w);
-            let mut y = c.rule(c.heading(shadow)) + pad;
-            let w = c.w - 2. * pad;
-            let h = high(w, ratio, list * 1.2);
-            c.compare(at(c.x + pad, y, w, h), nested(t.space.md));
-            y += h + pad;
-            y = c.foot(y);
-            done(y);
-            if let Some((done, l)) = beside {
-                let rows = ((y - shadow) / l.s.row).floor();
-                done(l.list(shadow, rows, kept));
-            }
-            (c.x + c.w - shadow, y)
-        }
-        Look::Caption => {
-            let c = card(shadow, list * 2. - pad * 2.);
-            let done = ground(c.x, c.w);
-            // From edge to edge, under the card's own corners.
-            let h = high(c.w, ratio, list * 1.1);
-            let line = c.s.line;
-            let clip = Plain::new(at(c.x + line, shadow + line, c.w - 2. * line, h), mtm);
-            clip.setWantsLayer(true);
-            if let Some(layer) = clip.layer() {
-                layer.setMasksToBounds(true);
-                layer.setCornerRadius(radius - line);
-                use objc2_quartz_core::CACornerMask;
-                layer.setMaskedCorners(CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner);
-            }
-            c.compare(clip.frame(), 0.);
-            if let Some(over) = state.over.borrow().as_ref() {
-                clip.addSubview(over);
-                over.setFrameOrigin(NSPoint::ZERO);
-            }
-            view.addSubview(&clip);
-            let mut y = c.heading(c.rule(shadow + line + h));
-            if spec.rows() > 0 {
-                y = c.list(c.rule(y), 5.5, kept);
-            }
-            y = c.foot(y);
-            done(y);
-            (c.w, y)
-        }
+            _ => c.pair(y - pad / 2.) + pad,
+        };
+        let y = if spec.rows() > 0 { c.list(y - lane, most, kept) } else { y };
+        done(y);
+        (c.x + c.w - shadow, y)
     };
-    let small = spec.branches.iter().filter_map(|branch| branch.picture.clone());
-    *state.drawn.borrow_mut() = spec.sides.iter().filter_map(|side| side.picture.clone()).chain(small).collect();
-    *state.sides.borrow_mut() = spec.sides.clone();
+    let two = spec.sides.len() > 1;
+    let (width, bottom) = if spec.entries.is_empty() {
+        let w = if two { width(t, false) } else { list + pad * 2. };
+        compared(shadow, w, kept.first().copied())
+    } else {
+        let l = card(shadow, list);
+        let done = ground(l.x, l.w);
+        let lowest = l.entries(shadow, most, kept.first().copied());
+        done(lowest);
+        // Another one's rows start at the top.
+        let same = state.last.borrow().as_ref().is_some_and(|last| last.at == spec.at);
+        let (width, y) = compared(l.x + l.w + gutter, width(t, true), kept.get(1).copied().filter(|_| same));
+        (width, lowest.max(y))
+    };
+    view.soften();
+    *state.last.borrow_mut() = Some(spec);
     NSSize::new(width + 2. * shadow, bottom + shadow)
 }
 
-/// Clicks the panel's button in each look as `computer_use_panel` does, then
-/// as a person: what the first found, and how many commands each sent.
+/// Clicks the panel's button as `computer_use_panel` does, then as a person,
+/// for a pull and for a clash: what the first found, and how many commands
+/// each sent.
 pub fn click_versions_button(mtm: MainThreadMarker) -> Vec<(crate::synthetic_click::Clicked, [usize; 2])> {
-    let sides = ["Now", "After"].map(|caption| Side { caption: caption.into(), ..Side::default() });
-    let looks = [Look::Pair, Look::Wipe, Look::Caption].map(|look| {
+    let sides = ["Now", "After"].map(|caption| Side { caption: caption.into(), ..Side::default() }).to_vec();
+    let pull = Spec { title: "Ana Reyes".into(), button: Some("Pull".into()), sides, ..Spec::default() };
+    let clash = Spec { kind: Kind::Clash, ..pull.clone() };
+    let click = |spec: Spec| {
         let (sender, sent) = async_channel::unbounded();
-        let (title, button) = ("ana made changes".into(), Some("Pull into Main".into()));
-        let state = ViewState::new(Spec { look, title, button, sides: sides.to_vec(), ..Spec::default() }, sender);
+        let state = ViewState::new(spec, 600., sender);
         let view = View::new(state, NSSize::new(1., 1.), mtm);
         let size = build(&view, crate::scale());
         view.setFrameSize(size);
@@ -1177,8 +1287,8 @@ pub fn click_versions_button(mtm: MainThreadMarker) -> Vec<(crate::synthetic_cli
         window.setContentView(None);
         window.close();
         (clicked, [agents, persons])
-    });
-    looks.into()
+    };
+    vec![click(pull), click(clash)]
 }
 
 impl Host {
@@ -1209,7 +1319,7 @@ impl Host {
     /// one that is open. One of branches hangs from the branch's name.
     pub fn show_versions(&mut self, spec: Spec) {
         let mtm = self.window.mtm();
-        if self.versions.as_ref().is_some_and(|open| open.view.ivars().spec.borrow().command() != spec.command()) {
+        if self.versions.as_ref().is_some_and(|open| open.view.ivars().spec.borrow().kind != spec.kind) {
             self.close_versions();
         }
         if let Some(open) = self.versions.as_ref().filter(|open| open.floating.is_open()) {
@@ -1223,19 +1333,23 @@ impl Host {
             return;
         }
         // Off the window's end while its button is in the toolbar's overflow.
-        let button = if spec.branches.is_empty() { self.sync_button() } else { self.branch_button() };
+        let button = match spec.kind {
+            Kind::Sync | Kind::Clash => self.sync_button(),
+            Kind::Branches | Kind::History => self.branch_button().or_else(|| self.sync_button()),
+        };
         let from = button.unwrap_or_else(|| {
             let frame = self.window.frame();
             let bar = frame.size.height - self.window.contentLayoutRect().size.height;
             NSRect::new(NSPoint::new(frame.origin.x + frame.size.width, frame.origin.y + frame.size.height - bar), NSSize::ZERO)
         });
-        let state = ViewState::new(spec, self.sender.clone());
+        let most = self.window.frame().size.height * 0.75;
+        let state = ViewState::new(spec, most, self.sender.clone());
         let view = View::new(state.clone(), NSSize::new(1., 1.), mtm);
         let size = build(&view, &self.tokens);
         view.setFrameSize(size);
         view.setAccessibilityElement(true);
         view.setAccessibilityRole(Some(unsafe { NSAccessibilityPopoverRole }));
-        let said = if state.spec.borrow().branches.is_empty() { "Versions" } else { "Branches" };
+        let said = state.spec.borrow().kind.said();
         view.setAccessibilityLabel(Some(&NSString::from_str(said)));
         let weak = Rc::downgrade(&state);
         let floating = Floating::new(&self.window, said, from, &self.tokens, move || {
@@ -1291,5 +1405,14 @@ mod tests {
     fn a_tall_frame_keeps_the_panel_short() {
         assert_eq!(high(320., 16. / 9., 350.), 180.);
         assert_eq!(high(320., 9. / 16., 350.), 350.);
+    }
+    #[test]
+    fn what_goes_away_or_comes_is_where_only_the_other_version_runs() {
+        assert_eq!(clear_of([[10., 10.], [50., 10.], [50., 20.], [10., 20.]]), [[6., 6.], [54., 6.], [54., 24.], [6., 24.]]);
+        assert_eq!(beside([0., 1.], Some([0., 0.8])), [[0.8, 1.]], "cut from the end");
+        assert_eq!(beside([0.1, 0.4], Some([0.5, 0.8])), [[0.1, 0.4]], "moved clear of it");
+        assert_eq!(beside([0.1, 0.9], Some([0.3, 0.5])), [[0.1, 0.3], [0.5, 0.9]]);
+        assert!(beside([0.2, 0.5], Some([0., 0.8])).is_empty(), "it was longer");
+        assert_eq!(beside([0.2, 0.5], None), [[0.2, 0.5]], "it is new");
     }
 }

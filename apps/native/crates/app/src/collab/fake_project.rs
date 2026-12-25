@@ -1,8 +1,8 @@
 //! A shared project for tests and review launches: it stands as it is told
 //! to, takes a moment to push or pull, and asks the question it is told to
 //! ask. `powermove://review/collab/project/<state>` sets it.
-use super::{changes_panel::{Frame, Item, Way}, extensions::Used};
-use crate::sharing::{Ask, AskedRender, Done};
+use super::{changes_panel::Way, compared::{Frame, Item, Pair, stretch}, extensions::Used};
+use crate::{sharing::{Ask, AskedRender, Done}, versions::Clip};
 use pm_cloud_client::{
     Error, Result,
     shared::{
@@ -19,10 +19,11 @@ use pm_cloud_client::{
     },
 };
 use pm_kernel::{
-    project_changes::{About, Change, Kind},
+    project_changes::{About, Change, Kind, Shows},
     project_merge::{Conflict, ConflictKind},
 };
-use pm_shell::versions::Picture;
+use pm_panel_timeline::render::Label;
+use pm_shell::versions::{Picture, Strip};
 use pm_project_history::undone::TakenOut;
 use serde_json::{Value, json};
 use std::{
@@ -267,7 +268,7 @@ fn change() -> (ExtensionCloudId, ExtensionId, Sha1, Guests) {
     (cloud_id, id, tree, vec![stamp("Kit Lindqvist")].into())
 }
 /// Somebody, who else is in the project, and what `by` and this person changed.
-pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, [Vec<Item>; 2]) {
+pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, Vec<Item>) {
     let state = project().map(|made| made.state.clone()).unwrap_or_default();
     let change = |layer: &str, name: &str, did: &str, spans: [Option<[f64; 2]>; 2]| Change {
         kind: match did {
@@ -283,6 +284,11 @@ pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, [Vec<Item>; 2]) {
         parts: vec![],
         place: None,
         spans,
+        shows: match (layer, spans) {
+            ("audio", _) => Shows::Clip,
+            (_, [Some(was), Some(is)]) if was != is => Shows::Clip,
+            _ => Shows::Picture,
+        },
     };
     let stays = [Some([2., 8.]); 2];
     let theirs = match state.as_str() {
@@ -312,40 +318,48 @@ pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, [Vec<Item>; 2]) {
     // Each person's together, as they are read.
     let several = by.len().max(1);
     let mut theirs: Vec<Item> =
-        theirs.into_iter().enumerate().map(|(n, change)| Item { change, by: by.get(n % several).map(|who| who.name.clone()) }).collect();
+        theirs.into_iter().enumerate().map(|(n, change)| Item { change, by: by.get(n % several).map(|who| who.name.clone()), mine: false }).collect();
     theirs.sort_by_key(|item| by.iter().position(|who| Some(&who.name) == item.by.as_ref()));
-    let mine = mine.into_iter().map(|change| Item { change, by: None }).collect();
+    let mine: Vec<Item> = mine.into_iter().map(|change| Item { change, by: None, mine: true }).collect();
     let mut others: Vec<Who> = ["Ana Reyes", "Kit Lindqvist"].map(who).into();
     others.extend(by.iter().filter(|who| who.name == "Sam Okafor").cloned());
     if state == "alone" {
         others.clear();
     }
     let (come, go) = (matches!(way, Way::Pull | Way::Both), matches!(way, Way::Push | Way::Both));
-    (who("Robin Vale"), others, [if come { theirs } else { vec![] }, if go { mine } else { vec![] }])
+    let mut items = if come { theirs } else { vec![] };
+    items.extend(mine.into_iter().filter(|_| go));
+    (who("Robin Vale"), others, items)
 }
-/// The two sides while `shown` is looked at: `before.png` and `after.png` in
-/// the folder `PM_REVIEW_FRAMES` names, `tall-…` for "long", and a sound's levels.
-pub fn frames(shown: Option<&Item>) -> (Frame, Frame) {
+/// Both sides of `shown`: `before.png` and `after.png` in the folder
+/// `PM_REVIEW_FRAMES` names, `tall-…` for "long", or a clip `w` points wide.
+pub fn pair(shown: Option<&Item>, (w, _): (f64, f64)) -> Pair {
     let state = project().map(|made| made.state.clone()).unwrap_or_default();
-    let [was, is] = shown.map_or([None; 2], |item| item.change.spans);
-    if let Some([from, to]) = shown.and_then(Item::heard) {
-        let heard = |span: Option<[f64; 2]>| {
-            let level = |n: usize| {
-                let at = from + (to - from) * n as f64 / 56.;
-                let rings = 1. - (at % 1.5) / 1.6;
-                let loud = rings * (0.75 + 0.25 * (n as f64 * 2.4).sin());
-                span.filter(|[from, to]| (*from..*to).contains(&at)).map_or(0., |_| loud as f32)
+    let clip = shown.filter(|item| item.change.shows == Shows::Clip);
+    if let Some((item, [from, to])) = clip.and_then(|item| Some((item, stretch(&item.change)?))) {
+        let kind = item.change.layer_type.clone().unwrap_or_default();
+        let of = |span: Option<[f64; 2]>| {
+            let runs = span?.map(|at| (at - from) / (to - from));
+            let ring = |n: usize| {
+                let at = n as f64 / w / 2. * (to - from);
+                ((1. - (at % 1.5) / 1.6) * (0.55 + 0.15 * (n as f64 * 2.4).sin())) as f32
             };
-            Frame::Heard((0..56).map(level).collect())
+            let wave = || vec![(0..((runs[1] - runs[0]) * w * 2.) as usize).map(ring).collect()];
+            Some(Clip {
+                label: Label::for_layer(&kind, None),
+                strip: Strip { name: item.change.name.clone(), runs, wave: (kind == "audio").then(wave), ..Strip::default() },
+                gain: 1.,
+                here: true,
+            })
         };
-        return (heard(was), heard(is));
+        let [before, after] = item.change.spans.map(|span| Frame::Clip(of(span)));
+        return Pair { before, after, lacks: None };
     }
     let around = |of: Option<[f64; 2]>| {
         of?;
         let [x, y, w, h] = match shown?.change.layer_type.as_deref()? {
             "text" => [0.24, 0.31, 0.58, 0.16],
-            "image" => [0.75, 0.15, 0.08, 0.13],
-            _ => [0., 0., 1., 1.],
+            _ => return None,
         };
         Some([[x, y], [x + w, y], [x + w, y + h], [x, y + h]])
     };
@@ -355,12 +369,14 @@ pub fn frames(shown: Option<&Item>) -> (Frame, Frame) {
         let file = std::path::Path::new(&folder).join(format!("{tall}{side}.png"));
         Some(Frame::Drawn(Picture(Arc::new(std::fs::read(file).ok()?)), around(span)))
     };
+    let [was, is] = shown.map_or([None; 2], |item| item.change.spans);
     let before = of("before", was).unwrap_or_default();
-    match state.as_str() {
-        "loading" => (before, Frame::Drawing),
-        "missing" => (before, Frame::Missing("No picture of this version".into())),
-        _ => (before, of("after", is).unwrap_or_default()),
-    }
+    let after = match state.as_str() {
+        "loading" => Frame::Drawing,
+        "missing" => Frame::Missing("No picture of this version".into()),
+        _ => of("after", is).unwrap_or_default(),
+    };
+    Pair { before, after, lacks: None }
 }
 impl Made {
     pub fn check(&self) -> Result<Option<State>> {

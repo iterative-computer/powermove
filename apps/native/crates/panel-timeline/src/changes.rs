@@ -102,14 +102,13 @@ impl Mark {
     }
 }
 
-/// Whose changes a pull brought in, and the colour they are shown in.
+/// Whose changes a pull brought in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct By {
     /// "ana", or "ana and kit".
     pub name: String,
     /// Their picture, as the painter knows it.
     pub avatar: serde_json::Value,
-    pub color: u32,
 }
 /// One change of a pull, wherever in the project it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -586,7 +585,8 @@ pub fn ops(
         let Some(op) = clips.get(mark.layer.as_str()) else { continue };
         let by = mark.by.as_ref().or(review.by.as_ref());
         let color = match (by, mark.treatment) {
-            (Some(by), _) => by.color,
+            // The face says who.
+            (Some(_), _) => t.colors.text,
             (None, Treatment::Added) => t.colors.success,
             (None, Treatment::Changed) => t.strip(t.colors.labels.blue, StripState::Rest).bottom,
         };
@@ -1251,11 +1251,11 @@ mod tests {
         assert_eq!(r.ghosts[0].title(), "Pause · 0.8 s");
     }
     #[test]
-    fn a_pull_is_marked_in_whose_colour_it_is_and_steps_through_every_change() {
+    fn a_pull_is_marked_with_whose_it_is_and_steps_through_every_change() {
         let (f, t) = frame();
         let stop = |layer: Option<&str>, at| Stop { composition: "main".into(), layer: layer.map(Into::into), at };
         let r = Review {
-            by: Some(By { name: "ana".into(), avatar: json!({"face": "pip"}), color: 0x2f8f6b }),
+            by: Some(By { name: "ana".into(), avatar: json!({"face": "pip"}) }),
             stops: vec![stop(None, 9.), stop(Some("C"), 5.)],
             ghosts: vec![],
             ..review()
@@ -1265,7 +1265,7 @@ mod tests {
         assert_eq!(r.steps(|_| None), [(9., Step::Stop(0)), (5., Step::Stop(1))]);
         let ops = ops(&f, &r, &Looking::default(), false, &t);
         let find = |id: &str| ops.iter().find(|op| op.id == id).unwrap();
-        assert_eq!(find("change:C").color, 0x2f8f6b);
+        assert_eq!(find("change:C").color, t.colors.text);
         assert_eq!(find("change:C").detail["tooltip"], "Changed by ana: Scale 100% → 110%");
         assert_eq!(find("change-who:C").detail["face"], "pip");
     }

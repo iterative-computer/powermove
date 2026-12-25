@@ -5,7 +5,8 @@
 use super::{
     ask_sheet::{self, Said, Words},
     avatars,
-    changes_panel::{Frame, Item, LONGEST, draw, row, side_of},
+    changes_panel::ago,
+    compared::{Compared, Item, Place},
     conflict_sheet::counted,
     form::Form,
 };
@@ -18,11 +19,13 @@ use crate::{
 };
 use gpui::{AppContext as _, Context, WeakEntity};
 use pm_cloud_client::shared::Answers;
+use pm_design::Tokens;
+use pm_kernel::{project_changes::Change, project_merge};
 use pm_project_history::{Branch, BranchId, ProjectHistory};
 use pm_shell::{
     MenuEntry,
     avatar::{Avatar, Person},
-    versions::{self as shown, Group, Picture, Spec},
+    versions::{Entry, Kind, Picture, Spec},
 };
 use std::{
     collections::BTreeMap,
@@ -37,8 +40,11 @@ const SMALL: u32 = 192;
 
 struct One {
     branch: Branch,
-    /// What it has that Main doesn't.
-    items: Vec<Item>,
+    /// Main without and with it; Main itself, and one Main has all of, by what
+    /// its last version changed.
+    two: Compared,
+    /// How much it has that Main doesn't.
+    new: usize,
     /// Who made those, or its newest version, the last one first.
     by: Vec<String>,
     small: Option<Picture>,
@@ -53,10 +59,6 @@ impl One {
 struct Listed {
     all: Vec<One>,
     at: usize,
-    /// The change its picture shows.
-    lit: Option<usize>,
-    large: Frame,
-    ratio: f64,
     /// The people of the project, by name.
     people: BTreeMap<String, Person>,
 }
@@ -66,11 +68,17 @@ pub struct Branches {
     versions: Versions,
     /// Ends what is still drawn for it.
     stop: Arc<AtomicBool>,
-    turn: u64,
 }
 impl Drop for Branches {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Branches {
+    pub(super) fn compared(&mut self, n: usize) -> Option<(&mut Compared, Option<Versions>, bool)> {
+        let picked = self.known.at == n;
+        Some((&mut self.known.all.get_mut(n)?.two, Some(self.versions.clone()), picked))
     }
 }
 
@@ -82,64 +90,88 @@ fn standing(history: &ProjectHistory) -> Option<String> {
     let open = all.iter().find(|branch| branch.current).map(|branch| branch.name.clone());
     (shared || all.len() > 1).then(|| open.unwrap_or_else(|| "Main".into()))
 }
-fn read(history: &ProjectHistory, versions: &Versions) -> Result<Vec<One>, String> {
+fn read(history: &ProjectHistory, versions: &Versions, ratio: f64) -> Result<Vec<One>, String> {
     let said = |e: pm_project_history::Error| e.to_string();
     let all = history.branches().map_err(said)?;
-    let main = all.iter().find(|branch| branch.id.is_main()).map(|branch| branch.newest.id);
+    let main = all.iter().find(|branch| branch.id.is_main()).cloned();
+    let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item { change, by: None, mine: true }).collect::<Vec<_>>();
     let one = |branch: Branch| {
-        let mut one = One { by: vec![pm_project_history::person(&branch.newest.author).to_owned()], items: vec![], small: None, branch };
-        let Some(main) = main.filter(|_| !one.branch.id.is_main()) else { return Ok(one) };
-        let newest = one.branch.newest.id;
-        if let Some(base) = history.merge_base(main, newest).map_err(said)? {
-            let changes = versions.changes(&State::Version(base), &one.state())?;
-            one.items = changes.into_iter().map(|change| Item { change, by: None }).collect();
+        let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
+        let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), branch };
+        let (newest, is) = (one.branch.newest.id, one.state());
+        if let Some(main) = main.as_ref().filter(|main| main.id != one.branch.id)
+            && let Some(base) = history.merge_base(main.newest.id, newest).map_err(said)?
+        {
+            let items = mine(versions.changes(&State::Version(base), &is)?);
+            one.new = items.len();
             for author in history.authors(Some(base), newest).map_err(said)?.into_values() {
                 if !one.by.contains(&author) {
                     one.by.push(author);
                 }
             }
+            if one.new > 0 {
+                let was = if main.current { State::Open } else { State::Version(main.newest.id) };
+                let [from, ours, theirs] = [&State::Version(base), &was, &is].map(|state| versions.files(state));
+                // What both changed stays as Main has it, until it is asked.
+                let merged = project_merge::merge(&*from?, &*ours?, &*theirs?, &BTreeMap::new()).map_err(|e| e.to_string())?;
+                one.two.read([Some(was), Some(State::Files(Arc::new(merged.files)))], items);
+                return Ok(one);
+            }
+        }
+        match one.branch.newest.parent.map(State::Version) {
+            Some(was) => {
+                let items = mine(versions.changes(&was, &is)?);
+                one.two.read([Some(was), Some(is)], items);
+            }
+            None => one.two.read([None, Some(is)], vec![]),
         }
         Ok(one)
     };
     all.into_iter().map(one).collect()
-}
-fn when(branch: &Branch) -> String {
-    let at = std::time::Duration::from_secs(branch.newest.time.max(0) as u64);
-    crate::error_log::age(std::time::UNIX_EPOCH + at)
 }
 impl Listed {
     fn picked(&self) -> &One {
         &self.all[self.at]
     }
 }
-fn spec(open: &Listed) -> Spec {
-    let list = open.all.iter().map(|one| shown::Branch {
-        name: one.branch.name.clone(),
-        about: format!("{}, {}", pm_project_history::person(&one.branch.newest.author), when(&one.branch)),
-        aside: if one.items.is_empty() { String::new() } else { counted(one.items.len(), "change") },
-        current: one.branch.current,
-        picture: one.small.clone(),
+fn spec(open: &Listed, t: &Tokens) -> Spec {
+    let list = open.all.iter().map(|one| {
+        let (branch, when) = (&one.branch, ago(one.branch.newest.time));
+        Entry {
+            name: branch.name.clone(),
+            about: format!("{} · {when}", pm_project_history::person(&branch.newest.author)),
+            aside: if one.new > 0 { counted(one.new, "change") } else { String::new() },
+            current: branch.current,
+            picture: one.small.clone(),
+            ..Entry::default()
+        }
     });
     let one = open.picked();
-    let (main, new) = (one.branch.id.is_main(), !one.items.is_empty());
+    let (main, new) = (one.branch.id.is_main(), one.new > 0);
     let person = |name: &String| {
         open.people.get(name).cloned().unwrap_or_else(|| Person { name: name.clone(), avatar: Avatar::Unknown })
     };
-    let rows = one.items.iter().map(|item| row(&item.change)).collect();
+    let (groups, lit) = one.two.groups(|_| String::new());
     Spec {
-        branches: list.collect(),
+        kind: Kind::Branches,
+        entries: list.collect(),
         at: open.at,
+        more: Some("New Branch…".into()),
         people: one.by.iter().map(person).collect(),
-        title: match (main, new) {
-            (true, _) => "Main".into(),
-            (false, true) => format!("{} not in Main", counted(one.items.len(), "change")),
+        title: one.branch.name.clone(),
+        note: match (main, new) {
+            (true, _) => ago(one.branch.newest.time),
+            (false, true) => format!("{} not in Main", counted(one.new, "change")),
             (false, false) => "Main has all of it".into(),
         },
-        aside: when(&one.branch),
-        sides: vec![side_of(&one.branch.name, &open.large)],
-        ratio: open.ratio,
-        groups: if new { vec![Group { rows, ..Group::default() }] } else { vec![] },
-        lit: open.lit,
+        sides: match (new, one.branch.newest.parent) {
+            (true, _) => one.two.sides("Main", "After", t),
+            (false, Some(_)) => one.two.sides("Before", "Now", t),
+            (false, None) => one.two.one("Now", t),
+        },
+        ratio: one.two.ratio,
+        groups,
+        lit,
         button: match (one.branch.current, main, new) {
             (false, ..) => Some("Open".into()),
             (true, false, true) => Some("Merge into Main".into()),
@@ -179,26 +211,30 @@ impl Controller {
         let Some(action) = args.first().and_then(|action| action.as_str()) else {
             return self.open_branches(cx);
         };
-        let picked = self.sync.branches.as_ref().map(|open| open.known.picked()).map(|one| (one.branch.clone(), !one.items.is_empty()));
+        let picked = self.sync.branches.as_ref().map(|open| open.known.picked()).map(|one| (one.branch.clone(), one.new > 0));
         match (action, picked) {
-            ("new", _) => {
+            ("more", _) => {
                 self.host.borrow_mut().close_versions();
                 self.new_branch(cx);
             }
             ("pick" | "menu", Some(_)) => {
                 let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known).filter(|open| at < open.all.len()) else { return };
                 if open.at != at {
-                    (open.at, open.lit, open.large) = (at, None, Frame::Drawing);
-                    self.draw_branch(cx);
+                    open.at = at;
+                    self.show_branches();
+                    self.draw_compared(Place::Branch(at), cx);
                 }
                 if action == "menu" {
                     self.branch_menu();
                 }
             }
             ("look", Some(_)) => {
-                let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known).filter(|open| open.lit != Some(at)) else { return };
-                open.lit = Some(at);
-                self.draw_branch(cx);
+                let Some(open) = self.sync.branches.as_mut().map(|open| &mut open.known) else { return };
+                let picked = open.at;
+                if open.all[picked].two.pick(at) {
+                    self.show_branches();
+                    self.draw_compared(Place::Branch(picked), cx);
+                }
             }
             ("go", Some((branch, _))) if !branch.current => self.do_with_branch(Ask::Switch(branch.id), cx),
             ("go" | "other", Some((branch, true))) => {
@@ -235,16 +271,21 @@ impl Controller {
         people.extend(avatars::people(&by.unwrap_or_default()).into_iter().map(|one| (one.name.clone(), one)));
         let work = {
             let versions = versions.clone();
-            cx.background_spawn(async move { read(&history, &versions) })
+            let ratio = self.frame_ratio();
+            cx.background_spawn(async move { read(&history, &versions, ratio) })
         };
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
             let _ = this.update(cx, |v, cx| match read {
                 Ok(all) if !all.is_empty() => {
                     let at = all.iter().position(|one| one.branch.current).unwrap_or(0);
-                    let known = Listed { all, at, lit: None, large: Frame::Drawing, ratio: v.frame_ratio(), people };
-                    v.sync.branches = Some(Branches { known, versions, stop: Arc::default(), turn: 0 });
-                    v.draw_branch(cx);
+                    let known = Listed { all, at, people };
+                    let others: Vec<usize> = (0..known.all.len()).filter(|n| *n != at).collect();
+                    v.sync.branches = Some(Branches { known, versions, stop: Arc::default() });
+                    v.show_branches();
+                    v.draw_compared(Place::Branch(at), cx);
+                    // Each opens on its pictures.
+                    others.into_iter().for_each(|n| v.draw_compared(Place::Branch(n), cx));
                     v.draw_small(cx);
                     v.name_people(cx);
                 }
@@ -254,35 +295,12 @@ impl Controller {
         })
         .detach();
     }
-    fn show_branches(&mut self) {
-        let Some(spec) = self.sync.branches.as_ref().map(|open| spec(&open.known)) else { return };
-        self.host.borrow_mut().show_versions(spec);
-    }
-    /// The picked branch where its lit change shows, or at the playhead.
-    fn draw_branch(&mut self, cx: &mut Context<Self>) {
-        let now = self.time();
+    pub(super) fn show_branches(&mut self) {
         let Some(open) = &mut self.sync.branches else { return };
-        let one = open.known.picked();
-        let item = open.known.lit.and_then(|lit| one.items.get(lit)).cloned();
-        let place = item.as_ref().and_then(|item| item.change.place.clone());
-        let (composition, time) = place.map_or((None, now), |place| (Some(place.composition), place.at));
-        let want = Want { state: one.state(), composition, time, longest: LONGEST };
-        open.turn += 1;
-        let (turn, stop, versions) = (open.turn, open.stop.clone(), open.versions.clone());
-        self.show_branches();
-        let work = cx.background_spawn(async move { draw(&versions, &want, item.as_ref(), &|| stop.load(Ordering::Relaxed)) });
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let (frame, _) = work.await;
-            let _ = this.update(cx, |v, _| {
-                let Some(open) = v.sync.branches.as_mut().filter(|open| open.turn == turn) else { return };
-                if let Frame::Drawn(picture, _) = &frame {
-                    open.known.ratio = picture.ratio().unwrap_or(open.known.ratio);
-                }
-                open.known.large = frame;
-                v.show_branches();
-            });
-        })
-        .detach();
+        let at = open.known.at;
+        open.known.all[at].two.follow();
+        let spec = spec(&open.known, &self.host.borrow().tokens);
+        self.host.borrow_mut().show_versions(spec);
     }
     /// Every branch's own small picture, one after another.
     fn draw_small(&mut self, cx: &mut Context<Self>) {
@@ -398,7 +416,7 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_kernel::project_changes::{About, Change, Kind};
+    use super::super::compared::tests::change;
     use pm_project_history::{ObjectId, Version};
 
     fn one(name: &str, by: &str, current: bool, changes: usize) -> One {
@@ -408,45 +426,43 @@ mod tests {
         };
         let none = ObjectId::from_hex("a".repeat(40).as_bytes()).unwrap();
         let newest = Version { id: none, tree: none, parent: None, author: by.into(), local: true, agent: false, time: 0, message: String::new() };
-        let change = |n: usize| Change {
-            kind: Kind::Changed,
-            about: About::Layer,
-            layer_type: Some("text".into()),
-            id: n.to_string(),
-            name: format!("Title {n}"),
-            line: format!("Title {n}: text changed"),
-            parts: vec![],
-            place: None,
-            spans: [None; 2],
-        };
+        let change = |n: usize| change(&format!("Title {n}"), &format!("Title {n}: text changed"), "text");
         One {
             branch: Branch { id, name: name.into(), newest, cloud: None, current, was_here: true },
-            items: (0..changes).map(|n| Item { change: change(n), by: None }).collect(),
+            two: {
+                let mut two = Compared::default();
+                two.read([None, None], (0..changes).map(|n| Item { change: change(n), by: None, mine: true }).collect());
+                two
+            },
+            new: changes,
             by: vec![by.into()],
             small: None,
         }
     }
     fn listed(at: usize, all: Vec<One>) -> Listed {
-        Listed { all, at, lit: None, large: Frame::Drawing, ratio: 0., people: BTreeMap::new() }
+        Listed { all, at, people: BTreeMap::new() }
+    }
+    fn said(open: &Listed) -> Spec {
+        spec(open, &Tokens::new(pm_design::Scheme::Light, Default::default()))
     }
     #[test]
     fn a_branch_says_what_main_lacks_and_offers_what_can_be_done_with_it() {
         let all = || vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 3)];
-        let main = spec(&listed(0, all()));
+        let main = said(&listed(0, all()));
         assert_eq!((main.title.as_str(), &main.button, &main.other), ("Main", &None, &None), "it is open already");
-        let red = spec(&listed(1, all()));
-        assert_eq!(red.title, "3 changes not in Main");
+        let red = said(&listed(1, all()));
+        assert_eq!((red.title.as_str(), red.note.as_str()), ("Red Titles", "3 changes not in Main"));
         assert_eq!((red.button.as_deref(), red.other.as_deref()), (Some("Open"), Some("Merge into Main")));
-        assert_eq!(red.branches[1].aside, "3 changes");
-        assert!(red.branches[1].about.starts_with("Ana, "));
+        assert_eq!(red.entries[1].aside, "3 changes");
+        assert!(red.entries[1].about.starts_with("Ana · "));
         assert_eq!(red.people[0].name, "Ana");
     }
     #[test]
     fn the_open_branch_only_merges_and_one_that_is_merged_only_opens() {
-        let here = spec(&listed(1, vec![one("Main", "Robin", false, 0), one("Red Titles", "Ana", true, 1)]));
+        let here = said(&listed(1, vec![one("Main", "Robin", false, 0), one("Red Titles", "Ana", true, 1)]));
         assert_eq!((here.button.as_deref(), here.other), (Some("Merge into Main"), None));
-        let done = spec(&listed(1, vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 0)]));
-        assert_eq!((done.button.as_deref(), done.other, done.title.as_str()), (Some("Open"), None, "Main has all of it"));
+        let done = said(&listed(1, vec![one("Main", "Robin", true, 0), one("Red Titles", "Ana", false, 0)]));
+        assert_eq!((done.button.as_deref(), done.other, done.note.as_str()), (Some("Open"), None, "Main has all of it"));
         assert!(done.groups.is_empty());
     }
 }
