@@ -702,6 +702,8 @@ impl Controller {
                     self.pull_took(Took { went, label: arrived.label.clone() }, merged, cx);
                     seen = quiet;
                 }
+                // The titlebar says which branch is open.
+                seen |= quiet && matches!(ask, Ask::Switch(_) | Ask::NewBranch(..));
                 self.show_arrived(arrived, cx);
                 Some(text).filter(|text| !text.is_empty())
             }
