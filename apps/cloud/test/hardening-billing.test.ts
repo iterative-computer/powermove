@@ -4,6 +4,7 @@ import { expect, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
 import { withData } from './db';
 import { billing, priceId, stack, subscribe, type Stack } from './billing-helpers';
+import { workspacePlan } from '../src/billing/workspace-plan';
 import { billingReversals, creditLedger, subscriptions } from '../src/db/schema';
 import { seedSession } from './helpers';
 import type { Data } from '../src/db/client';
@@ -147,6 +148,12 @@ test('10. one pending Checkout per account, reused until it expires; a second su
       const state = await billing(s);
       expect(state.status).toBe('active');
       expect(state.credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
+      // The refund is remembered, and takes nothing from the plan that is still paid.
+      expect((await data.db.select().from(billingReversals)).map(({ invoiceId }) => invoiceId)).toEqual([firstInvoice(s, newer!.id).id]);
+      expect(await workspacePlan(data.db, s.user.workspaceId!)).toBe('aerolite');
+      // What is taken back of the plan itself still ends it.
+      await s.stripe.refund(firstInvoice(s, older!.id).id);
+      expect(await workspacePlan(data.db, s.user.workspaceId!)).toBeNull();
     } finally { await s.stop(); }
   }));
 
