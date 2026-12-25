@@ -283,25 +283,32 @@ export async function recordGrant(db: Db, grant: { workspaceId: string; userId: 
   return rows.length === 1 && !reversed;
 }
 
-/** Reverses an invoice (refunded, disputed, voided, uncollectible), once: records it, and revokes every grant of
-    its period, so the period's remaining credits are zero. Returns whether this call recorded it. */
-export async function reverseInvoice(db: Db, { periodStart, ...reversal }: { invoiceId: string; workspaceId: string; userId: string | null; reason: string; eventId: string; /** The period it paid for, when it isn't granted yet. */ periodStart: Date | null }): Promise<boolean> {
-  const [grant] = await db.select({ periodStart: creditLedger.periodStart }).from(creditLedger)
-    .where(and(eq(creditLedger.idempotencyKey, `invoice:${reversal.invoiceId}`), eq(creditLedger.workspaceId, reversal.workspaceId))).limit(1);
-  const recorded = await db.insert(billingReversals).values({ ...reversal, periodStart: grant?.periodStart ?? periodStart }).onConflictDoNothing().returning({ id: billingReversals.invoiceId });
+/** Reverses an invoice (refunded, disputed, voided, uncollectible), once: records it, and revokes every grant its
+    subscription had for its period, so the period's remaining credits are zero. Returns whether this call recorded it. */
+export async function reverseInvoice(db: Db, { periodStart, beside = false, ...reversal }: { invoiceId: string; workspaceId: string; userId: string | null; reason: string; eventId: string; /** The period it paid for, when it isn't granted yet. */ periodStart: Date | null; /** It paid for a subscription beside the plan: no period of the plan's is unpaid now. */ beside?: boolean }): Promise<boolean> {
+  const grant = await grantOf(db, reversal);
+  const recorded = await db.insert(billingReversals).values({ ...reversal, periodStart: beside ? null : grant?.periodStart ?? periodStart }).onConflictDoNothing().returning({ id: billingReversals.invoiceId });
   if (grant?.periodStart) {
     // The period's plan credits only: extra usage is never part of a plan invoice.
     await db.update(creditLedger).set({ revokedAt: sql`now()` })
-      .where(and(eq(creditLedger.workspaceId, reversal.workspaceId), isPlanGrant, eq(creditLedger.periodStart, grant.periodStart), isNull(creditLedger.revokedAt)));
+      .where(and(grant.sameSubscription, eq(creditLedger.periodStart, grant.periodStart), isNull(creditLedger.revokedAt)));
   }
   return recorded.length === 1;
+}
+/** The period an invoice was granted, and the plan grants of the same subscription. */
+async function grantOf(db: Db, { invoiceId, workspaceId }: { invoiceId: string; workspaceId: string }) {
+  const [grant] = await db.select({ periodStart: creditLedger.periodStart, subscriptionId: creditLedger.subscriptionId }).from(creditLedger)
+    .where(and(eq(creditLedger.idempotencyKey, `invoice:${invoiceId}`), eq(creditLedger.workspaceId, workspaceId))).limit(1);
+  return grant && { periodStart: grant.periodStart, sameSubscription: and(eq(creditLedger.workspaceId, workspaceId), isPlanGrant, sql`${creditLedger.subscriptionId} is not distinct from ${grant.subscriptionId}`) };
 }
 
 /** Undoes `reverseInvoice`, for a dispute the bank decided for us: the period is paid again, with the credits it brought. */
 export async function restoreInvoice(db: Db, invoiceId: string): Promise<void> {
   const [was] = await db.delete(billingReversals).where(and(eq(billingReversals.invoiceId, invoiceId), like(billingReversals.reason, 'charge.dispute.%'))).returning();
+  if (!was?.periodStart) return;
+  const grant = await grantOf(db, was);
   // All that `reverseInvoice` revoked: another invoice's grant for the same period too.
-  if (was?.periodStart) await db.update(creditLedger).set({ revokedAt: null }).where(and(eq(creditLedger.workspaceId, was.workspaceId), isPlanGrant, eq(creditLedger.periodStart, was.periodStart), sql`not exists (select 1 from billing_reversals r where r.workspace_id = ${outer(creditLedger.workspaceId)} and r.period_start = ${outer(creditLedger.periodStart)})`));
+  if (grant) await db.update(creditLedger).set({ revokedAt: null }).where(and(grant.sameSubscription, eq(creditLedger.periodStart, was.periodStart), sql`not exists (select 1 from billing_reversals r where r.workspace_id = ${outer(creditLedger.workspaceId)} and r.period_start = ${outer(creditLedger.periodStart)})`));
 }
 
 /** Credits already granted for the period that starts at `start`, revoked ones included (a reversed period gets no

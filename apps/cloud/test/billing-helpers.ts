@@ -196,6 +196,11 @@ export async function pay(s: Stack, r: Response) {
 export const cards = (s: Stack, customer: string) => [...s.stripe.state.paymentMethods.values()].filter(card => card.customer === customer).length;
 export const invoiceOf = (s: Stack, subscription: string) => [...s.stripe.state.invoices.values()].filter(invoice => invoice.parent?.subscription_details.subscription === subscription).at(-1)!.id as string;
 
+/** A Checkout of the same customer that the Worker's records know nothing of. */
+export const elsewhere = async (s: Stack, customer: string) => ((await (await fetch(`${s.stripe.url}/v1/checkout/sessions`, {
+  method: 'POST', headers: { authorization: `Bearer ${s.env.STRIPE_SECRET_KEY}`, 'content-type': 'application/x-www-form-urlencoded' },
+  body: new URLSearchParams({ mode: 'subscription', customer, 'line_items[0][price]': priceId(s.stripe, 'powermove_aerolite_monthly'), 'line_items[0][quantity]': '1', success_url: 'https://x/s', cancel_url: 'https://x/c' }),
+})).json()) as { id: string }).id;
 /** What Stripe sends doesn't arrive while this runs. */
 export const unheard = async (s: Stack, run: () => Promise<unknown>) => { const secret = s.env.STRIPE_WEBHOOK_SECRET; s.env.STRIPE_WEBHOOK_SECRET = 'whsec_other'; try { await run(); } finally { s.env.STRIPE_WEBHOOK_SECRET = secret; } };
 

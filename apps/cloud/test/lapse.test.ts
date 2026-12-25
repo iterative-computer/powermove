@@ -5,7 +5,7 @@ import { runGc } from '../src/gc';
 import { runLapses } from '../src/lapse';
 import { sha256Hex } from '@powermove/registry/git';
 import { sweepStorage } from '../src/sweep';
-import { answer, checkout, invoiceOf, pay, state, unheard } from './billing-helpers';
+import { answer, checkout, elsewhere, invoiceOf, later, pay, state, unheard } from './billing-helpers';
 import { withData } from './db';
 import { GB, on, type Studio } from './storage-fixture';
 import { bytesOf, commitOf, mediaForm, pushed, studio as sync, type Files } from './sync-fixture';
@@ -124,6 +124,20 @@ test('a disputed plan has 7 days, and winning it back in time keeps everything; 
   expect([await t.fate(file), await ending(t)]).toEqual(['stored', null]);
   await t.s.stripe.refund(invoice); await runGc(data, t.s.env);
   expect(await ending(t)).toEqual(['plan', 30]);
+}));
+
+test('a second subscription that is undone, or disputed, ends nothing; a dispute of the plan beside it is still one', on(async (t, data) => {
+  removing(t);
+  const file = await t.footage(10);
+  await later();
+  const session = await elsewhere(t.s, t.customer);
+  await t.s.stripe.pay(session);
+  const subscription = t.s.stripe.state.sessions.get(session)!.subscription as string;
+  expect(t.s.stripe.state.subscriptions.get(subscription)!.status).toBe('canceled');
+  await t.s.stripe.dispute(invoiceOf(t.s, subscription)); await runGc(data, t.s.env);
+  expect([await t.fate(file), await ending(t)]).toEqual(['stored', null]);
+  await t.s.stripe.dispute(invoiceOf(t.s, t.subscription)); await runGc(data, t.s.env);
+  expect(await ending(t)).toEqual(['plan', 7]);
 }));
 
 test('storage past the plan lasts as long as what was paid for it; the plan keeps the rest', on(async (t, data) => {
