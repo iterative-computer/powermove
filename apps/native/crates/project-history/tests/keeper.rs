@@ -2,7 +2,7 @@
 //! back as an edit, and a kill at any moment leaves the file and its history
 //! telling the same story. Nobody is signed in anywhere here. Synthetic
 //! projects only.
-use pm_kernel::project_files::SharedProjectFiles;
+use pm_kernel::project_files::{ProjectFiles as _, SharedProjectFiles, Sources};
 use pm_kernel::{persistence::DiskFormat, session::*, *};
 use pm_kernel::project_fonts::*;
 use pm_model::json::to_canonical_string;
@@ -1007,4 +1007,89 @@ fn what_is_imported_is_noted_as_the_persons() {
     assert_eq!(brought.files, [sha256].into());
     assert_eq!(brought.links, [clip].into());
     assert!(brought.sequences.is_empty());
+}
+
+/// Projects from before any of this was kept name files nobody noted.
+#[test]
+fn what_the_library_had_before_is_the_persons_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let clip = at("clip.mov");
+    std::fs::write(&clip, "frames").unwrap();
+    let of = |id: &str| {
+        let asset = format!(r#""assets":{{"a":{{"id":"a","name":"clip","kind":"video","sourcePath":{clip:?}}}}}"#);
+        PROJECT.replace(r#""id":"p""#, &format!(r#""id":"{id}""#)).replace(r#""assets":{}"#, &asset)
+    };
+    let mut old = kernel(dir.path(), None, None);
+    for id in ["mine", "changed", "moved"] {
+        std::fs::write(at(id), of(id)).unwrap();
+        open(&mut old, id, SessionSource::File(at(id)));
+    }
+    for id in ["unsaved", "mixed", "from"] {
+        open(&mut old, id, SessionSource::New(parse(&of(id)).unwrap()));
+    }
+    drop(old);
+
+    let mut app = App::start(dir.path());
+    let kept = || std::fs::read_dir(at("project-history")).unwrap().count();
+    assert_eq!(kept(), 1, "only noted");
+    std::fs::rename(at("moved"), at("moved-too")).unwrap();
+    std::fs::write(at("changed"), of("changed").replace("mine", "changed")).unwrap();
+    std::fs::write(at("sent"), of("sent")).unwrap();
+    std::fs::copy(at("mine"), at("copy")).unwrap();
+    let asks = |app: &App, id: &str| {
+        app.log(id);
+        history(&app.profile, id).unasked().unwrap().len()
+    };
+    // The copy is opened first, as if it were the project it says it is.
+    for (file, id, asked) in [
+        ("copy", "mine", 1), ("changed", "changed", 1), ("sent", "sent", 1), ("moved-too", "moved", 0),
+    ] {
+        open(app.kernel(), file, SessionSource::File(at(file)));
+        assert_eq!(asks(&app, id), asked, "{file}");
+    }
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("mine"), of("mine")).unwrap();
+    let mut other = App::start(elsewhere.path());
+    open(other.kernel(), "mine", SessionSource::File(elsewhere.path().join("mine")));
+    assert_eq!(asks(&other, "mine"), 1);
+
+    // Pasting between two of them brings nothing in; from another file it may.
+    let sources = Sources::link(&clip);
+    app.keeper.copied("from", "unsaved", &sources);
+    app.keeper.copied("sent", "mixed", &sources);
+    for (id, asked) in [("unsaved", 0), ("mixed", 1)] {
+        let library = SessionSource::Library { profile: dir.path().into(), project: id.into() };
+        let s = open(app.kernel(), id, library);
+        save_as(app.kernel(), &s, &at(&format!("{id}.pmv")));
+        assert_eq!(asks(&app, id), asked, "{id}");
+    }
+}
+
+#[test]
+fn a_project_from_before_stays_the_persons_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, clip) = (dir.path().join("one"), dir.path().join("clip.mov"));
+    let asset = format!(r#""assets":{{"a":{{"id":"a","sourcePath":{clip:?}}}}}"#);
+    std::fs::write(&file, PROJECT.replace(r#""assets":{}"#, &asset)).unwrap();
+    let mut old = kernel(dir.path(), None, None);
+    open(&mut old, "p", SessionSource::File(file.clone()));
+    drop(old);
+    let mut app = App::start(dir.path());
+    open(app.kernel(), "p", SessionSource::File(file.clone()));
+    drop(app);
+
+    let mut app = App::start(dir.path());
+    // Each open finds the media an old project left in the library.
+    app.keeper.found(&file, "p", &["a".into()]);
+    let s = open(app.kernel(), "p", SessionSource::File(file));
+    app.log("p");
+    assert!(history(dir.path(), "p").brought().found.is_empty());
+    // On a disk that was away, and known all the same.
+    std::fs::write(&clip, "frames").unwrap();
+    assert!(history(dir.path(), "p").unasked().unwrap().is_empty());
+    rename(app.kernel(), &s, "Later", Caller::native());
+    save(app.kernel(), &s);
+    app.log("p");
+    assert!(history(dir.path(), "p").unasked().unwrap().is_empty());
 }

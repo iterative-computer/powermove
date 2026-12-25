@@ -17,6 +17,8 @@
 //! pulls.json       the pulls that were finished ([`undone`])
 //! ```
 //!
+//! `before.json`, beside them, is what the library had before any of them was.
+//!
 //! It works on a project's shared files ([`Files`]), never on a live
 //! document, and knows nothing of the network. [`Keeper`] makes a version of
 //! every save, and [`ProjectHistory::restore`] brings one back. Extension history
@@ -38,6 +40,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod before;
 mod brought;
 mod copies;
 mod fonts;

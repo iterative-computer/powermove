@@ -61,6 +61,12 @@ impl Brought {
         self.found.extend(from.found);
         self.left.extend(from.left);
     }
+    /// Whether each of `sources`, in this project, is theirs to share.
+    pub(crate) fn all(&self, sources: &Sources) -> bool {
+        sources.originals.iter().all(|x| self.embedded(None, x))
+            && sources.links.iter().all(|x| self.links.contains(x))
+            && sources.sequences.iter().all(|x| self.sequences.contains(x))
+    }
     /// What `sources`, copied out of the project this is about, are in the
     /// one they were put in: as much theirs as they were here.
     pub(crate) fn of(&self, sources: &Sources) -> Brought {

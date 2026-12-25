@@ -97,6 +97,49 @@ fn files_a_project_from_elsewhere_names_are_asked_about_once() {
     }
 }
 
+/// Sam worked on it in an app that kept no record of who put what in.
+#[test]
+fn a_project_from_before_goes_along_without_a_question() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let clip = sam.0.path().join("clip.mov");
+    fs::write(&clip, "a clip of Sam's").unwrap();
+    let file = |name: &str| {
+        let mut made = project(name, &[layer("a", None)]);
+        made["assets"]["clip"] = linked("clip", &clip, 15);
+        sam.file(&format!("{name}.pmv"), &made)
+    };
+    let (mine, sent) = (file("mine"), file("sent"));
+    let old = KernelActor::spawn(KernelConfig::default());
+    let attach = ShellCall::AttachLibrary {
+        profile: sam.profile(),
+        format: DiskFormat::V1_2,
+        electron_profile: None,
+    };
+    old.handle().shell(attach).wait().unwrap().unwrap();
+    let open = ShellCall::Open {
+        id: pm_kernel::new_id("p"),
+        source: SessionSource::File(mine.clone()),
+        electron_profile: None,
+    };
+    old.handle().shell(open).wait().unwrap().unwrap();
+    drop(old);
+
+    // The other came after it, and says the same of the clip.
+    for (file, asked) in [(mine, 0), (sent, 1)] {
+        let (desk, mut asks) = (sam.open(&file), 0);
+        desk.push_as(Some(&sam.1.workspace), |question| match question {
+            Question::FromHere(files) => {
+                asks += files.len();
+                Some(Reply::Withhold)
+            }
+            _ => None,
+        });
+        assert_eq!(asks, asked, "{file:?}");
+        assert_eq!(stored(&sam, &desk.link(), "a clip of Sam's"), asked == 0, "{file:?}");
+    }
+}
+
 /// Sam's clip is a file that says it is frames, in a folder on Ada's Mac.
 #[test]
 fn an_original_that_came_is_never_read_as_a_sequence() {

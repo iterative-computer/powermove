@@ -19,11 +19,12 @@
 //!
 //! Once per launch, what no history needs is taken from the profile's fonts.
 use crate::{
-    brought::{self, At, Unasked}, fonts, Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
+    before, brought::{self, At, Unasked}, fonts, Author, Committed, Error, Files, ObjectId, Placed, ProjectHistory, Result, SAVED,
     SAVED_OUTSIDE, SavedFile, media::Saving, new_project_id, place, storage, usable_id,
 };
 use pm_ext_history::{History, registry::Registry};
 use pm_kernel::Origin;
+use pm_kernel::library::LibraryStore;
 use pm_kernel::project_files::{Finds, ProjectFileSeen, ProjectFiles, Seen, Sources};
 use pm_kernel::project_io::FileVersion;
 use pm_model::shared_tree::{self, Facts, Media, Sequence};
@@ -286,6 +287,10 @@ impl Keeper {
     }
 }
 impl ProjectFiles for Keeper {
+    fn attached(&self, library: &LibraryStore) {
+        // Not noted, the person is asked about what is theirs.
+        let _ = before::note(&self.profile, library);
+    }
     fn identify(&self, path: &Path, id: &str) -> String {
         match place(&self.profile, path, id) {
             Ok(Placed::Copy(id)) => id,
@@ -320,8 +325,15 @@ impl ProjectFiles for Keeper {
     fn copied(&self, from: &str, to: &str, sources: &Sources) {
         let of = |id| ProjectHistory::open(&self.profile, id);
         let _ = of(from).and_then(|from| {
-            let theirs = from.brought().of(sources);
-            of(to)?.bring(|brought| brought.join(theirs))
+            let to = of(to)?;
+            if before::unsaved(&from) {
+                return to.bring(|brought| brought.add(sources));
+            }
+            let known = from.brought();
+            if !known.all(sources) {
+                before::mixed(&to)?;
+            }
+            to.bring(|brought| brought.join(known.of(sources)))
         });
     }
     fn new_id(&self) -> String {
@@ -489,6 +501,15 @@ pub(crate) fn record(profile: &Path, seen: &ProjectFileSeen, look: Look) -> Resu
         })?;
         return Err(Error::Arriving);
     }
+    let only = head.is_none() || known.file.as_ref().is_some_and(|f| f.sha256 == file.sha256);
+    if only && known.cloud_project.is_none() && before::had(&history, seen, head.is_some()) {
+        let named = named(&history, seen)?;
+        history.bring(|brought| {
+            brought.add(&named);
+            brought.found.clear();
+            brought.made_here = Some(true);
+        })?;
+    }
     let mut locks = Files::new();
     for lock in shared_tree::LOCKS {
         if let Some(head) = head
@@ -577,19 +598,7 @@ fn read(
     head: Option<ObjectId>,
     locks: &mut Files,
 ) -> Result<(Files, Value)> {
-    let file = match seen.version.reader() {
-        Some(file) => file?,
-        // Not held: the file must still be the one that was seen.
-        None => {
-            let file = std::fs::File::open(&seen.version.path)?;
-            use std::os::unix::fs::MetadataExt;
-            let meta = file.metadata()?;
-            if (meta.dev(), meta.ino()) != (seen.version.stat.dev, seen.version.stat.ino) {
-                return Err(Error::Moved);
-            }
-            file
-        }
-    };
+    let file = held(seen)?;
     let mut read = opened(&file)?;
     let mut document = std::mem::take(&mut read.document);
     let carried = document.get(pm_kernel::project_fonts::MEMBER);
@@ -647,6 +656,45 @@ fn read(
         keep_left_out(history, &embedded.collect())?;
     }
     Ok((split.files, split.local))
+}
+/// The very file that was seen.
+fn held(seen: &ProjectFileSeen) -> Result<std::fs::File> {
+    if let Some(file) = seen.version.reader() {
+        return Ok(file?);
+    }
+    // Not held: it must still be the one there.
+    let file = std::fs::File::open(&seen.version.path)?;
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    match (meta.dev(), meta.ino()) == (seen.version.stat.dev, seen.version.stat.ino) {
+        true => Ok(file),
+        false => Err(Error::Moved),
+    }
+}
+/// Every file the project `seen` holds names, wherever it is now.
+fn named(history: &ProjectHistory, seen: &ProjectFileSeen) -> Result<Sources> {
+    let (file, path) = (held(seen)?, &seen.version.path);
+    let mut read = opened(&file)?;
+    let mut document = std::mem::take(&mut read.document);
+    let project: &Value = in_document(&mut document);
+    let mut out = Sources::default();
+    let assets = project.get("assets").and_then(Value::as_object);
+    out.links.extend(assets.into_iter().flat_map(|a| a.iter()).filter_map(|(_, a)| source(a, path)));
+    let inside = read.media.iter().chain(&read.archived_media);
+    out.originals.extend(inside.filter_map(|item| item.sha256.clone()));
+    let kept = project.get("nativeMediaVersions").and_then(|v| v.get("originals")?.as_object());
+    for original in kept.into_iter().flat_map(|all| all.iter()).map(|(_, original)| original) {
+        let text = |key: &str| original.get(key).and_then(Value::as_str);
+        if let Some(sha256) = text("sha256") {
+            out.originals.push(sha256.to_owned());
+            if text("mime") == Some(shared_tree::SEQUENCE_MIME) {
+                out.sequences.push(sha256.to_owned());
+            }
+        }
+    }
+    let in_place = sequences(history, project, path, embedded(&file, &read));
+    out.sequences.extend(in_place.iter().map(|one| brought::hash(&one.says)));
+    Ok(out)
 }
 /// What the project file `file` holds. The bytes were checked when they were
 /// written or opened; media isn't read here.
@@ -927,9 +975,12 @@ fn keep_left_out(
 }
 /// The file an asset links to.
 pub(crate) fn linked(asset: &Value, project_file: &Path) -> Option<PathBuf> {
+    source(asset, project_file).filter(|path| path.is_file())
+}
+/// Where it says that is, whether it is there or not.
+fn source(asset: &Value, project_file: &Path) -> Option<PathBuf> {
     let path = asset.get("sourcePath").or_else(|| asset.get("path"))?;
-    let path = project_file.parent()?.join(path.as_str()?);
-    path.is_file().then_some(path)
+    Some(project_file.parent()?.join(path.as_str()?))
 }
 /// Reading a file its cloud drive hasn't downloaded would download it.
 fn in_the_cloud_only(path: &Path) -> bool {
