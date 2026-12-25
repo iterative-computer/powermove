@@ -59,6 +59,33 @@ pub fn delete_account() -> Confirmation {
     }
 }
 
+/// Deleting the account takes along `workspaces` others are in, whose only
+/// owner the person is.
+pub fn delete_account_with(workspaces: &[String]) -> Confirmation {
+    let one = workspaces.len() == 1;
+    let names: Vec<_> = workspaces.iter().map(|name| format!("“{name}”")).collect();
+    let names = match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    };
+    Confirmation {
+        message: format!("Delete {names} too?"),
+        informative: format!(
+            "Others are in {}, and you’re the only owner. Deleting {} removes {} projects and extensions from the cloud for everyone. To keep {}, cancel and make someone else an owner first.",
+            if one { "it" } else { "them" },
+            if one { "it" } else { "them" },
+            if one { "its" } else { "their" },
+            if one { "it" } else { "them" },
+        ),
+        buttons: vec![
+            "Cancel".into(),
+            if one { "Delete Account and Workspace" } else { "Delete Account and Workspaces" }.into(),
+        ],
+        default: 0,
+        destructive: Some(1),
+    }
+}
+
 /// Delete Account refused: Powermove Cloud couldn't cancel the Aerolite
 /// subscription in Stripe (`api:billing_unavailable`), so the account stays.
 pub fn delete_account_failed(error: &str) -> Option<&'static str> {
@@ -100,6 +127,10 @@ mod tests {
                 .contains("wasn’t deleted")
         );
         assert_eq!(delete_account_failed("api:unknown"), None);
+        let all = delete_account_with(&["Studio".into(), "Nord".into(), "Reels".into()]);
+        assert_eq!(all.message, "Delete “Studio”, “Nord” and “Reels” too?");
+        let one = delete_account_with(&["Studio".into()]);
+        assert_eq!((&*one.message, &*one.buttons[one.default]), ("Delete “Studio” too?", "Cancel"));
         assert_ne!(Some(delete.default), delete.destructive);
     }
 }

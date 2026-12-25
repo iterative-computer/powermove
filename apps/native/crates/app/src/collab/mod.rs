@@ -158,6 +158,21 @@ fn unread(cx: &App) -> Option<String> {
 pub fn workspace<'a>(id: &str, cx: &'a App) -> Option<&'a Workspace> {
     lists(cx)?.workspaces.iter().find(|w| w.id.as_str() == id)
 }
+/// What is deleted along with the person's account, when that is more than an
+/// empty workspace nobody else is in.
+pub fn goes_with_account(cx: &App) -> Option<String> {
+    let lists = lists(cx)?;
+    let mut alone = lists.workspaces.iter().filter(|w| {
+        w.deleted_at.is_none() && w.role == WorkspaceRole::Owner && w.members == 1
+    });
+    let (first, more) = (alone.next()?, alone.next().is_some());
+    if more {
+        return Some("The workspaces only you are in go with it, along with their projects and extensions in the cloud.".into());
+    }
+    let place = Place::In(first.id.to_string());
+    let holds = lists.shared.iter().any(|p| p.place == place);
+    holds.then(|| format!("“{}” goes with it, along with its projects and extensions in the cloud.", first.name))
+}
 
 /// `call` on a thread of its own; `done` with its answer on the main one.
 /// Signed out, nothing is called.

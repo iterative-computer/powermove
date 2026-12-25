@@ -172,7 +172,13 @@ fn browser_sign_in_exchanges_the_return_link_with_its_verifier_once() {
     let signed = account(run(&mut s, CloudWork::Exchange(exchange))).unwrap();
     assert_eq!(signed.email, "fixture@example.com");
     // Delete Account ends every session.
-    s.host.delete_account().unwrap();
+    // Not while others are in a workspace nobody else owns, unless it goes too.
+    s.fixture.lock().unwrap().alone = vec![serde_json::json!({"id":"w","name":"Studio"})];
+    let refused = s.host.delete_account(&[]).unwrap_err();
+    let alone = refused.diagnostic().downcast_ref::<crate::cloud::SoleOwner>().unwrap();
+    assert_eq!(alone.0, [("w".to_owned(), "Studio".to_owned())]);
+    assert!(s.host.signed_in());
+    s.host.delete_account(&["w".into()]).unwrap();
     assert!(s.fixture.lock().unwrap().deleted);
     assert!(!s.host.signed_in());
 }

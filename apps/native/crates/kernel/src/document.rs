@@ -2995,11 +2995,19 @@ fn value_at(root: Option<&Node>, path: &[PathPart]) -> Patch {
     }
 }
 
+/// Off in a benchmark: the app itself has no such check, which costs more
+/// than most edits.
+#[cfg(feature = "field-audit")]
+pub static AUDIT_FIELDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// A field a command writes is shared, or kept on this Mac, by one table:
 /// this fails when the table doesn't know one it added. Projects large enough
-/// to time a command by are left out.
+/// to time a command by are left out, and so is all while [`AUDIT_FIELDS`] is
+/// off.
 #[cfg(feature = "field-audit")]
 fn audit_fields(before: Option<&Node>, after: Option<&Node>) {
+    if !AUDIT_FIELDS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let unknown = |root: Option<&Node>| {
         let root = root.filter(|root| !spends(root, &mut (256 << 10)));
         let split = root.and_then(|root| pm_model::shared_tree::split(&root.to_value()).ok());

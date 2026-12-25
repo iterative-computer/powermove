@@ -559,6 +559,11 @@ impl Http {
             400 | 409 | 422 => ServiceErrorCode::InvalidInput,
             _ => ServiceErrorCode::Unavailable,
         };
+        if code == "sole_owner"
+            && let Some(alone) = SoleOwner::read(&value["workspaces"])
+        {
+            return Err(ServiceError::new(kind, alone));
+        }
         Err(ServiceError::message(kind, format!("api:{code}")))
     }
     /// One request to the registry's own origin (the only place a bearer or
@@ -705,9 +710,12 @@ impl Http {
         }
         self.aero.token(self.origin).is_some()
     }
-    /// `DELETE /v1/me`, then the session is forgotten.
-    pub fn delete_account(&mut self) -> pm_services::Result<()> {
-        self.call("DELETE", "/v1/me", None, true)?;
+    /// `DELETE /v1/me`, then the session is forgotten. `with` are the
+    /// workspaces others are in which go too, once the person said so
+    /// ([`SoleOwner`]).
+    pub fn delete_account(&mut self, with: &[String]) -> pm_services::Result<()> {
+        let body = (!with.is_empty()).then(|| json!({ "workspaces": with }));
+        self.call("DELETE", "/v1/me", body, true)?;
         self.forget()
     }
     /// `GET /v2/billing`: the plan, this period's credits and what can be
@@ -2271,16 +2279,45 @@ pub fn set_remember(remember: bool, cx: &mut App) {
         submit(CloudWork::RememberInstalls(remember), cx);
     }
 }
+/// An account isn't deleted while these workspaces have no other owner and
+/// others are in them: their ids and names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoleOwner(pub Vec<(String, String)>);
+impl SoleOwner {
+    fn read(workspaces: &Value) -> Option<Self> {
+        let read = |w: &Value| Some((w["id"].as_str()?.to_owned(), w["name"].as_str()?.to_owned()));
+        let all: Vec<_> = workspaces.as_array()?.iter().filter_map(read).collect();
+        (!all.is_empty()).then_some(Self(all))
+    }
+}
+impl std::fmt::Display for SoleOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("api:sole_owner")
+    }
+}
+impl std::error::Error for SoleOwner {}
+
 /// Settings › Account › Delete Account…, after its confirmation.
 pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
+    let mut confirm = copy::delete_account();
+    if let Some(going) = crate::collab::goes_with_account(cx) {
+        confirm.informative = format!("{going} {}", confirm.informative);
+    }
+    ask_to_delete(confirm, vec![], owner, cx);
+}
+fn ask_to_delete(
+    confirm: copy::Confirmation,
+    with: Vec<String>,
+    owner: Retained<NSWindow>,
+    cx: &mut App,
+) {
     use crate::alert::{Alert, Button};
-    let confirm = copy::delete_account();
     let rx = Alert::new(
         confirm.message,
         confirm.informative,
         vec![
             Button::new("Cancel", false).default().cancel(),
-            Button::new("Delete Account", true).destructive(),
+            Button::new(confirm.buttons[1].clone(), true).destructive(),
         ],
     )
     .sheet(&owner);
@@ -2289,10 +2326,12 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
             return;
         }
         cx.update(|cx| {
-            let pending = cx
-                .global::<Cloud>()
-                .worker
-                .submit(|host| Ok(host.delete_account().map_err(|e| e.to_string())));
+            let pending = cx.global::<Cloud>().worker.submit(move |host| {
+                Ok(host.delete_account(&with).map_err(|e| {
+                    let alone = e.diagnostic().downcast_ref::<SoleOwner>().cloned();
+                    (e.to_string(), alone)
+                }))
+            });
             let Ok(pending) = pending else {
                 return;
             };
@@ -2305,7 +2344,13 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
                             cloud.signed_in = false;
                             cloud.account = None;
                         }
-                        Some(Err(error))
+                        // Others lose these with it: a yes of its own.
+                        Some(Err((_, Some(SoleOwner(alone))))) => {
+                            let (ids, names): (Vec<_>, Vec<_>) = alone.into_iter().unzip();
+                            let confirm = copy::delete_account_with(&names);
+                            return ask_to_delete(confirm, ids, owner, cx);
+                        }
+                        Some(Err((error, None)))
                             if let Some(words) = copy::delete_account_failed(&error) =>
                         {
                             crate::alert::note(words, "");

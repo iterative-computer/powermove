@@ -138,7 +138,8 @@ impl KernelLibrary {
             if kept.cloud_project.is_none() {
                 kept.workspace = Some(workspace.to_owned());
             }
-        })
+        })?;
+        Ok(())
     }
     fn kept(&self, id: &str) -> Kept {
         let sidecar = ProjectHistory::open(&self.profile, id).and_then(|h| h.sidecar());
