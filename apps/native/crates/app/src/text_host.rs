@@ -3,7 +3,7 @@
 //! Viewer tools ask their text questions through [`query`], which keeps one
 //! mirror per project and feeds its engine the fonts a question lacks.
 use pm_engine_service::project_fonts::{JobFontSet, ProjectFontHost};
-use pm_kernel::project_fonts::{FontNotice, SharedProjectFonts};
+use pm_kernel::project_fonts::{FontNotice, Problem, SharedProjectFonts};
 use pm_kernel::text_host::{SharedTextHost, TextHost};
 use pm_kernel::{Published, QueryContext, QueryError, QueryMirror};
 use pm_render::text::host::RenderFonts;
@@ -68,11 +68,12 @@ pub(crate) fn fonts_to_carry(
     }
     Some(project_fonts()?.for_kernel())
 }
-/// Which fonts a project is missing, in one line.
+/// Which fonts a project is missing or draws differently here, in one line.
 pub(crate) fn missing_fonts_line(news: &[FontNotice]) -> Option<String> {
+    let (other, news): (Vec<_>, Vec<_>) = news.iter().partition(|f| f.problem == Problem::Different);
     // Drawn in its own name: the project's file can't be read, and this Mac
     // has a font of that name.
-    let (own, gone): (Vec<_>, Vec<_>) = news.iter().partition(|f| f.drawn == f.family);
+    let (own, gone): (Vec<_>, Vec<_>) = news.into_iter().partition(|f| f.drawn == f.family);
     let families = |of: &[&FontNotice]| -> Vec<String> {
         let mut names: Vec<_> = of.iter().map(|f| f.family.clone()).collect();
         names.dedup();
@@ -96,7 +97,18 @@ pub(crate) fn missing_fonts_line(news: &[FontNotice]) -> Option<String> {
     let own = (!own.is_empty()).then(|| {
         format!("The project’s copy of {} can’t be read. This Mac’s is used.", listed(&own))
     });
-    let said: Vec<String> = gone.into_iter().chain(own).collect();
+    let other = families(&other);
+    let other = match &other[..] {
+        [] => None,
+        [family] => Some(format!(
+            "This Mac has a different version of {family}. Text in it may look different."
+        )),
+        names => Some(format!(
+            "This Mac has different versions of {}. Text in them may look different.",
+            listed(names)
+        )),
+    };
+    let said: Vec<String> = gone.into_iter().chain(own).chain(other).collect();
     (!said.is_empty()).then(|| said.join(" "))
 }
 fn listed(names: &[String]) -> String {
@@ -279,7 +291,6 @@ pub fn page_faces(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_kernel::project_fonts::Problem;
     #[test]
     fn a_missing_font_is_said_with_what_is_drawn() {
         let notice = |family: &str, drawn: &str| FontNotice {
@@ -300,6 +311,15 @@ mod tests {
         assert_eq!(
             said(&[one, two, own]),
             "Studio and Harbour aren’t on this Mac. Their text is drawn in Helvetica. The project’s copy of Georgia can’t be read. This Mac’s is used."
+        );
+        let other = |family: &str| FontNotice { problem: Problem::Different, ..notice(family, family) };
+        assert_eq!(
+            said(&[other("New York")]),
+            "This Mac has a different version of New York. Text in it may look different."
+        );
+        assert_eq!(
+            said(&[other("New York"), other("Menlo")]),
+            "This Mac has different versions of New York and Menlo. Text in them may look different."
         );
     }
 }

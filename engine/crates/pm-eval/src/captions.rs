@@ -142,7 +142,7 @@ const PRESETS: [&str; 8] = [
 pub fn default_caption_style() -> CaptionStyle {
     CaptionStyle {
         preset: JsString::from("classic"),
-        font: JsString::from("SF Pro Display"),
+        font: JsString::from(pm_text::new_text::PREFERRED),
         weight: 600.0,
         italic: false,
         size: 54.0,

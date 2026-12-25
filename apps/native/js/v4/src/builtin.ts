@@ -472,7 +472,9 @@ export const DEFAULT_TOOL_STATE: ToolState = {
   toolShape: "rect",
   defaults: {
     text: {
-      font: "SF Pro Display",
+      // The host says which (new text's font on this Mac), and gives it to
+      // text added without one.
+      font: "",
       weight: 600,
       size: 128,
       color: "#F2F2F2",

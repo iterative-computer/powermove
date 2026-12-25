@@ -68,6 +68,8 @@ fn styles() -> &'static Styles {
         serde_json::from_str(include_str!("styles.json")).expect("generated caption styles")
     })
 }
+/// What a stored style that leaves something out is drawn with. New captions
+/// start from [`preset_style`].
 impl Default for CaptionStyle {
     fn default() -> Self {
         styles().default.clone()
@@ -86,6 +88,7 @@ pub fn preset_style(id: &str, composition_height: f64) -> CaptionStyle {
         v[k] = val.clone();
     }
     v["preset"] = Value::from(preset.id.clone());
+    v["font"] = Value::from(pm_text::new_text::family());
     let scale = if composition_height > 0.0 && composition_height.is_finite() {
         composition_height / 1080.0
     } else {
@@ -297,7 +300,8 @@ pub fn patch_style(style: &CaptionStyle, patch: &Value, composition_height: f64)
     if patch.get("preset").is_none() && next.preset != "custom" {
         let reference =
             serde_json::to_value(preset_style(&next.preset, composition_height)).unwrap();
-        let normalized = serde_json::to_value(&next).unwrap();
+        let mut normalized = serde_json::to_value(&next).unwrap();
+        normalized["font"] = pm_text::new_text::or_default(next.font.clone()).into();
         if patch.as_object().is_some_and(|p| {
             p.keys().any(|k| {
                 // A shadow or plate keeps the look (contrast protection).

@@ -508,7 +508,7 @@ pub(crate) fn make_layer(
             ("text", values::s("Powermove")),
             ("boxWidth", property(n(0.0))),
             ("boxHeight", property(n(0.0))),
-            ("font", values::s("SF Pro Display")),
+            ("font", values::s(&pm_text::new_text::family())),
             ("weight", n(600.0)),
             ("size", n(128.0)),
             ("tracking", n(-2.0)),
@@ -574,6 +574,10 @@ pub(crate) fn make_layer(
     let mut d = d;
     if layer_type != "captions" {
         for (k, v) in content.iter() {
+            // A font without a name is none given.
+            if layer_type == "text" && k == "font" && v.as_str() == Some("") {
+                continue;
+            }
             values::obj(&mut d).insert(k.clone(), v.clone());
         }
     }
