@@ -106,8 +106,6 @@ impl StoreWindow {
             }));
         // A fork's own page names where it started, as its public page does.
         let forked = listing.forked_from.as_ref().map(|origin| {
-            let (name, by) = fork_origin_words(origin, &self.known_listings(), &listing.name);
-            let coordinate = format!("{}/{}", origin.handle, origin.slug);
             div()
                 .id("store-owner-forked-from")
                 .debug_selector(|| "store-owner-forked-from".into())
@@ -117,11 +115,7 @@ impl StoreWindow {
                 .gap(px(t.space.xs))
                 .text_color(rgb(c.muted))
                 .child("Forked from")
-                .child(
-                    self.link("store-owner-forked-from-link", name)
-                        .on_click(cx.listener(move |v, _, _, cx| v.open_owner(&coordinate, cx))),
-                )
-                .child(by)
+                .child(self.fork_origin("store-owner-forked-from-link", origin, &listing.name, cx))
         });
         let live = div()
             .flex()

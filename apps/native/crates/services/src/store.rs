@@ -28,6 +28,23 @@ pub fn admit_icon(bytes: &[u8]) -> Result<()> {
     );
     Ok(())
 }
+/// The whole address of a picture the Store at `origin` serves: only a
+/// content-addressed same-origin PNG has one.
+pub fn picture_url(origin: &Url, path: &str) -> Option<Url> {
+    let url = origin.join(path).ok()?;
+    let ours = url.origin() == origin.origin()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    let ours = ours
+        && url
+            .path()
+            .strip_prefix("/v1/store/icons/")
+            .and_then(|path| path.strip_suffix(".png"))
+            .is_some_and(|hash| validate_hash(hash).is_ok());
+    ours.then_some(url)
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -277,6 +294,27 @@ impl<T: StoreTransport> StoreClient<T> {
         }
         Ok(detail)
     }
+    /// A person's public profile (`GET /v1/store/publishers/<handle>`) and
+    /// the extensions they share.
+    pub fn publisher(&mut self, handle: &str) -> Result<Value> {
+        ensure!(valid_handle(handle), "invalid publisher handle");
+        let mut profile: Value =
+            self.request(&format!("/v1/store/publishers/{handle}"), vec![], None)?;
+        ensure!(
+            field(&profile, "handle")?.eq_ignore_ascii_case(handle),
+            "unexpected publisher"
+        );
+        self.admit_picture(&mut profile, "avatarUrl");
+        let items = profile
+            .get_mut("items")
+            .and_then(Value::as_array_mut)
+            .context("missing publisher extensions")?;
+        ensure!(items.len() <= 200, "invalid Store page");
+        for item in items {
+            self.admit_listing(item)?;
+        }
+        Ok(profile)
+    }
     pub fn compare_source(&mut self, base: &str, head: &str) -> Result<Vec<SourceChange>> {
         #[derive(Deserialize)]
         struct Compare {
@@ -316,24 +354,13 @@ impl<T: StoreTransport> StoreClient<T> {
     /// Fetches a Store listing's admitted content-addressed PNG icon. The
     /// bytes returned have passed `admit_icon`.
     pub fn icon(&mut self, icon_url: &str) -> Result<Vec<u8>> {
-        let url = self.origin.join(icon_url).context("invalid icon URL")?;
-        ensure!(
-            url.origin() == self.origin.origin()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            InvalidInput;
-            "icon URL must stay on the Store origin"
-        );
-        ensure!(
-            url.path()
-                .strip_prefix("/v1/store/icons/")
-                .and_then(|path| path.strip_suffix(".png"))
-                .is_some_and(|hash| validate_hash(hash).is_ok()),
-            InvalidInput;
-            "invalid Store icon path"
-        );
+        let Some(url) = picture_url(&self.origin, icon_url) else {
+            use crate::error::{ServiceError, ServiceErrorCode};
+            return Err(ServiceError::message(
+                ServiceErrorCode::InvalidInput,
+                "invalid Store icon URL",
+            ));
+        };
         let response = self.transport.send(
             Request {
                 method: Method::Get,
@@ -366,29 +393,21 @@ impl<T: StoreTransport> StoreClient<T> {
             uuid(field(latest, "id")?)?;
             version(field(latest, "version")?)?;
         }
-        let icon = item
-            .get("iconUrl")
-            .and_then(Value::as_str)
-            .and_then(|icon| self.origin.join(icon).ok())
-            .filter(|url| {
-                url.origin() == self.origin.origin()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-            })
-            .filter(|url| {
-                url.path()
-                    .strip_prefix("/v1/store/icons/")
-                    .and_then(|path| path.strip_suffix(".png"))
-                    .is_some_and(|hash| validate_hash(hash).is_ok())
-            })
-            .map(|url| Value::String(url.into()))
-            .unwrap_or(Value::Null);
-        item.as_object_mut()
-            .context("invalid listing")?
-            .insert("iconUrl".into(), icon);
+        self.admit_picture(item, "iconUrl");
+        if let Some(owner) = item.get_mut("owner") {
+            self.admit_picture(owner, "avatarUrl");
+        }
         Ok(())
+    }
+    /// Keeps the picture `value` names under `key` only when it is one of
+    /// the Store's own.
+    fn admit_picture(&self, value: &mut Value, key: &str) {
+        if let Some(picture) = value.get_mut(key) {
+            *picture = picture
+                .as_str()
+                .and_then(|path| picture_url(&self.origin, path))
+                .map_or(Value::Null, |url| Value::String(url.into()));
+        }
     }
     pub fn versions(&mut self, installed: &[InstalledRelease]) -> Result<Vec<VersionMetadata>> {
         ensure!(installed.len() <= 200, TooLarge; "version batch exceeds 200");

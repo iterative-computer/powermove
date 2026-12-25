@@ -1071,6 +1071,29 @@ impl Kit {
         count: Option<usize>,
         selected: bool,
     ) -> Stateful<Div> {
+        self.nav_row_led(
+            id,
+            |ink| {
+                self.symbol(symbol, Self::NAV_SYMBOL, Weight::Regular, ink)
+                    .into_any_element()
+            },
+            label,
+            count,
+            selected,
+        )
+    }
+    /// The side of what leads a `nav_row`.
+    pub const NAV_SYMBOL: f32 = 16.;
+    /// `nav_row` led by something other than a symbol (a person's picture):
+    /// `lead` gets the row's symbol colour.
+    pub fn nav_row_led(
+        &self,
+        id: impl Into<SharedString>,
+        lead: impl FnOnce(u32) -> AnyElement,
+        label: String,
+        count: Option<usize>,
+        selected: bool,
+    ) -> Stateful<Div> {
         let t = &self.t;
         let id = id.into();
         let key = key(&id);
@@ -1116,7 +1139,7 @@ impl Kit {
                 Some(n) => format!("{label}, {n}"),
                 None => label.clone(),
             })
-            .child(self.symbol(symbol, 16., Weight::Regular, sym_color))
+            .child(lead(sym_color))
             .child(div().flex_1().min_w_0().truncate().child(label))
             .children(count.map(|n| {
                 div()

@@ -1169,7 +1169,7 @@ pub fn plan_problem(plan: &Plan) -> Option<String> {
     None
 }
 
-/// Decodes a PNG or JPEG icon, center-crops to a square, scales to at most
+/// Decodes a picture (a photo upright and in sRGB), center-crops to a square, scales to at most
 /// 256x256 (shrinking further if needed to fit the 256 KB Store limit), and
 /// returns base64-encoded PNG bytes validated by `publishing::check_icon`.
 pub fn prepare_icon_png(bytes: &[u8]) -> Result<String, String> {
@@ -1177,8 +1177,10 @@ pub fn prepare_icon_png(bytes: &[u8]) -> Result<String, String> {
     use image::{ImageFormat, imageops::FilterType};
     use std::io::Cursor;
 
-    let decoded = image::load_from_memory(bytes)
-        .map_err(|_| "Choose a PNG or JPEG image for the icon.".to_owned())?;
+    let decoded = pm_compat_runner::picture(bytes)
+        .and_then(|(w, h, pixels)| image::RgbaImage::from_raw(w, h, pixels))
+        .map(image::DynamicImage::ImageRgba8)
+        .ok_or("Choose a PNG or JPEG image for the icon.")?;
     let (w, h) = (decoded.width(), decoded.height());
     if w == 0 || h == 0 {
         return Err("That image is empty. Choose another icon.".to_owned());
@@ -1421,6 +1423,29 @@ mod tests {
         assert_eq!((img.width(), img.height()), (256, 256));
     }
 
+    /// A phone's photo says which way up it is rather than turning its pixels.
+    #[test]
+    fn a_sideways_photo_is_stored_upright() {
+        let mut jpeg = Vec::new();
+        // Red over blue once turned a quarter clockwise (orientation 6).
+        image::RgbImage::from_fn(64, 64, |x, _| {
+            image::Rgb(if x < 32 { [220, 20, 20] } else { [20, 20, 220] })
+        })
+        .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+        .unwrap();
+        let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut photo = jpeg[..2].to_vec();
+        photo.extend([0xff, 0xe1, 0, exif.len() as u8 + 2]);
+        photo.extend(exif);
+        photo.extend(&jpeg[2..]);
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(prepare_icon_png(&photo).unwrap())
+            .unwrap();
+        let upright = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert!(upright.get_pixel(32, 8)[0] > 150, "red on top");
+        assert!(upright.get_pixel(32, 56)[2] > 150, "blue below");
+    }
+
     #[test]
     fn prepare_icon_rejects_non_image_bytes() {
         assert!(prepare_icon_png(b"not an image").is_err());
@@ -1590,6 +1615,35 @@ pub(crate) fn edit_listing(
     )
     .map(|_| ())
     .map_err(|error| explain(&error.to_string()))
+}
+
+/// Saves what someone changed on their public profile
+/// (`PATCH /v1/me/profile`); what `fields` leaves out stays. Returns who
+/// they are now.
+pub(crate) fn save_profile(http: &mut Http, fields: Value) -> Result<Value, String> {
+    match http.call("PATCH", "/v1/me/profile", Some(fields), true) {
+        Ok(mut reply) => {
+            let mut person = reply["publisher"].take();
+            // Its whole address, as every picture's from the Store is kept.
+            let picture = person["avatarUrl"].as_str().and_then(|path| {
+                use pm_services::surfaces::agent_auth::CloudHost;
+                pm_services::store::picture_url(&url::Url::parse(http.origin()).ok()?, path)
+            });
+            person["avatarUrl"] = picture.map_or(Value::Null, |url| json!(url.as_str()));
+            Ok(person)
+        }
+        Err(error) if error.code == pm_services::ServiceErrorCode::PermissionDenied => {
+            Err("Sign in to change your profile.".into())
+        }
+        Err(error) => Err(match error.to_string().as_str() {
+            "api:name_reserved" => "That name is reserved. Choose another.".into(),
+            // Two lines at most beside a field (the Edit Profile sheet).
+            "network" => "Can’t reach the Store. Try again when you’re online.".into(),
+            "api:client_too_old" => "Update Powermove to change your profile.".into(),
+            code @ "api:rate_limited" => explain(code),
+            _ => "Powermove couldn’t save your profile. Try again.".into(),
+        }),
+    }
 }
 
 pub(crate) fn withdraw(http: &mut Http, coordinate: &str, version: &str) -> Result<(), String> {

@@ -31,6 +31,9 @@ pub const GLOW_NEXT: &str = "5a1c0000-0000-4000-8000-0000000000a3";
 pub const NOTES_ONE: &str = "5a1c0000-0000-4000-8000-0000000000b1";
 pub const TALLY_REPO: &str = "5a1c0000-0000-4000-8000-000000000003";
 pub const TALLY_ONE: &str = "5a1c0000-0000-4000-8000-0000000000c1";
+#[path = "store_profile_tests.rs"]
+mod profile;
+
 const PUBLISHER: &str = "fixture-publisher";
 const KEY_ID: &str = "fixture-key";
 const SEED: [u8; 32] = [9; 32];
@@ -346,10 +349,11 @@ fn listing(repo: &str) -> Value {
     } else {
         Value::Null
     };
-    json!({"repoId":repo,"owner":{"id":"5a1c0000-0000-4000-8000-0000000000ff","handle":"fixture","tombstoned":false,"verified":true},
+    json!({"repoId":repo,"owner":{"id":"5a1c0000-0000-4000-8000-0000000000ff","handle":"fixture","tombstoned":false,"verified":true,
+            "name":"Mara Lindqvist","avatarUrl":profile::picture_path()},
         "slug":latest.2,"name":latest.3,"tagline":tagline,"category":category,"iconUrl":icon_url,"visibility":"public",
         "latest":summary(latest),"permissions":permissions,"installCount":3,"forkCount":0,"licence":"MIT",
-        "forkedFrom":null,"createdAt":"2026-09-01T00:00:00Z","updatedAt":latest.5})
+        "forkedFrom":(repo == TALLY_REPO).then(|| profile::tally_origin()),"createdAt":"2026-09-01T00:00:00Z","updatedAt":latest.5})
 }
 fn detail(repo: &str) -> Value {
     let mut value = listing(repo);
@@ -403,6 +407,8 @@ pub struct Account {
     /// What a fork's first release named in `forkedFrom`: its lineage,
     /// which every later release must name too.
     pub lineage: std::collections::BTreeMap<String, String>,
+    /// What they saved on their public profile.
+    pub person: serde_json::Map<String, Value>,
     /// Withdrawn releases, as `handle/slug@version`.
     pub withdrawn: std::collections::BTreeSet<String>,
 }
@@ -598,6 +604,22 @@ fn cloud(
                         a.installs.clear();
                     }
                     json(json!({"settings":{"rememberInstalls":a.remember}}))
+                }
+                ("PATCH", "/v1/me/profile") => {
+                    if request["name"] == "Powermove" {
+                        return fail(400, "name_reserved");
+                    }
+                    for (key, value) in request.as_object()? {
+                        let (key, value) = match key.as_str() {
+                            "avatarPng" if value.is_null() => ("avatarUrl", Value::Null),
+                            "avatarPng" => ("avatarUrl", json!(profile::picture_path())),
+                            key => (key, value.clone()),
+                        };
+                        a.person.insert(key.to_owned(), value);
+                    }
+                    let mut publisher = profile::fixture(&[]);
+                    publisher.as_object_mut()?.extend(a.person.clone());
+                    json(json!({ "publisher": publisher }))
                 }
                 ("POST", "/v1/auth/sign-out") => {
                     if let Some(token) = &bearer {
@@ -809,6 +831,16 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
         ("GET", path) => {
             if path == format!("/v1/store/icons/{GLOW_ICON_HASH}.png") {
                 return (200, TINY_PNG.to_vec());
+            }
+            if path == profile::picture_path() {
+                return (200, profile::picture());
+            }
+            if let Some(handle) = path.strip_prefix("/v1/store/publishers/") {
+                return match handle {
+                    "fixture" => json(profile::fixture(&listed(&all))),
+                    "plain" => json(profile::plain()),
+                    _ => (404, br#"{"error":"not_found"}"#.to_vec()),
+                };
             }
             if let Some(rest) = path.strip_prefix("/v1/store/x/fixture/") {
                 return match all.iter().find(|repo| listing(repo)["slug"] == rest) {

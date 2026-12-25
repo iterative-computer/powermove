@@ -18,6 +18,7 @@ pub(super) enum Skeleton {
     Catalogue,
     Library,
     Detail,
+    Profile,
 }
 
 /// A part of the listing's page whose content changes in place.

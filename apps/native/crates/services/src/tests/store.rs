@@ -104,6 +104,36 @@ fn unsafe_icon_is_replaced_with_null() {
         assert!(client.search(store::Search::default()).unwrap().items[0]["iconUrl"].is_null());
     }
 }
+#[test]
+fn a_profile_keeps_only_the_stores_own_pictures_and_https_pages() {
+    use crate::surfaces::store::{Profile, month_year, shown_link, typed_link};
+    let icon = |digit: &str| format!("/v1/store/icons/{}.png", digit.repeat(64));
+    let person = |avatar: &str, link: &str| {
+        json!({"handle":"mara","verified":true,"name":"Mara","bio":"","link":link,"avatarUrl":avatar,
+            "joinedAt":"2026-09-01T00:00:00.000Z",
+            "items":[{"repoId":REPO,"owner":{"handle":"mara","avatarUrl":avatar},"slug":"glow","installCount":4},
+                {"repoId":NEW,"owner":{"handle":"mara"},"slug":"grain","installCount":3}]})
+    };
+    let mut client = store_client(vec![
+        person(&icon("a"), "https://www.mara.design/"),
+        person("https://other.invalid/me.png", "javascript:alert(1)"),
+        json!({"handle":"someone-else","items":[]}),
+    ]);
+    let mut read = || Profile::from_value(&client.publisher("mara").unwrap()).unwrap();
+    let (mara, unsafe_one) = (read(), read());
+    let picture = format!("https://registry.invalid{}", icon("a"));
+    assert_eq!(mara.avatar_url.as_deref(), Some(picture.as_str()));
+    assert_eq!(mara.listings[0].avatar_url, mara.avatar_url);
+    assert_eq!((mara.title(), mara.installs(), &mara.bio), ("Mara", 7, &None));
+    assert_eq!(shown_link(mara.link.as_deref().unwrap()), "mara.design");
+    assert_eq!(month_year(&mara.joined).as_deref(), Some("Sep 2026"));
+    assert_eq!((unsafe_one.avatar_url, unsafe_one.link), (None, None));
+    assert!(client.publisher("mara").is_err(), "an answer about someone else");
+    assert!(client.publisher("../me").is_err());
+    assert_eq!(client.transport.requests[0].url.path(), "/v1/store/publishers/mara");
+    assert_eq!(typed_link(" mara.design "), "https://mara.design");
+    assert_eq!(typed_link(""), "");
+}
 /// The start of a PNG that declares `width` by `height` pixels.
 fn png_header(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();

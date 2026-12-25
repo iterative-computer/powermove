@@ -836,6 +836,10 @@ impl CloudHost for Http {
             email: me["user"]["email"].as_str().unwrap_or_default().to_owned(),
             handle: me["publisher"]["handle"].as_str().map(str::to_owned),
             image: me["user"]["image"].as_str().map(str::to_owned),
+            avatar: me["publisher"]["avatarUrl"].as_str().and_then(|path| {
+                let origin = url::Url::parse(self.origin).ok()?;
+                Some(pm_services::store::picture_url(&origin, path)?.into())
+            }),
             remember_installs: me["settings"]["rememberInstalls"].as_bool().unwrap_or(true),
         };
         let cache = self.cache_path();
@@ -1659,6 +1663,23 @@ pub(crate) fn store_identity(cx: &App) -> Option<String> {
     })
 }
 
+/// The signed-in person's public handle and picture, once they have a
+/// handle.
+pub(crate) fn publisher(cx: &App) -> Option<(String, Option<String>)> {
+    let cloud = cx.try_global::<Cloud>()?;
+    let account = cloud.account.as_ref().filter(|_| cloud.signed_in)?;
+    let handle = account.handle.clone().filter(|handle| !handle.is_empty())?;
+    Some((handle, account.avatar.clone()))
+}
+/// Their picture was changed from the Store.
+pub(crate) fn set_avatar(avatar: Option<String>, cx: &mut App) {
+    if cx.has_global::<Cloud>()
+        && let Some(account) = &mut cx.global_mut::<Cloud>().account
+    {
+        account.avatar = avatar;
+    }
+}
+
 /// Calls `f` with who is signed in whenever the account changes.
 pub fn on_change(cx: &mut App, f: impl Fn(Option<String>, &mut App) + 'static) {
     cx.observe_global::<Cloud>(move |cx| f(identity(cx), cx))
@@ -2277,6 +2298,7 @@ fn an_install_counts_unless_the_person_said_no() {
             email: "person@example.com".into(),
             handle: None,
             image: None,
+            avatar: None,
             remember_installs: remember,
         };
         std::fs::write(
