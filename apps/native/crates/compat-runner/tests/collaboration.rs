@@ -1218,8 +1218,22 @@ fn small_copies_come_first() {
     let missing = p.two.pull().files;
     assert_eq!(missing.iter().map(|file| &*file.name).collect::<Vec<_>>(), ["odd.mov"]);
     let missing = rest();
-    assert!(matches!(&missing[..], [file] if file.name == "third.mov" && matches!(file.why, Fetched::Drive(_))), "{missing:?}");
+    assert!(missing.iter().all(|file| matches!(file.why, Fetched::Drive(_))), "{missing:?}");
+    let missing: BTreeSet<_> = missing.iter().map(|file| &*file.name).collect();
+    assert_eq!(missing, BTreeSet::from(["odd.mov", "third.mov"]));
     assert_eq!(small("third"), "film t");
+
+    // Until the workspace takes them again: then the next push sends them,
+    // whether it has anything else to send or not.
+    sam.set_proxies_only(workspace, false).unwrap();
+    p.one.push();
+    assert_eq!(rest(), []);
+    for (id, whole) in [("third", "film three"), ("odd", "nothing plays this")] {
+        let path = p.two.project()["assets"][id]["sourcePath"].as_str().unwrap().to_owned();
+        assert_eq!(fs::read_to_string(path).unwrap(), whole);
+    }
+    let again = p.one.try_push(&Answers::default(), None);
+    assert!(matches!(again, Pushed::Nothing), "{again:?}");
 }
 
 /// Someone else's Mac draws exactly what was on the asker's screen, and

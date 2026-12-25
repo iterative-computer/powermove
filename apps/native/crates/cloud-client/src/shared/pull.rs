@@ -827,6 +827,12 @@ impl Shared<'_> {
                 continue;
             }
             let Fetched::Here(path) = got else {
+                // It has its place already, for [`Shared::fetch_rest`] to
+                // fill once whoever has it may send it.
+                if file.kind == Kind::Footage && matches!(got, Fetched::Drive(_)) {
+                    let to = media::footage(self.profile, &sha256, &file.name);
+                    at.insert(sha256.clone(), to);
+                }
                 not_here.push(NotHere {
                     sha256,
                     name: file.name,

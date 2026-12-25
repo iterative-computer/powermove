@@ -457,7 +457,7 @@ fn place_sequence(
     for (number, sha256, _) in &sequence.frames {
         let name = sequence.file_name(*number);
         of.extend(["\n", &name, " ", sha256]);
-        if let Some(from) = arrived(sha256) {
+        if let Some(from) = arrived(sha256).filter(|from| from.is_file()) {
             there.insert(name, (sha256, from));
         }
     }

@@ -332,7 +332,7 @@ fn a_shared_project_never_takes_the_place_of_ones_own_file() {
     let (one, own) = (start(&sam), start(&ada));
     one.push_as(Some(&studio), yes_to_all);
     own.edit(|project| layers(project)[0]["name"] = json!("Ada's own"));
-    own.here.mac.write().unwrap();
+    own.here.mac.save().unwrap();
     let (file, before, was) = (own.file(), own.project(), fs::read(own.file()).unwrap());
 
     let shared = ada.receive(&studio, "film");
