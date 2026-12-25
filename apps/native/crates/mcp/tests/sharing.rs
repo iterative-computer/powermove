@@ -80,15 +80,15 @@ fn each_call_reaches_the_app_as_its_tool() {
 fn what_the_person_does_comes_back_as_it_is() {
     let (mut session, app, _profile) = session();
     for says in [
-        json!({"status": "done", "asked": "Make a team", "result": {"id": "1"}}),
-        json!({"status": "declined", "asked": "Make a team"}),
-        json!({"status": "waiting", "asked": "Make a team", "why": "Powermove isn’t in front."}),
+        json!({"status": "done", "asked": "Make a workspace", "result": {"id": "1"}}),
+        json!({"status": "declined", "asked": "Make a workspace"}),
+        json!({"status": "waiting", "asked": "Make a workspace", "why": "Powermove isn’t in front."}),
     ] {
         *app.says.lock().unwrap() = says.clone();
         // The same request each time: none is answered from the last one.
-        let heard = script(&mut session, "return await pm.sharing.ask({ do: 'newTeam', name: 'Studio' });");
+        let heard = script(&mut session, "return await pm.sharing.ask({ do: 'newWorkspace', name: 'Studio' });");
         assert_eq!(heard, says);
-        assert_eq!(app.called(), [("ask_person".to_owned(), json!({"do": "newTeam", "name": "Studio"}))]);
+        assert_eq!(app.called(), [("ask_person".to_owned(), json!({"do": "newWorkspace", "name": "Studio"}))]);
     }
 }
 #[test]
@@ -99,7 +99,7 @@ fn nothing_an_agent_sends_answers_for_the_person() {
         assert_eq!(app.called(), [], "{tool} {args}: {why}");
     };
     for key in ["yes", "answer", "confirm", "confirmed", "approved", "signed", "wait"] {
-        refused("ask_person", json!({"do": "deleteTeam", key: true}));
+        refused("ask_person", json!({"do": "deleteWorkspace", key: true}));
     }
     refused("ask_person", json!({"do": "approve"}));
     refused("pull_project", json!({"yes": true}));

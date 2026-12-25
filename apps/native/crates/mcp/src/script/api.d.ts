@@ -797,9 +797,9 @@ declare namespace pm {
   interface GuestChange { extension: string; by: string[]; files: { file: string; diff: string | null }[] }
   /** What ask prepares. `who` to invite: an email or @handle; else someone workspace() shows. `workspace`: a name or id; left out, this project's, else the person's own. */
   type SharingRequest =
-    | { do: "newTeam"; name: string }
+    | { do: "newWorkspace"; name: string }
     | { do: "rename"; name: string; workspace?: string }
-    | { do: "leaveTeam" | "deleteTeam" | "restoreTeam"; workspace?: string }
+    | { do: "leaveWorkspace" | "deleteWorkspace" | "restoreWorkspace"; workspace?: string }
     | { do: "share"; workspace?: string }
     | { do: "inviteGuest"; who: string }
     | { do: "invite"; who: string; role?: "member" | "owner"; workspace?: string }
@@ -820,8 +820,8 @@ declare namespace pm {
    *
    * You read, pull, settle conflicts and restore by yourself: it touches only this project and can be undone. Anything that gives others access or code, spends money, or takes something from someone goes through `ask`: the app's own sheet opens filled in, and only the person's press does it.
    *
-   * - "Share this with ana@studio.com": if status().shared is false, `ask({ do: "share" })`; then `ask({ do: "inviteGuest", who: "ana@studio.com" })`. Someone who should see every project of a team is an `invite` instead.
-   * - "Make a team for the studio": `ask({ do: "newTeam", name: "Studio" })`. It needs a plan before it takes projects: `ask({ do: "plan", plan: "aero", workspace: "Studio" })`.
+   * - "Share this with ana@studio.com": if status().shared is false, `ask({ do: "share" })`; then `ask({ do: "inviteGuest", who: "ana@studio.com" })`. Someone who should see every project of a workspace is an `invite` instead.
+   * - "Make a workspace (or a team) for the studio": `ask({ do: "newWorkspace", name: "Studio" })`. It needs a plan before it takes projects: `ask({ do: "plan", plan: "aero", workspace: "Studio" })`.
    * - "Get Chike's changes": `pull()`. On "conflicts" read both sides, choose what fits the edit, and pull again with a choice for every id; ask the person when it isn't clear. "Undo that": `restore(before)`.
    * - "Who changed the title?": `versions({ layer: id })`, newest first.
    * - "Go back to yesterday's version": find it in `versions()` by `at` (UTC), then `restore(id)`, and say what `inexact` lists.

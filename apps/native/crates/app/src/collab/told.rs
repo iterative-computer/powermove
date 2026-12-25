@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn done_declined_and_waiting() {
         let (asks, kept) = (Asks::default(), RefCell::new(None));
-        let (team, open) = (json!({"do": "newTeam", "name": "Studio"}), |told: Told| {
+        let (team, open) = (json!({"do": "newWorkspace", "name": "Studio"}), |told: Told| {
             told.asks("Make “Studio”".into());
             told.waits("Not in front.");
             assert!(kept.borrow_mut().replace(told).is_none(), "one sheet");
@@ -181,7 +181,7 @@ mod tests {
         kept.borrow().as_ref().unwrap().shown();
         // The same again waits for the same sheet; another has to wait.
         assert_eq!(asks.ask("p", &team, SOON, open).unwrap(), json!({"status": "waiting", "asked": "Make “Studio”"}));
-        let other = asks.ask("p", &json!({"do": "leaveTeam"}), SOON, |_| panic!("over an open sheet")).unwrap();
+        let other = asks.ask("p", &json!({"do": "leaveWorkspace"}), SOON, |_| panic!("over an open sheet")).unwrap();
         assert_eq!((&other["status"], &other["asked"]), (&json!("waiting"), &json!("Make “Studio”")));
         // Another project has a window of its own.
         assert_eq!(asks.ask("q", &team, SOON, drop).unwrap()["status"], "declined");

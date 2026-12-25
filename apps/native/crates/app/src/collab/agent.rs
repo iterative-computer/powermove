@@ -268,7 +268,7 @@ impl Request<'_> {
     }
     fn team(&self) -> Prepares<Workspace> {
         match self.owned()? {
-            own if own.personal => Err(format!("{} is only the person’s own. Name a team.", own.name)),
+            own if own.personal => Err(format!("{} is only the person’s own. Name one others can be in.", own.name)),
             team => Ok(team),
         }
     }
@@ -300,9 +300,9 @@ impl Request<'_> {
 
     fn prepare(&self) -> Prepares<Prepared> {
         match self.request["do"].as_str().unwrap_or_default() {
-            "newTeam" => {
+            "newWorkspace" => {
                 let name = self.text("name")?;
-                prepared(format!("Make a team called “{name}”"), move |to, cx| {
+                prepared(format!("Make a workspace called “{name}”"), move |to, cx| {
                     team_sheet::open(&name, to.told, &to.at.window, &to.at.tokens, cx, |place, cx| {
                         settings::stand_on(&place, cx)
                     })
@@ -318,22 +318,22 @@ impl Request<'_> {
                     })
                 })
             }
-            "leaveTeam" => {
+            "leaveWorkspace" => {
                 let workspace = self.workspace()?;
                 if workspace.personal {
-                    return Err("The person’s own workspace can’t be left. Name a team.".into());
+                    return Err("The person’s own workspace can’t be left. Name one others can be in.".into());
                 }
                 prepared(format!("Leave {}", workspace.name), move |to, cx| {
                     settings::leave(to.row(), workspace, &to.at, cx)
                 })
             }
-            "deleteTeam" => {
+            "deleteWorkspace" => {
                 let workspace = self.team()?;
                 prepared(format!("Delete {}", workspace.name), move |to, cx| {
                     settings::delete(to.row(), workspace, &to.at, cx)
                 })
             }
-            "restoreTeam" => {
+            "restoreWorkspace" => {
                 let workspace = self.workspace()?;
                 if workspace.deleted_at.is_none() {
                     return Err(format!("{} isn’t deleted.", workspace.name));
@@ -433,7 +433,7 @@ impl Request<'_> {
             "leaveProject" => {
                 let project = self.project()?;
                 if project.role != Role::Guest {
-                    return Err("Only a guest leaves a project. Someone in its team leaves the team.".into());
+                    return Err("Only a guest leaves a project. Someone in its workspace leaves the workspace.".into());
                 }
                 prepared(format!("Leave “{}”", project.name), move |to, cx| share_sheet::leave(project, to.told, to.at, cx))
             }
@@ -776,10 +776,10 @@ mod tests {
         let (fake, cloud) = studio();
         let [team, guest, own] = links();
         for (link, request, said) in [
-            (&own, json!({"do": "newTeam", "name": " Night Unit "}), "Make a team called “Night Unit”"),
+            (&own, json!({"do": "newWorkspace", "name": " Night Unit "}), "Make a workspace called “Night Unit”"),
             (&team, json!({"do": "rename", "name": "Stage"}), "Rename Studio to “Stage”?"),
-            (&own, json!({"do": "leaveTeam", "workspace": "studio"}), "Leave Studio"),
-            (&team, json!({"do": "deleteTeam"}), "Delete Studio"),
+            (&own, json!({"do": "leaveWorkspace", "workspace": "studio"}), "Leave Studio"),
+            (&team, json!({"do": "deleteWorkspace"}), "Delete Studio"),
             (&own, json!({"do": "share"}), "Share this project"),
             (&own, json!({"do": "share", "workspace": fake::id(fake::STUDIO)}), "Share this project in Studio"),
             (&team, json!({"do": "inviteGuest", "who": "jo@else.example"}), "Invite jo@else.example to “Spring Campaign” as a guest"),
@@ -815,9 +815,9 @@ mod tests {
         let (fake, cloud) = studio();
         let [team, guest, own] = links();
         for (link, request, said) in [
-            (&own, json!({"do": "newTeam"}), "needs name"),
+            (&own, json!({"do": "newWorkspace"}), "needs name"),
             (&own, json!({"do": "rename", "name": "X", "workspace": "Nowhere"}), "no such workspace"),
-            (&own, json!({"do": "leaveTeam"}), "can’t be left"),
+            (&own, json!({"do": "leaveWorkspace"}), "can’t be left"),
             (&own, json!({"do": "invite", "who": "@lee"}), "only the person’s own"),
             (&team, json!({"do": "invite", "who": "Lee"}), "email address or a @handle"),
             (&team, json!({"do": "remove", "who": "Lee"}), "no such person"),
@@ -828,7 +828,7 @@ mod tests {
             (&guest, json!({"do": "inviteGuest", "who": "@lee"}), "Only an owner"),
             (&guest, json!({"do": "stopSharing"}), "Only an owner"),
             (&team, json!({"do": "leaveProject"}), "Only a guest"),
-            (&team, json!({"do": "restoreTeam"}), "isn’t deleted"),
+            (&team, json!({"do": "restoreWorkspace"}), "isn’t deleted"),
             (&team, json!({"do": "storage", "gb": 7}), "gb has to be one of"),
             (&own, json!({"do": "join", "invite": fake::id(9)}), "no such invite"),
             (&own, json!({"do": "yes"}), "isn’t something to ask for"),

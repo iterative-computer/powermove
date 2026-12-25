@@ -320,11 +320,11 @@
         "do": {
           "type": "string",
           "enum": [
-            "newTeam",
+            "newWorkspace",
             "rename",
-            "deleteTeam",
-            "restoreTeam",
-            "leaveTeam",
+            "deleteWorkspace",
+            "restoreWorkspace",
+            "leaveWorkspace",
             "share",
             "invite",
             "inviteGuest",
@@ -354,7 +354,7 @@
         },
         "name": {
           "type": "string",
-          "description": "newTeam, rename: the name."
+          "description": "newWorkspace, rename: the name."
         },
         "who": {
           "type": "string",
