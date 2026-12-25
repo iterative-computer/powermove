@@ -53,7 +53,7 @@ impl Shared<'_> {
         files.insert(EXTENSIONS.into(), lock.bytes());
         match self.history.commit(Some(head), files, &self.author(), "Extensions and fonts") {
             Err(pm_project_history::Error::Moved) => self.keep_copies(),
-            made => Ok(drop(made?)),
+            made => Ok(made.map(|_| ())?),
         }
     }
 

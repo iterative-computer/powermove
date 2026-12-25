@@ -291,11 +291,7 @@ pub fn versions(history: &ProjectHistory, args: &Value) -> pm_mcp::Result<Value>
             .map(|at| at + 1)
             .ok_or_else(|| pm_mcp::Error::invalid("That version isn’t in the project’s history."))?,
     };
-    // Before it is shared, nothing was sent.
-    let unsent: Vec<_> = match history.sidecar().map_err(invalid)?.cloud_project {
-        Some(_) => (history.unsent_versions().map_err(invalid)?.iter()).map(|version| version.id).collect(),
-        None => log.iter().map(|version| version.id).collect(),
-    };
+    let sent = history.in_cloud().map_err(invalid)?;
     let names = history.names().map_err(invalid)?;
     let versions: Vec<Value> = (log[from..].iter().take(limit))
         .map(|version| {
@@ -303,7 +299,7 @@ pub fn versions(history: &ProjectHistory, args: &Value) -> pm_mcp::Result<Value>
             if let Some(name) = names.get(&version.id) {
                 shown["name"] = json!(name);
             }
-            shown["sent"] = json!(!unsent.contains(&version.id));
+            shown["sent"] = json!(sent.contains(&version.id));
             shown
         })
         .collect();

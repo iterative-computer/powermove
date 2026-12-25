@@ -864,6 +864,11 @@ impl EngineJobs {
             gives_way: Default::default(),
         })
     }
+    /// A folder for what one job draws, gone after it.
+    fn scratch(&self) -> std::io::Result<tempfile::TempDir> {
+        std::fs::create_dir_all(&self.cache)?;
+        tempfile::tempdir_in(&self.cache)
+    }
     /// Its jobs render only once nothing went on for `quiet`.
     pub(crate) fn give_way(&self, quiet: std::time::Duration) {
         let _ = self.gives_way.set(Arc::new((quiet.as_millis() as u64).into()));
@@ -1996,7 +2001,7 @@ fn frame_with(
     let start = pm_time::ticks_from_seconds(time)?;
     let span = rate.den() as f64 / rate.num() as f64;
     let end = pm_time::ticks_from_seconds(time + span)?;
-    let output = tempfile::tempdir_in(jobs.cache.as_path())?;
+    let output = jobs.scratch()?;
     let destination = output.path().join("frame");
     let settings = ExportSettings {
         format: ExportFormat::PngSequence { sixteen_bit: false },
@@ -2107,7 +2112,7 @@ fn frames(
     let start = still_ticks.first().copied().unwrap_or(0);
     let span = rate.den() as f64 / rate.num() as f64;
     let end = pm_time::ticks_from_seconds(times.first().copied().unwrap_or(0.0) + span)?;
-    let output = tempfile::tempdir_in(jobs.cache.as_path())?;
+    let output = jobs.scratch()?;
     let destination = output.path().join("frames");
     let settings = ExportSettings {
         format: ExportFormat::PngSequence { sixteen_bit: false },

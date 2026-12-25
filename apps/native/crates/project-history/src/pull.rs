@@ -22,6 +22,7 @@ use crate::{
     undone::Brought, write_whole,
 };
 use pm_ext_history::{Lock, ObjectId, repo::Repo};
+use pm_model::Value;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -60,7 +61,20 @@ pub struct Pull {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<String>,
 }
+/// The project's member that says which switch put it in place
+/// ([`Pull::crossed`]).
+pub const CROSSED: &str = "crossed";
 impl Pull {
+    /// What [`CROSSED`] says from the moment this switch's document is in
+    /// place: until then the project is the branch's it is left from, whatever
+    /// is changed in it, and from then on the other's.
+    pub fn crossing(&self) -> Option<String> {
+        Some(format!("{} {}", self.from.filter(|_| self.switch.is_some())?, self.to))
+    }
+    /// Whether `project`, the open one, is this switch's already.
+    pub fn crossed(&self, project: &Value) -> bool {
+        self.crossing().is_some_and(|crossing| project.get(CROSSED).and_then(Value::as_str) == Some(&*crossing))
+    }
     /// Why the last try failed (`None`: it was cut short, or never tried).
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
@@ -351,7 +365,9 @@ impl ProjectHistory {
     /// file is now, and the cloud's version can be pulled again later. What
     /// steps already did stays (each is whole by itself); a file they saved
     /// is noticed at its next open and becomes a version. The journal is kept
-    /// under another name, whatever it holds.
+    /// under another name, whatever it holds. Not for a switch whose document
+    /// is in place ([`Pull::crossed`]): the file would be saved on the branch
+    /// it was left from.
     pub fn set_aside(&self) -> Result<()> {
         let _pulling = Lock::take(&self.pulling())?;
         if self.pull_waiting() {

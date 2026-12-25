@@ -23,7 +23,7 @@ use crate::{
 use pm_ext_history::ObjectId;
 use pm_kernel::project_merge;
 use pm_model::{Value, shared_tree::{self, Files}};
-use pm_project_history::{BranchId, MERGED, pull::Pull as Journal, undone::Brought};
+use pm_project_history::{BranchId, MERGED, pull::{CROSSED, Pull as Journal}, undone::Brought};
 use pm_text::project_fonts::{self, FontsLock};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -432,9 +432,10 @@ impl Shared<'_> {
         }
         self.history.note_cloud_branches(&there)?;
         self.history.note_makers(branches.iter().filter_map(|b| Some((BranchId::new(b.id.as_str())?, author(&b.made_by).name))))?;
-        self.send_names(link)?;
+        // `refs` are from before those that are sent now.
         let names = refs.names.iter().flatten().map(|named| (named.commit.0, named.name.clone()));
-        Ok(self.history.note_cloud_names(&names.collect::<Vec<_>>())?)
+        self.history.note_cloud_names(&names.collect::<Vec<_>>())?;
+        self.send_names(link)
     }
     /// Makes the branch this Mac is on in the cloud, at `from`.
     pub(super) fn start_branch(&self, link: &Link, from: Sha1) -> Result<()> {
@@ -499,11 +500,17 @@ impl Finish<'_, '_> {
         shared.mac.extensions_changed();
         Ok(())
     }
-    /// Puts another branch's document in place. What was done here since the
-    /// save belongs to this one: then nothing is changed, and it starts over.
+    /// Puts another branch's document in place, from exactly what was saved on
+    /// this one: with anything done here since, nothing is changed and it
+    /// starts over. Once it is in place it is finished, whatever is done to it
+    /// then.
     pub(super) fn cross(&mut self, pull: &Journal) -> Done<()> {
         let (shared, writes) = (self.shared, self.writes(pull)?);
         let history = &shared.history;
+        let open = shared.mac.open()?;
+        if pull.crossed(&open.project) {
+            return Ok(());
+        }
         let from = pull.from.ok_or("There is nothing to switch from.")?;
         let branch = pull.switch.as_ref().ok_or("There is nowhere to switch to.")?;
         let onto = writes.onto.map_or(pull.to, |onto| onto.0);
@@ -511,16 +518,9 @@ impl Finish<'_, '_> {
         let (was, there, to) = (of(from)?, of(onto)?, of(pull.to)?);
         let (fonts_there, fonts) = (media::fonts(&there).map_err(said)?, media::fonts(&to).map_err(said)?);
         let (was, there, to) = (without_locks(was), without_locks(there), without_locks(to));
-        let open = shared.mac.open()?;
         let live = shared_tree::split_known(&open.project, &was).map_err(|e| e.to_string())?;
         if live.files != was {
-            // Cut short after the document was in place, and worked on since.
-            self.edited = apart(&live.files, &to) < apart(&live.files, &was);
-            self.back = !self.edited;
-            if live.files == to || self.edited {
-                self.edited &= live.files != to;
-                return Ok(());
-            }
+            self.back = true;
             return Err("The project changed in the meantime.".into());
         }
         let local = history.with_local(&live.local).map_err(said)?;
@@ -528,6 +528,9 @@ impl Finish<'_, '_> {
         let project = |files: &Files| -> Done<Value> {
             let mut project = joined(shared, files, &local, &open.project, None, &writes.files).map_err(said)?;
             history.come_back(branch, &mut project).map_err(said)?;
+            if let (Some(members), Some(crossing)) = (project.as_object_mut(), pull.crossing()) {
+                members.insert(CROSSED, crossing.into());
+            }
             Ok(project)
         };
         let merged = (onto != pull.to).then(|| project(&to)).transpose()?;
@@ -545,9 +548,4 @@ impl Finish<'_, '_> {
         self.back = true;
         Err("The project changed in the meantime.".into())
     }
-}
-/// In how many files two versions differ.
-fn apart(one: &Files, other: &Files) -> usize {
-    let differs = one.iter().filter(|(path, bytes)| other.get(*path) != Some(bytes)).count();
-    differs + other.keys().filter(|path| !one.contains_key(*path)).count()
 }
