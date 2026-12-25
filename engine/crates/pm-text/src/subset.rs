@@ -10,7 +10,7 @@
 //! Facts the layout needs about dropped tables (color tables present,
 //! advances rounded by CoreText) travel in `FaceFacts`, not in the subset.
 
-use crate::sfnt::build_sfnt;
+use crate::sfnt::{build_sfnt, tables};
 use read_fonts::tables::glyf::{CompositeGlyphFlags, Glyf, Glyph};
 use read_fonts::tables::gvar::Gvar;
 use read_fonts::tables::loca::Loca;
@@ -34,6 +34,8 @@ pub const TABLES: &[&[u8; 4]] = &[
     b"ankr",
 ];
 
+const OVERLAP: ReadError = ReadError::MalformedData("tables that lie over each other");
+
 /// What a subset contains, for the report.
 #[derive(Clone, Debug, Default)]
 pub struct SubsetInfo {
@@ -55,41 +57,14 @@ pub fn whole_face(data: &[u8], index: u32) -> Result<Vec<u8>, ReadError> {
         FileRef::Font(_) => Err(ReadError::OutOfBounds),
         FileRef::Collection(collection) => {
             let font = collection.get(index)?;
-            let mut tables: Vec<(u32, Vec<u8>)> = font
-                .table_directory()
-                .table_records()
-                .iter()
-                .filter_map(|record| {
-                    let tag = record.tag();
-                    font.table_data(tag).map(|bytes| {
-                        (
-                            u32::from_be_bytes(tag.to_be_bytes()),
-                            bytes.as_bytes().to_vec(),
-                        )
-                    })
-                })
-                .collect();
-            Ok(build_sfnt(&mut tables))
+            Ok(build_sfnt(&mut tables(&font, |_| true).ok_or(OVERLAP)?))
         }
     }
 }
 
 pub fn metrics_subset(data: &[u8], index: u32) -> Result<(Vec<u8>, SubsetInfo), ReadError> {
-    let file = FileRef::new(data)?;
-    let font = file
-        .fonts()
-        .nth(index as usize)
-        .ok_or(ReadError::OutOfBounds)??;
-    let mut tables: Vec<(u32, Vec<u8>)> = Vec::new();
-    for record in font.table_directory().table_records() {
-        let raw = record.tag().to_be_bytes();
-        if !TABLES.iter().any(|t| **t == raw) {
-            continue;
-        }
-        if let Some(bytes) = font.table_data(record.tag()) {
-            tables.push((u32::from_be_bytes(raw), bytes.as_bytes().to_vec()));
-        }
-    }
+    let font = FontRef::from_index(data, index)?;
+    let mut tables = tables(&font, |tag| TABLES.contains(&tag)).ok_or(OVERLAP)?;
     let has = |t: &[u8; 4]| font.table_data(Tag::new(t)).is_some();
     let mut synthesized_hvar = false;
     if has(b"fvar") && has(b"gvar") && !has(b"HVAR") {
