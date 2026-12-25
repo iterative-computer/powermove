@@ -804,8 +804,9 @@ impl Shared<'_> {
             wanted.iter().map(|(sha256, _)| sha256.to_string()).collect();
         // Where a small copy came, the whole file is on its way, and nobody
         // waits for it.
+        let frames = small::frames(files)?;
         let lacks: BTreeSet<_> = (wanted.iter().map(|(sha256, _)| sha256))
-            .filter(|sha256| places.own(sha256).is_none())
+            .filter(|sha256| places.own(sha256).is_none() && !frames.contains(sha256))
             .cloned()
             .collect();
         let small = self.bring_small(link, files, &places, &lacks, &mut gave, &mut named)?;
@@ -844,9 +845,14 @@ impl Shared<'_> {
                 continue;
             }
             let Fetched::Here(path) = got else {
-                // It has its place already, for [`Shared::fetch_rest`] to
-                // fill once whoever has it may send it.
-                if file.kind == Kind::Footage && matches!(got, Fetched::Drive(_)) {
+                if matches!(got, Fetched::Drive(_)) && file.kind == Kind::Footage {
+                    // A sequence whose frames stay on a drive plays from its
+                    // small copy, which comes next.
+                    if frames.contains(&sha256) {
+                        continue;
+                    }
+                    // It has its place already, for [`Shared::fetch_rest`] to
+                    // fill once whoever has it may send it.
                     let to = media::footage(self.profile, &sha256, &file.name);
                     at.insert(sha256.clone(), to);
                 }

@@ -36,8 +36,8 @@ pub fn project() -> Option<Arc<Made>> {
 }
 
 /// The states with a question, and what each asks.
-const ASKS: [&str; 13] = [
-    "from-here", "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "takes-out", "joins", "keep-together", "exists", "guests-read",
+const ASKS: [&str; 14] = [
+    "from-here", "from-here-many", "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "takes-out", "joins", "keep-together", "exists", "guests-read",
     "guest-change", "conflicts",
 ];
 
@@ -123,7 +123,7 @@ fn question(state: &str) -> Option<Question> {
         size,
     };
     Some(match state {
-        "from-here" => {
+        "from-here" | "from-here-many" => {
             let home = std::env::var("HOME").unwrap_or_default();
             let file = |name: &str, path: Option<&str>, size| FromHere {
                 name: name.into(),
@@ -132,11 +132,18 @@ fn question(state: &str) -> Option<Question> {
                 font: path.is_none(),
                 names: name.into(),
             };
-            Question::FromHere(vec![
+            let mut files = vec![
                 file("Harbour B-Roll.mov", Some("Movies/Client Footage/Harbour B-Roll.mov"), 1_800_000_000),
                 file("Title Render", Some("Desktop/Renders/title_0001.png"), 96_000_000),
                 file("Harbour Grotesk", None, 140_000),
-            ])
+            ];
+            if state == "from-here-many" {
+                files.extend((1..=60).map(|n| {
+                    let name = format!("Harbour Take {n:02}.mov");
+                    file(&name, Some(&format!("Movies/Client Footage/{name}")), 1_200_000_000)
+                }));
+            }
+            Question::FromHere(files)
         }
         "secrets" => Question::Secrets(vec![secret(true)]),
         "old-secrets" => Question::Secrets(vec![secret(false)]),
@@ -347,7 +354,7 @@ mod tests {
                 assert_eq!(state, "conflicts");
                 continue;
             };
-            assert!(titles.insert(words.title.clone()) || state == "old-secrets", "{state}");
+            assert!(titles.insert(words.title.clone()) || ["old-secrets", "from-here-many"].contains(&state), "{state}");
             assert!(words.yes.is_some() || words.agent, "{state}");
             assert!(!words.text.is_empty() && !words.parts.iter().any(|p| p.rows.is_empty()), "{state}");
         }

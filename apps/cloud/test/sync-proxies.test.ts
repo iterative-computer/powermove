@@ -95,6 +95,29 @@ test('footage another project brought before is still an original to a workspace
   expect(await downloads(s.member, s.other, font, note)).toMatchObject([{ kind: 'other' }, { kind: 'other' }]);
 }));
 
+test('what nothing smaller stands in for goes as it is', () => withData(async (data) => {
+  const s = await studio(data), kinds = (name: string, kind: string, media: File, proxy?: File): Files => ({ [`assets/${name}.json`]: JSON.stringify({ format: 1, id: name, kind: 'asset', media: named(media), value: { id: name, name, kind }, ...(proxy && { proxy: named(proxy) }) }) });
+  const versions = (...files: File[]): Files => ({ 'media-versions.json': JSON.stringify({ format: 1, id: 'media-versions', kind: 'mediaVersions', value: { originals: Object.fromEntries(files.map((one, n) => [`v${n}`, named(one)])) } }) });
+  await onlyProxies(s);
+  const [still, voice, tiny, song, copy] = [await file('a still'), await file('a short voice'), await file('a tiny film'), await file('a song, all of it'), await file('song')];
+  const all = { ...kinds('still', 'image', still), ...kinds('voice', 'audio', voice), ...kinds('tiny', 'video', tiny, tiny) }, first = await commitOf({ a: '1', ...all, ...versions(still) });
+  expect((await pushed(s.member, s.film, null, first)).body.error).toMatchObject({ code: 'objects_missing' });
+  await send(s.member, s.film, still, voice, tiny, song, copy);
+  expect((await pushed(s.member, s.film, null, first)).status).toBe(200);
+  expect(await downloads(s.guest, s.film, still, voice, tiny)).toMatchObject([{ state: 'stored' }, { state: 'stored' }, { state: 'stored' }]);
+  // A sound that has a proxy stays, like footage. The list of versions makes no original of the still sent before.
+  const more = { a: '2', ...all, ...kinds('song', 'audio', song, copy), ...versions(still, song) }, second = await commitOf(more, [first.commit]);
+  expect(why(await pushed(s.member, s.film, first.commit, second))).toEqual([422, 'proxies_only', 'song original']);
+  expect((await pushed(s.member, s.film, first.commit, second, { driveMedia: [drive(song)] })).status).toBe(200);
+  expect(await downloads(s.guest, s.film, still, song, copy)).toMatchObject([{ state: 'stored' }, { state: 'drive', kind: 'original' }, { state: 'stored', kind: 'proxy' }]);
+  // Nor is one an asset calls footage let in because another calls it a still.
+  const both = await commitOf({ ...more, a: '3', ...kinds('fake', 'image', song) }, [second.commit]), film = await file('a film');
+  expect((await pushed(s.member, s.film, second.commit, both)).status).toBe(200);
+  expect(await downloads(s.guest, s.film, song)).toMatchObject([{ state: 'drive' }]);
+  await send(s.member, s.film, film);
+  expect(why(await pushed(s.member, s.film, both.commit, await commitOf({ ...more, a: '4', ...kinds('one', 'image', film), ...kinds('two', 'video', film) }, [both.commit])))).toEqual([422, 'proxies_only', 'two original']);
+}));
+
 /** Two days pass, for what is held for one, and long enough for bytes that are nobody's. */
 async function later(data: Data, s: Studio) {
   await data.db.execute(sql`update workspace_media set leased_until = now() - interval '2 days' where leased_until is not null`);

@@ -140,7 +140,7 @@ fn small_spans(snapshot: &pm_kernel::Snapshot, small: &BTreeSet<String>) -> Vec<
 fn draws(root: &Node, layer: &Node, small: &BTreeSet<String>, seen: &mut BTreeSet<String>) -> bool {
     let text = |key: &str| layer.get("d")?.get(key).and_then(crate::node_string);
     if text("asset").is_some_and(|asset| small.contains(asset)) {
-        return true;
+        return layer.get("type").and_then(crate::node_string) != Some("audio");
     }
     let Some(comp) = text("comp").filter(|comp| seen.insert((*comp).to_owned())) else {
         return false;
@@ -205,18 +205,20 @@ mod tests {
     #[test]
     fn the_viewer_says_when_what_it_shows_is_a_small_copy() {
         let project = serde_json::json!({"id":"P","name":"Copies","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000",
-            "assets":{"boat":{"name":"Boat.mov","kind":"video"},"pier":{"name":"Pier.mov","kind":"video"}},
+            "assets":{"boat":{"name":"Boat.mov","kind":"video"},"pier":{"name":"Pier.mov","kind":"video"},
+                "song":{"name":"Song.wav","kind":"audio"}},
             "comps":{"inner":{"name":"Inner","w":10,"h":10,"fps":30,"dur":1,"layers":[
                 {"id":"x","type":"video","name":"X","from":0,"dur":1,"on":true,"d":{"asset":"boat"}}]}},
             "layers":[
                 {"id":"n","type":"precomp","name":"Nested","from":1,"dur":2,"on":true,"d":{"comp":"inner"}},
                 {"id":"b","type":"video","name":"Boat","from":5,"dur":1,"on":true,"d":{"asset":"boat"}},
+                {"id":"s","type":"audio","name":"Song","from":0,"dur":10,"on":true,"d":{"asset":"song"}},
                 {"id":"o","type":"video","name":"Off","from":8,"dur":1,"on":false,"d":{"asset":"boat"}},
                 {"id":"p","type":"video","name":"Pier","from":0,"dur":10,"on":true,"d":{"asset":"pier"}}]});
         let desk = crate::parity_tests::Desk::new(project);
         let facts = FrameFacts::default();
         let published = desk.published();
-        let small = Assets::new(BTreeSet::from(["boat".to_owned()]));
+        let small = Assets::new(BTreeSet::from(["boat", "song"].map(str::to_owned)));
         let at = |time| facts.shows_small(Some(&published), &small, time);
         assert_eq!([0., 1., 2.9, 3., 5.5, 6., 8.5].map(at), [false, true, true, false, true, false, false]);
         assert!(!facts.shows_small(Some(&published), &Assets::default(), 1.));
