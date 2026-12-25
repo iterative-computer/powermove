@@ -6,6 +6,7 @@ import { list, rows, rowsOf } from './db/list';
 import { closureOf, everything } from './objects/closure';
 import { dropUpload } from './media/uploads';
 import { HOLD_DAYS } from './storage';
+import { purgeBranches } from './sync/branches';
 
 const held = sql.raw(`interval '${HOLD_DAYS} days'`);
 /** Rows one statement takes, so it never holds its locks for long. */
@@ -14,6 +15,7 @@ const BATCH = 5000;
 export async function sweepStorage(data: Data, bucket: R2Bucket): Promise<void> {
   const { db } = data;
   await purgeDeleted(data, bucket);
+  await purgeBranches(data);
   // Someone taken out can't go on with what they were sending.
   await db.execute(sql`update uploads u set expires_at = now() - interval '1 second' where expires_at > now()
     and not exists (select 1 from workspace_members m where m.workspace_id = u.workspace_id and m.user_id = u.user_id) and not exists (select 1 from project_guests g where g.project_id = u.project_id and g.user_id = u.user_id)`);
