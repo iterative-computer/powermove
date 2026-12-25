@@ -674,7 +674,8 @@ impl Card<'_> {
         let all = Plain::new(at(0., 0., w, h), mtm);
         all.addSubview(&tile(at(0., 0., w, h), t.colors.fill, radius, mtm));
         if let Some(levels) = &side.wave {
-            all.addSubview(&OverView::new(Over::Wave(levels.clone()), ink, radius, at(0., 0., w, h), mtm));
+            let inside = self.s.pad;
+            all.addSubview(&OverView::new(Over::Wave(levels.clone()), ink, radius, at(inside, 0., w - 2. * inside, h), mtm));
         } else if let Some(image) = side.picture.as_ref().and_then(image) {
             let across = (h * ratio).min(w);
             let down = across / ratio;
@@ -737,8 +738,8 @@ impl Card<'_> {
     /// When what changed runs, `w` wide from `x`, `y`.
     fn runs(&self, runs: Option<[f64; 2]>, ink: u32, x: f64, y: f64, w: f64) {
         let (h, corner) = (self.s.pad / 2., self.s.pad / 4.);
-        self.view.addSubview(&tile(at(x, y, w, h), self.t.colors.fill_strong, corner, self.mtm));
         if let Some([start, end]) = runs {
+            self.view.addSubview(&tile(at(x, y, w, h), self.t.colors.fill_strong, corner, self.mtm));
             let bar = at(x + start * w, y, ((end - start) * w).max(corner * 2.), h);
             self.view.addSubview(&tile(bar, ink, corner, self.mtm));
         }
@@ -911,6 +912,9 @@ impl Card<'_> {
         let state = RowState { under, rest: lit.then_some(c.fill_strong), over: c.hover, held: c.fill_strong };
         let press: Retained<RowPress> =
             unsafe { msg_send![super(RowPress::alloc(self.mtm).set_ivars(state)), initWithFrame: frame] };
+        // What it takes the pointer in: AppKit counts a view's surroundings as
+        // visible too unless it clips.
+        press.setClipsToBounds(true);
         press.show(None);
         press.setTitle(&NSString::from_str(""));
         unsafe {

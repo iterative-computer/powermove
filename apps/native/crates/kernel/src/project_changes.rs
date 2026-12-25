@@ -450,13 +450,15 @@ impl Both<'_> {
         if content("text") {
             done.push("new text".to_owned());
         }
+        let louder = louder(values.map(|value| value?.get("d")?.get("gain")));
+        done.extend(louder.clone());
         if has(&["on"]) {
             let on = values[1].and_then(|value| value.get("on")).map(constant);
             done.push(if matches!(on, Some(Value::Bool(false))) { "hidden" } else { "shown" }.to_owned());
         }
         let told = |path: &[String]| match path {
             [_, key] => ["name", "from", "dur", "track", "on"].contains(&key.as_str()),
-            [_, d, key, ..] => d == "d" && ["trim", "text"].contains(&key.as_str()),
+            [_, d, key, ..] => d == "d" && (["trim", "text"].contains(&key.as_str()) || key == "gain" && louder.is_some()),
             _ => false,
         };
         let rest: Vec<Part> = found.iter().filter(|(path, _)| !told(path)).map(|(_, part)| part.clone()).collect();
@@ -553,6 +555,24 @@ fn retimed(spans: &[[f64; 2]], fps: f64) -> Vec<String> {
     }
     out
 }
+/// `6 dB quieter`: how loud a sound plays, unless either version animates it.
+fn louder(gains: Sides<'_>) -> Option<String> {
+    let still = |gain: Option<&Value>| {
+        let gain = gain?;
+        let animates = said(gain) != said(constant(gain));
+        constant(gain).as_f64().filter(|_| !animates)
+    };
+    let (was, is) = (still(gains[0])?, still(gains[1])?);
+    if was == is || was <= 0. || is < 0. {
+        return None;
+    }
+    if is == 0. {
+        return Some("silent".into());
+    }
+    let by = 20. * (is / was).log10();
+    let much = if by.abs() < 10. { (by.abs() * 10.).round() / 10. } else { by.abs().round() };
+    Some(format!("{} dB {}", much.max(0.1), if by > 0. { "louder" } else { "quieter" }))
+}
 /// The middle of what a layer covers in one version and not in the other, or
 /// the first keyframe that differs, or the middle of the layer.
 fn moment(spans: &[[f64; 2]], values: Sides<'_>, found: &[(Vec<String>, Part)]) -> f64 {
@@ -581,6 +601,7 @@ fn moment(spans: &[[f64; 2]], values: Sides<'_>, found: &[(Vec<String>, Part)]) 
     key.map(|t| now[0] + t).filter(|at| (now[0]..now[1]).contains(at)).unwrap_or_else(|| middle(now))
 }
 /// What differs between two locks: which extensions, or which font families.
+const SYSTEM_FONTS: [&str; 5] = ["system-ui", "ui-sans-serif", "ui-serif", "ui-monospace", "ui-rounded"];
 fn entries(sides: Sides<'_>, member: &'static str, about: About) -> impl Iterator<Item = Change> {
     let all = sides.map(|file| file.and_then(|file| file.get(member)?.as_object().cloned()).unwrap_or_default());
     let mut keys: Vec<String> = vec![];
@@ -597,6 +618,10 @@ fn entries(sides: Sides<'_>, member: &'static str, about: About) -> impl Iterato
             _ => vec![Some(entry.clone())],
         };
         if found[0].map(same) == found[1].map(same) {
+            return None;
+        }
+        // The system's own font is on every Mac, in the version that Mac has.
+        if about == About::Fonts && SYSTEM_FONTS.contains(&key.as_str()) {
             return None;
         }
         let id = text(found[1].or(found[0]), "id").filter(|_| about == About::Extensions);
@@ -659,6 +684,18 @@ mod tests {
         assert_eq!(after(|_| {}), vec![]);
         assert_eq!(said_of(|p| at(p, 0)["d"]["text"]["v"] = json!("Goodbye")), ["Title: new text"]);
         assert_eq!(said_of(|p| at(p, 1)["dur"] = json!(8)), ["Tour: 2 s shorter"]);
+        // As loud as an editor counts it.
+        let gain = |was: f64, is: Json| {
+            let mut project = project();
+            at(&mut project, 1)["d"]["gain"] = json!({ "v": was, "kf": [], "expr": null });
+            let before = tree(&project);
+            at(&mut project, 1)["d"]["gain"] = is;
+            between(&before, &tree(&project)).unwrap().remove(0).line
+        };
+        assert_eq!(gain(1., json!({ "v": 0.5, "kf": [], "expr": null })), "Tour: 6 dB quieter");
+        assert_eq!(gain(0.5, json!(0.8)), "Tour: 4.1 dB louder");
+        assert_eq!(gain(1., json!(0)), "Tour silent");
+        assert_eq!(gain(1., json!({ "v": 1, "kf": [{ "t": 0, "v": 0 }, { "t": 1, "v": 1 }], "expr": null })), "Tour: Gain");
         assert_eq!(said_of(|p| at(p, 1)["dur"] = json!(10.2)), ["Tour: 6 frames longer"]);
         assert_eq!(said_of(|p| at(p, 1)["from"] = json!(3)), ["Tour moved 3 s later"]);
         // Cut from the front: it ends where it did.

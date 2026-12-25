@@ -231,7 +231,8 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     let around = item.and_then(|item| stretch(&item.change));
     let side = |caption: &str, frame: &Frame, at: usize| {
         let mut side = side_of(caption, frame);
-        let runs = item.and_then(|item| item.change.spans[at]).zip(around);
+        let retimed = item.filter(|item| item.retimed() && item.heard().is_none());
+        let runs = retimed.and_then(|item| item.change.spans[at]).zip(around);
         side.runs = runs.map(|(runs, [from, to])| runs.map(|at| (at - from) / (to - from)));
         side
     };
@@ -291,7 +292,6 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             ..base
         },
         Way::Push => Spec {
-            people: me(),
             title: changed("You", count(&known.mine, |_| true)),
             sides: sides(if alone { "Last push" } else { "Everyone’s" }, "Yours"),
             button: does("Push", " to"),
@@ -356,7 +356,17 @@ pub fn row(change: &Change) -> Row {
         Kind::Changed => "changed",
         Kind::Removed => "removed",
     });
-    Row { icon: icon.into(), name: change.name.clone(), detail: capital(detail) }
+    let value = |name: &str| {
+        let part = change.parts.iter().find(|part| part.name == name)?;
+        part.values.as_ref().map(|[was, is]| (was.as_str(), is.as_str()))
+    };
+    // What a text says now, and from what to what the only thing changed went.
+    let detail = match (value("Text"), value(detail)) {
+        (Some((_, is)), _) if detail.starts_with("new text") => detail.replacen("new text", &format!("“{is}”"), 1),
+        (_, Some((was, is))) if was.len() + is.len() <= 24 => format!("{detail} {was} to {is}"),
+        _ => capital(detail),
+    };
+    Row { icon: icon.into(), name: change.name.clone(), detail }
 }
 
 /// How a review launch asks the pictures to stand (`PM_REVIEW_PANEL`).
@@ -740,8 +750,10 @@ impl Controller {
         let known = &mut panel.known;
         known.branch = read.branch.or(known.branch.take());
         (known.theirs, known.mine) = (Some(read.theirs), Some(read.mine));
-        // The first that shows anywhere: the pictures differ at once.
-        let first = known.items().position(|item| item.change.place.is_some());
+        // The first there is a picture of, so they differ at once.
+        let place = |item: &Item| item.change.place.is_some();
+        let seen = known.items().position(|item| place(item) && item.heard().is_none());
+        let first = seen.or_else(|| known.items().position(place));
         known.lit = first;
         known.when = read.when.map_or(String::new(), |at| {
             let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at.max(0) as u64);
@@ -886,7 +898,7 @@ mod tests {
         known.branch = Some("Red Titles".into());
         let push = said(Way::of(0, 2), &known);
         assert_eq!((push.title.as_str(), push.button.as_deref()), ("You changed 2 things", Some("Push to Red Titles")));
-        assert_eq!((push.people, push.note.as_str()), (people(&["robin"]), ""));
+        assert_eq!((push.people, push.note.as_str()), (vec![], ""));
         assert_eq!(said(Way::of(0, 0), &known).button, None);
         // Offline it still shows, and offers nothing it can't do.
         known.offline = true;
@@ -940,7 +952,8 @@ mod tests {
         let [was, is] = [0, 1].map(|at| spec.sides[at].runs.unwrap());
         assert!(spec.times && was[0] == 0. && is[1] < was[1] && was[1] < 1., "{was:?} {is:?}");
         known.theirs.as_mut().unwrap()[0].change.spans = [None, Some([0., 5.])];
-        assert_eq!(said(Way::Pull, &known).sides[0].runs, None, "it wasn't there before");
+        let spec = said(Way::Pull, &known);
+        assert!(spec.sides.iter().all(|side| side.runs.is_none()), "its picture says that it is new");
     }
     #[test]
     fn a_change_reads_as_what_it_is_of_and_what_was_done() {
@@ -951,6 +964,16 @@ mod tests {
         let is = |icon: &str, name: &str, detail: &str| (icon.to_owned(), name.to_owned(), detail.to_owned());
         assert_eq!(said(change("Pier.mp4", "Pier.mp4: 2 s shorter", "video")), is("film", "Pier.mp4", "2 s shorter"));
         assert_eq!(said(change("Title", "Title: new text", "text")), is("textformat", "Title", "New text"));
+        let part = |name: &str, was: &str, is: &str| pm_kernel::project_changes::Part {
+            kind: Kind::Changed,
+            name: name.into(),
+            values: Some([was.into(), is.into()]),
+        };
+        let mut title = change("Title", "Title: new text and Size", "text");
+        title.parts = vec![part("Text", "The Garden", "A Quiet Garden"), part("Size", "170", "190")];
+        assert_eq!(said(title.clone()).2, "“A Quiet Garden” and Size");
+        (title.line, title.parts) = ("Title: Size".into(), title.parts.split_off(1));
+        assert_eq!(said(title).2, "Size 170 to 190");
         assert_eq!(said(change("Rig", "Something else", "null")), is("null", "Rig", "Changed"));
     }
     #[test]
