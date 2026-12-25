@@ -1,34 +1,35 @@
-//! Whose projects Home lists while someone is signed in: their own
-//! workspace's, a team's, or those shared with them. Signed out there is no
-//! [`Scope`] and Home lists everything, as it always has.
+//! Which projects Home lists while someone is signed in: those of one of
+//! their workspaces, or those shared with them. Every project on this Mac
+//! belongs to a workspace, the one it was made in, before it is shared too.
+//! Signed out there is no [`Scope`] and Home lists everything, as it always
+//! has.
 use super::model::{Row, Snapshot, Summary};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Place {
-    /// The person's own workspace.
-    #[default]
-    Own,
-    /// A team's, by its id.
-    Team(String),
+    /// A workspace, by its id. Empty: the first, whichever that is.
+    In(String),
     /// Every project the person is a guest of, whichever workspace has it.
     WithMe,
+}
+impl Default for Place {
+    fn default() -> Self {
+        Self::In(String::new())
+    }
 }
 impl Place {
     /// As the profile's settings keep it.
     pub fn key(&self) -> &str {
         match self {
-            Self::Own => "",
-            Self::Team(id) => id,
+            Self::In(id) => id,
             Self::WithMe => "shared",
         }
     }
     pub fn from_key(key: &str) -> Self {
         match key {
-            "" => Self::Own,
             "shared" => Self::WithMe,
-            id => Self::Team(id.into()),
+            id => Self::In(id.into()),
         }
     }
 }
@@ -44,7 +45,7 @@ pub struct Kept {
 pub enum Whereabouts {
     #[default]
     Unsaid,
-    /// A team's, and nobody else has it yet.
+    /// Not shared yet, beside others that are.
     OnlyHere,
     /// In the cloud, not on this Mac.
     NotHere,
@@ -80,8 +81,9 @@ pub struct Shared {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scope {
     pub place: Place,
-    /// The person's teams, by id.
-    pub teams: BTreeMap<String, String>,
+    /// The person's workspaces, id and name: the one made with their account
+    /// first. None before they were ever read.
+    pub workspaces: Vec<(String, String)>,
     pub shared: Vec<Shared>,
 }
 /// The row of a project only the cloud has.
@@ -91,15 +93,37 @@ pub fn absent(row_id: &str) -> Option<&str> {
     row_id.strip_prefix(ABSENT)
 }
 impl Scope {
-    /// A project on this Mac is always listed somewhere: one whose workspace
-    /// the person left, or that isn't shared with them any more, is among
-    /// their own.
+    /// The name of the workspace of this id, if the person is in it.
+    pub fn name(&self, id: &str) -> Option<&str> {
+        self.workspaces.iter().find(|(known, _)| known == id).map(|(_, name)| name.as_str())
+    }
+    /// The workspace a project belongs to that this Mac noted `noted` of: one
+    /// from before workspaces, or of one the person left, is the first's.
+    pub fn workspace_of<'a>(&'a self, noted: Option<&'a str>) -> Option<&'a str> {
+        let noted = noted.filter(|id| self.name(id).is_some());
+        noted.or_else(|| self.workspaces.first().map(|(id, _)| id.as_str()))
+    }
+    /// `place`, if there is such a place; the first workspace otherwise.
+    pub fn at(&self, place: &Place) -> Place {
+        match place {
+            Place::WithMe => Place::WithMe,
+            Place::In(id) => Place::In(self.workspace_of(Some(id)).unwrap_or_default().to_owned()),
+        }
+    }
+    /// A project on this Mac is always listed somewhere: one that isn't
+    /// shared with the person any more, too.
     fn place_of(&self, row: &Row) -> Place {
-        let shared = self.shared_of(row);
-        shared.map(|s| s.place.clone()).unwrap_or_else(|| {
-            let team = row.kept.workspace.as_ref().filter(|id| self.teams.contains_key(*id));
-            team.map_or(Place::Own, |id| Place::Team(id.clone()))
-        })
+        let own = || Place::In(self.workspace_of(row.kept.workspace.as_deref()).unwrap_or_default().to_owned());
+        self.shared_of(row).map_or_else(own, |shared| shared.place.clone())
+    }
+    /// The workspaces a project on this Mac can be moved to: any other, while
+    /// it isn't shared.
+    pub fn moves(&self, row: &Row) -> Vec<(String, String)> {
+        if row.trashed || row.kept.cloud.is_some() || absent(&row.id).is_some() {
+            return vec![];
+        }
+        let now = self.workspace_of(row.kept.workspace.as_deref());
+        self.workspaces.iter().filter(|(id, _)| Some(id.as_str()) != now).cloned().collect()
     }
     fn shared_of(&self, row: &Row) -> Option<&Shared> {
         let id = row.kept.cloud.as_ref()?;
@@ -108,6 +132,8 @@ impl Scope {
     /// The rows of the place chosen: this Mac's, each saying where it is if
     /// that isn't plain, then those only the cloud has.
     pub fn rows(&self, snapshot: &Snapshot) -> Vec<Row> {
+        // Where nothing is shared, that a project isn't goes without saying.
+        let shares = self.shared.iter().any(|s| s.place == self.place && s.deleted_ms.is_none());
         let mut rows: Vec<Row> = (snapshot.rows.iter())
             .filter(|row| self.place_of(row) == self.place)
             .cloned()
@@ -119,7 +145,7 @@ impl Scope {
                     workspace: shared.workspace.clone(),
                     here: true,
                 },
-                (Place::Team(_), None) => Whereabouts::OnlyHere,
+                (Place::In(_), None) if shares => Whereabouts::OnlyHere,
                 _ => Whereabouts::Unsaid,
             };
         }
@@ -154,11 +180,11 @@ impl Scope {
         }));
         rows
     }
-    /// The team a project made now belongs to.
-    pub fn team(&self) -> Option<&str> {
+    /// The workspace a project made now belongs to.
+    pub fn workspace(&self) -> Option<&str> {
         match &self.place {
-            Place::Team(id) => Some(id),
-            _ => None,
+            Place::In(id) => self.workspace_of(Some(id)),
+            Place::WithMe => self.workspace_of(None),
         }
     }
 }
@@ -213,37 +239,43 @@ mod tests {
     fn some(text: &str) -> Option<String> {
         Some(text.into())
     }
+    fn place(id: &str) -> Place {
+        Place::In(id.into())
+    }
+    fn two() -> Vec<(String, String)> {
+        vec![("a".into(), "Ana’s Workspace".into()), ("s".into(), "Studio".into())]
+    }
     #[test]
     fn each_project_is_listed_where_it_belongs_and_says_where_it_is() {
-        let team = Place::Team("t".into());
         let snapshot = Snapshot::of(vec![
-            row("mine", None, None),
-            row("shared-mine", Some("own"), Some("c1")),
-            row("new-in-team", Some("t"), None),
-            row("team", Some("t"), Some("c2")),
+            row("from-before", None, None),
+            row("shared-in-first", Some("a"), Some("c1")),
+            row("new-in-studio", Some("s"), None),
+            row("studio", Some("s"), Some("c2")),
             row("guest", Some("theirs"), Some("c3")),
         ]);
-        let scope = Scope {
-            teams: [("t".into(), "Studio".into())].into(),
+        let mut scope = Scope {
+            workspaces: two(),
             shared: vec![
-                shared("c1", Place::Own),
-                shared("c2", team.clone()),
+                shared("c1", place("a")),
+                shared("c2", place("s")),
                 shared("c3", Place::WithMe),
-                shared("c4", team.clone()),
+                shared("c4", place("s")),
                 shared("c5", Place::WithMe),
             ],
             ..Default::default()
         };
+        let only = || some("Only on this Mac");
         assert_eq!(
-            listed(Place::Own, &scope, &snapshot),
-            [("mine".into(), None), ("shared-mine".into(), None)]
+            listed(place("a"), &scope, &snapshot),
+            [("from-before".into(), only()), ("shared-in-first".into(), None)]
         );
         assert_eq!(
-            listed(team, &scope, &snapshot),
+            listed(place("s"), &scope, &snapshot),
             [
                 ("cloud-c4".into(), some("Not on this Mac")),
-                ("new-in-team".into(), some("Only on this Mac")),
-                ("team".into(), None),
+                ("new-in-studio".into(), only()),
+                ("studio".into(), None),
             ]
         );
         assert_eq!(
@@ -253,37 +285,50 @@ mod tests {
                 ("guest".into(), some("Studio")),
             ]
         );
+        // Nothing of the workspace is shared: nothing is said of it.
+        scope.shared.clear();
+        assert_eq!(listed(place("s"), &scope, &snapshot), [("new-in-studio".into(), None), ("studio".into(), None)]);
     }
     #[test]
     fn a_project_on_this_mac_is_never_unlisted() {
-        // Left the team, removed as a guest, and one the cloud no longer has.
+        // Left the workspace, removed as a guest, and one the cloud no longer has.
         let snapshot = Snapshot::of(vec![
-            row("left", Some("old-team"), Some("c1")),
+            row("left", Some("old"), Some("c1")),
             row("removed", Some("theirs"), Some("c2")),
-            row("deleted", Some("t"), Some("c3")),
+            row("deleted", Some("s"), Some("c3")),
         ]);
-        let scope = Scope {
-            teams: [("t".into(), "Studio".into())].into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            listed(Place::Own, &scope, &snapshot),
-            [("left".into(), None), ("removed".into(), None)]
-        );
-        assert_eq!(
-            listed(Place::Team("t".into()), &scope, &snapshot),
-            [("deleted".into(), some("Only on this Mac"))]
-        );
+        let mut scope = Scope { workspaces: two(), ..Default::default() };
+        assert_eq!(listed(place("a"), &scope, &snapshot), [("left".into(), None), ("removed".into(), None)]);
+        assert_eq!(listed(place("s"), &scope, &snapshot), [("deleted".into(), None)]);
+        // Signed in, and nothing was read yet.
+        scope.workspaces.clear();
+        assert_eq!(listed(Place::default(), &scope, &snapshot).len(), 3);
+    }
+    #[test]
+    fn a_project_is_made_where_the_person_stands_and_moves_until_it_is_shared() {
+        let mut scope = Scope { workspaces: two(), place: place("s"), ..Default::default() };
+        assert_eq!(scope.workspace(), Some("s"));
+        for elsewhere in [Place::WithMe, Place::default(), place("left")] {
+            scope.place = elsewhere;
+            assert_eq!(scope.workspace(), Some("a"));
+        }
+        assert_eq!(scope.at(&place("left")), place("a"));
+        let to = |row| scope.moves(&row).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(to(row("p", None, None)), ["s"]);
+        assert_eq!(to(row("p", Some("s"), None)), ["a"]);
+        assert!(to(row("p", None, Some("c1"))).is_empty());
+        assert!(to(Row { trashed: true, ..row("p", None, None) }).is_empty());
+        assert_eq!(Scope::default().workspace(), None);
     }
     #[test]
     fn a_place_keeps_its_key() {
-        for place in [Place::Own, Place::WithMe, Place::Team("a-b".into())] {
+        for place in [Place::default(), Place::WithMe, place("a-b")] {
             assert_eq!(Place::from_key(place.key()), place);
         }
     }
     #[test]
     fn one_deleted_in_the_cloud_is_in_the_trash_of_its_workspace() {
-        let mut gone = shared("c1", Place::Own);
+        let mut gone = shared("c1", Place::default());
         gone.deleted_ms = Some(7);
         let scope = Scope {
             shared: vec![gone],

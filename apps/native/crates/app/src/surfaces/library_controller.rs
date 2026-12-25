@@ -11,6 +11,8 @@ pub enum Command {
     Create(NewProject),
     Rename { id: String, name: String },
     Duplicate { id: String, name: String },
+    /// To the workspace of this id and name.
+    Move { id: String, to: (String, String) },
     Trash(String),
     PutBack(String),
     Archive(String),
@@ -21,8 +23,8 @@ pub enum Command {
 pub struct Request {
     pub serial: u64,
     pub command: Command,
-    /// The team whose projects are listed: what is made now is the team's.
-    pub team: Option<String>,
+    /// The workspace whose projects are listed: what is made now is its own.
+    pub workspace: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub enum Outcome {
@@ -74,6 +76,8 @@ pub enum HostEffect {
     Reveal(std::path::PathBuf),
     /// Open a project only the cloud has, by its id there.
     OpenShared(String),
+    /// A project is another workspace's now, and that one pays for its AI.
+    Moved(String),
     /// Take back one deleted there.
     RestoreShared(String),
     Share(String),
@@ -453,15 +457,22 @@ impl<P: LibraryPort> LibraryController<P> {
     pub fn restore_deleted(&mut self, id: String) -> Result<(), Failure> {
         self.send(Command::PutBack(id))
     }
+    /// Has a project that isn't shared belong to another workspace.
+    pub fn move_to(&mut self, id: &str, workspace: &str) -> Result<(), Failure> {
+        let scope = self.query.scope.as_ref().ok_or(Failure::Stale)?;
+        let to = scope.moves(self.row(id)?).into_iter().find(|(to, _)| to == workspace);
+        let to = to.ok_or(Failure::Stale)?;
+        self.send(Command::Move { id: id.into(), to })
+    }
     fn send(&mut self, command: Command) -> Result<(), Failure> {
         if self.mutation.is_some() {
             return Err(Failure::Busy);
         }
-        let team = self.query.scope.as_ref().and_then(|s| s.team()).map(str::to_owned);
+        let workspace = self.query.scope.as_ref().and_then(|s| s.workspace()).map(str::to_owned);
         let request = Request {
             serial: self.serial(),
             command,
-            team,
+            workspace,
         };
         self.port.enqueue(request.clone())?;
         self.mutation = Some(request);
@@ -543,6 +554,10 @@ impl<P: LibraryPort> LibraryController<P> {
                             message: format!("Deleted {name}"),
                         });
                     }
+                    if let Command::Move { id, to } = &request.command {
+                        let name = self.row(id).map_or_else(|_| "The project".to_owned(), |r| format!("“{}”", r.title()));
+                        self.effects.push_back(HostEffect::Moved(format!("{name} is in {} now.", to.1)));
+                    }
                     if let Command::Create(_) = &request.command {
                         self.form = None;
                         self.effects.push_back(HostEffect::CloseNewProject);
@@ -590,6 +605,7 @@ impl<P: LibraryPort> LibraryController<P> {
                         Command::Create(values) => values.name.clone(),
                         Command::Rename { id, .. }
                         | Command::Duplicate { id, .. }
+                        | Command::Move { id, .. }
                         | Command::Open(id)
                         | Command::Trash(id)
                         | Command::PutBack(id)

@@ -262,10 +262,14 @@ impl Query {
         }
         // Authored v1.2.0 recents behavior: 12 until a search is entered.
         // The native spec removes pagination, not this deliberate limit.
-        // What others share is all listed: it may be here for the first time.
-        let own = self.scope.as_ref().is_none_or(|scope| scope.place == Place::Own);
-        if self.section == Section::Recents && text.is_empty() && own {
-            rows.truncate(12);
+        // What is shared is all listed: it may be here for the first time.
+        if self.section == Section::Recents && text.is_empty() {
+            let mut room = 12;
+            rows.retain(|row| {
+                let shared = self.scope.is_some() && row.kept.cloud.is_some();
+                room -= i32::from(!shared);
+                shared || room >= 0
+            });
         }
         rows
     }
@@ -296,21 +300,12 @@ pub fn empty_state(query: &Query) -> EmptyState {
                     .into(),
             action: None,
         }
-    } else if let Some(place) = query.scope.as_ref().map(|s| &s.place).filter(|p| **p != Place::Own) {
-        match place {
-            Place::WithMe => EmptyState {
-                title: "Nothing shared with you",
-                symbol: "folder",
-                detail: "Projects you’re invited to are listed here, whichever workspace they’re from."
-                    .into(),
-                action: None,
-            },
-            _ => EmptyState {
-                title: "No projects yet",
-                symbol: "folder",
-                detail: "Everyone in this workspace can open its projects once they’re pushed.".into(),
-                action: Some("Create a project"),
-            },
+    } else if query.scope.as_ref().is_some_and(|scope| scope.place == Place::WithMe) {
+        EmptyState {
+            title: "Nothing shared with you",
+            symbol: "folder",
+            detail: "Projects you’re invited to are listed here, whichever workspace they’re from.".into(),
+            action: None,
         }
     } else {
         EmptyState {
