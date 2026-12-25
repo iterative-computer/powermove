@@ -139,6 +139,125 @@ fn a_disk_full_at_any_step_of_a_switch_loses_nothing() {
     switches(What::Full);
 }
 
+/// At any step of a switch, an edit makes the branch that is open look more
+/// like the other one than like itself.
+fn looks_like_the_other(what: What) {
+    let layers = [layer("a", None), layer("b", None), layer("c", None)];
+    let mut p = pair("film", &layers, |_| {});
+    let short = p.two.branch_off("Short");
+    let mut kept = BTreeMap::from([("Main", "c".to_owned()), ("Short", "c".to_owned())]);
+    for at in 1..STEPS {
+        let mut own = BTreeMap::from([("Main", format!("Main {at}")), ("Short", format!("Short {at}"))]);
+        p.two.sets("a", &own["Short"]);
+        p.two.switch("Main");
+        p.two.sets("a", &own["Main"]);
+        p.two.here.mac.write().unwrap();
+        let (file, late) = (p.two.file(), format!("Late {at}"));
+        let (of, set, seen) = (own.clone(), late.clone(), Arc::<Mutex<String>>::default());
+        let saw = seen.clone();
+        let ran = run(
+            &mut p.two,
+            what,
+            at,
+            None,
+            move |hand| {
+                let a = names(&hand.project())["a"].clone();
+                let other = if a == of["Main"] { &of["Short"] } else { &of["Main"] };
+                *saw.lock().unwrap() = a;
+                hand.renames_all(&[("a", other), ("c", &set)])
+            },
+            |shared| shared.switch(&short),
+        );
+        let step = format!("{what:?} at {at}, {}", ran.at());
+        assert!(matches!(ran.done, Some(Ok(Pulled::Done(_))) | None), "{step}: {:?}", ran.done);
+        if ran.edited {
+            let (on, other) = if *seen.lock().unwrap() == own["Main"] { ("Main", "Short") } else { ("Short", "Main") };
+            let name = own[other].clone();
+            own.insert(on, name);
+            kept.insert(on, late);
+        }
+        if what == What::EditQuit {
+            drop(p.two);
+            p.two = p.ada.open(&file);
+        }
+        p.two.shared(|shared| shared.finish_pull()).unwrap();
+        p.two.here.mac.save().unwrap();
+        for name in ["Main", "Short"] {
+            let says = (p.two.says(name, "a"), p.two.says(name, "c"));
+            assert_eq!(says, (own[name].clone(), kept[name].clone()), "{step}: {name}, on {}", p.two.branch());
+        }
+        let on = p.two.branch();
+        assert_eq!(names(&p.two.project())["c"], kept[&*on], "{step}");
+        // What is undone is that branch's.
+        if p.two.branch() != "Short" {
+            p.two.switch("Short");
+        }
+        if !ran.happened {
+            assert!(at > 4, "{:?}", ran.steps);
+            return;
+        }
+    }
+    panic!("more steps than that");
+}
+#[test]
+fn an_edit_that_looks_like_the_other_branch_stays_on_its_own() {
+    looks_like_the_other(What::Edit);
+}
+#[test]
+fn such_an_edit_saved_before_a_quit_stays_on_its_branch_too() {
+    looks_like_the_other(What::EditQuit);
+}
+
+/// The project's history can't be written from some step of a switch on, and
+/// the person leaves the switch out, then and once it can be written again.
+#[test]
+fn a_switch_left_out_leaves_each_branch_its_cut() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
+    let two = &p.two;
+    let short = two.branch_off("Short");
+    let dir = two.history().dir().to_owned();
+    let writable = |dir: &Path, yes: bool| {
+        fs::set_permissions(dir, fs::Permissions::from_mode(if yes { 0o755 } else { 0o555 })).unwrap();
+    };
+    let mut finished = 0;
+    for at in 1..STEPS {
+        two.sets("a", &format!("Short {at}"));
+        two.switch("Main");
+        two.sets("a", &format!("Main {at}"));
+        let shut = dir.clone();
+        two.steps.at(at, move || writable(&shut, false));
+        let done = two.shared(|shared| shared.switch(&short));
+        let (steps, happened) = two.steps.end();
+        let step = format!("at {at}, {steps:?}");
+        if done.is_err() {
+            assert!(two.shared(|shared| shared.finish_pull()).is_err() || !two.history().pull_waiting(), "{step}");
+        }
+        let _ = two.shared(|shared| shared.set_aside());
+        writable(&dir, true);
+        let waited = two.history().pull_waiting();
+        two.shared(|shared| shared.set_aside()).unwrap();
+        assert!(!two.history().pull_waiting(), "{step}");
+        // The keeper has it as the branch's newest version.
+        two.sets("b", &format!("b {at}"));
+        two.here.mac.save().unwrap();
+        let on = two.branch();
+        assert_eq!(names(&two.project())["a"], format!("{on} {at}"), "{step}");
+        for name in ["Main", "Short"] {
+            assert_eq!(two.says(name, "a"), format!("{name} {at}"), "{step}: {name}, on {on}");
+        }
+        finished += usize::from(waited && on == "Short");
+        if on == "Main" {
+            two.switch("Short");
+        }
+        if !happened {
+            assert!(finished > 0);
+            return;
+        }
+    }
+    panic!("more steps than that");
+}
+
 /// Ada, on Short, merges it into Main.
 fn merges(what: What) {
     let (disk, folder) = disk_for(what);
@@ -509,6 +628,136 @@ fn two_people_and_a_branch() {
     assert_eq!((one.branches().len(), two.branches().len()), (2, 2));
     // Someone's own cloud says the same.
     assert_eq!(sam.cloud().refs(&one.link()).unwrap().branches.unwrap().len(), 1);
+}
+
+/// Ada takes a branch away that has work of hers nobody has, and it comes
+/// back: put back by her, or by Sam.
+#[test]
+fn a_branch_put_back_has_what_was_not_pushed_from_it() {
+    let p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
+    let (one, two) = (&p.one, &p.two);
+    let short = two.branch_off("Short");
+    two.sets("a", "Short's");
+    two.push();
+    for (at, by_sam) in [false, true, true].into_iter().enumerate() {
+        let (mine, clip) = (format!("Not pushed {at}"), p.ada.0.path().join(format!("clip {at}.bin")));
+        fs::write(&clip, &mine).unwrap();
+        two.brings(&[&clip], &[]);
+        two.edit(|project| {
+            layers_of(project, "b", &mine);
+            project["assets"][&*mine] = json!({
+                "id": mine, "name": "clip.bin", "kind": "video", "path": clip, "size": mine.len(), "videoColor": "electron",
+            });
+        });
+        two.switch("Main");
+        let newest = two.history().newest_on(&short).unwrap().unwrap();
+        two.shared(|shared| shared.remove_branch(&short)).unwrap();
+        let by = if by_sam { one } else { two };
+        by.state();
+        by.shared(|shared| shared.restore_branch(&shared.removed_branches()?[0])).unwrap();
+        two.state();
+        assert_eq!(two.history().newest_on(&short).unwrap(), Some(newest), "by Sam: {by_sam}");
+        assert_eq!(two.says("Short", "b"), mine);
+        // Taken away by somebody else meanwhile, it is hers alone.
+        if at == 1 {
+            one.shared(|shared| shared.remove_branch(&short)).unwrap();
+            two.state();
+            assert_eq!(two.says("Short", "b"), mine);
+            one.shared(|shared| shared.restore_branch(&shared.removed_branches()?[0])).unwrap();
+            two.state();
+        }
+        // Its footage waits for its push, whatever Main sends.
+        two.sets("a", &format!("Main {at}"));
+        two.push();
+        fs::remove_file(&clip).unwrap();
+        two.switch("Short");
+        two.push();
+        assert!(stored(&p.ada, &two.link(), &mine), "{at}");
+    }
+    one.state();
+    one.switch("Short");
+    same(one, two);
+}
+
+/// What a version is called was changed while the cloud was out of reach.
+#[test]
+fn a_name_given_alone_is_the_one_shown_once_back() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    let mut two = p.two;
+    let version = two.history().head().unwrap().unwrap();
+    let there = |desk: &Desk| {
+        let refs = desk.here.cloud.refs(&desk.link()).unwrap();
+        refs.names.into_iter().flatten().find(|named| named.commit.0 == version).map(|named| named.name)
+    };
+    for name in [Some("First"), Some("Second"), None] {
+        let nobody = Account { id: String::new(), name: String::new() };
+        let account = std::mem::replace(&mut two.here.account, nobody);
+        two.shared(|shared| shared.name_version(version, name)).unwrap();
+        two.here.account = account;
+        two.state();
+        let here = two.history().names().unwrap().remove(&version);
+        assert_eq!((here.as_deref(), there(&two).as_deref()), (name, name));
+    }
+}
+
+/// Which versions the others have is the same whoever looks.
+#[test]
+fn a_version_is_sent_once_any_branch_was_sent_with_it() {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let one = sam.open(&sam.file("film.pmv", &project("film", &[layer("a", None), layer("b", None)])));
+    one.sets("a", "Before");
+    one.here.mac.save().unwrap();
+    let before = one.history().head().unwrap().unwrap();
+    one.sets("a", "Shared");
+    one.push_as(Some(&sam.1.workspace), |_| None);
+    let sent = |version: pm_ext_history::ObjectId| {
+        let said = pm_compat_runner::shared_tools::versions(&one.history(), &json!({ "limit": 100 })).unwrap();
+        let all = said["versions"].as_array().unwrap();
+        let one = all.iter().find(|shown| shown["id"] == version.to_string()).unwrap_or_else(|| panic!("{said}"));
+        one["sent"].as_bool().unwrap()
+    };
+    assert!(!sent(before), "from before it was shared");
+    assert!(sent(one.history().head().unwrap().unwrap()));
+    // Not pushed on Main, and pushed with the branch made from it.
+    one.sets("a", "Main's");
+    one.here.mac.save().unwrap();
+    let mains = one.history().head().unwrap().unwrap();
+    assert!(!sent(mains));
+    one.branch_off("Short");
+    one.sets("b", "Short's");
+    one.push();
+    one.switch("Main");
+    assert!(sent(mains));
+}
+
+/// Main keeps all it had when Short is merged into it: that they are merged
+/// is still something to send.
+#[test]
+fn a_merge_that_changes_nothing_is_still_sent() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    let two = &p.two;
+    two.branch_off("Short");
+    two.sets("a", "Short's");
+    two.push();
+    two.switch("Main");
+    two.sets("a", "Main's");
+    two.push();
+    assert_eq!(two.state().ahead, 0);
+    let Pulled::Ask(asked) = two.merge("Short", "Main", &Answers::default()) else { panic!("no question") };
+    let Question::Conflicts(conflicts) = asked.question else { panic!("{asked:?}") };
+    let answers = Answers {
+        project: [(conflicts.project[0].id.clone(), pm_kernel::project_merge::Choice::Ours)].into(),
+        ..Answers::default()
+    };
+    assert!(matches!(two.merge("Short", "Main", &answers), Pulled::Done(_)));
+    assert_eq!(names(&two.project())["a"], "Main's");
+    assert_eq!(two.state().ahead, 1);
+    two.push();
+    assert_eq!(two.state().ahead, 0);
+    p.one.pull();
+    p.one.state();
+    assert!(matches!(p.one.merge("Short", "Main", &Answers::default()), Pulled::Nothing));
 }
 
 #[test]

@@ -58,10 +58,15 @@ impl ProjectHistory {
         let (head, sent) = (self.head()?, self.sent()?);
         let unsent = repo.since_in_order(head, sent)?;
         // What was undone and pulled again: they come to what everyone has.
+        // That another branch was merged is still news, whatever came of it.
         if let (Some(head), Some(sent)) = (head, sent)
             && repo.version(head)?.tree == repo.version(sent)?.tree
         {
-            return Ok((0, false));
+            let mut merged = false;
+            for id in &unsent {
+                merged |= repo.parents(*id)?.iter().skip(1).any(|parent| unsent.contains(parent));
+            }
+            return Ok((0, merged));
         }
         let mut changes = 0;
         for id in &unsent {

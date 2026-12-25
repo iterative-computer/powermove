@@ -2619,42 +2619,45 @@ impl DocumentStore {
         }
     }
 
-    /// The whole stack anew, all of it applied. It uses the journal's own
-    /// history-only operations: nothing of the document is changed again.
+    /// The whole stack anew. It uses the journal's own history-only
+    /// operations: nothing of the document is changed again.
     fn tap_all(&mut self) {
         self.tap(|_| Tap::Clear);
-        for record in self.history.records().to_vec() {
-            if record.external.is_some() {
-                self.tap(|_| Tap::PushExternal(record));
-            } else {
-                self.tap(|_| Tap::Push(record));
-            }
+        let records = self.history.records().to_vec();
+        let undone: Vec<_> = records[self.history.applied()..].iter().map(|r| r.external.is_some()).collect();
+        for record in records {
+            self.tap(|_| if record.external.is_some() { Tap::PushExternal(record) } else { Tap::Push(record) });
+        }
+        for external in undone.into_iter().rev() {
+            self.tap(|_| Tap::Undo { external });
         }
     }
 
     /// The document is another branch's now: `steps`, those of the one it was
     /// of, make room for its own.
     pub(crate) fn cross(&mut self, mut steps: History, crossing: crate::tx::Crossing) {
-        let mut retired = steps.leave();
         let mut own = steps.with_same_limits();
-        // A branch that starts here goes on with the steps that led here, and
-        // this one still has them.
-        let starts = crossing.from == crossing.to;
-        self.parked.retain(|(version, _)| *version != crossing.from);
-        self.parked.push((crossing.from, steps));
-        if let Some(there) = self.parked.iter().position(|(version, _)| *version == crossing.to) {
-            own = if starts { self.parked[there].1.clone() } else { self.parked.remove(there).1 };
+        own.retired_too(steps.take_retired());
+        let place = |parked: &[(String, History)], of: &str| parked.iter().position(|(version, _)| version == of);
+        if let Some(there) = place(&self.parked, &crossing.from) {
+            own.retired_too(self.parked.remove(there).1.let_go());
+        }
+        self.parked.push((crossing.from.clone(), steps));
+        if let Some(there) = place(&self.parked, &crossing.to) {
+            let waiting = own.take_retired();
+            if crossing.from == crossing.to {
+                // A branch that starts here goes on with the steps that led
+                // here, and this one still has them.
+                own = self.parked[there].1.clone();
+                own.discard_redo();
+            } else {
+                own = self.parked.remove(there).1;
+            }
+            own.retired_too(waiting);
         }
         while self.parked.len() > PARKED {
-            let (_, mut oldest) = self.parked.remove(0);
-            oldest.clear();
-            let left = |x: &crate::history::ExternalRef| {
-                let has = |steps: &History| steps.records().iter().any(|r| r.external.as_ref() == Some(x));
-                has(&own) || self.parked.iter().any(|(_, steps)| has(steps))
-            };
-            retired.extend(oldest.take_retired().into_iter().filter(|x| !left(x)));
+            own.retired_too(self.parked.remove(0).1.let_go());
         }
-        own.retired_too(retired);
         self.history = own;
         self.history_owned = true;
         self.tap_all();
@@ -2696,12 +2699,21 @@ impl DocumentStore {
         self.emit(StoreEvent::HistoryChanged);
     }
 
-    /// External entries with a cleanup that retired.
+    /// External entries with a cleanup that retired: the last of the branches'
+    /// stacks that had them let them go.
     pub(crate) fn take_retired(&mut self) -> Vec<crate::history::ExternalRef> {
         if self.pending_history.is_some() {
             return Vec::new();
         }
-        self.history.take_retired()
+        let mut gone: Vec<crate::history::ExternalRef> = vec![];
+        for one in self.history.take_retired() {
+            let stacks = self.parked.iter().map(|(_, steps)| steps).chain([&self.history]);
+            let mut records = stacks.flat_map(History::records);
+            if !gone.contains(&one) && !records.any(|record| record.external == Some(one)) {
+                gone.push(one);
+            }
+        }
+        gone
     }
 
     /// A write no history entry covers.
