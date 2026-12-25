@@ -1,16 +1,21 @@
-//! A maker's public profile: who they are over the extensions they share,
-//! laid out as a listing's page is. Also the trail of pages the Store keeps
-//! as one leads to another (a listing, its maker, their other listing), so
-//! Back returns to each as it was left.
+//! A maker's public profile: who they are over the extensions they share and
+//! what they released lately, laid out as a listing is. Also the trail of
+//! pages the Store keeps as one leads to another (a listing, its maker, their
+//! other listing), so Back returns to each as it was left.
 use super::*;
-use pm_services::surfaces::store::{Profile, month_year, shown_link, typed_link};
+use pm_services::surfaces::store::{Profile, Released, month_year, shown_link, typed_link};
 
-/// The picture at the head of a profile.
-const PICTURE: f32 = 84.;
+/// Their picture beside their name, and how wide the line under it runs.
+const PICTURE: f32 = 80.;
+const BIO_WIDTH: f32 = 560.;
+/// An extension's icon in a profile's table.
+pub(super) const SHARE_ICON: f32 = 24.;
+/// The extensions shown before Show All, and the most releases: the second
+/// table stays in sight.
+const ROWS: usize = 8;
+const RELEASES: usize = 5;
 /// The verified seal beside a name in the page's title.
 const TITLE_SEAL: f32 = 17.;
-/// The widest a line of a profile reads.
-const BIO_WIDTH: f32 = 560.;
 /// The Store's own limits (`ProfileName`, `ProfileBio`, `ProfileLink`).
 const NAME_MAX: usize = 50;
 const BIO_MAX: usize = 160;
@@ -25,6 +30,8 @@ pub(crate) struct ProfilePage {
     pub load: Load<Option<Profile>>,
     /// A new picture is on its way to the Store.
     saving: bool,
+    /// Every extension is shown, not only the first few.
+    all: bool,
 }
 impl ProfilePage {
     /// The profile as far as it is known.
@@ -264,6 +271,7 @@ impl StoreWindow {
                 link: None,
                 joined: String::new(),
                 listings: vec![],
+                releases: vec![],
             });
         self.leave();
         self.just_published = None;
@@ -276,6 +284,7 @@ impl StoreWindow {
             glimpse,
             load: Load::Loading,
             saving: false,
+            all: false,
         });
         self.load_profile();
         cx.notify();
@@ -350,10 +359,10 @@ impl StoreWindow {
         well.bg(rgb(c.fill_strong))
             .children(initial.map(|letter| {
                 div()
-                    .text_size(px(side * 0.42))
-                    .line_height(px(side * 0.42))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(c.secondary))
+                    .text_size(px(side * 0.36))
+                    .line_height(px(side * 0.36))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(c.muted))
                     .child(letter.to_uppercase().to_string())
             }))
             .children(picture.map(|image| {
@@ -428,6 +437,7 @@ impl StoreWindow {
             .child(format!("({})", origin.version))
     }
 
+    /// Who they are and what they share, laid out as a listing is.
     pub(super) fn profile_view(&self, page: &ProfilePage, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
         if matches!(page.load, Load::Ready(None)) {
@@ -440,8 +450,8 @@ impl StoreWindow {
         }
         let loading = matches!(page.load, Load::Loading);
         let mine = self.is_me(&page.handle, cx);
-        let body = match &page.load {
-            Load::Ready(Some(profile)) => self.profile_body(profile, mine, page.saving, cx),
+        let shared = match &page.load {
+            Load::Ready(Some(profile)) => self.shared(profile, mine, page, cx),
             Load::Failed(_) => self.load_failed(false, cx),
             _ => div(),
         };
@@ -449,20 +459,18 @@ impl StoreWindow {
             .flex()
             .flex_col()
             .gap(px(t.space.xl))
-            .child(self.profile_head(page, mine, cx))
-            .child(self.settling(Skeleton::Profile, loading, body))
+            .child(self.identity(page, mine, cx))
+            .child(self.settling(Skeleton::Profile, loading, shared))
             .opacity(self.transitions.page().1)
     }
 
-    /// Their picture beside their name, handle and line, over the hairline
-    /// every Store page's title stands on.
-    fn profile_head(&self, page: &ProfilePage, mine: bool, cx: &mut Context<Self>) -> Div {
+    /// The page's title: their picture beside their name, handle and line.
+    fn identity(&self, page: &ProfilePage, mine: bool, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
         let c = &t.colors;
         let known = page.known();
-        let loading = matches!(page.load, Load::Loading);
         let title: SharedString = page.title().to_owned().into();
-        let unseen = known.is_none() && loading;
+        let unseen = known.is_none() && matches!(page.load, Load::Loading);
         let picture = self.avatar(
             // An initial would only give way to the picture on its way.
             if unseen { "" } else { &title },
@@ -506,14 +514,17 @@ impl StoreWindow {
         // Under a name of their own, the handle; without one it is the title.
         let handle = (unseen || title != page.handle.as_str()).then(|| {
             div()
+                .text_role(t, Text::Reading)
                 .text_color(rgb(c.muted))
                 .child(format!("@{}", page.handle))
         });
         let bio = known.and_then(|p| p.bio.clone()).map(|bio| {
             div()
                 .debug_selector(|| "store-profile-bio".into())
-                .pt(px(t.space.sm))
                 .max_w(px(BIO_WIDTH))
+                .pt(px(t.space.sm))
+                .text_role(t, Text::Reading)
+                .text_color(rgb(c.secondary))
                 .child(bio)
         });
         div()
@@ -533,8 +544,6 @@ impl StoreWindow {
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
-                            .gap(px(t.space.hair))
-                            .text_role(t, Text::Reading)
                             .child(name)
                             .children(handle)
                             .children(bio),
@@ -582,26 +591,31 @@ impl StoreWindow {
             })
     }
 
-    /// Their counts and page in the controls row, then what they share.
-    fn profile_body(
+    /// The facts about them, their extensions as a listing's table, and what
+    /// they released lately.
+    fn shared(
         &self,
         profile: &Profile,
         mine: bool,
-        saving: bool,
+        page: &ProfilePage,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = &self.tokens;
         let c = &t.colors;
         let count = profile.listings.len();
-        let installs = profile.installs();
+        let installs = (count > 0).then(|| {
+            let installs = profile.installs();
+            self.meta_item(
+                "arrow.down.circle",
+                short_count(installs),
+                if installs == 1 { "install" } else { "installs" },
+            )
+        });
         let link = profile.link.clone().map(|link| {
             let shown = shown_link(&link).to_owned();
             self.meta_item("link", shown.clone(), "")
                 .id("store-profile-link")
                 .debug_selector(|| "store-profile-link".into())
-                .flex_initial()
-                .min_w(px(0.))
-                .overflow_hidden()
                 .role(Role::Link)
                 .aria_label(shown)
                 .hover_style(|d| d.opacity(0.75))
@@ -609,62 +623,165 @@ impl StoreWindow {
                     crate::platform::open_url(&link);
                 })
         });
-        let controls = div()
+        let joined = month_year(&profile.joined)
+            .map(|month| self.meta_item("calendar", format!("Joined {month}"), ""));
+        let facts = div()
             .flex()
             .items_center()
             .gap(px(t.space.xl))
-            .min_h(px(t.metrics.control))
-            .when(count > 0, |d| {
-                d.child(self.meta_item(
-                    "square.grid.2x2",
-                    short_count(count as u64),
-                    if count == 1 { "extension" } else { "extensions" },
-                ))
-                .child(self.meta_item(
-                    "arrow.down.circle",
-                    short_count(installs),
-                    if installs == 1 { "install" } else { "installs" },
-                ))
-            })
+            .h(px(t.metrics.control))
+            .children(installs)
             .children(link)
-            .children(month_year(&profile.joined).map(|month| {
-                div()
-                    .flex_none()
-                    .text_role(t, Text::Title)
-                    .text_color(rgb(c.muted))
-                    .child(format!("Joined {month}"))
-            }))
+            .children(joined)
             .children(mine.then(|| {
-                div().flex().flex_1().justify_end().child(
-                    self.button("store-edit-profile", "Edit Profile", !saving, false)
+                div().flex_1().flex().justify_end().child(
+                    self.button("store-edit-profile", "Edit Profile", !page.saving, false)
                         .on_click(cx.listener(|v, _, window, cx| v.edit_profile(window, cx))),
                 )
             }));
-        let shared = if count == 0 {
-            self.empty_page(
-                "square.grid.2x2",
-                "No Extensions Yet",
-                if mine {
-                    "The ones you publish appear here."
-                } else {
-                    "The ones they publish appear here."
-                },
-                None,
-            )
-        } else {
-            let rows = profile
-                .listings
-                .iter()
-                .map(|listing| self.extension_row(listing, Row::Profile, cx))
-                .collect();
-            self.rows_card(rows)
+        let body = div().flex().flex_col().gap(px(t.space.xl)).child(facts);
+        let head = |title: &'static str| {
+            self.card_head()
+                .text_role(t, Text::Title)
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
         };
+        if count == 0 {
+            let words = if mine {
+                "Extensions you publish appear here.".to_owned()
+            } else {
+                format!("{} hasn’t published an extension yet.", profile.title())
+            };
+            let empty = self.table_row().text_color(rgb(c.muted)).child(words);
+            return body.child(self.list_card(head("Extensions"), vec![empty.into_any_element()]));
+        }
+        let shown = if page.all { count } else { count.min(ROWS) };
+        let extensions = head("Extensions")
+            .child(
+                div()
+                    .flex_1()
+                    .font_features(kit::tabular())
+                    .text_color(rgb(c.muted))
+                    .child(count.to_string()),
+            )
+            .children((shown < count).then(|| {
+                self.link("store-profile-all", "Show All")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(page) = &mut v.profile {
+                            page.all = true;
+                        }
+                        cx.notify();
+                    }))
+            }));
+        let rows = profile.listings[..shown]
+            .iter()
+            .map(|listing| self.share_row(listing, cx))
+            .collect();
+        let releases: Vec<AnyElement> = profile
+            .releases
+            .iter()
+            .filter_map(|release| {
+                let listing = profile
+                    .listings
+                    .iter()
+                    .find(|listing| listing.repo_id == release.repo_id)?;
+                Some(self.release_row(release, listing, cx))
+            })
+            .take(RELEASES)
+            .collect();
+        body.child(self.list_card(extensions, rows)).children(
+            (!releases.is_empty()).then(|| self.list_card(head("Recent Releases"), releases)),
+        )
+    }
+
+    /// A row that opens an extension: what is said of it starts where a
+    /// listing's values do, after `first`.
+    fn opening_row(
+        &self,
+        id: String,
+        listing: &Listing,
+        first: Div,
+        said: Option<String>,
+        last: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = &self.tokens;
+        let c = &t.colors;
+        let item = listing.clone();
+        self.table_row()
+            .id(SharedString::from(id))
+            .role(Role::Button)
+            .hover_style(|d| d.bg(rgb(c.hover)))
+            .text_color(rgb(c.muted))
+            .child(
+                first
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(t.space.md))
+                    .w(px(SHARE_ICON + t.space.md + t.metrics.value_column * 1.5)),
+            )
+            .child(div().flex_1().min_w(px(0.)).truncate().children(said))
+            .child(
+                div()
+                    .flex_none()
+                    .font_features(kit::tabular())
+                    .child(last),
+            )
+            .on_click(cx.listener(move |v, _, _, cx| v.open_detail(item.clone(), cx)))
+    }
+    fn row_name(&self, listing: &Listing) -> Div {
         div()
-            .flex()
-            .flex_col()
-            .gap(px(t.space.xl))
-            .child(controls)
-            .child(shared)
+            .min_w(px(0.))
+            .truncate()
+            .font_weight(FontWeight(self.tokens.typography.medium_weight))
+            .text_color(rgb(self.tokens.colors.text))
+            .child(listing.name.clone())
+    }
+
+    /// One of their extensions: what it does and how many use it.
+    fn share_row(&self, listing: &Listing, cx: &mut Context<Self>) -> AnyElement {
+        let slug = listing.slug.clone();
+        let icon = self.icon_well(
+            &listing.slug,
+            self.icon_for_url(listing.icon_url.as_deref()),
+            SHARE_ICON,
+        );
+        self.opening_row(
+            format!("store-share-{}", listing.repo_id),
+            listing,
+            div().child(icon).child(self.row_name(listing)),
+            Some(listing.tagline.clone()),
+            installs_text(listing.install_count),
+            cx,
+        )
+        .debug_selector(move || format!("store-row-{slug}"))
+        .aria_label(listing.name.clone())
+        .into_any_element()
+    }
+
+    /// One release: of what, what changed, and when.
+    fn release_row(
+        &self,
+        release: &Released,
+        listing: &Listing,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.opening_row(
+            format!("store-release-{}-{}", listing.repo_id, release.version),
+            listing,
+            div()
+                .child(self.row_name(listing))
+                .child(self.version_text(release.version.clone()).flex_none()),
+            release.notes.clone(),
+            relative_date(&release.published_at, today()),
+            cx,
+        )
+        .debug_selector({
+            let version = release.version.clone();
+            move || format!("store-release-{version}")
+        })
+        .aria_label(format!("{} {}", listing.name, release.version))
+        .into_any_element()
     }
 
     fn picture_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {

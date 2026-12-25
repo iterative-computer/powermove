@@ -612,6 +612,16 @@ pub struct Profile {
     pub joined: String,
     /// The extensions they share, most installed first.
     pub listings: Vec<Listing>,
+    /// The newest releases of those extensions, newest first.
+    pub releases: Vec<Released>,
+}
+/// One release on a profile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Released {
+    pub repo_id: String,
+    pub version: String,
+    pub notes: Option<String>,
+    pub published_at: String,
 }
 impl Profile {
     pub fn from_value(value: &Value) -> Option<Self> {
@@ -635,6 +645,21 @@ impl Profile {
                 .as_array()?
                 .iter()
                 .filter_map(Listing::from_value)
+                .collect(),
+            releases: value
+                .get("releases")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|release| {
+                    let text = |key: &str| Some(release.get(key)?.as_str()?.trim().to_owned());
+                    Some(Released {
+                        repo_id: text("repoId")?,
+                        version: text("version")?,
+                        notes: text("notes").filter(|notes| !notes.is_empty()),
+                        published_at: text("publishedAt")?,
+                    })
+                })
                 .collect(),
         })
     }

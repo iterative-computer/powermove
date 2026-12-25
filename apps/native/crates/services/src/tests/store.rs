@@ -112,7 +112,9 @@ fn a_profile_keeps_only_the_stores_own_pictures_and_https_pages() {
         json!({"handle":"mara","verified":true,"name":"Mara","bio":"","link":link,"avatarUrl":avatar,
             "joinedAt":"2026-09-01T00:00:00.000Z",
             "items":[{"repoId":REPO,"owner":{"handle":"mara","avatarUrl":avatar},"slug":"glow","installCount":4},
-                {"repoId":NEW,"owner":{"handle":"mara"},"slug":"grain","installCount":3}]})
+                {"repoId":NEW,"owner":{"handle":"mara"},"slug":"grain","installCount":3}],
+            "releases":[{"repoId":REPO,"version":"1.1.0","notes":" Softer. ","publishedAt":"2026-11-02T00:00:00.000Z"},
+                {"repoId":NEW,"version":"1.0.0","notes":null,"publishedAt":"2026-10-01T00:00:00.000Z"}]})
     };
     let mut client = store_client(vec![
         person(&icon("a"), "https://www.mara.design/"),
@@ -125,6 +127,8 @@ fn a_profile_keeps_only_the_stores_own_pictures_and_https_pages() {
     assert_eq!(mara.avatar_url.as_deref(), Some(picture.as_str()));
     assert_eq!(mara.listings[0].avatar_url, mara.avatar_url);
     assert_eq!((mara.title(), mara.installs(), &mara.bio), ("Mara", 7, &None));
+    let notes: Vec<_> = mara.releases.iter().map(|r| r.notes.as_deref()).collect();
+    assert_eq!(notes, [Some("Softer."), None]);
     assert_eq!(shown_link(mara.link.as_deref().unwrap()), "mara.design");
     assert_eq!(month_year(&mara.joined).as_deref(), Some("Sep 2026"));
     assert_eq!((unsafe_one.avatar_url, unsafe_one.link), (None, None));

@@ -839,6 +839,8 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
                 return match handle {
                     "fixture" => json(profile::fixture(&listed(&all))),
                     "plain" => json(profile::plain()),
+                    "new" => json(profile::new()),
+                    "prolific" => json(profile::prolific(&listed(&all))),
                     _ => (404, br#"{"error":"not_found"}"#.to_vec()),
                 };
             }

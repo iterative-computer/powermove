@@ -40,7 +40,11 @@ pub(super) fn fixture(items: &[Value]) -> Value {
     json!({"id":"5a1c0000-0000-4000-8000-0000000000ff","handle":"fixture","tombstoned":false,"verified":true,
         "name":"Mara Lindqvist","avatarUrl":picture_path(),
         "bio":"Colour and light for people who cut late. Mostly glows, sometimes tools.",
-        "link":"https://www.mara.example/work/","joinedAt":"2026-09-01T00:00:00.000Z","items":items})
+        "link":"https://www.mara.example/work/","joinedAt":"2026-09-01T00:00:00.000Z","items":items,"releases":[
+            {"repoId":GLOW_REPO,"version":"1.1.0","notes":"Smoother falloff.","publishedAt":"2026-11-02T00:00:00.000Z"},
+            {"repoId":TALLY_REPO,"version":"1.0.0","notes":"First release.","publishedAt":"2026-10-20T00:00:00.000Z"},
+            {"repoId":NOTES_REPO,"version":"1.0.0","notes":null,"publishedAt":"2026-10-08T00:00:00.000Z"},
+            {"repoId":GLOW_REPO,"version":"1.0.0","notes":"First release.","publishedAt":"2026-10-01T00:00:00.000Z"}]})
 }
 /// Someone who only has a handle.
 pub(super) fn plain() -> Value {
@@ -53,6 +57,66 @@ pub(super) fn plain() -> Value {
     person["link"] = Value::Null;
     person["joinedAt"] = json!("2026-11-12T00:00:00.000Z");
     person["items"] = json!([item]);
+    person["releases"] = json!([
+        {"repoId":NOTES_REPO,"version":"1.0.0","notes":"First release.","publishedAt":"2026-11-14T00:00:00.000Z"}]);
+    person
+}
+
+/// Someone who has published nothing.
+pub(super) fn new() -> Value {
+    let mut person = plain();
+    person["handle"] = json!("new");
+    person["items"] = json!([]);
+    person["releases"] = json!([]);
+    person
+}
+/// Someone with more than the first rows, and words that don't fit.
+pub(super) fn prolific(items: &[Value]) -> Value {
+    let shares = [
+        ("Halation", "effects", "Red bloom around the brightest edges, the way film did it.", 12480),
+        ("Ease Lab", "panels", "Draw a curve, watch it move, paste it on any key.", 9312),
+        ("Film Grain", "effects", "Grain that follows exposure instead of sitting on top.", 7040),
+        ("Whip Pan", "transitions", "A fast, blurred cut that carries the camera’s direction.", 4418),
+        ("Anamorphic Streaks and Flares", "effects", "Wide-lens streaks and flares that follow the brightest part of every shot, however it moves, and hold still when it doesn’t.", 3106),
+        ("Shot Notes", "panels", "Notes beside every shot.", 1874),
+        ("Contact Sheet", "commands", "One still from every shot, on a single page.", 962),
+        ("Beat Marks", "commands", "Markers on every beat of the music under the playhead.", 611),
+        ("Light Leaks", "effects", "Warm leaks along the edge of the frame.", 240),
+        ("Tally", "panels", "Count anything, one click at a time.", 1),
+    ];
+    let mut person = fixture(items);
+    person["handle"] = json!("prolific");
+    person["name"] = json!("Bartholomew Featherstonehaugh-Lindqvist");
+    person["bio"] = json!("Colour and light for people who cut late. Mostly glows, sometimes tools, and once in a while something nobody asked for but everyone keeps.");
+    person["items"] = shares
+        .iter()
+        .enumerate()
+        .map(|(n, (name, category, tagline, installs))| {
+            let mut item = items[n % items.len()].clone();
+            item["repoId"] = json!(format!("5a1c0000-0000-4000-8000-0000000001{n:02}"));
+            item["slug"] = json!(name.to_lowercase().replace(' ', "-"));
+            item["name"] = json!(name);
+            item["category"] = json!(category);
+            item["tagline"] = json!(tagline);
+            item["installCount"] = json!(installs);
+            item
+        })
+        .collect();
+    let notes = [
+        (1, "2.3.0", "Curves snap to a grid while Shift is down.", "2026-12-23"),
+        (0, "1.4.0", "Halation follows exposure now, and stays put on a still frame however long it is held or how far it is slowed.", "2026-12-19"),
+        (2, "1.1.2", "Fixes grain that crawled on held frames.", "2026-12-02"),
+        (4, "1.0.0", "First release.", "2026-11-28"),
+        (6, "1.2.0", "Pages can be landscape.", "2026-11-14"),
+        (0, "1.3.0", "Twice as fast at 4K.", "2026-11-03"),
+    ];
+    person["releases"] = notes
+        .iter()
+        .map(|(n, version, notes, day)| {
+            json!({"repoId":person["items"][*n]["repoId"],"version":version,"notes":notes,
+                "publishedAt":format!("{day}T00:00:00.000Z")})
+        })
+        .collect();
     person
 }
 
@@ -233,6 +297,24 @@ fn your_own_profile_opens_from_the_sidebar_and_saves_who_you_are() {
 }
 
 #[::core::prelude::v1::test]
+fn a_long_profile_shows_the_rest_when_asked_and_a_release_opens_its_extension() {
+    let f = super::fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.open_profile("prolific", cx));
+    shown(cx, "store-row-halation");
+    assert!(cx.debug_bounds("store-row-tally").is_none());
+    click(cx, "store-profile-all");
+    assert!(cx.debug_bounds("store-row-tally").is_some());
+    assert!(cx.debug_bounds("store-profile-all").is_none());
+
+    view.update(cx, |v, cx| v.open_profile("fixture", cx));
+    settle(&view, cx, "profile", |v| profile(v).as_deref() == Some("Mara Lindqvist"));
+    click(cx, "store-release-1.1.0");
+    settle(&view, cx, "listing", |v| open_listing(v).as_deref() == Some("Soft Glow"));
+}
+
+#[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_store_profiles() {
     use crate::utility_capture_tests::{capture, capture_with_hover};
@@ -265,6 +347,10 @@ fn capture_store_profiles() {
         window(&f, true, Some("fixture")),
     );
     capture("store-redesign-profile-plain", window(&f, true, Some("plain")));
+    capture("store-redesign-profile-new", window(&f, true, Some("new")));
+    capture("store-redesign-profile-prolific", window(&f, true, Some("prolific")));
+    // The smallest window.
+    capture("store-profile-narrow", window(&f, true, Some("prolific")));
     capture("store-redesign-profile-gone", window(&f, true, Some("gone")));
     capture("store-redesign-profile-catalogue", window(&f, true, None));
     for (name, value) in [

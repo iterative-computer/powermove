@@ -2458,13 +2458,6 @@ fn today() -> (i32, u32, u32) {
     pm_services::surfaces::store::civil_from_days(days)
 }
 
-/// Where an extension's row is: a profile already says whose it is.
-#[derive(Clone, Copy, PartialEq)]
-enum Row {
-    Catalogue,
-    Profile,
-}
-
 impl StoreWindow {
     fn button(
         &self,
@@ -2519,16 +2512,27 @@ impl StoreWindow {
                         .into_any_element()
                 });
             page.child(strip).child(self.list_card(head, rows.into()))
+        } else if kind == Skeleton::Profile {
+            let facts = div()
+                .flex()
+                .items_center()
+                .gap(px(t.space.xl))
+                .h(px(m.control))
+                .children([72., 112., 104.].map(bar));
+            let icon = profile_page::SHARE_ICON;
+            let rows = [(64., 176.), (88., 136.), (48., 208.), (104., 160.), (72., 192.)]
+                .map(|(name, value)| {
+                    self.table_row()
+                        .child(self.skeleton_block(icon, icon, t.radius.sm))
+                        .child(div().flex_none().w(px(m.value_column * 1.5)).child(bar(name)))
+                        .child(bar(value))
+                        .child(div().flex_1())
+                        .child(bar(56.))
+                        .into_any_element()
+                });
+            page.child(facts)
+                .child(self.list_card(self.card_head().child(bar(80.)), rows.into()))
         } else {
-            // A profile's counts, over the same rows.
-            let counts = (kind == Skeleton::Profile).then(|| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.xl))
-                    .h(px(m.control))
-                    .children([96., 72., 104.].map(bar))
-            });
             let rows = [(112., 312.), (88., 264.), (152., 344.), (72., 288.), (104., 232.)]
                 .map(|(name, tagline)| {
                     self.list_line()
@@ -2554,7 +2558,6 @@ impl StoreWindow {
                     .child(bar(96.))
             });
             page.children(filters)
-                .children(counts)
                 .child(self.rows_card(rows.into()))
         };
         let breath = (self.transitions.phase() * std::f32::consts::TAU).cos();
@@ -2832,7 +2835,7 @@ impl StoreWindow {
         }
         let rows = items
             .iter()
-            .map(|listing| self.extension_row(listing, Row::Catalogue, cx))
+            .map(|listing| self.extension_row(listing, cx))
             .collect();
         let mut cards = vec![self.catalog_controls(cx), self.rows_card(rows)];
         if self.catalog.next_cursor.is_some() && self.catalog.state != CatalogState::Loading {
@@ -2880,7 +2883,16 @@ impl StoreWindow {
         div()
             .flex_none()
             .size(px(side))
-            .corner(t, if side < t.metrics.control * 2. { t.radius.lg } else { t.radius.xl })
+            .corner(
+                t,
+                if side < t.metrics.control {
+                    t.radius.sm
+                } else if side < t.metrics.control * 2. {
+                    t.radius.lg
+                } else {
+                    t.radius.xl
+                },
+            )
             .overflow_hidden()
             .bg(linear_gradient(
                 135.,
@@ -2897,7 +2909,7 @@ impl StoreWindow {
 
 
     /// An extension as a list shows it: the whole row opens its page.
-    fn extension_row(&self, listing: &Listing, row: Row, cx: &mut Context<Self>) -> AnyElement {
+    fn extension_row(&self, listing: &Listing, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.tokens;
         let c = &t.colors;
         let id = format!("store-list-{}", listing.repo_id);
@@ -2958,23 +2970,16 @@ impl StoreWindow {
             installs_text(listing.install_count),
             api_fact(listing.latest.as_ref().and_then(|latest| latest.2))
         );
-        let maker = (row == Row::Catalogue).then(|| {
-            self.maker_link(
-                format!("{id}-maker"),
-                listing.handle.clone(),
-                &listing.handle,
-                cx,
-            )
-        });
-        let facts = match (&maker, &listing.forked_from) {
-            (Some(_), _) => format!(" · {facts}"),
-            (None, Some(origin)) => format!("{facts} · Forked from @{}", origin.handle),
-            (None, None) => facts,
-        };
+        let maker = self.maker_link(
+            format!("{id}-maker"),
+            listing.handle.clone(),
+            &listing.handle,
+            cx,
+        );
         let meta = div()
             .flex()
-            .children(maker)
-            .child(div().min_w(px(0.)).truncate().child(facts));
+            .child(maker)
+            .child(div().min_w(px(0.)).truncate().child(format!(" · {facts}")));
         self.list_row(
             &id,
             self.icon_well(
@@ -2988,7 +2993,8 @@ impl StoreWindow {
                 .gap(px(t.space.xs))
                 .child(div().min_w(px(0.)).truncate().child(listing.name.clone()))
                 .children(
-                    (listing.verified && row == Row::Catalogue)
+                    listing
+                        .verified
                         .then(|| self.seal(format!("{id}-verified"), t.metrics.symbol_panel)),
                 ),
             &listing.tagline,
