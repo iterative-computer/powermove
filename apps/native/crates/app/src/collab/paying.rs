@@ -69,11 +69,18 @@ pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> Str
     let mut rows = vec![];
     if let Some(ending) = &storage.ending {
         let why = match ending.why {
+            EndingWhy::Plan if at.plan.is_none() => "The workspace has no plan any more.",
             EndingWhy::Plan => "The workspace stores more than its plan holds.",
             EndingWhy::Extra => "What was paid for extra storage runs out.",
         };
-        let label = format!("Footage Leaves the Cloud on {}", day(ending.at));
-        let line = format!("{why} Until then all of it can be downloaded. The edit and its history stay.");
+        let (label, then) = if ending.at.0 > pm_kernel::locks::now_ms() as i64 {
+            let label = format!("Footage Leaves the Cloud on {}", day(ending.at));
+            (label, "Until then all of it can be downloaded. The edit and its history stay.")
+        } else {
+            let then = "Paying for it keeps it, and brings back what left in the last two days. The edit and its history stay.";
+            ("Footage Is Leaving the Cloud".into(), then)
+        };
+        let line = format!("{why} {then}");
         rows.push(said(row("ending", GROUP, &label, "status"), line));
     }
     let Some(extra) = &storage.extra else {

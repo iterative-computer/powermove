@@ -555,7 +555,10 @@ impl Shown<'_> {
             limit => format!("{} of {}", bytes(storage.used), bytes(limit)),
         });
         let mut rows = vec![used];
-        rows.extend(self.small_only(STORAGE));
+        // Without a plan nothing goes up that this could keep out.
+        if self.at.hosts || storage.used > 0 {
+            rows.extend(self.small_only(STORAGE));
+        }
         rows.extend(paying::storage_rows(storage, self.at, self.day));
         let old: u64 = read.old.iter().map(|m| m.size).sum();
         if old > 0 {
