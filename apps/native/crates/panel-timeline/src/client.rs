@@ -800,74 +800,49 @@ impl TimelineClient {
             self.model.track_snap_disabled = !on;
         }
     }
-    /// [`publish_view`](Self::publish_view) when the view differs from the
-    /// one published: every view the panel draws from (the mode, the graph,
-    /// reveals) follows whatever changed the model, menu, key or control.
-    pub async fn publish_view_if_changed(&self) -> Result<(), ClientError> {
-        self.publish_view().await
-    }
-    pub async fn publish_view(&self) -> Result<(), ClientError> {
-        self.publish_view_from(self.kernel.state()).await
-    }
-    /// [`Self::publish_view`], patching `state` first. The view facts are a
-    /// patch on the project's UI entry as read: when another write moved the
-    /// state on meanwhile (the editor writes it on most changes), the patch
-    /// is made again on the state as it is now, so nothing either wrote is
-    /// lost (PM-476: a fast run of text boxes left the stale write's raw
-    /// error in the status line).
-    pub async fn publish_view_from(
-        &self,
-        mut state: std::sync::Arc<pm_kernel::state::StateSnapshot>,
-    ) -> Result<(), ClientError> {
-        use pm_kernel::state::{STATE_CHANGED, StateOp, StateTransaction};
-        const TRIES: usize = 8;
-        for attempt in 1..=TRIES {
-            let old = state.ui.get(&self.project).cloned().unwrap_or_default();
-            let next = self.model.patch_ui(&old);
-            // A toggle made here becomes the person's setting, for every
-            // project and the next launch.
-            let snapping = !self.model.track_snap_disabled;
-            let toggled = self.snap_seen.load(std::sync::atomic::Ordering::Relaxed)
-                != snap_code(snapping)
-                && snapping_setting(&state) != snapping;
-            if next == old && !toggled && self.kernel.state().revision == state.revision {
-                return Ok(());
-            }
-            let mut ops = vec![StateOp::Ui {
-                project: self.project.clone(),
-                next,
-            }];
-            if toggled {
-                ops.push(StateOp::Setting {
-                    key: crate::SNAPPING_SETTING.into(),
-                    value: Some(pm_model::Value::Bool(snapping)),
-                });
-            }
-            let written = self
-                .kernel
-                .state_transaction(StateTransaction {
-                    expected_revision: Some(state.revision),
-                    ops,
-                })
-                .await
-                .ok_or(ClientError::Closed)?;
-            match written {
-                Ok(_) => {
-                    if toggled {
-                        self.snap_seen
-                            .store(snap_code(snapping), std::sync::atomic::Ordering::Relaxed);
-                    }
-                    return Ok(());
-                }
-                Err(pm_kernel::KernelFailure::Storage(m))
-                    if m == STATE_CHANGED && attempt < TRIES =>
-                {
-                    state = self.kernel.state();
-                }
-                Err(e) => return Err(ClientError::Kernel(e.to_string())),
-            }
+    /// Writes what this client changed in the view (the mode, the graph,
+    /// reveals), whether a menu, key or control changed it, then follows the
+    /// view as stored. Only its own changes are written: the canvas, the
+    /// header and the editor all write the project's view, and none of them
+    /// puts back what another chose meanwhile.
+    pub async fn publish_view(&mut self) -> Result<(), ClientError> {
+        use pm_kernel::state::{StateOp, StateTransaction};
+        let base = self.model.ui_read();
+        let next = self.model.patch_ui(&base);
+        // A toggle made here becomes the person's setting, for every
+        // project and the next launch.
+        let snapping = !self.model.track_snap_disabled;
+        let toggled = self.snap_seen.load(std::sync::atomic::Ordering::Relaxed)
+            != snap_code(snapping)
+            && snapping_setting(&self.kernel.state()) != snapping;
+        if next == base && !toggled {
+            return Ok(());
         }
-        unreachable!("the last try returns")
+        let mut ops = vec![StateOp::UiMerge {
+            project: self.project.clone(),
+            base,
+            next,
+        }];
+        if toggled {
+            ops.push(StateOp::Setting {
+                key: crate::SNAPPING_SETTING.into(),
+                value: Some(pm_model::Value::Bool(snapping)),
+            });
+        }
+        self.kernel
+            .state_transaction(StateTransaction {
+                ops,
+                ..Default::default()
+            })
+            .await
+            .ok_or(ClientError::Closed)?
+            .map_err(|e| ClientError::Kernel(e.to_string()))?;
+        if toggled {
+            self.snap_seen
+                .store(snap_code(snapping), std::sync::atomic::Ordering::Relaxed);
+        }
+        self.model.reread_ui();
+        self.sync()
     }
     /// The host awaits disposal before retiring/replacing a panel. Drop never
     /// blocks the main thread and cannot silently cancel a kernel lease.

@@ -6930,7 +6930,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 .model
                 .toggle_disclosure(&layer)
                 .map_err(|error| error.to_string())?;
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(vec![])
         }
         Job::SelectAll(focused) => {
@@ -6969,7 +6969,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
         Job::ScrollToLayer(layer) => {
             client.sync().map_err(text)?;
             client.model.scroll_to_layer(layer);
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(vec![])
         }
         Job::PaletteSelectLayer { layer, document, composition } => {
@@ -6989,7 +6989,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             }).await.map_err(text)?;
             if client.model.index.comp_id == composition {
                 client.model.reveal_layer(layer);
-                client.publish_view_if_changed().await.map_err(text)?;
+                client.publish_view().await.map_err(text)?;
             }
             Ok(effects)
         }
@@ -7137,6 +7137,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             frames,
             shift,
         } => {
+            client.sync().map_err(text)?;
             let plan = client
                 .model
                 .command(
@@ -7149,7 +7150,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 )
                 .map_err(|e| e.to_string())?;
             let effects = client.dispatch(plan).await.map_err(text)?;
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(effects)
         }
         Job::Menu {
@@ -7157,6 +7158,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             action,
             time,
         } => {
+            client.sync().map_err(text)?;
             let plan = client
                 .model
                 .menu_action(&context, &action, time)
@@ -7164,7 +7166,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             let effects = client.dispatch(plan).await.map_err(text)?;
             // The menu and the Layers | Tracks control drive one state: a
             // mode chosen here reaches the header and the layer column.
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(effects)
         }
         Job::Reveal { layer, keys } => {
@@ -7198,9 +7200,14 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
         }
         Job::Persist(view) => {
             use pm_kernel::state::{StateOp, StateTransaction};
-            let state = client.kernel.state();
-            let mut ui = state.ui.get(&client.project).cloned().unwrap_or_default();
-            let mut timeline = ui.timeline.as_object().cloned().unwrap_or_default();
+            let ui = |timeline| pm_kernel::state::UiState {
+                timeline: Arc::new(pm_model::Value::Object(timeline)),
+                ..Default::default()
+            };
+            // The column goes when none is chosen; the rest is always written.
+            let mut read = pm_model::Map::new();
+            read.insert("nativeLayerColumn", pm_model::Value::Null);
+            let mut timeline = pm_model::Map::new();
             timeline.insert("nativePps", pm_model::Value::from(view.pps));
             timeline.insert("nativeScrollTime", pm_model::Value::from(view.scroll_time));
             timeline.insert("nativeScrollY", pm_model::Value::from(view.scroll_y));
@@ -7209,14 +7216,12 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                     "nativeLayerColumn",
                     pm_model::Value::from(view.layer_column),
                 );
-            } else {
-                timeline.remove("nativeLayerColumn");
             }
-            ui.timeline = Arc::new(pm_model::Value::Object(timeline));
             let pending = client.kernel.state_transaction(StateTransaction {
-                ops: vec![StateOp::Ui {
+                ops: vec![StateOp::UiMerge {
                     project: client.project.clone(),
-                    next: ui,
+                    base: ui(read),
+                    next: ui(timeline),
                 }],
                 ..Default::default()
             });

@@ -4017,34 +4017,71 @@ fn ruler_menu_groups_work_area_and_the_switch() {
 
 /// PM-476: the timeline's view write lands even when another write moved the
 /// project's view state on after it was read (the editor writes it on most
-/// changes): it is made again on the new state, and the other write's change
-/// stays. It never fails with the stale state's error.
+/// changes), and the other write's change stays.
 #[test]
 fn a_view_write_on_state_another_write_moved_on_still_lands() {
-    use pm_kernel::state::{StateOp, StateTransaction, UiState};
-    let (_actor, c) = client();
-    let stale = c.kernel.state();
-    let mut other = stale.ui.get("P").cloned().unwrap_or_default();
+    use pm_kernel::state::{StateOp, StateTransaction};
+    let (_actor, mut c) = client();
+    command(&mut c, "graph", 0.);
+    let mut other = c.kernel.state().ui.get("P").cloned().unwrap_or_default();
     if let Value::Object(viewer) = &mut other.viewer {
         viewer.insert("zoom", Value::from(3.0));
     }
     block_on(c.kernel.state_transaction(StateTransaction {
-        expected_revision: Some(stale.revision),
         ops: vec![StateOp::Ui {
             project: "P".into(),
             next: other,
         }],
+        ..Default::default()
     }))
     .unwrap()
     .unwrap();
-    assert!(c.kernel.state().revision > stale.revision);
-    block_on(c.publish_view_from(stale)).expect("the view write lands on the new state");
-    let ui: UiState = c.kernel.state().ui.get("P").cloned().unwrap();
-    assert_eq!(
-        ui.viewer.get("zoom").and_then(Value::as_f64),
-        Some(3.0),
-        "the other write's change stays"
-    );
+    block_on(c.publish_view()).expect("the view write lands on the new state");
+    let ui = c.kernel.state().ui.get("P").cloned().unwrap();
+    assert_eq!(ui.viewer.get("zoom").and_then(Value::as_f64), Some(3.0));
+    assert_eq!(ui.timeline.get("graph").and_then(Value::as_bool), Some(true));
+}
+
+/// A view written from a client that has not seen another one's Layers |
+/// Tracks choice yet keeps that choice: only what this client changed lands.
+#[test]
+fn a_view_write_keeps_a_mode_chosen_elsewhere() {
+    let (_actor, mut canvas) = client();
+    let mut header =
+        TimelineClient::new(canvas.kernel.clone(), "P", Caller::native()).unwrap();
+    command(&mut header, "timeline.mode:tracks", 0.);
+    block_on(header.publish_view()).unwrap();
+    // The canvas still draws Layers when it writes a change of its own.
+    assert_eq!(canvas.model.mode, TimelineMode::Layers);
+    command(&mut canvas, "graph", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    let ui = canvas.kernel.state().ui.get("P").cloned().unwrap();
+    assert_eq!(ui.timeline.get("mode").and_then(Value::as_str), Some("tracks"));
+    assert_eq!(ui.timeline.get("graph").and_then(Value::as_bool), Some(true));
+    assert_eq!(canvas.model.mode, TimelineMode::Tracks);
+}
+
+/// A mode chosen here and changed back elsewhere before this client looked
+/// again is followed, not kept and written back later.
+#[test]
+fn a_mode_changed_back_elsewhere_is_followed() {
+    let (_actor, mut canvas) = client();
+    let mut header =
+        TimelineClient::new(canvas.kernel.clone(), "P", Caller::native()).unwrap();
+    // A project that already records a mode.
+    for mode in ["timeline.mode:tracks", "timeline.mode:layers"] {
+        command(&mut header, mode, 0.);
+        block_on(header.publish_view()).unwrap();
+    }
+    canvas.sync().unwrap();
+    command(&mut canvas, "timeline.mode:tracks", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    header.sync().unwrap();
+    assert_eq!(header.model.mode, TimelineMode::Tracks);
+    command(&mut header, "timeline.mode:layers", 0.);
+    block_on(header.publish_view()).unwrap();
+    canvas.sync().unwrap();
+    assert_eq!(canvas.model.mode, TimelineMode::Layers);
 }
 
 /// No timeline error reaches the status line as a variant or an id.

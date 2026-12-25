@@ -127,6 +127,39 @@ impl TimelineModel {
             self.rebuild_rows();
         }
     }
+    /// The timeline entry this model last read, with what it takes an absent
+    /// member to be: `patch_ui` on it differs only where the model changed.
+    pub(crate) fn ui_read(&self) -> UiState {
+        let empty = || std::sync::Arc::new(Value::Object(Default::default()));
+        let mut read = TimelineModel::default().patch_ui(&UiState {
+            timeline: empty(),
+            ..Default::default()
+        });
+        let mut timeline = read.timeline.as_object().cloned().unwrap_or_default();
+        if let Some(seen) = self.ui_seen.as_ref().and_then(|v| v.as_object()) {
+            let mut native = timeline
+                .get("nativeModel")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (key, value) in seen.iter() {
+                if key.as_str() != Some("nativeModel") {
+                    timeline.insert(key.clone(), value.clone());
+                } else if let Some(model) = value.as_object() {
+                    for (key, value) in model.iter() {
+                        native.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            timeline.insert("nativeModel", Value::Object(native));
+        }
+        read.timeline = std::sync::Arc::new(Value::Object(timeline));
+        read
+    }
+    /// The next sync reads the published view whatever this model last read.
+    pub(crate) fn reread_ui(&mut self) {
+        self.ui_seen = None;
+    }
     /// Patch only owned semantic members. pps, scroll, extension state, unknown
     /// disclosure fields, transport, viewer and session values remain intact.
     pub fn patch_ui(&self, old: &UiState) -> UiState {
