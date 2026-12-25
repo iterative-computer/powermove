@@ -455,6 +455,8 @@ pub struct Controller {
     pub gizmo_lock: crate::gizmo_layer::Lock,
     /// The document revision the gizmo's next lines show (`set_gizmos`).
     pub gizmo_depicts: crate::gizmo_layer::Depicts,
+    /// Where the playhead stood for them.
+    pub gizmo_time: Option<f64>,
     /// The gizmo's marks, sent just before its lines (`set_gizmos`).
     pub gizmo_marks: Vec<crate::gizmo_layer::Mark>,
     /// The toolbar tool, mirrored from shell commands for native surfaces.
@@ -1971,6 +1973,7 @@ impl Controller {
             close_operation: None,
             gizmo_lock: Default::default(),
             gizmo_depicts: crate::gizmo_layer::Depicts::Now,
+            gizmo_time: None,
             gizmo_marks: Vec::new(),
             tool: "toolSelect".into(),
             shape_variant: "rect".into(),

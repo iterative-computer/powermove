@@ -1268,6 +1268,10 @@ impl Controller {
         };
         let scale = host.window.backingScaleFactor();
         drop(host);
+        // Of the playhead as it stands. The skimmer's picture is of another
+        // time, and one the playhead has left never comes.
+        let start = |seconds: f64| crate::session::frame_start_at(self.rate, seconds);
+        let time = self.gizmo_time.filter(|_| self.skimming.at.is_none()).and_then(start).filter(|time| start(self.time()) == Some(*time));
         self.gizmo_lock.attach(parent);
         self.gizmo_lock.draw(crate::gizmo_layer::Drawing {
             depicts: if at.is_some() {
@@ -1275,6 +1279,7 @@ impl Controller {
             } else {
                 crate::gizmo_layer::Depicts::Now
             },
+            time,
             lines,
             marks: self.gizmo_marks.clone(),
             at,
@@ -1287,7 +1292,7 @@ impl Controller {
     /// `GIZMO_WAIT_AT_MOST` (a failed frame, a hidden viewer) shows anyway.
     pub fn settle_gizmos(&self, frame: Option<&pm_engine_service::FrameReport>) {
         if let Some(frame) = frame {
-            self.gizmo_lock.retired(frame.stamp.revision);
+            self.gizmo_lock.retired(frame.stamp.revision, frame.time.get());
         }
         if self
             .gizmo_lock

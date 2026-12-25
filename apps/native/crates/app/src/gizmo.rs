@@ -308,7 +308,7 @@ pub trait Host: 'static {
     fn marks(&self, _marks: Vec<Mark>, _cx: &mut App) {}
     /// The document revision the next marks and lines show: they go on
     /// screen with that revision's picture, never before it.
-    fn depicts(&self, _depicts: crate::gizmo_layer::Depicts, _cx: &mut App) {}
+    fn depicts(&self, _depicts: crate::gizmo_layer::Depicts, _time: Option<f64>, _cx: &mut App) {}
     /// Where a drag step's answer names the revision its outline shows,
     /// off the main thread (`Depicts::Step`).
     fn outline_lock(&self, _cx: &App) -> Option<crate::gizmo_layer::Lock> {
@@ -712,6 +712,8 @@ pub struct GizmoSurface {
     step_input: Option<f64>,
     /// The document revision the drawn outline shows (`Host::revision`).
     depicts: Option<u64>,
+    /// The playhead's time the poses were read at.
+    posed_at: Option<f64>,
     /// The drag steps drawn so far (`Depicts::Step`), and the one the drawn
     /// outline belongs to while a move or a turn drags.
     steps: u64,
@@ -1482,6 +1484,7 @@ impl GizmoSurface {
             busy: false,
             step_input: None,
             depicts: None,
+            posed_at: None,
             steps: 0,
             drawn_step: None,
             reread: SingleFlight::default(),
@@ -1827,6 +1830,7 @@ impl GizmoSurface {
                         s.poses = if s.host.playing(cx) { Arc::default() } else { Arc::new(poses) };
                         s.drawn_step = None;
                         s.depicts = read_revision;
+                        s.posed_at = Some(time);
                     }
                     let had = s.studio.scene.is_some();
                     // Flight belongs to the composition it began in. Stop its
@@ -2008,7 +2012,7 @@ impl GizmoSurface {
             (_, Some(revision)) => crate::gizmo_layer::Depicts::Revision(revision),
             _ => crate::gizmo_layer::Depicts::Now,
         };
-        self.host.depicts(depicts, cx);
+        self.host.depicts(depicts, self.posed_at, cx);
         self.host.marks(marks, cx);
         self.host.overlay(lines, Some(at), cx);
     }
