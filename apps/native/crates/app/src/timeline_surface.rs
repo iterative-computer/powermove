@@ -814,6 +814,9 @@ pub struct TimelineSurface {
     review_step: Option<usize>,
     /// The changed layer the bar last stepped to: its card says what changed.
     review_mark: Option<String>,
+    /// Where that card and the bar were last drawn, in window points.
+    mark_card_at: Drawn,
+    change_bar_at: Drawn,
     review_motion: pm_shell::motion::Motion<u64>,
     /// The change bar: the toolbar's glass pill, while a review waits.
     glass_bar: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription, f32)>,
@@ -1019,6 +1022,8 @@ impl TimelineSurface {
             looking: Default::default(),
             review_step: None,
             review_mark: None,
+            mark_card_at: Default::default(),
+            change_bar_at: Default::default(),
             review_motion: Default::default(),
             glass_bar: None,
             ghost_glass: None,
@@ -6625,6 +6630,20 @@ impl TimelineSurface {
         let layer = clip.map(|(id, _)| id).or_else(|| self.name_row_layer(x, y));
         self.set_hover_layer(layer, cx);
     }
+    /// The pointer left the tracks, or something stands over them: what
+    /// followed it goes with it, its note and its cursor too.
+    fn unhover(&mut self, cx: &mut Context<Self>) {
+        self.set_skimmer(None, cx);
+        self.set_hover_layer(None, cx);
+        self.tip_wait = None;
+        self.mark_tip = None;
+        let tip = self.tip.take().is_some();
+        let ghost = self.looking.hover.take().is_some();
+        let cursor = std::mem::replace(&mut self.cursor, CursorStyle::Arrow) != CursorStyle::Arrow;
+        if tip || ghost || cursor {
+            cx.notify();
+        }
+    }
     /// The layer whose name is at `(x, y)` in the layer column.
     fn name_row_layer(&self, x: f64, y: f64) -> Option<String> {
         let ruler = self.tokens.metrics.ruler as f64;
@@ -8163,6 +8182,14 @@ impl Render for TimelineSurface {
         let ruler_handle = self.ruler_handle.clone();
         let time_thumb_handle = self.time_thumb_handle.clone();
         let rows_thumb_handle = self.rows_thumb_handle.clone();
+        let ghost_card = self.ghost_card(window, cx);
+        let change_bar = self.change_bar(window, cx);
+        if ghost_card.is_none() || self.looking.open.is_some() {
+            tell_drawn(&self.mark_card_at, None, &self.delegate, cx);
+        }
+        if change_bar.is_none() {
+            tell_drawn(&self.change_bar_at, None, &self.delegate, cx);
+        }
         div()
             .id("native-timeline")
             .relative()
@@ -8825,17 +8852,16 @@ impl Render for TimelineSurface {
                                     }
                                     if !window.is_window_active() {
                                         s.pointer = None;
-                                        s.set_skimmer(None, cx);
-                                        s.set_hover_layer(None, cx);
+                                        s.unhover(cx);
                                     } else if s.bounds.contains(&e.position)
                                         && !s.delegate.covered(e.position, cx)
                                         && !s.over_bar(e.position, cx)
+                                        && !s.over_review(e.position)
                                     {
                                         s.hover(e.position, cx);
                                     } else {
                                         if s.tool.get() == EditTool::Split { s.pointer = None; cx.notify(); }
-                                        s.set_skimmer(None, cx);
-                                        s.set_hover_layer(None, cx);
+                                        s.unhover(cx);
                                     }
                                 });
                             }
@@ -8847,8 +8873,7 @@ impl Render for TimelineSurface {
                                     if !s.quick_ease.dragging() { s.close_easing(cx); }
                                     s.pointer = None;
                                     if s.tool.get() == EditTool::Split { cx.notify(); }
-                                    s.set_skimmer(None, cx);
-                                    s.set_hover_layer(None, cx);
+                                    s.unhover(cx);
                                 });
                             }
                         });
@@ -9039,9 +9064,17 @@ impl Render for TimelineSurface {
             .children(self.graph_readout_element())
             .children(self.parent_pick_overlay(cx))
             .child(self.audio_overlay(cx))
-            .children(self.ghost_card(window, cx))
-            .children(self.change_bar(window, cx))
+            .children(ghost_card)
+            .children(change_bar)
             .children(self.easing_overlay(cx))
+    }
+}
+/// Where something was last drawn, in window points.
+type Drawn = Rc<std::cell::Cell<Option<Bounds<Pixels>>>>;
+fn tell_drawn(at: &Drawn, bounds: Option<Bounds<Pixels>>, delegate: &Rc<dyn Delegate>, cx: &mut App) {
+    if at.replace(bounds) != bounds {
+        let delegate = delegate.clone();
+        cx.defer(move |cx| delegate.view_moved(cx));
     }
 }
 /// One line of a card's text that fades out at its end rather than ending
@@ -9072,6 +9105,43 @@ fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
 mod review_tests {
     use gpui::{AppContext, TestAppContext};
     use std::sync::Arc;
+    /// The bar and its card stand over the tracks: nothing the pointer had
+    /// brought up there stays, and the playhead leaves the card clear.
+    #[gpui::test]
+    fn what_followed_the_pointer_goes_as_it_reaches_the_change_card(cx: &mut TestAppContext) {
+        use pm_panel_timeline::changes::{Mark, Review, Treatment};
+        let mut s = crate::timeline_tests::stage(cx, 2);
+        let mark = Mark { layer: "l0".into(), treatment: Treatment::Added, lines: vec!["Opacity".into()], by: None };
+        let review = Review { marks: vec![mark], ..Default::default() };
+        // Longer than a note waits, shorter than the mark itself stays.
+        let delay = s.surface.read_with(&s.vcx, |t, _| {
+            std::time::Duration::from_secs_f64(t.tokens.motion.tooltip_delay * 1.5)
+        });
+        s.surface.update(&mut s.vcx, |t, cx| {
+            t.set_review(Arc::new(review), [("l0".to_string(), 0.)].into(), cx)
+        });
+        s.idle(cx);
+        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.cover()), None);
+        s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
+        s.idle(cx);
+        let clip = s.at(0, 1.);
+        s.vcx.simulate_mouse_move(clip, None, gpui::Modifiers::default());
+        s.vcx.executor().advance_clock(delay);
+        s.vcx.run_until_parked();
+        let (card, _) = s.surface.read_with(&s.vcx, |t, _| {
+            assert!(t.tip.is_some());
+            assert_eq!(t.cursor, gpui::CursorStyle::OpenHand);
+            t.cover().expect("the card is drawn")
+        });
+        s.vcx.simulate_mouse_move(card.center(), None, gpui::Modifiers::default());
+        s.surface.read_with(&s.vcx, |t, _| {
+            assert!(t.tip.is_none() && t.tip_wait.is_none());
+            assert_eq!(t.cursor, gpui::CursorStyle::Arrow);
+        });
+        s.surface.update(&mut s.vcx, |t, cx| t.open_ghost(None, cx));
+        s.idle(cx);
+        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.cover()), None);
+    }
     #[gpui::test]
     fn layer_marks_expire_independently_without_dismissing_cuts(cx: &mut TestAppContext) {
         use pm_panel_timeline::changes::{Ghost, Mark, Review, Treatment};
@@ -9575,11 +9645,31 @@ impl TimelineSurface {
                     .elevated(t, pm_design::Elevation::Menu)
                     .child(line(title, false))
                     .when(!mark.lines.is_empty(), |d| d.child(line(mark.lines.join(", "), true)))
+                    .child(self.drawn_at(&self.mark_card_at))
                     .occlude(),
                 &card_style,
             )
             .into_any_element(),
         )
+    }
+    /// What the playhead leaves clear: the card of the change the bar
+    /// stepped to, and its corners' radius.
+    pub(crate) fn cover(&self) -> Option<(Bounds<Pixels>, f32)> {
+        Some((self.mark_card_at.get()?, self.tokens.radius.lg))
+    }
+    /// Whether the change bar or its card is under the pointer.
+    fn over_review(&self, at: Point<Pixels>) -> bool {
+        [&self.mark_card_at, &self.change_bar_at]
+            .iter()
+            .any(|drawn| drawn.get().is_some_and(|bounds| bounds.contains(&at)))
+    }
+    /// Notes where what it fills is drawn, and has the playhead, which the
+    /// playback loop draws, placed again when that moved.
+    fn drawn_at(&self, at: &Drawn) -> impl IntoElement + use<> {
+        let (at, delegate) = (at.clone(), self.delegate.clone());
+        canvas(move |bounds, _, cx| tell_drawn(&at, Some(bounds), &delegate, cx), |_, _, _, _| {})
+            .absolute()
+            .inset_0()
     }
     /// The bar's two answers.
     fn review_words(&self) -> [&'static str; 2] {
@@ -9662,7 +9752,7 @@ impl TimelineSurface {
                     .bottom(px(bottom))
                     .flex()
                     .justify_center()
-                    .child(bar)
+                    .child(div().relative().child(bar).child(self.drawn_at(&self.change_bar_at)))
                     .into_any_element(),
             );
         }
@@ -9719,7 +9809,8 @@ impl TimelineSurface {
                     pm_shell::kit::apply_resolved_surface(
                         kit.action_toast(SharedString::from(self.review.summary()), answers)
                             .occlude()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.drawn_at(&self.change_bar_at)),
                         &toast_style,
                     ),
                 )
