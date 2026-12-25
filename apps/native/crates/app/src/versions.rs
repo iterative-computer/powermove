@@ -127,6 +127,7 @@ struct Inner {
     /// project was here.
     put: Mutex<VecDeque<(String, Arc<Drawable>)>>,
     memory: Mutex<VecDeque<(String, Lacking, Frame)>>,
+    saved: Mutex<Option<((u64, u64, ObjectId), Option<ObjectId>)>>,
     drawing: Mutex<()>,
 }
 /// What of the project stays on this Mac, as it is open.
@@ -163,6 +164,7 @@ impl Versions {
             local: Mutex::default(),
             put: Mutex::default(),
             memory: Mutex::default(),
+            saved: Mutex::default(),
             drawing: Mutex::default(),
         }))
     }
@@ -378,6 +380,24 @@ impl Versions {
         }
     }
 
+    /// The tree of the last version, while the open project is still as it was
+    /// saved.
+    fn saved_as(&self, open: &Published) -> Option<ObjectId> {
+        let head = self.0.history.head().ok()??;
+        let now = (open.snapshot.doc_id, open.revision(), head);
+        let mut saved = lock(&self.0.saved);
+        if let Some((_, tree)) = saved.as_ref().filter(|(of, _)| *of == now) {
+            return *tree;
+        }
+        let same = || {
+            let (then, now) = (self.files(&State::Version(head)).ok()?, self.files(&State::Open).ok()?);
+            (then == now).then(|| self.0.history.version(head).ok().map(|version| version.tree))?
+        };
+        let tree = same();
+        // Edited while it was read: another state.
+        let still = self.open().ok().filter(|is| (is.snapshot.doc_id, is.revision()) == (now.0, now.1));
+        still.and_then(|_| saved.insert((now, tree)).1)
+    }
     fn open(&self) -> Result<Arc<Published>, NoFrame> {
         let published = self.0.kernel.published(&self.0.project);
         published.ok_or_else(|| failed("The project was closed."))
@@ -405,11 +425,18 @@ impl Versions {
                 }
                 false
             }
-            State::Open => {
-                say(&open.snapshot.doc_id.to_le_bytes());
-                say(&open.revision().to_le_bytes());
-                false
-            }
+            State::Open => match self.saved_as(open) {
+                // The same picture as that version's.
+                Some(tree) => {
+                    say(tree.as_slice());
+                    true
+                }
+                None => {
+                    say(&open.snapshot.doc_id.to_le_bytes());
+                    say(&open.revision().to_le_bytes());
+                    false
+                }
+            },
         };
         let composition = want.composition.clone().or_else(|| open.snapshot.open_comp());
         say(composition.unwrap_or_default().as_bytes());
@@ -670,6 +697,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (actor, versions) = opened(dir.path(), &titles("Hello"));
         let first = versions.0.history.head().unwrap().unwrap();
+        // As it was saved it has that version's picture.
+        let resources = Resources::default();
+        let named = |state: State| {
+            let want = Want { state, composition: None, time: 1.5, longest: 320 };
+            versions.key(&versions.open().unwrap(), &want, &resources).map(|key| (key.name, key.kept)).unwrap()
+        };
+        assert_eq!(named(State::Open), named(State::Version(first)));
         // Changed since, and not saved.
         let mut now = titles("Goodbye");
         now["comps"] = serde_json::json!({});
@@ -713,7 +747,7 @@ mod tests {
         let merged = versions.drawable(&open, &want(State::Files(files), None)).unwrap();
         assert_eq!(text(&merged.published), "Hello");
         // Each its own picture, and the same one again.
-        let resources = Resources::default();
+        assert!(!named(State::Open).1);
         let name = |want: &Want| versions.key(&open, want, &resources).unwrap().name;
         let (a, b) = (want(State::Version(first), None), want(State::Open, None));
         assert_eq!(name(&a), name(&a));
