@@ -946,14 +946,24 @@ pub(crate) fn project_box(
     time: f64,
     bounds: pm_kernel::Bounds,
 ) -> Option<([[f64; 2]; 4], Option<[f64; 9]>)> {
+    project_box_in(q, None, id, time, bounds)
+}
+/// [`project_box`] in composition `comp` (`None`: the open one).
+pub(crate) fn project_box_in(
+    q: &mut pm_kernel::QueryContext,
+    comp: Option<&str>,
+    id: &str,
+    time: f64,
+    bounds: pm_kernel::Bounds,
+) -> Option<([[f64; 2]; 4], Option<[f64; 9]>)> {
     let local = [
         [bounds.x0, bounds.y0],
         [bounds.x1, bounds.y0],
         [bounds.x1, bounds.y1],
         [bounds.x0, bounds.y1],
     ];
-    if q.is_3d_layer(None, id, time).unwrap_or(false) {
-        let plane = q.plane_matrix(None, id, time, false).ok()?;
+    if q.is_3d_layer(comp, id, time).unwrap_or(false) {
+        let plane = q.plane_matrix(comp, id, time, false).ok()?;
         let corners = [
             project_plane(&plane, local[0])?,
             project_plane(&plane, local[1])?,
@@ -962,7 +972,7 @@ pub(crate) fn project_box(
         ];
         Some((corners, Some(plane)))
     } else {
-        let world = q.world_matrix(None, id, time).ok()?;
+        let world = q.world_matrix(comp, id, time).ok()?;
         Some((
             [
                 transform(&world, local[0]),

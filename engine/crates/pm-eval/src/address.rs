@@ -88,6 +88,8 @@ pub fn content_fields(layer_type: &[u8]) -> &'static [&'static str] {
             "italic",
             "boxWidth",
             "boxHeight",
+            "stroke",
+            "strokeColor",
         ],
         b"solid" => &["color", "w", "h", "radius"],
         b"shape" => &[
@@ -613,6 +615,7 @@ pub fn layer3d_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
                 ("terrain", "Terrain"),
                 ("scatter", "Scatter"),
                 ("materialOptions", "Material Options"),
+                ("code", "Controls"),
             ] {
                 collect_kf(
                     &mut out,

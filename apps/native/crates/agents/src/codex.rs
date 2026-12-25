@@ -360,6 +360,26 @@ pub struct Client {
     watchdog: Watchdog,
 }
 impl Client {
+    pub(crate) fn sequence(&self) -> u64 {
+        self.next
+    }
+    /// The process already initialized and loaded this exact thread. Retain
+    /// its RPC sequence so a late response cannot answer a new request.
+    pub(crate) fn loaded(&mut self, thread: &str, next: u64) -> Effects {
+        self.ready = true;
+        self.pending.clear();
+        self.next = next;
+        let run = self.admission[0].clone();
+        self.turns.get_mut(&run).unwrap().thread = Some(thread.into());
+        let mut effects = Effects::default();
+        effects.events.push(Event::Ready);
+        effects.events.push(Event::Session {
+            run: run.clone(),
+            id: thread.into(),
+        });
+        self.start_turn(&run, 0, &mut effects);
+        effects
+    }
     pub(crate) fn is_idle(&self) -> bool {
         self.ready && self.turns.is_empty()
     }
@@ -459,7 +479,11 @@ impl Client {
         Ok(e)
     }
     fn start_thread(&mut self, id: &str, now: u64, e: &mut Effects) {
-        let run = &self.turns[id].run;
+        let (method, params) = Self::thread_request(&self.turns[id].run);
+        self.request(method, params, Purpose::Thread(id.into()), now, e);
+    }
+
+    pub(crate) fn thread_request(run: &Run) -> (&'static str, Value) {
         // A Project or Full access thread is kept for the panel thread's next
         // run to resume; Composition editor sessions stay ephemeral.
         let mut p = json!({"cwd":run.cwd,"approvalPolicy":"never","sandbox":"read-only","ephemeral":run.project.is_none(),"config":run.config,"serviceName":"powermove"});
@@ -484,7 +508,7 @@ impl Client {
         } else {
             "thread/start"
         };
-        self.request(method, p, Purpose::Thread(id.into()), now, e);
+        (method, p)
     }
     pub(crate) fn discard_resumes(&mut self) {
         for turn in self.turns.values_mut() {
@@ -695,8 +719,8 @@ impl Client {
         }
     }
     /// A live turn that hears nothing is noticed, then interrupted and
-    /// continued once; a second stall ends the run. Waiting on the person, a
-    /// tool or a turn id is not silence.
+    /// continued once; a second stall with no work in between ends the run.
+    /// Waiting on the person, a tool or a turn id is not silence.
     fn watch(&mut self, now: u64, e: &mut Effects) {
         let watchdog = self.watchdog;
         let mut stalled = Vec::new();
@@ -1119,8 +1143,12 @@ impl Client {
             || (method_is(m, "turn/completed") && p["turn"]["status"] == "completed")
             || (m.contains("Delta") || m.ends_with("/delta"))
                 && p["delta"].as_str().is_some_and(|s| !s.is_empty());
-        if resumed && std::mem::take(&mut t.stall_shown) {
-            e.trace(&id, stall_trace(false, 0));
+        if resumed {
+            // It works again, so a stall hours later gets its own restart.
+            t.stalled = t.restarting;
+            if std::mem::take(&mut t.stall_shown) {
+                e.trace(&id, stall_trace(false, 0));
+            }
         }
         if t.reconnecting && resumed {
             t.reconnecting = false;
@@ -2519,6 +2547,28 @@ mod stall_tests {
         let _ = c.tick(LIVE + STALL_RESTART_MS);
         let e = c.tick(LIVE + 2 * STALL_RESTART_MS);
         assert!(matches!(result(&e), Some(RunResult::Failure { error, .. }) if error == STALLED));
+    }
+
+    #[test]
+    fn a_stall_after_the_run_worked_again_gets_its_own_restart() {
+        let mut c = live(None);
+        let start = restart(&mut c, LIVE + STALL_RESTART_MS);
+        let at = LIVE + STALL_RESTART_MS + 10;
+        let _ = c.receive(
+            json!({"id": start["id"], "result": {"turn": {"id": "u2"}}}),
+            at,
+        );
+        let _ = c.receive(
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":"u2","itemId":"m","delta":"Cutting the intro."}}),
+            at + 1,
+        );
+        let e = c.tick(at + 1 + STALL_RESTART_MS);
+        assert!(result(&e).is_none(), "the run goes on");
+        assert_eq!(progress(&e), [STALL_RESTARTING]);
+        assert_eq!(
+            sent(&e, "turn/interrupt").unwrap()["params"],
+            json!({"threadId":"t1","turnId":"u2"})
+        );
     }
 
     #[test]

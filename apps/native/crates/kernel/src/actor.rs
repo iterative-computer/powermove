@@ -1867,6 +1867,12 @@ fn step(kernel: &mut Kernel, shared: &Arc<Shared>, turns: &mut Turns, msg: Msg) 
             reply,
         } => {
             let actor_started = std::time::Instant::now();
+            if request.call.only_reads() {
+                // A publication would tell every listener of a change there
+                // isn't, and one that asks on each would never stop.
+                reply(kernel.handle(&project, request).map(|h| h.reply.expect("a read answers at once")));
+                return;
+            }
             let before_state = shared.state.lock().expect("state").clone();
             let before_selection = kernel
                 .project(&project)

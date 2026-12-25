@@ -4,7 +4,7 @@
 //! its only way out is `call`, which the host answers synchronously. The heap,
 //! wall time, tool calls and output are capped; a persistent watchdog stops a
 //! script that runs past its time or its run.
-use crate::{Admission, runtime::Reservation};
+use crate::{Admission, live::{Clock, Live, Ready, Step}, runtime::Reservation};
 use serde_json::Value;
 use std::{
     ffi::c_void,
@@ -414,7 +414,7 @@ struct State {
     next_ticket: u64,
     next_index: usize,
     tools: Arc<[String]>,
-    deadline: Instant,
+    clock: Arc<Clock>,
     limits: ScriptLimits,
     used_output: usize,
     run: ScriptRun,
@@ -641,7 +641,7 @@ fn too_deep(source: &str) -> Option<usize> {
 struct ActiveScriptWatch {
     epoch: u64,
     handle: v8::IsolateHandle,
-    deadline: Instant,
+    clock: Arc<Clock>,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
     timed_out: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
@@ -689,7 +689,7 @@ impl ScriptWatchdog {
                         (
                             cur.epoch,
                             cur.handle.clone(),
-                            cur.deadline,
+                            cur.clock.deadline(),
                             cur.guard_ptr,
                             cur.timed_out.clone(),
                             cur.stopped.clone(),
@@ -732,7 +732,7 @@ impl ScriptWatchdog {
     fn arm(
         &self,
         handle: v8::IsolateHandle,
-        deadline: Instant,
+        clock: Arc<Clock>,
         stop: Option<Box<dyn Fn() -> bool + Send>>,
         timed_out: Arc<AtomicBool>,
         stopped: Arc<AtomicBool>,
@@ -746,7 +746,7 @@ impl ScriptWatchdog {
         state.current = Some(ActiveScriptWatch {
             epoch,
             handle,
-            deadline,
+            clock,
             stop,
             timed_out,
             stopped,
@@ -803,8 +803,14 @@ impl Drop for WarmIsolate {
     }
 }
 
+/// What a script's thread runs.
+enum Source {
+    Whole(String),
+    /// Still being written.
+    Live(Arc<Live>),
+}
 struct ScriptJob {
-    source: String,
+    source: Source,
     lib_id: u64,
     library: Arc<str>,
     tools: Arc<[String]>,
@@ -1005,6 +1011,36 @@ fn run_worker(
     }
 }
 
+/// [`run_script`] for a script still being written (see [`Live`]). It
+/// returns once the finished script ran, or as stopped once it is dropped.
+pub fn run_live(
+    live: Arc<Live>,
+    api: &ScriptApi,
+    limits: &ScriptLimits,
+    call: &mut Call<'_>,
+    start: Option<&mut Start<'_>>,
+    stop: Option<Box<dyn Fn() -> bool + Send>>,
+) -> ScriptRun {
+    let dropped = live.clone();
+    let stop: Box<dyn Fn() -> bool + Send> =
+        Box::new(move || dropped.dropped() || stop.as_ref().is_some_and(|stop| stop()));
+    run_source(Source::Live(live), api, limits, call, start, Some(stop))
+}
+/// Why `source` is refused before anything compiles.
+fn oversized(source: &str, limits: &ScriptLimits) -> Option<ScriptFailure> {
+    if source.len() > limits.max_source_bytes {
+        return Some(ScriptFailure::Compile(format!(
+            "the script is longer than {} KB",
+            limits.max_source_bytes / 1024
+        )));
+    }
+    too_deep(source).map(|line| {
+        ScriptFailure::Compile(format!(
+            "script.ts:{line}: brackets nest more than {MAX_NESTING} deep"
+        ))
+    })
+}
+
 /// Runs `source` (TypeScript; top-level `await` and `return` allowed) with
 /// `pm.<tool>(args)` for each of `tools`, answered by `call` on the calling
 /// thread. `stop` is polled by the watchdog: true ends the script.
@@ -1013,23 +1049,23 @@ pub fn run_script(
     api: &ScriptApi,
     limits: &ScriptLimits,
     call: &mut Call<'_>,
+    start: Option<&mut Start<'_>>,
+    stop: Option<Box<dyn Fn() -> bool + Send>>,
+) -> ScriptRun {
+    if let Some(failure) = oversized(source, limits) {
+        return ScriptRun { failure: Some(failure), ..ScriptRun::default() };
+    }
+    run_source(Source::Whole(source.to_owned()), api, limits, call, start, stop)
+}
+fn run_source(
+    source: Source,
+    api: &ScriptApi,
+    limits: &ScriptLimits,
+    call: &mut Call<'_>,
     mut start: Option<&mut Start<'_>>,
     stop: Option<Box<dyn Fn() -> bool + Send>>,
 ) -> ScriptRun {
     let mut run = ScriptRun::default();
-    if source.len() > limits.max_source_bytes {
-        run.failure = Some(ScriptFailure::Compile(format!(
-            "the script is longer than {} KB",
-            limits.max_source_bytes / 1024
-        )));
-        return run;
-    }
-    if let Some(line) = too_deep(source) {
-        run.failure = Some(ScriptFailure::Compile(format!(
-            "script.ts:{line}: brackets nest more than {MAX_NESTING} deep"
-        )));
-        return run;
-    }
     let (lib_id, library) = intern_library(&api.library);
     let tools: Arc<[String]> = Arc::from(api.tools.as_slice());
 
@@ -1050,7 +1086,7 @@ pub fn run_script(
     let (reply_tx, reply_rx) = mpsc::channel::<ScriptRun>();
 
     let job = ScriptJob {
-        source: source.to_owned(),
+        source,
         lib_id,
         library,
         tools,
@@ -1289,12 +1325,15 @@ fn execute_on_worker(
     job: ScriptJob,
 ) -> ScriptRun {
     let mut run = ScriptRun::default();
-    let (code, map) = match strip_script_cached(&job.source) {
-        Ok(compiled) => compiled,
-        Err(failure) => {
-            run.failure = Some(failure);
-            return run;
-        }
+    let mut program = match &job.source {
+        Source::Live(live) => Program::Live(live.clone(), Vec::new()),
+        Source::Whole(source) => match strip_script_cached(source) {
+            Ok((code, map)) => Program::Whole(code, map),
+            Err(failure) => {
+                run.failure = Some(failure);
+                return run;
+            }
+        },
     };
     let w = match ensure_warm_isolate(warm, job.limits.heap_bytes) {
         Ok(w) => w,
@@ -1316,7 +1355,10 @@ fn execute_on_worker(
 
     let timed_out = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
-    let deadline = Instant::now() + job.limits.wall;
+    let clock = match &job.source {
+        Source::Whole(_) => Clock::new(job.limits.wall),
+        Source::Live(live) => live.clock.clone(),
+    };
     let guard_ptr = &*w.guard as *const Guard as usize;
 
     w.isolate.set_slot(Mutex::new(State {
@@ -1325,7 +1367,7 @@ fn execute_on_worker(
         next_ticket: 1,
         next_index: 1,
         tools: job.tools,
-        deadline,
+        clock: clock.clone(),
         limits: job.limits.clone(),
         used_output: 0,
         run: ScriptRun::default(),
@@ -1335,7 +1377,7 @@ fn execute_on_worker(
 
     let epoch = watchdog.arm(
         w.isolate.thread_safe_handle(),
-        deadline,
+        clock,
         job.stop,
         timed_out.clone(),
         stopped.clone(),
@@ -1356,8 +1398,8 @@ fn execute_on_worker(
         evaluate_cached(
             &mut w.isolate,
             cached,
-            &code,
-            job.limits.output_bytes,
+            &mut program,
+            &job.limits,
             &job.completed,
             &mut clean_ok,
         )
@@ -1415,7 +1457,7 @@ fn execute_on_worker(
                 match failure {
                     Thrown::Error(message, line) => ScriptFailure::Threw {
                         message: short(&message, 600),
-                        line: line.map(|l| source_line(&map, l)),
+                        line: line.map(|l| source_line(program.map(), l)),
                     },
                     Thrown::Terminated => ScriptFailure::Stopped,
                 }
@@ -1426,6 +1468,20 @@ fn execute_on_worker(
         run.logs.push("[output truncated]".into());
     }
     run
+}
+
+/// What runs in the script's context, and where its lines came from.
+enum Program {
+    Whole(Arc<str>, Arc<[(u32, u32, u32)]>),
+    Live(Arc<Live>, Vec<(u32, u32, u32)>),
+}
+impl Program {
+    fn map(&self) -> &[(u32, u32, u32)] {
+        match self {
+            Self::Whole(_, map) => map,
+            Self::Live(_, map) => map,
+        }
+    }
 }
 
 enum Thrown {
@@ -1551,12 +1607,14 @@ fn caught(s: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) 
     Thrown::Error(message, line)
 }
 
+type Finished = mpsc::Receiver<(u64, std::result::Result<Value, String>)>;
+
 fn evaluate_cached(
     isolate: &mut v8::OwnedIsolate,
     cached: &CachedContext,
-    code: &str,
-    output_bytes: usize,
-    finished: &mpsc::Receiver<(u64, std::result::Result<Value, String>)>,
+    program: &mut Program,
+    limits: &ScriptLimits,
+    finished: &Finished,
     clean_ok: &mut bool,
 ) -> std::result::Result<Option<String>, Thrown> {
     v8::scope!(let hs, isolate);
@@ -1564,10 +1622,49 @@ fn evaluate_cached(
     let cs = &mut v8::ContextScope::new(hs, context);
     let tc = std::pin::pin!(v8::TryCatch::new(cs));
     let s = &mut tc.init();
-    let global = context.global(s);
+    let value = match program {
+        Program::Whole(code, _) => {
+            let promise = run_main(s, code)?;
+            settled(s, cached, finished, promise)?
+        }
+        Program::Live(live, map) => live_value(s, cached, live, map, limits, finished)?,
+    };
+    let out = if value.is_undefined() {
+        None
+    } else {
+        let Some(json) = v8::json::stringify(s, value) else {
+            return Err(caught(s));
+        };
+        let json = json.to_rust_string_lossy(s);
+        let state = s.get_slot::<Mutex<State>>().unwrap();
+        let mut state = state.lock().unwrap();
+        let room = limits.output_bytes.saturating_sub(state.used_output);
+        if json.len() > room {
+            // Kept whole for the host to page: cut JSON is unreadable.
+            state.run.overflow = Some(if json.len() > OVERFLOW_MAX {
+                cut(&json, OVERFLOW_MAX).to_owned()
+            } else {
+                json
+            });
+            None
+        } else {
+            Some(json)
+        }
+    };
+    let check_fn = v8::Local::new(s, &cached.check_clean);
+    let receiver = v8::undefined(s).into();
+    *clean_ok = check_fn
+        .call(s, receiver, &[])
+        .is_some_and(|v| v.is_true());
+    Ok(out)
+}
 
-    // Run inside an IIFE so `__main` never pollutes `globalThis`; offset -1
-    // keeps author's `code` starting at line 1 of `script.ts`.
+/// Runs a compiled `__main` inside an IIFE, so it never pollutes
+/// `globalThis`. The IIFE's own line sits before line 1 of `script.ts`.
+fn run_main<'s>(
+    s: &mut v8::PinnedRef<'_, v8::TryCatch<'_, 's, v8::HandleScope<'_>>>,
+    code: &str,
+) -> std::result::Result<v8::Local<'s, v8::Value>, Thrown> {
     let mut runner = String::with_capacity(code.len() + 48);
     runner.push_str("(() => { \"use strict\";\n");
     runner.push_str(code);
@@ -1591,9 +1688,19 @@ fn evaluate_cached(
     let Some(script) = v8::Script::compile(s, source, Some(&origin)) else {
         return Err(caught(s));
     };
-    let Some(promise) = script.run(s) else {
-        return Err(caught(s));
-    };
+    match script.run(s) {
+        Some(promise) => Ok(promise),
+        None => Err(caught(s)),
+    }
+}
+/// Waits for what a script returned, settling its parallel reads as they
+/// finish.
+fn settled<'s>(
+    s: &mut v8::PinnedRef<'_, v8::TryCatch<'_, 's, v8::HandleScope<'_>>>,
+    cached: &CachedContext,
+    finished: &Finished,
+    promise: v8::Local<'s, v8::Value>,
+) -> std::result::Result<v8::Local<'s, v8::Value>, Thrown> {
     s.perform_microtask_checkpoint();
     if s.has_terminated() || s.is_execution_terminating() {
         return Err(Thrown::Terminated);
@@ -1614,7 +1721,7 @@ fn evaluate_cached(
                     {
                         return Err(Thrown::Terminated);
                     }
-                    if Instant::now() >= state.deadline {
+                    if Instant::now() >= state.clock.deadline() {
                         state.timed_out.store(true, Ordering::Release);
                         return Err(Thrown::Terminated);
                     }
@@ -1662,7 +1769,9 @@ fn evaluate_cached(
             Some(f) => v8::Local::new(s, f),
             None => {
                 let key = v8::String::new(s, "__settle").unwrap();
-                let Some(f) = global
+                let Some(f) = s
+                    .get_current_context()
+                    .global(s)
                     .get(s, key.into())
                     .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
                 else {
@@ -1721,35 +1830,103 @@ fn evaluate_cached(
             ));
         }
     }
-    let value = promise.result(s);
-    let out = if value.is_undefined() {
-        None
-    } else {
-        let Some(json) = v8::json::stringify(s, value) else {
-            return Err(caught(s));
-        };
-        let json = json.to_rust_string_lossy(s);
-        let state = s.get_slot::<Mutex<State>>().unwrap();
-        let mut state = state.lock().unwrap();
-        let room = output_bytes.saturating_sub(state.used_output);
-        if json.len() > room {
-            // Kept whole for the host to page: cut JSON is unreadable.
-            state.run.overflow = Some(if json.len() > OVERFLOW_MAX {
-                cut(&json, OVERFLOW_MAX).to_owned()
-            } else {
-                json
-            });
-            None
-        } else {
-            Some(json)
+    Ok(promise.result(s))
+}
+
+/// Hands the next part of a live script the scope of what ran before it.
+const MORE: &str = "\n;return Object.assign((__part: string) => eval(__part), { __more: true });";
+
+/// What one part of a live script came to.
+enum Part<'s> {
+    /// The scope the next part runs in.
+    Scope(v8::Local<'s, v8::Function>),
+    /// The script returned.
+    Value(v8::Local<'s, v8::Value>),
+}
+/// Runs a script while it is written: each part in the scope of the parts
+/// before it, so its names, its `await`s and its `return` mean what they do
+/// in the whole script.
+fn live_value<'s>(
+    s: &mut v8::PinnedRef<'_, v8::TryCatch<'_, 's, v8::HandleScope<'_>>>,
+    cached: &CachedContext,
+    live: &Live,
+    map: &mut Vec<(u32, u32, u32)>,
+    limits: &ScriptLimits,
+    finished: &Finished,
+) -> std::result::Result<v8::Local<'s, v8::Value>, Thrown> {
+    let stopped = s.get_slot::<Mutex<State>>().unwrap().lock().unwrap().stopped.clone();
+    let mut last = None;
+    let (mut ran, mut seen) = (0, 0);
+    loop {
+        match live.next(seen, &stopped) {
+            Step::Ended => return Err(Thrown::Terminated),
+            Step::Rest { text, ran } => {
+                if !matches!(last, Some(Part::Value(_))) {
+                    last = Some(run_part(s, cached, finished, map, last, &text, ran, "")?);
+                }
+                return match last {
+                    Some(Part::Value(value)) => Ok(value),
+                    _ => Err(Thrown::Terminated),
+                };
+            }
+            Step::More(text) => {
+                seen = text.len();
+                if matches!(last, Some(Part::Value(_))) {
+                    continue;
+                }
+                match live.ready(&text, ran) {
+                    Ready::NotYet => {}
+                    Ready::To(end) if oversized(&text[..end], limits).is_none() => {
+                        if live.take(end) {
+                            let text = &text[..end];
+                            last = Some(run_part(s, cached, finished, map, last, text, ran, MORE)?);
+                            ran = end;
+                        }
+                    }
+                    Ready::To(_) | Ready::Never => seen = usize::MAX,
+                }
+            }
         }
+    }
+}
+/// Runs `text` from `from` on, in the scope `before` left.
+#[allow(clippy::too_many_arguments)]
+fn run_part<'s>(
+    s: &mut v8::PinnedRef<'_, v8::TryCatch<'_, 's, v8::HandleScope<'_>>>,
+    cached: &CachedContext,
+    finished: &Finished,
+    map: &mut Vec<(u32, u32, u32)>,
+    before: Option<Part<'s>>,
+    text: &str,
+    from: usize,
+    tail: &str,
+) -> std::result::Result<Part<'s>, Thrown> {
+    let part = format!("async function __main() {{{}{tail}\n}}", &text[from..]);
+    let (code, lines) = crate::strip_typescript_mapped(&part, "script.ts")
+        .map_err(|e| Thrown::Error(short(&e.to_string(), 600), None))?;
+    // Blank lines before each part keep the parts' lines apart in the map.
+    let above = map.last().map_or(1, |&(line, ..)| line + 4);
+    let source = text[..from].matches('\n').count() as u32;
+    map.extend(lines.into_iter().map(|(l, c, src)| (above + l, c, source + src)));
+    let code = format!("{}{code}", "\n".repeat(above as usize));
+    let promise = if let Some(Part::Scope(scope)) = before {
+        let code =
+            format!("(() => {{{code}\nreturn __main();\n}})()\n//# sourceURL=script.ts");
+        let code = v8::String::new(s, &code).ok_or(Thrown::Terminated)?;
+        let receiver = v8::undefined(s).into();
+        match scope.call(s, receiver, &[code.into()]) {
+            Some(promise) => promise,
+            None => return Err(caught(s)),
+        }
+    } else {
+        run_main(s, &code)?
     };
-    let check_fn = v8::Local::new(s, &cached.check_clean);
-    let receiver = v8::undefined(s).into();
-    *clean_ok = check_fn
-        .call(s, receiver, &[])
-        .is_some_and(|v| v.is_true());
-    Ok(out)
+    let out = settled(s, cached, finished, promise)?;
+    let more = v8::String::new(s, "__more").unwrap();
+    Ok(match v8::Local::<v8::Function>::try_from(out) {
+        Ok(scope) if scope.get(s, more.into()).is_some_and(|v| v.is_true()) => Part::Scope(scope),
+        _ => Part::Value(out),
+    })
 }
 
 /// `script.ts:LINE:COL` in an error's stack: the first frame in the author's
@@ -1828,7 +2005,7 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
         s.terminate_execution();
         return;
     }
-    if Instant::now() >= state.deadline {
+    if Instant::now() >= state.clock.deadline() {
         state.timed_out.store(true, Ordering::Release);
         drop(state);
         s.terminate_execution();
@@ -1871,7 +2048,7 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
         duration_ms,
         error: result.as_ref().err().cloned(),
     });
-    let past = Instant::now() >= state.deadline;
+    let past = Instant::now() >= state.clock.deadline();
     if past {
         state.timed_out.store(true, Ordering::Release);
     }

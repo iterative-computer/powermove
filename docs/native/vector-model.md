@@ -30,7 +30,7 @@ standard `{v, kf, expr}` channel.
 | `zigZag` | `size` (px), `ridges` (per segment), `smooth` |
 | `puckerBloat` | `amount` (−100 to 100%) |
 | `twist` | `angle` (degrees), `centerX`, `centerY` (px) |
-| `repeater` | `copies`, `x` and `y` (px), `rotation` (degrees), `scale` (%), `fadeStart` and `fadeEnd` (%), `delayFrames` |
+| `repeater` | `copies`, `x` and `y` (px), `rotation` (degrees), `scale` (%), `fadeStart` and `fadeEnd` (%), `delayFrames`, `centerX` and `centerY` (px, the point copies turn and scale about) |
 
 ## Older projects
 
@@ -87,6 +87,11 @@ Style, animator, and follow-path fields that can hold keys use these addresses.
 
 ## MCP and Aero
 
+Scripts draw and animate shapes with `pm.shapes`: `svg` (markup or a path's
+`d`, through the SVG importer, each part anchored on its own middle), `draw`,
+`morph` and `animate`. Below it, `add_svg` takes `svg`, `name`, `from`,
+`duration`, `position` and `scale`, and point edits go through `edit_vector`.
+
 Send an `edit_vector` operation to `apply_commands` with `target`, `action`,
 optional `time` (composition seconds), and the applicable `pathId`,
 `animatorId`, or `patch`.
@@ -100,9 +105,9 @@ optional `time` (composition seconds), and the applicable `pathId`,
 | `insert`, `bend` | `contour`, `segment`, `t` (curve parameter), plus `pointId` for insert or `dx`, `dy` for bend |
 | `cut` | `contour`, `pointId`, and the new `duplicateId` |
 | `close`, `open`, `reverse`, `outlineStroke`, `key` | Optional `contour` for close and open |
-| `setMorph` | Outgoing pair settings |
+| `setMorph` | Outgoing pair settings, and `ease` for the way to the next key |
 | `morphToLayer` | `sourceLayerId`, optional `sourcePathId` |
-| `morphToGeometry` | Whole Path geometry |
+| `morphToGeometry` | Whole Path geometry, or `geometry` as a path's `d` |
 | `setStyle` | `fillPaint`, `strokePaint`, `strokeStyle`, `fillRule`, `fillEnabled`, `strokeWidth` |
 | `addAnimator`, `setAnimator` | Animator record. Add initializes parameters by kind. |
 | `removeAnimator`, `reorderAnimator` | Reorder requires `index` |

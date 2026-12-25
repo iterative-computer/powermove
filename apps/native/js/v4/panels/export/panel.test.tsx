@@ -753,18 +753,21 @@ test("a 3D export states its preset's promise, its render time and the 75% optio
   const s = initial();
   const project = s.project!;
   project.studio = {
-    saved: "Production",
-    preset: "production",
+    saved: "Final",
+    preset: "final",
     estimate: "12–60 min",
     state: "measured",
   };
-  project.summary = "300 frames · 10 s · 1920×1080 · 3D Production, 12–60 min";
+  project.summary = "300 frames · 10 s · 1920×1080 · 3D Final, 12–60 min";
   s.bindings.studioQuality = "fixture:export:studioQuality";
   s.bindings.studioReducedSize = "fixture:export:studioReducedSize";
+  // Saved while Production existed: the sheet shows what it means now.
+  s.options.studioQuality = "production";
   const f = await mounted(s);
+  expect(named(f.root, "export.studioQuality").props.value).toBe("final");
   // The row's second line is the chosen preset's promise in plain words.
   const texts = [...f.root.host.nodes.values()].map((n) => n.textContent);
-  expect(texts.some((t) => t.includes("about 3 s a frame"))).toBe(true);
+  expect(texts.some((t) => t.includes("for delivery"))).toBe(true);
   // The measured time has its own row and closes the footer line, semibold.
   expect(named(f.root, "export.studioTime").props.label).toBe(
     "Render time 12–60 min",

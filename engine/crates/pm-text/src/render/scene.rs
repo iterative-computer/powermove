@@ -19,6 +19,8 @@ use crate::compat::PlacedGlyph;
 pub enum PathStyle {
     Fill,
     Stroke(Stroke),
+    /// A text outline already resolved into the shape to fill ([`TextOutlines`]).
+    Outline,
 }
 
 #[derive(Clone, Debug)]
@@ -68,8 +70,16 @@ fn local_coverage_tolerance(transform: Affine, device_tolerance: f64) -> f64 {
 pub fn coverage_path(placed: &PlacedPath, to_page: Affine) -> BezPath {
     let transform = to_page * placed.transform;
     let tolerance = path_coverage_tolerance(&placed.path, transform);
+    styled_lines(placed, transform, tolerance)
+}
+
+/// `placed`'s path in its style as a line-only nonzero fill path through
+/// `transform` (`placed.transform` is not applied here).
+fn styled_lines(placed: &PlacedPath, transform: Affine, tolerance: f64) -> BezPath {
     match &placed.style {
-        PathStyle::Fill => flatten_transformed(&placed.path, transform, tolerance),
+        PathStyle::Fill | PathStyle::Outline => {
+            flatten_transformed(&placed.path, transform, tolerance)
+        }
         PathStyle::Stroke(stroke) => {
             let path = kurbo::stroke(
                 placed.path.iter(),
@@ -91,13 +101,7 @@ pub fn filled_contours(placed: &PlacedPath, transform: Affine, tolerance: f64) -
 pub fn filled_contours_rule(placed: &PlacedPath, transform: Affine, tolerance: f64, even_odd:bool) -> Vec<Vec<Vec<[f64;2]>>> {
     let matrix=transform*placed.transform;
     let tolerance=tolerance.max(1e-4);
-    let lines=match &placed.style {
-        PathStyle::Fill=>flatten_transformed(&placed.path,matrix,tolerance),
-        PathStyle::Stroke(stroke)=>{
-            let expanded=kurbo::stroke(placed.path.iter(),stroke,&StrokeOpts::default(),local_coverage_tolerance(matrix,tolerance));
-            flatten_transformed(&expanded,matrix,tolerance)
-        }
-    };
+    let lines=styled_lines(placed,matrix,tolerance);
     let mut resolver=NonzeroResolver::default();
     let (active,_)=resolver.parse(&lines);
     if active==0{return vec![];}
@@ -1004,7 +1008,7 @@ const PREPARE_IN_PARALLEL: usize = 4;
 /// lines; and the element count before resolution.
 fn source_geometry(placed: &PlacedPath, resolver: &mut NonzeroResolver) -> (Vec<PathEl>, usize) {
     let raw = match local_tolerance(placed) {
-        Some(tolerance) => local_coverage_path(placed, tolerance),
+        Some(tolerance) => styled_lines(placed, Affine::IDENTITY, tolerance),
         None => coverage_path(
             &PlacedPath {
                 transform: linear(placed.transform),
@@ -1015,23 +1019,6 @@ fn source_geometry(placed: &PlacedPath, resolver: &mut NonzeroResolver) -> (Vec<
     };
     let input_elements = raw.elements().len();
     (resolver.resolve_owned(raw).into_elements(), input_elements)
-}
-
-/// `placed`'s line-only fill path in its own space, strokes expanded there
-/// as in [`coverage_path`].
-fn local_coverage_path(placed: &PlacedPath, tolerance: f64) -> BezPath {
-    match &placed.style {
-        PathStyle::Fill => flatten_transformed(&placed.path, Affine::IDENTITY, tolerance),
-        PathStyle::Stroke(stroke) => {
-            let path = kurbo::stroke(
-                placed.path.iter(),
-                stroke,
-                &StrokeOpts::default(),
-                tolerance,
-            );
-            flatten_transformed(&path, Affine::IDENTITY, tolerance)
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1375,7 +1362,7 @@ impl Painter<'_> {
         runs: &[Run<'_>],
         origin: (f64, f64),
         m: Affine,
-        stroke: Option<f64>,
+        stroke: Option<&Pen>,
         color: Rgba,
         opacity: f64,
         blur: f64,
@@ -1409,7 +1396,8 @@ impl Painter<'_> {
                 && (a - d).abs() < 1e-9
                 && color[..3].iter().all(|c| (0.0..=1.0).contains(c))
                 && matches!(run.coords, Coords::User(_));
-            // Fills take the smoothing's weight; strokes are plain paths.
+            // Fills, and the pens fitted to them, take the smoothing's
+            // weight; other strokes are plain paths.
             let weight = if canvas_mask && run.synthetic_bold {
                 // Skia fake bold is a stroked path mask: it retains the glyph
                 // strike's subpixel grid but never CoreGraphics' dilation.
@@ -1417,13 +1405,17 @@ impl Painter<'_> {
                     snap: true,
                     ..super::smoothing::Weight::EXACT
                 }
-            } else if stroke.is_none() {
+            } else if stroke.is_none_or(|pen| pen.fitted) {
                 self.smoothing.at(device_size)
             } else {
                 super::smoothing::Weight::EXACT
             };
             let smooth = (weight.expand_x / scale, weight.expand_y / scale);
-            let curve = weight.curve(color);
+            let curve = if stroke.is_none() {
+                weight.curve(color)
+            } else {
+                super::smoothing::IDENTITY
+            };
             let style = GlyphStyle {
                 size: run.size,
                 synthetic_bold: if run.synthetic_bold {
@@ -1557,18 +1549,10 @@ impl Painter<'_> {
                     let (x, y) = weight.place(at.x, at.y);
                     transform = Affine::translate((x - at.x, y - at.y)) * transform;
                 }
-                let path_style = if let Some(width) = stroke {
-                    PathStyle::Stroke(
-                        Stroke::new(width)
-                            .with_join(kurbo::Join::Round)
-                            .with_miter_limit(2.0),
-                    )
-                } else {
-                    PathStyle::Fill
-                };
                 let mut b = transform.transform_rect_bbox(outline.bounds);
-                if let Some(width) = stroke {
-                    b = b.inflate(width * scale / 2.0, width * scale / 2.0);
+                if let Some(Pen { stroke: s, .. }) = stroke {
+                    // What a round pen reaches through this transform.
+                    b = b.inflate(ma.hypot(mc) * s.width / 2.0, mb.hypot(md) * s.width / 2.0);
                 }
                 #[cfg(all(target_os = "macos", feature = "canvas2d"))]
                 if let Some((job, x, y)) = defer {
@@ -1579,7 +1563,9 @@ impl Painter<'_> {
                         paths: vec![PlacedPath {
                             path: outline.path.clone(),
                             transform,
-                            style: path_style,
+                            style: stroke.map_or(PathStyle::Fill, |pen| {
+                                PathStyle::Stroke(pen.stroke.clone())
+                            }),
                         }],
                     },
                     color,
@@ -1638,9 +1624,132 @@ impl Painter<'_> {
         opacity: f64,
     ) {
         if width > 0.0 {
-            self.draw(out, runs, origin, m, Some(width), color, opacity, 0.0, None);
+            let pen = Pen {
+                stroke: round_stroke(width),
+                fitted: false,
+            };
+            self.draw(out, runs, origin, m, Some(&pen), color, opacity, 0.0, None);
         }
     }
+
+    /// The outline a text layer draws behind its letters, `width` px
+    /// outside them. `hollow` is a fill that shows what is behind it.
+    /// Color glyphs have no outline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn outline_text(
+        &mut self,
+        out: &mut TextOutlines,
+        runs: &[Run<'_>],
+        origin: (f64, f64),
+        m: Affine,
+        width: f64,
+        hollow: bool,
+        color: Rgba,
+        opacity: f64,
+        blur: f64,
+    ) {
+        let pen = Pen {
+            stroke: round_stroke(width * 2.0),
+            fitted: true,
+        };
+        let mut items = Vec::new();
+        self.draw(
+            &mut items,
+            runs,
+            origin,
+            m,
+            Some(&pen),
+            color,
+            opacity,
+            blur,
+            None,
+        );
+        items.retain(|item| matches!(item.content, ItemContent::Coverage { .. }));
+        out.0.extend(items.into_iter().map(|item| (item, hollow)));
+    }
+}
+
+/// The outlines behind a text's letters, and whether each letter is hollow.
+#[derive(Default)]
+pub struct TextOutlines(Vec<(Item, bool)>);
+
+impl TextOutlines {
+    /// The outlines, then `letters` over them. Behind opaque letters they
+    /// are drawn as they are. Where one shows through a letter or through
+    /// another outline, those that look alike become one shape with the
+    /// hollow letters cut out.
+    pub fn behind(self, letters: Vec<Item>) -> Vec<Item> {
+        let mut items: Vec<Item> = Vec::new();
+        let shows = |(item, hollow): &(Item, bool)| *hollow || item.color[3] < 1.0;
+        if self.0.iter().any(shows) {
+            let contours = |item: &Item, style: Option<PathStyle>| -> Vec<Vec<[f64; 2]>> {
+                let ItemContent::Coverage { paths } = &item.content else {
+                    return Vec::new();
+                };
+                let shapes = paths.iter().flat_map(|path| {
+                    let mut path = path.clone();
+                    path.style = style.clone().unwrap_or(path.style);
+                    let tolerance = path_coverage_tolerance(&path.path, path.transform);
+                    filled_contours(&path, Affine::IDENTITY, tolerance)
+                });
+                shapes.flatten().collect()
+            };
+            let hollow = self.0.iter().filter(|(_, hollow)| *hollow);
+            let hollow: Vec<_> = hollow
+                .map(|(item, _)| (item.bounds, contours(item, Some(PathStyle::Fill))))
+                .collect();
+            let mut shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+            for (item, _) in self.0 {
+                let lines = contours(&item, None);
+                let alike = |i: &Item| {
+                    (i.color, i.opacity, i.blur) == (item.color, item.opacity, item.blur)
+                };
+                if let Some(at) = items.iter().position(alike) {
+                    items[at].bounds = items[at].bounds.union(item.bounds);
+                    shapes[at].extend(lines);
+                } else {
+                    items.push(item);
+                    shapes.push(lines);
+                }
+            }
+            for (item, shape) in items.iter_mut().zip(shapes) {
+                let near = hollow.iter().filter(|(b, _)| b.overlaps(item.bounds));
+                let cut: Vec<_> = near
+                    .flat_map(|(_, letter)| letter.iter().cloned())
+                    .collect();
+                let mut path = BezPath::new();
+                for contour in contour_difference(&shape, &cut).iter().flatten() {
+                    path.move_to((contour[0][0], contour[0][1]));
+                    contour[1..].iter().for_each(|p| path.line_to((p[0], p[1])));
+                    path.close_path();
+                }
+                item.content = ItemContent::Coverage {
+                    paths: vec![PlacedPath {
+                        path: Arc::new(path),
+                        transform: Affine::IDENTITY,
+                        style: PathStyle::Outline,
+                    }],
+                };
+            }
+        } else {
+            items.extend(self.0.into_iter().map(|(item, _)| item));
+        }
+        items.extend(letters);
+        items
+    }
+}
+
+struct Pen {
+    stroke: Stroke,
+    /// Follows the letters as they are filled (thickened by the smoothing,
+    /// snapped to its grid) rather than their exact outlines.
+    fitted: bool,
+}
+
+fn round_stroke(width: f64) -> Stroke {
+    Stroke::new(width)
+        .with_join(kurbo::Join::Round)
+        .with_miter_limit(2.0)
 }
 
 pub fn fill_path(path: BezPath, m: Affine, color: Rgba, opacity: f64) -> Option<Item> {

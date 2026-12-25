@@ -15,6 +15,7 @@ pub mod color_measure;
 pub mod completion;
 pub mod control_plane;
 pub mod interface_tree;
+pub mod live;
 pub mod creative;
 pub mod cut_review;
 pub mod effect;

@@ -541,7 +541,6 @@ pub fn script_mutates_ui(script: &str) -> bool {
         "pm.panels.build",
         "pm.panels.replace",
         "pm.panels.restore",
-        "pm.extensions.publish",
         "pm.extensions.store.install",
         "pm.extensions.store.update",
         "pm.extensions.store.uninstall",
@@ -552,6 +551,21 @@ pub fn script_mutates_ui(script: &str) -> bool {
     UI_MUTATIONS
         .iter()
         .any(|call| contains_pm_call(&compact, call))
+        || contains_pm_call(&compact, "pm.extensions.publish") && !publishes_only_looks(&compact)
+}
+
+/// Whether what a script writes and publishes is effects, transitions or
+/// layer types alone: they are looked at in rendered frames, not in the
+/// editor's window. A publish of files written elsewhere counts as interface.
+fn publishes_only_looks(script: &str) -> bool {
+    const LOOKS: &[&str] = &["effects", "transitions", "layers"];
+    const INTERFACE: &[&str] = &[
+        "view(", "mount(", "contribute(", "inspectorSection(", "replaces", "panels", "commands",
+        "themes", "tools", "menus", "overlays", "chrome", "timeline.paint",
+    ];
+    // An effect mended in place names its shader's uniforms.
+    (LOOKS.iter().any(|kind| script.contains(&format!("{kind}.register("))) || script.contains("u_"))
+        && !INTERFACE.iter().any(|part| script.contains(part))
 }
 
 fn script_mutates_project(script: &str) -> bool {
@@ -594,6 +608,7 @@ fn script_mutates_project(script: &str) -> bool {
         "pm.layers.lock",
         "pm.layers.unlock",
         "pm.layers.rename",
+        "pm.shapes.",
         "pm.effects.add",
         "pm.effects.set",
         "pm.effects.update",
@@ -1637,6 +1652,19 @@ mod tests {
             );
             assert!(!is_read_only_brief(brief), "{brief}");
             assert!(!reply_awaits_go_ahead(reply), "{reply}");
+        }
+    }
+
+    /// An effect is judged in rendered frames; a panel in the window.
+    #[test]
+    fn publishing_an_effect_is_not_an_interface_change() {
+        for (script, interface) in [
+            ("ext.effects.register({ id: 'vhs' }); await pm.extensions.publish('vhs');", false),
+            ("ext.panels.register({ id: 'p' }); await pm.extensions.publish('p');", true),
+            ("ext.effects.register({ id: 'vhs' }); ext.commands.register({}); await pm.extensions.publish('both');", true),
+            ("await pm.extensions.publish('written-elsewhere');", true),
+        ] {
+            assert_eq!(script_mutates_ui(script), interface, "{script}");
         }
     }
 }

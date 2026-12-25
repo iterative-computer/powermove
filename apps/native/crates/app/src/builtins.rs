@@ -433,6 +433,8 @@ pub struct Host {
     pub agent_closed_by_extension: bool,
     pub agent_parked: bool,
     pub(crate) agent_working: bool,
+    /// Held while an agent works for this window.
+    agent_busy: Option<crate::platform::Busy>,
     /// Where the Agent popover was last put down, from its editor's
     /// top-left corner (GPUI points): it reopens there in this window.
     pub agent_place: Option<(f32, f32)>,
@@ -999,11 +1001,6 @@ impl Controller {
             }
             if shown && std::mem::take(&mut self.workspace_after_open) {
                 self.host.borrow().send_command("bringWorkspace", vec![]);
-            }
-            if shown && let Some(mash) = self.mash_after_open.take() {
-                self.host
-                    .borrow()
-                    .send_command("firstRunInterfaceMash", vec![mash]);
             }
             // Compact one-time startup/open garbage across V8 isolates and
             // return fragmented open-phase malloc magazines once settled.
@@ -2015,11 +2012,6 @@ impl Controller {
             if crate::first_run::take_workspace_request() {
                 self.host.borrow().send_command("firstRunWorkspace", vec![]);
             }
-            if let Some(mash) = crate::first_run_mash::take_request() {
-                self.host
-                    .borrow()
-                    .send_command("firstRunInterfaceMash", vec![mash]);
-            }
         }
         // Background restored tabs wait for the front tab's first frame.
         if self.restore_waiting() {
@@ -2651,7 +2643,15 @@ impl Controller {
             }
             self.agent_turn_ended(&ended, cx);
         }
-        if working && !was_working {
+        if !working {
+            self.builtins.agent_busy = None;
+        } else if !was_working {
+            self.builtins.agent_busy = Some(crate::platform::Busy::awake("An agent is working"));
+            // Its first look finds a job process ready, as later ones do.
+            #[cfg(not(test))]
+            if let Ok(executable) = std::env::current_exe() {
+                cx.background_spawn(async move { pm_engine_service::jobs::keep_ready(&executable) }).detach();
+            }
             self.end_changes_pass();
         }
         let undo_available = self.session.as_ref().zip(undo_document)
@@ -3635,58 +3635,6 @@ impl Controller {
                         "Connect an agent, then send the request in the Agent panel".into()
                     }
                     Err(_) => "Could not bring your After Effects workspace. Try again.".into(),
-                };
-                v.drain_builtins(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    /// Onboarding's editor mash: the Agent panel opens and a new thread on
-    /// the model chosen asks for it (`interfaceMash`: `prompt`, `provider`,
-    /// `model`). Sent at once when that provider is signed in; else it waits
-    /// in the composer, where the panel shows how to connect.
-    pub(crate) fn send_interface_mash(
-        &mut self,
-        mash: serde_json::Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let text = |key: &str| mash[key].as_str().unwrap_or_default().to_owned();
-        let (prompt, provider, model, effort) =
-            (text("prompt"), text("provider"), text("model"), text("effort"));
-        if prompt.trim().is_empty() {
-            return;
-        }
-        // Sent from onboarding's steps, still up over this window: they keep
-        // the front and the keys, and show its Agent panel working.
-        if crate::first_run::onboarding_up() {
-            let this = cx.entity().downgrade();
-            crate::first_run::note_agent_window(Box::new(move |cx| {
-                this.upgrade()?.read(cx).builtins.windows.get("agent").copied()
-            }));
-        } else {
-            window.activate();
-        }
-        self.show_builtin("agent", window, cx);
-        let Some(runtime) = self.builtins.runtime.clone() else {
-            return;
-        };
-        // The panel's backing opens with its window: wait for it off the
-        // main thread, then start the thread there too (it saves).
-        let started = cx.background_executor().spawn(async move {
-            Self::retry_agent_panel(|| runtime.send_agent_request(&prompt, &provider, &model, &effort))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = started.await;
-            let _ = this.update(cx, |v, cx| {
-                v.message = match result {
-                    Ok(true) => "Your agent is building your interface".into(),
-                    Ok(false) => {
-                        "Connect your agent, then send the request in the Agent panel".into()
-                    }
-                    Err(_) => "Could not start the editor mash. Send it from the Agent panel."
-                        .into(),
                 };
                 v.drain_builtins(cx);
                 cx.notify();

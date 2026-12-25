@@ -756,14 +756,17 @@ pub fn admit_send(state: &AgentState, thread: &str) -> Result<(), String> {
         _ => Ok(()),
     }
 }
-fn workspace(profile: &std::path::Path, project: &str, thread: &str) -> std::io::Result<PathBuf> {
+fn workspace_path(profile: &std::path::Path, project: &str, thread: &str) -> PathBuf {
     use pm_agents::workspace::safe_component;
-    let path = profile
+    profile
         .join("Agent State")
         .join(safe_component(project))
         .join("threads")
         .join(safe_component(thread))
-        .join("workspace");
+        .join("workspace")
+}
+fn workspace(profile: &std::path::Path, project: &str, thread: &str) -> std::io::Result<PathBuf> {
+    let path = workspace_path(profile, project, thread);
     std::fs::create_dir_all(&path)?;
     Ok(path)
 }
@@ -866,10 +869,101 @@ pub(crate) fn thread_session(
 ) -> Option<KeptSession> {
     let current = session_of(profile, project, thread, provider, access);
     sweep_thread_sessions(profile, project, thread, current.as_deref());
-    let current = current?;
+    read_session(current?)
+}
+fn read_session(current: PathBuf) -> Option<KeptSession> {
     let record: Value = serde_json::from_slice(&std::fs::read(&current).ok()?).ok()?;
     (record["scope"].as_str() == current.file_name().and_then(|name| name.to_str()))
         .then(|| KeptSession::read(&record))?
+}
+/// A first keystroke can pay for startup. The draft never leaves the panel.
+pub(crate) fn prepare_provider(link: &AgentLink, panel: &Panel, thread: &str, action: &Value) {
+    let kind = action["type"].as_str();
+    if matches!(
+        kind,
+        Some("deleteThread" | "setProvider" | "setModel" | "setAccess")
+    ) {
+        let target = action["id"]
+            .as_str()
+            .filter(|_| kind == Some("deleteThread"))
+            .unwrap_or(thread);
+        if let Some(env) = link.environment() {
+            pm_agents::transport::warm::forget(&workspace_path(
+                &env.profile,
+                panel.project(),
+                target,
+            ));
+        }
+        return;
+    }
+    if kind != Some("draft")
+        || !action["base"].as_str().unwrap_or_default().is_empty()
+        || !action["text"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return;
+    }
+    let Ok(session) = panel.session(thread) else {
+        return;
+    };
+    let settings = &session.settings;
+    if session.run.is_some()
+        || settings.access != pm_agents::Access::Project
+        || !matches!(settings.provider, Provider::Claude | Provider::Chatgpt)
+        || !link.available(settings.provider)
+    {
+        return;
+    }
+    let Some(env) = link.environment() else {
+        return;
+    };
+    let project = panel.project().to_owned();
+    let previous = session.last_run().map(str::to_owned);
+    let effort = session
+        .catalog
+        .resolve_effort(&settings.model, &settings.effort);
+    let request = Request {
+        run: String::new(),
+        prompt: String::new(),
+        provider: settings.provider,
+        model: Some(settings.model.clone()).filter(|m| !m.is_empty()),
+        effort: Some(if effort.is_empty() {
+            settings.effort.clone()
+        } else {
+            effort
+        })
+        .filter(|e| !e.is_empty() && e != "default"),
+        access: settings.access,
+        approval: settings.approval,
+        computer_consent: false,
+        workspace: workspace_path(&env.profile, &project, thread),
+        project: launch::thread_project(&project),
+        images: vec![],
+        files: vec![],
+        role: None,
+    };
+    let Some(ticket) = pm_agents::transport::warm::reserve(&request.workspace) else {
+        return;
+    };
+    let thread = thread.to_owned();
+    std::thread::spawn(move || {
+        let resume = session_of(
+            &env.profile,
+            &project,
+            &thread,
+            request.provider,
+            request.access,
+        )
+        .and_then(read_session)
+        .filter(|saved| previous.as_ref() == Some(&saved.run))
+        .map(|saved| launch::Resume {
+            session: saved.session,
+            sign_in: saved.sign_in,
+            prompt: String::new(),
+        });
+        let _ = launch::prewarm(&env, request, resume, ticket);
+    });
 }
 pub(crate) fn keep_thread_session(
     profile: &std::path::Path,
@@ -1379,6 +1473,7 @@ pub(crate) fn dispatch_effect(
                     });
                     let start = || {
                         let context = launch::LaunchContext {
+                            keep_process: !recovery,
                             retry_of,
                             asked: asked_at,
                             ..Default::default()

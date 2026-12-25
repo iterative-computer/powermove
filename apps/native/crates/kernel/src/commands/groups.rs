@@ -27,12 +27,13 @@ impl LayerHost for GroupHost {
 
     fn group_object_bounds(
         &self,
-        source: &Node,
+        object: &Node,
         assets: Option<&Node>,
         local_time: f64,
     ) -> Option<([f64; 3], [f64; 3])> {
-        use pm_scene3d::geometry::{AssetGeometry, RetainedAssets, local_bounds};
+        use pm_scene3d::geometry::{AssetGeometry, RetainedAssets, object_bounds};
 
+        let source = object.get("source")?;
         let bounds = if let Some(id) = source.get("assetId").and_then(crate::model::str_of) {
             let record = assets?.get(id)?;
             let fields = pm_scene3d::node_fields(record, &["kind", "native3dBounds"]);
@@ -43,9 +44,11 @@ impl LayerHost for GroupHost {
             if source.get("nature").is_some() {
                 return Some(([0.; 3], [0.; 3]));
             }
-            let source = pm_scene3d::from_model(&source.to_value()).ok()?;
-            local_bounds(
-                &source,
+            // A model written as code is as large as its controls make it.
+            let fields = pm_scene3d::node_fields(object, &["source", "code"]);
+            let object = pm_scene3d::from_model(&Value::Object(fields)).ok()?;
+            object_bounds(
+                &object,
                 &RetainedAssets,
                 &serde_json::Value::Null,
                 local_time,
@@ -77,7 +80,6 @@ pub enum GroupCommand {
         members: Option<Vec<String>>,
         name: Option<String>,
         controls: Value,
-        time: f64,
     },
     /// Scale member offsets, spans and layer-local animation about the group in point.
     Stretch { group_id: String, factor: f64 },
@@ -114,13 +116,12 @@ impl GroupCommand {
                 group_id,
                 name,
                 time,
-            } => group(cx, layer_ids, group_id, name.as_deref(), *time),
+            } => group(cx, layer_ids, group_id, name.as_deref(), Some(*time)),
             GroupCommand::Smart {
                 group_id,
                 members,
                 name,
                 controls,
-                time,
             } => {
                 if let Some(ids) = members {
                     group(
@@ -128,7 +129,7 @@ impl GroupCommand {
                         ids,
                         group_id,
                         Some(name.as_deref().unwrap_or("Agent Group")),
-                        *time,
+                        None,
                     )?;
                 }
                 publish_controls(cx, group_id, controls)
@@ -162,13 +163,14 @@ fn index_of(layers: &[Value], id: &str) -> Option<usize> {
         .position(|l| values::text(l, "id") == Some(id))
 }
 
-/// `PM.groupLayers(ids, name)`.
+/// `PM.groupLayers(ids, name)`. The pivot is the members' centre at `time`;
+/// without one, or at a time none of them plays, in the middle of the group.
 pub(super) fn group(
     cx: &mut Cx<'_>,
     ids: &[String],
     group_id: &str,
     name: Option<&str>,
-    time: f64,
+    time: Option<f64>,
 ) -> Result<(), CommandError> {
     let comp = check_targets(cx, ids)?;
     // Grouping reads ids, types and groups: the layers' heads.
@@ -290,7 +292,9 @@ pub(super) fn group(
     let mut next = layers.clone();
     next.insert(at, g.clone());
     // The new group is placed in pixels. Its own group may not be.
-    let time = values::finite(time, "time")?;
+    let time = time
+        .filter(|t| (group_from..group_from + group_dur).contains(t))
+        .unwrap_or(group_from + group_dur / 2.0);
     let outer = parent.as_deref().and_then(|p| index_of(&next, p));
     let indices: Vec<usize> = next
         .iter()

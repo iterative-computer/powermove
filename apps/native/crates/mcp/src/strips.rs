@@ -188,7 +188,9 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
     };
     let fit = |l: &Value, start: f64| -> Result<()> {
         let duration = length.get();
-        if start < -1e-7 || start + dur(l) > duration + 1e-7 {
+        // One that runs past the end already may stay as far out as it is.
+        let reach = duration.max(l["from"].as_f64().unwrap_or(0.) + dur(l));
+        if start < -1e-7 || start + dur(l) > reach + 1e-7 {
             // Name the strip and where it would land, so the fix is clear.
             Err(Error::invalid(format!(
                 "Every affected strip must fit the composition: “{}” ({}) would span {:.3}–{:.3} s, outside 0–{duration:.3} s. Extend the composition (set_composition duration) or trim it first.",
