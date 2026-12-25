@@ -494,7 +494,7 @@ impl Controller {
         }
         (self.sync.panel, self.sync.warming) = (None, None);
         let Some(key) = looks else { return };
-        let wait = std::time::Duration::from_millis(if key.way == Way::Push { 2500 } else { 300 });
+        let wait = std::time::Duration::from_millis(if key.way == Way::Push { 800 } else { 300 });
         self.sync.warming = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |v, cx| {

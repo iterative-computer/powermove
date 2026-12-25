@@ -168,6 +168,11 @@ impl Versions {
             drawing: Mutex::default(),
         }))
     }
+    /// Whether somebody waits for what is drawn: the press that asked for it
+    /// doesn't hold it up.
+    pub(crate) fn waited_for(&self, waits: bool) {
+        self.0.jobs.give_way(if waits { std::time::Duration::ZERO } else { QUIET });
+    }
     /// The frame if it was drawn before: no wait for a render.
     pub(crate) fn kept_frame(&self, want: &Want) -> Option<Frame> {
         let open = self.open().ok()?;

@@ -587,6 +587,7 @@ impl Controller {
     pub(super) fn draw_compared(&mut self, place: Place, cx: &mut Context<Self>) {
         let now = self.time();
         let (t, beside) = (self.host.borrow().tokens.clone(), matches!(place, Place::Branch(_) | Place::Version(_)));
+        let waits = self.sync.held.is_some() || self.host.borrow().versions_open();
         let Some((of, versions, ahead)) = self.compared(place) else { return };
         #[cfg(debug_assertions)]
         if versions.is_none() {
@@ -596,6 +597,7 @@ impl Controller {
             return self.show_compared(place);
         }
         let Some(versions) = versions else { return };
+        versions.waited_for(waits);
         let Some(next) = of.next(ahead) else { return };
         let states = of.states(next);
         if states[1].is_none() {
