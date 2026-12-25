@@ -195,6 +195,9 @@ fn show_invite(detail: WorkspaceDetail, fill: Fill, at: At, cx: &mut App) {
                         Some("changed") => Error::Here(ANOTHER.into()),
                         _ => error,
                     })
+                }, |form, sent, _| {
+                    form.open.set_text(TO, "");
+                    form.said(&went(&sent));
                 });
             }
             _ => {}
@@ -211,8 +214,8 @@ fn listing(workspace: &str, extensions: &[OpenExtension]) -> Words<()> {
     Words::new(format!("{} Extensions", super::whose(workspace)), text)
         .rows("", names.into_iter().map(|name| Row::new(name, "", "")).collect())
 }
-/// Asks for the yes on the sheet itself, sends the invite, and leaves the
-/// sheet ready for the next; the one an agent asked for was all there was.
+/// Asks for the yes on the sheet itself, sends the invite, and does `sent`
+/// with the sheet; the one an agent asked for was all there was.
 fn invite(
     form: &Rc<Form>,
     action: Action,
@@ -220,18 +223,20 @@ fn invite(
     told: &Told,
     cx: &mut App,
     call: impl Fn(&Cloud, pm_cloud_client::person::Proof) -> Result<Sent, Error> + Send + Sync + 'static,
+    sent: impl FnOnce(&Rc<Form>, Sent, &mut App) + 'static,
 ) {
     form.wait("apply");
     let (form, told) = (form.clone(), told.clone());
     let at = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
     agreed(at, action, reason, cx, call, move |answer, cx| match answer {
-        Ok(sent) => {
+        Ok(it) => {
+            crate::notifications::others_wait(cx);
             if told.agent() {
-                told.done(json!({"to": sent.invite.to, "emailed": sent.emailed}));
+                told.done(json!({"to": it.invite.to, "emailed": it.emailed}));
                 form.close();
+            } else {
+                sent(&form, it, cx);
             }
-            form.open.set_text(TO, "");
-            form.said(&went(&sent));
             super::refresh(cx);
             settings::refresh(cx);
         }
@@ -257,14 +262,14 @@ pub fn open(project: &Uuid, fill: Fill, at: At, cx: &mut App) {
         Ok((project, people, exposure))
     };
     super::run(cx, read, move |answer, cx| match answer {
-        Ok((project, people, exposure)) => show(project, people, exposure, fill, at, cx),
+        Ok((project, people, exposure)) => _ = show(project, people, exposure, fill, at, cx),
         Err(error) => {
             fill.told.failed(&super::why(&error));
             super::invite_sheet::refused("Who has this project can’t be shown.", &super::why(&error), &at.window)
         }
     });
 }
-fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fill: Fill, at: At, cx: &mut App) {
+fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fill: Fill, at: At, cx: &mut App) -> Rc<Form> {
     let sheet = sheet(&project, &people, exposure.as_ref(), &fill.to, &at.tokens);
     let first = exposure.is_some().then_some(TO);
     let exposure = exposure.map(|exposure| Rc::new(RefCell::new(exposure)));
@@ -278,6 +283,7 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fil
                     return;
                 };
                 let (project, open, told) = (project.clone(), exposure.clone(), fill.told.clone());
+                let (mut people, at) = (people.clone(), at.clone());
                 let send = move |form: &Rc<Form>, cx: &mut App| {
                     let id = project.id.clone();
                     let extensions: Vec<_> = open.borrow().open.iter().map(|e| e.id.clone()).collect();
@@ -289,6 +295,14 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fil
                     let reason = format!("invite {to} to “{}”", project.name);
                     invite(form, yes, &reason, &told, cx, move |cloud, yes| {
                         cloud.invite_to_project(&id, &to, &extensions, yes)
+                    }, move |form, sent, cx| {
+                        // The same sheet, with who was just invited in it.
+                        let line = went(&sent);
+                        people.invites.retain(|one| one.id != sent.invite.id);
+                        people.invites.push(sent.invite);
+                        form.close();
+                        let exposure = open.borrow().clone();
+                        show(project, people, Some(exposure), Fill::default(), at, cx).said(&line);
                     });
                 };
                 open_to_guests(form, exposure, &fill.told, cx, send);
@@ -322,7 +336,7 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fil
                 }
             }
         }
-    });
+    })
 }
 /// Lets guests read the extensions none of them could yet, then does `then`:
 /// without them the project has nothing for whoever joins.
