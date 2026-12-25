@@ -1559,16 +1559,20 @@ fn property(conflict: &Conflict, sides: [&Files; 3]) -> Result<Option<String>, M
     for files in sides {
         objects.extend(merge::read(files, &conflict.file)?);
     }
+    Ok(called(&path, &objects.iter().collect::<Vec<_>>()))
+}
+/// What the app calls what `path` leads to in a file, of which `objects` are
+/// versions; `None` for the whole of it.
+fn called(path: &[&str], objects: &[&Value]) -> Option<String> {
     // What a member is, by the first side that has it.
     let kind = |at: &[&str]| {
         let at: Vec<PathPart> = at.iter().map(|part| PathPart::from(*part)).collect();
-        let kind = |file| merge::value_at(file, &at)?.get("type")?.as_str();
+        let kind = |file: &&'_ Value| merge::value_at(file, &at)?.get("type")?.as_str().map(str::to_owned);
         objects.iter().find_map(kind).unwrap_or_default()
     };
     // An effect as the app lists it, with the parameter.
     let effect = |list: &str, id: &str, key: Option<&str>| {
-        let kind = kind(&["value", list, id]);
-        let known = pm_fx_defs::builtins().effect(kind);
+        let known = pm_fx_defs::builtins().effect(&kind(&["value", list, id]));
         let name = known.map_or("Effect", |def| def.label.as_str());
         let param = |key: &str| {
             let found = known.and_then(|def| def.params.iter().find(|p| p.k == key));
@@ -1579,12 +1583,12 @@ fn property(conflict: &Conflict, sides: [&Files; 3]) -> Result<Option<String>, M
             None => name.to_owned(),
         }
     };
-    Ok(Some(match path.as_slice() {
-        [] => return Ok(None),
+    Some(match path {
+        [] => return None,
         ["layers" | "assets", ..] => "Order".to_owned(),
         ["media"] => "File".to_owned(),
         ["value", "p", channel, ..] => properties::channel_label(channel),
-        ["value", "d", key, ..] => properties::content_label(kind(&["value"]), key)
+        ["value", "d", key, ..] => properties::content_label(&kind(&["value"]), key)
             .map_or_else(|| properties::channel_label(key), str::to_owned),
         [
             "value",
@@ -1600,7 +1604,49 @@ fn property(conflict: &Conflict, sides: [&Files; 3]) -> Result<Option<String>, M
         ["value", key, ..] => properties::layer_label(key)
             .map_or_else(|| properties::channel_label(key), str::to_owned),
         [key, ..] => properties::channel_label(key),
-    }))
+    })
+}
+/// What differs between two versions of a layer's file, as the app calls it.
+pub fn differs(was: &Value, is: &Value) -> Vec<String> {
+    fn walk<'a>(was: &'a Value, is: &'a Value, path: &mut Vec<&'a str>, out: &mut Vec<Vec<&'a str>>) {
+        // As deep as a property goes: past it are its value and keyframes.
+        let on = match path.as_slice() {
+            [] | ["value"] | ["value", "p" | "d" | "fx" | "audioFx" | "masks"] => true,
+            ["value", "fx" | "audioFx" | "masks", _] => true,
+            ["value", "fx" | "audioFx" | "masks", _, last] => matches!(*last, "p" | "inputs"),
+            _ => false,
+        };
+        fn members(of: &Value) -> Option<Vec<(&str, &Value)>> {
+            match of {
+                Value::Object(all) => all.iter().map(|(key, one)| Some((key.as_str()?, one))).collect(),
+                Value::Array(all) => all.iter().map(|one| Some((one.get("id")?.as_str()?, one))).collect(),
+                _ => None,
+            }
+        }
+        let (Some(was), Some(is)) = (members(was).filter(|_| on), members(is).filter(|_| on)) else {
+            return out.push(path.clone());
+        };
+        let find = |all: &[(&'a str, &'a Value)], key: &str| all.iter().find(|(k, _)| *k == key).map(|(_, one)| *one);
+        let gone = was.iter().filter(|(key, _)| find(&is, key).is_none());
+        for (key, _) in is.iter().chain(gone) {
+            path.push(key);
+            match (find(&was, key), find(&is, key)) {
+                (Some(was), Some(is)) if was == is => {}
+                (Some(was), Some(is)) => walk(was, is, path, out),
+                _ => out.push(path.clone()),
+            }
+            path.pop();
+        }
+    }
+    let mut paths = vec![];
+    walk(was, is, &mut vec![], &mut paths);
+    let mut said: Vec<String> = vec![];
+    for name in paths.iter().filter_map(|path| called(path, &[is, was])) {
+        if !said.contains(&name) {
+            said.push(name);
+        }
+    }
+    said
 }
 
 /// The name of what `path` holds, by the first side that has it.

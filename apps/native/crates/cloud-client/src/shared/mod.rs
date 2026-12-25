@@ -260,6 +260,8 @@ impl<'a> Shared<'a> {
             })?;
         }
         self.note_blocked(link, &refs)?;
+        // Versions made from here on say whose they are.
+        self.history.update_sidecar(|kept| kept.me = Some(self.account.name.clone()))?;
         Ok(refs)
     }
     fn lock_of(&self, version: Option<ObjectId>) -> Result<Lock> {

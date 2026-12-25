@@ -158,6 +158,9 @@ pub struct Sidecar {
     /// Its project in the cloud, once shared.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloud_project: Option<String>,
+    /// The person at this Mac, as the others it is shared with know them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub me: Option<String>,
     /// What a newer app wrote here, kept.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,

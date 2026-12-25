@@ -2754,10 +2754,12 @@ fn outcome(
     if rolled_back {
         result["rolledBack"] = json!(true);
     }
+    let own_step = (run.trace.iter()).any(|c| c.ok && matches!(&*c.tool, "pull_project" | "restore_version"));
     let undo = match grouping {
         Grouping::One => format!("One Undo step: Agent · {label}."),
         Grouping::Under => format!("One Undo step (Agent · {label}), under a later edit."),
         Grouping::Split => format!("Another edit landed while the script ran, so its changes are more than one Undo step (Agent · {label}, then “(cont.)”)."),
+        Grouping::None if own_step => "Each pull or restore is an Undo step of its own.".into(),
         Grouping::None => "The script's changes are not grouped: the person undid or was dragging meanwhile, or the history is full. Undo takes them back step by step.".into(),
     };
     if changed {
