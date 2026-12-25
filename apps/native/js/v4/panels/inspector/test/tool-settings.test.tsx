@@ -5,7 +5,7 @@ import { Probe } from "./probe";
 import { read } from "../../../test/reader";
 import {
   createToolClient,
-  DEFAULT_TOOL_STATE,
+  DEFAULT_TOOL_STATE as BEFORE_THE_HOST,
   normalizeInspectorSectionSlot,
   type ToolState,
 } from "../../../src/builtin";
@@ -16,6 +16,15 @@ import {
   type Json,
   type Transport,
 } from "../../../src";
+
+/** As the host gives it: new text's font is the Mac's to say. */
+const DEFAULT_TOOL_STATE: ToolState = {
+  ...BEFORE_THE_HOST,
+  defaults: {
+    ...BEFORE_THE_HOST.defaults,
+    text: { ...BEFORE_THE_HOST.defaults.text, font: "Helvetica" },
+  },
+};
 
 function compositionSnapshot() {
   const s = snapshot();
@@ -115,7 +124,7 @@ test.each<[ToolState["tool"], "text" | "shape" | "pen", string[], Press[]]>([
     [
       'DisclosureTriangle "Text Tool" open',
       'Button "Font"',
-      '"SF Pro Display"',
+      '"Helvetica"',
       'ComboBox "Weight" = "Semi Bold": Thin | Extra Light | Light | Regular | Medium | Semi Bold | Bold | Extra Bold | Black',
       'NumberInput "Size" = "128 pixels"',
       'NumberInput "Leading" = "1.1"',
@@ -243,7 +252,7 @@ test("the Text Tool's alignment and font buttons", async () => {
     expect(f.native[0]).toMatchObject({
       type: "font-menu",
       row: "tool.text.font",
-      current: "SF Pro Display",
+      current: "Helvetica",
     });
   } finally {
     await p.dispose();

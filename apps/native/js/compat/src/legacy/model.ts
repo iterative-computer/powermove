@@ -4,6 +4,7 @@ import type { Data } from "../types";
 import { normalizeColorDepth } from "./color-depth";
 import { normalizeExportDefaults } from "./export-defaults";
 import {
+  DEFAULT_CAPTION_STYLE,
   normalizeCaptionsContent,
   presetStyle,
 } from "../frozen/reference/captions/model";
@@ -18,7 +19,17 @@ const CHANNELS_3D = {
   "orientation.y": 0,
   "orientation.z": 0,
 };
-export function installModelFactories(PM: Data): void {
+const preferredFont = () => DEFAULT_CAPTION_STYLE.font;
+/** A preset's style for new captions. */
+export const newPresetStyle = (
+  id: string,
+  height?: number,
+  newTextFont = preferredFont,
+) => ({ ...presetStyle(id, height), font: newTextFont() });
+export function installModelFactories(
+  PM: Data,
+  newTextFont = preferredFont,
+): void {
   const uid = PM.uid;
 
   /** A property channel. v = static value, kf = sorted keyframes, expr = optional expression. */
@@ -245,7 +256,7 @@ export function installModelFactories(PM: Data): void {
         text: "Powermove",
         boxWidth: P(0),
         boxHeight: P(0),
-        font: "SF Pro Display",
+        font: newTextFont(),
         weight: 600,
         size: 128,
         tracking: -2,
@@ -317,7 +328,7 @@ export function installModelFactories(PM: Data): void {
     /* Captions draw in a space centred on the composition: the layer origin is
      the frame centre, so scale and rotation pivot where a viewer expects. */
     captions: (L: any, c: any) => {
-      L.d = { cues: [], style: presetStyle("classic", c.h) };
+      L.d = { cues: [], style: newPresetStyle("classic", c.h, newTextFont) };
     },
   };
 
@@ -333,9 +344,10 @@ export function installModelFactories(PM: Data): void {
         requested.style && typeof requested.style === "object"
           ? requested.style
           : {};
-      const base = presetStyle(
+      const base = newPresetStyle(
         typeof style.preset === "string" ? style.preset : "classic",
         comp ? comp.h : 1080,
+        newTextFont,
       );
       L.d = normalizeCaptionsContent({ ...L.d, style: { ...base, ...style } });
     }

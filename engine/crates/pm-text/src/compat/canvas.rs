@@ -27,6 +27,17 @@ pub struct CanvasFont {
     pub specified: f32,
 }
 
+impl CanvasFont {
+    /// The families the canvas tries, in order, a layer's variable font aside.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.families.iter().filter_map(|family| match family {
+            Family::Named(name) => Some(name.as_str()),
+            Family::Generic(name) => Some(measure::generic_family(name)),
+            Family::Custom { .. } => None,
+        })
+    }
+}
+
 /// `meas.font = fontStr(d)`:
 ///
 /// ```js
@@ -57,7 +68,7 @@ pub fn canvas_font(d: &TextContent, variable: Option<(FaceId, Vec<(u32, f32)>)>)
     if let Some(font) = d.font.as_deref().filter(|f| !f.is_empty()) {
         families.push(Family::Named(font.to_string()));
     }
-    families.push(Family::Named("SF Pro Display".into()));
+    families.push(Family::Named(crate::new_text::PREFERRED.into()));
     // `-apple-system` is not a Blink generic; it is matched as a family name.
     families.push(Family::Named("-apple-system".into()));
     families.push(Family::Generic("sans-serif"));

@@ -1720,6 +1720,7 @@ impl EngineProxy for NativeHost {
                 return Ok(Value::Null);
             }
             "compat.answers" => return self.raster_answers(input),
+            "fonts.newText" => return Ok(json!(pm_text::new_text::family())),
             "fonts.families" => return Ok(json!(crate::font_families())),
             "clipboard.text" => {
                 let clipboard = self.clipboard.lock().unwrap().clone().ok_or_else(|| {

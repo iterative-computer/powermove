@@ -823,6 +823,7 @@ globalThis.__compat = {
       capabilities,
       hydrateComps: () => call("kernel.hydrateComps"),
       hydrateLayer: (id) => call("kernel.hydrateLayer", { id }),
+      newTextFont: () => call("fonts.newText"),
     });
     // A Store extension's call that came before the realm (its activation
     // asked during boot) runs now.

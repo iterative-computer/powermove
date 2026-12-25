@@ -23,10 +23,10 @@ use pm_eval::node::{array, member, string};
 use pm_model::{Document, Node, NodeKind};
 use pm_text::answers::{Answers, Query, ReplayResolver};
 use pm_text::compat::TextContent;
-use pm_text::blink::measure::{Family, generic_family};
 use pm_text::compat::canvas::{CanvasFont, canvas_font};
 use pm_text::font::{FaceId, FaceInfo, FontBytes, FontDesc, FontResolver};
 use pm_text::host::{FontBroker, FontOrigin};
+use pm_text::new_text::PREFERRED;
 use pm_text::project_fonts::{
     Asked, Descriptors, Fallback, FileFace, FontNotice, FontReport, FontSet, FontsLock, LockedFace,
     MAX_FONT_BYTES, Problem, Refused, add_fallback, is_apples, sha256_hex, system_font,
@@ -38,8 +38,6 @@ use crate::font_warm::candidates;
 /// How long a question waits for the main thread to take it up. A save does
 /// not wait longer for a busy app: it keeps the fonts it had.
 const TAKE_UP: Duration = Duration::from_secs(5);
-/// The font of a text layer that names none (`canvas_font`).
-const DEFAULT: &str = "SF Pro Display";
 /// Layers a notice names.
 const MAX_NAMED: usize = 24;
 /// Distinct fonts extensions' own drawing is remembered for, per project.
@@ -324,16 +322,19 @@ impl ProjectFontHost {
     /// What of an open project's report the person has not been told, by the
     /// project's own id: the same missing font is not said at every open.
     pub fn news(&self, doc_id: u64, project: &str) -> Vec<FontNotice> {
-        let notices: Vec<FontNotice> = (self.report(doc_id).fonts.into_iter())
-            .filter(|f| f.problem != Problem::Different)
-            .collect();
+        // A font that was missing and is another version now is news.
+        let what = |f: &FontNotice| match f.problem {
+            Problem::Different => format!("{} (different version)", f.family),
+            _ => f.family.clone(),
+        };
+        let notices = self.report(doc_id).fonts;
         let path = self.cache.dir.join("told.json");
         let mut told: BTreeMap<String, BTreeSet<String>> = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let before = told.remove(project).unwrap_or_default();
-        let now: BTreeSet<String> = notices.iter().map(|f| f.family.clone()).collect();
+        let now: BTreeSet<String> = notices.iter().map(what).collect();
         if now != before {
             if !now.is_empty() {
                 told.insert(project.to_owned(), now);
@@ -345,7 +346,7 @@ impl ProjectFontHost {
             }
         }
         (notices.into_iter())
-            .filter(|f| !before.contains(&f.family))
+            .filter(|f| !before.contains(&what(f)))
             .collect()
     }
 
@@ -748,7 +749,7 @@ impl ProjectFontHost {
         let mut queries = BTreeSet::new();
         let fonts: Vec<CanvasFont> = uses.values().map(|s| canvas_font(&s.content, None)).collect();
         for (want, font) in uses.keys().zip(&fonts) {
-            queries.extend(tried(font).map(|name| Query::family(name, &font.desc)));
+            queries.extend(font.names().map(|name| Query::family(name, &font.desc)));
             if let Some(font) = &want.font
                 && want.axes
             {
@@ -774,7 +775,7 @@ impl ProjectFontHost {
                 .filter(|_| want.axes)
                 .and_then(|font| faces.variable_face(font.trim()));
             let own = (want.font.as_ref()).and_then(|font| faces.family(font, &desc));
-            let after: Vec<(&str, FaceId)> = tried(font)
+            let after: Vec<(&str, FaceId)> = font.names()
                 .filter(|name| Some(*name) != want.font.as_deref())
                 .filter_map(|name| Some((name, faces.family(name, &desc)?)))
                 .collect();
@@ -791,7 +792,7 @@ impl ProjectFontHost {
                     style: named_style(desc.weight, desc.italic),
                     problem: Problem::Missing,
                     layers: shown.layers.iter().cloned().collect(),
-                    drawn: after.first().map_or(DEFAULT, |(name, _)| name).into(),
+                    drawn: after.first().map_or(PREFERRED, |(name, _)| name).into(),
                 });
             }
             let cascade: Vec<FaceId> =
@@ -814,7 +815,7 @@ impl ProjectFontHost {
         for set in sets {
             let Set { want, shown, desc, primary, lacks } = set;
             let (weight, italic) = (desc.weight, desc.italic);
-            let asked_name = want.font.as_deref().unwrap_or(DEFAULT);
+            let asked_name = want.font.as_deref().unwrap_or(PREFERRED);
             if want.axes
                 && let Some(font) = &want.font
                 && let Some(id) = reply.faces.variable_face(font.trim())
@@ -982,15 +983,6 @@ fn named_style(weight: f32, italic: bool) -> String {
     format!("{weight}{}", if italic { " Italic" } else { "" })
 }
 
-/// The families a canvas tries for a font, in order.
-fn tried(font: &CanvasFont) -> impl Iterator<Item = &str> {
-    font.families.iter().filter_map(|family| match family {
-        Family::Named(name) => Some(name.as_str()),
-        Family::Generic(name) => Some(generic_family(name)),
-        Family::Custom { .. } => None,
-    })
-}
-
 /// Whether a character has a picture of its own to find a font for.
 fn draws(ch: char) -> bool {
     !ch.is_control()
@@ -1021,13 +1013,16 @@ impl Found {
                     LockedFace::System { system: made_with, .. },
                     Some(LockedFace::System { system, fallback, postscript_name }),
                 ) if made_with != system => {
-                    notices.push(FontNotice {
-                        family: family.to_owned(),
-                        style: style.to_owned(),
-                        problem: Problem::Different,
-                        layers: layers(family),
-                        drawn: family.to_owned(),
-                    });
+                    // A version that draws the same is nothing to say.
+                    if made_with.fingerprint != system.fingerprint {
+                        notices.push(FontNotice {
+                            family: family.to_owned(),
+                            style: style.to_owned(),
+                            problem: Problem::Different,
+                            layers: layers(family),
+                            drawn: family.to_owned(),
+                        });
+                    }
                     let face = LockedFace::System {
                         system: made_with.clone(),
                         fallback: fallback.clone(),
@@ -1469,6 +1464,14 @@ mod tests {
         assert_eq!(lock.get("Avenir", "400"), Some(&system("13.0")));
         assert_eq!(report.fonts[0].problem, Problem::Different);
         assert_eq!(report.fonts[0].layers, ["Title"]);
+        // Another version that draws the same is nothing to say, and nothing
+        // to save again on each Mac.
+        let LockedFace::System { system: mut same, fallback, postscript_name } = system("13.0") else { unreachable!() };
+        same.fingerprint = "14.0".into();
+        let same = LockedFace::System { system: same, fallback, postscript_name };
+        let (lock, report) = here.settle(&project("Avenir", "400", same.clone()));
+        assert_eq!(lock.get("Avenir", "400"), Some(&same));
+        assert!(report.fonts.is_empty());
         let (lock, report) = here.settle(&project("Avenir", "400", system("14.0")));
         assert_eq!(lock.get("Avenir", "400"), Some(&system("14.0")));
         assert!(report.fonts.is_empty());
@@ -1530,7 +1533,7 @@ mod tests {
             style: "400".into(),
             problem: Problem::Missing,
             layers: vec!["Title".into()],
-            drawn: DEFAULT.into(),
+            drawn: PREFERRED.into(),
         });
         let (lock, report) = here.settle(&made);
         assert_eq!(lock.get("Studio", "Regular"), Some(&file('a')));

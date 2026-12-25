@@ -21,7 +21,7 @@ pub struct TextToolDefaults {
 impl Default for TextToolDefaults {
     fn default() -> Self {
         Self {
-            font: "SF Pro Display".into(),
+            font: pm_text::new_text::family(),
             weight: 600.0,
             size: 128.0,
             color: "#F2F2F2".into(),
@@ -129,7 +129,7 @@ pub fn default_tool_state() -> Value {
     let mut m = pm_model::json::Map::new();
     m.insert("tool", Value::from("select"));
     m.insert("toolShape", Value::from("rect"));
-    m.insert("defaults", defaults_value(&ToolDefaults::default()));
+    m.insert("defaults", defaults_value(&stored_tool_defaults(&Value::Null)));
     Value::Object(m)
 }
 
@@ -148,7 +148,16 @@ fn valid_shape_variant(v: &str) -> bool {
 
 /// Reads typed `ToolDefaults` from a `UiState::tool` value, filling missing fields with defaults.
 pub fn tool_defaults_from_value(tool: &Value) -> ToolDefaults {
+    let mut out = stored_tool_defaults(tool);
+    out.text.font = pm_text::new_text::or_default(out.text.font);
+    out
+}
+
+/// As stored: a text font the person never chose is the preferred one's name
+/// there, and each Mac reads its own from it.
+fn stored_tool_defaults(tool: &Value) -> ToolDefaults {
     let mut out = ToolDefaults::default();
+    out.text.font = pm_text::new_text::PREFERRED.into();
     if let Some(shape) = tool.get("toolShape").and_then(Value::as_str)
         && valid_shape_variant(shape)
     {
@@ -236,7 +245,7 @@ pub fn merge_tool_defaults(tool: &mut Value, tool_kind: &str, patch: &Value) -> 
     if tool.as_object().is_none() {
         *tool = default_tool_state();
     }
-    let mut defaults = tool_defaults_from_value(tool);
+    let mut defaults = stored_tool_defaults(tool);
     let non_empty_str = |key: &str, v: &Value| -> Result<String, String> {
         v.as_str()
             .map(str::trim)
@@ -372,7 +381,7 @@ pub fn merge_tool_defaults(tool: &mut Value, tool_kind: &str, patch: &Value) -> 
     }
     obj.insert("defaults", defaults_value(&defaults));
     let section = match kind {
-        "text" => text_defaults_value(&defaults.text),
+        "text" => text_defaults_value(&tool_defaults_from_value(tool).text),
         "shape" => shape_defaults_value(&defaults.shape),
         "pen" => pen_defaults_value(&defaults.pen),
         _ => unreachable!(),

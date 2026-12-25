@@ -20,7 +20,7 @@ import {
 } from "./extensions";
 import { EditGesture } from "./gesture";
 import { CompatKeymap } from "./keymap";
-import { installModelFactories } from "./legacy/model";
+import { installModelFactories, newPresetStyle } from "./legacy/model";
 import {
   RecorderCanvas,
   NativeImage,
@@ -60,6 +60,8 @@ export interface RealmOptions {
   hydrateComps?: () => Data;
   /** Hydrates a single lazy layer on first access to a non-header field. */
   hydrateLayer?: (id: string) => Data | null;
+  /** The font new text and captions are set in on this Mac. */
+  newTextFont?: () => string;
 }
 /** What a base raster was asked for, and whether the override changed it. */
 type BaseState = {
@@ -375,7 +377,8 @@ export class CompatRealm {
       handles: (ease: string) => options.host.query("ease.handles", { ease }),
     };
     this.PM.version = "1.0.0";
-    installModelFactories(this.PM);
+    const newTextFont = options.newTextFont;
+    installModelFactories(this.PM, newTextFont);
     this.PM.layerDefinition = (id: string) => this.kernel.layerTypes.get(id);
     // As main: a new canvas, or `target` resized and filled, returned.
     this.PM.renderFrameTo = (
@@ -448,7 +451,14 @@ export class CompatRealm {
     this.globals = {
       ...(this.domConnection?.globals ?? {}),
       PM: this.PM,
-      __powermove_runtime: { ...options.runtimeModules, powermove },
+      __powermove_runtime: {
+        ...options.runtimeModules,
+        powermove: {
+          ...powermove,
+          presetStyle: (id: string, height?: number) =>
+            newPresetStyle(id, height, newTextFont),
+        },
+      },
     };
   }
   /** The owning remote document; logic-only realms have none. */

@@ -31,6 +31,8 @@ fn main() {
         move || {
             a_projects_fonts_travel_with_it(broker.clone());
             println!("test a_projects_fonts_travel_with_it ... ok");
+            new_text_looks_as_it_did_and_misses_nothing(broker.clone());
+            println!("test new_text_looks_as_it_did_and_misses_nothing ... ok");
             a_restored_version_is_drawn_in_its_fonts(broker);
             println!("test a_restored_version_is_drawn_in_its_fonts ... ok");
         }
@@ -45,7 +47,7 @@ fn main() {
         println!("\ntest result: FAILED");
         std::process::exit(101);
     }
-    println!("\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+    println!("\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
 }
 
 fn document(id: &str, font: &str) -> pm_model::Value {
@@ -266,6 +268,126 @@ fn two_fonts(dir: &Path) -> (PathBuf, PathBuf) {
     std::fs::write(&font, &bytes).unwrap();
     std::fs::write(&other, halved(&bytes)).unwrap();
     (font, other)
+}
+
+/// New text and captions as the app, an agent and the caption presets make
+/// them, one above the other.
+fn new_text(id: &str) -> pm_model::Value {
+    let mut store = DocumentStore::new_untitled(document(id, "Georgia"));
+    let mut add = |layer: usize, kind: &str, content: serde_json::Value| {
+        let content = pm_model::json::parse(&content.to_string()).unwrap();
+        let command = pm_kernel::commands::layers::AddLayer {
+            id: format!("new-{layer}"),
+            layer_type: kind.into(),
+            comp: None,
+            name: None,
+            from: None,
+            duration: None,
+            content: content.as_object().unwrap().clone(),
+            properties: (kind == "text")
+                .then(|| ("position.y".into(), pm_model::Value::from(12. + 14. * layer as f64)))
+                .into_iter()
+                .collect(),
+            color: None,
+            index: None,
+            parent: None,
+            blend: None,
+            motion_blur: None,
+            visible: None,
+            shy: None,
+            collapsed: None,
+            track: None,
+            time: 0.,
+        };
+        let command = pm_kernel::LayerCommand::Add(Box::new(command));
+        store.execute(command.into(), Origin::Interface).unwrap();
+    };
+    for (layer, content) in [
+        serde_json::json!({"text": "Powermove AVATAR"}),
+        serde_json::json!({"text": "Thin “quotes” 0123", "weight": 200}),
+        serde_json::json!({"text": "Slanted, heavy & wide", "weight": 900, "italic": true, "tracking": 3}),
+        serde_json::json!({"text": "한글 日本 ελληνικά Привет 🎬", "weight": 400}),
+        serde_json::json!({"text": "No name given", "font": ""}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut content = content;
+        content["size"] = 14.into();
+        add(layer, "text", content);
+    }
+    for (layer, preset) in ["classic", "spotlight"].into_iter().enumerate() {
+        add(
+            5 + layer,
+            "captions",
+            serde_json::json!({
+                "cues": [{"id": "a", "start": 0, "end": 3, "text": "Said out loud"}],
+                "style": {"preset": preset},
+            }),
+        );
+    }
+    let mut project: serde_json::Value =
+        serde_json::from_str(&pm_model::json::to_canonical_string(&store.root().unwrap().to_value())).unwrap();
+    let open = project["compId"].as_str().unwrap().to_owned();
+    let layers = project["comps"][&open]["layers"].as_array_mut().unwrap();
+    layers.retain(|layer| layer["id"] != "title");
+    assert_eq!(layers.len(), 7);
+    pm_model::json::parse(&project.to_string()).unwrap()
+}
+
+/// Every new text names a font this Mac has, and its picture is the one that
+/// text set in SF Pro Display always had here.
+fn new_text_looks_as_it_did_and_misses_nothing(broker: FontBroker) {
+    use pm_text::new_text::{PREFERRED, family};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::start(dir.path(), &broker, None);
+    let new = new_text("new");
+    let named = format!("\"font\":{:?}", family());
+    let text = pm_model::json::to_canonical_string(&new);
+    assert_eq!(text.matches(&named).count(), 7, "{named}: {text}");
+    let before = text.replace(&named, &format!("\"font\":{PREFERRED:?}"));
+    let before = pm_model::json::parse(&before.replace("\"id\":\"new\"", "\"id\":\"before\"")).unwrap();
+
+    let (_, new) = app.open("new", SessionSource::New(new));
+    let (_, before) = app.open("before", SessionSource::New(before));
+    assert!(picture(&app.viewer(&new)) == picture(&app.viewer(&before)), "in the viewer");
+    let frame = app.exported(&new, "new-text");
+    assert!(frame == app.exported(&before, "text-before"), "in an export");
+    if let Some(keep) = std::env::var_os("PM_KEEP_FRAMES") {
+        std::fs::write(Path::new(&keep).join("new-text.png"), &frame).unwrap();
+    }
+    assert_eq!(app.fonts.look(new.doc_id, &new.document).unwrap(), Default::default());
+    // An older project is as it was: SF Pro Display is named, and missing
+    // where this Mac does not have it.
+    let report = app.fonts.look(before.doc_id, &before.document).unwrap();
+    let missing: Vec<_> = report.fonts.iter().map(|f| (&*f.family, &*f.drawn)).collect();
+    let expected = [(PREFERRED, &*family())];
+    assert_eq!(missing, expected[..usize::from(family() != PREFERRED)]);
+
+    // Made with a version of Apple's font that draws differently: said once.
+    // One that only calls itself another version is not.
+    let (_, apples) = app.open("apples", SessionSource::New(document("apples", "Helvetica Neue")));
+    let lock = app.fonts.lock(apples.doc_id, &apples.document).unwrap().lock;
+    let made_with = |key: &str| {
+        let mut lock = serde_json::to_value(&lock).unwrap();
+        let styles = lock["fonts"]["Helvetica Neue"].as_object_mut().unwrap();
+        for face in styles.values_mut() {
+            face["system"][key] = "0".repeat(32).into();
+        }
+        serde_json::from_value(lock).unwrap()
+    };
+    for (key, said) in [("version", 0), ("fingerprint", 1), ("fingerprint", 0)] {
+        app.fonts.register(apples.doc_id, made_with(key), &|_| None);
+        app.fonts.look(apples.doc_id, &apples.document).unwrap();
+        let news = app.fonts.news(apples.doc_id, "apples");
+        assert_eq!(news.len(), said, "{key}: {news:?}");
+        assert!(news.iter().all(|f| f.problem == Problem::Different));
+    }
+
+    // The text tool's default, remembered by name or not, is the same one.
+    let remembered = pm_kernel::state::default_tool_state();
+    let font = pm_kernel::state::tool_defaults_from_value(&remembered).text.font;
+    assert_eq!(font, family());
 }
 
 fn a_restored_version_is_drawn_in_its_fonts(broker: FontBroker) {
