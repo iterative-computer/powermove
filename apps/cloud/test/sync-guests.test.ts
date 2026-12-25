@@ -6,7 +6,7 @@ import { projectGuests, projects, subscriptions } from '../src/db/schema';
 import { runGc } from '../src/gc';
 import type { Data } from '../src/db/client';
 import { withData } from './db';
-import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, source, studio, type Files, type Made, type Studio } from './sync-fixture';
+import { avatarOf, bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, source, studio, type Files, type Made, type Studio } from './sync-fixture';
 
 type Who = Studio['owner'];
 const refs = (who: Who, project: string) => who.ask('GET', `/v2/projects/${project}/refs`).then((r) => r.body);
@@ -35,7 +35,7 @@ test('a guest reads an extension only once a person said yes to it, and then as 
   const s = await studio(data), v1 = await lineOf(source('glow', 'one')), film = await commitOf({ a: '1', ...lock({ [glow]: { id: 'glow', tree: v1.tree } }) });
   const moves = { also: v1.objects, extensions: [line(glow, 'glow', null, v1.commit)] };
   const asked = await pushed(s.member, s.film, null, film, moves);
-  expect(asked).toEqual({ status: 409, body: { error: { code: 'needs_yes', exposures: [{ projectId: s.film, name: 'film', guests: [{ id: s.guest.id, name: 'Jude', invited: false }], extensions: [{ id: glow, extensionId: 'glow', tree: v1.tree }], open: [] }] } } });
+  expect(asked).toEqual({ status: 409, body: { error: { code: 'needs_yes', exposures: [{ projectId: s.film, name: 'film', guests: [{ id: s.guest.id, name: 'Jude', avatar: await avatarOf(data, s.guest.id), invited: false }], extensions: [{ id: glow, extensionId: 'glow', tree: v1.tree }], open: [] }] } } });
   expect((await pushed(s.member, s.film, null, film, { ...moves, withhold: true })).body.project).toMatchObject({ commit: film.commit, waiting: false });
   // Until then the guest has nothing new, can't get at it, and can't push past it.
   expect(await refs(s.guest, s.film)).toMatchObject({ project: null, extensions: [] });

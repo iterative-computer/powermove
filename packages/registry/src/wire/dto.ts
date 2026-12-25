@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { Avatar } from './avatar';
 import { Category, Handle, IsoDate, Links, Moderation, Permission, Sha1, Sha256, Slug, Uuid, VarDecl, Version, Visibility } from './common';
 
 /* `verified`: Powermove vouches for who this publisher is (the blue check),
@@ -42,7 +43,7 @@ export const CompareDto = z.object({ baseReleaseId: Uuid, headReleaseId: Uuid, f
 export type CompareDto = z.infer<typeof CompareDto>;
 export const InstallDto = z.object({ repoId: Uuid, releaseId: Uuid, handle: Handle, slug: Slug, installedAt: IsoDate });
 export type InstallDto = z.infer<typeof InstallDto>;
-export const MeDto = z.object({ user: z.object({ id: z.string().min(1), name: z.string().nullable(), email: z.email(), image: z.string().nullable() }), publisher: PublisherDto.nullable(), settings: z.object({ rememberInstalls: z.boolean() }) });
+export const MeDto = z.object({ user: z.object({ id: z.string().min(1), name: z.string().nullable(), email: z.email(), /** The address of the picture at whoever they signed in with, for apps from before `avatar`. */ image: z.string().nullable(), avatar: Avatar.optional() }), publisher: PublisherDto.nullable(), settings: z.object({ rememberInstalls: z.boolean() }) });
 export type MeDto = z.infer<typeof MeDto>;
 export const SessionDto = z.object({ token: z.string(), expiresAt: IsoDate });
 export type SessionDto = z.infer<typeof SessionDto>;

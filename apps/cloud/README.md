@@ -74,7 +74,7 @@ optional PGlite dialect never enters the Worker.
 ## Workspaces, projects and access
 
 Everything under `/v2/workspaces`, `/v2/projects`, `/v2/invites`, `/v2/person`,
-`/v2/notices` and `/v2/reports`; the schemas are in `packages/registry/src/wire`.
+`/v2/notices`, `/v2/photos` and `/v2/reports`; the schemas are in `packages/registry/src/wire`.
 
 - `src/access.ts` alone decides who may open what. Someone without access gets
   `not_found`, whether or not the thing exists. A transaction that writes passes
