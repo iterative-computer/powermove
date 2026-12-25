@@ -415,6 +415,7 @@ impl Controller {
                     account_email: (s["id"] == "account")
                         .then(|| input["accountEmail"].as_str().map(str::to_owned))
                         .flatten(),
+                    avatar: (s["id"] == "account" && input["accountName"].is_string()).then(|| crate::cloud::avatar(cx)),
                     dim: s["dim"].as_bool().unwrap_or(false),
                 })
             })

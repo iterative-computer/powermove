@@ -51,7 +51,8 @@ pub struct State {
 #[derive(Clone)]
 pub(crate) struct Pulled {
     pub by: By,
-    pub changes: Arc<Vec<project_changes::Change>>,
+    /// Each with whoever made it.
+    pub changes: Arc<Vec<(project_changes::Change, By)>>,
     /// The document and revision it made.
     pub at: (u64, u64),
 }
@@ -59,11 +60,11 @@ pub(crate) struct Pulled {
 /// everything that is on a timeline.
 fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
     use project_changes::{About, Kind};
-    let placed = || pulled.changes.iter().filter_map(|change| Some((change, change.place.as_ref()?)));
+    let placed = || pulled.changes.iter().filter_map(|(change, by)| Some((change, change.place.as_ref()?, by)));
     let layer = |change: &project_changes::Change| {
         (change.about == About::Layer && change.kind != Kind::Removed).then(|| change.id.clone())
     };
-    let marks = placed().filter(|(_, place)| place.composition == comp).filter_map(|(change, _)| {
+    let marks = placed().filter(|(_, place, _)| place.composition == comp).filter_map(|(change, _, by)| {
         let said = |part: &project_changes::Part| match &part.values {
             Some([was, is]) => format!("{} {was} → {is}", part.name),
             None => part.name.clone(),
@@ -75,9 +76,9 @@ fn pulled_review(pulled: &Pulled, comp: &str) -> Review {
             lines.push(format!("{more} more"));
         }
         let treatment = if change.kind == Kind::Added { Treatment::Added } else { Treatment::Changed };
-        Some(Mark { layer: layer(change)?, treatment, lines })
+        Some(Mark { layer: layer(change)?, treatment, lines, by: Some(by.clone()) })
     });
-    let stops = placed().map(|(change, place)| Stop {
+    let stops = placed().map(|(change, place, _)| Stop {
         composition: place.composition.clone(),
         layer: layer(change),
         at: place.at,
@@ -264,6 +265,7 @@ pub fn build(layers: &[Value], before: Option<&Before>) -> Review {
                             layer: id.to_owned(),
                             treatment: Treatment::Changed,
                             lines,
+                            by: None,
                         });
                     }
                 }
@@ -271,6 +273,7 @@ pub fn build(layers: &[Value], before: Option<&Before>) -> Review {
                     layer: id.to_owned(),
                     treatment: Treatment::Added,
                     lines: l["name"].as_str().map(|n| vec![n.to_owned()]).unwrap_or_default(),
+                    by: None,
                 }),
                 Some(old) if before.touched.contains(id) || before.touched.is_empty() => {
                     let lines = differences(old, l);
@@ -279,6 +282,7 @@ pub fn build(layers: &[Value], before: Option<&Before>) -> Review {
                             layer: id.to_owned(),
                             treatment: Treatment::Changed,
                             lines,
+                            by: None,
                         });
                     }
                 }
@@ -607,7 +611,7 @@ impl Controller {
 
     /// Marks what a pull brought on the timeline.
     pub(crate) fn show_pulled(&mut self, pulled: Pulled, cx: &mut Context<Self>) {
-        if pulled.changes.iter().all(|change| change.place.is_none()) {
+        if pulled.changes.iter().all(|(change, _)| change.place.is_none()) {
             return;
         }
         self.review.pulled = Some(pulled);

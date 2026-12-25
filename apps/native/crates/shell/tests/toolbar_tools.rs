@@ -88,8 +88,8 @@ fn verify_shared_project_is_the_persons(mtm: objc2::MainThreadMarker) {
         assert!(matches!(clicked, Clicked::Control { kind: "button", .. }), "{style}: {clicked:?}");
         assert_eq!(agents, ["panelLibrary"], "{style}");
     }
-    let (clicked, sent) = pm_shell::versions::click_versions_button(mtm);
-    assert_eq!((clicked, sent), (Clicked::Persons("Pull".into()), [0, 1]));
+    let looks = pm_shell::versions::click_versions_button(mtm);
+    assert_eq!(looks, vec![(Clicked::Persons("Pull into Main".into()), [0, 1]); 3]);
 }
 #[cfg(target_os = "macos")]
 fn verify_reset_restores_capsule(mtm: objc2::MainThreadMarker) {

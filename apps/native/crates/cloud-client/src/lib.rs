@@ -15,5 +15,5 @@ pub mod shared;
 pub mod transfer;
 pub mod wire;
 
-pub use api::{Cloud, Objects};
+pub use api::{Cloud, NewAvatar, Objects, PHOTO_BYTES, PHOTO_SIDE};
 pub use http::{Body, Error, Failed, FileError, Moved, Problem, Refusal, Reply, Request, Result, Transport};

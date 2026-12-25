@@ -6573,7 +6573,7 @@ impl Controller {
                 self.open_settings("project", window, cx);
             }
             // A sheet is answered before another is asked for.
-            "projectHistory" | "share" | "sync" if self.host.borrow().window.attachedSheet().is_some() => {}
+            "projectHistory" | "share" | "sync" | "newBranch" if self.host.borrow().window.attachedSheet().is_some() => {}
             "projectHistory" => self.project_history(cx),
             "share" => self.share_project(cx),
             "sync" if cmd.args.first().is_some_and(|how| how == "look") => {
@@ -6581,6 +6581,11 @@ impl Controller {
             }
             "sync" => self.sync_clicked(cx),
             "sync.panel" => self.changes_panel(&cmd.args, cx),
+            "sync.branches" => self.branches_panel(&cmd.args, cx),
+            "branch.rename" | "branch.remove" => {
+                self.branches_panel(&[cmd.name.trim_start_matches("branch.").into()], cx)
+            }
+            "newBranch" => self.new_branch(cx),
             "sync.pause" | "sync.resume" | "sync.stop" => self.sync_transfer(&cmd.name, cx),
             "actualSize" => self.step_zoom(1., Some(1.), window, cx),
             "viewer.zoom200" => self.step_zoom(1., Some(2.), window, cx),

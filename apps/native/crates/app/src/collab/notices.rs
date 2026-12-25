@@ -30,7 +30,7 @@ fn role(role: Option<WorkspaceRole>) -> &'static str {
 }
 /// `None` for a kind this version doesn't know.
 pub fn text(kind: &str, detail: &Detail) -> Option<String> {
-    let person = plain(&detail.person, "Someone");
+    let person = detail.person.as_ref().map_or("Someone", |who| who.name.as_str());
     let workspace = plain(&detail.workspace, "a workspace");
     let project = quoted(&detail.project);
     let mac = plain(&detail.mac, "A Mac");
@@ -147,7 +147,7 @@ pub fn go(kind: &str, detail: &Detail) -> Option<(&'static str, Go)> {
 pub fn activity(line: &Activity, extensions: &[OpenExtension]) -> Option<String> {
     let detail = &line.detail;
     let actor = line.actor.as_ref().map_or("Someone", |a| a.name.as_str());
-    let person = plain(&detail.person, "someone");
+    let person = detail.person.as_ref().map_or("someone", |who| who.name.as_str());
     let workspace = plain(&detail.workspace, "the workspace");
     let project = quoted(&detail.project);
     let branch = detail.branch.as_ref().map_or_else(|| "a branch".into(), |b| format!("the branch “{}”", b.name));

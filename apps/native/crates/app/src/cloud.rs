@@ -844,7 +844,7 @@ impl CloudHost for Http {
             id: me["user"]["id"].as_str().unwrap_or_default().to_owned(),
             email: me["user"]["email"].as_str().unwrap_or_default().to_owned(),
             handle: me["publisher"]["handle"].as_str().map(str::to_owned),
-            image: me["user"]["image"].as_str().map(str::to_owned),
+            avatar: me["user"].get("avatar").cloned(),
             remember_installs: me["settings"]["rememberInstalls"].as_bool().unwrap_or(true),
         };
         let cache = self.cache_path();
@@ -1349,6 +1349,20 @@ pub fn shared_account(cx: &App) -> Option<pm_cloud_client::shared::Account> {
         name: account.identity(),
     })
 }
+/// The picture of who is signed in.
+pub fn avatar(cx: &App) -> pm_shell::avatar::Avatar {
+    let cloud = cx.try_global::<Cloud>();
+    let account = cloud.and_then(|cloud| cloud.account.as_ref().filter(|_| cloud.signed_in));
+    let said = account.and_then(|account| account.avatar.clone());
+    said.and_then(|said| serde_json::from_value(said).ok()).unwrap_or_default()
+}
+/// The person chose another picture.
+pub fn has_avatar(now: pm_shell::avatar::Avatar, cx: &mut App) {
+    if let Some(account) = &mut cx.global_mut::<Cloud>().account {
+        account.avatar = serde_json::to_value(now).ok();
+    }
+    changed(cx);
+}
 /// Settings › Account reads this through the built-in facts.
 pub fn fact(cx: &App) -> Value {
     let Some(cloud) = cx.try_global::<Cloud>() else {
@@ -1356,7 +1370,7 @@ pub fn fact(cx: &App) -> Value {
     };
     let account = cloud.account.as_ref().filter(|_| cloud.signed_in);
     json!({"revision":cloud.revision,"signedIn":account.is_some(),
-        "identity":account.map(Account::identity),"email":account.map(|a| a.email.clone()),
+        "avatar":account.map(|_| json!(avatar(cx)).to_string()),"identity":account.map(Account::identity),"email":account.map(|a| a.email.clone()),
         "rememberInstalls":account.map(|a| a.remember_installs),"busy":cloud.busy,
         "sessionEnded":account.is_none() && cloud.ended,
         "billing":account.map(|_| billing_fact(&cloud.billing))})
@@ -1684,7 +1698,8 @@ mod review {
             }
             ("GET", "/v1/me") => {
                 let handle = HANDLE.lock().unwrap().clone();
-                Ok(json!({"user":{"id":crate::collab::fake::ME,"email":EMAIL.lock().unwrap().clone()},
+                Ok(json!({"user":{"id":crate::collab::fake::ME,"email":EMAIL.lock().unwrap().clone(),
+                    "avatar":crate::collab::fake::avatar(crate::collab::fake::ME)},
                     "publisher":{"handle":(!handle.is_empty()).then_some(handle)}}))
             }
             // A new account's handle; "taken" is someone else's.
@@ -2412,7 +2427,7 @@ fn an_install_counts_unless_the_person_said_no() {
             id: "person".into(),
             email: "person@example.com".into(),
             handle: None,
-            image: None,
+            avatar: None,
             remember_installs: remember,
         };
         std::fs::write(

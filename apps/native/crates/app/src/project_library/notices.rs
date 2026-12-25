@@ -1,8 +1,9 @@
 //! Home's Notices: invites waiting for an answer, then what happened, newest
 //! first, in place of the projects.
 use super::*;
-use crate::collab::{self, notices::{self, Go}};
+use crate::collab::{self, avatars::of, notices::{self, Go}};
 use pm_cloud_client::wire::Uuid;
+use pm_shell::avatar::{self, Avatar};
 
 /// Lines of prose are no longer than this.
 const LINE: f32 = 720.;
@@ -13,6 +14,7 @@ impl ProjectLibrary {
         &self,
         kit: &Kit,
         id: String,
+        who: Option<Avatar>,
         (text, fresh): (String, bool),
         when: String,
         action: Option<Stateful<Div>>,
@@ -25,9 +27,14 @@ impl ProjectLibrary {
             .aria_label(label)
             .flex()
             .items_center()
-            .gap(px(t.space.xl))
+            .gap(px(t.space.lg))
             .min_h(px(t.metrics.row + t.space.lg))
             .py(px(t.space.sm))
+            // Everybody's stands in one column; what nobody did keeps its place.
+            .child(match who {
+                Some(who) => avatar::element(&who, t.metrics.control).into_any_element(),
+                None => div().flex_none().size(px(t.metrics.control)).into_any_element(),
+            })
             .child(
                 div()
                     .flex()
@@ -78,7 +85,7 @@ impl ProjectLibrary {
                 .on_click(cx.listener(move |v, _, _, cx| v.review_invite(id.clone(), cx)));
             let when = format!("Invited {}", ago(Some(invite.created_at.0), now));
             let text = (notices::invite(invite), true);
-            rows.push(self.notice_row(kit, format!("notice-{}", invite.id), text, when, Some(review)));
+            rows.push(self.notice_row(kit, format!("notice-{}", invite.id), Some(of(invite.from.avatar.as_ref())), text, when, Some(review)));
         }
         for (notice, text) in known {
             let asked = notice.detail.project.as_ref().zip(notice.detail.render.as_ref());
@@ -98,7 +105,7 @@ impl ProjectLibrary {
             });
             let when = ago(Some(notice.created_at.0), now);
             let text = (text, notice.read_at.is_none());
-            rows.push(self.notice_row(kit, format!("notice-{}", notice.id), text, when, action));
+            rows.push(self.notice_row(kit, format!("notice-{}", notice.id), notice.detail.person.as_ref().map(|who| of(who.avatar.as_ref())), text, when, action));
         }
         div()
             .id("home-notices-list")

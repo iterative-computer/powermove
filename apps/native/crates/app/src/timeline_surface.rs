@@ -9092,6 +9092,7 @@ mod review_tests {
                 layer: "l0".into(),
                 treatment: Treatment::Added,
                 lines: vec![],
+                by: None,
             }],
             ..Default::default()
         };
@@ -9112,6 +9113,7 @@ mod review_tests {
             layer: "l1".into(),
             treatment: Treatment::Added,
             lines: vec![],
+            by: None,
         });
         s.surface.update(&mut s.vcx, |t, cx| {
             t.set_review(Arc::new(review.clone()), Default::default(), cx)
@@ -10891,6 +10893,13 @@ fn paint_with_controls(
                     .border_widths(px(op.stroke as f32))
                     .corner_radii(px(op.radius as f32)),
             );
+        }
+        "avatar" => {
+            let side = area.size.width * window.scale_factor();
+            let avatar = serde_json::from_value(op.detail.clone()).unwrap_or_default();
+            if let Some(face) = pm_shell::avatar::painted(&avatar, f32::from(side) as u32) {
+                let _ = window.paint_image(area, area, Corners::default(), 0., face, 0, false);
+            }
         }
         "circle" => {
             if let Some(keyline) = op.detail["keyline"].as_u64() {

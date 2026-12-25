@@ -1,7 +1,7 @@
 //! A shared project for tests and review launches: it stands as it is told
 //! to, takes a moment to push or pull, and asks the question it is told to
 //! ask. `powermove://review/collab/project/<state>` sets it.
-use super::{changes_panel::{Frame, Way}, extensions::Used};
+use super::{changes_panel::{Frame, Item, Way}, extensions::Used};
 use crate::sharing::{Ask, AskedRender, Done};
 use pm_cloud_client::{
     Error, Result,
@@ -10,6 +10,7 @@ use pm_cloud_client::{
     },
     transfer::{Fetched, Transfer},
     wire::{
+        avatar::Who,
         ExtensionCloudId, ExtensionId, Sha1, Uuid,
         library::Reaches,
         people::Role,
@@ -17,8 +18,11 @@ use pm_cloud_client::{
         sync::{Exposure, Guests, Stamp},
     },
 };
-use pm_kernel::project_merge::{Conflict, ConflictKind};
-use pm_shell::versions::{Picture, Row};
+use pm_kernel::{
+    project_changes::{About, Change, Kind},
+    project_merge::{Conflict, ConflictKind},
+};
+use pm_shell::versions::Picture;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
@@ -46,8 +50,13 @@ pub struct Made {
     done: Mutex<bool>,
 }
 fn stamp(name: &str) -> Stamp {
-    let user = json!({"id": name.to_lowercase(), "name": name});
+    let first = name.split(' ').next().unwrap_or_default().to_lowercase();
+    let first = if first == "robin" { super::fake::ME.to_owned() } else { first };
+    let user = json!({"id": first, "name": name, "avatar": super::fake::avatar(&first)});
     serde_json::from_value(json!({"user": user, "as": "member", "at": "2026-12-23T09:30:00.000Z"})).expect("a stamp")
+}
+fn who(name: &str) -> Who {
+    stamp(name).user.expect("somebody")
 }
 pub(super) fn extension(n: u32, id: &str) -> Extension {
     Extension {
@@ -216,42 +225,100 @@ fn change() -> (ExtensionCloudId, ExtensionId, Sha1, Guests) {
     let Extension { cloud_id, id, tree } = extension(72, "soft-glow");
     (cloud_id, id, tree, vec![stamp("Kit Lindqvist")].into())
 }
-/// Who is in the project, the person first, and what each side changed.
-pub fn changes(way: Way) -> (Vec<String>, [Vec<Row>; 2]) {
-    fn rows(of: &[[&str; 3]]) -> Vec<Row> {
-        let row = |[icon, name, detail]: &[&str; 3]| Row {
-            icon: (*icon).into(),
-            name: (*name).into(),
-            detail: (*detail).into(),
-        };
-        of.iter().map(row).collect()
-    }
-    let theirs = [
-        ["textformat", "Title", "New text"],
-        ["film", "Crossing Wide.mov", "Trimmed"],
-        ["waveform", "Harbour Bells", "Added"],
-        ["photo", "Logo", "Opacity 80% → 45%"],
-    ];
-    let mine = [["film", "Crane at Dusk.mov", "Moved"], ["textformat", "Lower Third", "Removed"]];
+/// Somebody, who else is in the project, and what `by` and this person changed.
+pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, [Vec<Item>; 2]) {
     let state = project().map(|made| made.state.clone()).unwrap_or_default();
-    let everyone = ["Robin Hale", "Ana Reyes", "Kit Lindqvist"].map(String::from).to_vec();
-    let people = if state == "alone" { everyone[..1].to_vec() } else { everyone };
-    let (come, go) = (matches!(way, Way::Pull | Way::Both), matches!(way, Way::Push | Way::Both));
-    (people, [if come { rows(&theirs) } else { vec![] }, if go { rows(&mine) } else { vec![] }])
-}
-/// The two pictures while change `lit` is looked at: `before.png` and
-/// `after.png` in the folder `PM_REVIEW_FRAMES` names, or `after-<lit>.png`.
-pub fn frames(lit: Option<usize>) -> (Frame, Frame) {
-    let state = project().map(|made| made.state.clone()).unwrap_or_default();
-    let read = |name: &str| {
-        let file = std::path::Path::new(&std::env::var_os("PM_REVIEW_FRAMES")?).join(format!("{name}.png"));
-        Some(Frame::Drawn(Picture(Arc::new(std::fs::read(file).ok()?))))
+    let change = |layer: &str, name: &str, did: &str, spans: [Option<[f64; 2]>; 2]| Change {
+        kind: match did {
+            "added" => Kind::Added,
+            "removed" => Kind::Removed,
+            _ => Kind::Changed,
+        },
+        about: About::Layer,
+        layer_type: Some(layer.into()),
+        id: name.into(),
+        name: name.into(),
+        line: format!("{name}: {did}"),
+        parts: vec![],
+        place: None,
+        spans,
     };
-    let of = |side: &str| lit.and_then(|lit| read(&format!("{side}-{lit}"))).or_else(|| read(side)).unwrap_or_default();
+    let stays = [Some([2., 8.]); 2];
+    let theirs = match state.as_str() {
+        "many" => (0..40usize)
+            .map(|n| match (n % 5, n as f64) {
+                (0 | 1, at) => change("video", &format!("Harbour {}.mov", n + 1), "moved 3 s later", [Some([at, at + 4.]), Some([at + 3., at + 7.])]),
+                (2, at) => change("video", &format!("Pier {}.mov", n + 1), &format!("{}.5 s shorter", n % 3 + 1), [Some([at, at + 6.]), Some([at, at + 4.5 - at % 3.])]),
+                (3, at) => change("text", &format!("Caption {}", n + 1), "new text", [Some([at, at + 3.]); 2]),
+                (_, at) => change("audio", &format!("Gulls {}", n + 1), "added", [None, Some([at, at + 5.])]),
+            })
+            .collect(),
+        "long" => vec![
+            change("video", "Harbour at dawn, second unit, camera B, take 14, colour checked (final final).mov", "1.2 s shorter", [Some([0., 6.]), Some([0., 4.8])]),
+            change("text", "Opening title with the name of the ferry and the year it was built", "Outline Width 0 → 2.5 and Letter Spacing 0 → 12", stays),
+        ],
+        _ => vec![
+            change("text", "Title", "new text", stays),
+            change("video", "Crossing Wide.mov", "1.2 s shorter", [Some([0., 6.]), Some([0., 4.8])]),
+            change("audio", "Harbour Bells", "added", [None, Some([1., 7.])]),
+            change("image", "Logo", "Opacity 80% → 45%", stays),
+        ],
+    };
+    let mine = [
+        change("video", "Crane at Dusk.mov", "moved 3 s later", [Some([4., 9.]), Some([7., 12.])]),
+        change("text", "Lower Third", "removed", [Some([2., 6.]), None]),
+    ];
+    // Each person's together, as they are read.
+    let several = by.len().max(1);
+    let mut theirs: Vec<Item> =
+        theirs.into_iter().enumerate().map(|(n, change)| Item { change, by: by.get(n % several).map(|who| who.name.clone()) }).collect();
+    theirs.sort_by_key(|item| by.iter().position(|who| Some(&who.name) == item.by.as_ref()));
+    let mine = mine.into_iter().map(|change| Item { change, by: None }).collect();
+    let mut others: Vec<Who> = ["Ana Reyes", "Kit Lindqvist"].map(who).into();
+    others.extend(by.iter().filter(|who| who.name == "Sam Okafor").cloned());
+    if state == "alone" {
+        others.clear();
+    }
+    let (come, go) = (matches!(way, Way::Pull | Way::Both), matches!(way, Way::Push | Way::Both));
+    (who("Robin Vale"), others, [if come { theirs } else { vec![] }, if go { mine } else { vec![] }])
+}
+/// The two sides while `shown` is looked at: `before.png` and `after.png` in
+/// the folder `PM_REVIEW_FRAMES` names, `tall-…` for "long", and a sound's levels.
+pub fn frames(shown: Option<&Item>) -> (Frame, Frame) {
+    let state = project().map(|made| made.state.clone()).unwrap_or_default();
+    let [was, is] = shown.map_or([None; 2], |item| item.change.spans);
+    if let Some([from, to]) = shown.and_then(Item::heard) {
+        let heard = |span: Option<[f64; 2]>| {
+            let level = |n: usize| {
+                let at = from + (to - from) * n as f64 / 56.;
+                let rings = 1. - (at % 1.5) / 1.6;
+                let loud = rings * (0.75 + 0.25 * (n as f64 * 2.4).sin());
+                span.filter(|[from, to]| (*from..*to).contains(&at)).map_or(0., |_| loud as f32)
+            };
+            Frame::Heard((0..56).map(level).collect())
+        };
+        return (heard(was), heard(is));
+    }
+    let around = |of: Option<[f64; 2]>| {
+        of?;
+        let [x, y, w, h] = match shown?.change.layer_type.as_deref()? {
+            "text" => [0.24, 0.31, 0.58, 0.16],
+            "image" => [0.75, 0.15, 0.08, 0.13],
+            _ => [0., 0., 1., 1.],
+        };
+        Some([[x, y], [x + w, y], [x + w, y + h], [x, y + h]])
+    };
+    let of = |side: &str, span| {
+        let tall = if state == "long" { "tall-" } else { "" };
+        let folder = std::env::var_os("PM_REVIEW_FRAMES")?;
+        let file = std::path::Path::new(&folder).join(format!("{tall}{side}.png"));
+        Some(Frame::Drawn(Picture(Arc::new(std::fs::read(file).ok()?)), around(span)))
+    };
+    let before = of("before", was).unwrap_or_default();
     match state.as_str() {
-        "loading" => (of("before"), Frame::Drawing),
-        "missing" => (of("before"), Frame::Missing("No picture of this version".into())),
-        _ => (of("before"), of("after")),
+        "loading" => (before, Frame::Drawing),
+        "missing" => (before, Frame::Missing("No picture of this version".into())),
+        _ => (before, of("after", is).unwrap_or_default()),
     }
 }
 impl Made {
@@ -264,7 +331,7 @@ impl Made {
             newest: None,
             arriving: false,
             ahead,
-            behind: Behind { changes, extensions: vec![], by: by.iter().map(|s| (*s).to_owned()).collect() },
+            behind: Behind { changes, extensions: vec![], by: by.iter().map(|name| who(name)).collect(), mine: false },
             waiting: false,
             guests_changes: match used().is_some() {
                 true => vec![change()],
@@ -278,6 +345,8 @@ impl Made {
         Ok(Some(match self.state.as_str() {
             "offline" => return Err(Error::Offline),
             "pull" | "conflicts" | "missing" | "loading" => made(0, 3, &["Ana Reyes"]),
+            "long" => made(0, 1, &["Ana Reyes"]),
+            "many" => made(0, 9, &["Ana Reyes", "Kit Lindqvist", "Sam Okafor"]),
             "both" => made(2, 1, &["Ana Reyes", "Sam Okafor"]),
             "push" | "alone" => made(2, 0, &[]),
             state if ASKS.contains(&state) => made(2, 0, &[]),

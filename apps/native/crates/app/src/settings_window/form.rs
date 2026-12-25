@@ -12,7 +12,7 @@ use gpui::Context;
 use gpui_macos::native_text::{NativeTextSlot, TextEvent};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
-    runtime::ProtocolObject,
+    runtime::ProtocolObject, sel,
 };
 use objc2_app_kit::*;
 use objc2_foundation::{
@@ -2336,9 +2336,8 @@ enum Row {
 impl Row {
     fn new(
         mtm: objc2::MainThreadMarker,
-        agent_app: Option<&str>,
+        leading: Option<Retained<NSView>>,
         extension_badge: Option<(&str, &str, bool, Option<&str>)>,
-        app_icon: agent_app_icons::AppIcon,
     ) -> Self {
         let (padding, gap, line_height) = if let Some((_, _, hero, _)) = extension_badge {
             let space = pm_shell::scale().space;
@@ -2347,7 +2346,7 @@ impl Row {
             } else {
                 (space.sm as f64, space.md as f64, 32.)
             }
-        } else if agent_app.is_some() {
+        } else if leading.is_some() {
             // AppKit's button alignment rect excludes part of its frame.
             // Leave room for that inset so the text clears the button by 12 pt.
             let space = pm_shell::scale().space;
@@ -2378,8 +2377,7 @@ impl Row {
         } else {
             agent_app_icons::LeadingIcon::new(
                 mtm,
-                agent_app.unwrap(),
-                app_icon,
+                &leading.unwrap(),
                 &body.stack,
                 row_inset(),
             )
@@ -3452,12 +3450,19 @@ impl Render<'_, '_> {
                         meta["extensionArt"].as_str(),
                     )
                 });
-                Widget::Row(Row::new(
-                    mtm,
-                    meta["agentApp"].as_str(),
-                    badge,
-                    self.app_icon,
-                ))
+                let app = meta["agentApp"].as_str().map(|id| agent_app_icons::image_view(mtm, id, self.app_icon));
+                let view = |image: Retained<NSImageView>| -> Retained<NSView> { Retained::into_super(Retained::into_super(image)) };
+                let person = || {
+                    let avatar = serde_json::from_str(meta["avatar"].as_str()?).unwrap_or_default();
+                    let image = pm_shell::avatar::image(&[avatar], agent_app_icons::size());
+                    if let Some(changes) = meta["avatarChanges"].as_str() {
+                        return Some(PictureButton::new(mtm, &image, changes));
+                    }
+                    let image = NSImageView::imageViewWithImage(&image, mtm);
+                    image.setAccessibilityElement(false);
+                    Some(view(image))
+                };
+                Widget::Row(Row::new(mtm, app.map(view).or_else(person), badge))
             }
             "backBar" => {
                 let body = Pile::new(mtm, false, 0., 0., 0.);
@@ -4196,6 +4201,50 @@ impl HelpButton {
             // Closing a popover this button opened, from its own handler.
             unsafe { popover.performClose(None) };
         }
+    }
+}
+
+define_class!(
+    /// A person's own picture, pressed to change it: the same as the button of
+    /// that title in its row, which is the one the keyboard and VoiceOver use.
+    #[unsafe(super(NSButton))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMSettingsPicture"]
+    #[ivars = String]
+    struct PictureButton;
+    impl PictureButton {
+        #[unsafe(method(change:))]
+        fn change(&self, _: Option<&NSButton>) {
+            fn named(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
+                let button = view.downcast_ref::<NSButton>().filter(|button| button.title().to_string() == title);
+                button.map(|button| button.retain()).or_else(|| view.subviews().iter().find_map(|view| named(&view, title)))
+            }
+            let mut above = unsafe { self.superview() };
+            while let Some(view) = above {
+                if let Some(button) = named(&view, self.ivars()) {
+                    return unsafe { button.performClick(None) };
+                }
+                above = unsafe { view.superview() };
+            }
+        }
+    }
+);
+impl PictureButton {
+    fn new(mtm: objc2::MainThreadMarker, image: &NSImage, changes: &str) -> Retained<NSView> {
+        let frame = NSRect::new(NSPoint::ZERO, image.size());
+        let button: Retained<Self> =
+            unsafe { msg_send![super(Self::alloc(mtm).set_ivars(changes.to_owned())), initWithFrame: frame] };
+        button.setTitle(&NSString::from_str(""));
+        button.setImage(Some(image));
+        button.setImagePosition(NSCellImagePosition::ImageOnly);
+        button.setBordered(false);
+        button.setToolTip(Some(&NSString::from_str(changes.trim_end_matches('…'))));
+        button.setAccessibilityElement(false);
+        unsafe {
+            button.setTarget(Some(&button));
+            button.setAction(Some(sel!(change:)));
+        }
+        Retained::into_super(Retained::into_super(Retained::into_super(button)))
     }
 }
 

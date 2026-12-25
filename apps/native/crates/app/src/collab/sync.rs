@@ -1,7 +1,7 @@
 //! What a window says of its shared project: the titlebar's button, and what
 //! follows a push or a pull. The work and its state are [`crate::sharing`]'s;
 //! this shows them, and asks the person what they stop at.
-use super::{
+use super::{changes_panel::Whose, 
     ask_sheet::{self, Pick, Row, Said, Words},
     asking::{self, Say},
     conflict_sheet::{self, Between, Settled, counted},
@@ -21,6 +21,7 @@ use pm_cloud_client::{
     shared::{Answers, Arrived, Asked, Found, Question, Sent, State},
     transfer::{Phase, Progress},
     wire::{
+        avatar::Who,
         Uuid,
         people::{Role, Workspace, WorkspaceRole},
     },
@@ -57,15 +58,15 @@ pub struct Sync {
     pub(crate) footage: Footage,
     /// What the titlebar's button shows, while it is open.
     pub(super) panel: Option<super::changes_panel::Panel>,
+    /// The open list of branches.
+    pub(super) branches: Option<super::branches::Branches>,
     /// When it closed by itself: a press of the button that closed it doesn't
     /// open it again.
     pub(super) panel_closed: Option<std::time::Instant>,
     /// The person's own changes go out once what comes in is here.
     pub(super) then_push: bool,
     /// Whose changes the pull that goes on brings.
-    pulling: Vec<String>,
-    /// Who was in the project when its people were last read.
-    pub(super) people: Vec<String>,
+    pulling: Whose,
     /// The project itself is on its way: its file is empty until it is here,
     /// and the panels stay as they are while a project opens.
     pub(crate) arriving: bool,
@@ -82,13 +83,11 @@ pub enum Footage {
     There(String),
 }
 
-/// " from Kit", " from Sam and Ada", " from 3 people"; nothing for nobody.
-fn from(by: &[String]) -> String {
+/// " from Kit", " from Sam and Ada", " from Sam and 2 others"; nothing for nobody.
+fn from(by: &[Who]) -> String {
     match by {
         [] => String::new(),
-        [one] => format!(" from {one}"),
-        [one, two] => format!(" from {one} and {two}"),
-        all => format!(" from {} people", all.len()),
+        all => format!(" from {}", pm_shell::avatar::names(all.iter().map(|who| who.name.as_str()))),
     }
 }
 fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
@@ -327,6 +326,7 @@ impl Controller {
     /// The project's sharing was looked at, or something was done to it.
     pub(crate) fn sharing_changed(&mut self, cx: &mut Context<Self>) {
         self.show_sync(cx);
+        self.show_branch(cx);
         self.show_footage(cx);
         self.tell_payer(cx);
         if self.sharing_status(cx).is_none_or(|s| s.running.is_none()) {
@@ -457,7 +457,7 @@ impl Controller {
     }
     fn pull_project(&mut self, cx: &mut Context<Self>) {
         let state = self.sharing_status(cx).and_then(|status| status.state.as_ref());
-        self.sync.pulling = state.map(|state| state.behind.by.clone()).unwrap_or_default();
+        self.sync.pulling = state.map(|state| Whose::is(&state.behind)).unwrap_or_default();
         self.share(Ask::Pull(self.sync.answers.clone()), cx);
         self.show_sync(cx);
     }
@@ -595,8 +595,8 @@ impl Controller {
                     text += &format!(" {blocked}");
                 }
                 if let (Some(went), Ask::Pull(_)) = (arrived.went, &ask) {
-                    let by = std::mem::take(&mut self.sync.pulling);
-                    self.mark_pulled(went, by, cx);
+                    let whose = std::mem::take(&mut self.sync.pulling);
+                    self.mark_pulled(went, whose, cx);
                 }
                 self.show_arrived(arrived, cx);
                 Some(text)
@@ -687,7 +687,7 @@ impl Controller {
                 self.sync.conflicts = Some(asked.clone());
             }
             cx.defer(move |cx| {
-                conflict_sheet::open(clashes, &Between::people(&who), &at, cx, move |settled, cx| {
+                conflict_sheet::open(clashes, &Between::people(&who.iter().map(|who| who.name.clone()).collect::<Vec<_>>()), &at, cx, move |settled, cx| {
                     let _ = this.update(cx, |v, cx| match settled {
                         Settled::Choices(_) => v.telling(told, cx, |v, cx| v.conflicts_settled(ask, settled, cx)),
                         _ => v.conflicts_settled(ask, settled, cx),
@@ -969,7 +969,7 @@ mod tests {
             newest: None,
             arriving: false,
             ahead,
-            behind: Behind { changes, extensions: vec![], by: by.iter().map(|s| (*s).to_owned()).collect() },
+            behind: Behind { changes, extensions: vec![], by: by.iter().map(|s| serde_json::from_value(json!({"id": s, "name": s})).unwrap()).collect(), mine: false },
             waiting: false,
             guests_changes: vec![],
             blocked: vec![],

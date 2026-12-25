@@ -22,6 +22,8 @@ pub mod agent_menu;
 pub mod appkit;
 pub mod area;
 #[cfg(target_os = "macos")]
+pub mod avatar;
+#[cfg(target_os = "macos")]
 pub mod brand;
 pub mod control_plane;
 pub use control_plane::{

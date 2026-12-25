@@ -79,10 +79,13 @@ pub struct Mark {
     pub layer: String,
     pub treatment: Treatment,
     pub lines: Vec<String>,
+    /// Whose it is, where a pull brought in several people's.
+    pub by: Option<By>,
 }
 impl Mark {
     /// "Changed by ana": the agent's when it is nobody's.
     pub fn title(&self, by: Option<&By>) -> String {
+        let by = self.by.as_ref().or(by);
         let done = match self.treatment {
             Treatment::Added => "Added",
             Treatment::Changed => "Changed",
@@ -104,7 +107,8 @@ impl Mark {
 pub struct By {
     /// "ana", or "ana and kit".
     pub name: String,
-    pub initial: String,
+    /// Their picture, as the painter knows it.
+    pub avatar: serde_json::Value,
     pub color: u32,
 }
 /// One change of a pull, wherever in the project it is.
@@ -218,7 +222,7 @@ pub const MARKER_TALL: f64 = 20.;
 /// Markers whose heads would come closer than this merge into one.
 const MARKER_ROOM: f64 = MARKER + 3.;
 const MARK_DOT: f64 = 6.;
-/// The initial of whoever changed a layer, on its strip.
+/// The picture of whoever changed a layer, on its strip.
 const BADGE: f64 = 14.;
 /// An open ghost's glass, against the clip's: footage taken out.
 const GHOST_ALPHA: f64 = 0.55;
@@ -580,7 +584,8 @@ pub fn ops(
     // the same colour; the whole strip says what changed.
     for mark in &review.marks {
         let Some(op) = clips.get(mark.layer.as_str()) else { continue };
-        let color = match (&review.by, mark.treatment) {
+        let by = mark.by.as_ref().or(review.by.as_ref());
+        let color = match (by, mark.treatment) {
             (Some(by), _) => by.color,
             (None, Treatment::Added) => t.colors.success,
             (None, Treatment::Changed) => t.strip(t.colors.labels.blue, StripState::Rest).bottom,
@@ -600,24 +605,16 @@ pub fn ops(
             .and_then(|e| e.as_f64())
             .unwrap_or(b.x + b.width)
             .min(b.x + b.width);
-        if let Some(by) = &review.by {
-            // Their initial, where there is room for it beside the name.
+        if let Some(by) = by {
+            // Their picture, where there is room for it beside the name.
             let side = BADGE.min(b.height - 4.);
             if right - b.x > 3. * side {
                 let r = Rect::new(right - side - 4., b.y + 3., side, side);
-                let mut disc = Op::new(format!("change-dot:{}", mark.layer), "circle", r, color);
-                let ink = [t.colors.text, t.colors.floating];
-                let read = |ink: &u32| pm_design::color::contrast(*ink, color);
-                let ink = if read(&ink[0]) >= read(&ink[1]) { ink[0] } else { ink[1] };
-                let mut initial = Op::new(format!("change-who:{}", mark.layer), "text", r, ink);
-                initial.text = Some(by.initial.clone());
-                initial.font_size = (side * 0.62).round();
-                initial.detail = json!({"align": "center", "weight": 650.});
-                for op in [&mut disc, &mut initial] {
-                    op.clip = strip;
-                    op.decorative = true;
-                }
-                out.extend([disc, initial]);
+                let mut face = Op::new(format!("change-who:{}", mark.layer), "avatar", r, color);
+                face.detail = by.avatar.clone();
+                face.clip = strip;
+                face.decorative = true;
+                out.push(face);
             }
         } else if right - b.x > 4. * MARK_DOT {
             let mut dot = Op::new(
@@ -914,6 +911,7 @@ mod tests {
                 layer: "C".into(),
                 treatment: Treatment::Changed,
                 lines: vec!["Scale 100% → 110%".into()],
+                by: None,
             }],
             seams: vec![("A".into(), "B".into())],
             ..Default::default()
@@ -1257,7 +1255,7 @@ mod tests {
         let (f, t) = frame();
         let stop = |layer: Option<&str>, at| Stop { composition: "main".into(), layer: layer.map(Into::into), at };
         let r = Review {
-            by: Some(By { name: "ana".into(), initial: "A".into(), color: 0x2f8f6b }),
+            by: Some(By { name: "ana".into(), avatar: json!({"face": "pip"}), color: 0x2f8f6b }),
             stops: vec![stop(None, 9.), stop(Some("C"), 5.)],
             ghosts: vec![],
             ..review()
@@ -1269,6 +1267,6 @@ mod tests {
         let find = |id: &str| ops.iter().find(|op| op.id == id).unwrap();
         assert_eq!(find("change:C").color, 0x2f8f6b);
         assert_eq!(find("change:C").detail["tooltip"], "Changed by ana: Scale 100% → 110%");
-        assert_eq!(find("change-who:C").text.as_deref(), Some("A"));
+        assert_eq!(find("change-who:C").detail["face"], "pip");
     }
 }

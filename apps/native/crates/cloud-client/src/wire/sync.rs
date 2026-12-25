@@ -24,12 +24,7 @@ pub const LINES: usize = 200;
 /// Commits one ObjectList may want, and may say it has.
 pub const WANTS: usize = 500;
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct Who {
-    pub id: String,
-    #[serde(deserialize_with = "name")]
-    pub name: String,
-}
+pub use super::avatar::Who;
 /// Who moved a ref, from the server's record: never a Git author or a word
 /// in a lock. `user` is `None` for someone this account isn't to know ("a
 /// member"), and then `at` is too.

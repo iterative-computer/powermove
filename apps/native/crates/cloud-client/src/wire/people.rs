@@ -1,6 +1,6 @@
 //! Workspaces, projects, invites, the account's Macs and what it is told:
 //! `wire/{workspaces,projects,invites,person,people}.ts`.
-use super::{Time, Uuid, name, names, renders::RenderState, sync::OpenExtension};
+use super::{Time, Uuid, avatar::{Avatar, Who}, name, names, renders::RenderState, sync::OpenExtension};
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Someone, as the reader may see them. `email` is a verified address, given
@@ -12,6 +12,8 @@ pub struct Person {
     pub name: String,
     pub handle: Option<String>,
     pub email: Option<String>,
+    #[serde(default, deserialize_with = "super::avatar::known")]
+    pub avatar: Option<Avatar>,
 }
 /// What someone is to a workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +60,7 @@ pub struct NamedExtension {
 pub struct Detail {
     pub workspace: Option<Named>,
     pub project: Option<Named>,
-    pub person: Option<Named>,
+    pub person: Option<Who>,
     pub mac: Option<Named>,
     /// An invite's address or @handle, as it was typed.
     #[serde(deserialize_with = "names")]

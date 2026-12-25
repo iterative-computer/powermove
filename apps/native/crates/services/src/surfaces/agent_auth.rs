@@ -31,7 +31,9 @@ pub struct Account {
     pub id: String,
     pub email: String,
     pub handle: Option<String>,
-    pub image: Option<String>,
+    /// The picture the cloud keeps for it (`{"face","colour"}` or `{"photo"}`).
+    #[serde(default)]
+    pub avatar: Option<serde_json::Value>,
     pub remember_installs: bool,
 }
 impl Account {
@@ -425,7 +427,7 @@ mod tests {
             id: "u".into(),
             email: "test@example.com".into(),
             handle: None,
-            image: None,
+            avatar: None,
             remember_installs: false,
         };
         assert_eq!(a.identity(), "test");

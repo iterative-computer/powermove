@@ -751,8 +751,9 @@ fn the_profiles_fonts_stay_while_anything_names_them() {
     let (base, repo) = (s.history.head().unwrap(), s.history.existing().unwrap());
     let theirs = version(&s.history, &arriving);
     let back = |to| {
-        let now = repo.named(MAIN).unwrap();
-        repo.point(MAIN, to, now).unwrap();
+        let main = BranchId::default().here();
+        let now = repo.named(&main).unwrap();
+        repo.point(&main, to, now).unwrap();
     };
     back(base.unwrap());
     let pull = s.history.stage().unwrap();

@@ -1,7 +1,7 @@
 //! Who changed one thing of a project: a layer's file, or any other.
 use crate::{ObjectId, ProjectHistory, Result, Version};
 use pm_model::shared_tree::encode_name;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 /// How far back one question reads.
 const FAR: usize = 5_000;
@@ -29,6 +29,23 @@ impl ProjectHistory {
         };
         let name = format!("/layers/{}.json", encode_name(&id.into()));
         Ok(repo.entries(head)?.into_iter().map(|(path, _)| path).find(|path| path.ends_with(&name)))
+    }
+    /// Who changed each file last in the versions `to` has and `known`
+    /// hasn't, by its path: whoever made the change, not who pulled it.
+    pub fn authors(&self, known: Option<ObjectId>, to: ObjectId) -> Result<BTreeMap<String, String>> {
+        let repo = self.existing()?;
+        let mut out = BTreeMap::new();
+        for id in repo.since_in_order(Some(to), known)? {
+            let files = |id| Ok::<BTreeMap<_, _>, crate::Error>(repo.entries(id)?.into_iter().collect());
+            let is = files(id)?;
+            let before = repo.parents(id)?.into_iter().map(files).collect::<Result<Vec<_>>>()?;
+            let author = repo.version(id)?.author;
+            let paths = is.keys().chain(before.iter().flat_map(|was| was.keys())).collect::<BTreeSet<_>>();
+            // What one side of a merge had already is that side's.
+            let new = |path: &&String| before.iter().all(|was| was.get(*path) != is.get(*path));
+            out.extend(paths.into_iter().filter(new).map(|path| (path.clone(), author.clone())));
+        }
+        Ok(out)
     }
     /// The newest `limit` versions that changed the file at `path`, everyone's:
     /// a pull names whoever made the change, not who pulled it.

@@ -207,6 +207,64 @@ impl Versions {
         Ok(frame)
     }
 
+    /// Where the layer `id` stands in the picture `want` asks for, its corners
+    /// in parts of the frame; `None` where it doesn't show.
+    pub(crate) fn outline(&self, want: &Want, id: &str) -> Option<[[f64; 2]; 4]> {
+        let drawable = self.drawable(&self.open().ok()?, want).ok()?;
+        let ((w, h), duration) = crate::poster::frame_of(&drawable.published);
+        let last = duration.map_or(f64::MAX, |d| (d - 1. / fps(&drawable.published)).max(0.));
+        let corners = crate::gizmo::outline(&drawable.published, id, want.time.clamp(0., last))?;
+        Some(corners.map(|[x, y]| [x / f64::from(w), y / f64::from(h)]))
+    }
+    /// How loud the sound of layer `id` is from `from` to `to` in its
+    /// composition, in `count` steps from 0 to 1. An error says why it can't
+    /// be told; a layer that isn't in this version is silent.
+    pub(crate) fn sound(
+        &self,
+        want: &Want,
+        id: &str,
+        [from, to]: [f64; 2],
+        count: usize,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<f32>, NoFrame> {
+        let drawable = self.drawable(&self.open()?, want)?;
+        let root = drawable.published.snapshot.root().ok_or_else(|| failed("The project is empty."))?;
+        let silent = vec![0.; count];
+        let Some(layer) = pm_kernel::model::find_layer(root, id).and_then(|at| pm_kernel::model::layer_at(root, &at)) else {
+            return Ok(silent);
+        };
+        let number = |node: Option<&pm_model::Node>, or: f64| {
+            let node = node.map(|node| node.get("v").unwrap_or(node));
+            node.and_then(crate::node_number).unwrap_or(or)
+        };
+        let of = |key: &str| layer.get("d").and_then(|d| d.get(key));
+        let asset = of("asset").map(|node| node.get("v").unwrap_or(node)).and_then(crate::node_string);
+        let asset = asset.ok_or_else(|| failed("This sound has no file."))?;
+        let (starts, long) = (number(layer.get("from"), 0.), number(layer.get("dur"), 0.));
+        let (trim, speed, gain) = (number(of("trim"), 0.), number(of("speed"), 1.), number(of("gain"), 1.));
+        // What of the clip the stretch shows, and the steps it takes there.
+        let step = (to - from) / count as f64;
+        let first = ((starts - from) / step).round().clamp(0., count as f64) as usize;
+        let end = ((starts + long - from) / step).round().clamp(first as f64, count as f64) as usize;
+        if first == end {
+            return Ok(silent);
+        }
+        let media = |n: usize| trim + (from + n as f64 * step - starts).max(0.) * speed;
+        let heard = loop {
+            match crate::waveforms::peaks(Some(root), asset, media(first), media(end), end - first) {
+                Ok(Some(heard)) => break heard,
+                Ok(None) if stop() => return Err(NoFrame::Stopped),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(30)),
+                Err(_) => return Err(failed("This sound isn’t on this Mac yet")),
+            }
+        };
+        let mut out = silent;
+        for (to, level) in out[first..end].iter_mut().zip(heard) {
+            *to = (f64::from(level) * gain).clamp(0., 1.) as f32;
+        }
+        Ok(out)
+    }
+
     /// What is different in `is` from `was`, in an editor's words
     /// ([`project_changes`]).
     pub(crate) fn changes(&self, was: &State, is: &State) -> Result<Vec<Change>, String> {

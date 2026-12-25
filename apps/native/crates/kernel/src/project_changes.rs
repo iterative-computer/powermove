@@ -25,13 +25,16 @@ pub struct Change {
     pub id: String,
     /// As the newer version calls it, or the older one what is gone.
     pub name: String,
-    /// `Station Tour.mp4 trimmed`, `Title: new text`, `Logo added`.
+    /// `Station Tour.mp4: 1.2 s shorter`, `Title: new text`, `Logo added`.
     pub line: String,
     /// Every property that differs, in the order the app lists them. None
     /// for what was added or removed.
     pub parts: Vec<Part>,
     /// Where to look: `None` for what is on no timeline.
     pub place: Option<Place>,
+    /// From when to when a layer runs in each version, in its composition's
+    /// seconds; `None` in one that doesn't have it.
+    pub spans: [Option<[f64; 2]>; 2],
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
@@ -207,6 +210,7 @@ struct Comp {
     /// The files of its layers, top to bottom, in the newest version it is in.
     layers: Vec<String>,
     created: f64,
+    fps: f64,
     /// It is in both versions.
     stays: bool,
 }
@@ -228,6 +232,7 @@ fn comps(was: &Files, is: &Files) -> Result<Vec<(String, Comp)>, MergeError> {
                 name: text(value, "name").unwrap_or_else(|| "Composition".into()),
                 layers: layers.into_iter().flatten().filter_map(name).collect(),
                 created: number(value, "created").unwrap_or(f64::MAX),
+                fps: number(value, "fps").filter(|fps| *fps > 0.).unwrap_or(30.),
                 stays: other.contains_key(path),
             };
             out.push((folder.to_owned(), comp));
@@ -373,7 +378,7 @@ impl Both<'_> {
             Kind::Changed => line(&name, value(sides[0]).filter(|old| *old != name), vec![], &parts),
         };
         let id = text(newest, "id").unwrap_or_default();
-        Ok(Change { kind, about, layer_type: None, id, name, line, parts, place: None })
+        Ok(Change { kind, about, layer_type: None, id, name, line, parts, place: None, spans: [None; 2] })
     }
     fn composition(&self, path: &str, sides: Sides<'_>, comp: &Comp) -> Result<Option<Change>, MergeError> {
         let mut change = self.plain(About::Composition, path, sides, "Composition")?;
@@ -416,10 +421,11 @@ impl Both<'_> {
         let kind = kind_of(sides);
         let name = text(newest, "name").unwrap_or_else(|| "Layer".into());
         let found = self.parts(at[1], sides)?;
-        let spans: Vec<[f64; 2]> = values.iter().flatten().map(|value| {
-            let from = number(Some(value), "from").unwrap_or(0.);
-            [from, from + number(Some(value), "dur").unwrap_or(0.)]
-        }).collect();
+        let runs = values.map(|value| {
+            let from = number(value, "from").unwrap_or(0.);
+            value.map(|value| [from, from + number(Some(value), "dur").unwrap_or(0.)])
+        });
+        let spans: Vec<[f64; 2]> = runs.into_iter().flatten().collect();
         let place = Place {
             composition: comp.id.clone(),
             composition_name: comp.name.clone(),
@@ -433,10 +439,13 @@ impl Both<'_> {
         if at[0] != at[1] {
             done.push(format!("moved to {}", comp.name));
         }
-        if has(&["dur"]) || content("trim") {
-            done.push("trimmed".to_owned());
-        } else if has(&["from", "track"]) {
-            done.push("moved".to_owned());
+        done.extend(retimed(&spans, comp.fps));
+        if done.is_empty() {
+            if content("trim") {
+                done.push("trimmed".to_owned());
+            } else if has(&["track"]) {
+                done.push("moved".to_owned());
+            }
         }
         if content("text") {
             done.push("new text".to_owned());
@@ -459,7 +468,7 @@ impl Both<'_> {
         let parts = found.into_iter().map(|(_, part)| part).collect();
         let id = text(sides[1].or(sides[0]), "id").unwrap_or_default();
         let layer_type = text(newest, "type");
-        Ok(Change { kind, about: About::Layer, layer_type, id, name, line, parts, place: Some(place) })
+        Ok(Change { kind, about: About::Layer, layer_type, id, name, line, parts, place: Some(place), spans: runs })
     }
     fn comment(&self, sides: Sides<'_>) -> Change {
         let values = sides.map(|file| file.and_then(|file| file.get("value")));
@@ -496,6 +505,7 @@ impl Both<'_> {
                 to: at,
                 at,
             }),
+            spans: [None; 2],
         }
     }
 }
@@ -506,7 +516,7 @@ fn kind_of(sides: Sides<'_>) -> Kind {
         _ => Kind::Changed,
     }
 }
-/// `Title trimmed`, `Title: new text`, `Title: Opacity and Glow added`.
+/// `Title moved 3 s later`, `Title: new text`, `Title: Opacity and Glow added`.
 fn line(name: &str, old: Option<String>, done: Vec<String>, parts: &[Part]) -> String {
     let named = |part: &Part| match part.kind {
         Kind::Added if part.values.is_none() => format!("{} added", part.name),
@@ -521,6 +531,27 @@ fn line(name: &str, old: Option<String>, done: Vec<String>, parts: &[Part]) -> S
         [one] if one.starts_with(char::is_lowercase) && one != "new text" => format!("{name} {one}"),
         all => format!("{name}: {}", list(all)),
     }
+}
+/// `moved 3 s later`, `1.2 s shorter`: how a layer runs now that it ran
+/// otherwise before.
+fn retimed(spans: &[[f64; 2]], fps: f64) -> Vec<String> {
+    let &[was, is] = spans else { return vec![] };
+    let long = |by: f64| match by.abs() {
+        by if by < 1. => counted((by * fps).round().max(1.) as usize, "frame"),
+        by if by < 60. => format!("{} s", (by * 10.).round() / 10.),
+        by => format!("{}:{:02}", (by / 60.) as u64, (by % 60.) as u64),
+    };
+    let differs = |by: f64| by.abs() * fps > 0.5;
+    let (start, end) = (is[0] - was[0], is[1] - was[1]);
+    let mut out = vec![];
+    // With one end where it was it is only longer or shorter.
+    if differs(start) && differs(end) {
+        out.push(format!("moved {} {}", long(start), if start > 0. { "later" } else { "earlier" }));
+    }
+    if differs(end - start) {
+        out.push(format!("{} {}", long(end - start), if end > start { "longer" } else { "shorter" }));
+    }
+    out
 }
 /// The middle of what a layer covers in one version and not in the other, or
 /// the first keyframe that differs, or the middle of the layer.
@@ -576,7 +607,7 @@ fn entries(sides: Sides<'_>, member: &'static str, about: About) -> impl Iterato
             Kind::Removed => "removed",
             Kind::Changed => "updated",
         };
-        Some(Change { kind, about, layer_type: None, id: key, line: format!("{name} {done}"), name, parts: vec![], place: None })
+        Some(Change { kind, about, layer_type: None, id: key, line: format!("{name} {done}"), name, parts: vec![], place: None, spans: [None; 2] })
     })
 }
 
@@ -627,8 +658,16 @@ mod tests {
     fn one_change_reads_as_an_editor_says_it() {
         assert_eq!(after(|_| {}), vec![]);
         assert_eq!(said_of(|p| at(p, 0)["d"]["text"]["v"] = json!("Goodbye")), ["Title: new text"]);
-        assert_eq!(said_of(|p| at(p, 1)["dur"] = json!(8)), ["Tour trimmed"]);
-        assert_eq!(said_of(|p| at(p, 1)["from"] = json!(3)), ["Tour moved"]);
+        assert_eq!(said_of(|p| at(p, 1)["dur"] = json!(8)), ["Tour: 2 s shorter"]);
+        assert_eq!(said_of(|p| at(p, 1)["dur"] = json!(10.2)), ["Tour: 6 frames longer"]);
+        assert_eq!(said_of(|p| at(p, 1)["from"] = json!(3)), ["Tour moved 3 s later"]);
+        // Cut from the front: it ends where it did.
+        let front = |p: &mut Json| {
+            at(p, 1)["from"] = json!(4);
+            at(p, 1)["dur"] = json!(6);
+        };
+        assert_eq!(said_of(front), ["Tour: 4 s shorter"]);
+        assert_eq!(after(front)[0].spans, [Some([0., 10.]), Some([4., 10.])]);
         assert_eq!(said_of(|p| at(p, 0)["on"] = json!(false)), ["Title hidden"]);
         assert_eq!(said_of(|p| at(p, 0)["name"] = json!("Headline")), ["Headline renamed from Title"]);
         assert_eq!(said_of(|p| at(p, 0)["p"]["opacity"]["v"] = json!(50)), ["Title: Opacity"]);
@@ -701,8 +740,8 @@ mod tests {
             layers.push(layer("One", "solid", 0., 1., json!({})));
             layers.push(layer("Two", "solid", 1., 1., json!({})));
         });
-        assert_eq!(lines(&changes, 5), ["Tour trimmed", "2 layers added", "Title: new text"]);
-        assert_eq!(lines(&changes, 2), ["Tour trimmed", "3 more"]);
+        assert_eq!(lines(&changes, 5), ["Tour: 2 s shorter", "2 layers added", "Title: new text"]);
+        assert_eq!(lines(&changes, 2), ["Tour: 2 s shorter", "3 more"]);
     }
     #[test]
     fn locks_and_comments_say_what_happened() {

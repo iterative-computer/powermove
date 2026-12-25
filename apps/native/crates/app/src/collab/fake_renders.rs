@@ -10,7 +10,7 @@ const MINE: u32 = 81;
 pub const THEIRS: u32 = 82;
 
 fn who(id: &str) -> Value {
-    json!({"id": id, "name": if id == ME { "Robin Vale" } else { "Ana Reyes" }})
+    json!({"id": id, "name": if id == ME { "Robin Vale" } else { "Ana Reyes" }, "avatar": super::fake::avatar(id)})
 }
 fn request(n: u32, from: &str, to: &str, comp: &Value, settings: &Value) -> Value {
     json!({

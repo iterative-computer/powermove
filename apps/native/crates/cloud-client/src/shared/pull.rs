@@ -662,7 +662,7 @@ impl Shared<'_> {
                 ref all => format!("Updated {} extensions", all.len()),
             });
         }
-        let (count, by) = self.behind(link, base)?;
+        let (count, by, _) = self.behind(link, base)?;
         // As the title bar counted them ([`super::check::Behind::count`]).
         let count = (count + plans.len()).max(1);
         let changes = if count == 1 { "1 change".to_owned() } else { format!("{count} changes") };
