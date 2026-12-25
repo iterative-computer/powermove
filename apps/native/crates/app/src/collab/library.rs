@@ -678,7 +678,7 @@ mod tests {
         let library = "Library on All Your Macs";
         assert_eq!(shown("conflicts"), [format!("account | {library} | Changed on Two Macs | Choose…")]);
         assert_eq!(shown("from-mac"), [format!("account | {library} | Changes from “MacBook Air” | Review…")]);
-        assert_eq!(shown("readers"), [format!("account | {library} | Guests Would See Changes to soft-glow | Review…")]);
+        assert_eq!(shown("readers"), [format!("account | {library} | Guests Would See Changes to Soft Glow | Review…")]);
         assert_eq!(shown("store"), ["account | Store Extensions on Your Other Macs | Film Grain | Show in Store"]);
         assert_eq!(shown("removed"), [
             "account | Removed on Another Mac | Soft Glow | Put Back",
@@ -687,7 +687,7 @@ mod tests {
         assert_eq!(shown("together"), ["extensions | Library | Kept Together with Studio’s | Keep Separate…"]);
         let kept = shown("stays-here");
         assert_eq!(kept.len(), 8);
-        assert!(kept.contains(&"account | Not Synced | stock-search | Show…".into()));
+        assert!(kept.contains(&"account | Not Synced | Stock Search | Show…".into()));
         assert!(kept.contains(&"extensions | Library | Not Synced | Allow…".into()));
         for state in STATES {
             let rows = rows(state);

@@ -787,9 +787,9 @@ mod tests {
             (&guest, json!({"do": "leaveProject"}), "Leave “Harbour Documentary”"),
             (&team, json!({"do": "stopSharing"}), "Stop sharing “Spring Campaign”"),
             (&team, json!({"do": "push"}), "Push this project"),
-            (&team, json!({"do": "reviewChange", "extension": "soft-glow"}), "Add or undo the guest’s change to “soft-glow”"),
-            (&team, json!({"do": "block", "extension": "soft-glow"}), "Block this version of “soft-glow”?"),
-            (&team, json!({"do": "unblock", "extension": "paper-tear"}), "Let the blocked version of “paper-tear” run again"),
+            (&team, json!({"do": "reviewChange", "extension": "soft-glow"}), "Add or undo the guest’s change to “Soft Glow”"),
+            (&team, json!({"do": "block", "extension": "soft-glow"}), "Block this version of “Soft Glow”?"),
+            (&team, json!({"do": "unblock", "extension": "paper-tear"}), "Let the blocked version of “Paper Tear” run again"),
             (&team, json!({"do": "plan", "plan": "none"}), "End Studio’s plan"),
             (&team, json!({"do": "credits"}), "Buy more credits for Studio?"),
             (&team, json!({"do": "storage", "gb": 250}), "Let Studio store up to 250 GB past its plan"),
@@ -850,7 +850,7 @@ mod tests {
         assert_eq!(studio["invited"][0]["to"], "jo@studio.example");
         assert!(studio["projects"].as_array().unwrap().iter().any(|project| project["name"] == "Title Sequence"));
         assert_eq!((&studio["billing"]["plan"], studio["storage"]["used"].is_number()), (&json!("aero"), true));
-        assert_eq!(studio["blocked"][0]["extension"], "paper-tear");
+        assert_eq!(studio["blocked"][0]["extension"], "Paper Tear");
         assert_eq!(read(&cloud, fake::ME, &own, Some("")).unwrap()["own"], true);
     }
 }

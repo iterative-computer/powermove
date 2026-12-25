@@ -344,7 +344,7 @@ mod tests {
         }});
         let found = then(dir.path(), "p1", &now, &list(&tree)).unwrap();
         assert_eq!(found.back, [(glow.clone(), two)]);
-        assert_eq!(found.not, ["“grain” was at version 1.0.0."]);
+        assert_eq!(found.not, ["“Grain” was at version 1.0.0."]);
         // As it is now: nothing to say.
         assert!(then(dir.path(), "p1", &now, &list(&glow.tree.to_string())).unwrap().back.is_empty());
         let found = then(dir.path(), "p1", &now, &list(&"1".repeat(40))).unwrap();
@@ -364,7 +364,7 @@ mod tests {
         }});
         let found = then(dir.path(), "p1", &now, &list(&tree(two))).unwrap();
         assert_eq!(found.back, [(glow.clone(), two)]);
-        assert_eq!(found.not, ["“rays” isn’t on this Mac."]);
+        assert_eq!(found.not, ["“Rays” isn’t on this Mac."]);
         assert!(then(dir.path(), "p1", &now, &list(&glow.tree.to_string())).unwrap().back.is_empty());
 
         // From the copy the project has, not the Library's.
