@@ -170,7 +170,7 @@ fn bundled_mark(mark: &Mark) -> Option<Retained<NSImage>> {
     ))
 }
 
-fn image_view(mtm: MainThreadMarker, id: &str, app: AppIcon) -> Retained<NSImageView> {
+pub(super) fn image_view(mtm: MainThreadMarker, id: &str, app: AppIcon) -> Retained<NSImageView> {
     let image = resolve(id, app, bundled_mark, lit_tile);
     let view = NSImageView::new(mtm);
     view.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(size(), size())));
@@ -187,8 +187,7 @@ pub(super) struct LeadingIcon {
 impl LeadingIcon {
     pub(super) fn new(
         mtm: MainThreadMarker,
-        id: &str,
-        app: AppIcon,
+        image: &NSView,
         body: &NSView,
         inset: f64,
     ) -> Self {
@@ -197,7 +196,7 @@ impl LeadingIcon {
         let icon = NSView::new(mtm);
         icon.setTranslatesAutoresizingMaskIntoConstraints(false);
         // SF Symbol alignment insets vary. The containing view fixes the slot.
-        icon.addSubview(&image_view(mtm, id, app));
+        icon.addSubview(image);
         container.addSubview(&icon);
         container.addSubview(body);
         super::constraints(&[

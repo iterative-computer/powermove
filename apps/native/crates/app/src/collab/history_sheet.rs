@@ -49,7 +49,7 @@ pub enum Chosen {
 
 /// "14:02" and the day it is under: "Today", "Yesterday", "Dec 3", as this
 /// Mac writes them.
-fn when(at: i64) -> (String, String) {
+pub(super) fn when(at: i64) -> (String, String) {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
     let date = NSDate::dateWithTimeIntervalSince1970(at as f64);
     let time = NSDateFormatter::new();

@@ -9,13 +9,14 @@ use std::time::Instant;
 
 use pm_kernel::commands::comments::{CommentAuthor, NewComment};
 use pm_kernel::commands::comps::{CompCommand, NewComp, PrecomposeMode};
+use pm_kernel::commands::content::ContentCommand;
 use pm_kernel::commands::effects::{AddEffect, EffectDefinition, EffectPatch, ParamDefinition};
 use pm_kernel::commands::keyframes::KeyframeCommand;
 use pm_kernel::commands::layers::{AddLayer, LayerPatch, ParentChange};
 use pm_kernel::commands::media::MediaCommand;
 use pm_kernel::commands::properties::{PropertyCommand, SetProperty};
 use pm_kernel::commands::vector::VectorCommand;
-use pm_kernel::project_merge::{Choice, Conflict, ConflictKind, Merged, merge};
+use pm_kernel::project_merge::{Choice, Conflict, ConflictKind, Merged, common, merge};
 use pm_kernel::{
     Command, CommentCommand, DocumentStore, EffectCommand, GroupCommand, LayerCommand, Origin,
 };
@@ -754,6 +755,31 @@ fn a_value_is_said_as_the_app_shows_it() {
 }
 
 #[test]
+fn how_loud_a_sound_is_is_said_in_decibels() {
+    let with = |gain: Option<f64>| {
+        let mut store = base();
+        apply(&mut store, add("main", "sound", "audio", r#"{"asset":"pic"}"#));
+        if let Some(gain) = gain {
+            let mut patch = Map::new();
+            patch.insert("gain", Value::from(gain));
+            let layer_id = "sound".into();
+            let time = 0.;
+            apply(&mut store, ContentCommand::Set { layer_id, patch, time }.into());
+        }
+        tree(&value(&store))
+    };
+    let said = |ours: f64, theirs: f64| {
+        let (base, ours, theirs) = (with(None), with(Some(ours)), with(Some(theirs)));
+        let (merged, _) = Case { base, ours, theirs }.check();
+        let conflict = one(&merged);
+        assert_eq!(conflict.property.as_deref(), Some("Gain"));
+        conflict.said.clone().map(Option::unwrap)
+    };
+    assert_eq!(said(0.501, 1.396), ["\u{2212}6 dB", "2.9 dB"]);
+    assert_eq!(said(0., 0.99999), ["Silent", "0 dB"], "never minus nothing");
+}
+
+#[test]
 fn a_place_is_said_by_what_it_comes_after() {
     let to = |index: usize| {
         let layer_id = "c".to_owned();
@@ -1334,4 +1360,37 @@ fn real_projects_edited_on_both_sides() {
             });
         }
     });
+}
+
+/// Both sides have two versions that were brought together before, by each in
+/// its own way: whatever they did, one is never taken over the other unasked.
+#[test]
+fn two_versions_both_have_never_settle_what_the_sides_differ_in() {
+    let named = |name: Option<&str>| {
+        let mut store = base();
+        apply(&mut store, name.map_or_else(|| delete("b"), |name| rename("b", name)));
+        tree(&value(&store))
+    };
+    let was = tree(&value(&base()));
+    for (one, other) in [
+        (Some("One"), Some("Other")),
+        (None, Some("Other")),
+        (Some("One"), None),
+    ] {
+        let all = [one, other, Some("B"), Some("New")];
+        for (ours, theirs) in all.iter().flat_map(|ours| all.map(|theirs| (*ours, theirs))) {
+            let sides = [&named(ours), &named(theirs)];
+            let had = common(&was, &named(one), &named(other), sides).unwrap();
+            let merged = merge(&had, sides[0], sides[1], &BTreeMap::new()).unwrap();
+            let asked = merged.conflicts.len();
+            assert_eq!(asked, usize::from(ours != theirs), "{one:?} {other:?}: {ours:?} {theirs:?}");
+            assert_eq!(&merged.files, sides[0]);
+        }
+    }
+    // Where the two go together, there is nothing to ask.
+    let mut other = base();
+    apply(&mut other, rename("a", "Theirs"));
+    let other = tree(&value(&other));
+    let had = common(&was, &named(Some("One")), &other, [&was, &other]).unwrap();
+    assert_eq!(had, merge(&was, &named(Some("One")), &other, &BTreeMap::new()).unwrap().files);
 }

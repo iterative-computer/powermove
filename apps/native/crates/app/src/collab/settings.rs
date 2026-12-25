@@ -290,6 +290,10 @@ pub(super) fn row(id: &str, group: &str, label: &str, control: &str) -> Value {
     json!({"id": format!("workspaces.{id}"), "section": "workspaces", "group": group,
         "label": label, "control": control})
 }
+/// Somebody's picture, for the page to stand before a row's name.
+fn picture(of: Option<&pm_cloud_client::wire::avatar::Avatar>) -> Value {
+    json!(json!(super::avatars::of(of)).to_string())
+}
 /// `row` with a button. Its target keeps a press on an older page from
 /// landing on something else.
 pub(super) fn button(mut row: Value, action: &str, label: &str, target: impl Into<Value>) -> Value {
@@ -462,6 +466,7 @@ impl Shown<'_> {
                 let name = if me { format!("{} (you)", member.person.name) } else { member.person.name.clone() };
                 let mut one = said(row(&id, PEOPLE, &name, "status"), who(&member.person));
                 one["value"] = json!(role(member.role));
+                one["avatar"] = picture(member.person.avatar.as_ref());
                 if self.owner() && !me {
                     one["control"] = json!("choice");
                     one["value"] = json!(member.role.as_str());
@@ -526,7 +531,8 @@ impl Shown<'_> {
             .map(|(project, guest)| {
                 let id = format!("guest.{}.{}", project.id, guest.id);
                 let line = format!("{} · {}", project.name, verified(guest));
-                let one = said(row(&id, "Guests", &guest.name, "status"), line);
+                let mut one = said(row(&id, "Guests", &guest.name, "status"), line);
+                one["avatar"] = picture(guest.avatar.as_ref());
                 if !self.owner() {
                     return one;
                 }

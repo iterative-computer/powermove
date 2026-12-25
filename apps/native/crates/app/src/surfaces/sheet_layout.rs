@@ -91,6 +91,8 @@ pub mod native {
     struct Row {
         /// The title, or a control that is its own title (a radio, a checkbox).
         lead: Retained<NSView>,
+        /// Before the title and its notes: whoever the row is about.
+        picture: Option<Retained<NSImageView>>,
         /// How far notes stand in from the title's edge (under a radio's title).
         indent: f64,
         notes: Vec<Note>,
@@ -110,6 +112,7 @@ pub mod native {
                 .chain(self.notes.iter().map(|n| &***n.label))
                 .chain(self.trailing.iter().map(|(v, _)| &**v))
                 .chain(self.unit.as_deref())
+                .chain(self.picture.iter().map(|p| &***p as &NSView))
         }
     }
     enum Item {
@@ -295,6 +298,7 @@ pub mod native {
             title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
             self.items.push(Item::Row(Row {
                 lead: title.into_super().into_super(),
+                picture: None,
                 indent: 0.,
                 notes: Vec::new(),
                 trailing: Vec::new(),
@@ -349,6 +353,15 @@ pub mod native {
             )));
             label.setTextColor(Some(&colour(self.tokens.colors.muted)));
             label
+        }
+        /// Somebody's picture before the last row's title.
+        pub fn picture(&mut self, of: &pm_shell::avatar::Avatar) {
+            let image = pm_shell::avatar::image(std::slice::from_ref(of), self.layout.field);
+            let view = NSImageView::imageViewWithImage(&image, self.mtm);
+            view.setAccessibilityElement(false);
+            if let Some(Item::Row(row)) = self.items.last_mut() {
+                row.picture = Some(view);
+            }
         }
         /// A small control in the last row's unit column (a size's aspect link).
         pub fn trailing(&mut self, view: &NSView) {
@@ -520,6 +533,7 @@ pub mod native {
             control.setIdentifier(Some(&NSString::from_str(id)));
             self.items.push(Item::Row(Row {
                 lead: control.clone().into_super(),
+                picture: None,
                 // Notes start under the title, past the mark.
                 indent: self.layout.field - self.layout.gap / 3. - LABEL_LEAD,
                 notes: Vec::new(),
@@ -769,6 +783,8 @@ pub mod native {
                         } else {
                             l.label_x()
                         };
+                        let picture = row.picture.as_ref().map(|view| (view, view.frame().size));
+                        let lead_x = lead_x + picture.map_or(0., |(_, size)| size.width + l.gap);
                         let lead_width = right - (l.pad - l.gap) - lead_x;
                         let lead_height = fitting(&row.lead).height.max(1.);
                         let notes: Vec<f64> = row
@@ -783,6 +799,10 @@ pub mod native {
                             l.row
                         };
                         let height = (copy + 2. * l.gap).max(least);
+                        if let Some((view, size)) = picture {
+                            let at = NSPoint::new(lead_x - l.gap - size.width, y + ((height - size.height) / 2.).round());
+                            frames.push((view.clone().into_super().into_super(), NSRect::new(at, size)));
+                        }
                         let mut top = y + ((height - copy) / 2.).round();
                         frames.push((
                             row.lead.clone(),

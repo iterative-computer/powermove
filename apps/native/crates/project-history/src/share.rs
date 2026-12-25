@@ -1,5 +1,5 @@
 //! What a push sends of a history and a pull adds to it.
-use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Sidecar, Version, storage};
+use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Sidecar, Version, past::stands_for, storage};
 use pm_ext_history::repo::Repo;
 use pm_model::shared_tree::LOCKS;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -16,28 +16,6 @@ pub struct Unsent {
     pub made: bool,
     /// What it changed: the files as it has them.
     pub files: Files,
-}
-
-/// The newest of the versions `one` was sent in place of.
-pub(crate) fn squashed(one: ObjectId) -> String {
-    format!("refs/local/squashed/{one}")
-}
-/// `log` with the versions each one was sent in place of after it.
-pub(crate) fn with_squashed(repo: &Repo, log: Vec<Version>, limit: usize) -> Result<Vec<Version>> {
-    let mut out: Vec<Version> = vec![];
-    for version in log {
-        let whole = repo.named(&squashed(version.id))?;
-        let parent = version.parent;
-        out.push(version);
-        for old in repo.log(whole, limit)? {
-            if Some(old.id) == parent {
-                break;
-            }
-            out.push(old);
-        }
-    }
-    out.truncate(limit);
-    Ok(out)
 }
 
 /// Whether somebody changed something in version `id`: a pull's own version,
@@ -169,11 +147,7 @@ impl ProjectHistory {
         let tree = repo.version(head)?.tree;
         let one = repo.commit(tree, cloud.as_slice(), author, message)?;
         repo.flush(tree, Some(head), one)?;
-        let kept = squashed(one);
-        match repo.named(&kept)? {
-            Some(old) if old == head => {}
-            old => repo.point(&kept, head, old)?,
-        }
+        stands_for(&repo, one, head)?;
         repo.point(&main, one, Some(head))?;
         Ok(one)
     }
@@ -187,39 +161,6 @@ impl ProjectHistory {
         let one = repo.commit(tree, &[], author, message)?;
         repo.flush(tree, Some(from), one)?;
         Ok(one)
-    }
-
-    /// Says that `one` holds what `whole` came to, whose own past stays on
-    /// this Mac.
-    pub fn stands_for(&self, one: ObjectId, whole: ObjectId) -> Result<()> {
-        let _held = self.lock()?;
-        let repo = self.existing()?;
-        let kept = squashed(one);
-        Ok(repo.point(&kept, whole, repo.named(&kept)?)?)
-    }
-    /// The version two others part at, and whether both were made from it.
-    /// Where the past of one went to the others as a version of its own, that
-    /// was made from the other's.
-    pub fn parting(&self, ours: ObjectId, theirs: ObjectId) -> Result<Option<(ObjectId, bool)>> {
-        let repo = self.existing()?;
-        if let Some(base) = repo.merge_base(ours, theirs)? {
-            return Ok(Some((base, true)));
-        }
-        for (shared, own) in [(theirs, ours), (ours, theirs)] {
-            for one in repo.since_in_order(Some(shared), None)?.into_iter().rev() {
-                let first = repo.parents(one)?.is_empty();
-                let whole = match repo.named(&squashed(one))? {
-                    None if first => repo.named(BEFORE_SHARE)?,
-                    whole => whole,
-                };
-                if let Some(whole) = whole
-                    && let Some(base) = repo.merge_base(own, whole)?
-                {
-                    return Ok(Some((base, false)));
-                }
-            }
-        }
-        Ok(None)
     }
 
     /// What the versions up to `to` that the cloud doesn't have hold, for a
@@ -296,6 +237,7 @@ impl ProjectHistory {
         if self.same_files(head, shared)? != Some(shared) {
             return Err(Error::Moved);
         }
+        stands_for(&repo, shared, head)?;
         let before = repo.named(BEFORE_SHARE)?;
         if before != Some(head) {
             repo.point(BEFORE_SHARE, head, before)?;

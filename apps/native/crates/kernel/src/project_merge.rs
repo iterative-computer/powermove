@@ -90,6 +90,72 @@ pub fn merge(
     Ok(merged)
 }
 
+/// One version to merge `sides` from, out of two that both of them go on from:
+/// `one` and `other`, which last had `was` in common. Where those two can't be
+/// brought together and the sides differ, it has what neither side has, so
+/// that the person is asked: no side's answer is taken back without a word.
+/// It is only for that merge, and need not be a project the app opens.
+pub fn common(
+    was: &Files,
+    one: &Files,
+    other: &Files,
+    sides: [&Files; 2],
+) -> Result<Files, MergeError> {
+    let Merged {
+        mut files,
+        conflicts,
+    } = merge(was, one, other, &BTreeMap::new())?;
+    for conflict in conflicts {
+        let at = |files: &Files| -> Result<Option<Value>, MergeError> {
+            let file = merge::read(files, &conflict.file)?;
+            Ok(file.and_then(|file| merge::value_at(&file, &conflict.path).cloned()))
+        };
+        // One that says more than a value is as `one` has it.
+        if at(one)? != conflict.ours || at(other)? != conflict.theirs {
+            continue;
+        }
+        let now = [at(sides[0])?, at(sides[1])?];
+        let had = [&conflict.base, &conflict.ours, &conflict.theirs];
+        let value = neither(had.map(Option::as_ref), now.each_ref().map(Option::as_ref));
+        let file = match conflict.path[..] {
+            [] => value,
+            _ => merge::read(&files, &conflict.file)?.map(|mut file| {
+                merge::put_at(&mut file, &conflict.path, value);
+                file
+            }),
+        };
+        match file {
+            Some(file) => files.insert(conflict.file, merge::write(&file)),
+            None => files.remove(&conflict.file),
+        };
+    }
+    Ok(files)
+}
+
+/// What two sides last had in common where they have the same `now`, and
+/// where they don't something else than either: one of those it `had`, or
+/// nothing.
+fn neither(had: [Option<&Value>; 3], now: [Option<&Value>; 2]) -> Option<Value> {
+    if now[0] == now[1] {
+        return now[0].cloned();
+    }
+    if let [Some(Value::Object(ours)), Some(Value::Object(theirs))] = now {
+        let mut both = Map::new();
+        for key in ours.keys().chain(theirs.keys()) {
+            let had = had.map(|value| value?.as_object()?.get_key(key));
+            if let Some(value) = neither(had, [ours.get_key(key), theirs.get_key(key)]) {
+                both.insert(key.clone(), value);
+            }
+        }
+        return Some(Value::Object(both));
+    }
+    match had.into_iter().find(|value| !now.contains(value)) {
+        Some(value) => value.cloned(),
+        None if now.contains(&None) => Some(Value::Array(Vec::new())),
+        None => None,
+    }
+}
+
 /// Something a rule depends on.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Fact {
@@ -1889,6 +1955,8 @@ fn moved(conflict: &mut Conflict, sides: [&Files; 3]) -> Result<(), MergeError> 
 /// How a value is shown.
 enum Shown<'a> {
     Unit(&'a str),
+    /// How loud a sound plays.
+    Level,
     /// Named by the effect's own list.
     Choice(&'a [serde_json::Value]),
     /// A word of the app's own, as `color-dodge`.
@@ -1933,6 +2001,7 @@ fn said(conflict: &Conflict, sides: [&Files; 3]) -> Result<[Option<String>; 2], 
         ["value", "parent" | "matteSource" | "group"] => Some(Shown::Layer),
         ["value", "blend" | "matteMode"] | ["value", "d", "align" | "shape" | "fit"] => Some(Shown::Word),
         ["value", "from" | "dur"] => Some(Shown::Unit("s")),
+        ["value", "d", "gain" | "audioGain"] => Some(Shown::Level),
         _ => None,
     };
     let Some(shown) = shown else {
@@ -1941,6 +2010,10 @@ fn said(conflict: &Conflict, sides: [&Files; 3]) -> Result<[Option<String>; 2], 
     let one = |value: &Value| -> Result<Option<String>, MergeError> {
         Ok(match &shown {
             Shown::Unit(unit) => value.as_f64().map(|n| with_unit(n, unit)),
+            Shown::Level => value.as_f64().map(|gain| match (200. * gain.log10()).round() / 10. {
+                db if db.is_finite() => with_unit(db, "dB").replace('-', "−"),
+                _ => "Silent".to_owned(),
+            }),
             Shown::Choice(options) => {
                 let same = |v: &serde_json::Value| {
                     v.as_f64().is_some_and(|v| Some(v) == value.as_f64())

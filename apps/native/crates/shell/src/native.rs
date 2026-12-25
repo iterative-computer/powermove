@@ -3,6 +3,8 @@
 pub mod agent_chooser;
 #[path = "coedit_presence.rs"]
 mod coedit_presence;
+#[path = "floating.rs"]
+mod floating;
 #[path = "flowchart.rs"]
 mod flowchart;
 #[path = "spotlight.rs"]
@@ -11,6 +13,8 @@ mod spotlight;
 mod tab_scroll;
 #[path = "toolbar_source.rs"]
 mod toolbar_source;
+#[path = "versions.rs"]
+pub mod versions;
 #[cfg(any(debug_assertions, feature = "test-support"))]
 #[path = "native_probes.rs"]
 mod probes;
@@ -449,6 +453,55 @@ fn consumes_dismissed_gesture(event: &NSEvent) -> bool {
             _ => consumed,
         }
     })
+}
+
+/// The branch in the bar: its glyph, its name and a chevron, one button.
+fn branch_cell(name: &str, room: f64, height: f64, target: &AnyObject, t: &Tokens, mtm: MainThreadMarker) -> Retained<NSView> {
+    const GLYPH: f64 = 12.;
+    const CHEVRON: f64 = 9.;
+    let quiet = NSColor::secondaryLabelColor();
+    let picture = |name: &str, side: f64, x: f64| {
+        let view = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            NSRect::new(NSPoint::new(x, ((height - side) / 2.).floor()), NSSize::new(side, side)),
+        );
+        view.setImage(crate::icons::glyph(name).and_then(|g| glyph_image(g, side, "")).as_deref());
+        view.setContentTintColor(Some(&quiet));
+        view.setAccessibilityElement(false);
+        view
+    };
+    let label = NSTextField::labelWithString(&NSString::from_str(name), mtm);
+    label.setFont(Some(&NSFont::systemFontOfSize_weight(t.typography.label.into(), unsafe { NSFontWeightMedium })));
+    label.setTextColor(Some(&quiet));
+    label.setLineBreakMode(NSLineBreakMode::ByClipping);
+    label.setAccessibilityElement(false);
+    let size = label.fittingSize();
+    let (lead, tail) = (TAB_PAD + GLYPH + TAB_DOT_GAP, TAB_DOT_GAP + CHEVRON + TAB_PAD);
+    // At most half of what the name and the branch share.
+    let text = size.width.ceil().min((room / 2. - lead - tail).max(GLYPH));
+    let width = lead + text + tail;
+    let cell = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::ZERO, NSSize::new(width, height)),
+    );
+    label.setFrame(NSRect::new(NSPoint::new(lead, ((height - size.height) / 2.).floor()), NSSize::new(text, size.height)));
+    crate::glass_bar::fade_end(&label, size.width.ceil() > text);
+    cell.addSubview(&picture("arrow.triangle.branch", GLYPH, TAB_PAD));
+    cell.addSubview(&label);
+    cell.addSubview(&picture("chevron.down", CHEVRON, width - TAB_PAD - CHEVRON));
+    let button = unsafe {
+        NSButton::buttonWithTitle_target_action(&NSString::from_str(""), Some(target), Some(sel!(showBranches:)), mtm)
+    };
+    button.setTransparent(true);
+    button.setFrame(cell.bounds());
+    // Only what the bar has no room for.
+    if size.width.ceil() > text {
+        button.setToolTip(Some(&NSString::from_str(name)));
+    }
+    button.setAccessibilityLabel(Some(&NSString::from_str(&format!("Branch, {name}"))));
+    button.setIdentifier(Some(&NSString::from_str("shell.toolbar.branch")));
+    cell.addSubview(&button);
+    cell
 }
 
 fn native_menu_trigger(view: &NSView) -> bool {
@@ -1088,7 +1141,19 @@ define_class!(
                     Some(NSEventType::KeyDown) => pm_telemetry::Via::Shortcut,
                     _ => pm_telemetry::Via::Menu,
                 };
-                if self.send(Command { name: name.clone(), args: args.clone(), token: None }) {
+                let mut args = args.clone();
+                // The titlebar's button shows what would go or come first;
+                // with Option, and from the menu, it goes at once. A click
+                // made here only ever looks.
+                let made = crate::synthetic_click::firing();
+                if name == "sync"
+                    && sender.downcast_ref::<NSMenuItem>().is_none()
+                    && (made || !NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option))
+                {
+                    args = vec!["look".into()];
+                    args.extend(made.then(|| "only".into()));
+                }
+                if self.send(Command { name: name.clone(), args, token: None }) {
                     crate::telemetry::command(name, via);
                 }
             }
@@ -1205,6 +1270,11 @@ define_class!(
                 let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(sender));
                 OPEN_MENU.with(|m| m.borrow_mut().take());
             }
+        }
+        /// The branch in the bar: the project's branches, under it.
+        #[unsafe(method(showBranches:))]
+        fn show_branches(&self, _sender: &NSButton) {
+            self.send(Command { name: "sync.branches".into(), args: vec![], token: None });
         }
         /// A project tab in the toolbar: its window comes forward in the group.
         #[unsafe(method(selectTab:))]
@@ -1571,7 +1641,7 @@ impl Target {
     /// Everything the chrome's controls and menus do goes through here. False
     /// when it is only the person's to press and a click made here pressed it.
     fn send(&self, cmd: Command) -> bool {
-        if crate::synthetic_click::refuses(&cmd.name) {
+        if crate::synthetic_click::refuses(&cmd) {
             return false;
         }
         if let Some(tx) = &self.ivars().sender {
@@ -6168,6 +6238,15 @@ impl Host {
         }
     }
 
+    /// The branch the window's project is on, beside its name; `None` for a
+    /// project with nothing to branch from.
+    pub fn set_branch(&self, name: Option<String>) {
+        if *self.branch.borrow() != name {
+            *self.branch.borrow_mut() = name;
+            self.sync_tabs();
+        }
+    }
+
     pub fn set_agent_launcher(&mut self, snapshot: crate::agent_launcher::Snapshot) {
         if let Some(button) = agent_launcher_button(&self._toolbar) {
             button.publish(snapshot, self.tokens.clone());
@@ -8592,6 +8671,8 @@ pub struct Host {
     timeline_tool: RefCell<(&'static str, String)>,
     pub studio_flying: Rc<Cell<bool>>,
     flowchart: Option<flowchart::Popover>,
+    /// What a push sends or a pull brings, while it shows.
+    versions: Option<versions::Versions>,
     /// The Agent composer's chooser while it is open (PM-727).
     chooser: Option<agent_chooser::Chooser>,
     layer: metal::MetalLayer,
@@ -8611,6 +8692,8 @@ pub struct Host {
     _toolbar: Retained<NSToolbar>,
     export_activity: Option<ExportActivity>,
     sync: Option<SyncStatus>,
+    /// The branch of a shared project, beside its name.
+    branch: RefCell<Option<String>>,
     /// What the toolbar's Agent item shows, and the timer that turns its
     /// working ring.
     agent_status: AgentStatus,
@@ -8877,6 +8960,7 @@ impl Host {
             timeline_tool: RefCell::new((TOOLS[0].1, TOOLS[0].2.to_owned())),
             studio_flying: Rc::new(Cell::new(false)),
             flowchart: None,
+            versions: None,
             chooser: None,
             layer,
             viewer_transform: None,
@@ -8889,6 +8973,7 @@ impl Host {
             _toolbar: toolbar,
             export_activity: None,
             sync: None,
+            branch: RefCell::default(),
             agent_status: AgentStatus::default(),
             task_status: None,
             shown_task_status: None,
@@ -9181,6 +9266,9 @@ impl Host {
                             if chooser_key && chooser.key(&key) {
                                 return std::ptr::null_mut();
                             }
+                            return event.as_ptr();
+                        }
+                        if h.versions.as_ref().is_some_and(|open| open.owns(e)) {
                             return event.as_ptr();
                         }
                         if h.flowchart.as_ref().is_some_and(|p| {
@@ -10463,12 +10551,13 @@ impl Host {
             .as_ref()
             .map(|s| s.recent.clone())
             .unwrap_or_default();
+        let branch = self.branch.borrow().clone().filter(|_| title.as_ref().is_some_and(|(_, _, project)| *project));
         // The strip redraws when what it names, its state or Recent change.
         let mut marked: Vec<Tab> = title
             .iter()
             .map(|(name, sub, menu)| Tab {
                 window: 0,
-                title: format!("{name}\n{sub}"),
+                title: format!("{name}\n{sub}\n{}", branch.as_deref().unwrap_or_default()),
                 edited: !sub.is_empty(),
                 selected: *menu,
                 file: None,
@@ -10514,6 +10603,8 @@ impl Host {
             holder(0., home_width).addSubview(&self._delegate.ivars().home);
         }
         let mut x = home_width + TAB_GAP;
+        let branch = branch.map(|name| branch_cell(&name, room, height, target, t, mtm));
+        let room = room - branch.as_ref().map_or(0., |cell| cell.frame().size.width + TAB_GAP);
         if let Some((name, sub, menu)) = title {
             let agent = name.starts_with("● ");
             let name = name.strip_prefix("● ").unwrap_or(&name).to_owned();
@@ -10660,6 +10751,11 @@ impl Host {
                 cell.setAccessibilityElement(true);
                 cell.setAccessibilityLabel(Some(&NSString::from_str(&spoken)));
             }
+            holder(x, width).addSubview(&cell);
+            x += width + TAB_GAP;
+        }
+        if let Some(cell) = branch {
+            let width = cell.frame().size.width;
             holder(x, width).addSubview(&cell);
             x += width + TAB_GAP;
         }

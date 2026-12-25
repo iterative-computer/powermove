@@ -277,10 +277,12 @@ fn what_was_made_before_the_project_was_shared_still_has_its_place() {
     let two = s.saves("short");
     // The branch parts where it was made, though the others' past starts
     // later.
-    assert_eq!(s.history.parting(root, two).unwrap(), Some((one, false)));
-    assert_eq!(s.history.parting(two, root).unwrap(), Some((one, false)));
-    assert_eq!(s.history.parting(two, main).unwrap(), Some((one, true)));
-    assert_eq!(s.history.parting(root, s.theirs(&[], "theirs")).unwrap(), None);
+    assert_eq!(s.history.common(root, two).unwrap(), [one]);
+    assert_eq!(s.history.common(two, root).unwrap(), [one]);
+    assert_eq!(s.history.common(two, main).unwrap(), [one]);
+    assert!(s.history.common(root, s.theirs(&[], "theirs")).unwrap().is_empty());
+    // That is for this Mac alone: they aren't of one history.
+    assert_eq!(s.history.merge_base(root, two).unwrap(), None);
     // A merge that leaves that past here.
     let both = s.history.commit_merge(project("both"), [root], &me(), "Merged Short").unwrap();
     s.history.stands_for(both, two).unwrap();
@@ -295,7 +297,7 @@ fn what_was_made_before_the_project_was_shared_still_has_its_place() {
     // Merged again, only what is new since is.
     s.go(&short);
     let more = s.saves("more");
-    assert_eq!(s.history.parting(both, more).unwrap(), Some((two, false)));
+    assert_eq!(s.history.common(both, more).unwrap(), [two]);
 }
 
 #[test]
@@ -308,7 +310,7 @@ fn a_history_started_again_has_every_branch_go_on_from_it() {
     let two = s.saves("short");
     let again = s.theirs(&[], "one");
     s.history.note_cloud_branches(&[(BranchId::default(), String::new(), again)]).unwrap();
-    assert_eq!(s.history.parting(two, again).unwrap(), Some((one, false)));
+    assert_eq!(s.history.common(two, again).unwrap(), [one]);
     assert_eq!(s.history.newest_on(&BranchId::default()).unwrap(), Some(one));
 }
 
@@ -345,4 +347,93 @@ fn a_name_shows_all_it_says() {
     // The cloud counts an emoji as two, and half of one shows nothing.
     assert_eq!(label(&"🎬".repeat(40)).unwrap().encode_utf16().count(), LABEL);
     assert_eq!(label(&format!("{}👩‍👧", "x".repeat(61))).unwrap(), format!("{}👩", "x".repeat(61)));
+}
+
+/// Whatever became of them, two versions have in common the newest ones both
+/// go on from.
+#[test]
+fn what_two_versions_have_in_common_is_every_newest_one() {
+    let s = setup();
+    let mut seed = 7_u64;
+    let mut any = |below: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % below
+    };
+    s.saves("one");
+    let mut several = 0;
+    for round in 0..10 {
+        // Each version, and all it goes on from.
+        let mut made: Vec<(ObjectId, BTreeSet<ObjectId>)> = vec![];
+        for n in 0..14 {
+            let mut from = BTreeSet::new();
+            if n > 0 {
+                from.extend((0..any(3)).map(|_| made[any(n)].0));
+            }
+            let parents: Vec<_> = from.iter().copied().collect();
+            let id = s.theirs(&parents, &format!("{round} {n}"));
+            let mut all: BTreeSet<_> = [id].into();
+            if n > 0 && any(3) == 0 {
+                let whole = made[any(n)].0;
+                s.history.stands_for(id, whole).unwrap();
+                from.insert(whole);
+            }
+            all.extend(made.iter().filter(|(one, _)| from.contains(one)).flat_map(|(_, all)| all.clone()));
+            made.push((id, all));
+        }
+        for (one, of_one) in &made {
+            for (other, of_other) in &made {
+                let both: BTreeSet<_> = of_one & of_other;
+                let newest = both.iter().filter(|id| {
+                    !made.iter().any(|(later, all)| later != *id && both.contains(later) && all.contains(*id))
+                });
+                let newest: Vec<_> = newest.copied().collect();
+                several += usize::from(newest.len() > 1);
+                assert_eq!(s.history.common(*one, *other).unwrap(), newest);
+                assert_eq!(s.history.holds(*one, *other).unwrap(), of_one.contains(other));
+            }
+        }
+    }
+    assert!(several > 10, "{several}");
+}
+
+#[test]
+fn a_version_never_stands_for_one_that_goes_on_from_it() {
+    let s = setup();
+    let one = s.saves("one");
+    let two = s.saves("two");
+    s.history.stands_for(one, two).unwrap();
+    s.history.stands_for(two, one).unwrap();
+    assert_eq!((s.history.holds(one, two).unwrap(), s.history.log(9).unwrap().len()), (false, 2));
+    // What it stands for only ever grows.
+    let root = s.theirs(&[], "root");
+    s.history.stands_for(root, two).unwrap();
+    s.history.stands_for(root, one).unwrap();
+    s.history.stands_for(root, s.theirs(&[], "another")).unwrap();
+    assert!(s.history.holds(root, two).unwrap());
+}
+
+/// A save that says more of the newest version takes its place, unless
+/// something was made from it.
+#[test]
+fn a_version_another_branch_has_is_never_replaced() {
+    let s = setup();
+    let one = s.saves("one");
+    let short = s.history.make_branch("Short", one).unwrap();
+    s.go(&short);
+    let two = s.saves("short");
+    let again = |text: &str| {
+        let on = s.history.head().unwrap();
+        s.history.make(on, project(text), &me(), SAVED, None, true).unwrap().id()
+    };
+    let more = again("short, said better");
+    assert!(!s.history.holds(more, two).unwrap());
+    // Main took it in.
+    let both = s.history.commit_merge(project("both"), [one, more], &me(), "Merged Short").unwrap();
+    s.go(&BranchId::default());
+    let stage = s.history.stage().unwrap();
+    fs::write(stage.dir().join("document"), "both").unwrap();
+    stage.ready(both, None, "Merged Short", Brought::default(), serde_json::Value::Null).unwrap();
+    s.history.finish(&mut Switch(s.profile.path().join("film.pmv"))).unwrap();
+    s.go(&short);
+    assert!(s.history.holds(again("short, once more"), more).unwrap());
 }

@@ -1,8 +1,8 @@
 //! A shared project for tests and review launches: it stands as it is told
 //! to, takes a moment to push or pull, and asks the question it is told to
 //! ask. `powermove://review/collab/project/<state>` sets it.
-use super::extensions::Used;
-use crate::sharing::{Ask, AskedRender, Done};
+use super::{changes_panel::Way, compared::{Frame, Item, Pair, stretch}, extensions::Used};
+use crate::{sharing::{Ask, AskedRender, Done}, versions::Clip};
 use pm_cloud_client::{
     Error, Result,
     shared::{
@@ -10,6 +10,7 @@ use pm_cloud_client::{
     },
     transfer::{Fetched, Transfer},
     wire::{
+        avatar::Who,
         ExtensionCloudId, ExtensionId, Sha1, Uuid,
         library::Reaches,
         people::Role,
@@ -17,7 +18,12 @@ use pm_cloud_client::{
         sync::{Exposure, Guests, Stamp},
     },
 };
-use pm_kernel::project_merge::{Conflict, ConflictKind};
+use pm_kernel::{
+    project_changes::{About, Change, Kind, Shows},
+    project_merge::{Conflict, ConflictKind},
+};
+use pm_panel_timeline::render::Label;
+use pm_shell::versions::{Picture, Strip};
 use pm_project_history::undone::TakenOut;
 use serde_json::{Value, json};
 use std::{
@@ -36,8 +42,8 @@ pub fn project() -> Option<Arc<Made>> {
 }
 
 /// The states with a question, and what each asks.
-const ASKS: [&str; 14] = [
-    "from-here", "from-here-many", "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "takes-out", "joins", "keep-together", "exists", "guests-read",
+const ASKS: [&str; 16] = [
+    "from-here", "from-here-many", "secrets", "old-secrets", "old-files", "no-small-copy", "stays-here", "takes-out", "merge-takes-out", "undone", "joins", "keep-together", "exists", "guests-read",
     "guest-change", "conflicts",
 ];
 
@@ -46,8 +52,13 @@ pub struct Made {
     done: Mutex<bool>,
 }
 fn stamp(name: &str) -> Stamp {
-    let user = json!({"id": name.to_lowercase(), "name": name});
+    let first = name.split(' ').next().unwrap_or_default().to_lowercase();
+    let first = if first == "robin" { super::fake::ME.to_owned() } else { first };
+    let user = json!({"id": first, "name": name, "avatar": super::fake::avatar(&first)});
     serde_json::from_value(json!({"user": user, "as": "member", "at": "2026-12-23T09:30:00.000Z"})).expect("a stamp")
+}
+fn who(name: &str) -> Who {
+    stamp(name).user.expect("somebody")
 }
 pub(super) fn extension(n: u32, id: &str) -> Extension {
     Extension {
@@ -159,6 +170,22 @@ fn question(state: &str) -> Option<Question> {
             others: 1,
             by: vec!["Ana Reyes".into(), "Kit Lindqvist".into()],
         }),
+        "merge-takes-out" => Question::MergeTakesOut {
+            branch: "Short Version".into(),
+            into: "Main".into(),
+            out: TakenOut {
+                restore: "1".into(),
+                names: vec!["Lower Third".into()],
+                others: 0,
+                by: vec!["Ana Reyes".into()],
+            },
+        },
+        "undone" => Question::Undone {
+            branch: "Short Version".into(),
+            into: "Main".into(),
+            changes: 2,
+            by: vec!["Ana Reyes".into()],
+        },
         "joins" => Question::Joins {
             workspace: "Studio".into(),
             extensions: vec![
@@ -264,10 +291,121 @@ fn change() -> (ExtensionCloudId, ExtensionId, Sha1, Guests) {
     let Extension { cloud_id, id, tree } = extension(72, "soft-glow");
     (cloud_id, id, tree, vec![stamp("Kit Lindqvist")].into())
 }
+/// Somebody, who else is in the project, and what `by` and this person changed.
+pub fn changes(way: Way, by: &[Who]) -> (Who, Vec<Who>, Vec<Item>) {
+    let state = project().map(|made| made.state.clone()).unwrap_or_default();
+    let change = |layer: &str, name: &str, did: &str, spans: [Option<[f64; 2]>; 2]| Change {
+        kind: match did {
+            "added" => Kind::Added,
+            "removed" => Kind::Removed,
+            _ => Kind::Changed,
+        },
+        about: About::Layer,
+        layer_type: Some(layer.into()),
+        id: name.into(),
+        name: name.into(),
+        line: format!("{name}: {did}"),
+        parts: vec![],
+        place: None,
+        spans,
+        shows: match (layer, spans) {
+            ("audio", _) => Shows::Clip,
+            (_, [Some(was), Some(is)]) if was != is => Shows::Clip,
+            _ => Shows::Picture,
+        },
+    };
+    let stays = [Some([2., 8.]); 2];
+    let theirs = match state.as_str() {
+        "many" => (0..40usize)
+            .map(|n| match (n % 5, n as f64) {
+                (0 | 1, at) => change("video", &format!("Harbour {}.mov", n + 1), "moved 3 s later", [Some([at, at + 4.]), Some([at + 3., at + 7.])]),
+                (2, at) => change("video", &format!("Pier {}.mov", n + 1), &format!("{}.5 s shorter", n % 3 + 1), [Some([at, at + 6.]), Some([at, at + 4.5 - at % 3.])]),
+                (3, at) => change("text", &format!("Caption {}", n + 1), "new text", [Some([at, at + 3.]); 2]),
+                (_, at) => change("audio", &format!("Gulls {}", n + 1), "added", [None, Some([at, at + 5.])]),
+            })
+            .collect(),
+        "long" => vec![
+            change("video", "Harbour at dawn, second unit, camera B, take 14, colour checked (final final).mov", "1.2 s shorter", [Some([0., 6.]), Some([0., 4.8])]),
+            change("text", "Opening title with the name of the ferry and the year it was built", "Outline Width 0 → 2.5 and Letter Spacing 0 → 12", stays),
+        ],
+        _ => vec![
+            change("text", "Title", "new text", stays),
+            change("video", "Crossing Wide.mov", "1.2 s shorter", [Some([0., 6.]), Some([0., 4.8])]),
+            change("audio", "Harbour Bells", "added", [None, Some([1., 7.])]),
+            change("image", "Logo", "Opacity 80% → 45%", stays),
+        ],
+    };
+    let mine = [
+        change("video", "Crane at Dusk.mov", "moved 3 s later", [Some([4., 9.]), Some([7., 12.])]),
+        change("text", "Lower Third", "removed", [Some([2., 6.]), None]),
+    ];
+    // Each person's together, as they are read.
+    let several = by.len().max(1);
+    let mut theirs: Vec<Item> =
+        theirs.into_iter().enumerate().map(|(n, change)| Item { change, by: by.get(n % several).map(|who| who.name.clone()), mine: false }).collect();
+    theirs.sort_by_key(|item| by.iter().position(|who| Some(&who.name) == item.by.as_ref()));
+    let mine: Vec<Item> = mine.into_iter().map(|change| Item { change, by: None, mine: true }).collect();
+    let mut others: Vec<Who> = ["Ana Reyes", "Kit Lindqvist"].map(who).into();
+    others.extend(by.iter().filter(|who| who.name == "Sam Okafor").cloned());
+    if state == "alone" {
+        others.clear();
+    }
+    let (come, go) = (matches!(way, Way::Pull | Way::Both), matches!(way, Way::Push | Way::Both));
+    let mut items = if come { theirs } else { vec![] };
+    items.extend(mine.into_iter().filter(|_| go));
+    (who("Robin Vale"), others, items)
+}
+/// Both sides of `shown`: `before.png` and `after.png` in the folder
+/// `PM_REVIEW_FRAMES` names, `tall-…` for "long", or a clip `w` points wide.
+pub fn pair(shown: Option<&Item>, (w, _): (f64, f64)) -> Pair {
+    let state = project().map(|made| made.state.clone()).unwrap_or_default();
+    let clip = shown.filter(|item| item.change.shows == Shows::Clip);
+    if let Some((item, [from, to])) = clip.and_then(|item| Some((item, stretch(&item.change)?))) {
+        let kind = item.change.layer_type.clone().unwrap_or_default();
+        let of = |span: Option<[f64; 2]>| {
+            let runs = span?.map(|at| (at - from) / (to - from));
+            let ring = |n: usize| {
+                let at = n as f64 / w / 2. * (to - from);
+                ((1. - (at % 1.5) / 1.6) * (0.55 + 0.15 * (n as f64 * 2.4).sin())) as f32
+            };
+            let wave = || vec![(0..((runs[1] - runs[0]) * w * 2.) as usize).map(ring).collect()];
+            Some(Clip {
+                label: Label::for_layer(&kind, None),
+                strip: Strip { name: item.change.name.clone(), runs, wave: (kind == "audio").then(wave), ..Strip::default() },
+                gain: 1.,
+                here: true,
+            })
+        };
+        let [before, after] = item.change.spans.map(|span| Frame::Clip(of(span)));
+        return Pair { before, after, lacks: None };
+    }
+    let around = |of: Option<[f64; 2]>| {
+        of?;
+        let [x, y, w, h] = match shown?.change.layer_type.as_deref()? {
+            "text" => [0.24, 0.31, 0.58, 0.16],
+            _ => return None,
+        };
+        Some([[x, y], [x + w, y], [x + w, y + h], [x, y + h]])
+    };
+    let of = |side: &str, span| {
+        let tall = if state == "long" { "tall-" } else { "" };
+        let folder = std::env::var_os("PM_REVIEW_FRAMES")?;
+        let file = std::path::Path::new(&folder).join(format!("{tall}{side}.png"));
+        Some(Frame::Drawn(Picture(Arc::new(std::fs::read(file).ok()?)), around(span)))
+    };
+    let [was, is] = shown.map_or([None; 2], |item| item.change.spans);
+    let before = of("before", was).unwrap_or_default();
+    let after = match state.as_str() {
+        "loading" => Frame::Drawing,
+        "missing" => Frame::Missing("No picture of this version".into()),
+        _ => of("after", is).unwrap_or_default(),
+    };
+    Pair { before, after, lacks: None }
+}
 impl Made {
     pub fn check(&self) -> Result<Option<State>> {
         let made = |ahead, changes, by: &[&str]| {
-            let behind = Behind { changes, extensions: vec![], by: by.iter().map(|s| (*s).to_owned()).collect() };
+            let behind = Behind { changes, extensions: vec![], by: by.iter().map(|name| who(name)).collect(), mine: false };
             State {
                 role: Role::Owner,
                 branch: Default::default(),
@@ -292,9 +430,11 @@ impl Made {
         }
         Ok(Some(match self.state.as_str() {
             "offline" => return Err(Error::Offline),
-            "pull" | "conflicts" | "missing" => made(0, 3, &["Ana Reyes"]),
+            "pull" | "conflicts" | "missing" | "loading" => made(0, 3, &["Ana Reyes"]),
+            "long" => made(0, 1, &["Ana Reyes"]),
+            "many" => made(0, 9, &["Ana Reyes", "Kit Lindqvist", "Sam Okafor"]),
             "both" => made(2, 1, &["Ana Reyes", "Sam Okafor"]),
-            "push" => made(2, 0, &[]),
+            "push" | "alone" => made(2, 0, &[]),
             state if ASKS.contains(&state) => made(2, 0, &[]),
             "up-to-date" | "extensions" | "small" => made(0, 0, &[]),
             _ => return Ok(None),
