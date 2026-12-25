@@ -277,7 +277,7 @@ pub async fn session_ended(signal: bool) {
     let _ = rx.recv().await;
 }
 /// System-relative time, in the column's short form.
-fn age(at: SystemTime) -> String {
+pub(crate) fn age(at: SystemTime) -> String {
     let minutes = at.elapsed().map_or(0, |e| e.as_secs() / 60);
     match minutes {
         0 => "Now".into(),

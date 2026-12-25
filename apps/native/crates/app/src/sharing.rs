@@ -96,8 +96,6 @@ pub enum Ask {
     RenameBranch(BranchId, String),
     /// For everyone who has it. Its versions stay in the history.
     RemoveBranch(BranchId),
-    /// Reads which of those can be put back.
-    ReadRemovedBranches,
     RestoreBranch(Removed),
     /// Names a version for everyone in the project; `None` takes its name.
     NameVersion(ObjectId, Option<String>),
@@ -149,7 +147,6 @@ impl Ask {
                 | Self::Merge { .. }
                 | Self::RenameBranch(..)
                 | Self::RemoveBranch(_)
-                | Self::ReadRemovedBranches
                 | Self::RestoreBranch(_)
                 | Self::NameVersion(..)
                 | Self::GoBack(_)
@@ -180,7 +177,6 @@ pub enum Done {
     Found(Vec<Found>),
     Reconnected,
     GuestChanges(Vec<GuestChange>),
-    RemovedBranches(Vec<Removed>),
     WentBack(WentBack),
     Settled,
     /// Asked of the person; ask again with the answers.
@@ -220,6 +216,8 @@ pub struct Status {
     downloads: Arc<Mutex<()>>,
     followed: bool,
     looking: bool,
+    /// Something changed while it was looked at: it is again after.
+    again: bool,
     looked: Option<Instant>,
 }
 impl Status {
@@ -279,6 +277,34 @@ impl Status {
                 self.closed |= matches!(&error, Error::Refused(refusal) if refusal.code == "not_found");
             }
         }
+    }
+    /// The project was saved, so there is something to push: one thing, until
+    /// it is counted. A look from before the save doesn't know of it.
+    fn saved(&mut self) {
+        self.again |= self.looking;
+        if let Some(state) = &mut self.state {
+            state.ahead = state.ahead.max(1);
+        }
+    }
+    /// How much there is to push, counted here. Whether the cloud is to be
+    /// asked instead: it may have come to what everyone has.
+    fn counted(&mut self, made: Option<usize>) -> bool {
+        // What runs looks for itself once it is done.
+        if self.running.is_some() {
+            return false;
+        }
+        if let (Some(made), Some(state)) = (made, &mut self.state) {
+            state.ahead = state.ahead.max(made);
+        }
+        made.is_none()
+    }
+    /// A look is over. Whether to look again: something changed meanwhile.
+    fn looked(&mut self, state: Result<Option<State>, Error>) -> bool {
+        (self.looking, self.looked) = (false, Some(Instant::now()));
+        if self.running.is_none() {
+            self.saw(state);
+        }
+        std::mem::take(&mut self.again)
     }
 }
 
@@ -667,6 +693,10 @@ impl Controller {
                         || this.playing();
                     cx.global::<Sharing>().busy.store(busy, Ordering::Relaxed);
                     this.show_sync(cx);
+                    let took = self::status(&name, cx).and_then(crate::collab::sync::took);
+                    if let Some(took) = took.filter(|_| this.sharing_name().as_deref() == Some(&*name)) {
+                        this.pull_took(took, false, cx);
+                    }
                     this.show_footage(cx);
                     cx.notify();
                     self::status(&name, cx)
@@ -774,9 +804,36 @@ impl Controller {
     pub(crate) fn look_again(&mut self, cx: &mut Context<Self>) {
         let name = self.sharing_name();
         if let Some(status) = name.and_then(|name| cx.global_mut::<Sharing>().projects.get_mut(&name)) {
-            status.looked = None;
+            (status.looked, status.again) = (None, status.looking);
         }
         self.look_at_sharing(cx);
+    }
+    /// The project was saved: whether that is something to push is counted
+    /// here, and doesn't wait for the cloud to be asked.
+    pub(crate) fn count_unsent(&mut self, cx: &mut Context<Self>) {
+        let (Some(name), Some(open)) = (self.sharing_name(), self.open_project()) else { return };
+        let Some(status) = cx.global_mut::<Sharing>().projects.get_mut(&name) else { return };
+        status.saved();
+        if status.state.is_none() {
+            return;
+        }
+        let work = cx.background_spawn(async move {
+            let kept = open.keeper.versioned(&open.project, Duration::from_secs(30)).ok()?;
+            let history = ProjectHistory::open(&open.profile, &open.project).ok()?;
+            let (made, unsent) = history.unsent_made().ok()?;
+            (kept && unsent).then_some(made)
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let made = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(status) = cx.global_mut::<Sharing>().projects.get_mut(&name) else { return };
+                if status.counted(made) {
+                    this.look_again(cx);
+                }
+                this.show_sync(cx);
+            });
+        })
+        .detach();
     }
     /// Asks the cloud who is ahead, unless that was just asked.
     pub(crate) fn look_at_sharing(&mut self, cx: &mut Context<Self>) {
@@ -795,15 +852,14 @@ impl Controller {
         let work = cx.background_spawn(async move { look() });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let state = work.await;
-            cx.update(|cx| {
-                if let Some(status) = cx.global_mut::<Sharing>().projects.get_mut(&name) {
-                    (status.looking, status.looked) = (false, Some(Instant::now()));
-                    if status.running.is_none() {
-                        status.saw(state);
-                    }
-                }
+            let again = cx.update(|cx| {
+                let status = cx.global_mut::<Sharing>().projects.get_mut(&name)?;
+                Some(status.looked(state))
             });
             let _ = this.update(cx, |this, cx| {
+                if again == Some(true) {
+                    this.look_again(cx);
+                }
                 this.sharing_changed(cx);
                 if this.sharing_name().as_deref() == Some(&*name) {
                     if let Some(blocked) = this.newly_blocked(cx) {
@@ -891,7 +947,6 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
             shared.remove_branch(branch)?;
             Done::Settled
         }
-        Ask::ReadRemovedBranches => Done::RemovedBranches(shared.removed_branches()?),
         Ask::RestoreBranch(branch) => {
             shared.restore_branch(branch)?;
             Done::Settled
@@ -925,6 +980,8 @@ enum Wanted {
     Open(String, std::sync::mpsc::SyncSender<Option<OpenProject>>),
     /// The account's calls, who they are and the project they have open.
     Account(String, std::sync::mpsc::SyncSender<Option<(Cloud, String, Link)>>),
+    /// An agent did something to the project that its window shows.
+    Changed(String),
     /// A sheet for the person. What they do comes back by its [`Told`].
     Sheet(String, serde_json::Value, Told),
 }
@@ -1049,6 +1106,8 @@ impl pm_mcp::sharing::Sharing for ForAgents {
             turn.did = matches!(status, Some("pushed" | "pulled" | "done"));
             let signed_in = !here.account.id.is_empty();
             turn.saw = signed_in.then(|| here.shared(By::Person, |shared| shared.check()));
+        } else if let Some(to) = WANTED.get().filter(|_| tool != "project_history") {
+            let _ = to.send_blocking(Wanted::Changed(project.to_owned()));
         }
         done.map_err(|e| pm_mcp::Error::invalid(e.to_string()))?;
         said.expect("called")
@@ -1109,6 +1168,11 @@ fn serve_agents(cx: &mut App) {
                     let account = crate::collab::cloud(cx).zip(me);
                     let _ = to.send(account.map(|(cloud, me)| (cloud, me, link.unwrap_or_default())));
                 }
+                Wanted::Changed(project) => {
+                    if let Some(editor) = agent::editor(&project, cx) {
+                        editor.update(cx, |c, cx| c.look_again(cx));
+                    }
+                }
                 Wanted::Sheet(project, request, told) => agent::ask(&project, request, told, cx),
             });
         }
@@ -1119,7 +1183,51 @@ fn serve_agents(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_cloud_client::{shared::Behind, wire::people::Role};
 
+    fn ahead(ahead: usize) -> State {
+        State {
+            role: Role::Member,
+            branch: Default::default(),
+            there: true,
+            removed: None,
+            newest: None,
+            arriving: false,
+            ahead,
+            behind: Behind::default(),
+            newer: Behind::default(),
+            pulls: vec![],
+            waiting: false,
+            guests_changes: vec![],
+            blocked: vec![],
+        }
+    }
+    /// An edit is something to push from the moment it is saved, and stays so
+    /// when a look that began before it comes back without it.
+    #[test]
+    fn a_saved_edit_is_there_to_push_at_once() {
+        let mut status = Status { state: Some(ahead(0)), looking: true, ..Status::default() };
+        status.saved();
+        assert_eq!(status.state.as_ref().unwrap().ahead, 1);
+        assert!(!status.counted(Some(3)));
+        assert_eq!(status.state.as_ref().unwrap().ahead, 3);
+        assert!(status.looked(Ok(Some(ahead(0)))), "it is looked at again");
+        assert!(!status.looked(Ok(Some(ahead(3)))), "and that is enough");
+        assert_eq!(status.state.as_ref().unwrap().ahead, 3);
+    }
+    /// An edit taken back leaves nothing to push: the cloud is asked.
+    #[test]
+    fn a_save_that_came_to_nothing_is_looked_at() {
+        let mut status = Status { state: Some(ahead(0)), ..Status::default() };
+        status.saved();
+        assert!(status.counted(None));
+        assert!(!status.looked(Ok(Some(ahead(0)))));
+        assert_eq!(status.state.unwrap().ahead, 0);
+        // A project nobody shares has nothing to push.
+        let mut alone = Status::default();
+        alone.saved();
+        assert!(alone.state.is_none());
+    }
     fn push() -> Ask {
         Ask::Push { answers: Answers::default(), workspace: None }
     }

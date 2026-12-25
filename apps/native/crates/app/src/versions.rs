@@ -16,7 +16,9 @@ use pm_kernel::{
     project_merge::{self, Choice},
 };
 use pm_model::{Value, shared_tree};
+use pm_panel_timeline::render::Label;
 use pm_project_history::{Files, ObjectId, ProjectHistory, Whole};
+use pm_shell::versions::{Picture, Strip};
 use pm_text::{
     font::FontBytes,
     host::FontsFor,
@@ -89,6 +91,16 @@ impl std::fmt::Display for NoFrame {
             Self::Failed(why) => why,
         })
     }
+}
+/// A layer in one version, as the timeline draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Clip {
+    /// Names its colour, which is the theme's.
+    pub label: Label,
+    pub strip: Strip,
+    pub gain: f64,
+    /// Its sound is on this Mac.
+    pub here: bool,
 }
 fn failed(why: impl std::fmt::Display) -> NoFrame {
     NoFrame::Failed(why.to_string())
@@ -208,20 +220,147 @@ impl Versions {
         Ok(frame)
     }
 
+    /// Where the layer `id` stands in the picture `want` asks for, its corners
+    /// in parts of the frame; `None` where it doesn't show.
+    pub(crate) fn outline(&self, want: &Want, id: &str) -> Option<[[f64; 2]; 4]> {
+        let drawable = self.drawable(&self.open().ok()?, want).ok()?;
+        let ((w, h), duration) = crate::poster::frame_of(&drawable.published);
+        let last = duration.map_or(f64::MAX, |d| (d - 1. / fps(&drawable.published)).max(0.));
+        let corners = crate::gizmo::outline(&drawable.published, id, want.time.clamp(0., last))?;
+        Some(corners.map(|[x, y]| [x / f64::from(w), y / f64::from(h)]))
+    }
+    /// The layer `id` as the timeline has it, from `from` to `to` in its
+    /// composition, over `w` points with frames `slot` points wide; `None`
+    /// where it isn't in this version.
+    pub(crate) fn clip(
+        &self,
+        want: &Want,
+        id: &str,
+        [from, to]: [f64; 2],
+        (w, slot): (f64, f64),
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Clip>, NoFrame> {
+        use pm_panel_timeline::waveform::{COLUMNS_PER_POINT, LOUDEST, Pyramid, mapped, native_peaks};
+        let drawable = match self.drawable(&self.open()?, want) {
+            Err(NoFrame::NoComposition) => return Ok(None),
+            drawable => drawable?,
+        };
+        let root = drawable.published.snapshot.root().ok_or_else(|| failed("The project is empty."))?;
+        let Some(at) = pm_kernel::model::find_layer(root, id) else { return Ok(None) };
+        let Some(layer) = pm_kernel::model::layer_at(root, &at) else { return Ok(None) };
+        fn plain(node: &pm_model::Node) -> &pm_model::Node {
+            node.get("v").unwrap_or(node)
+        }
+        let of = |key: &str| Some(plain(layer.get("d")?.get(key)?));
+        let number = |node: Option<&pm_model::Node>, or: f64| node.and_then(|node| crate::node_number(plain(node))).unwrap_or(or);
+        let word = |key: &str| layer.get(key).and_then(crate::node_string).unwrap_or_default();
+        let (starts, long) = (number(layer.get("from"), 0.), number(layer.get("dur"), 0.));
+        let (kind, trim) = (word("type"), number(of("trim"), 0.).max(0.));
+        let along = |at: f64| (at - from) / (to - from);
+        let on = |node: Option<&pm_model::Node>| node.is_some_and(|node| matches!(plain(node).kind(), pm_model::NodeKind::Bool(true)));
+        let hidden = layer.get("on").is_some_and(|node| matches!(node.kind(), pm_model::NodeKind::Bool(false)));
+        let mut clip = Clip {
+            label: Label::for_layer(kind, of("definition").and_then(crate::node_string)),
+            strip: Strip {
+                name: word("name").into(),
+                runs: [along(starts), along(starts + long)],
+                muted: on(of("audioMuted")) || (kind == "audio" && hidden),
+                ..Strip::default()
+            },
+            gain: number(of("gain"), 1.).max(0.),
+            here: true,
+        };
+        let asset = of("asset").and_then(crate::node_string);
+        // What of the file it plays when.
+        let map = crate::timeline_surface::time_map(&drawable.published, layer, at.comp_id.as_deref(), starts, long);
+        let source: Box<dyn Fn(f64) -> f64> = match &map {
+            Some(map) => Box::new(mapped(map, long)),
+            None => Box::new(move |t| t + trim),
+        };
+        let (first, last) = (from.max(starts), to.min(starts + long));
+        if kind == "audio" {
+            let mut wave = vec![vec![]];
+            let path = asset.and_then(crate::waveforms::source);
+            clip.here = path.is_some();
+            if let Some(path) = path.filter(|_| last > first) {
+                let record = asset.and_then(|asset| root.get("assets")?.get(asset));
+                let key = crate::waveforms::Key::of(path, record);
+                let _ = crate::waveforms::read(&key).recv_blocking();
+                if stop() {
+                    return Err(NoFrame::Stopped);
+                }
+                if let Some(Some(levels)) = crate::waveforms::lookup(&key) {
+                    let step = (to - from) / w / COLUMNS_PER_POINT;
+                    let count = ((last - first) / step).ceil() as usize;
+                    let read = |side: &Pyramid| -> Vec<f32> {
+                        let peaks = native_peaks(side, levels.rate, &*source, first - starts, step, count);
+                        peaks.into_iter().map(|peak| peak * LOUDEST).collect()
+                    };
+                    wave = match &levels.sides {
+                        Some(sides) => sides.iter().map(read).collect(),
+                        None => vec![read(&levels.combined)],
+                    };
+                }
+            }
+            clip.strip.wave = Some(wave);
+        }
+        let long_file = asset.map(|asset| number(root.get("assets").and_then(|all| all.get(asset)?.get("dur")), 0.)).filter(|dur| *dur > 0.);
+        if let (Some(asset), Some(all), "video") = (asset, long_file, kind) {
+            // The frames stand by what of the file they are, so a trim cuts
+            // them off and moves none.
+            let wide = (to - from) * slot / w;
+            let lead = if map.is_some() { 0. } else { trim % wide };
+            let mut at = starts - lead;
+            at += ((first - at) / wide).floor().max(0.) * wide;
+            let mut read: BTreeMap<usize, Option<Picture>> = BTreeMap::new();
+            while at < last {
+                if stop() {
+                    return Err(NoFrame::Stopped);
+                }
+                let of = source((at + wide / 2. - starts).clamp(0., long)) / all;
+                let n = ((of * 8.).max(0.) as usize).min(7);
+                let picture = read.entry(n).or_insert_with(|| {
+                    let png = fs::read(crate::media_thumbs::filmstrip_frame(asset, n)?).ok()?;
+                    Some(Picture(Arc::new(png)))
+                });
+                if let Some(picture) = picture {
+                    clip.strip.film.push(([along(at), along(at + wide)], picture.clone()));
+                }
+                at += wide;
+            }
+        }
+        Ok(Some(clip))
+    }
+
     /// What is different in `is` from `was`, in an editor's words
     /// ([`project_changes`]).
     pub(crate) fn changes(&self, was: &State, is: &State) -> Result<Vec<Change>, String> {
         let (was, is) = (self.files(was)?, self.files(is)?);
         project_changes::between(&was, &is).map_err(|e| e.to_string())
     }
-    /// What a merge would come to with `choices` so far; it holds this side
-    /// where nothing was chosen. For a clash drawn both ways, once with each.
-    pub(crate) fn merged(&self, sides: &Sides, choices: &BTreeMap<String, Choice>) -> Result<State, String> {
-        let files = |id| self.0.history.files(id).map_err(|e| e.to_string());
-        let base = sides.base.map(files).transpose()?.unwrap_or_default();
-        let (ours, theirs) = (files(sides.ours)?, files(sides.theirs)?);
-        let merged = project_merge::merge(&base, &ours, &theirs, choices);
-        Ok(State::Files(Arc::new(merged.map_err(|e| e.to_string())?.files)))
+    /// What a merge comes to with this side of every clash, and with the other
+    /// side of just one of them, a state each: its `ids` are those of
+    /// [`project_merge::Conflict`].
+    pub(crate) fn both_ways([base, ours, theirs]: &[Arc<Files>; 3], ids: &[Vec<String>]) -> Result<(State, Vec<State>), String> {
+        let mut choices: BTreeMap<String, Choice> = ids.iter().flatten().map(|id| (id.clone(), Choice::Ours)).collect();
+        let merged = |choices: &_| {
+            let merged = project_merge::merge(base, ours, theirs, choices).map_err(|e| e.to_string())?;
+            Ok::<_, String>(State::Files(Arc::new(merged.files)))
+        };
+        let kept = merged(&choices)?;
+        let other = ids.iter().map(|ids| {
+            ids.iter().for_each(|id| drop(choices.insert(id.clone(), Choice::Theirs)));
+            let state = merged(&choices);
+            ids.iter().for_each(|id| drop(choices.insert(id.clone(), Choice::Ours)));
+            state
+        });
+        let other = other.collect::<Result<_, _>>()?;
+        Ok((kept, other))
+    }
+    /// What a merge brings together: base, ours and theirs.
+    pub(crate) fn three(&self, sides: &Sides) -> Result<[Arc<Files>; 3], String> {
+        let of = |id| self.files(&State::Version(id));
+        Ok([sides.base.map(of).transpose()?.unwrap_or_default(), of(sides.ours)?, of(sides.theirs)?])
     }
     /// A state as versions hold a project.
     pub(crate) fn files(&self, state: &State) -> Result<Arc<Files>, String> {

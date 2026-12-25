@@ -261,6 +261,22 @@ pub fn apply_resolved_interactive(
     d
 }
 
+/// What stands before a row's label.
+pub enum RowMark<'a> {
+    Symbol(&'a str),
+    Person(&'a crate::avatar::Avatar),
+}
+impl<'a> From<&'a str> for RowMark<'a> {
+    fn from(symbol: &'a str) -> Self {
+        Self::Symbol(symbol)
+    }
+}
+impl<'a> From<&'a crate::avatar::Avatar> for RowMark<'a> {
+    fn from(avatar: &'a crate::avatar::Avatar) -> Self {
+        Self::Person(avatar)
+    }
+}
+
 /// One frame's control builder over a view's tokens and motion. Its controls
 /// draw no focus ring: a ring after a click read as a glitch. Fields keep
 /// their caret.
@@ -1062,11 +1078,12 @@ impl Kit {
     /// The default AppKit source-list row at medium sidebar size.
     pub const SIDEBAR_INSET: f32 = 10.;
 
-    /// The same source-list row in Home and utility windows.
-    pub fn nav_row(
+    /// The same source-list row in Home and utility windows, a symbol or
+    /// somebody's picture before its label.
+    pub fn nav_row<'a>(
         &self,
         id: impl Into<SharedString>,
-        symbol: &str,
+        mark: impl Into<RowMark<'a>>,
         label: String,
         count: Option<usize>,
         selected: bool,
@@ -1116,7 +1133,10 @@ impl Kit {
                 Some(n) => format!("{label}, {n}"),
                 None => label.clone(),
             })
-            .child(self.symbol(symbol, 16., Weight::Regular, sym_color))
+            .child(match mark.into() {
+                RowMark::Symbol(symbol) => self.symbol(symbol, 16., Weight::Regular, sym_color).into_any_element(),
+                RowMark::Person(avatar) => crate::avatar::element(avatar, 16.).into_any_element(),
+            })
             .child(div().flex_1().min_w_0().truncate().child(label))
             .children(count.map(|n| {
                 div()

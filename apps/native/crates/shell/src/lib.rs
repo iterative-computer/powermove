@@ -22,6 +22,8 @@ pub mod agent_menu;
 pub mod appkit;
 pub mod area;
 #[cfg(target_os = "macos")]
+pub mod avatar;
+#[cfg(target_os = "macos")]
 pub mod brand;
 pub mod control_plane;
 pub use control_plane::{
@@ -94,6 +96,7 @@ pub use native::{
 };
 #[cfg(target_os = "macos")]
 pub use native::agent_chooser::Spec as ChooserSpec;
+pub use native::versions;
 #[cfg(target_os = "macos")]
 pub use native::{
     ExtensionAddMenuItem, ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem,

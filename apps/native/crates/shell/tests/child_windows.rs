@@ -9,7 +9,7 @@
 fn main() {
     use gpui_macos::child_window::{
         apply, attach, follows_policy, forget, forget_sheet, forget_sheets_on,
-        hold_sheets_while_inactive, is_pending, restore_observed, sheet, sheet_pending, show,
+        hold_sheets_while_inactive, is_pending, leave, restore_observed, sheet, sheet_pending, show,
         show_pending, would_hold,
     };
     use objc2::{MainThreadMarker, MainThreadOnly, Message};
@@ -154,7 +154,13 @@ fn main() {
         "joins its parent when it shows"
     );
     assert!(follows_policy(&pop));
+    // Closing it takes it off the editor window before anything hides it: a
+    // panel open while the app stopped being active took the window with it.
+    leave(&pop);
+    assert!(pop.parentWindow().is_none() && !pop.hidesOnDeactivate() && !is_pending(&pop));
+    assert!(host.childWindows().is_none_or(|c| c.is_empty()));
     pop.orderOut(None);
+    assert!(host.isVisible(), "the editor window stays");
     host.orderOut(None);
 
     // SHEETS. A normal launch: a sheet asked for while the app is inactive

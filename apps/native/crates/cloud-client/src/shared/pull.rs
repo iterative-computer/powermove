@@ -5,7 +5,7 @@
 use super::{
     Answers, Asked, Link, Loaded, Settled, Shared, Step, Stop, Uses,
     ask::{Conflicts, Extension, Question, Side, Sides, font_clash},
-    check::Behind,
+    check::{Behind, makers},
     lines::author,
     lock::{EXTENSIONS, FONTS, FromStore, Lock, canonical},
     media::{self, Kind, Named, Places, named},
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    transfer::{Fetched, Phase, Wanted, fetch_files},
+    transfer::{Fetched, Phase, Took, Wanted, fetch_files},
     wire::{
         ExtensionCloudId, ExtensionId, Sha1, Sha256, Uuid,
         sync::{ExtensionLine, Refs, Stamp},
@@ -391,7 +391,7 @@ impl Shared<'_> {
         let choices = serde_json::to_vec(&pull.answers.extensions).map_err(media::here)?;
         std::fs::write(stage.dir().join(CHOICES), choices).map_err(media::here)?;
         let writes = serde_json::to_value(writes).map_err(media::here)?;
-        let brought = Brought { before: held, changes: behind.changes.max(1), by: behind.by };
+        let brought = Brought { before: held, changes: behind.changes.max(1), by: makers(&behind.by) };
         stage.ready(to, there.then_some(cloud), &label, brought, writes)?;
         self.finish(pull.answers)?;
         Ok(Round::Done(Pulled::Done(Arrived {
@@ -701,7 +701,7 @@ impl Shared<'_> {
             return Ok((label, behind));
         }
         if base != Some(cloud) {
-            (behind.changes, behind.by) = self.behind(link, base)?;
+            (behind.changes, behind.by, behind.mine) = self.behind(link, base)?;
         }
         behind.again(&undone.iter().collect::<Vec<_>>());
         // As the title bar counted them ([`Behind::count`]).
@@ -747,13 +747,13 @@ impl Shared<'_> {
         let (ours, files) = (self.history.files(from)?, self.history.files(cloud)?);
         shared_tree::check_format(&files).map_err(media::here)?;
         let (arrived, _) = self.bring_files(link, &ours, &files)?;
-        let (changes, by) = self.behind(link, None)?;
+        let (changes, by, _) = self.behind(link, None)?;
         for _ in 0..TRIES {
             let open = self.mac.open().map_err(Error::Here)?;
             let split = shared_tree::split(&open.project).map_err(media::here)?;
             let local = self.history.with_local(&split.local)?;
             let project = joined(self, &files, &local, &open.project, Some(cloud), &arrived)?;
-            let brought = Brought { before: pulled(&open.project), changes, by: by.clone() };
+            let brought = Brought { before: pulled(&open.project), changes, by: makers(&by) };
             self.history.note_pull(from, cloud, &brought)?;
             let label = "Open the shared version";
             let fonts = media::fonts(&files)?;
@@ -1023,7 +1023,7 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
             if Says::by(on, &shared.mac.open()?.project).list == pull.to.to_string() {
                 return Ok(());
             }
-            self.copies_as(pull, from)?;
+            self.copies_as(from)?;
         }
         // The person may have gone on working: what they did since is theirs.
         for _ in 0..TRIES {
@@ -1085,6 +1085,9 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
                     .map_err(said)?;
             }
             if shared.mac.replace(project, &fonts, &pull.label, open.at)? {
+                if let Some(from) = pull.from.filter(|_| pull.brought.changes > 0) {
+                    shared.transfer.took(Took { went: (from, pull.to), label: pull.label.clone() });
+                }
                 return Ok(());
             }
         }

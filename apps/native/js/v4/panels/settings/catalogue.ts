@@ -120,6 +120,8 @@ export interface Row {
   /** A second button before the action (Open Sign-In Page beside Cancel). */
   secondaryAction?: string;
   secondaryActionLabel?: string;
+  /** Somebody's picture before the label, as the host draws it. */
+  avatar?: string;
   /** A third, before those (Enter Code…, for a page that shows a code). */
   codeAction?: string;
   codeActionLabel?: string;

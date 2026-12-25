@@ -109,7 +109,7 @@ pub fn cdl_file(window: &NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
 }
 
 /// An open panel for one file of `types`, with `message`.
-fn typed_file(
+pub fn typed_file(
     window: &NSWindow,
     message: &str,
     types: &[&str],

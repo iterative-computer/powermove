@@ -2683,10 +2683,16 @@ impl Controller {
                 let held = |p: &pm_kernel::Published| pm_project_history::undone::pulled_in(&p.snapshot);
                 before.dirty != p.dirty || before.project != p.project || held(before) != held(&p)
             });
+        let saved = (self.published.as_ref())
+            .is_some_and(|before| before.dirty && !p.dirty && before.project == p.project);
         self.published = Some(p);
+        if saved {
+            self.count_unsent(cx);
+        }
         if push_changed {
             self.show_sync(cx);
         }
+        self.warm_changes(cx);
         if interface_changed {
             // Publication may be delivered while the shell is drawing. Never
             // lease the shell Editor synchronously from that callback.
@@ -5067,7 +5073,11 @@ impl Controller {
                         v.save_failed(&crate::lifecycle::reason(other), gone, cx)
                     }
                 }
+                let share = std::mem::take(&mut v.sync.share_saved);
                 v.refresh(cx);
+                if share && saved && close.is_none() {
+                    v.share_project(cx);
+                }
                 if let Some(intent) = close {
                     if saved {
                         v.complete_close(intent, cx);
@@ -5281,7 +5291,7 @@ impl Controller {
     }
     /// Whether the project saves to a file of its own (not only kept in
     /// the library).
-    fn has_file(&self) -> bool {
+    pub(crate) fn has_file(&self) -> bool {
         self.published.as_ref().is_some_and(|p| {
             p.session
                 .as_ref()
@@ -5349,8 +5359,11 @@ impl Controller {
                 }
                 if let Some(path) = path {
                     v.save(Some(path), cx);
-                } else if v.close_after_save.take().is_some() {
-                    v.cancel_close(cx);
+                } else {
+                    v.sync.share_saved = false;
+                    if v.close_after_save.take().is_some() {
+                        v.cancel_close(cx);
+                    }
                 }
             });
         })
@@ -6590,10 +6603,24 @@ impl Controller {
                 self.open_settings("project", window, cx);
             }
             // A sheet is answered before another is asked for.
-            "projectHistory" | "share" | "sync" if self.host.borrow().window.attachedSheet().is_some() => {}
+            "projectHistory" | "share" | "sync" | "newBranch" if self.host.borrow().window.attachedSheet().is_some() => {}
             "projectHistory" => self.project_history(cx),
             "share" => self.share_project(cx),
+            "sync" if cmd.args.first().is_some_and(|how| how == "look") => {
+                self.sync_looked(cmd.args.get(1).is_some(), cx)
+            }
             "sync" => self.sync_clicked(cx),
+            "sync.panel" => self.changes_panel(&cmd.args, cx),
+            "sync.branches" => self.branches_panel(&cmd.args, cx),
+            "sync.clash" => self.clash_panel(&cmd.args, cx),
+            "sync.history" => self.history_panel(&cmd.args, cx),
+            "version.go" | "version.branch" | "version.name" | "version.unname" => {
+                self.history_panel(&[cmd.name.trim_start_matches("version.").into()], cx)
+            }
+            "branch.rename" | "branch.remove" => {
+                self.branches_panel(&[cmd.name.trim_start_matches("branch.").into()], cx)
+            }
+            "newBranch" => self.new_branch(cx),
             "sync.pause" | "sync.resume" | "sync.stop" => self.sync_transfer(&cmd.name, cx),
             "actualSize" => self.step_zoom(1., Some(1.), window, cx),
             "viewer.zoom200" => self.step_zoom(1., Some(2.), window, cx),

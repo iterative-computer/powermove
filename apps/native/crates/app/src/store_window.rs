@@ -3049,7 +3049,7 @@ impl StoreWindow {
             .child(div().flex_1())
             .children(identity.map(|handle| {
                 self.kit()
-                    .nav_row("store-account", "person.crop.circle.fill", handle.clone(), None, false)
+                    .nav_row("store-account", &crate::cloud::avatar(cx), handle.clone(), None, false)
                     .debug_selector(|| "store-account".into())
                     .aria_label(handle)
             }))

@@ -2873,6 +2873,7 @@ const DOCUMENT: &[&str] = &[
     "projectHistory",
     "share",
     "sync",
+    "newBranch",
     "fitView",
     "prevEdge",
     "nextEdge",

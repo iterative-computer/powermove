@@ -6,7 +6,7 @@ use super::{
     *,
 };
 use pm_cloud_client::shared::{Earlier, GoBack, WentBack};
-use pm_ext_history::{History, origin::Origin};
+use pm_ext_history::{Choice, History, origin::Origin};
 use pm_project_history::BranchId;
 
 /// Glow in three places far enough apart to merge.
@@ -187,7 +187,7 @@ fn a_merge_brings_both_edits_of_a_copy() {
         let Question::Conflicts(conflicts) = &asked.question else { panic!("{asked:?}") };
         assert_eq!(conflicts.extensions.len(), 1, "{conflicts:?}");
         assert_eq!((desk.branch().as_str(), desk.runs("glow")), ("Short", Some(glow("Main", "", "Short again"))));
-        let theirs = |clash: &pm_ext_history::Clash| (clash.id.clone(), pm_ext_history::Choice::Theirs);
+        let theirs = |clash: &pm_ext_history::Clash| (clash.id.clone(), Choice::Theirs);
         let answers = Answers { extensions: conflicts.extensions[0].1.iter().map(theirs).collect(), ..Answers::default() };
         let done = desk.merge("Short", "Main", &answers);
         assert!(matches!(done, Pulled::Done(_)), "{done:?}");
@@ -330,7 +330,7 @@ impl Desk {
         self.follows();
     }
     fn follows(&self) {
-        self.shared(Shared::loads_follow).unwrap();
+        self.shared(|shared| shared.loads_follow()).unwrap();
     }
     /// Has line `n` of the Glow that loads say `text` when the project gets to
     /// step `at` from now. Its whole text then comes back.
@@ -350,32 +350,42 @@ impl Desk {
     }
 }
 
-/// Each merges the other's branch at once, and one then takes back what it
-/// had.
-#[test]
-fn what_was_taken_back_in_a_copy_after_merges_both_ways_stays_so() {
+/// Glow has `main` on Main and `short` on Short, both made from one. Sam merges
+/// Short into Main and Ada Main into Short, neither with the other's merge,
+/// and both are left with `both`: Main's where that is asked.
+fn both_ways(main: &str, short: &str, both: &str) -> Pair {
     let p = held();
-    p.one.push_as(None, yes_to_guests);
     p.one.change_extension("glow", "index.js", &glow("Main", "", ""));
     p.one.push_as(None, yes_to_guests);
     p.two.pull();
     p.two.state();
     p.two.switch("Short");
-    p.two.change_extension("glow", "index.js", &glow("Main", "", "Short's"));
+    p.two.change_extension("glow", "index.js", short);
     p.two.push();
     p.one.switch("Main");
-    p.one.change_extension("glow", "index.js", &glow("Main's", "", ""));
+    p.one.change_extension("glow", "index.js", main);
     p.one.push_as(None, yes_to_guests);
     p.one.state();
     p.two.switch("Main");
     p.two.pull();
     p.two.switch("Short");
-    // Neither has the other's merge.
-    for (desk, from, into) in [(&p.one, "Short", "Main"), (&p.two, "Main", "Short")] {
-        let done = desk.merge(from, into, &Answers::default());
-        assert!(matches!(done, Pulled::Done(_)), "{done:?}");
-        assert_eq!(desk.runs("glow"), Some(glow("Main's", "", "Short's")));
+    for (desk, from, into, mains) in [(&p.one, "Short", "Main", Choice::Ours), (&p.two, "Main", "Short", Choice::Theirs)] {
+        let mut answers = Answers::default();
+        if let Pulled::Ask(asked) = desk.merge(from, into, &answers) {
+            let Question::Conflicts(conflicts) = &asked.question else { panic!("{asked:?}") };
+            for clash in &conflicts.extensions[0].1 {
+                answers.extensions.insert(clash.id.clone(), mains.clone());
+            }
+            let done = desk.merge(from, into, &answers);
+            assert!(matches!(done, Pulled::Done(_)), "{done:?}");
+        }
+        assert_eq!(desk.runs("glow").as_deref(), Some(both));
     }
+    p
+}
+#[test]
+fn what_was_taken_back_in_a_copy_after_merges_both_ways_stays_so() {
+    let p = both_ways(&glow("Main's", "", ""), &glow("Main", "", "Short's"), &glow("Main's", "", "Short's"));
     p.one.change_extension("glow", "index.js", &glow("Main", "", "Short's"));
     p.one.push_as(None, yes_to_guests);
     p.two.push();
@@ -383,6 +393,21 @@ fn what_was_taken_back_in_a_copy_after_merges_both_ways_stays_so() {
     let done = p.one.merge("Short", "Main", &Answers::default());
     assert!(!matches!(done, Pulled::Ask(_)), "{done:?}");
     assert_eq!(p.one.runs("glow"), Some(glow("Main", "", "Short's")));
+}
+/// What both changed apart was settled the same way twice, and then taken
+/// back on one side: nothing says which of the two it is to be.
+#[test]
+fn a_copy_settled_in_merges_both_ways_and_taken_back_is_asked() {
+    let p = both_ways(&glow("Main's", "", ""), &glow("Short's", "", ""), &glow("Main's", "", ""));
+    p.one.change_extension("glow", "index.js", &glow("Main", "", ""));
+    p.one.push_as(None, yes_to_guests);
+    p.two.push();
+    p.one.state();
+    let done = p.one.merge("Short", "Main", &Answers::default());
+    let Pulled::Ask(asked) = &done else { panic!("{done:?}") };
+    let Question::Conflicts(conflicts) = &asked.question else { panic!("{asked:?}") };
+    assert_eq!(conflicts.extensions.len(), 1, "{conflicts:?}");
+    assert_eq!(p.one.runs("glow"), Some(glow("Main", "", "")));
 }
 
 /// Someone goes on with a copy while a switch is on its way.

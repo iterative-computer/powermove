@@ -732,7 +732,7 @@ fn edits_on_both_sides_merge() {
     p.one.push();
     // Ada is told, and has to pull before pushing.
     let state = p.two.state();
-    assert_eq!((state.behind.count(), state.behind.by), (1, vec!["Sam".to_owned()]));
+    assert_eq!((state.behind.count(), state.behind.by.iter().map(|who| who.name.as_str()).collect::<Vec<_>>()), (1, vec!["Sam"]));
     assert!(matches!(p.two.try_push(&Answers::default(), None), Pushed::PullFirst));
     let arrived = p.two.pull();
     assert_eq!(arrived.label, "Pulled 1 change from Sam");

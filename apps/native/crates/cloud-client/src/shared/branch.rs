@@ -30,7 +30,10 @@ use pm_project_history::{
     undone::Brought,
 };
 use pm_text::project_fonts::{self, FontsLock};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 const TRIES: usize = 5;
 
@@ -192,6 +195,7 @@ impl Shared<'_> {
                 let mut brings = Behind::default();
                 brings.again(&new);
                 let Behind { changes, by, .. } = brings;
+                let by = by.into_iter().map(|who| who.name).collect();
                 answers.reply(Question::Undone { branch: name.clone(), into: self.name_of(into)?, changes, by })?;
             }
             other = self.again(&other, &undone, answers, &mut conflicts)?;
@@ -535,7 +539,7 @@ fn taken(error: Error) -> Error {
 impl Finish<'_, '_> {
     /// Whether the copies are what was saved, which is what is merged or left:
     /// with one edited since, nothing is changed and it starts over.
-    pub(super) fn copies_as(&mut self, pull: &Journal, from: ObjectId) -> Done<()> {
+    pub(super) fn copies_as(&mut self, from: ObjectId) -> Done<()> {
         self.shared.loads_follow().map_err(said)?;
         if self.shared.copies_since(from).map_err(said)?.is_none() {
             return Ok(());
@@ -566,7 +570,7 @@ impl Finish<'_, '_> {
             self.back = true;
             return Err("The project changed in the meantime.".into());
         }
-        self.copies_as(pull, from)?;
+        self.copies_as(from)?;
         let local = history.with_local(&live.local).map_err(said)?;
         history.leave(&open.project).map_err(said)?;
         let list = |at| {

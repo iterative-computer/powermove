@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use pm_kernel::commands::comments::{CommentAuthor, NewComment};
 use pm_kernel::commands::comps::{CompCommand, NewComp, PrecomposeMode};
+use pm_kernel::commands::content::ContentCommand;
 use pm_kernel::commands::effects::{AddEffect, EffectDefinition, EffectPatch, ParamDefinition};
 use pm_kernel::commands::keyframes::KeyframeCommand;
 use pm_kernel::commands::layers::{AddLayer, LayerPatch, ParentChange};
@@ -751,6 +752,31 @@ fn a_value_is_said_as_the_app_shows_it() {
             ("Rotation".to_owned(), both("5°", "12°"))
         ]
     );
+}
+
+#[test]
+fn how_loud_a_sound_is_is_said_in_decibels() {
+    let with = |gain: Option<f64>| {
+        let mut store = base();
+        apply(&mut store, add("main", "sound", "audio", r#"{"asset":"pic"}"#));
+        if let Some(gain) = gain {
+            let mut patch = Map::new();
+            patch.insert("gain", Value::from(gain));
+            let layer_id = "sound".into();
+            let time = 0.;
+            apply(&mut store, ContentCommand::Set { layer_id, patch, time }.into());
+        }
+        tree(&value(&store))
+    };
+    let said = |ours: f64, theirs: f64| {
+        let (base, ours, theirs) = (with(None), with(Some(ours)), with(Some(theirs)));
+        let (merged, _) = Case { base, ours, theirs }.check();
+        let conflict = one(&merged);
+        assert_eq!(conflict.property.as_deref(), Some("Gain"));
+        conflict.said.clone().map(Option::unwrap)
+    };
+    assert_eq!(said(0.501, 1.396), ["\u{2212}6 dB", "2.9 dB"]);
+    assert_eq!(said(0., 0.99999), ["Silent", "0 dB"], "never minus nothing");
 }
 
 #[test]

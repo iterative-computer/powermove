@@ -200,6 +200,7 @@ RESOURCES = {
     "Credits.rtf": "bundle/Credits.rtf",
     "Distortion Waves License.txt": "bundle/Distortion Waves License.txt",
     "Pierre Icons License.txt": "crates/shell/icons/pierre/LICENSE",
+    "Winkfold Avatars License.txt": "crates/shell/assets/avatars/LICENSE",
 }
 
 

@@ -236,6 +236,17 @@ pub fn forget(window: &NSWindow) {
     });
 }
 
+/// A child window is closing: off its parent at once, while it may still
+/// fade. AppKit hides it when the app stops being active, and a child that is
+/// hidden takes its parent (the editor window) off screen with it.
+pub fn leave(window: &NSWindow) {
+    forget(window);
+    if let Some(parent) = window.parentWindow() {
+        parent.removeChildWindow(window);
+    }
+    window.setHidesOnDeactivate(false);
+}
+
 /// The app became active: the child windows and then the sheets that waited
 /// show now.
 pub fn show_pending() {

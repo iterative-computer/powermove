@@ -1358,6 +1358,7 @@ impl Backend {
                     Some(
                         "account.sign-in"
                             | "account.sign-out"
+                            | "account.picture"
                             | "account.delete"
                             | "account.subscribe"
                             | "account.portal"
@@ -1370,6 +1371,7 @@ impl Backend {
                 let name = match action["action"].as_str() {
                     Some("account.sign-in") => "cloudSignIn".to_owned(),
                     Some("account.sign-out") => "cloudSignOut".to_owned(),
+                    Some("account.picture") => "accountPicture".to_owned(),
                     Some("account.portal") => "cloudPortal".to_owned(),
                     Some("account.checkout-cancel") => "cloudCheckoutCancel".to_owned(),
                     Some("account.billing-refresh") => "cloudBilling".to_owned(),
@@ -1611,6 +1613,9 @@ pub(crate) fn cloud_rows(cloud: &Value) -> Vec<Value> {
     account["target"] = json!(identity);
     account["action"] = json!("account.sign-out");
     account["actionLabel"] = json!("Sign Out");
+    account["avatar"] = cloud["avatar"].clone();
+    account["secondaryAction"] = json!("account.picture");
+    account["secondaryActionLabel"] = json!("Change Picture…");
     if identity != email {
         account["detail"] = json!(email);
     }

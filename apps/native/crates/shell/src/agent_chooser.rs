@@ -181,43 +181,43 @@ impl Spec {
 
 /// The menus' sizes, all from tokens (the model card measured against
 /// Capy's picker in the lane notes).
-struct Shape {
+pub(super) struct Shape {
     /// The gap between the rail and the card.
-    gutter: f64,
+    pub(super) gutter: f64,
     /// Room round the surfaces for their shadows, inside the clear panel.
-    shadow: f64,
-    rail: f64,
-    tile: f64,
-    tile_gap: f64,
-    rail_icon: f64,
-    list: f64,
+    pub(super) shadow: f64,
+    pub(super) rail: f64,
+    pub(super) tile: f64,
+    pub(super) tile_gap: f64,
+    pub(super) rail_icon: f64,
+    pub(super) list: f64,
     /// The most the model list grows to; it scrolls past it.
-    most: f64,
-    search: f64,
-    heading: f64,
-    row: f64,
+    pub(super) most: f64,
+    pub(super) search: f64,
+    pub(super) heading: f64,
+    pub(super) row: f64,
     /// A usage monitor line.
-    fact: f64,
-    control: f64,
-    mark: f64,
-    title_mark: f64,
+    pub(super) fact: f64,
+    pub(super) control: f64,
+    pub(super) mark: f64,
+    pub(super) title_mark: f64,
     /// A surface's leading content inset (the mark column starts here).
-    inset: f64,
+    pub(super) inset: f64,
     /// How far a row's highlight stands in from the surface's sides.
-    lane: f64,
+    pub(super) lane: f64,
     /// The gap between two rows' highlights.
-    list_gap: f64,
-    gap: f64,
-    pad: f64,
-    radius: f64,
-    line: f64,
+    pub(super) list_gap: f64,
+    pub(super) gap: f64,
+    pub(super) pad: f64,
+    pub(super) radius: f64,
+    pub(super) line: f64,
     /// The list's scroll fades.
-    fade: f64,
+    pub(super) fade: f64,
     /// The menu's distance from the pill.
-    offset: f64,
+    pub(super) offset: f64,
 }
 impl Shape {
-    fn new(t: &Tokens) -> Self {
+    pub(super) fn new(t: &Tokens) -> Self {
         let m = &t.metrics;
         // A hairline: half a point on a Retina screen, a point at 1x.
         let scale = MainThreadMarker::new()
@@ -642,7 +642,7 @@ fn light(state: &Rc<RefCell<State>>) {
     }
 }
 
-fn mark(name: &str, points: f64, ink: u32, mtm: MainThreadMarker) -> Retained<NSImageView> {
+pub(super) fn mark(name: &str, points: f64, ink: u32, mtm: MainThreadMarker) -> Retained<NSImageView> {
     let image = crate::icons::glyph(name)
         .and_then(|g| glyph_image(g, points, ""))
         .unwrap_or_else(|| {
@@ -661,13 +661,13 @@ fn mark(name: &str, points: f64, ink: u32, mtm: MainThreadMarker) -> Retained<NS
     view
 }
 
-fn rule(frame: NSRect, t: &Tokens, mtm: MainThreadMarker) -> Retained<NSBox> {
+pub(super) fn rule(frame: NSRect, t: &Tokens, mtm: MainThreadMarker) -> Retained<NSBox> {
     let line = filled_box(mtm, frame, &native_color(t.colors.separator));
     line.setAccessibilityElement(false);
     line
 }
 
-fn tile(frame: NSRect, fill: u32, radius: f64, mtm: MainThreadMarker) -> Retained<NSBox> {
+pub(super) fn tile(frame: NSRect, fill: u32, radius: f64, mtm: MainThreadMarker) -> Retained<NSBox> {
     let tile = filled_box(mtm, frame, &native_color(fill));
     tile.setCornerRadius(radius);
     tile.setAccessibilityElement(false);
@@ -713,7 +713,7 @@ fn fitting(view: &NSView) -> NSSize {
 
 /// One of the menus' floating surfaces: the floating token, a hairline
 /// edge, the nested corner and the menu elevation's drop shadow.
-fn surface(frame: NSRect, t: &Tokens, shape: &Shape, mtm: MainThreadMarker) -> Retained<NSBox> {
+pub(super) fn surface(frame: NSRect, t: &Tokens, shape: &Shape, mtm: MainThreadMarker) -> Retained<NSBox> {
     let surface = tile(frame, t.colors.floating, shape.radius, mtm);
     surface.setBorderWidth(shape.line);
     surface.setBorderColor(&native_color(t.colors.separator));
@@ -763,7 +763,10 @@ fn fades(state: &Rc<RefCell<State>>) {
     let Some(scroll) = state.borrow().scroll.clone() else {
         return;
     };
-    let fade_h = Shape::new(&state.borrow().tokens).fade;
+    soft_ends(&scroll, Shape::new(&state.borrow().tokens).fade);
+}
+/// Fades `scroll` out over `fade_h` at either end that has more past it.
+pub(super) fn soft_ends(scroll: &NSScrollView, fade_h: f64) {
     let shown = scroll.contentSize().height;
     let (top, bottom) = scroll.documentView().map_or((false, false), |doc| {
         let y = scroll.contentView().bounds().origin.y;
@@ -801,9 +804,10 @@ fn fades(state: &Rc<RefCell<State>>) {
         NSNumber::new_f64(1. - edge),
         NSNumber::new_f64(1.),
     ])));
-    // The scroll view's layer is flipped: its top edge is 1.
-    fade.setStartPoint(NSPoint::new(0.5, 1.));
-    fade.setEndPoint(NSPoint::new(0.5, 0.));
+    // Its top edge is 0 only among layers that are flipped.
+    let first = if layer.contentsAreFlipped() { 0. } else { 1. };
+    fade.setStartPoint(NSPoint::new(0.5, first));
+    fade.setEndPoint(NSPoint::new(0.5, 1. - first));
     fade.setFrame(NSRect::new(NSPoint::ZERO, scroll.frame().size));
     unsafe { layer.setMask(Some(&fade)) };
 }
@@ -1399,7 +1403,7 @@ impl Chooser {
 }
 
 /// The part of `a` inside `b` (`a` when they do not meet).
-fn intersection(a: NSRect, b: NSRect) -> NSRect {
+pub(super) fn intersection(a: NSRect, b: NSRect) -> NSRect {
     let x = a.origin.x.max(b.origin.x);
     let y = a.origin.y.max(b.origin.y);
     let r = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
