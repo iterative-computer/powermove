@@ -875,7 +875,7 @@ mod tests {
             (&own, json!({"do": "join", "invite": fake::id(9)}), "no such invite"),
             (&own, json!({"do": "render", "who": "Ana Reyes"}), "isn’t shared yet"),
             (&team, json!({"do": "render", "who": "me"}), "no such person to ask"),
-            (&team, json!({"do": "render", "who": "Sam Okafor"}), "Sam Okafor’s Mac doesn’t have Interview Take 2.mov"),
+            (&team, json!({"do": "render", "who": "Sam Okafor"}), "Sam Okafor’s Mac doesn’t have “Interview Take 2.mov”"),
             (&team, json!({"do": "render", "who": "kit"}), "hasn’t had Powermove open"),
             (&team, json!({"do": "render", "who": "ana", "video": {"width": 640}}), "custom size"),
             (&own, json!({"do": "yes"}), "isn’t something to ask for"),

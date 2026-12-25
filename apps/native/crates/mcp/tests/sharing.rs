@@ -105,9 +105,9 @@ fn everything_the_api_says_to_ask_for_reaches_the_app() {
     known.sort();
     assert_eq!(said, known);
     let (mut session, app, _profile) = session();
-    let asks = "pm.sharing.ask({ do: 'render', who: 'Ana', video: { format: 'prores', profile: 'hq', range: 'work' } })";
+    let asks = "pm.sharing.ask({ do: 'render', who: 'Ana', video: { format: 'prores', profile: '422hq', range: 'work' } })";
     script(&mut session, &format!("return await {asks};"));
-    let video = json!({"format": "prores", "profile": "hq", "range": "work"});
+    let video = json!({"format": "prores", "profile": "422hq", "range": "work"});
     assert_eq!(app.called(), [("ask_person".to_owned(), json!({"do": "render", "who": "Ana", "video": video}))]);
 }
 #[test]
