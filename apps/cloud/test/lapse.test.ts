@@ -193,7 +193,7 @@ test('whatever is unclear keeps it: Stripe says it is paid, or nothing; mail fai
     await t.pass(10);
     expect(await t.fate(file)).toBe('stored');
     expect(error.mock.calls.some(([what]) => what === 'storage: Stripe says it is paid for')).toBe(true);
-  } finally { error.mockRestore(); }
+  } finally { error.mockRestore(); await data.db.execute(sql`drop function if exists deaf cascade`); }
 }));
 
 test('a file that went and is sent again is the workspace\'s own; the sweep alone never deletes what a lapse took', on(async (t, data) => {
