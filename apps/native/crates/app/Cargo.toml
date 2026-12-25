@@ -144,10 +144,6 @@ path = "../store-host"
 path = "../../../../engine/crates/pm-media"
 [dev-dependencies.pm-render]
 path = "../../../../engine/crates/pm-render"
-# Parallel test fixtures wait for a compiler slot (pm-glsl `test-admission`).
-[dev-dependencies.pm-glsl]
-path = "../../../../engine/crates/pm-glsl"
-features = ["test-admission"]
 # Tests read the shell's panel rects; a release test build has them only so.
 [dev-dependencies.pm-shell]
 path = "../shell"

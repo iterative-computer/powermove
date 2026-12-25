@@ -589,6 +589,9 @@ impl Automation {
             }
             None => images,
         };
+        if let Some(left) = result["leftOut"].as_array().filter(|l| !l.is_empty()) {
+            value["leftOut"] = json!(left);
+        }
         if !past_end.is_empty() {
             value["pastEnd"] = json!({"asked":past_end,"lastFrame":last,"duration":duration});
         }

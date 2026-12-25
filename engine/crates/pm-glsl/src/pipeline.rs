@@ -86,8 +86,6 @@ pub enum FailureStage {
     NagaMsl,
     /// Translation did not finish within its deadline.
     Deadline,
-    /// All compiler process slots are occupied (there is no waiting queue).
-    CompilerBusy,
     /// The helper is missing, crashed, or violated the IPC protocol.
     CompilerProcess,
     /// Compiler resident memory exceeded its budget.
@@ -115,7 +113,6 @@ impl FailureStage {
             FailureStage::NagaValidate => "naga-validate",
             FailureStage::NagaMsl => "naga-msl",
             FailureStage::Deadline => "deadline",
-            FailureStage::CompilerBusy => "compiler-busy",
             FailureStage::CompilerProcess => "compiler-process",
             FailureStage::CompilerResources => "compiler-resources",
             FailureStage::Metal => "metal",
@@ -139,8 +136,7 @@ impl FailureStage {
     pub fn retryable(self) -> bool {
         matches!(
             self,
-            FailureStage::CompilerBusy
-                | FailureStage::CompilerProcess
+            FailureStage::CompilerProcess
                 | FailureStage::CompilerResources
                 | FailureStage::Deadline
         )

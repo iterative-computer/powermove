@@ -1772,6 +1772,7 @@ pub(crate) fn frame_renderer(
                 resources,
                 request.fonts.as_ref(),
             )
+            .map(|(png, _)| png)
             .map_err(|e| e.to_string())
         },
     ))
@@ -1866,7 +1867,8 @@ fn never() -> bool {
     false
 }
 const CAPTURE_STOPPED: &str = "The frame capture was stopped";
-/// Renders one frame; `stop` cancels the export (a stopped task, a deadline).
+/// Renders one frame, with what it leaves out; `stop` cancels the export (a
+/// stopped task, a deadline).
 /// Who asked for a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Capture {
@@ -1920,7 +1922,7 @@ fn frame(
     capture: Capture,
     resources: Resources,
     fonts: Option<&FontsFor>,
-) -> AnyResult<Vec<u8>> {
+) -> AnyResult<(Vec<u8>, Vec<String>)> {
     let studio_quality = capture.studio_quality(published, size);
     frame_with(
         jobs,
@@ -1952,7 +1954,7 @@ fn frame_with(
     studio_quality: Option<serde_json::Value>,
     resources: Resources,
     fonts: Option<&FontsFor>,
-) -> AnyResult<Vec<u8>> {
+) -> AnyResult<(Vec<u8>, Vec<String>)> {
     let rate = pm_time::rate_from_document(None, fps)?.rate;
     let start = pm_time::ticks_from_seconds(time)?;
     let span = rate.den() as f64 / rate.num() as f64;
@@ -2012,7 +2014,7 @@ fn frame_with(
         let left_out = notes.iter().any(|n| n.starts_with("Exported without"));
         poster_left_out(&published.project, left_out);
     }
-    first_png(&directory)
+    Ok((first_png(&directory)?, notes))
 }
 /// Projects whose last poster left offline media out.
 static POSTER_LEFT_OUT: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
@@ -2036,6 +2038,12 @@ pub(crate) fn poster_missed_media(project: &str) -> bool {
 /// How long a stopped still batch may take to finish the frame it is
 /// drawing and write those drawn before it is cancelled.
 const STOPPED_BATCH_GRACE: Duration = Duration::from_secs(2);
+/// Frames drawn, as PNGs in order.
+struct Drawn {
+    frames: Vec<Vec<u8>>,
+    /// What the project holds and they leave out, each named once.
+    left_out: Vec<String>,
+}
 /// Frames of `published` at `times` for an agent's look, in order. One job
 /// process draws them all, so effect shaders (a grade's compiled from
 /// source), opened and seeked media, and for 3D MetalFX, Studio shaders,
@@ -2054,7 +2062,7 @@ fn frames(
     resources: &Resources,
     budget: Option<Duration>,
     stop: &(dyn Fn() -> bool + Sync),
-) -> AnyResult<Vec<Vec<u8>>> {
+) -> AnyResult<Drawn> {
     let rate = pm_time::rate_from_document(None, fps)?.rate;
     let still_ticks: Vec<i64> = times
         .iter()
@@ -2134,7 +2142,7 @@ fn frames(
         std::thread::sleep(Duration::from_millis(4));
     }
     let stopped = stopped || stop();
-    let (directory, _) = match finished(handle) {
+    let (directory, left_out) = match finished(handle) {
         Ok(done) => done,
         Err(_) if stopped => anyhow::bail!(CAPTURE_STOPPED),
         Err(error) => return Err(error.into()),
@@ -2154,10 +2162,13 @@ fn frames(
             times.len()
         );
     }
-    files
-        .into_iter()
-        .map(|path| Ok(std::fs::read(path)?))
-        .collect()
+    Ok(Drawn {
+        frames: files
+            .into_iter()
+            .map(|path| Ok(std::fs::read(path)?))
+            .collect::<AnyResult<_>>()?,
+        left_out,
+    })
 }
 fn first_png(directory: &Path) -> AnyResult<Vec<u8>> {
     let mut frames = std::fs::read_dir(directory)?
@@ -3310,7 +3321,8 @@ impl EngineHook for EngineJobs {
                     resources,
                     None,
                 )
-                .map_err(failed)?,
+                .map_err(failed)?
+                .0,
             )
         } else {
             None
@@ -3360,7 +3372,7 @@ impl EngineHook for EngineJobs {
         // Media Offline card. Nothing caches these stills.
         let resources = self.resources(&published, true, &stop).map_err(failed)?;
         let size = Size::new(width, height);
-        let images: Vec<String> = frames(
+        let drawn = frames(
             self,
             &published,
             fps,
@@ -3371,12 +3383,14 @@ impl EngineHook for EngineJobs {
             None,
             &stop,
         )
-        .map_err(failed)?
-        .iter()
-        .map(|bytes| format!("data:image/png;base64,{}", base64(bytes)))
-        .collect();
+        .map_err(failed)?;
+        let images: Vec<String> = drawn
+            .frames
+            .iter()
+            .map(|bytes| format!("data:image/png;base64,{}", base64(bytes)))
+            .collect();
         // Stopped: the frames finished by then, in order.
-        Ok(json!({"times":request.times[..images.len()],"images":images}))
+        Ok(json!({"times":request.times[..images.len()],"images":images,"leftOut":drawn.left_out}))
     }
     fn resolve_media(&self, request: &MediaRequest) -> Result<MediaSource> {
         let path = self.original(request)?;
@@ -3692,12 +3706,14 @@ impl EngineHook for EngineJobs {
             Some(Duration::from_secs(45)),
             &stop,
         )
-        .map_err(failed)?
-        .iter()
-        .map(|bytes| decode_png(bytes))
-        .collect::<AnyResult<Vec<_>>>()
         .map_err(failed)?;
-        let mut left = &drawn[..];
+        let cells = drawn
+            .frames
+            .iter()
+            .map(|bytes| decode_png(bytes))
+            .collect::<AnyResult<Vec<_>>>()
+            .map_err(failed)?;
+        let mut left = &cells[..];
         let mut out = vec![];
         for request in sheets {
             let (cells, rest) = left.split_at(request.cells.len().min(left.len()));
@@ -3714,6 +3730,7 @@ impl EngineHook for EngineJobs {
             out.push(SheetOutput {
                 image: sheet(cells, &plan, &cell_labels(request))?,
                 completed: cells.len(),
+                left_out: drawn.left_out.clone(),
             });
         }
         Ok(out)
@@ -5820,11 +5837,11 @@ mod relink_tests {
         let began = Instant::now();
         let before: Vec<_> = times
             .iter()
-            .map(|t| frame(&jobs, &published, 25., *t, size, MCP_LOOK, &never, Capture::AgentStill, resources.clone(), None).unwrap())
+            .map(|t| frame(&jobs, &published, 25., *t, size, MCP_LOOK, &never, Capture::AgentStill, resources.clone(), None).unwrap().0)
             .collect();
         let apart = began.elapsed();
         let began = Instant::now();
-        let after = frames(&jobs, &published, 25., &times, size, Capture::AgentStill, &resources, None, &never).unwrap();
+        let after = frames(&jobs, &published, 25., &times, size, Capture::AgentStill, &resources, None, &never).unwrap().frames;
         let warm = began.elapsed();
         assert_eq!(before.len(), after.len());
         for (a, b) in before.iter().zip(&after) {

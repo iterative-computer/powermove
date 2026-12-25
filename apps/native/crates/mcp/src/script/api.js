@@ -1563,10 +1563,12 @@
             const at = r.times ?? batch;
             // Times past the end show the last frame, which says so.
             const past = r.pastEnd;
+            // An effect that couldn't be drawn is said with each frame.
+            const without = r.leftOut?.length ? `; drawn without ${r.leftOut.join("; ")}` : "";
             const label = (t) =>
-              past && t === past.lastFrame
+              (past && t === past.lastFrame
                 ? `frame at ${t} s (the last frame: ${past.asked.join(", ")} s ${past.asked.length === 1 ? "is" : "are"} past the ${past.duration} s end)`
-                : `frame at ${t} s`;
+                : `frame at ${t} s`) + without;
             out.push(...framesOf(r, (j) => ({ label: label(at[j]), time: at[j] })));
           }
           return out;
