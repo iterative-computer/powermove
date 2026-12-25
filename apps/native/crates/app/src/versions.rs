@@ -1,0 +1,632 @@
+//! The versions of the open project, to look at without opening one: a frame
+//! of each at any time, and what is different between two of them. One is a
+//! version by its id, one that isn't kept anywhere yet (what a merge would
+//! come to), or the project as it is now, unsaved edits too.
+//!
+//! Frames are drawn off the main thread, one at a time, with the open
+//! project's extensions. Those of versions are kept in the profile
+//! (`caches/version-frames`), limited in size, and never sent anywhere.
+use crate::mcp_services::{EngineJobs, Resources, version_frame};
+use crate::session::Controller;
+use pm_cloud_client::shared::Sides;
+use pm_kernel::{
+    KernelHandle,
+    actor::Published,
+    project_changes::{self, Change},
+    project_merge::{self, Choice},
+};
+use pm_model::{Value, shared_tree};
+use pm_project_history::{Files, ObjectId, ProjectHistory, Whole};
+use pm_text::{
+    font::FontBytes,
+    host::FontsFor,
+    project_fonts::{FontSet, FontsLock},
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::SystemTime,
+};
+
+/// What the kept frames may take of the disk.
+const LIMIT: u64 = 256 << 20;
+/// Frames are drawn once the viewer had nothing to do for this long.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(200);
+/// Frames of what is kept nowhere, and those that lack something: they stay
+/// in memory.
+const IN_MEMORY: usize = 64;
+
+/// What a frame is of.
+#[derive(Clone, Debug)]
+pub(crate) enum State {
+    Version(ObjectId),
+    /// As versions hold a project ([`pm_kernel::project_merge::Merged`]).
+    Files(Arc<Files>),
+    /// The project as it is open.
+    Open,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct Want {
+    pub state: State,
+    /// Its id; `None` for the one that is open.
+    pub composition: Option<String>,
+    /// In seconds; past the end it is the last frame.
+    pub time: f64,
+    /// Of the picture's longer side, in pixels; never more than it has.
+    pub longest: u32,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Frame {
+    pub png: Arc<Vec<u8>>,
+    /// The clips it lacks, whose files aren't on this Mac: "a.mov, b.mov".
+    pub clips: Option<String>,
+    /// The fonts it lacks: their text is drawn with others.
+    pub fonts: Vec<String>,
+}
+impl Frame {
+    fn whole(&self) -> bool {
+        self.clips.is_none() && self.fonts.is_empty()
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoFrame {
+    Stopped,
+    /// The composition isn't in this version.
+    NoComposition,
+    Failed(String),
+}
+impl std::fmt::Display for NoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Stopped => "The picture isn’t needed any more.",
+            Self::NoComposition => "The composition isn’t in this version.",
+            Self::Failed(why) => why,
+        })
+    }
+}
+fn failed(why: impl std::fmt::Display) -> NoFrame {
+    NoFrame::Failed(why.to_string())
+}
+
+/// Counts what came to this Mac: a frame that lacked something is drawn again.
+static ARRIVED: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn files_arrived() {
+    ARRIVED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One open project's versions. Everything here reads or draws: never on the
+/// main thread.
+#[derive(Clone)]
+pub(crate) struct Versions(Arc<Inner>);
+struct Inner {
+    kernel: KernelHandle,
+    /// The project's session.
+    project: String,
+    history: ProjectHistory,
+    jobs: Arc<EngineJobs>,
+    dir: PathBuf,
+    local: Mutex<Option<(u64, Arc<Local>)>>,
+    /// The versions drawn last, put together, by what they are and what the
+    /// project was here.
+    put: Mutex<VecDeque<(String, Arc<Drawable>)>>,
+    memory: Mutex<VecDeque<(String, Lacking, Frame)>>,
+    drawing: Mutex<()>,
+}
+/// What of the project stays on this Mac, as it is open.
+struct Local {
+    values: Value,
+    /// Names where its files are.
+    places: blake3::Hash,
+}
+/// What a frame that lacks something was drawn with.
+type Lacking = Option<(u64, blake3::Hash)>;
+struct Drawable {
+    published: Arc<Published>,
+    fonts: Option<FontsFor>,
+    gone: Vec<String>,
+}
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Versions {
+    pub(crate) fn new(
+        kernel: KernelHandle,
+        project: String,
+        history: ProjectHistory,
+        jobs: Arc<EngineJobs>,
+        profile: &Path,
+    ) -> Self {
+        Self(Arc::new(Inner {
+            kernel,
+            project,
+            history,
+            jobs,
+            dir: profile.join("caches").join("version-frames"),
+            local: Mutex::default(),
+            put: Mutex::default(),
+            memory: Mutex::default(),
+            drawing: Mutex::default(),
+        }))
+    }
+    /// The frame if it was drawn before: no wait for a render.
+    pub(crate) fn kept_frame(&self, want: &Want) -> Option<Frame> {
+        let open = self.open().ok()?;
+        let resources = self.0.jobs.resources(&open, false, &|| false).ok()?;
+        self.find(&open, &self.key(&open, want, &resources)?)
+    }
+    /// The frame, drawn unless it was before. `stop` ends the wait.
+    pub(crate) fn frame(
+        &self,
+        want: &Want,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Frame, NoFrame> {
+        let _one = loop {
+            if stop() {
+                return Err(NoFrame::Stopped);
+            }
+            match self.0.drawing.try_lock() {
+                Ok(one) => break one,
+                Err(std::sync::TryLockError::Poisoned(one)) => break one.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        };
+        let open = self.open()?;
+        let stopped = |why: anyhow::Error| if stop() { NoFrame::Stopped } else { failed(why) };
+        let resources = self.0.jobs.resources(&open, true, stop).map_err(stopped)?;
+        let key = self.key(&open, want, &resources);
+        if let Some(frame) = key.as_ref().and_then(|key| self.find(&open, key)) {
+            return Ok(frame);
+        }
+        let drawable = self.drawable(&open, want)?;
+        let ((w, h), duration) = crate::poster::frame_of(&drawable.published);
+        let fps = fps(&drawable.published);
+        let last = duration.map_or(f64::MAX, |d| (d - 1. / fps).max(0.));
+        let (png, clips) = version_frame(
+            &self.0.jobs,
+            &drawable.published,
+            fps,
+            want.time.clamp(0., last),
+            within((w, h), want.longest),
+            drawable.fonts.as_ref(),
+            resources,
+            stop,
+        )
+        .map_err(stopped)?;
+        let frame = Frame { png: Arc::new(png), clips, fonts: drawable.gone.clone() };
+        if let Some(key) = key {
+            self.keep(&open, key, &frame);
+        }
+        Ok(frame)
+    }
+
+    /// What is different in `is` from `was`, in an editor's words
+    /// ([`project_changes`]).
+    pub(crate) fn changes(&self, was: &State, is: &State) -> Result<Vec<Change>, String> {
+        let (was, is) = (self.files(was)?, self.files(is)?);
+        project_changes::between(&was, &is).map_err(|e| e.to_string())
+    }
+    /// What a merge would come to with `choices` so far; it holds this side
+    /// where nothing was chosen. For a clash drawn both ways, once with each.
+    pub(crate) fn merged(&self, sides: &Sides, choices: &BTreeMap<String, Choice>) -> Result<State, String> {
+        let files = |id| self.0.history.files(id).map_err(|e| e.to_string());
+        let base = sides.base.map(files).transpose()?.unwrap_or_default();
+        let (ours, theirs) = (files(sides.ours)?, files(sides.theirs)?);
+        let merged = project_merge::merge(&base, &ours, &theirs, choices);
+        Ok(State::Files(Arc::new(merged.map_err(|e| e.to_string())?.files)))
+    }
+    /// A state as versions hold a project.
+    pub(crate) fn files(&self, state: &State) -> Result<Arc<Files>, String> {
+        let history = &self.0.history;
+        let files = |id| history.files(id).map_err(|e| e.to_string());
+        match state {
+            State::Version(id) => files(*id).map(Arc::new),
+            State::Files(files) => Ok(files.clone()),
+            State::Open => {
+                let head = history.head().map_err(|e| e.to_string())?;
+                let known = head.map(files).transpose()?.unwrap_or_default();
+                let open = self.open().map_err(|e| e.to_string())?;
+                let project = open.snapshot.root().ok_or("The project is empty.")?.to_value();
+                let split = shared_tree::split_known(&project, &known).map_err(|e| e.to_string())?;
+                let mut now = split.files;
+                // The next save says which extensions and fonts it uses.
+                let locks = known.into_iter().filter(|(path, _)| path.ends_with(".lock"));
+                now.extend(locks);
+                Ok(Arc::new(now))
+            }
+        }
+    }
+
+    fn open(&self) -> Result<Arc<Published>, NoFrame> {
+        let published = self.0.kernel.published(&self.0.project);
+        published.ok_or_else(|| failed("The project was closed."))
+    }
+    /// Names the picture: the same name is the same picture. `None` while the
+    /// extensions load, which it may lack.
+    fn key(&self, open: &Published, want: &Want, resources: &Resources) -> Option<Key> {
+        if resources.pending {
+            return None;
+        }
+        let mut name = blake3::Hasher::new();
+        let mut say = |bytes: &[u8]| {
+            name.update(&(bytes.len() as u64).to_le_bytes());
+            name.update(bytes);
+        };
+        let kept = match &want.state {
+            State::Version(id) => {
+                say(self.0.history.version(*id).ok()?.tree.as_slice());
+                true
+            }
+            State::Files(files) => {
+                for (path, bytes) in files.iter() {
+                    say(path.as_bytes());
+                    say(bytes);
+                }
+                false
+            }
+            State::Open => {
+                say(&open.snapshot.doc_id.to_le_bytes());
+                say(&open.revision().to_le_bytes());
+                false
+            }
+        };
+        let composition = want.composition.clone().or_else(|| open.snapshot.open_comp());
+        say(composition.unwrap_or_default().as_bytes());
+        say(&((want.time * 1000.).round() as i64).to_le_bytes());
+        say(&want.longest.to_le_bytes());
+        say(&serde_json::to_vec(&resources.definitions).ok()?);
+        say(crate::poster::identity().as_bytes());
+        Some(Key { name: name.finalize().to_hex().to_string(), kept })
+    }
+    fn find(&self, open: &Published, key: &Key) -> Option<Frame> {
+        let found = lock(&self.0.memory).iter().find(|(name, ..)| *name == key.name).cloned();
+        if let Some((_, lacking, frame)) = found {
+            let still = lacking.is_none() || lacking == self.lacking(open);
+            return still.then_some(frame);
+        }
+        let file = self.0.dir.join(format!("{}.png", key.name));
+        let png = key.kept.then(|| fs::read(&file).ok()).flatten()?;
+        // The ones looked at last go last.
+        let _ = fs::File::open(&file).and_then(|file| file.set_modified(SystemTime::now()));
+        Some(Frame { png: Arc::new(png), clips: None, fonts: vec![] })
+    }
+    fn keep(&self, open: &Published, key: Key, frame: &Frame) {
+        if key.kept && frame.whole() {
+            // Only a look at it: without room there is none kept.
+            let _ = store(&self.0.dir, &key.name, &frame.png);
+            return;
+        }
+        let lacking = if frame.whole() { None } else { self.lacking(open) };
+        let mut memory = lock(&self.0.memory);
+        memory.retain(|(name, ..)| *name != key.name);
+        if memory.len() >= IN_MEMORY {
+            memory.pop_front();
+        }
+        memory.push_back((key.name, lacking, frame.clone()));
+    }
+    fn lacking(&self, open: &Published) -> Lacking {
+        Some((ARRIVED.load(Ordering::Relaxed), self.local(open).ok()?.places))
+    }
+    fn local(&self, open: &Published) -> Result<Arc<Local>, NoFrame> {
+        let mut kept = lock(&self.0.local);
+        if let Some((revision, local)) = &*kept
+            && *revision == open.revision()
+        {
+            return Ok(local.clone());
+        }
+        let project = open.snapshot.root().ok_or_else(|| failed("The project is empty."))?.to_value();
+        let split = shared_tree::split(&project).map_err(failed)?;
+        let values = self.0.history.with_local(&split.local).map_err(failed)?;
+        let mut places = blake3::Hasher::new();
+        for value in values.get("values").and_then(Value::as_array).into_iter().flatten() {
+            let of = value.get("at").and_then(|at| at.as_array()?.first()?.as_str());
+            if of == Some("assets") {
+                places.update(pm_model::json::to_canonical_string(value).as_bytes());
+            }
+        }
+        let local = Arc::new(Local { values, places: places.finalize() });
+        *kept = Some((open.revision(), local.clone()));
+        Ok(local)
+    }
+    /// The project as `want` has it, showing the composition it asks for.
+    fn drawable(&self, open: &Arc<Published>, want: &Want) -> Result<Arc<Drawable>, NoFrame> {
+        let whole = match &want.state {
+            State::Open => Arc::new(Drawable { published: open.clone(), fonts: None, gone: vec![] }),
+            State::Files(files) => Arc::new(self.put(open, files)?),
+            State::Version(id) => {
+                let name = format!("{id} {}", open.revision());
+                let found = lock(&self.0.put).iter().find(|(n, _)| *n == name).map(|(_, p)| p.clone());
+                match found {
+                    Some(found) => found,
+                    None => {
+                        let files = self.0.history.files(*id).map_err(failed)?;
+                        let new = Arc::new(self.put(open, &files)?);
+                        let mut put = lock(&self.0.put);
+                        put.truncate(1);
+                        put.push_front((name, new.clone()));
+                        new
+                    }
+                }
+            }
+        };
+        let now = &whole.published.snapshot;
+        let asked = want.composition.clone().or_else(|| open.snapshot.open_comp());
+        let Some(asked) = asked.filter(|id| Some(id) != now.open_comp().as_ref()) else {
+            return Ok(whole);
+        };
+        let snapshot = pm_mcp::automation::composition_snapshot(now, &asked);
+        let mut published = (*whole.published).clone();
+        published.snapshot = snapshot.map_err(|_| NoFrame::NoComposition)?;
+        Ok(Arc::new(Drawable {
+            published: Arc::new(published),
+            fonts: whole.fonts.clone(),
+            gone: whole.gone.clone(),
+        }))
+    }
+    fn put(&self, open: &Published, files: &Files) -> Result<Drawable, NoFrame> {
+        // No other state of the project has this number, so nothing drawn of
+        // one passes for the other's.
+        static REVISION: AtomicU64 = AtomicU64::new(1 << 40);
+        let local = self.local(open)?;
+        let Whole { mut project, fonts, gone } =
+            self.0.history.whole(files, &local.values).map_err(failed)?;
+        let id = open.snapshot.root().and_then(|root| root.get("id")).map(|id| id.to_value());
+        if let (Some(members), Some(id)) = (project.as_object_mut(), id) {
+            members.insert("id", id);
+        }
+        let project = pm_kernel::project_io::canonical_with_vectors(project);
+        let revision = REVISION.fetch_add(1, Ordering::Relaxed);
+        let mut published = open.clone();
+        published.snapshot.revision = revision;
+        published.snapshot.document = Arc::new(pm_model::Document::new(Some(project), revision));
+        let fonts = fonts.map(|fonts| {
+            let lock = pm_model::json::to_canonical_string(&fonts.lock);
+            let lock = FontsLock::from_value(&serde_json::from_str(&lock).unwrap_or_default()).0;
+            let read = |sha256: &str| Some(FontBytes::new(fs::read(fonts.files.get(sha256)?).ok()?));
+            FontsFor::Job(FontSet::load(&lock, read).0.map(Arc::new))
+        });
+        Ok(Drawable {
+            published: Arc::new(published),
+            fonts,
+            gone: gone.into_iter().collect(),
+        })
+    }
+}
+impl Controller {
+    /// The open project's versions; `None` for one that isn't a file.
+    pub(crate) fn versions(&mut self) -> Option<Versions> {
+        let project = self.session.as_ref()?.project.clone();
+        let history = super::collab::history::of(&self.profile, self.published.as_ref()?)?;
+        if let Some(versions) = &self.versions
+            && versions.0.project == project
+            && versions.0.history.id() == history.id()
+        {
+            return Some(versions.clone());
+        }
+        let jobs = EngineJobs::new(
+            self.kernel.clone(),
+            std::env::current_exe().ok()?,
+            self.engine.export_activity(),
+            self.profile.clone(),
+            self.job_overrides.clone(),
+        );
+        jobs.give_way(QUIET);
+        let new = Versions::new(self.kernel.clone(), project, history, jobs, &self.profile);
+        self.versions = Some(new.clone());
+        Some(new)
+    }
+}
+struct Key {
+    name: String,
+    /// On the disk.
+    kept: bool,
+}
+
+fn fps(published: &Published) -> f64 {
+    let open = published.snapshot.open_comp();
+    let comp = published.snapshot.root().and_then(|root| {
+        pm_kernel::model::comp_node(root, open.as_deref())?.get("fps").and_then(crate::node_number)
+    });
+    comp.filter(|fps| *fps > 0.).unwrap_or(30.)
+}
+/// A composition of `size` with its longer side at most `longest`.
+fn within((w, h): (u32, u32), longest: u32) -> (u32, u32) {
+    let scale = (f64::from(longest) / f64::from(w.max(h))).min(1.);
+    let side = |side: u32| ((f64::from(side) * scale).round() as u32).max(2);
+    (side(w), side(h))
+}
+fn store(dir: &Path, name: &str, png: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(png)?;
+    file.persist(dir.join(format!("{name}.png")))?;
+    make_room(dir, LIMIT)
+}
+/// Removes the frames nobody looked at for longest, once they take more than
+/// `limit`, down to three quarters of it.
+fn make_room(dir: &Path, limit: u64) -> std::io::Result<()> {
+    let mut frames: Vec<_> = fs::read_dir(dir)?
+        .filter_map(|file| {
+            let (file, about) = (file.as_ref().ok()?.path(), file.as_ref().ok()?.metadata().ok()?);
+            Some((about.modified().ok()?, about.len(), file))
+        })
+        .collect();
+    let mut all: u64 = frames.iter().map(|(_, size, _)| size).sum();
+    if all <= limit {
+        return Ok(());
+    }
+    frames.sort();
+    for (_, size, file) in frames {
+        if all <= limit / 4 * 3 {
+            break;
+        }
+        fs::remove_file(file)?;
+        all -= size;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_picture_is_never_larger_than_what_it_shows() {
+        assert_eq!(within((1920, 1080), 320), (320, 180));
+        assert_eq!(within((1080, 1920), 320), (180, 320));
+        assert_eq!(within((200, 100), 1200), (200, 100));
+    }
+    #[test]
+    fn the_frames_looked_at_last_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..4u64 {
+            let file = dir.path().join(format!("{n}.png"));
+            fs::write(&file, [0; 100]).unwrap();
+            let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000 - n);
+            fs::File::open(file).unwrap().set_modified(at).unwrap();
+        }
+        make_room(dir.path(), 400).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+        make_room(dir.path(), 399).unwrap();
+        let left = |n: u64| dir.path().join(format!("{n}.png")).exists();
+        assert_eq!([left(0), left(1), left(2), left(3)], [true, true, false, false]);
+    }
+    /// A project file open in the kernel, its history kept.
+    fn opened(dir: &Path, project: &serde_json::Value) -> (pm_kernel::KernelActor, Versions) {
+        use pm_kernel::{KernelActor, KernelConfig, session::{SessionSource, ShellCall, ShellReply}};
+        let profile = dir.join("profile");
+        let keeper = pm_project_history::Keeper::start(&profile);
+        let actor = KernelActor::spawn(KernelConfig {
+            journal_root: Some(profile.join("journals")),
+            project_files: Some(pm_kernel::project_files::SharedProjectFiles(keeper.clone())),
+            ..Default::default()
+        });
+        let file = dir.join("Titles.pmv");
+        fs::write(&file, project.to_string()).unwrap();
+        let open = ShellCall::Open { id: "p".into(), source: SessionSource::File(file), electron_profile: None };
+        let ShellReply::Opened { .. } = actor.handle().shell(open).wait().unwrap().unwrap() else {
+            panic!("the project opens")
+        };
+        let kernel = actor.handle();
+        let id = kernel.published("p").unwrap().file_project.clone().unwrap();
+        keeper.versioned(&id, std::time::Duration::from_secs(60)).unwrap();
+        let history = ProjectHistory::open(&profile, &id).unwrap();
+        let app = std::env::current_exe().unwrap().ancestors().nth(2).unwrap().join("powermove-native");
+        let jobs = EngineJobs::new(kernel.clone(), app, Default::default(), profile.clone(), Default::default());
+        (actor, Versions::new(kernel, "p".into(), history, jobs, &profile))
+    }
+    fn titles(text: &str) -> serde_json::Value {
+        serde_json::json!({"id": "p", "name": "Titles", "compId": "main", "compName": "Main",
+            "w": 320, "h": 180, "fps": 30, "dur": 5, "bg": "#000000", "assets": {},
+            "layers": [{"id": "t", "name": "Title", "type": "text", "from": 1, "dur": 2, "p": {}, "d": {"text": text}}],
+            "comps": {"end": {"id": "end", "name": "End", "w": 640, "h": 360, "fps": 25, "dur": 2, "bg": "#000000", "layers": []}}})
+    }
+    #[test]
+    fn a_version_is_drawn_as_it_was_and_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let first = versions.0.history.head().unwrap().unwrap();
+        // Changed since, and not saved.
+        let mut now = titles("Goodbye");
+        now["comps"] = serde_json::json!({});
+        let at = versions.open().unwrap();
+        let call = pm_kernel::Call::Restore {
+            project: pm_model::json::parse(&now.to_string()).unwrap(),
+            label: "Edit".into(),
+            fonts: None,
+            expected_revision: at.revision(),
+            expected_document: at.snapshot.doc_id,
+        };
+        let request = pm_kernel::Request::new(pm_kernel::Caller::native(), call);
+        actor.handle().call_blocking("p", request).unwrap();
+        let text = |published: &Published| {
+            let comp = pm_kernel::model::comp_node(published.snapshot.root().unwrap(), Some("main")).unwrap();
+            let layer = pm_kernel::model::layers_of(comp).next().unwrap();
+            crate::node_string(layer.get("d").unwrap().get("text").unwrap()).unwrap().to_owned()
+        };
+        let want = |state, composition: Option<&str>| Want {
+            state,
+            composition: composition.map(str::to_owned),
+            time: 1.5,
+            longest: 320,
+        };
+        let open = versions.open().unwrap();
+        let then = versions.drawable(&open, &want(State::Version(first), None)).unwrap();
+        assert_eq!((text(&then.published), text(&open)), ("Hello".into(), "Goodbye".into()));
+        assert_ne!(then.published.revision(), open.revision());
+        // A composition that is gone by now is still in the version.
+        let end = |state| versions.drawable(&open, &want(state, Some("end")));
+        let ended = end(State::Version(first)).unwrap();
+        assert_eq!((crate::poster::frame_of(&ended.published).0, fps(&ended.published)), ((640, 360), 25.));
+        assert_eq!(end(State::Open).err(), Some(NoFrame::NoComposition));
+        // As it is open, before any save, and one kept nowhere.
+        let changes = versions.changes(&State::Version(first), &State::Open).unwrap();
+        let said: Vec<_> = changes.iter().map(|change| (change.id.as_str(), change.line.as_str())).collect();
+        assert_eq!(said, [("t", "Title: new text"), ("end", "End removed")]);
+        assert_eq!(changes[0].place.as_ref().map(|place| (place.from, place.to)), Some((1., 3.)));
+        let files = versions.files(&State::Version(first)).unwrap();
+        assert!(versions.changes(&State::Version(first), &State::Files(files.clone())).unwrap().is_empty());
+        let merged = versions.drawable(&open, &want(State::Files(files), None)).unwrap();
+        assert_eq!(text(&merged.published), "Hello");
+        // Each its own picture, and the same one again.
+        let resources = Resources::default();
+        let name = |want: &Want| versions.key(&open, want, &resources).unwrap().name;
+        let (a, b) = (want(State::Version(first), None), want(State::Open, None));
+        assert_eq!(name(&a), name(&a));
+        assert_ne!(name(&a), name(&b));
+        assert_ne!(name(&a), name(&Want { time: 1.6, ..a.clone() }));
+        actor.shutdown();
+    }
+    #[test]
+    #[ignore = "draws with the built app; set PM_VERSION_FRAMES to where its PNGs go"]
+    fn frames_of_versions_are_drawn() {
+        let to = PathBuf::from(std::env::var("PM_VERSION_FRAMES").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let mut then = titles("Hello");
+        then["assets"] = serde_json::json!({"a": {"id": "a", "name": "gone.mov", "kind": "video", "sourcePath": "/gone.mov", "w": 320, "h": 180, "dur": 5}});
+        let clip = serde_json::json!({"id": "v", "name": "Clip", "type": "video", "from": 3, "dur": 2, "p": {}, "d": {"asset": "a"}});
+        then["layers"].as_array_mut().unwrap().push(clip);
+        let (actor, versions) = opened(dir.path(), &then);
+        let first = versions.0.history.head().unwrap().unwrap();
+        let goodbye = shared_tree::split(&pm_model::json::parse(&titles("Goodbye").to_string()).unwrap()).unwrap();
+        let goodbye = State::Files(Arc::new(goodbye.files));
+        let draw = |name: &str, state: &State, time: f64| {
+            let want = Want { state: state.clone(), composition: None, time, longest: 160 };
+            let began = std::time::Instant::now();
+            let frame = versions.frame(&want, &|| false).unwrap();
+            eprintln!("{name}: {:?}", began.elapsed());
+            fs::write(to.join(format!("{name}.png")), &*frame.png).unwrap();
+            assert_eq!(versions.kept_frame(&want).as_ref(), Some(&frame));
+            frame
+        };
+        let hello = draw("hello", &State::Version(first), 1.5);
+        assert_eq!((draw("open", &State::Open, 1.5).png, hello.clips), (hello.png.clone(), None));
+        assert_ne!(draw("goodbye", &goodbye, 1.5).png, hello.png);
+        assert_eq!(draw("gone", &State::Version(first), 4.).clips.as_deref(), Some("gone.mov"));
+        actor.shutdown();
+    }
+    #[test]
+    fn a_frame_that_lacks_a_clip_is_drawn_again_once_files_arrive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let open = versions.open().unwrap();
+        let key = |name: &str| Key { name: name.into(), kept: true };
+        let whole = Frame { png: Arc::new(vec![1]), clips: None, fonts: vec![] };
+        let lacking = Frame { clips: Some("a.mov".into()), ..whole.clone() };
+        versions.keep(&open, key("whole"), &whole);
+        versions.keep(&open, key("lacking"), &lacking);
+        assert_eq!(versions.find(&open, &key("lacking")), Some(lacking));
+        files_arrived();
+        assert_eq!(versions.find(&open, &key("lacking")), None);
+        assert_eq!(versions.find(&open, &key("whole")), Some(whole));
+        assert_eq!(fs::read_dir(&versions.0.dir).unwrap().count(), 1);
+        actor.shutdown();
+    }
+}

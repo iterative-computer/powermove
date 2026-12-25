@@ -271,6 +271,52 @@ impl Cloud {
     pub fn history(&self, project: &Uuid, before: Option<Sha1>) -> Result<Page<ProjectVersion>> {
         self.get(&paged(sync(project, "history"), before))
     }
+    /// [`Cloud::refs`] and [`Cloud::history`] of a branch.
+    pub fn branch_refs(&self, project: &Uuid, branch: &Uuid) -> Result<Refs> {
+        self.get(&branch_of(project, branch, "/refs"))
+    }
+    pub fn branch_history(
+        &self,
+        project: &Uuid,
+        branch: &Uuid,
+        before: Option<Sha1>,
+    ) -> Result<Page<ProjectVersion>> {
+        self.get(&paged(branch_of(project, branch, "/history"), before))
+    }
+    /// Makes a branch at `from`, a version the project has. The same `id`
+    /// again is the same branch; a name that is taken is refused with
+    /// `SyncRefusal::BranchExists`.
+    pub fn make_branch(&self, project: &Uuid, id: &Uuid, name: &str, from: &Sha1) -> Result<Refs> {
+        let body = json!({ "id": id, "name": name, "from": from });
+        self.post(&sync(project, "branches"), body)
+    }
+    pub fn rename_branch(&self, project: &Uuid, branch: &Uuid, name: &str) -> Result<Refs> {
+        self.json("PATCH", &branch_of(project, branch, ""), json!({ "name": name }), None)
+    }
+    /// Removes a branch whose newest version is `commit`, or is refused with
+    /// `SyncRefusal::Moved`.
+    pub fn remove_branch(&self, project: &Uuid, branch: &Uuid, commit: &Sha1) -> Result<()> {
+        self.delete(&branch_of(project, branch, &format!("?commit={commit}")))
+    }
+    /// Those that can still be put back.
+    pub fn removed_branches(&self, project: &Uuid) -> Result<Vec<RemovedBranch>> {
+        #[derive(Deserialize)]
+        struct Removed {
+            branches: Vec<RemovedBranch>,
+        }
+        let removed: Removed = self.get(&sync(project, "branches/removed"))?;
+        Ok(removed.branches)
+    }
+    /// Puts a branch back, as `name` when its own was taken meanwhile.
+    pub fn restore_branch(&self, project: &Uuid, branch: &Uuid, name: Option<&str>) -> Result<Refs> {
+        let body = name.map_or_else(|| json!({}), |name| json!({ "name": name }));
+        self.post(&branch_of(project, branch, "/restore"), body)
+    }
+    /// Names a version for everyone in the project, or takes its name away.
+    pub fn name_version(&self, project: &Uuid, commit: &Sha1, name: Option<&str>) -> Result<()> {
+        let path = sync(project, &format!("versions/{commit}/name"));
+        self.done("PUT", &path, json!({ "name": name }), None)
+    }
     pub fn extension_history(
         &self,
         project: &Uuid,
@@ -346,6 +392,16 @@ impl Cloud {
     /// [`crate::person::Action::ShareExtensions`] and send it again.
     pub fn push(&self, project: &Uuid, push: &Push, yes: Option<Proof>) -> Result<Refs> {
         self.move_lines(sync(project, "push"), json!(push), yes)
+    }
+    /// [`Cloud::push`] onto a branch that was made.
+    pub fn push_branch(
+        &self,
+        project: &Uuid,
+        branch: &Uuid,
+        push: &Push,
+        yes: Option<Proof>,
+    ) -> Result<Refs> {
+        self.move_lines(branch_of(project, branch, "/push"), json!(push), yes)
     }
     /// Every object of `want` and its history that `have` doesn't cover:
     /// commits, then trees, then files.
@@ -799,6 +855,9 @@ fn paying(workspace: &Uuid) -> (&'static str, String) {
 }
 fn sync(project: &Uuid, what: &str) -> String {
     format!("/v2/projects/{project}/{what}")
+}
+fn branch_of(project: &Uuid, branch: &Uuid, what: &str) -> String {
+    sync(project, &format!("branches/{branch}{what}"))
 }
 fn library_of(workspace: &Uuid, what: &str) -> String {
     format!("/v2/workspaces/{workspace}/library{what}")

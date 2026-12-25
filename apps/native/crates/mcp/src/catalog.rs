@@ -599,6 +599,8 @@ pub const IMPLEMENTED: &[&str] = &[
     "library_sync",
     "list_workspaces",
     "project_history",
+    "change_branch",
+    "name_version",
     "pull_project",
     "push_project",
     "restore_version",

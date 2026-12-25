@@ -177,13 +177,48 @@ pub struct Exposure {
     /// Those they may read already, as whoever is invited next will.
     pub open: Vec<OpenExtension>,
 }
+/// The newest version of Main or of a branch. For a guest, the newest one
+/// there they may read.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ProjectRef {
     pub commit: Sha1,
     pub by: Stamp,
     pub waiting: bool,
 }
-/// Where the project and everything it uses stand.
+/// `Label`: the most characters of a branch's or a version's name.
+pub const LABEL: usize = 64;
+/// A branch beside Main, which has no id. Paths without one mean Main.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Branch {
+    pub id: Uuid,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+    #[serde(flatten)]
+    pub newest: ProjectRef,
+    pub made_by: Stamp,
+}
+/// It can be put back until `gone_at`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedBranch {
+    pub id: Uuid,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+    pub commit: Sha1,
+    pub removed_by: Stamp,
+    pub gone_at: Time,
+}
+/// A version somebody gave a name.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct NamedVersion {
+    pub commit: Sha1,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+    pub by: Stamp,
+}
+/// Where the project and everything it uses stand: Main, or the branch asked
+/// about.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Refs {
     #[serde(rename = "as")]
@@ -191,9 +226,16 @@ pub struct Refs {
     /// The workspace takes proxies in place of originals.
     #[serde(rename = "proxiesOnly")]
     pub proxies_only: bool,
-    /// `None` until the first push. For a guest, the newest version they may
-    /// read.
+    /// `None` until the first push.
     pub project: Option<ProjectRef>,
+    /// The same of Main and of every branch, whichever was asked about.
+    #[serde(default)]
+    pub main: Option<ProjectRef>,
+    /// `None`: this cloud has no branches.
+    #[serde(default)]
+    pub branches: Option<Vec<Branch>>,
+    #[serde(default)]
+    pub names: Option<Vec<NamedVersion>>,
     pub extensions: Vec<ExtensionLine>,
     pub held: Vec<HeldExtension>,
     pub blocked: Vec<BlockedVersion>,
@@ -207,6 +249,9 @@ impl Refs {
             role: Role::Owner,
             proxies_only: false,
             project: None,
+            main: None,
+            branches: None,
+            names: None,
             extensions: vec![],
             held: vec![],
             blocked: vec![],
@@ -386,6 +431,8 @@ pub struct Restart {
     pub from: Sha1,
     pub to: Sha1,
     pub extensions: Vec<LineMove>,
+    /// The branches the owner was shown: they end with the history.
+    pub branches: Vec<Uuid>,
 }
 
 /// What a workspace holds, in bytes, everything once.
@@ -450,6 +497,10 @@ pub enum NotForward {
 pub enum SyncRefusal {
     /// Someone else moved a ref: pull, then push.
     Moved { refs: Refs },
+    /// The project has a branch of that name.
+    BranchExists { branch: BranchName },
+    /// Put it back first.
+    BranchRemoved { branch: RemovedBranch },
     NotForward { reason: NotForward, commits: Vec<Sha1> },
     ObjectsMissing { objects: Vec<Sha1>, media: Vec<Sha256> },
     /// Guests would read new source.
@@ -523,6 +574,12 @@ pub enum RefusedWhy {
     Original,
     NoProxy,
 }
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct BranchName {
+    pub id: Uuid,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+}
 /// Where a line is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct Newest {
@@ -556,6 +613,33 @@ mod tests {
             assert_eq!(read([bad].as_slice().into()), None);
         }
         assert_eq!(read(serde_json::Value::Null), None);
+    }
+    #[test]
+    fn a_cloud_with_branches_and_one_without_both_read() {
+        const MAIN: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        const SHORT: &str = "5d1f1c8f0b7a4c2e9d3b6a7f8e9c0d1a2b3c4d5e";
+        let by = json!({ "user": { "id": "ada", "name": "Ada" }, "as": "member", "at": null });
+        let main = json!({ "commit": MAIN, "by": by, "waiting": false });
+        let mut refs = json!({
+            "as": "member", "proxiesOnly": false, "project": main,
+            "extensions": [], "held": [], "blocked": [], "cleared": [],
+        });
+        assert!(serde_json::from_value::<Refs>(refs.clone()).unwrap().branches.is_none());
+        let short = json!({
+            "id": "00000000-0000-4000-8000-000000000001", "name": "Short\nversion",
+            "commit": SHORT, "by": by, "madeBy": by, "waiting": true,
+        });
+        refs["main"] = main;
+        refs["branches"] = json!([short]);
+        refs["names"] = json!([{ "commit": MAIN, "name": "Sent to the client", "by": by }]);
+        let moved = json!({ "code": "moved", "refs": refs });
+        let Ok(SyncRefusal::Moved { refs }) = serde_json::from_value(moved) else { panic!() };
+        let [branch] = refs.branches.as_deref().unwrap() else { panic!() };
+        // On one line, whatever somebody else typed.
+        assert!(!branch.name.contains('\n') && branch.newest.waiting);
+        assert_eq!(branch.newest.commit.to_string(), SHORT);
+        assert_eq!(refs.main, refs.project);
+        assert_eq!(refs.names.unwrap()[0].name, "Sent to the client");
     }
     #[test]
     fn a_version_is_accepted_only_when_the_cloud_plainly_says_so() {

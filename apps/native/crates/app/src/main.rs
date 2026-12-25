@@ -83,6 +83,7 @@ mod interpret_sheet;
 mod interaction_work;
 mod keyframe_sheets;
 mod poster;
+mod versions;
 mod preview;
 
 mod agent_commands;

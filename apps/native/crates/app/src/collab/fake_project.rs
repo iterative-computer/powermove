@@ -258,6 +258,10 @@ impl Made {
     pub fn check(&self) -> Result<Option<State>> {
         let made = |ahead, changes, by: &[&str]| State {
             role: Role::Owner,
+            branch: Default::default(),
+            there: true,
+            removed: None,
+            newest: None,
             arriving: false,
             ahead,
             behind: Behind { changes, extensions: vec![], by: by.iter().map(|s| (*s).to_owned()).collect() },

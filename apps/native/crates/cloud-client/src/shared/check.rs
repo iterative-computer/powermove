@@ -1,21 +1,32 @@
 //! Who is ahead, for the title bar: asked when the window gets the focus and
-//! now and then. It fetches nothing and changes nothing but the list of
-//! blocked versions.
-use super::{Link, Shared, ask::Extension, lock::Lock};
+//! now and then. It changes nothing but what this Mac knows of the others:
+//! their branches and newest versions, which can be shown before a pull, and
+//! the list of blocked versions.
+use super::{Link, Removed, Shared, ask::Extension, lock::Lock};
 use crate::{
     Result,
     wire::{
-        ExtensionCloudId, ExtensionId, Sha1,
+        ExtensionCloudId, ExtensionId, Sha1, Uuid,
         people::Role,
-        sync::Guests,
+        sync::{Guests, Who},
     },
 };
 use pm_ext_history::ObjectId;
+use pm_project_history::BranchId;
+use std::collections::BTreeMap;
 
 /// Where a project is against the cloud.
 #[derive(Clone, Debug, PartialEq)]
 pub struct State {
     pub role: Role,
+    /// The branch this is about, which this Mac was on.
+    pub branch: BranchId,
+    /// The cloud has it. A push gives it one that is only here.
+    pub there: bool,
+    /// It was taken away for everyone. What this Mac has of it stays.
+    pub removed: Option<Removed>,
+    /// Its newest version there, which is here to look at.
+    pub newest: Option<ObjectId>,
     /// The project isn't here yet: [`Shared::receive`] goes on with it.
     pub arriving: bool,
     /// Versions and extensions changed here that a push would send.
@@ -53,6 +64,15 @@ impl Shared<'_> {
             return Ok(None);
         };
         let refs = self.refs(&link)?;
+        let (branch, there) = (self.history.branch()?, self.there(&refs)?);
+        let arriving = self.arriving()?;
+        if !arriving {
+            self.know(&link, &refs)?;
+        }
+        let removed = match there {
+            true => None,
+            false => self.removed_branches()?.into_iter().find(|b| b.id == branch && b.by.is_some()),
+        };
         let mut behind = Behind::default();
         let mut lacking = false;
         if let Some(project) = &refs.project
@@ -113,7 +133,11 @@ impl Shared<'_> {
         }
         Ok(Some(State {
             role: refs.role,
-            arriving: self.arriving()?,
+            branch,
+            there,
+            removed,
+            newest: refs.project.as_ref().filter(|_| there && !arriving).map(|project| project.commit.0),
+            arriving,
             ahead,
             behind,
             waiting: refs.project.as_ref().map_or(refs.role.is_guest(), |project| project.waiting),
@@ -139,6 +163,33 @@ impl Shared<'_> {
         }
         Ok(out)
     }
+    /// Who sent the newest versions, `most` of each branch, as the server
+    /// recorded it. One it doesn't have, or has nobody for, isn't there.
+    pub fn people(&self, most: usize) -> Result<BTreeMap<ObjectId, Who>> {
+        let mut out = BTreeMap::new();
+        let Some(link) = self.link()? else {
+            return Ok(out);
+        };
+        for branch in self.history.branches()?.into_iter().filter(|branch| branch.cloud.is_some()) {
+            let id = Uuid::new(branch.id.as_str());
+            let (mut read, mut before) = (0, None);
+            while read < most {
+                let page = self.transfer.ask(|_| match &id {
+                    Some(id) => self.cloud.branch_history(&link.project, id, before),
+                    None => self.cloud.history(&link.project, before),
+                })?;
+                read += page.commits.len();
+                let known = page.commits.iter().any(|version| out.contains_key(&version.commit.0));
+                out.extend(page.commits.into_iter().filter_map(|v| Some((v.commit.0, v.by.user?))));
+                before = page.next;
+                // From there on it is another branch's, which was read.
+                if known || before.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
     /// How many changes the cloud has after `last`, and by whom.
     pub(super) fn behind(
         &self,
@@ -146,10 +197,19 @@ impl Shared<'_> {
         last: Option<ObjectId>,
     ) -> Result<(usize, Vec<String>)> {
         let (mut count, mut by) = (0, vec![]);
+        let branch = self.history.branch()?;
+        if !branch.is_main() && self.history.cloud_head()?.is_none() {
+            // Only this Mac has it: what is new is what Main started with.
+            return Ok((1, by));
+        }
+        let id = Uuid::new(branch.as_str());
         let mut before = None;
         // A project left alone for long says "many" rather than read them all.
         for _ in 0..5 {
-            let page = self.transfer.ask(|_| self.cloud.history(&link.project, before))?;
+            let page = self.transfer.ask(|_| match &id {
+                Some(id) => self.cloud.branch_history(&link.project, id, before),
+                None => self.cloud.history(&link.project, before),
+            })?;
             for version in page.commits {
                 if last == Some(version.commit.0) || self.has(version.commit.0)? {
                     return Ok((count, by));

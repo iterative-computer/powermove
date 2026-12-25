@@ -132,6 +132,9 @@ impl Shared<'_> {
             Some(link) => self.refs(link)?,
             None => Refs::none(),
         };
+        if refs.project.is_none() && !self.history.branch()?.is_main() {
+            return Err(Error::Here("Push Main first: it is what everyone starts from.".into()).into());
+        }
         if let Some(link) = &link {
             let links = self.links(link, &refs)?;
             if refs.project.is_none() {
@@ -147,7 +150,9 @@ impl Shared<'_> {
             if !self.has(cloud.commit.0)? {
                 return Ok(Round::Done(Pushed::PullFirst));
             }
-            self.history.set_cloud_head(cloud.commit.0)?;
+            if self.there(&refs)? {
+                self.history.set_cloud_head(cloud.commit.0)?;
+            }
         }
         if let Some(link) = &link
             && let Some(round) = self.take_lines(link, &refs, &uses, brought)?
@@ -702,10 +707,22 @@ impl Shared<'_> {
         let mut expose = false;
         let mut again = true;
         let mut yes = None;
+        let branch = Uuid::new(self.history.branch()?.as_str());
+        if branch.is_some() && !self.there(refs)? {
+            match self.start_branch(link, request.from.ok_or(Error::Unexpected)?) {
+                // What it was made from went with a history started again.
+                Err(Error::Refused(no)) if matches!(no.sync.as_deref(), Some(SyncRefusal::NotForward { .. })) => {
+                    return Ok(Round::Done(Pushed::PullFirst));
+                }
+                started => started?,
+            }
+        }
         let moved = loop {
             // One whose answer got lost needs no second yes: it landed.
-            let answer =
-                self.transfer.ask(|_| self.cloud.push(&link.project, &request, yes.take()));
+            let answer = self.transfer.ask(|_| match &branch {
+                Some(branch) => self.cloud.push_branch(&link.project, branch, &request, yes.take()),
+                None => self.cloud.push(&link.project, &request, yes.take()),
+            });
             let refused = match answer {
                 Ok(refs) => break refs,
                 Err(Error::Refused(refusal)) => refusal,

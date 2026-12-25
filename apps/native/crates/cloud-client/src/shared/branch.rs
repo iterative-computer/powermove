@@ -1,0 +1,532 @@
+//! Branches of the open project: going from one to another, merging one into
+//! another, and their names. All of it works on this Mac alone; what the
+//! cloud has of a branch is told to it too.
+//!
+//! Going to another branch saves first and asks nothing. It is a pull from
+//! this Mac's own history: completely or not at all
+//! (`pm_project_history::pull`).
+use super::{
+    Answers, Arrived, Link, Pull, Pulled, Shared, Step, Stop, Uses,
+    ask::{Conflicts, Question, Sides},
+    lock::{EXTENSIONS, FONTS, Lock, canonical},
+    media,
+    pull::{Done, Finish, NotHere, Writes, joined, said, settle_fonts, without_locks},
+};
+use crate::{
+    Error, Result,
+    wire::{
+        Sha1, Sha256, Time, Uuid,
+        sync::{ProjectRef, Refs, RemovedBranch, SyncRefusal},
+    },
+};
+use pm_ext_history::ObjectId;
+use pm_kernel::project_merge;
+use pm_model::{Value, shared_tree::{self, Files}};
+use pm_project_history::{BranchId, MERGED, pull::Pull as Journal};
+use pm_text::project_fonts::{self, FontsLock};
+use std::{collections::BTreeMap, path::PathBuf};
+
+const TRIES: usize = 5;
+
+/// The project of another branch, in place of this one's.
+pub struct Cross<'a> {
+    /// The versions the two branches are at.
+    pub from: ObjectId,
+    pub to: ObjectId,
+    pub project: Value,
+    pub fonts: &'a FontsLock,
+    /// What is merged into that branch right away, in one undo step of that
+    /// name.
+    pub merged: Option<(Value, &'a FontsLock, &'a str)>,
+    pub at: (u64, u64),
+}
+/// A branch that was taken away and can be put back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Removed {
+    pub id: BranchId,
+    pub name: String,
+    /// Its newest version, where that is on this Mac.
+    pub newest: Option<ObjectId>,
+    /// Who took it away for everyone, and until when it can come back.
+    /// `None`: only this Mac had it.
+    pub by: Option<(String, Time)>,
+}
+enum Round {
+    Done(Pulled),
+    Again,
+}
+/// What a merge brings together: what the project's history calls ours is the
+/// branch it goes into.
+struct Both {
+    ours: ObjectId,
+    to: ObjectId,
+    label: String,
+    files: Files,
+}
+
+impl Shared<'_> {
+    /// Goes on with `to`, the newest version there is of it here. What this
+    /// branch has is saved on it first.
+    pub fn switch(&self, to: &BranchId) -> Result<Pulled> {
+        let new = self.history.branches()?.iter().any(|b| b.id == *to && !b.was_here);
+        let done = self.go(&Answers::default(), &|answers| self.switch_once(to, answers))?;
+        let Pulled::Done(mut arrived) = done else {
+            return Ok(done);
+        };
+        // Its extensions may not be on this Mac yet. What it can't bring now
+        // comes with the next pull.
+        if new && self.signed_in() && self.link()?.is_some() {
+            match self.pull(Pull { answers: &Answers::default() }) {
+                Ok(Pulled::Done(more)) => {
+                    arrived.extensions = more.extensions;
+                    (arrived.store, arrived.missing) = (more.store, more.missing);
+                    arrived.went = arrived.went.zip(more.went).map(|(had, has)| (had.0, has.1));
+                    arrived.files.extend(more.files);
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("[cloud] the branch isn't all here yet: {error}"),
+            }
+        }
+        Ok(Pulled::Done(arrived))
+    }
+    /// Makes a branch called `name` that starts at `from`, or at what is open
+    /// now, and says which it is. This Mac stays where it is.
+    pub fn make_branch(&self, name: &str, from: Option<ObjectId>) -> Result<BranchId> {
+        let from = match from {
+            Some(from) => from,
+            None => {
+                self.mac.save().map_err(Error::Here)?;
+                self.history.head()?.ok_or(Error::Unexpected)?
+            }
+        };
+        Ok(self.history.make_branch(name, from)?)
+    }
+    /// Merges `from` into `into`, which this Mac is on after it: one version
+    /// there, and one undo step. The answers' "ours" is `into`.
+    pub fn merge(&self, from: &BranchId, into: &BranchId, answers: &Answers) -> Result<Pulled> {
+        self.go(answers, &|answers| self.merge_once(from, into, answers))
+    }
+    fn go(&self, answers: &Answers, once: &dyn Fn(&Answers) -> Step<Round>) -> Result<Pulled> {
+        for _ in 0..TRIES {
+            match once(answers) {
+                Ok(Round::Done(pulled)) => return Ok(pulled),
+                Ok(Round::Again) => {}
+                Err(Stop::Ask(asked)) => return Ok(Pulled::Ask(*asked)),
+                Err(Stop::Failed(error)) => return Err(error),
+            }
+        }
+        Err(Error::Here("The project keeps changing. Try again in a moment.".into()))
+    }
+
+    fn switch_once(&self, to: &BranchId, answers: &Answers) -> Step<Round> {
+        let finished = self.finish(answers)?;
+        if self.history.branch()? == *to {
+            return Ok(Round::Done(finished.map_or(Pulled::Nothing, Pulled::Done)));
+        }
+        let (from, at) = self.saved()?;
+        let newest = self.history.newest_on(to)?.ok_or(pm_project_history::Error::NoBranch)?;
+        let files = self.readable(newest)?;
+        let label = format!("Switched to {}", self.name_of(to)?);
+        self.change_to(from, at, &files, Some(to), None, newest, &label, answers)
+    }
+    fn merge_once(&self, from: &BranchId, into: &BranchId, answers: &Answers) -> Step<Round> {
+        let finished = self.finish(answers)?;
+        let (head, at) = self.saved()?;
+        let newest = |branch: &BranchId| -> Result<ObjectId> {
+            Ok(self.history.newest_on(branch)?.ok_or(pm_project_history::Error::NoBranch)?)
+        };
+        let (ours, theirs) = (newest(into)?, newest(from)?);
+        let Some(both) = self.bring_together(ours, theirs, &self.name_of(from)?, answers)? else {
+            return Ok(Round::Done(finished.map_or(Pulled::Nothing, Pulled::Done)));
+        };
+        let elsewhere = (self.history.branch()? != *into).then_some(into);
+        let onto = elsewhere.map(|_| both.ours);
+        self.change_to(head, at, &both.files, elsewhere, onto, both.to, &both.label, answers)
+    }
+    /// The version that has `theirs`, a branch called `name`, merged into
+    /// `ours`; `None` when that has all of it.
+    fn bring_together(&self, ours: ObjectId, theirs: ObjectId, name: &str, answers: &Answers) -> Step<Option<Both>> {
+        let parting = self.history.parting(ours, theirs)?;
+        let (base, related) = parting.ok_or_else(|| Error::Here("These two branches have nothing in common.".into()))?;
+        if base == theirs {
+            return Ok(None);
+        }
+        let (was, mine, other) = (self.history.files(base)?, self.readable(ours)?, self.readable(theirs)?);
+        let merged = project_merge::merge(&was, &mine, &other, &answers.project).map_err(media::here)?;
+        let mut conflicts = Conflicts {
+            project: merged.conflicts,
+            sides: Some(Sides { base: Some(base), ours, theirs }),
+            ..Conflicts::default()
+        };
+        let faces = |files: &Files| media::fonts(files);
+        let (fonts, clashes) = project_fonts::merge(&faces(&was)?, &faces(&mine)?, &faces(&other)?);
+        let fonts = settle_fonts(fonts, clashes, answers, &mut conflicts);
+        if !conflicts.is_empty() {
+            return Err(Question::Conflicts(conflicts).ask().into());
+        }
+        let lock = |files: &Files| Lock::read(files.get(EXTENSIONS).map(Vec::as_slice));
+        let lock = Lock::merge(&lock(&was)?, &lock(&mine)?, &lock(&other)?);
+        let mut files = merged.files;
+        files.insert(EXTENSIONS.into(), lock.bytes());
+        files.insert(FONTS.into(), canonical(&fonts.to_value()));
+        let label = format!("{MERGED}{name}");
+        // The others never see what came before the project was shared.
+        let parents = if related { vec![ours, theirs] } else { vec![ours] };
+        let to = self.history.commit_merge(files.clone(), parents, &self.author(), &label)?;
+        if !related {
+            self.history.stands_for(to, theirs)?;
+        }
+        Ok(Some(Both { ours, to, label, files }))
+    }
+    /// Has the project be `files`, version `to`, on `branch` if that is
+    /// another one than this.
+    #[allow(clippy::too_many_arguments)]
+    fn change_to(
+        &self,
+        from: ObjectId,
+        at: (u64, u64),
+        files: &Files,
+        branch: Option<&BranchId>,
+        onto: Option<ObjectId>,
+        to: ObjectId,
+        label: &str,
+        answers: &Answers,
+    ) -> Step<Round> {
+        let (arrived, not_here) = self.files_of(&self.history.files(from)?, files)?;
+        let stage = self.history.stage()?;
+        if self.history.head()? != Some(from) || self.mac.open().map_err(Error::Here)?.at != at {
+            return Ok(Round::Again);
+        }
+        let writes = serde_json::to_value(Writes::here(arrived, onto.map(Sha1))).map_err(media::here)?;
+        let ready = match branch {
+            Some(branch) => stage.switch(branch, to, label, writes),
+            None => stage.ready(to, None, label, writes),
+        };
+        match ready {
+            Err(pm_project_history::Error::Moved) => return Ok(Round::Again),
+            ready => _ = ready?,
+        }
+        if self.finish(answers)?.is_none() {
+            return Ok(Round::Again);
+        }
+        Ok(Round::Done(Pulled::Done(Arrived {
+            label: label.to_owned(),
+            went: Some((from, to)),
+            files: not_here,
+            store: self.lock_of(Some(to))?.store(),
+            ..Arrived::default()
+        })))
+    }
+    /// The version what is open was saved as, and what is something else once
+    /// that changes.
+    fn saved(&self) -> Result<(ObjectId, (u64, u64))> {
+        self.mac.save().map_err(Error::Here)?;
+        let at = self.mac.open().map_err(Error::Here)?.at;
+        let head = self.history.head()?;
+        Ok((head.ok_or_else(|| Error::Here("Save the project first.".into()))?, at))
+    }
+    /// The files of `version`, which this version of the app can open.
+    fn readable(&self, version: ObjectId) -> Result<Files> {
+        let files = self.history.files(version)?;
+        shared_tree::check_format(&files).map_err(media::here)?;
+        Ok(files)
+    }
+    /// Footage and fonts `files` has and `ours` hasn't, where this Mac lacks
+    /// them. A branch opens without those the cloud can't give now.
+    fn files_of(&self, ours: &Files, files: &Files) -> Result<(BTreeMap<Sha256, PathBuf>, Vec<NotHere>)> {
+        let Some(link) = self.link()? else {
+            return Ok(Default::default());
+        };
+        let error = match self.signed_in().then(|| self.bring_files(&link, ours, files)) {
+            Some(Err(error)) if error.passes() => error,
+            Some(brought) => return brought,
+            None => Error::SignedOut,
+        };
+        eprintln!("[cloud] footage of the branch isn't here yet: {error}");
+        // They come to these places later ([`Shared::fetch_rest`]). Until the
+        // cloud gave one, a file here of the same hash isn't the project's.
+        let mut new = media::named(files)?;
+        for left in self.left_here(ours)? {
+            let known = media::named(&left)?;
+            new.retain(|sha256, file| file.kind != media::Kind::Small && !known.contains_key(sha256));
+        }
+        media::keep(&self.history, new.keys())?;
+        let mut not_ours = self.history.not_ours()?;
+        not_ours.extend(new.keys().map(ToString::to_string));
+        self.history.set_not_ours(&not_ours)?;
+        new.retain(|_, file| file.kind == media::Kind::Footage);
+        let at = |(sha256, file): (Sha256, media::Named)| {
+            let to = media::footage(self.profile, &sha256, &file.name);
+            (sha256, to)
+        };
+        Ok((new.into_iter().map(at).collect(), vec![]))
+    }
+    pub(super) fn signed_in(&self) -> bool {
+        !self.account.id.is_empty()
+    }
+    fn name_of(&self, branch: &BranchId) -> Result<String> {
+        let all = self.history.branches()?;
+        let found = all.into_iter().find(|known| known.id == *branch);
+        Ok(found.ok_or(pm_project_history::Error::NoBranch)?.name)
+    }
+
+    pub fn rename_branch(&self, branch: &BranchId, name: &str) -> Result<()> {
+        let name = pm_project_history::label(name).ok_or_else(|| Error::Here("A branch needs a name.".into()))?;
+        if let Some((link, id)) = self.in_cloud(branch)? {
+            self.transfer.ask(|_| self.cloud.rename_branch(&link.project, &id, &name)).map_err(taken)?;
+        }
+        Ok(self.history.rename_branch(branch, &name)?)
+    }
+    /// Takes a branch away, for everyone who has it. Its versions stay in the
+    /// history, and [`Shared::restore_branch`] puts it back.
+    pub fn remove_branch(&self, branch: &BranchId) -> Result<()> {
+        if branch.is_main() || *branch == self.history.branch()? {
+            return Err(pm_project_history::Error::OnBranch.into());
+        }
+        if let Some((link, id)) = self.in_cloud(branch)? {
+            let refs = self.transfer.ask(|_| self.cloud.refs(&link.project))?;
+            let seen = self.history.branches()?.into_iter().find(|b| b.id == *branch).and_then(|b| b.cloud);
+            self.know(&link, &refs)?;
+            let now = refs.branches.iter().flatten().find(|b| b.id == id).map(|b| b.newest.commit);
+            if now.is_some_and(|now| Some(now.0) != seen) {
+                return Err(Error::Here("Somebody worked on this branch meanwhile. Look at it again first.".into()));
+            }
+            if let Some(now) = now {
+                self.transfer.ask(|_| self.cloud.remove_branch(&link.project, &id, &now))?;
+            }
+        }
+        Ok(self.history.remove_branch(branch)?)
+    }
+    /// Those that can be put back, as far as this Mac can tell now.
+    pub fn removed_branches(&self) -> Result<Vec<Removed>> {
+        let mut out = vec![];
+        if let Some(link) = self.link()?.filter(|_| self.signed_in()) {
+            for branch in self.transfer.ask(|_| self.cloud.removed_branches(&link.project))? {
+                let RemovedBranch { id, name, commit, removed_by, gone_at } = branch;
+                let Some(id) = BranchId::new(id.as_str()) else { continue };
+                let by = removed_by.user.map_or_else(|| "Someone".to_owned(), |who| who.name);
+                let newest = self.history.lacks(&[commit.0])?.is_empty().then_some(commit.0);
+                out.push(Removed { id, name, newest, by: Some((by, gone_at)) });
+            }
+        }
+        for (id, name, newest) in self.history.removed_branches()? {
+            if !out.iter().any(|known| known.id == id) {
+                out.push(Removed { id, name, newest: Some(newest.id), by: None });
+            }
+        }
+        Ok(out)
+    }
+    pub fn restore_branch(&self, branch: &Removed) -> Result<()> {
+        if branch.by.is_some() {
+            let link = self.linked()?;
+            let id = Uuid::new(branch.id.as_str()).ok_or(Error::Unexpected)?;
+            let mut name = None;
+            let refs = self.free_name(&branch.name, |other| {
+                name = (other != branch.name).then(|| other.to_owned());
+                self.transfer.ask(|_| self.cloud.restore_branch(&link.project, &id, name.as_deref()))
+            })?;
+            self.know(&link, &refs)?;
+        }
+        match self.history.restore_branch(&branch.id) {
+            // This Mac never had it.
+            Err(pm_project_history::Error::NoBranch) if branch.by.is_some() => Ok(()),
+            done => Ok(done?),
+        }
+    }
+    /// Names a version, for everyone in the project once the cloud has it, or
+    /// takes its name away.
+    pub fn name_version(&self, version: ObjectId, name: Option<&str>) -> Result<()> {
+        self.history.name_version(version, name)?;
+        let Some(link) = self.link()?.filter(|_| self.signed_in()) else {
+            return Ok(());
+        };
+        match self.send_names(&link) {
+            // The next look sends it.
+            Err(error) if error.passes() => Ok(()),
+            sent => sent,
+        }
+    }
+    fn send_names(&self, link: &Link) -> Result<()> {
+        for (version, name) in self.history.unsent_names()? {
+            let name = name.as_deref();
+            self.transfer.ask(|_| self.cloud.name_version(&link.project, &Sha1(version), name))?;
+            self.history.sent_name(version, name)?;
+        }
+        Ok(())
+    }
+
+    // ── What the cloud has ──────────────────────────────────────────────────
+
+    /// The project and the branch's id there, for one the cloud has.
+    fn in_cloud(&self, branch: &BranchId) -> Result<Option<(Link, Uuid)>> {
+        let there = self.history.branches()?.iter().any(|b| b.id == *branch && b.cloud.is_some());
+        let id = Uuid::new(branch.as_str()).filter(|_| there);
+        Ok(id.map(|id| Ok::<_, Error>((self.linked()?, id))).transpose()?)
+    }
+    /// Whether the cloud has the branch this Mac is on.
+    pub(super) fn there(&self, refs: &Refs) -> Result<bool> {
+        let branch = self.history.branch()?;
+        Ok(branch.is_main() || has(refs, &branch))
+    }
+    /// The refs of the branch this Mac is on. For one the cloud doesn't have
+    /// ([`Shared::there`]) its newest version is the one there that this
+    /// branch was made from.
+    pub(super) fn stand(&self, link: &Link) -> Result<Refs> {
+        let project = &link.project;
+        let branch = self.history.branch()?;
+        let id = Uuid::new(branch.as_str());
+        let ask = |id: &Uuid| self.transfer.ask(|_| self.cloud.branch_refs(project, id));
+        if let Some(id) = &id
+            && self.history.cloud_head()?.is_some()
+        {
+            match ask(id) {
+                // Taken away since, or gone with a history started again.
+                Err(Error::Refused(no)) if matches!(&*no.code, "branch_removed" | "not_found") => {}
+                refs => return refs,
+            }
+        }
+        let mut refs = self.transfer.ask(|_| self.cloud.refs(project))?;
+        let Some(id) = &id else {
+            return Ok(refs);
+        };
+        if has(&refs, &branch) {
+            return ask(id);
+        }
+        if let Some(main) = refs.project.take() {
+            self.know(link, &refs)?;
+            let from = match self.history.sent()? {
+                Some(sent) => sent,
+                // Made before the project was shared: it goes on from what
+                // that started with.
+                None => {
+                    self.fetch_project(link, main.commit.0)?;
+                    self.history.first(main.commit.0)?
+                }
+            };
+            refs.project = Some(ProjectRef { commit: Sha1(from), waiting: false, ..main });
+        }
+        Ok(refs)
+    }
+    /// Has this Mac know every branch the cloud has, with its newest version,
+    /// and what people called versions.
+    pub(super) fn know(&self, link: &Link, refs: &Refs) -> Result<()> {
+        let Some(branches) = &refs.branches else {
+            return Ok(());
+        };
+        let main = refs.main.iter().map(|main| (BranchId::default(), String::new(), main.commit.0));
+        let others = branches.iter().filter_map(|b| {
+            Some((BranchId::new(b.id.as_str())?, b.name.clone(), b.newest.commit.0))
+        });
+        let there: Vec<_> = main.chain(others).collect();
+        for (.., newest) in &there {
+            self.fetch_project(link, *newest)?;
+        }
+        self.history.note_cloud_branches(&there)?;
+        self.send_names(link)?;
+        let names = refs.names.iter().flatten().map(|named| (named.commit.0, named.name.clone()));
+        Ok(self.history.note_cloud_names(&names.collect::<Vec<_>>())?)
+    }
+    /// Makes the branch this Mac is on in the cloud, at `from`.
+    pub(super) fn start_branch(&self, link: &Link, from: Sha1) -> Result<()> {
+        let branch = self.history.branch()?;
+        let id = Uuid::new(branch.as_str()).ok_or(Error::Unexpected)?;
+        let name = self.name_of(&branch)?;
+        self.free_name(&name, |other| {
+            if other != name {
+                self.history.rename_branch(&branch, other)?;
+            }
+            self.transfer.ask(|_| self.cloud.make_branch(&link.project, &id, other, &from))
+        })
+        .map_err(|error| match error {
+            Error::Refused(no) if no.code == "branch_removed" => Error::Here(format!(
+                "“{name}” was removed for everyone. Put it back, or merge it into another branch."
+            )),
+            error => error,
+        })?;
+        Ok(())
+    }
+    /// `name`, or `name 2`, whichever nobody else gave a branch.
+    fn free_name(&self, name: &str, mut give: impl FnMut(&str) -> Result<Refs>) -> Result<Refs> {
+        let short: String = name.chars().take(pm_project_history::LABEL - 4).collect();
+        let mut tried = give(name);
+        for n in 2..100 {
+            if !is_taken(&tried) {
+                break;
+            }
+            tried = give(&format!("{short} {n}"));
+        }
+        tried
+    }
+}
+fn has(refs: &Refs, branch: &BranchId) -> bool {
+    refs.branches.iter().flatten().any(|b| b.id.as_str() == branch.as_str())
+}
+fn is_taken<T>(tried: &Result<T>) -> bool {
+    matches!(tried, Err(Error::Refused(no)) if matches!(no.sync.as_deref(), Some(SyncRefusal::BranchExists { .. })))
+}
+fn taken(error: Error) -> Error {
+    if is_taken::<()>(&Err(error.clone())) {
+        return Error::Here("This project has a branch of that name already.".into());
+    }
+    error
+}
+
+impl Finish<'_, '_> {
+    /// What the project loads from here on, as `to` says.
+    pub(super) fn load(&self, to: ObjectId) -> Done<()> {
+        let shared = self.shared;
+        if shared.link().map_err(said)?.is_some() {
+            let lock = shared.lock_of(Some(to)).map_err(said)?.value();
+            shared.note_uses(&Uses { lock, ..Uses::default() }).map_err(said)?;
+        }
+        shared.mac.extensions_changed();
+        Ok(())
+    }
+    /// Puts another branch's document in place. What was done here since the
+    /// save belongs to this one: then nothing is changed, and it starts over.
+    pub(super) fn cross(&mut self, pull: &Journal) -> Done<()> {
+        let (shared, writes) = (self.shared, self.writes(pull)?);
+        let history = &shared.history;
+        let from = pull.from.ok_or("There is nothing to switch from.")?;
+        let onto = writes.onto.map_or(pull.to, |onto| onto.0);
+        let of = |version| history.files(version).map_err(said);
+        let (was, there, to) = (of(from)?, of(onto)?, of(pull.to)?);
+        let (fonts_there, fonts) = (media::fonts(&there).map_err(said)?, media::fonts(&to).map_err(said)?);
+        let (was, there, to) = (without_locks(was), without_locks(there), without_locks(to));
+        let open = shared.mac.open()?;
+        let live = shared_tree::split_known(&open.project, &was).map_err(|e| e.to_string())?;
+        if live.files != was {
+            // Cut short after the document was in place, and worked on since.
+            self.edited = apart(&live.files, &to) < apart(&live.files, &was);
+            self.back = !self.edited;
+            if live.files == to || self.edited {
+                self.edited &= live.files != to;
+                return Ok(());
+            }
+            return Err("The project changed in the meantime.".into());
+        }
+        let local = history.with_local(&live.local).map_err(said)?;
+        let project = |files: &Files| {
+            joined(shared, files, &local, &open.project, &writes.files).map_err(said)
+        };
+        let merged = (onto != pull.to).then(|| project(&to)).transpose()?;
+        let cross = Cross {
+            from,
+            to: onto,
+            project: project(&there)?,
+            fonts: &fonts_there,
+            merged: merged.map(|merged| (merged, &fonts, &*pull.label)),
+            at: open.at,
+        };
+        if shared.mac.cross(cross)? {
+            return Ok(());
+        }
+        self.back = true;
+        Err("The project changed in the meantime.".into())
+    }
+}
+/// In how many files two versions differ.
+fn apart(one: &Files, other: &Files) -> usize {
+    let differs = one.iter().filter(|(path, bytes)| other.get(*path) != Some(bytes)).count();
+    differs + other.keys().filter(|path| !one.contains_key(*path)).count()
+}

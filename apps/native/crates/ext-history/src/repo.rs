@@ -36,6 +36,17 @@ impl Repo {
         };
         set_ref(&self.0, name, id, expected)
     }
+    /// Takes `name` away if it still holds `expected`. The version stays.
+    pub fn unname(&self, name: &str, expected: ObjectId) -> Result<()> {
+        use gix::refs::transaction::{Change, RefEdit, RefLog};
+        let name = gix::refs::FullName::try_from(name).map_err(fail)?;
+        crate::clear_lock(&self.0, name.as_bstr().to_str().map_err(fail)?)?;
+        let expected = PreviousValue::MustExistAndMatch(Target::Object(expected));
+        let change = Change::Delete { expected, log: RefLog::AndReference };
+        self.0.edit_reference(RefEdit { change, name, deref: false }).map_err(fail)?;
+        crate::changed();
+        Ok(())
+    }
     /// Stores `files` and returns their tree, without making a version.
     pub fn store(&self, files: &Files) -> Result<ObjectId> {
         let (tree, new) = tree_objects(&self.0, files)?;

@@ -995,6 +995,19 @@ impl History {
         std::mem::take(&mut self.retired)
     }
 
+    /// Before it is put away for later: what was undone goes. What waits for
+    /// its cleanup, which doesn't wait with it.
+    pub(crate) fn leave(&mut self) -> Vec<ExternalRef> {
+        self.discard_redo();
+        self.take_retired()
+    }
+    pub(crate) fn retired_too(&mut self, more: Vec<ExternalRef>) {
+        self.retired.extend(more);
+    }
+    pub(crate) fn with_same_limits(&self) -> History {
+        History::with_limits(self.max_entries, self.max_bytes)
+    }
+
     /// `PM.hist.clear()`: drops every entry (cleanups retire).
     pub fn clear(&mut self) {
         let entries = std::mem::take(&mut self.entries);
