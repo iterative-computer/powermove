@@ -390,6 +390,8 @@ pub struct Account {
     remember: bool,
     pub installs: Vec<(String, String)>,
     pub deleted: bool,
+    /// Workspaces others are in, whose only owner the account is.
+    pub alone: Vec<Value>,
     /// Uploaded objects, each inflated and checked against its id.
     pub objects: std::collections::BTreeMap<String, Vec<u8>>,
     /// Published releases by `handle/slug`: (version, commit, tree, parent).
@@ -579,6 +581,12 @@ fn cloud(
             match (method, p) {
                 ("GET", "/v1/me") => json(me(&a)),
                 ("DELETE", "/v1/me") => {
+                    let left = |w: &Value| request["workspaces"].as_array().is_none_or(|all| !all.contains(&w["id"]));
+                    a.alone.retain(left);
+                    if !a.alone.is_empty() {
+                        let refused = json!({"error":"sole_owner","workspaces":a.alone});
+                        return Some((409, refused.to_string().into_bytes()));
+                    }
                     a.sessions.clear();
                     a.deleted = true;
                     a.handle = None;
