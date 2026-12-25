@@ -958,7 +958,7 @@ impl Card<'_> {
             line = high;
         }
         if let Some(kept) = side.kept {
-            let (glyph, ink) = if kept { ("checkmark.circle.fill", t.colors.text) } else { ("circle", t.colors.muted) };
+            let (glyph, ink) = if kept { ("checkmark.circle.fill", t.colors.text) } else { ("choice", t.colors.muted) };
             let circle = mark(glyph, s.mark, ink, self.mtm);
             circle.setFrame(at(x, y + ((line - s.mark) / 2.).floor(), s.mark, s.mark));
             self.view.addSubview(&circle);

@@ -132,6 +132,7 @@ fn moving(ask: &Ask, progress: &Progress) -> SyncStatus {
         Ask::Pull(_) | Ask::Receive(..) => "Pulling",
         Ask::Render(_) => "Asking",
         Ask::Merge { .. } => "Merging",
+        Ask::RestoreBranch(_) => "Bringing Back",
         Ask::Switch(_) | Ask::NewBranch(..) => "Opening",
         _ => "Working",
     };

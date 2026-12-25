@@ -477,8 +477,11 @@ impl Drawing {
     /// Whether it belongs over the picture of `time`: to the millisecond, as
     /// seconds and frames round.
     fn over(&self, time: i64) -> bool {
-        self.time.is_none_or(|own| (own - time).abs() < pm_protocol::common::TICKS_PER_SECOND / 1000)
+        self.time.is_none_or(|own| same(own, time))
     }
+}
+fn same(one: i64, other: i64) -> bool {
+    (one - other).abs() < pm_protocol::common::TICKS_PER_SECOND / 1000
 }
 /// A waiting drawing: its revision once known, and the step that gives it.
 struct Waiting {
@@ -647,6 +650,11 @@ impl Lock {
         let mut l = self.0.lock().unwrap();
         l.finished = None;
         l.show_through(None, "restart");
+    }
+    /// Whether the picture on screen is the one of the frame that starts at
+    /// `time`, from the moment it is put there.
+    pub fn pictures(&self, time: i64) -> bool {
+        same(self.0.lock().unwrap().on_screen, time)
     }
     /// Since when the oldest drawing has waited.
     pub fn waiting_since(&self) -> Option<Instant> {

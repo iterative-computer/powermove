@@ -46,7 +46,7 @@ struct One {
     small: Option<Picture>,
     /// Nobody else has it until it is pushed.
     only_here: bool,
-    /// It is open here, and was taken away for everyone: by whom.
+    /// It was taken away for everyone, and this Mac has work on it: by whom.
     gone: Option<String>,
 }
 impl One {
@@ -205,6 +205,18 @@ impl Listed {
     }
     fn new(all: Vec<One>, gone: Vec<Gone>, naming: Option<Written>) -> Self {
         Self { all, gone, at: 0, beside: false, naming }
+    }
+    /// Whether this Mac has nothing of `gone` any more. One it still has work
+    /// on stands where it stood.
+    fn lacks(&self, gone: &Removed) -> bool {
+        !self.all.iter().any(|one| one.branch.id == gone.id)
+    }
+    /// Has each that was taken away for everyone say so.
+    fn say_gone(&mut self, taken: &[Removed]) {
+        for one in &mut self.all {
+            let taken = taken.iter().find(|gone| gone.id == one.branch.id && gone.by.is_some());
+            one.gone = taken.filter(|_| one.only_here).map(self::gone);
+        }
     }
     /// Goes to the `at`th: what it has stands beside the list, but for the open
     /// one with nothing to do about it.
@@ -552,8 +564,8 @@ impl Controller {
                     one.small = one.kept(&versions, stands);
                     one.two.stand_in(&versions);
                 }
-                let back = |gone: &Removed| all.iter().any(|one| one.branch.id == gone.id);
-                let mut gone: Vec<Gone> = removed.into_iter().filter(|gone| !back(gone)).map(|branch| Gone::new(branch, ratio)).collect();
+                let here = |gone: &Removed| all.iter().any(|one| one.branch.id == gone.id);
+                let mut gone: Vec<Gone> = removed.into_iter().filter(|gone| !here(gone)).map(|branch| Gone::new(branch, ratio)).collect();
                 for gone in &mut gone {
                     let kept = gone.stands_for(stands).and_then(|want| versions.kept_frame(&want));
                     gone.small = kept.map(|frame| Picture(frame.png));
@@ -570,10 +582,8 @@ impl Controller {
                     let mut known = Listed::new(all, gone, naming);
                     let was = v.sync.branches.take().map(|mut open| std::mem::replace(&mut open.known, Listed::new(vec![], vec![], None)));
                     known.at = known.go_on_from(was);
-                    let taken = v.gone(cx).map(|branch| self::gone(&branch));
-                    for one in known.all.iter_mut().filter(|one| one.branch.current) {
-                        one.gone = taken.clone();
-                    }
+                    let taken: Vec<Removed> = v.sync.removed.iter().cloned().chain(v.gone(cx)).collect();
+                    known.say_gone(&taken);
                     for one in &mut known.all {
                         if let Some(asks) = &mut one.two.asks {
                             v.sync.chosen.restore(Some(&one.branch.id), asks);
@@ -634,9 +644,12 @@ impl Controller {
                 }
                 v.sync.removed = removed;
                 let Some(open) = v.sync.branches.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return };
+                let mut gone = gone;
+                gone.retain(|gone| open.known.lacks(&gone.branch));
+                open.known.say_gone(&v.sync.removed);
                 let ids = |gone: &[Gone]| gone.iter().map(|gone| gone.branch.id.clone()).collect::<Vec<_>>();
                 if ids(&open.known.gone) == ids(&gone) {
-                    return;
+                    return v.show_branches();
                 }
                 let known = &mut open.known;
                 let picked = known.picked_gone().map(|gone| gone.branch.id.clone());
@@ -900,7 +913,9 @@ mod tests {
         let mut open = listed(0, vec![one("Main", "Robin", true, 0), one("Night Cut", "Robin", false, 1)]);
         open.all[1].only_here = true;
         assert_eq!(said(&open).entries[1].about, "Only on this Mac");
-        open.all[1].gone = Some("Removed by Ana · 2 hr ago".into());
+        let ana = Removed { id: open.all[1].branch.id.clone(), ..gone("Night Cut", Some("Ana")).branch };
+        assert!(!open.lacks(&ana));
+        open.say_gone(&[ana]);
         assert_eq!(said(&open).entries[1].about, "Removed by Ana · 2 hr ago");
     }
 }

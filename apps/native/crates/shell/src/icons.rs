@@ -192,6 +192,8 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "square" | "square.fill" => g(drawn!("rectangle")),
         "app" => g(pierre!("Squircle")),
         "circle" => g(pierre!("CircleFill")),
+        // Of two to choose from, one that isn't chosen.
+        "choice" => g(drawn!("ring")),
         "hexagon" => g(drawn!("hexagon")),
         "star" => g(pierre!("StarFill")),
         // Timeline rows: switches and transport.
@@ -488,6 +490,7 @@ mod tests {
         "sync.pull",
         "sync.done",
         "sync.offline",
+        "choice",
         "exclamationmark.triangle.fill",
         "arrow.clockwise",
         "arrow.counterclockwise",

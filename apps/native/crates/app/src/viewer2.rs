@@ -1289,10 +1289,7 @@ impl Controller {
     }
     /// Whether the picture on screen is the one of `seconds`.
     pub(crate) fn pictured(&self, seconds: f64) -> bool {
-        let Some(viewer) = &self.viewer else { return true };
-        let frame = viewer.status().frame.map(|frame| frame.time.get());
-        let start = crate::session::frame_start_at(self.rate, seconds);
-        frame.zip(start).is_none_or(|(on, own)| (on - own).abs() < pm_protocol::common::TICKS_PER_SECOND / 1000)
+        self.viewer.is_none() || crate::session::frame_start_at(self.rate, seconds).is_none_or(|start| self.gizmo_lock.pictures(start))
     }
     /// The picture on screen finished: outlines waiting for it (or an
     /// earlier one) that its present didn't take show now; one waiting past
