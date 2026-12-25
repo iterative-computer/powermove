@@ -940,7 +940,7 @@ impl Controller {
             return;
         };
         let at = self.at();
-        cx.defer(move |cx| crate::collab::share_sheet::open(&id, at, cx));
+        cx.defer(move |cx| crate::collab::share_sheet::open(&id, Default::default(), at, cx));
     }
     /// Opens a shared project this Mac doesn't have.
     pub(crate) fn open_from_cloud(&mut self, id: &str, cx: &mut Context<Self>) {

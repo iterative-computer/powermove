@@ -420,14 +420,14 @@ pub fn review(sheet: &str, cx: &mut App) {
         }
         "invite-to-team" => {
             if let Some(team) = lists.workspaces.into_iter().find(|w| !w.personal) {
-                share_sheet::invite_to_workspace(team, at, cx);
+                share_sheet::invite_to_workspace(team, Default::default(), at, cx);
             }
         }
         // The project whose name starts so.
         name => {
             let named = lists.shared.iter().find(|p| p.name.starts_with(name));
             if let Some(Ok(project)) = named.map(|p| id(&p.id)) {
-                share_sheet::open(&project, at, cx);
+                share_sheet::open(&project, Default::default(), at, cx);
             }
         }
     }

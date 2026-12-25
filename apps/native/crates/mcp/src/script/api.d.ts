@@ -789,7 +789,7 @@ declare namespace pm {
     invited: { to: string; as: "owner" | "member" | "guest"; project: string | null; until: string }[];
     projects: { id: string; name: string; guests: number; updated: string; stopped?: boolean }[];
     storage: { used: number; included: number; extra: { limit: number; price: number; limits: { gb: number; price: number }[] } | null; onlyInOldVersions: number } | null;
-    billing: { plan: string | null; price: number | null; next: string | null; credits: { used: number; left: number; reset: string | null }; plans: { id: string; name: string; price: number; credits: number }[] } | null;
+    billing: { plan: string | null; price: number | null; next: string | null; credits: { used: number; left: number; extra: number; reset: string | null }; plans: { id: string; name: string; price: number; credits: number }[] } | null;
     activity: { text: string; at: string }[];
     /** Extensions with a version that runs for nobody there. */
     blocked: { extension: string; version: string }[];
@@ -810,6 +810,7 @@ declare namespace pm {
     | { do: "reviewChange" | "useNewest" | "keepTogether" | "keepSeparate" | "block" | "unblock"; extension: string }
     | { do: "addToLibrary"; extension: string; together?: boolean }
     | { do: "plan"; plan?: string; workspace?: string }
+    | { do: "credits"; workspace?: string }
     | { do: "storage"; gb: number; workspace?: string }
     | { do: "removeOldFootage" | "show"; workspace?: string }
     | { do: "library"; on?: boolean };

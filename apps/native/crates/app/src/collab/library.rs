@@ -8,7 +8,7 @@ use super::{
     conflict_sheet::{self, Between, Key, Settled, Side},
     extensions::called,
     person::{self, At},
-    settings::{button, row, said},
+    settings::{For, button, row, said},
     share_sheet::listed,
 };
 use crate::library_sync::{self, Ask, Done, Status};
@@ -289,20 +289,20 @@ fn words(question: &Question) -> Option<Words<()>> {
     Some(Words { yes: Some((yes, Some(()))), ..words })
 }
 /// Shows `asked`, and syncs again with the answer.
-fn ask(row: String, asked: Asked, at: At, cx: &mut App) {
+fn ask(who: For, asked: Asked, at: At, cx: &mut App) {
     let Some(words) = words(&asked.question) else {
-        return choose(row, asked, at, cx);
+        return choose(who, asked, at, cx);
     };
     ask_sheet::open(words, &at, cx, move |said, cx| {
         if said == Said::Answer(()) {
-            doing(&row, Ask::Sync(yes(&asked)), cx);
+            doing(who, Ask::Sync(yes(&asked)), cx);
         }
     });
 }
 fn yes(asked: &Asked) -> Answers {
     Answers { yes: [asked.id.clone()].into(), ..Answers::default() }
 }
-fn choose(row: String, asked: Asked, at: At, cx: &mut App) {
+fn choose(who: For, asked: Asked, at: At, cx: &mut App) {
     let Question::Conflicts(all) = &asked.question else {
         return;
     };
@@ -319,7 +319,7 @@ fn choose(row: String, asked: Asked, at: At, cx: &mut App) {
                     answers.extensions.insert(id, choice);
                 }
             }
-            doing(&row, Ask::Sync(answers), cx);
+            doing(who, Ask::Sync(answers), cx);
         }
     });
 }
@@ -338,42 +338,42 @@ fn ask_the_agent(prompt: String, cx: &mut App) {
 
 // ── What pressing them does ─────────────────────────────────────────────────
 
-/// Does `ask` for the row `id`, which waits meanwhile and says why it
-/// couldn't.
-fn doing(id: &str, ask: Ask, cx: &mut App) {
-    let id = id.to_owned();
+/// Does `ask` for `who`, who waits meanwhile and hears why it couldn't.
+fn doing(who: For, ask: Ask, cx: &mut App) {
     let page = page(cx);
-    (page.busy, page.failed) = (Some(id.clone()), None);
+    (page.busy, page.failed) = (Some(who.row().to_owned()), None);
     changed(cx);
     library_sync::run(ask, cx, move |done, cx| {
         let page = self::page(cx);
         page.busy = None;
-        page.failed = done.err().map(|error| (id, super::why(&error)));
+        match done {
+            Ok(_) => who.told().done(Value::Null),
+            Err(error) => page.failed = who.failed(&super::why(&error)),
+        }
         changed(cx);
     });
 }
 /// `doing`, for what the person signs.
-fn signing(id: &str, ask: Ask, at: At, cx: &mut App) {
-    let id = id.to_owned();
+fn signing(who: For, ask: Ask, at: At, cx: &mut App) {
     person::ready(at, cx, move |ready, cx| match ready {
-        Ok(()) => doing(&id, ask, cx),
+        Ok(()) => doing(who, ask, cx),
         Err(why) => {
-            page(cx).failed = Some((id, why));
+            page(cx).failed = who.failed(&why);
             changed(cx);
         }
     });
 }
 /// `words`, whose yes the person signs as `ask`.
-fn confirm(id: &str, words: Words<()>, ask: Ask, at: At, cx: &mut App) {
-    let (id, asks) = (id.to_owned(), at.clone());
+fn confirm(who: For, words: Words<()>, ask: Ask, at: At, cx: &mut App) {
+    let asks = at.clone();
     ask_sheet::open(words, &at, cx, move |said, cx| {
         if said == Said::Answer(()) {
-            signing(&id, ask, asks, cx);
+            signing(who, ask, asks, cx);
         }
     });
 }
 /// Asks before it starts, once: again only if what was asked changed.
-fn turn_on(answers: Answers, at: At, cx: &mut App) {
+fn turn_on(who: For, answers: Answers, at: At, cx: &mut App) {
     let now = if answers.yes.is_empty() { Turning::Asks } else { Turning::On };
     let page = page(cx);
     (page.turning, page.failed) = (Some(now), None);
@@ -381,33 +381,42 @@ fn turn_on(answers: Answers, at: At, cx: &mut App) {
     library_sync::run(Ask::TurnOn(answers), cx, move |done, cx| {
         let asked = match done {
             Ok(Done::Question(asked)) => asked,
-            Ok(_) => return turned(None, cx),
-            Err(error) => return turned(Some(super::why(&error)), cx),
+            Ok(_) => return turned(&who, Ok(true), cx),
+            Err(error) => return turned(&who, Err(super::why(&error)), cx),
         };
         let Some(words) = words(&asked.question) else {
-            return turned(None, cx);
+            return turned(&who, Ok(false), cx);
         };
         let asks = at.clone();
         ask_sheet::open(words, &at, cx, move |said, cx| {
             if said != Said::Answer(()) {
-                return turned(None, cx);
+                return turned(&who, Ok(false), cx);
             }
             let then = asks.clone();
             person::ready(asks, cx, move |ready, cx| match ready {
-                Ok(()) => turn_on(yes(&asked), then, cx),
-                Err(why) => turned(Some(why), cx),
+                Ok(()) => turn_on(who, yes(&asked), then, cx),
+                Err(why) => turned(&who, Err(why), cx),
             });
         });
     });
 }
-/// The switch stands where the Library does again.
-fn turned(failed: Option<String>, cx: &mut App) {
+/// The switch stands where the Library does again; `done`: whether that is
+/// where it was put.
+fn turned(who: &For, done: Result<bool, String>, cx: &mut App) {
     let page = page(cx);
     page.turning = None;
-    page.failed = failed.map(|why| (format!("{ID}sync"), why));
+    page.failed = match done {
+        Ok(done) => {
+            if done {
+                who.told().done(Value::Null);
+            }
+            None
+        }
+        Err(why) => who.failed(&why),
+    };
     changed(cx);
 }
-fn turn_off(at: At, cx: &mut App) {
+fn turn_off(who: For, at: At, cx: &mut App) {
     let mut words = Words::new(
         "Stop Syncing on All Your Macs?",
         "Every Mac keeps the extensions it has, and nothing passes between them any more.",
@@ -419,13 +428,13 @@ fn turn_off(at: At, cx: &mut App) {
     let asks = at.clone();
     ask_sheet::open(words, &at, cx, move |said, cx| {
         if said != Said::Answer(()) {
-            return turned(None, cx);
+            return turned(&who, Ok(false), cx);
         }
         person::ready(asks, cx, move |ready, cx| match ready {
             Ok(()) => library_sync::run(Ask::TurnOff, cx, move |done, cx| {
-                turned(done.err().map(|error| super::why(&error)), cx)
+                turned(&who, done.map(|_| true).map_err(|error| super::why(&error)), cx)
             }),
-            Err(why) => turned(Some(why), cx),
+            Err(why) => turned(&who, Err(why), cx),
         });
     });
 }
@@ -438,8 +447,8 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
     let at = at.clone();
     let Some(action) = input["action"].as_str() else {
         match input["value"].as_bool() {
-            Some(true) => turn_on(Answers::default(), at, cx),
-            Some(false) => turn_off(at, cx),
+            Some(true) => turn_on(id.into(), Answers::default(), at, cx),
+            Some(false) => turn_off(id.into(), at, cx),
             None => {}
         }
         return true;
@@ -451,7 +460,7 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
         "review" => {
             let asked = synced.and_then(|synced| synced.asks.iter().find(|asked| *target == *asked.id)).cloned();
             if let Some(asked) = asked {
-                ask(id.to_owned(), asked, at, cx);
+                ask(id.into(), asked, at, cx);
             }
         }
         "show" => {
@@ -470,7 +479,7 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
                 "It runs again, and goes to your other Macs. Other versions you blocked stay blocked.",
             );
             words.yes = Some(("Allow", Some(())));
-            confirm(id, words, Ask::Allow(version.clone()), at, cx);
+            confirm(id.into(), words, Ask::Allow(version.clone()), at, cx);
         }
         "store" => {
             let (coordinate, editor) = (target.as_str().unwrap_or_default().to_owned(), crate::entry::editors(cx).into_iter().next());
@@ -480,26 +489,50 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
         }
         "put-back" => {
             if let Some(name) = named {
-                doing(id, Ask::PutBack(name), cx);
+                doing(id.into(), Ask::PutBack(name), cx);
             }
         }
         "keep-separate" => {
             let library = synced.and_then(|synced| synced.library.as_ref());
             let is = |link: &&LibraryLink| target[0] == json!(link.id) && target[1] == json!(link.team.id);
-            let Some(link) = library.and_then(|library| library.links.iter().find(is)) else {
-                return true;
-            };
-            let mut words = Words::new(
-                format!("Keep Your “{}” and {} Separate?", called(link.extension_id.as_str()), super::whose(&link.team.name)),
-                "Both stay as they are now. Nothing passes between them any more.",
-            );
-            words.yes = Some(("Keep Separate", Some(())));
-            let own: ExtensionCloudId = link.id.clone();
-            confirm(id, words, Ask::KeepSeparate(own), at, cx);
+            if let Some(link) = library.and_then(|library| library.links.iter().find(is)).cloned() {
+                separate(id.into(), &link, at, cx);
+            }
         }
         _ => {}
     }
     true
+}
+fn separate(who: For, link: &LibraryLink, at: At, cx: &mut App) {
+    let mut words = Words::new(
+        format!("Keep Your “{}” and {} Separate?", called(link.extension_id.as_str()), super::whose(&link.team.name)),
+        "Both stay as they are now. Nothing passes between them any more.",
+    );
+    words.yes = Some(("Keep Separate", Some(())));
+    let own: ExtensionCloudId = link.id.clone();
+    confirm(who, words, Ask::KeepSeparate(own), at, cx);
+}
+/// Keep Separate…, for the extension `id`.
+pub fn keep_separate(who: For, id: &str, at: At, cx: &mut App) {
+    let library = library_sync::status(cx).and_then(|status| status.synced.as_ref()?.library.as_ref());
+    let link = library.and_then(|library| library.links.iter().find(|link| link.extension_id.as_str() == id)).cloned();
+    match link {
+        Some(link) => separate(who, &link, at, cx),
+        None => who.told().failed("That extension isn’t kept together with a workspace’s."),
+    }
+}
+/// The switch put to `on`, or the first of what waits for the person.
+pub fn for_agent(on: Option<bool>, who: For, at: At, cx: &mut App) {
+    match on {
+        Some(true) => return turn_on(who, Answers::default(), at, cx),
+        Some(false) => return turn_off(who, at, cx),
+        None => {}
+    }
+    let synced = library_sync::status(cx).and_then(|status| status.synced.as_ref());
+    match synced.and_then(|synced| synced.asks.first()).cloned() {
+        Some(asked) => ask(who, asked, at, cx),
+        None => who.told().failed("Nothing of the Library waits for an answer."),
+    }
 }
 fn show_secrets(found: &[pm_cloud_client::shared::Secret], at: &At, cx: &mut App) {
     let mut words: Words<()> = Words::new(

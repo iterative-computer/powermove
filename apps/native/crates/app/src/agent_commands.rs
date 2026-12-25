@@ -116,6 +116,7 @@ pub fn refused(command: &str) -> Option<Option<&'static str>> {
         "color.importCdl" => Some("run_command color.importCdlFile"),
         "color.exportCdl" => Some("run_command color.exportCdlFile"),
         "store" => Some("store_search"),
+        "share" | "sync" | "projectHistory" => Some("pm.sharing"),
         _ => return None,
     })
 }

@@ -3,7 +3,6 @@
 //! would open themselves, filled in, and hears through [`Told`] what they did
 //! with it: nothing here answers one.
 use super::{
-    ask_sheet::{self, Said, Words},
     extensions::called,
     invite_sheet, notices, paying,
     person::{self, At},
@@ -12,7 +11,7 @@ use super::{
     team_sheet,
     told::Told,
 };
-use crate::session::Controller;
+use crate::{alert::Button, session::Controller};
 use gpui::{App, WeakEntity};
 use pm_agents::inference::Billing;
 use pm_cloud_client::{
@@ -165,7 +164,7 @@ fn billing(billing: &Billing, next: Option<&str>) -> Value {
     json!({
         "plan": plan.map(|plan| &plan.id), "price": plan.map(|plan| usd(plan.price_cents)),
         "next": if billing.cancel_at_period_end { Some("none") } else { next },
-        "credits": {"used": billing.used, "left": billing.remaining, "reset": billing.period.map(|(_, end)| day(end))},
+        "credits": {"used": billing.used, "left": billing.remaining, "extra": billing.extra.map_or(0, |extra| extra.remaining), "reset": billing.period.map(|(_, end)| day(end))},
         "plans": billing.plans.iter()
             .map(|p| json!({"id": p.id, "name": p.name, "price": usd(p.price_cents), "credits": p.credits}))
             .collect::<Vec<_>>(),
@@ -314,8 +313,8 @@ impl Request<'_> {
                 let title = format!("Rename {} to “{name}”?", workspace.name);
                 prepared(title.clone(), move |to, cx| {
                     let row = to.row();
-                    settings::sure(&to.at.window, title, "Everyone in it sees the new name.", "Rename", false, cx, move |cx| {
-                        settings::doing(&row, cx, move |c| c.rename_workspace(&workspace.id, &name), |_, _| {})
+                    settings::sure(&to.at.window, title, "Everyone in it sees the new name.", Button::new("Rename", true).default(), cx, move |cx| {
+                        settings::doing(row, cx, move |c| c.rename_workspace(&workspace.id, &name), |_, _| {})
                     })
                 })
             }
@@ -343,8 +342,8 @@ impl Request<'_> {
                 prepared(title.clone(), move |to, cx| {
                     let row = to.row();
                     let says = "Its people can open its projects in the cloud again.";
-                    settings::sure(&to.at.window, title, says, "Restore", false, cx, move |cx| {
-                        settings::doing(&row, cx, move |c| c.restore_workspace(&workspace.id), |_, _| {})
+                    settings::sure(&to.at.window, title, says, Button::new("Restore", true).default(), cx, move |cx| {
+                        settings::doing(row, cx, move |c| c.restore_workspace(&workspace.id), |_, _| {})
                     })
                 })
             }
@@ -385,7 +384,7 @@ impl Request<'_> {
                 }
                 let asks = format!("Invite {who} to {} as {}", workspace.name, role(as_));
                 prepared(asks, move |to, cx| {
-                    share_sheet::invite_to_workspace(workspace, Fill { to: who, role: as_, told: to.told }, to.at, cx)
+                    share_sheet::invite_to_workspace(workspace, Fill { to: who, owner: as_ == WorkspaceRole::Owner, told: to.told }, to.at, cx)
                 })
             }
             "cancelInvite" => {
@@ -395,8 +394,8 @@ impl Request<'_> {
                 let title = format!("Cancel the invite to {}?", invite.to);
                 prepared(title.clone(), move |to, cx| {
                     let row = to.row();
-                    settings::sure(&to.at.window, title, "They can’t join with it any more.", "Cancel Invite", true, cx, move |cx| {
-                        settings::doing(&row, cx, move |c| c.cancel_invite(&invite.id), |_, _| {})
+                    settings::sure(&to.at.window, title, "They can’t join with it any more.", Button::new("Cancel Invite", true).destructive(), cx, move |cx| {
+                        settings::doing(row, cx, move |c| c.cancel_invite(&invite.id), |_, _| {})
                     })
                 })
             }
@@ -413,7 +412,7 @@ impl Request<'_> {
                         return settings::change_person(row, member, as_.as_str(), workspace, at, cx);
                     }
                     let says = "They can still work on every project, and no longer manage its people, plan and deletion.";
-                    settings::sure(&to.at.window, title, says, "Make Member", false, cx, move |cx| {
+                    settings::sure(&to.at.window, title, says, Button::new("Make Member", true).default(), cx, move |cx| {
                         settings::change_person(row, member, as_.as_str(), workspace, at, cx)
                     })
                 })
@@ -489,19 +488,13 @@ impl Request<'_> {
             }
             "block" => {
                 let (workspace, name, version) = self.extension()?;
-                let title = format!("Block This Version of “{name}”?");
+                let title = format!("Block this version of “{name}”?");
+                let says = format!("It stops running for everyone in {}, in every project, and so does anything made from it. An owner can unblock it in Settings › Workspaces.", workspace.name);
                 prepared(title.clone(), move |to, cx| {
-                    let mut words = Words::new(
-                        title,
-                        format!("It stops running for everyone in {}, and so does anything made from it. An owner can let it run again.", workspace.name),
-                    );
-                    words.yes = Some(("Block", Some(())));
                     let row = to.row();
-                    ask_sheet::open(words, &to.at, cx, move |said, cx| {
-                        if said == Said::Answer(()) {
-                            settings::doing(&row, cx, move |c| c.block(&workspace.id, &version), |_, _| {});
-                        }
-                    });
+                    settings::confirm(&to.at.window, title, says, "Block", cx, move |cx| {
+                        settings::doing(row, cx, move |c| c.block(&workspace.id, &version), |_, _| {})
+                    })
                 })
             }
             "unblock" => {
@@ -514,6 +507,7 @@ impl Request<'_> {
                 })
             }
             "plan" => self.plan(),
+            "credits" => self.credits(),
             "storage" => {
                 let workspace = self.owned()?;
                 let gigabytes = self.request["gb"].as_u64().ok_or("“storage” needs gb.")?;
@@ -596,7 +590,7 @@ impl Request<'_> {
                 return settings::change_person(row, member, "remove", workspace, to.at, cx);
             };
             share_sheet::remove_guest(&person.name, &project.name, &to.at.window, cx, move |cx| {
-                settings::doing(&row, cx, move |c| c.remove_guest(&project.id, &person.id), |_, _| {})
+                settings::doing(row, cx, move |c| c.remove_guest(&project.id, &person.id), |_, _| {})
             });
         })
     }
@@ -634,12 +628,34 @@ impl Request<'_> {
         prepared(title.clone(), move |to, cx| {
             let says = format!("{} a month plus tax. You pay on the page that opens in your browser.", dollars(plan.price_cents));
             let row = to.row();
-            settings::sure(&to.at.window, title, &says, "Continue", false, cx, move |cx| {
+            settings::sure(&to.at.window, title, says, Button::new("Continue", true).default(), cx, move |cx| {
                 if workspace.personal {
                     crate::cloud::subscribe(plan.id, cx);
-                    return row.told().done(json!({"opened": "the payment page in the browser"}));
+                    return row.told().done(json!({"opened": settings::PAYMENT_PAGE}));
                 }
-                settings::pay(row, workspace, "checkout", Some(plan.id), cx)
+                settings::pay(row, workspace, settings::Buying::Plan(plan.id), cx)
+            })
+        })
+    }
+    fn credits(&self) -> Prepares<Prepared> {
+        let workspace = self.owned()?;
+        let (billing, _) = settings::billing(self.cloud, &workspace.id).map_err(why)?;
+        let pack = billing.and_then(|billing| billing.extra_pack);
+        let pack = pack.ok_or(format!("{} can’t buy more credits now. That takes a plan.", workspace.name))?;
+        let title = format!("Buy more credits for {}?", workspace.name);
+        let says = format!(
+            "{} for {} credits, which never expire. How many times that, you choose on the page that opens in your browser, and pay there.",
+            dollars(pack.price_cents.into()),
+            pack.credits
+        );
+        prepared(title.clone(), move |to, cx| {
+            let row = to.row();
+            settings::sure(&to.at.window, title, says, Button::new("Continue", true).default(), cx, move |cx| {
+                if workspace.personal {
+                    crate::cloud::add_extra_usage(cx);
+                    return row.told().done(json!({"opened": settings::PAYMENT_PAGE}));
+                }
+                settings::pay(row, workspace, settings::Buying::Credits, cx)
             })
         })
     }
@@ -724,4 +740,120 @@ fn show(project: String, window: WeakEntity<Controller>, told: Told, open: Opens
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fake::{self, Fake};
+    use super::*;
+    use std::sync::Arc;
+
+    fn uuid(n: u32) -> Uuid {
+        Uuid::new(fake::id(n)).unwrap()
+    }
+    fn studio() -> (Arc<Fake>, Cloud) {
+        let fake = Arc::new(Fake::studio());
+        (fake.clone(), Cloud::new(fake))
+    }
+    /// A project of the team's, one the person is a guest of, and one nobody
+    /// shared.
+    fn links() -> [Link; 3] {
+        let shared = |project| Link { project: Some(uuid(project)), workspace: Some(uuid(fake::STUDIO)) };
+        [shared(21), Link { project: Some(uuid(31)), workspace: None }, Link::default()]
+    }
+    fn asks(cloud: &Cloud, link: &Link, request: Value) -> Prepares<String> {
+        prepare(cloud, &request, link, fake::ME).map(|prepared| prepared.asks)
+    }
+
+    #[test]
+    fn a_sheet_says_what_it_asks_before_anyone_sees_it() {
+        let (fake, cloud) = studio();
+        let [team, guest, own] = links();
+        for (link, request, said) in [
+            (&own, json!({"do": "newTeam", "name": " Night Unit "}), "Make a team called “Night Unit”"),
+            (&team, json!({"do": "rename", "name": "Stage"}), "Rename Studio to “Stage”?"),
+            (&own, json!({"do": "leaveTeam", "workspace": "studio"}), "Leave Studio"),
+            (&team, json!({"do": "deleteTeam"}), "Delete Studio"),
+            (&own, json!({"do": "share"}), "Share this project"),
+            (&own, json!({"do": "share", "workspace": fake::id(fake::STUDIO)}), "Share this project in Studio"),
+            (&team, json!({"do": "inviteGuest", "who": "jo@else.example"}), "Invite jo@else.example to “Spring Campaign” as a guest"),
+            (&team, json!({"do": "invite", "who": "@lee"}), "Invite @lee to Studio as Member"),
+            (&team, json!({"do": "cancelInvite", "who": "Jo@studio.example"}), "Cancel the invite to jo@studio.example?"),
+            (&team, json!({"do": "changeRole", "who": "Sam Okafor", "role": "owner"}), "Make Sam Okafor an owner of Studio?"),
+            (&team, json!({"do": "changeRole", "who": "@ana", "role": "member"}), "Make Ana Reyes a member of Studio?"),
+            (&team, json!({"do": "remove", "who": "sam@studio.example"}), "Remove Sam Okafor from Studio"),
+            (&team, json!({"do": "remove", "who": "kit"}), "Remove Kit Lindqvist from “Spring Campaign”"),
+            (&own, json!({"do": "join", "invite": fake::id(41)}), "Join “Night Market”, invited by Noor Haddad"),
+            (&own, json!({"do": "decline", "invite": fake::id(41)}), "Decline the invite to “Night Market”"),
+            (&guest, json!({"do": "leaveProject"}), "Leave “Harbour Documentary”"),
+            (&team, json!({"do": "stopSharing"}), "Stop sharing “Spring Campaign”"),
+            (&team, json!({"do": "push"}), "Push this project"),
+            (&team, json!({"do": "reviewChange", "extension": "soft-glow"}), "Add or undo the guest’s change to “soft-glow”"),
+            (&team, json!({"do": "block", "extension": "soft-glow"}), "Block this version of “soft-glow”?"),
+            (&team, json!({"do": "unblock", "extension": "paper-tear"}), "Let the blocked version of “paper-tear” run again"),
+            (&team, json!({"do": "plan", "plan": "none"}), "End Studio’s plan"),
+            (&team, json!({"do": "credits"}), "Buy more credits for Studio?"),
+            (&team, json!({"do": "storage", "gb": 250}), "Let Studio store up to 250 GB past its plan"),
+            (&team, json!({"do": "show"}), "Show Studio"),
+            (&own, json!({"do": "library", "on": true}), "Keep your Library the same on all your Macs"),
+        ] {
+            let asked = asks(&cloud, link, request.clone());
+            assert!(asked.as_ref().is_ok_and(|asked| asked.starts_with(said)), "{request}: {asked:?}");
+        }
+        // Nothing was done by preparing it.
+        let people = fake.answer("GET", &format!("/v2/workspaces/{}", fake::id(fake::STUDIO)), &Value::Null).unwrap();
+        assert_eq!((&people["name"], people["people"].as_array().unwrap().len()), (&json!("Studio"), 3));
+    }
+    #[test]
+    fn what_cant_be_asked_says_why() {
+        let (fake, cloud) = studio();
+        let [team, guest, own] = links();
+        for (link, request, said) in [
+            (&own, json!({"do": "newTeam"}), "needs name"),
+            (&own, json!({"do": "rename", "name": "X", "workspace": "Nowhere"}), "no such workspace"),
+            (&own, json!({"do": "leaveTeam"}), "can’t be left"),
+            (&own, json!({"do": "invite", "who": "@lee"}), "only the person’s own"),
+            (&team, json!({"do": "invite", "who": "Lee"}), "email address or a @handle"),
+            (&team, json!({"do": "remove", "who": "Lee"}), "no such person"),
+            (&team, json!({"do": "remove", "who": "me"}), "no such person"),
+            (&team, json!({"do": "changeRole", "who": "sam", "role": "member"}), "is that already"),
+            (&team, json!({"do": "share"}), "shared already, in Studio"),
+            (&own, json!({"do": "inviteGuest", "who": "@lee"}), "isn’t shared yet"),
+            (&guest, json!({"do": "inviteGuest", "who": "@lee"}), "Only an owner"),
+            (&guest, json!({"do": "stopSharing"}), "Only an owner"),
+            (&team, json!({"do": "leaveProject"}), "Only a guest"),
+            (&team, json!({"do": "restoreTeam"}), "isn’t deleted"),
+            (&team, json!({"do": "storage", "gb": 7}), "gb has to be one of"),
+            (&own, json!({"do": "join", "invite": fake::id(9)}), "no such invite"),
+            (&own, json!({"do": "yes"}), "isn’t something to ask for"),
+        ] {
+            let asked = asks(&cloud, link, request.clone());
+            assert!(asked.as_ref().is_err_and(|why| why.contains(said)), "{request}: {asked:?}");
+        }
+        fake.set("workspaces", fake::STUDIO, "role", json!("member"));
+        let refused = asks(&cloud, &team, json!({"do": "invite", "who": "@lee"}));
+        assert_eq!(refused, Err("Only an owner of Studio can do this.".into()));
+    }
+    #[test]
+    fn workspaces_read_whole() {
+        let (_, cloud) = studio();
+        let [team, _, own] = links();
+        let all = read(&cloud, fake::ME, &own, None).unwrap();
+        assert_eq!(all["workspaces"][1]["name"], "Studio");
+        assert_eq!((&all["invites"][0]["to"], &all["invites"][0]["as"]), (&json!("Night Market"), &json!("guest")));
+        assert_eq!(all["sharedWithYou"][0]["name"], "Harbour Documentary");
+        assert_eq!(all["notices"].as_array().unwrap().iter().filter(|notice| notice["unread"] == true).count(), 1);
+        // This project's, which an empty name stands for too.
+        let studio = read(&cloud, fake::ME, &team, Some("")).unwrap();
+        assert_eq!(studio["name"], "Studio");
+        let member = |n: usize| (&studio["members"][n]["name"], &studio["members"][n]["role"]);
+        assert_eq!(member(2), (&json!("Sam Okafor"), &json!("member")));
+        assert_eq!(studio["members"][0]["you"], true);
+        assert_eq!((&studio["guests"][0]["name"], &studio["guests"][0]["project"]), (&json!("Kit Lindqvist"), &json!("Spring Campaign")));
+        assert_eq!(studio["invited"][0]["to"], "jo@studio.example");
+        assert!(studio["projects"].as_array().unwrap().iter().any(|project| project["name"] == "Title Sequence"));
+        assert_eq!((&studio["billing"]["plan"], studio["storage"]["used"].is_number()), (&json!("aero"), true));
+        assert_eq!(studio["blocked"][0]["extension"], "paper-tear");
+        assert_eq!(read(&cloud, fake::ME, &own, Some("")).unwrap()["own"], true);
+    }
 }

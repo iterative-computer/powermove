@@ -669,13 +669,14 @@ fn who_changed_a_file_is_who_made_the_change_not_who_pulled_it() {
     let kit = Author::person(Some("Kit"));
     let commit = |parents: &[ObjectId], files: Files, author: &Author, message: &str| {
         let repo = s.history.existing().unwrap();
-        let tree = repo.store(&files).unwrap();
+        let tree = repo.store(&plain(files)).unwrap();
         repo.commit(tree, parents, author, message).unwrap()
     };
     let one = s.commit(with("Old", "1"), &me(), SAVED).unwrap().id();
     let theirs = commit(&[one], with("New", "1"), &kit, "Kit's");
     let ours = s.commit(with("Old", "2"), &me(), SAVED).unwrap().id();
-    let both = s.history.commit_merge(with("New", "2"), [ours, theirs], &me(), "Pulled").unwrap().id();
+    let both = s.history.commit_merge(with("New", "2"), [ours, theirs], &me(), "Pulled").unwrap();
+    s.history.existing().unwrap().point(crate::MAIN, both, Some(ours)).unwrap();
     let last = s.commit(with("New", "3"), &me(), SAVED).unwrap().id();
     let touched = s.history.touched("title", 9).unwrap();
     let said: Vec<_> = touched.iter().map(|t| (t.version.id, t.version.author.as_str())).collect();

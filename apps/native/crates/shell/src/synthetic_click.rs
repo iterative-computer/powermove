@@ -11,6 +11,7 @@ use objc2_app_kit::{
     NSSegmentedControl, NSUserInterfaceItemIdentification, NSView, NSWindow,
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint};
+use std::cell::Cell;
 
 /// What a native click found and did.
 #[derive(Debug, PartialEq)]
@@ -21,6 +22,21 @@ pub enum Clicked {
     Nothing,
     /// A control that opens a menu: refused, since a menu waits for a person.
     Menu(String),
+    /// A control only the person presses, which didn't fire.
+    Persons(String),
+}
+thread_local! {
+    /// While a click made here fires; true once it was refused.
+    static FIRING: Cell<Option<bool>> = const { Cell::new(None) };
+}
+/// Whether `command` came from a click made here, and is the person's alone:
+/// a press of it sends their work to others.
+pub(crate) fn refuses(command: &str) -> bool {
+    let refused = command == "sync" && FIRING.get().is_some();
+    if refused {
+        FIRING.set(Some(true));
+    }
+    refused
 }
 
 /// A control's name as a person reads it: its tooltip, accessibility label,
@@ -107,7 +123,11 @@ pub fn click(window: &NSWindow, x: f64, y: f64) -> Clicked {
                 return Clicked::Menu(name_of(&view));
             }
             let target: &AnyObject = &view;
+            FIRING.set(Some(false));
             let _: () = unsafe { msg_send![target, performClick: Option::<&AnyObject>::None] };
+            if FIRING.take() == Some(true) {
+                return Clicked::Persons(name_of(&view));
+            }
             return Clicked::Control { kind: "button", name: name_of(&view), segment: None };
         }
         match unsafe { view.superview() } {

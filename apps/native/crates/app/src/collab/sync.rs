@@ -9,6 +9,7 @@ use super::{
     invite_sheet::refused,
     settings::bytes,
     share_sheet::listed,
+    told::Told,
 };
 use crate::{
     session::Controller,
@@ -23,6 +24,7 @@ use pm_cloud_client::{
 };
 use pm_kernel::project_fonts::{FontNotice, Problem};
 use pm_shell::SyncStatus;
+use serde_json::json;
 use std::collections::BTreeSet;
 
 /// What the person said so far, and what they put off, about one project.
@@ -34,6 +36,11 @@ pub struct Sync {
     conflicts: Option<Asked>,
     /// Said to the push or pull that is still going on.
     answers: Answers,
+    /// The agent that asked for what goes on: with the sheet while there is
+    /// one, and here while something runs. The next step takes it.
+    pub(super) agent: Told,
+    /// Where it asked for the project to go.
+    into: Option<Uuid>,
     /// The extension whose guest's change the person asked to see, and then
     /// that change.
     pub(super) reviewing: Option<pm_cloud_client::wire::ExtensionCloudId>,
@@ -41,7 +48,7 @@ pub struct Sync {
     /// The extensions it loads that aren't the person's own.
     pub(crate) used: Vec<super::extensions::Used>,
     /// Which of those the window said stand in for the person's.
-    pub(super) told: super::extensions::Told,
+    pub(super) told: BTreeSet<String>,
     pub(crate) footage: Footage,
     /// The project itself is on its way: its file is empty until it is here,
     /// and the panels stay as they are while a project opens.
@@ -185,6 +192,47 @@ fn stuck(status: &Status) -> Option<&Error> {
     }
 }
 
+/// What an agent asks the person for of the open project.
+impl Controller {
+    /// `go`, whose next step tells `told`.
+    pub(super) fn telling(&mut self, told: Told, cx: &mut Context<Self>, go: impl FnOnce(&mut Self, &mut Context<Self>)) {
+        const NOT_NOW: &str = "It can’t start now: another push or pull of this project is going on, or nobody is signed in. Try again in a moment.";
+        let runs = |v: &Self, cx: &App| v.sharing_status(cx).is_some_and(|status| status.running.is_some());
+        if runs(self, cx) {
+            told.failed(NOT_NOW);
+            // What runs may be an agent's: it goes on being told.
+            return if told.agent() {} else { go(self, cx) };
+        }
+        self.sync.agent = told;
+        go(self, cx);
+        if !runs(self, cx) {
+            std::mem::take(&mut self.sync.agent).failed(NOT_NOW);
+        }
+    }
+    pub(super) fn agent_shares(&mut self, into: Option<Uuid>, told: Told, cx: &mut Context<Self>) {
+        self.sync.into = into;
+        self.telling(told, cx, |v, cx| v.share_project(cx));
+    }
+    pub(super) fn agent_pushes(&mut self, told: Told, cx: &mut Context<Self>) {
+        self.telling(told, cx, |v, cx| v.push_project(None, cx));
+    }
+    pub(super) fn agent_pulls(&mut self, told: Told, cx: &mut Context<Self>) {
+        self.telling(told, cx, |v, cx| match v.sharing_status(cx).and_then(stuck) {
+            Some(why) => v.ask_to_finish(super::why(why), cx),
+            None => v.pull_project(cx),
+        });
+    }
+    /// The window that asks about an extension: Settings, whose page it is
+    /// on, unless an agent brought it up.
+    pub(super) fn at_extensions(&mut self, told: &Told, cx: &mut Context<Self>) -> super::person::At {
+        let mut at = self.at();
+        if !told.agent() {
+            at.window = self.settings_window(cx);
+        }
+        at
+    }
+}
+
 impl Controller {
     pub(super) fn sharing_status<'a>(&self, cx: &'a App) -> Option<&'a Status> {
         crate::sharing::status(&self.session.as_ref()?.project, cx)
@@ -280,7 +328,9 @@ impl Controller {
         // The one it is listed in comes first, then the person's own.
         can.sort_by_key(|w| (kept.workspace.as_deref() != Some(w.id.as_str()), !w.personal));
         let (at, this) = (self.at(), cx.entity().downgrade());
+        let (told, into) = (std::mem::take(&mut self.sync.agent), self.sync.into.take());
         if can.is_empty() {
+            told.failed("Sharing the person’s own projects needs a plan, and no workspace of theirs has one.");
             return refused(
                 "Sharing your own projects needs a plan.",
                 "You can still join the ones others share with you. Settings › Account shows what there is.",
@@ -288,8 +338,9 @@ impl Controller {
             );
         }
         cx.defer(move |cx| {
-            super::share_sheet::first(&name, &can, &at, cx, move |workspace, cx| {
-                let _ = this.update(cx, |v, cx| v.push_project(Some(workspace), cx));
+            super::share_sheet::first(&name, &can, into.as_ref(), &at, cx, move |workspace, cx| {
+                let push = |v: &mut Self, cx: &mut Context<Self>| v.push_project(Some(workspace), cx);
+                let _ = this.update(cx, |v, cx| v.telling(told, cx, push));
             });
         });
     }
@@ -310,11 +361,12 @@ impl Controller {
             },
         );
         words.yes = Some(("Connect", Some(())));
-        let (at, this) = (self.at(), cx.entity().downgrade());
+        let (at, this, told) = (self.at(), cx.entity().downgrade(), std::mem::take(&mut self.sync.agent));
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| {
                 if said == Said::Answer(()) {
-                    let _ = this.update(cx, |v, cx| v.share(Ask::Reconnect(found), cx));
+                    let go = |v: &mut Self, cx: &mut Context<Self>| drop(v.share(Ask::Reconnect(found), cx));
+                    let _ = this.update(cx, |v, cx| v.telling(told, cx, go));
                 }
             });
         });
@@ -396,7 +448,7 @@ impl Controller {
         );
         words.yes = Some(("Try Again", Some(true)));
         words.other = Some(("Leave It Out", false));
-        let (at, this) = (self.at(), cx.entity().downgrade());
+        let (at, this, told) = (self.at(), cx.entity().downgrade(), std::mem::take(&mut self.sync.agent));
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| {
                 let ask = match said {
@@ -404,7 +456,7 @@ impl Controller {
                     Said::Answer(false) => Ask::SetAside,
                     _ => return,
                 };
-                let _ = this.update(cx, |v, cx| v.share(ask, cx));
+                let _ = this.update(cx, |v, cx| v.telling(told, cx, |v, cx| drop(v.share(ask, cx))));
             });
         });
     }
@@ -442,10 +494,17 @@ impl Controller {
                 self.show_arrived(arrived, cx);
                 Some(text)
             }
-            Err(Error::Stopped) => None,
+            Err(Error::Stopped) => {
+                self.sync.agent = Told::default();
+                None
+            }
             // The button says so for as long.
-            Err(_) if matches!(ask, Ask::Finish) => None,
+            Err(error) if matches!(ask, Ask::Finish) => {
+                std::mem::take(&mut self.sync.agent).failed(&super::why(&error));
+                None
+            }
             Err(error) => {
+                let told = std::mem::take(&mut self.sync.agent);
                 self.sync.answers = Answers::default();
                 let not = match ask {
                     Ask::Push { .. } => "Nothing was pushed.",
@@ -453,15 +512,18 @@ impl Controller {
                     _ => "Nothing was changed.",
                 };
                 let window = match in_settings(&ask) {
-                    true => self.settings_window(cx),
+                    true => self.at_extensions(&told, cx).window,
                     false => self.host.borrow().window.clone(),
                 };
                 let whose = self.shared_workspace(cx);
                 let role = self.sharing_status(cx).and_then(|s| Some(s.state.as_ref()?.role));
                 let full = whose.and_then(|whose| full(&error, &whose, role == Some(Role::Owner)));
-                return refused(not, &full.unwrap_or_else(|| super::why(&error)), &window);
+                let why = full.unwrap_or_else(|| super::why(&error));
+                told.failed(&why);
+                return refused(not, &why, &window);
             }
         };
+        std::mem::take(&mut self.sync.agent).done(json!({"said": text}));
         self.sync.answers = Answers::default();
         self.sync.conflicts = None;
         self.show_sync(cx);
@@ -476,11 +538,12 @@ impl Controller {
         cx.notify();
     }
     fn pull_first(&mut self, cx: &mut Context<Self>) {
+        let told = std::mem::take(&mut self.sync.agent);
         let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
         if state.is_some_and(|state| state.ahead == 0) && !self.edited() {
             // Nothing of theirs waits: the button says there is something to
             // pull now, and pulling it is another press.
-            return;
+            return told.failed("There are newer changes to pull first.");
         }
         let by = state.map(|s| from(&s.behind.by));
         let mut words = Words::new(
@@ -492,14 +555,14 @@ impl Controller {
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| {
                 if said == Said::Answer(()) {
-                    let _ = this.update(cx, |v, cx| v.pull_project(cx));
+                    let _ = this.update(cx, |v, cx| v.telling(told, cx, Self::pull_project));
                 }
             });
         });
     }
     /// Puts `asked` to the person, and goes on with what they say.
     fn asked(&mut self, ask: Ask, asked: Asked, cx: &mut Context<Self>) {
-        let (at, this) = (self.at(), cx.entity().downgrade());
+        let (at, this, told) = (self.at(), cx.entity().downgrade(), std::mem::take(&mut self.sync.agent));
         if let Question::Conflicts(conflicts) = &asked.question {
             let by = self.sharing_status(cx).and_then(|s| s.state.as_ref()).map(|s| s.behind.by.clone());
             let who = by.unwrap_or_default();
@@ -510,7 +573,10 @@ impl Controller {
             }
             cx.defer(move |cx| {
                 conflict_sheet::open(clashes, &Between::people(&who), &at, cx, move |settled, cx| {
-                    let _ = this.update(cx, |v, cx| v.conflicts_settled(ask, settled, cx));
+                    let _ = this.update(cx, |v, cx| match settled {
+                        Settled::Choices(_) => v.telling(told, cx, |v, cx| v.conflicts_settled(ask, settled, cx)),
+                        _ => v.conflicts_settled(ask, settled, cx),
+                    });
                 });
             });
             return;
@@ -518,13 +584,11 @@ impl Controller {
         let Some(mut words) = asking::words(&asked.question) else {
             return;
         };
-        let mut at = at;
-        if in_settings(&ask) {
-            at.window = self.settings_window(cx);
-        }
+        let at = if in_settings(&ask) { self.at_extensions(&told, cx) } else { at };
         if let Question::GuestChange { extension, .. } = &asked.question {
             let Some(changes) = self.changed(extension) else {
                 // Changed again since it was read, or not read yet.
+                self.sync.agent = told;
                 return self.review_change(extension.cloud_id.clone(), cx);
             };
             words.code = changes;
@@ -546,25 +610,29 @@ impl Controller {
                 };
                 if say == Say::UndoChange {
                     if let Ask::AddGuestChange(id, _) = ask {
-                        let _ = this.update(cx, |v, cx| v.share(Ask::UseNewest(id), cx));
+                        let undo = |v: &mut Self, cx: &mut Context<Self>| drop(v.share(Ask::UseNewest(id), cx));
+                        let _ = this.update(cx, |v, cx| v.telling(told, cx, undo));
                     }
                     return;
                 }
                 let signs = asking::signs(&asked.question, say);
-                let go = move |cx: &mut App| {
+                let go = move |told: Told, cx: &mut App| {
                     let _ = this.update(cx, |v, cx| {
                         asking::reply(&mut v.sync.answers, &asked, say);
-                        v.again(ask, cx);
+                        v.telling(told, cx, |v, cx| v.again(ask, cx));
                     });
                 };
                 if !signs {
-                    return go(cx);
+                    return go(told, cx);
                 }
                 // The push asks for the yes itself, from a Mac that may.
                 let window = asks.window.clone();
                 super::person::ready(asks, cx, move |ready, cx| match ready {
-                    Ok(()) => go(cx),
-                    Err(why) => refused("Nothing was changed.", &why, &window),
+                    Ok(()) => go(told, cx),
+                    Err(why) => {
+                        told.failed(&why);
+                        refused("Nothing was changed.", &why, &window)
+                    }
                 });
             });
         });

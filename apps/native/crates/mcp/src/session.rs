@@ -1429,12 +1429,21 @@ impl McpSession {
             if let Some(id) = &session.project {
                 assert_project(session, &host, id)?;
             }
-            if ["interact_panel", "computer_use_panel"].contains(&name)
-                && matches!(args["panelId"].as_str(), Some("agent" | "library"))
-            {
-                return Err(Error::invalid(
-                    "The agent cannot operate its own conversation or permission controls.",
-                ));
+            if ["interact_panel", "computer_use_panel"].contains(&name) {
+                match args["panelId"].as_str() {
+                    Some("agent" | "library") => {
+                        return Err(Error::invalid(
+                            "The agent cannot operate its own conversation or permission controls.",
+                        ));
+                    }
+                    // Its pages say yes for the person: to people, plans and Macs.
+                    Some(panel) if pm_builtins::is_protected_surface(panel) => {
+                        return Err(Error::invalid(
+                            "Only the person uses Settings. pm.sharing.ask opens what is theirs to answer.",
+                        ));
+                    }
+                    _ => {}
+                }
             }
             let surfaces = host
                 .surfaces

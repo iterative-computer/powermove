@@ -345,6 +345,7 @@
             "block",
             "unblock",
             "plan",
+            "credits",
             "storage",
             "removeOldFootage",
             "library",
