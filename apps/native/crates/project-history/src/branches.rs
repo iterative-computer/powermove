@@ -366,17 +366,36 @@ impl ProjectHistory {
     pub fn restore_branch(&self, id: &BranchId) -> Result<()> {
         let _held = self.lock()?;
         let repo = self.existing()?;
-        let kept = repo.named(&id.removed())?.ok_or(Error::NoBranch)?;
+        if repo.named(&id.removed())?.is_none() {
+            return Err(Error::NoBranch);
+        }
         if self.newest_on(id)?.is_none() {
             self.change_known(|known| {
                 let name = known.branches.get(id.as_str()).cloned().unwrap_or_default();
                 let name = free(known, &repo, &name, id);
                 known.branches.insert(id.to_string(), name);
             })?;
-            repo.point(&id.here(), kept, None)?;
         }
-        repo.unname(&id.removed(), kept)?;
-        Ok(())
+        self.bring_back(&repo, id)
+    }
+    /// Gives a branch that is there again what this Mac had of it when it was
+    /// taken away, where nobody else has that.
+    fn bring_back(&self, repo: &Repo, id: &BranchId) -> Result<()> {
+        let Some(kept) = repo.named(&id.removed())? else {
+            return Ok(());
+        };
+        let here = repo.named(&id.here())?;
+        for tip in [here, repo.named(&id.cloud())?].into_iter().flatten() {
+            if repo.contains(tip, kept)? {
+                return Ok(repo.unname(&id.removed(), kept)?);
+            }
+        }
+        // Neither has all of the other: both are kept.
+        if here.is_some() {
+            return Ok(());
+        }
+        repo.point(&id.here(), kept, None)?;
+        Ok(repo.unname(&id.removed(), kept)?)
     }
     /// Notes the branches the cloud has, whose versions are here already, by
     /// id, name and newest version. The one this Mac is on moves with a push
@@ -390,6 +409,7 @@ impl ProjectHistory {
         for (id, _, newest) in there.iter().filter(|(id, ..)| *id != current) {
             let before = repo.named(&id.cloud())?;
             if before == Some(*newest) {
+                self.bring_back(&repo, id)?;
                 continue;
             }
             if let Some(before) = before
@@ -403,6 +423,7 @@ impl ProjectHistory {
                 }
             }
             repo.point(&id.cloud(), *newest, before)?;
+            self.bring_back(&repo, id)?;
         }
         self.change_known(|known| {
             for (id, name, _) in there.iter().filter(|(id, ..)| !id.is_main()) {
@@ -455,6 +476,19 @@ impl ProjectHistory {
         }
         Ok(out)
     }
+    /// The versions the cloud has, on any branch.
+    pub fn in_cloud(&self) -> Result<HashSet<ObjectId>> {
+        let mut sent = HashSet::new();
+        let Some(repo) = self.repo()? else {
+            return Ok(sent);
+        };
+        for tip in self.branches()?.into_iter().filter_map(|branch| branch.cloud) {
+            if !sent.contains(&tip) {
+                sent.extend(repo.since_in_order(Some(tip), None)?);
+            }
+        }
+        Ok(sent)
+    }
     /// Whether the cloud has version `id`, on any branch.
     pub fn cloud_has(&self, id: ObjectId) -> Result<bool> {
         let repo = self.existing()?;
@@ -505,12 +539,7 @@ impl ProjectHistory {
             ids.iter().map(|id| Ok(repo.named(&name(id))?)).collect()
         };
         let (here, cloud, gone) = (tips(BranchId::here)?, tips(BranchId::cloud)?, tips(BranchId::removed)?);
-        let mut sent: HashSet<ObjectId> = HashSet::new();
-        for tip in cloud.iter().flatten() {
-            if !sent.contains(tip) {
-                sent.extend(repo.since_in_order(Some(*tip), None)?);
-            }
-        }
+        let sent = self.in_cloud()?;
         // A version is on the branch whose first parents lead to it, Main
         // before the others.
         let mut on: HashMap<ObjectId, usize> = HashMap::new();

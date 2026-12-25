@@ -104,6 +104,8 @@ pub static PROJECT: Record = Record {
         // Which versions of its history it holds here.
         ("pulled", Mac),
         ("restored", Mac),
+        // The switch of branches that put it in place.
+        ("crossed", Mac),
     ],
 };
 

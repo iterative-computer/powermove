@@ -27,7 +27,7 @@ use pm_model::{
     shared_tree::{self, Files, Media},
 };
 use pm_project_history::{
-    ProjectHistory, SavedFile,
+    SavedFile,
     pull::Pull as Journal,
     undone::{Brought, PULLED, PastPull, pulled},
 };
@@ -110,13 +110,10 @@ impl Writes {
         Self { here: true, onto, files, ..Self::default() }
     }
 }
-fn is_here(pull: &Journal) -> bool {
-    serde_json::from_value::<Writes>(pull.writes.clone()).is_ok_and(|writes| writes.here)
-}
 /// Whether what was cut short is a switch or a merge of branches, which
 /// [`Shared::finish_pull`] finishes with nobody signed in too.
-pub fn left_here(history: &ProjectHistory) -> bool {
-    matches!(history.pull(), Ok(Some(pull)) if is_here(&pull))
+pub fn left_here(pull: &Journal) -> bool {
+    pull.writes.get("here") == Some(&true.into())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,11 +194,22 @@ impl Shared<'_> {
     pub fn finish_pull(&self) -> Result<Settled> {
         Settled::of(self.finish(&Answers::default()).map(drop))
     }
+    /// Gives up on one that can't be finished. A switch whose document is in
+    /// place is finished all the same: the project is the other branch's
+    /// then, and nothing of it belongs on this one.
+    pub fn set_aside(&self) -> Result<()> {
+        if let Ok(Some(pull)) = self.history.pull()
+            && pull.crossed(&self.mac.open().map_err(Error::Here)?.project)
+        {
+            return self.finish_pull().map(drop);
+        }
+        Ok(self.history.set_aside()?)
+    }
     pub(super) fn finish(&self, answers: &Answers) -> Step<Option<Arrived>> {
         let Some(pull) = self.history.pull()? else {
             return Ok(None);
         };
-        if !self.signed_in() && !is_here(&pull) {
+        if !self.signed_in() && !left_here(&pull) {
             return Err(Error::SignedOut.into());
         }
         let mut finish = Finish {

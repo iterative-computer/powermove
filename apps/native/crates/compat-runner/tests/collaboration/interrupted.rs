@@ -18,6 +18,8 @@ pub enum What {
     Clash,
     SaveAs,
     Quit,
+    /// An edit, saved, and then a quit.
+    EditQuit,
     Offline,
     Full,
 }
@@ -117,16 +119,34 @@ impl Hand {
             Err(_) => PathPart::Key((*part).into()),
         };
         let path: Vec<_> = path.iter().map(part).collect();
-        let body = WriteBody::Ops(vec![Op::Leaf(Patch::set(path, pm_model::Value::from(to)))]);
-        let call = Call::Transact { label: Some("Rename".into()), body, expected_revision: None };
-        let done = self.kernel.call_blocking(&self.session.project, Request::new(Caller::native(), call));
-        matches!(done.unwrap().reply, pm_kernel::Reply::Applied { changed: true, .. })
+        self.does(WriteBody::Ops(vec![Op::Leaf(Patch::set(path, pm_model::Value::from(to)))]))
     }
     pub fn renames(&self, layer: &str, to: &str) -> bool {
         let project = self.project();
         let layers = project["comps"]["main"]["layers"].as_array().unwrap();
         let at = layers.iter().position(|l| l["id"] == layer).unwrap().to_string();
         self.sets(&["comps", "main", "layers", &at, "name"], to)
+    }
+    /// Names several layers in one undo step.
+    pub fn renames_all(&self, names: &[(&str, &str)]) -> bool {
+        let project = self.project();
+        let layers = project["comps"]["main"]["layers"].as_array().unwrap();
+        let ops = names.iter().map(|(layer, to)| {
+            let at = layers.iter().position(|l| l["id"] == *layer).unwrap();
+            let key = |key: &str| PathPart::Key(key.into());
+            let path = vec![key("comps"), key("main"), key("layers"), PathPart::Index(at as f64), key("name")];
+            Op::Leaf(Patch::set(path, pm_model::Value::from(*to)))
+        });
+        self.does(WriteBody::Ops(ops.collect()))
+    }
+    fn does(&self, body: WriteBody) -> bool {
+        let call = Call::Transact { label: Some("Rename".into()), body, expected_revision: None };
+        let done = self.kernel.call_blocking(&self.session.project, Request::new(Caller::native(), call));
+        matches!(done.unwrap().reply, pm_kernel::Reply::Applied { changed: true, .. })
+    }
+    fn saves(&self) {
+        let save = self.kernel.prepare_save(self.session.clone(), None).wait().unwrap().unwrap();
+        self.kernel.finish_save(save.run()).wait().unwrap().unwrap();
     }
     /// Saves as `to`; what is in that file then. `None`: there is nothing to
     /// save yet.
@@ -163,6 +183,9 @@ impl<T> Run<T> {
         self.steps.last().map_or("the end", |step| step)
     }
 }
+fn quits() {
+    std::panic::resume_unwind(Box::new("the app quits here"))
+}
 /// Does `work` on `desk` while, at its step `at`, `what` happens: an edit
 /// sets `edit`'s path to its text.
 pub fn run<T: Send>(
@@ -188,7 +211,15 @@ pub fn run<T: Send>(
                 *copy.lock().unwrap() = held.map(|held| (to, held));
             });
         }
-        What::Quit => desk.steps.at(at, || std::panic::resume_unwind(Box::new("the app quits here"))),
+        What::Quit => desk.steps.at(at, quits),
+        What::EditQuit => {
+            let edited = edited.clone();
+            desk.steps.at(at, move || {
+                edited.store(edit(&hand), Ordering::Relaxed);
+                hand.saves();
+                quits()
+            });
+        }
         What::Offline => {
             let (steps, transfer) = (desk.steps.clone(), desk.here.transfer.clone());
             desk.steps.at(at, move || {
@@ -218,7 +249,7 @@ pub fn run<T: Send>(
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-    assert!(done.is_ok() || what == What::Quit, "it fell over at {steps:?}");
+    assert!(done.is_ok() || matches!(what, What::Quit | What::EditQuit), "it fell over at {steps:?}");
     Run {
         done: done.ok(),
         happened,
