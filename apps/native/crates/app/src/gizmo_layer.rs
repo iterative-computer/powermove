@@ -505,6 +505,9 @@ struct Locked {
     finished: Option<u64>,
     /// The time, in ticks, of the picture on screen.
     on_screen: i64,
+    /// Another time's picture was handed over and isn't seen yet: what is
+    /// drawn now would be seen before it.
+    lands: bool,
     /// The revisions of the drawings shown, in order.
     #[cfg(test)]
     shown: Vec<Option<u64>>,
@@ -570,7 +573,7 @@ impl Lock {
                 l.waiting.clear();
                 l.show(None, &d, "now");
             }
-            Depicts::Revision(r) if l.finished.is_none_or(|f| r <= f && d.over(l.on_screen)) => {
+            Depicts::Revision(r) if l.finished.is_none_or(|f| r <= f && d.over(l.on_screen) && !(l.lands && d.time.is_some())) => {
                 l.waiting.clear();
                 l.show(Some(r), &d, "now");
             }
@@ -618,6 +621,7 @@ impl Lock {
     /// earlier one.
     pub fn presented(&self, revision: u64, time: i64) {
         let mut l = self.0.lock().unwrap();
+        l.lands |= !same(l.on_screen, time);
         l.on_screen = time;
         l.show_through(Some(revision), "present");
     }
@@ -625,7 +629,7 @@ impl Lock {
     /// should have taken with it (no drawable, a playing frame) show now.
     pub fn retired(&self, revision: u64, time: i64) {
         let mut l = self.0.lock().unwrap();
-        l.on_screen = time;
+        (l.on_screen, l.lands) = (time, false);
         l.finished = l.finished.max(Some(revision));
         let finished = l.finished;
         l.show_through(finished, "retired");
@@ -648,7 +652,7 @@ impl Lock {
     /// A new viewer: none of its pictures has finished yet.
     pub fn restart(&self) {
         let mut l = self.0.lock().unwrap();
-        l.finished = None;
+        (l.finished, l.lands) = (None, false);
         l.show_through(None, "restart");
     }
     /// Whether the picture on screen is the one of the frame that starts at
@@ -665,6 +669,7 @@ impl Lock {
     /// step the kernel never answered is dropped.
     pub fn flush(&self) {
         let mut l = self.0.lock().unwrap();
+        l.lands = false;
         l.show_through(None, "overdue");
         l.waiting.clear();
     }
@@ -940,10 +945,16 @@ mod tests {
         assert_eq!(lock.shown().len(), 2);
         lock.presented(4, frame(6));
         assert_eq!(lock.shown().len(), 3);
+        // The picture was handed over, and isn't seen before it is done.
+        lock.draw(at(6));
+        assert_eq!(lock.shown().len(), 3);
+        lock.retired(4, frame(6));
+        lock.draw(at(6));
+        assert_eq!(lock.shown().len(), 5);
         // A picture that never comes keeps no box from being seen.
         lock.draw(at(8));
         lock.flush();
-        assert_eq!(lock.shown().len(), 4);
+        assert_eq!(lock.shown().len(), 6);
     }
     /// The engine's present sync names the picture by its stamp; a lock
     /// gone with its window ignores it.

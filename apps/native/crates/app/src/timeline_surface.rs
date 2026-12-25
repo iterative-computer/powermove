@@ -9509,9 +9509,9 @@ impl TimelineSurface {
             Step::Ghost(id) => self.open_ghost(Some(id), cx),
             Step::Mark(layer) => {
                 self.open_ghost(None, cx);
+                self.delegate.seek(time, cx);
                 self.delegate.look_at(Some(layer.clone()), cx);
                 self.reveal_row(&layer, cx);
-                self.delegate.seek(time, cx);
                 self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
                 self.pump(cx);
             }
@@ -9522,8 +9522,8 @@ impl TimelineSurface {
                     self.delegate
                         .review_action(serde_json::json!({"type": "openComposition", "id": stop.composition}), cx);
                 }
-                self.delegate.look_at(Some(stop.layer.clone().unwrap_or_default()), cx);
                 self.delegate.seek(time, cx);
+                self.delegate.look_at(Some(stop.layer.clone().unwrap_or_default()), cx);
                 if let Some(layer) = stop.layer {
                     self.reveal_row(&layer, cx);
                     self.queue.push_back(Job::SelectLayer(layer, Mods::default()));

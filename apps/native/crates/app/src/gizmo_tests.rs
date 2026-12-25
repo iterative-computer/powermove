@@ -975,6 +975,26 @@ fn pressing_another_layer_selects_it_and_the_same_drag_moves_it(cx: &mut TestApp
         .to_vec();
     assert_eq!(selected, vec!["l1".to_string()]);
 }
+/// The change bar goes to a layer that isn't selected yet: corners stand round
+/// that one, read for itself, and nothing round the one it comes from.
+#[gpui::test]
+fn what_the_change_bar_shows_is_marked_before_it_is_selected(cx: &mut TestAppContext) {
+    let mut s = stage_on(cx, &pair());
+    let marks = |s: &Stage| s.recorder.marks.borrow().iter().map(|mark| mark.at).collect::<Vec<_>>();
+    let boxed = marks(&s);
+    s.surface.update(&mut s.vcx, |g, cx| g.look_at(Some("l1".into()), cx));
+    let recorder = s.recorder.clone();
+    settle(cx, move |_| recorder.marks.borrow().len() == 8);
+    let shown = marks(&s);
+    assert_ne!(shown, boxed);
+    // Between it and the edge, round 400 to 500 of 640 across.
+    assert!(shown.iter().all(|[x, _]| (0.6..0.8).contains(x)), "{shown:?}");
+    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().selection.layers(), ["l0".to_string()]);
+    // What is gone stands nowhere.
+    s.surface.update(&mut s.vcx, |g, cx| g.look_at(Some(String::new()), cx));
+    let recorder = s.recorder.clone();
+    settle(cx, move |_| recorder.marks.borrow().is_empty());
+}
 /// A tap-to-click (down and up in the same instant) picks like a held press.
 #[gpui::test]
 fn an_instant_click_on_another_layer_selects_it(cx: &mut TestAppContext) {

@@ -740,10 +740,9 @@ pub struct GizmoSurface {
     cursor: CursorStyle,
     /// The handle (or corner turn) under the pointer: lit in the accent.
     hot: Option<Hit>,
-    /// The layer the change bar shows, and the one before it: corners stand
-    /// round it, and its handles are back with the next press. Nothing is
-    /// shown of what is gone (`""`).
-    looked: Option<[String; 2]>,
+    /// What the change bar shows: corners stand round it, and its handles are
+    /// back with the next press.
+    looked: Option<Looked>,
     fly_capture: Option<Rc<std::cell::Cell<bool>>>,
     part_assets_revision: Option<(u64, u64)>,
     part_assets: Option<Arc<dyn pm_scene3d::geometry::AssetGeometry>>,
@@ -1918,10 +1917,22 @@ impl GizmoSurface {
         let editing = self.text_session().is_some() || self.host.tool(cx).is_vector();
         let poses = self.view_poses();
         let shown = if self.controls && !editing && !self.studio_flying() { &poses[..] } else { &[] };
-        let (mut lines, mut marks) = match shown {
-            [pose] if self.looks_at(pose) => {
-                let gone = self.looked.as_ref().is_some_and(|looked| looked[0].is_empty());
-                (vec![], if gone { vec![] } else { looked_at(&pose.corners, frame) })
+        let mut posed_at = self.posed_at;
+        let (mut lines, mut marks) = match &self.looked {
+            Some(looked) if shown.iter().all(|pose| self.looks_at(pose)) => {
+                let read = shown.iter().find(|pose| pose.id == looked.layer);
+                let there = looked.at == self.host.time(cx);
+                let corners = match (read, looked.corners) {
+                    (Some(pose), _) if !there || posed_at == Some(looked.at) => Some(pose.corners),
+                    (_, Some(corners)) if there => {
+                        posed_at = Some(looked.at);
+                        corners
+                    }
+                    // What was shown stays until it is known.
+                    _ if there => return,
+                    _ => None,
+                };
+                (vec![], corners.map_or_else(Vec::new, |corners| looked_at(&corners, frame)))
             }
             _ => overlay(shown, frame, &self.tokens, self.drag.as_ref().map(|d| d.hit).or(self.hot)),
         };
@@ -2015,7 +2026,7 @@ impl GizmoSurface {
             (_, Some(revision)) => crate::gizmo_layer::Depicts::Revision(revision),
             _ => crate::gizmo_layer::Depicts::Now,
         };
-        self.host.depicts(depicts, self.posed_at, cx);
+        self.host.depicts(depicts, posed_at, cx);
         self.host.marks(marks, cx);
         self.host.overlay(lines, Some(at), cx);
     }
@@ -2231,21 +2242,38 @@ impl GizmoSurface {
             self.draw(cx);
         }
     }
-    /// Shows where `layer` is, and nothing to take hold of; `None`: its
-    /// handles again.
+    /// Shows where `layer` is at the time now, and nothing to take hold of;
+    /// `None`: its handles again. Read here, before it is selected: its
+    /// corners come with the picture.
     pub fn look_at(&mut self, layer: Option<String>, cx: &mut Context<Self>) {
         let was = self.looked.take();
-        self.looked = layer.map(|layer| match was.clone() {
-            Some([now, before]) if now == layer => [now, before],
-            // Until the new one is selected and its time is read.
-            was => [layer, was.map_or_else(String::new, |[now, _]| now)],
+        let Some(layer) = layer else {
+            if was.is_some() {
+                self.redraw(cx);
+            }
+            return;
+        };
+        let before = self.poses.iter().map(|pose| pose.id.clone()).chain(was.map(|was| was.layer)).collect();
+        let at = self.host.time(cx);
+        let read = cx.background_spawn({
+            let (kernel, project, layer) = (self.kernel.clone(), self.project.clone(), layer.clone());
+            async move { outline(&*kernel.published(&project)?, &layer, at) }
         });
-        if self.looked.is_none() && was.is_some() {
-            self.redraw(cx);
-        }
+        let read = cx.spawn(async move |this, cx| {
+            let corners = read.await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(looked) = &mut s.looked {
+                    looked.corners = Some(corners);
+                    s.draw(cx);
+                }
+            });
+        });
+        // Nothing is shown of what is gone.
+        let corners = layer.is_empty().then_some(None);
+        self.looked = Some(Looked { layer, before, at, corners, _read: read });
     }
     fn looks_at(&self, pose: &Pose) -> bool {
-        self.looked.as_ref().is_some_and(|looked| looked.contains(&pose.id) || looked[0].is_empty())
+        self.looked.as_ref().is_some_and(|looked| looked.layer.is_empty() || looked.layer == pose.id || looked.before.contains(&pose.id))
     }
     /// The pointer moved onto the timeline row of `layer` (`None`: off every
     /// row): that layer is outlined as a viewer hover is.
@@ -4562,6 +4590,18 @@ fn hairline(a: [f32; 2], b: [f32; 2], opacity: f32, t: &pm_design::Tokens) -> Ma
             offset: 0.,
         }),
     }
+}
+/// What the change bar shows.
+struct Looked {
+    /// Empty for what is gone.
+    layer: String,
+    /// What is selected until it is.
+    before: Vec<String>,
+    /// The time it is shown at.
+    at: f64,
+    /// Where it is then, once that is read.
+    corners: Option<Option<[[f64; 2]; 4]>>,
+    _read: Task<()>,
 }
 /// Round what changed, four short corners as in the panels that compare two
 /// versions; none round most of the frame.
