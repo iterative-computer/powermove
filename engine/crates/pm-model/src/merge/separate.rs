@@ -35,13 +35,26 @@ fn fresh(old: &str, object: &[u8]) -> String {
 
 /// Old id to new.
 #[derive(Default)]
-struct Renames {
-    objects: HashMap<(Object, String), String>,
+pub(super) struct Renames {
+    pub objects: HashMap<(Object, String), String>,
     /// Ids inside one layer (effects, masks, paths): (layer, id).
     inner: HashMap<(String, String), String>,
+    /// New ids by the file the object has now.
+    pub files: HashMap<String, String>,
 }
 
 impl Renames {
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty() && self.inner.is_empty() && self.files.is_empty()
+    }
+
+    /// Ids inside one layer, and those they are now.
+    pub fn inside(&mut self, layer: &str, old: &[String], new: &[String]) {
+        let ids = old.iter().zip(new).filter(|(old, new)| old != new);
+        let ids = ids.map(|(old, new)| ((layer.to_owned(), old.clone()), new.clone()));
+        self.inner.extend(ids);
+    }
+
     fn of(&self, kind: Object, id: &str) -> Option<&String> {
         self.objects.get(&(kind, id.to_owned()))
     }
@@ -71,8 +84,6 @@ pub fn separate<'t>(
     theirs: &'t Files,
 ) -> Result<Cow<'t, Files>, MergeError> {
     let mut renames = Renames::default();
-    // New ids by the file the object has now.
-    let mut files: HashMap<String, String> = HashMap::new();
     let mut rename = |kind: Option<Object>, path: &str, object: &[u8]| -> Result<(), MergeError> {
         let file = read(theirs, path)?.ok_or_else(|| MergeError::Malformed(path.to_owned()))?;
         let id = file.get("id").and_then(Value::as_str);
@@ -81,7 +92,7 @@ pub fn separate<'t>(
         if let Some(kind) = kind {
             renames.objects.insert((kind, id.to_owned()), new.clone());
         }
-        files.insert(path.to_owned(), new);
+        renames.files.insert(path.to_owned(), new);
         Ok(())
     };
 
@@ -121,7 +132,7 @@ pub fn separate<'t>(
     }
 
     // Ids inside objects both sides changed.
-    let mut edited: HashMap<&String, Value> = HashMap::new();
+    let mut edited: HashMap<String, Value> = HashMap::new();
     for (path, bytes) in theirs {
         let Some(file @ (File::Layer | File::Comp | File::Comment | File::Project)) =
             File::of(path)
@@ -160,23 +171,39 @@ pub fn separate<'t>(
         if file == File::Layer
             && let Some(layer) = t.get("id").and_then(Value::as_str)
         {
-            let inner = found
-                .into_iter()
-                .map(|(old, new)| ((layer.to_owned(), old), new));
-            renames.inner.extend(inner);
+            let (old, new): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+            renames.inside(layer, &old, &new);
         }
-        edited.insert(path, t);
+        edited.insert(path.clone(), t);
     }
 
-    if renames.objects.is_empty()
-        && renames.inner.is_empty()
-        && files.is_empty()
-        && edited.is_empty()
-    {
+    if renames.is_empty() && edited.is_empty() {
         return Ok(Cow::Borrowed(theirs));
     }
+    Ok(Cow::Owned(rewrite(theirs, &renames, edited)?))
+}
+
+/// Points everything that names one of these layers at another; their own
+/// files stay as they are.
+pub fn point_layers(files: &Files, ids: &[(String, String)]) -> Result<Files, MergeError> {
+    let ids = ids.iter().cloned();
+    let renames = Renames {
+        objects: ids.map(|(old, new)| ((Object::Layer, old), new)).collect(),
+        ..Renames::default()
+    };
+    rewrite(files, &renames, HashMap::new())
+}
+
+/// The files with every object under its new id, and everything that refers
+/// to it following. `edited` are those already changed, by path.
+pub(super) fn rewrite(
+    all: &Files,
+    renames: &Renames,
+    mut edited: HashMap<String, Value>,
+) -> Result<Files, MergeError> {
+    let files = &renames.files;
     let mut out = Files::new();
-    for (path, bytes) in theirs {
+    for (path, bytes) in all {
         let Some(file) = File::of(path) else {
             return Err(MergeError::Malformed(path.clone()));
         };
@@ -187,7 +214,7 @@ pub fn separate<'t>(
         let new = files.get(path);
         let mut value = match edited.remove(path) {
             Some(value) => Some(value),
-            None if new.is_some() || renames.named_in(bytes) => read(theirs, path)?,
+            None if new.is_some() || renames.named_in(bytes) => read(all, path)?,
             None => None,
         };
         if let (Some(new), Some(m)) = (new, value.as_mut().and_then(Value::as_object_mut)) {
@@ -198,7 +225,7 @@ pub fn separate<'t>(
             }
         }
         if let Some(value) = &mut value {
-            follow(file, value, &renames);
+            follow(file, value, renames);
         }
         let comp = comp_of(path).map(|comp| {
             files
@@ -221,7 +248,7 @@ pub fn separate<'t>(
             value.map_or_else(|| bytes.clone(), |value| write(&value)),
         );
     }
-    Ok(Cow::Owned(out))
+    Ok(out)
 }
 
 /// Renames items of theirs whose key both sides added to one list for

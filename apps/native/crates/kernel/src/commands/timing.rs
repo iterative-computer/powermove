@@ -401,7 +401,7 @@ fn earliest_start(layer: &Value) -> f64 {
 }
 
 /// Writes `d[key]` keeping a channel's form.
-fn set_content(layer: &mut Value, key: &str, v: Value) {
+pub(crate) fn set_content(layer: &mut Value, key: &str, v: Value) {
     let m = values::obj(layer);
     if m.get("d").and_then(Value::as_object).is_none() {
         m.insert("d", Value::Object(Map::new()));
@@ -715,6 +715,7 @@ fn split_pair(head: &mut Value, tail_id: &str, sibling_names: &[String], t: f64)
         t,
     );
     let from = values::num(head, "from").unwrap_or(0.0);
+    mark_cut(&mut tail, head, t - from);
     if values::text(head, "type") == Some("captions")
         && let Some(cues) = cues_mut(head)
     {
@@ -735,6 +736,61 @@ fn split_pair(head: &mut Value, tail_id: &str, sibling_names: &[String], t: f64)
     }
     values::obj(head).insert("dur", Value::Number(t - from));
     tail
+}
+
+/// The id of a keyframe in a piece cut from its clip: the same however often
+/// the clip was cut before.
+pub fn piece_key(key: &str, piece: &str) -> String {
+    let of = key.split_once('~').map_or(key, |(of, _)| of);
+    format!("{of}~{piece}")
+}
+
+/// Says on `tail`, a copy of `source` from `at` seconds into it on, what it
+/// was cut from: the clip that was cut first and where in it, and by its
+/// keyframes' ids which of that clip's each one is. A shared project merges
+/// what others did to the clip into every piece by it (`project_merge`).
+pub(crate) fn mark_cut(tail: &mut Value, source: &Value, at: f64) {
+    let id = values::text(tail, "id").unwrap_or_default().to_owned();
+    let mut cut = Map::new();
+    let before = source.get("cutFrom").and_then(Value::as_object);
+    let of = before.and_then(|cut| cut.get("layer")).or(source.get("id"));
+    let from = before.and_then(|cut| cut.get("at")?.as_f64()).unwrap_or(0.0);
+    cut.insert("layer", of.cloned().unwrap_or_default());
+    cut.insert("at", Value::Number(from + at));
+    values::obj(tail).insert("cutFrom", Value::Object(cut));
+    for (_, path) in channels::keyed(source) {
+        let was = channels::get(source, &path).and_then(|p| p.get("kf")?.as_array());
+        let keys = channels::get_mut(tail, &path);
+        let keys = keys.and_then(|p| p.as_object_mut()?.get_mut("kf")?.as_array_mut());
+        for (key, was) in keys.into_iter().flatten().zip(was.into_iter().flatten()) {
+            if let Some(was) = values::text(was, "i") {
+                values::obj(key).insert("i", values::s(&piece_key(was, &id)));
+            }
+        }
+    }
+}
+
+/// Cuts `layer` `at` seconds into it, as [`split`] does; gives the rest.
+pub(crate) fn cut_apart(layer: &mut Value, tail_id: &str, at: f64) -> Value {
+    let from = values::num(layer, "from").unwrap_or(0.0);
+    split_pair(layer, tail_id, &[], from + at)
+}
+
+/// Where a clip starts in its source and how fast it plays it; `None` where
+/// it has none, or keyframes say so.
+pub(crate) fn source_in(layer: &Value) -> Option<(f64, f64)> {
+    let rate = is_timed(layer).then(|| media_rate(layer)).flatten()?;
+    Some((trim_of(layer), rate))
+}
+
+/// Moves where a clip's link has its source start, with the clip.
+pub(crate) fn move_link(layer: &mut Value, by: f64) {
+    let link = values::obj(layer).get_mut("editLink").and_then(Value::as_object_mut);
+    if let Some(link) = link
+        && let Some(phase) = link.get("phase").and_then(Value::as_f64)
+    {
+        link.insert("phase", Value::Number(phase + by));
+    }
 }
 
 /// `splitLayers(PM)` for explicit targets.
@@ -1340,7 +1396,7 @@ fn area(layer: &Value) -> &'static str {
 
 /// A layer's track key: its group, area and stored `track` (Tracks
 /// timeline): V1, A1 and the first caption lane are different tracks.
-fn track_of(layer: &Value) -> (Option<String>, f64) {
+pub(crate) fn track_of(layer: &Value) -> (Option<String>, f64) {
     (
         values::text(layer, "group")
             .map(|g| format!("{g}\u{1f}{}", area(layer)))
@@ -1480,7 +1536,7 @@ fn stack_follows_tracks(
 
 /// The time a clip holds its track alone: less what its transitions let a
 /// neighbour on its track overlap (the Tracks timeline's packing).
-fn held_span(layer: &Value) -> (f64, f64) {
+pub(crate) fn held_span(layer: &Value) -> (f64, f64) {
     let (from, end) = ends(layer);
     let audio = values::text(layer, "type") == Some("audio");
     let side = |field: &str, fade: &str| {

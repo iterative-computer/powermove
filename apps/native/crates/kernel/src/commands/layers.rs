@@ -1757,7 +1757,7 @@ fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(),
 /// `PM.cloneLayer(L)`: a deep copy with fresh key ids and a numbered name.
 pub(crate) fn clone_layer(layer: &Value, id: &str, siblings: &[Value]) -> Value {
     let name = values::text(layer, "name").unwrap_or_default();
-    let base = strip_number(name, false);
+    let base = strip_number(name);
     let count = siblings
         .iter()
         .filter(|l| {
@@ -1773,7 +1773,7 @@ pub(crate) fn clone_layer(layer: &Value, id: &str, siblings: &[Value]) -> Value 
 /// loops (like splitting a large group) never clone `layers`.
 pub(crate) fn clone_layer_with_names(layer: &Value, id: &str, sibling_names: &[String]) -> Value {
     let name = values::text(layer, "name").unwrap_or_default();
-    let base = strip_number(name, false);
+    let base = strip_number(name);
     let count = sibling_names
         .iter()
         .filter(|n| n.starts_with(base))
@@ -1784,16 +1784,18 @@ pub(crate) fn clone_layer_with_names(layer: &Value, id: &str, sibling_names: &[S
 fn clone_layer_numbered(layer: &Value, id: &str, number: usize) -> Value {
     let mut c = layer.clone();
     let name = values::text(layer, "name").unwrap_or_default();
-    let renamed = format!("{} {}", strip_number(name, true), number);
+    let renamed = format!("{} {}", strip_number(name), number);
     let m = values::obj(&mut c);
     m.insert("id", values::s(id));
     m.insert("name", values::s(&renamed));
+    // A copy is no piece of what its original was cut from.
+    m.remove("cutFrom");
     renew_keys(&mut c);
     c
 }
 
 /// `name.replace(/ (\d+)$/, '')` (`all_digits`) or `/ \d+$/`: the same here.
-fn strip_number(name: &str, _all: bool) -> &str {
+pub(crate) fn strip_number(name: &str) -> &str {
     let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
     if trimmed.len() < name.len() && trimmed.ends_with(' ') {
         &trimmed[..trimmed.len() - 1]
