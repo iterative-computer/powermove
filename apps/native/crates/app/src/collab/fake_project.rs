@@ -47,7 +47,7 @@ fn stamp(name: &str) -> Stamp {
     let user = json!({"id": name.to_lowercase(), "name": name});
     serde_json::from_value(json!({"user": user, "as": "member", "at": "2026-12-23T09:30:00.000Z"})).expect("a stamp")
 }
-fn extension(n: u32, id: &str) -> Extension {
+pub(super) fn extension(n: u32, id: &str) -> Extension {
     Extension {
         cloud_id: ExtensionCloudId::new(&format!("ext_{}", super::fake::id(n))).expect("an id"),
         id: ExtensionId::new(id).expect("an id"),
@@ -97,8 +97,8 @@ fn question(state: &str) -> Option<Question> {
         "joins" => Question::Joins {
             workspace: "Studio".into(),
             extensions: vec![
-                Joining { extension: extension(71, "kinetic-type"), can_keep_together: true },
-                Joining { extension: extension(72, "soft-glow"), can_keep_together: false },
+                Joining { extension: extension(71, "kinetic-type"), can_keep_together: true, itself: false },
+                Joining { extension: extension(72, "soft-glow"), can_keep_together: false, itself: false },
             ],
         },
         "keep-together" => {

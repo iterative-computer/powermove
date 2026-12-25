@@ -34,6 +34,8 @@ pub struct Joining {
     /// Whether to offer Keep Together ([`Answers::together`]): it is at home
     /// in a workspace, and isn't kept together with another copy.
     pub can_keep_together: bool,
+    /// It is at home in that workspace and goes there as itself: no copy.
+    pub itself: bool,
 }
 /// Something that looks like a password or a key.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -163,7 +165,7 @@ impl Question {
                 extensions,
             } => {
                 // The team's copy has another cloud id, and is the same answer.
-                let shown = |x: &Joining| json!({ "id": x.extension.id, "tree": x.extension.tree, "canKeepTogether": x.can_keep_together });
+                let shown = |x: &Joining| json!({ "id": x.extension.id, "tree": x.extension.tree, "canKeepTogether": x.can_keep_together, "itself": x.itself });
                 let shown: BTreeSet<_> = extensions.iter().map(|x| shown(x).to_string()).collect();
                 let shown: Vec<Value> =
                     shown.iter().map(|x| serde_json::from_str(x).unwrap()).collect();
