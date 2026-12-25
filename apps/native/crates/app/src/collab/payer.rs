@@ -57,7 +57,12 @@ fn payer(noted: Noted, scope: &Scope, read: Option<&[Workspace]>, known: bool) -
     };
     let team = of.filter(|id| !default(id)).and_then(|id| {
         let owner = one(id).is_some_and(|w| w.role == WorkspaceRole::Owner);
-        Some(Team { id: id.into(), name: scope.name(id)?.into(), owner })
+        // One that is suspended, or whose payment failed: the cloud says so.
+        let pays = one(id).and_then(|w| match w.plan {
+            Some(_) => (w.hosts && !w.suspended).then_some(true),
+            None => Some(false),
+        });
+        Some(Team { id: id.into(), name: scope.name(id)?.into(), owner, pays })
     });
     Ok(Payer { team, could_move_to })
 }
@@ -68,7 +73,11 @@ impl Controller {
     pub(crate) fn tell_payer(&mut self, cx: &mut Context<Self>) {
         let first = cx.try_global::<super::Collab>().and_then(|collab| collab.scope.workspaces.first());
         pm_builtins::speech::set_own(first.map(|(_, name)| name.clone()));
+        let accounts = self.builtins.runtime.as_ref().and_then(|r| r.agent_accounts());
         let Some(project) = self.session.as_ref().map(|s| s.project.clone()) else {
+            if let Some(accounts) = accounts {
+                accounts.follow_payer(None);
+            }
             return;
         };
         let (Some(collab), Some(payers)) = (cx.try_global::<super::Collab>(), crate::cloud::payers(cx)) else {
@@ -81,12 +90,8 @@ impl Controller {
         let kept = ProjectHistory::open(&self.profile, file.unwrap_or(&project));
         let kept = kept.and_then(|kept| kept.sidecar()).unwrap_or_default();
         let noted = Noted { workspace: kept.workspace.as_deref(), shared: kept.cloud_project.is_some() };
-        let payer = payer(noted, &collab.scope, read, known);
-        let team = payer.as_ref().ok().and_then(|payer| payer.team.as_ref());
-        let hosts = |id: &str| read.is_some_and(|all| all.iter().any(|w| w.id.as_str() == id && w.hosts));
-        pm_builtins::speech::set_team(team.filter(|team| hosts(&team.id)).map(|team| team.name.clone()));
-        payers.set(&project, payer);
-        if let Some(accounts) = self.builtins.runtime.as_ref().and_then(|r| r.agent_accounts()) {
+        payers.set(&project, payer(noted, &collab.scope, read, known));
+        if let Some(accounts) = accounts {
             accounts.follow_payer(Some(&project));
         }
     }
@@ -121,15 +126,15 @@ mod tests {
         let names = [(FIRST.to_owned(), "Ana’s".to_owned()), (HARBOUR.to_owned(), "Harbour".to_owned())];
         let scope = Scope { workspaces: names.to_vec(), ..Default::default() };
         let who = |workspace, shared, read| payer(Noted { workspace, shared }, &scope, read, true).unwrap();
-        let harbour = |owner| Some(Team { id: HARBOUR.into(), name: "Harbour".into(), owner });
+        let harbour = |owner, pays| Some(Team { id: HARBOUR.into(), name: "Harbour".into(), owner, pays });
         for shared in [true, false] {
             let paid = who(Some(HARBOUR), shared, Some(&all));
-            assert_eq!(paid, Payer { team: harbour(false), could_move_to: None });
-            // Offline since launch: it is known, the role isn't.
-            assert_eq!(who(Some(HARBOUR), shared, None).team, harbour(false));
+            assert_eq!(paid, Payer { team: harbour(false, Some(true)), could_move_to: None });
+            // Offline since launch: it is known, the role and the plan aren't.
+            assert_eq!(who(Some(HARBOUR), shared, None).team, harbour(false, None));
         }
         let owned = [workspace(HARBOUR, "Harbour", "owner", None)];
-        assert_eq!(who(Some(HARBOUR), true, Some(&owned)).team, harbour(true), "its plan ran out: still it");
+        assert_eq!(who(Some(HARBOUR), true, Some(&owned)).team, harbour(true, Some(false)), "its plan ran out: still it");
         // A guest's, or one of a workspace they left.
         for of in [None, Some(OTHER)] {
             assert_eq!(who(of, true, Some(&all)), Payer::default());
@@ -140,7 +145,11 @@ mod tests {
         }
         let other = [workspace(FIRST, "Ana’s", "owner", Some("aerolite")), workspace(HARBOUR, "Harbour", "member", None)];
         let paid = who(Some(HARBOUR), false, Some(&other));
-        assert_eq!(paid, Payer { team: harbour(false), could_move_to: Some("Ana’s".into()) });
+        assert_eq!(paid, Payer { team: harbour(false, Some(false)), could_move_to: Some("Ana’s".into()) });
+        // What is wrong with a plan it has is the cloud's to say.
+        let mut held = workspace(HARBOUR, "Harbour", "member", Some("aero"));
+        held.suspended = true;
+        assert_eq!(who(Some(HARBOUR), true, Some(&[held])).team, harbour(false, None));
     }
     #[test]
     fn nobody_pays_by_guess_before_the_workspaces_were_read() {

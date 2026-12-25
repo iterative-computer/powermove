@@ -61,8 +61,8 @@ pub enum Status {
     Failed,
 }
 
-/// The model a request would run on and the language handed to it.
-type Resolve = dyn Fn(bool, Option<&str>) -> Result<(String, String), Failure> + Send + Sync;
+/// The model a request for a project would run on and the language handed to it.
+type Resolve = dyn Fn(bool, Option<&str>, Option<&str>) -> Result<(String, String), Failure> + Send + Sync;
 type Progress = Box<dyn FnMut(f64) + Send>;
 type Run = dyn Fn(Request, Arc<AtomicBool>, Progress) -> Result<Transcript, Failure> + Send + Sync;
 /// The voice check of a file; `None`: no audio stream.
@@ -75,8 +75,9 @@ pub struct Hooks {
     pub hear: Box<Hear>,
     /// The viewer plays or draws, or something exports.
     pub busy: Box<dyn Fn() -> bool + Send + Sync>,
-    /// Transcribe Speech on Import is on and a model is installed.
-    pub enabled: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Transcribe Speech on Import is on and something can do it for this
+    /// project.
+    pub enabled: Box<dyn Fn(&str) -> bool + Send + Sync>,
     pub on_battery: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -218,8 +219,8 @@ pub fn get() -> Option<Arc<Transcripts>> {
 
 fn real_hooks(busy: Box<dyn Fn() -> bool + Send + Sync>) -> Hooks {
     Hooks {
-        resolve: Box::new(|words, language| {
-            let r = transcription::resolve(words, language)?;
+        resolve: Box::new(|words, language, project| {
+            let r = transcription::resolve(words, language, project)?;
             Ok((r.cache_id(), r.language.unwrap_or_else(|| "auto".into())))
         }),
         run: Box::new(|request, cancel, progress| {
@@ -231,9 +232,9 @@ fn real_hooks(busy: Box<dyn Fn() -> bool + Send + Sync>) -> Hooks {
         busy: Box::new(move || {
             busy() || transcription::store().is_some_and(|s| s.aligner_arriving())
         }),
-        enabled: Box::new(|| {
+        enabled: Box::new(|project| {
             transcription::store()
-                .is_some_and(|s| s.transcribes_on_import() && transcription::can_transcribe(true))
+                .is_some_and(|s| s.transcribes_on_import() && transcription::can_transcribe(true, Some(project)))
         }),
         on_battery: Box::new(on_battery),
     }
@@ -495,7 +496,7 @@ impl Transcripts {
         let mut added: Vec<_> = now.difference(&before).cloned().collect();
         added.sort();
         let new = added.iter().map(|(asset, _)| asset.clone()).collect();
-        if added.is_empty() || !(self.hooks.enabled)() {
+        if added.is_empty() || !(self.hooks.enabled)(project) {
             return new;
         }
         added.retain(|(asset, _)| !brought(asset));
@@ -596,7 +597,7 @@ impl Transcripts {
         mut progress: impl FnMut(f64) + Send + 'static,
     ) -> Result<Transcript, Failure> {
         let (model, language) =
-            (self.hooks.resolve)(request.word_timestamps, request.language.as_deref())?;
+            (self.hooks.resolve)(request.word_timestamps, request.language.as_deref(), request.project.as_deref())?;
         let Ok(content) = self.content(&request.path) else {
             return (self.hooks.run)(request, cancel, Box::new(progress));
         };
@@ -709,12 +710,11 @@ impl Transcripts {
     fn next(self: &Arc<Self>) -> Option<Imported> {
         let mut state = self.state();
         loop {
-            if !state.queue.is_empty()
-                && state.foreground == 0
+            if state.foreground == 0
                 && !(self.hooks.busy)()
-                && (self.hooks.enabled)()
+                && let Some(at) = state.queue.iter().position(|item| (self.hooks.enabled)(&item.project))
             {
-                return state.queue.pop_front();
+                return state.queue.remove(at);
             }
             // Polled: playback, exports and the setting don't call in.
             state = self
@@ -775,7 +775,7 @@ impl Transcripts {
         let Ok(content) = self.content(&item.path) else {
             return self.set_status(&item, Status::Failed);
         };
-        let (model, language) = match (self.hooks.resolve)(false, None) {
+        let (model, language) = match (self.hooks.resolve)(false, None, Some(&item.project)) {
             Ok(found) => found,
             Err(_) => return self.set_status(&item, Status::Failed),
         };
