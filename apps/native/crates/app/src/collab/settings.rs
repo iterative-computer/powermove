@@ -22,7 +22,7 @@ use pm_cloud_client::{
     wire::{
         Sha256, Time, Uuid,
         people::{Activity, Mac, MacState, Macs, Person, Project, Role, Workspace, WorkspaceDetail, WorkspaceMember, WorkspaceRole},
-        sync::{ExtensionTree, OldMedia, Storage},
+        sync::{ExtensionTree, OldMedia, OpenExtension, Storage},
     },
 };
 use serde_json::{Value, json};
@@ -340,6 +340,7 @@ struct Shown<'a> {
     page: &'a Page,
     me: Option<&'a str>,
     day: &'a dyn Fn(pm_cloud_client::wire::Time) -> String,
+    library: Option<super::library::Shown<'a>>,
 }
 /// Every row of the page and the account's Macs. Empty signed out.
 pub fn fact(cx: &App) -> Value {
@@ -354,6 +355,7 @@ pub fn fact(cx: &App) -> Value {
         page: &cx.global::<super::Collab>().page,
         me: me.as_deref(),
         day: &super::day,
+        library: super::library::of(&at, cx),
     };
     let mut rows = shown.rows();
     rows.extend(shown.macs());
@@ -367,6 +369,7 @@ pub fn fact(cx: &App) -> Value {
         {
             row["error"] = json!(why);
         }
+        super::library::noted(row, cx);
     }
     json!({"rows": rows})
 }
@@ -474,17 +477,26 @@ impl Shown<'_> {
     }
     /// What everyone in it can use.
     fn extensions(&self, read: &Read) -> Vec<Value> {
-        const EXTENSIONS: &str = "Extensions";
-        let mut all: Vec<_> = read.detail.extensions.iter().map(|e| (called(e.extension_id.as_str()), &e.id)).collect();
-        all.sort_by_key(|(name, _)| name.to_lowercase());
+        const EXTENSIONS: &str = super::library::EXTENSIONS;
+        let one = |e: &OpenExtension| {
+            let name = called(e.extension_id.as_str());
+            let (waits, row) = match &self.library {
+                Some(library) => library.listed(&e.id, &name),
+                None => (false, row(&format!("extension.{}", e.id), EXTENSIONS, &name, "status")),
+            };
+            // What there is something to do about is over the rest.
+            ((!waits, name.to_lowercase()), row)
+        };
+        let mut all: Vec<_> = read.detail.extensions.iter().map(one).collect();
+        all.sort_by(|(a, _), (b, _)| a.cmp(b));
         let shown = if self.page.all { all.len() } else { LINES.min(all.len()) };
-        let mut rows: Vec<Value> = (all[..shown].iter())
-            .map(|(name, id)| row(&format!("extension.{id}"), EXTENSIONS, name, "status"))
-            .collect();
+        let mut rows = self.library.as_ref().map_or(vec![], |library| library.over());
+        rows.extend(all[..shown].iter().map(|(_, row)| row.clone()));
         if shown < all.len() {
             let more = row("extensions", EXTENSIONS, &format!("{} More", all.len() - shown), "action");
             rows.push(button(more, "extensions", "Show All", Value::Null));
         }
+        rows.extend(self.library.iter().flat_map(|library| library.under()));
         rows
     }
     fn guests(&self, read: &Read) -> Vec<Value> {
@@ -1216,7 +1228,7 @@ mod tests {
         page.read = Some(read(&cloud, &at).unwrap());
         let workspaces = cloud.workspaces().unwrap();
         let day = |t: pm_cloud_client::wire::Time| format!("day {}", t.0 / 86_400_000);
-        let shown = Shown { workspaces: &workspaces, at: &at, page: &page, me: Some(ME), day: &day };
+        let shown = Shown { workspaces: &workspaces, at: &at, page: &page, me: Some(ME), day: &day, library: None };
         let mut rows = shown.rows();
         rows.extend(shown.macs());
         rows

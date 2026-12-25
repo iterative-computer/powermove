@@ -1,35 +1,46 @@
-//! The person's own Library, the same on all their Macs, as Settings has it:
-//! a switch and what waits on Settings › Account, a card on the page of an
-//! extension it has something to say of, and what is asked and told of what
-//! other Macs did. What it stands on is [`crate::library_sync`].
+//! Each workspace's Library as the person has it: on the workspace's page a
+//! switch that keeps theirs in step on all their Macs, what waits for them
+//! and what the others have; on an extension's page where it is at home, and
+//! what is asked and told of what came of either. What it stands on is
+//! [`crate::library_sync`].
 use super::{
-    ask_sheet::{self, Part, Row, Said, Words},
-    asking::{self, people},
+    ask_sheet::{self, Part, Pick, Row, Said, Words},
+    asking,
     conflict_sheet::{self, Between, Key, Settled, Side},
     extensions::called,
     person::{self, At},
     settings::{For, button, row, said},
     share_sheet::listed,
 };
-use crate::library_sync::{self, Ask, Done, Status};
+use crate::library_sync::{self, Ask, Done, Of, Status};
 use gpui::{App, AppContext as _};
 use pm_cloud_client::{
     library::{Answers, Asked, Kept, Question, Standing, Synced},
-    wire::{ExtensionCloudId, ExtensionId, Time, library::{Library, LibraryLink, LibraryReaders}},
+    person::Pair,
+    shared::Extension,
+    wire::{
+        ExtensionCloudId, ExtensionId, Sha1, Time, Uuid,
+        library::{Library, LibraryLine, LibraryLink, LibraryReaders},
+        people::Workspace,
+    },
 };
 use pm_ext_history::Choice;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-const SYNC: &str = "Library on All Your Macs";
+/// The card on a workspace's page.
+pub(super) const EXTENSIONS: &str = "Extensions";
+const SYNC: &str = "Sync Extensions on Your Macs";
 const NOT_SYNCED: &str = "Not Synced";
-/// The rows' ids and actions start so.
+/// The rows' ids and actions start so; in an id the workspace is next.
 const ID: &str = "workspaces.library.";
+/// In place of the workspace, for what is about none.
+const HERE: &str = "mac";
 
 /// What the rows wait for, and what the window told of.
 #[derive(Default)]
 pub struct Page {
-    turning: Option<Turning>,
+    turning: Option<(Uuid, Turning)>,
     busy: Option<String>,
     failed: Option<(String, String)>,
     told: BTreeSet<String>,
@@ -52,44 +63,50 @@ pub fn changed(cx: &mut App) {
 
 // ── What the rows say ───────────────────────────────────────────────────────
 
-/// Settings › Account's rows and those of the extensions' pages. Empty signed
-/// out.
+/// What the page of `workspace` says of its Library; `None` before anything
+/// is known of it.
+pub(super) fn of<'a>(workspace: &'a Workspace, cx: &'a App) -> Option<Shown<'a>> {
+    let status = library_sync::status(cx)?;
+    let of = status.all.get(&workspace.id)?;
+    Some(Shown { workspace, of, status, page: &cx.global::<super::Collab>().library, when: &when })
+}
+/// The rows of the extensions' pages. Empty signed out.
 pub fn rows(cx: &App) -> Vec<Value> {
     let (Some(_), Some(status)) = (person::account(cx), library_sync::status(cx)) else {
         return vec![];
     };
-    let page = &cx.global::<super::Collab>().library;
-    let mut rows = Shown { status, page, when: &when }.rows();
-    for row in &mut rows {
-        let is = |id: &str| row["id"] == id;
-        let busy = page.busy.as_deref().is_some_and(is);
-        let failed = page.failed.as_ref().filter(|(id, _)| is(id));
-        if busy {
-            row["disabled"] = json!(true);
-        }
-        if let Some((_, why)) = failed {
-            row["error"] = json!(why);
-        }
-    }
+    let mut rows = on_pages(status);
+    rows.iter_mut().for_each(|row| noted(row, cx));
     rows
 }
-struct Shown<'a> {
+/// `row` as it waits, and with why it couldn't.
+pub(super) fn noted(row: &mut Value, cx: &App) {
+    let page = &cx.global::<super::Collab>().library;
+    if page.busy.as_deref().is_some_and(|id| row["id"] == id) {
+        row["disabled"] = json!(true);
+    }
+    if let Some((_, why)) = page.failed.as_ref().filter(|(id, _)| row["id"] == *id) {
+        row["error"] = json!(why);
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) struct Shown<'a> {
+    workspace: &'a Workspace,
+    of: &'a Of,
     status: &'a Status,
     page: &'a Page,
     when: &'a dyn Fn(i64) -> String,
 }
-/// A row of Settings › Account.
-fn account(id: &str, group: &str, label: &str, detail: impl Into<String>) -> Value {
-    let mut row = said(row(&format!("library.{id}"), group, label, "status"), detail);
-    row["section"] = json!("account");
-    row
+/// A row of `workspace`'s page.
+fn on(workspace: impl std::fmt::Display, id: &str, group: &str, label: &str, detail: impl Into<String>) -> Value {
+    said(row(&format!("library.{workspace}.{id}"), group, label, "status"), detail)
 }
 /// The same on the page of the extension `id`.
 fn on_page_of(id: &ExtensionId, mut row: Value) -> Value {
     row["id"] = json!(format!("{}.page", row["id"].as_str().unwrap_or_default()));
     row["section"] = json!("extensions");
     row["extension"] = json!(id);
-    row["group"] = json!("Library");
+    row["group"] = json!("Workspace");
     row
 }
 fn press(row: Value, action: &str, label: &str, target: impl Into<Value>) -> Value {
@@ -99,55 +116,76 @@ fn names(ids: &[ExtensionId]) -> String {
     let names: Vec<String> = ids.iter().map(|id| called(id.as_str())).collect();
     listed(&names)
 }
-impl Shown<'_> {
-    fn library(&self) -> Option<&Library> {
-        self.status.synced.as_ref()?.library.as_ref()
+/// Who can use what is in the Library of the workspace called `name`.
+fn used_by(library: Option<&Library>, name: &str, what: &str) -> String {
+    match library {
+        Some(library) if library.people.is_empty() => format!("Only you can use {what}."),
+        _ => format!("Everyone in {name} can use {what}."),
     }
-    fn rows(&self) -> Vec<Value> {
+}
+fn line<'a>(of: &'a Of, id: &ExtensionCloudId) -> Option<&'a LibraryLine> {
+    of.library()?.extensions.iter().find(|line| line.id == *id && line.removed.is_none())
+}
+/// Whose the newest version of it is.
+fn by(line: &LibraryLine) -> &str {
+    line.by.user.as_ref().map_or("Someone", |who| who.name.as_str())
+}
+impl Shown<'_> {
+    /// Over the list of the extensions: the switch and what waits.
+    pub fn over(&self) -> Vec<Value> {
         let mut rows = vec![self.switch()];
-        if let Some(synced) = self.status.synced.as_ref() {
-            rows.extend(synced.asks.iter().map(asks));
-            for (id, kept) in &synced.kept {
-                let row = self::kept(id, kept);
-                let mut on_page = on_page_of(id, row.clone());
-                on_page["label"] = json!(NOT_SYNCED);
-                rows.extend([on_page, row]);
-            }
-            rows.extend(self.store(synced));
-            rows.extend(self.gone(synced));
+        if let Some(synced) = self.of.synced.as_ref() {
+            rows.extend(synced.asks.iter().map(|asked| asks(&self.workspace.id, asked)));
         }
-        rows.extend(self.library().into_iter().flat_map(|library| &library.links).map(together));
         rows
     }
+    /// Under it.
+    pub fn under(&self) -> Vec<Value> {
+        let Some(synced) = self.of.synced.as_ref() else { return vec![] };
+        let mut rows: Vec<Value> = synced.kept.iter().map(|(id, why)| kept(&self.workspace.id, id, why)).collect();
+        rows.extend(self.store(synced));
+        rows.extend(self.gone(synced));
+        rows
+    }
+    /// The extension `id` of the list, which others may have changed or this
+    /// Mac may not have. True: there is something to do.
+    pub fn listed(&self, id: &ExtensionCloudId, name: &str) -> (bool, Value) {
+        let row = row(&format!("library.{}.extension.{id}", self.workspace.id), EXTENSIONS, name, "status");
+        let found = self.of.synced.as_ref().zip(line(self.of, id));
+        let offered = found.and_then(|(synced, line)| offer(synced, line, &self.status.homes, row.clone()));
+        offered.map_or((false, row), |row| (row["action"].is_string(), row))
+    }
     fn switch(&self) -> Value {
-        let (status, standing) = (self.status, self.status.standing());
+        let (of, standing) = (self.of, self.of.standing());
         let on = matches!(standing, Standing::On | Standing::Paused);
-        let paid = self.library().is_none_or(|library| library.included);
-        let last = status.at.map(|at| format!("Last synced {}.", (self.when)(at)));
+        let paid = of.library().is_none_or(|library| library.included);
+        let turning = self.page.turning.as_ref().filter(|(id, _)| *id == self.workspace.id).map(|(_, turning)| *turning);
+        let last = of.at.map(|at| format!("Last synced {}.", (self.when)(at)));
         let line = match standing {
-            _ if self.page.turning == Some(Turning::On) => "Syncing…".into(),
-            Standing::On if status.asked && self.page.turning.is_none() => "Syncing…".into(),
-            _ if status.offline => match last.filter(|_| on) {
+            _ if turning == Some(Turning::On) => "Syncing…".into(),
+            Standing::On if turning.is_none() && self.status.asked.as_ref() == Some(&self.workspace.id) => "Syncing…".into(),
+            _ if of.offline => match last.filter(|_| on) {
                 Some(last) => format!("Offline. {last}"),
                 None => "Offline.".into(),
             },
             Standing::On => last.unwrap_or_default(),
-            Standing::Paused => "Paused until your plan includes it again. Nothing is lost.".into(),
+            Standing::Paused => "Paused until the plan includes it again. Nothing is lost.".into(),
             _ if !paid => "Comes with a paid plan.".into(),
             Standing::Elsewhere => {
-                let macs = self.library().map_or(&[][..], |library| &library.macs);
+                let macs = of.library().map_or(&[][..], |library| &library.macs);
                 let macs: Vec<&str> = macs.iter().map(|mac| mac.name.as_str()).collect();
                 format!("On for {}, not for this Mac.", listed(&macs))
             }
-            Standing::Off => "Your own extensions, the same on every Mac you turn this on for.".into(),
+            Standing::Off => "Yours are then the same on every Mac you turn this on for.".into(),
         };
-        let mut row = account("sync", SYNC, SYNC, line);
+        let who = used_by(of.library(), &self.workspace.name, "these");
+        let mut row = self::on(&self.workspace.id, "sync", EXTENSIONS, SYNC, format!("{who} {line}").trim_end());
         row["control"] = json!("switch");
-        row["value"] = json!(self.page.turning.map_or(on, |turning| turning != Turning::Off));
-        if self.page.turning.is_some() || !on && (!paid || self.library().is_none()) {
+        row["value"] = json!(turning.map_or(on, |turning| turning != Turning::Off));
+        if turning.is_some() || !on && (!paid || of.library().is_none()) {
             row["disabled"] = json!(true);
         }
-        if let Some(error) = &status.failed {
+        if let Some(error) = &of.failed {
             row["error"] = json!(super::why(error));
         }
         row
@@ -158,7 +196,7 @@ impl Shown<'_> {
         known
             .map(|(item, listed)| {
                 let id = format!("store.{}", item.release);
-                let mut row = account(&id, "Store Extensions on Your Other Macs", &listed.name, "");
+                let mut row = on(&self.workspace.id, &id, "Store Extensions on Your Other Macs", &listed.name, "");
                 row["detail"] = Value::Null;
                 press(row, "store", "Show in Store", listed.coordinate.as_str())
             })
@@ -169,24 +207,104 @@ impl Shown<'_> {
         gone.sort_by_key(|(_, gone)| -gone.at);
         gone.into_iter()
             .map(|(id, gone)| {
-                let when = (self.when)(gone.at);
-                let row = account(&format!("gone.{id}"), "Removed on Another Mac", &gone.name, first_up(&when));
+                let when = first_up(&(self.when)(gone.at));
+                let row = on(&self.workspace.id, &format!("gone.{id}"), "Removed on Another Mac", &gone.name, when);
                 // The Store has its own.
                 if gone.store { row } else { press(row, "put-back", "Put Back", id.as_str()) }
             })
             .collect()
     }
 }
+/// What `row`, of an extension of the Library, offers to take here. Code that
+/// others pushed starts to run on this Mac with a press and never before.
+fn offer(synced: &Synced, line: &LibraryLine, here: &library_sync::Homes, row: Value) -> Option<Value> {
+    let target = json!([line.id, line.commit]);
+    if synced.changed.contains(&line.id) {
+        return Some(press(said(row, format!("{} changed it.", by(line))), "take", "Update", target));
+    }
+    synced.elsewhere.contains(&line.id).then(|| {
+        if here.contains_key(&line.extension_id) {
+            return said(row, "Another one of this name is on this Mac.");
+        }
+        press(said(row, format!("From {}. It isn’t on this Mac.", by(line))), "take", "Add", target)
+    })
+}
+/// Where each extension on this Mac is at home, what it is kept together with
+/// and what others changed.
+fn on_pages(status: &Status) -> Vec<Value> {
+    let mut rows = vec![];
+    for (name, (id, home)) in &status.homes {
+        rows.extend(at_home(status, name, id, home.as_ref()));
+    }
+    let mut pairs = BTreeSet::new();
+    for (workspace, of) in &status.all {
+        let Some(synced) = of.synced.as_ref() else { continue };
+        let name = of.workspace.as_ref().map_or("the workspace", |x| x.name.as_str());
+        for (id, why) in &synced.kept {
+            let mut row = on_page_of(id, kept(workspace, id, why));
+            row["label"] = json!(NOT_SYNCED);
+            rows.push(row);
+        }
+        for line in of.library().into_iter().flat_map(|library| &library.extensions) {
+            let (row, page) = (on(workspace, &format!("extension.{}", line.id), "", &format!("In {name}"), ""), &line.extension_id);
+            let changed = synced.changed.contains(&line.id);
+            if changed || !status.homes.contains_key(page) {
+                let row = offer(synced, line, &status.homes, row);
+                rows.extend(row.map(|row| on_page_of(page, row)));
+            }
+        }
+        // Either workspace of the two tells of it.
+        for link in of.library().into_iter().flat_map(|library| &library.links) {
+            let pair = Pair::from(link);
+            if !pairs.insert(json!(pair).to_string()) {
+                continue;
+            }
+            let label = format!("Kept Together with {}", super::whose(&link.other.name));
+            let row = on(workspace, &format!("together.{}", link.other.id), "", &label, "A change to either one reaches both.");
+            rows.push(on_page_of(&link.extension_id, press(row, "keep-separate", "Keep Separate…", link.other.id.as_str())));
+        }
+    }
+    rows
+}
+/// Which workspace has the extension `name`, and where else it could go.
+fn at_home(status: &Status, name: &ExtensionId, id: &ExtensionCloudId, home: Option<&Uuid>) -> Vec<Value> {
+    let its = home.and_then(|home| Some((home, status.all.get(home)?)));
+    let mut rows = vec![];
+    match its.filter(|(_, of)| line(of, id).is_some()) {
+        Some((home, of)) => {
+            let called = of.workspace.as_ref().map_or("your workspace", |x| x.name.as_str());
+            let row = on(home, &format!("home.{id}"), "", &format!("In {called}"), used_by(of.library(), called, "it"));
+            rows.push(press(row, "take-out", "Remove…", id.as_str()));
+        }
+        None => rows.push(on(HERE, &format!("home.{id}"), "", "On This Mac Only", "It’s in no workspace, so nobody else has it.")),
+    }
+    if !could_go(status, name).is_empty() {
+        let row = on(HERE, &format!("bring.{id}"), "", "Another Workspace", "Everyone there can use it then.");
+        rows.push(press(row, "bring", "Add to Workspace…", id.as_str()));
+    }
+    rows.into_iter().map(|row| on_page_of(name, row)).collect()
+}
+/// The workspaces that have no extension called so.
+fn could_go<'a>(status: &'a Status, name: &ExtensionId) -> Vec<&'a Workspace> {
+    let works = |x: &&Workspace| x.deleted_at.is_none() && !x.suspended;
+    let has = |of: &Of| {
+        let mut lines = of.library().into_iter().flat_map(|library| &library.extensions);
+        lines.any(|line| line.extension_id == *name && line.removed.is_none())
+    };
+    let without = status.all.values().filter(|of| of.library().is_some() && !has(of));
+    without.filter_map(|of| of.workspace.as_ref()).filter(works).collect()
+}
 fn first_up(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 /// What waits for the person.
-fn asks(asked: &Asked) -> Value {
+fn asks(workspace: &Uuid, asked: &Asked) -> Value {
     let of = |readers: &[LibraryReaders]| -> Vec<ExtensionId> {
         let all: BTreeSet<_> = readers.iter().flat_map(|x| &x.extensions).map(|x| x.extension_id.clone()).collect();
         all.into_iter().collect()
     };
+    let waits = "They stay on this Mac until you say yes.";
     let (label, detail, says) = match &asked.question {
         Question::Conflicts(all) => {
             let ids: Vec<_> = all.iter().map(|(extension, _)| extension.id.clone()).collect();
@@ -196,35 +314,25 @@ fn asks(asked: &Asked) -> Value {
             (format!("Changes from “{name}”"), "It was let in by email, so they wait for you.".into(), "Review…")
         }
         Question::Readers(readers) => {
-            (format!("Guests Would See Changes to {}", names(&of(readers))), "They stay on this Mac until you say yes.".into(), "Review…")
+            (format!("Guests Would See Changes to {}", names(&of(readers))), waits.into(), "Review…")
+        }
+        Question::Share { extensions, people } => {
+            let ids: Vec<_> = extensions.iter().map(|x| x.id.clone()).collect();
+            (format!("New for Everyone in {}", people.name), format!("{}. {waits}", names(&ids)), "Review…")
         }
         // Never one of a sync's.
-        Question::TurnOn { .. } => (SYNC.into(), String::new(), "Review…"),
+        Question::TurnOn { .. } | Question::Together { .. } => (SYNC.into(), String::new(), "Review…"),
     };
-    press(account(&format!("asks.{}", asked.id), SYNC, &label, detail), "review", says, asked.id.as_str())
+    press(on(workspace, &format!("asks.{}", asked.id), EXTENSIONS, &label, detail), "review", says, asked.id.as_str())
 }
 /// Why `id` isn't the same everywhere.
-fn kept(id: &ExtensionId, why: &Kept) -> Value {
-    let detail = match why {
-        Kept::Secrets(_) => "Something in it looks like a password or a key.",
-        Kept::GuestChange => "It has a guest’s change that isn’t in your Library yet.",
-        Kept::Blocked(_) => "You blocked this version, or one it was made from.",
-        Kept::StoreHasName => "The Store’s of this name is here. Your own stays on your other Macs.",
-        Kept::Because(why) => why,
-    };
-    let row = account(&format!("kept.{id}"), NOT_SYNCED, &called(id.as_str()), detail);
+fn kept(workspace: &Uuid, id: &ExtensionId, why: &Kept) -> Value {
+    let row = on(workspace, &format!("kept.{id}"), NOT_SYNCED, &called(id.as_str()), why.words());
     match why {
         Kept::Secrets(_) => press(row, "show", "Show…", id.as_str()),
         Kept::Blocked(_) => press(row, "allow", "Allow…", id.as_str()),
         _ => row,
     }
-}
-fn together(link: &LibraryLink) -> Value {
-    let label = format!("Kept Together with {}", super::whose(&link.team.name));
-    let id = format!("together.{}.{}", link.id, link.team.id);
-    let row = account(&id, "", &label, "A change to either one reaches both.");
-    let target = json!([link.id, link.team.id]);
-    on_page_of(&link.extension_id, press(row, "keep-separate", "Keep Separate…", target))
 }
 /// `today at 10:42 AM` and `yesterday at …`, or `Dec 3`, inside a sentence.
 fn when(at: i64) -> String {
@@ -246,35 +354,51 @@ fn when(at: i64) -> String {
 
 // ── What is asked ───────────────────────────────────────────────────────────
 
-/// Each project whose guests read something of the Library: what, and who.
-fn readers(mut words: Words<()>, readers: &[LibraryReaders]) -> Words<()> {
-    for project in readers {
-        let mut code: Vec<String> = project.extensions.iter().map(|x| called(x.extension_id.as_str())).collect();
-        code.sort_unstable();
-        let mut rows = vec![Row::new(listed(&code), "", "")];
-        rows.extend(people(&project.guests));
-        words.parts.push(Part { heading: project.name.clone(), rows });
-    }
-    words
-}
 /// `None` for a clash, which has a sheet of its own.
 fn words(question: &Question) -> Option<Words<()>> {
+    let with = |mut words: Words<()>, parts: Vec<Part>| {
+        words.parts.extend(parts);
+        words
+    };
     let (words, yes) = match question {
-        Question::TurnOn { macs, extensions, readers: guests } => {
-            let mut text = "Your own extensions, and which ones you have from the Store, are kept in your workspace in the cloud. A change or a removal on one Mac reaches every Mac you turn this on for.".to_owned();
+        Question::TurnOn { workspace, macs, extensions, reaches } => {
+            let mut text = format!("Your extensions in {workspace}, and which ones you have from the Store, are kept in the cloud. A change or a removal on one Mac reaches every Mac you turn this on for.");
             if !macs.is_empty() {
                 let macs: Vec<&str> = macs.iter().map(String::as_str).collect();
                 let count = conflict_sheet::counted(*extensions, "extension");
                 text.push_str(&format!(" It’s already on for {}, with {count}. Nothing is removed when this Mac joins.", listed(&macs)));
             }
-            if !guests.is_empty() {
-                text.push_str("\n\nGuests can read some of them, and get every change to those too:");
+            if !reaches.people.is_empty() {
+                text.push_str(&format!("\n\nEveryone in {workspace} can use them and read their code. They get your changes when they choose to."));
             }
-            (readers(Words::new("Keep Your Library the Same on All Your Macs?", text), guests), "Turn On")
+            if !reaches.readers.is_empty() {
+                text.push_str("\n\nGuests can read some of them, and get every change to those too.");
+            }
+            let title = format!("Keep Your Extensions in {workspace} the Same on All Your Macs?");
+            (with(Words::new(title, text), asking::reached(reaches)), "Turn On")
         }
+        Question::Share { extensions, people } => {
+            let (what, them) = match &extensions[..] {
+                [one] => (format!("“{}”", called(one.id.as_str())), "it"),
+                all => (conflict_sheet::counted(all.len(), "Extension"), "them"),
+            };
+            let text = format!("Everyone in {} will be able to use {them} and read the code.", people.name);
+            let words = Words::new(format!("Share {what} with Everyone in {}?", people.name), text);
+            let rows = extensions.iter().map(|x| Row::new(called(x.id.as_str()), "", "")).collect();
+            let words = if extensions.len() > 1 { words.rows(EXTENSIONS, rows) } else { words };
+            (words.rows(&people.name, asking::members(&people.people)), "Share")
+        }
+        Question::Together { extension, reaches } => return Some(asking::keep_together(extension.as_str(), reaches, ())),
         Question::Readers(guests) => {
             let text = "They can read these extensions in your projects, and get every change to them from now on.";
-            (readers(Words::new("Let Guests See Your Changes?", text), guests), "Let Them See")
+            let parts = guests.iter().map(|project| {
+                let mut code: Vec<String> = project.extensions.iter().map(|x| called(x.extension_id.as_str())).collect();
+                code.sort_unstable();
+                let mut rows = vec![Row::new(listed(&code), "", "")];
+                rows.extend(asking::people(&project.guests));
+                Part { heading: project.name.clone(), rows }
+            });
+            (with(Words::new("Let Guests See Your Changes?", text), parts.collect()), "Let Them See")
         }
         Question::FromMac { name, extensions, store, .. } => {
             let text = "It was let in by email, not from a Mac you already used. If it isn’t yours, remove it under Approved Macs. If it is, everything it changes from now on comes here too.";
@@ -288,38 +412,43 @@ fn words(question: &Question) -> Option<Words<()>> {
     };
     Some(Words { yes: Some((yes, Some(()))), ..words })
 }
-/// Shows `asked`, and syncs again with the answer.
-fn ask(who: For, asked: Asked, at: At, cx: &mut App) {
+/// Shows what a sync asked, and syncs again with the answer.
+fn ask(who: For, workspace: Uuid, asked: Asked, at: At, cx: &mut App) {
     let Some(words) = words(&asked.question) else {
-        return choose(who, asked, at, cx);
+        return choose(who, workspace, asked, Answers::default(), Between::macs(), at, cx);
     };
-    ask_sheet::open(words, &at, cx, move |said, cx| {
-        if said == Said::Answer(()) {
-            doing(who, Ask::Sync(yes(&asked)), cx);
-        }
-    });
+    let sync = Ask::Sync(yes(&asked));
+    match asked.question {
+        // They sign for whom it goes to.
+        Question::Share { .. } => confirm(who, workspace, words, sync, at, cx),
+        _ => ask_sheet::open(words, &at, cx, move |said, cx| {
+            if said == Said::Answer(()) {
+                doing(who, &workspace, sync, cx);
+            }
+        }),
+    }
 }
 fn yes(asked: &Asked) -> Answers {
     Answers { yes: [asked.id.clone()].into(), ..Answers::default() }
 }
-fn choose(who: For, asked: Asked, at: At, cx: &mut App) {
+/// Which side to keep of each clash; the rest goes on as `answers` has it.
+fn choose(who: For, workspace: Uuid, asked: Asked, mut answers: Answers, between: Between, at: At, cx: &mut App) {
     let Question::Conflicts(all) = &asked.question else {
         return;
     };
     let clashes: Vec<_> = asking::files(all).collect();
     let prompt = settle(all.iter().map(|(extension, files)| (extension.id.as_str(), files.iter().map(|f| f.path.as_str()))));
-    conflict_sheet::open(clashes, &Between::macs(), &at, cx, move |settled, cx| match settled {
+    conflict_sheet::open(clashes, &between, &at, cx, move |settled, cx| match settled {
         Settled::NotNow => {}
         Settled::AskTheAgent => ask_the_agent(prompt, cx),
         Settled::Choices(choices) => {
-            let mut answers = Answers::default();
             for (key, side) in choices {
                 if let Key::Extension(id) = key {
                     let choice = if side == Side::Mine { Choice::Ours } else { Choice::Theirs };
                     answers.extensions.insert(id, choice);
                 }
             }
-            doing(who, Ask::Sync(answers), cx);
+            doing(who, &workspace, Ask::Sync(answers), cx);
         }
     });
 }
@@ -338,129 +467,248 @@ fn ask_the_agent(prompt: String, cx: &mut App) {
 
 // ── What pressing them does ─────────────────────────────────────────────────
 
-/// Does `ask` for `who`, who waits meanwhile and hears why it couldn't.
-fn doing(who: For, ask: Ask, cx: &mut App) {
+fn begin(who: &For, cx: &mut App) {
     let page = page(cx);
     (page.busy, page.failed) = (Some(who.row().to_owned()), None);
     changed(cx);
-    library_sync::run(ask, cx, move |done, cx| {
-        let page = self::page(cx);
-        page.busy = None;
-        match done {
-            Ok(_) => who.told().done(Value::Null),
-            Err(error) => page.failed = who.failed(&super::why(&error)),
-        }
-        changed(cx);
+}
+/// `who` hears how it went. False: the person let it be. The switch stands
+/// where the Library does again.
+fn over(who: &For, done: Result<bool, String>, cx: &mut App) {
+    let page = page(cx);
+    (page.busy, page.turning, page.failed) = (None, None, None);
+    match done {
+        Ok(true) => who.told().done(Value::Null),
+        Ok(false) => {}
+        Err(why) => page.failed = who.failed(&why),
+    }
+    changed(cx);
+}
+/// Does `ask` for `who`, who waits meanwhile and hears why it couldn't.
+fn doing(who: For, workspace: &Uuid, ask: Ask, cx: &mut App) {
+    begin(&who, cx);
+    library_sync::run(workspace, ask, cx, move |done, cx| {
+        over(&who, done.map(|_| true).map_err(|error| super::why(&error)), cx)
     });
 }
 /// `doing`, for what the person signs.
-fn signing(who: For, ask: Ask, at: At, cx: &mut App) {
+fn signing(who: For, workspace: Uuid, ask: Ask, at: At, cx: &mut App) {
     person::ready(at, cx, move |ready, cx| match ready {
-        Ok(()) => doing(who, ask, cx),
-        Err(why) => {
-            page(cx).failed = who.failed(&why);
-            changed(cx);
-        }
+        Ok(()) => doing(who, &workspace, ask, cx),
+        Err(why) => over(&who, Err(why), cx),
     });
 }
 /// `words`, whose yes the person signs as `ask`.
-fn confirm(who: For, words: Words<()>, ask: Ask, at: At, cx: &mut App) {
+fn confirm(who: For, workspace: Uuid, words: Words<()>, ask: Ask, at: At, cx: &mut App) {
     let asks = at.clone();
     ask_sheet::open(words, &at, cx, move |said, cx| {
         if said == Said::Answer(()) {
-            signing(who, ask, asks, cx);
+            signing(who, workspace, ask, asks, cx);
         }
     });
 }
-/// Asks before it starts, once: again only if what was asked changed.
-fn turn_on(who: For, answers: Answers, at: At, cx: &mut App) {
-    let now = if answers.yes.is_empty() { Turning::Asks } else { Turning::On };
-    let page = page(cx);
-    (page.turning, page.failed) = (Some(now), None);
-    changed(cx);
-    library_sync::run(Ask::TurnOn(answers), cx, move |done, cx| {
+/// Does what `ask` makes of the answers, which asks first whom it reaches:
+/// once, and again only if that changed. The person signs.
+fn asking_first(
+    who: For,
+    workspace: Uuid,
+    ask: impl Fn(Answers) -> Ask + 'static,
+    answers: Answers,
+    at: At,
+    cx: &mut App,
+) {
+    begin(&who, cx);
+    library_sync::run(&workspace.clone(), ask(answers), cx, move |done, cx| {
         let asked = match done {
             Ok(Done::Question(asked)) => asked,
-            Ok(_) => return turned(&who, Ok(true), cx),
-            Err(error) => return turned(&who, Err(super::why(&error)), cx),
+            done => return over(&who, done.map(|_| true).map_err(|error| super::why(&error)), cx),
         };
         let Some(words) = words(&asked.question) else {
-            return turned(&who, Ok(false), cx);
+            return over(&who, Ok(false), cx);
         };
         let asks = at.clone();
         ask_sheet::open(words, &at, cx, move |said, cx| {
             if said != Said::Answer(()) {
-                return turned(&who, Ok(false), cx);
+                return over(&who, Ok(false), cx);
             }
             let then = asks.clone();
             person::ready(asks, cx, move |ready, cx| match ready {
-                Ok(()) => turn_on(who, yes(&asked), then, cx),
-                Err(why) => turned(&who, Err(why), cx),
+                Ok(()) => {
+                    if let Some((_, turning)) = &mut page(cx).turning {
+                        *turning = Turning::On;
+                    }
+                    asking_first(who, workspace, ask, yes(&asked), then, cx)
+                }
+                Err(why) => over(&who, Err(why), cx),
             });
         });
     });
 }
-/// The switch stands where the Library does again; `done`: whether that is
-/// where it was put.
-fn turned(who: &For, done: Result<bool, String>, cx: &mut App) {
-    let page = page(cx);
-    page.turning = None;
-    page.failed = match done {
-        Ok(done) => {
-            if done {
-                who.told().done(Value::Null);
-            }
-            None
-        }
-        Err(why) => who.failed(&why),
-    };
-    changed(cx);
+fn turn_on(who: For, workspace: &Workspace, at: At, cx: &mut App) {
+    page(cx).turning = Some((workspace.id.clone(), Turning::Asks));
+    asking_first(who, workspace.id.clone(), Ask::TurnOn, Answers::default(), at, cx);
 }
-fn turn_off(who: For, at: At, cx: &mut App) {
+fn turn_off(who: For, workspace: &Workspace, at: At, cx: &mut App) {
     let mut words = Words::new(
-        "Stop Syncing on All Your Macs?",
-        "Every Mac keeps the extensions it has, and nothing passes between them any more.",
+        format!("Stop Syncing {} Extensions on All Your Macs?", super::whose(&workspace.name)),
+        "Every Mac keeps the extensions it has, and nothing passes between them any more. What is in the workspace stays there.",
     );
     words.yes = Some(("Stop Syncing", Some(())));
+    let id = workspace.id.clone();
     let page = page(cx);
-    (page.turning, page.failed) = (Some(Turning::Off), None);
+    (page.turning, page.failed) = (Some((id.clone(), Turning::Off)), None);
     changed(cx);
     let asks = at.clone();
-    ask_sheet::open(words, &at, cx, move |said, cx| {
-        if said != Said::Answer(()) {
-            return turned(&who, Ok(false), cx);
+    ask_sheet::open(words, &at, cx, move |said, cx| match said {
+        Said::Answer(()) => signing(who, id, Ask::TurnOff, asks, cx),
+        _ => over(&who, Ok(false), cx),
+    });
+}
+/// Takes the newest version of `line` here, which others made.
+fn take(who: For, workspace: &Uuid, line: &LibraryLine, at: At, cx: &mut App) {
+    let answers = Answers { take: [(line.id.clone(), line.commit)].into(), ..Answers::default() };
+    let (workspace, line) = (workspace.clone(), line.clone());
+    begin(&who, cx);
+    library_sync::run(&workspace.clone(), Ask::Sync(answers.clone()), cx, move |done, cx| {
+        let synced = match done {
+            Ok(Done::Synced(synced)) => synced,
+            done => return over(&who, done.map(|_| true).map_err(|error| super::why(&error)), cx),
+        };
+        let is = |(extension, _): &(Extension, _)| extension.cloud_id == line.id;
+        let clash = synced.asks.into_iter().find(|x| matches!(&x.question, Question::Conflicts(all) if all.iter().any(is)));
+        if let Some(asked) = clash {
+            over(&who, Ok(false), cx);
+            let between = Between::taking(by(&line));
+            return choose(who, workspace, asked, answers, between, at, cx);
         }
-        person::ready(asks, cx, move |ready, cx| match ready {
-            Ok(()) => library_sync::run(Ask::TurnOff, cx, move |done, cx| {
-                turned(&who, done.map(|_| true).map_err(|error| super::why(&error)), cx)
-            }),
-            Err(why) => turned(&who, Err(why), cx),
+        let waits = synced.changed.contains(&line.id) || synced.elsewhere.contains(&line.id);
+        let why = synced.kept.get(&line.extension_id).filter(|_| waits);
+        over(&who, why.map_or(Ok(true), |why| Err(why.words().to_owned())), cx);
+    });
+}
+/// The extension `id` of this Mac, as [`Status::homes`] has it.
+fn here(id: &ExtensionCloudId, cx: &App) -> Option<(ExtensionId, Option<Uuid>)> {
+    let homes = &library_sync::status(cx)?.homes;
+    homes.iter().find(|(_, (own, _))| own == id).map(|(name, (_, home))| (name.clone(), home.clone()))
+}
+/// Add to Workspace…: which one, unless `to` says or there is only one, and
+/// whether the two are kept together.
+fn bring(who: For, id: ExtensionCloudId, to: Option<Workspace>, together: bool, at: At, cx: &mut App) {
+    let Some((name, home)) = here(&id, cx) else {
+        return who.told().failed("That extension isn’t on this Mac.");
+    };
+    let could: Vec<Workspace> = library_sync::status(cx).map_or(vec![], |x| could_go(x, &name)).into_iter().cloned().collect();
+    let to = to.or_else(|| Some(could.first()?.clone()).filter(|_| could.len() == 1));
+    let Some(to) = to else {
+        let mut words = Words::new(format!("Add “{}” to a Workspace", called(name.as_str())), "");
+        let note = |x: &Workspace| match x.members {
+            0 | 1 => "Only you are in it.".to_owned(),
+            n => format!("{n} people are in it, and can use it then."),
+        };
+        words.options = could.into_iter().map(|x| Pick { title: x.name.clone(), note: note(&x), answer: x }).collect();
+        words.yes = Some(("Add", None));
+        let then = at.clone();
+        return ask_sheet::open(words, &at, cx, move |said, cx| {
+            if let Said::Answer(to) = said {
+                bring(who, id, Some(to), together, then, cx);
+            }
         });
+    };
+    let title = format!("Add “{}” to {}?", called(name.as_str()), to.name);
+    let options = asking::together_or_not(&to.name, true, false);
+    let go = move |who: For, together: bool, at: At, cx: &mut App| {
+        let then = at.clone();
+        person::ready(at, cx, move |ready, cx| match ready {
+            Ok(()) => {
+                let ask = move |answers| Ask::Bring(id.clone(), together, answers);
+                asking_first(who, to.id, ask, Answers::default(), then, cx)
+            }
+            Err(why) => over(&who, Err(why), cx),
+        });
+    };
+    // One in no workspace goes there itself; there are no two to speak of.
+    let copied = home.and_then(|home| library_sync::of(&home, cx)).is_some_and(|of| line(of, &id).is_some());
+    if !copied {
+        return go(who, false, at, cx);
+    }
+    let mut words = Words::new(title, "It gets a copy of its own.");
+    words.options = options;
+    words.chosen = usize::from(!together);
+    words.yes = Some(("Add", None));
+    let then = at.clone();
+    ask_sheet::open(words, &at, cx, move |said, cx| {
+        if let Said::Answer(together) = said {
+            go(who, together, then, cx);
+        }
+    });
+}
+/// Remove…: out of its workspace, for everyone.
+fn remove(who: For, id: ExtensionCloudId, at: At, cx: &mut App) {
+    let found = here(&id, cx).and_then(|(name, home)| Some((name, library_sync::of(&home?, cx)?)));
+    let Some((name, of, workspace)) = found.and_then(|(name, of)| Some((name, of, of.workspace.as_ref()?))) else {
+        return who.told().failed("That extension is in no workspace.");
+    };
+    let alone = of.library().is_some_and(|library| library.people.is_empty());
+    let text = match alone {
+        true => "The workspace doesn’t have it any more.",
+        false => "Nobody can add it from there any more. Who has it already keeps it.",
+    };
+    let mut words = Words::new(format!("Remove “{}” from {}?", called(name.as_str()), workspace.name), text);
+    if of.standing() == Standing::On {
+        words.options = vec![
+            Pick { answer: true, title: "Keep It on This Mac".into(), note: "It’s then only here.".into() },
+            Pick { answer: false, title: "Remove It from All Your Macs".into(), note: "It goes to each Mac’s archive.".into() },
+        ];
+        words.yes = Some(("Remove", None));
+    } else {
+        words.yes = Some(("Remove", Some(true)));
+    }
+    let workspace = workspace.id.clone();
+    ask_sheet::open(words, &at, cx, move |said, cx| {
+        if let Said::Answer(keep_here) = said {
+            doing(who, &workspace, Ask::TakeOut(id, keep_here), cx);
+        }
     });
 }
 /// A row's button or the switch. False: it is another page's.
 pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
     let id = input["id"].as_str().unwrap_or_default();
-    if !id.starts_with(ID) {
+    let Some(rest) = id.strip_prefix(ID) else {
         return false;
+    };
+    let (at, target, who) = (at.clone(), &input["target"], For::from(id));
+    let extension = target.as_str().and_then(ExtensionCloudId::new);
+    let action = input["action"].as_str().map(|action| action.trim_start_matches(ID));
+    if let (Some("bring"), Some(extension)) = (action, &extension) {
+        bring(who, extension.clone(), None, true, at, cx);
+        return true;
     }
-    let at = at.clone();
-    let Some(action) = input["action"].as_str() else {
+    let of = rest.split('.').next().and_then(Uuid::new).and_then(|id| library_sync::of(&id, cx));
+    let Some((of, workspace)) = of.and_then(|of| Some((of, of.workspace.clone()?))) else {
+        return true;
+    };
+    let Some(action) = action else {
         match input["value"].as_bool() {
-            Some(true) => turn_on(id.into(), Answers::default(), at, cx),
-            Some(false) => turn_off(id.into(), at, cx),
+            Some(true) => turn_on(who, &workspace, at, cx),
+            Some(false) => turn_off(who, &workspace, at, cx),
             None => {}
         }
         return true;
     };
-    let target = &input["target"];
-    let synced = library_sync::status(cx).and_then(|status| status.synced.as_ref());
+    let synced = of.synced.as_ref();
     let named = target.as_str().and_then(ExtensionId::new);
-    match action.trim_start_matches(ID) {
+    match action {
         "review" => {
             let asked = synced.and_then(|synced| synced.asks.iter().find(|asked| *target == *asked.id)).cloned();
             if let Some(asked) = asked {
-                ask(id.into(), asked, at, cx);
+                ask(who, workspace.id, asked, at, cx);
+            }
+        }
+        "take" => {
+            // As it was shown: what came since is asked about anew.
+            let shown = |line: &&LibraryLine| target[0] == json!(line.id) && target[1] == json!(line.commit);
+            if let Some(line) = of.library().and_then(|x| x.extensions.iter().find(shown)).cloned() {
+                take(who, &workspace.id, &line, at, cx);
             }
         }
         "show" => {
@@ -476,10 +724,10 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
             };
             let mut words = Words::new(
                 format!("Allow This Version of “{}”?", called(name.as_str())),
-                "It runs again, and goes to your other Macs. Other versions you blocked stay blocked.",
+                format!("It runs again for everyone in {}, and goes to your other Macs. Other blocked versions stay blocked.", workspace.name),
             );
             words.yes = Some(("Allow", Some(())));
-            confirm(id.into(), words, Ask::Allow(version.clone()), at, cx);
+            confirm(who, workspace.id, words, Ask::Allow(version.clone()), at, cx);
         }
         "store" => {
             let (coordinate, editor) = (target.as_str().unwrap_or_default().to_owned(), crate::entry::editors(cx).into_iter().next());
@@ -489,50 +737,98 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
         }
         "put-back" => {
             if let Some(name) = named {
-                doing(id.into(), Ask::PutBack(name), cx);
+                doing(who, &workspace.id, Ask::PutBack(name), cx);
+            }
+        }
+        "take-out" => {
+            if let Some(extension) = extension {
+                remove(who, extension, at, cx);
             }
         }
         "keep-separate" => {
-            let library = synced.and_then(|synced| synced.library.as_ref());
-            let is = |link: &&LibraryLink| target[0] == json!(link.id) && target[1] == json!(link.team.id);
-            if let Some(link) = library.and_then(|library| library.links.iter().find(is)).cloned() {
-                separate(id.into(), &link, at, cx);
+            if let Some(extension) = extension {
+                separate(who, |link| link.other.id == extension, at, cx);
             }
         }
         _ => {}
     }
     true
 }
-fn separate(who: For, link: &LibraryLink, at: At, cx: &mut App) {
+/// Keep Separate…, for the two that `is` finds.
+fn separate(who: For, is: impl Fn(&LibraryLink) -> bool, at: At, cx: &mut App) {
+    let mut all = library_sync::status(cx).into_iter().flat_map(|status| &status.all);
+    let found = all.find_map(|(id, of)| Some((id.clone(), of.library()?.links.iter().find(|link| is(link))?.clone())));
+    let Some((workspace, link)) = found else {
+        return who.told().failed("That extension isn’t kept together with another workspace’s.");
+    };
     let mut words = Words::new(
-        format!("Keep Your “{}” and {} Separate?", called(link.extension_id.as_str()), super::whose(&link.team.name)),
+        format!("Keep Your “{}” and {} Separate?", called(link.extension_id.as_str()), super::whose(&link.other.name)),
         "Both stay as they are now. Nothing passes between them any more.",
     );
     words.yes = Some(("Keep Separate", Some(())));
-    let own: ExtensionCloudId = link.id.clone();
-    confirm(who, words, Ask::KeepSeparate(own), at, cx);
+    confirm(who, workspace, words, Ask::KeepSeparate(Pair::from(&link)), at, cx);
 }
+
+// ── What an agent prepares ──────────────────────────────────────────────────
+
 /// Keep Separate…, for the extension `id`.
 pub fn keep_separate(who: For, id: &str, at: At, cx: &mut App) {
-    let library = library_sync::status(cx).and_then(|status| status.synced.as_ref()?.library.as_ref());
-    let link = library.and_then(|library| library.links.iter().find(|link| link.extension_id.as_str() == id)).cloned();
-    match link {
-        Some(link) => separate(who, &link, at, cx),
-        None => who.told().failed("That extension isn’t kept together with a workspace’s."),
+    separate(who, |link| link.extension_id.as_str() == id, at, cx);
+}
+fn named(id: &str, cx: &App) -> Option<ExtensionCloudId> {
+    let homes = &library_sync::status(cx)?.homes;
+    homes.get(&ExtensionId::new(id)?).map(|(own, _)| own.clone())
+}
+/// Add to Workspace…, for the extension `id` and `workspace`.
+pub fn add_to(who: For, id: &str, workspace: Workspace, together: bool, at: At, cx: &mut App) {
+    match named(id, cx) {
+        Some(own) => bring(who, own, Some(workspace), together, at, cx),
+        None => who.told().failed("That extension isn’t on this Mac."),
     }
 }
-/// The switch put to `on`, or the first of what waits for the person.
-pub fn for_agent(on: Option<bool>, who: For, at: At, cx: &mut App) {
+/// Remove…, for the extension `id`.
+pub fn remove_from(who: For, id: &str, at: At, cx: &mut App) {
+    match named(id, cx) {
+        Some(own) => remove(who, own, at, cx),
+        None => who.told().failed("That extension isn’t on this Mac."),
+    }
+}
+/// `workspace`'s switch put to `on`, or the first of what waits for the person.
+pub fn for_agent(on: Option<bool>, workspace: &Workspace, who: For, at: At, cx: &mut App) {
     match on {
-        Some(true) => return turn_on(who, Answers::default(), at, cx),
-        Some(false) => return turn_off(who, at, cx),
+        Some(true) => return turn_on(who, workspace, at, cx),
+        Some(false) => return turn_off(who, workspace, at, cx),
         None => {}
     }
-    let synced = library_sync::status(cx).and_then(|status| status.synced.as_ref());
+    let synced = library_sync::of(&workspace.id, cx).and_then(|of| of.synced.as_ref());
     match synced.and_then(|synced| synced.asks.first()).cloned() {
-        Some(asked) => ask(who, asked, at, cx),
-        None => who.told().failed("Nothing of the Library waits for an answer."),
+        Some(asked) => ask(who, workspace.id.clone(), asked, at, cx),
+        None => who.told().failed("Nothing of that Library waits for an answer."),
     }
+}
+/// The sheet that asks before the newest version of the extension `id` that
+/// others made comes here.
+pub fn take_for_agent(who: For, id: &str, workspace: &Workspace, at: At, cx: &mut App) {
+    let of = library_sync::of(&workspace.id, cx);
+    let found = of.and_then(|of| {
+        let synced = of.synced.as_ref()?;
+        let waits = |line: &&LibraryLine| synced.changed.contains(&line.id) || synced.elsewhere.contains(&line.id);
+        of.library()?.extensions.iter().filter(waits).find(|line| line.extension_id.as_str() == id)
+    });
+    let Some(line) = found.cloned() else {
+        return who.told().failed("That workspace has nothing new of that extension for this Mac.");
+    };
+    let mut words = Words::new(
+        format!("Use {} “{}”?", super::whose(by(&line)), called(id)),
+        "It then runs on this Mac like your own extensions: it can read files and run programs.",
+    );
+    words.yes = Some(("Use It", Some(())));
+    let (workspace, then) = (workspace.id.clone(), at.clone());
+    ask_sheet::open(words, &at, cx, move |said, cx| {
+        if said == Said::Answer(()) {
+            take(who, &workspace, &line, then, cx);
+        }
+    });
 }
 fn show_secrets(found: &[pm_cloud_client::shared::Secret], at: &At, cx: &mut App) {
     let mut words: Words<()> = Words::new(

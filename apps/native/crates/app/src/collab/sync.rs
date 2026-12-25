@@ -528,7 +528,6 @@ impl Controller {
             Ok(Done::Found(found)) => return self.found(found, cx),
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
-            Ok(Done::Settled) if matches!(ask, Ask::AddToMine(..)) => Some("It’s in your Library now.".to_owned()),
             Ok(Done::Settled) => None,
             // Nothing in the window asks for a render yet.
             Ok(Done::PushFirst | Done::Asked(_)) => None,
@@ -705,7 +704,6 @@ impl Controller {
             Ask::Receive(project, _) => Ask::Receive(project, answers),
             Ask::AddGuestChange(id, _) => Ask::AddGuestChange(id, answers),
             Ask::KeepTogether(id, _) => Ask::KeepTogether(id, answers),
-            Ask::AddToMine(id, together, _) => Ask::AddToMine(id, together, answers),
             other => other,
         };
         self.share(ask, cx);
@@ -776,7 +774,7 @@ fn no_room(error: &Error, whose: &str, owner: bool) -> Option<String> {
 /// Whether `ask` comes from an extension's page: what it asks and says does
 /// too.
 fn in_settings(ask: &Ask) -> bool {
-    matches!(ask, Ask::AddGuestChange(..) | Ask::KeepTogether(..) | Ask::AddToMine(..) | Ask::UseNewest(_))
+    matches!(ask, Ask::AddGuestChange(..) | Ask::KeepTogether(..) | Ask::UseNewest(_))
 }
 fn pushed(sent: &Sent) -> String {
     let mut text = match sent.changes {

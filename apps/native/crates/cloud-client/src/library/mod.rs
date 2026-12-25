@@ -258,6 +258,17 @@ pub enum Turned {
     Ask(Asked),
 }
 
+/// Where each extension on this Mac with files of the person's own is at home:
+/// its id there, and the workspace (`None`: on this Mac only).
+pub fn homes(profile: &Path) -> Result<BTreeMap<ExtensionId, (ExtensionCloudId, Option<Uuid>)>> {
+    let registry = Registry::read(profile)?;
+    let named = own_folders(profile).into_iter().filter_map(|(name, folder)| {
+        let id = ExtensionCloudId::new(registry.find(&folder)?.cloud_id)?;
+        let home = registry.home(id.as_str()).and_then(Uuid::new);
+        Some((ExtensionId::new(name)?, (id, home)))
+    });
+    Ok(named.collect())
+}
 /// What came of [`Syncing::bring`].
 #[derive(Clone, Debug)]
 pub enum Brought {
@@ -419,7 +430,10 @@ impl Syncing<'_> {
         let folder = registry.library_folder(None, own.as_str()).ok_or_else(absent)?;
         let name = folder.file_name().and_then(|name| name.to_str()).and_then(ExtensionId::new).ok_or_else(absent)?;
         let home = registry.home(own.as_str()).and_then(Uuid::new);
-        let elsewhere = home.filter(|home| home != self.workspace);
+        let elsewhere = match home.filter(|home| home != self.workspace) {
+            Some(home) if self.has(&home, own)? => Some(home),
+            _ => None,
+        };
         let kept = registry.together(self.workspace.as_str()).any(|(_, with)| with == own.as_str());
         if kept {
             return Ok(Brought::Done);
@@ -473,9 +487,25 @@ impl Syncing<'_> {
         })?;
         Ok(Brought::Done)
     }
-    /// Takes `id` out of the workspace's Library, for everyone. Those who have
-    /// it keep it, but the person's own Macs, whose it is to go from.
-    pub fn take_out(&self, id: &ExtensionCloudId) -> Result<()> {
+    /// Whether `workspace`, another of the person's, has the extension `id`.
+    /// None they are in any more has anything of theirs.
+    fn has(&self, workspace: &Uuid, id: &ExtensionCloudId) -> Result<bool> {
+        match self.transfer.ask(|_| self.cloud.library(workspace)) {
+            Ok(library) => Ok(library.extensions.iter().any(|line| line.id == *id && line.removed.is_none())),
+            Err(error) if error.code() == Some("not_found") => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    /// Takes `id` out of the workspace's Library, for everyone. Others who have
+    /// it keep it; it goes from the person's own Macs, or from all but this one
+    /// (`keep_here`).
+    pub fn take_out(&self, id: &ExtensionCloudId, keep_here: bool) -> Result<()> {
+        if keep_here {
+            self.change_registry(|registry| {
+                registry.set_home(id.as_str(), None);
+                Ok(())
+            })?;
+        }
         for _ in 0..TRIES {
             let library = self.get()?;
             let line = library.extensions.iter().find(|line| line.id == *id && line.removed.is_none());

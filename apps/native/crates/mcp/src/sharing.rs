@@ -1,5 +1,5 @@
 //! Workspaces and shared projects for agents: who is in them, a project's
-//! versions, and pulling and pushing them; and the person's own Library, the
+//! versions, and pulling and pushing them; and the workspaces' extension Libraries, the
 //! same on all their Macs.
 //! The app does the work ([`Sharing`]); here is what an agent may ask for.
 //!

@@ -128,6 +128,10 @@ impl Between {
             finish: "Finish Pull",
         }
     }
+    /// The person and whoever made the version they take.
+    pub fn taking(who: &str) -> Self {
+        Self { finish: "Finish", ..Self::people(&[who.to_owned()]) }
+    }
     /// The person's own two Macs.
     pub fn macs() -> Self {
         Self {
