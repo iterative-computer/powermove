@@ -94,9 +94,10 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const nameOf = ({ value }: Record<string, unknown>) => isRecord(value) && typeof value.name === 'string' ? value.name.slice(0, 300) : '';
 /** The file beside the original, unless the asset names it as the original too. */
 const proxyOf = (proxy: unknown, originals: Set<string>) => isRecord(proxy) && typeof proxy.sha256 === 'string' && isSha256Hex(proxy.sha256) && !originals.has(proxy.sha256) ? proxy.sha256 : null;
-/** Whether an asset without a proxy is one that has none: it isn't video, or names itself as its own, being as small. */
+/** Whether an asset without a proxy is one that has none: it isn't video, or is one file that
+    names itself as its own, being as small. */
 const goesWhole = ({ value, proxy }: Record<string, unknown>, originals: Set<string>) => isRecord(proxy)
-  ? typeof proxy.sha256 === 'string' && originals.has(proxy.sha256)
+  ? typeof proxy.sha256 === 'string' && originals.size === 1 && originals.has(proxy.sha256)
   : isRecord(value) && typeof value.kind === 'string' && value.kind !== 'video';
 /** Of one file, or of a sequence's frames together. */
 function lengthOf(media: unknown): number {
