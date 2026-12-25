@@ -103,6 +103,11 @@ impl Scope {
         let noted = noted.filter(|id| self.name(id).is_some());
         noted.or_else(|| self.workspaces.first().map(|(id, _)| id.as_str()))
     }
+    /// Whether Home stands in the first workspace, or none is known yet.
+    pub fn in_first(&self) -> bool {
+        let first = self.workspaces.first();
+        first.is_none_or(|(id, _)| self.at(&self.place) == Place::In(id.clone()))
+    }
     /// `place`, if there is such a place; the first workspace otherwise.
     pub fn at(&self, place: &Place) -> Place {
         match place {
@@ -308,9 +313,11 @@ mod tests {
     fn a_project_is_made_where_the_person_stands_and_moves_until_it_is_shared() {
         let mut scope = Scope { workspaces: two(), place: place("s"), ..Default::default() };
         assert_eq!(scope.workspace(), Some("s"));
+        assert!(!scope.in_first());
         for elsewhere in [Place::WithMe, Place::default(), place("left")] {
             scope.place = elsewhere;
             assert_eq!(scope.workspace(), Some("a"));
+            assert_eq!(scope.in_first(), scope.place != Place::WithMe);
         }
         assert_eq!(scope.at(&place("left")), place("a"));
         let to = |row| scope.moves(&row).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
