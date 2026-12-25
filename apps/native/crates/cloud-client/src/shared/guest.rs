@@ -137,6 +137,7 @@ impl Shared<'_> {
         Settled::of(self.letting_go(id))
     }
     fn letting_go(&self, id: &ExtensionCloudId) -> Step<()> {
+        self.still_on()?;
         let link = self.link()?;
         let refs = match &link {
             Some(link) => self.refs(link)?,

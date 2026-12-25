@@ -9,6 +9,8 @@
 //! `PM_COLLAB_PROJECT`: also share a copy of this `.pmv`, back and forth.
 #[path = "collaboration/branches.rs"]
 mod branches;
+#[path = "collaboration/copies.rs"]
+mod copies;
 #[path = "collaboration/from_here.rs"]
 mod from_here;
 #[path = "collaboration/interrupted.rs"]
@@ -410,6 +412,7 @@ impl MacAt {
                 cloud: self.watched(&steps),
                 account: self.1.account.clone(),
                 keys: self.6.clone(),
+                on: None,
                 mac: OpenProject {
                     kernel,
                     session,
@@ -471,7 +474,7 @@ impl Desk {
         &self,
         work: impl FnOnce(&Shared<'_>) -> pm_cloud_client::Result<T> + Send,
     ) -> pm_cloud_client::Result<T> {
-        let Here { cloud, account, keys, mac, transfer } = &self.here;
+        let Here { cloud, account, keys, on, mac, transfer } = &self.here;
         roomy(|| {
             work(&Shared {
                 cloud,
@@ -479,6 +482,7 @@ impl Desk {
                 account,
                 person: Some(Person { cloud, account: &account.id, keys }),
                 history: ProjectHistory::open(&self.profile, &mac.project)?,
+                on: on.clone(),
                 mac: &Watched(mac, &self.steps),
                 transfer,
             })

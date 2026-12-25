@@ -287,15 +287,25 @@ impl ProjectHistory {
     /// The newest version of this branch the cloud has: its newest, or for a
     /// branch it doesn't have yet the one where that left what it has.
     pub fn sent(&self) -> Result<Option<ObjectId>> {
-        let (Some(repo), Some(head)) = (self.repo()?, self.head()?) else {
+        let Some(head) = self.head()? else {
             return Ok(None);
         };
-        if let Some(cloud) = self.cloud_head()? {
-            return Ok(Some(cloud));
+        match self.cloud_head()? {
+            Some(cloud) => Ok(Some(cloud)),
+            None => self.sent_in(&self.branch()?, head),
+        }
+    }
+    /// The newest version of `branch` the cloud has that `version`, one of
+    /// this Mac's there, was made from ([`ProjectHistory::sent`]).
+    pub fn sent_in(&self, branch: &BranchId, version: ObjectId) -> Result<Option<ObjectId>> {
+        let repo = self.existing()?;
+        let mut clouds: Vec<_> = self.branches()?.into_iter().filter(|known| known.cloud.is_some()).collect();
+        if clouds.iter().any(|known| known.id == *branch) {
+            clouds.retain(|known| known.id == *branch);
         }
         let mut sent: Option<ObjectId> = None;
-        for branch in self.branches()? {
-            let Some(shared) = branch.cloud.map(|cloud| repo.merge_base(head, cloud)).transpose()?.flatten() else {
+        for cloud in clouds.into_iter().filter_map(|known| known.cloud) {
+            let Some(shared) = repo.merge_base(version, cloud)? else {
                 continue;
             };
             if match sent {

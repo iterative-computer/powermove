@@ -84,7 +84,10 @@ impl Loads {
             loads.project = project.into();
         }
         let mut found = discovery::scan(&roots);
-        found.retain(|f| loads.outside.contains_key(&f.id) || !scope.excluded.contains(&f.id));
+        let away = registry.away(project);
+        found.retain(|f| {
+            loads.outside.contains_key(&f.id) || !(scope.excluded.contains(&f.id) || away.contains(&f.id))
+        });
         for f in &mut found {
             loads.origins.insert(f.id.clone(), Origin::known(&f.directory, known.as_ref()));
             if loads.sandboxed(&f.id) {

@@ -106,7 +106,7 @@ fn an_older_version_put_back_is_what_it_was() {
         tree(&held)
     };
     let guests = keep("guest");
-    change(profile, |r| r.doubt_copy("p1", GLOW, guests));
+    change(profile, |r| r.note_arrival("p1", GLOW, guests, false));
     let accepted = keep("accepted");
     change(profile, |r| r.trust_copy("p1", GLOW, accepted));
     assert_eq!(runs(&held), Ok(Runs::Freely));

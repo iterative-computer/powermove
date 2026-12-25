@@ -3,7 +3,7 @@
 //! extensions a restored version was saved with. The project gets a copy of
 //! its own ([`pm_ext_history::registry`]); the library's stays as it is.
 use super::history_sheet::Entry;
-use pm_compat_runner::ext_write::{self, After, Commit, Version, Who};
+use pm_compat_runner::{ext_write, workspace_line::Put};
 use pm_ext_history::{
     Author, History, ObjectId,
     registry::{PROJECT, Registry, STORE},
@@ -172,31 +172,10 @@ pub fn hold(profile: &Path, project: &str, workspace: Option<&str>, extension: &
     if there.is_some() {
         put()?;
     }
-    let fill = |staging: &Path| -> std::io::Result<()> {
-        let other = |e: pm_ext_history::Error| std::io::Error::other(e.0);
-        history.write_tree(&key, tree, staging).map_err(other)?;
-        if folder.is_dir() {
-            pm_ext_history::carry_untracked(&folder, staging).map_err(other)?;
-        }
-        Ok(())
-    };
-    let after = After {
-        key: key.clone(),
-        version: Some(Version::Release {
-            commit,
-            tree,
-            parents,
-            from,
-            who: Who::Person,
-            message: message.into(),
-        }),
-        ..After::default()
-    };
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     // History that couldn't be written is tried again at the next launch.
-    let _finished = ext_write::stage(&history, &held, &root, id, Commit::Swap, Some(&fill), Some(after))
-        .map_err(ext_write::unchanged)
-        .and_then(|write| write.complete(&held, |_| Ok(())))
+    let _finished = Put { root: &root, id, key: &key, from, version: commit, tree, parents: &parents, message }
+        .write(&history, &held)
         .map_err(|e| pm_compat_runner::store_install::said(e, "The extension stays as it was."))?;
     if there.is_none() {
         put()?;
@@ -310,7 +289,7 @@ mod tests {
             Registry::change(profile, &held, f).unwrap();
         };
         let (guests, tree) = keep("guest");
-        change(&|r| r.doubt_copy("p1", &glow.cloud_id, tree));
+        change(&|r| r.note_arrival("p1", &glow.cloud_id, tree, false));
         let (edited, _) = keep("guest, and mine");
         let (accepted, tree) = keep("accepted");
         change(&|r| r.trust_copy("p1", &glow.cloud_id, tree).map(|_| ()));

@@ -10504,7 +10504,7 @@
         status: () => run("project_history", { op: "status" }),
         versions: (o) => run("project_history", { op: "versions", ...(o ?? {}) }),
         pull: (o) => run("pull_project", o ?? {}),
-        push: () => run("push_project", {}),
+        push: (o) => run("push_project", o ?? {}),
         restore: (version, o) => run("restore_version", { version, ...(o ?? {}) }),
         branches: () => run("project_history", { op: "branches" }),
         changes: (from, to) => run("project_history", { op: "changes", from, ...(to ? { to } : {}) }),

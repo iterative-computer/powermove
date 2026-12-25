@@ -80,11 +80,12 @@ pub fn lock_under(
         let mut lock = ExtensionLock::default();
         let mut entries = Map::new();
         let mut store = None;
+        let away = registry.away(project);
         for id in needed.keys() {
             let provides: BTreeSet<&str> = (direct.get(id).into_iter().flatten())
                 .map(|item| item.definition.as_str())
                 .collect();
-            let here = match used.installed.get(id) {
+            let here = match used.installed.get(id).filter(|_| !away.contains(id)) {
                 Some(found) => identify(registry, project, id, &found.directory)?,
                 None => None,
             };

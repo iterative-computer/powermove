@@ -9,10 +9,10 @@ use crate::{
 use pm_cloud_client::{
     Cloud, Failed, Moved, Reply as Answer, Request as Asked, Transport,
     person::{Keys, Person, Pretend},
-    shared::{Account, Cross, Loaded, Mac, Open, Shared, Take, Taken, Uses},
+    shared::{Account, Cross, Loaded, Mac, Open, Put, Shared, Take, Taken, Uses},
     transfer::Transfer,
 };
-use pm_ext_history::{History, ObjectId};
+use pm_ext_history::{Author, History, ObjectId};
 use pm_kernel::{
     Caller, KernelError, KernelHandle, Reply, Request, Snapshot,
     actor::Published,
@@ -22,7 +22,7 @@ use pm_kernel::{
 };
 use pm_mcp::extension_lock::ExtensionLock;
 use pm_model::{Document, Value, json::parse_bytes};
-use pm_project_history::{Keeper, ProjectHistory, SavedFile};
+use pm_project_history::{BranchId, Keeper, ProjectHistory, SavedFile};
 use pm_text::project_fonts::FontsLock;
 use std::{
     os::unix::fs::MetadataExt,
@@ -253,6 +253,9 @@ impl Mac for OpenProject {
     fn take(&self, wanted: &Take<'_>) -> Said<Taken> {
         take(&self.profile, wanted)
     }
+    fn put(&self, wanted: &Put<'_>) -> Said<()> {
+        put(&self.profile, wanted)
+    }
     fn extensions_changed(&self) {
         self.window.extensions_changed();
     }
@@ -294,6 +297,32 @@ pub(crate) fn take(profile: &Path, take: &Take<'_>) -> Said<Taken> {
     })
 }
 
+/// Puts a version of a project's own copy in its folder, or takes that away,
+/// through the same writer.
+fn put(profile: &Path, put: &Put<'_>) -> Said<()> {
+    let Put { root, id, key, tree, with, message } = *put;
+    let (history, folder, app) = (History::new(profile), root.join(id), Author::app());
+    let held = ext_write::hold(&history).map_err(|e| e.to_string())?;
+    if folder.is_dir() {
+        let edited = history.record(key, &folder, &Author::person(None), "Edited on this Mac");
+        edited.map_err(|e| e.to_string())?;
+    }
+    let done = if let Some(tree) = tree {
+        std::fs::create_dir_all(root).map_err(|e| ext_write::unchanged(e).to_string())?;
+        let from = history.head(key).map_err(|e| e.to_string())?.map(|head| head.id);
+        let parents: Vec<_> = from.into_iter().chain(with).collect();
+        let version = history.commit_aside(key, &folder, tree, &parents, &app, message).map_err(|e| e.to_string())?;
+        workspace_line::Put { root, id, key, from, version, tree, parents: &parents, message }.write(&history, &held)
+    } else {
+        let version = ext_write::Version::Folder { who: ext_write::Who::App, message: message.into(), always: false };
+        let after = ext_write::After { key: key.into(), version: Some(version), ..Default::default() };
+        ext_write::stage(&history, &held, root, id, ext_write::Commit::Swap, None, Some(after))
+            .map_err(ext_write::unchanged)
+            .and_then(|write| write.complete(&held, |_| Ok(())))
+    };
+    done.map(drop).map_err(|e| e.to_string())
+}
+
 /// Who asked for what is done to a shared project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum By {
@@ -319,6 +348,8 @@ pub struct Here {
     pub cloud: Cloud,
     pub account: Account,
     pub keys: Keys,
+    /// The branch it is asked on ([`Shared::on`]).
+    pub on: Option<BranchId>,
     pub mac: OpenProject,
     pub transfer: Transfer,
 }
@@ -338,6 +369,7 @@ impl Here {
             cloud: Cloud::new(Arc::new(SignedOut)),
             account: Account { id: String::new(), name: String::new() },
             keys: Keys { person: key.clone(), sync: key },
+            on: None,
             mac,
             transfer: Transfer::default(),
         }
@@ -361,6 +393,7 @@ impl Here {
                 account: &self.account,
                 person: (by == By::Person).then_some(person),
                 history: ProjectHistory::open(&self.mac.profile, &self.mac.project)?,
+                on: self.on.clone(),
                 mac: &self.mac,
                 transfer: &self.transfer,
             })

@@ -69,55 +69,72 @@ pub fn pull(history: &History, held: &Lock, pull: &Pull<'_>) -> Result<Pulled> {
     let version = history
         .commit_aside(key, &target, tree, &parents, pull.by, pull.message)
         .map_err(said)?;
-    let recorded = match from {
-        Some(from) if present => Some(history.version(key, from).map_err(said)?.tree),
-        _ => None,
-    };
-    let fill = |staging: &Path| -> std::io::Result<()> {
-        let other = |e: pm_ext_history::Error| std::io::Error::other(e.0);
-        history.write_tree(key, tree, staging).map_err(other)?;
-        if present {
-            pm_ext_history::carry_untracked(&target, staging).map_err(other)?;
-            let marker = target.join(STORE_MARKER);
-            if marker.is_file() {
-                fs::copy(marker, staging.join(STORE_MARKER))?;
+    let put = Put { root, id, key, from, version, tree, parents: &parents, message: pull.message };
+    put.write(history, held).map(Pulled::Taken)
+}
+
+/// A version that takes the place of a folder's files.
+pub struct Put<'a> {
+    /// The folder its folder is in.
+    pub root: &'a Path,
+    pub id: &'a str,
+    pub key: &'a str,
+    /// The newest version, which must hold the folder's files as they are.
+    pub from: Option<ObjectId>,
+    /// The next one, with its files and what it was made from.
+    pub version: ObjectId,
+    pub tree: ObjectId,
+    pub parents: &'a [ObjectId],
+    pub message: &'a str,
+}
+impl Put<'_> {
+    /// What the versions don't keep stays in the folder.
+    pub fn write(&self, history: &History, held: &Lock) -> Result<ext_write::Finished> {
+        let said = |e: pm_ext_history::Error| Error::Host(e.0);
+        let Put { root, id, key, from, tree, .. } = *self;
+        let target = root.join(id);
+        let present = fs::symlink_metadata(&target).is_ok();
+        let recorded = match from {
+            Some(from) if present => Some(history.version(key, from).map_err(said)?.tree),
+            _ => None,
+        };
+        let fill = |staging: &Path| -> std::io::Result<()> {
+            let other = |e: pm_ext_history::Error| std::io::Error::other(e.0);
+            history.write_tree(key, tree, staging).map_err(other)?;
+            if present {
+                pm_ext_history::carry_untracked(&target, staging).map_err(other)?;
+                let marker = target.join(STORE_MARKER);
+                if marker.is_file() {
+                    fs::copy(marker, staging.join(STORE_MARKER))?;
+                }
             }
-        }
-        Ok(())
-    };
-    let after = After {
-        key: key.to_owned(),
-        version: Some(Version::Release {
-            commit: version,
-            tree,
-            parents,
-            from,
-            who: Who::Person,
-            message: pull.message.to_owned(),
-        }),
-        ..After::default()
-    };
-    ext_write::stage(
-        history,
-        held,
-        root,
-        id,
-        Commit::Swap,
-        Some(&fill),
-        Some(after),
-    )
-    .map_err(ext_write::unchanged)?
-    .complete(held, |replaced| {
-        // The folder replaced must be the one just recorded.
-        let now = replaced
-            .and_then(|folder| pm_ext_history::read_folder(folder).ok())
-            .and_then(|files| history.store(key, &target, &files).ok());
-        if now != recorded {
-            return Err(Error::Host(SAVED_MEANWHILE.into()));
-        }
-        Ok(())
-    })
-    .map(Pulled::Taken)
+            Ok(())
+        };
+        let after = After {
+            key: key.to_owned(),
+            version: Some(Version::Release {
+                commit: self.version,
+                tree,
+                parents: self.parents.to_vec(),
+                from,
+                who: Who::Person,
+                message: self.message.to_owned(),
+            }),
+            ..After::default()
+        };
+        ext_write::stage(history, held, root, id, Commit::Swap, Some(&fill), Some(after))
+            .map_err(ext_write::unchanged)?
+            .complete(held, |replaced| {
+                // The folder replaced must be the one just recorded.
+                let now = replaced
+                    .and_then(|folder| pm_ext_history::read_folder(folder).ok())
+                    .and_then(|files| history.store(key, &target, &files).ok());
+                if now != recorded {
+                    return Err(Error::Host(SAVED_MEANWHILE.into()));
+                }
+                Ok(())
+            })
+    }
 }
 
 #[cfg(test)]

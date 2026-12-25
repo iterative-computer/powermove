@@ -97,7 +97,7 @@ impl Shared<'_> {
         let Some(link) = self.link()? else {
             return Ok(None);
         };
-        let refs = self.refs(&link)?;
+        let refs = self.look(&link)?;
         let (branch, there) = (self.history.branch()?, self.there(&refs)?);
         let arriving = self.arriving()?;
         if !arriving {
@@ -158,7 +158,7 @@ impl Shared<'_> {
         for (id, entry) in lock.entries.iter().filter(|(_, entry)| entry.hold.is_some()) {
             let at = self.own_copy(id, &entry.id)?;
             let gone = !refs.role.is_guest() && registry.copy(self.id(), id.as_str()).is_none();
-            if gone || (history.head(&at.key)?.is_some() && at.tree != entry.tree.0) {
+            if gone || (at.folder.is_dir() && history.head(&at.key)?.is_some() && at.tree != entry.tree.0) {
                 ahead += 1;
             }
         }
