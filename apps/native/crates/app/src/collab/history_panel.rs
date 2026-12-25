@@ -8,7 +8,6 @@ use super::{
     history_sheet::when,
 };
 use crate::{
-    dialogs::{Field, NativePiece},
     session::Controller,
     sharing::Ask,
     versions::{State, Versions, Want},
@@ -65,6 +64,8 @@ struct Listed {
 /// The open history.
 pub struct History {
     known: Listed,
+    /// The picked one's name is being written.
+    naming: bool,
     limit: usize,
     /// There are older ones than these.
     older: bool,
@@ -115,19 +116,19 @@ fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64) -> Res
 /// What `of` changed, what is seen best first.
 fn changed(versions: &Versions, id: ObjectId, base: Option<ObjectId>) -> Vec<Item> {
     let changes = base.and_then(|base| versions.changes(&State::Version(base), &State::Version(id)).ok()).unwrap_or_default();
-    sorted(changes.into_iter().map(|change| Item { change, by: None, mine: true }).collect())
+    sorted(changes.into_iter().map(|change| Item::new(change, None, true)).collect())
 }
 /// A version's own small picture: of what it changed, where that is seen best.
-fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, now: f64) -> Want {
-    small(State::Version(id), best_seen(&changed(versions, id, base)), now)
+fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, stands: f64) -> Want {
+    small(State::Version(id), best_seen(&changed(versions, id, base)), stands)
 }
 /// Draws what the panel opens with; `rooms` are those of a picture alone and
 /// of two.
-pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, now: f64, rooms: [Room; 2], stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, [now, stands]: [f64; 2], rooms: [Room; 2], stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
     let (all, _) = read(history, SHOWN * 2, false, ratio)?;
     for (n, mut one) in all.into_iter().take(SHOWN).enumerate() {
         let items = changed(versions, one.id, one.base);
-        let _ = versions.frame(&small(State::Version(one.id), best_seen(&items), now), stop);
+        let _ = versions.frame(&small(State::Version(one.id), best_seen(&items), stands), stop);
         if n < 2 {
             one.two.read([one.base.map(State::Version), Some(State::Version(one.id))], items);
             one.two.keep(versions, now, rooms[usize::from(one.base.is_some())], stop);
@@ -201,7 +202,7 @@ impl Controller {
         let Some(published) = self.published.clone() else { return };
         let (history, versions) = (history::of(&self.profile, &published), self.versions());
         let (extensions, drawn) = (Loaded::new(self, &published), versions.clone());
-        let (ratio, now) = (self.frame_ratio(), self.time());
+        let (ratio, stands) = (self.frame_ratio(), self.stands());
         let changed = published.dirty;
         let work = {
             cx.background_spawn(async move {
@@ -209,7 +210,7 @@ impl Controller {
                 let stuck = crate::mcp_services::keeper().and_then(|keeper| keeper.trouble(history.id()));
                 let mut read = read(&history, limit, changed || stuck.is_some(), ratio)?;
                 for one in read.0.iter_mut().take(SHOWN) {
-                    one.small = versions.kept_frame(&stands_for(&versions, one.id, one.base, now)).map(|frame| Picture(frame.png));
+                    one.small = versions.kept_frame(&stands_for(&versions, one.id, one.base, stands)).map(|frame| Picture(frame.png));
                 }
                 Ok::<_, String>((read, !extensions.read(&history).is_empty(), stuck.map(|why| history::trouble(&why))))
             })
@@ -228,6 +229,7 @@ impl Controller {
                 let at = at.min(all.len() - 1);
                 v.sync.history = Some(History {
                     known: Listed { all, at },
+                    naming: false,
                     limit,
                     older,
                     extensions,
@@ -264,7 +266,7 @@ impl Controller {
                 let _ = this.update(cx, |v, cx| {
                     let Some(open) = v.sync.history.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return };
                     let Some(one) = open.known.all.get_mut(n) else { return };
-                    one.two.read(states, changes.into_iter().map(|change| Item { change, by: None, mine: true }).collect());
+                    one.two.read(states, changes.into_iter().map(|change| Item::new(change, None, true)).collect());
                     v.show_history();
                     v.draw_compared(Place::Version(n), cx);
                 });
@@ -281,13 +283,14 @@ impl Controller {
         let Some(open) = &mut self.sync.history else { return };
         open.known.all[at].two.follow();
         let more = open.extensions.then(|| "Versions of Extensions…".to_owned());
-        let spec = spec(&open.known, &self.sync.people, more, &self.host.borrow().tokens);
+        let mut spec = spec(&open.known, &self.sync.people, more, &self.host.borrow().tokens);
+        spec.naming = open.naming.then_some(at);
         self.host.borrow_mut().show_versions(spec);
     }
     /// Every version's own small picture, one after another: of what it
     /// changed, where that is seen best.
     fn draw_history(&mut self, cx: &mut Context<Self>) {
-        let time = self.time();
+        let stands = self.stands();
         let Some(open) = &self.sync.history else { return };
         let (versions, stop) = (open.versions.clone(), open.stop.clone());
         let all: Vec<_> = open.known.all.iter().map(|one| (one.id, one.base)).collect();
@@ -295,7 +298,7 @@ impl Controller {
             for (n, (id, base)) in all.into_iter().enumerate() {
                 let (versions, ends) = (versions.clone(), stop.clone());
                 let drawn = cx.background_spawn(async move {
-                    versions.frame(&stands_for(&versions, id, base, time), &|| ends.load(Ordering::Relaxed))
+                    versions.frame(&stands_for(&versions, id, base, stands), &|| ends.load(Ordering::Relaxed))
                 });
                 let drawn = drawn.await;
                 let shown = this.update(cx, |v, _| {
@@ -318,9 +321,13 @@ impl Controller {
         let at = args.get(1).and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
         let Some(open) = &mut self.sync.history else { return };
         let picked = open.known.at;
-        let (id, name) = (open.known.all[picked].id, open.known.all[picked].name.clone());
+        let id = open.known.all[picked].id;
         match args.first().and_then(|action| action.as_str()) {
             Some(action @ ("pick" | "menu")) if at < open.known.all.len() => {
+                if std::mem::take(&mut open.naming) && at == picked {
+                    self.show_history();
+                    return;
+                }
                 if at != picked {
                     open.known.at = at;
                     let (last, limit) = (at + 1 == open.known.all.len() && open.older, open.limit);
@@ -347,8 +354,29 @@ impl Controller {
                 self.host.borrow_mut().close_versions();
                 self.ask_to_restore(&id.to_string(), cx);
             }
-            Some("other" | "name") => self.name_version(id, name, cx),
-            Some("unname") => self.do_with_version(Ask::NameVersion(id, None), cx),
+            Some(how @ ("other" | "name" | "unnamed")) => {
+                open.naming = how != "unnamed";
+                self.show_history();
+            }
+            Some("named") => {
+                open.naming = false;
+                // As everybody will see it: one line, no longer than there is room for.
+                let name = args.get(1).and_then(serde_json::Value::as_str).and_then(pm_project_history::label);
+                let one = &mut open.known.all[picked];
+                let other = name.is_some() && name != one.name;
+                if other {
+                    one.name = name.clone();
+                }
+                self.show_history();
+                if other {
+                    self.share_or_say(Ask::NameVersion(id, name), cx);
+                }
+            }
+            Some("unname") => {
+                open.known.all[picked].name = None;
+                self.show_history();
+                self.share_or_say(Ask::NameVersion(id, None), cx);
+            }
             Some("branch") => {
                 self.host.borrow_mut().close_versions();
                 self.branch_from(Some(id), cx);
@@ -372,17 +400,6 @@ impl Controller {
         let (x, y) = host.pointer();
         host.context_menu(&rows, x, y);
     }
-    fn name_version(&mut self, id: ObjectId, name: Option<String>, cx: &mut Context<Self>) {
-        self.host.borrow_mut().close_versions();
-        let mut field = Field::new("name", "Name", NativePiece::TextField, vec![name.clone().unwrap_or_default()]);
-        field.placeholder = Some("First Cut".into());
-        let title = if name.is_some() { "Rename Version" } else { "Name This Version" };
-        self.ask_for_name(title, "Save", None, field, cx, move |name| Ask::NameVersion(id, Some(name)));
-    }
-    fn do_with_version(&mut self, ask: Ask, cx: &mut Context<Self>) {
-        self.host.borrow_mut().close_versions();
-        self.share_or_say(ask, cx);
-    }
 }
 
 #[cfg(test)]
@@ -392,7 +409,7 @@ mod tests {
 
     fn one(n: u8, time: i64) -> One {
         let mut two = Compared::new(16. / 9.);
-        two.read([None, None], vec![Item { change: change("Title", "Title: new text", "text"), by: None, mine: true }]);
+        two.read([None, None], vec![Item::new(change("Title", "Title: new text", "text"), None, true)]);
         One {
             id: ObjectId::from_hex(format!("{n:040x}").as_bytes()).unwrap(),
             base: Some(ObjectId::from_hex(format!("{:040x}", n + 1).as_bytes()).unwrap()),

@@ -75,9 +75,8 @@ pub struct Outline {
     scroll_y: Cell<f32>,
     recorded_scroll_y: Cell<f32>,
     pub column: Cell<f32>,
-    /// The band the change bar docks in over the bottom bar: the rows stop
-    /// above it, as the tracks do.
-    dock: Cell<f32>,
+    /// The room past the last row, as the tracks have it.
+    foot: Cell<f32>,
     handle: ScrollHandle,
     rows: Cell<(usize, usize)>,
     scene: RefCell<Option<Arc<pm_panel_timeline::render::Scene>>>,
@@ -325,6 +324,7 @@ impl Outline {
             .borrow()
             .as_ref()
             .map_or(0., |s| s.content_height()) as f32
+            + self.foot.get()
     }
     /// A wheel step that moved only the rows: the outline's layer replays
     /// them at `scroll_y` without its view rendering again. False when the
@@ -364,9 +364,9 @@ impl Outline {
         }
         stepped
     }
-    /// The change bar's band over the bottom bar (0 when none docks there).
-    pub fn set_dock(&self, dock: f32, cx: &mut App) {
-        if self.dock.replace(dock) == dock {
+    /// The room past the last row while the change bar floats over it.
+    pub fn set_foot(&self, foot: f32, cx: &mut App) {
+        if self.foot.replace(foot) == foot {
             return;
         }
         if let Some(view) = self.view.borrow().as_ref().and_then(|v| v.upgrade()) {
@@ -6610,7 +6610,7 @@ impl SurfaceView {
             .top_0()
             .left_0()
             .right_0()
-            .bottom(px(outline.dock.get()))
+            .bottom_0()
             .overflow_y_scroll()
             .track_scroll(&outline.handle)
             .scroll_layer_driven()
