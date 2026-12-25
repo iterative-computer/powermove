@@ -1988,6 +1988,7 @@ fn ui_latency_catalogue(cx: &mut TestAppContext) {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
     }
     telemetry_for_the_bench();
+    pm_kernel::document::AUDIT_FIELDS.store(false, std::sync::atomic::Ordering::Relaxed);
     let mut cases = vec![];
     // Priority first: the tester's "moving and resizing shapes lags".
     guarded(&mut cases, "viewer", |out| viewer_cases(cx, out));
