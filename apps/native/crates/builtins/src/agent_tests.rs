@@ -1732,8 +1732,10 @@ fn attached_files_reach_the_provider_run() {
             json!({"id":"a2","name":"notes.txt","type":"text/plain","size":5,"content":"hello"}),
         ])
         .unwrap();
+    let thread = thread_id(&panel.agent());
     panel.send("Use these");
-    panel.wait(idle);
+    // Idle also before the run is registered: the thread's own has to end.
+    panel.wait(|state| idle(state) && state.panel.session(&thread).unwrap().run.is_none());
     let text = panel.text();
     assert!(text.contains("notes.txt"), "{text}");
     let written: Vec<_> = walk(root.path())
@@ -2337,6 +2339,7 @@ fn subagents_inherit_the_runs_attachments() {
     let agent = panel.agent();
     let thread = thread_id(&agent);
     panel.send("Look at these");
+    panel.wait(|state| !idle(state));
     let run = live_run(&agent, &thread);
     let task = panel
         .panels
