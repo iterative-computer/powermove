@@ -4,6 +4,7 @@
 
   let { data, form } = $props();
   const p = $derived(data.publisher);
+  const shown = $derived([p.publisher.name, p.bio, p.link].filter(Boolean));
   let busy = $state(false);
 </script>
 
@@ -37,6 +38,15 @@
       <input type="hidden" name="verified" value={p.publisher.verified ? 'false' : 'true'} />
       <button class="btn" type="submit" disabled={busy}>{p.publisher.verified ? 'Unverify' : 'Verify'}</button>
     </form>
+    {#if shown.length || p.publisher.avatarUrl}
+      <form class="row" method="POST" action="?/clear" use:enhance>
+        <div class="copy">
+          <b>Profile</b>
+          <span>{[p.publisher.avatarUrl && 'Has a picture', ...shown].filter(Boolean).join(' · ')}</span>
+        </div>
+        <button class="btn" type="submit">Clear</button>
+      </form>
+    {/if}
   </div>
   {#if form?.message}<p class="note error" role="alert">{form.message}</p>{/if}
 </section>

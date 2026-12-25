@@ -6,7 +6,7 @@ import { abuseCounters } from './db/schema';
 import type { Env } from './env';
 
 export type Scope = 'email_send_addr' | 'email_send_addr_day' | 'email_send_ip' | 'email_send_ip_day' | 'email_send_global' | 'email_verify_ip' | 'email_verify_addr_ip' | 'email_verify_addr'
-  | 'auth_start_ip' | 'exchange_ip' | 'handle_claim_user' | 'publish_user_hour' | 'publish_user_day'
+  | 'auth_start_ip' | 'exchange_ip' | 'handle_claim_user' | 'profile_patch_user' | 'publish_user_hour' | 'publish_user_day'
   | 'human_verify_ip' | 'human_result_ip' | 'upload_req_user' | 'missing_req_user' | 'report_ip' | 'report_repo_ip' | 'install_user' | 'admin_write_user'
   | 'billing_user' | 'aero_user' | 'transcribe_user' | 'support_ticket_user' | 'support_site_ip' | 'median_connect_ip' | 'objects_ip' | 'listing_patch_user';
 export interface Rule { scope: Scope; limit: number; windowSeconds: number }
@@ -29,6 +29,8 @@ export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   auth_start_ip: { limit: 30, windowSeconds: 3600 },
   exchange_ip: { limit: 30, windowSeconds: 3600 },
   handle_claim_user: { limit: 5, windowSeconds: 86400 },
+  // Each edit may store a picture.
+  profile_patch_user: { limit: 30, windowSeconds: 3600 },
   publish_user_hour: { limit: 20, windowSeconds: 3600 },
   publish_user_day: { limit: 100, windowSeconds: 86400 },
   upload_req_user: { limit: 600, windowSeconds: 3600 },

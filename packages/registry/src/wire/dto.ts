@@ -3,8 +3,8 @@ import { Category, Handle, IsoDate, Links, Moderation, Permission, Sha1, Sha256,
 
 /* `verified`: Powermove vouches for who this publisher is (the blue check),
    set only by an admin. Defaults false so a registry that predates it reads
-   as unverified. */
-export const PublisherDto = z.object({ id: Uuid, handle: Handle, tombstoned: z.boolean(), verified: z.boolean().default(false) });
+   as unverified. `name` and `avatarUrl` are what the publisher chose to show; most have neither. */
+export const PublisherDto = z.object({ id: Uuid, handle: Handle, tombstoned: z.boolean(), verified: z.boolean().default(false), name: z.string().nullable().default(null), avatarUrl: z.string().nullable().default(null) });
 export type PublisherDto = z.infer<typeof PublisherDto>;
 export const LineageDto = z.object({ repoId: Uuid, handle: Handle, slug: Slug, releaseId: Uuid, version: Version });
 export type LineageDto = z.infer<typeof LineageDto>;
@@ -18,6 +18,9 @@ export const ListingDto = z.object({
   forkedFrom: LineageDto.nullable(), createdAt: IsoDate, updatedAt: IsoDate
 });
 export type ListingDto = z.infer<typeof ListingDto>;
+/** A publisher's page: who they say they are, and their public extensions an app can run, most installed first (the first 200). */
+export const ProfileDto = PublisherDto.extend({ bio: z.string().nullable(), link: z.string().nullable(), joinedAt: IsoDate, items: z.array(ListingDto) });
+export type ProfileDto = z.infer<typeof ProfileDto>;
 export const ManifestSummaryDto = z.object({
   id: Slug, name: z.string(), version: Version, apiVersion: z.number().int().positive(),
   contributes: z.array(z.string()), vars: z.array(VarDecl), permissions: z.array(Permission), links: Links, forkedFrom: z.string().nullable(), description: z.string().nullable()
