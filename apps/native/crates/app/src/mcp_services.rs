@@ -744,6 +744,10 @@ pub fn headless(
     eval: bool,
 ) -> anyhow::Result<()> {
     crate::mcp_extensions::run(move |fonts| -> anyhow::Result<()> {
+        // As in the app: a look doesn't translate every effect again.
+        pm_engine_service::jobs::set_shader_cache(Some(
+            profile.join(pm_first_launch::SHADER_CACHE),
+        ));
         if eval {
             let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
                 journal_root: Some(profile.join("journals")),
