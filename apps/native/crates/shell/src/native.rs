@@ -494,7 +494,10 @@ fn branch_cell(name: &str, room: f64, height: f64, target: &AnyObject, t: &Token
     };
     button.setTransparent(true);
     button.setFrame(cell.bounds());
-    button.setToolTip(Some(&NSString::from_str(name)));
+    // Only what the bar has no room for.
+    if size.width.ceil() > text {
+        button.setToolTip(Some(&NSString::from_str(name)));
+    }
     button.setAccessibilityLabel(Some(&NSString::from_str(&format!("Branch, {name}"))));
     button.setIdentifier(Some(&NSString::from_str("shell.toolbar.branch")));
     cell.addSubview(&button);

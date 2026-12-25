@@ -3,7 +3,7 @@
 //! press after looking, and an edit like any other. What is read here, and
 //! what going back does, is [`super::history`]'s.
 use super::{
-    compared::{Compared, Item, Place, best_seen, sorted},
+    compared::{Compared, Item, Place, Room, best_seen, small, sorted},
     history::{self, Loaded},
     history_sheet::when,
 };
@@ -31,8 +31,8 @@ use std::{
 
 /// How many versions are read at first, and again once the last are looked at.
 const PAGE: usize = 240;
-/// Of the longer side of the frames in the list, on a Retina screen.
-const SMALL: u32 = 192;
+/// How many of them stand in the list before it is scrolled.
+const SHOWN: usize = 12;
 
 /// One version, or those one person saved close together, as the newest of them.
 #[derive(Debug)]
@@ -112,6 +112,33 @@ fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64) -> Res
     Ok((sessions.iter().enumerate().map(one).collect(), older))
 }
 
+/// What `of` changed, what is seen best first.
+fn changed(versions: &Versions, id: ObjectId, base: Option<ObjectId>) -> Vec<Item> {
+    let changes = base.and_then(|base| versions.changes(&State::Version(base), &State::Version(id)).ok()).unwrap_or_default();
+    sorted(changes.into_iter().map(|change| Item { change, by: None, mine: true }).collect())
+}
+/// A version's own small picture: of what it changed, where that is seen best.
+fn stands_for(versions: &Versions, id: ObjectId, base: Option<ObjectId>, now: f64) -> Want {
+    small(State::Version(id), best_seen(&changed(versions, id, base)), now)
+}
+/// Draws what the panel opens with; `rooms` are those of a picture alone and
+/// of two.
+pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, now: f64, rooms: [Room; 2], stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+    let (all, _) = read(history, SHOWN * 2, false, ratio)?;
+    for (n, mut one) in all.into_iter().take(SHOWN).enumerate() {
+        let items = changed(versions, one.id, one.base);
+        let _ = versions.frame(&small(State::Version(one.id), best_seen(&items), now), stop);
+        if n < 2 {
+            one.two.read([one.base.map(State::Version), Some(State::Version(one.id))], items);
+            one.two.keep(versions, now, rooms[usize::from(one.base.is_some())], stop);
+        }
+        if stop() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, t: &Tokens) -> Spec {
     let mut under = String::new();
     let list = open.all.iter().map(|one| {
@@ -167,19 +194,23 @@ impl Controller {
         if open {
             return;
         }
+        self.sync.ahead = None;
         self.read_history(PAGE, 0, cx);
     }
     fn read_history(&mut self, limit: usize, at: usize, cx: &mut Context<Self>) {
         let Some(published) = self.published.clone() else { return };
         let (history, versions) = (history::of(&self.profile, &published), self.versions());
-        let extensions = Loaded::new(self, &published);
-        let ratio = self.frame_ratio();
+        let (extensions, drawn) = (Loaded::new(self, &published), versions.clone());
+        let (ratio, now) = (self.frame_ratio(), self.time());
         let changed = published.dirty;
         let work = {
             cx.background_spawn(async move {
-                let history = history.ok_or(history::NO_HISTORY)?;
+                let (history, versions) = (history.ok_or(history::NO_HISTORY)?, drawn.ok_or(history::NO_HISTORY)?);
                 let stuck = crate::mcp_services::keeper().and_then(|keeper| keeper.trouble(history.id()));
-                let read = read(&history, limit, changed || stuck.is_some(), ratio)?;
+                let mut read = read(&history, limit, changed || stuck.is_some(), ratio)?;
+                for one in read.0.iter_mut().take(SHOWN) {
+                    one.small = versions.kept_frame(&stands_for(&versions, one.id, one.base, now)).map(|frame| Picture(frame.png));
+                }
                 Ok::<_, String>((read, !extensions.read(&history).is_empty(), stuck.map(|why| history::trouble(&why))))
             })
         };
@@ -264,11 +295,7 @@ impl Controller {
             for (n, (id, base)) in all.into_iter().enumerate() {
                 let (versions, ends) = (versions.clone(), stop.clone());
                 let drawn = cx.background_spawn(async move {
-                    let state = State::Version(id);
-                    let changes = base.and_then(|base| versions.changes(&State::Version(base), &state).ok()).unwrap_or_default();
-                    let items = changes.into_iter().map(|change| Item { change, by: None, mine: true }).collect();
-                    let (composition, time) = best_seen(&sorted(items)).map_or((None, time), |(composition, at)| (Some(composition), at));
-                    versions.frame(&Want { state, composition, time, longest: SMALL }, &|| ends.load(Ordering::Relaxed))
+                    versions.frame(&stands_for(&versions, id, base, time), &|| ends.load(Ordering::Relaxed))
                 });
                 let drawn = drawn.await;
                 let shown = this.update(cx, |v, _| {

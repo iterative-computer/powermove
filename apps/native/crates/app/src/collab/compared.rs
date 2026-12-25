@@ -245,6 +245,14 @@ pub(super) fn best_seen(items: &[Item]) -> Option<(String, f64)> {
     let place = items.iter().find_map(|item| item.change.place.as_ref())?;
     Some((place.composition.clone(), place.at))
 }
+/// Of the longer side of the frames in a list, on a Retina screen.
+const SMALL: u32 = 192;
+/// The frame that stands for `state` in a list: where `seen` is, or else at
+/// the playhead, `now`.
+pub(super) fn small(state: State, seen: Option<(String, f64)>, now: f64) -> Want {
+    let (composition, time) = seen.map_or((None, now), |(composition, at)| (Some(composition), at));
+    Want { state, composition, time, longest: SMALL }
+}
 impl Compared {
     pub fn new(ratio: f64) -> Self {
         Self { ratio, ..Self::default() }
@@ -252,6 +260,7 @@ impl Compared {
     /// What there is to look at. It opens on what is seen best.
     pub fn read(&mut self, states: [Option<State>; 2], items: Vec<Item>) {
         (self.states, self.items) = (states, Some(sorted(items)));
+        self.pairs.clear();
         self.lit = self.best();
     }
     /// Changes that are each between two versions of their own, in this order.
@@ -273,6 +282,13 @@ impl Compared {
     }
     fn states(&self, of: Option<usize>) -> [Option<State>; 2] {
         of.and_then(|of| self.each.get(of)).unwrap_or(&self.states).clone()
+    }
+    /// Draws what it opens on, for it to be there then.
+    pub(super) fn keep(&self, versions: &Versions, now: f64, room: Room, stop: &(dyn Fn() -> bool + Sync)) {
+        let states = self.states(self.lit);
+        if states[1].is_some() {
+            pair(versions, states, self.lit.and_then(|lit| self.items().get(lit)), now, room, stop);
+        }
     }
     /// Nothing of it can be read.
     pub fn failed(&mut self, why: String) {
@@ -421,7 +437,13 @@ impl Controller {
             of.pairs.insert(of.lit, pair);
             return self.show_compared(place);
         }
-        let (Some(versions), Some(next)) = (versions, of.next(ahead)) else { return };
+        let Some(versions) = versions else { return };
+        let Some(next) = of.next(ahead) else {
+            if place == Place::Sync {
+                self.draw_both(cx);
+            }
+            return;
+        };
         let states = of.states(next);
         if states[1].is_none() {
             return;
@@ -471,7 +493,7 @@ pub(super) fn draw(versions: &Versions, want: &Want, shown: Option<&Item>, stop:
 }
 /// What a pair is drawn for: how wide a clip's stretch is and a frame in it, in
 /// points, and the longer side of a picture, in pixels.
-type Room = ((f64, f64), u32);
+pub(super) type Room = ((f64, f64), u32);
 /// Both sides of `shown`, or of the project at `now`. One that needn't be
 /// finished has a side that is still drawn.
 fn pair(versions: &Versions, [was, is]: [Option<State>; 2], shown: Option<&Item>, now: f64, (room, longest): Room, stop: &(dyn Fn() -> bool + Sync)) -> Pair {

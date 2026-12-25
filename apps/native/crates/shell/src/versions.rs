@@ -634,6 +634,8 @@ pub(super) struct RowState {
     /// It answers as it is pressed, not once it is let go.
     at_once: bool,
     under: Retained<NSBox>,
+    /// Around a picture, whose colours are what one looks at.
+    ring: bool,
     rest: Option<Retained<NSColor>>,
     over: Retained<NSColor>,
     held: Retained<NSColor>,
@@ -680,11 +682,13 @@ define_class!(
 );
 impl RowPress {
     fn show(&self, colour: Option<&NSColor>) {
-        let RowState { under, rest, .. } = self.ivars();
+        let RowState { under, rest, ring, .. } = self.ivars();
         let colour = rest.as_deref().or(colour);
         under.setHidden(colour.is_none());
-        if let Some(colour) = colour {
-            under.setFillColor(colour);
+        match colour {
+            Some(colour) if *ring => under.setBorderColor(colour),
+            Some(colour) => under.setFillColor(colour),
+            None => {}
         }
     }
 }
@@ -865,15 +869,16 @@ impl Card<'_> {
         if !kept && self.spec.sides.iter().any(|side| side.kept == Some(true)) {
             shown.setAlphaValue(0.4);
         }
-        let ring = tile(frame, 0, radius, self.mtm);
-        ring.setFillColor(&NSColor::clearColor());
-        ring.setBorderWidth(2.);
-        ring.setBorderColor(&native_color(t.colors.text));
+        let [ring, under] = std::array::from_fn(|_| {
+            let ring = tile(frame, 0, radius, self.mtm);
+            ring.setFillColor(&NSColor::clearColor());
+            ring.setBorderWidth(2.);
+            ring.setBorderColor(&native_color(t.colors.text));
+            ring.setHidden(true);
+            self.view.addSubview(&ring);
+            ring
+        });
         ring.setHidden(!kept);
-        self.view.addSubview(&ring);
-        let under = tile(frame, t.colors.hover, radius, self.mtm);
-        under.setHidden(true);
-        self.view.addSubview(&under);
         let what = if side.note.is_empty() { String::new() } else { format!(": {}", side.note) };
         self.view.addSubview(&self.press((self.view, under), frame, n, sel!(keep:), kept, &format!("Keep {}{what}", side.caption)));
         if kept {
@@ -1136,15 +1141,15 @@ impl Card<'_> {
         says: &str,
     ) -> Retained<RowPress> {
         let c = &self.t.colors;
-        // Over a picture it is a shade of it, not a ground.
         let row = action != sel!(keep:);
         let shade = |ground: u32, of: f64| if row { native_color(ground) } else { native_color_alpha(c.text, of) };
         let state = RowState {
             at_once: action != sel!(more:),
             under,
+            ring: !row,
             rest: (lit && row).then(|| native_color(c.selected_fill)),
-            over: shade(c.hover, 0.08),
-            held: shade(c.selected_fill, 0.16),
+            over: shade(c.hover, 0.4),
+            held: shade(c.selected_fill, 0.7),
         };
         let press: Retained<RowPress> =
             unsafe { msg_send![super(RowPress::alloc(self.mtm).set_ivars(state)), initWithFrame: frame] };

@@ -419,12 +419,38 @@ fn cut_x(frame: &Frame, review: &Review, looking: &Looking, g: &Ghost) -> f64 {
     }
 }
 
+/// Where the picture of whoever changed a layer stands on its strip, where
+/// there is room for it beside the name: as far from the end as from the top,
+/// in the middle of a low strip and in the corner of a tall one.
+fn face(strip: &Op) -> Option<Rect> {
+    let b = strip.bounds;
+    let edges = strip.detail["stripEdges"].as_array();
+    let end = edges.and_then(|e| e.get(1)).and_then(|e| e.as_f64()).unwrap_or(b.x + b.width).min(b.x + b.width);
+    let side = BADGE.min(b.height - 4.);
+    let gap = ((b.height - side) / 2.).min(6.);
+    (end - b.x > 3. * side).then(|| Rect::new(end - side - gap, b.y + gap, side, side))
+}
+/// Ends the names of changed layers before the face on their strip.
+fn clear_faces(frame: &mut Frame, review: &Review) {
+    let ends: HashMap<String, f64> = {
+        let clips = clips(frame);
+        let faced = review.marks.iter().filter(|mark| mark.by.is_some() || review.by.is_some());
+        faced.filter_map(|mark| Some((format!("clip-content:{}", mark.layer), face(clips.get(mark.layer.as_str())?)?.x - NAME_GAP))).collect()
+    };
+    for op in frame.ops.iter_mut().filter(|op| op.shape == "text") {
+        if let Some(end) = ends.get(&op.id) {
+            op.bounds.width = op.bounds.width.min(end - op.bounds.x).max(0.);
+        }
+    }
+}
+
 /// Keeps every clip name clear of the cuts on its strip: a name a cut's gap
 /// (with its rounded ends) crosses moves to the first stretch between cuts
 /// it fits in whole (or else the widest, where it fades out). Run on the
 /// joined frame before any fold (`looking` as at rest), so a name stays put
 /// when a ghost opens.
 pub fn clear_names(frame: &mut Frame, review: &Review, looking: &Looking) {
+    clear_faces(frame, review);
     if review.ghosts.is_empty() {
         return;
     }
@@ -601,27 +627,23 @@ pub fn ops(
         rim.detail = json!({"tooltip": mark.tooltip(review.by.as_ref()), "treatment": match mark.treatment {
             Treatment::Added => "added", Treatment::Changed => "changed" }});
         out.push(rim);
+        if let Some(by) = by {
+            if let Some(at) = face(op) {
+                let mut face = Op::new(format!("change-who:{}", mark.layer), "avatar", at, color);
+                face.detail = by.avatar.clone();
+                face.clip = strip;
+                face.decorative = true;
+                out.push(face);
+            }
+            continue;
+        }
         let edges = op.detail["stripEdges"].as_array();
         let right = edges
             .and_then(|e| e.get(1))
             .and_then(|e| e.as_f64())
             .unwrap_or(b.x + b.width)
             .min(b.x + b.width);
-        if let Some(by) = by {
-            // Their picture, where there is room for it beside the name.
-            let side = BADGE.min(b.height - 4.);
-            if right - b.x > 3. * side {
-                // As far from the end as from the top: in the middle of a
-                // low strip, in the corner of a tall one.
-                let gap = ((b.height - side) / 2.).min(6.);
-                let r = Rect::new(right - side - gap, b.y + gap, side, side);
-                let mut face = Op::new(format!("change-who:{}", mark.layer), "avatar", r, color);
-                face.detail = by.avatar.clone();
-                face.clip = strip;
-                face.decorative = true;
-                out.push(face);
-            }
-        } else if right - b.x > 4. * MARK_DOT {
+        if right - b.x > 4. * MARK_DOT {
             let mut dot = Op::new(
                 format!("change-dot:{}", mark.layer),
                 "circle",
@@ -1273,5 +1295,11 @@ mod tests {
         assert_eq!(find("change:C").color, t.colors.text);
         assert_eq!(find("change:C").detail["tooltip"], "Changed by ana: Scale 100% → 110%");
         assert_eq!(find("change-who:C").detail["face"], "pip");
+        let mut f = f.clone();
+        let who = find("change-who:C").bounds;
+        let name = |f: &Frame| f.ops.iter().find(|op| op.id == "clip-content:C").unwrap().bounds;
+        f.ops.iter_mut().find(|op| op.id == "clip-content:C").unwrap().bounds.width = 500.;
+        clear_names(&mut f, &r, &Looking::default());
+        assert!(name(&f).x + name(&f).width < who.x, "a long name ends before the face");
     }
 }

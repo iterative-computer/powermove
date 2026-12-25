@@ -5,7 +5,7 @@
 //! panel is closed and opened again.
 use super::{
     asking, avatars,
-    compared::{self, Compared, Item, Place},
+    compared::{self, Compared, Item, Place, Room},
     conflict_sheet::{Between, Clash, Key, Settled, Side},
     told::Told,
 };
@@ -17,7 +17,8 @@ use crate::{
 use gpui::{AppContext as _, Context, Task, WeakEntity};
 use pm_cloud_client::shared::{Asked, Conflicts, Question, Sides};
 use pm_design::Tokens;
-use pm_project_history::ProjectHistory;
+use pm_kernel::project_merge::Conflict;
+use pm_project_history::{Files, ProjectHistory};
 use pm_shell::{
     avatar::{Person, names},
     versions::{Group, Kind, Row, Shown, Spec},
@@ -104,13 +105,11 @@ impl Clashing {
 struct Read {
     items: Vec<([Option<State>; 2], Item)>,
     of: Vec<Option<usize>>,
-    /// Who changed each file last on either side.
-    authors: [BTreeMap<String, String>; 2],
 }
 /// `ids`: those of the project's clashes, by clash.
-fn read(versions: &Versions, history: &ProjectHistory, sides: &Sides, ids: &[Option<Vec<String>>]) -> Result<Read, String> {
+fn read(versions: &Versions, three: &[Arc<Files>; 3], ids: &[Option<Vec<String>>]) -> Result<Read, String> {
     let own: Vec<Vec<String>> = ids.iter().flatten().cloned().collect();
-    let (kept, others) = versions.both_ways(sides, &own)?;
+    let (kept, others) = Versions::both_ways(three, &own)?;
     let (mut items, mut others) = (vec![], others.into_iter());
     let mut of = vec![];
     for ids in ids {
@@ -125,9 +124,31 @@ fn read(versions: &Versions, history: &ProjectHistory, sides: &Sides, ids: &[Opt
         of.push(best.is_some().then_some(items.len()));
         items.extend(best.map(|item| ([Some(kept.clone()), Some(other)], item)));
     }
-    let authors = [sides.ours, sides.theirs].map(|to| history.authors(sides.base, to).unwrap_or_default());
-    Ok(Read { items, of, authors })
+    Ok(Read { items, of })
 }
+
+/// Draws the pictures of the clashes `project` between base, ours and theirs,
+/// for them to be there once a merge asks.
+pub(super) fn draw_first(
+    versions: &Versions,
+    three: &[Arc<Files>; 3],
+    project: Vec<Conflict>,
+    ratio: f64,
+    room: Room,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<(), String> {
+    let conflicts = Conflicts { project, ..Conflicts::default() };
+    let ids: Vec<_> = asking::clashes(&conflicts).iter().map(project_ids).collect();
+    let mut two = Compared::new(ratio);
+    two.read_each(read(versions, three, &ids)?.items);
+    for at in 0..two.items().len().min(FEW) {
+        two.look(Some(at));
+        two.keep(versions, 0., room, stop);
+    }
+    Ok(())
+}
+/// How many of them.
+const FEW: usize = 3;
 
 /// Who may have made what, and what the two sides are called.
 struct Naming {
@@ -284,14 +305,18 @@ impl Controller {
             return Ok(());
         };
         self.open_with_pictures(Place::Clash, cx);
-        let work = cx.background_spawn(async move { read(&versions, &history, &sides, &ids) });
+        let work = cx.background_spawn(async move {
+            // Who changed each file last on either side.
+            let authors = [sides.ours, sides.theirs].map(|to| history.authors(sides.base, to).unwrap_or_default());
+            Ok::<_, String>((read(&versions, &versions.three(&sides)?, &ids)?, authors))
+        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
             let _ = this.update(cx, |v, cx| {
                 let Some(open) = v.sync.clash.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return };
                 match read {
-                    Ok(read) => {
-                        let author = |n: usize, side: usize| read.authors[side].get(files[n].as_ref()?);
+                    Ok((read, authors)) => {
+                        let author = |n: usize, side: usize| authors[side].get(files[n].as_ref()?);
                         open.whose = (0..files.len()).map(|n| naming.of([0, 1].map(|side| author(n, side)))).collect();
                         open.two.read_each(read.items);
                         open.of = read.of;

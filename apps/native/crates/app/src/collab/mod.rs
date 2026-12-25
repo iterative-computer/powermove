@@ -23,6 +23,7 @@ use std::{
 };
 
 pub mod agent;
+mod ahead;
 pub mod ask_render;
 pub mod ask_sheet;
 mod asking;

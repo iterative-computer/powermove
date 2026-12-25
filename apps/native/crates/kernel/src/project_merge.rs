@@ -1935,7 +1935,7 @@ fn said(conflict: &Conflict, sides: [&Files; 3]) -> Result<[Option<String>; 2], 
         ["value", "parent" | "matteSource" | "group"] => Some(Shown::Layer),
         ["value", "blend" | "matteMode"] | ["value", "d", "align" | "shape" | "fit"] => Some(Shown::Word),
         ["value", "from" | "dur"] => Some(Shown::Unit("s")),
-        ["value", "d", "gain"] => Some(Shown::Level),
+        ["value", "d", "gain" | "audioGain"] => Some(Shown::Level),
         _ => None,
     };
     let Some(shown) = shown else {

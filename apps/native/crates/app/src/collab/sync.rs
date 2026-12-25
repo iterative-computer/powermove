@@ -61,6 +61,10 @@ pub struct Sync {
     pub(super) panel: Option<super::changes_panel::Panel>,
     /// Waits for a quiet moment to have that ready.
     pub(super) warming: Option<gpui::Task<()>>,
+    /// What the branches and the history open with, being drawn before that.
+    pub(super) ahead: Option<super::ahead::Ahead>,
+    /// The versions that was done for.
+    pub(super) drawn: Vec<pm_project_history::ObjectId>,
     /// The open list of branches.
     pub(super) branches: Option<super::branches::Branches>,
     /// The open history.
@@ -636,6 +640,9 @@ impl Controller {
             }
             return self.asked_someone(done);
         }
+        // What the button or the timeline shows already: told to VoiceOver
+        // and to the agent that asked, not written on the screen again.
+        let mut seen = false;
         let text = match done {
             Ok(Done::Question(asked)) => {
                 // The pull goes on with the answers.
@@ -666,25 +673,26 @@ impl Controller {
                     });
                 }
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
+                seen = sent.brought.is_empty() && sent.withheld.is_empty();
                 Some(pushed(&sent, state.is_some_and(|state| !state.there)))
             }
             Ok(Done::Pulled(arrived)) => {
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
-                let mut text = pulled(&arrived, state.is_some_and(|state| state.role.is_guest()));
+                let guest = state.is_some_and(|state| state.role.is_guest());
+                let mut text = pulled(&arrived, guest);
+                let mut quiet = guest || !arrived.extensions.iter().any(|(_, by)| by.role.is_guest());
                 // Opened here for the first time: all of it is new.
                 let opened = matches!(ask, Ask::Receive(..)) && arrived.extensions.is_empty();
                 if let Some(blocked) = self.newly_blocked(cx) {
                     text += &format!(" {blocked}");
+                    quiet = false;
                 } else if opened {
                     text.clear();
                 }
                 if let (Some(went), Ask::Pull(_) | Ask::Merge { .. }) = (arrived.went, &ask) {
                     let merged = matches!(ask, Ask::Merge { .. });
                     self.pull_took(Took { went, label: arrived.label.clone() }, merged, cx);
-                    // The timeline says it, but not which branch it was.
-                    if arrived.extensions.is_empty() && !merged {
-                        text.clear();
-                    }
+                    seen = quiet;
                 }
                 self.show_arrived(arrived, cx);
                 Some(text).filter(|text| !text.is_empty())
@@ -727,8 +735,10 @@ impl Controller {
         (self.sync.answers, self.sync.approved) = (Answers::default(), false);
         self.sync.conflicts = None;
         self.show_sync(cx);
-        if let Some(text) = text {
-            self.say(text, cx);
+        match text {
+            Some(text) if seen => crate::v4_native::announce(&self.host.borrow().window, &text),
+            Some(text) => self.say(text, cx),
+            None => {}
         }
         if pushes {
             self.push_project(None, cx);
@@ -1103,7 +1113,7 @@ mod tests {
     }
     #[test]
     fn a_project_the_person_was_removed_from_isnt_called_up_to_date() {
-        let title = |status: &Status| shown(status, status.state.as_ref(), false, false).unwrap().title;
+        let title = |status: &Status| shown(status, status.state.as_ref(), false, false, false).unwrap().title;
         let gone = pm_cloud_client::Refusal { status: 404, code: "not_found".into(), reason: None, retry_after: None, sync: None };
         let mut seen = Status::default();
         seen.saw(Ok(Some(state(0, 0, &[]))));

@@ -168,8 +168,7 @@ impl Versions {
         }))
     }
     /// The frame if it was drawn before: no wait for a render.
-    #[cfg(test)]
-    fn kept_frame(&self, want: &Want) -> Option<Frame> {
+    pub(crate) fn kept_frame(&self, want: &Want) -> Option<Frame> {
         let open = self.open().ok()?;
         let resources = self.0.jobs.resources(&open, false, &|| false).ok()?;
         self.find(&open, &self.key(&open, want, &resources)?)
@@ -342,13 +341,10 @@ impl Versions {
     /// What a merge comes to with this side of every clash, and with the other
     /// side of just one of them, a state each: its `ids` are those of
     /// [`project_merge::Conflict`].
-    pub(crate) fn both_ways(&self, sides: &Sides, ids: &[Vec<String>]) -> Result<(State, Vec<State>), String> {
-        let files = |id| self.0.history.files(id).map_err(|e| e.to_string());
-        let base = sides.base.map(files).transpose()?.unwrap_or_default();
-        let (ours, theirs) = (files(sides.ours)?, files(sides.theirs)?);
+    pub(crate) fn both_ways([base, ours, theirs]: &[Arc<Files>; 3], ids: &[Vec<String>]) -> Result<(State, Vec<State>), String> {
         let mut choices: BTreeMap<String, Choice> = ids.iter().flatten().map(|id| (id.clone(), Choice::Ours)).collect();
         let merged = |choices: &_| {
-            let merged = project_merge::merge(&base, &ours, &theirs, choices).map_err(|e| e.to_string())?;
+            let merged = project_merge::merge(base, ours, theirs, choices).map_err(|e| e.to_string())?;
             Ok::<_, String>(State::Files(Arc::new(merged.files)))
         };
         let kept = merged(&choices)?;
@@ -360,6 +356,11 @@ impl Versions {
         });
         let other = other.collect::<Result<_, _>>()?;
         Ok((kept, other))
+    }
+    /// What a merge brings together: base, ours and theirs.
+    pub(crate) fn three(&self, sides: &Sides) -> Result<[Arc<Files>; 3], String> {
+        let of = |id| self.files(&State::Version(id));
+        Ok([sides.base.map(of).transpose()?.unwrap_or_default(), of(sides.ours)?, of(sides.theirs)?])
     }
     /// A state as versions hold a project.
     pub(crate) fn files(&self, state: &State) -> Result<Arc<Files>, String> {

@@ -6,7 +6,8 @@ use super::{
     ask_sheet::{self, Said, Words},
     avatars,
     changes_panel::{Whose, ago},
-    compared::{Compared, Item, Place, best_seen},
+    clash_panel,
+    compared::{Compared, Item, Place, Room, best_seen, small},
     conflict_sheet::counted,
     form::Form,
 };
@@ -18,7 +19,7 @@ use crate::{
     versions::{State, Versions, Want},
 };
 use gpui::{AppContext as _, Context, WeakEntity};
-use pm_cloud_client::shared::{Answers, Removed};
+use pm_cloud_client::shared::{Answers, Removed, Sides};
 use pm_design::Tokens;
 use pm_kernel::{project_changes::Change, project_merge::{self, Choice}};
 use pm_project_history::{Branch, BranchId, ObjectId, ProjectHistory};
@@ -35,9 +36,6 @@ use std::{
     },
 };
 
-/// Of the longer side of the frames in the list, on a Retina screen.
-const SMALL: u32 = 192;
-
 struct One {
     branch: Branch,
     /// Main without and with it; Main itself, and one Main has all of, by what
@@ -45,8 +43,8 @@ struct One {
     two: Compared,
     /// How much it has that Main doesn't.
     new: usize,
-    /// How much of that Main changed too.
-    both: usize,
+    /// What of that Main changed too.
+    both: Vec<project_merge::Conflict>,
     /// Who made those, or its newest version, the last one first.
     by: Vec<String>,
     small: Option<Picture>,
@@ -55,6 +53,10 @@ impl One {
     /// As it is now: with what isn't saved yet where it is open.
     fn state(&self) -> State {
         if self.branch.current { State::Open } else { State::Version(self.branch.newest.id) }
+    }
+    /// Its own small picture: of what it has that Main doesn't.
+    fn stands_for(&self, now: f64) -> Want {
+        small(self.state(), best_seen(self.two.items()).filter(|_| self.new > 0), now)
     }
 }
 /// One that was removed and can be brought back.
@@ -121,7 +123,7 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
     let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item { change, by: None, mine: true }).collect::<Vec<_>>();
     let one = |branch: Branch| {
         let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
-        let mut one = One { by, new: 0, both: 0, small: None, two: Compared::new(ratio), branch };
+        let mut one = One { by, new: 0, both: vec![], small: None, two: Compared::new(ratio), branch };
         let (newest, is) = (one.branch.newest.id, one.state());
         if let Some(main) = main.as_ref().filter(|main| main.id != one.branch.id)
             && let Some(base) = history.merge_base(main.newest.id, newest).map_err(said)?
@@ -140,9 +142,9 @@ fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: 
                 let merge = |choices: &_| project_merge::merge(&from, &ours, &theirs, choices).map_err(|e| e.to_string());
                 let mut merged = merge(&BTreeMap::new())?;
                 // What Main changed too is asked; here it shows the branch's own.
-                one.both = merged.conflicts.len();
-                if one.both > 0 {
-                    merged = merge(&merged.conflicts.iter().map(|one| (one.id.clone(), Choice::Theirs)).collect())?;
+                one.both = std::mem::take(&mut merged.conflicts);
+                if !one.both.is_empty() {
+                    merged = merge(&one.both.iter().map(|one| (one.id.clone(), Choice::Theirs)).collect())?;
                 }
                 one.two.read([Some(was), Some(State::Files(Arc::new(merged.files)))], items);
                 return Ok(one);
@@ -168,7 +170,7 @@ impl Listed {
         let Some(was) = was else { return open };
         let picked = was.picked().map(|one| one.branch.id.clone());
         for old in was.all {
-            if let Some(one) = self.all.iter_mut().find(|one| one.branch.id == old.branch.id) {
+            if let Some(one) = self.all.iter_mut().find(|one| one.branch.id == old.branch.id && one.small.is_none()) {
                 one.small = old.small;
             }
         }
@@ -243,7 +245,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         title: one.branch.name.clone(),
         note: match (main, new) {
             (true, _) => ago(one.branch.newest.time),
-            (false, true) if one.both > 0 => format!("{} not in Main. You choose what both changed", counted(one.new, "change")),
+            (false, true) if !one.both.is_empty() => format!("{} not in Main, {} changed there too", counted(one.new, "change"), one.both.len()),
             (false, true) => format!("{} not in Main", counted(one.new, "change")),
             (false, false) => "Main has all of it".into(),
         },
@@ -265,6 +267,39 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     }
 }
 
+/// Draws what the list opens with, and what a merge into Main would ask:
+/// `rooms` are those of a picture alone, of two in the list and of two in the
+/// panel of a clash.
+pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f64, now: f64, rooms: [Room; 3], stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
+    let all = history.branches().map_err(|e| e.to_string())?;
+    if all.len() < 2 {
+        return Ok(());
+    }
+    let main = all.iter().find(|branch| branch.id.is_main()).map(|branch| branch.newest.id);
+    let mut all = read(history, all, versions, ratio)?;
+    // The open one is what the list opens on.
+    all.sort_by_key(|one| !one.branch.current);
+    all.truncate(FEW);
+    for one in &all {
+        let _ = versions.frame(&one.stands_for(now), stop);
+    }
+    for one in &all {
+        one.two.keep(versions, now, rooms[usize::from(one.new > 0 || one.branch.newest.parent.is_some())], stop);
+        if stop() {
+            return Ok(());
+        }
+    }
+    for one in all.iter().filter(|one| !one.both.is_empty()) {
+        let Some(ours) = main else { break };
+        let theirs = one.branch.newest.id;
+        let base = history.merge_base(ours, theirs).map_err(|e| e.to_string())?;
+        clash_panel::draw_first(versions, &versions.three(&Sides { base, ours, theirs })?, one.both.clone(), ratio, rooms[2], stop)?;
+    }
+    Ok(())
+}
+/// How many branches are drawn before anybody asks.
+const FEW: usize = 4;
+
 impl Controller {
     /// Has the titlebar say which branch is open.
     pub(super) fn show_branch(&mut self, cx: &mut Context<Self>) {
@@ -280,9 +315,10 @@ impl Controller {
         let work = cx.background_spawn(async move { standing(&history) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let branch = work.await;
-            let _ = this.update(cx, |v, _| {
+            let _ = this.update(cx, |v, cx| {
                 if v.sharing_name().as_deref() == Some(&*name) {
                     v.host.borrow().set_branch(branch);
+                    v.draw_ahead(cx);
                 }
             });
         })
@@ -360,6 +396,7 @@ impl Controller {
         let open = self.sync.branches.is_some();
         self.host.borrow_mut().close_versions();
         if !open {
+            self.sync.ahead = None;
             self.read_branches(cx);
             // Others may have pushed since.
             self.look_at_sharing(cx);
@@ -373,14 +410,18 @@ impl Controller {
         let (Some(history), Some(versions)) = (history, self.versions()) else { return };
         let work = {
             let versions = versions.clone();
-            let ratio = self.frame_ratio();
+            let (ratio, now) = (self.frame_ratio(), self.time());
             let seen = seen.clone();
             cx.background_spawn(async move {
                 let all = history.branches().map_err(|e| e.to_string())?;
                 if seen.is_some_and(|seen| all.iter().map(Stand::stand).eq(seen)) {
                     return Ok(vec![]);
                 }
-                read(&history, all, &versions, ratio)
+                let mut all = read(&history, all, &versions, ratio)?;
+                for one in &mut all {
+                    one.small = versions.kept_frame(&one.stands_for(now)).map(|frame| Picture(frame.png));
+                }
+                Ok(all)
             })
         };
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -446,17 +487,13 @@ impl Controller {
         let time = self.time();
         let Some(open) = &self.sync.branches else { return };
         let (versions, stop) = (open.versions.clone(), open.stop.clone());
-        // Of what it has that Main doesn't.
-        let own = |one: &One| best_seen(one.two.items()).filter(|_| one.new > 0);
-        let there = open.known.all.iter().map(|one| (Some(one.state()), own(one)));
-        let gone = open.known.gone.iter().map(|gone| (gone.branch.newest.map(State::Version), None));
-        let states: Vec<(Option<State>, _)> = there.chain(gone).collect();
+        let there = open.known.all.iter().map(|one| Some(one.stands_for(time)));
+        let gone = open.known.gone.iter().map(|gone| Some(small(State::Version(gone.branch.newest?), None, time)));
+        let wants: Vec<Option<Want>> = there.chain(gone).collect();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            for (n, (state, seen)) in states.into_iter().enumerate().skip(first) {
-                let Some(state) = state else { continue };
-                let (composition, time) = seen.map_or((None, time), |(composition, at)| (Some(composition), at));
+            for (n, want) in wants.into_iter().enumerate().skip(first) {
+                let Some(want) = want else { continue };
                 let (versions, ends) = (versions.clone(), stop.clone());
-                let want = Want { state, composition, time, longest: SMALL };
                 let drawn = cx.background_spawn(async move { versions.frame(&want, &|| ends.load(Ordering::Relaxed)) }).await;
                 let shown = this.update(cx, |v, _| {
                     let Some(open) = v.sync.branches.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return false };
@@ -604,7 +641,7 @@ mod tests {
                 two
             },
             new: changes,
-            both: 0,
+            both: vec![],
             by: vec![by.into()],
             small: None,
         }

@@ -2,7 +2,7 @@
 //! titlebar's button says and shows it. It is read and drawn as soon as the
 //! button says there is something, so it is all there when it opens. All of it
 //! is from this Mac's own history, and nothing is changed by looking.
-use super::{avatars, compared::{Compared, Item, Part, Place, sorted}, conflict_sheet::counted};
+use super::{avatars, clash_panel, compared::{Compared, Item, Part, Place, sorted}, conflict_sheet::counted};
 use crate::{
     see_changes::Pulled,
     session::Controller,
@@ -15,10 +15,10 @@ use pm_cloud_client::{
     wire::{Sha1, Uuid, avatar::Who, sync::WhoHas},
 };
 use pm_design::Tokens;
-use pm_kernel::{project_changes::Change, project_merge};
+use pm_kernel::{project_changes::Change, project_merge::{self, Conflict}};
 use pm_model::shared_tree::encode_name;
 use pm_panel_timeline::changes::By;
-use pm_project_history::{ObjectId, ProjectHistory};
+use pm_project_history::{Files, ObjectId, ProjectHistory};
 use pm_shell::{
     avatar::{Avatar, Person, names},
     versions::Spec,
@@ -197,6 +197,8 @@ pub struct Panel {
     open: bool,
     /// `None` in a review launch, whose pictures are made up.
     versions: Option<Versions>,
+    /// What it asks once it is pressed, until that is drawn.
+    both: Option<Both>,
     /// Ends what is still read for it.
     stop: Arc<AtomicBool>,
 }
@@ -212,13 +214,19 @@ impl Panel {
         (&mut self.known.two, self.versions.clone(), ahead)
     }
 }
+/// The same things both changed.
+#[derive(Clone, Debug)]
+struct Both {
+    /// Base, ours and theirs.
+    three: [Arc<Files>; 3],
+    clashes: Vec<Conflict>,
+}
 /// What of the two versions is read before anything is drawn.
 struct Read {
     states: [Option<State>; 2],
     /// What comes in, then what goes out.
     items: Vec<Item>,
-    /// How many of the same things both changed.
-    clashes: usize,
+    clash: Option<Both>,
     when: Option<i64>,
     last: BTreeMap<String, i64>,
 }
@@ -290,12 +298,12 @@ fn read(
     Ok(match way {
         Way::Same => {
             let when = history.head().map_err(said)?.and_then(made);
-            Read { states: [None, Some(open)], items: vec![], clashes: 0, when, last: BTreeMap::new() }
+            Read { states: [None, Some(open)], items: vec![], clash: None, when, last: BTreeMap::new() }
         }
         Way::Push => {
             let sent = history.sent().map_err(said)?.ok_or("Nobody else has a version yet.")?;
             let items = mine(versions.changes(&State::Version(sent), &open)?);
-            Read { states: [Some(State::Version(sent)), Some(open)], items, clashes: 0, when: None, last: BTreeMap::new() }
+            Read { states: [Some(State::Version(sent)), Some(open)], items, clash: None, when: None, last: BTreeMap::new() }
         }
         Way::Pull => {
             let newest = newest()?;
@@ -303,7 +311,7 @@ fn read(
             let head = history.head().map_err(said)?;
             let theirs = whose.of(theirs, authors(head, newest));
             let states = [Some(open), Some(State::Version(newest))];
-            Read { states, items: theirs, clashes: 0, when: made(newest), last: last(head, newest) }
+            Read { states, items: theirs, clash: None, when: made(newest), last: last(head, newest) }
         }
         Way::Both => {
             let newest = newest()?;
@@ -317,7 +325,7 @@ fn read(
             items.extend(mine(versions.changes(&sides[0], &sides[1])?));
             Read {
                 items,
-                clashes: merged.conflicts.len(),
+                clash: (!merged.conflicts.is_empty()).then(|| Both { three: [was, ours, theirs], clashes: merged.conflicts }),
                 states: [Some(open), Some(State::Files(Arc::new(merged.files)))],
                 when: made(newest),
                 last: last(Some(head), newest),
@@ -434,6 +442,7 @@ impl Controller {
             known,
             open: false,
             versions: Some(versions.clone()),
+            both: None,
             stop: stop.clone(),
         });
         self.read_photos(cx);
@@ -474,7 +483,7 @@ impl Controller {
             ..Known::default()
         };
         known.two.read([None, None], items);
-        self.sync.panel = Some(Panel { key, known, open: true, versions: None, stop: Arc::default() });
+        self.sync.panel = Some(Panel { key, known, open: true, versions: None, both: None, stop: Arc::default() });
         self.draw_compared(Place::Sync, cx);
     }
     /// Has everybody's photo in the panel once it came.
@@ -522,7 +531,6 @@ impl Controller {
     /// made it: with a pull, or a branch that was `merged`.
     pub(crate) fn pull_took(&mut self, took: Took, merged: bool, cx: &mut Context<Self>) {
         let Some(whose) = self.sync.pulling.take() else { return };
-        crate::v4_native::announce(&self.host.borrow().window, &format!("{}.", took.label));
         let Took { went, label } = took;
         let Some(versions) = self.versions() else { return };
         let history = self.published.as_ref().and_then(|published| super::history::of(&self.profile, published));
@@ -600,8 +608,9 @@ impl Controller {
                 known.two.read(read.states, read.items);
                 first_first(&mut known.by, known.two.items());
                 (known.when, known.last) = (read.when, read.last);
-                if read.clashes > 0 {
-                    known.note = format!("You both changed {}. You choose next.", counted(read.clashes, "thing").replace("1 thing", "the same thing"));
+                panel.both = read.clash.clone();
+                if let Some(both) = &read.clash {
+                    known.note = format!("You both changed {}. You choose next.", counted(both.clashes.len(), "thing").replace("1 thing", "the same thing"));
                 }
             }
             // What it would do is still true, and still works.
@@ -609,6 +618,17 @@ impl Controller {
         }
         self.show_changes();
         self.draw_compared(Place::Sync, cx);
+    }
+    /// The panel's own pictures are drawn: what it asks next is.
+    pub(super) fn draw_both(&mut self, cx: &mut Context<Self>) {
+        let (ratio, room) = (self.frame_ratio(), pm_shell::versions::room(&self.host.borrow().tokens, self.frame_ratio(), true, false));
+        let Some(panel) = &mut self.sync.panel else { return };
+        let (Some(both), Some(versions), stop) = (panel.both.take(), panel.versions.clone(), panel.stop.clone()) else { return };
+        let work = cx.background_spawn(async move {
+            clash_panel::draw_first(&versions, &both.three, both.clashes, ratio, room, &|| stop.load(Ordering::Relaxed))
+        });
+        // What can't be read now is said when it asks.
+        cx.spawn(async move |_, _| drop(work.await)).detach();
     }
     /// What was pressed in the panel.
     pub(crate) fn changes_panel(&mut self, args: &[serde_json::Value], cx: &mut Context<Self>) {
