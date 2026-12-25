@@ -29,8 +29,8 @@ import { BlockedVersion, ClearedVersion, ExtensionCloudId, Exposure, LineMove, S
    there end, and what they added stays. */
 export const LIBRARY_MAC_HEADER = 'X-Powermove-Mac';
 
-/** The caller's Mac that moved something, by the key it signed with. Null: another person's doing, or moved while the caller
-    didn't sync. `asks`: that Mac was let in by email with no approved one left, so another Mac asks its person before taking
+/** The caller's Mac that moved something or stood for it later (Push), by the key it signed with. Null: another person's
+    doing, or moved while the caller didn't sync and no Mac has stood for it since. `asks`: that Mac was let in by email with no approved one left, so another Mac asks its person before taking
     this. */
 const Mover = z.object({ id: Uuid, name: z.string(), asks: z.boolean() }).nullable();
 export const LibraryLine = z.object({
@@ -96,6 +96,9 @@ export const Library = {
    * POST …/library/push. Lines and the Store list together, or nothing. Each line moves as in a project's push, only
    * from what this Mac last saw and only forward. `removed`: taken out of the Library, from the version this Mac last saw;
    * a later move puts it back. `store` replaces the list if it is still at `from`, and only from a Mac that joined.
+   *
+   * A Mac that joined stands for the versions its request names: one the caller moved before any Mac of theirs did, `from`
+   * and `to` both its commit, has that Mac from then on, so their other Macs take it.
    *
    * `library_moved` 409 carries the state as it is. `new_readers` 409 names projects whose guests this would reach that the
    * person was never told of: show them, then push again with their ids in `told`. `needs_yes` as in a project's push, and

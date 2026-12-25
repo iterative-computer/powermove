@@ -137,10 +137,34 @@ impl Syncing<'_> {
         }
         // Those that arrived just now are the same on both sides.
         mine = self.mine(&library, answers, on)?;
+        self.stand_for(&mine, out)?;
         mine.retain(|x| !held.contains(&x.id));
         self.send(&mine, known, answers, out)?;
         if self.store && !store_waits {
             self.store(known, out)?;
+        }
+        Ok(())
+    }
+    /// This Mac stands for what the person moved before a Mac of theirs did,
+    /// with a project say, and it has: their other Macs take it from then on.
+    fn stand_for(&self, mine: &[Mine], out: &mut Synced) -> Step<()> {
+        let library = out.library.as_ref().ok_or(Error::Unexpected)?;
+        let mut moves = vec![];
+        for line in library.extensions.iter().filter(|line| line.removed.is_none()) {
+            if let Some(yours) = line.yours.as_ref().filter(|yours| yours.mac.is_none())
+                && let Some(here) = mine.iter().find(|x| x.id == line.id)
+                && matches!(self.had(&here.key, yours.commit.0), Ok(true))
+            {
+                moves.push(LineMove {
+                    id: line.id.clone(),
+                    extension_id: line.extension_id.clone(),
+                    from: Some(yours.commit),
+                    to: yours.commit,
+                });
+            }
+        }
+        for moves in moves.chunks(LINES) {
+            self.push(&LibraryPush { extensions: moves.to_vec(), ..LibraryPush::default() }, None, out)?;
         }
         Ok(())
     }

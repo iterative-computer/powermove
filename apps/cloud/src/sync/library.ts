@@ -140,6 +140,7 @@ export async function pushLibrary(data: Data, caller: Caller, workspaceId: strin
     const access = await held(tx, caller, workspaceId);
     // The Store list runs on every Mac of theirs, wherever they sync.
     const mac = asked.store ? await requireMac(tx, workspaceId, userId, vouched.mac) : await movingMac(tx, access, userId, [asked], vouched.mac);
+    if (mac) await standFor(tx, workspaceId, userId, asked.extensions.map(({ id, to }) => ({ id, to })), mac);
     if (!await landed(tx, workspaceId, userId, asked)) {
       await requireSync(tx, workspaceId);
       requireShared(await new LibraryMove(tx, access, userId, asked, mac).run(), vouched);
@@ -147,7 +148,10 @@ export async function pushLibrary(data: Data, caller: Caller, workspaceId: strin
     return libraryState(tx, access, userId);
   });
 }
-/** Whether all of it is there already: the answer to this push got lost. */
+/** What the person moved while none of their Macs signed, and this one has: it signed for exactly these versions. */
+const standFor = (tx: Db, workspaceId: string, userId: string, versions: { id: string; to: string }[], mac: string) => tx.execute(sql`update extension_commits c set mac = ${mac}::uuid from jsonb_to_recordset(${JSON.stringify(versions)}::jsonb) as r(id text, "to" text)
+  where c.workspace_id = ${workspaceId}::uuid and c.id = r.id and c.sha = r."to" and c.by = ${userId} and c.mac is null and c.retired_at is null`);
+/** Whether all of it is there already: the answer to this push got lost, or it only stood for what is there. */
 async function landed(tx: Db, workspaceId: string, userId: string, { extensions, removed, store }: Body<'Push'>): Promise<boolean> {
   const [there] = rowsOf<{ all: boolean }>(await tx.execute(sql`select not exists (select 1 from jsonb_to_recordset(${JSON.stringify(extensions)}::jsonb) as r(id text, "to" text) where not exists (select 1 from extension_commits x join workspace_extensions e on e.workspace_id = x.workspace_id and e.id = x.id and e.removed_at is null where x.workspace_id = ${workspaceId}::uuid and x.id = r.id and x.sha = r."to" and x.retired_at is null))
     and not exists (select 1 from jsonb_to_recordset(${JSON.stringify(removed)}::jsonb) as r(id text, "from" text) where not exists (select 1 from workspace_extensions e where e.workspace_id = ${workspaceId}::uuid and e.id = r.id and e.commit = r."from" and e.removed_at is not null))

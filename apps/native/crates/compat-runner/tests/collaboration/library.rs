@@ -798,7 +798,8 @@ fn an_extension_has_one_home_and_copies_that_go_together_or_apart() {
     sam.synced();
     let asked = sam.bring("glow", &studio, true);
     let [Question::Share { .. }, Question::Together { reaches, .. }] = &asked[..] else { panic!("{asked:?}") };
-    assert_eq!(&*reaches.people[0].people[0].name, "Bo");
+    let reached: Vec<_> = reaches.people.iter().flat_map(|x| x.people.iter().map(|who| (&*x.name, &*who.name))).collect();
+    assert_eq!(reached, [("Studio", "Bo")]);
     let asked = sam.bring("rig", &studio, false);
     assert!(matches!(&asked[..], [Question::Share { .. }]), "{asked:?}");
     // Once more changes nothing.
@@ -835,6 +836,29 @@ fn an_extension_has_one_home_and_copies_that_go_together_or_apart() {
     let beam = library::homes(&sam.profile()).unwrap()[&ExtensionId::new("beam").unwrap()].0.clone();
     let refused = sam.with_in(&studio, By::Person, |library| library.bring(&beam, false, &none));
     assert!(refused.unwrap_err().to_string().contains("already has"));
+}
+
+#[test]
+fn a_mac_that_joins_stands_for_what_it_has() {
+    let (world, sam, _bo, studio) = studio();
+    let (laptop, other, none) = (sam.another(&world), sam.another(&world), Answers::default());
+    // Both went up while no Mac of Sam's synced the workspace.
+    for (mac, id) in [(&sam, "glow"), (&other, "extra")] {
+        mac.extension(id, &[("index.js", TWO)]);
+        mac.sync();
+        mac.bring(id, &studio, false);
+    }
+    laptop.turn_on_in(&studio);
+    assert_eq!(laptop.sync_in(&studio, &none).elsewhere.len(), 2);
+    assert!(!laptop.has("glow") && !laptop.has("extra"));
+
+    sam.turn_on_in(&studio);
+    assert!(sam.sync_in(&studio, &none).sent.is_empty());
+    let there = laptop.sync_in(&studio, &none);
+    assert_eq!((ids(&there.arrived), there.elsewhere.len()), (vec!["glow"], 1));
+    assert_eq!(laptop.library("glow", "index.js"), TWO);
+    // No Mac that joined has this one.
+    assert!(!laptop.has("extra") && !sam.has("extra"));
 }
 
 #[test]
