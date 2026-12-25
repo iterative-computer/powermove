@@ -5975,3 +5975,40 @@ fn snapping_is_one_setting_for_every_project() {
     p.model.restore_ui(&ui);
     assert!(!p.model.track_snap_disabled);
 }
+
+#[test]
+fn split_with_nothing_selected_takes_a_group_whole_and_selects_what_it_made() {
+    let (_actor, mut c) = client_with(
+        parse(r#"{"id":"P","compId":"C","fps":30,"dur":20,"layers":[
+        {"id":"g","type":"group","on":true,"from":1,"dur":8,"p":{}},
+        {"id":"n","type":"group","on":true,"group":"g","from":2,"dur":6,"p":{}},
+        {"id":"leaf","type":"shape","on":true,"group":"n","from":3,"dur":5,"p":{}},
+        {"id":"early","type":"shape","on":true,"group":"g","from":1,"dur":1,"p":{}}
+    ]}"#).unwrap(),
+    );
+    command(&mut c, "split", 4.);
+    // The group, the group in it and the leaf each got a second half.
+    assert_eq!(c.model.index.layers.len(), 7);
+    let selected = c.model.selection.layers().to_vec();
+    assert_eq!(selected.len(), 1);
+    assert!(c.model.index.layer(&selected[0]).is_some(), "the selection is a layer that exists");
+    undo(&mut c);
+    assert_eq!(c.model.index.layers.len(), 4);
+}
+
+#[test]
+fn split_with_nothing_selected_cuts_the_free_layers_of_a_group_with_a_locked_one() {
+    let (_actor, mut c) = client_with(
+        parse(r#"{"id":"P","compId":"C","fps":30,"dur":20,"layers":[
+        {"id":"g","type":"group","on":true,"from":1,"dur":8,"p":{}},
+        {"id":"leaf","type":"shape","on":true,"group":"g","from":3,"dur":5,"p":{}},
+        {"id":"locked","type":"shape","on":true,"group":"g","from":1,"dur":8,"lock":true,"p":{}}
+    ]}"#).unwrap(),
+    );
+    command(&mut c, "split", 4.);
+    assert_eq!(trim_spans(&c, &["leaf", "locked"]), [(3., 1.), (1., 8.)]);
+    assert_eq!(c.model.index.layers.len(), 4);
+    let selected = c.model.selection.layers().to_vec();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(trim_spans(&c, &[&selected[0]]), [(4., 4.)]);
+}

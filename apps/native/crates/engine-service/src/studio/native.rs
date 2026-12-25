@@ -13,6 +13,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+#[path = "code.rs"]
+mod code;
 #[path = "environment.rs"]
 mod environment;
 #[path = "extrusion.rs"]
@@ -203,6 +205,7 @@ pub struct DocumentSource {
     resources: Mutex<HashMap<String, Arc<pm_scene3d::render::Resource>>>,
     resolved: Mutex<SceneCache>,
     quality_override: Option<(String, Value)>,
+    glance: bool,
     // Only frozen export sources set this, including full-size (1.0) jobs.
     export_render_scale: Option<f32>,
     video_sequence: bool,
@@ -386,6 +389,7 @@ impl DocumentSource {
             resources: Mutex::default(),
             resolved: Mutex::default(),
             quality_override: None,
+            glance: false,
             export_render_scale: None,
             video_sequence: false,
             camera: super::ViewCamera::Active,
@@ -577,6 +581,7 @@ impl DocumentSource {
         let current = pm_scene3d::quality::get(&scene.scene).map_err(|e| e.to_string())?;
         let quality = pm_scene3d::quality::resolve(&current, &patch).map_err(|e| e.to_string())?;
         self.quality_override = Some((composition.into(), quality));
+        self.glance = patch == "look";
         Ok(self)
     }
     fn resolve(
@@ -1001,12 +1006,17 @@ fn source_mesh(source: pm_model::Value) -> Result<Mesh, String> {
     }
     Ok(mesh)
 }
+/// The widest an agent's look is shown (`AGENT_LOOK_WIDTH` in the app).
+const GLANCE_WIDTH: f32 = 720.;
 impl pm_studio3d_engine::compositor::Source for DocumentSource {
     fn is_offline_export(&self) -> bool {
         self.export_render_scale.is_some()
     }
-    fn final_render_scale(&self, _request: &SceneRequest) -> Result<f32, String> {
-        Ok(self.export_render_scale.unwrap_or(1.))
+    fn final_render_scale(&self, request: &SceneRequest) -> Result<f32, String> {
+        let scale = self.export_render_scale.unwrap_or(1.);
+        // An effect such as a glow has the whole frame drawn at its full size
+        // and then shrunk. The 3D in a glance needs no more than is shown.
+        Ok(if self.glance { scale.min(GLANCE_WIDTH / request.width.max(1) as f32) } else { scale })
     }
     fn within_shot(&self, request: &SceneRequest) -> Result<SceneRequest, String> {
         if let Some(still) = &request.still {
@@ -1254,6 +1264,13 @@ impl SceneSource for DocumentSource {
     ) -> Result<Vec<pm_studio3d_engine::extract::AuxiliaryLayer>, String> {
         let failures = self.layer_failures(request)?;
         let resolved = self.resolve(request)?;
+        // One layer fills the picture behind everything: a painted sky, or
+        // else the World.
+        let painted = resolved.scene["objects"].as_array().into_iter().flatten().rfind(|o| {
+            val(&o["p"]["visible"]) != false
+                && code::paints_sky(o)
+                && !failures.iter().any(|f| o["id"] == f.layer)
+        });
         let mut layers: Vec<_> = resolved.scene["objects"]
             .as_array()
             .ok_or("Missing Studio objects")?
@@ -1262,14 +1279,20 @@ impl SceneSource for DocumentSource {
                 !failures.iter().any(|f| o["id"] == f.layer)
                     && (o.get("world").is_some()
                         || o.get("fog").is_some()
-                        || o.get("scatter").is_some())
+                        || o.get("scatter").is_some()
+                        || code::is(o))
             })
             .map(|o| pm_studio3d_engine::extract::AuxiliaryLayer {
                 id: o["id"].as_str().unwrap().into(),
-                include_void: o.get("world").is_some()
-                    && val(&o["p"]["visible"]) != false
-                    && val(&o["world"]["p"]["visible"]) != false
-                    && o["world"]["mode"] != "none",
+                include_void: val(&o["p"]["visible"]) != false
+                    && match painted {
+                        Some(sky) => o["id"] == sky["id"],
+                        None => {
+                            o.get("world").is_some()
+                                && val(&o["world"]["p"]["visible"]) != false
+                                && o["world"]["mode"] != "none"
+                        }
+                    },
             })
             .collect();
         for layer in resolved.scene["extrusions"]
@@ -1324,6 +1347,7 @@ impl SceneSource for DocumentSource {
         }
         Ok(layers)
     }
+    fn is_glance(&self) -> bool { self.glance }
     fn final_quality(
         &self,
         request: &SceneRequest,
@@ -1335,16 +1359,12 @@ impl SceneSource for DocumentSource {
             .filter(|(id, _)| id == &request.composition)
             .map(|(_, q)| q)
             .or_else(|| resolved.scene.get("studioQuality"));
-        let q = match value {
-            Some(value) => pm_scene3d::quality::validate(value.clone()),
-            None => pm_scene3d::quality::preset("production"),
-        }
-        .map_err(|e| e.to_string())?;
+        let q = pm_scene3d::quality::saved(value).map_err(|e| e.to_string())?;
         let min_samples = q["minSamples"].as_u64().unwrap() as u32;
         let max_samples = q["maxSamples"].as_u64().unwrap() as u32;
         let noise_threshold = q["noiseThreshold"].as_f64().unwrap() as f32;
         let fast_denoise = q["preset"] == "draft";
-        let explicit_full = matches!(q["preset"].as_str(), Some("final" | "cinema"));
+        let explicit_full = q["preset"] == "cinema";
         let custom = q["preset"] == "custom";
         Ok(Some(
             pm_studio3d_engine::extract::FinalQuality {
@@ -1369,6 +1389,15 @@ impl SceneSource for DocumentSource {
         ))
     }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        self.scene_for(request, false)
+    }
+    fn moving_scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        self.scene_for(request, true)
+    }
+}
+impl DocumentSource {
+    /// `moving` is for a picture that will not stay, see `moving_scene`.
+    fn scene_for(&self, request: &SceneRequest, moving: bool) -> Result<SceneInput, String> {
         let r = self.resolve(request)?;
         let c = &r.scene["camera"];
         let cp = &c["p"];
@@ -1718,6 +1747,7 @@ impl SceneSource for DocumentSource {
                                             colors: attrs.colors.clone(),
                                             secondary_uvs: attrs.secondary_uvs.clone(),
                                             flat_shading,
+                                            ..Default::default()
                                         }
                                         .shared()?;
                                         cache.insert(key, attrs.clone());
@@ -1765,7 +1795,7 @@ impl SceneSource for DocumentSource {
                     materials.push(gpu);
                     instances.push(MeshInstance {
                         layer: id.into(),
-                        mesh: self.object_mesh(&r, object)?,
+                        mesh: if code::is(object) { code::empty() } else { self.object_mesh(&r, object)? },
                         material: materials.len() - 1,
                         material_palette: None,
                         attributes: None,
@@ -1802,6 +1832,15 @@ impl SceneSource for DocumentSource {
                 });
             }
         }
+        let fill = code::apply(
+            &r,
+            &mut scene,
+            &mut instances,
+            &mut materials,
+            &request.composition,
+            &mut failures,
+            moving,
+        )?;
         scatter::apply(
             self,
             &r,
@@ -1948,6 +1987,10 @@ impl SceneSource for DocumentSource {
                     *lamp = lamp.without_shadows();
                 }
             }
+        }
+        if let Some(fill) = fill.filter(|_| scene.lights.is_empty() && scene.extra_lights.is_empty()) {
+            ambient = ambient + fill.ambient;
+            scene.extra_lights.push(fill.lamp);
         }
         // Softbox has no shadow flag. Only prepack panels when necessary,
         // retaining the same panel-first sampling order as Scene::gpu_lights.
@@ -2381,6 +2424,11 @@ mod immutable_mesh_cache_tests {
             assert!(export.is_offline_export());
             assert_eq!(export.final_render_scale(&request).unwrap(), scale);
         }
+        // Only what an agent looks at is traced at the size it is shown.
+        let mut look = source().with_export_render_scale(1.).unwrap();
+        look.glance = true;
+        assert_eq!(look.final_render_scale(&request).unwrap(), 0.375);
+        assert_eq!(look.final_render_scale(&SceneRequest { width: 640, height: 360, ..request }).unwrap(), 1.);
     }
 
     #[test]

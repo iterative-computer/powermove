@@ -2,6 +2,7 @@
 
 mod alpha;
 mod cf;
+pub mod cutout;
 pub mod pixbuf;
 pub mod reader;
 mod vt;

@@ -869,17 +869,15 @@ impl ExportHandle {
             matches!(request.spec, JobSpec::Export { .. }),
             "expected export job"
         );
-        let mut command = Command::new(executable);
-        if let Some(ledger) = export_ledger() {
-            // The job records its temporaries there (PM-478).
-            command.env(EXPORT_LEDGER_ENV, ledger);
-        }
-        let mut child = command
-            .arg("--engine-job")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
+        let still = matches!(
+            &request.spec,
+            JobSpec::Export { settings, .. } if matches!(settings.format, pm_protocol::priority::ExportFormat::PngSequence { .. })
+        );
+        let ready = still.then(|| take_ready(executable)).flatten();
+        let mut child = match ready {
+            Some(ready) => ready,
+            None => spawn_job(executable, false)?,
+        };
         let mut input = child.stdin.take().unwrap();
         let id = request.job.clone();
         let faces_of = request.faces_of;
@@ -1122,6 +1120,84 @@ fn end_with_parent() {
             }
         });
 }
+/// Set for a job process started before its request ([`keep_ready`]).
+const READY_ENV: &str = "PM_JOB_READY";
+fn spawn_job(executable: &Path, ready: bool) -> std::io::Result<Child> {
+    let mut command = Command::new(executable);
+    if let Some(ledger) = export_ledger() {
+        // The job records its temporaries there (PM-478).
+        command.env(EXPORT_LEDGER_ENV, ledger);
+    }
+    if ready {
+        command.env(READY_ENV, "1");
+    }
+    command
+        .arg("--engine-job")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+}
+/// A job process started ahead of the next look. A look (a still an agent
+/// asks for) draws in milliseconds once its process has its GPU pipelines,
+/// and making those took most of a second, every look. It takes one job, as
+/// any other does, and reads nothing of the project or the fonts before it.
+struct Ready {
+    child: Option<Child>,
+    executable: PathBuf,
+    since: std::time::Instant,
+}
+impl Drop for Ready {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+static READY: Mutex<Option<Ready>> = Mutex::new(None);
+/// How long one is kept without a look.
+const READY_FOR: std::time::Duration = std::time::Duration::from_secs(90);
+fn take_ready(executable: &Path) -> Option<Child> {
+    let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let waits =
+        ready.executable == executable && matches!(ready.child.as_mut()?.try_wait(), Ok(None));
+    waits.then(|| ready.child.take()).flatten()
+}
+/// Starts a job process for the next look, unless one waits already: called
+/// as each look starts, since another often follows it.
+pub fn keep_ready(executable: &Path) {
+    let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(waiting) = ready.as_mut().filter(|r| r.executable == executable) {
+        waiting.since = std::time::Instant::now();
+        return;
+    }
+    let Ok(child) = spawn_job(executable, true) else {
+        return;
+    };
+    *ready = Some(Ready {
+        child: Some(child),
+        executable: executable.to_owned(),
+        since: std::time::Instant::now(),
+    });
+    drop(ready);
+    static WATCHED: AtomicBool = AtomicBool::new(false);
+    if WATCHED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let watcher = std::thread::Builder::new().name("pm-job-ready".into());
+    let _ = watcher.spawn(|| {
+        loop {
+            std::thread::sleep(READY_FOR / 6);
+            let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+            if ready.as_ref().is_none_or(|r| r.since.elapsed() > READY_FOR) {
+                *ready = None;
+                WATCHED.store(false, Ordering::Release);
+                return;
+            }
+        }
+    });
+}
 /// The variable an export job reads its ledger folder from.
 const EXPORT_LEDGER_ENV: &str = "PM_EXPORT_LEDGER";
 static EXPORT_LEDGER: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -1138,15 +1214,91 @@ pub fn adopt_export_ledger(dir: std::path::PathBuf) -> Vec<std::path::PathBuf> {
     *EXPORT_LEDGER.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
     removed
 }
+/// Draws a frame of a tiny video, so the decoder, the pipelines and the
+/// readback a look needs are made before it is asked for: 0.4 s of its 0.45.
+/// No text: fonts wait for the request.
+fn warm(renderer: &mut pm_render::Renderer) -> Result<()> {
+    use pm_protocol::color::Precision;
+    use pm_protocol::common::{Size, Ticks};
+    renderer.prewarm(&pm_model::Document::new(None, 0));
+    struct Clip(PathBuf);
+    impl Drop for Clip {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let clip = Clip(std::env::temp_dir().join(format!("pm-warm-{}.mp4", std::process::id())));
+    std::fs::write(&clip.0, include_bytes!("warm.mp4"))?;
+    let size = Size::new(64, 64);
+    let still = |v: f64| serde_json::json!({"v": v, "kf": [], "expr": null});
+    let document = pm_model::Document::new(
+        Some(pm_model::json::parse(&serde_json::json!({
+            "id": "warm", "name": "warm", "w": 64, "h": 64, "fps": 30, "dur": 0.1, "bg": "#000000",
+            "compId": "warm-root", "compName": "warm", "revision": 0, "comps": {},
+            "layers": [{
+                "id": "clip", "type": "video", "name": "clip", "from": 0, "dur": 0.1, "on": true,
+                "p": {"position.x": still(32.), "position.y": still(32.), "scale.x": still(100.), "scale.y": still(100.), "opacity": still(100.)},
+                "d": {"asset": "clip", "fit": "stretch", "w": 64, "h": 64, "trim": 0, "speed": 1}
+            }],
+            "assets": {"clip": {"id": "clip", "name": "clip", "kind": "video", "format": "mp4", "w": 64, "h": 64, "dur": 0.1, "fps": 30, "persisted": true}}
+        }).to_string())?),
+        0,
+    );
+    let mut media = pm_export::render::MediaPaths::default();
+    media.insert("clip", clip.0.clone());
+    let request = pm_render::RenderRequest {
+        export: true,
+        ..pm_render::RenderRequest::sized(size, Precision::Float16)
+    };
+    let drawn = pm_export::render::render_frame_reusing(
+        renderer,
+        &document,
+        "warm-root",
+        Ticks::new(0)?,
+        &request,
+        &media,
+        &pm_export::render::Unrestricted,
+        pm_export::render::pass_key(0, size),
+        &AtomicBool::new(false),
+    )?;
+    ensure!(drawn.failures.is_empty(), "{:?}", drawn.failures);
+    Ok(())
+}
 pub fn run_child() -> Result<()> {
     end_with_parent();
     if let Some(ledger) = std::env::var_os(EXPORT_LEDGER_ENV) {
         pm_export::atomic::set_ledger(Some(ledger.into()));
     }
+    // The renderer is made while the request is read. A process kept ready
+    // has time to draw a first frame too ([`warm`]), and for CoreText's first
+    // look at the installed fonts: only its cost is kept, the request's fonts
+    // are looked at again below.
+    let ready = std::env::var_os(READY_ENV).is_some();
+    // One thread makes the renderer, draws with it and drops it: what wgpu
+    // and the export keep per thread goes in the order it came.
+    type Drawn = Result<(PathBuf, Vec<String>)>;
+    type Draw = Box<dyn FnOnce(pm_render::Renderer) -> Drawn + Send>;
+    let (draw, drawing) = std::sync::mpsc::channel::<Draw>();
+    let worker = std::thread::spawn(move || -> Drawn {
+        let mut renderer = pm_render::Renderer::headless();
+        if ready && let Ok(renderer) = &mut renderer {
+            // It draws the same without, later.
+            let _ = warm(renderer);
+        }
+        // Ended without one: there is no request to answer.
+        let draw = drawing.recv()?;
+        draw(renderer?)
+    });
+    if ready {
+        pm_text::system_fonts::watch();
+        let _ = pm_text::system_fonts::Inventory::current();
+    }
     let mut lines = std::io::BufReader::new(std::io::stdin()).lines();
-    let first = lines
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("missing export request"))??;
+    let Some(first) = lines.next().transpose()? else {
+        // Kept ready, and not needed.
+        return Ok(());
+    };
+    let asked_at = std::time::Instant::now();
     let ParentMessage::Start(request) = serde_json::from_str(&first)? else {
         anyhow::bail!("the export request did not come first");
     };
@@ -1230,6 +1382,7 @@ pub fn run_child() -> Result<()> {
     // own registrations delivered, the list looked at once more), and
     // whatever the job draws is kept only while they still are.
     pm_text::system_fonts::watch();
+    pm_text::system_fonts::pump();
     // Everything this process's registry answers, as it answers it.
     let resolved: Arc<Mutex<pm_text::answers::Answers>> = Arc::default();
     let check_faces = request.faces_of.is_some();
@@ -1331,7 +1484,7 @@ pub fn run_child() -> Result<()> {
     let worker_cancel = cancel.clone();
     let worker_finish = finish.clone();
     let done = Finished(finished.clone(), wake);
-    let worker = std::thread::spawn(move || -> Result<(PathBuf, Vec<String>)> {
+    let work: Draw = Box::new(move |mut renderer| {
         let _done = done;
         let cancel = worker_cancel;
         let finish = worker_finish;
@@ -1404,7 +1557,6 @@ pub fn run_child() -> Result<()> {
             anyhow::bail!("cancelled");
         }
         let starting = std::time::Instant::now();
-        let mut renderer = pm_render::Renderer::headless()?;
         // The app's translated shaders. `PM_JOB_SHADER_CACHE=0` leaves the
         // folder unused (to measure what it saves; never set otherwise).
         let shaders = request
@@ -1412,7 +1564,6 @@ pub fn run_child() -> Result<()> {
             .clone()
             .filter(|_| std::env::var("PM_JOB_SHADER_CACHE").as_deref() != Ok("0"));
         renderer.set_program_cache_dir(shaders.clone());
-        let made = starting.elapsed();
         // Previews isolate failing layers, as the viewer: the card draws.
         renderer.set_isolate_layers(request.preview);
         if overriding {
@@ -1425,8 +1576,8 @@ pub fn run_child() -> Result<()> {
         // What a job's start cost (diagnostics only).
         job_diagnostic(serde_json::json!({
             "job_start": if fill.is_some() { "fill" } else { "export" },
-            "renderer_ms": made.as_secs_f64() * 1e3,
-            "effects_ms": (starting.elapsed() - made).as_secs_f64() * 1e3,
+            "asked_ms": (starting - asked_at).as_secs_f64() * 1e3,
+            "effects_ms": starting.elapsed().as_secs_f64() * 1e3,
             "shader_cache": shaders.is_some(),
             "definitions": request.resources.definitions.len(),
         }));
@@ -1574,6 +1725,10 @@ pub fn run_child() -> Result<()> {
                 )
                 .map_err(missing_frame)?;
                 drawn.push(read);
+                job_diagnostic(serde_json::json!({
+                    "still": idx,
+                    "asked_ms": asked_at.elapsed().as_secs_f64() * 1e3,
+                }));
                 let _ = emit(status(
                     &request.job,
                     JobState::Running,
@@ -1671,6 +1826,8 @@ pub fn run_child() -> Result<()> {
             .collect();
         Ok((delivered.path, notes))
     });
+    // A drawing thread that is gone drops the work, which ends the wait.
+    let _ = draw.send(work);
     while !finished.load(Ordering::Acquire) {
         // A turn at least every 50 ms: CoreText posts its font change
         // notification on this thread's run loop, which nothing else runs.
@@ -2957,6 +3114,14 @@ impl pm_export::render::GpuGate for ChildGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_kept_ready_draws_its_first_frame() {
+        let mut renderer = pm_render::Renderer::headless().unwrap();
+        warm(&mut renderer).unwrap();
+        let clip = std::env::temp_dir().join(format!("pm-warm-{}.mp4", std::process::id()));
+        assert!(!clip.exists());
+    }
 
     fn answer(query: pm_text::answers::Query, face: Option<u32>) -> pm_text::answers::Answer {
         pm_text::answers::Answer {

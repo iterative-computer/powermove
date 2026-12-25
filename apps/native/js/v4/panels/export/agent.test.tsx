@@ -43,7 +43,7 @@ for (const options of [
   Object.assign(seed.options, options);
   Object.assign(seed.project!, {
     hdr: true,
-    studio: { saved: "Production", preset: "production" },
+    studio: { saved: "Final", preset: "final" },
   });
   const f = fixture(seed);
   f.model.open = true;

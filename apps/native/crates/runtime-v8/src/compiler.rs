@@ -221,7 +221,7 @@ const STACK_FLOOR: usize = 16 * 1024 * 1024;
 /// Runs one native parse of `source` where it cannot overflow a stack: on a
 /// thread of its own, sized for the source. Brackets nested past
 /// [`MAX_NESTING`] are refused before the parser sees the text.
-fn parse<T: Send>(name: &str, source: &str, work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+pub(crate) fn parse<T: Send>(name: &str, source: &str, work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     if source.len() > MAX_SOURCE {
         return Err(Error::Quota("source bytes"));
     }
@@ -308,8 +308,32 @@ fn template(bytes: &[u8], mut i: usize) -> (usize, bool) {
 /// regular expression after `)`) the count is off by the brackets there. The
 /// stack a parse runs on is sized without it.
 fn nesting(source: &str) -> usize {
+    let mut deepest = 0;
+    tokens(source, |_, depth| deepest = deepest.max(depth));
+    deepest
+}
+/// Where a statement of `source`'s own level may end: after a `;`, a `}` or
+/// a line's last token, outside every bracket.
+pub(crate) fn top_level_cuts(source: &str) -> Vec<usize> {
     let bytes = source.as_bytes();
-    let (mut depth, mut deepest) = (0usize, 0usize);
+    let mut cuts = Vec::new();
+    tokens(source, |end, depth| {
+        let ends = matches!(bytes[end - 1], b';' | b'}')
+            || bytes[end..]
+                .iter()
+                .find(|b| !matches!(b, b' ' | b'\t' | b'\r'))
+                == Some(&b'\n');
+        if depth == 0 && ends {
+            cuts.push(end);
+        }
+    });
+    cuts
+}
+/// Calls `each` after every token of `source` with where it ends and how
+/// deep brackets nest there.
+fn tokens(source: &str, mut each: impl FnMut(usize, usize)) {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
     // The depth inside each open `${`: the `}` at that depth resumes its text.
     let mut templates = Vec::new();
     // Whether the last token ended a value, so that a `/` divides.
@@ -371,9 +395,8 @@ fn nesting(source: &str) -> usize {
             _ => false,
         };
         last = byte;
-        deepest = deepest.max(depth);
+        each(i.min(bytes.len()), depth);
     }
-    deepest
 }
 /// Runtime imports of one JavaScript module, in the order the graph must load
 /// them. Type-only imports were already removed by `strip_typescript`.

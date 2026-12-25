@@ -10,10 +10,12 @@ use std::{
     },
 };
 
+mod cutout;
 pub(crate) mod hold;
 pub(crate) mod script;
+pub(crate) use cutout::CUTOUT as SCRIPT_CUTOUT;
 pub(crate) use script::{
-    CARD as SCRIPT_CARD, MODEL as SCRIPT_MODEL, FrameStore, PROGRESS as SCRIPT_PROGRESS, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW,
+    CARD as SCRIPT_CARD, MODEL as SCRIPT_MODEL, CODE3D as SCRIPT_CODE3D, FrameStore, PROGRESS as SCRIPT_PROGRESS, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW,
     SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE, UI as SCRIPT_UI, WATCH as SCRIPT_WATCH,
 };
 #[path = "aero_tools.rs"]
@@ -160,7 +162,7 @@ pub(crate) struct Active {
     own_time: bool,
     /// The person's last message, whose playhead and selection these are.
     pub(crate) asked: Option<pm_agents::launch::Asked>,
-    default_comp: Option<String>,
+    pub(crate) default_comp: Option<String>,
     focus_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
     known_layers: std::collections::HashSet<String>,
@@ -216,6 +218,8 @@ pub struct McpSession {
     /// While a script runs: Aero's Stop flag (if any), polled alongside
     /// `script_deadline` and `run_revoked()` during waits (pause, exports).
     script_halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// While a script runs that the model is still writing ([`crate::live`]).
+    script_live: Option<Arc<pm_runtime_v8::Live>>,
     /// Set by the transport when this connection's client is gone mid-call:
     /// its script halts and rolls back (w223).
     connection_lost: Arc<std::sync::atomic::AtomicBool>,
@@ -260,6 +264,8 @@ pub struct McpSession {
     /// The last script's returned value as JSON when it was too big to hand
     /// back whole (`pm.result.last()` / `pm.result.page(n)` read it).
     pub(crate) script_overflow: Option<String>,
+    /// The last script, when it failed and left nothing: what `fix` edits.
+    pub(crate) failed_script: Option<String>,
     /// The running script's starting focus, restored when it rolls back.
     pub(crate) script_focus: Option<script::FocusMark>,
     /// The open composition (id, name) at this session's last read: a read
@@ -384,6 +390,11 @@ fn next_writer() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1000);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+/// The tools that edit the open project.
+const EDITS: [&str; 4] = ["apply_commands", "edit_layer_strips", "edit_video", "edit_3d"];
+/// What the kernel answers an edit planned on an older revision.
+const CHANGED: &str = "The project changed or has an open edit";
+
 impl McpSession {
     pub fn new(host: Arc<Mutex<Automation>>) -> Self {
         Self {
@@ -402,6 +413,7 @@ impl McpSession {
             rolled_back: false,
             script_deadline: None,
             script_halt: None,
+            script_live: None,
             connection_lost: Arc::default(),
             defer_reads: false,
             deferred: None,
@@ -418,6 +430,7 @@ impl McpSession {
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
             script_overflow: None,
+            failed_script: None,
             script_focus: None,
             seen_comp: None,
             presenting: false,
@@ -712,6 +725,32 @@ impl McpSession {
         }
         Ok(())
     }
+    /// An app run works in one composition wherever the person goes. One it
+    /// opens itself is where it works from then on.
+    fn follow_own_open(&mut self, args: &Value) -> Result<()> {
+        let opens = args["commands"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c["type"] == "open_composition"));
+        let Some(active) = self.active.as_mut().filter(|_| opens && self.agent_token.is_some())
+        else {
+            return Ok(());
+        };
+        let Some(project) = active.project.as_deref() else {
+            return Ok(());
+        };
+        let host = Automation::fenced(&self.host, active.document)?;
+        let now = views::open_composition(&host, project)?;
+        active.default_comp = Some(now.0.clone());
+        self.seen_comp = Some(now);
+        Ok(())
+    }
+
+    /// Says once that the person opened another composition.
+    fn composition_change(&self, seen: Option<&(String, String)>, now: &(String, String)) -> Option<Value> {
+        let pinned = self.active.as_ref().and_then(|s| s.default_comp.as_deref());
+        views::composition_change(seen, now, pinned.filter(|_| self.agent_token.is_some()))
+    }
+
     pub fn dispatch(&mut self, name: &str, args: &Value) -> Result<Value> {
         self.check_agent_grant()?;
         if !self.take_hold(name == "finish_session")? {
@@ -738,7 +777,35 @@ impl McpSession {
         } else { None };
         let whole_window = name == "capture_panel"
             && verifies_window(args["panelId"].as_str().unwrap_or_default());
-        let mut result = match self.dispatch_inner(name, args) {
+        let mut ran = self.dispatch_inner(name, args);
+        // The person edited between an agent's edit being planned and landing:
+        // none of it applied, so it is planned again on what is there now.
+        for _ in 0..3 {
+            if self.agent_token.is_none()
+                || !EDITS.contains(&name)
+                || !ran.as_ref().is_err_and(|e| e.message.contains(CHANGED))
+            {
+                break;
+            }
+            if let Some(held) = self.defer_if_touched(name, args)? {
+                return Ok(held);
+            }
+            ran = self.dispatch_inner(name, args);
+        }
+        if ran.is_ok() && name == "apply_commands" {
+            self.follow_own_open(args)?;
+        }
+        if let Err(e) = &mut ran
+            && let Some((_, layer)) = e.message.split_once("Layer not found or ambiguous: ")
+            && let Some(active) = &self.active
+            && let Some(project) = &active.project
+            && let Ok(host) = Automation::fenced(&self.host, active.document)
+            && let Ok(view) = host.original_view(project)
+            && let Some(hint) = view.snapshot.root().and_then(|r| views::layer_elsewhere(r, layer))
+        {
+            e.message = format!("{}. {hint}", e.message);
+        }
+        let mut result = match ran {
             Err(e) if whole_window && e.is_no_window() => {
                 // There is no picture this run may take, so none is owed.
                 self.note_ui_capture();
@@ -791,6 +858,14 @@ impl McpSession {
             let needs_definitions = cleaned.iter().filter_map(|c| c.as_ref().ok()).any(|c| {
                 matches!(c["type"].as_str(), Some("add_effect" | "set_transition"))
             });
+            // A composition opened from its own handle changes the project, not
+            // the composition staged here.
+            if comp_arg.is_some()
+                && cleaned.iter().flatten().any(|c| c["type"] == "open_composition")
+            {
+                self.flush_script_staging(None)?;
+                return Ok(None);
+            }
             let mut staging = self.script_frames.lock().unwrap().staging.take();
             if staging.is_none() && !self.script_frames.lock().unwrap().script_committed {
                 return Ok(None);
@@ -991,7 +1066,7 @@ impl McpSession {
                             views::open_composition_from_snapshot(&snap, &staging.project)
                     {
                         if let Some(changed) =
-                            views::composition_change(self.seen_comp.as_ref(), &now)
+                            views::composition_change(self.seen_comp.as_ref(), &now, None)
                         {
                             result["compositionChanged"] = changed;
                         }
@@ -1861,9 +1936,18 @@ impl McpSession {
                 views::timeline(&host, &id, args)?
             };
             if name == "get_project_state" {
+                // To an app run the open composition is the one it works in.
+                if self.agent_token.is_some()
+                    && let Some(own) = &session.default_comp
+                {
+                    for comp in result["compositions"].as_array_mut().into_iter().flatten() {
+                        comp["open"] = json!(comp["id"] == own.as_str());
+                    }
+                }
                 if args.get("compositionId").is_none() {
                     let now = views::open_composition(&host, &id)?;
-                    if let Some(changed) = views::composition_change(self.seen_comp.as_ref(), &now)
+                    let pinned = session.default_comp.as_deref().filter(|_| self.agent_token.is_some());
+                    if let Some(changed) = views::composition_change(self.seen_comp.as_ref(), &now, pinned)
                     {
                         result["compositionChanged"] = changed;
                     }
@@ -2237,11 +2321,13 @@ impl McpSession {
                             .or_else(|| session.focus.first().map(String::as_str));
                         if let Some(target) = target
                             && session.known_layers.contains(target)
-                            && !current["layers"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .any(|l| l["id"] == target)
+                            && !["layers", "compositions"].into_iter().any(|list| {
+                                current[list]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|entry| entry["id"] == target)
+                            })
                         {
                             return Err(Error {
                                 code: "target_removed".into(),
@@ -2558,7 +2644,7 @@ impl McpSession {
                 // found still meet and no recording plays twice at once,
                 // unless it placed those clips on purpose. One that breaks
                 // it is put back and refused with what broke (w258).
-                if ack.revision != revision && name != "edit_3d" {
+                if ack.revision != revision && name != "edit_3d" && crate::integrity::may_move_clips(name, args) {
                     let before = crate::automation::document_json(&view.snapshot)?;
                     let after = host.read_document(&id)?;
                     let fps = after["fps"].as_f64().or(before["fps"].as_f64()).unwrap_or(30.);

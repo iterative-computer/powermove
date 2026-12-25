@@ -1,0 +1,10 @@
+[package]
+name = "pm-code3d"
+description = "3D written as a few lines of maths: a sandboxed language that makes surfaces, solids, strands, copies and volumes at any time"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# No dependencies: a project's code reaches nothing but arithmetic.
+[dependencies]

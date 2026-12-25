@@ -291,3 +291,59 @@ fn a_run_reads_where_the_person_was_as_they_sent_their_message() {
     *sent.lock().unwrap() = Asked::new("synthetic-other", 1., vec![], None);
     assert_eq!(at(&mut session).0, 9.);
 }
+/// A run works in one composition wherever the person goes, and moves to one
+/// it opens itself: its later edits once landed in the original instead.
+#[test]
+fn a_run_follows_the_composition_it_opens_and_not_the_persons() {
+    let (_root, _actor, _app, host, a, _b) = two_windows();
+    let (host, mut session) = agent_session(host, Some(a.clone()));
+    ok(session.call("start_session", json!({"prompt":"Synthetic"})));
+    let run = |session: &mut McpSession, script: &str| {
+        let out = session.call("run_script", json!({"script": script}));
+        serde_json::from_str::<Value>(out["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let made = run(
+        &mut session,
+        "const main = (await pm.project.state()).composition.id;
+         const reel = await pm.compositions.add({ name: 'Reel', width: 1080, height: 1920 });
+         await pm.compositions.open(reel);
+         const layer = await pm.layers.add('solid', { name: 'Card' });
+         const s = await pm.project.state();
+         return { main, reel, layer, now: s.composition, layers: s.layerCount, changed: s.compositionChanged,
+           inMain: await pm.compositions.with(main, async (pm) => (await pm.layers.list()).length) };",
+    );
+    let v = &made["value"];
+    let (main, reel) = (v["main"].as_str().unwrap(), v["reel"].as_str().unwrap());
+    assert_eq!(v["now"]["id"], reel, "{made}");
+    assert_eq!(v["now"]["height"], 1920, "{made}");
+    assert_eq!((&v["layers"], &v["inMain"]), (&json!(1), &json!(0)), "{made}");
+    assert!(v["changed"].is_null() && made.get("compositionChanged").is_none(), "{made}");
+    // A failed script's open is taken back, and with it where the run works.
+    run(&mut session, &format!("await pm.compositions.open({main:?}); throw new Error('no');"));
+    // The person goes back to the first composition.
+    {
+        let mut host = host.lock().unwrap();
+        let rev = host.revision(&a).unwrap();
+        let open = pm_kernel::CompCommand::Open { comp_id: main.to_owned() };
+        host.apply_commands(&a, vec![open.into()], "Open", pm_kernel::Origin::Mcp, rev, 9)
+            .unwrap();
+    }
+    let next = run(
+        &mut session,
+        "await pm.layers.add('solid', { name: 'Second' }); const s = await pm.project.state();
+         return { id: s.composition.id, name: s.composition.name, layers: s.layerCount };",
+    );
+    assert_eq!(next["value"], json!({"id": reel, "name": "Reel", "layers": 2}), "{next}");
+    let said = next["compositionChanged"]["message"].as_str().unwrap_or_default();
+    assert!(said.contains("You are still working in"), "{next}");
+    // A layer named from another composition: the error says where it is.
+    let lost = run(
+        &mut session,
+        &format!(
+            "await pm.compositions.with({main:?}, async (pm) => pm.edit([{{ type: 'set_layer', target: {:?} as any, patch: {{ name: 'X' }} }}]));",
+            v["layer"].as_str().unwrap()
+        ),
+    );
+    assert!(lost["error"].as_str().unwrap_or_default().contains("“Reel”"), "{lost}");
+    session.finish(true).unwrap();
+}

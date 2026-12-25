@@ -18,6 +18,10 @@ pub struct World {
     /// indexed in parallel with [`Self::volumes`]. Missing entries default to
     /// homogeneous non-emissive media.
     pub volume_noise: Vec<VolumeNoise>,
+    /// Measured density for volumes that have it, in parallel with
+    /// [`Self::volumes`]: `density` is then the most any cell holds.
+    #[serde(skip)]
+    pub volume_grids: Vec<Option<std::sync::Arc<VolumeGrid>>>,
     /// Optional per-light bitmask (24-bit) restricting each light to surfaces
     /// whose group mask shares a bit. Zero (or empty vec) illuminates all surfaces.
     pub light_link_masks: Vec<u32>,
@@ -25,6 +29,104 @@ pub struct World {
     /// `Scene::materials` index.
     pub material_light_groups: Vec<u32>,
     pub adaptive: AdaptiveSampling,
+    /// Patterns, shading and skies written as programs, one after another as
+    /// [`Program::rows`] gives them, after two rows on the sky's sun: the way
+    /// to it, and its light. A material points to its own by row, in
+    /// `imported[1]`: the pattern's, then the shading's.
+    #[serde(skip)]
+    pub programs: Vec<[f32; 4]>,
+}
+/// A short program run at each point the camera sees (`look_run` in
+/// trace.wgsl, which lists the operations).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Program {
+    /// Operation and register written, then three operands, a byte each.
+    pub code: Vec<[u32; 2]>,
+    pub constants: Vec<f32>,
+    /// Where each of the twelve answers is, if there.
+    pub outputs: [Option<u8>; 12],
+    /// A glow is a share of the colour, not a colour.
+    pub glow_scales: bool,
+}
+impl Program {
+    /// Numbers under 2^24 are exact as floats, whatever the GPU makes of bits.
+    pub fn rows(&self) -> Vec<[f32; 4]> {
+        let mut rows = vec![[self.code.len() as f32, f32::from(u8::from(self.glow_scales)), 0., 0.]];
+        let place = |k: usize| self.outputs[k].map_or(-1., f32::from);
+        rows.extend((0..3).map(|r| std::array::from_fn(|k| place(r * 4 + k))));
+        rows.extend(self.code.chunks(2).map(|c| {
+            let last = c.get(1).copied().unwrap_or_default();
+            [c[0][0] as f32, c[0][1] as f32, last[0] as f32, last[1] as f32]
+        }));
+        rows.extend(self.constants.chunks(4).map(|c| std::array::from_fn(|k| c.get(k).copied().unwrap_or(0.))));
+        rows
+    }
+}
+impl World {
+    /// Adds a program and says where it is.
+    pub fn add_program(&mut self, program: &Program) -> u32 {
+        if self.programs.is_empty() {
+            self.programs = vec![[0.; 4]; 2];
+        }
+        let at = self.programs.len() as u32;
+        self.programs.extend(program.rows());
+        at
+    }
+}
+/// Cells of a box, x fastest: share of the volume's density, and a tint each
+/// (or none, for the volume's own).
+#[derive(Clone, Debug)]
+pub struct VolumeGrid {
+    pub dims: [u32; 3],
+    pub density: Vec<f32>,
+    pub color: Vec<Vec3>,
+    /// Tells apart grids with different cells.
+    pub id: u64,
+}
+impl VolumeGrid {
+    pub const MAX_CELLS: usize = 1 << 22;
+    /// Blocks each way that hold the most of the cells in them, so that a ray
+    /// can pass over empty parts. In step with `GRID_BLOCKS` in the shader.
+    const BLOCKS: usize = 12;
+    const BLOCK_ROWS: usize = Self::BLOCKS.pow(3) / 4;
+    fn cells(&self) -> usize {
+        self.dims.iter().map(|d| *d as usize).product()
+    }
+    fn rows(&self) -> usize {
+        Self::BLOCK_ROWS + if self.color.is_empty() { self.cells().div_ceil(4) } else { self.cells() }
+    }
+    /// The most a look-up anywhere in each block can find. Look-ups move by up
+    /// to half a cell, so the cells beside a block count too.
+    fn blocks(&self) -> Vec<f32> {
+        let n = Self::BLOCKS;
+        let dims = self.dims.map(|d| d as usize);
+        let spans = dims.map(|d| {
+            std::array::from_fn::<_, { Self::BLOCKS }, _>(|b| {
+                let at = |b: usize, by: f32| ((b * d) as f32 / n as f32 + by).floor().clamp(0., (d - 1) as f32) as usize;
+                at(b, -0.51)..=at(b + 1, 0.51)
+            })
+        });
+        let mut most = vec![0f32; n * n * n];
+        for (k, most) in most.iter_mut().enumerate() {
+            let [bx, by, bz] = [k % n, k / n % n, k / n / n];
+            for z in spans[2][bz].clone() {
+                for y in spans[1][by].clone() {
+                    let row = dims[0] * (y + dims[1] * z);
+                    let cells = &self.density[row + spans[0][bx].start()..=row + spans[0][bx].end()];
+                    *most = cells.iter().copied().fold(*most, f32::max);
+                }
+            }
+        }
+        most
+    }
+    fn valid(&self) -> bool {
+        self.dims.iter().all(|d| (1..1024).contains(d))
+            && self.cells() <= Self::MAX_CELLS
+            && self.density.len() == self.cells()
+            && (self.color.is_empty() || self.color.len() == self.cells())
+            && self.density.iter().all(|d| (0. ..=1.).contains(d))
+            && self.color.iter().all(|c| color_valid(*c))
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -308,6 +410,10 @@ pub struct EnvironmentMap {
     pub rotation: f32,
     pub intensity: f32,
     pub visible: bool,
+    /// The [`World::programs`] row of a sky painted as a program, or 0. The
+    /// pixels then stand for it in the light it gives.
+    #[serde(skip)]
+    pub program: u32,
 }
 // The backing store is a runtime detail. Keep the existing wire format even
 // when the native viewer has moved the pixels out of the inline vector.
@@ -334,6 +440,7 @@ impl Default for EnvironmentMap {
             rotation: 0.,
             intensity: 1.,
             visible: true,
+            program: 0,
         }
     }
 }
@@ -341,7 +448,7 @@ impl EnvironmentMap {
     /// Dynamic row of the six-row world header. These controls leave the
     /// pixel array and its normalized sampling distribution unchanged.
     pub fn packed_controls(&self) -> [f32; 4] {
-        [self.rotation.to_radians(), self.intensity, u32::from(self.visible) as f32, 6.]
+        [self.rotation.to_radians(), self.intensity, if self.visible { 1. + self.program as f32 } else { 0. }, 6.]
     }
 
     /// Active linear HDR pixel slice (inline `pixels` if populated, else `shared_pixels`).
@@ -689,6 +796,9 @@ impl World {
             {
                 return Err("invalid fog volume".into());
             }
+            if self.volume_grids.get(i).and_then(Option::as_ref).is_some_and(|g| !matches!(v.shape, VolumeShape::Box) || !g.valid()) {
+                return Err("invalid volume grid".into());
+            }
             if let Some(n) = self.volume_noise.get(i) {
                 if !n.noise_scale.is_finite()
                     || n.noise_scale < 0.
@@ -766,16 +876,28 @@ impl World {
         } else {
             0
         };
-        let tail_cap = map_len + self.volumes.len() * 4 + link_rows + light_distribution_rows(lights.len());
+        let tail_cap = map_len + self.volumes.len() * 4 + self.programs.len() + link_rows + light_distribution_rows(lights.len());
         let mut tail = Vec::with_capacity(tail_cap);
         if let Some(m) = map {
             m.append_distribution_into(&mut tail);
         }
         header[4] = [(tail_base + tail.len()) as f32, self.volumes.len() as f32, 0., 0.];
+        // From the volumes' first row, as an upload may move them all.
+        let mut grid_at = self.volumes.len() * 4 + self.programs.len();
         for (i, v) in self.volumes.iter().enumerate() {
-            let n = self.volume_noise.get(i).copied().unwrap_or_default();
+            let mut n = self.volume_noise.get(i).copied().unwrap_or_default();
+            let grid = self.volume_grids.get(i).and_then(Option::as_ref);
+            if let Some(g) = grid {
+                // Where the cells start, how many each way (a minus: tinted).
+                let depth = g.dims[2] as f32;
+                n.noise_scale = grid_at as f32;
+                n.noise_amp = (g.dims[0] | g.dims[1] << 10) as f32;
+                n.edge_softness = if g.color.is_empty() { depth } else { -depth };
+                grid_at += g.rows();
+            }
             tail.extend([
                 v.center.to4(match v.shape {
+                    VolumeShape::Box if grid.is_some() => 2.,
                     VolumeShape::Box => 0.,
                     VolumeShape::Sphere => 1.,
                 }),
@@ -783,6 +905,15 @@ impl World {
                 v.color.to4(v.anisotropy),
                 [n.noise_scale, n.noise_amp, n.edge_softness, n.emission],
             ]);
+        }
+        tail.extend_from_slice(&self.programs);
+        for g in self.volume_grids.iter().take(self.volumes.len()).flatten() {
+            tail.extend(g.blocks().chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]));
+            if g.color.is_empty() {
+                tail.extend(g.density.chunks(4).map(|c| std::array::from_fn(|k| c.get(k).copied().unwrap_or(0.))));
+            } else {
+                tail.extend(g.density.iter().zip(&g.color).map(|(d, c)| c.to4(*d)));
+            }
         }
         if has_links {
             header[0][1] = (1 + tail_base + tail.len()) as f32;
@@ -1216,7 +1347,20 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
     }
     let pixels = w * h;
     let volumes = integer(data[4][1], 32)?;
-    let volumes_end = 6 + pixels * 2 + volumes * 4;
+    let volume_rows = 6 + pixels * 2;
+    let mut volumes_end = volume_rows + volumes * 4;
+    for i in 0..volumes {
+        let at = volume_rows + i * 4;
+        if data.get(at).is_some_and(|row| row[3] == 2.) {
+            let row = *data.get(at + 3).ok_or("invalid volume grid")?;
+            let (xy, z) = (integer(row[1], (1 << 20) - 1)?, integer(row[2].abs(), 1023)?);
+            let cells = (xy & 1023) * (xy >> 10) * z;
+            if cells == 0 || cells > VolumeGrid::MAX_CELLS || row[0] != (volumes_end - volume_rows) as f32 {
+                return Err("invalid volume grid".into());
+            }
+            volumes_end += VolumeGrid::BLOCK_ROWS + if row[2] < 0. { cells } else { cells.div_ceil(4) };
+        }
+    }
     let link_rows = if data[0][1] > 1. {
         if light_count == 0
             || data[0][1] != (1 + volumes_end) as f32
@@ -1305,8 +1449,8 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
             || data[at + 2][3].abs() > 0.95
             || !color_valid(v3(data[at + 2][0], data[at + 2][1], data[at + 2][2]))
             || data[at + 3][0] < 0.
-            || !(0. ..=1.).contains(&data[at + 3][1])
-            || !(0. ..=1.).contains(&data[at + 3][2])
+            || data[at][3] != 2.
+                && (!(0. ..=1.).contains(&data[at + 3][1]) || !(0. ..=1.).contains(&data[at + 3][2]))
             || data[at + 3][3] < 0.
         {
             return Err("invalid packed volume".into());
@@ -1447,7 +1591,7 @@ pub fn packed_has_media(data: &[[f32; 4]], lights: usize, instances: usize) -> b
     let offset = data[base + 4][0] as usize;
     let count = data[base + 4][1] as usize;
     (0..count.min(32)).any(|i| {
-        data.get(base + offset + i * 3 + 1)
+        data.get(base + offset + i * 4 + 1)
             .is_some_and(|v| v[3] > 0.)
     })
 }

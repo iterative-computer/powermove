@@ -6,7 +6,7 @@ use serde_json::Value;
 pub struct Field {
     pub id: String,
     pub group: &'static str,
-    pub label: &'static str,
+    pub label: std::borrow::Cow<'static, str>,
     pub kind: &'static str,
     pub value: Value,
     pub min: Option<f64>,
@@ -17,12 +17,28 @@ pub struct Field {
     pub channel: Option<String>,
 }
 pub(crate) fn catalog(role: &str, data: &Value) -> Vec<Field> {
-    let mut out = vec![];
+    let mut out: Vec<Field> = vec![];
+    // A model written as code brings its own controls.
+    for (name, channel) in data["object"]["code"]["p"].as_object().into_iter().flatten() {
+        out.push(Field {
+            id: format!("code.{name}"),
+            group: "Controls",
+            label: words(name).into(),
+            kind: if channel["v"].is_string() { "color" } else { "number" },
+            value: Value::Null,
+            min: None,
+            max: None,
+            unit: "",
+            animated: false,
+            keyed: false,
+            channel: Some(format!("code.{name}")),
+        });
+    }
     let mut add = |group, prefix: &str, key: &str, label, kind, min, max, unit| {
         out.push(Field {
             id: format!("{prefix}.{key}"),
             group,
-            label,
+            label: std::borrow::Cow::Borrowed(label),
             kind,
             value: Value::Null,
             min,
@@ -459,11 +475,29 @@ fn environment_fields(kind: &str) -> Vec<Row> {
         _ => vec![],
     }
 }
+/// `furLength` and `fur_length` read as `Fur Length`.
+pub fn words(name: &str) -> String {
+    let mut out = String::new();
+    let mut last = ' ';
+    for c in name.chars() {
+        let starts = last == ' ' || c.is_uppercase() && !last.is_uppercase();
+        if c == '_' {
+            last = ' ';
+            continue;
+        }
+        if starts && !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(c.to_uppercase().filter(|_| starts).chain(Some(c).filter(|_| !starts)));
+        last = c;
+    }
+    out
+}
 pub(crate) fn channel<'a>(data: &'a Value, path: &str) -> &'a Value {
     let (prefix, key) = path.split_once('.').expect("catalog path");
     match prefix {
         "m" => &data["object"]["material"]["p"][key],
-        "world" | "fog" | "terrain" | "scatter" => &data["object"][prefix]["p"][key],
+        "world" | "fog" | "terrain" | "scatter" | "code" => &data["object"][prefix]["p"][key],
         _ => &data[prefix]["p"][key],
     }
 }

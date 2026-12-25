@@ -415,6 +415,17 @@ fn obj(pairs: &[(&str, Value)]) -> Value {
     Value::Object(m)
 }
 
+/// What a content channel a layer does not store stands at: a clip's own
+/// sound is at unity, and text has no outline until it is given one.
+pub fn content_default(field: &str) -> Option<Value> {
+    match field {
+        "audioGain" => Some(n(1.0)),
+        "stroke" => Some(n(0.0)),
+        "strokeColor" => Some(values::s("#000000")),
+        _ => None,
+    }
+}
+
 /// `PM.mkLayer(type, opts, comp)` for the types the core can build without
 /// a registry (extension and shader layers need their owning definitions).
 pub(crate) fn make_layer(

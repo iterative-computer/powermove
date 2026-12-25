@@ -1,11 +1,8 @@
 //! What a run is told of the project with the person's words: what they
 //! pointed at, and the notes the project keeps. The rest it reads itself.
 use pm_agents::context;
-use pm_kernel::{KernelHandle, Published};
-use serde_json::{Value, json};
-fn json_value(v: &pm_model::Value) -> Value {
-    serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or(Value::Null)
-}
+use pm_kernel::KernelHandle;
+use serde_json::Value;
 /// Where the person was as they pressed Send. A message carries none of it:
 /// the run reads it when it needs to know what "here" or "this" means, and
 /// must not read where playback has moved to since.
@@ -48,6 +45,7 @@ pub(crate) fn journal_epoch(kernel: &KernelHandle, project: &str) -> JournalEpoc
 mod tests {
     use super::*;
     use pm_kernel::{KernelActor, KernelConfig, OpenSource};
+    use serde_json::json;
     fn actor() -> KernelActor {
         let actor = KernelActor::spawn(KernelConfig::default());
         let project = pm_model::json::parse(r##"{"id":"context-fixture","name":"Context fixture","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"layers":[]}"##).unwrap();

@@ -100,6 +100,23 @@ fn white_furnace_and_absorbing_fog_match_energy() {
         (mean - (-0.4f32).exp()).abs() < 0.03,
         "Beer local sphere expected exp(-.4), got {mean}"
     );
+    // Cells that hold everything in every other slice, plain and tinted.
+    s.world.volumes[0].shape = VolumeShape::Box;
+    s.world.volumes[0].density = 0.4;
+    for tinted in [false, true] {
+        let density: Vec<f32> = (0..3 * 5 * 8).map(|k| (k / 15 % 2) as f32).collect();
+        s.world.volume_grids = vec![Some(std::sync::Arc::new(pm_studio::environment::VolumeGrid {
+            dims: [3, 5, 8],
+            color: if tinted { vec![Vec3::ZERO; density.len()] } else { vec![] },
+            density,
+            id: tinted.into(),
+        }))];
+        s.world.validate().unwrap();
+        r.set_scene(&s, &s.prepare());
+        r.trace(1024, 4, true, 1000000);
+        let mean = center_mean(&mut r);
+        assert!((mean - (-0.4f32).exp()).abs() < 0.03, "Beer grid expected exp(-.4), got {mean}");
+    }
 }
 #[test]
 fn adaptive_stops_constant_pixels_and_resets() {
@@ -378,4 +395,30 @@ fn overlapping_colored_smoke_preserves_each_phase_function() {
         );
         s.world.volumes.reverse();
     }
+}
+
+#[test]
+fn measured_cells_are_found_from_the_volumes_own_rows() {
+    let mut s = world_scene();
+    s.world.sky = Some(Default::default());
+    s.world.volumes = vec![pm_studio::environment::Volume {
+        shape: pm_studio::environment::VolumeShape::Box,
+        center: Vec3::ZERO,
+        size: v3(1., 1., 1.),
+        density: 1.,
+        color: Vec3::ZERO,
+        anisotropy: 0.,
+    }; 2];
+    s.world.volume_noise = vec![Default::default(); 2];
+    s.world.volume_grids = vec![None, Some(std::sync::Arc::new(pm_studio::environment::VolumeGrid { dims: [2, 2, 1], density: vec![0.25, 0.5, 0.75, 1.], color: vec![], id: 9 }))];
+    let packed = s.world.pack(&[]);
+    // An upload may leave room before them, so a place counted from the
+    // start of the world would be wrong.
+    let volumes = packed[4][0] as usize;
+    let first = volumes + packed[volumes + 7][0] as usize;
+    // The most of each block comes before the cells.
+    let cells = first + 12 * 12 * 12 / 4;
+    assert_eq!(packed[cells], [0.25, 0.5, 0.75, 1.]);
+    assert_eq!((packed[first][0], packed[first + 1][1], packed[cells - 1][3]), (0.25, 0.5, 1.));
+    pm_studio::environment::validate_packed(&packed, 0).unwrap();
 }

@@ -1735,7 +1735,18 @@ fn offline_sampling_limits_are_undoable_saved_and_legacy_quality_still_opens() {
     for key in ["perceptualNoise","edgeSamplesMultiplier","diffuseBounces","glossyBounces","transmissionBounces"]{legacy.as_object_mut().unwrap().remove(key);}
     legacy["minSamples"]=json!(32);legacy["maxSamples"]=json!(256);legacy["noiseThreshold"]=json!(0.03);
     assert_eq!(pm_scene3d::quality::validate(legacy.clone()).unwrap(),legacy);
-    legacy["diffuseBounces"]=json!(33);assert!(pm_scene3d::quality::validate(legacy).is_err());
+    // Production is Final now, whichever numbers were saved with either name;
+    // authored numbers stay as they are.
+    let current=pm_scene3d::quality::preset("final").unwrap();
+    assert_eq!(pm_scene3d::quality::preset("production").unwrap(),current);
+    let mut old_final=legacy.clone();old_final["preset"]=json!("final");
+    old_final["minSamples"]=json!(512);old_final["maxSamples"]=json!(1024);old_final["noiseThreshold"]=json!(0.015);
+    let mut custom=old_final.clone();custom["preset"]=json!("custom");
+    for (stored,want) in [(None,&current),(Some(&legacy),&current),(Some(&old_final),&current),(Some(&custom),&custom)] {
+        assert_eq!(&pm_scene3d::quality::saved(stored).unwrap(),want);
+    }
+    legacy["diffuseBounces"]=json!(33);assert!(pm_scene3d::quality::validate(legacy.clone()).is_err());
+    assert!(pm_scene3d::quality::saved(Some(&legacy)).is_err());
 }
 
 #[test]
@@ -1838,4 +1849,18 @@ fn inline_meshes_resolve_once_and_keep_the_vertex_budget() {
     let broken = json!({"mesh":{"positions":[0, 1]}});
     let error = pm_scene3d::service::SharedMesh::identify(&broken).unwrap_err();
     assert!(error.0.contains("xyz triples"), "{error}");
+}
+
+#[test]
+fn a_group_centers_a_code_model_at_the_size_its_controls_give_it() {
+    let mut s = store();
+    let code = "size=1\nbox([size,1,1],{at:[size/2,0,0]})";
+    apply(&mut s, json!({"operation":"add_object","id":"a","object":{"source":{"code":code},"code":{"p":{"size":8}}}}));
+    apply(&mut s, json!({"operation":"add_object","id":"b","object":{
+        "source":{"primitive":"box","parameters":{"width":2,"height":2,"depth":2}},"p":{"x":-1}
+    }}));
+    group(&mut s, &["a", "b"]);
+    // The box runs from -2 to 0 and the model from 0 to 8.
+    let x = in_scene(&layer(&s, "group"), "position")[0];
+    assert!((x - 3.).abs() < 1e-6, "{x}");
 }

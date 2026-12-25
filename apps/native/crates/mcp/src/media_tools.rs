@@ -131,13 +131,13 @@ pub struct StructureRequest {
 }
 /// One shot with what the host read on it: faces and text (`[x0, y0, x1,
 /// y1]` fractions of the frame; `None` when not read, e.g. past the cap).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StructureShot {
     pub shot: crate::structure::Shot,
     pub faces: Option<Vec<[f64; 4]>>,
     pub text: Option<Vec<[f64; 4]>>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Structure {
     /// Seconds between the frames compared.
     pub step: f64,
@@ -811,13 +811,14 @@ pub fn run<E: EngineHook + ?Sized>(engine: &E, r: &MediaRequest) -> Result<ToolO
             p["w"].as_f64().unwrap_or(1920.) / p["h"].as_f64().unwrap_or(1080.),
             a["columns"].as_u64().map(|v| v as usize),
         );
-        let sheet = engine.composition_sheet(&SheetRequest {
+        let sheet = engine.composition_sheets(&[SheetRequest {
             request: r.clone(),
             source: None,
             cells: cells.clone(),
             plan: plan.clone(),
             stop: Stop::default(),
-        })?;
+        }])?;
+        let sheet = sheet.into_iter().next().ok_or_else(|| Error::invalid("The composition did not render its sheet."))?;
         if sheet.completed == 0 || sheet.completed > cells.len() {
             return Err(Error::invalid(
                 "The composition did not render a valid sheet prefix within one tool call.",

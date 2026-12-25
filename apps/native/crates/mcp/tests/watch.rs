@@ -428,7 +428,7 @@ fn a_watch_never_fails_on_transcription() {
         let (content, reply) = f.run(CLAUDE, "return await pm.watch(\"clip\" as LayerId);");
         let w = &reply["value"];
         assert_eq!((&w["heard"], &w["why"]), (&json!("nothing"), &json!(why)), "{w}");
-        assert_eq!(w["watched"], "IMG_6476.MOV 0:02–0:11 · 28 frames · no sound");
+        assert_eq!(w["watched"], "IMG_6476.MOV 0:02–0:11 · 28 frames · nothing heard");
         assert_eq!((w["frames"].as_u64(), of_type(&content, "image").len()), (Some(28), 7));
         assert_eq!(w["sound"]["speech"], json!([[2.5, 3.9]]), "what sounds where stands");
         assert!(!f.speech.asked.lock().unwrap().is_empty());
@@ -624,7 +624,7 @@ fn a_watch_names_what_it_takes() {
     let mut s = f.session(Some(CODEX));
     for (script, says) in [
         ("await pm.watch(\"clip\" as LayerId, { start: 0, end: 4 });", "“IMG_6476.MOV” plays 2–11.03 s (composition time)"),
-        ("await pm.watch(\"clip\" as LayerId, { fps: 30 });", "fps is frames a second, above 0 and at most 8"),
+        ("await pm.watch(\"clip\" as LayerId, { fps: 0 });", "fps is frames a second, above 0"),
         ("await pm.watch(\"clip\" as LayerId, { from: 1 } as any);", "no option \"from\"; options are start, end, fps, width, sound"),
         ("await pm.watch(\"nothing\" as LayerId);", "pm.watch(of): \"nothing\" is neither a media asset nor a layer"),
     ] {

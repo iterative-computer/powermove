@@ -24,6 +24,7 @@ const STOCK: &[(&str, &str)] = &[
     ),
     ("reels", include_str!("../skills/reels/SKILL.md")),
     ("clips", include_str!("../skills/clips/SKILL.md")),
+    ("montage", include_str!("../skills/montage/SKILL.md")),
     (
         "add-captions",
         include_str!("../skills/add-captions/SKILL.md"),
@@ -47,6 +48,7 @@ const STOCK: &[(&str, &str)] = &[
         "titles-lower-thirds",
         include_str!("../skills/titles-lower-thirds/SKILL.md"),
     ),
+    ("motion", include_str!("../skills/motion/SKILL.md")),
     (
         "split-edits",
         include_str!("../skills/split-edits/SKILL.md"),
@@ -54,6 +56,10 @@ const STOCK: &[(&str, &str)] = &[
     (
         "customize-editor",
         include_str!("../skills/customize-editor/SKILL.md"),
+    ),
+    (
+        "build-extensions",
+        include_str!("../skills/build-extensions/SKILL.md"),
     ),
     (
         "mash-editors",
@@ -367,12 +373,14 @@ mod tests {
         for skill in library_in(None) {
             let most = match skill.name.as_str() {
                 "dialogue-pass" => 5 * 1024,
-                "reels" => 4 * 1024,
+                "reels" | "montage" => 4 * 1024,
                 // Behaviour per editor (keys, timeline, pages, workflows)
                 // and its checks, not only a look.
                 "mash-editors" => 10 * 1024,
                 // Every route to an interface change, once in every prompt.
                 "customize-editor" => 5 * 1024,
+                // Timing, look and the calls; and every kind of extension.
+                "motion" | "build-extensions" => 4608,
                 _ => 2560,
             };
             assert!(

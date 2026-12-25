@@ -168,7 +168,15 @@ def claude_control(subtype_request):
 
 
 def claude():
-    json.loads(sys.stdin.readline())
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message.get('type') == 'user':
+            break
+        assert message['type'] == 'control_request' and message['request']['subtype'] == 'initialize'
+        emit({'type': 'control_response', 'response': {
+            'subtype': 'success', 'request_id': message['request_id'], 'response': {}}})
+    else:
+        return
     if os.environ.get('PM_FAKE_PROVIDER') == 'approval':
         decision = claude_control({'tool_name': 'Bash', 'tool_use_id': 'tool', 'input': {'command': 'touch outside'}})
         answer = decision['behavior']
