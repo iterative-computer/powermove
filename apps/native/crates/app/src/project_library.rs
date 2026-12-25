@@ -721,7 +721,7 @@ impl ProjectLibrary {
         let (tokens, this) = (self.tokens.clone(), cx.entity().downgrade());
         // The sheet's answers arrive outside this view's update.
         cx.defer(move |cx| {
-            crate::collab::team_sheet::open(&window, &tokens, cx, move |place, cx| {
+            crate::collab::team_sheet::open("", Default::default(), &window, &tokens, cx, move |place, cx| {
                 let _ = this.update(cx, |v, cx| v.set_place(place, cx));
             });
         });

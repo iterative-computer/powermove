@@ -344,7 +344,7 @@ fn function_names(name: &str) -> Vec<&'static str> {
 
 /// Namespaces the overview lists by function name only; `types: ["<name>"]`
 /// has their signatures and rules.
-const NAMED_ONLY: [&str; 2] = ["comments", "geometry"];
+const NAMED_ONLY: [&str; 3] = ["comments", "geometry", "sharing"];
 
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.

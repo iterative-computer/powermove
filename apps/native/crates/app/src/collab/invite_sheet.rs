@@ -4,6 +4,7 @@ use super::{
     form::Form,
     notices::verified,
     person::{At, agreed},
+    told::Told,
 };
 use crate::{
     alert::{Alert, Button},
@@ -18,6 +19,7 @@ use pm_cloud_client::{
     wire::people::{About, Accepted, ReceivedInvite, WorkspaceRole},
 };
 use pm_design::Tokens;
+use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
 
 /// What the sheet says, apart from how it is laid out.
@@ -90,18 +92,27 @@ pub fn open(
     let Some(invite) = invites.into_iter().find(|i| i.id.as_str() == id).cloned() else {
         return;
     };
+    show(invite, Told::default(), At { window: window.into(), tokens: tokens.clone() }, cx, joined);
+}
+pub fn show(
+    invite: ReceivedInvite,
+    told: Told,
+    at: At,
+    cx: &mut App,
+    joined: impl FnOnce(Place, &mut App) + 'static,
+) {
     let words = words(&invite, super::day(invite.expires_at));
-    let at = At { window: window.into(), tokens: tokens.clone() };
     let joined = Rc::new(Cell::new(Some(joined)));
-    let parts = (sheet(&words, tokens), Default::default());
-    Form::present(parts, window, None, tokens, cx, move |form, action, cx| match action {
+    let parts = (sheet(&words, &at.tokens), Default::default());
+    let shown = at.clone();
+    Form::present(parts, &shown.window, None, &shown.tokens, cx, move |form, action, cx| match action {
         "decline" => {
             form.close();
-            decline(invite.clone(), at.clone(), cx);
+            decline(invite.clone(), Told::default(), at.clone(), cx);
         }
         "apply" => {
             form.wait("apply");
-            let (joined, id, form) = (joined.clone(), invite.id.clone(), form.clone());
+            let (joined, id, form, told) = (joined.clone(), invite.id.clone(), form.clone(), told.clone());
             let here = At { window: form.open.sheet.window.clone(), tokens: at.tokens.clone() };
             let action = Action::AcceptInvite { invite: id.clone() };
             let reason = format!("join {}", words.title.trim_start_matches("Join "));
@@ -110,12 +121,16 @@ pub fn open(
                 super::refresh(cx);
                 match answer {
                     Ok(accepted) => {
+                        told.done(json!({"workspace": accepted.workspace_id, "project": accepted.project_id}));
                         form.close();
                         if let Some(joined) = joined.take() {
                             joined(place(&accepted), cx);
                         }
                     }
-                    Err(why) => form.failed("apply", &why),
+                    Err(why) => {
+                        told.failed(&why);
+                        form.failed("apply", &why);
+                    }
                 }
             });
         }
@@ -149,17 +164,17 @@ fn decline_alert(invite: &ReceivedInvite) -> Alert<Option<Declined>> {
         ],
     )
 }
-fn decline(invite: ReceivedInvite, at: At, cx: &mut App) {
+pub fn decline(invite: ReceivedInvite, told: Told, at: At, cx: &mut App) {
     let answer = decline_alert(&invite).sheet(&at.window);
     cx.spawn(async move |cx| {
         let answer = answer.recv().await.ok().flatten().flatten();
         cx.update(|cx| match answer {
-            Some(Declined::Yes) => decline_now(invite, at, cx),
+            Some(Declined::Yes) => decline_now(invite, told, at, cx),
             Some(Declined::Report) => {
                 let about = (About::Invite, invite.id.clone(), verified(&invite.from));
                 let (window, tokens) = (at.window.clone(), at.tokens.clone());
                 super::report_sheet::open(about, &window, &tokens, cx, move |cx| {
-                    decline_now(invite, at, cx)
+                    decline_now(invite, told, at, cx)
                 });
             }
             None => {}
@@ -167,10 +182,14 @@ fn decline(invite: ReceivedInvite, at: At, cx: &mut App) {
     })
     .detach();
 }
-fn decline_now(invite: ReceivedInvite, at: At, cx: &mut App) {
+fn decline_now(invite: ReceivedInvite, told: Told, at: At, cx: &mut App) {
     super::run(cx, move |cloud| cloud.decline_invite(&invite.id), move |answer, cx| {
-        if let Err(error) = answer {
-            refused("The invite wasn’t declined.", &super::why(&error), &at.window);
+        match answer {
+            Ok(()) => told.done(Value::Null),
+            Err(error) => {
+                told.failed(&super::why(&error));
+                refused("The invite wasn’t declined.", &super::why(&error), &at.window);
+            }
         }
         super::refresh(cx);
     });
@@ -179,7 +198,6 @@ fn decline_now(invite: ReceivedInvite, at: At, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     fn invite(project: bool, role: Option<&str>) -> ReceivedInvite {
         serde_json::from_value(json!({
             "id": "00000000-0000-4000-8000-000000000001",

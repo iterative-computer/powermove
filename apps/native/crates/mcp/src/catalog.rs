@@ -304,7 +304,7 @@ pub fn catalog() -> &'static Value {
             Value::String("export_project".into()),
         ]);
         value["app"].as_array_mut().unwrap().extend(crate::sharing::TOOLS.map(Value::from));
-        value["inspection"].as_array_mut().unwrap().push("project_history".into());
+        value["inspection"].as_array_mut().unwrap().extend(["project_history", "list_workspaces"].map(Value::from));
         value
     })
 }
@@ -595,9 +595,12 @@ pub const IMPLEMENTED: &[&str] = &[
     "save_project",
     "export_project",
     "library_sync",
+    "list_workspaces",
     "project_history",
     "pull_project",
     "push_project",
+    "restore_version",
+    "ask_person",
     "get_project_state",
     "get_timeline",
     "select_layers",
@@ -685,7 +688,7 @@ pub fn backing(name: &str) -> &'static str {
         "open_panel" | "get_panel_state" | "interact_panel" => {
             "macOS shell/remote-DOM panel host, fresh semantic refs and stable element IDs"
         }
-        "library_sync" | "project_history" | "pull_project" | "push_project" => {
+        n if crate::sharing::TOOLS.contains(&n) => {
             "the app's project history and the signed-in account's cloud"
         }
         "store_search" | "store_extension" | "store_source" => {

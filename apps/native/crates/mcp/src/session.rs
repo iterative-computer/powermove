@@ -1651,9 +1651,13 @@ impl McpSession {
         if crate::sharing::TOOLS.contains(&name) {
             let sharing = host.sharing.clone().ok_or_else(|| crate::sharing::unavailable(name))?;
             catalog::validate(name, args)?;
-            let id = (session.project.clone())
-                .ok_or_else(|| Error::invalid("This tool requires an attached project."))?;
-            assert_project(session, &host, &id)?;
+            let id = session.project.clone().unwrap_or_default();
+            // The account's own things need no project.
+            if !id.is_empty() {
+                assert_project(session, &host, &id)?;
+            } else if !crate::sharing::ANYWHERE.contains(&name) {
+                return Err(Error::invalid("This tool requires an attached project."));
+            }
             drop(host);
             return sharing.call(&id, name, args);
         }

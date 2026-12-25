@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod agent;
 pub mod ask_sheet;
 mod asking;
 pub mod conflict_sheet;
@@ -32,7 +33,7 @@ pub mod fake;
 pub mod fake_project;
 mod form;
 mod held;
-mod history;
+pub(crate) mod history;
 pub mod history_sheet;
 pub mod invite_sheet;
 pub mod library;
@@ -44,6 +45,7 @@ pub mod settings;
 pub mod share_sheet;
 pub mod sync;
 pub mod team_sheet;
+pub mod told;
 
 /// In the profile.
 const FILE: &str = "workspaces.json";
@@ -400,7 +402,7 @@ pub fn review(sheet: &str, cx: &mut App) {
         });
     }
     match sheet {
-        "team" => team_sheet::open(&at.window, &at.tokens, cx, |_, _| {}),
+        "team" => team_sheet::open("", Default::default(), &at.window, &at.tokens, cx, |_, _| {}),
         "invite" => {
             if let Some(invite) = lists.invites.first() {
                 invite_sheet::open(invite.id.as_str(), &at.window, &at.tokens, cx, |_, _| {});
