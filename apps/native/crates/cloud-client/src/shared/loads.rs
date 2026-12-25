@@ -29,6 +29,8 @@ struct Going<'a> {
     /// once somebody asks.
     at: ObjectId,
     sent: RefCell<Option<Lock>>,
+    /// What the version says that the next one is made from.
+    said: Lock,
     /// The project goes on from `was`: what was edited there meanwhile is in
     /// it too.
     merged: bool,
@@ -58,13 +60,13 @@ impl Shared<'_> {
             return Ok(());
         }
         let _one = history.loading()?;
-        let (pull, now) = loop {
+        let (pull, now, project) = loop {
             let (open, pull) = (self.mac.open().map_err(Error::Here)?, history.pull()?);
             let crossed = pull.as_ref().filter(|pull| pull.crossed(&open.project));
             let branch = crossed.and_then(|pull| pull.switch.clone()).map_or_else(|| history.branch(), Ok)?;
             // It may have gone to another branch in between.
             if self.mac.open().map_err(Error::Here)?.at == open.at {
-                break (pull, Says::by(branch, &open.project));
+                break (pull, Says::by(branch, &open.project), open.project);
             }
         };
         let loads = history.loads()?;
@@ -89,6 +91,9 @@ impl Shared<'_> {
         if self.link()?.is_some() {
             self.note_uses(&Uses { lock: list.lock.clone(), ..Uses::default() })?;
         }
+        // Until a merge or a switch is through, its version isn't the newest.
+        let going_on = pull.as_ref().filter(|pull| pull.crossed(&project) || pull.to.to_string() == now.list);
+        let newest = going_on.map_or_else(|| history.newest_on(&now.branch), |pull| Ok(Some(pull.to)))?;
         self.use_versions(&Going {
             registry: self.registry()?,
             was,
@@ -96,6 +101,7 @@ impl Shared<'_> {
             lock: Lock::of(&list.lock)?,
             at: list.at,
             sent: RefCell::default(),
+            said: self.lock_of(newest)?,
             merged: pull.as_ref().is_some_and(|pull| pull.switch.is_none()),
             label: pull.as_ref().map(|pull| &pull.label).or(list.label.as_ref()).map_or(FOLLOWED, |label| label),
         })?;
@@ -209,7 +215,7 @@ impl Shared<'_> {
                 // What was edited while it went there is before it now.
                 let before = history.head(key)?.and_then(|head| head.parent);
                 let late = before.map(|before| history.version(key, before)).transpose()?.map(|before| before.tree);
-                if put.is_some() || late.is_none() || late == there {
+                        if put.is_some() || late.is_none() || late == there {
                     break;
                 }
                 (put, there) = (Some(wanted), late);
@@ -225,7 +231,9 @@ impl Shared<'_> {
             }
             Ok(())
         })?;
-        self.settled(id.as_str(), wanted)
+        // Where the branch's newest version has another, the next one says it.
+        let says = going.said.entries.get(id).is_some_and(|said| (said.tree, said.hold) == (Sha1(wanted), entry.hold));
+        self.settled(id.as_str(), (entry.hold.is_none() || says).then_some(wanted))
     }
     /// The files `entry` stands for. Without one of its own, a guest's
     /// project follows the `line`.

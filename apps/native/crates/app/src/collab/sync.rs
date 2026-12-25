@@ -727,7 +727,7 @@ impl Controller {
                 let not = match ask {
                     Ask::Push { .. } => "Nothing was pushed.",
                     Ask::Pull(_) | Ask::Receive(..) => "Nothing was pulled.",
-                    Ask::GoBack(to) if to.to.is_some() => super::history::NOT_RESTORED,
+                    Ask::GoBack(ref to) if to.to.is_some() => super::history::NOT_RESTORED,
                     _ => "Nothing was changed.",
                 };
                 let window = match in_settings(&ask) {

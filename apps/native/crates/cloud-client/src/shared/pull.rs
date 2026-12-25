@@ -656,7 +656,7 @@ impl Shared<'_> {
             })?;
         }
         if let Some(now) = now {
-            self.settled(cloud_id, now)?;
+            self.settled(cloud_id, Some(now))?;
         }
         Ok(())
     }

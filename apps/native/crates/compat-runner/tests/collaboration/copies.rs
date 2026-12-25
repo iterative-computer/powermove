@@ -362,10 +362,10 @@ fn both_ways(main: &str, short: &str, both: &str) -> Pair {
     p.two.switch("Short");
     p.two.change_extension("glow", "index.js", short);
     p.two.push();
+    p.one.pull();
     p.one.switch("Main");
     p.one.change_extension("glow", "index.js", main);
     p.one.push_as(None, yes_to_guests);
-    p.one.state();
     p.two.switch("Main");
     p.two.pull();
     p.two.switch("Short");
@@ -389,7 +389,8 @@ fn what_was_taken_back_in_a_copy_after_merges_both_ways_stays_so() {
     p.one.change_extension("glow", "index.js", &glow("Main", "", "Short's"));
     p.one.push_as(None, yes_to_guests);
     p.two.push();
-    p.one.state();
+    p.one.switch("Short");
+    p.one.pull();
     let done = p.one.merge("Short", "Main", &Answers::default());
     assert!(!matches!(done, Pulled::Ask(_)), "{done:?}");
     assert_eq!(p.one.runs("glow"), Some(glow("Main", "", "Short's")));
@@ -402,12 +403,13 @@ fn a_copy_settled_in_merges_both_ways_and_taken_back_is_asked() {
     p.one.change_extension("glow", "index.js", &glow("Main", "", ""));
     p.one.push_as(None, yes_to_guests);
     p.two.push();
-    p.one.state();
+    p.one.switch("Short");
+    p.one.pull();
     let done = p.one.merge("Short", "Main", &Answers::default());
     let Pulled::Ask(asked) = &done else { panic!("{done:?}") };
     let Question::Conflicts(conflicts) = &asked.question else { panic!("{asked:?}") };
     assert_eq!(conflicts.extensions.len(), 1, "{conflicts:?}");
-    assert_eq!(p.one.runs("glow"), Some(glow("Main", "", "")));
+    assert_eq!(p.one.locked("Main", "glow"), Some(glow("Main", "", "")));
 }
 
 /// Someone goes on with a copy while a switch is on its way.
@@ -429,7 +431,7 @@ fn an_edit_to_a_copy_at_any_step_of_a_switch_stays_on_its_branch() {
                 text.clone_from(&wrote);
             }
         }
-        let step = format!("at {at}, {:?}", steps.last());
+        let step = format!("at {at}, {:?}", steps.get(at - 1));
         assert_eq!(p.one.branch(), "Short", "{step}");
         for name in ["Main", "Short"] {
             p.one.switch(if name == "Main" { "Main" } else { "Short" });
@@ -466,7 +468,7 @@ fn an_edit_to_a_copy_at_any_step_of_a_merge_is_kept() {
         p.one.changes_glow_at(at, 4, &format!("Main {at}"));
         let done = p.one.merge("Short", "Main", &Answers::default());
         let (steps, happened) = p.one.steps.end();
-        let step = format!("at {at}, {:?}", steps.last());
+        let step = format!("at {at}, {:?}", steps.get(at - 1));
         assert!(matches!(done, Pulled::Done(_)), "{step}: {done:?}");
         if !happened {
             assert!(at > 4, "{steps:?}");
@@ -569,7 +571,7 @@ fn an_agents_switch_brings_what_only_that_branch_uses() {
 
 impl Desk {
     fn glow_id(&self) -> ExtensionCloudId {
-        let all = list(&self.history(), self.history().head().unwrap().unwrap());
+        let all = pm_cloud_client::shared::Mac::uses(&self.here.mac, &Value::Null).unwrap().lock;
         let (id, _) = all["extensions"].as_object().unwrap().iter().find(|(_, entry)| entry["id"] == "glow").unwrap();
         ExtensionCloudId::new(id).unwrap()
     }
@@ -599,7 +601,9 @@ impl Desk {
     }
     fn uses_here(&self, extension: Earlier) -> WentBack {
         let to = GoBack { to: None, label: "Use the earlier “Glow”".into(), extensions: vec![extension] };
-        self.shared(|shared| shared.go_back(&to)).unwrap()
+        let went = self.shared(|shared| shared.go_back(&to)).unwrap();
+        assert!(went.not.is_empty(), "{went:?}");
+        went
     }
 }
 fn project_folder(desk: &Desk, id: &ExtensionCloudId) -> PathBuf {
@@ -612,6 +616,8 @@ fn project_folder(desk: &Desk, id: &ExtensionCloudId) -> PathBuf {
 fn an_earlier_version_brings_its_extensions_in_the_same_step() {
     let mut p = held();
     p.one.switch("Main");
+    p.one.sets("a", "Monday");
+    pm_cloud_client::shared::Mac::save(&p.one.here.mac).unwrap();
     let monday = p.one.history().head().unwrap().unwrap();
     p.one.sets("a", "Tuesday");
     let tuesday = glow("Main", "Tuesday", "");
@@ -624,22 +630,22 @@ fn an_earlier_version_brings_its_extensions_in_the_same_step() {
         assert!(desk.trusts("glow"));
     };
     let main = glow("Main", "", "");
-    is(&p.one, "a", &main);
+    is(&p.one, "Monday", &main);
     p.one.steps_to(HistoryCall::Undo);
     is(&p.one, "Tuesday", &tuesday);
     p.one.steps_to(HistoryCall::Redo);
-    is(&p.one, "a", &main);
+    is(&p.one, "Monday", &main);
     // It is this branch's, and stays that once the file is opened again.
     p.one.switch("Short");
     assert_eq!(p.one.runs("glow"), Some(glow("Short", "", "")));
     p.one.switch("Main");
-    is(&p.one, "a", &main);
+    is(&p.one, "Monday", &main);
     let file = p.one.file();
     pm_cloud_client::shared::Mac::save(&p.one.here.mac).unwrap();
     drop(p.one);
     p.one = p.sam.open(&file);
     p.one.follows();
-    is(&p.one, "a", &main);
+    is(&p.one, "Monday", &main);
     p.one.push_as(None, yes_to_guests);
     p.two.pull();
     assert_eq!(p.two.runs("glow").as_ref(), Some(&main));

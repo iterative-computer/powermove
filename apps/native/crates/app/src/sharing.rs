@@ -525,7 +525,7 @@ impl Controller {
     pub(crate) fn loads_follow(&self, cx: &mut Context<Self>) {
         let Some(project) = self.open_project() else { return };
         cx.background_spawn(async move {
-            if let Err(error) = Here::alone(project).shared(By::Agent, Shared::loads_follow) {
+            if let Err(error) = Here::alone(project).shared(By::Agent, |shared| shared.loads_follow()) {
                 eprintln!("[project] its extensions aren't as it says yet: {error}");
             }
         })

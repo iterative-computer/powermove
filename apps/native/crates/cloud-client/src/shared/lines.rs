@@ -165,17 +165,20 @@ impl Shared<'_> {
         }
         let tree = self.extensions().head(&loaded.key)?.map(|head| head.tree);
         if tree == Some(newest) {
-            self.settled(&loaded.cloud_id, newest)?;
+            self.settled(&loaded.cloud_id, Some(newest))?;
         }
         self.mac.extensions_changed();
         Ok(None)
     }
     /// The folder of `cloud_id` holds what everyone has: this Mac says
-    /// nothing new of it.
-    pub(super) fn settled(&self, cloud_id: &str, tree: ObjectId) -> Result<()> {
+    /// nothing new of it. `None`: it holds something else.
+    pub(super) fn settled(&self, cloud_id: &str, tree: Option<ObjectId>) -> Result<()> {
         self.change_registry(|registry| {
             let mut trees = registry.trees(self.id()).cloned().unwrap_or_default();
-            trees.insert(cloud_id.to_owned(), tree.to_string());
+            match tree {
+                Some(tree) => trees.insert(cloud_id.to_owned(), tree.to_string()),
+                None => trees.remove(cloud_id),
+            };
             registry.set_trees(self.id(), trees)
         })
     }
