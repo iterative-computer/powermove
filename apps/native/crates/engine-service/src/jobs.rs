@@ -3134,12 +3134,6 @@ mod tests {
         }
     }
 
-    /// A later frame's fallback after a face an earlier frame's comparison
-    /// already matched is compared with the answer that resolved that face
-    /// (and the one before it, for a fallback after a fallback): the app
-    /// matches the face first. Without it the app was asked about a face it
-    /// "never resolved", and an export of a project whose text first meets
-    /// a symbol late failed.
     #[test]
     fn a_jobs_renderer_stops_on_a_runaway_program_and_never_leaves_it_out() {
         let renderer = job_renderer().unwrap();
@@ -3148,6 +3142,12 @@ mod tests {
             pm_render::effects::watchdog::Policy::Job
         );
     }
+    /// A later frame's fallback after a face an earlier frame's comparison
+    /// already matched is compared with the answer that resolved that face
+    /// (and the one before it, for a fallback after a fallback): the app
+    /// matches the face first. Without it the app was asked about a face it
+    /// "never resolved", and an export of a project whose text first meets
+    /// a symbol late failed.
     #[test]
     fn a_comparison_carries_the_answers_that_resolved_the_faces_it_asks_about() {
         let agreed = vec![
