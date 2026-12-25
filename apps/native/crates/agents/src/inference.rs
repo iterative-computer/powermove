@@ -83,7 +83,7 @@ pub trait PowermoveAccount: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// A team that pays for what is done in its projects.
+/// A workspace that pays for what is done in its projects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Team {
     pub id: String,
@@ -133,11 +133,11 @@ impl Team {
 /// Whose plan and credits something spends.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Payer {
-    /// The team whose project it is; the person's own workspace otherwise.
+    /// The workspace whose project it is; `None` for the person's default one.
     pub team: Option<Team>,
-    /// A team of theirs with a plan, which would pay if the project was
-    /// shared there. Only for a project that is just theirs.
-    pub could_share_in: Option<String>,
+    /// Another of theirs with a plan, which would pay if the project was moved
+    /// there. Only for one that isn't shared.
+    pub could_move_to: Option<String>,
 }
 
 /// A calendar day (UTC): year, month, day.
@@ -1150,7 +1150,7 @@ mod tests {
             }
         }
         let team = Team { id: "w1".into(), name: "Harbour".into(), owner: false };
-        let paid = Payer { team: Some(team.clone()), could_share_in: None };
+        let paid = Payer { team: Some(team.clone()), could_move_to: None };
         let account = Arc::new(Signed(Mutex::new(Ok(paid))));
         let env = Environment {
             powermove: Some(account.clone()),

@@ -47,13 +47,14 @@ fn at(day: u32) -> String {
     format!("2026-12-{day:02}T09:30:00.000Z")
 }
 fn workspace(n: u32, name: &str, role: &str, members: u32) -> Value {
-    json!({"id": id(n), "name": name, "personal": n == OWN, "role": role, "plan": if n == OWN && lite() { "aerolite" } else { "aero" }, "hosts": true,
+    json!({"id": id(n), "name": name, "default": n == OWN, "role": role, "plan": if n == OWN && lite() { "aerolite" } else { "aero" }, "hosts": true,
+        "takesMembers": n != OWN || !lite(),
         "members": members, "createdAt": at(1), "suspended": false,
         "proxiesOnly": false, "deletedAt": null, "goneAt": null})
 }
 fn project(n: u32, name: &str, of: &Value, role: &str, guests: u32, day: u32) -> Value {
     json!({"id": id(n), "documentId": format!("P{n}"), "name": name, "as": role,
-        "workspace": {"id": of["id"], "name": of["name"], "personal": of["personal"]},
+        "workspace": {"id": of["id"], "name": of["name"]},
         "guests": guests, "createdAt": at(2), "updatedAt": at(day), "suspended": false,
         "deletedAt": null, "goneAt": null})
 }
@@ -64,8 +65,8 @@ fn notice(n: u32, kind: &str, detail: Value, day: u32, read: bool) -> Value {
 type Answer = Result<Value, (u16, &'static str)>;
 
 impl Fake {
-    /// The person's own workspace with one shared project, a team they own
-    /// with three people, a project they are a guest of, and an open invite.
+    /// The workspace made with the account with one shared project, another
+    /// they own with three people, a project they are a guest of, and an open invite.
     pub fn studio() -> Self {
         let own = workspace(OWN, "Robin’s Workspace", "owner", 1);
         let team = workspace(STUDIO, "Studio", "owner", 3);
@@ -113,7 +114,7 @@ impl Fake {
             },
             "nextPlan": null,
             "ends": false,
-            // The team's plan: `PM_NATIVE_REVIEW_TEAM_PLAN=none` has it buy one.
+            // The plan: `PM_NATIVE_REVIEW_TEAM_PLAN=none` has it buy one.
             "plan": std::env::var("PM_NATIVE_REVIEW_TEAM_PLAN").unwrap_or_else(|_| "aero".into()),
             "next": 100,
         })))
@@ -130,6 +131,10 @@ impl Fake {
     /// happened in the cloud.
     pub fn set(&self, list: &str, n: u32, field: &str, to: Value) {
         find(&mut self.0.lock().unwrap(), list, &id(n)).unwrap()[field] = to;
+    }
+    /// Nothing is paid for.
+    pub fn no_plan(&self) {
+        self.0.lock().unwrap()["plan"] = json!("none");
     }
 }
 /// `find` for what only answers about a workspace that is there and works,
@@ -171,11 +176,11 @@ fn storage(state: &Value, used: u64) -> Value {
             "payment": (shown == "unpaid").then_some(unpaid)},
         "ending": (shown == "ending").then(|| json!({"at": "2027-01-12T09:30:00.000Z", "why": "extra"}))})
 }
-/// The person's own plan is the smaller one.
+/// The first workspace's plan is the smaller one.
 fn lite() -> bool {
     std::env::var("PM_NATIVE_REVIEW_BILLING").is_ok_and(|b| b == "aerolite")
 }
-/// `GET /v2/billing` for the team.
+/// `GET /v2/billing` for either.
 fn billing(state: &Value, _: &Value) -> Value {
     let plans = json!([{"id": "aerolite", "name": "Aerolite", "priceCents": 999, "credits": 1000},
         {"id": "aero", "name": "Aero", "priceCents": 1999, "credits": 2000}]);
@@ -227,7 +232,7 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             let mut team = workspace(0, body["name"].as_str().unwrap_or("Studio"), "owner", 1);
             team["id"] = json!(made);
             team["plan"] = Value::Null;
-            team["hosts"] = json!(false);
+            (team["hosts"], team["takesMembers"]) = (json!(false), json!(false));
             state["people"][&made] = json!([member(ME, "owner")]);
             state["workspaces"].as_array_mut().unwrap().push(team.clone());
             Ok(team)
@@ -238,7 +243,9 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             // Only owners invite, and only they are told of it.
             let owns = workspace["role"] == "owner";
             let sent: Vec<_> = sent.into_iter().filter(|x| owns && x["in"] == **id).collect();
-            Ok(json!({"workspace": workspace, "people": state["people"][*id], "invites": sent}))
+            Ok(json!({"workspace": workspace, "people": state["people"][*id], "invites": sent,
+                "extensions": state["extensions"].as_array().into_iter().flatten()
+                    .map(|e| json!({"id": e["id"], "extensionId": e["extensionId"]})).collect::<Vec<_>>()}))
         }
         ("PATCH", ["workspaces", id]) => {
             let one = find(state, "workspaces", id)?;

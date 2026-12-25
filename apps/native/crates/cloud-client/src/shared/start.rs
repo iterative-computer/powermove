@@ -276,7 +276,8 @@ impl Shared<'_> {
     /// whoever's it is.
     pub(super) fn is_own(&self, link: &Link) -> Result<bool> {
         let project = self.transfer.ask(|_| self.cloud.project(&link.project))?;
-        Ok(project.workspace.personal && !project.role.is_guest())
+        let _ = project;
+        Ok(false)
     }
     /// Gives a team a copy of an extension of this person's own: another one
     /// from here on.

@@ -978,11 +978,11 @@ export function aeroNeedsPlan(s: Snapshot, n: NativeFacts): boolean {
 /** What Aero needs before it can run in this project: a plan of whoever pays
  * there. */
 export function needsPlanCopy(aero: NativeFacts["aero"]): string {
-  const team = aero?.team;
-  if (team) return team.owner ? `${team.name} has no plan.` : `${team.name} has no plan. Ask an owner to choose one.`;
-  return aero?.couldShareIn
-    ? `Subscribe to Aerolite, or share this project in ${aero.couldShareIn} to use its credits.`
-    : "Subscribe to Aerolite.";
+  const { team, couldMoveTo } = aero ?? {};
+  const move = couldMoveTo ? `ove this project to ${couldMoveTo} to use its credits.` : null;
+  if (!team) return move ? `Subscribe to Aerolite, or m${move}` : "Subscribe to Aerolite.";
+  if (team.owner) return `${team.name} has no plan.${move ? ` You can also m${move}` : ""}`;
+  return `${team.name} has no plan. Ask an owner to choose one${move ? `, or m${move}` : "."}`;
 }
 /** The button for it, when there is something the person can do. */
 export function needsPlanAction(aero: NativeFacts["aero"]): string | null {
@@ -1501,7 +1501,7 @@ function Welcome({
             id="agent-welcome-plan"
             style={{
               // More than the few words that fit beside the button go above it.
-              ...(n.aero?.team || n.aero?.couldShareIn ? { alignItems: "flex-start" as const } : row),
+              ...(n.aero?.team || n.aero?.couldMoveTo ? { alignItems: "flex-start" as const } : row),
               gap: t("metrics.gap"),
             }}
           >

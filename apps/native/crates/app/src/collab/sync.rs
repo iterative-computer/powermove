@@ -2,7 +2,7 @@
 //! follows a push or a pull. The work and its state are [`crate::sharing`]'s;
 //! this shows them, and asks the person what they stop at.
 use super::{
-    ask_sheet::{self, Row, Said, Words},
+    ask_sheet::{self, Pick, Row, Said, Words},
     asking::{self, Say},
     conflict_sheet::{self, Between, Settled, counted},
     extensions::called,
@@ -20,7 +20,10 @@ use pm_cloud_client::{
     Error,
     shared::{Answers, Arrived, Asked, Found, Question, Sent, State},
     transfer::{Phase, Progress},
-    wire::{Uuid, people::Role},
+    wire::{
+        Uuid,
+        people::{Role, Workspace, WorkspaceRole},
+    },
 };
 use pm_kernel::project_fonts::{FontNotice, Problem};
 use pm_shell::SyncStatus;
@@ -184,6 +187,56 @@ fn part(done: u64, total: u64) -> String {
         done => format!("{} of {}", bytes(done), bytes(total)),
     }
 }
+/// What the person says to a project's first share.
+#[derive(Clone, Debug, PartialEq)]
+enum First {
+    /// In this workspace.
+    Share(Uuid),
+    /// The plans of this one, first.
+    Plans(String),
+}
+/// Asks to share `project` in the workspace it belongs to, `of`; `moves`: in
+/// one it moves to. If that one can't take it, what would.
+fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) -> Words<First> {
+    let can = |w: &&Workspace| w.hosts && !w.suspended && w.deleted_at.is_none();
+    let everyone = |w: &Workspace| match w.members {
+        0 | 1 => "Only you have it, until you invite someone.".to_owned(),
+        _ => format!("Everyone in {} can open it and work on it.", w.name),
+    };
+    let name = &of.name;
+    if can(&of) {
+        let goes = "It goes to the cloud with its files, fonts and extensions, and its history from now on. Undo steps, notes and earlier versions stay on this Mac.";
+        let first = if moves { format!("It moves to {name}. ") } else { String::new() };
+        let mut words = Words::new(format!("Share “{project}” in {name}"), format!("{first}{} {goes}", everyone(of)));
+        words.yes = Some(("Share", Some(First::Share(of.id.clone()))));
+        return words;
+    }
+    let owner = of.role == WorkspaceRole::Owner && !of.suspended;
+    let mut why = match (of.suspended, &of.plan) {
+        (true, _) => format!("It belongs to {name}, which is suspended. Contact support to find out why."),
+        (_, Some(_)) => format!("It belongs to {name}, whose plan is for one person, and others are in it."),
+        (_, None) if owner => format!("It belongs to {name}, which has no plan. Sharing needs one."),
+        (_, None) => format!("It belongs to {name}, which has no plan. Ask an owner to choose one."),
+    };
+    let others: Vec<_> = all.iter().filter(|w| w.id != of.id).filter(can).collect();
+    if !others.is_empty() {
+        why += " You can also move it to a workspace that has one:";
+    }
+    let mut words = Words::new(format!("Share “{project}”"), why);
+    words.options = (others.iter())
+        .map(|w| Pick { answer: First::Share(w.id.clone()), title: w.name.clone(), note: everyone(w) })
+        .collect();
+    let plans = || First::Plans(of.id.to_string());
+    match (others.is_empty(), owner) {
+        (true, true) => words.yes = Some(("Show Plans", Some(plans()))),
+        (true, false) => {}
+        (false, owner) => {
+            words.yes = Some(("Move and Share", None));
+            words.other = owner.then(|| ("Show Plans", plans()));
+        }
+    }
+    words
+}
 /// Why a pull that stopped halfway couldn’t be finished either.
 fn stuck(status: &Status) -> Option<&Error> {
     match &status.last {
@@ -317,30 +370,36 @@ impl Controller {
             refused("This project can’t be shared yet.", "Save it as a file first, then share it.", &window);
         }
     }
-    /// A project nobody shared: which workspace it goes to.
+    /// A project nobody shared yet: it goes to the workspace it belongs to.
     fn share_first(&mut self, cx: &mut Context<Self>) {
         let Some(published) = &self.published else { return };
         let kept = super::history::of(&self.profile, published).and_then(|h| h.sidecar().ok()).unwrap_or_default();
         let name = published.snapshot.root().and_then(|r| Some(crate::node_string(r.get("name")?)?.to_owned()));
         let name = name.unwrap_or_else(|| "Untitled".into());
-        let listed = super::lists(cx).map(|l| l.workspaces.clone()).unwrap_or_default();
-        let mut can: Vec<_> = listed.into_iter().filter(|w| w.hosts && w.deleted_at.is_none() && !w.suspended).collect();
-        // The one it is listed in comes first, then the person's own.
-        can.sort_by_key(|w| (kept.workspace.as_deref() != Some(w.id.as_str()), !w.personal));
+        let own = super::scope(&Default::default(), cx).and_then(|s| Some(s.workspace_of(kept.workspace.as_deref())?.to_owned()));
         let (at, this) = (self.at(), cx.entity().downgrade());
         let (told, into) = (std::mem::take(&mut self.sync.agent), self.sync.into.take());
-        if can.is_empty() {
-            told.failed("Sharing the person’s own projects needs a plan, and no workspace of theirs has one.");
-            return refused(
-                "Sharing your own projects needs a plan.",
-                "You can still join the ones others share with you. Settings › Account shows what there is.",
-                &at.window,
-            );
-        }
+        // An agent may name another: it moves there.
+        let to = into.as_ref().map(ToString::to_string).or_else(|| own.clone());
+        let workspaces = super::lists(cx).map(|l| l.workspaces.clone()).unwrap_or_default();
+        let Some(to) = workspaces.iter().find(|w| to.as_deref() == Some(w.id.as_str())) else {
+            let why = "Powermove is still reading your workspaces. Try again in a moment.";
+            told.failed(why);
+            return refused("This project can’t be shared yet.", why, &at.window);
+        };
+        let moves = own.as_deref() != Some(to.id.as_str());
+        let words = first_words(&name, to, moves, &workspaces);
         cx.defer(move |cx| {
-            super::share_sheet::first(&name, &can, into.as_ref(), &at, cx, move |workspace, cx| {
-                let push = |v: &mut Self, cx: &mut Context<Self>| v.push_project(Some(workspace), cx);
-                let _ = this.update(cx, |v, cx| v.telling(told, cx, push));
+            ask_sheet::open(words, &at, cx, move |said, cx| match said {
+                Said::Answer(First::Share(workspace)) => {
+                    let push = |v: &mut Self, cx: &mut Context<Self>| v.push_project(Some(workspace), cx);
+                    let _ = this.update(cx, |v, cx| v.telling(told, cx, push));
+                }
+                Said::Answer(First::Plans(workspace)) => {
+                    told.failed("The workspace has no plan to share with. The person is looking at the plans.");
+                    super::settings::show(workspace, cx);
+                }
+                _ => {}
             });
         });
     }
@@ -775,6 +834,35 @@ fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
 mod tests {
     use super::*;
     use pm_cloud_client::{shared::Behind, wire::people::Role};
+    #[test]
+    fn a_project_is_shared_where_it_belongs_without_asking_which() {
+        let one = |n: u32, name: &str, role: &str, plan: Option<&str>| -> Workspace {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("00000000-0000-4000-8000-{n:012}"), "name": name, "default": n == 1, "role": role,
+                "plan": plan, "hosts": plan.is_some(), "takesMembers": plan == Some("aero"), "members": n,
+                "createdAt": "2026-12-24T00:00:00.000Z", "suspended": false, "proxiesOnly": false,
+                "deletedAt": null, "goneAt": null,
+            }))
+            .unwrap()
+        };
+        let all = [one(1, "Ana’s Workspace", "owner", None), one(2, "Studio", "member", Some("aero"))];
+        let words = first_words("Launch Film", &all[1], false, &all);
+        assert_eq!((words.title.as_str(), words.options.len()), ("Share “Launch Film” in Studio", 0));
+        assert!(words.text.starts_with("Everyone in Studio can open it"));
+        assert_eq!(words.yes, Some(("Share", Some(First::Share(all[1].id.clone())))));
+        assert!(first_words("X", &all[1], true, &all).text.starts_with("It moves to Studio."));
+        // Its own has no plan: the plans, or one that has.
+        let words = first_words("X", &all[0], false, &all);
+        assert!(words.text.contains("Ana’s Workspace, which has no plan"));
+        assert_eq!(words.options.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Studio"]);
+        assert_eq!(words.other, Some(("Show Plans", First::Plans(all[0].id.to_string()))));
+        let words = first_words("X", &all[0], false, &all[..1]);
+        assert_eq!(words.yes, Some(("Show Plans", Some(First::Plans(all[0].id.to_string())))));
+        // Only an owner chooses a plan.
+        let member = one(3, "Harbour", "member", None);
+        let words = first_words("X", &member, false, std::slice::from_ref(&member));
+        assert!(words.text.ends_with("Ask an owner to choose one.") && words.yes.is_none());
+    }
     fn state(ahead: usize, changes: usize, by: &[&str]) -> State {
         State {
             role: Role::Member,

@@ -2761,7 +2761,7 @@ test("Aero on Free says it needs a plan, quietly, with Subscribe… to Settings 
     root.dispose();
   }
 });
-test("In a team's project the team pays: its name is said, and only its owners are offered anything", async () => {
+test("A project's workspace pays: its name is said, and only its owners are offered anything", async () => {
   const shown = async (aero: Partial<NonNullable<ReturnType<typeof fixture>["native"]["aero"]>>, connection = "unavailable") => {
     const { root } = mount();
     const p = fixture();
@@ -2786,9 +2786,16 @@ test("In a team's project the team pays: its name is said, and only its owners a
     rows: [["Harbour Films has no plan. Ask an owner to choose one.", ""]],
     button: false,
   });
-  expect((await shown({ needsPlan: true, couldShareIn: "Harbour Films" })).rows).toEqual([
-    ["Subscribe to Aerolite, or share this project in Harbour Films to use its credits.", ""],
+  const couldMoveTo = "Night Unit";
+  expect((await shown({ needsPlan: true, couldMoveTo })).rows).toEqual([
+    ["Subscribe to Aerolite, or move this project to Night Unit to use its credits.", ""],
     ["Subscribe…", "subscribe:"],
+  ]);
+  expect((await shown({ needsPlan: true, couldMoveTo, ...team(true) })).rows[0]).toEqual([
+    "Harbour Films has no plan. You can also move this project to Night Unit to use its credits.", "",
+  ]);
+  expect((await shown({ needsPlan: true, couldMoveTo, ...team(false) })).rows).toEqual([
+    ["Harbour Films has no plan. Ask an owner to choose one, or move this project to Night Unit to use its credits.", ""],
   ]);
   const outOfCredits = { resets: "Dec 25", upgrade: null, extraUsage: true };
   const out = ["Harbour Films is out of credits until Dec 25.", ""];

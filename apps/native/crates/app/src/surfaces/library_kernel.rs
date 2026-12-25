@@ -116,7 +116,7 @@ impl KernelLibrary {
             .map_err(kernel_failure)
     }
     /// Does `command`; a project it makes is `workspace`'s.
-    fn run(&mut self, command: Command, workspace: Option<&str>) -> Result<Outcome, Failure> {
+    pub(super) fn run(&mut self, command: Command, workspace: Option<&str>) -> Result<Outcome, Failure> {
         let makes = matches!(command, Command::Create(_) | Command::Duplicate { .. });
         let outcome = self.execute(command)?;
         let made = match &outcome {

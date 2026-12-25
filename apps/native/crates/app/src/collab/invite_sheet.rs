@@ -139,7 +139,7 @@ pub fn show(
 }
 fn place(accepted: &Accepted) -> Place {
     match &accepted.workspace_id {
-        Some(id) if accepted.project_id.is_none() => Place::Team(id.to_string()),
+        Some(id) if accepted.project_id.is_none() => Place::In(id.to_string()),
         _ => Place::WithMe,
     }
 }
@@ -231,6 +231,6 @@ mod tests {
         };
         assert_eq!(place(&accepted(None, Some("000000000001"))), Place::WithMe);
         let team = place(&accepted(Some("000000000002"), None));
-        assert_eq!(team, Place::Team("00000000-0000-4000-8000-000000000002".into()));
+        assert_eq!(team, Place::In("00000000-0000-4000-8000-000000000002".into()));
     }
 }

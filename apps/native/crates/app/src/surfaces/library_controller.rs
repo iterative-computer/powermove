@@ -175,7 +175,7 @@ impl<P: LibraryPort> LibraryController<P> {
         if let Err(e) = self.port.enqueue(Request {
             serial,
             command: Command::Load(self.query.clone()),
-            team: None,
+            workspace: None,
         }) {
             self.load = None;
             self.failed = true;

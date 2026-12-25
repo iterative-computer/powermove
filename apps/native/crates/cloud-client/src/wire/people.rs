@@ -1,6 +1,6 @@
 //! Workspaces, projects, invites, the account's Macs and what it is told:
 //! `wire/{workspaces,projects,invites,person,people}.ts`.
-use super::{Time, Uuid, name, names};
+use super::{Time, Uuid, name, names, sync::OpenExtension};
 use serde::{Deserialize, Serialize};
 
 /// Someone, as the reader may see them. `email` is a verified address, given
@@ -135,12 +135,15 @@ pub struct Workspace {
     pub id: Uuid,
     #[serde(deserialize_with = "name")]
     pub name: String,
-    /// The account's own: only ever them, never left or deleted.
-    pub personal: bool,
+    /// The one a request that names none is about. It says nothing of what
+    /// is allowed in it.
+    pub default: bool,
     pub role: WorkspaceRole,
     pub plan: Option<String>,
-    /// Whether the plan lets it take pushes and invite people.
+    /// Whether the plan lets it take pushes and invite guests.
     pub hosts: bool,
+    /// Whether the plan lets others be members of it.
+    pub takes_members: bool,
     pub members: u32,
     pub created_at: Time,
     pub suspended: bool,
@@ -165,6 +168,8 @@ pub struct WorkspaceDetail {
     pub people: Vec<WorkspaceMember>,
     /// Open invites, its projects' included; none for those who aren't owners.
     pub invites: Vec<SentInvite>,
+    /// Those of its Library, which everyone in it reads.
+    pub extensions: Vec<OpenExtension>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -172,7 +177,6 @@ pub struct ProjectWorkspace {
     pub id: Uuid,
     #[serde(deserialize_with = "name")]
     pub name: String,
-    pub personal: bool,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]

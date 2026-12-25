@@ -58,7 +58,7 @@ pub fn open(
                             form.close();
                             super::joined(&team, cx);
                             if let Some(made) = made.take() {
-                                made(Place::Team(team.id.to_string()), cx);
+                                made(Place::In(team.id.to_string()), cx);
                             }
                         }
                         Err(error) => {

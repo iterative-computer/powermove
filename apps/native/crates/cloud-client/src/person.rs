@@ -61,6 +61,8 @@ pub enum Action {
         /// As the call has it.
         to: String,
         role: WorkspaceRole,
+        /// Those the person will read, as shown (`WorkspaceDetail::extensions`).
+        extensions: Vec<ExtensionCloudId>,
     },
     InviteToProject {
         project: Uuid,
@@ -183,8 +185,8 @@ impl Action {
     }
     fn subject(&self) -> Value {
         match self {
-            Self::InviteToWorkspace { workspace, to, role } => {
-                json!({ "workspaceId": workspace, "to": invited(to), "role": role })
+            Self::InviteToWorkspace { workspace, to, role, extensions } => {
+                json!({ "workspaceId": workspace, "to": invited(to), "role": role, "extensions": extensions })
             }
             Self::InviteToProject {
                 project,

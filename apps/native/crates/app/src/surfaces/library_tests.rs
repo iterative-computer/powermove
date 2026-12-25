@@ -662,6 +662,61 @@ fn real_kernel_creates_renames_duplicates_and_focuses_existing_session() {
 }
 
 #[test]
+fn a_project_belongs_to_the_workspace_it_was_made_in_until_it_is_moved_or_shared() {
+    let (_dir, actor, mut service) = service();
+    let make = |service: &mut kernel::KernelLibrary, workspace| {
+        let values = NewProject {
+            name: "Launch Film".into(),
+            format: format(),
+            output: ProjectOutput::Sdr,
+            mastering_peak: DEFAULT_MASTERING_PEAK,
+        };
+        let Outcome::Opened(pm_kernel::session::ShellReply::Opened { session, .. }) =
+            service.run(Command::Create(values), workspace).unwrap()
+        else {
+            panic!("open");
+        };
+        session.project
+    };
+    let whose = |service: &kernel::KernelLibrary, id: &str| {
+        let rows = service.snapshot().unwrap().rows;
+        rows.into_iter().find(|r| r.id == id).unwrap().kept.workspace
+    };
+    // Signed out nothing is noted.
+    let plain = make(&mut service, None);
+    assert_eq!(whose(&service, &plain), None);
+    let film = make(&mut service, Some("studio"));
+    assert_eq!(whose(&service, &film).as_deref(), Some("studio"));
+    let to = |id: &str, name: &str| Command::Move { id: film.clone(), to: (id.into(), name.into()) };
+    service.run(to("own", "Mine"), Some("studio")).unwrap();
+    assert_eq!(whose(&service, &film).as_deref(), Some("own"));
+    // Shared meanwhile, it stays where it is shared.
+    let history = pm_project_history::ProjectHistory::open(&service.profile, &film).unwrap();
+    history.update_sidecar(|kept| kept.cloud_project = Some("c1".into())).unwrap();
+    service.run(to("studio", "Studio"), None).unwrap();
+    assert_eq!(whose(&service, &film).as_deref(), Some("own"));
+    actor.shutdown();
+}
+#[test]
+fn a_moved_project_is_said_to_be_there() {
+    let mut c = ready();
+    let workspaces = vec![("own".into(), "Mine".into()), ("studio".into(), "Studio".into())];
+    let scope = super::places::Scope { workspaces, ..Default::default() };
+    assert_eq!(c.move_to("a", "studio"), Err(Failure::Stale), "signed out");
+    c.query.scope = Some(std::sync::Arc::new(scope));
+    assert_eq!(c.move_to("a", "own"), Err(Failure::Stale), "it is there already");
+    c.move_to("a", "studio").unwrap();
+    let request = c.port.sent.last().unwrap().clone();
+    assert!(matches!(&request.command, Command::Move { id, to } if id == "a" && to.1 == "Studio"));
+    complete(&mut c, request.serial, Ok(Outcome::Changed));
+    let said = effects(&mut c).into_iter().find_map(|e| match e {
+        HostEffect::Moved(text) => Some(text),
+        _ => None,
+    });
+    assert_eq!(said.as_deref(), Some("“Launch Film” is in Studio now."));
+}
+
+#[test]
 fn real_kernel_trash_restore_keeps_document_bytes_and_delete_forever_keeps_the_slot() {
     let (_dir, actor, mut service) = service();
     let session = create_real(&mut service);
@@ -806,7 +861,7 @@ fn worker_port_returns_before_io_and_wakes_with_id_correlated_completion() {
     .unwrap();
     port.enqueue(Request {
         serial: 99,
-        team: None,
+        workspace: None,
         command: Command::Load(Query::default()),
     })
     .unwrap();
@@ -842,6 +897,17 @@ fn recents_default_and_twelve_item_limit_preserve_tagged_authored_behavior() {
         .len(),
         20
     );
+}
+
+#[test]
+fn recents_leave_out_nothing_that_is_shared() {
+    let mut rows: Vec<_> = (0..20).map(|i| row(&format!("P{i}"), "Film", false)).collect();
+    rows[19].kept.cloud = Some("c1".into());
+    rows[19].modified_ms = Some(1);
+    let query = Query { scope: Some(Default::default()), ..Default::default() };
+    let shown = query.apply(&Snapshot::of(rows.clone()));
+    assert_eq!((shown.len(), shown[12].id.as_str()), (13, "P19"));
+    assert_eq!(Query::default().apply(&Snapshot::of(rows)).len(), 12, "signed out, as ever");
 }
 
 #[test]

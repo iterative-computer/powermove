@@ -1039,7 +1039,7 @@ impl Backend {
         let aero = json!({"usage": usage.into_iter().map(|(l, v)| json!([l, v])).collect::<Vec<_>>(),
             "needsPlan": self.native.agent_link.aero_needs_plan(),
             "team": payer.team.map(|team| json!({ "name": team.name, "owner": team.owner })),
-            "couldShareIn": payer.could_share_in,
+            "couldMoveTo": payer.could_move_to,
             "lowCredits": low,
             "outOfCredits": out.map(|b| json!({
                 "resets": b.resets().map(pm_agents::inference::short_day),

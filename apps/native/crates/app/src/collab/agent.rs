@@ -59,7 +59,7 @@ fn shown(person: &Person, me: &str) -> Value {
 }
 fn workspace(of: &Workspace) -> Value {
     let mut shown = json!({
-        "id": of.id, "name": of.name, "own": of.personal, "role": of.role, "plan": of.plan,
+        "id": of.id, "name": of.name, "own": of.default, "role": of.role, "plan": of.plan,
         "canShare": of.hosts && !of.suspended && of.deleted_at.is_none(), "people": of.members,
     });
     if of.deleted_at.is_some() {
@@ -196,7 +196,7 @@ fn named_workspace(all: &[Workspace], which: &str, link: &Link) -> Prepares<Work
         return only(all, "workspace", name, |w| same(&w.name, which));
     }
     let this = link.workspace.as_ref().and_then(|id| all.iter().find(|w| w.id == *id));
-    this.or_else(|| all.iter().find(|w| w.personal)).cloned().ok_or_else(|| "There is no workspace.".into())
+    this.or_else(|| all.iter().find(|w| w.default)).cloned().ok_or_else(|| "There is no workspace.".into())
 }
 fn is(person: &Person, who: &str) -> bool {
     let handle = person.handle.as_deref().is_some_and(|handle| same(handle, who.trim().trim_start_matches('@')));
@@ -266,10 +266,13 @@ impl Request<'_> {
         }
         Ok(workspace)
     }
-    fn team(&self) -> Prepares<Workspace> {
-        match self.owned()? {
-            own if own.personal => Err(format!("{} is only the person’s own. Name one others can be in.", own.name)),
-            team => Ok(team),
+    /// Whether the person has another of their own once this one is gone.
+    fn goes(&self, workspace: &Workspace) -> Prepares<()> {
+        let all = self.cloud.workspaces().map_err(why)?;
+        let own = |w: &&Workspace| w.role == WorkspaceRole::Owner && w.deleted_at.is_none() && w.id != workspace.id;
+        match workspace.role == WorkspaceRole::Member || all.iter().any(|w| own(&w)) {
+            true => Ok(()),
+            false => Err("Everyone keeps a workspace of their own, and this is the person’s only one.".into()),
         }
     }
     fn project(&self) -> Prepares<Project> {
@@ -320,15 +323,14 @@ impl Request<'_> {
             }
             "leaveWorkspace" => {
                 let workspace = self.workspace()?;
-                if workspace.personal {
-                    return Err("The person’s own workspace can’t be left. Name one others can be in.".into());
-                }
+                self.goes(&workspace)?;
                 prepared(format!("Leave {}", workspace.name), move |to, cx| {
                     settings::leave(to.row(), workspace, &to.at, cx)
                 })
             }
             "deleteWorkspace" => {
-                let workspace = self.team()?;
+                let workspace = self.owned()?;
+                self.goes(&workspace)?;
                 prepared(format!("Delete {}", workspace.name), move |to, cx| {
                     settings::delete(to.row(), workspace, &to.at, cx)
                 })
@@ -378,9 +380,9 @@ impl Request<'_> {
                 })
             }
             "invite" => {
-                let (who, workspace, as_) = (self.who()?, self.team()?, self.role()?);
-                if !workspace.hosts {
-                    return Err(format!("{} needs a plan before anyone can be invited to it.", workspace.name));
+                let (who, workspace, as_) = (self.who()?, self.owned()?, self.role()?);
+                if !workspace.takes_members {
+                    return Err(format!("{} needs Aero before anyone can be invited to it.", workspace.name));
                 }
                 let asks = format!("Invite {who} to {} as {}", workspace.name, role(as_));
                 prepared(asks, move |to, cx| {
@@ -400,7 +402,7 @@ impl Request<'_> {
                 })
             }
             "changeRole" => {
-                let (who, workspace, as_) = (self.text("who")?, self.team()?, self.role()?);
+                let (who, workspace, as_) = (self.text("who")?, self.owned()?, self.role()?);
                 let member = self.member(&workspace, &who)?;
                 if member.role == as_ {
                     return Err(format!("{} is that already.", member.person.name));
@@ -606,13 +608,12 @@ impl Request<'_> {
         let (Some(billing), next) = read else {
             return Err("What plans cost can’t be read now.".into());
         };
-        let sold = |id: &&pm_agents::inference::PlanOffer| workspace.personal || id.id == super::TEAM_PLAN;
         let wanted = self.request["plan"].as_str();
         let plan = match wanted {
             None | Some("none") => None,
             Some(id) => {
-                let known = billing.plans.iter().filter(sold).find(|p| p.id == id || same(&p.name, id));
-                let ids: Vec<&str> = billing.plans.iter().filter(sold).map(|p| p.id.as_str()).collect();
+                let known = billing.plans.iter().find(|p| p.id == id || same(&p.name, id));
+                let ids: Vec<&str> = billing.plans.iter().map(|p| p.id.as_str()).collect();
                 Some(known.cloned().ok_or(format!("plan has to be one of {}, or none.", ids.join(", ")))?)
             }
         };
@@ -635,10 +636,6 @@ impl Request<'_> {
             let says = format!("{} a month plus tax. You pay on the page that opens in your browser.", dollars(plan.price_cents));
             let row = to.row();
             settings::sure(&to.at.window, title, says, Button::new("Continue", true).default(), cx, move |cx| {
-                if workspace.personal {
-                    crate::cloud::subscribe(plan.id, cx);
-                    return row.told().done(json!({"opened": settings::PAYMENT_PAGE}));
-                }
                 settings::pay(row, workspace, settings::Buying::Plan(plan.id), cx)
             })
         })
@@ -657,10 +654,6 @@ impl Request<'_> {
         prepared(title.clone(), move |to, cx| {
             let row = to.row();
             settings::sure(&to.at.window, title, says, Button::new("Continue", true).default(), cx, move |cx| {
-                if workspace.personal {
-                    crate::cloud::add_extra_usage(cx);
-                    return row.told().done(json!({"opened": settings::PAYMENT_PAGE}));
-                }
                 settings::pay(row, workspace, settings::Buying::Credits, cx)
             })
         })
@@ -817,8 +810,6 @@ mod tests {
         for (link, request, said) in [
             (&own, json!({"do": "newWorkspace"}), "needs name"),
             (&own, json!({"do": "rename", "name": "X", "workspace": "Nowhere"}), "no such workspace"),
-            (&own, json!({"do": "leaveWorkspace"}), "can’t be left"),
-            (&own, json!({"do": "invite", "who": "@lee"}), "only the person’s own"),
             (&team, json!({"do": "invite", "who": "Lee"}), "email address or a @handle"),
             (&team, json!({"do": "remove", "who": "Lee"}), "no such person"),
             (&team, json!({"do": "remove", "who": "me"}), "no such person"),

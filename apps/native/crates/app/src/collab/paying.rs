@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 const GROUP: &str = "Cloud Storage";
 
-/// The credits a team's plan gives everyone in it, and what an owner bought
+/// The credits a plan gives everyone in the workspace, and what an owner bought
 /// past them.
 pub fn credit_rows(billing: &Billing, owner: bool) -> Vec<Value> {
     const CREDITS: &str = "Credits";
@@ -97,7 +97,7 @@ pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> Str
     // Only an owner chooses how much, and pays for it.
     let sold = at.role == WorkspaceRole::Owner
         && extra.cents_per_gb.is_some()
-        && at.plan.as_deref() == Some(super::TEAM_PLAN);
+        && at.plan.as_deref() == Some(super::AERO);
     if !sold && extra.limit == 0 && extra.stored == 0 {
         return rows;
     }
@@ -203,10 +203,8 @@ pub fn ask_limit(who: For, extra: ExtraStorage, chosen: Option<u64>, workspace: 
 fn plan_words(billing: &Billing, workspace: &Workspace, next: Option<&str>) -> Words<Option<String>> {
     let now = billing.plan.as_ref();
     let on = |id: &str| now.is_some_and(|plan| plan.id == id);
-    let title = if workspace.personal { "Change Plan".to_owned() } else { format!("Change {} Plan", super::whose(&workspace.name)) };
-    let mut words = Words::new(title, "You see what it costs before anything changes.");
+    let mut words = Words::new(format!("Change {} Plan", super::whose(&workspace.name)), "You see what it costs before anything changes.");
     let mut plans: Vec<(String, String, u64)> = (billing.plans.iter())
-        .filter(|plan| workspace.personal || plan.id == super::TEAM_PLAN)
         .map(|plan| (plan.id.clone(), plan.name.clone(), plan.price_cents))
         .collect();
     // Theirs, though nobody can start it any more.
