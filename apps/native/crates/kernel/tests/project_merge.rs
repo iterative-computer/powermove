@@ -15,7 +15,7 @@ use pm_kernel::commands::layers::{AddLayer, LayerPatch, ParentChange};
 use pm_kernel::commands::media::MediaCommand;
 use pm_kernel::commands::properties::{PropertyCommand, SetProperty};
 use pm_kernel::commands::vector::VectorCommand;
-use pm_kernel::project_merge::{Choice, Conflict, ConflictKind, Merged, common, merge};
+use pm_kernel::project_merge::{Choice, Conflict, ConflictKind, Merged, alike, common, merge};
 use pm_kernel::{
     Command, CommentCommand, DocumentStore, EffectCommand, GroupCommand, LayerCommand, Origin,
 };
@@ -1342,7 +1342,10 @@ fn real_projects_edited_on_both_sides() {
 fn two_versions_both_have_never_settle_what_the_sides_differ_in() {
     let named = |name: Option<&str>| {
         let mut store = base();
-        apply(&mut store, name.map_or_else(|| delete("b"), |name| rename("b", name)));
+        apply(
+            &mut store,
+            name.map_or_else(|| delete("b"), |name| rename("b", name)),
+        );
         tree(&value(&store))
     };
     let was = tree(&value(&base()));
@@ -1352,12 +1355,19 @@ fn two_versions_both_have_never_settle_what_the_sides_differ_in() {
         (Some("One"), None),
     ] {
         let all = [one, other, Some("B"), Some("New")];
-        for (ours, theirs) in all.iter().flat_map(|ours| all.map(|theirs| (*ours, theirs))) {
+        for (ours, theirs) in all
+            .iter()
+            .flat_map(|ours| all.map(|theirs| (*ours, theirs)))
+        {
             let sides = [&named(ours), &named(theirs)];
             let had = common(&was, &named(one), &named(other), sides).unwrap();
             let merged = merge(&had, sides[0], sides[1], &BTreeMap::new()).unwrap();
             let asked = merged.conflicts.len();
-            assert_eq!(asked, usize::from(ours != theirs), "{one:?} {other:?}: {ours:?} {theirs:?}");
+            assert_eq!(
+                asked,
+                usize::from(ours != theirs),
+                "{one:?} {other:?}: {ours:?} {theirs:?}"
+            );
             assert_eq!(&merged.files, sides[0]);
         }
     }
@@ -1366,5 +1376,102 @@ fn two_versions_both_have_never_settle_what_the_sides_differ_in() {
     apply(&mut other, rename("a", "Theirs"));
     let other = tree(&value(&other));
     let had = common(&was, &named(Some("One")), &other, [&was, &other]).unwrap();
-    assert_eq!(had, merge(&was, &named(Some("One")), &other, &BTreeMap::new()).unwrap().files);
+    assert_eq!(
+        had,
+        merge(&was, &named(Some("One")), &other, &BTreeMap::new())
+            .unwrap()
+            .files
+    );
+}
+
+/// Two versions that took in the same thing, which isn't here, with changes of
+/// their own: only what they have alike was surely in it.
+#[test]
+fn what_nobody_can_tell_was_in_common_is_asked_about() {
+    let named = |name: Option<&str>| {
+        let mut store = base();
+        apply(
+            &mut store,
+            name.map_or_else(|| delete("b"), |name| rename("b", name)),
+        );
+        tree(&value(&store))
+    };
+    let was = tree(&value(&base()));
+    let all = [None, Some("B"), Some("One"), Some("Other")].map(|name| (name, named(name)));
+    let pairs = || {
+        all.iter()
+            .flat_map(|one| all.iter().map(move |other| (one, other)))
+    };
+    for (one, other) in pairs().filter(|(one, other)| (one.0, other.0) != (None, None)) {
+        for (ours, theirs) in pairs() {
+            let sides = [&ours.1, &theirs.1];
+            let had = alike(&was, &one.1, &other.1, sides).unwrap();
+            let merged = merge(&had, sides[0], sides[1], &BTreeMap::new()).unwrap();
+            let names = format!("{:?} {:?}: {:?} {:?}", one.0, other.0, ours.0, theirs.0);
+            let settled = one == other && (ours == one || theirs == one);
+            let asked = usize::from(ours != theirs && !settled);
+            assert_eq!(merged.conflicts.len(), asked, "{names}");
+            let now = if settled && ours == one {
+                sides[1]
+            } else {
+                sides[0]
+            };
+            assert_eq!(&merged.files, now, "{names}");
+        }
+    }
+}
+
+/// The same with an effect of a layer, which is in a list.
+#[test]
+fn what_nobody_can_tell_is_asked_about_by_each_thing_in_a_list() {
+    let with = |effects: &[&str]| {
+        let mut store = base();
+        effects
+            .iter()
+            .for_each(|id| apply(&mut store, glow("a", id, None)));
+        tree(&value(&store))
+    };
+    let (was, more, less) = (with(&[]), with(&["x", "y"]), with(&["x"]));
+    for sides in [[&more, &less], [&less, &more]] {
+        let had = alike(&was, &more, &less, sides).unwrap();
+        let merged = merge(&had, sides[0], sides[1], &BTreeMap::new()).unwrap();
+        let conflict = one(&merged);
+        assert_eq!(
+            (conflict.kind, conflict.path.last()),
+            (ConflictKind::Deleted, Some(&"y".into()))
+        );
+    }
+}
+
+/// Whatever the four are, there is a version to merge from, and what the two
+/// have alike and only one side has another way now is as that side has it.
+#[test]
+fn what_nobody_can_tell_never_stops_a_merge() {
+    let mut asked = 0;
+    for seed in 0..40 {
+        let mut dice = Dice(seed);
+        let was = base();
+        let mut made = |from: &DocumentStore, count: usize| {
+            let mut store = DocumentStore::new_untitled(value(from));
+            edits(&mut store, &mut dice, count);
+            store
+        };
+        let hidden = made(&was, 4);
+        let (one, other) = (made(&hidden, 3), made(&hidden, 3));
+        let (ours, theirs) = (made(&one, 3), made(&other, 3));
+        let [was, one, other, ours, theirs] =
+            [&was, &one, &other, &ours, &theirs].map(|store| tree(&value(store)));
+        let had = alike(&was, &one, &other, [&ours, &theirs]).unwrap();
+        let merged = merge(&had, &ours, &theirs, &BTreeMap::new()).unwrap();
+        joined(&merged);
+        let turned = alike(&was, &one, &other, [&theirs, &ours]).unwrap();
+        assert_eq!(had, turned, "{seed}");
+        let answers = merged
+            .conflicts
+            .iter()
+            .map(|conflict| (conflict.id.clone(), Choice::Theirs));
+        joined(&merge(&had, &ours, &theirs, &answers.collect()).unwrap());
+        asked += merged.conflicts.len();
+    }
+    assert!(asked > 10, "{asked}");
 }

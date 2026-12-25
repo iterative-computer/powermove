@@ -186,7 +186,7 @@ impl Shared<'_> {
             other = self.again(&other, &undone, answers, &mut conflicts)?;
             // As the last merge of the two had it.
             was = self.again(&was, &had, &Answers::default(), &mut Conflicts::default())?;
-            let shown = |files: &Files, of| self.history.commit_merge(files.clone(), [of], &self.author(), "Pulled again");
+            let shown = |files: &Files, of| self.history.commit_merge(files.clone(), [of], None, &self.author(), "Pulled again");
             (sides.base, sides.theirs) = (Some(shown(&was, base)?), shown(&other, theirs)?);
         }
         let merged = project_merge::merge(&was, &mine, &other, &answers.project).map_err(media::here)?;
@@ -208,11 +208,8 @@ impl Shared<'_> {
         let label = format!("{MERGED}{name}");
         // The others never see what came before the project was shared.
         let related = self.history.merge_base(ours, theirs)?.is_some();
-        let parents = if related { vec![ours, theirs] } else { vec![ours] };
-        let to = self.history.commit_merge(files.clone(), parents, &self.author(), &label)?;
-        if !related {
-            self.history.stands_for(to, theirs)?;
-        }
+        let (parents, whole) = if related { (vec![ours, theirs], None) } else { (vec![ours], Some(theirs)) };
+        let to = self.history.commit_merge(files.clone(), parents, whole, &self.author(), &label)?;
         if let Some(out) = self.history.taken_out_by(from, &open, to, ours)? {
             let told = format!("{} {into}", out.restore);
             if !self.told()?.contains(&told) {

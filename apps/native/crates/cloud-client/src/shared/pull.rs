@@ -284,10 +284,6 @@ impl Shared<'_> {
             Some(from) => self.history.merge_base(from, cloud)?.is_some(),
             None => true,
         };
-        if !related {
-            // It may have been started again since this Mac last looked.
-            self.know(&link, &refs)?;
-        }
         let base = from.map(|from| self.base(from, cloud)).transpose()?.flatten();
         let theirs = match base {
             // Nothing new in the project itself.
@@ -351,17 +347,14 @@ impl Shared<'_> {
             known.entries.retain(|id, _| !uses.joining.contains(id));
             files.insert(EXTENSIONS.into(), known.bytes());
             files.insert(FONTS.into(), canonical(&fonts.to_value()));
-            let parents = if related { vec![from, cloud] } else { vec![cloud] };
-            self.history.commit_merge(files.clone(), parents, &self.author(), &label)?
+            let (parents, whole) = if related { (vec![from, cloud], None) } else { (vec![cloud], Some(from)) };
+            self.history.commit_merge(files.clone(), parents, whole, &self.author(), &label)?
         } else if let Some(from) = from.filter(|_| base != from) {
             files.clone_from(&ours);
             from
         } else {
             cloud
         };
-        if let Some(from) = from.filter(|_| !related) {
-            self.history.stands_for(to, from)?;
-        }
         let (arrived, not_here) = self.bring_files(&link, &own, &files)?;
 
         // Everything is here. From the last look on, nothing may have moved.
