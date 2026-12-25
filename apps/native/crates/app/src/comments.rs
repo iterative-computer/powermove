@@ -16,7 +16,7 @@ use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens};
 use pm_kernel::{
     Call, Caller, CommentAuthor, CommentCommand, CommentFile, KernelHandle, NewComment, Published,
-    Reply, Request, WriteBody,
+    Reply, Request, WriteBody, project_files::Sources,
 };
 use pm_shell::kit::{Kit, Recipes, ink};
 use pm_shell::motion::Motion;
@@ -172,7 +172,8 @@ pub(crate) fn read(p: &Published, time: f64) -> Vec<Thread> {
                         Some(CommentFile {
                             name: string(f, "name")?,
                             mime: string(f, "type").unwrap_or_default(),
-                            path: string(f, "path")?,
+                            // One of someone else's may not be here yet.
+                            path: string(f, "path").unwrap_or_default(),
                             note: string(f, "note"),
                         })
                     })
@@ -1161,6 +1162,12 @@ impl CommentsSurface {
                 .spawn(async move {
                     let published = kernel.published(&project).ok_or("No open project")?;
                     let (command, folder) = plan(&published);
+                    if let CommentCommand::Add(new) = &command
+                        && !new.files.is_empty()
+                    {
+                        let links = new.files.iter().map(|file| PathBuf::from(&file.path)).collect();
+                        kernel.brought(&project, &Sources { links, ..Sources::default() });
+                    }
                     let call = Call::Transact {
                         label: Some(command.label()),
                         body: WriteBody::Commands(vec![command.into()]),
@@ -1538,7 +1545,7 @@ impl CommentsSurface {
         }
         chips
     }
-    /// A file's row; a click shows it in Quick Look.
+    /// A file's row; a click shows it in Quick Look, once it is here.
     fn chip(
         &self,
         id: String,
@@ -1550,6 +1557,11 @@ impl CommentsSurface {
     ) -> AnyElement {
         let t = &self.tokens;
         let (path, name) = (PathBuf::from(&file.path), file.name.clone());
+        let here = path.is_file();
+        let says = match here {
+            true => format!("Preview {label}"),
+            false => format!("{label}, not here yet"),
+        };
         div()
             .flex()
             .items_center()
@@ -1566,11 +1578,18 @@ impl CommentsSurface {
                     .items_center()
                     .gap(px(t.space.sm))
                     .px(px(t.space.sm))
-                    .role(Role::Button)
-                    .aria_label(format!("Preview {label}"))
+                    .aria_label(says)
                     .child(kit.symbol(symbol, t.metrics.symbol_inline, Weight::Regular, t.colors.secondary))
                     .child(div().flex_1().min_w_0().truncate().text_role(t, Text::Caption).child(label))
-                    .on_click(move |_, _, _| crate::quick_look::show_at(vec![(path.clone(), name.clone())], 0)),
+                    .when(!here, |d| {
+                        let coming = div().flex_none().text_role(t, Text::Caption);
+                        d.child(coming.text_color(rgb(t.colors.muted)).child("Not here yet"))
+                    })
+                    .when(here, |d| {
+                        d.role(Role::Button).on_click(move |_, _, _| {
+                            crate::quick_look::show_at(vec![(path.clone(), name.clone())], 0)
+                        })
+                    }),
             )
             .children(remove)
             .into_any_element()

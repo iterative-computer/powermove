@@ -9,6 +9,8 @@
 //! `PM_COLLAB_PROJECT`: also share a copy of this `.pmv`, back and forth.
 #[path = "collaboration/branches.rs"]
 mod branches;
+#[path = "collaboration/comments.rs"]
+mod comments;
 #[path = "collaboration/copies.rs"]
 mod copies;
 #[path = "collaboration/from_here.rs"]
@@ -658,7 +660,13 @@ fn names(project: &Value) -> BTreeMap<String, String> {
 }
 /// What the two would draw from: the edit without what is each Mac's own.
 fn drawn(desk: &Desk) -> Value {
-    let project = pm_model::json::parse_bytes(desk.project().to_string().as_bytes()).unwrap();
+    let mut project = desk.project();
+    // Whose files they are is where they are; what is in them is the same.
+    let threads = project["comments"].as_array_mut().into_iter().flatten();
+    for file in threads.filter_map(|thread| thread["files"].as_array_mut()).flatten() {
+        file.as_object_mut().unwrap().retain(|name, _| name != "sha256" && name != "length");
+    }
+    let project = pm_model::json::parse_bytes(project.to_string().as_bytes()).unwrap();
     let facts = pm_model::shared_tree::Facts { id: Some("shared".into()), ..Default::default() };
     let files = pm_model::shared_tree::split_with(&project, &facts).unwrap().files;
     let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();

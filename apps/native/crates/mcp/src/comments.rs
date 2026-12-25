@@ -58,7 +58,15 @@ pub fn list(root: &Node) -> Vec<Value> {
             out.insert("resolvedBy".into(), t["resolvedBy"].clone());
             out.insert("messages".into(), t["messages"].clone());
             out.insert("drawing".into(), json!(t["ink"].as_array().is_some_and(|ink| !ink.is_empty())));
-            out.insert("files".into(), json!(t["files"].as_array().cloned().unwrap_or_default()));
+            let mut files = t["files"].as_array().cloned().unwrap_or_default();
+            for file in &mut files {
+                // One of someone else's may not be here yet.
+                let here = file["path"].as_str().is_some_and(|path| std::path::Path::new(path).is_file());
+                if let Some(file) = file.as_object_mut().filter(|_| !here) {
+                    file.remove("path");
+                }
+            }
+            out.insert("files".into(), json!(files));
             Some(Value::Object(out))
         })
         .collect()

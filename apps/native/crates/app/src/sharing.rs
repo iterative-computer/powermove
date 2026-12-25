@@ -595,6 +595,9 @@ impl Controller {
                         this.bring_rest(cx);
                     }
                     this.show_footage(cx);
+                    if let Some(comments) = &this.builtins.comments {
+                        comments.update(cx, |_, cx| cx.notify());
+                    }
                 }
                 cx.notify();
             });

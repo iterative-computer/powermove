@@ -263,7 +263,7 @@ impl Shared<'_> {
         }
         media::keep(&self.history, new.keys())?;
         self.history.came(&Default::default(), &new.keys().map(ToString::to_string).collect())?;
-        new.retain(|_, file| file.kind == media::Kind::Footage);
+        new.retain(|_, file| matches!(file.kind, media::Kind::Footage | media::Kind::Comment));
         let at = |(sha256, file): (Sha256, media::Named)| {
             let to = media::footage(self.profile, &sha256, &file.name);
             (sha256, to)
