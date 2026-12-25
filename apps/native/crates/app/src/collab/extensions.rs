@@ -20,7 +20,7 @@ use pm_ext_history::{
 use pm_project_history::Sidecar;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Mutex,
 };

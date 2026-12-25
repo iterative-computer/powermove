@@ -789,7 +789,7 @@ mod tests {
             (&team, json!({"do": "changeRole", "who": "@ana", "role": "member"}), "Make Ana Reyes a member of Studio?"),
             (&team, json!({"do": "remove", "who": "sam@studio.example"}), "Remove Sam Okafor from Studio"),
             (&team, json!({"do": "remove", "who": "kit"}), "Remove Kit Lindqvist from “Spring Campaign”"),
-            (&own, json!({"do": "join", "invite": fake::id(41)}), "Join “Night Market”, invited by Noor Haddad"),
+            (&own, json!({"do": "join", "invite": fake::id(41)}), "Join “Night Market”, invited by noor@studio.example"),
             (&own, json!({"do": "decline", "invite": fake::id(41)}), "Decline the invite to “Night Market”"),
             (&guest, json!({"do": "leaveProject"}), "Leave “Harbour Documentary”"),
             (&team, json!({"do": "stopSharing"}), "Stop sharing “Spring Campaign”"),

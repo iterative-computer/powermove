@@ -37,7 +37,8 @@ fn session() -> (McpSession, Arc<App>, tempfile::TempDir) {
     let mut host = Automation::new(profile.path().into(), profile.path().join("exports")).unwrap();
     host.create_project(&json!({"name": "Synthetic sharing"})).unwrap();
     let app = Arc::new(App::default());
-    (host.sharing, host.surfaces) = (Some(app.clone()), Some(app.clone()));
+    host.sharing = Some(app.clone());
+    host.surfaces = Some(app.clone());
     let mut session = McpSession::new(Arc::new(Mutex::new(host)));
     session.dispatch("start_session", &json!({"prompt": "Synthetic sharing"})).unwrap();
     app.called();
