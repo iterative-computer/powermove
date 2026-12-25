@@ -7,6 +7,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use pm_ext_history::origin::{Origin, Runs};
 use pm_model::{Node, NodeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,6 +47,10 @@ pub struct Entry {
     pub bytes: usize,
     pub items: Vec<Usage>,
     pub status: Status,
+    /// It holds a guest's change no member has accepted: where it was packed
+    /// it ran in the sandbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unaccepted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -290,13 +295,22 @@ impl Bundle {
                 bytes: 0,
                 items: items.into_iter().collect(),
                 status: Status::Unavailable,
+                unaccepted: false,
             };
             if store.is_some_and(|m| m["redistributable"] != true) {
                 entry.status = Status::StoreOnly;
             } else if let Some(found) =
                 found.filter(|_| manifest.is_some() && !unavailable.contains(&id))
             {
-                if let Ok(files) = project_tree(&found.directory) {
+                let origin = Origin::of(&found.directory);
+                let read = project_tree(&found.directory).ok().and_then(|files| {
+                    let about = files.iter().map(|(path, data)| (path.as_str(), data.as_slice()));
+                    let runs = origin.may_run(about).ok()?;
+                    Some((files, runs))
+                });
+                // One that may not run here is packed for nobody else.
+                if let Some((files, runs)) = read {
+                    entry.unaccepted = runs == Runs::Unaccepted;
                     let bytes: usize = files.values().map(Vec::len).sum();
                     if valid_package(&entry, &files) && total + bytes <= MAX_BUNDLE_BYTES {
                         entry.bytes = bytes;
@@ -487,9 +501,10 @@ impl Bundle {
     }
 
     /// What this Mac packs already runs here, so its own project never asks.
-    pub fn trust_all(&self, profile: &Path) {
-        for id in self.packages.keys() {
-            let _ = self.trust(id, profile);
+    /// What ran in the sandbox alone is no more trusted for it.
+    pub fn trust_own(&self, profile: &Path) {
+        for entry in self.entries.iter().filter(|entry| !entry.unaccepted) {
+            let _ = self.trust(&entry.id, profile);
         }
     }
 

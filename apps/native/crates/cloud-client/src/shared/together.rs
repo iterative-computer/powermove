@@ -62,7 +62,7 @@ impl Shared<'_> {
             .map(|extension| {
                 let copied = joined.get(&extension.cloud_id).map(|joined| &joined.own);
                 let own = copied.unwrap_or(&extension.cloud_id);
-                let mine = (registry.library_folder(own.as_str()))
+                let mine = (registry.library_folder(None, own.as_str()))
                     .and_then(|folder| registry.find(&folder))
                     .is_some_and(|found| found.place == Place::Library);
                 Joining {
@@ -125,7 +125,7 @@ impl Shared<'_> {
     ) -> Step<Vec<String>> {
         let readers = self.transfer.ask(|_| self.cloud.link_readers(own, workspace, team))?;
         let registry = self.registry()?;
-        let (name, _) = registry.team(team.as_str()).ok_or(Error::Unexpected)?;
+        let name = registry.team(workspace.as_str(), team.as_str()).ok_or(Error::Unexpected)?;
         let question = Question::KeepTogether {
             extension: name.to_owned(),
             readers: readers.clone(),
@@ -173,15 +173,16 @@ impl Shared<'_> {
         answers: &Answers,
     ) -> Step<()> {
         let (registry, history) = (self.registry()?, self.extensions());
-        if registry.library_folder(team.as_str()).is_some() {
+        let absent = || Error::Here("This extension isn’t on this Mac yet.".into());
+        let link = self.link()?.ok_or_else(absent)?;
+        let workspace = &link.workspace;
+        if registry.library_folder(Some(workspace.as_str()), team.as_str()).is_some() {
             // The two are one already.
             return Ok(());
         }
-        let known = registry.team(team.as_str());
-        let known = known.and_then(|(id, at)| Some((ExtensionId::new(id)?, Uuid::new(at)?)));
-        let absent = || Error::Here("This extension isn’t on this Mac yet.".into());
-        let (name, workspace) = known.ok_or_else(absent)?;
-        let shelf = self.library(team, &name)?;
+        let name = registry.team(workspace.as_str(), team.as_str()).and_then(ExtensionId::new);
+        let name = name.ok_or_else(absent)?;
+        let shelf = self.library(Some(workspace), team, &name)?;
         if !shelf.folder.is_dir() {
             return Err(absent().into());
         }
@@ -215,7 +216,7 @@ impl Shared<'_> {
             }
         }
         let readers = match together {
-            true => Some(self.readers(&workspace, team, &own, answers)?),
+            true => Some(self.readers(workspace, team, &own, answers)?),
             false => None,
         };
         if there.is_none() {
@@ -229,11 +230,8 @@ impl Shared<'_> {
             self.mac.extensions_changed();
         }
         if let Some(readers) = readers {
-            self.link_pair(&workspace, team, &own, &readers)?;
-            // Another project's team is followed at that one's next pull.
-            if let Some(link) = self.link()?.filter(|link| link.workspace == workspace) {
-                self.follow_links(&link, &self.refs(&link)?, answers)?;
-            }
+            self.link_pair(workspace, team, &own, &readers)?;
+            self.follow_links(&link, &self.refs(&link)?, answers)?;
         }
         Ok(())
     }
@@ -252,11 +250,16 @@ impl Shared<'_> {
             .map(|(team, _)| team)
             .collect();
         for team in &ended {
-            shelve(self.profile, &registry, team, &|take| self.mac.take(take))?;
+            shelve(self.profile, &registry, workspace, team, &|take| self.mac.take(take))?;
         }
         self.change_registry(|registry| {
-            ended.iter().for_each(|team| registry.keep_separate(team));
-            registry.set_workspace(self.id(), workspace)
+            ended.iter().for_each(|team| registry.keep_separate(workspace, team));
+            // One made from another workspace's still means that one's by
+            // what it uses, until this library has them (`use_instead`).
+            if registry.workspace(self.id()).is_none() {
+                registry.set_workspace(self.id(), workspace)?;
+            }
+            Ok(())
         })?;
         for pair in links.iter().filter(|pair| pair.team.workspace_id == link.workspace) {
             let line = refs.extensions.iter().find(|line| line.id == pair.team.id);
@@ -267,7 +270,7 @@ impl Shared<'_> {
                 let mut there = roots.iter().rev().map(|root| root.join(pair.extension_id.as_str()));
                 there.find(|folder| registry.find(folder).is_some_and(|found| found.cloud_id.starts_with("ext_")))
             };
-            let own = registry.library_folder(pair.id.as_str()).or_else(named);
+            let own = registry.library_folder(None, pair.id.as_str()).or_else(named);
             let own = own.and_then(|own| Some((registry.find(&own)?.cloud_id, own)));
             let done = registry.together(workspace).any(|(team, _)| team == pair.team.id.as_str());
             if let (Some(line), Some((id, own)), false) = (line, own, done)
@@ -289,8 +292,8 @@ impl Shared<'_> {
         answers: &Answers,
     ) -> Step<()> {
         let (history, workspace) = (self.extensions(), link.workspace.as_str());
-        let shelf = self.library(&line.id, &line.extension_id)?;
-        let own_folder = self.library(own, &line.extension_id)?;
+        let shelf = self.library(Some(&link.workspace), &line.id, &line.extension_id)?;
+        let own_folder = self.library(None, own, &line.extension_id)?;
         let edited = |loaded: &Loaded| {
             let by = Author::person(None);
             history.record(&loaded.key, &loaded.folder, &by, "Edited on this Mac")
@@ -332,8 +335,8 @@ impl Shared<'_> {
             }
         }
         self.change_registry(|registry| {
-            registry.put_team(line.id.as_str(), line.extension_id.as_str(), workspace)?;
-            registry.keep_together(line.id.as_str(), own.as_str());
+            registry.put_team(workspace, line.id.as_str(), line.extension_id.as_str())?;
+            registry.keep_together(workspace, line.id.as_str(), own.as_str());
             Ok(())
         })?;
         self.mac.extensions_changed();
@@ -342,29 +345,31 @@ impl Shared<'_> {
 }
 
 /// The person's copy is about to be no longer kept together with the team's
-/// `team`: nothing changed the team's own folder meanwhile, so it gets the
+/// `team` of `workspace`: nothing changed the team's own folder meanwhile, so it gets the
 /// version of the team's line the person's has, and projects go on with that.
 pub(crate) fn shelve(
     profile: &Path,
     registry: &Registry,
+    workspace: &str,
     team: &str,
     take: &dyn Fn(&Take<'_>) -> std::result::Result<Taken, String>,
 ) -> Result<()> {
-    let own = registry.library_folder(team).and_then(|own| registry.find(&own));
-    let (Some((id, workspace)), Some(own)) = (registry.team(team), own) else {
+    let own = registry.library_folder(Some(workspace), team).and_then(|own| registry.find(&own));
+    let (Some(id), Some(own)) = (registry.team(workspace, team), own) else {
         return Ok(());
     };
     let history = History::new(profile);
     let Some(newest) = history.line(&own.key, workspace)? else {
         return Ok(());
     };
-    let root = profile.join(registry::TEAM).join(team);
-    let key = pm_ext_history::key(&root.join(id), id);
+    let folder = registry.shelf(workspace, team, id)?;
+    let root = folder.parent().ok_or(Error::Unexpected)?;
+    let key = pm_ext_history::key(&folder, id);
     if history.line(&key, workspace)? != Some(newest) {
         history.copy_history(&history.lock()?, &own.key, newest, &key, workspace)?;
     }
     let choices = Choices::default();
-    let taken = take(&Take { root: &root, id, key: &key, line: workspace, choices: &choices, by: &Author::app(), message: "Pulled" });
+    let taken = take(&Take { root, id, key: &key, line: workspace, choices: &choices, by: &Author::app(), message: "Pulled" });
     // One edited there before the two were one: the next pull asks about it.
     taken.map(|_| ()).map_err(Error::Here)
 }

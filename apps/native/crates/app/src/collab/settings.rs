@@ -226,7 +226,7 @@ pub fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
                 let extension = line.map(|line| line.extension_id.to_string());
                 let name = extension.as_deref().map(called);
                 let newest = line.filter(|line| line.tree == version.tree).and_then(|line| line.by.at);
-                let made = newest.or_else(|| made(version.id.as_str(), &version.tree.to_string()));
+                let made = newest.or_else(|| made(id.as_str(), version.id.as_str(), &version.tree.to_string()));
                 Blocked {
                     version: ExtensionTree::new(&version.id, version.tree),
                     extension: extension.unwrap_or_default(),

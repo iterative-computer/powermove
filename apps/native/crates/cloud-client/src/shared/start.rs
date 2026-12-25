@@ -2,7 +2,6 @@
 //! already finds it again on another Mac.
 use super::{
     Link, Loaded, Pull, Pulled, Shared,
-    lines::HELD,
     media::{Places, here, named, point},
     together::{self, Joined},
 };
@@ -16,7 +15,7 @@ use crate::{
         sync::{LineMove, Newest, Restart},
     },
 };
-use pm_ext_history::{Author, Choices, ObjectId, registry};
+use pm_ext_history::{Author, Choices, HELD, ObjectId, registry};
 use pm_model::{
     Value,
     container::{ReadOptions, read_container},
@@ -129,6 +128,13 @@ fn link_to(sidecar: &mut Sidecar, project: &Project) {
 }
 /// The sidecar's member for what the file held when it was made.
 const ARRIVING: &str = "arriving";
+
+/// An extension the project loads from now on.
+pub(super) struct Instead {
+    copy: Loaded,
+    /// In place of this copy of the project's own.
+    of: Option<String>,
+}
 
 impl Shared<'_> {
     /// The workspace's project for this one, new in it until it is pushed.
@@ -281,7 +287,12 @@ impl Shared<'_> {
     }
     /// Gives a team a copy of an extension of this person's own: another one
     /// from here on.
-    pub(super) fn copy_to_team(&self, link: &Link, loaded: &Loaded, together: bool) -> Result<()> {
+    pub(super) fn copy_to_team(
+        &self,
+        link: &Link,
+        loaded: &Loaded,
+        together: bool,
+    ) -> Result<Instead> {
         let cloud_id = registry::new_id()?;
         let joined = Joined {
             own: together::cloud_id(loaded)?,
@@ -290,21 +301,21 @@ impl Shared<'_> {
         let team = ExtensionCloudId::new(&cloud_id).ok_or(Error::Unexpected)?;
         self.set_joined(&team, Some(joined))?;
         let shelf = self.change_registry(|registry| {
-            registry.put_team(&cloud_id, &loaded.id, link.workspace.as_str())
+            registry.put_team(link.workspace.as_str(), &cloud_id, &loaded.id)
         })?;
         let copy = Loaded {
-            key: format!("{cloud_id}~{}", loaded.id),
+            key: pm_ext_history::key(&shelf, &loaded.id),
             cloud_id,
             folder: shelf,
             ..loaded.clone()
         };
         self.start_line(loaded, &copy.key)?;
         self.fill(&copy, HELD, &self.author())?;
-        self.use_instead(&copy)
+        Ok(Instead { copy, of: None })
     }
     /// Makes an extension of another library, or this project's copy of one,
     /// an extension this project alone has.
-    pub(super) fn hold_here(&self, loaded: &Loaded) -> Result<()> {
+    pub(super) fn hold_here(&self, loaded: &Loaded) -> Result<Instead> {
         let cloud_id = registry::new_id()?;
         let id = ExtensionCloudId::new(&cloud_id).ok_or(Error::Unexpected)?;
         let name = ExtensionId::new(&loaded.id).ok_or(Error::Unexpected)?;
@@ -318,14 +329,12 @@ impl Shared<'_> {
         };
         self.start_line(loaded, &copy.key)?;
         self.fill(&copy, HELD, &self.author())?;
-        self.use_instead(&copy)?;
-        self.change_registry(|registry| {
-            registry.end_copy(self.id(), &loaded.cloud_id);
-            if before != Some(false) {
-                registry.trust_copy(self.id(), &cloud_id, loaded.tree)?;
-            }
-            Ok(())
-        })
+        if before != Some(false) {
+            self.change_registry(|registry| {
+                registry.trust_copy(self.id(), &cloud_id, loaded.tree)
+            })?;
+        }
+        Ok(Instead { copy, of: Some(loaded.cloud_id.clone()) })
     }
     /// Has the shared history start again from its newest version. What came
     /// before can't be read by anyone from then on, and the cloud deletes it
@@ -395,18 +404,18 @@ impl Shared<'_> {
         loaded: &Loaded,
     ) -> Result<()> {
         let shelf = self.change_registry(|registry| {
-            registry.put_team(existing.as_str(), &loaded.id, link.workspace.as_str())
+            registry.put_team(link.workspace.as_str(), existing.as_str(), &loaded.id)
         })?;
         let copy = Loaded {
             cloud_id: existing.to_string(),
-            key: format!("{existing}~{}", loaded.id),
+            key: pm_ext_history::key(&shelf, &loaded.id),
             folder: shelf,
             tree: newest.tree.0,
             ..loaded.clone()
         };
         self.fetch_line(link, &copy.key, newest.commit.0)?;
         self.fill(&copy, link.workspace.as_str(), &self.author())?;
-        self.use_instead(&copy)
+        self.use_instead(link, &[Instead { copy, of: None }])
     }
     fn fill(&self, copy: &Loaded, line: &str, by: &Author) -> Result<()> {
         let taken = self.take_line(copy, line, copy.tree, by, &Choices::default());
@@ -416,12 +425,24 @@ impl Shared<'_> {
             _ => Err(Error::Here("The extension’s folder has other files in it.".into())),
         }
     }
-    fn use_instead(&self, loaded: &Loaded) -> Result<()> {
+    /// The project loads these from now on, and what it uses means what it
+    /// does in `link`'s workspace. One write: with only a part of it done,
+    /// the others would mean nothing.
+    pub(super) fn use_instead(&self, link: &Link, all: &[Instead]) -> Result<()> {
         self.change_registry(|registry| {
+            registry.set_workspace(self.id(), link.workspace.as_str())?;
+            if all.is_empty() {
+                return Ok(());
+            }
             let mut uses = registry.uses(self.id()).cloned().unwrap_or_default();
-            // In place of any other of its name: a project loads one.
-            uses.retain(|_, id| *id != loaded.id);
-            uses.insert(loaded.cloud_id.clone(), loaded.id.clone());
+            for Instead { copy, of } in all {
+                // In place of any other of its name: a project loads one.
+                uses.retain(|_, id| *id != copy.id);
+                uses.insert(copy.cloud_id.clone(), copy.id.clone());
+                if let Some(of) = of {
+                    registry.end_copy(self.id(), of);
+                }
+            }
             registry.set_uses(self.id(), uses)
         })
     }

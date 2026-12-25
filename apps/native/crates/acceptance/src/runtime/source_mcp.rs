@@ -4,7 +4,7 @@ use pm_mcp::extensions::ExtensionHost;
 use serde_json::{Value, json};
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 /// The app's extension host without compilation: forking only copies files.
@@ -25,7 +25,7 @@ impl ExtensionHost for Sources {
     fn manifest(&self, raw: &Value) -> Result<Value, String> {
         pm_compat_runner::manifest::parse(raw)
     }
-    fn check(&self, _: &Path, _: &Value) -> Result<(), String> {
+    fn check(&self, _: &pm_ext_history::origin::Origin, _: &Value) -> Result<(), String> {
         Ok(())
     }
     fn reload(&self, _: &[String]) {}
