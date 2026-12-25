@@ -243,15 +243,19 @@ pub fn library(library: &Syncing<'_>, args: &Value) -> pm_mcp::Result<Value> {
     let shown = |all: Vec<&library::Asked>| -> Vec<Value> {
         all.into_iter().map(|asked| asked.question.show()).collect()
     };
+    let mut questions = shown(others);
+    if synced.approve {
+        questions.push(json!({ "kind": "approveThisMac", "extensions": synced.waits }));
+    }
     let mut said = json!({
         "workspace": library.name,
         "id": library.workspace,
         "status": match synced.standing {
-            Standing::Off | Standing::Elsewhere => "off",
+            Standing::Off => "off",
             Standing::Paused => "paused",
             Standing::On if !conflicts.is_empty() => "conflicts",
-            Standing::On if !others.is_empty() => "needsPerson",
-            Standing::On => "synced",
+            _ if !questions.is_empty() => "needsPerson",
+            _ => "synced",
         },
         "sent": synced.sent,
         "arrived": synced.arrived,
@@ -262,9 +266,9 @@ pub fn library(library: &Syncing<'_>, args: &Value) -> pm_mcp::Result<Value> {
         "fromStore": synced.install.len(),
         "later": synced.later,
         "conflicts": shown(conflicts),
-        "questions": shown(others),
+        "questions": questions,
     });
-    if said["status"] == "off" || synced.asks.iter().any(|asked| !matches!(asked.question, library::Question::Conflicts(_))) {
+    if said["status"] == "off" || said["questions"] != json!([]) {
         said["person"] = json!(PERSON);
     }
     Ok(said)

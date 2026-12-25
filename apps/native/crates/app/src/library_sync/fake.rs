@@ -21,8 +21,8 @@ use std::{collections::BTreeMap, sync::Mutex};
 use std::{cell::RefCell, rc::Rc};
 
 /// The states [`show`] knows; any other is a Library that isn't synced.
-pub const STATES: [&str; 16] = [
-    "off", "free", "elsewhere", "paused", "on", "stays-here", "store", "removed", "together", "offline", "failed",
+pub const STATES: [&str; 18] = [
+    "off", "free", "elsewhere", "approve", "another-mac", "paused", "on", "stays-here", "store", "removed", "together", "offline", "failed",
     "readers", "from-mac", "conflicts", "others", "share",
 ];
 /// The workspace made with the account, and Studio.
@@ -40,7 +40,7 @@ pub fn show(state: &str) {
     *SHOWN.lock().unwrap() = Some(Made { state: state.into(), on: stands_on(state) });
 }
 fn stands_on(state: &str) -> bool {
-    !matches!(state, "off" | "free" | "elsewhere" | "together")
+    !matches!(state, "off" | "together")
 }
 pub(super) fn shown() -> bool {
     SHOWN.lock().unwrap().is_some()
@@ -77,8 +77,8 @@ fn everyone() -> Vec<Value> {
 fn library(made: &Made) -> Library {
     let day = "2026-12-01T09:30:00.000Z";
     let macs = match &*made.state {
-        "elsewhere" => vec![json!({ "id": id(3), "name": "Mac Studio", "fingerprint": "0", "joinedAt": day })],
-        _ => vec![],
+        "free" | "approve" => vec![],
+        _ => vec![json!({ "id": id(3), "name": "Mac Studio", "fingerprint": "0" })],
     };
     let links = match &*made.state {
         "together" => vec![json!({
@@ -129,11 +129,14 @@ fn question(state: &str) -> Option<Question> {
         "readers" => Question::Readers(readers()),
         "share" => Question::Share { extensions: vec![extension(74, "light-leaks")], people: people() },
         "from-mac" => Question::FromMac {
-            mac: id(3),
+            mac: Some(id(3)),
             name: "MacBook Air".into(),
             extensions: vec![name("kinetic-type"), name("soft-glow")],
             store: false,
         },
+        "another-mac" => {
+            Question::FromMac { mac: None, name: String::new(), extensions: vec![name("kinetic-type")], store: false }
+        }
         "conflicts" => {
             let clash = |id: &str, path: &str| Clash {
                 id: id.into(),
@@ -151,14 +154,19 @@ fn question(state: &str) -> Option<Question> {
 fn synced(made: &Made, answers: &Answers) -> Synced {
     let mut out = Synced {
         standing: match &*made.state {
-            _ if !made.on && made.state == "elsewhere" => Standing::Elsewhere,
             _ if !made.on => Standing::Off,
+            "free" => Standing::Off,
+            "elsewhere" => Standing::Elsewhere,
             "paused" => Standing::Paused,
             _ => Standing::On,
         },
         library: Some(library(made)),
+        approve: matches!(&*made.state, "elsewhere" | "approve"),
         ..Synced::default()
     };
+    if made.state == "approve" {
+        out.waits.extend([name("kinetic-type"), name("soft-glow")]);
+    }
     // What others did is there to be taken either way.
     if made.state == "others" {
         out.changed.insert(glow().cloud_id);
@@ -235,7 +243,7 @@ fn run(ask: &Ask) -> Result<Done> {
         _ if made.state == "offline" => return Err(Error::Offline),
         _ if made.state == "failed" => return Err(Error::Here("Your extensions folder can’t be read.".into())),
         Ask::TurnOn(answers) => {
-            let macs = if made.state == "elsewhere" { vec!["Mac Studio".into()] } else { vec![] };
+            let macs = library(made).macs.into_iter().map(|mac| mac.name).collect();
             let question = Question::TurnOn { workspace: "Studio".into(), macs, extensions: 3, reaches: reaches() };
             if let Some(asked) = asked(question, answers) {
                 return Ok(Done::Question(asked));

@@ -12,7 +12,7 @@ use crate::{
 use gpui::{App, AppContext as _, Context, Global, WeakEntity};
 use pm_cloud_client::{
     Cloud, Error,
-    person::{Key, Person},
+    person::Keys,
     shared::{
         Answers, Arrived, Asked, Found, GuestChange, NotHere, Pull, Pulled, Push, Pushed, Sent, Settled,
         Shared, State,
@@ -33,6 +33,7 @@ use pm_project_history::ProjectHistory;
 use pm_protocol::priority::ExportSettings;
 use pm_text::project_fonts::FontsLock;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
@@ -169,7 +170,7 @@ impl Status {
 struct Sharing {
     /// By the session's project.
     projects: BTreeMap<String, Status>,
-    keys: BTreeMap<String, Arc<dyn Key>>,
+    keys: RefCell<BTreeMap<String, Keys>>,
     /// Shared projects being opened here, by document id.
     receiving: BTreeMap<String, Project>,
     /// Whether the person plays or exports: transfers go slow meanwhile.
@@ -183,7 +184,7 @@ pub fn init(cx: &mut App) {
     }
     cx.set_global(Sharing {
         projects: BTreeMap::new(),
-        keys: BTreeMap::new(),
+        keys: Default::default(),
         receiving: BTreeMap::new(),
         busy: Arc::default(),
     });
@@ -242,34 +243,29 @@ pub fn look_at_all(cx: &mut App) {
 pub fn status<'a>(project: &str, cx: &'a App) -> Option<&'a Status> {
     cx.try_global::<Sharing>()?.projects.get(project)
 }
-/// The person's key at this Mac, for `account`. Debug builds and tests only
-/// pretend: they never show a prompt or make a key.
-pub(crate) fn key(profile: &Path, account: &str, cx: &mut App) -> Arc<dyn Key> {
-    let keys = &mut cx.global_mut::<Sharing>().keys;
-    keys.entry(account.to_owned()).or_insert_with(|| new_key(profile, account)).clone()
+/// This Mac's keys for `account`. Debug builds and tests only pretend: they
+/// never show a prompt or make a key.
+pub(crate) fn keys(profile: &Path, account: &str, cx: &App) -> Keys {
+    let mut keys = cx.global::<Sharing>().keys.borrow_mut();
+    keys.entry(account.to_owned()).or_insert_with(|| new_keys(profile, account)).clone()
 }
 #[cfg(not(debug_assertions))]
-fn new_key(profile: &Path, account: &str) -> Arc<dyn Key> {
-    Arc::new(pm_cloud_client::person::Enclave::new(profile, account))
+fn new_keys(profile: &Path, account: &str) -> Keys {
+    use pm_cloud_client::person::Enclave;
+    Keys { person: Arc::new(Enclave::new(profile, account)), sync: Arc::new(Enclave::quiet(profile, account)) }
 }
-/// `PM_NATIVE_PRETEND_KEYS=<folder>` keeps one for each account there, so a
+/// `PM_NATIVE_PRETEND_KEYS=<folder>` keeps those of each account there, so a
 /// scratch profile is the same Mac at every launch.
 #[cfg(debug_assertions)]
-fn new_key(_: &Path, account: &str) -> Arc<dyn Key> {
+fn new_keys(_: &Path, account: &str) -> Keys {
     use pm_cloud_client::person::Pretend;
-    let kept = std::env::var_os("PM_NATIVE_PRETEND_KEYS").map(|folder| {
-        Pretend::kept(&Path::new(&folder).join(account)).expect("the folder of pretend keys")
-    });
-    Arc::new(kept.unwrap_or_default())
-}
-/// The key this Mac signs the account's Library with, asking nobody.
-#[cfg(not(debug_assertions))]
-pub(crate) fn library_key(profile: &Path, account: &str) -> Arc<dyn Key> {
-    Arc::new(pm_cloud_client::person::Enclave::quiet(profile, account))
-}
-#[cfg(debug_assertions)]
-pub(crate) fn library_key(profile: &Path, account: &str) -> Arc<dyn Key> {
-    new_key(profile, account)
+    let new = |name: &str| {
+        let kept = std::env::var_os("PM_NATIVE_PRETEND_KEYS").map(|folder| {
+            Pretend::kept(&Path::new(&folder).join(name)).expect("the folder of pretend keys")
+        });
+        Arc::new(kept.unwrap_or_default())
+    };
+    Keys { person: new(account), sync: new(&format!("{account}.sync")) }
 }
 
 /// What only this window knows of its project.
@@ -316,7 +312,7 @@ impl Controller {
         let account = crate::cloud::shared_account(cx)?;
         Some(Here {
             cloud: crate::collab::cloud(cx)?,
-            key: key(&self.profile, &account.id, cx),
+            keys: keys(&self.profile, &account.id, cx),
             account,
             mac: self.open_project()?,
             transfer: Transfer::new(cx.global::<Sharing>().busy.clone()),

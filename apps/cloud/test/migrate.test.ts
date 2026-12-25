@@ -93,14 +93,17 @@ real('a Library that was its person’s is their default workspace’s, with the
   await db.query(`insert into workspace_extensions (workspace_id, id, extension_id, commit) values ($1, 'ext_t', 'glow', $2)`, [studio, 'b'.repeat(40)]);
   await db.query(`insert into library_links (user_id, id, extension_id, workspace_id, team_id) values ('ann', $1, 'glow', $2, 'ext_t')`, [glow, studio]);
 
-  await migrate(own as string);
+  await migrate(own as string, { until: '0027_every_workspace_has_a_library' });
   expect(await rows('select workspace_id, user_id, on_since is not null as on from libraries order by user_id')).toEqual([{ workspace_id: ann, user_id: 'ann', on: true }, { workspace_id: bo, user_id: 'bo', on: false }]);
   expect(await rows('select id, workspace_id, user_id from library_macs')).toEqual([{ id: mac, workspace_id: ann, user_id: 'ann' }]);
   expect(await rows('select user_id, items, revision, mac from store_lists')).toEqual([{ user_id: 'ann', items: [{ edited: true }], revision: 3, mac }]);
   expect(await rows('select home_id, workspace_id from library_links')).toEqual([{ home_id: ann, workspace_id: studio }]);
   expect(await rows('select removed_by, removed_role from workspace_extensions order by id')).toEqual([{ removed_by: 'ann', removed_role: 'owner' }, { removed_by: null, removed_role: null }]);
+  // What that Mac moved is its approved key's from then on, and its person's sync is on.
+  await migrate(own as string);
+  expect(await rows('select user_id, revision, mac from store_lists')).toEqual([{ user_id: 'ann', revision: 3, mac: key }]);
+  expect(await rows('select off_at from libraries')).toEqual([{ off_at: null }, { off_at: null }]);
   // Out of the workspace, nothing of theirs syncs it or is kept together with it.
   await db.query(`delete from workspace_members where workspace_id = $1`, [ann]);
-  expect([await rows(`select 1 from libraries where user_id = 'ann'`), await rows('select 1 from library_macs'), await rows('select 1 from library_links')]).toEqual([[], [], []]);
-  expect(await rows('select revision, mac from store_lists')).toEqual([{ revision: 3, mac: null }]);
+  expect([await rows(`select 1 from libraries where user_id = 'ann'`), await rows('select 1 from library_links')]).toEqual([[], []]);
 });

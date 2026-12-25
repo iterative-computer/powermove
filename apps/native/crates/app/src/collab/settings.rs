@@ -183,10 +183,12 @@ pub fn refresh(cx: &mut App) {
                 match read {
                     Ok(read) => {
                         // The plan it was waiting for.
-                        if read.billing.as_ref().is_some_and(Billing::subscribed) {
-                            page.paying.take_if(|(id, buying)| *buying && *id == about.as_str());
-                        }
+                        let subscribed = read.billing.as_ref().is_some_and(Billing::subscribed);
+                        let paid = subscribed && page.paying.take_if(|(id, buying)| *buying && *id == about.as_str()).is_some();
                         (page.read, page.error) = (Some(read), None);
+                        if paid {
+                            crate::library_sync::sync(cx);
+                        }
                     }
                     Err(error) => page.error = Some(super::why(&error)),
                 }
@@ -511,6 +513,9 @@ impl Shown<'_> {
         if shown < all.len() {
             let more = row("extensions", EXTENSIONS, &format!("{} More", all.len() - shown), "action");
             rows.push(button(more, "extensions", "Show All", Value::Null));
+        }
+        if all.is_empty() {
+            rows.extend(self.library.as_ref().and_then(|library| library.none()));
         }
         rows.extend(self.library.iter().flat_map(|library| library.under()));
         rows
@@ -1084,7 +1089,7 @@ fn change_mac(row: For, mac: Mac, approve: bool, at: At, cx: &mut App) {
         let buttons = vec![Button::new("Approve", true).default(), Button::new("Cancel", false).cancel()];
         let answer = Alert::new(
             format!("Does “{}” show {shown}?", mac.name),
-            "Approve it only if it is yours and shows the same code. It can then invite, join and share code as you.",
+            "Approve it only if it is yours and shows the same code. It can then invite, join and share code as you, and keeps your extensions.",
             buttons,
         )
         .sheet(&at.window);

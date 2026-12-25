@@ -9,8 +9,8 @@ use crate::{
 };
 use pm_cloud_client::{
     Cloud,
-    library::{Folders, Macs, Syncing, note_workspaces},
-    person::{Key, Person},
+    library::{Folders, Syncing, ThisMac, note_workspaces},
+    person::Person,
     shared::{Account, Take, Taken},
     transfer::Transfer,
     wire::{Uuid, people::Workspace},
@@ -61,12 +61,10 @@ pub fn put_back(profile: &Path, id: &str) -> Result<(), String> {
 }
 
 pub struct OwnLibrary {
-    /// Signed for by `macs` ([`Cloud::from_macs`]).
+    /// Signs as `mac` ([`Cloud::from_mac`]).
     pub cloud: Cloud,
     pub account: Account,
-    /// The person's, which asks them.
-    pub key: Arc<dyn Key>,
-    pub macs: Arc<Macs>,
+    pub mac: Arc<ThisMac>,
     pub profile: PathBuf,
     pub kernel: KernelHandle,
     pub app: Arc<dyn Running>,
@@ -85,7 +83,7 @@ impl OwnLibrary {
     }
     /// The one of `all` the list of Store extensions goes with.
     pub fn with_store<'w>(&self, all: &'w [Workspace]) -> Option<&'w Uuid> {
-        all.iter().map(|x| &x.id).find(|id| self.macs.at(id).joined())
+        all.iter().map(|x| &x.id).find(|id| self.mac.at(id).on())
     }
     /// Blocks as long as `work` does, on a thread of its own: never on the
     /// main thread. `store`: as [`Syncing::store`].
@@ -100,7 +98,7 @@ impl OwnLibrary {
             let person = Person {
                 cloud: &self.cloud,
                 account: &self.account.id,
-                key: &*self.key,
+                keys: &self.mac.keys,
             };
             work(&Syncing {
                 workspace: &workspace.id,
@@ -110,7 +108,8 @@ impl OwnLibrary {
                 profile: &self.profile,
                 account: &self.account,
                 person: (by == By::Person).then_some(person),
-                mac: &self.macs.at(&workspace.id),
+                keys: &self.mac.keys,
+                mac: &self.mac.at(&workspace.id),
                 folders: self,
                 transfer: &self.transfer,
                 still: self.still,

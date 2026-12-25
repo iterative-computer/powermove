@@ -146,10 +146,10 @@ export async function abortUpload(data: Data, { MEDIA }: Buckets, access: Place,
 }
 
 /** Forgets an upload, and deletes its bytes unless they became a file's. Its row is locked until they are gone, so that it
-    can't be finished meanwhile. */
-export async function dropUpload(data: Data, bucket: R2Bucket, { id, key, multipartId }: Pick<Upload, 'id' | 'key' | 'multipartId'>): Promise<void> {
+    can't be finished meanwhile. `when`: what must still be true of it (`uploads`) by then. */
+export async function dropUpload(data: Data, bucket: R2Bucket, { id, key, multipartId }: Pick<Upload, 'id' | 'key' | 'multipartId'>, when = sql`true`): Promise<void> {
   await data.tx(async (tx) => {
-    if (!rowsOf(await tx.execute(sql`select 1 from uploads where id = ${id}::uuid for update`)).length) return;
+    if (!rowsOf(await tx.execute(sql`select 1 from uploads where id = ${id}::uuid and ${when} for update`)).length) return;
     const [used] = await tx.select({ key: mediaBlobs.key }).from(mediaBlobs).where(eq(mediaBlobs.key, key)).limit(1);
     if (!used) {
       // Refused once the parts became a file, or R2 gave up on them itself.

@@ -7,31 +7,33 @@ import { BlockedVersion, ClearedVersion, ExtensionCloudId, Exposure, LineMove, S
    draw from too. Everyone in the workspace reads all of it, adds to it and changes it; a guest reads what their project uses
    and never comes here. An extension is at home in one workspace, and in another it is a copy with an id of its own.
 
-   Sync is each person's own, for each workspace they are in: their Macs join, and what one of them moves the others take by
-   themselves. What anybody else moved never runs by itself: it is there to be pulled (`LibraryLine.yours`).
+   Sync is each person's own, for each workspace they are in: on wherever the plan has it, until they turn it off there, which
+   nothing but they turns on again. What one of their Macs moves the others take by themselves. What anybody else moved never
+   runs by itself: it is there to be pulled (`LibraryLine.yours`).
 
-   While a person syncs a workspace's Library, a line of it moves in their name only from a Mac that joined: by Push here, and
-   by a project's Push and Restart as well. A Mac joins with a key of its own for that workspace, which signs without asking
-   so that sync can go on by itself, and a yes from its person key (person.ts), whose rules for a new Mac, a lost one and a
-   removed one are therefore the rules here: a key that joined with it ends with it.
+   A Mac of theirs is one they approved (person.ts), so the rules there for a new Mac, a lost one and a removed one are the
+   rules here. It signs what it moves with its `syncKey`, which asks nobody, so that sync goes on by itself. Once they have
+   one, a line of a Library they sync moves in their name only with such a signature: by Push here, and by a project's Push
+   and Restart as well. Before that whatever holds their sign-in may move it, and no Mac takes it by itself: there is only
+   the one, or another they didn't approve.
 
-   Each such request carries `X-Powermove-Mac: <mac id>.<time>.<signature>`, the time in milliseconds and within five
-   minutes of the server's, the signature as in person.ts over the UTF-8 bytes of
-   "powermove-mac\n1\n<mac id>\n<user id>\n<time>\n<METHOD>\n<path>\n<SHA-256 of the body, hex>".
-   Without a good one: `mac_required` 403. So is a Library push with one that isn't good, though its person doesn't sync.
+   The signature is `X-Powermove-Mac: <syncKey>.<time>.<signature>`, the time in milliseconds and within five minutes of the
+   server's, the rest as in person.ts over the UTF-8 bytes of
+   "powermove-mac\n1\n<user id>\n<time>\n<METHOD>\n<path>\n<SHA-256 of the body, hex>".
+   Where one is needed and there is no good one: `mac_required` 403.
 
    Objects go up and down as a project's do. These are the same requests as in `Sync`, with
    `/v2/workspaces/:workspaceId/library` in place of the project: /missing (objects), /objects, /uploads and its parts (kind
    `object`), /objects/list, /objects/fetch. What is there counts as the workspace's storage.
 
-   Without a plan that hosts (`WorkspaceDto.hosts`), joining and pushing are `plan_required` 402. Reading, stopping and links
-   go on, and everything stays. Whoever leaves the workspace, or is removed, reads nothing of it any more; their Macs and links
-   there end, and what they added stays. */
+   Without a plan that hosts (`WorkspaceDto.hosts`), starting and pushing are `plan_required` 402. Reading, stopping and links
+   go on, and everything stays. Whoever leaves the workspace, or is removed, reads nothing of it any more; their links there
+   end, and what they added stays. */
 export const LIBRARY_MAC_HEADER = 'X-Powermove-Mac';
 
-/** The caller's Mac that moved something or stood for it later (Push), by the key it signed with. Null: another person's
-    doing, or moved while the caller didn't sync and no Mac has stood for it since. `asks`: that Mac was let in by email with no approved one left, so another Mac asks its person before taking
-    this. */
+/** The caller's Mac that moved something or stood for it later (Push), as in `PersonKeys`. Null: another person's doing, or
+    moved with the sign-in alone and no Mac has stood for it since. `asks`: that Mac was let in by email with no approved one
+    left, so another Mac asks its person before taking this. */
 const Mover = z.object({ id: Uuid, name: z.string(), asks: z.boolean() }).nullable();
 export const LibraryLine = z.object({
   id: ExtensionCloudId, extensionId: z.string(), commit: Sha1, tree: Sha1, /** Whose change the newest version is. */ by: Stamp, mac: Mover,
@@ -44,7 +46,7 @@ export const LibraryLine = z.object({
 export type LibraryLine = z.infer<typeof LibraryLine>;
 const StoreItem = z.object({ repoId: Uuid, release: Uuid, /** Changed on a Mac; the changes stay there. */ edited: z.boolean().default(false) });
 
-/** Guests who read an extension: a change to it reaches them. `told`: this was named to the caller since their sync began. */
+/** Guests who read an extension: a change to it reaches them. `told`: this was named to the caller since sync was last off. */
 export const LibraryReaders = Exposure.pick({ projectId: true, name: true, guests: true }).extend({
   workspaceId: Uuid, extensions: z.array(z.object({ id: ExtensionCloudId, extensionId: z.string() })), told: z.boolean(),
 });
@@ -60,10 +62,10 @@ export type LibraryLink = z.infer<typeof LibraryLink>;
 
 export const LibraryState = z.object({
   workspaceId: Uuid,
-  /** The caller turned sync on here and didn't stop it. */
-  on: z.boolean(), /** The plan includes it. */ included: z.boolean(),
-  /** The caller's own that joined here. */
-  macs: z.array(z.object({ id: Uuid, name: z.string(), fingerprint: z.string(), joinedAt: IsoDate })),
+  /** The caller didn't turn sync off here. It goes on while the plan includes it. */
+  on: z.boolean(), included: z.boolean(),
+  /** The caller's approved Macs, the same in every workspace. */
+  macs: z.array(z.object({ id: Uuid, name: z.string(), fingerprint: z.string() })),
   extensions: z.array(LibraryLine), blocked: z.array(BlockedVersion), cleared: z.array(ClearedVersion),
   /** The Store extensions the caller has installed: theirs alone, and one list whichever workspace it is asked in. */
   store: z.object({ revision: z.number().int().nonnegative(), items: z.array(StoreItem), at: IsoDate.nullable(), mac: Mover }),
@@ -86,19 +88,19 @@ export const Library = {
   Get: { Req: Req(In), Res: LibraryState },
   /** GET …/library/extensions/:id/history?before=<commit>, newest first, 200 at a time. */
   History: { Req: Req(Own, z.object({ before: Sha1.optional() })), Res: z.object({ commits: z.array(z.object({ commit: Sha1, tree: Sha1, by: Stamp, mac: Mover })), next: Sha1.nullable() }) },
-  /** POST …/library/macs, with `sync_library` from this Mac's person key. The first one turns the caller's sync on.
-      `publicKey`: P-256, as in `PersonKeys.Add`. `readers`: `people` and `readers` of `LibraryState`; `changed` 409 when they
-      are others by now. */
-  Join: { Req: Req(In, Empty, z.object({ publicKey: z.string().regex(/^[A-Za-z0-9_-]{87}$/), readers: Shown.default([]) })), Res: z.object({ macId: Uuid, library: LibraryState }) },
-  /** POST …/library/stop, with `stop_library_sync`: every Mac of the caller's leaves. What was synced stays. */
+  /** POST …/library/start: on again, on all the caller's Macs. `readers`: `people` and `readers` of `LibraryState`; `changed`
+      409 when they are others by now. With `sync_library`, as Stop is with `stop_library_sync`, once a Mac of theirs is
+      approved: before that nothing they moved reaches another by itself. */
+  Start: { Req: Req(In, Empty, z.object({ readers: Shown.default([]) })), Res: LibraryState },
+  /** POST …/library/stop: off, on all the caller's Macs. What was synced stays. */
   Stop: { Req: Req(In), Res: LibraryState },
   /**
    * POST …/library/push. Lines and the Store list together, or nothing. Each line moves as in a project's push, only
    * from what this Mac last saw and only forward. `removed`: taken out of the Library, from the version this Mac last saw;
-   * a later move puts it back. `store` replaces the list if it is still at `from`, and only from a Mac that joined.
+   * a later move puts it back. `store` replaces the list if it is still at `from`, and only from an approved Mac.
    *
-   * A Mac that joined stands for the versions its request names: one the caller moved before any Mac of theirs did, `from`
-   * and `to` both its commit, has that Mac from then on, so their other Macs take it.
+   * An approved Mac stands for the versions its request names: one the caller moved with the sign-in alone, `from` and `to`
+   * both its commit, has that Mac from then on, so their other Macs take it.
    *
    * `library_moved` 409 carries the state as it is. `new_readers` 409 names projects whose guests this would reach that the
    * person was never told of: show them, then push again with their ids in `told`. `needs_yes` as in a project's push, and

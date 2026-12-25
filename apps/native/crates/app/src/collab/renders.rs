@@ -119,10 +119,10 @@ pub fn accept(
     let Some(account) = crate::cloud::shared_account(cx) else {
         return accepted(Err(Error::SignedOut), cx);
     };
-    let key = crate::sharing::key(&profile, &account.id, cx);
+    let keys = crate::sharing::keys(&profile, &account.id, cx);
     let (at, of) = (profile.clone(), project.clone());
     let yes = move |cloud: &Cloud| {
-        let person = Person { cloud, account: &account.id, key: &*key };
+        let person = Person { cloud, account: &account.id, keys: &keys };
         let renderer = Renderer { cloud, profile: &at, transfer: &Transfer::default(), project: &of };
         let request = renderer.accept(&person, &shown)?;
         let left = Left { account: account.id.clone(), project: of.id.clone(), id: request.id.clone() };

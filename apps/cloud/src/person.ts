@@ -36,14 +36,14 @@ export const importKey = (publicKey: string) => crypto.subtle.importKey('raw', b
 /** Whether this key signed this message. */
 export const signedBy = async (publicKey: string, signature: string, message: string) =>
   crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await importKey(publicKey), bytes(signature), new TextEncoder().encode(message));
-/** What a person compares on two Macs. */
-export async function fingerprint(publicKey: string): Promise<string> {
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes(publicKey)));
+/** What a person compares on two Macs: of both its keys, so that letting one in is a yes to the two. */
+export async function fingerprint({ publicKey, syncKey }: Pick<KeyRow, 'publicKey' | 'syncKey'>): Promise<string> {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array([...bytes(publicKey), ...bytes(syncKey)])));
   return Array.from(hash.slice(0, 6), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 export async function toKey(row: KeyRow, now = new Date()): Promise<PersonKey> {
   return {
-    id: row.id, name: row.name, fingerprint: await fingerprint(row.publicKey), state: !row.usableAt ? 'asking' : row.recovered && row.usableAt > now ? 'waiting' : 'approved',
+    id: row.id, name: row.name, fingerprint: await fingerprint(row), state: !row.usableAt ? 'asking' : row.recovered && row.usableAt > now ? 'waiting' : 'approved',
     createdAt: row.createdAt.toISOString(), usableAt: row.usableAt?.toISOString() ?? null, lastUsedAt: row.lastUsedAt?.toISOString() ?? null, recovered: row.recovered,
   };
 }

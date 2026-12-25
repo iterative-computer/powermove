@@ -17,7 +17,7 @@ mod steps;
 use pm_agents::inference::{PowermoveAccount, Session};
 use pm_cloud_client::{
     Cloud,
-    person::{Action, Person, Pretend},
+    person::{Action, Keys, Person, Pretend},
     shared::{
         Account, Answers, Arrived, Pull, Pulled, Push, Pushed, Question, Reply, Sent, Shared,
         State, receive,
@@ -268,6 +268,7 @@ struct MacAt(
     Arc<Pretend>,
     Arc<Mutex<Weak<App>>>,
     Arc<library::Own>,
+    Keys,
 );
 impl MacAt {
     /// One that nobody approved yet.
@@ -275,13 +276,15 @@ impl MacAt {
         Self::blank_on(world, who, tempfile::tempdir().unwrap())
     }
     fn blank_on(world: &World, who: &Who, disk: tempfile::TempDir) -> Self {
+        let person = Arc::<Pretend>::default();
         let mac = Self(
             Arc::new(disk),
             who.clone(),
             world.origin,
+            person.clone(),
             Arc::default(),
             Arc::default(),
-            Arc::default(),
+            Keys { person, sync: Arc::new(Pretend::default()) },
         );
         mac.signed_in()
     }
@@ -291,19 +294,21 @@ impl MacAt {
     /// With all it keeps in `disk`.
     fn on(world: &World, who: &Who, disk: tempfile::TempDir) -> Self {
         let mac = Self::blank_on(world, who, disk);
-        // It may approve things once the code mailed to them is typed here.
-        let cloud = mac.cloud();
-        let person = mac.person(&cloud);
-        let asked = person.add("Mac").unwrap();
-        cloud.send_mac_code(&asked.id).unwrap();
-        let mail = world.does("code", json!({ "email": who.email }));
-        cloud.confirm_mac(&asked.id, mail["code"].as_str().unwrap()).unwrap();
+        mac.lets_itself_in(world);
         mac
+    }
+    /// With the code mailed to its person, typed here.
+    fn lets_itself_in(&self, world: &World) {
+        let cloud = self.cloud();
+        let asked = self.person(&cloud).add("Mac").unwrap();
+        cloud.send_mac_code(&asked.id).unwrap();
+        let mail = world.does("code", json!({ "email": self.1.email }));
+        cloud.confirm_mac(&asked.id, mail["code"].as_str().unwrap()).unwrap();
     }
     /// The same Mac with nothing of the app's on it but in `disk`.
     fn again(&self, disk: tempfile::TempDir) -> Self {
-        let app = Arc::default();
-        let mac = Self(Arc::new(disk), self.1.clone(), self.2, self.3.clone(), app, self.5.clone());
+        let (app, keys) = (Arc::default(), self.6.clone());
+        let mac = Self(Arc::new(disk), self.1.clone(), self.2, self.3.clone(), app, self.5.clone(), keys);
         mac.signed_in()
     }
     fn signed_in(self) -> Self {
@@ -327,13 +332,13 @@ impl MacAt {
         let account = Arc::new(SignedIn(self.2, self.1.token.clone()));
         let calls = AccountTransport::new(self.2, account, "99.0.0");
         let line = Line(library::Line(calls, self.5.clone()), steps.clone());
-        Cloud::new(Arc::new(line)).from_macs(self.macs())
+        Cloud::new(Arc::new(line)).from_mac(self.this())
     }
     fn person<'a>(&'a self, cloud: &'a Cloud) -> Person<'a> {
         Person {
             cloud,
             account: &self.1.account.id,
-            key: &*self.3,
+            keys: &self.6,
         }
     }
     fn file(&self, name: &str, project: &Value) -> PathBuf {
@@ -398,7 +403,7 @@ impl MacAt {
             here: Here {
                 cloud: self.watched(&steps),
                 account: self.1.account.clone(),
-                key: self.3.clone(),
+                keys: self.6.clone(),
                 mac: OpenProject {
                     kernel,
                     session,
@@ -460,13 +465,13 @@ impl Desk {
         &self,
         work: impl FnOnce(&Shared<'_>) -> pm_cloud_client::Result<T> + Send,
     ) -> pm_cloud_client::Result<T> {
-        let Here { cloud, account, key, mac, transfer } = &self.here;
+        let Here { cloud, account, keys, mac, transfer } = &self.here;
         roomy(|| {
             work(&Shared {
                 cloud,
                 profile: &self.profile,
                 account,
-                person: Some(Person { cloud, account: &account.id, key: &**key }),
+                person: Some(Person { cloud, account: &account.id, keys }),
                 history: ProjectHistory::open(&self.profile, &mac.project)?,
                 mac: &Watched(mac, &self.steps),
                 transfer,
