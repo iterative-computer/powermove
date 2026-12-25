@@ -70,8 +70,9 @@ pub(crate) fn deliver(
         let _ = fs::remove_dir_all(&folder);
         if let Err(trouble) = draw(renderer, request, &folder, drawn, busy) {
             let _ = fs::remove_dir_all(&folder);
-            let Trouble::Failed(reason, media, why) = trouble else {
-                return Err(Error::Stopped);
+            let (reason, media, why) = match trouble {
+                Trouble::Failed(reason, media, why) => (reason, media, why),
+                Trouble::Cut(why) => return Err(why),
             };
             let project = &renderer.project.id;
             let told = renderer.cloud.fail_render(project, &request.id, reason, &media);
@@ -86,7 +87,8 @@ pub(crate) fn deliver(
     Ok(done)
 }
 enum Trouble {
-    Stopped,
+    /// It was stopped, or the cloud is away: nobody is told that it failed.
+    Cut(Error),
     Failed(RenderFailure, Vec<Sha256>, String),
 }
 impl From<std::io::Error> for Trouble {
@@ -107,7 +109,10 @@ fn draw(
 ) -> std::result::Result<(), Trouble> {
     let failed = |reason, why: String| Trouble::Failed(reason, vec![], why);
     let out = (renderer.set_out(request, folder))
-        .map_err(|error| failed(RenderFailure::Failed, error.to_string()))?;
+        .map_err(|error| match error {
+            error if error.passes() || matches!(error, Error::Stopped) => Trouble::Cut(error),
+            error => failed(RenderFailure::Failed, error.to_string()),
+        })?;
     if !out.missing.is_empty() {
         let why = files_missing(out.missing.iter().map(|file| &*file.name));
         let media = out.missing.into_iter().map(|file| file.sha256).collect();
@@ -177,7 +182,7 @@ fn draw(
     });
     child.wait()?;
     if stopped() {
-        return Err(Trouble::Stopped);
+        return Err(Trouble::Cut(Error::Stopped));
     }
     end.unwrap_or_else(|| Err(failed(RenderFailure::Stopped, "The render stopped by itself.".into())))?;
     fs::write(folder.join("ready"), [])?;
