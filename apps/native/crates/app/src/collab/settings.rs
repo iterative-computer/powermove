@@ -396,7 +396,10 @@ impl Shown<'_> {
             let mut which = row("which", WORKSPACE, "Workspace", "choice");
             which["value"] = json!(self.at.id.as_str());
             which["options"] = (self.workspaces.iter())
-                .map(|w| json!({"v": w.id.as_str(), "label": w.name}))
+                .map(|w| {
+                    let deleted = if w.deleted_at.is_some() { " (Deleted)" } else { "" };
+                    json!({"v": w.id.as_str(), "label": format!("{}{deleted}", w.name)})
+                })
                 .collect();
             rows.push(which);
         }
@@ -1341,6 +1344,9 @@ mod tests {
             .map(|r| r["id"].as_str().unwrap())
             .collect();
         assert_eq!(shown, ["workspaces.which", "workspaces.restore"]);
+        let all = find(&rows, "which").unwrap()["options"].as_array().unwrap();
+        let deleted: Vec<&str> = (all.iter().filter_map(|o| o["label"].as_str())).filter(|l| l.ends_with(" (Deleted)")).collect();
+        assert_eq!((deleted.len(), all.len() > 1), (1, true));
     }
     #[test]
     fn a_suspended_workspace_only_says_so_and_what_it_pays() {
