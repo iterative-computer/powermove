@@ -1,5 +1,5 @@
 //! What a push sends of a history and a pull adds to it.
-use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Sidecar, Version, past::stands_for, storage};
+use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Sidecar, Version, past::{commit_for, stands_for}, storage};
 use pm_ext_history::repo::Repo;
 use pm_model::shared_tree::LOCKS;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -145,20 +145,19 @@ impl ProjectHistory {
             return Ok(head);
         }
         let tree = repo.version(head)?.tree;
-        let one = repo.commit(tree, cloud.as_slice(), author, message)?;
+        let one = commit_for(&repo, Some(head), tree, cloud.as_slice(), author, message)?;
         repo.flush(tree, Some(head), one)?;
-        stands_for(&repo, one, head)?;
         repo.point(&main, one, Some(head))?;
         Ok(one)
     }
     /// Makes the version the shared history starts again from: the files of
-    /// `from`, with nothing before it. It is to be sent; this Mac goes on
-    /// from it by pulling it, as the others do.
+    /// `from`, with nothing before it, though it says what it holds. It is to
+    /// be sent; this Mac goes on from it by pulling it, as the others do.
     pub fn restart_from(&self, from: ObjectId, author: &Author, message: &str) -> Result<ObjectId> {
         let _held = self.lock()?;
         let repo = self.existing()?;
         let tree = repo.version(from)?.tree;
-        let one = repo.commit(tree, &[], author, message)?;
+        let one = commit_for(&repo, Some(from), tree, &[], author, message)?;
         repo.flush(tree, Some(from), one)?;
         Ok(one)
     }
