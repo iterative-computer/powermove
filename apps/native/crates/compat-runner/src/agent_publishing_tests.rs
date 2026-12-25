@@ -52,7 +52,8 @@ impl ExtensionHost for Host {
         }
         Ok(raw.clone())
     }
-    fn check(&self, dir: &Path, manifest: &Value) -> std::result::Result<(), String> {
+    fn check(&self, draft: &pm_ext_history::origin::Origin, manifest: &Value) -> std::result::Result<(), String> {
+        let dir = draft.files();
         let entry = manifest["entry"].as_str().unwrap_or("index.ts");
         let source = fs::read_to_string(dir.join(entry)).map_err(|_| format!("missing {entry}"))?;
         if source.contains("syntax error") {
@@ -744,7 +745,8 @@ fn an_agent_in_a_shared_project_edits_the_copy_it_loads() {
     let held = f.host.hold().unwrap();
     let shelf = Registry::change(profile, &held, |r| {
         r.set_uses("project-a", [(STUDIO.to_owned(), "glow".to_owned())].into())?;
-        r.put_team(STUDIO, "glow", "w1")
+        r.set_workspace("project-a", "w1")?;
+        r.put_team("w1", STUDIO, "glow")
     })
     .unwrap();
     drop(held);

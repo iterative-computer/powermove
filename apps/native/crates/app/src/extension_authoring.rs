@@ -3,7 +3,8 @@
 //! compiles and activates staged code before it is promoted. Runs on MCP
 //! workers, never on the main thread.
 use pm_builtins::{BUILTIN_PANELS, Builtins, is_protected_surface};
-use pm_compat_runner::{CompatRunner, ext_write, manifest};
+use pm_compat_runner::{CompatRunner, ext_write, host::confined_definitions, manifest};
+use pm_ext_history::origin::{Origin, Runs};
 use pm_mcp::{effect::compile_program, extensions::ExtensionHost};
 use pm_protocol::definitions::DefinitionSnapshot;
 use pm_runtime_v8::{Evaluation, Ticket};
@@ -120,6 +121,8 @@ const PACK: &[(&str, &str)] = &[
 ];
 const HANDOFF_GUIDE: &str = include_str!("../../../js/compat/api-pack/HANDOFF.md");
 const ACTIVATION: Duration = Duration::from_secs(10);
+/// How long a start in the sandbox may take, its helper's included.
+const CONFINED: Duration = Duration::from_secs(20);
 
 pub struct AppExtensions {
     profile: PathBuf,
@@ -169,8 +172,8 @@ impl ExtensionHost for AppExtensions {
     fn manifest(&self, raw: &Value) -> Result<Value, String> {
         parse_manifest(raw)
     }
-    fn check(&self, dir: &Path, manifest: &Value) -> Result<(), String> {
-        check(dir, manifest)
+    fn check(&self, draft: &Origin, manifest: &Value) -> Result<(), String> {
+        check(draft, manifest)
     }
     fn reload(&self, _: &[String]) {
         pm_compat_runner::host::rescan_all();
@@ -245,13 +248,13 @@ pub fn check_with_dependencies(dir: &Path, raw: &Value, roots: &[PathBuf]) -> Re
             .collect()
     };
     if api >= 4 || depends(&manifest).is_empty() {
-        return check_activation(dir, &manifest);
+        return check_activation(&Origin::of(dir), &manifest);
     }
     let runner = CompatRunner::new(&pm_compat_runner::initial()).map_err(|e| e.to_string())?;
     let compile = |dir: &Path, m: &Value| {
         runner
             .compile(
-                dir,
+                &Origin::of(dir),
                 m["entry"].as_str().unwrap_or("index.ts"),
                 m["apiVersion"].as_u64().unwrap_or(1),
             )
@@ -294,8 +297,13 @@ pub fn check_with_dependencies(dir: &Path, raw: &Value, roots: &[PathBuf]) -> Re
     for (found, parsed) in &order {
         let id = parsed["id"].as_str().unwrap_or_default().to_owned();
         let graph = compile(found, parsed).map_err(|e| format!("its dependency {id}: {e}"))?;
+        // A Store release runs in a sandbox of its own, and gives nothing in
+        // one it isn't in.
+        if graph.runs() != Runs::Freely {
+            continue;
+        }
         let installed = runner
-            .install(parsed, &graph.to_json())
+            .install(parsed, &graph)
             .map_err(|e| format!("its dependency {id}: {e}"))?;
         if installed["ok"].as_bool() != Some(true) {
             return Err(format!(
@@ -307,8 +315,11 @@ pub fn check_with_dependencies(dir: &Path, raw: &Value, roots: &[PathBuf]) -> Re
         }
     }
     let graph = compile(dir, &manifest)?;
+    if graph.runs() != Runs::Freely {
+        return check_activation(&Origin::of(dir), &manifest);
+    }
     let installed = runner
-        .install(&manifest, &graph.to_json())
+        .install(&manifest, &graph)
         .map_err(|e| e.to_string())?;
     require_install_success(&installed)
 }
@@ -353,27 +364,28 @@ fn compat_effects(runner: &CompatRunner, owner: &Value) -> Result<Vec<Definition
     serde_json::from_value(snapshots).map_err(|e| e.to_string())
 }
 /// Compile with the app's compiler, then activate in throwaway runtimes on a
-/// synthetic project: v1–3 in a trusted realm, v4 in its own panel isolate.
-pub fn check(dir: &Path, manifest: &Value) -> Result<(), String> {
-    for snapshot in effect_definitions(dir, manifest)? {
+/// synthetic project: v1–3 in a trusted realm, v4 in its own panel isolate,
+/// and what may not run freely in the sandbox it runs in.
+pub fn check(draft: &Origin, manifest: &Value) -> Result<(), String> {
+    for snapshot in effect_definitions(draft, manifest)? {
         check_effect(snapshot)?;
     }
     Ok(())
 }
 
 pub(crate) fn effect_definitions(
-    dir: &Path,
+    draft: &Origin,
     manifest: &Value,
 ) -> Result<Vec<DefinitionSnapshot>, String> {
-    activate(dir, manifest, true)
+    activate(draft, manifest, true)
 }
 
-fn check_activation(dir: &Path, manifest: &Value) -> Result<(), String> {
-    activate(dir, manifest, false).map(drop)
+fn check_activation(draft: &Origin, manifest: &Value) -> Result<(), String> {
+    activate(draft, manifest, false).map(drop)
 }
 
 fn activate(
-    dir: &Path,
+    draft: &Origin,
     manifest: &Value,
     collect_effects: bool,
 ) -> Result<Vec<DefinitionSnapshot>, String> {
@@ -381,13 +393,25 @@ fn activate(
     let api = manifest["apiVersion"].as_u64().unwrap_or(1);
     let entry = manifest["entry"].as_str().unwrap_or("index.ts");
     let runner = CompatRunner::new(&pm_compat_runner::initial()).map_err(|e| e.to_string())?;
-    let graph = runner.compile(dir, entry, api).map_err(|e| match e {
+    let graph = runner.compile(draft, entry, api).map_err(|e| match e {
         pm_runtime_v8::Error::Host(message) => message,
         other => other.to_string(),
     })?;
+    if graph.runs() != Runs::Freely {
+        drop(runner);
+        let asks = manifest["permissions"].as_array().into_iter().flatten();
+        if asks.into_iter().any(|p| p == "full-access") {
+            // It runs once a person allows it, which is nobody's here to do.
+            return Ok(Vec::new());
+        }
+        let id = manifest["id"].as_str().unwrap_or_default();
+        return confined_definitions(id, draft.files(), graph.runs(), CONFINED, &|kernel, host, record| {
+            crate::publish::mount_trial(kernel, host, record, CONFINED)
+        });
+    }
     if api < 4 {
         let installed = runner
-            .install(manifest, &graph.to_json())
+            .install(manifest, &graph)
             .map_err(|e| e.to_string())?;
         require_install_success(&installed)?;
         return if collect_effects {
@@ -425,21 +449,27 @@ fn activate(
         if !collect_effects {
             return Ok(Vec::new());
         }
-        let mut snapshots = Vec::new();
-        for registry in ["effects", "transitions", "layers"] {
-            for entry in state.registries.get(registry).into_iter().flatten() {
-                if let Some(snapshot) = entry.definition.get("nativeSnapshot") {
-                    let parsed: DefinitionSnapshot =
-                        serde_json::from_str(&pm_model::json::to_canonical_string(snapshot))
-                            .map_err(|e| e.to_string())?;
-                    snapshots.push(parsed);
-                }
-            }
-        }
-        Ok(snapshots)
+        registered(&state)
     })();
     actor.shutdown();
     result
+}
+/// What v4 surfaces registered for the renderer.
+pub(crate) fn registered(
+    state: &pm_kernel::state::StateSnapshot,
+) -> Result<Vec<DefinitionSnapshot>, String> {
+    let mut snapshots = Vec::new();
+    for registry in ["effects", "transitions", "layers"] {
+        for entry in state.registries.get(registry).into_iter().flatten() {
+            if let Some(snapshot) = entry.definition.get("nativeSnapshot") {
+                let parsed: DefinitionSnapshot =
+                    serde_json::from_str(&pm_model::json::to_canonical_string(snapshot))
+                        .map_err(|e| e.to_string())?;
+                snapshots.push(parsed);
+            }
+        }
+    }
+    Ok(snapshots)
 }
 
 #[cfg(test)]

@@ -78,7 +78,7 @@ impl Shared<'_> {
             let at = if refs.role.is_guest() {
                 self.own_copy(&line.id, &line.extension_id)?
             } else {
-                self.library(&line.id, &line.extension_id)?
+                self.library(Some(&link.workspace), &line.id, &line.extension_id)?
             };
             let has = match history.head(&at.key)? {
                 Some(head) => {
@@ -121,18 +121,18 @@ impl Shared<'_> {
                 .filter(|held| !held.guests.accepted())
                 .map(|x| (x.id.clone(), x.extension_id.clone(), x.tree, x.guests.clone()))
                 .collect(),
-            blocked: self.blocked(&lock)?,
+            blocked: self.blocked(&link, &lock)?,
         }))
     }
-    fn blocked(&self, lock: &Lock) -> Result<Vec<Extension>> {
+    fn blocked(&self, link: &Link, lock: &Lock) -> Result<Vec<Extension>> {
         let registry = self.registry()?;
         let mut out = vec![];
         for (id, entry) in &lock.entries {
             let at = match registry.copy(self.id(), id.as_str()) {
                 Some(_) => self.own_copy(id, &entry.id)?,
-                None => self.library(id, &entry.id)?,
+                None => self.library(Some(&link.workspace), id, &entry.id)?,
             };
-            if at.folder.is_dir() && registry.is_blocked(&at.folder) {
+            if registry.is_blocked(&at.folder) {
                 let (cloud_id, id) = (id.clone(), entry.id.clone());
                 out.push(Extension { cloud_id, id, tree: Sha1(at.tree) });
             }

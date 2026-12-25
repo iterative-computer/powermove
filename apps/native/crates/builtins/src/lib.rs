@@ -2249,7 +2249,7 @@ impl Builtins {
         }
         // A built-in's routes reach what only the app may: a Store extension
         // takes one's place only trusted, with full access.
-        if graph["confined"] == true {
+        if !runs_freely(graph)? {
             return Err(Error::Invalid(
                 "A Store extension replaces a built-in panel only with full access",
             ));
@@ -2321,7 +2321,8 @@ impl Builtins {
     }
     /// Where a Store extension's grants come from: `admission(id)` answers what
     /// it may call, `None` when it may not run. A module graph marked
-    /// `confined` (a Store extension's) mounts only with one.
+    /// `confined` (a Store extension's, or one with a guest's change nobody
+    /// accepted) mounts only with one.
     pub fn confine_store(
         &self,
         admission: impl Fn(&str) -> Option<StoreAdmission> + Send + Sync + 'static,
@@ -2360,7 +2361,7 @@ impl Builtins {
         if builtin_panel(id).is_some() || extensions.contains_key(id) || self.broker.application {
             return Err(Error::Invalid("extension panel id is taken"));
         }
-        let confinement = if graph["confined"] == true {
+        let confinement = if !runs_freely(graph)? {
             let admission = self
                 .store_admission
                 .shared()
@@ -4970,6 +4971,14 @@ fn is_main_thread() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn is_main_thread() -> bool {
     false
+}
+
+/// Whether the compiler said this module graph runs with full access. One
+/// that says nothing of it starts nowhere.
+fn runs_freely(graph: &Value) -> Result<bool> {
+    let confined = graph["confined"].as_bool();
+    let confined = confined.ok_or(Error::Invalid("the extension doesn't say how it may run"))?;
+    Ok(!confined)
 }
 
 /// A fork's mount script: the fork's module graph drawing built-in `panel`.

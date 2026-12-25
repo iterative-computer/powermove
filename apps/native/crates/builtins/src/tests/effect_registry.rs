@@ -680,6 +680,7 @@ fn v4_effect_registration_enters_the_kernel_and_disposal_removes_it() {
     let actor = setup(json!([{ "id":"f1", "type":"v4-probe.fx", "on":true,"p":{} }]));
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": "export async function mount(env) { env.effects.register({id:'v4-probe.fx',label:'Probe',group:'Test',params:[{k:'amount',label:'Amount',min:0,max:1,def:0.5}],frag:'o=src(v_uv)*u_amount;',passes:2,keepOrig:true}); const root=env.root(); await root.render(null); return {root,dispose:()=>root.dispose()}; }"
@@ -748,7 +749,7 @@ fn v4_provider_order_survives_unrelated_registration_and_override_disposal() {
     let actor = setup(json!([]));
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = |label: &str| {
-        json!({"sources":{
+        json!({"confined":false,"sources":{
         "powermove:bundle":"export * from './index.tsx';",
         "index.tsx":format!("export async function mount(env){{globalThis.__effects=env.effects;env.effects.register({{id:'shared.fx',label:'{label}',group:'Test',params:[],frag:'o=src(v_uv);'}});const root=env.root();await root.render(null);return {{root,dispose:()=>root.dispose()}};}}")
     },"edges":{"powermove:bundle":{"./index.tsx":"index.tsx"},"index.tsx":{}}})

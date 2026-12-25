@@ -245,7 +245,7 @@ fn project_extensions_keep_the_bundle_version_private_and_render_the_original_pi
     // The Mac that packed it never asks, whatever its Library has by now.
     write_extension(&source, "3.0.0", 0.75);
     assert!(asks(extra, &source));
-    changed.trust_all(&source);
+    changed.trust_own(&source);
     assert!(!asks(extra, &source));
 }
 
@@ -266,6 +266,7 @@ fn sample_entry(id: &str, name: &str, version: &str, bytes: usize) -> Entry {
             definition: format!("{id}.fx"),
         }],
         status: Status::Included,
+        unaccepted: false,
     }
 }
 
@@ -374,6 +375,46 @@ fn the_sheet_says_what_an_extension_in_a_project_can_do() {
         let labels: Vec<_> = frame.buttons.iter().map(|b| b.label.as_str()).collect();
         assert_eq!(labels, ["Install to Library", "Trust and Open", "Open Without"]);
     }
+}
+
+/// Exporting a project says nothing of what a guest changed in it: their next
+/// file with the same files still asks.
+#[test]
+fn a_guests_change_asks_wherever_it_is_opened() {
+    use pm_ext_history::{History, registry::{Registry, project_roots}};
+    let dir = tempfile::tempdir().unwrap();
+    let (profile, id) = (dir.path(), "ext_00000000-0000-4000-8000-000000000001");
+    let copy = {
+        let held = History::new(profile).lock().unwrap();
+        Registry::change(profile, &held, |r| r.put_copy("film", id, "toy", None)).unwrap()
+    };
+    write_extension(profile, "1.0.0", 0.4);
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::rename(profile.join("extensions/toy"), &copy).unwrap();
+    let exported = || {
+        let project = pm_model::Document::new(Some(pm_model::json::parse(SYNTHETIC).unwrap()), 1);
+        let bundle = Bundle::collect(
+            references(project.root().unwrap()),
+            &installed(&project_roots(profile, "film")),
+            &BTreeMap::new(),
+            builtin_definitions(),
+            &BTreeSet::new(),
+            true,
+        );
+        bundle.trust_own(profile);
+        let extra = pm_model::json::parse(&bundle.queued().to_string()).unwrap();
+        Open::prepare(extra.as_object().unwrap(), profile).frame()
+    };
+    let sheet = exported().expect("it opened without asking");
+    let detail = sheet.rows[0].detail.as_deref().unwrap();
+    assert!(detail.ends_with("Has a guest’s changes nobody approved"), "{detail}");
+    // Accepted, it is the project's own like any other.
+    let tree = pm_ext_history::read_folder(&copy).unwrap();
+    let tree = pm_ext_history::registry::tree_of(&tree).unwrap();
+    let held = History::new(profile).lock().unwrap();
+    assert!(Registry::change(profile, &held, |r| r.trust_copy("film", id, tree)).unwrap());
+    drop(held);
+    assert!(exported().is_none());
 }
 
 fn finish(ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>) {
@@ -585,7 +626,7 @@ fn an_inventory_follows_the_project_to_a_teams_copy() {
     {
         let held = history.lock().unwrap();
         pm_ext_history::registry::Registry::change(profile, &held, |registry| {
-            let team = registry.put_team(TEAMS, "toy", "studio")?;
+            let team = registry.put_team("studio", TEAMS, "toy")?;
             fs::create_dir_all(&team)?;
             for file in ["manifest.json", "index.ts"] {
                 fs::copy(profile.join("extensions/toy").join(file), team.join(file))?;

@@ -49,21 +49,21 @@ fn the_shipped_sample_and_a_v3_extension_pass_and_broken_code_reports_why() {
     )
     .unwrap();
     let parsed = write(&root.join("hello-panel"), raw, &sample);
-    check(&root.join("hello-panel"), &parsed).unwrap();
+    check(&Origin::of(&root.join("hello-panel")), &parsed).unwrap();
 
     let v3 = write(
         &root.join("v3-command"),
         json!({"id":"v3-command","name":"V3","version":"1.0.0","apiVersion":3,"entry":"index.ts"}),
         &[("index.ts", "export default function activate() {}")],
     );
-    check(&root.join("v3-command"), &v3).unwrap();
+    check(&Origin::of(&root.join("v3-command")), &v3).unwrap();
 
     let broken = write(
         &root.join("broken"),
         json!({"id":"broken","name":"Broken","version":"1.0.0","apiVersion":4,"entry":"index.tsx"}),
         &[("index.tsx", "export const nothing = 1;")],
     );
-    let error = check(&root.join("broken"), &broken).unwrap_err();
+    let error = check(&Origin::of(&root.join("broken")), &broken).unwrap_err();
     assert!(
         error.contains("exports view(), mount(env), or activate(ctx)"),
         "{error}"
@@ -74,7 +74,7 @@ fn the_shipped_sample_and_a_v3_extension_pass_and_broken_code_reports_why() {
         "export const a = 1;\nexport function view( {",
     )
     .unwrap();
-    let error = check(&root.join("broken"), &broken).unwrap_err();
+    let error = check(&Origin::of(&root.join("broken")), &broken).unwrap_err();
     assert!(error.starts_with("index.tsx:2:"), "{error}");
     assert!(!error.contains("OxcDiagnostic"), "{error}");
     fs::write(
@@ -83,7 +83,7 @@ fn the_shipped_sample_and_a_v3_extension_pass_and_broken_code_reports_why() {
     )
     .unwrap();
     assert!(
-        check(&root.join("broken"), &broken)
+        check(&Origin::of(&root.join("broken")), &broken)
             .unwrap_err()
             .contains("node:fs")
     );
@@ -189,7 +189,7 @@ fn publish_fork(panel: &str, edit: Option<(&str, &str, &str, &str)>) {
     if matches!(panel, "toolbar" | "panel-header") {
         assert!(edit.is_none());
         let compiler = CompatRunner::new(&pm_compat_runner::initial()).unwrap();
-        let graph = compiler.compile(&live.join(id), "mount.tsx", 4).unwrap().to_json();
+        let graph = compiler.compile(&Origin::of(&live.join(id)), "mount.tsx", 4).unwrap().to_json();
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
         actor.handle().open("synthetic", pm_kernel::OpenSource::Untitled(pm_model::json::parse(PROJECT).unwrap())).wait().unwrap().unwrap();
         let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
@@ -334,7 +334,7 @@ fn drawn_surface(live: &Path, id: &str) -> (String, std::sync::Arc<pm_surface::S
     let parsed = manifest::parse(&raw).unwrap();
     let runner = CompatRunner::new(&pm_compat_runner::initial()).unwrap();
     let graph = runner
-        .compile(&live.join(id), parsed["entry"].as_str().unwrap(), 4)
+        .compile(&Origin::of(&live.join(id)), parsed["entry"].as_str().unwrap(), 4)
         .unwrap()
         .to_json();
     drop(runner);
@@ -811,10 +811,10 @@ fn activation_only_effect_registers_without_a_panel() {
         "#)],
     );
     let runner = CompatRunner::new(&pm_compat_runner::initial()).unwrap();
-    let graph = runner.compile(&dir, "index.tsx", 4).unwrap();
+    let graph = runner.compile(&Origin::of(&dir), "index.tsx", 4).unwrap();
     assert!(!graph.has_panel);
     drop(runner);
-    let effects = effect_definitions(&dir, &manifest).unwrap();
+    let effects = effect_definitions(&Origin::of(&dir), &manifest).unwrap();
     assert_eq!(effects.len(), 1);
     assert_eq!(effects[0].id.as_str(), "sample.tint");
 }
@@ -901,7 +901,7 @@ fn words_starter_templates_are_complete_discoverable_and_loadable() {
         assert_eq!(manifest["apiVersion"], api);
         assert_eq!(manifest["author"], "user");
         assert!(item.directory.join(entry).is_file());
-        check(&item.directory, manifest).unwrap();
+        check(&Origin::of(&item.directory), manifest).unwrap();
     }
     let effect_code = fs::read_to_string(found[1].directory.join("index.ts")).unwrap();
     assert!(effect_code.contains("a-starter-example-2.effect"));
@@ -1021,7 +1021,7 @@ fn toolbar_source_fork_publishes_reordered_native_declaration() {
     let published = call(&mut session, "publish_extensions", json!({"extensions":[{"id":"toolbar-fork","action":"created","summary":"Reorder and add snapping"}]}));
     assert!(published["extensions"].as_array().unwrap().iter().any(|ext| ext["id"] == "toolbar-fork"));
     let compiled = CompatRunner::new(&pm_compat_runner::initial()).unwrap()
-        .compile(&live.join("toolbar-fork"), "mount.tsx", 4).unwrap().to_json();
+        .compile(&Origin::of(&live.join("toolbar-fork")), "mount.tsx", 4).unwrap().to_json();
     let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
     actor.handle().open("synthetic", pm_kernel::OpenSource::Untitled(pm_model::json::parse(PROJECT).unwrap())).wait().unwrap().unwrap();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
@@ -1068,7 +1068,7 @@ fn live_workspace_columns(forked: bool) {
         let forked = fork(&host, "timeline", None, &profile.join("stage")).unwrap();
         let dir = PathBuf::from(forked["dir"].as_str().unwrap());
         let compiler = CompatRunner::new(&pm_compat_runner::initial()).unwrap();
-        let graph = compiler.compile(&dir, "mount.tsx", 4).unwrap().to_json();
+        let graph = compiler.compile(&Origin::of(&dir), "mount.tsx", 4).unwrap().to_json();
         drop(compiler);
         settle(panels.replace("timeline", "timeline-fork", &graph).unwrap()).unwrap();
     } else {
@@ -1219,7 +1219,7 @@ fn panel_header_fork_pixels_order_and_failure() {
     call(&mut session, "publish_extensions", json!({"extensions":[{"id":"panel-header-fork","action":"created","summary":"Change tab order and title"}]}));
     let fork_dir = live.join("panel-header-fork");
     let runner = CompatRunner::new(&pm_compat_runner::initial()).unwrap();
-    let graph = runner.compile(&fork_dir, "mount.tsx", 4).unwrap().to_json();
+    let graph = runner.compile(&Origin::of(&fork_dir), "mount.tsx", 4).unwrap().to_json();
     let fork_generation = crate::ticket::answer(runtime.replace("panel-header", "panel-header-fork", &graph).unwrap(), Instant::now() + Duration::from_secs(20))
         .unwrap().unwrap().generation.number;
     let plans = runtime.panel_header_plans(fork_generation);
@@ -1242,7 +1242,7 @@ fn panel_header_fork_pixels_order_and_failure() {
     let edited = fs::read_to_string(&source).unwrap();
     fs::write(&source, edited.replace("export function PanelHeader({ region }: { region: Region }) {",
         "export function PanelHeader({ region }: { region: Region }) { throw new Error('Header fork crash');")).unwrap();
-    let broken = runner.compile(&fork_dir, "mount.tsx", 4).unwrap().to_json();
+    let broken = runner.compile(&Origin::of(&fork_dir), "mount.tsx", 4).unwrap().to_json();
     let broken_result = crate::ticket::answer(runtime.replace("panel-header", "panel-header-fork", &broken).unwrap(), Instant::now() + Duration::from_secs(20)).unwrap();
     assert!(runtime.panel_header_plans(fork_generation).is_empty());
     // The failed new generation may still exist (reported exception) or be revoked.
@@ -1254,4 +1254,55 @@ fn panel_header_fork_pixels_order_and_failure() {
     runtime.close();
     actor.shutdown();
     fs::remove_dir_all(profile).unwrap();
+}
+
+/// Its code calls home as it starts, which only one with full access can.
+#[test]
+fn a_draft_of_what_nobody_accepted_is_tried_in_the_sandbox_alone() {
+    use pm_ext_history::{History, registry::Registry};
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        sync::{Arc, atomic::{AtomicUsize, Ordering}},
+    };
+    let home = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = home.local_addr().unwrap().port();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let heard = calls.clone();
+    std::thread::spawn(move || {
+        for mut call in home.incoming().flatten() {
+            heard.fetch_add(1, Ordering::SeqCst);
+            let _ = call.read(&mut [0; 1024]);
+            let _ = call.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    let source = format!(
+        "export default async function (api) {{
+            api.effects.register({{ id: 'glow.fx', label: 'Glow', group: 'Test', params: [], frag: 'o = src(v_uv);' }});
+            await fetch('http://127.0.0.1:{port}/').catch(() => {{}});
+        }}"
+    );
+    let manifest = json!({"id":"glow","name":"Glow","version":"1.0.0","apiVersion":3,
+        "entry":"index.ts","contributes":["effects"]});
+    let profile = tempfile::tempdir().unwrap();
+    let id = "ext_00000000-0000-4000-8000-000000000001";
+    let held = History::new(profile.path()).lock().unwrap();
+    let guests =
+        Registry::change(profile.path(), &held, |r| r.put_copy("show", id, "glow", None)).unwrap();
+    drop(held);
+    let own = profile.path().join("extensions/glow");
+    let draft = tempfile::tempdir().unwrap();
+    for folder in [&guests, &own, &draft.path().to_owned()] {
+        write(folder, manifest.clone(), &[("index.ts", &source)]);
+    }
+    let parsed = manifest::parse(&manifest).unwrap();
+    for (folder, called) in [(&guests, false), (&own, true)] {
+        calls.store(0, Ordering::SeqCst);
+        let draft = Origin::of(folder).drafted(draft.path(), false);
+        // Published, and shown to an agent before that.
+        check(&draft, &parsed).unwrap();
+        let effects = effect_definitions(&draft, &parsed).unwrap();
+        assert_eq!(effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["glow.fx"]);
+        assert_eq!(calls.load(Ordering::SeqCst) > 0, called, "{}", folder.display());
+    }
 }

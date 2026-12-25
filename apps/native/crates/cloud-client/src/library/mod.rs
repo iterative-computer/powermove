@@ -404,23 +404,30 @@ impl Syncing<'_> {
     fn heed(&self, library: &Library) -> Result<()> {
         let lines = library.extensions.iter().map(|line| &line.id);
         let blocked = blocks(lines, &library.blocked, &library.cleared);
-        let ended = |registry: &Registry| -> Vec<String> {
+        let ended = |registry: &Registry| -> Vec<(String, String)> {
+            let linked = |workspace: &str, team: &str| {
+                let mut teams = library.links.iter().map(|link| &link.team);
+                teams.any(|x| x.workspace_id.as_str() == workspace && x.id.as_str() == team)
+            };
             (registry.all_together())
-                .filter(|(team, _)| !library.links.iter().any(|link| link.team.id.as_str() == *team))
-                .map(|(team, _)| team.to_owned())
+                .filter(|(workspace, team, _)| !linked(workspace, team))
+                .map(|(workspace, team, _)| (workspace.to_owned(), team.to_owned()))
                 .collect()
         };
         let known = Registry::read(self.profile)?;
         if known.account() == self.account.id {
-            for team in ended(&known) {
-                crate::shared::shelve(self.profile, &known, &team, &|take| self.folders.take(take))?;
+            for (workspace, team) in ended(&known) {
+                crate::shared::shelve(self.profile, &known, &workspace, &team, &|take| self.folders.take(take))?;
             }
         }
         let changed = self.change_registry(|registry| {
             registry.sign_in(&self.account.id);
+            registry.set_own_workspace(library.workspace_id.as_str());
             let ended = ended(registry);
-            ended.iter().for_each(|team| registry.keep_separate(team));
-            Ok(registry.note_blocked(blocked) || !ended.is_empty())
+            for (workspace, team) in &ended {
+                registry.keep_separate(workspace, team);
+            }
+            Ok(registry.note_blocked(library.workspace_id.as_str(), blocked) || !ended.is_empty())
         })?;
         if changed {
             self.folders.changed();

@@ -2221,6 +2221,9 @@ mod tests {
                                 .as_bytes(),
                         );
                         let _ = stream.write_all(&body);
+                        // Closed before the other side is done, it is reset.
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        std::thread::spawn(move || std::io::copy(&mut stream, &mut std::io::sink()));
                     }
                 });
                 let server = History::new(&dir.path().join("store"));
