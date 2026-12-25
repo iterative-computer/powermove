@@ -103,6 +103,19 @@ pub(super) fn ago(at: i64) -> String {
 pub(super) fn called(of: &[Person]) -> String {
     names(of.iter().map(|one| one.name.as_str()))
 }
+fn and_you(others: &[Person]) -> String {
+    match others {
+        [] => "Someone and you".into(),
+        [one] => format!("{} and you", one.name),
+        [one, two] => format!("{}, {} and you", one.name, two.name),
+        [one, rest @ ..] => format!("{}, {} others and you", one.name, rest.len()),
+    }
+}
+/// Whose `items` are that came in, for the bar over them. This person's own
+/// come back with a pull again, or in a branch both worked on.
+fn came_of(people: &[Person], items: &[Item]) -> String {
+    if items.iter().any(|item| item.by.is_none()) { and_you(people) } else { called(people) }
+}
 
 /// `people` as their changes stand in `items`.
 fn first_first(people: &mut [Person], items: &[Item]) {
@@ -175,12 +188,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
         },
         Way::Both => Spec {
             people: if own { me() } else { known.by.clone() },
-            title: match known.by.as_slice() {
-                _ if own => "You, here and on another Mac".into(),
-                [one, two] => format!("{}, {} and you", one.name, two.name),
-                [one, rest @ ..] if !rest.is_empty() => format!("{}, {} others and you", one.name, rest.len()),
-                _ => format!("{who} and you"),
-            },
+            title: if own { "You, here and on another Mac".into() } else { and_you(&known.by) },
             sides: known.two.sides("Now", "After", t),
             button: does(if known.only_pull { "Pull" } else { "Pull and Push" }),
             ..base
@@ -649,9 +657,10 @@ impl Controller {
                     }
                     None => by(me.clone(), "you".into()),
                 };
+                let named = came_of(&people, &items);
                 let changes = items.into_iter().map(|item| (item.change, own(&item.by))).collect();
                 let by = match people.first() {
-                    Some(first) => by(first.avatar.clone(), called(&people)),
+                    Some(first) => by(first.avatar.clone(), named),
                     None if elsewhere => by(me, "You".into()),
                     None => by(Avatar::Unknown, "Someone".into()),
                 };
@@ -889,6 +898,12 @@ mod tests {
         spec(way, known, &Tokens::new(pm_design::Scheme::Light, Default::default()))
     }
 
+    #[test]
+    fn the_bar_over_what_came_in_names_the_reader_for_their_own() {
+        let ana = people(&["ana"]);
+        assert_eq!(came_of(&ana, &[item("Title", "ana")]), "ana");
+        assert_eq!(came_of(&ana, &[item("Title", "ana"), item("Pier", "")]), "ana and you");
+    }
     #[test]
     fn the_panel_says_whose_and_what_a_press_does() {
         let mut known = Known {
