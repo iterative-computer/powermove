@@ -100,9 +100,9 @@ pub struct ExportRequest {
     pub faces_of: Option<u64>,
 }
 /// The folder of translated shaders this process's jobs are given: the
-/// viewer engine's own (`EngineService::start_with_fonts`). Entries are
-/// named by their source and written whole, so the app and its jobs share
-/// the folder.
+/// viewer engine's own (`EngineService::start_with_fonts`), or the profile's
+/// where there is no viewer. Entries are named by their source and written
+/// whole, so the app and its jobs share the folder.
 static SHADER_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// The asking app's font registry ([`ExportRequest::check_faces`]): the
 /// viewer engine's broker (`EngineService::start_with_fonts`).
