@@ -9,6 +9,8 @@
 //!                  read from, its workspace and cloud project
 //! local.json       values that never leave this Mac, such as paths
 //! small.json       the small copies of its footage made here for the others
+//! brought.json     what the person here put in it ([`Brought`]): only that may
+//!                  leave this Mac
 //! fonts/           the font files its versions name ([`KeptFonts`])
 //! pending-media/   verified copies of originals no push has confirmed yet
 //! pull.json, pull/ a pull being finished ([`pull`])
@@ -36,6 +38,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod brought;
 mod copies;
 mod fonts;
 mod keeper;
@@ -49,6 +52,7 @@ mod tests;
 mod touched;
 pub mod undone;
 
+pub use brought::{At, Brought, Unasked, is_sequence};
 pub use copies::{Placed, new_project_id, place};
 pub use fonts::KeptFonts;
 pub use keeper::{AskExtensions, Keeper};
@@ -230,6 +234,9 @@ impl ProjectHistory {
     }
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+    fn profile(&self) -> &Path {
+        self.dir.ancestors().nth(2).expect("a profile has the folder it is in")
     }
     fn repo(&self) -> Result<Option<Repo>> {
         Ok(Repo::open(&self.dir.join("history"))?)

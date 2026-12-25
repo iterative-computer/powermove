@@ -4,7 +4,7 @@
 //! they could say no to.
 use super::{
     Answers, Link, Loaded, Shared, Step, Stop, Uses,
-    ask::{Conflicts, Extension, OldFile, Question, Reply},
+    ask::{Conflicts, Extension, FromHere, OldFile, Question, Reply},
     lines::{Outgoing, author},
     lock::Lock,
     media::{Kind, Named, Places, named},
@@ -13,7 +13,7 @@ use super::{
 use crate::{
     Error, Result,
     person::Action,
-    transfer::{Phase, send_files, send_objects},
+    transfer::{Phase, Source, send_files, send_objects},
     wire::{
         ExtensionCloudId, Sha1, Sha256, Uuid,
         sync::{self, DriveMedia, Exposure, ExtensionTree, MISSING, Missing, NewToTeam, Newest, Refs, SyncRefusal},
@@ -21,7 +21,7 @@ use crate::{
 };
 use pm_ext_history::{Choices, HELD, ObjectId, registry::{Place, Registry}};
 use pm_model::shared_tree;
-use pm_project_history::Unsent;
+use pm_project_history::{At, Unasked, Unsent};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How often a push starts over because something moved meanwhile.
@@ -161,6 +161,7 @@ impl Shared<'_> {
                 Error::Here("Choose where to share this project first.".into())
             })?;
             let going = self.first(&uses, head)?;
+            self.ask_from_here(&named(&going.versions[0].0.files)?, push)?;
             self.ask_first(&going, push, &refs, &uses)?;
             self.start_sharing(workspace)?;
             return Ok(Round::Again);
@@ -179,6 +180,11 @@ impl Shared<'_> {
         let going = self.going(&link, &refs, &uses)?;
         if going.versions.is_empty() && going.lines.is_empty() {
             return self.still_withheld(&link, &refs, push);
+        }
+        if self.ask_from_here(&going.files, push)? {
+            // The newest version names them, or says how they stay.
+            self.mac.save_again().map_err(Error::Here)?;
+            return Ok(Round::Again);
         }
         if self.ask_first(&going, push, &refs, &uses)? {
             self.history.send_latest_only(&self.author(), "Saved")?;
@@ -342,6 +348,56 @@ impl Shared<'_> {
         Ok(out)
     }
 
+    /// A file leaves this Mac because its person put it in the project. One
+    /// that only the project names, in its own words or among `files`, waits
+    /// for a yes here. True when there was one.
+    fn ask_from_here(&self, files: &BTreeMap<Sha256, Named>, push: Push<'_>) -> Step<bool> {
+        let mut found = self.history.unasked()?;
+        let open = self.mac.open().map_err(Error::Here)?;
+        let places = Places::look(self.profile, &self.history, &open.project)?;
+        for (sha256, file) in files.iter().filter(|(_, file)| file.kind != Kind::Font) {
+            let asked = found.iter().any(|one| one.at.key() == sha256.as_str());
+            if asked || places.ours(sha256) || places.left(sha256) {
+                continue;
+            }
+            if let Some((source, size)) = places.somewhere(sha256) {
+                let path = match source {
+                    Source::File(path) | Source::Within { path, .. } => path,
+                    Source::Bytes(_) => continue,
+                };
+                found.push(Unasked {
+                    name: file.name.clone(),
+                    path,
+                    size,
+                    at: At::Original(sha256.to_string()),
+                });
+            }
+        }
+        if found.is_empty() {
+            return Ok(false);
+        }
+        let shown = found.iter().map(|file| FromHere {
+            name: crate::wire::shown(&file.name),
+            path: Some(file.path.clone()).filter(|path| !path.starts_with(self.profile)),
+            size: file.size,
+            names: file.at.key(),
+        });
+        let question = Question::FromHere(shown.collect());
+        let reply = push.answers.reply(question.clone())?;
+        if self.person.is_none() || !matches!(reply, Reply::Yes | Reply::Withhold) {
+            return Err(question.ask().into());
+        }
+        self.history.bring(|brought| {
+            for file in found {
+                match reply {
+                    Reply::Yes => file.at.allow(brought),
+                    _ => _ = brought.left.insert(file.at.key()),
+                }
+            }
+        })?;
+        Ok(true)
+    }
+
     /// Asks what has to be asked before anything is sent. True when the
     /// person wants only the newest version sent.
     fn ask_first(
@@ -463,7 +519,8 @@ impl Shared<'_> {
         }
     }
     /// Those of `files` that stay on the person's own drive: what they keep
-    /// there, and the originals where the workspace takes only small copies.
+    /// there or didn't want to share, and the originals where the workspace
+    /// takes only small copies.
     fn staying(
         &self,
         refs: &Refs,
@@ -471,12 +528,16 @@ impl Shared<'_> {
         files: &BTreeMap<Sha256, Named>,
     ) -> Result<BTreeMap<Sha256, bool>> {
         let kept = self.on_drive()?;
+        let brought = self.history.brought();
+        let left = |sha256: &Sha256| {
+            brought.left.contains(sha256.as_str()) && !brought.files.contains(sha256.as_str())
+        };
         let mut copied = BTreeSet::new();
         for (unsent, _) in versions {
             copied.extend(small::copied(&unsent.files)?);
         }
         let stays = files.iter().filter(|(sha256, file)| {
-            kept.contains(*sha256) || refs.proxies_only && file.kind == Kind::Footage
+            kept.contains(*sha256) || left(sha256) || refs.proxies_only && file.kind == Kind::Footage
         });
         Ok(stays.map(|(sha256, _)| (sha256.clone(), !copied.contains(sha256))).collect())
     }

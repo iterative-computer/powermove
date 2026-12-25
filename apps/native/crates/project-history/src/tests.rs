@@ -932,3 +932,21 @@ fn the_profiles_fonts_stay_while_anything_names_them() {
     }
     assert!(there(&lately) && cache.join("told.json").is_file());
 }
+
+#[test]
+fn files_named_and_given_at_the_same_time_are_all_noted() {
+    let s = setup();
+    let name = |n: usize| format!("{n:064x}");
+    s.history.came(&BTreeSet::new(), &(0..20).map(name).collect()).unwrap();
+    std::thread::scope(|scope| {
+        for n in 0..20 {
+            let history = &s.history;
+            scope.spawn(move || {
+                let (gave, named) = ([name(n)].into(), [name(100 + n)].into());
+                history.came(&gave, &named).unwrap();
+            });
+        }
+    });
+    assert_eq!(s.history.not_ours().unwrap(), (100..120).map(name).collect());
+    assert_eq!(s.history.brought().files, (0..20).map(name).collect());
+}

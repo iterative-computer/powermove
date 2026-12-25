@@ -723,12 +723,16 @@ impl Shared<'_> {
             .collect();
         // Said before they are there, so no clean-up takes one in between.
         media::keep(&self.history, wanted.iter().map(|(sha256, _)| sha256))?;
-        let mut not_ours = self.history.not_ours()?;
-        not_ours.extend(wanted.iter().map(|(sha256, _)| sha256.to_string()));
+        let mut gave = BTreeSet::new();
+        let mut named: BTreeSet<_> =
+            wanted.iter().map(|(sha256, _)| sha256.to_string()).collect();
         // Where a small copy came, the whole file is on its way, and nobody
         // waits for it.
-        let lacks: BTreeSet<_> = wanted.iter().map(|(sha256, _)| sha256.clone()).collect();
-        let small = self.bring_small(link, files, &places, &lacks, &mut not_ours)?;
+        let lacks: BTreeSet<_> = (wanted.iter().map(|(sha256, _)| sha256))
+            .filter(|sha256| places.own(sha256).is_none())
+            .cloned()
+            .collect();
+        let small = self.bring_small(link, files, &places, &lacks, &mut gave, &mut named)?;
         let (later, wanted): (Vec<_>, Vec<_>) =
             wanted.into_iter().partition(|(sha256, _)| small.contains_key(sha256));
         let mut at: BTreeMap<Sha256, PathBuf> = (later.into_iter())
@@ -740,11 +744,17 @@ impl Shared<'_> {
         let ask: Vec<Wanted> =
             wanted.iter().map(|(sha256, file)| small::wanted(sha256, file)).collect();
         let incoming = media::incoming(self.profile);
-        let here = |sha256: &Sha256| places.whole(sha256);
+        let (here, own) = (|x: &Sha256| places.whole(x), |x: &Sha256| places.own(x));
         let got =
-            fetch_files(self.cloud, &link.project, &ask, &incoming, &here, self.transfer)?;
+            fetch_files(self.cloud, &link.project, &ask, &incoming, &here, &own, self.transfer)?;
         let mut not_here = vec![];
         for ((sha256, file), got) in wanted.into_iter().zip(got) {
+            if let Fetched::Own(path) = got {
+                // As it was: theirs, and still nobody else's to have.
+                named.remove(sha256.as_str());
+                at.insert(sha256, path);
+                continue;
+            }
             let Fetched::Here(path) = got else {
                 not_here.push(NotHere {
                     sha256,
@@ -769,7 +779,7 @@ impl Shared<'_> {
             if file.kind == Kind::Font {
                 self.history.fonts().keep(sha256.as_str(), &to)?;
             }
-            not_ours.remove(sha256.as_str());
+            gave.insert(sha256.to_string());
             at.insert(sha256, to);
         }
         // A sequence with other frames gets a folder of its own with all of
@@ -785,7 +795,7 @@ impl Shared<'_> {
             if changed || frames.iter().any(|sha256| at.contains_key(sha256)) {
                 for sha256 in frames {
                     if let Entry::Vacant(place) = at.entry(sha256)
-                        && let Some(path) = places.own(place.key()).or_else(|| places.linked(place.key()))
+                        && let Some(path) = places.own(place.key())
                     {
                         place.insert(path);
                     }
@@ -793,7 +803,7 @@ impl Shared<'_> {
             }
         }
         // Before the project that names them is anywhere.
-        self.history.set_not_ours(&not_ours)?;
+        self.history.came(&gave, &named)?;
         Ok((at, not_here))
     }
 }

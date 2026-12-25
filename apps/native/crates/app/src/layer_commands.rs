@@ -13,6 +13,7 @@ use pm_kernel::commands::text::{SplitMode, TextCommand};
 use pm_kernel::commands::timing::{RetimeMode, TimeEdge, TimingCommand};
 use pm_kernel::commands::transform::{AlignMode, FrameFit, Spread, TransformCommand};
 use pm_kernel::model::{LayerInfo, list_layers};
+use pm_kernel::{project_files::Sources, project_io::MediaSource};
 use pm_kernel::{Command, CompCommand, LayerCommand, PropertyCommand, Published, new_id};
 use pm_model::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -236,6 +237,8 @@ fn has_copy() -> bool {
 #[derive(Debug)]
 pub struct CopiedLayers {
     document: u64,
+    /// The project they are of, as its history is kept.
+    project: Option<String>,
     pub layers: Vec<Value>,
     assets: BTreeMap<String, CopiedAsset>,
     comps: BTreeMap<String, Value>,
@@ -418,6 +421,7 @@ pub fn copy_layers(
     }
     let mut clipboard = CopiedLayers {
         document: published.snapshot.doc_id,
+        project: published.kept_as().map(str::to_owned),
         layers,
         assets: BTreeMap::new(),
         comps: BTreeMap::new(),
@@ -458,6 +462,24 @@ pub fn copy_layers(
 }
 
 impl CopiedLayers {
+    /// The project they come from, when it isn't `target`, and the files they
+    /// bring: pasting makes none the person's that wasn't.
+    pub fn sources(&self, target: &Published) -> Option<(&str, Sources)> {
+        let from = self.project.as_deref().filter(|_| self.document != target.snapshot.doc_id)?;
+        let mut out = Sources::default();
+        for copied in self.assets.values() {
+            let link = copied.record.get("sourcePath").and_then(Value::as_str);
+            out.links.extend(link.filter(|_| copied.media.is_none()).map(PathBuf::from));
+            let originals = copied.originals.iter().map(|(_, media)| media);
+            for CopiedMedia(entry) in copied.media.iter().chain(originals) {
+                out.originals.extend(match &entry.source {
+                    MediaSource::File { sha256, .. } | MediaSource::Embedded { sha256, .. } => sha256.clone(),
+                    MediaSource::Memory(_) => None,
+                });
+            }
+        }
+        Some((from, out))
+    }
     pub fn paste(&self, target: &Published, time: f64) -> Option<Plan> {
         let foreign = self.document != target.snapshot.doc_id;
         let mut plan = paste_plan(self.layers.clone(), time, foreign);

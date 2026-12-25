@@ -2518,8 +2518,8 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Bytes the library's media store holds for assets the file lacks.
-    pub(crate) fn hydrate_library_media(&mut self, store: &std::path::Path) {
+    /// Bytes the library's media store holds for assets the file lacks: which.
+    pub(crate) fn hydrate_library_media(&mut self, store: &std::path::Path) -> Vec<String> {
         // Migration can change the current document. Otherwise only undo
         // records naming a media key can contribute extra assets.
         if self.upgraded_on_open()
@@ -2528,16 +2528,20 @@ impl DocumentStore {
             self.ensure_history();
         }
         if let Some(root) = self.root().cloned() {
-            crate::library_media::hydrate(&root, &self.history, &mut self.file.media, store);
+            return crate::library_media::hydrate(&root, &self.history, &mut self.file.media, store);
         }
+        vec![]
     }
     pub(crate) fn hydrate_originals(
         &mut self,
         archive: &crate::media_archive::Archive,
         finds: &crate::project_files::Finds,
-    ) {
-        if let Some(root) = self.root().cloned() {
-            crate::media_versions::hydrate_archive(&root, &mut self.file.media, archive, finds);
+    ) -> Vec<String> {
+        match self.root().cloned() {
+            Some(root) => {
+                crate::media_versions::hydrate_archive(&root, &mut self.file.media, archive, finds)
+            }
+            None => vec![],
         }
     }
 

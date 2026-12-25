@@ -258,6 +258,7 @@ fn pulls(what: What) {
         p.sam.extension("glow", &[("index.js", &text)]);
         let clip = p.sam.0.path().join(format!("clip {at}.bin"));
         fs::write(&clip, &text).unwrap();
+        p.one.brings(&[&clip], &[]);
         p.one.edit(|project| {
             layers_of(project, "a", &format!("Sam {at}"));
             project["assets"] = json!({ "clip": {
@@ -389,6 +390,7 @@ fn pushes(what: What) {
         p.two.change_extension("glow", "index.js", &text);
         let clip = p.ada.0.path().join(format!("clip {at}.bin"));
         fs::write(&clip, &text).unwrap();
+        p.two.brings(&[&clip], &[]);
         let mine = format!("Ada {at}");
         p.two.edit(|project| {
             layers_of(project, "b", &mine);
@@ -471,6 +473,7 @@ fn receives(what: What) {
     });
     let clip = p.sam.0.path().join("clip.bin");
     fs::write(&clip, "a clip").unwrap();
+    p.one.brings(&[&clip], &[]);
     p.one.edit(|project| {
         project["assets"]["clip"] =
             json!({ "id": "clip", "name": "clip.bin", "kind": "video", "path": clip, "size": 6, "videoColor": "electron" });

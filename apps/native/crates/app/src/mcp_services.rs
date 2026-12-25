@@ -2727,6 +2727,8 @@ impl EngineJobs {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let fingerprint = fingerprint(path, size).map_err(failed)?;
+        let sources = pm_kernel::project_files::Sources::link(&retained);
+        self.kernel.brought(&request.frozen.project_id, &sources);
         let id = pm_kernel::new_id("lut");
         let asset = crate::colour::lut_asset(&name, &retained);
         let writer = pm_kernel::Caller::realm(request.writer, 1, pm_kernel::Origin::Mcp);
