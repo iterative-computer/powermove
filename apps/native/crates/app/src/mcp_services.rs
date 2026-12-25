@@ -2899,7 +2899,8 @@ impl MediaRegistry for EngineJobs {
         let linked = || {
             let record = record.as_ref()?;
             let path = record.get("sourcePath").or_else(|| record.get("path"))?;
-            Some(Path::new(&*path.as_js_string()?.to_string_lossy()).is_file())
+            let path = PathBuf::from(&*path.as_js_string()?.to_string_lossy());
+            Some(path.is_file() || crate::media::small_copy(asset, &path).is_some())
         };
         // What the import recorded: an insert keeps a file's sound (it was
         // always placed silent) and its length.
@@ -3014,7 +3015,7 @@ fn heard(
     jobs: &EngineJobs,
     request: &MediaRequest,
 ) -> Result<(PathBuf, Vec<Option<usize>>, pm_media::clip::ClipTiming)> {
-    let path = jobs.original(request)?;
+    let (path, _) = jobs.source(request)?;
     let published = jobs.published(&request.snapshot)?;
     let record = request
         .asset
@@ -3436,12 +3437,12 @@ impl EngineHook for EngineJobs {
         Ok(json!({"times":request.times[..images.len()],"images":images,"leftOut":drawn.left_out}))
     }
     fn resolve_media(&self, request: &MediaRequest) -> Result<MediaSource> {
-        let path = self.original(request)?;
+        let (path, original) = self.source(request)?;
         let timing = pm_media::probe::probe_timing(&path).map_err(failed)?;
         Ok(MediaSource {
             asset: request.asset.clone().unwrap_or_default(),
             duration: seconds(timing.duration_us),
-            proxy: false,
+            proxy: !original,
             layer: None,
         })
     }
@@ -3460,7 +3461,12 @@ impl EngineHook for EngineJobs {
             "object" => Subject::Object,
             _ => Subject::Auto,
         };
-        let made = cut_out(&self.original(request)?, out, range, subject, progress, &|| stop.now())
+        let (path, true) = self.source(request)? else {
+            return Err(Error::invalid(
+                "This media's original isn't on this Mac, only its proxy. Cutting out needs the original.",
+            ));
+        };
+        let made = cut_out(&path, out, range, subject, progress, &|| stop.now())
             .map_err(|e| Error::invalid(format!("Cutting out the subject: {e}")))?;
         Ok(pm_mcp::services::Cutout {
             person: made.subject == Subject::Person,
@@ -3469,7 +3475,7 @@ impl EngineHook for EngineJobs {
         })
     }
     fn probe(&self, request: &MediaRequest, _: &MediaSource) -> Result<Probe> {
-        let probe = pm_media::probe::probe(&self.original(request)?)
+        let probe = pm_media::probe::probe(&self.source(request)?.0)
             .map_err(failed)?
             .probe;
         let fps = probe.video.as_ref().and_then(|video| {
@@ -3843,7 +3849,7 @@ impl EngineHook for EngineJobs {
     /// streams on its clip's timeline (`pm_audio::waveform::clip_envelope`).
     fn waveform(&self, request: &WaveformRequest) -> Result<Waveform> {
         const BUCKETS_PER_SECOND: f64 = 100.;
-        let path = self.original(&request.request)?;
+        let (path, _) = self.source(&request.request)?;
         let published = self.published(&request.request.snapshot)?;
         let record = request
             .request
@@ -3978,15 +3984,8 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
     let blocks = if r.request.arguments["target"] == "composition" || r.request.layer.is_some() {
         let published = jobs.published(&r.request.snapshot)?;
         let comp_id = published.snapshot.render_comp();
-        let media = crate::media::for_session(
-            &published.snapshot,
-            &published.media,
-            published.path.as_deref(),
-            &crate::media::cache_root(&jobs.profile),
-        )
-        .map_err(failed)?;
-        let originals = media.catalog.originals;
-        let resolver = move |asset_id: &str| originals.get(asset_id).cloned();
+        let sources = crate::media::sources(&published, &jobs.profile).map_err(failed)?;
+        let resolver = move |asset_id: &str| sources.get(asset_id).cloned();
         let cache = pm_audio::SourceCache::new(64 << 20, 0);
         let read = (|| -> Result<pm_audio::loudness::Blocks> {
             let mut graph = pm_audio::MixGraph::build(
@@ -4264,15 +4263,8 @@ pub(crate) fn measure_mix(
 ) -> Result<pm_mcp::media_tools::MixLoudness> {
     const RATE: u32 = 48_000;
     let comp_id = published.snapshot.render_comp();
-    let media = crate::media::for_session(
-        &published.snapshot,
-        &published.media,
-        published.path.as_deref(),
-        &crate::media::cache_root(profile),
-    )
-    .map_err(failed)?;
-    let originals = media.catalog.originals;
-    let resolver = move |asset_id: &str| originals.get(asset_id).cloned();
+    let sources = crate::media::sources(published, profile).map_err(failed)?;
+    let resolver = move |asset_id: &str| sources.get(asset_id).cloned();
     let cache = pm_audio::SourceCache::new(64 << 20, 0);
     let result = (|| -> Result<pm_mcp::media_tools::MixLoudness> {
         let graph = pm_audio::MixGraph::build(
@@ -4607,7 +4599,9 @@ impl EngineJobs {
         let resources = jobs.resources(&published, true, stop).map_err(failed)?;
         Ok(resources.definitions.clone())
     }
-    fn original(&self, request: &MediaRequest) -> Result<PathBuf> {
+    /// The file to look at or listen to of the asset, and whether it is its
+    /// original.
+    fn source(&self, request: &MediaRequest) -> Result<(PathBuf, bool)> {
         let asset = request
             .asset
             .as_ref()
@@ -4617,20 +4611,21 @@ impl EngineJobs {
         if asset.starts_with("file:")
             && let Some(path) = request.asset.as_ref().and_then(|a| a["path"].as_str())
         {
-            return Ok(PathBuf::from(path));
+            return Ok((PathBuf::from(path), true));
         }
         let published = self.published(&request.snapshot)?;
-        crate::media::for_session(
+        let mut catalog = crate::media::for_session(
             &published.snapshot,
             &published.media,
             published.path.as_deref(),
             &crate::media::cache_root(&self.profile),
         )
         .map_err(failed)?
-        .catalog
-        .originals
-        .remove(asset)
-        .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))
+        .catalog;
+        let original = catalog.originals.remove(asset).map(|path| (path, true));
+        original
+            .or_else(|| Some((catalog.proxies.remove(asset)?, false)))
+            .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))
     }
     /// The asset's source frames at `times` (seconds of its source, as its
     /// layers read them), `width` × `height`, drawn by the renderer the way
@@ -4662,7 +4657,7 @@ impl EngineJobs {
     }
     /// The asset's original file and how its record says it is read.
     fn footage(&self, request: &MediaRequest) -> Result<crate::shots::Footage> {
-        let path = self.original(request)?;
+        let (path, _) = self.source(request)?;
         let id = request.asset.as_ref().and_then(|a| a["id"].as_str()).unwrap_or_default();
         let published = self.published(&request.snapshot)?;
         let record = published.snapshot.root().and_then(|root| root.get("assets")).and_then(|assets| assets.get(id));

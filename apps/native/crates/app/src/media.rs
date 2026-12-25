@@ -2,14 +2,14 @@
 //! content-addressed under one profile directory, so opening, saving or editing
 //! a project reuses earlier bytes. Never writes a project or a source file.
 use anyhow::Result;
-use pm_engine_service::MediaCatalog;
+use pm_engine_service::{MediaCatalog, MediaMode};
 use pm_kernel::{
-    Snapshot,
+    Published, Snapshot,
     project_io::{MediaEntry, MediaSource, MediaTable},
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -160,13 +160,15 @@ fn resolve(item: &MediaEntry, asset: Option<&pm_model::Node>, objects: &Path) ->
         && found.is_file()
         && found.len() == item.length()
     {
-        // Recency for eviction; a failure only makes it evicted sooner. A link
-        // shares its inode with an immutable original, which stays untouched.
+        // Recency for eviction; a failure only makes it evicted sooner. Not
+        // the time it was modified: whoever reads it, as a proxy being made
+        // does, takes that for other bytes. A link shares its inode with an
+        // immutable original, which stays untouched.
         use std::os::unix::fs::MetadataExt;
         if found.nlink() == 1
             && let Ok(file) = fs::File::options().append(true).open(&object)
         {
-            let _ = file.set_modified(std::time::SystemTime::now());
+            let _ = file.set_times(fs::FileTimes::new().set_accessed(std::time::SystemTime::now()));
         }
         return Ok(object);
     }
@@ -193,7 +195,7 @@ fn prune(objects: &Path, pinned: &BTreeSet<&Path>, budget: u64) -> Result<()> {
         if !metadata.is_file() || pinned.contains(path.as_path()) {
             continue;
         }
-        held.push((metadata.modified()?, metadata.len(), path));
+        held.push((metadata.accessed()?.max(metadata.modified()?), metadata.len(), path));
     }
     held.sort();
     let mut total: u64 = held.iter().map(|(_, length, _)| length).sum();
@@ -205,6 +207,40 @@ fn prune(objects: &Path, pinned: &BTreeSet<&Path>, budget: u64) -> Result<()> {
         total -= length;
     }
     Ok(())
+}
+
+/// Shared footage that is only here as a small copy, by its asset and the
+/// place its original goes to: another version of the project, with other
+/// footage there, has another place.
+static SMALL: Mutex<BTreeMap<(String, PathBuf), PathBuf>> = Mutex::new(BTreeMap::new());
+/// Has whatever reads `snapshot`'s media find `copies` (asset, file) where the
+/// original isn't here: not only the window that plays them.
+pub(crate) fn play_small<'a>(snapshot: &Snapshot, copies: impl Iterator<Item = (&'a String, &'a PathBuf)>) {
+    let assets = snapshot.root().and_then(|root| root.get("assets"));
+    let mut small = SMALL.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, copy) in copies {
+        let record = assets.and_then(|assets| assets.get(id));
+        if let Some(original) = record.and_then(|r| r.get("sourcePath")).and_then(crate::node_string) {
+            small.insert((id.clone(), original.into()), copy.clone());
+        }
+    }
+}
+pub(crate) fn small_copy(id: &str, original: &Path) -> Option<PathBuf> {
+    let small = SMALL.lock().unwrap_or_else(|e| e.into_inner());
+    small.get(&(id.to_owned(), original.to_owned())).filter(|copy| copy.is_file()).cloned()
+}
+
+/// What there is to look at and listen to of each asset of `published`: its
+/// original, or its proxy where that is all this Mac has. A delivery, which
+/// takes originals only, asks [`for_session`].
+pub(crate) fn sources(published: &Published, profile: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let found = for_session(
+        &published.snapshot,
+        &published.media,
+        published.path.as_deref(),
+        &cache_root(profile),
+    )?;
+    Ok(found.catalog.viewer_paths(MediaMode::Automatic))
 }
 
 pub fn for_session(
@@ -318,6 +354,9 @@ fn for_session_within(
                         .join(p)
                 };
                 if !p.is_file() {
+                    if let Some(copy) = small_copy(&id, &p) {
+                        catalog.proxies.insert(id, copy);
+                    }
                     continue;
                 }
                 // Reading a cloud placeholder would download it unasked.
@@ -498,12 +537,15 @@ mod tests {
         assert_eq!(held.len(), 1, "identical bytes share one object");
         use std::os::unix::fs::MetadataExt;
         let identity = fs::metadata(&held[0]).unwrap().ino();
+        let modified = fs::metadata(&held[0]).unwrap().modified().unwrap();
         for _ in 0..20 {
             let again = for_session(&snapshot(), &media, None, &cache).unwrap();
             assert_eq!(again.catalog.originals, first.catalog.originals);
         }
         assert_eq!(objects(&cache), held, "no open adds a copy");
         assert_eq!(fs::metadata(&held[0]).unwrap().ino(), identity);
+        // Whoever reads it meanwhile, as a proxy being made does, has the same bytes.
+        assert_eq!(fs::metadata(&held[0]).unwrap().modified().unwrap(), modified);
     }
 
     #[test]
@@ -534,6 +576,34 @@ mod tests {
         let resolved = for_session(&snapshot(), &media, None, &cache).unwrap();
         assert_eq!(resolved.failed, ["b"]);
         assert!(resolved.catalog.originals.contains_key("a"));
+    }
+
+    /// Footage that is only here as a small copy is there for all that look
+    /// or listen, not only for the window; never as the original, and never
+    /// for a version of the project that had other footage in its place.
+    #[test]
+    fn a_small_copy_is_found_where_its_original_is_not_here() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = directory.path().join("media-cache");
+        let (copy, original) = (directory.path().join("small.mov"), directory.path().join("one/Boat.mov"));
+        fs::write(&copy, b"small").unwrap();
+        let of = |place: &Path| {
+            let project = serde_json::json!({"assets": {"small-one": {"kind": "video", "sourcePath": place}}});
+            let project = pm_model::json::parse(&project.to_string()).unwrap();
+            pm_kernel::document::DocumentStore::new_untitled(project).snapshot()
+        };
+        let found = |snapshot: &Snapshot| for_session(snapshot, &Default::default(), None, &cache).unwrap().catalog;
+        let here = of(&original);
+        assert!(found(&here).proxies.is_empty());
+        play_small(&here, [(&"small-one".to_owned(), &copy)].into_iter());
+        assert_eq!(found(&here).proxies["small-one"], copy);
+        assert_eq!(found(&here).viewer_paths(MediaMode::Automatic)["small-one"], copy);
+        assert!(found(&here).originals.is_empty());
+        assert!(found(&of(&directory.path().join("two/Boat.mov"))).proxies.is_empty());
+        fs::create_dir(directory.path().join("one")).unwrap();
+        fs::write(&original, b"whole").unwrap();
+        assert_eq!(found(&here).originals["small-one"], original);
+        assert!(found(&here).proxies.is_empty());
     }
 
     /// A sequence read in place whose folder was moved or renamed is

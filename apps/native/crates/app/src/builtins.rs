@@ -831,14 +831,13 @@ impl Controller {
         let profile = self.mcp.profile.clone();
         let (environment, open) =
             agent_environment(environment, crate::cloud::aero_account(cx), switch, profile);
-        // Resolve only current assets through the same original-media catalogue as MCP.
+        // Resolve only current assets through the same media catalogue as MCP.
         let media_kernel = self.kernel.clone();
-        let cache = crate::media::cache_root(&self.mcp.profile);
+        let of = self.mcp.profile.clone();
         runtime.set_agent_original(Arc::new(move |project, asset| {
             let published = media_kernel.published(project)?;
             published.snapshot.root()?.get("assets")?.get(asset)?;
-            crate::media::for_session(&published.snapshot, &published.media, published.path.as_deref(), &cache)
-                .ok()?.catalog.originals.remove(asset)
+            crate::media::sources(&published, &of).ok()?.remove(asset)
         }));
         let profile = environment.profile.clone();
         cx.background_executor()
