@@ -68,6 +68,9 @@ impl Gone {
         two.read([None, branch.newest.map(State::Version)], vec![]);
         Self { branch, two, small: None }
     }
+    fn stands_for(&self, now: f64) -> Option<Want> {
+        Some(small(State::Version(self.branch.newest?), None, now))
+    }
 }
 /// What the list shows, as far as it is known: the ones there are, then the
 /// ones there were.
@@ -540,17 +543,27 @@ impl Controller {
         let spec = spec(&open.known, &self.sync.people, &self.host.borrow().tokens);
         self.host.borrow_mut().show_versions(spec);
     }
-    /// The ones that can be brought back come in under the others.
+    /// The ones that can be brought back come in under the others, with their
+    /// pictures.
     fn list_removed(&mut self, cx: &mut Context<Self>) {
         let (Some(here), Some(open)) = (self.sharing(cx), &self.sync.branches) else { return };
-        let (stop, ratio) = (open.stop.clone(), self.frame_ratio());
-        let work = cx.background_spawn(async move { here.shared(pm_compat_runner::shared_mac::By::Person, |shared| shared.removed_branches()) });
+        let (stop, ratio, time) = (open.stop.clone(), self.frame_ratio(), self.time());
+        let (versions, ends) = (open.versions.clone(), stop.clone());
+        let work = cx.background_spawn(async move {
+            let Ok(removed) = here.shared(pm_compat_runner::shared_mac::By::Person, |shared| shared.removed_branches()) else { return vec![] };
+            let mut gone: Vec<Gone> = removed.into_iter().map(|branch| Gone::new(branch, ratio)).collect();
+            for gone in gone.iter_mut().take(FEW) {
+                let frame = gone.stands_for(time).and_then(|want| versions.frame(&want, &|| ends.load(Ordering::Relaxed)).ok());
+                gone.small = frame.map(|frame| Picture(frame.png));
+            }
+            gone
+        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             // Without the cloud the others are all there is to show.
-            let Ok(removed) = work.await else { return };
+            let gone = work.await;
             let _ = this.update(cx, |v, cx| {
-                let Some(open) = v.sync.branches.as_mut().filter(|_| !stop.load(Ordering::Relaxed) && !removed.is_empty()) else { return };
-                open.known.gone = removed.into_iter().map(|branch| Gone::new(branch, ratio)).collect();
+                let Some(open) = v.sync.branches.as_mut().filter(|_| !stop.load(Ordering::Relaxed) && !gone.is_empty()) else { return };
+                open.known.gone = gone;
                 let first = open.known.all.len();
                 v.show_branches();
                 v.draw_small(first, cx);
@@ -565,7 +578,7 @@ impl Controller {
         let Some(open) = &self.sync.branches else { return };
         let (versions, stop) = (open.versions.clone(), open.stop.clone());
         let there = open.known.all.iter().map(|one| Some(one.stands_for(time)));
-        let gone = open.known.gone.iter().map(|gone| Some(small(State::Version(gone.branch.newest?), None, time)));
+        let gone = open.known.gone.iter().map(|gone| gone.stands_for(time));
         let wants: Vec<Option<Want>> = there.chain(gone).collect();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             for (n, want) in wants.into_iter().enumerate().skip(first) {

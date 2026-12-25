@@ -1751,6 +1751,10 @@ impl TimelineSurface {
             .map_or(t.metrics.control + 2. * t.space.md, |(_, _, height)| *height);
         bar + 2. * t.space.md
     }
+    /// What of the rows' `height` the change bar leaves clear.
+    fn clear_height(&self, height: f64) -> f64 {
+        (height - self.foot() as f64).max(height / 2.)
+    }
     /// The bottom bar's layout for the view as it stands.
     pub(crate) fn bar(&self) -> Option<pm_panel_timeline::footer::Layout> {
         let scene = self.scene.as_ref()?;
@@ -2712,7 +2716,7 @@ impl TimelineSurface {
         use pm_panel_timeline::RevealTarget;
 
         let scroll = self.view.scroll_y;
-        let height = (height - self.foot() as f64).max(height / 2.);
+        let height = self.clear_height(height);
         if height > 0. && model.reveal_serial != self.seen_reveal_serial {
             let target = match &model.reveal_target {
                 Some(RevealTarget::Layer(layer)) => Some(RowId::Layer(layer.clone())),
@@ -9132,6 +9136,33 @@ mod review_tests {
         s.idle(cx);
         assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.covers()[1]), None);
     }
+    /// The change bar moves no row, and none can stay under it.
+    #[gpui::test]
+    fn the_change_bar_floats_and_the_last_row_scrolls_clear_of_it(cx: &mut TestAppContext) {
+        use pm_panel_timeline::changes::{Mark, Review, Treatment};
+        let mut s = crate::timeline_tests::stage(cx, 40);
+        s.idle(cx);
+        let room = s.surface.read_with(&s.vcx, |t, _| t.bounds);
+        let marks = vec![Mark { layer: "l39".into(), treatment: Treatment::Changed, lines: vec![], by: None }];
+        s.surface.update(&mut s.vcx, |t, cx| {
+            t.set_review(Arc::new(Review { marks, ..Default::default() }), [("l39".to_string(), 0.)].into(), cx)
+        });
+        s.idle(cx);
+        s.surface.read_with(&s.vcx, |t, _| assert_eq!((t.bounds, t.view.scroll_y), (room, 0.)));
+        s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
+        s.idle(cx);
+        let last = |t: &super::TimelineSurface| {
+            let scene = t.scene.as_ref().unwrap();
+            t.bounds.origin.y + gpui::px(t.tokens.metrics.ruler + (scene.content_height() - t.view.scroll_y) as f32)
+        };
+        s.surface.read_with(&s.vcx, |t, _| {
+            let (bar, _) = t.covers()[0].expect("the bar is drawn");
+            assert!(last(t) <= bar.top(), "{:?} under {bar:?}", last(t));
+        });
+        s.surface.update(&mut s.vcx, |t, cx| t.set_review(Arc::default(), Default::default(), cx));
+        s.idle(cx);
+        s.surface.read_with(&s.vcx, |t, _| assert_eq!(last(t), room.bottom()));
+    }
     #[gpui::test]
     fn layer_marks_expire_independently_without_dismissing_cuts(cx: &mut TestAppContext) {
         use pm_panel_timeline::changes::{Ghost, Mark, Review, Treatment};
@@ -9380,6 +9411,7 @@ impl TimelineSurface {
             Step::Mark(layer) => {
                 self.open_ghost(None, cx);
                 self.review_mark = Some(layer.clone());
+                self.reveal_row(&layer, cx);
                 self.delegate.seek(time, cx);
                 self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
                 self.pump(cx);
@@ -9394,6 +9426,7 @@ impl TimelineSurface {
                 self.review_mark = stop.layer.clone();
                 self.delegate.seek(time, cx);
                 if let Some(layer) = stop.layer {
+                    self.reveal_row(&layer, cx);
                     self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
                     self.pump(cx);
                 }
@@ -9401,6 +9434,14 @@ impl TimelineSurface {
         }
         self.follow_playhead(time, cx);
         cx.notify();
+    }
+    /// Scrolls `layer`'s row clear of the change bar.
+    fn reveal_row(&mut self, layer: &str, cx: &mut Context<Self>) {
+        let Some(scene) = &self.scene else { return };
+        let row = pm_panel_timeline::v4::row_id(&pm_panel_timeline::RowId::Layer(layer.into()));
+        let height = self.clear_height(self.row_viewport_height());
+        self.view.scroll_y = scene.reveal_scroll(&row, self.view.scroll_y, height);
+        self.changed(false, cx);
     }
     /// The open ghost's actions under it: what it took, Before, After,
     /// Restore and Keep (the Review Cuts card's, one Undo step each).
@@ -9611,7 +9652,9 @@ impl TimelineSurface {
         let card_style = kit.resolve("card", "timeline", "change-card");
         let t = &kit.t;
         let width = f32::from(self.bounds.size.width) as f64;
-        let left = at.x.max(self.view.layer_column + 4.).min(width - 420.).max(self.view.layer_column + 4.);
+        // From its clip's start, or to its end where the panel's is nearer.
+        let left = at.x.max(self.view.layer_column + 4.);
+        let ends = (left + 412. > width).then(|| (width - at.x - at.width).max(4.));
         let title = mark.title(self.review.by.as_ref());
         // Under its clip; over it where the change bar or the panel's end
         // would cut it.
@@ -9628,7 +9671,7 @@ impl TimelineSurface {
                 div()
                     .id("change-card")
                     .absolute()
-                    .left(px(left as f32))
+                    .map(|d| if let Some(ends) = ends { d.right(px(ends as f32)) } else { d.left(px(left as f32)) })
                     .map(|d| if over { d.bottom(self.body.size.height - px(at.y as f32 - 6.)) } else { d.top(px(under as f32)) })
                     .max_w(px(412.))
                     .flex()

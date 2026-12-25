@@ -946,7 +946,9 @@ impl Card<'_> {
         });
         ring.setHidden(!kept);
         let what = if side.note.is_empty() { String::new() } else { format!(": {}", side.note) };
-        self.view.addSubview(&self.press((self.view, under), frame, n, sel!(keep:), kept, &format!("Keep {}{what}", side.caption)));
+        // Its face and name over it are pressed with it.
+        let all = at(frame.origin.x, frame.origin.y - s.heading, frame.size.width, frame.size.height + s.heading);
+        self.view.addSubview(&self.press((self.view, under), all, n, sel!(keep:), kept, &format!("Keep {}{what}", side.caption)));
         if kept {
             let tick = mark("checkmark", s.mark, t.colors.text, self.mtm);
             let end = frame.origin.x + frame.size.width;
@@ -1204,6 +1206,7 @@ impl Card<'_> {
         field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
         field.setFont(Some(&NSFont::systemFontOfSize(self.t.typography.body.into())));
         field.setStringValue(&NSString::from_str(name));
+        field.setFocusRingType(NSFocusRingType::None);
         field.setPlaceholderString(Some(ns_string!("Name")));
         field.setAccessibilityLabel(Some(ns_string!("Name")));
         if let Some(cell) = field.cell() {
