@@ -522,6 +522,9 @@ impl Controller {
     /// What came of something asked of the project.
     pub(crate) fn shared_done(&mut self, ask: Ask, done: Result<Done, Error>, cx: &mut Context<Self>) {
         self.sharing_changed(cx);
+        if matches!(done, Ok(Done::Pushed(_) | Done::Pulled(_))) {
+            crate::library_sync::moved(cx);
+        }
         let text = match done {
             Ok(Done::Question(asked)) => return self.asked(ask, asked, cx),
             Ok(Done::PullFirst) => return self.pull_first(cx),

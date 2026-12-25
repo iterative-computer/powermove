@@ -199,6 +199,11 @@ pub fn look(cx: &mut App) {
         sync(cx);
     }
 }
+/// A project was pushed or pulled, which can bring its extensions up to date
+/// or change them for others.
+pub fn moved(cx: &mut App) {
+    cx.defer(sync);
+}
 /// By itself: nothing the person asked for, so nothing they are told of but
 /// in [`Status`].
 fn sync(cx: &mut App) {
