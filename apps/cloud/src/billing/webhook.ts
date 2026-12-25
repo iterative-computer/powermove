@@ -3,7 +3,7 @@ import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Data, Db } from '../db/client';
 import { user } from '../db/auth-schema';
 import { billingReversals, checkoutSessions, extraUsageOffers, storagePayments, stripeCustomers, stripeEvents, subscriptions, workspaces } from '../db/schema';
-import { everPaused, grantExtra, grantedFor, lockBalance, packKey, paidSince, pauseExtra, recordGrant, restoreInvoice, reverseInvoice } from './ledger';
+import { currentSubscription, everPaused, grantExtra, grantedFor, lockBalance, packKey, paidSince, pauseExtra, recordGrant, restoreInvoice, reverseInvoice } from './ledger';
 import { isOwed, owe, payBack } from './owed';
 import { recordPaid, recordUnpaid, takeBack } from './storage';
 import { planForPrice, type Plan } from './plans';
@@ -289,8 +289,9 @@ async function reverse(tx: Db, env: CloudflareBindings, invoice: Stripe.Invoice,
   const { workspaceId, userId } = owner;
   await lockBalance(tx, workspaceId);
   // Its period from the invoice itself: the event that would grant it may come later.
-  const paidFor = planLine(env, invoice, invoiceSubscriptionId(invoice));
-  if (await reverseInvoice(tx, { invoiceId, workspaceId, userId, reason: event.type, eventId: event.id, periodStart: paidFor && new Date(paidFor.line.period.start * 1000) })) pending.push({ event: 'credits_reversed', who: userId ?? workspaceId, properties: { reason: event.type, invoice_id: invoiceId } });
+  const subscriptionId = invoiceSubscriptionId(invoice), paidFor = planLine(env, invoice, subscriptionId);
+  const beside = subscriptionId !== null && await isOwed(tx, subscriptionId) && (await currentSubscription(tx, workspaceId))?.id !== subscriptionId;
+  if (await reverseInvoice(tx, { invoiceId, beside, workspaceId, userId, reason: event.type, eventId: event.id, periodStart: paidFor && new Date(paidFor.line.period.start * 1000) })) pending.push({ event: 'credits_reversed', who: userId ?? workspaceId, properties: { reason: event.type, invoice_id: invoiceId } });
   return null;
 }
 

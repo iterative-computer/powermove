@@ -1,36 +1,34 @@
 /* A workspace's Library, as each person in it syncs it to their Macs: its lines, and the Store extensions they installed. It
-   is joined, stopped and linked by a person, and moved by the Macs that joined (macs.ts) or, by someone who doesn't sync it,
-   as a project's push would.
+   is turned off and on and linked by a person, and moved by the Macs they approved (macs.ts) or, by someone who has none or
+   doesn't sync it, as a project's push would.
 
    Nothing here takes anything from one workspace to another. A link only records that a person keeps two copies together;
    their app then pushes a change to each, and each push is let in or refused on its own. */
-import { and, eq, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
 import { SYNC_LIMITS, type Exposure, type Library, type LibraryLine, type LibraryLink, type LibraryPeople, type LibraryReaders, type LibraryState } from '@powermove/registry/wire';
-import { hosted, libraryAccess, notFound, type Caller, type Place } from '../access';
-import { canSyncLibrary, workspacePlan } from '../billing/workspace-plan';
+import { libraryAccess, notFound, type Caller, type Place } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rowsOf } from '../db/list';
-import { libraryMacs, personKeys } from '../db/schema';
 import { closureOf } from '../objects/closure';
 import { record } from '../people';
-import { fingerprint, usable } from '../person';
+import { fingerprint } from '../person';
 import { syncError, V2Error } from '../v2-error';
 import { othersIn, readersOf } from './guests';
 import { blocksOf, recordOrigins } from './blocks';
 import { Lines, pushLock } from './lines';
-import { joinedMacs, movingMac, requireMac } from './macs';
+import { approvedMacs, isOn, movingMac, syncs } from './macs';
 import { requireShared, type Vouched } from './push';
 import { iso, libraryOf, page, PAGE, stampColumns, stampOf, type StampRow } from './refs';
 
-type Body<K extends 'Join' | 'Push' | 'Link'> = z.infer<(typeof Library)[K]['Req']>['body'];
+type Body<K extends 'Push' | 'Link'> = z.infer<(typeof Library)[K]['Req']>['body'];
 const changed = () => new V2Error(409, 'changed');
 
 interface MoverRow { mac_id: string | null; mac_name: string | null; mac_asks: boolean | null }
 /** The columns `moverOf` reads, for the Mac `id` names when it is `userId`'s: another person's Macs are their own affair. */
 const moverColumns = (id: SQL, userId: string) => {
-  const of = (column: SQL) => sql`(select ${column} from library_macs m join person_keys k on k.id = m.person_key_id where m.id = ${id} and m.user_id = ${userId})`;
-  return sql`${of(sql`m.id`)} as mac_id, ${of(sql`k.name`)} as mac_name, ${of(sql`k.recovered`)} as mac_asks`;
+  const of = (column: SQL) => sql`(select ${column} from person_keys k where k.id = ${id} and k.user_id = ${userId})`;
+  return sql`${of(sql`k.id`)} as mac_id, ${of(sql`k.name`)} as mac_name, ${of(sql`k.recovered`)} as mac_asks`;
 };
 const moverOf = (row: MoverRow): LibraryLine['mac'] => row.mac_id === null ? null : { id: row.mac_id, name: row.mac_name ?? '', asks: row.mac_asks === true };
 
@@ -60,7 +58,6 @@ const toldOf = async (db: Db, workspaceId: string, userId: string) => new Set(ro
 
 export async function libraryState(db: Db, access: Place, userId: string): Promise<LibraryState> {
   const { workspaceId } = access, told = await toldOf(db, workspaceId, userId);
-  const [own] = rowsOf<{ on: boolean }>(await db.execute(sql`select on_since is not null as on from libraries where workspace_id = ${workspaceId}::uuid and user_id = ${userId}`));
   const [store] = rowsOf<MoverRow & { items: LibraryState['store']['items']; revision: number; at: string }>(await db.execute(sql`select items, revision, ${iso(sql`at`)} as at, ${moverColumns(sql`store_lists.mac`, userId)} from store_lists where user_id = ${userId}`));
   const lines = rowsOf<StampRow & MoverRow & { id: string; extension_id: string; commit: string; tree: string; removed: StampRow | null; yours: (MoverRow & { commit: string; tree: string; at: string }) | null }>(await db.execute(sql`
     select e.id, e.extension_id, e.commit, c.tree, ${stampColumns(sql`c.by`, sql`c.role`, sql`c.at`)}, ${moverColumns(sql`c.mac`, userId)},
@@ -69,8 +66,8 @@ export async function libraryState(db: Db, access: Place, userId: string): Promi
         where o.workspace_id = e.workspace_id and o.id = e.id and o.by = ${userId} and o.retired_at is null order by o.seq desc limit 1) y) as yours
     from workspace_extensions e join extension_commits c on c.workspace_id = e.workspace_id and c.id = e.id and c.sha = e.commit where e.workspace_id = ${workspaceId}::uuid order by e.extension_id`));
   return {
-    workspaceId, on: own?.on ?? false, included: await syncs(db, workspaceId),
-    macs: await Promise.all((await joinedMacs(db, workspaceId, userId)).map(async ({ id, name, publicKey, joinedAt }) => ({ id, name, fingerprint: await fingerprint(publicKey), joinedAt: joinedAt.toISOString() }))),
+    workspaceId, on: await isOn(db, workspaceId, userId), included: await syncs(db, workspaceId),
+    macs: await Promise.all((await approvedMacs(db, userId)).map(async (mac) => ({ id: mac.id, name: mac.name, fingerprint: await fingerprint(mac) }))),
     extensions: lines.map((row) => ({
       id: row.id, extensionId: row.extension_id, commit: row.commit, tree: row.tree, by: stampOf(row), mac: moverOf(row),
       yours: row.yours && { commit: row.yours.commit, tree: row.yours.tree, at: row.yours.at, mac: moverOf(row.yours) }, removed: row.removed && stampOf(row.removed),
@@ -99,27 +96,23 @@ async function held(tx: Db, caller: Caller, workspaceId: string): Promise<Place>
   await tx.execute(sql`insert into libraries (workspace_id, user_id) values (${workspaceId}::uuid, ${caller.userId}) on conflict do nothing`);
   return access;
 }
-const syncs = async (db: Db, workspaceId: string) => canSyncLibrary(await workspacePlan(db, workspaceId)) && hosted(db, workspaceId);
 export async function requireSync(tx: Db, workspaceId: string): Promise<void> {
   if (!await syncs(tx, workspaceId)) throw new V2Error(402, 'plan_required');
 }
 
-/** Lets a Mac in with the key it will sign with, on the word of its person key (`keyId`). */
-export async function join(data: Data, caller: Caller, workspaceId: string, keyId: string, { publicKey, readers }: Body<'Join'>): Promise<{ macId: string; library: LibraryState }> {
+/** On again, whoever a change reaches (`readers`) having been shown. */
+export async function start(data: Data, caller: Caller, workspaceId: string, readers: string[]): Promise<LibraryState> {
   const { userId } = caller;
   return data.tx(async (tx) => {
     const access = await held(tx, caller, workspaceId);
     await requireSync(tx, workspaceId);
-    const [key] = await tx.select({ id: personKeys.id }).from(personKeys).where(and(eq(personKeys.id, keyId), eq(personKeys.userId, userId), usable)).for('share').limit(1);
-    if (!key) throw changed();
-    const reads = await reached(tx, workspaceId);
-    sameReaders(reads, [{ workspaceId, people: await peopleOf(tx, access, userId) }], readers);
-    // One key for each Mac: this one may have been here before.
-    await tx.update(libraryMacs).set({ endedAt: sql`now()` }).where(and(eq(libraryMacs.workspaceId, workspaceId), eq(libraryMacs.userId, userId), isNull(libraryMacs.endedAt), or(eq(libraryMacs.publicKey, publicKey), eq(libraryMacs.personKeyId, keyId))));
-    const [mac] = await tx.insert(libraryMacs).values({ workspaceId, userId, personKeyId: keyId, publicKey }).returning({ id: libraryMacs.id });
-    await tx.execute(sql`update libraries set on_since = coalesce(on_since, now()) where workspace_id = ${workspaceId}::uuid and user_id = ${userId}`);
-    await tell(tx, workspaceId, userId, reads.map(({ projectId }) => projectId));
-    return { macId: mac!.id, library: await libraryState(tx, access, userId) };
+    if (!await isOn(tx, workspaceId, userId)) {
+      const reads = await reached(tx, workspaceId);
+      sameReaders(reads, [{ workspaceId, people: await peopleOf(tx, access, userId) }], readers);
+      await tx.execute(sql`update libraries set off_at = null where workspace_id = ${workspaceId}::uuid and user_id = ${userId}`);
+      await tell(tx, workspaceId, userId, reads.map(({ projectId }) => projectId));
+    }
+    return libraryState(tx, access, userId);
   });
 }
 /** Writes down that the person knows a change reaches the guests of these projects. */
@@ -128,8 +121,7 @@ const tell = (tx: Db, workspaceId: string, userId: string, projectIds: string[])
 export async function stop(data: Data, caller: Caller, workspaceId: string): Promise<LibraryState> {
   return data.tx(async (tx) => {
     const access = await held(tx, caller, workspaceId), { userId } = caller;
-    await tx.update(libraryMacs).set({ endedAt: sql`now()` }).where(and(eq(libraryMacs.workspaceId, workspaceId), eq(libraryMacs.userId, userId), isNull(libraryMacs.endedAt)));
-    await tx.execute(sql`update libraries set on_since = null, told = '{}' where workspace_id = ${workspaceId}::uuid and user_id = ${userId}`);
+    await tx.execute(sql`update libraries set off_at = coalesce(off_at, now()), told = '{}' where workspace_id = ${workspaceId}::uuid and user_id = ${userId}`);
     return libraryState(tx, access, userId);
   });
 }
@@ -138,8 +130,9 @@ export async function pushLibrary(data: Data, caller: Caller, workspaceId: strin
   const { userId } = caller;
   return data.tx(async (tx) => {
     const access = await held(tx, caller, workspaceId);
+    const mac = await movingMac(tx, access, userId, [asked], vouched.mac);
     // The Store list runs on every Mac of theirs, wherever they sync.
-    const mac = asked.store ? await requireMac(tx, workspaceId, userId, vouched.mac) : await movingMac(tx, access, userId, [asked], vouched.mac);
+    if (asked.store && !mac) throw new V2Error(403, 'mac_required');
     if (mac) await standFor(tx, workspaceId, userId, asked.extensions.map(({ id, to }) => ({ id, to })), mac);
     if (!await landed(tx, workspaceId, userId, asked)) {
       await requireSync(tx, workspaceId);
@@ -148,7 +141,7 @@ export async function pushLibrary(data: Data, caller: Caller, workspaceId: strin
     return libraryState(tx, access, userId);
   });
 }
-/** What the person moved while none of their Macs signed, and this one has: it signed for exactly these versions. */
+/** What the person moved with the sign-in alone, and this Mac has: it signed for exactly these versions. */
 const standFor = (tx: Db, workspaceId: string, userId: string, versions: { id: string; to: string }[], mac: string) => tx.execute(sql`update extension_commits c set mac = ${mac}::uuid from jsonb_to_recordset(${JSON.stringify(versions)}::jsonb) as r(id text, "to" text)
   where c.workspace_id = ${workspaceId}::uuid and c.id = r.id and c.sha = r."to" and c.by = ${userId} and c.mac is null and c.retired_at is null`);
 /** Whether all of it is there already: the answer to this push got lost, or it only stood for what is there. */

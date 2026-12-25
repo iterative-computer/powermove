@@ -908,7 +908,7 @@ declare namespace pm {
     function push(): Promise<PushResult>;
     /** Changes guests made to extensions, which a member adds or undoes. */
     function guestChanges(): Promise<{ changes: GuestChange[] }>;
-    /** Every workspace's extension Library: sends what the person changed to it and brings what their other Macs did, now; where they turned it on it also goes by itself. "off", "needsPerson" and `questions` are the person's: `ask({ do: "library", workspace })`. On "conflicts" call again with a choice for every id. */
+    /** Every workspace's extension Library: sends what the person changed to it and brings what their other Macs did, now; it also goes by itself wherever the plan has it, unless they turned it off. "off", "needsPerson" and `questions` are the person's: `ask({ do: "library", workspace })`. On "conflicts" call again with a choice for every id. */
     function library(choices?: { extensions?: SharingChoice }): Promise<{ workspaces: LibrarySynced[] }>;
     /** Their workspaces, invites and notices. */
     function workspaces(): Promise<Workspaces>;

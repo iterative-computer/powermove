@@ -2,22 +2,18 @@
 import { expect, test } from 'bun:test';
 import { eq, sql } from 'drizzle-orm';
 import { withData } from './db';
-import { billing, buyPack, priceId, stack, subscribe, unheard, type Stack } from './billing-helpers';
+import { billing, buyPack, elsewhere, stack, subscribe, unheard, type Stack } from './billing-helpers';
 import { user } from '../src/db/auth-schema';
 import { checkoutSessions, stripeCustomers, stripeEvents, subscriptions, workspaces } from '../src/db/schema';
 import { forgetBilling } from '../src/billing/checkout';
 import { spendingPeriod } from '../src/billing/ledger';
+import { workspacePlan } from '../src/billing/workspace-plan';
 import { runGc } from '../src/gc';
 
 const open = async (s: Stack) => {
   const r = await s.request('/v2/billing/checkout', { json: { plan: 'aerolite' } });
   return { status: r.status, session: r.status === 200 ? ((await r.json()) as { url: string }).url.split('/').at(-1)! : null };
 };
-/** A Checkout of the same customer that the Worker's records know nothing of. */
-const elsewhere = async (s: Stack, customer: string) => ((await (await fetch(`${s.stripe.url}/v1/checkout/sessions`, {
-  method: 'POST', headers: { authorization: `Bearer ${s.env.STRIPE_SECRET_KEY}`, 'content-type': 'application/x-www-form-urlencoded' },
-  body: new URLSearchParams({ mode: 'subscription', customer, 'line_items[0][price]': priceId(s.stripe, 'powermove_aerolite_monthly'), 'line_items[0][quantity]': '1', success_url: 'https://x/s', cancel_url: 'https://x/c' }),
-})).json()) as { id: string }).id;
 const subs = (s: Stack) => [...s.stripe.state.subscriptions.values()];
 const refunded = (s: Stack, subscriptionId: string) => [...s.stripe.state.invoices.values()].filter(invoice => invoice.parent.subscription_details.subscription === subscriptionId).map(invoice => s.stripe.state.charges.get(invoice.charge)!.refunded as boolean);
 const lastPaid = (s: Stack) => s.stripe.state.events.filter(event => event.type === 'invoice.paid').at(-1)!;
@@ -287,5 +283,22 @@ test('a disputed payment stays owed until the bank has decided', async () => wit
     await s.stripe.emit('charge.dispute.closed', { ...dispute, status: 'won' });
     await runGc(data, s.env);
     expect([await owed(), refunded(s, second.id)]).toEqual(['undone', [true]]);
+  } finally { await s.stop(); }
+}));
+
+test('a subscription that was the plan until an earlier one was paid takes only its own credits with it', async () => withData(async (data) => {
+  const s = await stack(data);
+  try {
+    const { subscriptionId } = await subscribe(s), customer = subs(s)[0]!.customer, of = eq(subscriptions.id, subscriptionId);
+    const [was] = await data.db.select().from(subscriptions).where(of);
+    await data.db.update(subscriptions).set({ status: 'incomplete' }).where(of);
+    await s.stripe.pay(await elsewhere(s, customer));
+    const later = subs(s).at(-1)!.id;
+    expect((await spendingPeriod(data.db, s.user.workspaceId!))?.subscriptionId).toBe(later);
+    await data.db.update(subscriptions).set({ status: was!.status }).where(of);
+    await s.stripe.emit('customer.subscription.updated', s.stripe.state.subscriptions.get(subscriptionId)!);
+    expect([subs(s).map((sub) => sub.status), refunded(s, later), refunded(s, subscriptionId)]).toEqual([['active', 'canceled'], [true], [false]]);
+    expect(await workspacePlan(data.db, s.user.workspaceId!)).toBe('aerolite');
+    expect((await billing(s)).credits).toEqual({ included: 1000, used: 0, remaining: 1000 });
   } finally { await s.stop(); }
 }));

@@ -3,9 +3,11 @@
 //! on this Mac works whichever workspace is open.
 //!
 //! What the person does to those of a workspace goes to all their Macs, and
-//! from there to everyone in it: it starts with one yes on each Mac
-//! ([`Syncing::turn_on`]) and then goes on by itself ([`Syncing::sync`]). What
-//! anyone else did only shows ([`Synced::changed`], [`Synced::elsewhere`])
+//! from there to everyone in it, by itself ([`Syncing::sync`]) and wherever
+//! the plan has it, until they turn it off ([`Syncing::turn_off`]). A Mac of
+//! theirs is one they approved ([`Keys`]). Their first needs no approval:
+//! there is no other yet for it to reach ([`Synced::approve`]). What anyone
+//! else did only shows ([`Synced::changed`], [`Synced::elsewhere`])
 //! until the person takes it ([`Answers::take`]): nobody's code starts to run
 //! here because they pushed it.
 //!
@@ -18,11 +20,11 @@ mod known;
 mod lines;
 mod store;
 
-pub use known::{Macs, Removed, ThisMac};
+pub use known::{Memory, Removed, ThisMac};
 
 use crate::{
     Cloud, Error, Result,
-    person::{Action, NoYes, Pair, Person, base64url, fingerprint},
+    person::{Action, Keys, NoYes, Pair, Person},
     shared::{Account, Extension, Secret, Take, Taken},
     transfer::Transfer,
     wire::{
@@ -67,13 +69,14 @@ pub struct Syncing<'a> {
     /// The person's list of Store extensions goes with this one: they have one
     /// list, whichever of their workspaces they sync.
     pub store: bool,
-    /// Signs for the same Macs as `mac` is of ([`Cloud::from_macs`]).
+    /// Signs as this Mac ([`Cloud::from_mac`]).
     pub cloud: &'a Cloud,
     pub profile: &'a Path,
     pub account: &'a Account,
     /// `None` where nobody is, as for an agent.
     pub person: Option<Person<'a>>,
-    pub mac: &'a ThisMac,
+    pub keys: &'a Keys,
+    pub mac: &'a Memory,
     pub folders: &'a dyn Folders,
     pub transfer: &'a Transfer,
     /// How long files have been left alone before they are sent, and how
@@ -84,10 +87,10 @@ pub struct Syncing<'a> {
 /// Whether this Mac keeps the person's part of the Library in step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Standing {
-    /// On no Mac.
+    /// The person turned it off, or the plan never had it here.
     #[default]
     Off,
-    /// On others, and not on this one.
+    /// On the person's approved Macs, and this isn't one.
     Elsewhere,
     /// The plan doesn't have it any more. Everything stays as it is, here
     /// and in the cloud, and goes on once the plan does.
@@ -150,6 +153,12 @@ pub struct Synced {
     pub install: Vec<StoreItem>,
     /// What guests can't read until the person lets them, in the project.
     pub withheld: Vec<Exposure>,
+    /// This Mac has to be approved before what it and the person's other Macs
+    /// change reaches the other by itself.
+    pub approve: bool,
+    /// What another of theirs moved before it was approved: it comes here
+    /// once this one is and the person says so.
+    pub waits: BTreeSet<ExtensionId>,
     /// Something was in use or still being written: sync again soon.
     pub later: bool,
 }
@@ -157,7 +166,7 @@ impl Synced {
     /// Nothing waits for anybody, and both sides are the same.
     pub fn settled(&self) -> bool {
         let Self { kept, asks, install, later, .. } = self;
-        let nothing = kept.is_empty() && asks.is_empty() && install.is_empty() && self.changed.is_empty();
+        let nothing = !self.approve && kept.is_empty() && asks.is_empty() && install.is_empty() && self.changed.is_empty();
         self.standing == Standing::On && nothing && !later
     }
 }
@@ -166,7 +175,7 @@ impl Synced {
 /// ([`Asked::id`]).
 #[derive(Clone, Debug)]
 pub enum Question {
-    /// Before sync is on here: the person's other Macs in it, how many
+    /// Before sync is on again: the person's Macs it is on for then, how many
     /// extensions are there, and whom a change to one of them reaches.
     TurnOn { workspace: String, macs: Vec<String>, extensions: usize, reaches: Reaches },
     /// Everyone in the workspace will be able to use these. The person signs.
@@ -177,8 +186,9 @@ pub enum Question {
     /// Guests who would see changes to these from now on.
     Readers(Vec<LibraryReaders>),
     /// Changes from a Mac that was let in by email, with no other Mac to
-    /// approve it. A yes is for all that Mac does from now on.
-    FromMac { mac: Uuid, name: String, extensions: Vec<ExtensionId>, store: bool },
+    /// approve it. A yes is for all that Mac does from now on. No `mac`: from
+    /// one that isn't approved, and a yes is for what is named, as it is.
+    FromMac { mac: Option<Uuid>, name: String, extensions: Vec<ExtensionId>, store: bool },
     /// Changed here and on another Mac. [`Answers::extensions`].
     Conflicts(Vec<(Extension, Vec<Clash>)>),
 }
@@ -338,24 +348,20 @@ impl Syncing<'_> {
         })
     }
 
-    /// Has this Mac keep the person's part of the Library in step from now on.
-    /// Asks once, with whom that reaches, and the person signs. What this Mac
-    /// has and what the others have are brought together by the next
-    /// [`Syncing::sync`].
+    /// On again, on all the person's Macs. Asks first, with whom that reaches,
+    /// and the person signs. What this Mac has and what the others have are
+    /// brought together by the next [`Syncing::sync`]. Someone alone, whose
+    /// Macs aren't approved, is asked nothing.
     pub fn turn_on(&self, answers: &Answers) -> Result<Turned> {
         for _ in 0..TRIES {
             let library = self.get()?;
             if !library.included {
                 return Err(Error::Here("Keeping extensions on all your Macs needs a paid plan.".into()));
             }
-            let public = self.mac.key.public()?;
-            if let Some(mac) = self.is_in(&library)? {
-                if self.mac.known()?.mac != Some(mac) {
-                    self.begin(&library)?;
-                }
+            if library.on {
                 return Ok(Turned::On);
             }
-            let reaches = library.reaches(self.name);
+            let (reaches, signs) = (library.reaches(self.name), !library.macs.is_empty());
             let question = Question::TurnOn {
                 workspace: self.name.into(),
                 macs: library.macs.iter().map(|mac| mac.name.clone()).collect(),
@@ -363,37 +369,32 @@ impl Syncing<'_> {
                 reaches: reaches.clone(),
             }
             .ask();
-            if self.person.is_none() || !answers.yes.contains(&question.id) {
+            let asks = signs || !reaches.is_empty();
+            if self.person.is_none() || (asks && !answers.yes.contains(&question.id)) {
                 return Ok(Turned::Ask(question));
             }
             let readers = reaches.shown();
-            let action = Action::SyncLibrary {
-                workspace: self.workspace.clone(),
-                fingerprint: fingerprint(&public),
-                readers: readers.clone(),
-            };
-            let yes = self.signed(&action, "keep your extensions the same on all your Macs")?;
-            match self.cloud.join_library(self.workspace, &base64url(&public), &readers, yes) {
-                Ok(joined) => {
-                    self.begin(&joined.library)?;
-                    return Ok(Turned::On);
-                }
-                // Others read it by now: asked again, naming them.
-                Err(error) if error.code() == Some("changed") => {}
+            let action = Action::SyncLibrary { workspace: self.workspace.clone(), readers: readers.clone() };
+            let yes = signs.then(|| self.signed(&action, "keep your extensions the same on all your Macs"));
+            match self.cloud.start_library(self.workspace, &readers, yes.transpose()?) {
+                Ok(_) => return Ok(Turned::On),
+                // Others read it by now: asked again, naming them. Or a first
+                // Mac was approved meanwhile.
+                Err(error) if matches!(error.code(), Some("changed" | "person_required")) => {}
                 Err(error) => return Err(error),
             }
         }
         Err(Error::Here("Who can use these extensions keeps changing. Try again in a moment.".into()))
     }
     /// Stops it on all the person's Macs. What was synced stays, on each and
-    /// in the cloud. The person signs.
+    /// in the cloud. The person signs, once a Mac of theirs is approved.
     pub fn turn_off(&self) -> Result<()> {
-        if self.get()?.on {
-            let action = Action::StopLibrarySync {
-                workspace: self.workspace.clone(),
-            };
-            let yes = self.signed(&action, "stop keeping your extensions the same on your Macs")?;
-            self.cloud.stop_library(self.workspace, yes)?;
+        let library = self.get()?;
+        if library.on {
+            let action = Action::StopLibrarySync { workspace: self.workspace.clone() };
+            let signs = !library.macs.is_empty();
+            let yes = signs.then(|| self.signed(&action, "stop keeping your extensions the same on your Macs"));
+            self.cloud.stop_library(self.workspace, yes.transpose()?)?;
         }
         self.mac.keep(&Known::default())
     }
@@ -519,26 +520,11 @@ impl Syncing<'_> {
         }
         Err(Error::Here("It keeps changing. Try again in a moment.".into()))
     }
-    /// This Mac's id in the Library, if it is one of its Macs.
-    fn is_in(&self, library: &Library) -> Result<Option<Uuid>> {
-        if !self.mac.key.exists() {
-            return Ok(None);
-        }
-        let mine = fingerprint(&self.mac.key.public()?);
-        let mac = library.macs.iter().find(|mac| mac.fingerprint == mine);
-        Ok(mac.filter(|_| library.on).map(|mac| mac.id.clone()))
-    }
-    /// Starts from nothing in common: an extension only one side has is new
-    /// to the other, never removed. The person took what is there now.
-    fn begin(&self, library: &Library) -> Result<Known> {
-        let known = Known {
-            mac: self.is_in(library)?,
-            had: library.extensions.iter().map(|line| (line.id.clone(), line.commit)).collect(),
-            accepted: library.store.mac.iter().filter(|mac| mac.asks).map(|mac| mac.id.clone()).collect(),
-            ..Known::default()
-        };
-        self.mac.keep(&known)?;
-        Ok(known)
+    /// This Mac's id, once the person approved it.
+    fn approved(&self, library: &Library) -> Result<Option<Uuid>> {
+        let mine = self.keys.fingerprint()?;
+        let mac = library.macs.iter().find(|mac| Some(&mac.fingerprint) == mine.as_ref());
+        Ok(mac.map(|mac| mac.id.clone()))
     }
 
     /// Brings this Mac and the cloud together: takes what the person's other
@@ -557,35 +543,34 @@ impl Syncing<'_> {
                 removed: out.removed,
                 ..Synced::default()
             };
-            let mine = self.is_in(&library)?;
-            let mut known = self.mac.known()?;
-            out.standing = match &mine {
-                Some(_) if !library.included => Standing::Paused,
-                Some(_) => Standing::On,
-                None if library.on => Standing::Elsewhere,
-                None => Standing::Off,
+            let (me, mut known) = (self.approved(&library)?, self.mac.known()?);
+            out.standing = match library.on {
+                true if !library.included && known.on => Standing::Paused,
+                true if library.included && (me.is_some() || library.macs.is_empty()) => Standing::On,
+                true if library.included => Standing::Elsewhere,
+                _ => Standing::Off,
             };
-            if mine.is_none() {
-                // Stopped, or this Mac was removed. What it knew of the
-                // Library is no reason to remove anything if it joins again.
-                if known.mac.is_some() {
-                    self.mac.keep(&Known::default())?;
-                }
-            } else if known.mac != mine {
-                // It joined, and never heard.
-                known = self.begin(&library)?;
+            out.approve = out.standing == Standing::Elsewhere;
+            let on = matches!(out.standing, Standing::On | Standing::Paused);
+            if known.on != on {
+                // Where it wasn't kept in step, what is missing here is no
+                // reason to remove anything: it is new to this Mac.
+                known = Known { on, ..Known::default() };
+                self.mac.keep(&known)?;
             }
             out.library = Some(library);
-            match self.round(&mut known, answers, &mut moved, &mut out) {
+            match self.round(me.as_ref(), &mut known, answers, &mut moved, &mut out) {
                 Ok(()) => {
                     let here = own_folders(self.profile);
-                    if mine.is_some() && known.forget(|id| here.contains_key(id.as_str())) {
+                    if on && known.forget(|id| here.contains_key(id.as_str())) {
                         self.mac.keep(&known)?;
                     }
                     out.gone = known.removed;
                     return Ok(out);
                 }
                 Err(Stop::Moved) => {}
+                // Another Mac was approved meanwhile, the first one.
+                Err(Stop::Failed(error)) if me.is_none() && error.code() == Some("mac_required") => {}
                 // The plan ended meanwhile.
                 Err(Stop::Failed(error)) if error.code() == Some("plan_required") => {
                     out.standing = Standing::Paused;

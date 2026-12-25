@@ -17,7 +17,7 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 #[cfg(target_os = "macos")]
 mod enclave;
@@ -50,6 +50,32 @@ pub trait Key: Send + Sync {
     /// is trying to `reason`"), and signs the SHA-256 of `message` with ECDSA:
     /// `r` and `s`. Blocks until the person answers.
     fn sign(&self, message: &[u8], reason: &str) -> Result<[u8; 64], NoKey>;
+}
+
+/// One account's two keys on this Mac, let in together: whoever approves the
+/// Mac compares one [`Keys::fingerprint`] of both.
+#[derive(Clone)]
+pub struct Keys {
+    /// Asks the person each time.
+    pub person: Arc<dyn Key>,
+    /// Asks nobody, so that sync goes on by itself: it says which Mac moved
+    /// something in a Library, never that a person agreed.
+    pub sync: Arc<dyn Key>,
+}
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keys")
+    }
+}
+impl Keys {
+    /// What names this Mac to a person; `None` before it has both. Asks
+    /// nothing.
+    pub fn fingerprint(&self) -> Result<Option<String>, NoKey> {
+        if !self.person.exists() || !self.sync.exists() {
+            return Ok(None);
+        }
+        Ok(Some(fingerprint(&self.person.public()?, &self.sync.public()?)))
+    }
 }
 
 /// What is being agreed to. Each names exactly what the cloud checks it for,
@@ -116,12 +142,9 @@ pub enum Action {
     KeepSeparate {
         pair: Pair,
     },
-    /// Has a Mac keep the person's part of a workspace's Library in step by
-    /// itself.
+    /// Turns sync of a workspace's Library on again, on all the person's Macs.
     SyncLibrary {
         workspace: Uuid,
-        /// Of the key that Mac signs with from then on.
-        fingerprint: String,
         /// Whom a change to the Library reaches, as shown.
         readers: Vec<String>,
     },
@@ -248,9 +271,7 @@ impl Action {
                 subject
             }
             Self::KeepSeparate { pair } => json!(pair),
-            Self::SyncLibrary { workspace, fingerprint, readers } => {
-                json!({ "workspaceId": workspace, "fingerprint": fingerprint, "readers": readers })
-            }
+            Self::SyncLibrary { workspace, readers } => json!({ "workspaceId": workspace, "readers": readers }),
             Self::StopLibrarySync { workspace } => json!({ "workspaceId": workspace }),
             Self::RaiseStorageLimit {
                 workspace,
@@ -364,23 +385,20 @@ pub struct Person<'a> {
     pub cloud: &'a Cloud,
     /// The account's id.
     pub account: &'a str,
-    pub key: &'a dyn Key,
+    pub keys: &'a Keys,
 }
 impl Person<'_> {
     /// What the cloud knows of this Mac.
     pub fn mac(&self) -> Result<(Option<Mac>, CodeApproves), NoYes> {
         let macs = self.cloud.macs()?;
-        if !self.key.exists() {
-            return Ok((None, macs.code_approves));
-        }
-        let mine = fingerprint(&self.key.public()?);
-        let mac = macs.items.into_iter().find(|mac| mac.fingerprint == mine);
+        let mine = self.keys.fingerprint()?;
+        let mac = macs.items.into_iter().find(|mac| mine.as_ref() == Some(&mac.fingerprint));
         Ok((mac, macs.code_approves))
     }
     /// Has the cloud know of this Mac, called `name`. It can't approve
     /// anything until an approved Mac or an emailed code lets it.
     pub fn add(&self, name: &str) -> Result<Mac, NoYes> {
-        Ok(self.cloud.add_mac(name, &self.key.public()?)?)
+        Ok(self.cloud.add_mac(name, &self.keys.person.public()?, &self.keys.sync.public()?)?)
     }
     /// Asks the person to agree to `action`. `reason` goes on with "Powermove
     /// is trying to …".
@@ -396,7 +414,7 @@ impl Person<'_> {
         if asked.message != message || !asked.id.bytes().all(plain) {
             return Err(NoYes::Different);
         }
-        let signature = self.key.sign(message.as_bytes(), reason)?;
+        let signature = self.keys.person.sign(message.as_bytes(), reason)?;
         Ok(Proof(format!("{}.{}.{}", mac.id, asked.id, base64url(&signature))))
     }
 }
@@ -423,9 +441,9 @@ fn message(id: &str, account: &str, action: &str, subject: &Value) -> String {
     let subject = format!("{{{}}}", sorted.join(","));
     ["powermove-person", "1", id, account, action, &subject].join("\n")
 }
-/// What a person compares on two Macs.
-pub fn fingerprint(public: &[u8; 65]) -> String {
-    Sha256::digest(public)[..6].iter().map(|b| format!("{b:02x}")).collect()
+/// What a person compares on two Macs, of the public halves of its keys.
+pub fn fingerprint(person: &[u8; 65], sync: &[u8; 65]) -> String {
+    Sha256::digest([&person[..], &sync[..]].concat())[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 pub(crate) fn base64url(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -453,7 +471,7 @@ mod tests {
 
     /// Knows one approved Mac, and asks `lie` instead of what it was asked.
     struct Server {
-        public: [u8; 65],
+        public: [[u8; 65]; 2],
         lie: Option<&'static str>,
     }
     impl crate::Transport for Server {
@@ -464,7 +482,7 @@ mod tests {
         ) -> Result<crate::Reply, crate::Failed> {
             let answer = if request.path == "/v2/person/keys" {
                 json!({ "codeApproves": "now", "items": [{
-                    "id": MAC, "name": "Mac", "fingerprint": fingerprint(&self.public),
+                    "id": MAC, "name": "Mac", "fingerprint": fingerprint(&self.public[0], &self.public[1]),
                     "state": "approved", "createdAt": "2026-01-01T00:00:00.000Z",
                     "usableAt": null, "lastUsedAt": null, "recovered": false,
                 }] })
@@ -489,12 +507,13 @@ mod tests {
     #[test]
     fn a_yes_signs_what_was_shown_and_nothing_else() {
         use std::sync::atomic::Ordering;
-        let key = Pretend::default();
-        let public = key.public().unwrap();
+        let (key, sync) = (Arc::new(Pretend::default()), Arc::new(Pretend::default()));
+        let public = [key.public().unwrap(), sync.public().unwrap()];
+        let keys = Keys { person: key.clone(), sync };
         let action = Action::AcceptInvite { invite: Uuid::new(MAC).unwrap() };
         let ask = |lie| {
             let cloud = Cloud::new(std::sync::Arc::new(Server { public, lie }));
-            let person = Person { cloud: &cloud, account: "me", key: &key };
+            let person = Person { cloud: &cloud, account: "me", keys: &keys };
             person.yes(&action, "accept the invite")
         };
         let (name, proof) = ask(None).unwrap().header();
@@ -503,7 +522,7 @@ mod tests {
         let signed = message("asked", "me", "accept_invite", &action.subject());
         ring::signature::UnparsedPublicKey::new(
             &ring::signature::ECDSA_P256_SHA256_FIXED,
-            public,
+            public[0],
         )
         .verify(signed.as_bytes(), &URL_SAFE_NO_PAD.decode(signature).unwrap())
         .unwrap();

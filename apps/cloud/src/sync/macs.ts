@@ -1,45 +1,43 @@
-/* The Macs that keep a workspace's Library in step for one person (wire/library.ts). What that person moves runs on all of
-   theirs, so while they sync it they move its lines only with a signature from a Mac that joined, whichever way. */
-import { and, eq, isNull, sql } from 'drizzle-orm';
+/* A person's Macs in the Libraries they sync (wire/library.ts): those they approved, each signing what it moves with a key
+   that asks nobody. What such a Mac moves runs on all of theirs. */
+import { and, asc, eq, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
 import { sha256Hex } from '@powermove/registry/git';
 import { LIBRARY_MAC_HEADER } from '@powermove/registry/wire';
-import { callerOf, type Place } from '../access';
+import { callerOf, hosted, type Place } from '../access';
+import { canSyncLibrary, workspacePlan } from '../billing/workspace-plan';
 import type { Db } from '../db/client';
 import { rowsOf } from '../db/list';
-import { libraryMacs, personKeys } from '../db/schema';
+import { personKeys } from '../db/schema';
 import type { Env } from '../env';
 import { signedBy, usable } from '../person';
 import { V2Error } from '../v2-error';
 
 const FRESH_MS = 5 * 60_000;
-export const macRequired = () => new V2Error(403, 'mac_required');
 
-/** A joined Mac counts while the person key that vouched for it does. */
-const counts = and(isNull(libraryMacs.endedAt), usable);
-export const joinedMacs = (db: Db, workspaceId: string, userId: string) => db.select({ id: libraryMacs.id, name: personKeys.name, publicKey: libraryMacs.publicKey, joinedAt: libraryMacs.joinedAt })
-  .from(libraryMacs).innerJoin(personKeys, eq(personKeys.id, libraryMacs.personKeyId)).where(and(eq(libraryMacs.workspaceId, workspaceId), eq(libraryMacs.userId, userId), counts)).orderBy(libraryMacs.joinedAt, libraryMacs.id);
+export const approvedMacs = (db: Db, userId: string) => db.select().from(personKeys).where(and(eq(personKeys.userId, userId), usable)).orderBy(asc(personKeys.createdAt), asc(personKeys.id));
 
-/** The caller's Mac in this workspace whose key signed exactly this request, or null when none did. `body`: as it came. */
-export async function signingMac(c: Context<Env>, workspaceId: string, body: string): Promise<string | null> {
-  const { userId } = callerOf(c), [, id, time, signature] = c.req.header(LIBRARY_MAC_HEADER)?.match(/^([0-9a-f-]{36})\.(\d{1,16})\.([A-Za-z0-9_-]{86})$/) ?? [];
-  if (!id || !time || !signature || Math.abs(Date.now() - Number(time)) > FRESH_MS) return null;
-  const mac = (await joinedMacs(c.var.data.db, workspaceId, userId)).find((one) => one.id === id);
+/** The caller's Mac whose key signed exactly this request, or null when none did. `body`: as it came. */
+export async function signingMac(c: Context<Env>, body: string): Promise<string | null> {
+  const { userId } = callerOf(c), [, key, time, signature] = c.req.header(LIBRARY_MAC_HEADER)?.match(/^([A-Za-z0-9_-]{87})\.(\d{1,16})\.([A-Za-z0-9_-]{86})$/) ?? [];
+  if (!key || !time || !signature || Math.abs(Date.now() - Number(time)) > FRESH_MS) return null;
+  const mac = (await approvedMacs(c.var.data.db, userId)).find(({ syncKey }) => syncKey === key);
   if (!mac) return null;
-  const message = ['powermove-mac', '1', id, userId, time, c.req.method, new URL(c.req.url).pathname, await sha256Hex(new TextEncoder().encode(body))].join('\n');
-  return await signedBy(mac.publicKey, signature, message) ? id : null;
+  const message = ['powermove-mac', '1', userId, time, c.req.method, new URL(c.req.url).pathname, await sha256Hex(new TextEncoder().encode(body))].join('\n');
+  return await signedBy(key, signature, message) ? mac.id : null;
 }
 
-/** The Mac these moves of a workspace's lines come from: null when whoever moves them doesn't sync its Library, a refusal
-    when they do and none signed. Under the push lock, which joining and stopping take too. */
+/** Whether the workspace's plan has a Library to sync. */
+export const syncs = async (db: Db, workspaceId: string) => canSyncLibrary(await workspacePlan(db, workspaceId)) && hosted(db, workspaceId);
+/** Whether the person has it on there. */
+export async function isOn(db: Db, workspaceId: string, userId: string): Promise<boolean> {
+  return !rowsOf(await db.execute(sql`select 1 from libraries where workspace_id = ${workspaceId}::uuid and user_id = ${userId} and off_at is not null`)).length;
+}
+/** The Mac these moves of a workspace's lines come from, null when none signed: a refusal while the person syncs its Library
+    and has a Mac that could. Under the push lock, which turning it on and off takes too. */
 export async function movingMac(tx: Db, { workspaceId, as }: Place, userId: string, moves: readonly unknown[], signed: string | null): Promise<string | null> {
   if (as === 'guest' || !moves.length) return null;
-  const [library] = rowsOf<{ on: boolean }>(await tx.execute(sql`select on_since is not null as on from libraries where workspace_id = ${workspaceId}::uuid and user_id = ${userId}`));
-  return library?.on ? requireMac(tx, workspaceId, userId, signed) : null;
-}
-export async function requireMac(tx: Db, workspaceId: string, userId: string, signed: string | null): Promise<string> {
-  const [mac] = signed === null ? [] : await tx.select({ id: libraryMacs.id }).from(libraryMacs).innerJoin(personKeys, eq(personKeys.id, libraryMacs.personKeyId))
-    .where(and(eq(libraryMacs.id, signed), eq(libraryMacs.workspaceId, workspaceId), eq(libraryMacs.userId, userId), counts)).for('share').limit(1);
-  if (!mac) throw macRequired();
-  return mac.id;
+  const [mac] = signed === null ? [] : await tx.select({ id: personKeys.id }).from(personKeys).where(and(eq(personKeys.id, signed), eq(personKeys.userId, userId), usable)).for('share').limit(1);
+  if (!mac && (await approvedMacs(tx, userId)).length && await isOn(tx, workspaceId, userId) && await syncs(tx, workspaceId)) throw new V2Error(403, 'mac_required');
+  return mac?.id ?? null;
 }

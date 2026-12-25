@@ -3,7 +3,7 @@
 //! remembers what is done to them. No network and no account.
 use pm_cloud_client::{
     Cloud, Failed, Moved, Reply, Request, Transport,
-    person::{Key, Pretend, fingerprint},
+    person::{Keys, Pretend, fingerprint},
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -22,10 +22,11 @@ pub fn show_render(shown: &str) {
         super::fake_renders::show(&mut fake.0.lock().unwrap(), shown);
     }
 }
-/// The person's key in a review launch: it signs without Touch ID.
-pub fn key() -> Arc<dyn Key> {
-    static KEY: LazyLock<Arc<Pretend>> = LazyLock::new(Arc::default);
-    KEY.clone()
+/// This Mac's keys in a review launch: they sign without Touch ID.
+pub fn keys() -> Keys {
+    static KEYS: LazyLock<[Arc<Pretend>; 2]> = LazyLock::new(Default::default);
+    let [person, sync] = KEYS.clone();
+    Keys { person, sync }
 }
 /// An id that reads as what it is in a failed test: `n` in its last digits.
 pub fn id(n: u32) -> String {
@@ -474,10 +475,14 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
         // This Mac: approved already, or (`PM_NATIVE_REVIEW_NEW_MAC`) asking.
         ("POST", ["person", "keys"]) => {
             use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-            let point = body["publicKey"].as_str().and_then(|k| URL_SAFE_NO_PAD.decode(k).ok());
-            let point = point.and_then(|p| <[u8; 65]>::try_from(p).ok()).ok_or((400, "bad_request"))?;
+            let point = |key: &str| {
+                let point = URL_SAFE_NO_PAD.decode(body[key].as_str()?).ok()?;
+                <[u8; 65]>::try_from(point).ok()
+            };
+            let both = point("publicKey").zip(point("syncKey"));
+            let (person, sync) = both.ok_or((400, "bad_request"))?;
             let new = std::env::var_os("PM_NATIVE_REVIEW_NEW_MAC").is_some();
-            let mac = json!({"id": fresh(state), "name": body["name"], "fingerprint": fingerprint(&point),
+            let mac = json!({"id": fresh(state), "name": body["name"], "fingerprint": fingerprint(&person, &sync),
                 "state": if new { "asking" } else { "approved" }, "createdAt": at(24), "usableAt": null,
                 "lastUsedAt": null, "recovered": false});
             state["macs"].as_array_mut().unwrap().push(mac.clone());

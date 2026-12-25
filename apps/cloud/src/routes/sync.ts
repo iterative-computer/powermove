@@ -17,6 +17,7 @@ import { objectFrames } from '../objects/frames';
 import { requirePerson } from '../person';
 import { usage } from '../storage';
 import { block, clear } from '../sync/blocks';
+import { branchAt, createBranch, nameVersion, removeBranch, removedBranches, renameBranch, restoreBranch } from '../sync/branches';
 import { accept, expose, restart } from '../sync/decide';
 import { downloads, listObjects, mediaKey, objectsFor, readLink } from '../sync/fetch';
 import { endingOf } from '../lapse';
@@ -24,7 +25,7 @@ import { finishProject, oldMedia, removeMedia, restoreMedia } from '../sync/foot
 import { exposureOf } from '../sync/guests';
 import { signingMac } from '../sync/macs';
 import { push } from '../sync/push';
-import { extensionHistory, libraryOf, projectHistory, refState } from '../sync/refs';
+import { extensionHistory, libraryOf, projectHistory, refState, type Branch } from '../sync/refs';
 import { V2Error } from '../v2-error';
 
 /** The largest JSON body: the most hashes a request may name, and room around them. */
@@ -44,10 +45,10 @@ export async function enter(c: Context<Env>) {
 }
 const body = async <T>(c: Context<Env>, schema: { shape: { body: ZodType<T> } }): Promise<T> => schema.shape.body.parse(await readJsonLimited(c, JSON_BYTES));
 
-/** As `body`, with the caller's Mac that signed it for this workspace's Library, if one did. */
-export async function signedBody<T>(c: Context<Env>, workspaceId: string, schema: { shape: { body: ZodType<T> } }): Promise<{ asked: T; mac: string | null }> {
+/** As `body`, with the caller's Mac that signed it, if one did. */
+export async function signedBody<T>(c: Context<Env>, schema: { shape: { body: ZodType<T> } }): Promise<{ asked: T; mac: string | null }> {
   const text = await readLimited(c, JSON_BYTES);
-  return { asked: schema.shape.body.parse(jsonOf(text)), mac: await signingMac(c, workspaceId, text) };
+  return { asked: schema.shape.body.parse(jsonOf(text)), mac: await signingMac(c, text) };
 }
 
 /** A push, which says itself what others in the workspace would newly read; the yes that came must be to just that. */
@@ -127,16 +128,31 @@ export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(ente
     const { stored, rejected } = await funded(c.var.data, c.env, () => storeMedia(c.var.data, c.env.MEDIA, access, userId, files));
     return c.json({ stored, rejected: [...large.map((sha256) => ({ sha256, code: 'too_large' as const })), ...rejected] });
   })
+  // What is under a branch is the same for it. A path without one means Main.
   .get('/:projectId/refs', async (c) => c.json(await refState(c.var.data.db, (await enter(c)).access)))
-  .get('/:projectId/history', async (c) => c.json(await projectHistory(c.var.data.db, (await enter(c)).access, Sync.History.Req.shape.query.parse(c.req.query()).before)))
+  .get('/:projectId/branches/removed', async (c) => { const { access, userId } = await enter(c); return c.json({ branches: await removedBranches(c.var.data.db, access, userId) }); })
+  .get('/:projectId/branches/:branchId/refs', async (c) => { const { access, branch } = await onBranch(c); return c.json(await refState(c.var.data.db, access, branch)); })
+  .get('/:projectId/history', async (c) => c.json(await projectHistory(c.var.data.db, (await enter(c)).access, null, Sync.History.Req.shape.query.parse(c.req.query()).before)))
+  .get('/:projectId/branches/:branchId/history', async (c) => { const { access, branch } = await onBranch(c); return c.json(await projectHistory(c.var.data.db, access, branch, Sync.BranchHistory.Req.shape.query.parse(c.req.query()).before)); })
+  .post('/:projectId/branches', async (c) => { const { caller, access } = await enter(c); return c.json(await createBranch(c.var.data, caller, access.projectId, await body(c, Sync.MakeBranch.Req))); })
+  .patch('/:projectId/branches/:branchId', async (c) => { const { caller, access } = await enter(c); return c.json(await renameBranch(c.var.data, caller, access.projectId, branchOf(c), (await body(c, Sync.RenameBranch.Req)).name)); })
+  .delete('/:projectId/branches/:branchId', async (c) => {
+    const { caller, access } = await enter(c);
+    await removeBranch(c.var.data, caller, access.projectId, branchOf(c), Sync.RemoveBranch.Req.shape.query.parse(c.req.query()).commit);
+    return c.body(null, 204);
+  })
+  .post('/:projectId/branches/:branchId/restore', async (c) => { const { caller, access } = await enter(c); return c.json(await restoreBranch(c.var.data, caller, access.projectId, branchOf(c), (await body(c, Sync.RestoreBranch.Req)).name)); })
+  .put('/:projectId/versions/:commit/name', async (c) => {
+    const { caller, access } = await enter(c);
+    await nameVersion(c.var.data, caller, access.projectId, Sync.Name.Req.shape.params.parse(c.req.param()).commit, (await body(c, Sync.Name.Req)).name);
+    return c.body(null, 204);
+  })
   .get('/:projectId/extensions/:id/history', async (c) => {
     const { access } = await enter(c), { id } = Sync.ExtensionHistory.Req.shape.params.parse(c.req.param());
     return c.json(await extensionHistory(c.var.data.db, access, id, Sync.ExtensionHistory.Req.shape.query.parse(c.req.query()).before));
   })
-  .post('/:projectId/push', async (c) => {
-    const { caller, access: { projectId, workspaceId } } = await enter(c), { asked, mac } = await signedBody(c, workspaceId, Sync.Push.Req);
-    return c.json(await sharing(c, workspaceId, (shared) => push(c.var.data, caller, projectId, asked, { mac, shared })));
-  })
+  .post('/:projectId/push', (c) => pushTo(c, null))
+  .post('/:projectId/branches/:branchId/push', (c) => pushTo(c, branchOf(c)))
   .post('/:projectId/downloads', async (c) => {
     const { access, userId } = await enter(c), { media } = await body(c, Sync.Downloads.Req);
     return c.json({ media: await downloads(c.var.data.db, c.env, access, userId, media) });
@@ -157,11 +173,22 @@ export const syncRoutes = new Hono<Env>().route('/:projectId', objectRoutes(ente
     return c.json(await accept(c.var.data, caller, projectId, asked));
   })
   .post('/:projectId/restart', async (c) => {
-    const { access: { projectId, workspaceId, as }, caller } = await member(c), { asked, mac } = await signedBody(c, workspaceId, Sync.Restart.Req);
+    const { access: { projectId, workspaceId, as }, caller } = await member(c), { asked, mac } = await signedBody(c, Sync.Restart.Req);
     if (as !== 'owner') throw new V2Error(403, 'owners_only');
-    await requirePerson(c, 'start_history_again', { projectId, from: asked.from, to: asked.to, extensions: asked.extensions.map(({ id, from, to }) => `${id} ${from} ${to}`) });
+    await requirePerson(c, 'start_history_again', { projectId, from: asked.from, to: asked.to, extensions: asked.extensions.map(({ id, from, to }) => `${id} ${from} ${to}`), ...asked.branches.length && { branches: asked.branches } });
     return c.json(await restart(c.var.data, caller, projectId, asked, mac));
   });
+
+const branchOf = (c: Context<Env>) => Sync.BranchRefs.Req.shape.params.parse(c.req.param()).branchId;
+/** As `enter`, at a branch that is there. */
+export async function onBranch(c: Context<Env>) {
+  const { access, userId } = await enter(c);
+  return { access, userId, branch: (await branchAt(c.var.data.db, access, branchOf(c))).id };
+}
+async function pushTo(c: Context<Env>, branch: Branch) {
+  const { caller, access: { projectId, workspaceId } } = await enter(c), { asked, mac } = await signedBody(c, Sync.Push.Req);
+  return c.json(await sharing(c, workspaceId, (shared) => push(c.var.data, caller, projectId, branch, asked, { mac, shared })));
+}
 
 async function member(c: Context<Env>) {
   const entered = await enter(c);
