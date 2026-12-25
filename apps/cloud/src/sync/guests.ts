@@ -8,6 +8,7 @@ import { list, rows, rowsOf } from '../db/list';
 import { closureOf, everything, locksOf, manifestsOf } from '../objects/closure';
 import type { LockEntry } from '../objects/links';
 import { sentInvites } from '../invites';
+import { calledSql } from '../people';
 import { headLock, projectRef, type Line } from './refs';
 
 /** The lines of a project's extensions, and of what those need. A guest's own copy brings nothing in by what it says it
@@ -84,7 +85,7 @@ async function grant(tx: Db, projectId: string, whole: boolean, lines: Line[]): 
 
 /** Who reads what a project's guests may: its guests, and whoever is invited to be one, by their invite. */
 export async function readersOf(db: Db, projectId: string): Promise<Exposure['guests']> {
-  const guests = rowsOf<{ id: string; name: string }>(await db.execute(sql`select u.id, u.name from project_guests g join "user" u on u.id = g.user_id where g.project_id = ${projectId}::uuid order by u.id`));
+  const guests = rowsOf<{ id: string; name: string }>(await db.execute(sql`select u.id, ${calledSql(sql`u.id`)} as name from project_guests g join "user" u on u.id = g.user_id where g.project_id = ${projectId}::uuid order by u.id`));
   return [...guests.map((guest) => ({ ...guest, invited: false })), ...(await sentInvites(db, { projectId })).map(({ id, to }) => ({ id: `invite:${id}`, name: to, invited: true }))];
 }
 

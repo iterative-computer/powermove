@@ -1,5 +1,5 @@
 /* People as others see them, and what they are told: notices, a workspace's activity log, mail, and the soft limits. */
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import type { Context } from 'hono';
 import type { Detail, Person } from '@powermove/registry/wire';
 import { consume, limitOf, type Scope } from './abuse';
@@ -27,6 +27,8 @@ export const personColumns = { id: user.id, name: user.name, email: user.email, 
 type PersonRow = { id: string; name: string; email: string; emailVerified: boolean; handle: string | null; handleGone: Date | null };
 /** What someone is called: signing in with a mailed code gives an account no name, so then it's their handle, or how their address starts. */
 const calledBy = (row: PersonRow): string => row.name.trim() || (!row.handleGone && row.handle) || row.email.split('@')[0]!;
+/** The same, in SQL, of the account `id`. */
+export const calledSql = (id: SQL): SQL => sql`(select coalesce(nullif(trim(called.name), ''), (select p.handle from publishers p where p.user_id = called.id and p.tombstoned_at is null), split_part(called.email, '@', 1)) from "user" called where called.id = ${id})`;
 export const toPerson = (row: PersonRow, showEmail: boolean): Person =>
   ({ id: row.id, name: calledBy(row), handle: row.handleGone ? null : row.handle, email: showEmail && row.emailVerified ? row.email : null });
 export async function peopleById(db: Db, ids: Iterable<string | null>, showEmail: boolean): Promise<Map<string, Person>> {

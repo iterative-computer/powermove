@@ -118,7 +118,7 @@ impl Between {
         };
         // "Kit’s", but never "Sam and Ada’s".
         let theirs = match who {
-            [one] => format!("{one}’s"),
+            [one] => super::whose(one),
             _ => "Theirs".to_owned(),
         };
         Self {

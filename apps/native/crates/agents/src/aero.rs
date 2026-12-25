@@ -2035,6 +2035,7 @@ mod limits_tests {
             }
             let model = Model::live(Live {
                 provider: "aero".into(),
+                team: None,
                 configured: crate::inference::configured(
                     "https://cloud.test/v2/aero",
                     name,
@@ -2694,6 +2695,7 @@ mod limits_tests {
             let base = "https://cloud.test/v2/aero";
             Model::live(model::Live {
                 provider: "aero".into(),
+                team: None,
                 configured: json!({"aero": {"protocol":"openai-chat-completions","base_url":base,
                     "auth":{"type":"none"},"tool_choice_mode":"omit",
                     "model_metadata":{"openai/gpt-6.2-sol":{"supports_tool_use":true,"supports_vision":true}}}})
@@ -2804,6 +2806,7 @@ mod limits_tests {
         let calls = Arc::new(Mock::default());
         let model = Model::live(Live {
             provider: "aero".into(),
+            team: None,
             configured: crate::inference::configured(
                 "https://cloud.test/v2/aero",
                 "openai/gpt-6.3-astra",

@@ -131,7 +131,7 @@ pub enum Refusal {
     Unavailable(String),
     /// The account can't pay for it: `plan_required`, `credits_exhausted`,
     /// `payment_failed`, `extra_usage_paused` or `account_review`.
-    Billing(String),
+    Billing(u16, String),
     /// Powermove refused the session (401): signed out.
     SignedOut,
     Cancelled,
@@ -152,7 +152,7 @@ impl std::fmt::Display for Refusal {
                     code.replace('_', " ")
                 ),
             },
-            Self::Billing(code) => f.write_str(match code.as_str() {
+            Self::Billing(_, code) => f.write_str(match code.as_str() {
                 "plan_required" => "Cloud transcription needs Aerolite.",
                 "payment_failed" => "Cloud transcription is paused: your Aerolite payment failed.",
                 "extra_usage_paused" | "credits_exhausted" => "You’re out of Aerolite credits this month.",
@@ -166,11 +166,18 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// Sends `samples` (16 kHz mono) to Powermove Cloud at `origin` on the
-/// session `token`, as FLAC, each part under its own request id.
+/// The session a transcription is asked for on, and the workspace whose
+/// credits pay: the account's own when none is named.
+#[derive(Clone, Copy)]
+pub struct Whose<'a> {
+    pub origin: &'a str,
+    pub token: &'a str,
+    pub workspace: Option<&'a str>,
+}
+/// Sends `samples` (16 kHz mono) to Powermove Cloud on that session, as
+/// FLAC, each part under its own request id.
 pub fn powermove(
-    origin: &str,
-    token: &str,
+    Whose { origin, token, workspace }: Whose,
     samples: &[f32],
     language: Option<&str>,
     scratch: &Path,
@@ -195,6 +202,9 @@ pub fn powermove(
         }) {
             args.extend(["--header".into(), format!("X-Powermove-Language: {language}")]);
         }
+        if let Some(workspace) = workspace {
+            args.extend(["--header".into(), format!("X-Powermove-Workspace: {workspace}")]);
+        }
         let line = format!("header = \"Authorization: Bearer {token}\"\n");
         let (code, body, problem) = curl(&endpoint, &args, &line, cancel).map_err(|e| {
             if cancel.load(Ordering::Relaxed) { Refusal::Cancelled } else { Refusal::Failed(e) }
@@ -211,7 +221,9 @@ pub fn powermove(
                 .and_then(|v| parse_scribe(&v).map_err(|_| Refusal::Failed("Powermove Cloud answered without a transcript.".into()))),
             0 => Err(Refusal::Unreachable(if problem.is_empty() { "no answer".into() } else { problem })),
             401 => Err(Refusal::SignedOut),
-            402 | 403 => Err(Refusal::Billing(error_code())),
+            402 | 403 => Err(Refusal::Billing(code, error_code())),
+            // Not in the workspace that was to pay.
+            404 if workspace.is_some() => Err(Refusal::Billing(code, error_code())),
             // It answered: whatever stopped it is on its side.
             429 | 502 | 503 | 504 | 500 => Err(Refusal::Unavailable(match error_code().as_str() {
                 "" => format!("it answered {code}"),
@@ -448,12 +460,13 @@ mod tests {
         let (url, got) = serve(200, ANSWER);
         let origin = url.trim_end_matches("/v1/speech-to-text").to_owned();
         let dir = scratch("powermove");
-        let heard = powermove(&origin, "session-token", &vec![0.1f32; 16_000], Some("en"), &dir, &AtomicBool::new(false)).unwrap();
+        let heard = powermove(Whose { origin: &origin, token: "session-token", workspace: Some("w1") }, &vec![0.1f32; 16_000], Some("en"), &dir, &AtomicBool::new(false)).unwrap();
         let (head, body) = got.recv().unwrap();
         assert!(head.starts_with("POST /v2/transcribe "), "{head}");
         assert!(head.contains("Authorization: Bearer session-token"), "{head}");
         assert!(head.contains("Content-Type: audio/flac"), "{head}");
         assert!(head.contains("X-Powermove-Language: en"), "{head}");
+        assert!(head.contains("X-Powermove-Workspace: w1"), "{head}");
         let id = head.lines().find_map(|l| l.strip_prefix("X-Powermove-Request-Id: ")).unwrap().trim();
         assert!((8..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)), "{id}");
         assert_eq!(&body[..4], b"fLaC");
@@ -462,20 +475,23 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
+    fn own(origin: &str) -> Whose<'_> {
+        Whose { origin, token: "t", workspace: None }
+    }
     #[test]
     fn powermove_cloud_refusals_are_typed_for_the_fallback() {
         let dir = scratch("refusals");
         let no = AtomicBool::new(false);
         let (url, _got) = serve(402, r#"{"error":{"code":"plan_required"}}"#);
         let origin = url.trim_end_matches("/v1/speech-to-text").to_owned();
-        let err = powermove(&origin, "t", &[0.; 1600], None, &dir, &no).unwrap_err();
-        assert_eq!(err, Refusal::Billing("plan_required".into()));
+        let err = powermove(own(&origin), &[0.; 1600], None, &dir, &no).unwrap_err();
+        assert_eq!(err, Refusal::Billing(402, "plan_required".into()));
         assert_eq!(err.to_string(), "Cloud transcription needs Aerolite.");
         // Its speech service refusing is no unreachable cloud (PMV-3: a day of
         // ElevenLabs 401s behind it read "couldn’t be reached").
         let (url, _got) = serve(503, r#"{"error":{"code":"transcription_unavailable"}}"#);
         let origin = url.trim_end_matches("/v1/speech-to-text").to_owned();
-        let err = powermove(&origin, "t", &[0.; 1600], None, &dir, &no).unwrap_err();
+        let err = powermove(own(&origin), &[0.; 1600], None, &dir, &no).unwrap_err();
         assert_eq!(err, Refusal::Unavailable("transcription_unavailable".into()));
         assert_eq!(
             err.to_string(),
@@ -483,16 +499,16 @@ mod tests {
         );
         let (url, _got) = serve(429, r#"{"error":{"code":"rate_limited"}}"#);
         let origin = url.trim_end_matches("/v1/speech-to-text").to_owned();
-        let err = powermove(&origin, "t", &[0.; 1600], None, &dir, &no).unwrap_err();
+        let err = powermove(own(&origin), &[0.; 1600], None, &dir, &no).unwrap_err();
         assert_eq!(err.to_string(), "Powermove Cloud is transcribing too much at once. Try again in a minute.");
         let (url, _got) = serve(401, r#"{"error":{"code":"unauthorized"}}"#);
         let origin = url.trim_end_matches("/v1/speech-to-text").to_owned();
-        assert_eq!(powermove(&origin, "t", &[0.; 1600], None, &dir, &no), Err(Refusal::SignedOut));
+        assert_eq!(powermove(own(&origin), &[0.; 1600], None, &dir, &no), Err(Refusal::SignedOut));
         // Nothing listening: unreachable, so the local model can stand in.
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
-        assert!(matches!(powermove(&origin, "t", &[0.; 1600], None, &dir, &no), Err(Refusal::Unreachable(_))));
+        assert!(matches!(powermove(own(&origin), &[0.; 1600], None, &dir, &no), Err(Refusal::Unreachable(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]

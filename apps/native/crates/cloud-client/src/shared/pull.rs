@@ -145,7 +145,13 @@ impl Shared<'_> {
         let refs = self.refs(&link)?;
         let Some(cloud) = refs.project.as_ref().map(|project| project.commit.0) else {
             if self.arriving()? {
-                return Err(Error::Here("Nothing was pushed to this project yet.".into()).into());
+                // A guest gets the project once a member lets them read its
+                // extensions, and a push asks for that.
+                let why = match refs.role.is_guest() {
+                    true => "Its extensions aren’t open to guests yet. Ask someone in its workspace to push it once more and let guests read them.",
+                    false => "Nothing was pushed to this project yet.",
+                };
+                return Err(Error::Here(why.into()).into());
             }
             return Ok(Round::Done(Pulled::Nothing));
         };
@@ -437,6 +443,8 @@ impl Shared<'_> {
             });
         }
         let (count, by) = self.behind(link, base)?;
+        // As the title bar counted them ([`super::check::Behind::count`]).
+        let count = (count + plans.len()).max(1);
         let changes = if count == 1 { "1 change".to_owned() } else { format!("{count} changes") };
         Ok(format!("Pulled {changes}{}", super::check::from(&by)))
     }

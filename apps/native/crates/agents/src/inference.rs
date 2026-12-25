@@ -67,6 +67,12 @@ impl std::fmt::Debug for Session {
 /// time it is asked for (a sign-out or another account is seen at once).
 pub trait PowermoveAccount: Send + Sync + std::fmt::Debug {
     fn session(&self) -> Option<Session>;
+    /// Whose plan and credits what is done for `project` spends, or why that
+    /// can't be told yet. Asked once when something starts, and kept for all
+    /// of it: one workspace's credits never stand in for another's.
+    fn payer(&self, _project: Option<&str>) -> Result<Payer, String> {
+        Ok(Payer::default())
+    }
     /// Powermove refused this session (401): the app forgets it, as Sign
     /// Out does, and shows signed out everywhere.
     fn ended(&self) {}
@@ -75,6 +81,63 @@ pub trait PowermoveAccount: Send + Sync + std::fmt::Debug {
             self.ended();
         }
     }
+}
+
+/// A team that pays for what is done in its projects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Team {
+    pub id: String,
+    pub name: String,
+    /// The person can change what it pays for.
+    pub owner: bool,
+}
+impl Team {
+    /// The header that names it as the one that pays.
+    pub fn header(&self) -> (String, String) {
+        ("x-powermove-workspace".into(), self.id.clone())
+    }
+    /// What an owner does about it, or whom anyone else asks.
+    fn then(&self, owner: &str, member: &str) -> String {
+        if self.owner { format!("{owner} in Settings › Workspaces.") } else { format!("Ask an owner to {member}.") }
+    }
+    /// Why it doesn't pay for a request the cloud refused with `code`: for a
+    /// reason of its own, not the request's.
+    pub fn refused(&self, status: u16, code: &str) -> Option<String> {
+        let name = &self.name;
+        Some(match (status, code) {
+            (402, "plan_required") => {
+                format!("{name} has no plan with credits. {}", self.then("Choose one", "choose one"))
+            }
+            (402, "payment_failed") => {
+                format!("{name}’s payment didn’t go through. {}", self.then("Update the card", "update the card"))
+            }
+            (402, "extra_usage_paused") => {
+                format!("{name}’s extra usage is paused while we look at a payment. Contact support.")
+            }
+            (402, "request_exceeds_balance") => format!(
+                "{name}’s remaining credits won’t cover this. Try something shorter. {}",
+                self.then("Or add extra usage", "add extra usage")
+            ),
+            (402, _) => format!(
+                "{name} is out of credits. They come back when its plan resets. {}",
+                self.then("Or add extra usage", "add extra usage")
+            ),
+            (403, "suspended") => format!("{name} is suspended. Contact support."),
+            (404, "not_found") => {
+                format!("You’re not in {name} anymore, so its credits can’t be used.")
+            }
+            _ => return None,
+        })
+    }
+}
+/// Whose plan and credits something spends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Payer {
+    /// The team whose project it is; the person's own workspace otherwise.
+    pub team: Option<Team>,
+    /// A team of theirs with a plan, which would pay if the project was
+    /// shared there. Only for a project that is just theirs.
+    pub could_share_in: Option<String>,
 }
 
 /// A calendar day (UTC): year, month, day.
@@ -279,7 +342,8 @@ fn client(env: &Environment) -> (String, String) {
 
 /// Reads `GET /v2/billing`, then (on a plan) `GET /v2/aero/models`.
 /// Blocks: call it on a worker.
-pub fn standing(env: &Environment) -> Standing {
+/// `team` is whose; the person's own otherwise.
+pub fn standing(env: &Environment, team: Option<&Team>) -> Standing {
     let Some(session) = env.powermove.as_ref().and_then(|a| a.session()) else {
         return Standing::SignedOut;
     };
@@ -291,10 +355,11 @@ pub fn standing(env: &Environment) -> Standing {
         Ok(found) => found,
         Err(reason) => return Standing::Unreachable(reason),
     };
-    let headers = [
+    let mut headers = vec![
         ("authorization".to_owned(), format!("Bearer {bearer}")),
         client(env),
     ];
+    headers.extend(team.map(Team::header));
     let get = |path: &str| {
         let url = format!("{origin}{path}");
         fetch(
@@ -317,6 +382,11 @@ pub fn standing(env: &Environment) -> Standing {
         }
         Standing::SignedOut
     };
+    if let Some(team) = team
+        && let Some(why) = team.refused(status, &refusal_code(&body))
+    {
+        return Standing::Unreachable(why);
+    }
     match parse_billing(status, &body) {
         Ok(BillingAnswer::SignedOut) => ended(),
         Ok(BillingAnswer::Missing) => {
@@ -669,6 +739,11 @@ impl Billing {
             .max_by_key(|p| p.credits)
     }
 }
+/// The code a refusal's body names.
+pub(crate) fn refusal_code(body: &[u8]) -> String {
+    let value: Value = serde_json::from_slice(body).unwrap_or_default();
+    value["error"]["code"].as_str().unwrap_or_default().to_owned()
+}
 /// `1000` → `1,000`.
 pub fn grouped(n: u64) -> String {
     let digits = n.to_string();
@@ -684,8 +759,8 @@ pub fn grouped(n: u64) -> String {
 
 /// The model edge for catalogue model `model` at `effort`, paid by the
 /// Powermove account signed in now, or why it can't run.
-pub fn live(env: &Environment, model: &str, effort: &str) -> Result<Live, String> {
-    for_thread(env, model, effort, None).map(|(live, _)| live)
+pub fn live(env: &Environment, model: &str, effort: &str, project: Option<&str>) -> Result<Live, String> {
+    for_thread(env, model, effort, None, project).map(|(live, _)| live)
 }
 
 pub(crate) fn for_thread(
@@ -693,6 +768,7 @@ pub(crate) fn for_thread(
     model: &str,
     effort: &str,
     thread: Option<&str>,
+    project: Option<&str>,
 ) -> Result<(Live, bool), String> {
     let thread = thread
         .filter(|t| request_header_value(t))
@@ -709,6 +785,8 @@ pub(crate) fn for_thread(
     let origin = pm_aero_core::origin_of(&base).ok_or("Aero's address is invalid.")?;
     let started = token_id(&session.token);
     let client = client(env);
+    let team = account.payer(project)?.team;
+    let pays = team.as_ref().map(Team::header);
     let watched = account.clone();
     let fence = started.clone();
     let fx_history = FX_HISTORY_ORIGINS.lock().unwrap().contains(&api);
@@ -717,6 +795,7 @@ pub(crate) fn for_thread(
         configured: configured(&base, model, effort),
         model: model.into(),
         net,
+        team,
         // The turn's fence: the account it started on is still signed in.
         // An open stream stops, and no tool runs, once it is not.
         current: Arc::new(move || {
@@ -744,6 +823,7 @@ pub(crate) fn for_thread(
                 ("x-powermove-request-id".into(), request_id()),
             ];
             headers.extend(thread.clone());
+            headers.extend(pays.clone());
             Ok((origin.clone(), headers))
         }),
     };
@@ -970,7 +1050,7 @@ mod tests {
     fn this_release_build_never_runs_the_fake_model() {
         assert!(!runs_fake(FAKE_MODEL));
         let env = Environment::default();
-        assert_eq!(live(&env, FAKE_MODEL, "").err().as_deref(), Some(CHOOSE));
+        assert_eq!(live(&env, FAKE_MODEL, "", None).err().as_deref(), Some(CHOOSE));
     }
 
     /// P1 (Sol, PM-750): a model id saved before Aero ran only on Powermove
@@ -1001,12 +1081,12 @@ mod tests {
             "pm/",
         ] {
             assert_eq!(
-                live(&env, saved, "high").err().as_deref(),
+                live(&env, saved, "high", None).err().as_deref(),
                 Some(CHOOSE),
                 "{saved}"
             );
         }
-        let live = live(&env, "pm/openai/gpt-6-sol", "high").unwrap();
+        let live = live(&env, "pm/openai/gpt-6-sol", "high", None).unwrap();
         assert_eq!(live.model, "openai/gpt-6-sol");
     }
 
@@ -1030,7 +1110,7 @@ mod tests {
             ..Environment::default()
         };
         let thread = "4f2a9c0d1e3b5a7c";
-        let (live, _) = for_thread(&env, "pm/openai/gpt-6.2-sol", "", Some(thread)).unwrap();
+        let (live, _) = for_thread(&env, "pm/openai/gpt-6.2-sol", "", Some(thread), None).unwrap();
         let header = |headers: &[(String, String)], name: &str| {
             headers
                 .iter()
@@ -1050,9 +1130,60 @@ mod tests {
         assert_ne!(a, b);
         assert!(request_header_value(&a), "{a}");
         // No thread, or one the contract would refuse: none is named.
-        let (bare, _) = for_thread(&env, "pm/openai/gpt-6.2-sol", "", Some("bad id!")).unwrap();
+        let (bare, _) = for_thread(&env, "pm/openai/gpt-6.2-sol", "", Some("bad id!"), None).unwrap();
         let (_, headers) = (bare.credentials)(None).unwrap();
         assert_eq!(header(&headers, "x-powermove-thread"), None);
+    }
+
+    /// The payer is asked for once, when the run starts: its requests stay
+    /// that team's whatever is known of the project later.
+    #[test]
+    fn a_run_in_a_teams_project_spends_the_teams_credits_to_its_end() {
+        #[derive(Debug)]
+        struct Signed(Mutex<Result<Payer, String>>);
+        impl PowermoveAccount for Signed {
+            fn session(&self) -> Option<Session> {
+                Some(Session { origin: "https://cloud.trypowermove.com".into(), token: "t".into() })
+            }
+            fn payer(&self, project: Option<&str>) -> Result<Payer, String> {
+                if project == Some("film") { self.0.lock().unwrap().clone() } else { Ok(Payer::default()) }
+            }
+        }
+        let team = Team { id: "w1".into(), name: "Harbour".into(), owner: false };
+        let paid = Payer { team: Some(team.clone()), could_share_in: None };
+        let account = Arc::new(Signed(Mutex::new(Ok(paid))));
+        let env = Environment {
+            powermove: Some(account.clone()),
+            net: Some(Arc::new(crate::edge::Loopback)),
+            ..Environment::default()
+        };
+        let run = |project| for_thread(&env, "pm/openai/gpt-6.2-sol", "", None, project).map(|(live, _)| live);
+        let pays = |live: &Live| {
+            let (_, headers) = (live.credentials)(None).unwrap();
+            headers.into_iter().find(|(n, _)| n == "x-powermove-workspace").map(|(_, v)| v)
+        };
+        let started = run(Some("film")).unwrap();
+        assert_eq!(pays(&started).as_deref(), Some("w1"));
+        assert_eq!(started.team, Some(team.clone()));
+        *account.0.lock().unwrap() = Ok(Payer::default());
+        assert_eq!(pays(&started).as_deref(), Some("w1"), "one that runs");
+        assert_eq!(pays(&run(Some("film")).unwrap()), None, "the next one");
+        assert_eq!(pays(&run(None).unwrap()), None);
+        // Not known yet: nothing is spent by guess.
+        *account.0.lock().unwrap() = Err("Try again in a moment.".into());
+        assert_eq!(run(Some("film")).err().as_deref(), Some("Try again in a moment."));
+
+        let owner = Team { owner: true, ..team.clone() };
+        assert_eq!(
+            team.refused(402, "credits_exhausted").unwrap(),
+            "Harbour is out of credits. They come back when its plan resets. Ask an owner to add extra usage."
+        );
+        assert_eq!(
+            owner.refused(402, "plan_required").unwrap(),
+            "Harbour has no plan with credits. Choose one in Settings › Workspaces."
+        );
+        assert!(team.refused(404, "not_found").unwrap().starts_with("You’re not in Harbour anymore"));
+        assert_eq!(team.refused(503, "capacity_exhausted"), None);
     }
 
     /// P1 (Sol, PM-750): Aero's traffic never goes through the development
@@ -1083,8 +1214,8 @@ mod tests {
             )),
             ..Environment::default()
         };
-        assert!(live(&env, "pm/openai/gpt-6-sol", "").is_err());
-        assert!(matches!(standing(&env), Standing::Unreachable(_)));
+        assert!(live(&env, "pm/openai/gpt-6-sol", "", None).is_err());
+        assert!(matches!(standing(&env, None), Standing::Unreachable(_)));
     }
 
     #[test]
@@ -1410,11 +1541,11 @@ mod tests {
             ..Environment::default()
         };
         assert_eq!(
-            standing(&without_net),
+            standing(&without_net, None),
             Standing::Unreachable("Powermove's network client is unavailable.".into())
         );
         assert_eq!(
-            for_thread(&without_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"))
+            for_thread(&without_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"), None)
                 .err()
                 .as_deref(),
             Some("Powermove's network client is unavailable.")
@@ -1428,7 +1559,7 @@ mod tests {
             net: Some(cloud.clone()),
             ..Environment::default()
         };
-        match standing(&with_net) {
+        match standing(&with_net, None) {
             Standing::Ready { billing, models } => {
                 assert!(billing.subscribed());
                 assert_eq!(billing.plan.as_ref().unwrap().id, "aerolite");
@@ -1446,7 +1577,7 @@ mod tests {
             ]
         );
         let (live, _) =
-            for_thread(&with_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"))
+            for_thread(&with_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"), None)
                 .unwrap();
         assert_eq!(live.provider, "aero");
         assert_eq!(live.model, "openai/gpt-6.2-sol");

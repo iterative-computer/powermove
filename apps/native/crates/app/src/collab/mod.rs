@@ -38,6 +38,7 @@ pub mod history_sheet;
 pub mod invite_sheet;
 pub mod library;
 pub mod notices;
+pub mod payer;
 mod paying;
 pub mod person;
 pub mod report_sheet;
@@ -301,7 +302,10 @@ fn changed(cx: &mut App) {
             if let Some(library) = library {
                 library.update(cx, |library, cx| library.workspaces_changed(cx));
             }
-            editor.update(cx, |editor, cx| editor.update_builtins(cx));
+            editor.update(cx, |editor, cx| {
+                editor.tell_payer(cx);
+                editor.update_builtins(cx);
+            });
         }
     });
 }
@@ -313,8 +317,9 @@ pub fn read_notices(cx: &mut App) {
         .flat_map(|l| l.notices.iter().filter(unread))
         .map(|n| n.id.clone())
         .collect();
+    // There may be some since the last read.
     if ids.is_empty() {
-        return;
+        return refresh(cx);
     }
     run(cx, move |cloud| cloud.read_notices(&ids), |answer, cx| {
         // Not told, they stay new: the next look tells it again.
@@ -367,6 +372,11 @@ pub fn can_make_team(cx: &App) -> bool {
     let account = crate::cloud::fact(cx);
     let plans = account["billing"]["plans"].as_array();
     plans.is_some_and(|plans| plans.iter().any(|plan| plan["id"] == TEAM_PLAN))
+}
+/// “Kit’s”, and “Harbour Films’”.
+pub fn whose(name: &str) -> String {
+    let s = if name.ends_with(['s', 'S']) { "" } else { "s" };
+    format!("{name}’{s}")
 }
 /// The plan teams are part of.
 const TEAM_PLAN: &str = "aero";

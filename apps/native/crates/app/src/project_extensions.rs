@@ -341,19 +341,12 @@ pub fn sheet(
     Some(rx)
 }
 
-fn roots(profile: &Path, project: &str, scope: &ProjectScope) -> Vec<PathBuf> {
-    let mut roots = scope.roots(&crate::extensions::roots(profile));
-    roots.extend(pm_ext_history::registry::project_roots(profile, project));
-    roots
-}
-
 /// Captures the provider attribution from this window. Only the disk read
 /// runs on a worker, so the list is tied to the same project as the sheet.
 #[derive(Clone, Default)]
 pub struct Inventory {
     owners: std::collections::BTreeMap<(String, String), String>,
     unavailable: std::collections::BTreeSet<String>,
-    roots: Vec<PathBuf>,
     project: String,
     profile: PathBuf,
     scope: ProjectScope,
@@ -413,11 +406,17 @@ impl Inventory {
         Self {
             owners,
             unavailable,
-            roots: roots(&controller.profile, &project, &scope),
             project,
             profile: controller.profile.clone(),
             scope,
         }
+    }
+    /// Where the project's extensions load from now: it may have been given
+    /// copies of its own, or a team's, since this was made.
+    fn roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.scope.roots(&crate::extensions::roots(&self.profile));
+        roots.extend(pm_ext_history::registry::project_roots(&self.profile, &self.project));
+        roots
     }
     /// The project's `extensions.lock` ([`pm_mcp::extension_lock`]), given
     /// the one of its newest commit. Blocking.
@@ -438,7 +437,7 @@ impl Inventory {
         let items = root.map(pm_mcp::project_extensions::references);
         let used = pm_mcp::extension_lock::Used {
             items: items.unwrap_or_default(),
-            installed: &installed(&self.roots),
+            installed: &installed(&self.roots()),
             owners: &self.owners,
             builtins: builtin_definitions(),
         };
@@ -449,8 +448,9 @@ impl Inventory {
         let Some(root) = snapshot.root() else {
             return Bundle::default();
         };
-        let mut extensions = installed(&self.roots);
-        for found in pm_compat_runner::discovery::scan(&self.roots) {
+        let roots = self.roots();
+        let mut extensions = installed(&roots);
+        for found in pm_compat_runner::discovery::scan(&roots) {
             if let Some(extension) = extensions.get_mut(&found.id) {
                 extension.manifest = found.manifest.ok();
             }
@@ -501,8 +501,6 @@ pub(crate) fn saved(
 ) -> Option<pm_model::Value> {
     let mut inventory = open_inventories().get(&doc_id)?.clone();
     inventory.project = project.to_owned();
-    // The project may have copies of its own since.
-    inventory.roots = roots(profile, project, &inventory.scope);
     let lock = (|| -> Result<_, String> {
         let history = ProjectHistory::open(profile, project).map_err(|e| e.to_string())?;
         let head = history.head().map_err(|e| e.to_string())?;

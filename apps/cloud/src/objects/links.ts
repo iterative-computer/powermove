@@ -13,6 +13,8 @@ export interface ObjectFacts {
   /** A folder's own `extensions.lock` and `manifest.json`. */
   lock?: string;
   manifest?: string;
+  /** A project's `fonts.lock`. */
+  fonts?: string;
   /** An `extensions.lock`: its entries, Store extensions left out. Null when it can't be read. */
   extensions?: LockEntry[] | null;
   /** An extension's `manifest.json`. */
@@ -58,9 +60,9 @@ export function linksOf(type: GitObjectType, body: Uint8Array): Links | null {
       seen.add(one);
     }
     const file = (name: string) => entries.find((entry) => entry.name === name && entry.mode !== '40000')?.sha;
-    const facts: ObjectFacts = { lock: file('extensions.lock'), manifest: file('manifest.json') };
+    const facts: ObjectFacts = { lock: file('extensions.lock'), manifest: file('manifest.json'), fonts: file('fonts.lock') };
     const named = (folder: boolean) => [...new Set(entries.filter((entry) => (entry.mode === '40000') === folder).map((entry) => entry.sha))];
-    return { ...none(), folders: named(true), files: named(false), facts: facts.lock || facts.manifest ? facts : null };
+    return { ...none(), folders: named(true), files: named(false), facts: facts.lock || facts.manifest || facts.fonts ? facts : null };
   }
   return linksOfJson(body);
 }

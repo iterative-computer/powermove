@@ -623,6 +623,29 @@ fn versions_go_from_one_mac_to_another_whole_or_not_at_all() {
     assert_eq!(sent.len(), 3, "a file, its folder, a version");
 }
 #[test]
+fn what_is_unsent_counts_what_somebody_changed() {
+    let s = setup();
+    let cloud = s.save("one");
+    s.history.set_cloud_head(cloud).unwrap();
+    assert_eq!(s.history.unsent_made().unwrap(), (0, false));
+    // Which extensions are used now, on its own, still has to go.
+    let mut noting = project("one");
+    noting.insert("extensions.lock".into(), b"{}\n".to_vec());
+    let noted = s.commit(noting.clone(), &me(), "Extensions and fonts").unwrap().id();
+    assert_eq!(s.history.unsent_made().unwrap(), (0, true));
+    noting.insert("comps/a/comp.json".into(), b"{\"x\":1}\n".to_vec());
+    let mine = s.commit(noting.clone(), &me(), SAVED).unwrap().id();
+    assert_eq!(s.history.unsent_made().unwrap(), (1, true));
+    noting.insert("more.json".into(), b"{}\n".to_vec());
+    // As a pull ends: a version of its own that joins the two.
+    let joined = s.history.commit_merge(noting.clone(), [mine, noted], &me(), "Pulled 1 change").unwrap();
+    s.history.existing().unwrap().point(crate::MAIN, joined, Some(mine)).unwrap();
+    assert_eq!(s.history.unsent_made().unwrap(), (1, true));
+    noting.remove("more.json");
+    s.commit(noting, &me(), SAVED).unwrap();
+    assert_eq!(s.history.unsent_made().unwrap(), (2, true), "one that only takes a file away");
+}
+#[test]
 fn only_the_newest_version_can_be_sent_and_the_rest_stay_listed() {
     let s = setup();
     let cloud = s.save("one");

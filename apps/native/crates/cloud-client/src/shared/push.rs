@@ -47,6 +47,8 @@ pub enum Pushed {
 #[derive(Clone, Debug, Default)]
 pub struct Sent {
     pub versions: usize,
+    /// What the title bar said would go ([`super::State::ahead`]).
+    pub changes: usize,
     /// Extensions others changed, whose changes this Mac took in on the way.
     pub brought: Vec<(Extension, sync::Stamp)>,
     /// What guests can't read until a member lets them.
@@ -160,6 +162,7 @@ impl Shared<'_> {
             return Ok(Round::Again);
         }
         self.make_small()?;
+        self.transfer.phase(Phase::Preparing);
         if refs.project.is_none() {
             // The others never see what came before it was shared, nor what
             // was saved since a first push that didn't get there.
@@ -242,6 +245,7 @@ impl Shared<'_> {
         let all = Unsent {
             version,
             parents: vec![],
+            made: true,
             files,
         };
         Ok(Going {
@@ -757,6 +761,7 @@ impl Shared<'_> {
         }
         Ok(Round::Done(Pushed::Done(Sent {
             versions: going.versions.len(),
+            changes: (going.versions.iter().filter(|(unsent, _)| unsent.made).count() + going.lines.len()).max(1),
             brought: vec![],
             withheld,
             apart: self.link_joined(push.answers).unwrap_or_default(),

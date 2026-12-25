@@ -166,6 +166,8 @@ pub fn used() -> Option<Vec<Used>> {
         own_copy: !team,
         shadows,
         team,
+        own: false,
+        tree: Some(extension(n, id).tree.to_string()),
     };
     Some(vec![
         used(71, "kinetic-type", true, false),
@@ -235,7 +237,7 @@ impl Made {
         }
         *self.done.lock().unwrap() = true;
         if matches!(ask, Ask::Push { .. }) {
-            return Ok(Done::Pushed(Sent { versions: 2, ..Default::default() }));
+            return Ok(Done::Pushed(Sent { versions: 2, changes: 2, ..Default::default() }));
         }
         let mut arrived = Arrived { label: "Pulled 3 changes from Ana Reyes".into(), ..Default::default() };
         if self.state == "missing" {

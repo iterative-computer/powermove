@@ -189,7 +189,7 @@ impl Controller {
             let back = Back {
                 at: history.version(version).map_err(said)?.time,
                 inexact: restore.inexact.iter().map(ToString::to_string).chain(then.not).collect(),
-                extensions: then.back.iter().map(|(x, _)| x.id.clone()).collect(),
+                extensions: then.back.iter().map(|(x, _)| called(&x.id)).collect(),
             };
             let call = restore.call(published.revision(), published.snapshot.doc_id);
             Ok::<_, String>((back, call, then.back))

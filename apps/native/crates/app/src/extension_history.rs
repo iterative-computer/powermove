@@ -9,6 +9,7 @@
 //! A second thread links, once, each Store install and published extension
 //! whose history doesn't know its Store release yet (made before installs
 //! and publishes went through Git).
+use async_channel::{Receiver, Sender};
 use pm_ext_history::{
     Author, History,
     registry::{self, Registry},
@@ -16,7 +17,7 @@ use pm_ext_history::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -28,6 +29,12 @@ const LINK_POLL: Duration = Duration::from_secs(30);
 /// damaged history) waits before it is read again, unless it changes.
 const RETRY: Duration = Duration::from_secs(10 * 60);
 const EDITED: &str = "Edited on this Mac";
+
+/// Hears that extensions were edited here, once their edits are recorded.
+static EDITS: LazyLock<(Sender<()>, Receiver<()>)> = LazyLock::new(|| async_channel::bounded(1));
+pub(crate) fn edits() -> Receiver<()> {
+    EDITS.1.clone()
+}
 
 /// Starts the profile's history keeper once per process. Runs at utility
 /// priority, never on the main thread.
@@ -117,7 +124,10 @@ fn keep(
         }
         if history.record_folder(&key, &folder).is_ok() {
             failed.remove(&name);
-            seen.insert(name, stamp);
+            if seen.insert(name, stamp).is_some() {
+                // One that waits already will do.
+                let _ = EDITS.0.try_send(());
+            }
         } else {
             failed.insert(name, (stamp, Instant::now()));
         }
@@ -279,10 +289,15 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
         version
             .parent
             .and_then(|parent| history.version(&key, parent).ok())
-            .is_some_and(|parent| parent.tree == version.tree)
+            // A workspace's own commits say neither who nor when: the one that
+            // brought it here does, and is listed for it.
+            .is_some_and(|parent| parent.tree == version.tree && parent.time != 0)
+    };
+    let brought = |version: &pm_ext_history::Version| {
+        version.time == 0 && log.iter().any(|x| x.parent == Some(version.id) && x.tree == version.tree)
     };
     log.iter()
-        .filter(|version| !unchanged(version))
+        .filter(|version| !unchanged(version) && !brought(version))
         .enumerate()
         .map(|(at, version)| {
             let names = releases.get(&version.tree);
@@ -290,12 +305,13 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
             // (`handle/id 1.0.0`).
             let summary = match names.and_then(newest) {
                 Some(release) if !version.local => format!("Released {release}"),
+                _ if version.time == 0 => "From a workspace".to_owned(),
                 _ => version.message.lines().next().unwrap_or_default().to_owned(),
             };
             serde_json::json!({
                 "id": version.id.to_string(),
                 "summary": summary,
-                "author": version.author,
+                "author": if version.time == 0 { "" } else { &version.author },
                 "at": version.time.saturating_mul(1000),
                 "releases": names.cloned().unwrap_or_default(),
                 "current": at == 0,
@@ -711,6 +727,27 @@ mod tests {
         assert_eq!(listed[0]["summary"], EDITED);
         assert_eq!(listed[1]["summary"], "Released 1.0.0");
         assert_eq!(listed[1]["author"], "mara");
+    }
+
+    /// A workspace's own commits say neither who made them nor when: what is
+    /// listed is the pull that brought one, never a day in 1970.
+    #[test]
+    fn a_version_that_came_from_a_workspace_is_listed_once_with_who_and_when() {
+        let profile = tempfile::tempdir().unwrap();
+        let tool = profile.path().join("extensions/tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("manifest.json"), r#"{"id":"tool"}"#).unwrap();
+        let history = History::new(profile.path());
+        let held = history.lock().unwrap();
+        let key = pm_ext_history::key(&tool, "tool");
+        let tree = history.store(&key, &tool, &pm_ext_history::read_folder(&tool).unwrap()).unwrap();
+        let line = history.follow_tree(&held, &key, "team", &[], tree, None).unwrap();
+        let kit = Author { name: "kit".into(), email: "kit@studio.example".into() };
+        history.commit_with_parents(&key, tree, &[line], &kit, "Pulled").unwrap();
+        let listed = versions(profile.path(), "tool");
+        assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!((&listed[0]["summary"], &listed[0]["author"]), (&"Pulled".into(), &"kit".into()));
+        assert_ne!(listed[0]["at"], 0);
     }
 
     /// Restore puts an earlier version back as the newest one. The files as

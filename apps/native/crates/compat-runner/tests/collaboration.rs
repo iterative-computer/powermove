@@ -472,6 +472,14 @@ impl Desk {
         roots.extend(project_roots(&self.profile, &self.here.mac.project));
         fs::write(uses::installed(&roots)[id].directory.join(file), text).unwrap();
     }
+    /// Records what was edited, as the app does by itself within seconds.
+    fn keep_edits(&self) {
+        let history = pm_ext_history::History::new(&self.profile);
+        let _lock = history.lock().unwrap();
+        for (id, folder) in pm_ext_history::registry::outside_folders(&self.profile) {
+            history.record_folder(&pm_ext_history::key(&folder, &id), &folder).unwrap();
+        }
+    }
     /// It runs with nothing of this Mac's in reach.
     fn confined(&self, id: &str) -> bool {
         let registry = Registry::read(&self.profile).unwrap();
@@ -678,8 +686,12 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
 
     // Ada changes it: hers is the project's, not Sam's Library's.
     p.two.change_extension("glow", "index.js", "// one, better\n\n\n\n// two, brighter\n");
+    p.two.keep_edits();
+    assert_eq!(p.two.state().ahead, 1);
     p.two.push();
+    assert_eq!(p.two.state().ahead, 0);
     p.one.pull();
+    assert_eq!((p.one.state().ahead, p.one.state().behind.count()), (0, 0));
     let library = p.sam.profile().join("extensions/glow/index.js");
     assert_eq!(fs::read_to_string(&library).unwrap(), "// one, better\n\n\n\n// two\n");
     assert_eq!(p.one.extension("glow", "index.js"), "// one, better\n\n\n\n// two, brighter\n");
@@ -700,6 +712,17 @@ fn an_extension_travels_and_a_guests_change_waits_for_a_member() {
     }
     assert_eq!(fs::read_to_string(&library).unwrap(), "// one, better\n\n\n\n// two, brighter\n");
     assert!(!p.one.confined("glow"));
+    // The others get it from Sam's library with a push, which the count says.
+    assert_eq!(p.one.state().ahead, 1);
+    p.one.push();
+    p.two.pull();
+    assert_eq!((p.one.state().ahead, p.two.state().ahead), (0, 0));
+    // Ada edits what the project holds of hers once more.
+    p.two.change_extension("glow", "index.js", "// three");
+    p.two.push();
+    p.two.change_extension("glow", "index.js", "// four");
+    p.two.keep_edits();
+    assert_eq!(p.two.state().ahead, 1);
 }
 
 /// What a guest brings from their own Library is the project's copy of it,
@@ -1279,12 +1302,17 @@ fn a_teams_copy_moves_with_the_persons_own_only_when_they_say_so() {
     // Apart again, each stays as it is and goes on alone.
     let links = sam.cloud().library().unwrap().links;
     let [link] = &links[..] else { panic!("{links:?}") };
+    let alone = "// one, better\n\n\n\n// two, not sent\n";
+    sam.extension("glow", &[("index.js", alone)]);
     sam.own().with(By::Person, |library| library.keep_separate(&link.id)).unwrap();
+    assert_eq!(one.extension("glow", "index.js"), "// one, better\n\n\n\n// two, too\n");
+    let state = one.state();
+    assert_eq!((state.ahead, state.behind.count()), (0, 0));
     two.change_extension("glow", "index.js", "// the team's\n");
     two.push();
     one.pull();
     assert_eq!(one.extension("glow", "index.js"), "// the team's\n");
-    assert_eq!(sam.library("glow", "index.js"), "// one, better\n\n\n\n// two, too\n");
+    assert_eq!(sam.library("glow", "index.js"), alone);
 }
 
 #[test]

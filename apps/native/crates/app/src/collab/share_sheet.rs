@@ -23,11 +23,11 @@ use pm_cloud_client::{
     wire::{
         Uuid,
         people::{Project, ProjectPeople, Role, Sent, Workspace, WorkspaceRole},
-        sync::Exposure,
+        sync::{Exposure, ExtensionTree, OpenExtension},
     },
 };
 use pm_design::Tokens;
-use std::rc::Rc;
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 /// The field that says who.
 const TO: &str = "to";
@@ -44,15 +44,19 @@ pub fn addressed(text: &str) -> Option<String> {
     (plain && (handle || email)).then(|| to.to_owned())
 }
 /// What an invite to the project lets its guest do, naming the code they get
-/// to read.
+/// to read, and what those already in it get to read with them.
 fn opens(project: &Project, exposure: &Exposure) -> String {
-    let mut names: Vec<String> = exposure.open.iter().map(|e| called(e.extension_id.as_str())).collect();
-    names.sort_unstable();
-    let code = match names.as_slice() {
-        [] => String::new(),
-        [one] => format!(" That includes the code of {one}."),
-        some => format!(" That includes the code of {}.", listed(some)),
+    let new: BTreeSet<_> = exposure.extensions.iter().map(|e| called(e.extension_id.as_str())).collect();
+    let mut all: BTreeSet<_> = exposure.open.iter().map(|e| called(e.extension_id.as_str())).collect();
+    all.extend(new.iter().cloned());
+    let names = |of: &BTreeSet<String>| listed(&of.iter().collect::<Vec<_>>());
+    let mut code = match all.is_empty() {
+        true => String::new(),
+        false => format!(" That includes the code of {}.", names(&all)),
     };
+    if !new.is_empty() && !exposure.guests.is_empty() {
+        code += &format!(" The guests it has get to read {} too.", names(&new));
+    }
     format!(
         "A guest can work on this project, read its whole history and use its extensions.{code} They see nothing else in {}, and use their own account for AI.",
         project.workspace.name
@@ -217,6 +221,7 @@ pub fn open(project: &Uuid, at: At, cx: &mut App) {
 fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, at: At, cx: &mut App) {
     let sheet = sheet(&project, &people, exposure.as_ref(), &at.tokens);
     let first = exposure.is_some().then_some(TO);
+    let exposure = exposure.map(|exposure| Rc::new(RefCell::new(exposure)));
     let (window, tokens) = (at.window.clone(), at.tokens.clone());
     Form::present((sheet, Default::default()), &window, first, &tokens, cx, move |form, action, cx| {
         let to = addressed(&form.open.text(TO));
@@ -226,17 +231,21 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, at:
                 let (Some(to), Some(exposure)) = (to, &exposure) else {
                     return;
                 };
-                let id = project.id.clone();
-                let extensions: Vec<_> = exposure.open.iter().map(|e| e.id.clone()).collect();
-                let yes = Action::InviteToProject {
-                    project: id.clone(),
-                    to: to.clone(),
-                    extensions: extensions.clone(),
+                let (project, open) = (project.clone(), exposure.clone());
+                let send = move |form: &Rc<Form>, cx: &mut App| {
+                    let id = project.id.clone();
+                    let extensions: Vec<_> = open.borrow().open.iter().map(|e| e.id.clone()).collect();
+                    let yes = Action::InviteToProject {
+                        project: id.clone(),
+                        to: to.clone(),
+                        extensions: extensions.clone(),
+                    };
+                    let reason = format!("invite {to} to “{}”", project.name);
+                    invite(form, yes, &reason, cx, move |cloud, yes| {
+                        cloud.invite_to_project(&id, &to, &extensions, yes)
+                    });
                 };
-                let reason = format!("invite {to} to “{}”", project.name);
-                invite(form, yes, &reason, cx, move |cloud, yes| {
-                    cloud.invite_to_project(&id, &to, &extensions, yes)
-                });
+                open_to_guests(form, exposure, cx, send);
             }
             "leave" => {
                 form.close();
@@ -267,6 +276,47 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, at:
                 }
             }
         }
+    });
+}
+/// Lets guests read the extensions none of them could yet, then does `then`:
+/// without them the project has nothing for whoever joins.
+fn open_to_guests(
+    form: &Rc<Form>,
+    exposure: &Rc<RefCell<Exposure>>,
+    cx: &mut App,
+    then: impl FnOnce(&Rc<Form>, &mut App) + 'static,
+) {
+    let shown = exposure.borrow().clone();
+    if shown.extensions.is_empty() {
+        return then(form, cx);
+    }
+    let project = shown.project_id.clone();
+    let guests: Vec<String> = shown.guests.iter().map(|who| who.id.clone()).collect();
+    let extensions: Vec<ExtensionTree> = shown.extensions.iter().map(Into::into).collect();
+    let yes = Action::WidenGuestReading {
+        project: project.clone(),
+        guests: guests.clone(),
+        extensions: extensions.clone(),
+    };
+    let names: BTreeSet<_> = shown.extensions.iter().map(|e| called(e.extension_id.as_str())).collect();
+    let reason = format!("let guests of “{}” read {}", shown.name, listed(&names.iter().collect::<Vec<_>>()));
+    form.wait("apply");
+    let (form, exposure) = (form.clone(), exposure.clone());
+    let at = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
+    let call = move |cloud: &Cloud, yes| cloud.expose(&project, &guests, &extensions, yes);
+    agreed(at, yes, &reason, cx, call, move |answer, cx| match answer {
+        Ok(_) => {
+            {
+                let mut now = exposure.borrow_mut();
+                for one in std::mem::take(&mut now.extensions) {
+                    if now.open.iter().all(|open| open.id != one.id) {
+                        now.open.push(OpenExtension { id: one.id, extension_id: one.extension_id });
+                    }
+                }
+            }
+            then(&form, cx);
+        }
+        Err(why) => form.failed("apply", &why),
     });
 }
 fn change(
@@ -440,19 +490,28 @@ mod tests {
             "suspended": false, "deletedAt": null, "goneAt": null,
         }))
         .unwrap();
-        let exposure = |open: &[&str]| -> Exposure {
-            let open: Vec<_> = (open.iter().enumerate())
-                .map(|(n, id)| json!({"id": format!("ext_00000000-0000-4000-8000-{n:012}"), "extensionId": id}))
-                .collect();
+        let exposure = |open: &[&str], new: &[&str], guests: &[&str]| -> Exposure {
+            let named = |ids: &[&str]| -> Vec<_> {
+                let one = |id: &&str| {
+                    let n: u32 = id.bytes().map(u32::from).sum();
+                    let whole = format!("ext_00000000-0000-4000-8000-{n:012}");
+                    json!({"id": whole, "extensionId": id, "tree": "a".repeat(40)})
+                };
+                ids.iter().map(one).collect()
+            };
+            let guests: Vec<_> = guests.iter().map(|g| json!({"id": g, "name": g, "invited": false})).collect();
             serde_json::from_value(json!({
                 "projectId": "00000000-0000-4000-8000-000000000001", "name": "Launch Film",
-                "guests": [], "extensions": [], "open": open,
+                "guests": guests, "extensions": named(new), "open": named(open),
             }))
             .unwrap()
         };
-        assert!(!opens(&project, &exposure(&[])).contains("code"));
-        let said = opens(&project, &exposure(&["wave", "glow", "type"]));
+        assert!(!opens(&project, &exposure(&[], &[], &["Kit"])).contains("code"));
+        let said = opens(&project, &exposure(&["wave", "glow"], &["type"], &[]));
         assert!(said.contains("the code of glow, type and wave."), "{said}");
+        assert!(!said.contains("guests it has"), "{said}");
+        let said = opens(&project, &exposure(&["wave"], &["type"], &["Kit"]));
+        assert!(said.contains("the code of type and wave. The guests it has get to read type too."), "{said}");
         assert!(said.contains("whole history") && said.contains("nothing else in Studio"));
     }
 }

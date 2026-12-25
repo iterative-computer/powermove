@@ -457,8 +457,15 @@ impl Transcripts {
     /// The first look at a project only notes what it has; later looks
     /// queue each clip that is new or whose original changed (an import by
     /// any route: the Project panel, a drop, an agent, a linked folder; a
-    /// replace or relink).
-    pub fn observe(&self, project: &str, media: Vec<(String, String, PathBuf)>) {
+    /// replace or relink). Not those that are `brought`, which others have in
+    /// the shared project: they imported them, and everyone reading them again
+    /// would have the team pay for each.
+    pub fn observe(
+        &self,
+        project: &str,
+        media: Vec<(String, String, PathBuf)>,
+        brought: impl Fn(&str) -> bool,
+    ) {
         let now: HashSet<(String, PathBuf)> = media
             .into_iter()
             .filter(|(_, kind, _)| matches!(kind.as_str(), "video" | "audio"))
@@ -473,6 +480,7 @@ impl Transcripts {
             return;
         }
         added.sort();
+        added.retain(|(asset, _)| !brought(asset));
         for (asset, path) in added {
             let item = Imported {
                 project: project.to_owned(),
@@ -775,6 +783,7 @@ impl Transcripts {
                 language: None,
                 word_timestamps: false,
                 background: Some(self.gate(&flight)),
+                project: Some(item.project.clone()),
             },
             flight.cancel.clone(),
             Box::new(move |p| {
