@@ -136,6 +136,10 @@ pub(crate) struct Known {
     /// this Mac left it, by branch.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     holds: BTreeMap<String, BTreeMap<String, String>>,
+    /// The branches taken away with something of this Mac's on them that
+    /// nobody else has.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    unsent: BTreeSet<String>,
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
 }
@@ -336,6 +340,13 @@ impl ProjectHistory {
         let Some(newest) = here.or(cloud) else {
             return Ok(());
         };
+        let sent = match (here, cloud) {
+            (Some(here), Some(cloud)) => repo.contains(cloud, here)?,
+            (here, _) => here.is_none(),
+        };
+        if !sent {
+            self.change_known(|known| known.unsent.insert(id.to_string()))?;
+        }
         let kept = id.removed();
         repo.point(&kept, newest, repo.named(&kept)?)?;
         if let Some(here) = here {
@@ -379,23 +390,26 @@ impl ProjectHistory {
         self.bring_back(&repo, id)
     }
     /// Gives a branch that is there again what this Mac had of it when it was
-    /// taken away, where nobody else has that.
+    /// taken away and nobody else has.
     fn bring_back(&self, repo: &Repo, id: &BranchId) -> Result<()> {
         let Some(kept) = repo.named(&id.removed())? else {
             return Ok(());
         };
-        let here = repo.named(&id.here())?;
-        for tip in [here, repo.named(&id.cloud())?].into_iter().flatten() {
-            if repo.contains(tip, kept)? {
-                return Ok(repo.unname(&id.removed(), kept)?);
+        let (here, cloud) = (repo.named(&id.here())?, repo.named(&id.cloud())?);
+        let mut there = false;
+        for tip in [here, cloud].into_iter().flatten() {
+            there |= repo.contains(tip, kept)?;
+        }
+        if !there {
+            // The history was started again without it, or neither has all of
+            // the other: both are kept.
+            if here.is_some() || cloud.is_some() && !self.known()?.unsent.contains(id.as_str()) {
+                return Ok(());
             }
+            repo.point(&id.here(), kept, None)?;
         }
-        // Neither has all of the other: both are kept.
-        if here.is_some() {
-            return Ok(());
-        }
-        repo.point(&id.here(), kept, None)?;
-        Ok(repo.unname(&id.removed(), kept)?)
+        repo.unname(&id.removed(), kept)?;
+        self.change_known(|known| drop(known.unsent.remove(id.as_str())))
     }
     /// Notes the branches the cloud has, whose versions are here already, by
     /// id, name and newest version. The one this Mac is on moves with a push
