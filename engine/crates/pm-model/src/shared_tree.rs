@@ -830,6 +830,7 @@ impl Versions {
                 let stays = match key {
                     "originals" => {
                         !used.originals.contains(id)
+                            || id.as_str().is_some_and(|id| shared_version(id) != id)
                             || record.get("mime").and_then(Value::as_str) == Some(SEQUENCE_MIME)
                     }
                     "baselines" => !used.baselines.contains(id),

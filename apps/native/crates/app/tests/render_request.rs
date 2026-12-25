@@ -144,7 +144,7 @@ fn a_request_with_footage_that_isnt_here_fails_by_name() {
 fn a_request_set_in_another_version_of_apples_font_or_one_that_isnt_here_says_so() {
     let title = |font: &str| json!({
         "id": "t", "name": "Title", "type": "text", "from": 0, "dur": 1, "parent": null, "p": {},
-        "fx": [], "masks": [], "d": { "text": "Reel", "font": font, "size": 40, "color": "#ffffff" },
+        "fx": [], "masks": [], "d": { "text": "Reel", "font": font, "weight": 400, "size": 40, "color": "#ffffff" },
     });
     let other = json!({ "system": { "version": "1.0", "fingerprint": "another" } });
     for (font, lock, says) in [
