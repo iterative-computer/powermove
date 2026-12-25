@@ -118,6 +118,9 @@ pub struct Status {
     pub last: Option<(Ask, Result<Done, Error>)>,
     /// The last look failed in a way that passes by itself.
     pub offline: bool,
+    /// The cloud no longer lets this person at it: removed, left, or it was
+    /// deleted there. What is here stays.
+    pub closed: bool,
     /// The whole files of footage that so far plays from small copies are
     /// brought here beside everything else.
     pub rest: Option<Transfer>,
@@ -147,10 +150,13 @@ impl Status {
         !self.rested && (self.offline || self.failed)
     }
     /// What a look came back with. One that failed leaves what was known.
-    fn saw(&mut self, state: Result<Option<State>, Error>) {
+    pub(crate) fn saw(&mut self, state: Result<Option<State>, Error>) {
         match state {
-            Ok(state) => (self.state, self.offline) = (state, false),
-            Err(error) => self.offline = error.passes(),
+            Ok(state) => (self.state, self.offline, self.closed) = (state, false, false),
+            Err(error) => {
+                self.offline = error.passes();
+                self.closed |= matches!(&error, Error::Refused(refusal) if refusal.code == "not_found");
+            }
         }
     }
 }

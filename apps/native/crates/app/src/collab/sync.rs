@@ -150,6 +150,14 @@ fn shown(status: &Status, conflicts: bool, edited: bool) -> Option<SyncStatus> {
             moving: None,
         });
     }
+    if status.closed {
+        return Some(SyncStatus {
+            title: "Not Shared".into(),
+            tooltip: "This project isn’t shared with you any more. Your copy stays on this Mac".into(),
+            symbol: "sync.offline",
+            moving: None,
+        });
+    }
     let mut said = self::status(status.state.as_ref(), status.offline, conflicts, edited)?;
     // Small copies play meanwhile, so it is no more than a line.
     if let Some(files) = status.rest.as_ref().and_then(|rest| coming(&rest.progress())) {
@@ -331,6 +339,14 @@ impl Controller {
         if let Some(why) = stuck(status) {
             let why = super::why(why);
             return self.ask_to_finish(why, cx);
+        }
+        if status.closed {
+            refused(
+                "This project isn’t shared with you any more.",
+                "Your copy stays on this Mac. If someone lets you in again, it goes on from here.",
+                &self.host.borrow().window,
+            );
+            return self.look_at_sharing(cx);
         }
         let state = status.state.as_ref().map(|s| (s.behind.count(), s.ahead));
         if let Some(asked) = self.sync.conflicts.clone() {
@@ -711,5 +727,20 @@ mod tests {
         assert_eq!(status(None, false, false, true), None);
         // Opened without the cloud: only a shared project needs it.
         assert_eq!(status(None, true, false, true).unwrap().title, "Offline");
+    }
+    #[test]
+    fn a_project_the_person_was_removed_from_isnt_called_up_to_date() {
+        let title = |status: &Status| shown(status, false, false).unwrap().title;
+        let gone = pm_cloud_client::Refusal { status: 404, code: "not_found".into(), reason: None, retry_after: None, sync: None };
+        let mut seen = Status::default();
+        seen.saw(Ok(Some(state(0, 0, &[]))));
+        assert_eq!(title(&seen), "Up to Date");
+        seen.saw(Err(Error::Refused(gone)));
+        assert_eq!(title(&seen), "Not Shared");
+        // No network says nothing of it; being let in again does.
+        seen.saw(Err(Error::Offline));
+        assert_eq!(title(&seen), "Not Shared");
+        seen.saw(Ok(Some(state(0, 0, &[]))));
+        assert_eq!(title(&seen), "Up to Date");
     }
 }
