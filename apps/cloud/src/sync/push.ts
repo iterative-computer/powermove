@@ -18,7 +18,7 @@ import { ungrant } from './guests';
 import { Lines, pushLock, type LineMove } from './lines';
 import { movingMac } from './macs';
 import { key, together, type Mark } from './marks';
-import { assetsIn, guestsKnow, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
+import { assetsIn, footageOf, guestsKnow, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
 import { comesFrom, hasNow, libraryOf, projectRef, reached, refState, type Branch, type Line, type Refs, type RefState } from './refs';
 
 export type Asked = z.infer<typeof Sync.Push.Req>['body'];
@@ -164,7 +164,7 @@ export class Move extends Lines {
       stays that way until someone gives it (`give`): a guest may have named it, for a member's next version to carry. */
   private async media(files: string[]): Promise<void> {
     const { tx, access, access: { projectId, workspaceId, as }, asked: { driveMedia } } = this, named = await mediaIn(tx, access, files), held = list(named);
-    const assets = await assetsIn(tx, files), only = assets.length > 0 && await takesOnlyProxies(tx, workspaceId);
+    const assets = await footageOf(tx, projectId, this.guest, await assetsIn(tx, files)), only = assets.length > 0 && await takesOnlyProxies(tx, workspaceId);
     if (only) await refuseOriginals(tx, projectId, workspaceId, this.guest, assets, driveMedia);
     await lockMedia(tx, workspaceId, named);
     // Sent, and then left on a drive after all.

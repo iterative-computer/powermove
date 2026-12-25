@@ -19,6 +19,8 @@ mod interrupted;
 mod library;
 #[path = "collaboration/parted.rs"]
 mod parted;
+#[path = "collaboration/small_only.rs"]
+mod small_only;
 #[path = "collaboration/steps.rs"]
 mod steps;
 #[path = "collaboration/undone.rs"]
@@ -225,8 +227,8 @@ impl Window for Folders {
         self.fonts.0.lock().unwrap().clone()
     }
     fn extensions_changed(&self) {}
-    /// The start of a film stands in for its small copy; nothing else gets
-    /// one.
+    /// The start of a film stands in for its small copy, and a word for a
+    /// sequence's. A sound gets the one the app makes, and nothing else any.
     fn small_copy(
         &self,
         source: &Path,
@@ -236,11 +238,14 @@ impl Window for Folders {
         if !going(0.5) {
             return Err("It was stopped.".into());
         }
-        if !bytes.starts_with(b"film") {
-            return Ok(None);
-        }
+        let small = match &bytes[..] {
+            [b'R', b'I', b'F', b'F', ..] => return small_only::small_sound(&self.profile, source),
+            [b'f', b'i', b'l', b'm', ..] => &bytes[..6],
+            _ if pm_model::shared_tree::Sequence::from_local(&bytes).is_some() => b"frames",
+            _ => return Ok(None),
+        };
         let copy = self.profile.join(format!("small-{}.mov", hash(&bytes)));
-        fs::write(&copy, &bytes[..6]).map_err(|e| e.to_string())?;
+        fs::write(&copy, small).map_err(|e| e.to_string())?;
         Ok(Some(copy))
     }
     fn take_small(&self, copies: Vec<(String, PathBuf)>) {

@@ -1,6 +1,7 @@
 /* What a project's assets say their files are: originals, and the small proxies named beside them. A workspace can take
    proxies only. The server can't tell one kind of bytes from the other, so this goes by what the asset's record says, and
-   a file any record calls an original is one. */
+   a file any record calls an original is one. What nothing smaller stands in for (a still, a sound without a proxy, a
+   video as small as its proxy would be) is no original here: it goes as it is. */
 import { sql } from 'drizzle-orm';
 import { list, rowsOf } from '../db/list';
 import type { Db } from '../db/client';
@@ -8,12 +9,20 @@ import { hasToGive } from '../media/store';
 import { syncError } from '../v2-error';
 
 /** `length`: of its originals together, as the record says. */
-export interface Asset { name: string; originals: string[]; proxy: string | null; length: number }
+export interface Asset { name: string; originals: string[]; proxy: string | null; length: number; whole: boolean; versions: boolean }
 /** The assets among a project's files, and the versions of originals it keeps beside them. */
 export async function assetsIn(db: Db, files: string[]): Promise<Asset[]> {
-  return rowsOf<{ media: string[]; asset: { name: string; proxy: string | null; length: number } | null }>(await db.execute(sql`select to_jsonb(l.media) as media, l.facts->'asset' as asset
+  return rowsOf<{ media: string[]; asset: { name: string; proxy: string | null; length: number; whole?: true } | null }>(await db.execute(sql`select to_jsonb(l.media) as media, l.facts->'asset' as asset
     from object_links l where l.sha in ${list(files)} and (l.facts->'asset' is not null or l.facts->'originals' is not null)`))
-    .map(({ media, asset }) => ({ name: asset?.name ?? '', proxy: asset?.proxy ?? null, length: asset?.length ?? 0, originals: media.filter((sha256) => sha256 !== asset?.proxy) }));
+    .map(({ media, asset }) => ({ name: asset?.name ?? '', proxy: asset?.proxy ?? null, length: asset?.length ?? 0, whole: asset?.whole ?? false, versions: !asset, originals: media.filter((sha256) => sha256 !== asset?.proxy) }));
+}
+
+/** Those of a push's `assets` that hold footage, with their originals. The list of versions says of a file only that it is
+    kept: whether that is an original is for the asset that names it, now or when the project first had it. */
+export async function footageOf(tx: Db, projectId: string, guest: boolean, assets: Asset[]): Promise<Asset[]> {
+  const listed = new Set(assets.filter(({ versions }) => versions).flatMap(({ originals }) => originals)), said = new Set(assets.filter(({ versions }) => !versions).flatMap(({ originals }) => originals));
+  if (listed.size) for (const { sha256 } of rowsOf<{ sha256: string }>(await tx.execute(sql`select m.sha256 from project_media m where m.project_id = ${projectId}::uuid and m.leased_until is null and m.kind = 'other' and ${mayKnow(guest)} and m.sha256 in ${list(listed)}`))) said.add(sha256);
+  return assets.filter(({ whole }) => !whole).map((asset) => asset.versions ? { ...asset, originals: asset.originals.filter((sha256) => !said.has(sha256)) } : asset);
 }
 
 export async function takesOnlyProxies(db: Db, workspaceId: string): Promise<boolean> {

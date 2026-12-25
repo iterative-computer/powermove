@@ -4,7 +4,7 @@
 //! A hash is not access. What a pull needs is asked of the cloud first, by
 //! project, and only for what it says is this project's is anything on this
 //! Mac looked at.
-use super::lock::FONTS;
+use super::{lock::FONTS, small};
 use crate::{
     Error, FileError, Problem, Result,
     transfer::{Outgoing, Source},
@@ -60,10 +60,11 @@ pub fn named(files: &Files) -> Result<BTreeMap<Sha256, Named>> {
     };
     let mut small = shared_tree::proxies(files).map_err(here)?;
     for (id, media) in shared_tree::media(files).map_err(here)? {
-        let asset = value(files, &format!("assets/{}.json", shared_tree::encode_name(&JsString::from(&id))));
+        let asset = asset(files, &id);
         let name = asset.as_ref().and_then(|a| a.get("name")?.as_str().map(str::to_owned));
         let name = name.unwrap_or_else(|| "Untitled".into());
-        if let Some((sha256, length)) = small.remove(&id) {
+        let small = small.remove(&id).filter(|(small, _)| !small::itself(&media, small));
+        if let Some((sha256, length)) = small {
             add(&sha256, name.clone(), Some(length), Kind::Small)?;
         }
         match media {
@@ -125,6 +126,10 @@ fn value(files: &Files, path: &str) -> Option<Value> {
     let mut file = parse_bytes(files.get(path)?).ok()?;
     file.as_object_mut()?.remove("value")
 }
+/// The record of the asset `id`.
+pub(super) fn asset(files: &Files, id: &str) -> Option<Value> {
+    value(files, &format!("assets/{}.json", shared_tree::encode_name(&JsString::from(id))))
+}
 struct CommentFile {
     sha256: String,
     length: u64,
@@ -167,7 +172,10 @@ pub(super) struct Places<'a> {
 }
 impl<'a> Places<'a> {
     pub fn look(profile: &'a Path, history: &'a ProjectHistory, open: &Value) -> Result<Self> {
-        let small = || history.small_copies().into_values().flatten();
+        let small = || {
+            let all = history.small_copies().into_iter();
+            all.filter_map(|(of, copy)| copy.filter(|copy| copy.sha256 != of))
+        };
         let mut out = Self {
             history,
             profile,

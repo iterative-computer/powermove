@@ -19,8 +19,9 @@ export interface ObjectFacts {
   extensions?: LockEntry[] | null;
   /** An extension's `manifest.json`. */
   extension?: { id: string; dependsOn: string[] };
-  /** An asset's record: what it is called, its proxy, and the length of its originals, which are all else it names. */
-  asset?: { name: string; proxy: string | null; length: number };
+  /** An asset's record: what it is called, its proxy, and the length of its originals, which are all else it names.
+      `whole`: nothing smaller stands in for it, so it goes as it is also where only proxies do. */
+  asset?: { name: string; proxy: string | null; length: number; whole?: true };
   /** All this file names are originals: the versions of them a project uses. */
   originals?: true;
 }
@@ -83,7 +84,7 @@ function linksOfJson(body: Uint8Array): Links | null {
   const media = new Set<string>();
   const { proxy, ...rest } = json;
   collect(rest, media);
-  const facts: ObjectFacts | null = json.kind === 'asset' ? { asset: { name: nameOf(json), proxy: proxyOf(proxy, media), length: lengthOf(json.media) } } : json.kind === 'mediaVersions' ? { originals: true } : null;
+  const facts: ObjectFacts | null = json.kind === 'asset' ? { asset: { name: nameOf(json), proxy: proxyOf(proxy, media), length: lengthOf(json.media), ...(goesWhole(json, media) && { whole: true }) } } : json.kind === 'mediaVersions' ? { originals: true } : null;
   collect({ proxy }, media);
   return media.size ? { ...none(), media: [...media], facts } : null;
 }
@@ -93,6 +94,10 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const nameOf = ({ value }: Record<string, unknown>) => isRecord(value) && typeof value.name === 'string' ? value.name.slice(0, 300) : '';
 /** The file beside the original, unless the asset names it as the original too. */
 const proxyOf = (proxy: unknown, originals: Set<string>) => isRecord(proxy) && typeof proxy.sha256 === 'string' && isSha256Hex(proxy.sha256) && !originals.has(proxy.sha256) ? proxy.sha256 : null;
+/** Whether an asset without a proxy is one that has none: it isn't video, or names itself as its own, being as small. */
+const goesWhole = ({ value, proxy }: Record<string, unknown>, originals: Set<string>) => isRecord(proxy)
+  ? typeof proxy.sha256 === 'string' && originals.has(proxy.sha256)
+  : isRecord(value) && typeof value.kind === 'string' && value.kind !== 'video';
 /** Of one file, or of a sequence's frames together. */
 function lengthOf(media: unknown): number {
   if (!isRecord(media)) return 0;

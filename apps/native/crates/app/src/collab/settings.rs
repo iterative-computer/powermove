@@ -591,7 +591,7 @@ impl Shown<'_> {
             let turning = self.page.busy.as_deref() == one["id"].as_str();
             one["value"] = json!(on != turning);
         }
-        Some(said(one, "New footage goes up as small copies. The originals stay with whoever added them, and what is in the cloud already stays."))
+        Some(said(one, "New video and sound go up as small copies. The originals stay with whoever added them, and what is in the cloud already stays."))
     }
     /// What becomes of the plan when its month ends, if anything does.
     fn coming(&self, read: &Read) -> Option<String> {
