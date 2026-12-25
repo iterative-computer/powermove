@@ -259,3 +259,120 @@ fn a_copy_is_another_project_and_says_so_in_its_file_when_saved() {
     };
     assert_eq!(keeper.take(), [("copy".into(), None, person, "copy".into())]);
 }
+
+/// Where the app dies during a save that gives the project an id.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dies {
+    /// Before the file is written.
+    Prepared,
+    /// With the file written and nothing else.
+    Written,
+    /// With the save done.
+    Finished,
+    /// With the save done in one call, as agents and tests save.
+    Saved,
+    /// After a save that failed.
+    Failed,
+}
+
+/// Opens as the app does after a crash, taking the work back if asked.
+fn reopen(k: &mut Kernel, id: &str, path: PathBuf) -> SessionHandle {
+    let reply = k.shell(ShellCall::PrepareOpen {
+        id: id.into(),
+        source: SessionSource::File(path),
+        electron_profile: None,
+    });
+    match reply.unwrap() {
+        ShellReply::Opened { session, .. } => session,
+        ShellReply::RecoveryRequired { ticket, recovery } => {
+            assert!(matches!(recovery, RecoveryResult::Recovered { truncated: false }), "{recovery:?}");
+            let decided = k.shell(ShellCall::DecideRecovery {
+                ticket,
+                decision: RecoveryDecision::Recover,
+            });
+            match decided.unwrap() {
+                ShellReply::Opened { session, .. } => session,
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A Save As, and the first save of a copy made in the Finder, killed at
+/// every step, with and without an edit after: the work comes back, in the
+/// project its file is.
+#[test]
+fn a_crash_around_a_save_that_gives_an_id_loses_nothing() {
+    for copy in [false, true] {
+        for dies in [Dies::Prepared, Dies::Written, Dies::Finished, Dies::Saved, Dies::Failed] {
+            for edited in [false, true] {
+                let case = format!("copy {copy}, {dies:?}, edited {edited}");
+                let root = TempDir::new("project-files-crash");
+                let keeper = Arc::new(Keeper::default());
+                let mut k = kernel(&root.0, &keeper);
+                let s = open(&mut k, "p", SessionSource::New(value()));
+                let (one, two) = (root.path("one.pmv"), root.path("two.pmv"));
+                save_as(&mut k, &s, one.clone()).unwrap();
+                k.shell(ShellCall::Close(s)).unwrap();
+                let (session, from, to, new) = if copy {
+                    std::fs::copy(&one, &two).unwrap();
+                    let copies = BTreeMap::from([(two.clone(), "copy".to_owned())]);
+                    *keeper.copies.lock().unwrap() = copies;
+                    ("q", two.clone(), two, "copy")
+                } else {
+                    ("p", one, two, "new-1")
+                };
+                let s = open(&mut k, session, SessionSource::File(from.clone()));
+                rename(&mut k, &s, "Before", Origin::Interface);
+                let path = (!copy).then(|| to.clone());
+                match dies {
+                    Dies::Saved if copy => drop(k.shell(ShellCall::Save(s.clone())).unwrap()),
+                    Dies::Saved => drop(save_as(&mut k, &s, to.clone()).unwrap()),
+                    _ => {
+                        let save = k.prepare_session_save(s.clone(), path, false).unwrap();
+                        if dies == Dies::Failed {
+                            std::fs::write(&to, b"someone's").unwrap();
+                            k.finish_session_save(save.run()).unwrap_err();
+                            // Theirs, moved away again.
+                            std::fs::remove_file(&to).unwrap();
+                            if copy {
+                                std::fs::copy(root.path("one.pmv"), &to).unwrap();
+                            }
+                        } else if dies != Dies::Prepared {
+                            let saved = save.run();
+                            if dies == Dies::Finished {
+                                k.finish_session_save(saved).unwrap();
+                            }
+                        }
+                    }
+                }
+                let name = if edited { "After" } else { "Before" };
+                if edited {
+                    rename(&mut k, &s, name, Origin::Interface);
+                }
+                k.durability_barrier().unwrap();
+                drop(k); // killed
+
+                let saved = matches!(dies, Dies::Finished | Dies::Saved);
+                let mut k = kernel(&root.0, &keeper);
+                let at = if saved { to.clone() } else { from.clone() };
+                let s = reopen(&mut k, session, at);
+                let root_of = k.project(&s.project).unwrap().store().root().unwrap();
+                assert_eq!(root_of.get("name").unwrap().to_value().as_str(), Some(name), "{case}");
+                let project = if saved || copy { new } else { "p" };
+                assert_eq!(k.file_project(&s.project), Some(project), "{case}");
+                // And it goes on: saved, it is that project in its file.
+                rename(&mut k, &s, "Later", Origin::Interface);
+                k.shell(ShellCall::Save(s.clone())).unwrap();
+                assert_eq!(document_id(&k, &s), project, "{case}");
+                k.shell(ShellCall::Close(s)).unwrap();
+                // What a Save As had written is whole as well.
+                if !copy && dies == Dies::Written {
+                    let s = reopen(&mut k, "r", to);
+                    assert_eq!(document_id(&k, &s), new, "{case}");
+                }
+            }
+        }
+    }
+}

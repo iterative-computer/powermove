@@ -13,12 +13,13 @@ import type { LockEntry } from '../objects/links';
 import { record } from '../people';
 import { syncError, V2Error } from '../v2-error';
 import { recordOrigins, type Origin } from './blocks';
+import { branchAt } from './branches';
 import { ungrant } from './guests';
 import { Lines, pushLock, type LineMove } from './lines';
 import { movingMac } from './macs';
 import { key, together, type Mark } from './marks';
 import { assetsIn, nameKinds, refuseOriginals, refuseUnproxied, takesOnlyProxies } from './proxies';
-import { libraryOf, projectRef, refState, type Line, type RefState } from './refs';
+import { libraryOf, projectRef, reached, refState, type Branch, type Line, type Refs, type RefState } from './refs';
 
 export type Asked = z.infer<typeof Sync.Push.Req>['body'];
 /** What came with the request: the Mac that signed it, and the extensions its person agreed to show to the others in the
@@ -37,27 +38,38 @@ export async function about(tx: Db, projectId: string): Promise<{ id: string; na
   return project!;
 }
 
-export async function push(data: Data, caller: Caller, projectId: string, asked: Asked, vouched: Vouched): Promise<RefState> {
+/** The caller at the project with everything about it standing still. */
+export async function still(tx: Db, caller: Caller, projectId: string): Promise<ProjectAccess> {
+  await pushLock(tx, (await projectAccess(tx, caller, projectId)).workspaceId);
+  return projectAccess(tx, caller, projectId, { hold: true });
+}
+
+export async function push(data: Data, caller: Caller, projectId: string, branch: Branch, asked: Asked, vouched: Vouched): Promise<RefState> {
   return data.tx(async (tx) => {
-    await pushLock(tx, (await projectAccess(tx, caller, projectId)).workspaceId);
-    const access = await projectAccess(tx, caller, projectId, { hold: true });
+    const access = await still(tx, caller, projectId);
+    if (branch !== null) await branchAt(tx, access, branch);
     if (access.as === 'guest' && asked.giveMedia.length) throw new V2Error(403, 'members_only');
-    if (!await landed(tx, access, asked)) {
+    if (!await landed(tx, access, branch, asked)) {
       await requireHosting(tx, access.workspaceId);
-      requireShared(await new Move(tx, access, caller.userId, asked, await movingMac(tx, access, caller.userId, asked.extensions, vouched.mac)).run(), vouched);
+      requireShared(await new Move(tx, access, branch, caller.userId, asked, await movingMac(tx, access, caller.userId, asked.extensions, vouched.mac)).run(), vouched);
     }
     await give(tx, access, caller.userId, asked.giveMedia);
-    return refState(tx, access);
+    return refState(tx, access, branch);
   });
 }
 
-/** Whether every ref asked for is part of the history the caller reads: the answer to this push got lost. */
-async function landed(tx: Db, access: ProjectAccess, { to, extensions }: Asked): Promise<boolean> {
+/** Whether every ref asked for is part of the history the caller reads there: the answer to this push got lost. */
+async function landed(tx: Db, access: ProjectAccess, branch: Branch, { to, extensions }: Asked): Promise<boolean> {
   const [there] = rowsOf<{ all: boolean }>(await tx.execute(sql`select exists (select 1 from project_commits c where c.project_id = ${access.projectId}::uuid and c.sha = ${to} and c.retired_at is null
       ${access.as === 'guest' ? sql`and exists (select 1 from project_objects o where o.project_id = c.project_id and o.sha = c.sha and o.leased_until is null)` : sql``})
     and not exists (select 1 from ${rows(extensions, 'id text, "to" text')} where not exists (select 1 from extension_commits x where x.workspace_id = ${access.workspaceId}::uuid and x.id = r.id and x.sha = r."to" and x.retired_at is null)) as all`));
-  return there!.all;
+  if (!there!.all) return false;
+  const now = await projectRef(tx, access.projectId, branch);
+  return now !== null && comesFrom(tx, now.commit, to);
 }
+
+/** Whether a version is `before`, or was made from it. */
+export const comesFrom = async (tx: Db, commit: string, before: string): Promise<boolean> => commit === before || rowsOf(await tx.execute(sql`select 1 where ${before} in ${reached(sql`select ${commit}::text`)}`)).length > 0;
 
 /** Gives the project files it knew only as kept on a drive. A member says so for each: that a version names a hash, or
     that the workspace has it for another project, never does it. */
@@ -68,19 +80,20 @@ async function give(tx: Db, access: ProjectAccess, userId: string, media: string
 }
 
 export class Move extends Lines {
-  constructor(tx: Db, protected override readonly access: ProjectAccess, userId: string, private readonly asked: Asked, mac: string | null, restart = false) { super(tx, access, userId, asked.extensions, mac, restart); }
+  constructor(tx: Db, protected override readonly access: ProjectAccess, private readonly branch: Branch, userId: string, private readonly asked: Asked, mac: string | null, restart = false) { super(tx, access, userId, asked.extensions, mac, restart); }
 
-  protected async moved(): Promise<V2Error> { return syncError({ code: 'moved', refs: await refState(this.tx, this.access) }); }
+  protected async moved(): Promise<V2Error> { return syncError({ code: 'moved', refs: await refState(this.tx, this.access, this.branch) }); }
 
   /** Answers with what others in the workspace would read for the first time. */
   async run(): Promise<string[]> {
-    const { tx, access, asked, moves, lines } = this, { projectId, workspaceId } = access;
+    const { tx, access, branch, asked, moves, lines } = this, { projectId, workspaceId } = access;
     if (this.guest && asked.extensions.length) throw syncError({ code: 'guest_extension', extensions: asked.extensions.map(({ id }) => id) });
 
-    const ref = await projectRef(tx, projectId);
+    const ref = await projectRef(tx, projectId, branch);
     if (this.guest && ref && ref.guestCommit !== ref.commit) throw new V2Error(409, 'waiting');
     const project = sql`from project_commits c where c.project_id = ${projectId}::uuid`;
-    const commits = await this.advance(project, ref?.commit ?? null, asked.from, asked.to);
+    const commits = await this.follows(ref) ? [] : await this.advance(project, ref?.commit ?? null, asked.from, asked.to);
+    if (this.guest) await this.guestParents(commits);
     const library = await libraryOf(tx, workspaceId);
     if (commits.length + await this.advanceLines(library) > SYNC_LIMITS.commits) throw new V2Error(413, 'too_large');
     this.refuseMissing();
@@ -102,11 +115,28 @@ export class Move extends Lines {
     if (this.restart) await this.retire(moves);
     await this.recordCommits(commits);
     await this.recordLines();
-    await this.settle(asked.withhold);
+    await this.settle(asked.withhold, branch);
     await tx.execute(sql`update projects set updated_at = now() where id = ${projectId}::uuid`);
     const where = moves.length ? await about(tx, projectId) : undefined;
     for (const { id } of moves) for (const { tree } of lines.get(id)!.slice(-1)) await record(tx, workspaceId, this.userId, 'extension_updated', { project: where, extension: { id, tree: tree! } });
     return shows;
+  }
+
+  /** Whether this only moves the branch on to a version the project has already: another branch's, made from this one's. */
+  private async follows(ref: Refs | null): Promise<boolean> {
+    const { tx, access: { projectId }, asked: { from, to } } = this;
+    if (this.restart || !ref || from !== ref.commit || to === from) return false;
+    if (!rowsOf(await tx.execute(sql`select 1 from project_commits where project_id = ${projectId}::uuid and sha = ${to} and retired_at is null`)).length || !await comesFrom(tx, to, from)) return false;
+    if (this.guest) await this.theirs([to]);
+    return true;
+  }
+  /** A guest goes on only from versions they were given: what one of theirs comes from opens with it. */
+  private async guestParents(commits: CommitNode[]): Promise<void> {
+    const own = new Set(commits.map(({ sha }) => sha));
+    await this.theirs(commits.flatMap(({ parents }) => parents).filter((sha) => !own.has(sha)));
+  }
+  private async theirs(commits: string[]): Promise<void> {
+    for (const { sha } of rowsOf<{ sha: string }>(await this.tx.execute(sql`select n.sha from ${list(commits)} n(sha) where not exists (select 1 from project_objects o where o.project_id = ${this.access.projectId}::uuid and o.sha = n.sha and o.leased_until is null)`))) this.absent.objects.add(sha);
   }
 
   /** What each new commit is locked to. An entry names a line of the library, or what is held here in place of one. */
@@ -149,7 +179,7 @@ export class Move extends Lines {
     const wanted = new Set(named);
     await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role) select ${projectId}::uuid, r.sha256, r.size, 'drive', ${this.userId}, ${as}
       from ${rows([...new Map(driveMedia.filter(({ sha256 }) => wanted.has(sha256)).map((file) => [file.sha256, file])).values()], 'sha256 text, size bigint')} on conflict do nothing`);
-    for (const { sha256 } of rowsOf<{ sha256: string }>(await tx.execute(sql`select n.sha256 from jsonb_array_elements_text(${JSON.stringify(named)}::jsonb) n(sha256) where not exists (select 1 from project_media m where m.project_id = ${projectId}::uuid and m.sha256 = n.sha256 ${this.guest ? sql`and (m.guests or m.state <> 'stored')` : sql``})`))) this.absent.media.add(sha256);
+    for (const { sha256 } of rowsOf<{ sha256: string }>(await tx.execute(sql`select n.sha256 from jsonb_array_elements_text(${JSON.stringify(named)}::jsonb) n(sha256) where not exists (select 1 from project_media m where m.project_id = ${projectId}::uuid and m.sha256 = n.sha256 ${this.guest ? sql`and (m.guests or m.state <> 'stored' and m.role = 'guest')` : sql``})`))) this.absent.media.add(sha256);
     this.refuseMissing();
     await keepMedia(tx, workspaceId, named);
     await nameKinds(tx, projectId, assets);
@@ -233,6 +263,7 @@ export class Move extends Lines {
   private async retire(moves: LineMove[]): Promise<void> {
     const { tx, access: { projectId, workspaceId } } = this, kept = await locksOf(tx, null, [this.asked.to]);
     await ungrant(tx, projectId);
+    await tx.execute(sql`delete from project_branches where project_id = ${projectId}::uuid`);
     await tx.execute(sql`update project_commits set retired_at = now() where project_id = ${projectId}::uuid and retired_at is null`);
     await tx.execute(sql`update extension_commits set retired_at = now() where workspace_id = ${workspaceId}::uuid and retired_at is null and id in ${list(moves.map(({ id }) => id))}`);
     await tx.execute(sql`delete from project_versions v where project_id = ${projectId}::uuid and not exists (select 1 from ${rows(kept.get(this.asked.to) ?? [], 'id text, tree text')} where r.id = v.id and r.tree = v.tree)`);
@@ -240,9 +271,10 @@ export class Move extends Lines {
   }
 
   private async recordCommits(commits: CommitNode[]): Promise<void> {
-    const { tx, access: { projectId, workspaceId, as }, asked } = this;
+    const { tx, access: { projectId, as }, branch, asked } = this;
     // The order they are inserted in is the order they came in.
     await tx.execute(sql`insert into project_commits (project_id, sha, by, role) select ${projectId}::uuid, n.sha, ${this.userId}, ${as} from jsonb_array_elements_text(${JSON.stringify(commits.map(({ sha }) => sha))}::jsonb) with ordinality n(sha, place) order by n.place`);
-    await tx.execute(sql`insert into project_refs (project_id, commit) values (${projectId}::uuid, ${asked.to}) on conflict (project_id) do update set commit = excluded.commit`);
+    if (branch !== null) await tx.execute(sql`update project_branches set commit = ${asked.to} where id = ${branch}::uuid`);
+    else await tx.execute(sql`insert into project_refs (project_id, commit) values (${projectId}::uuid, ${asked.to}) on conflict (project_id) do update set commit = excluded.commit`);
   }
 }

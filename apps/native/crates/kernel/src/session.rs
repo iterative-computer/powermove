@@ -8,6 +8,7 @@ use crate::{
     project_io::{self, OpenOptions, SaveTarget},
 };
 use pm_model::json::{Map, Value};
+use pm_model::{Op, Patch};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -822,6 +823,17 @@ fn opened_state(source: &mut OpenSource) -> (pm_model::Document, Option<(crate::
         }
         saved => (document, saved),
     }
+}
+/// The id the opened project has where it is stored.
+fn opened_id(source: &OpenSource) -> Option<String> {
+    match source {
+        OpenSource::File(opened) => crate::model::str_of(opened.document.root()?.get("id")?),
+        OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
+            lib.project.get("id")?.as_str()
+        }
+        _ => None,
+    }
+    .map(str::to_owned)
 }
 /// The opened project's canonical document. A file's is shared, not copied.
 fn source_document(source: &OpenSource) -> pm_model::Document {
@@ -2635,6 +2647,13 @@ impl Kernel {
                     .collect();
                 let mut recovered = recovered;
                 recovered.bases = ancestors.clone();
+                // A save cut short had given it the id of the file it was
+                // going to be: this is still the project its file says.
+                if let Some(id) = opened_id(&source) {
+                    let id = Op::Leaf(Patch::set(vec!["id".into()], Value::from(id)));
+                    recovered.document = crate::memory_metadata::apply(&recovered.document, &[id])
+                        .map_err(failure)?;
+                }
                 source = match source {
                     OpenSource::LibraryWithFile { mut file, .. } => {
                         file.envelope.workspace = Some(recovered.workspace);

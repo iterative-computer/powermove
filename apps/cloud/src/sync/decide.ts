@@ -14,15 +14,14 @@ import { syncError, V2Error } from '../v2-error';
 import { exposureOf, readersOf, settle } from './guests';
 import { pushLock } from './lines';
 import { movingMac } from './macs';
-import { about, Move } from './push';
-import { headLock, libraryOf, refState, type RefState } from './refs';
+import { about, Move, still } from './push';
+import { headLocks, libraryOf, projectRefs, refState, type RefState } from './refs';
 
 type Body<K extends 'Expose' | 'Accept' | 'Restart'> = z.infer<(typeof Sync)[K]['Req']>['body'];
 const changed = () => new V2Error(409, 'changed');
 
 async function asMember(tx: Db, caller: Caller, projectId: string): Promise<ProjectAccess> {
-  await pushLock(tx, (await projectAccess(tx, caller, projectId)).workspaceId);
-  const access = await projectAccess(tx, caller, projectId, { hold: true });
+  const access = await still(tx, caller, projectId);
   if (access.as === 'guest') throw new V2Error(403, 'members_only');
   return access;
 }
@@ -52,10 +51,10 @@ export async function accept(data: Data, caller: Caller, projectId: string, { id
   return data.tx(async (tx) => {
     const access = await asMember(tx, caller, projectId), { workspaceId } = access;
     await sameReaders(tx, projectId, guests);
-    const held = (await headLock(tx, projectId)).find((entry) => entry.id === id && entry.held);
+    const held = (await headLocks(tx, projectId)).flatMap(({ lock }) => lock).find((entry) => entry.id === id && entry.tree === tree && entry.held);
     const [marked] = rowsOf<{ guests: string[]; accepted: boolean }>(await tx.execute(sql`select coalesce((select jsonb_agg(g.guest order by g.at) from version_guests g where g.project_id = v.project_id and g.id = v.id and g.tree = v.tree and g.guest is not null), '[]') as guests,
       v.accepted_at is not null as accepted from project_versions v where v.project_id = ${projectId}::uuid and v.id = ${id} and v.tree = ${tree} and v.guest_mark`));
-    if (held?.tree !== tree || !marked) throw changed();
+    if (!held || !marked) throw changed();
     if (marked.accepted) return refState(tx, access);
     const content = await closureOf(tx, access, [tree]);
     if ((await missingFrom(tx, access, content)).length) throw changed();
@@ -82,7 +81,9 @@ export async function restart(data: Data, caller: Caller, projectId: string, ask
     const [done] = rowsOf<{ all: boolean }>(await tx.execute(sql`select exists (select 1 from project_refs where project_id = ${projectId}::uuid and commit = ${asked.to})
       and not exists (select 1 from ${rows(asked.extensions, 'id text, "to" text')} where not exists (select 1 from workspace_extensions e where e.workspace_id = ${workspaceId}::uuid and e.id = r.id and e.commit = r."to")) as all`));
     if (!done!.all) {
-      const shows = await new Move(tx, access, caller.userId, { ...asked, driveMedia: [], giveMedia: [], withhold: true }, await movingMac(tx, access, caller.userId, asked.extensions, signedBy), true).run();
+      // They end too. An app that knows of none ends none.
+      if ((await projectRefs(tx, projectId)).some(({ branch }) => branch !== null && !asked.branches.includes(branch))) throw changed();
+      const shows = await new Move(tx, access, null, caller.userId, { ...asked, driveMedia: [], giveMedia: [], withhold: true }, await movingMac(tx, access, caller.userId, asked.extensions, signedBy), true).run();
       // It starts again from what is there.
       if (shows.length) throw syncError({ code: 'bad_extension', extensions: shows.map((one) => one.split(' ')[0]!) });
       const [{ tree }] = rowsOf<{ tree: string }>(await tx.execute(sql`select tree from object_links where sha = ${asked.to}`)) as [{ tree: string }];
