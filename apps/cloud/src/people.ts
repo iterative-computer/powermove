@@ -69,10 +69,13 @@ export type ActivityAction = 'workspace_created' | 'workspace_renamed' | 'worksp
   | 'guest_invited' | 'guest_joined' | 'guest_left' | 'guest_removed' | 'guest_change_accepted' | 'guests_may_read'
   | 'extension_blocked' | 'extension_unblocked' | 'extension_updated' | 'history_started_again' | 'branch_removed' | 'branch_restored' | 'media_removed' | 'media_restored' | 'footage_removed' | 'footage_back' | 'project_finished' | 'proxies_only' | 'originals_too' | 'render_asked' | 'render_finished' | 'suspended' | 'unsuspended';
 
-/** Leaves a notice for each of `people` but the one whose doing it was. */
+/** Leaves a notice for each of `people` but the one whose doing it was. What it says of a render takes the place of what
+    they were told of it before: a new one, so that having read the last is not having read this. */
 export async function tell(tx: Db, people: Iterable<string>, kind: NoticeKind, detail: Detail, except?: string): Promise<void> {
   const to = [...new Set(people)].filter((id) => id !== except);
-  if (to.length) await tx.insert(notices).values(to.map((userId) => ({ userId, kind, detail })));
+  if (!to.length) return;
+  if (detail.render) await tx.delete(notices).where(and(inArray(notices.userId, to), sql`${notices.detail}->'render'->>'id' = ${detail.render.id}`));
+  await tx.insert(notices).values(to.map((userId) => ({ userId, kind, detail })));
 }
 /** Adds a line to the workspace's log, which its owners read. */
 export async function record(tx: Db, workspaceId: string, actorId: string | null, action: ActivityAction, detail: Detail): Promise<void> {
