@@ -6222,6 +6222,7 @@ dependencies = [
  "pm-panel-studio3d",
  "pm-runtime-v8",
  "pm-scene3d",
+ "pm-services",
  "pm-shell",
  "pm-store-host",
  "pm-text",

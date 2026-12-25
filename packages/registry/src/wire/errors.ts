@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { RegistryLimitCode } from '../limits';
-import type { ScanKind } from '../scan';
+import { SCAN_KINDS } from '../scan';
 import { Permission, Sha1 } from './common';
 
 export const API_ERROR_CODES = [
@@ -8,7 +8,7 @@ export const API_ERROR_CODES = [
 ] as const;
 export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
 const limitCode = z.enum(['too_many_files', 'tree_too_large', 'file_too_large', 'path_too_long'] satisfies RegistryLimitCode[]);
-const scanKind = z.enum(['openai_key', 'anthropic_key', 'aws_access_key', 'github_token', 'gitlab_token', 'slack_token', 'stripe_key', 'google_api_key', 'jwt', 'pem_private_key', 'high_entropy'] satisfies ScanKind[]);
+const scanKind = z.enum(SCAN_KINDS);
 const simple = <T extends ApiErrorCode>(code: T) => z.object({ error: z.literal(code), detail: z.string().optional() });
 export const ApiErrorBody = z.discriminatedUnion('error', [
   simple('human_verification_required').extend({ ticket: z.string().max(2048), scope: z.string().max(128) }),
@@ -24,7 +24,7 @@ export const ApiErrorBody = z.discriminatedUnion('error', [
   simple('gone').extend({ reason: z.enum(['removed', 'tombstoned', 'yanked']) }),
   simple('too_large').extend({ limit: z.union([limitCode, z.literal('envelope')]) }),
   simple('object_missing').extend({ shas: z.array(Sha1) }),
-  simple('scan_blocked').extend({ findings: z.array(z.object({ path: z.string(), line: z.number().int().positive(), kind: scanKind })) }),
+  simple('scan_blocked').extend({ findings: z.array(z.object({ path: z.string(), line: z.number().int().nonnegative(), kind: scanKind })) }),
   simple('permission_undeclared').extend({ findings: z.array(z.object({ path: z.string(), line: z.number().int().positive(), capability: Permission.extract(['network', 'clipboard', 'project:write', 'full-access']) })) }),
   simple('limit_exceeded').extend({ code: limitCode }),
   simple('client_too_old').extend({ minimum: z.string() }),
