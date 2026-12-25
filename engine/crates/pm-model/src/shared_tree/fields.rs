@@ -275,6 +275,7 @@ pub static LAYER: Record = Record {
         ("track", Share),
         ("parent", Share),
         ("matteSource", Share),
+        ("cutFrom", Share),
         ("matteMode", Prop),
         ("scaleLinked", Share),
         ("threeD", Share),

@@ -830,7 +830,8 @@ declare namespace pm {
   }
   /** `changed`, with a layer: what of it differs from the version before, as the app calls it ("Text", "Gaussian Blur: Radius"); ["added"] when the version made it. */
   interface ProjectVersion { id: string; message: string; author: string; at: string; name?: string; sent?: boolean; changed?: string[] }
-  interface SharingConflict { id: string; kind: string; file: string; composition: string | null; object: string | null; property: string | null; base: Json; ours: Json; theirs: Json }
+  /** A "Gap" is one side's `{ at, by, gaps }` (seconds; closed when `by` < 0): choosing that side also moves what the other added after it. `chosen`: keep it unless you know better. */
+  interface SharingConflict { id: string; kind: string; file: string; composition: string | null; object: string | null; property: string | null; base: Json; ours: Json; theirs: Json; chosen: "ours" | "theirs" | null }
   interface SharingConflicts { project: SharingConflict[]; extensions: { extension: { id: string }; files: { id: string; file: string }[] }[]; fonts: { id: string; family: string; style: string }[] }
   type SharingChoice = Record<string, "ours" | "theirs">;
   /** `shared`: the others see it. `newest` is its newest version here. */

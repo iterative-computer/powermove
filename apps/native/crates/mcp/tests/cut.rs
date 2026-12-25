@@ -146,6 +146,12 @@ fn a_cut_ripples_the_clip_and_later_layers_in_one_undo() {
         .map(|k| k["t"].as_f64().unwrap())
         .collect();
     assert_eq!(keys, vec![1., 1.5]);
+    // Each piece says what it was cut from, as a split does.
+    assert!(f.layer("clip").get("cutFrom").is_none());
+    for (piece, at) in [(&pieces[1], 4.), (&pieces[2], 7.5)] {
+        let from = f.layer(piece)["cutFrom"].clone();
+        assert_eq!((&from["layer"], from["at"].as_f64()), (&json!("clip"), Some(at)));
+    }
     assert_eq!(f.layer("title")["from"], 4.0);
     assert_eq!(f.layer("late")["from"], 6.5);
     assert_eq!(f.layer("bed")["from"], 0.0);

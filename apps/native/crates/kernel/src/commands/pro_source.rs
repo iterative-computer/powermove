@@ -2,7 +2,7 @@
 use super::pro_edit::{TrackTarget, in_scope};
 use super::pro_links;
 use super::pro_support::{Clip, EPS, invalid, number, set_content};
-use super::{Cx, layers, values};
+use super::{Cx, layers, timing, values};
 use crate::CommandError;
 use pm_model::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -251,6 +251,7 @@ impl ProSourceCommand {
                         fresh_id(cx, &split.tail_id, &mut fresh)?;
                         tail.value = layers::clone_layer(&clip.value, &split.tail_id, &original);
                         tail.id = split.tail_id.clone();
+                        timing::mark_cut(&mut tail.value, &clip.value, cut_end - clip.from);
                         if tail
                             .value
                             .get("editLink")
