@@ -625,7 +625,8 @@ impl ProjectHistory {
     }
 }
 
-/// `now`, and after it what `earlier` says of media `now` doesn't mention.
+/// `now`, and after it what `earlier` says of media, and of files kept with
+/// comments, `now` doesn't mention.
 fn with_earlier(now: &Value, earlier: &Value) -> Value {
     let list = |v: &Value| -> Vec<Value> {
         let values = v.get("values").and_then(Value::as_array);
@@ -637,7 +638,7 @@ fn with_earlier(now: &Value, earlier: &Value) -> Value {
     let known: std::collections::HashSet<_> = values.iter().map(place).collect();
     values.extend(list(earlier).into_iter().filter(|v| {
         let first = v.get("at").and_then(|at| at.as_array()?.first()?.as_str());
-        matches!(first, Some("assets" | "nativeMediaVersions")) && !known.contains(&place(v))
+        matches!(first, Some("assets" | "comments" | "nativeMediaVersions")) && !known.contains(&place(v))
     }));
     let mut out = pm_model::Map::new();
     out.insert("values", Value::Array(values));

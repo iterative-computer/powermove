@@ -155,14 +155,14 @@ pub fn split(project: &Value) -> Result<Split, TreeError> {
 }
 
 /// An open project as its versions hold it: `known` has what the document
-/// doesn't: its id there, the hashes of the originals it links to and their
-/// small copies.
+/// doesn't: its id there, the hashes of the originals it links to, their
+/// small copies, and the hashes of its comments' files.
 pub fn split_known(project: &Value, known: &Files) -> Result<Split, TreeError> {
     let facts = Facts {
         id: known.get(PROJECT).and_then(|project| id(project)),
         assets: media(known)?,
         proxies: proxies(known)?,
-        ..Facts::default()
+        comment_files: comment_files(project, known),
     };
     split_with(project, &facts)
 }
@@ -316,8 +316,12 @@ impl Job<'_> {
                 let shared;
                 if let Some(id) = &context.facts.id {
                     let apart = |key: &str| APART.contains(&key);
-                    let kept = root.iter().filter(|(key, _)| !key.as_str().is_some_and(apart));
-                    let mut all: Map = kept.map(|(key, value)| (key.clone(), value.clone())).collect();
+                    let kept = root
+                        .iter()
+                        .filter(|(key, _)| !key.as_str().is_some_and(apart));
+                    let mut all: Map = kept
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect();
                     all.insert("id", Value::from(id.as_str()));
                     shared = all;
                     root = &shared;
@@ -390,7 +394,7 @@ impl Job<'_> {
             Job::Comment(id, thread) => {
                 let hashed = context.hashed(thread);
                 write_file(
-                    format!("comments/{}.json", names::encode(id)),
+                    comment_path(id),
                     &[],
                     "comment",
                     Some(id),
@@ -955,12 +959,17 @@ fn with_shared_version(asset: &Value) -> Option<Value> {
     let shared = shared_version(version);
     (shared != version).then_some(())?;
     let mut asset = asset.clone();
-    asset.as_object_mut()?.insert("originalVersion", Value::from(shared));
+    asset
+        .as_object_mut()?
+        .insert("originalVersion", Value::from(shared));
     Some(asset)
 }
 fn use_version(project: &mut Value, asset: &JsString, version: &str) {
-    let assets = project.as_object_mut().and_then(|root| root.get_mut("assets"));
-    let asset = assets.and_then(|assets| assets.as_object_mut()?.get_key_mut(asset)?.as_object_mut());
+    let assets = project
+        .as_object_mut()
+        .and_then(|root| root.get_mut("assets"));
+    let asset =
+        assets.and_then(|assets| assets.as_object_mut()?.get_key_mut(asset)?.as_object_mut());
     if let Some(asset) = asset {
         asset.insert("originalVersion", Value::from(version));
     }
@@ -1049,7 +1058,9 @@ impl Sequence {
         (whole(&value, "powermoveImageSequence")? == 1.).then_some(())?;
         let folder = value.get("dir")?.as_str()?.to_owned();
         let mut sequence = value;
-        sequence.as_object_mut()?.insert("frames", Value::Array(Vec::new()));
+        sequence
+            .as_object_mut()?
+            .insert("frames", Value::Array(Vec::new()));
         match Media::from_value(&object([("sequence", sequence)]))? {
             Media::Sequence(sequence) => Some((folder, sequence)),
             Media::Bytes { .. } => None,
@@ -1174,6 +1185,46 @@ pub fn id(project: &[u8]) -> Option<String> {
 /// SHA-256 and length.
 pub fn proxies(files: &Files) -> Result<BTreeMap<String, (String, u64)>, TreeError> {
     of_assets(files, |file| file.proxy)
+}
+
+/// The file of a tree the comment `id` is in.
+pub fn comment_path(id: &JsString) -> String {
+    format!("comments/{}.json", names::encode(id))
+}
+
+/// What the comments of a tree say of the files kept with those `project`
+/// has, by the path each is kept at: its SHA-256 and length. What is kept with
+/// a comment stays what it was when the comment was written.
+pub fn comment_files(project: &Value, tree: &Files) -> BTreeMap<String, (String, u64)> {
+    let mut out = BTreeMap::new();
+    let threads = project_of(project)
+        .get("comments")
+        .and_then(Value::as_array);
+    for thread in threads.into_iter().flatten() {
+        let said = || {
+            let path = comment_path(thread.get("id")?.as_js_string()?);
+            File::read(&path, tree.get(&path)?).ok()
+        };
+        let Some(said) = said() else { continue };
+        let files = |thread: &Value| thread.get("files").and_then(Value::as_array).cloned();
+        let (here, there) = (
+            files(thread).unwrap_or_default(),
+            files(&said.value).unwrap_or_default(),
+        );
+        for (here, there) in here.iter().zip(&there) {
+            let bytes = || {
+                let sha256 = there.get("sha256")?.as_str()?.to_owned();
+                Some((sha256, there.get("length")?.as_f64()? as u64))
+            };
+            if here.get("name") == there.get("name")
+                && let Some(path) = here.get("path").and_then(Value::as_str)
+                && let Some(bytes) = bytes()
+            {
+                out.insert(path.to_owned(), bytes);
+            }
+        }
+    }
+    out
 }
 
 fn of_assets<T>(
@@ -1433,7 +1484,9 @@ pub fn join(files: &Files, local: &Value) -> Result<Value, TreeError> {
     crate::asset_order::adopt(&mut project, Some(order));
     put_back(&mut project, local);
     for (asset, own) in sequences {
-        let there = project.get(VERSIONS_FIELD).and_then(|v| v.get("originals")?.get(&own));
+        let there = project
+            .get(VERSIONS_FIELD)
+            .and_then(|v| v.get("originals")?.get(&own));
         if there.is_some() {
             use_version(&mut project, &asset, &own);
         }
