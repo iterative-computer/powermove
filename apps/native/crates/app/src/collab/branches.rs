@@ -17,7 +17,7 @@ use crate::{
     versions::{State, Versions, Want},
 };
 use gpui::{AppContext as _, Context, WeakEntity};
-use pm_cloud_client::shared::{Answers, Removed};
+use pm_cloud_client::shared::{Answers, Presence, Removed};
 use pm_design::Tokens;
 use pm_kernel::project_changes::Change;
 use pm_project_history::{Branch, BranchId, ObjectId, ProjectHistory};
@@ -44,6 +44,10 @@ struct One {
     /// Who made those, or its newest version, the last one first.
     by: Vec<String>,
     small: Option<Picture>,
+    /// Nobody else has it until it is pushed.
+    only_here: bool,
+    /// It is open here, and was taken away for everyone: by whom.
+    gone: Option<String>,
 }
 impl One {
     /// As it is now: with what isn't saved yet where it is open.
@@ -138,20 +142,22 @@ fn standing(history: &ProjectHistory) -> Option<String> {
 }
 /// What the list shows of a branch, to know whether it still does.
 trait Stand {
-    fn stand(&self) -> (BranchId, String, ObjectId, bool);
+    fn stand(&self) -> (BranchId, String, ObjectId, [bool; 2]);
 }
 impl Stand for Branch {
-    fn stand(&self) -> (BranchId, String, ObjectId, bool) {
-        (self.id.clone(), self.name.clone(), self.newest.id, self.current)
+    fn stand(&self) -> (BranchId, String, ObjectId, [bool; 2]) {
+        (self.id.clone(), self.name.clone(), self.newest.id, [self.current, self.cloud.is_some()])
     }
 }
 fn read(history: &ProjectHistory, all: Vec<Branch>, versions: &Versions, ratio: f64) -> Result<Vec<One>, String> {
     let said = |e: pm_project_history::Error| e.to_string();
     let main = all.iter().find(|branch| branch.id.is_main()).cloned();
+    let shared = history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some());
     let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, None, true)).collect::<Vec<_>>();
     let one = |branch: Branch| {
         let by = vec![pm_project_history::person(&branch.newest.author).to_owned()];
-        let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), branch };
+        let only_here = shared && branch.cloud.is_none() && !branch.id.is_main();
+        let mut one = One { by, new: 0, small: None, two: Compared::new(ratio), branch, only_here, gone: None };
         let (newest, is) = (one.branch.newest.id, one.state());
         if let Some(main) = main.as_ref().filter(|main| main.id != one.branch.id)
             && let Some(base) = history.merge_base(main.newest.id, newest).map_err(said)?
@@ -234,6 +240,14 @@ impl Listed {
         }
     }
 }
+/// Who took it away, and when; `Only on this Mac` where nobody else had it.
+pub(super) fn gone(branch: &Removed) -> String {
+    match &branch.by {
+        Some((who, until)) => format!("Removed by {who} · {}", ago((until.0 - KEPT) / 1000)),
+        None => ONLY_HERE.into(),
+    }
+}
+const ONLY_HERE: &str = "Only on this Mac";
 /// Who worked on it last, and when.
 fn about(branch: &Branch) -> String {
     format!("{} · {}", pm_project_history::person(&branch.newest.author), ago(branch.newest.time))
@@ -246,7 +260,12 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
         let made_by = branch.made_by.as_ref().filter(|_| twin);
         Entry {
             name: branch.name.clone(),
-            about: made_by.map_or_else(|| about(branch), |by| format!("Made by {} · {}", pm_project_history::person(by), ago(branch.newest.time))),
+            about: match (&one.gone, made_by) {
+                (Some(gone), _) => gone.clone(),
+                (None, _) if one.only_here => ONLY_HERE.into(),
+                (None, Some(by)) => format!("Made by {} · {}", pm_project_history::person(by), ago(branch.newest.time)),
+                (None, None) => about(branch),
+            },
             aside: if one.new > 0 { counted(one.new, "change") } else { String::new() },
             current: branch.current,
             picture: one.small.clone(),
@@ -256,7 +275,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     let gone = open.gone.iter().enumerate().map(|(n, gone)| Entry {
         heading: (n == 0).then(|| "Removed".into()),
         name: gone.branch.name.clone(),
-        about: gone.branch.by.as_ref().map_or_else(|| "Only on this Mac".into(), |(who, _)| format!("Removed by {who}")),
+        about: self::gone(&gone.branch),
         picture: gone.small.clone(),
         ..Entry::default()
     });
@@ -350,6 +369,13 @@ pub(super) fn draw_first(history: &ProjectHistory, versions: &Versions, ratio: f
 const FEW: usize = 4;
 
 impl Controller {
+    /// The branch that is open, where it was taken away for everyone.
+    pub(super) fn gone(&self, cx: &gpui::App) -> Option<Removed> {
+        match self.sharing_state(cx)?.presence {
+            Presence::Removed(branch) => Some(branch),
+            _ => None,
+        }
+    }
     /// Has the titlebar say which branch is open.
     pub(super) fn show_branch(&mut self, cx: &mut Context<Self>) {
         #[cfg(debug_assertions)]
@@ -544,6 +570,10 @@ impl Controller {
                     let mut known = Listed::new(all, gone, naming);
                     let was = v.sync.branches.take().map(|mut open| std::mem::replace(&mut open.known, Listed::new(vec![], vec![], None)));
                     known.at = known.go_on_from(was);
+                    let taken = v.gone(cx).map(|branch| self::gone(&branch));
+                    for one in known.all.iter_mut().filter(|one| one.branch.current) {
+                        one.gone = taken.clone();
+                    }
                     for one in &mut known.all {
                         if let Some(asks) = &mut one.two.asks {
                             v.sync.chosen.restore(Some(&one.branch.id), asks);
@@ -769,6 +799,8 @@ mod tests {
             new: changes,
             by: vec![by.into()],
             small: None,
+            only_here: false,
+            gone: None,
         }
     }
     fn listed(at: usize, all: Vec<One>) -> Listed {
@@ -851,7 +883,9 @@ mod tests {
     #[test]
     fn one_that_was_removed_stands_under_the_others_and_can_be_brought_back() {
         let gone = |name: &str, by: Option<&str>| {
-            let by = by.map(|by| (by.to_owned(), pm_cloud_client::wire::Time(0)));
+            // Two hours ago.
+            let until = pm_kernel::locks::now_ms() as i64 + KEPT - 2 * 3_600_000 - 60_000;
+            let by = by.map(|by| (by.to_owned(), pm_cloud_client::wire::Time(until)));
             Gone::new(Removed { id: BranchId::default(), name: name.into(), newest: None, by }, 1.)
         };
         let mut open = listed(0, vec![one("Main", "Robin", true, 0)]);
@@ -860,7 +894,13 @@ mod tests {
         let short = said(&open);
         assert_eq!((short.title.as_str(), short.button.as_deref(), short.other), ("Short", Some("Bring Back"), None));
         let rows: Vec<_> = short.entries.iter().map(|entry| (entry.heading.as_deref(), &*entry.about)).skip(1).collect();
-        assert_eq!(rows, [(Some("Removed"), "Removed by Ana"), (None, "Only on this Mac")]);
+        assert_eq!(rows, [(Some("Removed"), "Removed by Ana · 2 hr ago"), (None, "Only on this Mac")]);
         assert!(open.picked().is_none() && open.two(2).is_some() && open.two(3).is_none());
+        // One that is open or not pushed yet says the same in its place.
+        let mut open = listed(0, vec![one("Main", "Robin", true, 0), one("Night Cut", "Robin", false, 1)]);
+        open.all[1].only_here = true;
+        assert_eq!(said(&open).entries[1].about, "Only on this Mac");
+        open.all[1].gone = Some("Removed by Ana · 2 hr ago".into());
+        assert_eq!(said(&open).entries[1].about, "Removed by Ana · 2 hr ago");
     }
 }

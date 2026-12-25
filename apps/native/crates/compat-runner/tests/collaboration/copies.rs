@@ -276,7 +276,7 @@ fn a_push_asked_for_on_one_branch_never_sends_another() {
         assert!(why.contains("“Main”") && why.contains("“Short”"), "{why}");
     }
     p.two.here.on = None;
-    assert!(!p.two.state().there, "Short is still Ada's alone");
+    assert_eq!(p.two.state().presence, pm_cloud_client::shared::Presence::OnlyHere, "Short is still Ada's alone");
     assert_eq!(p.two.branches(), ["Main", "Short"]);
     p.two.switch("Main");
     p.two.here.on = Some(BranchId::default());

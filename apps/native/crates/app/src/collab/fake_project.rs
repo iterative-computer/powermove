@@ -6,7 +6,7 @@ use crate::{sharing::{Ask, AskedRender, Done}, versions::Clip};
 use pm_cloud_client::{
     Error, Result,
     shared::{
-        Answers, Arrived, Asked, Behind, Conflicts, Extension, FromHere, GuestChange, NotHere, OldFile, Joining, Question, Secret, Sent, State,
+        Answers, Arrived, Asked, Behind, Conflicts, Extension, FromHere, GuestChange, NotHere, OldFile, Joining, Presence, Question, Secret, Sent, State,
     },
     transfer::{Fetched, Transfer},
     wire::{
@@ -410,8 +410,7 @@ impl Made {
             State {
                 role: Role::Owner,
                 branch: Default::default(),
-                there: true,
-                removed: None,
+                presence: Presence::Shared,
                 newest: None,
                 arriving: false,
                 ahead,

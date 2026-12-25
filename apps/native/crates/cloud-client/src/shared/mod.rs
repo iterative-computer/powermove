@@ -32,7 +32,7 @@ pub use ask::{
     Answers, Asked, Conflicts, Extension, FromHere, Joining, OldFile, Question, Reply, Secret, Side, Sides, font_clash,
 };
 pub use branch::{Cross, Removed};
-pub use check::{Behind, State};
+pub use check::{Behind, Presence, State};
 pub use guest::{GuestChange, Settled};
 pub(crate) use lines::{author, fetch_line};
 pub(crate) use secrets::in_extension;

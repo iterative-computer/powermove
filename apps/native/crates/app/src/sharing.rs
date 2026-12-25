@@ -1166,14 +1166,13 @@ fn serve_agents(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_cloud_client::{shared::Behind, wire::people::Role};
+    use pm_cloud_client::{shared::{Behind, Presence}, wire::people::Role};
 
     fn ahead(ahead: usize) -> State {
         State {
             role: Role::Member,
             branch: Default::default(),
-            there: true,
-            removed: None,
+            presence: Presence::Shared,
             newest: None,
             arriving: false,
             ahead,

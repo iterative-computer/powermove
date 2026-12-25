@@ -316,7 +316,7 @@ impl Compared {
     }
     /// The change that is shown: what was picked, once there are pictures of it.
     fn showing(&self) -> Option<usize> {
-        if self.shown() { self.drawn } else { self.lit }
+        if self.late || self.pair_of(self.drawn).is_some() { self.drawn } else { self.lit }
     }
     /// It has something to show.
     pub(super) fn shown(&self) -> bool {
@@ -459,12 +459,13 @@ impl Compared {
     }
     pub fn sides(&self, before: &str, after: &str, t: &Tokens) -> Vec<Side> {
         let none = Pair::default();
-        let pair = self.pair_of(self.drawn).unwrap_or(&none);
-        let own = self.drawn.and_then(|at| self.items().get(at)).is_some_and(|item| item.mine && item.of.is_some());
+        let (shows, none) = (self.showing(), &none);
+        let pair = self.pair_of(shows).unwrap_or(none);
+        let own = shows.and_then(|at| self.items().get(at)).is_some_and(|item| item.mine && item.of.is_some());
         let (before, after) = if own { ("Before", "Now") } else { (before, after) };
         let mut sides = vec![side_of(before, &pair.before, t), side_of(after, &pair.after, t)];
         sides[1].note = pair.lacks.clone().unwrap_or_default();
-        if let Some((asks, at)) = self.asked(self.drawn) {
+        if let Some((asks, at)) = self.asked(shows) {
             asks.label(at, &mut sides);
         }
         sides
@@ -726,7 +727,7 @@ pub mod tests {
         let mut two = Compared::default();
         let ana = |item: Item| Item { by: Some("Ana".into()), ..item };
         let mine = Item { mine: true, ..of("Credit", Shows::Picture) };
-        two.read([None, None], vec![mine, of("Theme", Shows::Clip), ana(of("Grade", Shows::Look)), ana(of("Title", Shows::Picture))]);
+        two.read([None, Some(State::Open)], vec![mine, of("Theme", Shows::Clip), ana(of("Grade", Shows::Look)), ana(of("Title", Shows::Picture))]);
         let names: Vec<&str> = two.items().iter().map(|item| item.change.name.as_str()).collect();
         assert_eq!(names, ["Title", "Grade", "Theme", "Credit"]);
         assert_eq!(two.next(false), Some(Some(0)));

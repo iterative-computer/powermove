@@ -18,7 +18,7 @@ use crate::{
 use gpui::{App, Context};
 use pm_cloud_client::{
     Error,
-    shared::{Answers, Arrived, Asked, Found, Question, Sent, State},
+    shared::{Answers, Arrived, Asked, Found, Presence, Question, Sent, State},
     transfer::{Phase, Progress, Took},
     wire::{
         avatar::Who,
@@ -164,6 +164,11 @@ pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: boo
         return if offline { unreached() } else { None };
     };
     let (behind, ahead) = (state.behind.count(), state.ahead + usize::from(edited));
+    // Nothing of it can go to anybody before it is back.
+    if let (Presence::Removed(branch), false) = (&state.presence, offline) {
+        let gone = super::branches::gone(branch);
+        return shown("Bring Back".into(), format!("{gone}. What you have of it is safe on this Mac"), "arrow.counterclockwise");
+    }
     if conflicts {
         return shown(
             "Conflicts".into(),
@@ -192,7 +197,7 @@ pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: boo
         return shown("Push".into(), "See what you changed, and send it to everyone in the project".into(), "sync.push");
     }
     // A branch is this person's own until it is pushed, changed or not.
-    if !state.there {
+    if state.presence == Presence::OnlyHere {
         return shown("Push".into(), "Only you have this branch. Share it with everyone in the project".into(), "sync.push");
     }
     let waiting = if state.waiting { "There is a newer version. A member has to let guests read it first" } else { "Everyone has the same version" };
@@ -252,6 +257,13 @@ fn part(done: u64, total: u64) -> String {
         ..1_000_000 => bytes(total),
         done => format!("{} of {}", bytes(done), bytes(total)),
     }
+}
+/// How the person goes on after a pull that stopped halfway.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Goes {
+    Again,
+    Without,
+    SaveAs,
 }
 /// What the person says to a project's first share.
 #[derive(Clone, Debug, PartialEq)]
@@ -591,6 +603,9 @@ impl Controller {
             );
             return self.look_at_sharing(cx);
         }
+        if let Some(branch) = self.gone(cx) {
+            return self.share_or_say(Ask::RestoreBranch(branch), cx);
+        }
         let state = self.sharing_state(cx).map(|s| (s.behind.count(), s.ahead));
         if let Some((ask, asked)) = self.sync.conflicts.clone() {
             return self.asked(ask, asked, cx);
@@ -635,16 +650,22 @@ impl Controller {
     fn ask_to_finish(&mut self, why: String, cx: &mut Context<Self>) {
         // Nobody can tell what would be left out.
         let unread = why == pm_project_history::Error::PullUnreadable.to_string();
-        let more = if unread { "" } else { " Try again, or leave it out: the project stays as it was before it." };
-        let mut words = Words::new("The Last Pull Didn’t Finish", format!("{why}{more}"));
-        words.yes = Some(("Try Again", Some(true)));
-        words.other = (!unread).then_some(("Leave It Out", false));
+        let text = match unread {
+            true => "What is left of it can’t be read. Your file is as you saved it. To go on, save it as another file.".to_owned(),
+            false => format!("{why} Try again, or leave it out: the project stays as it was before it."),
+        };
+        let mut words = Words::new("The Last Pull Didn’t Finish", text);
+        let (again, instead) = (("Try Again", Goes::Again), if unread { ("Save As…", Goes::SaveAs) } else { ("Leave It Out", Goes::Without) });
+        // What gets the person on is the button that leads.
+        let (yes, other) = if unread { (instead, again) } else { (again, instead) };
+        (words.yes, words.other) = (Some((yes.0, Some(yes.1))), Some(other));
         let (at, this, told) = (self.at(), cx.entity().downgrade(), std::mem::take(&mut self.sync.agent));
         cx.defer(move |cx| {
             ask_sheet::open(words, &at, cx, move |said, cx| {
                 let ask = match said {
-                    Said::Answer(true) => Ask::Finish,
-                    Said::Answer(false) => Ask::SetAside,
+                    Said::Answer(Goes::Again) => Ask::Finish,
+                    Said::Answer(Goes::Without) => Ask::SetAside,
+                    Said::Answer(Goes::SaveAs) => return drop(this.update(cx, |v, cx| v.save_dialog(cx))),
                     _ => return,
                 };
                 let _ = this.update(cx, |v, cx| v.telling(told, cx, |v, cx| { let _ = v.share(ask, cx); }));
@@ -685,8 +706,8 @@ impl Controller {
             Ok(Done::Found(found)) => return self.found(found, cx),
             Ok(Done::GuestChanges(changes)) => return self.guest_changes(changes, cx),
             Ok(Done::Reconnected) => return self.pull_project(cx),
-            // It stands among the others again.
-            Ok(Done::Settled) if matches!(ask, Ask::RestoreBranch(_)) => return self.open_branches(None, cx),
+            // It stands among the others again; the one that is open never left.
+            Ok(Done::Settled) if matches!(&ask, Ask::RestoreBranch(branch) if Some(&branch.id) != self.branch().as_ref()) => return self.open_branches(None, cx),
             Ok(Done::Settled) if matches!(ask, Ask::RemoveBranch(_)) => {
                 self.read_removed(cx);
                 None
@@ -714,7 +735,7 @@ impl Controller {
                         v.show_sync(cx);
                     });
                 }));
-                Some(pushed(&sent, state.is_some_and(|state| !state.there)))
+                Some(pushed(&sent, state.is_some_and(|state| state.presence != Presence::Shared)))
             }
             Ok(Done::Pulled(arrived)) => {
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
@@ -1115,8 +1136,7 @@ mod tests {
         State {
             role: Role::Member,
             branch: Default::default(),
-            there: true,
-            removed: None,
+            presence: Presence::Shared,
             newest: None,
             arriving: false,
             ahead,
@@ -1144,7 +1164,17 @@ mod tests {
         assert_eq!(title(&state(0, 0, &[]), false, false, false), "Up to Date");
         assert_eq!(title(&state(2, 3, &["Kit"]), true, false, true), "Offline");
         // A branch made here can go before anything on it changed.
-        assert_eq!(title(&State { there: false, ..state(0, 0, &[]) }, false, false, false), "Push");
+        assert_eq!(title(&State { presence: Presence::OnlyHere, ..state(0, 0, &[]) }, false, false, false), "Push");
+        // One that was taken away comes back first, whatever there is to push.
+        let gone = pm_cloud_client::shared::Removed {
+            id: Default::default(),
+            name: "Short".into(),
+            newest: None,
+            by: Some(("Ana".into(), pm_cloud_client::wire::Time(0))),
+        };
+        let gone = State { presence: Presence::Removed(gone), ..state(2, 0, &[]) };
+        assert_eq!(title(&gone, false, false, true), "Bring Back");
+        assert_eq!(title(&gone, true, false, true), "Offline");
         assert_eq!(title(&state(0, 3, &["Kit"]), true, true, false), "Conflicts");
         assert_eq!(status(None, false, false, true), None);
         // Opened without the cloud: only a shared project needs it.

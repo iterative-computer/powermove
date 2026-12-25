@@ -1,4 +1,5 @@
 use super::*;
+use crate::InCloud;
 
 /// Writes the staged document as the project's file.
 struct Switch(PathBuf);
@@ -15,6 +16,9 @@ impl Steps for Switch {
     fn save(&mut self, _: &Pull, _: &Path) -> std::result::Result<SavedFile, String> {
         Ok(saved(&self.0))
     }
+}
+fn says(since: u64, branches: &[(BranchId, String, ObjectId)], names: &[(ObjectId, String)]) -> InCloud {
+    InCloud { since, branches: branches.to_vec(), makers: vec![], names: names.to_vec() }
 }
 impl Setup {
     /// A save of the project's file, and its version.
@@ -50,6 +54,11 @@ impl Setup {
     }
     fn stands_for(&self, one: ObjectId, whole: ObjectId) {
         crate::past::stands_for(&self.history.existing().unwrap(), one, whole).unwrap();
+    }
+    /// A look at the cloud, which has these branches and names.
+    fn hears(&self, branches: &[(BranchId, String, ObjectId)], names: &[(ObjectId, String)]) {
+        let since = self.history.changes().unwrap();
+        assert!(self.history.note_cloud(&says(since, branches, names)).unwrap());
     }
     fn names(&self) -> Vec<(String, bool)> {
         self.history.branches().unwrap().into_iter().map(|b| (b.name, b.current)).collect()
@@ -93,7 +102,7 @@ fn a_crash_anywhere_in_a_switch_leaves_one_branch_or_the_other_whole() {
                 let theirs = s.theirs(&[one], "short");
                 let repo = s.history.existing().unwrap();
                 repo.unname(&short.here(), one).unwrap();
-                s.history.note_cloud_branches(&[(short.clone(), "Short".into(), theirs)]).unwrap();
+                s.hears(&[(short.clone(), "Short".into(), theirs)], &[]);
             } else {
                 s.go(&short);
                 s.saves("short");
@@ -194,12 +203,12 @@ fn a_branch_the_others_removed_goes_unless_there_is_work_on_it_here() {
     let id = |n: u32| BranchId::new(&format!("00000000-0000-4000-a000-00000000000{n}")).unwrap();
     let theirs = s.theirs(&[one], "theirs");
     let all: Vec<_> = (1..4).map(|n| (id(n), format!("B{n}"), theirs)).collect();
-    s.history.note_cloud_branches(&all).unwrap();
+    s.hears(&all, &[]);
     assert_eq!(s.names().len(), 4);
     s.go(&id(2));
     let mine = s.saves("mine");
     s.go(&id(3));
-    s.history.note_cloud_branches(&[]).unwrap();
+    s.hears(&[], &[]);
     // The first is gone; the second has a version nobody else has; this Mac
     // is on the third.
     let mut left = s.names();
@@ -219,7 +228,7 @@ fn a_branch_taken_away_twice_keeps_what_it_had_both_times() {
     let there = |main_at: ObjectId, short_at: Option<ObjectId>| {
         let mut all = vec![(main.clone(), String::new(), main_at)];
         all.extend(short_at.map(|at| (short.clone(), "Short".to_owned(), at)));
-        s.history.note_cloud_branches(&all).unwrap();
+        s.hears(&all, &[]);
     };
     let first = s.theirs(&[one], "first");
     there(one, Some(first));
@@ -259,14 +268,14 @@ fn a_crash_while_a_branch_is_taken_away_keeps_what_only_this_mac_has() {
                 vec![(main.clone(), String::new(), one)],
                 vec![(main.clone(), String::new(), one), (short.clone(), "Short".to_owned(), theirs)],
             );
-            s.history.note_cloud_branches(&both).unwrap();
+            s.hears(&both, &[]);
             s.go(&short);
             let mine = s.saves("mine");
             s.go(&main);
             s.history.note_removing(&short, true).unwrap();
             crash(at, || s.history.remove_branch(&short).unwrap());
             // The next launch looks at the cloud.
-            s.history.note_cloud_branches(if back { &both } else { &alone }).unwrap();
+            s.hears(if back { &both } else { &alone }, &[]);
             if !back {
                 assert_eq!(s.names(), [("Main".to_owned(), true)], "{at:?}");
                 let kept = s.history.removed_branches().unwrap();
@@ -311,18 +320,69 @@ fn a_version_s_name_goes_to_the_others_and_theirs_come_here() {
     };
     assert_eq!(named(&s), [None, Some("Sent to the client".to_owned())]);
     // What the cloud says doesn't undo what it hasn't heard yet.
-    s.history.note_cloud_names(&[(one, "Old".into()), (two, "Theirs".into())]).unwrap();
+    s.hears(&[], &[(one, "Old".into()), (two, "Theirs".into())]);
     assert_eq!(named(&s), [Some("Theirs".to_owned()), Some("Sent to the client".to_owned())]);
     assert_eq!(s.history.unsent_names().unwrap(), [(one, Some("Sent to the client".to_owned()))]);
     s.history.sent_name(one, Some("Something else")).unwrap();
     assert_eq!(s.history.unsent_names().unwrap().len(), 1);
     s.history.sent_name(one, Some("Sent to the client")).unwrap();
-    s.history.note_cloud_names(&[]).unwrap();
+    s.hears(&[], &[]);
     assert_eq!((named(&s), s.history.unsent_names().unwrap()), (vec![None, None], vec![]));
     s.history.name_version(two, None).unwrap();
     // One the cloud doesn't have yet goes there after its version.
     s.history.name_version(s.saves("three"), Some("Three")).unwrap();
     assert_eq!(s.history.unsent_names().unwrap(), [(two, None)]);
+}
+
+/// The cloud was asked before something went there from here, or before a
+/// later answer was heard: what it said then isn't so any more.
+#[test]
+fn an_answer_from_before_changes_nothing() {
+    let s = setup();
+    let one = s.saves("one");
+    s.history.set_cloud_head(one).unwrap();
+    let short = BranchId::new("00000000-0000-4000-a000-000000000001").unwrap();
+    let theirs = s.theirs(&[one], "theirs");
+    let now = [(BranchId::default(), String::new(), one), (short.clone(), "Short".to_owned(), theirs)];
+    let late = |since: u64, branches: &[(BranchId, String, ObjectId)]| {
+        assert!(!s.history.note_cloud(&says(since, branches, &[])).unwrap());
+    };
+    // It had no branch then.
+    let asked = s.history.changes().unwrap();
+    s.hears(&now, &[]);
+    late(asked, &now[..1]);
+    assert_eq!(s.history.newest_on(&short).unwrap(), Some(theirs));
+    // Nor the name.
+    s.history.name_version(one, Some("First")).unwrap();
+    let asked = s.history.changes().unwrap();
+    s.history.sent_name(one, Some("First")).unwrap();
+    late(asked, &now);
+    assert_eq!(s.history.names().unwrap()[&one], "First");
+    // Nor what was pushed.
+    let asked = s.history.changes().unwrap();
+    let two = s.saves("two");
+    s.history.set_cloud_head(two).unwrap();
+    late(asked, &now);
+    // The branch was still there.
+    let asked = s.history.changes().unwrap();
+    s.hears(&[(BranchId::default(), String::new(), two)], &[]);
+    late(asked, &now);
+    assert_eq!(s.names(), [("Main".to_owned(), true)]);
+}
+
+/// Somebody hears that a push got there only with the next look.
+#[test]
+fn what_the_cloud_has_of_this_branch_is_sent() {
+    let s = setup();
+    let (one, two) = (s.saves("one"), s.saves("two"));
+    let main = |newest: ObjectId| [(BranchId::default(), String::new(), newest)];
+    s.hears(&main(one), &[]);
+    assert_eq!(s.history.cloud_head().unwrap(), Some(one));
+    s.hears(&main(two), &[]);
+    assert_eq!(s.history.unsent_made().unwrap(), (0, false));
+    // One that is only there waits for a pull.
+    s.hears(&main(s.theirs(&[two], "theirs")), &[]);
+    assert_eq!(s.history.cloud_head().unwrap(), Some(two));
 }
 
 #[test]
@@ -390,7 +450,7 @@ fn a_history_started_again_has_every_branch_go_on_from_it() {
     let mut again = s.theirs(&[one], "theirs");
     for _ in 0..2 {
         again = s.history.restart_from(again, &me(), "Started again").unwrap();
-        s.history.note_cloud_branches(&[(BranchId::default(), String::new(), again)]).unwrap();
+        s.hears(&[(BranchId::default(), String::new(), again)], &[]);
         assert_eq!(s.common(two, again), [one]);
         assert_eq!(s.history.merge_base(two, again).unwrap(), None);
     }

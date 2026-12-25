@@ -9183,9 +9183,9 @@ mod review_tests {
         use pm_panel_timeline::changes::{By, Came, Review, Stop};
         let mut s = crate::timeline_tests::stage(cx, 2);
         s.recorder.skimming.set(true);
-        let over = s.at(1, 2.);
+        let over = [s.at(1, 1.), s.at(1, 2.)];
         let skims = |s: &mut crate::timeline_tests::Stage| {
-            s.vcx.simulate_mouse_move(over, None, gpui::Modifiers::default());
+            over.map(|at| s.vcx.simulate_mouse_move(at, None, gpui::Modifiers::default()));
             s.surface.read_with(&s.vcx, |t, _| t.skimmer.is_some())
         };
         assert!(skims(&mut s));

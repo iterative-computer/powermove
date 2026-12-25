@@ -19,7 +19,7 @@ use crate::{
 };
 use gpui::{AppContext as _, Context, WeakEntity};
 use pm_cloud_client::{
-    shared::{Asked, Behind, Conflicts, Question},
+    shared::{Asked, Behind, Conflicts, Presence, Question},
     transfer::Took,
     wire::{Sha1, Uuid, avatar::Who, sync::WhoHas},
 };
@@ -49,6 +49,8 @@ pub enum Way {
     Both,
     /// One branch comes into another.
     Merge,
+    /// The branch was taken away for everyone, and can come back.
+    Back,
     /// Everybody has the same version.
     Same,
 }
@@ -79,6 +81,8 @@ pub struct Known {
     pub two: Compared,
     /// Only this person has the branch so far.
     pub first: bool,
+    /// It was taken away: what it is called, and by whom.
+    pub gone: Option<[String; 2]>,
     /// The cloud can't be reached, so nothing can go or come.
     pub offline: bool,
     /// The branches of a merge, the one it goes into first.
@@ -212,6 +216,10 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
                 of_branch: true,
                 ..base
             }
+        }
+        Way::Back => {
+            let [title, note] = known.gone.clone().unwrap_or_default();
+            Spec { title, note, sides: known.two.one("This version", t), button: does("Bring Back"), ..base }
         }
         Way::Same => Spec {
             people: me().into_iter().chain(known.have.iter().cloned()).collect(),
@@ -363,7 +371,7 @@ fn read(
     let made = |id: ObjectId| Some(history.version(id).ok()?.time);
     let last = |has, newest| history.last_by(has, newest).unwrap_or_default();
     Ok(match way {
-        Way::Same => {
+        Way::Same | Way::Back => {
             let when = history.head().map_err(said)?.and_then(made);
             Read { states: [None, Some(open)], when, ..Read::default() }
         }
@@ -419,12 +427,13 @@ impl Controller {
         let own = !state.undone() && super::sync::took(status).is_none();
         let ahead = if own { state.ahead + usize::from(self.edited_here()) } else { 0 };
         let way = match Way::of(state.behind.count(), ahead) {
-            Way::Same if !state.there => Way::Push,
+            _ if matches!(state.presence, Presence::Removed(_)) => Way::Back,
+            Way::Same if state.presence != Presence::Shared => Way::Push,
             way => way,
         };
         let key = Key {
             way,
-            first: !state.there,
+            first: state.presence != Presence::Shared,
             newest: state.newest,
             whose: Whose::is(&state.behind),
             open: self.published.as_ref().map(|published| (published.snapshot.doc_id, published.revision())),
@@ -508,6 +517,7 @@ impl Controller {
             me: avatars::me(cx),
             others: self.sync.others.clone(),
             first: key.first,
+            gone: self.gone(cx).map(|branch| [branch.name.clone(), super::branches::gone(&branch)]),
             two: Compared::new(self.frame_ratio()),
             ..Known::default()
         };
@@ -989,6 +999,16 @@ mod tests {
         assert_eq!((same.title.as_str(), same.note.as_str()), ("You and ana have this version", "kit still has an older one."));
         known.have = known.others.clone().unwrap();
         assert_eq!(title(&known), "Everyone has this version");
+    }
+    #[test]
+    fn a_branch_taken_away_comes_back_with_one_press() {
+        let gone = Some(["Night Cut", "Removed by Ana · 2 hr ago"].map(String::from));
+        let mut known = Known { gone, two: two(vec![]), ..Known::default() };
+        let back = said(Way::Back, &known);
+        assert_eq!((back.title.as_str(), back.note.as_str(), back.button.as_deref()), ("Night Cut", "Removed by Ana · 2 hr ago", Some("Bring Back")));
+        assert_eq!((back.sides.len(), back.people.len()), (1, 0));
+        known.offline = true;
+        assert_eq!(said(Way::Back, &known).button, None);
     }
     #[test]
     fn a_frame_that_cant_be_drawn_says_why_in_its_place() {
