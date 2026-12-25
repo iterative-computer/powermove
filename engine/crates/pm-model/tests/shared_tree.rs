@@ -330,6 +330,7 @@ fn an_asset_says_what_its_bytes_are() {
         frames: vec![(1, "a".repeat(64), 7), (3, "b".repeat(64), 8)],
     });
     let facts = Facts {
+        id: None,
         assets: [("z".to_owned(), sequence.clone())].into(),
         proxies: [
             ("z".to_owned(), ("d".repeat(64), 2)),

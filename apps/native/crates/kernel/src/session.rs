@@ -979,6 +979,9 @@ impl Kernel {
                                 .and_then(|dir| dir.sync_all())
                                 .map_err(failure)?;
                         }
+                        if let Some(files) = self.project_files() {
+                            files.0.attached(writer.store());
+                        }
                         self.library = Some(writer);
                         // Telemetry waits for this: Settings' sharing value,
                         // read from the library that just loaded.

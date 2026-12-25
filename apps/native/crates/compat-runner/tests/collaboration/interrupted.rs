@@ -27,17 +27,36 @@ pub enum What {
 /// A disk small enough to fill.
 pub struct Disk {
     at: tempfile::TempDir,
+    /// Locked for as long as this process lives.
+    _used: fs::File,
 }
 impl Disk {
+    const IMAGE: &str = "disk.sparseimage";
+    const USED: &str = "used";
+
     fn new() -> Self {
-        let disk = Self { at: tempfile::tempdir().unwrap() };
-        let image = disk.at.path().join("disk.sparseimage");
+        Self::clear();
+        let at = tempfile::tempdir().unwrap();
+        let used = fs::File::create(at.path().join(Self::USED)).unwrap();
+        used.lock().unwrap();
+        let disk = Self { at, _used: used };
+        let image = disk.at.path().join(Self::IMAGE);
         // A download leaves a gigabyte free.
         hdiutil(&["create", "-size", "3g", "-type", "SPARSE", "-fs", "APFS", "-volname", "Powermove test", "-ov"], &image);
         fs::create_dir(disk.path()).unwrap();
         let path = disk.path();
         hdiutil(&["attach", "-nobrowse", "-owners", "on", "-mountpoint", path.to_str().unwrap()], &image);
         disk
+    }
+    /// Takes away the disks of runs that were stopped.
+    fn clear() {
+        for folder in fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|entry| entry.path()) {
+            let used = fs::File::open(folder.join(Self::USED));
+            if folder.join(Self::IMAGE).is_file() && used.is_ok_and(|used| used.try_lock().is_ok()) {
+                detach(&folder.join("disk"));
+                let _ = fs::remove_dir_all(folder);
+            }
+        }
     }
     fn path(&self) -> PathBuf {
         self.at.path().join("disk")
@@ -57,16 +76,20 @@ pub fn disk_for(what: What) -> (Option<Disk>, tempfile::TempDir) {
 }
 impl Drop for Disk {
     fn drop(&mut self) {
-        let _ = Command::new("hdiutil").args(["detach", "-force", "-quiet"]).arg(self.path()).status();
+        detach(&self.path());
     }
+}
+fn detach(disk: &Path) {
+    let _ = Command::new("hdiutil").args(["detach", "-force", "-quiet"]).arg(disk).status();
 }
 fn hdiutil(args: &[&str], image: &Path) {
     let done = Command::new("hdiutil").args(args).arg(image).stdout(Stdio::null()).status().unwrap();
     assert!(done.success(), "hdiutil {args:?}");
 }
-/// Takes all there is without writing it.
+/// Takes all there is without writing it: a length would be written as zeros,
+/// gigabytes on the disk the image is on.
 fn fill(ballast: &Path) {
-    let (file, mut len) = (fs::File::create(ballast).unwrap(), 0);
+    let file = fs::File::create(ballast).unwrap();
     for size in [256 << 20, 16 << 20, 1 << 20, 4 << 10] {
         loop {
             let mut want = libc::fstore_t {
@@ -78,10 +101,6 @@ fn fill(ballast: &Path) {
             };
             // SAFETY: the file is open and the struct lives through the call.
             if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut want) } == -1 {
-                break;
-            }
-            len += size as u64;
-            if file.set_len(len).is_err() {
                 break;
             }
         }
@@ -520,7 +539,7 @@ fn receives(what: What) {
         let mac = p.ada.again(folder);
         let projects = mac.0.path().join("Projects");
         let open = || {
-            let file = receive(&mac.profile(), &project, &projects).unwrap();
+            let file = receive(&mac.cloud(), &mac.profile(), &project, &projects).unwrap().0;
             (mac.open(&file), file)
         };
         let ((mut desk, file), answers) = (open(), Answers::default());
@@ -600,7 +619,7 @@ fn a_project_on_its_way_takes_no_edit() {
     let p = pair("film", &[layer("a", None)], |_| {});
     let project = p.ada.cloud().shared_projects().unwrap().remove(0).project;
     let mac = MacAt::new(&p.world, &p.ada.1);
-    let file = receive(&mac.profile(), &project, &mac.0.path().join("Projects")).unwrap();
+    let file = receive(&mac.cloud(), &mac.profile(), &project, &mac.0.path().join("Projects")).unwrap().0;
     let desk = mac.open(&file);
     assert!(!Hand::of(&desk).sets(&["name"], "Too soon"));
     let pull = Pull { answers: &Answers::default() };
@@ -617,7 +636,7 @@ fn a_download_cut_between_two_answers_is_made_whole() {
     let p = pair("many", &many, |_| {});
     let project = p.ada.cloud().shared_projects().unwrap().remove(0).project;
     let mac = MacAt::new(&p.world, &p.ada.1);
-    let file = receive(&mac.profile(), &project, &mac.0.path().join("Projects")).unwrap();
+    let file = receive(&mac.cloud(), &mac.profile(), &project, &mac.0.path().join("Projects")).unwrap().0;
     let mut desk = mac.open(&file);
     let answers = Answers::default();
     let gets = |step: &String| step.ends_with("objects/fetch");

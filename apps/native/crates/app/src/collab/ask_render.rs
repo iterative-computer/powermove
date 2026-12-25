@@ -22,8 +22,10 @@ use pm_mcp::services::VideoOptions;
 use pm_project_history::BranchId;
 use pm_promedia::export_panel::Options;
 use pm_protocol::priority::ExportFormat;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -46,6 +48,9 @@ pub struct Asking {
     refused: Option<(String, bool)>,
     /// The press on its way.
     waits: bool,
+    /// Goes up when one goes out and when it came back. What was read before
+    /// it did is older than what is shown.
+    presses: u32,
     video: Option<Video>,
     /// Goes up when something else has the sheet turn to asking someone.
     wanted: u32,
@@ -90,6 +95,16 @@ fn percent(share: f64) -> String {
     format!("{} %", (share.clamp(0., 1.) * 100.).round())
 }
 impl Asking {
+    fn press(&mut self, waits: bool) {
+        self.waits = waits;
+        self.presses += 1;
+    }
+    /// The one read when there had been so many `presses`.
+    fn read(&mut self, render: Option<RenderRequest>, presses: u32) {
+        if !self.waits && self.presses == presses {
+            self.render = render;
+        }
+    }
     fn people(&self) -> Value {
         let Some(Ok(people)) = &self.people else {
             return json!(self.people.as_ref().map(|_| Vec::<Value>::new()));
@@ -187,30 +202,44 @@ fn over(state: RenderState) -> bool {
     !matches!(state, RenderState::Asked | RenderState::Accepted)
 }
 /// The newest one `account` asked for that wasn't closed yet.
-fn newest(all: Vec<RenderRequest>, account: &str, closed: &str) -> Option<RenderRequest> {
+fn newest(all: Vec<RenderRequest>, account: &str, closed: &Closed) -> Option<RenderRequest> {
     let mine = all.into_iter().filter(|render| {
         render.from.as_ref().is_some_and(|who| who.id == account)
             && render.state != RenderState::Cancelled
-            && !closed.lines().any(|id| id == render.id.as_str())
+            && !closed.has(render)
     });
     mine.max_by_key(|render| (!over(render.state), render.asked_at))
 }
-/// The ids of those whose line was closed, one a line, newest last.
-fn closed(profile: &Path) -> PathBuf {
-    profile.join("renders").join("closed")
-}
-fn close(profile: &Path, id: &Uuid) -> std::io::Result<()> {
-    let file = closed(profile);
-    let before = fs::read_to_string(&file).unwrap_or_default();
-    let skip = before.lines().count().saturating_sub(100);
-    let mut now: Vec<_> = before.lines().skip(skip).collect();
-    now.push(id.as_str());
-    fs::create_dir_all(profile.join("renders"))?;
-    fs::write(file, now.join("\n"))
+/// Those whose line was closed, by when they were asked: the last [`KEPT`].
+/// What ended and was asked for before all of those is long over, too.
+#[derive(Default, Serialize, Deserialize)]
+struct Closed(BTreeSet<(i64, String)>);
+const KEPT: usize = 100;
+impl Closed {
+    fn file(profile: &Path) -> PathBuf {
+        profile.join("renders").join("closed")
+    }
+    fn read(profile: &Path) -> Self {
+        let bytes = fs::read(Self::file(profile)).unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+    fn has(&self, render: &RenderRequest) -> bool {
+        let one = (render.asked_at.0, render.id.to_string());
+        let oldest = self.0.first().filter(|_| self.0.len() >= KEPT);
+        self.0.contains(&one) || over(render.state) && oldest.is_some_and(|oldest| one < *oldest)
+    }
+    fn close(profile: &Path, render: &RenderRequest) -> std::io::Result<()> {
+        let mut all = Self::read(profile);
+        all.0.insert((render.asked_at.0, render.id.to_string()));
+        while all.0.len() > KEPT {
+            all.0.pop_first();
+        }
+        fs::create_dir_all(profile.join("renders"))?;
+        fs::write(Self::file(profile), serde_json::to_vec(&all)?)
+    }
 }
 fn read(cloud: &Cloud, (project, branch): (&Uuid, &BranchId), account: &str, profile: &Path) -> Result<Read, Error> {
-    let closed = fs::read_to_string(closed(profile)).unwrap_or_default();
-    let mine = newest(cloud.renders(project)?, account, &closed);
+    let mine = newest(cloud.renders(project)?, account, &Closed::read(profile));
     Ok(Some((render_people(cloud, project, branch)?, mine)))
 }
 impl Controller {
@@ -238,9 +267,9 @@ impl Controller {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             loop {
                 let Ok(work) = this.update(cx, |v, cx| v.read_renders(cx)) else { return };
-                if let Some((project, work)) = work {
+                if let Some((project, presses, work)) = work {
                     let answer = cx.background_spawn(async move { work() }).await;
-                    let _ = this.update(cx, |v, _| v.renders_read(&project, answer));
+                    let _ = this.update(cx, |v, _| v.renders_read(&project, presses, answer));
                 }
                 cx.background_executor().timer(EVERY).await;
                 let open = this.update(cx, |v, _| {
@@ -255,7 +284,8 @@ impl Controller {
         })
         .detach();
     }
-    fn read_renders(&self, cx: &mut App) -> Option<(String, Box<dyn FnOnce() -> Result<Read, Error> + Send>)> {
+    /// What reads them, with the project and the press it is as new as.
+    fn read_renders(&self, cx: &mut App) -> Option<(String, u32, Box<dyn FnOnce() -> Result<Read, Error> + Send>)> {
         let here = self.sharing(cx)?;
         let (name, profile) = (self.session.as_ref()?.project.clone(), self.profile.clone());
         let work = move || {
@@ -275,9 +305,9 @@ impl Controller {
             };
             read(&here.cloud, (&project, &branch), &here.account.id, &profile)
         };
-        Some((name, Box::new(work)))
+        Some((name, self.builtins.asking.presses, Box::new(work)))
     }
-    fn renders_read(&mut self, project: &str, answer: Result<Read, Error>) {
+    fn renders_read(&mut self, project: &str, presses: u32, answer: Result<Read, Error>) {
         let asking = &mut self.builtins.asking;
         if asking.project != project {
             return;
@@ -287,10 +317,7 @@ impl Controller {
             Ok(None) => return self.publish_asking(Value::Null),
             Ok(Some((people, render))) => {
                 asking.people = Some(Ok(people));
-                // One closed or asked for meanwhile is newer than this answer.
-                if !asking.waits {
-                    asking.render = render;
-                }
+                asking.read(render, presses);
             }
             // What was known stands until the cloud is there again.
             Err(why) if !matches!(asking.people, Some(Ok(_))) => {
@@ -406,7 +433,10 @@ impl Controller {
         });
         match asked {
             Err(why) => self.builtins.asking.refused = Some((why, false)),
-            Ok(()) => (self.builtins.asking.waits, self.builtins.asking.render) = (true, None),
+            Ok(()) => {
+                self.builtins.asking.press(true);
+                self.builtins.asking.render = None;
+            }
         }
         self.show_asking();
     }
@@ -414,7 +444,7 @@ impl Controller {
     pub(crate) fn asked_someone(&mut self, done: Result<Done, Error>) {
         let told = std::mem::take(&mut self.sync.agent);
         let asking = &mut self.builtins.asking;
-        asking.waits = false;
+        asking.press(false);
         match done {
             Ok(Done::Asked(render)) => {
                 told.done(json!({ "asked": render.to.as_ref().map(|who| &who.name) }));
@@ -445,9 +475,10 @@ impl Controller {
             }
             "close" if asking.refused.take().is_some() => {}
             "close" => {
+                asking.press(asking.waits);
                 asking.video = None;
                 if let Some(render) = asking.render.take()
-                    && let Err(error) = close(&self.profile, &render.id)
+                    && let Err(error) = Closed::close(&self.profile, &render)
                 {
                     eprintln!("[cloud] a render's line comes back: {error}");
                 }
@@ -473,13 +504,13 @@ impl Controller {
         let Some(render) = asking.render.as_ref().filter(|_| !asking.waits) else {
             return;
         };
-        asking.waits = true;
         let (project, id, this) = (render.project_id.clone(), render.id.clone(), cx.entity().downgrade());
+        asking.press(true);
         cx.defer(move |cx| {
             super::run(cx, move |cloud| cloud.cancel_render(&project, &id), move |answer, cx| {
                 let _ = this.update(cx, |v, _| {
                     let asking = &mut v.builtins.asking;
-                    asking.waits = false;
+                    asking.press(false);
                     match answer {
                         // It may have ended just before.
                         Ok(render) => asking.render = Some(render),
@@ -607,16 +638,45 @@ mod tests {
         let mut theirs = request(9, "asked", 50);
         theirs.from = theirs.to.clone();
         let all = vec![request(1, "asked", 1), request(2, "declined", 2), request(3, "cancelled", 3), theirs];
-        assert_eq!(newest(all.clone(), "me", "").unwrap().id.as_str(), id(1), "one that goes on comes first");
-        assert_eq!(newest(all[1..].to_vec(), "me", "").unwrap().id.as_str(), id(2));
-        assert!(newest(all[1..].to_vec(), "me", &id(2)).is_none());
+        let none = Closed::default();
+        assert_eq!(newest(all.clone(), "me", &none).unwrap().id.as_str(), id(1), "one that goes on comes first");
+        assert_eq!(newest(all[1..].to_vec(), "me", &none).unwrap().id.as_str(), id(2));
 
+        // However many are closed after it, on any project, it stays closed.
         let profile = tempfile::tempdir().unwrap();
+        let mut old = request(200, "declined", 2);
         for n in 0..150 {
-            close(profile.path(), &Uuid::new(id(n)).unwrap()).unwrap();
+            Closed::close(profile.path(), &old).unwrap();
+            let closed = Closed::read(profile.path());
+            for asked in 0..=n {
+                old.asked_at.0 = all[1].asked_at.0 + i64::from(asked);
+                old.id = Uuid::new(id(200 + asked)).unwrap();
+                assert!(newest(vec![old.clone()], "me", &closed).is_none(), "{asked} after {n}");
+            }
+            old.asked_at.0 += 1;
+            old.id = Uuid::new(id(201 + n)).unwrap();
+            assert!(newest(vec![old.clone()], "me", &closed).is_some());
         }
-        let kept = fs::read_to_string(closed(profile.path())).unwrap();
-        assert!(kept.lines().count() <= 101 && kept.ends_with(&id(149)));
+        assert_eq!(Closed::read(profile.path()).0.len(), KEPT);
+        let goes_on = request(1, "accepted", 1);
+        assert!(newest(vec![goes_on], "me", &Closed::read(profile.path())).is_some());
+    }
+    #[test]
+    fn an_answer_older_than_a_press_changes_nothing() {
+        let mut asking = Asking { render: Some(request(1, "done", 1)), ..Default::default() };
+        let reading = asking.presses;
+        asking.press(false);
+        asking.render = None;
+        asking.read(Some(request(1, "done", 1)), reading);
+        assert!(asking.render.is_none(), "it was closed");
+        let reading = asking.presses;
+        asking.press(true);
+        asking.press(false);
+        asking.render = Some(request(2, "asked", 2));
+        asking.read(None, reading);
+        assert_eq!(asking.render.as_ref().unwrap().id.as_str(), id(2), "it was asked for");
+        asking.read(Some(request(2, "accepted", 2)), asking.presses);
+        assert_eq!(asking.render.unwrap().state, RenderState::Accepted);
     }
     #[test]
     fn every_end_says_what_happened() {

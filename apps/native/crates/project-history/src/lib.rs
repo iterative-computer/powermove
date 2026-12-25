@@ -19,6 +19,8 @@
 //! pulls.json       the pulls that were finished ([`undone`])
 //! ```
 //!
+//! `before.json`, beside them, is what the library had before any of them was.
+//!
 //! It works on a project's shared files ([`Files`]), never on a live
 //! document, and knows nothing of the network. [`Keeper`] makes a version of
 //! every save, and [`ProjectHistory::restore`] brings one back. Extension history
@@ -40,6 +42,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod before;
 mod branches;
 mod brought;
 mod copies;
@@ -231,6 +234,19 @@ pub fn usable_id(id: &str) -> bool {
 }
 
 impl ProjectHistory {
+    /// The project of this Mac's that is the cloud's `project`, if one is.
+    /// `likely` is what it is called unless that was taken.
+    pub fn of_cloud(profile: &Path, project: &str, likely: &str) -> Result<Option<Self>> {
+        let folders = fs::read_dir(profile.join(FOLDER)).into_iter().flatten().flatten();
+        let others = folders.filter_map(|folder| folder.file_name().into_string().ok());
+        for id in std::iter::once(likely.to_owned()).chain(others) {
+            let Ok(history) = Self::open(profile, &id) else { continue };
+            if history.sidecar().is_ok_and(|known| known.cloud_project.as_deref() == Some(project)) {
+                return Ok(Some(history));
+            }
+        }
+        Ok(None)
+    }
     pub fn open(profile: &Path, project_id: &str) -> Result<Self> {
         if !usable_id(project_id) {
             return Err(Error::BadId);

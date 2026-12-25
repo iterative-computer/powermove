@@ -169,13 +169,20 @@ pub struct SetOut {
     pub missing: Vec<super::NotHere>,
 }
 impl Renderer<'_> {
+    /// Their own project that this one is. One of theirs that only has its id
+    /// has nothing to do with it.
+    fn own(&self) -> Result<ProjectHistory> {
+        let id = self.project.id.as_str();
+        let own = ProjectHistory::of_cloud(self.profile, id, &self.project.document_id)?;
+        Ok(own.map_or_else(|| ProjectHistory::open(self.profile, id), Ok)?)
+    }
     pub fn read(&self, id: &Uuid) -> Result<RenderDetail> {
         self.transfer.ask(|_| self.cloud.render(&self.project.id, id))
     }
     /// What each absent file of `shown` that is the person's own is called on
     /// this Mac; `None` where it isn't here.
     pub fn names_here(&self, shown: &RenderDetail) -> Result<Vec<Option<String>>> {
-        let own = ProjectHistory::open(self.profile, &self.project.document_id)?;
+        let own = self.own()?;
         let places = Places::look(self.profile, &own, &Value::Null)?;
         let yours = shown.absent.iter().filter(|file| file.yours);
         Ok(yours
@@ -311,7 +318,7 @@ impl Renderer<'_> {
         files: &shared_tree::Files,
         folder: &Path,
     ) -> Result<(BTreeMap<Sha256, PathBuf>, Vec<super::NotHere>)> {
-        let own = ProjectHistory::open(self.profile, &self.project.document_id)?;
+        let own = self.own()?;
         let places = Places::look(self.profile, &own, &Value::Null)?;
         let mut all = named(files)?;
         all.retain(|_, file| file.kind != Kind::Small);

@@ -6,9 +6,9 @@ use super::{
     together::{self, Joined},
 };
 use crate::{
-    Error, Result,
+    Cloud, Error, Result,
     person::Action,
-    transfer::{fetch_objects, send_objects},
+    transfer::{Transfer, fetch_objects, send_objects},
     wire::{
         ExtensionCloudId, ExtensionId, Sha1, Uuid,
         people::{FoundProject, Project},
@@ -22,7 +22,7 @@ use pm_model::{
     json::{parse_bytes, to_canonical_string},
     shared_tree,
 };
-use pm_project_history::{ProjectHistory, SavedFile, Sidecar};
+use pm_project_history::{ProjectHistory, SavedFile, Sidecar, new_project_id};
 use sha2::Digest as _;
 use std::{
     fs,
@@ -44,12 +44,38 @@ pub struct Found {
 /// teammate's, or one the person was invited to. It is the one this Mac has,
 /// or a new one in `folder` that [`Shared::receive`] fills. Until that is
 /// done the project says it is still arriving ([`super::State::arriving`]),
-/// also after a quit.
-pub fn receive(profile: &Path, project: &Project, folder: &Path) -> Result<PathBuf> {
-    let history = ProjectHistory::open(profile, &project.document_id)?;
+/// also after a quit. Says what the project is called on this Mac, too.
+///
+/// Files that began as one have one id. Theirs here is this project only when
+/// it holds one of its versions; otherwise the shared one gets a file and an
+/// id of its own.
+pub fn receive(
+    cloud: &Cloud,
+    profile: &Path,
+    project: &Project,
+    folder: &Path,
+) -> Result<(PathBuf, String)> {
+    let known = ProjectHistory::of_cloud(profile, project.id.as_str(), &project.document_id)?;
+    let history = match known {
+        Some(history) => history,
+        None => {
+            let theirs = ProjectHistory::open(profile, &project.document_id)?;
+            let known = theirs.sidecar()?;
+            let is_it = match (known.cloud_project, theirs.head()?, known.file) {
+                (None, None, None) => true,
+                (None, Some(_), _) => same(cloud, &theirs, project, &Transfer::default())?.is_some(),
+                _ => false,
+            };
+            match is_it {
+                true => theirs,
+                false => ProjectHistory::open(profile, &new_project_id())?,
+            }
+        }
+    };
+    let id = history.id().to_owned();
     let known = history.sidecar()?;
-    if let Some(file) = known.file.filter(|file| holds(&file.path, &project.document_id)) {
-        return Ok(file.path);
+    if let Some(file) = known.file.filter(|file| holds(&file.path, &id)) {
+        return Ok((file.path, id));
     }
     let document = match history.head()? {
         // Its file is gone, and what it held isn't.
@@ -60,14 +86,14 @@ pub fn receive(profile: &Path, project: &Project, folder: &Path) -> Result<PathB
             let there = named(&files)?.into_keys().filter_map(|x| Some((x.clone(), places.own(&x)?)));
             point(&mut document, &files, &there.collect(), profile, history.id())?;
             if let Some(members) = document.as_object_mut() {
-                members.insert("id", Value::from(history.id()));
+                members.insert("id", Value::from(&*id));
             }
             document
         }
         None => {
             history.update_sidecar(|sidecar| link_to(sidecar, project))?;
             let empty = serde_json::json!({
-                "id": project.document_id, "name": project.name, "compId": "main",
+                "id": id, "name": project.name, "compId": "main",
                 "compName": "Main", "w": 1920, "h": 1080, "fps": 30, "dur": 10, "bg": "#000000",
                 "layers": [], "assets": {}, "comps": {},
             });
@@ -83,7 +109,56 @@ pub fn receive(profile: &Path, project: &Project, folder: &Path) -> Result<PathB
         inode: about.ino(),
     };
     history.update_sidecar(|sidecar| sidecar.file = Some(file))?;
-    Ok(path)
+    Ok((path, id))
+}
+/// The newest shared version whose files are those of the newest version here.
+fn same(
+    cloud: &Cloud,
+    history: &ProjectHistory,
+    project: &Project,
+    transfer: &Transfer,
+) -> Result<Option<ObjectId>> {
+    let refs = transfer.ask(|_| cloud.refs(&project.id))?;
+    let (Some(newest), Some(head)) = (refs.project, history.head()?) else {
+        return Ok(None);
+    };
+    fetch(cloud, history, &project.id, newest.commit.0, transfer)?;
+    Ok(history.same_files(head, newest.commit.0)?)
+}
+/// Everything of the shared history up to `commit`, checked.
+fn fetch(
+    cloud: &Cloud,
+    history: &ProjectHistory,
+    project: &Uuid,
+    commit: ObjectId,
+    transfer: &Transfer,
+) -> Result<()> {
+    if history.lacks(&[commit])?.is_empty() {
+        for known in [history.cloud_head()?, history.head()?].into_iter().flatten() {
+            if known == commit
+                || history.merge_base(known, commit).is_ok_and(|base| base == Some(commit))
+            {
+                return Ok(());
+            }
+        }
+        // Nothing here is built on it: a try that was cut off may have left
+        // a part of it.
+        if history.received(commit).is_ok() {
+            return Ok(());
+        }
+    }
+    let have: Vec<_> = history.cloud_head()?.into_iter().collect();
+    fetch_objects(
+        cloud,
+        project.into(),
+        &[commit],
+        &have,
+        &|ids| Ok(history.lacks(ids)?),
+        &mut |frames| Ok(history.receive(frames)?),
+        transfer,
+    )?;
+    history.received(commit)?;
+    Ok(())
 }
 /// Writes a project file called after `name`, never over another.
 fn new_file(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<(PathBuf, fs::Metadata)> {
@@ -165,7 +240,16 @@ impl Shared<'_> {
                 return Err(Error::Here("This project is connected already.".into()));
             }
             Some(_) => {}
-            None => self.follow(project)?,
+            // It was the shared one when it was chosen to be opened.
+            None => {
+                self.mac.save().map_err(Error::Here)?;
+                if same(self.cloud, &self.history, project, self.transfer)?.is_none() {
+                    return Err(Error::Here(
+                        "This file has changed. Open the shared project again to get it in a file of its own.".into(),
+                    ));
+                }
+                self.follow(project)?;
+            }
         }
         self.pull(pull)
     }
@@ -183,23 +267,10 @@ impl Shared<'_> {
         let found = self.transfer.ask(|_| self.cloud.find_projects(self.id()))?;
         let mut out = vec![];
         for project in found {
-            let link = Link {
-                project: project.project.id.clone(),
-                workspace: project.project.workspace.id.clone(),
-            };
-            let same = self.same(&link)?;
+            let same = same(self.cloud, &self.history, &project.project, self.transfer)?;
             out.push(Found { project, same });
         }
         Ok(out)
-    }
-    /// The newest shared version whose files are the newest version's here.
-    fn same(&self, link: &Link) -> Result<Option<ObjectId>> {
-        let refs = self.transfer.ask(|_| self.cloud.refs(&link.project))?;
-        let (Some(cloud), Some(head)) = (refs.project, self.history.head()?) else {
-            return Ok(None);
-        };
-        self.fetch_project(link, cloud.commit.0)?;
-        Ok(self.history.same_files(head, cloud.commit.0)?)
     }
     /// Makes this file the shared project's; [`Shared::pull`] then brings what
     /// is newer. One that is no shared version becomes the newest one: what it
@@ -243,34 +314,8 @@ impl Shared<'_> {
         self.mac.save_again().map_err(Error::Here)?;
         self.follow(&project)
     }
-    /// Everything of the shared history up to `commit`, checked.
     pub(super) fn fetch_project(&self, link: &Link, commit: ObjectId) -> Result<()> {
-        if self.history.lacks(&[commit])?.is_empty() {
-            for known in [self.history.cloud_head()?, self.history.head()?].into_iter().flatten() {
-                if known == commit
-                    || self.history.merge_base(known, commit).is_ok_and(|base| base == Some(commit))
-                {
-                    return Ok(());
-                }
-            }
-            // Nothing here is built on it: a try that was cut off may have
-            // left a part of it.
-            if self.history.received(commit).is_ok() {
-                return Ok(());
-            }
-        }
-        let have: Vec<_> = self.history.cloud_head()?.into_iter().collect();
-        fetch_objects(
-            self.cloud,
-            (&link.project).into(),
-            &[commit],
-            &have,
-            &|ids| Ok(self.history.lacks(ids)?),
-            &mut |frames| Ok(self.history.receive(frames)?),
-            self.transfer,
-        )?;
-        self.history.received(commit)?;
-        Ok(())
+        fetch(self.cloud, &self.history, &link.project, commit, self.transfer)
     }
 
     /// Gives the workspace a copy of an extension that is at home elsewhere:
