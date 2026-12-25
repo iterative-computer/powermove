@@ -447,7 +447,7 @@ mod tests {
         let a = Account {
             id: "u".into(),
             email: "test@example.com".into(),
-            name: None,
+            name: String::new(),
             handle: None,
             avatar: None,
             remember_installs: false,

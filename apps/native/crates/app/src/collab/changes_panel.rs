@@ -889,7 +889,7 @@ mod tests {
         of.iter().map(|name| avatars::person(&who(name))).collect()
     }
     fn said(way: Way, known: &Known) -> Spec {
-        spec(way, known, &Tokens::default())
+        spec(way, known, &Tokens::new(pm_design::Scheme::Light, Default::default()))
     }
 
     #[test]

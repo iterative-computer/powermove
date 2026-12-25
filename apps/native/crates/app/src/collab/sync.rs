@@ -1046,7 +1046,7 @@ mod tests {
         let id = |n: &str| pm_ext_history::ObjectId::from_hex(n.repeat(40).as_bytes()).unwrap();
         let mut state = state(0, 1, &["Ada"]);
         state.pulls = serde_json::from_value(json!([
-            {"from": id("a").to_string(), "to": id("b").to_string(), "before": null, "changes": 3, "by": ["Sam"]},
+            {"from": id("a").to_string(), "to": id("b").to_string(), "before": null, "changes": 3, "by": [{"id": "sam", "name": "Sam"}]},
         ]))
         .unwrap();
         let shown = |held| status(Some(&state.clone().at(held)), false, false, true).unwrap();
