@@ -995,10 +995,9 @@ impl History {
         std::mem::take(&mut self.retired)
     }
 
-    /// Before it is put away for later: what was undone goes. What waits for
-    /// its cleanup, which doesn't wait with it.
-    pub(crate) fn leave(&mut self) -> Vec<ExternalRef> {
-        self.discard_redo();
+    /// The end of it: everything it had that needs a cleanup.
+    pub(crate) fn let_go(mut self) -> Vec<ExternalRef> {
+        self.clear();
         self.take_retired()
     }
     pub(crate) fn retired_too(&mut self, more: Vec<ExternalRef>) {
@@ -1050,7 +1049,7 @@ impl History {
         self.cursor = self.cursor.min(self.entries.len());
     }
 
-    fn discard_redo(&mut self) {
+    pub(crate) fn discard_redo(&mut self) {
         let removed: Vec<HistoryRecord> = self.entries.drain(self.cursor..).collect();
         for r in &removed {
             self.retire(r);

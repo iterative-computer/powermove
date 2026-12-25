@@ -65,7 +65,8 @@ pub(crate) struct Want {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Frame {
     pub png: Arc<Vec<u8>>,
-    /// The clips it lacks, whose files aren't on this Mac: "a.mov, b.mov".
+    /// The clips its composition lacks, whose files aren't on this Mac:
+    /// "a.mov, b.mov".
     pub clips: Option<String>,
     /// The fonts it lacks: their text is drawn with others.
     pub fonts: Vec<String>,
@@ -649,7 +650,9 @@ mod tests {
     fn titles(text: &str) -> serde_json::Value {
         serde_json::json!({"id": "p", "name": "Titles", "compId": "main", "compName": "Main",
             "w": 320, "h": 180, "fps": 30, "dur": 5, "bg": "#000000", "assets": {},
-            "layers": [{"id": "t", "name": "Title", "type": "text", "from": 1, "dur": 2, "p": {}, "d": {"text": text}}],
+            "layers": [{"id": "t", "name": "Title", "type": "text", "from": 1, "dur": 2,
+                "p": {"position.x": {"v": 160, "kf": []}, "position.y": {"v": 90, "kf": []}},
+                "d": {"text": text, "font": "Helvetica", "weight": 400, "size": 60, "color": "#ffffff"}}],
             "comps": {"end": {"id": "end", "name": "End", "w": 640, "h": 360, "fps": 25, "dur": 2, "bg": "#000000", "layers": []}}})
     }
     #[test]
@@ -719,6 +722,7 @@ mod tests {
         then["layers"].as_array_mut().unwrap().push(clip);
         let (actor, versions) = opened(dir.path(), &then);
         let first = versions.0.history.head().unwrap().unwrap();
+        let empty = Want { state: State::Version(first), composition: None, time: 0., longest: 160 };
         let goodbye = shared_tree::split(&pm_model::json::parse(&titles("Goodbye").to_string()).unwrap()).unwrap();
         let goodbye = State::Files(Arc::new(goodbye.files));
         let draw = |name: &str, state: &State, time: f64| {
@@ -731,8 +735,11 @@ mod tests {
             frame
         };
         let hello = draw("hello", &State::Version(first), 1.5);
-        assert_eq!((draw("open", &State::Open, 1.5).png, hello.clips), (hello.png.clone(), None));
-        assert_ne!(draw("goodbye", &goodbye, 1.5).png, hello.png);
+        assert_eq!(draw("open", &State::Open, 1.5).png, hello.png);
+        assert_ne!(hello.png, versions.frame(&empty, &|| false).unwrap().png);
+        let goodbye = draw("goodbye", &goodbye, 1.5);
+        assert_ne!(goodbye.png, hello.png);
+        assert_eq!(goodbye.clips, None);
         assert_eq!(draw("gone", &State::Version(first), 4.).clips.as_deref(), Some("gone.mov"));
         actor.shutdown();
     }

@@ -639,28 +639,45 @@ impl Controller {
         let project = self.published.as_ref().and_then(|p| p.file_project.clone());
         let receiving = (project.as_ref())
             .and_then(|project| cx.global_mut::<Sharing>().receiving.remove(project));
-        let history = project.and_then(|id| ProjectHistory::open(&self.profile, &id).ok());
-        let pull = history.as_ref().and_then(|history| history.pull().ok().flatten());
+        let history = (project.as_ref()).and_then(|id| ProjectHistory::open(&self.profile, id).ok());
         let arriving = history.as_ref().is_some_and(|history| history.arriving().unwrap_or(false));
         let answers = Answers::default();
         let receive = match receiving {
             Some(project) => Some(Ask::Receive(project, answers)),
             None => arriving.then_some(Ask::Pull(answers)),
         };
+        let Some(history) = history.filter(ProjectHistory::pull_waiting) else {
+            return self.sharing_goes_on(None, receive, cx);
+        };
+        // It names every file it brought: not read where the window waits.
+        let left = cx.background_spawn(async move {
+            let pull = history.pull().ok().flatten()?;
+            let why = pull.failure().unwrap_or("The pull didn’t finish.").to_owned();
+            Some(Left { here: pm_cloud_client::shared::left_here(&pull), stuck: pull.stuck().then_some(why) })
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let left = left.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.published.as_ref().and_then(|p| p.file_project.as_ref()) == project.as_ref() {
+                    this.sharing_goes_on(left, receive, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    fn sharing_goes_on(&mut self, left: Option<Left>, receive: Option<Ask>, cx: &mut Context<Self>) {
         let arriving = receive.is_some();
-        // Signed out, one that needs the cloud waits.
-        let finishes = crate::cloud::shared_account(cx).is_some()
-            || history.as_ref().is_some_and(pm_cloud_client::shared::left_here);
-        match (pull, self.sharing_name()) {
+        let signed_in = crate::cloud::shared_account(cx).is_some();
+        match (left, self.sharing_name()) {
             // It failed before: the person says whether to try again.
-            (Some(pull), Some(name)) if pull.stuck() => {
-                let why = pull.failure().unwrap_or("The pull didn’t finish.").to_owned();
+            (Some(Left { stuck: Some(why), .. }), Some(name)) => {
                 let status = cx.global_mut::<Sharing>().projects.entry(name).or_default();
                 status.last = Some((Ask::Finish, Err(Error::Here(why))));
                 self.show_sync(cx);
                 cx.notify();
             }
-            (Some(_), _) if finishes && self.share(Ask::Finish, cx) => {}
+            // Signed out, one that needs the cloud waits.
+            (Some(left), _) if (signed_in || left.here) && self.share(Ask::Finish, cx) => {}
             (None, _) if receive.is_some_and(|ask| self.share(ask, cx)) => {}
             _ => self.look_at_sharing(cx),
         }
@@ -758,6 +775,13 @@ pub fn look_afresh(editor: &mut Controller, cx: &mut Context<Controller>) {
     }
     editor.look_at_sharing(cx);
 }
+/// A pull that a quit or a failure cut short.
+struct Left {
+    /// Nothing of it comes from the cloud.
+    here: bool,
+    /// Why it isn't tried again by itself.
+    stuck: Option<String>,
+}
 type Work = dyn FnOnce(&Ask) -> (Result<Done, Error>, Result<Option<State>, Error>) + Send;
 type Look = dyn FnOnce() -> Result<Option<State>, Error> + Send;
 fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
@@ -784,7 +808,7 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
         Ask::Receive(project, answers) => pulled(shared.receive(project, Pull { answers })?),
         Ask::Finish => settled(shared.finish_pull()?),
         Ask::SetAside => {
-            shared.history.set_aside()?;
+            shared.set_aside()?;
             Done::Settled
         }
         Ask::Find => Done::Found(shared.find()?),
