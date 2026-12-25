@@ -1835,18 +1835,12 @@ fn cached_frames(
         let key = if resources.pending {
             None
         } else {
-            // A windowless v4 provider can change independently of the compat
-            // publication number. A refreshed stale window pin can reuse that
-            // number too: cache the actual pinned definitions, not just it.
-            // The project's fonts change without a revision.
-            let pins = serde_json::to_vec(resources.as_ref()).map_err(|e| e.to_string())?;
             let project = FontsFor::Project(doc_id);
-            let fonts = crate::text_host::generation(request.fonts.as_ref().unwrap_or(&project));
             Some(format!(
-                "{doc_id}:{}:{fonts}:{:?}:{}:{}:{}x{}:{}",
+                "{doc_id}:{}:{:?}:{}:{}:{}x{}:{}",
                 published.revision(),
                 epoch(doc_id),
-                blake3::hash(&pins).to_hex(),
+                pinned(&resources, request.fonts.as_ref().unwrap_or(&project))?,
                 request.time.to_bits(),
                 request.width,
                 request.height,
@@ -1868,6 +1862,15 @@ fn cached_frames(
         }
         Ok(png)
     })
+}
+/// What a frame is drawn with beside the project's revision, named. A
+/// windowless v4 provider can change independently of the compat publication
+/// number, and a refreshed stale window pin can reuse that number too: so the
+/// actual pinned definitions, not just it. The project's fonts change without
+/// a revision.
+fn pinned(resources: &Resources, fonts: &FontsFor) -> std::result::Result<String, String> {
+    let pins = serde_json::to_vec(resources.as_ref()).map_err(|e| e.to_string())?;
+    Ok(format!("{}:{}", crate::text_host::generation(fonts), blake3::hash(&pins).to_hex()))
 }
 /// How a captured frame looks: MCP captures keep alpha; an extension's
 /// `renderFrameTo` is opaque over black with motion blur, as main draws it.
@@ -3392,6 +3395,20 @@ impl EngineHook for EngineJobs {
         Ok(Arc::new(pm_scene3d::geometry::FileAssets::new(
             media.catalog.originals.into_iter().collect(),
         )))
+    }
+    fn drawn_with(&self, project: &str) -> Option<String> {
+        let published = self.kernel.published(project)?;
+        let resources = self.resources(&published, false, &never).ok()?;
+        if resources.pending {
+            return None;
+        }
+        let root = crate::media::cache_root(&self.profile);
+        let media = crate::media::for_session(&published.snapshot, &published.media, published.path.as_deref(), &root).ok()?;
+        // Proxies are touched whenever they are opened.
+        let proxies: Vec<_> = media.catalog.proxies.values().map(|path| (path, path.metadata().map(|m| m.len()).ok())).collect();
+        let originals: Vec<_> = media.catalog.originals.values().map(|path| (path, pm_text::file_version::FileVersion::of(path))).collect();
+        let files = blake3::hash(format!("{originals:?}{proxies:?}").as_bytes()).to_hex();
+        Some(format!("{}:{files}", pinned(&resources, &FontsFor::Project(published.snapshot.doc_id)).ok()?))
     }
     fn capture_snapshot(&self, request: &CaptureRequest, frozen: &FrozenProject) -> Result<Value> {
         self.capture_snapshot_until(request, frozen, &Stop::default())
