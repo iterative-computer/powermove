@@ -1440,17 +1440,18 @@ impl Host {
         let button = find(&frame, &self.sync.as_ref()?.title, false)?;
         Some(self.window.convertRectToScreen(button.convertRect_toView(button.bounds(), None)))
     }
-    /// Where the branch's name stands beside the project's.
-    fn branch_button(&self) -> Option<NSRect> {
-        fn find(view: &NSView) -> Option<Retained<NSView>> {
-            let found = view.identifier().is_some_and(|id| id.to_string() == "shell.toolbar.branch");
-            if found { Some(view.retain()) } else { view.subviews().iter().find_map(|view| find(&view)) }
+    /// Where the project's name stands, and beside it the branch's.
+    fn name_button(&self, of: &str) -> Option<NSRect> {
+        fn find(view: &NSView, of: &str) -> Option<Retained<NSView>> {
+            let found = view.identifier().is_some_and(|id| id.to_string() == of) || NSAccessibility::accessibilityIdentifier(view).is_some_and(|id| id.to_string() == of);
+            if found { Some(view.retain()) } else { view.subviews().iter().find_map(|view| find(&view, of)) }
         }
-        let button = find(&self.tabs)?;
+        let button = find(&self.tabs, of)?;
         Some(self.window.convertRectToScreen(button.convertRect_toView(button.bounds(), None)))
     }
     /// Opens the panel under the titlebar's button, or shows `spec` in the
-    /// one that is open. One of branches hangs from the branch's name.
+    /// one that is open. One of branches hangs from the branch's name, and the
+    /// history from the project's.
     pub fn show_versions(&mut self, spec: Spec) {
         let mtm = self.window.mtm();
         if self.versions.as_ref().is_some_and(|open| open.view.ivars().spec.borrow().kind != spec.kind) {
@@ -1481,7 +1482,8 @@ impl Host {
         // Off the window's end while its button is in the toolbar's overflow.
         let button = match spec.kind {
             Kind::Sync if !spec.of_branch => self.sync_button(),
-            _ => self.branch_button().or_else(|| self.sync_button()),
+            Kind::History => self.name_button("shell.toolbar.project"),
+            _ => self.name_button("shell.toolbar.branch").or_else(|| self.sync_button()),
         };
         let from = button.unwrap_or_else(|| {
             let frame = self.window.frame();

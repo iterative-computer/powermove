@@ -191,7 +191,7 @@ pub struct SettingsButtonOverride {
 }
 
 /// Entries a project menu item may name with `{ builtin }`.
-pub const PROJECT_MENU_BUILTINS: [&str; 10] = [
+pub const PROJECT_MENU_BUILTINS: [&str; 11] = [
     "home",
     "open",
     "newProject",
@@ -199,6 +199,7 @@ pub const PROJECT_MENU_BUILTINS: [&str; 10] = [
     "recent",
     "rename",
     "revealInFinder",
+    "projectHistory",
     "projectSettings",
     "export",
     "close",

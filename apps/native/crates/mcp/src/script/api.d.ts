@@ -2059,10 +2059,10 @@ interface HomeButton {
   command?: string;
 }
 interface ProjectTitle { visible?: boolean; showSubtitle?: boolean; showChevron?: boolean }
-type ProjectMenuBuiltin = "home" | "open" | "newProject" | "newWindow" | "recent" | "rename" | "revealInFinder" | "projectSettings" | "export" | "close";
+type ProjectMenuBuiltin = "home" | "open" | "newProject" | "newWindow" | "recent" | "rename" | "revealInFinder" | "projectHistory" | "projectSettings" | "export" | "close";
 type ProjectMenuItem = { builtin: ProjectMenuBuiltin; label?: string } | { separator: true } | { label: string; command: string; id?: string };
 interface ProjectMenu {
-  /** Its rows in order; leave out to keep Powermove's (home, open, newProject, newWindow, —, recent, —, rename, revealInFinder, —, close). */
+  /** Its rows in order; leave out to keep Powermove's (home, open, newProject, newWindow, —, recent, —, rename, revealInFinder, projectHistory, —, close). */
   items?: ProjectMenuItem[];
   /** Whether the Recent block shows (default true). */
   recent?: boolean;

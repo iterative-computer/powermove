@@ -16716,6 +16716,7 @@ fn default_project_menu() -> Vec<serde_json::Value> {
         json!({"separator": true}),
         json!({"builtin": "rename"}),
         json!({"builtin": "revealInFinder"}),
+        json!({"builtin": "projectHistory"}),
         json!({"separator": true}),
         json!({"builtin": "close"}),
     ]
@@ -16761,6 +16762,7 @@ pub fn project_menu_entries_with(
                 "newWindow" => ("New Window", "newWindow"),
                 "rename" => ("Rename Project…", "renameProject"),
                 "revealInFinder" => ("Show in Finder", "revealProject"),
+                "projectHistory" => ("Project History…", "projectHistory"),
                 "projectSettings" => ("Project Settings…", "projectSettings"),
                 "export" => ("Export…", "export"),
                 "close" => ("Close Project", "closeProject"),
@@ -17756,7 +17758,7 @@ mod project_menu_tests {
             [
                 "Home=projects", "Open…=open", "New Project=newProject", "New Window=newWindow", "—",
                 "Recent=", "Alpha=openRecentProject:a", "—",
-                "Rename Project…=renameProject", "Show in Finder=revealProject", "—",
+                "Rename Project…=renameProject", "Show in Finder=revealProject", "Project History…=projectHistory", "—",
                 "Close Project=closeProject",
             ]
         );
@@ -17765,7 +17767,7 @@ mod project_menu_tests {
             rows(&project_menu_entries("Current", &[])),
             [
                 "Home=projects", "Open…=open", "New Project=newProject", "New Window=newWindow", "—",
-                "Rename Project…=renameProject", "Show in Finder=revealProject", "—",
+                "Rename Project…=renameProject", "Show in Finder=revealProject", "Project History…=projectHistory", "—",
                 "Close Project=closeProject",
             ]
         );
