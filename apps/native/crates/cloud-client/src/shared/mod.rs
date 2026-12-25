@@ -22,14 +22,14 @@ mod secrets;
 mod small;
 mod start;
 mod together;
-pub(crate) use together::shelve;
+pub(crate) use together::{SHELF, from_shelf, shelve};
 
 pub use ask::{
     Answers, Asked, Conflicts, Extension, Joining, OldFile, Question, Reply, Secret, Side, font_clash,
 };
 pub use check::{Behind, State};
 pub use guest::{GuestChange, Settled};
-pub(crate) use lines::fetch_line;
+pub(crate) use lines::{author, fetch_line};
 pub(crate) use secrets::in_extension;
 pub use media::kept_files;
 pub use pull::{Arrived, NotHere, Pull, Pulled};
@@ -252,12 +252,9 @@ impl<'a> Shared<'a> {
             Ok(registry.own_workspace().is_some())
         })?;
         if !known {
-            // An id of the person's own Library means something only there.
-            let own = self.transfer.ask(|_| self.cloud.library())?.workspace_id;
-            self.change_registry(|registry| {
-                registry.set_own_workspace(own.as_str());
-                Ok(())
-            })?;
+            // An extension's id means something only where it is at home.
+            let all = self.transfer.ask(|_| self.cloud.workspaces())?;
+            crate::library::note_workspaces(self.profile, &self.account.id, &all)?;
         }
         self.note_blocked(link, &refs)?;
         // Versions made from here on say whose they are.

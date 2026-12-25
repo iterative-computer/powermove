@@ -629,16 +629,16 @@ test("an extension's History lists its versions and restores an earlier one", as
 });
 test("an extension of a shared project says whose it is and what can be done there", async () => {
   const row = {
-    id: "workspaces.add.fixture-0",
+    id: "workspaces.held.fixture-0",
     section: "extensions",
-    label: "Your Library",
-    detail: "Studio’s library has it. Yours doesn’t.",
+    label: "An Earlier Version",
+    detail: "This project keeps its own copy. Changes to the library don’t reach it.",
     reading: true,
     control: "action",
-    action: "workspaces.add-to-mine",
-    actionLabel: "Add to My Library…",
+    action: "workspaces.use-newest",
+    actionLabel: "Use the Newest…",
   } as unknown as Row;
-  const own = { ...row, id: "workspaces.library.kept.fixture-0", group: "Library", label: "Kept Together with Studio’s", actionLabel: "Keep Separate…" };
+  const own = { ...row, id: "workspaces.library.studio.together.fixture-0.page", group: "Workspace", label: "Kept Together with Studio’s", actionLabel: "Keep Separate…" };
   const f = fixture({ extensions: [{ ...extension(), source: "From Studio", project: [own, row] }] });
   f.model.show("extensions");
   f.model.viewExtension("fixture-0");
@@ -647,12 +647,12 @@ test("an extension of a shared project says whose it is and what can be done the
   const { root } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
   find(root, "In This Project");
-  // Its own card for what the person's Library says of it.
-  find(root, "Library");
+  // Its own card for the workspace it is in.
+  find(root, "Workspace");
   find(root, "Keep Separate…");
-  await event(root, find(root, "Add to My Library…").id, "click");
+  await event(root, find(root, "Use the Newest…").id, "click");
   await Promise.resolve();
-  expect(f.actions).toEqual([{ type: "row", id: row.id, action: "workspaces.add-to-mine" }]);
+  expect(f.actions).toEqual([{ type: "row", id: row.id, action: "workspaces.use-newest" }]);
   root.dispose();
   f.model.dispose();
 });

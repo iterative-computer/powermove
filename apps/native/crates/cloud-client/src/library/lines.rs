@@ -1,18 +1,19 @@
 //! One round of a sync. Each extension goes by itself: one that waits for an
 //! answer, or that the cloud won't take, keeps no other back.
 use super::{
-    Answers, Kept, Question, Step, Stop, Synced, Syncing, known::{Known, now}, own_folders,
+    Answers, Asked, Kept, Question, Standing, Step, Stop, Synced, Syncing, TRIES, known::{Known, now}, own_folders,
     store::plan,
 };
 use crate::{
-    Error, Result,
+    Error, Refusal, Result,
     api::Objects,
-    shared::{Extension, Take, Taken, fetch_line, in_extension},
+    person::{Action, Proof},
+    shared::{Extension, SHELF, Take, Taken, fetch_line, in_extension},
     transfer::send_objects,
     wire::{
         ExtensionCloudId, ExtensionId, Sha1, Uuid,
-        library::{Library, LibraryLine, LibraryPush, Mover, RemovedLine, StoreItem, StoreMove},
-        sync::{ExtensionTree, LineMove, SyncRefusal},
+        library::{Library, LibraryLine, LibraryPeople, LibraryPush, Mover, RemovedLine, StoreItem, StoreMove},
+        sync::{ExtensionTree, LineMove, NewToTeam, SyncRefusal},
     },
 };
 use pm_ext_history::{
@@ -35,10 +36,17 @@ fn called(folder: &Path, id: &ExtensionId) -> String {
 }
 /// An extension of the Library with files of its own on this Mac.
 struct Mine {
+    /// As this Library calls it.
     id: ExtensionCloudId,
     name: ExtensionId,
     folder: PathBuf,
     key: String,
+}
+/// A version of a line that may come here.
+#[derive(Clone, Copy)]
+struct Wanted {
+    commit: Sha1,
+    tree: Sha1,
 }
 /// What became of what the cloud has of one extension.
 enum Came {
@@ -53,21 +61,25 @@ enum Came {
 impl Syncing<'_> {
     pub(super) fn round(&self, known: &mut Known, answers: &Answers, out: &mut Synced) -> Step<()> {
         let library = out.library.clone().ok_or(Error::Unexpected)?;
-        let workspace = library.workspace_id.as_str();
+        let on = out.standing == Standing::On;
         // An unreadable folder is no removal of everything in it.
         let root = self.profile.join(registry::LIBRARY[1]);
         if !known.present.is_empty() && fs::read_dir(&root).is_err() {
             return Err(Error::Here("Your extensions folder can’t be read.".into()).into());
         }
-        let mut mine = self.mine(&library)?;
-        let (waits, store_waits) = self.from_unknown_macs(&library, &mine, known, answers, out)?;
+        let mut mine = self.mine(&library, answers, on)?;
+        let (waits, store_waits) = match on {
+            true => self.from_unknown_macs(&library, &mine, known, answers, out)?,
+            false => Default::default(),
+        };
         let (mut removed, mut held, mut clashes) = (vec![], BTreeSet::new(), vec![]);
         for line in &library.extensions {
             let here = mine.iter().find(|x| x.id == line.id);
+            let wanted = self.wanted(line, answers, on);
             let came = if waits.contains(&line.id) {
                 Came::Waits
             } else {
-                match self.come(line, here, workspace, known, answers, &mut clashes, out) {
+                match self.come(line, here, wanted, known, answers, &mut clashes, out) {
                     Ok(came) => came,
                     // This one's own folder or history.
                     Err(Error::Here(why)) => {
@@ -91,9 +103,12 @@ impl Syncing<'_> {
         if !clashes.is_empty() {
             out.asks.push(Question::Conflicts(clashes).ask());
         }
+        if !on {
+            return Ok(());
+        }
         for removed in removed.chunks(LINES) {
             let push = LibraryPush { removed: removed.to_vec(), ..LibraryPush::default() };
-            self.push(&push, out)?;
+            self.push(&push, None, out)?;
             for gone in removed {
                 known.present.remove(&gone.id);
                 known.missing.remove(&gone.id);
@@ -101,19 +116,30 @@ impl Syncing<'_> {
             self.mac.keep(known)?;
         }
         // Those that arrived just now are the same on both sides.
-        mine = self.mine(&library)?;
+        mine = self.mine(&library, answers, on)?;
         mine.retain(|x| !held.contains(&x.id));
-        self.send(&mine, workspace, known, answers, out)?;
-        if !store_waits {
+        self.send(&mine, known, answers, out)?;
+        if self.store && !store_waits {
             self.store(known, out)?;
         }
         Ok(())
     }
+    /// The version of `line` that comes here in this sync: the newest one
+    /// where the person took it, else the newest their own Macs made.
+    fn wanted(&self, line: &LibraryLine, answers: &Answers, on: bool) -> Option<Wanted> {
+        if self.person.is_some() && answers.take.get(&line.id) == Some(&line.commit) {
+            return Some(Wanted { commit: line.commit, tree: line.tree });
+        }
+        let yours = line.yours.as_ref().filter(|yours| on && yours.mac.is_some());
+        yours.map(|yours| Wanted { commit: yours.commit, tree: yours.tree })
+    }
 
-    /// What this Mac has, each under the id the Library has that name under:
-    /// it holds one extension of a name, whichever Mac brought it first.
-    fn mine(&self, library: &Library) -> Result<Vec<Mine>> {
-        let lines = &library.extensions;
+    /// What this Mac has of this Library, each under the id it has there: one
+    /// at home here, or kept together with a copy that is. A Library holds
+    /// one extension of a name, whichever Mac brought it first; another
+    /// person's of that name is only there to be taken.
+    fn mine(&self, library: &Library, answers: &Answers, on: bool) -> Result<Vec<Mine>> {
+        let (lines, workspace) = (&library.extensions, self.workspace.as_str());
         self.change_registry(|registry| {
             let mut out = vec![];
             for (name, folder) in own_folders(self.profile) {
@@ -122,8 +148,27 @@ impl Syncing<'_> {
                     // The Store's.
                     continue;
                 };
-                let id = match lines.iter().find(|line| line.extension_id == name) {
-                    Some(line) => line.id.clone(),
+                let copy = registry.together(workspace).find(|(_, with)| *with == own.as_str());
+                let copy = copy.and_then(|(copy, _)| ExtensionCloudId::new(copy));
+                let key = pm_ext_history::key(&folder, name.as_str());
+                if let Some(id) = copy {
+                    out.push(Mine { id, name, folder, key });
+                    continue;
+                }
+                if registry.home(own.as_str()) != Some(workspace) {
+                    continue;
+                }
+                let line = lines.iter().find(|line| line.extension_id == name);
+                let same = |line: &LibraryLine| {
+                    on && (line.yours.is_some() || line.removed.is_some()) || answers.take.contains_key(&line.id)
+                };
+                let id = match line {
+                    Some(line) if line.id == own => own.clone(),
+                    Some(line) if same(line) => line.id.clone(),
+                    Some(line) => {
+                        out.push(Mine { id: line.id.clone(), name, folder, key });
+                        continue;
+                    }
                     // Called something else before: another one from here on.
                     None if lines.iter().any(|line| line.id == own) => {
                         ExtensionCloudId::new(registry::new_id()?).unwrap_or(own.clone())
@@ -132,8 +177,8 @@ impl Syncing<'_> {
                 };
                 if id != own {
                     registry.adopt(&folder, id.as_str())?;
+                    registry.set_home(id.as_str(), Some(workspace));
                 }
-                let key = pm_ext_history::key(&folder, name.as_str());
                 out.push(Mine { id, name, folder, key });
             }
             Ok(out)
@@ -163,7 +208,7 @@ impl Syncing<'_> {
     ) -> Result<(BTreeSet<ExtensionCloudId>, bool)> {
         let mut asking: BTreeMap<Uuid, (String, Vec<&LibraryLine>, bool)> = BTreeMap::new();
         let unknown = |by: &Mover| by.asks && known.mac.as_ref() != Some(&by.id) && !known.accepted.contains(&by.id);
-        for line in library.extensions.iter().filter(|line| !line.removed) {
+        for line in library.extensions.iter().filter(|line| line.removed.is_none()) {
             let here = mine.iter().find(|x| x.id == line.id);
             for by in self.movers(line, here, known)?.into_iter().filter(unknown) {
                 let (_, lines, _) = asking.entry(by.id).or_insert((by.name, vec![], false));
@@ -195,19 +240,25 @@ impl Syncing<'_> {
         }
         Ok((waits, store_waits))
     }
-    /// The Macs that made what `line` has and this one never took.
+    /// The person's Macs that made what `line` has of theirs and this one
+    /// never took.
     fn movers(&self, line: &LibraryLine, here: Option<&Mine>, known: &Known) -> Result<Vec<Mover>> {
         let had = |commit: Sha1| -> Result<bool> {
             Ok(known.had.get(&line.id) == Some(&commit)
                 || here.map_or(Ok(false), |here| self.had(&here.key, commit.0))?)
         };
-        if had(line.commit)? {
+        let Some(yours) = &line.yours else { return Ok(vec![]) };
+        if had(yours.commit)? {
             return Ok(vec![]);
         }
-        let (mut out, mut before) = (vec![], None);
+        let (mut out, mut before, mut theirs) = (vec![], None, false);
         loop {
-            let page = self.transfer.ask(|_| self.cloud.library_history(&line.id, before))?;
+            let page = self.transfer.ask(|_| self.cloud.library_history(self.workspace, &line.id, before))?;
             for version in page.commits {
+                theirs |= version.commit == yours.commit;
+                if !theirs {
+                    continue;
+                }
                 if had(version.commit)? {
                     return Ok(out);
                 }
@@ -220,41 +271,46 @@ impl Syncing<'_> {
         }
     }
 
-    /// Takes what the cloud has of one extension into its folder here.
+    /// Takes `wanted` of one extension into its folder here.
     #[allow(clippy::too_many_arguments)]
     fn come(
         &self,
         line: &LibraryLine,
         here: Option<&Mine>,
-        workspace: &str,
+        wanted: Option<Wanted>,
         known: &mut Known,
         answers: &Answers,
         clashes: &mut Vec<(Extension, Vec<pm_ext_history::Clash>)>,
         out: &mut Synced,
     ) -> Result<Came> {
-        let history = self.history();
+        let (history, workspace) = (self.history(), self.workspace.as_str());
+        let on = out.standing == Standing::On;
+        let asked = answers.take.contains_key(&line.id);
         let Some(here) = here else {
-            if line.removed {
-                known.missing.remove(&line.id);
-                if known.present.remove(&line.id) {
-                    self.mac.keep(known)?;
-                }
-                return Ok(Came::Here);
-            }
-            return self.arrive(line, workspace, known, out);
+            return self.missing(line, wanted, asked, known, answers, clashes, out);
         };
+        if line.removed.is_some() && !on {
+            return Ok(Came::Here);
+        }
         let tree = {
             let held = history.lock()?;
             let tree = history.record_folder(&here.key, &here.folder)?;
             drop(held);
             tree
         };
-        if line.removed && known.present.contains(&line.id) {
+        if let Some(by) = &line.removed
+            && known.present.contains(&line.id)
+        {
+            let own = by.user.as_ref().is_some_and(|who| who.id == self.account.id);
+            if !own && !asked {
+                out.kept.insert(line.extension_id.clone(), Kept::TakenOut);
+                return Ok(Came::Waits);
+            }
             let seen = match history.line(&here.key, workspace)? {
                 Some(seen) => Some(history.version(&here.key, seen)?.tree),
                 None => None,
             };
-            if tree == line.tree.0 || Some(tree) == seen {
+            if own && (tree == line.tree.0 || Some(tree) == seen) {
                 if !self.folders.quiet() {
                     out.later = true;
                     return Ok(Came::Waits);
@@ -268,89 +324,190 @@ impl Syncing<'_> {
                 self.mac.keep(known)?;
                 return Ok(Came::Here);
             }
-            // Edited since: that goes on, and puts it back.
+            // Edited since, or wanted back: that goes on, and puts it back.
         }
         if !self.had(&here.key, line.commit.0)? {
-            self.fetch(line, &here.key, workspace)?;
-            {
-                let held = history.lock()?;
-                history.meet(&held, &here.key, workspace)?;
-                let head = history.head(&here.key)?.ok_or(Error::Unexpected)?;
-                if line.removed && history.merge_base(&here.key, head.id, line.commit.0)?.is_none() {
-                    // Another one of that name, which nobody has any more.
-                    history.join(&held, &here.key, line.commit.0)?;
+            // One nobody has any more is only gone on from.
+            let wanted = match (wanted, &line.removed) {
+                (None, Some(_)) => Some(Wanted { commit: line.commit, tree: line.tree }),
+                (wanted, _) => wanted,
+            };
+            let Some(wanted) = wanted else {
+                out.changed.insert(line.id.clone());
+                return Ok(Came::Waits);
+            };
+            if !self.had(&here.key, wanted.commit.0)? {
+                self.fetch(wanted, &here.key)?;
+                {
+                    let held = history.lock()?;
+                    history.meet(&held, &here.key, workspace)?;
+                    let head = history.head(&here.key)?.ok_or(Error::Unexpected)?;
+                    let apart = history.merge_base(&here.key, head.id, wanted.commit.0)?.is_none();
+                    if line.removed.is_some() && (apart || line.yours.is_none()) {
+                        history.join(&held, &here.key, wanted.commit.0)?;
+                    }
                 }
-            }
-            match self.take(line, &here.name, &here.folder, &here.key, workspace, &answers.extensions)? {
-                None => {
-                    out.later = true;
-                    return Ok(Came::Waits);
+                let taken = self.take(line, &here.name, &here.folder, &here.key, workspace, &answers.extensions)?;
+                if let Some(came) = self.taken(line, wanted, taken, clashes, out) {
+                    return Ok(came);
                 }
-                Some(Taken::Clashed(found)) => {
-                    let extension = Extension {
-                        cloud_id: line.id.clone(),
-                        id: line.extension_id.clone(),
-                        tree: line.tree,
-                    };
-                    clashes.push((extension, found));
-                    return Ok(Came::Waits);
-                }
-                Some(Taken::Taken) => {
-                    out.arrived.insert(line.extension_id.clone());
-                }
-                Some(Taken::Nothing) => {}
             }
         }
-        if !line.removed && known.present.insert(line.id.clone()) {
+        if let Some(came) = self.from_shelf(line, here, answers, clashes, out)? {
+            return Ok(came);
+        }
+        if on && line.removed.is_none() && known.present.insert(line.id.clone()) {
             known.missing.remove(&line.id);
             self.mac.keep(known)?;
         }
+        if !self.had(&here.key, line.commit.0)? {
+            out.changed.insert(line.id.clone());
+            return Ok(Came::Waits);
+        }
         Ok(Came::Here)
     }
-    /// One this Mac hasn't got: removed here, or new.
-    fn arrive(
+    /// Notes what a take came to. `Some`: this one waits.
+    fn taken(
         &self,
         line: &LibraryLine,
-        workspace: &str,
+        wanted: Wanted,
+        taken: Option<Taken>,
+        clashes: &mut Vec<(Extension, Vec<pm_ext_history::Clash>)>,
+        out: &mut Synced,
+    ) -> Option<Came> {
+        match taken {
+            None => {
+                out.later = true;
+                return Some(Came::Waits);
+            }
+            Some(Taken::Clashed(found)) => {
+                let extension = Extension {
+                    cloud_id: line.id.clone(),
+                    id: line.extension_id.clone(),
+                    tree: wanted.tree,
+                };
+                clashes.push((extension, found));
+                return Some(Came::Waits);
+            }
+            Some(Taken::Taken) => {
+                out.arrived.insert(line.extension_id.clone());
+            }
+            Some(Taken::Nothing) => {}
+        }
+        None
+    }
+    /// What was done here to the copy a project of the workspace loaded,
+    /// before the Library had it on this Mac, goes on in the Library's.
+    fn from_shelf(
+        &self,
+        line: &LibraryLine,
+        here: &Mine,
+        answers: &Answers,
+        clashes: &mut Vec<(Extension, Vec<pm_ext_history::Clash>)>,
+        out: &mut Synced,
+    ) -> Result<Option<Came>> {
+        let Some(tree) = crate::shared::from_shelf(self.profile, self.workspace, &line.id, &line.extension_id, &here.key)?
+        else {
+            return Ok(None);
+        };
+        let taken = self.take(line, &here.name, &here.folder, &here.key, SHELF, &answers.extensions)?;
+        Ok(self.taken(line, Wanted { commit: line.commit, tree: Sha1(tree) }, taken, clashes, out))
+    }
+    /// One this Mac hasn't got: removed here, on the person's other Macs, or
+    /// only in the Library, where the person can add it from.
+    #[allow(clippy::too_many_arguments)]
+    fn missing(
+        &self,
+        line: &LibraryLine,
+        wanted: Option<Wanted>,
+        asked: bool,
         known: &mut Known,
+        answers: &Answers,
+        clashes: &mut Vec<(Extension, Vec<pm_ext_history::Clash>)>,
         out: &mut Synced,
     ) -> Result<Came> {
         let name = &line.extension_id;
+        if line.removed.is_some() {
+            known.missing.remove(&line.id);
+            if known.present.remove(&line.id) | known.away.remove(&line.id) {
+                self.mac.keep(known)?;
+            }
+            return Ok(Came::Here);
+        }
         let folder = self.profile.join(registry::LIBRARY[1]).join(name.as_str());
         let key = format!("local~{name}");
-        // The Store's of that name says nothing of this one.
-        if folder.join(STORE_MARKER).is_file() {
-            out.kept.insert(name.clone(), Kept::StoreHasName);
+        // Another of that name says nothing of this one.
+        if folder.exists() {
+            if folder.join(STORE_MARKER).is_file() {
+                if wanted.is_some() {
+                    out.kept.insert(name.clone(), Kept::StoreHasName);
+                }
+            } else if asked {
+                let why = "Another extension of this name is on this Mac, from another workspace.";
+                out.kept.insert(name.clone(), Kept::Because(why.into()));
+            }
+            out.elsewhere.insert(line.id.clone());
             return Ok(Came::Waits);
         }
-        if known.present.contains(&line.id) && self.had(&key, line.commit.0)? {
+        let had = match &line.yours {
+            Some(yours) => self.had(&key, yours.commit.0)?,
+            None => true,
+        };
+        if known.present.contains(&line.id) && had && !asked {
             let deleted = self.history().head(&key)?.is_some_and(|head| head.tree == no_files());
             let now = now().as_secs();
             let since = *known.missing.entry(line.id.clone()).or_insert(now);
             // Someone may be putting other files in its place.
-            if deleted || now.saturating_sub(since) >= self.still.as_secs() {
+            if !deleted && now.saturating_sub(since) < self.still.as_secs() {
+                self.mac.keep(known)?;
+                out.later = true;
+                return Ok(Came::Waits);
+            }
+            if out.library.as_ref().is_some_and(|library| library.people.is_empty()) {
                 return Ok(Came::RemovedHere);
             }
+            // Others use it: it leaves this Mac alone.
+            known.present.remove(&line.id);
+            known.missing.remove(&line.id);
+            known.away.insert(line.id.clone());
             self.mac.keep(known)?;
-            out.later = true;
-            return Ok(Came::Waits);
         }
-        self.fetch(line, &key, workspace)?;
-        // Its id first: a folder without one would be another extension.
-        self.change_registry(|registry| registry.adopt(&folder, line.id.as_str()))?;
-        if self.take(line, name, &folder, &key, workspace, &Choices::default())?.is_none() {
-            out.later = true;
+        let wanted = wanted.filter(|_| asked || !known.away.contains(&line.id));
+        let Some(wanted) = wanted else {
+            out.elsewhere.insert(line.id.clone());
             return Ok(Came::Waits);
+        };
+        self.fetch(wanted, &key)?;
+        // Its id first: a folder without one would be another extension.
+        self.change_registry(|registry| {
+            registry.adopt(&folder, line.id.as_str())?;
+            registry.set_home(line.id.as_str(), Some(self.workspace.as_str()));
+            Ok(())
+        })?;
+        let taken = self.take(line, name, &folder, &key, self.workspace.as_str(), &Choices::default())?;
+        if let Some(came) = self.taken(line, wanted, taken, clashes, out) {
+            return Ok(came);
         }
         out.arrived.insert(name.clone());
-        known.missing.remove(&line.id);
-        known.present.insert(line.id.clone());
-        self.mac.keep(known)?;
+        if out.standing == Standing::On {
+            known.missing.remove(&line.id);
+            known.away.remove(&line.id);
+            known.present.insert(line.id.clone());
+            self.mac.keep(known)?;
+        }
+        let here = Mine { id: line.id.clone(), name: name.clone(), folder, key };
+        if let Some(came) = self.from_shelf(line, &here, answers, clashes, out)? {
+            return Ok(came);
+        }
+        if wanted.commit != line.commit {
+            out.changed.insert(line.id.clone());
+            return Ok(Came::Waits);
+        }
         Ok(Came::Here)
     }
-    fn fetch(&self, line: &LibraryLine, key: &str, workspace: &str) -> Result<()> {
-        let history = self.history();
-        fetch_line(self.cloud, Objects::Library, workspace, &history, key, line.commit.0, self.transfer)
+    fn fetch(&self, wanted: Wanted, key: &str) -> Result<()> {
+        let (whose, workspace) = (Objects::Library(self.workspace), self.workspace.as_str());
+        fetch_line(self.cloud, whose, workspace, &self.history(), key, wanted.commit.0, self.transfer)
     }
     /// `None`: not now.
     fn take(
@@ -365,9 +522,10 @@ impl Syncing<'_> {
         if !self.folders.quiet() {
             return Ok(None);
         }
-        let message = match &line.mac {
-            Some(mac) => format!("Synced from {}", mac.name),
-            None => "Synced".into(),
+        let from = line.yours.as_ref().filter(|yours| yours.commit == line.commit);
+        let (by, message) = match from.and_then(|yours| yours.mac.as_ref()) {
+            Some(mac) => (Author::person(Some(&self.account.name)), format!("Synced from {}", mac.name)),
+            None => (crate::shared::author(&line.by), "Pulled".into()),
         };
         let taken = self.folders.take(&Take {
             root: folder.parent().unwrap_or(folder),
@@ -375,7 +533,7 @@ impl Syncing<'_> {
             key,
             line: workspace,
             choices,
-            by: &Author::person(Some(&self.account.name)),
+            by: &by,
             message: &message,
         });
         let taken = taken.map_err(Error::Here)?;
@@ -385,20 +543,58 @@ impl Syncing<'_> {
         Ok(Some(taken))
     }
 
+    /// Gives the Library the extension in `folder` as `id`: the question it
+    /// waits for, if it does.
+    pub(super) fn add(
+        &self,
+        id: &ExtensionCloudId,
+        name: &ExtensionId,
+        folder: &Path,
+        answers: &Answers,
+        out: &mut Synced,
+    ) -> Result<Option<Asked>> {
+        let key = pm_ext_history::key(folder, name.as_str());
+        let here = Mine { id: id.clone(), name: name.clone(), folder: folder.to_owned(), key };
+        let mut known = self.mac.known()?;
+        for _ in 0..TRIES {
+            let library = out.library.as_ref().ok_or(Error::Unexpected)?;
+            let line = library.extensions.iter().find(|line| line.id == *id);
+            if line.is_some_and(|line| line.removed.is_none()) {
+                break;
+            }
+            if let Some(line) = line
+                && !self.had(&here.key, line.commit.0)?
+            {
+                // It was there, and taken out: this one goes on from it.
+                self.fetch(Wanted { commit: line.commit, tree: line.tree }, &here.key)?;
+                let history = self.history();
+                history.join(&history.lock()?, &here.key, line.commit.0)?;
+            }
+            match self.send(std::slice::from_ref(&here), &mut known, answers, out) {
+                Ok(()) => break,
+                Err(Stop::Moved) => out.library = Some(self.get()?),
+                Err(Stop::Failed(error)) => return Err(error),
+            }
+        }
+        match (out.kept.remove(name), out.asks.pop()) {
+            (Some(Kept::Because(why)), _) => Err(Error::Here(why)),
+            (Some(why), _) => Err(Error::Here(why.words().into())),
+            (None, asked) => Ok(asked),
+        }
+    }
     /// Sends each extension whose files aren't the ones its line has.
     fn send(
         &self,
         mine: &[Mine],
-        workspace: &str,
         known: &mut Known,
         answers: &Answers,
         out: &mut Synced,
     ) -> Step<()> {
-        let mut readers = BTreeMap::new();
+        let (mut readers, mut new_here) = (BTreeMap::new(), vec![]);
         for here in mine {
             let library = out.library.clone().ok_or(Error::Unexpected)?;
             let line = library.extensions.iter().find(|line| line.id == here.id);
-            let (sending, tree) = match self.outgoing(here, line, workspace, out) {
+            let (sending, tree) = match self.outgoing(here, line, out) {
                 Ok(Some(sending)) => sending,
                 Ok(None) => continue,
                 Err(Error::Here(why)) if why == LINE_SAVED => {
@@ -411,6 +607,10 @@ impl Syncing<'_> {
                 }
                 Err(error) => return Err(error.into()),
             };
+            if line.is_none_or(|line| line.removed.is_some()) && !library.people.is_empty() {
+                new_here.push((here, line.cloned(), sending, tree));
+                continue;
+            }
             // Those who read it, and whom the person was never told of.
             let new: Vec<_> = (library.readers.iter())
                 .filter(|x| !x.told && x.extensions.iter().any(|x| x.id == here.id))
@@ -429,37 +629,122 @@ impl Syncing<'_> {
                 ..LibraryPush::default()
             };
             let to = push.extensions[0].to;
-            let mut sent = self.push(&push, out);
+            let mut sent = self.push(&push, None, out);
             if let Err(Stop::Failed(Error::Refused(refusal))) = &sent
                 && let Some(SyncRefusal::NeedsYes { exposures }) = refusal.sync.as_deref()
             {
                 // The guests stay on what they have.
                 out.withheld.extend(exposures.clone());
                 push.withhold = true;
-                sent = self.push(&push, out);
+                sent = self.push(&push, None, out);
             }
             match sent {
                 Ok(()) => {}
+                // Someone came to the workspace just now.
+                Err(Stop::Failed(Error::Refused(refusal))) if refusal.code == "person_required" => {
+                    return Err(Stop::Moved);
+                }
                 Err(Stop::Failed(Error::Refused(refusal)))
                     if refusal.status < 500 && !matches!(&*refusal.code, "plan_required" | "mac_required" | "rate_limited") =>
                 {
-                    let why = match refusal.sync.as_deref() {
-                        Some(SyncRefusal::GuestChange { .. }) => Kept::GuestChange,
-                        Some(SyncRefusal::BadExtension { .. }) => Kept::Blocked(ExtensionTree::new(&here.id, tree)),
-                        _ => Kept::Because(Error::Refused(refusal).to_string()),
-                    };
-                    out.kept.insert(here.name.clone(), why);
+                    out.kept.insert(here.name.clone(), refused(refusal, &here.id, tree));
                     continue;
                 }
                 Err(stop) => return Err(stop),
             }
-            let history = self.history();
-            history.line_accepted(&history.lock().map_err(Error::from)?, &here.key, workspace, to.0).map_err(Error::from)?;
-            known.present.insert(here.id.clone());
-            self.mac.keep(known)?;
-            out.sent.insert(here.name.clone());
+            self.accepted(here, to, known, out)?;
         }
         out.asks.extend(readers.into_values());
+        self.share(new_here, known, answers, out)
+    }
+    /// Sends those the others in the workspace could never use before, all at
+    /// once: the person says yes to them, and signs, in one go.
+    fn share(
+        &self,
+        mut new: Vec<(&Mine, Option<LibraryLine>, LineMove, Sha1)>,
+        known: &mut Known,
+        answers: &Answers,
+        out: &mut Synced,
+    ) -> Step<()> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        let library = out.library.clone().ok_or(Error::Unexpected)?;
+        let extension = |(here, _, _, tree): &(&Mine, _, LineMove, Sha1)| Extension {
+            cloud_id: here.id.clone(),
+            id: here.name.clone(),
+            tree: *tree,
+        };
+        let question = Question::Share {
+            extensions: new.iter().map(extension).collect(),
+            people: LibraryPeople {
+                workspace_id: self.workspace.clone(),
+                name: self.name.into(),
+                people: library.people,
+            },
+        }
+        .ask();
+        if self.person.is_none() || !answers.yes.contains(&question.id) {
+            out.asks.push(question);
+            return Ok(());
+        }
+        for (here, line, sending, _) in &new {
+            self.start(here, line.as_ref(), sending)?;
+        }
+        let mut yes = None;
+        while !new.is_empty() {
+            let push = LibraryPush {
+                extensions: new.iter().map(|(_, _, sending, _)| sending.clone()).collect(),
+                ..LibraryPush::default()
+            };
+            let refusal = match self.push(&push, yes.take(), out) {
+                Ok(()) => {
+                    for (here, _, sending, _) in new {
+                        self.accepted(here, sending.to, known, out)?;
+                    }
+                    return Ok(());
+                }
+                Err(Stop::Failed(Error::Refused(refusal))) if refusal.status < 500 => refusal,
+                Err(stop) => return Err(stop),
+            };
+            let named: Vec<_> = match refusal.sync.as_deref() {
+                Some(SyncRefusal::PersonRequired { extensions }) => {
+                    // Nobody signs for what this doesn't send.
+                    let sent = |new: &NewToTeam| push.extensions.iter().any(|x| x.id == new.id && x.to == new.at);
+                    if !extensions.iter().all(sent) {
+                        return Err(Error::Unexpected.into());
+                    }
+                    let action = Action::ShareExtensions {
+                        workspace: self.workspace.clone(),
+                        extensions: extensions.clone(),
+                    };
+                    yes = Some(self.signed(&action, "let everyone in the workspace use your extensions")?);
+                    continue;
+                }
+                Some(SyncRefusal::GuestChange { extensions }) => extensions.iter().map(|x| x.id.clone()).collect(),
+                Some(SyncRefusal::BadExtension { extensions }) => extensions.clone(),
+                _ => vec![],
+            };
+            if named.is_empty() {
+                return Err(Error::Refused(refusal).into());
+            }
+            new.retain(|(here, _, _, tree)| {
+                let goes = !named.contains(&here.id);
+                if !goes {
+                    out.kept.insert(here.name.clone(), refused(refusal.clone(), &here.id, *tree));
+                }
+                goes
+            });
+        }
+        Ok(())
+    }
+    /// Notes that the line of `here` is at `to` now.
+    fn accepted(&self, here: &Mine, to: Sha1, known: &mut Known, out: &mut Synced) -> Result<()> {
+        let history = self.history();
+        history.line_accepted(&history.lock()?, &here.key, self.workspace.as_str(), to.0)?;
+        known.present.insert(here.id.clone());
+        self.mac.keep(known)?;
+        out.sent.insert(here.name.clone());
         Ok(())
     }
     /// The move that gives the line this folder's files, if it needs one and
@@ -468,13 +753,12 @@ impl Syncing<'_> {
         &self,
         here: &Mine,
         line: Option<&LibraryLine>,
-        workspace: &str,
         out: &mut Synced,
     ) -> Result<Option<(LineMove, Sha1)>> {
-        let history = self.history();
+        let (history, workspace) = (self.history(), self.workspace.as_str());
         let files = read_folder(&here.folder)?;
         let tree = tree_of(&files)?;
-        if line.is_some_and(|line| line.tree.0 == tree && !line.removed) {
+        if line.is_some_and(|line| line.tree.0 == tree && line.removed.is_none()) {
             return Ok(None);
         }
         if !still(&here.folder, files.keys(), self.still) {
@@ -522,10 +806,10 @@ impl Syncing<'_> {
         let history = self.history();
         let objects = history.objects_of(&here.key, &[sending.to.0])?;
         let load = |id| Ok(history.object(&here.key, id)?);
-        send_objects(self.cloud, Objects::Library, &objects, &load, self.transfer)
+        send_objects(self.cloud, Objects::Library(self.workspace), &objects, &load, self.transfer)
     }
-    fn push(&self, push: &LibraryPush, out: &mut Synced) -> Step<()> {
-        match self.transfer.ask(|_| self.cloud.push_library(push)) {
+    fn push(&self, push: &LibraryPush, mut yes: Option<Proof>, out: &mut Synced) -> Step<()> {
+        match self.transfer.ask(|_| self.cloud.push_library(self.workspace, push, yes.take())) {
             Ok(library) => {
                 out.library = Some(library);
                 Ok(())
@@ -566,7 +850,7 @@ impl Syncing<'_> {
         if let Some(mut items) = plan.list {
             items.extend(list.items.iter().filter(|item| unlisted.contains(&item.repo_id)).cloned());
             let store = Some(StoreMove { from: list.revision, items });
-            self.push(&LibraryPush { store, ..LibraryPush::default() }, out)?;
+            self.push(&LibraryPush { store, ..LibraryPush::default() }, None, out)?;
         }
         out.install = plan.install;
         let now: Vec<_> = now.into_values().collect();
@@ -600,6 +884,14 @@ impl Syncing<'_> {
             out.insert(name, StoreItem { repo_id, release, edited });
         }
         Ok((out, unlisted))
+    }
+}
+/// Why the cloud doesn't take `tree` of `id`.
+fn refused(refusal: Refusal, id: &ExtensionCloudId, tree: Sha1) -> Kept {
+    match refusal.sync.as_deref() {
+        Some(SyncRefusal::GuestChange { .. }) => Kept::GuestChange,
+        Some(SyncRefusal::BadExtension { .. }) => Kept::Blocked(ExtensionTree::new(id, tree)),
+        _ => Kept::Because(Error::Refused(refusal).to_string()),
     }
 }
 /// The most lines one push names.

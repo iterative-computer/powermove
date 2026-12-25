@@ -10,7 +10,7 @@ use super::{
 use pm_cloud_client::{
     shared::{self, Answers, Asked, Conflicts, Extension, Joining, NotHere, Question, Reply, Secret, font_clash},
     transfer::Fetched,
-    wire::{library::LibraryReaders, sync::{Exposure, Guests, Reader, Stamp}},
+    wire::{library::Reaches, sync::{Exposure, Guests, Reader, Stamp}},
 };
 use pm_kernel::project_merge::{self, Conflict, ConflictKind};
 use pm_model::PathPart;
@@ -104,7 +104,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
             words
         }
         Question::Joins { workspace, extensions } => joins(workspace, extensions),
-        Question::KeepTogether { extension, readers } => keep_together(extension, readers),
+        Question::KeepTogether { extension, reaches } => keep_together(extension, reaches, Say::Reply(Reply::Yes)),
         Question::Exists { extension, .. } => {
             let mut words = Words::new(
                 format!("The Library Has Another “{}”", called(extension.id.as_str())),
@@ -114,7 +114,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
                 Pick {
                     answer: Say::Reply(Reply::Theirs),
                     title: "Use Theirs".into(),
-                    note: "This project draws with the library’s. Yours stays in your own Library.".into(),
+                    note: "This project draws with the library’s. Yours stays on this Mac.".into(),
                 },
                 Pick {
                     answer: Say::Reply(Reply::Merge),
@@ -238,7 +238,7 @@ pub fn together_or_not<A>(workspace: &str, together: A, separate: A) -> Vec<Pick
             answer: together,
             title: "Keep Together".into(),
             note: format!(
-                "A change to yours or {} reaches the other, and any guests who can read either one.",
+                "A change to yours or {} reaches the other, and everyone who can use either one.",
                 whose(workspace)
             ),
         },
@@ -249,21 +249,24 @@ pub fn together_or_not<A>(workspace: &str, together: A, separate: A) -> Vec<Pick
         },
     ]
 }
-fn keep_together(extension: &str, readers: &[LibraryReaders]) -> Words<Say> {
-    let projects: Vec<&str> = readers.iter().map(|r| r.name.as_str()).collect();
-    let on = match projects.as_slice() {
-        [] => "one of them".to_owned(),
-        some => listed(some),
-    };
+/// Whom a change to either copy of `extension` then reaches.
+pub fn keep_together<A>(extension: &str, reaches: &Reaches, yes: A) -> Words<A> {
     let mut words = Words::new(
         format!("Keep Both Copies of “{}” Together?", called(extension)),
-        format!("A change to either copy reaches the other. Guests on {on} can read one of them, so they get those changes too."),
+        "A change to either copy reaches the other, and with it everyone who can use one of them:",
     );
-    for readers in readers {
-        words = words.rows(&readers.name, people(&readers.guests));
-    }
-    words.yes = Some(("Keep Together", Some(Say::Reply(Reply::Yes))));
+    words.parts = reached(reaches);
+    words.yes = Some(("Keep Together", Some(yes)));
     words
+}
+/// The people of each workspace, and the guests of each project.
+pub fn reached(reaches: &Reaches) -> Vec<Part> {
+    let workspaces = reaches.people.iter().map(|x| Part { heading: x.name.clone(), rows: members(&x.people) });
+    let projects = reaches.readers.iter().map(|x| Part { heading: x.name.clone(), rows: people(&x.guests) });
+    workspaces.chain(projects).filter(|part| !part.rows.is_empty()).collect()
+}
+pub fn members(people: &[Reader]) -> Vec<Row> {
+    people.iter().map(|x| Row::new(&x.name, if x.invited { "Invited" } else { "" }, "")).collect()
 }
 fn guests_read(exposures: &[Exposure]) -> Words<Say> {
     let mut words = Words::new(

@@ -17,16 +17,19 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// One account's Library as this Mac last left it. Written after the thing it
+/// One workspace's Library as this Mac last left it. Written after the thing it
 /// tells of was done: a crash before that finds it done and writes it then.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Known {
     /// This Mac's id while it is one of the Library's.
     pub mac: Option<Uuid>,
-    /// The Library's extensions that are or were in this Mac's: one of them
+    /// The Library's extensions that are or were on this Mac: one of them
     /// that is gone was removed here, any other is new.
     pub present: BTreeSet<ExtensionCloudId>,
+    /// Those the person removed from this Mac alone: they come back only when
+    /// they are added.
+    pub away: BTreeSet<ExtensionCloudId>,
     /// Since when one of them is missing, in seconds.
     pub missing: BTreeMap<ExtensionCloudId, u64>,
     /// Where the lines were when this Mac joined: the person took these.
@@ -70,7 +73,38 @@ pub(super) fn now() -> Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
-/// This Mac, for one account's Library.
+/// This Mac in each workspace's Library: a key and a memory for every one.
+pub struct Macs {
+    profile: PathBuf,
+    account: String,
+    key: Box<dyn Fn(&str) -> Arc<dyn Key> + Send + Sync>,
+}
+impl std::fmt::Debug for Macs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Macs")
+    }
+}
+impl Macs {
+    /// `key`: the one kept under a name, which signs without asking
+    /// (`Enclave::quiet`).
+    pub fn new(
+        profile: &Path,
+        account: &str,
+        key: impl Fn(&str) -> Arc<dyn Key> + Send + Sync + 'static,
+    ) -> Self {
+        Self { profile: profile.to_owned(), account: account.to_owned(), key: Box::new(key) }
+    }
+    pub fn at(&self, workspace: &Uuid) -> ThisMac {
+        let name = format!("{}.{workspace}", self.account);
+        let file: String = Sha256::digest(&name).iter().map(|b| format!("{b:02x}")).collect();
+        ThisMac {
+            account: self.account.clone(),
+            file: self.profile.join("cloud/library").join(file + ".json"),
+            key: (self.key)(&name),
+        }
+    }
+}
+/// This Mac, for one workspace's Library.
 pub struct ThisMac {
     account: String,
     file: PathBuf,
@@ -82,15 +116,6 @@ impl std::fmt::Debug for ThisMac {
     }
 }
 impl ThisMac {
-    /// `key`: one that signs without asking (`Enclave::quiet`).
-    pub fn new(profile: &Path, account: &str, key: Arc<dyn Key>) -> Self {
-        let name: String = Sha256::digest(account).iter().map(|b| format!("{b:02x}")).collect();
-        Self {
-            account: account.to_owned(),
-            file: profile.join("cloud/library").join(name + ".json"),
-            key,
-        }
-    }
     /// Whether it joined and wasn't told otherwise since.
     pub fn joined(&self) -> bool {
         self.known().is_ok_and(|known| known.mac.is_some())
@@ -129,6 +154,6 @@ impl ThisMac {
 impl From<NoKey> for Error {
     fn from(why: NoKey) -> Self {
         eprintln!("[library] this Mac's key: {why:?}");
-        Self::Here("This Mac can’t keep a key of its own, so your Library can’t sync here.".into())
+        Self::Here("This Mac can’t keep a key of its own, so extensions can’t sync here.".into())
     }
 }

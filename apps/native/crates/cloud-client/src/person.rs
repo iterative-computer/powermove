@@ -100,28 +100,26 @@ pub enum Action {
         workspace: Uuid,
         version: ExtensionTree,
     },
-    /// Brings extensions to a team, whose members can then read them.
+    /// Brings extensions to a workspace, whose members can then read them.
     ShareExtensions {
         workspace: Uuid,
         /// Those the push was refused for (`SyncRefusal::PersonRequired`).
         extensions: Vec<NewToTeam>,
     },
-    /// The person's own copy of an extension and a team's change together
-    /// from then on.
+    /// An extension where it is at home and its copy in another workspace
+    /// change together from then on.
     KeepTogether {
-        own: ExtensionCloudId,
-        workspace: Uuid,
-        team: ExtensionCloudId,
-        /// Whom a change then reaches, as shown (`wire::library::shown`).
+        pair: Pair,
+        /// Whom a change then reaches, as shown (`wire::library::Reaches`).
         readers: Vec<String>,
     },
     KeepSeparate {
-        own: ExtensionCloudId,
-        workspace: Uuid,
-        team: ExtensionCloudId,
+        pair: Pair,
     },
-    /// Has a Mac keep the person's Library in step by itself.
+    /// Has a Mac keep the person's part of a workspace's Library in step by
+    /// itself.
     SyncLibrary {
+        workspace: Uuid,
         /// Of the key that Mac signs with from then on.
         fingerprint: String,
         /// Whom a change to the Library reaches, as shown.
@@ -160,6 +158,25 @@ pub enum Action {
         /// The same for each extension's line that starts again.
         lines: Vec<LineMove>,
     },
+}
+/// Two copies of an extension: `id` where it is at home, and `other_id`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pair {
+    pub workspace_id: Uuid,
+    pub id: ExtensionCloudId,
+    pub other_workspace_id: Uuid,
+    pub other_id: ExtensionCloudId,
+}
+impl From<&crate::wire::library::LibraryLink> for Pair {
+    fn from(link: &crate::wire::library::LibraryLink) -> Self {
+        Self {
+            workspace_id: link.workspace_id.clone(),
+            id: link.id.clone(),
+            other_workspace_id: link.other.workspace_id.clone(),
+            other_id: link.other.id.clone(),
+        }
+    }
 }
 impl Action {
     fn name(&self) -> &'static str {
@@ -225,19 +242,14 @@ impl Action {
                 let extensions: Vec<String> = extensions.iter().map(|x| x.to_string()).collect();
                 json!({ "workspaceId": workspace, "extensions": extensions })
             }
-            Self::KeepTogether {
-                own,
-                workspace,
-                team,
-                readers,
-            } => json!({ "id": own, "workspaceId": workspace, "teamId": team, "readers": readers }),
-            Self::KeepSeparate {
-                own,
-                workspace,
-                team,
-            } => json!({ "id": own, "workspaceId": workspace, "teamId": team }),
-            Self::SyncLibrary { fingerprint, readers } => {
-                json!({ "fingerprint": fingerprint, "readers": readers })
+            Self::KeepTogether { pair, readers } => {
+                let mut subject = json!(pair);
+                subject["readers"] = json!(readers);
+                subject
+            }
+            Self::KeepSeparate { pair } => json!(pair),
+            Self::SyncLibrary { workspace, fingerprint, readers } => {
+                json!({ "workspaceId": workspace, "fingerprint": fingerprint, "readers": readers })
             }
             Self::StopLibrarySync { workspace } => json!({ "workspaceId": workspace }),
             Self::RaiseStorageLimit {

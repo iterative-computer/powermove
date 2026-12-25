@@ -59,7 +59,7 @@ fn shown(person: &Person, me: &str) -> Value {
 }
 fn workspace(of: &Workspace) -> Value {
     let mut shown = json!({
-        "id": of.id, "name": of.name, "own": of.default, "role": of.role, "plan": of.plan,
+        "id": of.id, "name": of.name, "role": of.role, "plan": of.plan,
         "canShare": of.hosts && !of.suspended && of.deleted_at.is_none(), "people": of.members,
     });
     if of.deleted_at.is_some() {
@@ -460,20 +460,17 @@ impl Request<'_> {
                 self.project()?;
                 prepared("Pull this project".into(), |to, cx| to.project(cx, Controller::agent_pulls))
             }
-            what @ ("reviewChange" | "useNewest" | "addToLibrary" | "keepTogether") => {
+            what @ ("reviewChange" | "useNewest" | "keepTogether") => {
                 let (what, id) = (what.to_owned(), self.text("extension")?);
-                let together = self.request["together"] == true;
                 let asks = match what.as_str() {
                     "reviewChange" => format!("Add or undo the guest’s change to “{}”", called(&id)),
                     "useNewest" => format!("Use the newest “{}”", called(&id)),
-                    "addToLibrary" => format!("Add “{}” to your Library", called(&id)),
                     _ => format!("Keep your “{}” and the workspace’s together", called(&id)),
                 };
                 prepared(asks, move |to, cx| {
                     to.project(cx, |v, told, cx| match what.as_str() {
                         "reviewChange" => v.agent_reviews(&id, told, cx),
                         "useNewest" => v.agent_uses_newest(&id, told, cx),
-                        "addToLibrary" => v.agent_adds(&id, together, told, cx),
                         _ => v.agent_keeps_together(&id, told, cx),
                     })
                 })
@@ -486,13 +483,33 @@ impl Request<'_> {
                 })
             }
             "library" => {
-                let on = self.request["on"].as_bool();
+                let (on, workspace) = (self.request["on"].as_bool(), self.workspace()?);
+                let whose = super::whose(&workspace.name);
                 let asks = match on {
-                    Some(true) => "Keep your Library the same on all your Macs",
-                    Some(false) => "Stop syncing your Library",
-                    None => "Answer what your Library waits for",
+                    Some(true) => format!("Keep your extensions in {} the same on all your Macs", workspace.name),
+                    Some(false) => format!("Stop syncing {whose} extensions"),
+                    None => format!("Answer what {whose} Library waits for"),
                 };
-                prepared(asks.into(), move |to, cx| super::library::for_agent(on, to.row(), to.at, cx))
+                prepared(asks, move |to, cx| super::library::for_agent(on, &workspace, to.row(), to.at, cx))
+            }
+            what @ ("takeExtension" | "addToWorkspace") => {
+                let (takes, id, workspace) = (what == "takeExtension", self.text("extension")?, self.workspace()?);
+                let together = self.request["together"] == true;
+                let asks = match takes {
+                    true => format!("Use {} “{}” on this Mac", super::whose(&workspace.name), called(&id)),
+                    false => format!("Add “{}” to {}", called(&id), workspace.name),
+                };
+                prepared(asks, move |to, cx| match takes {
+                    true => super::library::take_for_agent(to.row(), &id, &workspace, to.at, cx),
+                    false => super::library::add_to(to.row(), &id, workspace, together, to.at, cx),
+                })
+            }
+            "removeFromWorkspace" => {
+                let id = self.text("extension")?;
+                prepared(format!("Remove “{}” from its workspace", called(&id)), move |to, cx| {
+                    let row = to.row();
+                    super::library::remove_from(row, &id, to.at, cx)
+                })
             }
             "block" => {
                 let (workspace, name, version) = self.extension()?;
@@ -794,7 +811,11 @@ mod tests {
             (&team, json!({"do": "credits"}), "Buy more credits for Studio?"),
             (&team, json!({"do": "storage", "gb": 250}), "Let Studio store up to 250 GB past its plan"),
             (&team, json!({"do": "show"}), "Show Studio"),
-            (&own, json!({"do": "library", "on": true}), "Keep your Library the same on all your Macs"),
+            (&own, json!({"do": "library", "on": true}), "Keep your extensions in Robin’s Workspace the same on all your Macs"),
+            (&team, json!({"do": "library", "on": false}), "Stop syncing Studio’s extensions"),
+            (&own, json!({"do": "takeExtension", "extension": "soft-glow", "workspace": "Studio"}), "Use Studio’s “soft-glow” on this Mac"),
+            (&own, json!({"do": "addToWorkspace", "extension": "soft-glow", "workspace": "Studio"}), "Add “soft-glow” to Studio"),
+            (&own, json!({"do": "removeFromWorkspace", "extension": "soft-glow"}), "Remove “soft-glow” from its workspace"),
         ] {
             let asked = asks(&cloud, link, request.clone());
             assert!(asked.as_ref().is_ok_and(|asked| asked.starts_with(said)), "{request}: {asked:?}");
@@ -851,6 +872,6 @@ mod tests {
         assert!(studio["projects"].as_array().unwrap().iter().any(|project| project["name"] == "Title Sequence"));
         assert_eq!((&studio["billing"]["plan"], studio["storage"]["used"].is_number()), (&json!("aero"), true));
         assert_eq!(studio["blocked"][0]["extension"], "Paper Tear");
-        assert_eq!(read(&cloud, fake::ME, &own, Some("")).unwrap()["own"], true);
+        assert_eq!(read(&cloud, fake::ME, &own, Some("")).unwrap()["name"], "Robin’s Workspace");
     }
 }

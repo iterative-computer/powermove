@@ -7,7 +7,7 @@
 //! list of guests or a clash that changed meanwhile is asked about again.
 use crate::wire::{
     ExtensionCloudId, ExtensionId, Sha1, Sha256,
-    library::LibraryReaders,
+    library::Reaches,
     sync::{Exposure, Guests, Reader},
 };
 use pm_ext_history::Clash;
@@ -27,12 +27,12 @@ pub struct Extension {
     pub id: ExtensionId,
     pub tree: Sha1,
 }
-/// An extension of the person's own Library on its way into a team's.
+/// An extension of this Mac's Library on its way into another workspace's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Joining {
     pub extension: Extension,
-    /// Whether to offer Keep Together ([`Answers::together`]): the person's
-    /// copy isn't kept together with another team's.
+    /// Whether to offer Keep Together ([`Answers::together`]): it is at home
+    /// in a workspace, and isn't kept together with another copy.
     pub can_keep_together: bool,
 }
 /// Something that looks like a password or a key.
@@ -77,11 +77,11 @@ pub enum Question {
         workspace: String,
         extensions: Vec<Joining>,
     },
-    /// Whom a change to either copy then reaches, for an extension the
-    /// person keeps together with a team's. [`Reply::Yes`], signed.
+    /// Whom a change to either copy then reaches, for an extension kept
+    /// together with its copy in this workspace. [`Reply::Yes`], signed.
     KeepTogether {
         extension: String,
-        readers: Vec<LibraryReaders>,
+        reaches: Reaches,
     },
     /// The library has another extension of this name: [`Reply::Theirs`]
     /// uses it, [`Reply::Merge`] merges this one into it.
@@ -139,7 +139,7 @@ pub struct Answers {
     /// By [`Asked::id`].
     pub replies: BTreeMap<String, Reply>,
     /// Of those a yes to [`Question::Joins`] is for, the extensions to keep
-    /// together with the person's own; the others are kept separate.
+    /// together with the one they came from; the others are kept separate.
     pub together: BTreeSet<ExtensionId>,
     /// By the conflict's own id.
     pub project: BTreeMap<String, pm_kernel::project_merge::Choice>,
@@ -169,11 +169,14 @@ impl Question {
                     shown.iter().map(|x| serde_json::from_str(x).unwrap()).collect();
                 json!({ "kind": "joins", "workspace": workspace, "extensions": shown })
             }
-            Self::KeepTogether { extension, readers } => {
-                let readers: Vec<Value> = (readers.iter())
+            Self::KeepTogether { extension, reaches } => {
+                let everyone: Vec<Value> = (reaches.people.iter())
+                    .map(|x| json!({ "name": x.name, "people": people(&x.people) }))
+                    .collect();
+                let readers: Vec<Value> = (reaches.readers.iter())
                     .map(|x| json!({ "projectId": x.project_id, "name": x.name, "guests": people(&x.guests) }))
                     .collect();
-                json!({ "kind": "keepTogether", "extension": extension, "projects": readers })
+                json!({ "kind": "keepTogether", "extension": extension, "workspaces": everyone, "projects": readers })
             }
             Self::Exists {
                 extension,

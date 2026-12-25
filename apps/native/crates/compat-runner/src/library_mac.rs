@@ -1,7 +1,7 @@
-//! The person's own Library at this Mac, for keeping it in step with their
-//! others ([`pm_cloud_client::library`]): its folders through their one
-//! writer, and deleting as Settings does it. What only the running app knows
-//! is a [`Running`].
+//! The Library on this Mac, for keeping it in step with the workspaces its
+//! extensions are at home in ([`pm_cloud_client::library`]): its folders
+//! through their one writer, and deleting as Settings does it. What only the
+//! running app knows is a [`Running`].
 use crate::{
     ext_write::{self, After, Commit, Version, Who},
     shared_mac::{By, no_thread, roomy, take},
@@ -9,10 +9,11 @@ use crate::{
 };
 use pm_cloud_client::{
     Cloud,
-    library::{Folders, Syncing, ThisMac},
+    library::{Folders, Macs, Syncing, note_workspaces},
     person::{Key, Person},
     shared::{Account, Take, Taken},
     transfer::Transfer,
+    wire::{Uuid, people::Workspace},
 };
 use pm_ext_history::History;
 use pm_kernel::KernelHandle;
@@ -60,12 +61,12 @@ pub fn put_back(profile: &Path, id: &str) -> Result<(), String> {
 }
 
 pub struct OwnLibrary {
-    /// Signed for by `mac` ([`Cloud::from_mac`]).
+    /// Signed for by `macs` ([`Cloud::from_macs`]).
     pub cloud: Cloud,
     pub account: Account,
     /// The person's, which asks them.
     pub key: Arc<dyn Key>,
-    pub mac: Arc<ThisMac>,
+    pub macs: Arc<Macs>,
     pub profile: PathBuf,
     pub kernel: KernelHandle,
     pub app: Arc<dyn Running>,
@@ -73,11 +74,26 @@ pub struct OwnLibrary {
     pub still: Duration,
 }
 impl OwnLibrary {
+    /// The workspaces with a Library to read, the one made with the account
+    /// first. Blocking.
+    pub fn workspaces(&self) -> pm_cloud_client::Result<Vec<Workspace>> {
+        let mut all = self.transfer.ask(|_| self.cloud.workspaces())?;
+        note_workspaces(&self.profile, &self.account.id, &all)?;
+        all.retain(|x| x.deleted_at.is_none() && !x.suspended);
+        all.sort_by_key(|x| !x.default);
+        Ok(all)
+    }
+    /// The one of `all` the list of Store extensions goes with.
+    pub fn with_store<'w>(&self, all: &'w [Workspace]) -> Option<&'w Uuid> {
+        all.iter().map(|x| &x.id).find(|id| self.macs.at(id).joined())
+    }
     /// Blocks as long as `work` does, on a thread of its own: never on the
-    /// main thread.
+    /// main thread. `store`: as [`Syncing::store`].
     pub fn with<T: Send>(
         &self,
         by: By,
+        workspace: &Workspace,
+        store: bool,
         work: impl FnOnce(&Syncing<'_>) -> pm_cloud_client::Result<T> + Send,
     ) -> pm_cloud_client::Result<T> {
         roomy(|| {
@@ -87,11 +103,14 @@ impl OwnLibrary {
                 key: &*self.key,
             };
             work(&Syncing {
+                workspace: &workspace.id,
+                name: &workspace.name,
+                store,
                 cloud: &self.cloud,
                 profile: &self.profile,
                 account: &self.account,
                 person: (by == By::Person).then_some(person),
-                mac: &self.mac,
+                mac: &self.macs.at(&workspace.id),
                 folders: self,
                 transfer: &self.transfer,
                 still: self.still,

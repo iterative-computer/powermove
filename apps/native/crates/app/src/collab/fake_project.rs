@@ -11,7 +11,7 @@ use pm_cloud_client::{
     transfer::{Fetched, Transfer},
     wire::{
         ExtensionCloudId, ExtensionId, Sha1,
-        library::LibraryReaders,
+        library::Reaches,
         people::Role,
         sync::{Exposure, Guests, Stamp},
     },
@@ -102,13 +102,15 @@ fn question(state: &str) -> Option<Question> {
             ],
         },
         "keep-together" => {
-            let readers: LibraryReaders = serde_json::from_value(json!({
-                "projectId": super::fake::id(21), "name": "Spring Campaign",
-                "guests": [{"id": "kit", "name": "Kit Lindqvist", "invited": false}],
-                "workspaceId": super::fake::id(1), "extensions": [], "told": false,
+            let reaches: Reaches = serde_json::from_value(json!({
+                "people": [{"workspaceId": super::fake::id(2), "name": "Studio",
+                    "people": [{"id": "ana", "name": "Ana Reyes", "invited": false}]}],
+                "readers": [{"projectId": super::fake::id(21), "name": "Spring Campaign",
+                    "guests": [{"id": "kit", "name": "Kit Lindqvist", "invited": false}],
+                    "workspaceId": super::fake::id(1), "extensions": [], "told": false}],
             }))
-            .expect("readers");
-            Question::KeepTogether { extension: "kinetic-type".into(), readers: vec![readers] }
+            .expect("whom it reaches");
+            Question::KeepTogether { extension: "kinetic-type".into(), reaches }
         }
         "exists" => Question::Exists {
             extension: extension(72, "soft-glow"),

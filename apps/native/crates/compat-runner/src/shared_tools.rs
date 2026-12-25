@@ -217,6 +217,16 @@ pub fn library(library: &Syncing<'_>, args: &Value) -> pm_mcp::Result<Value> {
         ..library::Answers::default()
     };
     let synced = library.sync(&answers).map_err(|e| pm_mcp::Error::invalid(e.to_string()))?;
+    let lines = synced.library.as_ref().map_or(&[][..], |library| &library.extensions);
+    let named = |ids: &std::collections::BTreeSet<_>, by: bool| -> Vec<Value> {
+        let those = lines.iter().filter(|line| ids.contains(&line.id));
+        those
+            .map(|line| match by {
+                true => json!({ "id": line.extension_id, "by": line.by.user.as_ref().map(|who| &who.name) }),
+                false => json!(line.extension_id),
+            })
+            .collect()
+    };
     let kept = |why: &Kept| match why {
         Kept::Secrets(found) => {
             let files: Vec<_> = found.iter().map(|secret| &secret.file).collect();
@@ -225,6 +235,7 @@ pub fn library(library: &Syncing<'_>, args: &Value) -> pm_mcp::Result<Value> {
         Kept::GuestChange => json!("holds a guest’s change that the person adds or undoes"),
         Kept::Blocked(_) => json!("this version was blocked"),
         Kept::StoreHasName => json!("the Store’s extension of that name is on this Mac"),
+        Kept::TakenOut => json!("someone removed it from the workspace; it stays on this Mac"),
         Kept::Because(why) => json!(why),
     };
     let (conflicts, others): (Vec<_>, Vec<_>) = (synced.asks.iter())
@@ -233,6 +244,8 @@ pub fn library(library: &Syncing<'_>, args: &Value) -> pm_mcp::Result<Value> {
         all.into_iter().map(|asked| asked.question.show()).collect()
     };
     let mut said = json!({
+        "workspace": library.name,
+        "id": library.workspace,
         "status": match synced.standing {
             Standing::Off | Standing::Elsewhere => "off",
             Standing::Paused => "paused",
@@ -244,11 +257,12 @@ pub fn library(library: &Syncing<'_>, args: &Value) -> pm_mcp::Result<Value> {
         "arrived": synced.arrived,
         "removed": synced.removed,
         "notSent": synced.kept.iter().map(|(id, why)| (id.to_string(), kept(why))).collect::<serde_json::Map<_, _>>(),
+        "changed": named(&synced.changed, true),
+        "notHere": named(&synced.elsewhere, false),
         "fromStore": synced.install.len(),
         "later": synced.later,
         "conflicts": shown(conflicts),
         "questions": shown(others),
-        "note": NOTE,
     });
     if said["status"] == "off" || synced.asks.iter().any(|asked| !matches!(asked.question, library::Question::Conflicts(_))) {
         said["person"] = json!(PERSON);

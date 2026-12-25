@@ -1319,8 +1319,8 @@ pub fn payers(cx: &App) -> Option<crate::collab::payer::Payers> {
 /// Shared projects' calls over the same session, for a worker to make.
 /// `None` until the account service has started.
 pub fn shared_projects(cx: &App) -> Option<pm_cloud_client::Cloud> {
-    // The person's own lines move from a Mac that keeps their Library.
-    let mac = crate::library_sync::this_mac(cx);
+    // What a person syncs moves only from a Mac that keeps it in step.
+    let macs = crate::library_sync::macs(cx);
     let cloud = cx.try_global::<Cloud>()?;
     let transport = pm_compat_runner::cloud_transport::AccountTransport::new(
         cloud.origin,
@@ -1328,8 +1328,8 @@ pub fn shared_projects(cx: &App) -> Option<pm_cloud_client::Cloud> {
         env!("CARGO_PKG_VERSION"),
     );
     let calls = pm_cloud_client::Cloud::new(std::sync::Arc::new(transport));
-    Some(match mac {
-        Some(mac) => calls.from_mac(mac),
+    Some(match macs {
+        Some(macs) => calls.from_macs(macs),
         None => calls,
     })
 }

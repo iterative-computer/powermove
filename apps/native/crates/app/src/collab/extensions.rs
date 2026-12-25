@@ -196,12 +196,8 @@ pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Va
             let row = row(used, "held", "An Earlier Version".into(), "This project keeps its own copy. Changes to the library don’t reach it.");
             rows.push(button(row, "use-newest", "Use the Newest…", &used.cloud_id));
         }
-        if used.team && !used.shadows && !guest {
-            let row = row(used, "add", "Your Library".into(), &format!("{} library has it. Yours doesn’t.", super::whose(whose)));
-            rows.push(button(row, "add-to-mine", "Add to My Library…", &used.cloud_id));
-        }
         if used.shadows && workspace.is_some() {
-            let detail = format!("You have another “{}” in your Library. This project uses {}.", self::called(&used.id), super::whose(whose));
+            let detail = format!("You have another “{}” on this Mac. This project uses {}.", self::called(&used.id), super::whose(whose));
             rows.push(row(used, "shadows", "Same Name as Yours".into(), &detail));
         }
         if owner && workspace.is_some() && used.tree.is_some() && !blocked(&used.id) {
@@ -287,8 +283,7 @@ impl Controller {
     pub(crate) fn workspaces_fact(&self, cx: &App) -> Value {
         let mut fact = super::settings::fact(cx);
         if let Some(all) = fact["rows"].as_array_mut() {
-            // Over the Macs it is about.
-            all.splice(0..0, super::library::rows(cx));
+            all.extend(super::library::rows(cx));
         }
         if self.sync.used.is_empty() {
             return fact;
@@ -313,7 +308,6 @@ impl Controller {
                 self.review_change(id, cx);
             }
             Some("workspaces.use-newest") => self.ask_for_newest(id, cx),
-            Some("workspaces.add-to-mine") => self.ask_to_add(id, true, cx),
             Some("workspaces.block") => self.ask_to_block(id, cx),
             _ => return false,
         }
@@ -346,12 +340,6 @@ impl Controller {
     pub(super) fn agent_uses_newest(&mut self, id: &str, told: Told, cx: &mut Context<Self>) {
         let held = self.used_as(id, |used| used.own_copy);
         self.for_agent(held, "This project already uses the newest version of that extension.", told, cx, Self::ask_for_newest);
-    }
-    pub(super) fn agent_adds(&mut self, id: &str, together: bool, told: Told, cx: &mut Context<Self>) {
-        let theirs = self.used_as(id, |used| used.team && !used.shadows);
-        self.for_agent(theirs, "This project has no extension of its workspace’s with that id that could be added.", told, cx, |v, id, cx| {
-            v.ask_to_add(id, together, cx)
-        });
     }
     pub(super) fn agent_keeps_together(&mut self, id: &str, told: Told, cx: &mut Context<Self>) {
         let theirs = self.used_as(id, |used| used.team);
@@ -431,41 +419,6 @@ impl Controller {
         })
         .detach();
     }
-    /// A team's extension for the person's other projects too.
-    fn ask_to_add(&mut self, id: ExtensionCloudId, together: bool, cx: &mut Context<Self>) {
-        let whose = self.shared_workspace(cx).unwrap_or_else(|| "The workspace".into());
-        let mut words = Words::new(
-            format!("Add “{}” to Your Library?", self.called(&id)),
-            "You get a copy of your own, for all your projects.",
-        );
-        words.options = super::asking::together_or_not(&whose, true, false);
-        words.chosen = words.options.iter().position(|option| option.answer == together).unwrap_or_default();
-        words.yes = Some(("Add", None));
-        let told = std::mem::take(&mut self.sync.agent);
-        let (at, this) = (self.at_extensions(&told, cx), cx.entity().downgrade());
-        cx.defer(move |cx| {
-            let asks = at.clone();
-            ask_sheet::open(words, &at, cx, move |said, cx| {
-                let Said::Answer(together) = said else { return };
-                let add = move |told: Told, cx: &mut App| {
-                    let ask = Ask::AddToMine(id, together, Answers::default());
-                    let _ = this.update(cx, |v, cx| v.telling(told, cx, |v, cx| v.ask_cloud(ask, cx)));
-                };
-                if !together {
-                    return add(told, cx);
-                }
-                // The person signs for what then reaches both.
-                let window = asks.window.clone();
-                super::person::ready(asks, cx, move |ready, cx| match ready {
-                    Ok(()) => add(told, cx),
-                    Err(why) => {
-                        told.failed(&why);
-                        refused("Nothing was changed.", &why, &window)
-                    }
-                });
-            });
-        });
-    }
     fn ask_cloud(&mut self, ask: Ask, cx: &mut Context<Self>) {
         if !self.share(ask, cx) {
             const WHY: &str = "Sign in, and wait for a push or a pull of this project to end. Then try again.";
@@ -536,10 +489,9 @@ mod tests {
         let shown = fact(&[used(false, false)], Some(&state(Role::Guest, false)), Some("Studio"));
         let outside = json!([{"id": "soft-glow", "name": "soft-glow", "about": null, "contributes": null}]);
         assert_eq!(shown, json!({"rows": [], "from": {"soft-glow": "Studio"}, "outside": outside}));
-        // A member can have it for their other projects, unless they have
-        // one of that name.
+        // Having it for other projects too is on its page, from its workspace.
         let shown = fact(&[used(false, false)], Some(&state(Role::Member, false)), Some("Studio"));
-        assert_eq!(shown["rows"][0]["action"], "workspaces.add-to-mine");
+        assert_eq!(shown["rows"], json!([]));
         let shown = fact(&[used(false, true)], Some(&state(Role::Member, false)), Some("Studio"));
         assert_eq!(shown["rows"].as_array().unwrap().len(), 1);
         assert_eq!(shown["rows"][0]["action"], Value::Null);

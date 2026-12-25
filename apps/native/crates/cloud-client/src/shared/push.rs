@@ -527,32 +527,37 @@ impl Shared<'_> {
         if new.is_empty() {
             return Ok(new);
         }
-        let (own, registry) = (self.is_own(link)?, self.registry()?);
+        let registry = self.registry()?;
         for new in &mut new {
             let Some(found) = registry.find(&new.loaded.folder) else {
                 continue;
             };
             let workspace = link.workspace.as_str();
             new.elsewhere = match found.place {
-                // Kept together with this team's, it is this team's.
+                // Kept together with this library's, it is this library's.
                 Place::Library => match in_team(&registry, workspace, &found.cloud_id) {
                     Some(team) => team != new.loaded.cloud_id,
-                    None => found.cloud_id != new.loaded.cloud_id || !own,
+                    None => {
+                        found.cloud_id != new.loaded.cloud_id
+                            || registry.home(&found.cloud_id) != Some(workspace)
+                    }
                 },
                 Place::Team { workspace: of } => of != workspace,
                 // A copy held here goes by the id of what it is a copy of.
                 Place::Project { .. } => match registry.workspace(self.id()) {
                     Some(of) if registry.team(of, &found.cloud_id).is_some() => of != workspace,
-                    _ => registry.library_folder(None, &found.cloud_id).is_some() && !own,
+                    _ => {
+                        registry.library_folder(None, &found.cloud_id).is_some()
+                            && registry.home(&found.cloud_id) != Some(workspace)
+                    }
                 },
             };
         }
         Ok(new)
     }
     /// Extensions this library hasn't: each goes there as a copy of its own,
-    /// for its members to read from then on, so in a team that waits for a
-    /// yes. One a guest brings stays the project's alone, as one of a team's
-    /// does in the person's own workspace. True when anything did.
+    /// for its members to read from then on, which waits for a yes. One a guest
+    /// brings stays the project's alone. True when anything did.
     fn joins(&self, link: &Link, refs: &Refs, uses: &Uses, push: Push<'_>) -> Step<bool> {
         if uses.joining.is_empty() {
             self.use_instead(link, &[])?;
@@ -569,7 +574,7 @@ impl Shared<'_> {
             })
         };
         new.retain(|new| !new.elsewhere || !there(new.loaded));
-        let held = refs.role.is_guest() || self.is_own(link)?;
+        let held = refs.role.is_guest();
         if !held && !new.is_empty() {
             let all = new.iter().map(|new| new.extension.clone()).collect();
             push.answers.reply(self.joining(link, all)?)?;
@@ -694,7 +699,7 @@ impl Shared<'_> {
         let moved = loop {
             // One whose answer got lost needs no second yes: it landed.
             let answer =
-                self.transfer.ask(|_| self.cloud.push(&link.project, &request, yes.take()));
+                self.transfer.ask(|_| self.cloud.push(&link.workspace, &link.project, &request, yes.take()));
             let refused = match answer {
                 Ok(refs) => break refs,
                 Err(Error::Refused(refusal)) => refusal,

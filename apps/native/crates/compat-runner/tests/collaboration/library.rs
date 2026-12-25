@@ -1,9 +1,11 @@
-//! One person's Library on their Macs, kept the same through the real server.
+//! Workspaces' Libraries on people's Macs, kept the same through the real
+//! server.
 use super::*;
 use pm_cloud_client::{
     Failed, Moved, Reply as Answer, Request, Transport,
-    library::{self, Kept, Question, Standing, Synced, ThisMac, Turned},
-    wire::{Sha1, sync::ExtensionTree},
+    library::{self, Brought, Kept, Macs, Question, Standing, Synced, Syncing, Turned},
+    person::Key,
+    wire::{Sha1, library::Library, sync::ExtensionTree},
 };
 use pm_compat_runner::library_mac::{OwnLibrary, Running, put_back};
 use pm_ext_history::{Choice, History};
@@ -14,8 +16,8 @@ type Answers = library::Answers;
 /// The app at one Mac, as its Library sees it.
 #[derive(Default)]
 pub struct Own {
-    /// The Mac's own, beside the person's.
-    key: Arc<Pretend>,
+    /// The Mac's own by name, one for each workspace, beside the person's.
+    keys: Arc<Mutex<BTreeMap<String, Arc<Pretend>>>>,
     /// The app quits at the step this many from now; 0: it doesn't.
     quits: AtomicUsize,
     /// Someone plays.
@@ -63,9 +65,25 @@ impl Deref for Open {
     }
 }
 
+impl Open {
+    fn with_in<T: Send>(
+        &self,
+        workspace: &Uuid,
+        by: By,
+        work: impl FnOnce(&Syncing<'_>) -> pm_cloud_client::Result<T> + Send,
+    ) -> pm_cloud_client::Result<T> {
+        let all = self.workspaces()?;
+        let store = self.with_store(&all).is_none_or(|id| id == workspace);
+        let workspace = all.iter().find(|x| x.id == *workspace).unwrap();
+        self.with(by, workspace, store, work)
+    }
+}
+
 impl MacAt {
-    pub fn this_mac(&self) -> Arc<ThisMac> {
-        Arc::new(ThisMac::new(&self.profile(), &self.1.account.id, self.5.key.clone()))
+    pub fn macs(&self) -> Arc<Macs> {
+        let keys = self.5.keys.clone();
+        let key = move |name: &str| -> Arc<dyn Key> { keys.lock().unwrap().entry(name.to_owned()).or_default().clone() };
+        Arc::new(Macs::new(&self.profile(), &self.1.account.id, key))
     }
     pub fn own(&self) -> Open {
         let app = self.app();
@@ -73,7 +91,7 @@ impl MacAt {
             cloud: self.cloud(),
             account: self.1.account.clone(),
             key: self.3.clone(),
-            mac: self.this_mac(),
+            macs: self.macs(),
             profile: self.profile(),
             kernel: app.actor.handle(),
             app: Arc::new(Window(self.5.clone())),
@@ -81,6 +99,27 @@ impl MacAt {
             still: Duration::ZERO,
         };
         Open(own, app)
+    }
+    /// `work` on the Library of `workspace`, as the app does it.
+    pub fn with_in<T: Send>(
+        &self,
+        workspace: &Uuid,
+        by: By,
+        work: impl FnOnce(&Syncing<'_>) -> pm_cloud_client::Result<T> + Send,
+    ) -> pm_cloud_client::Result<T> {
+        self.own().with_in(workspace, by, work)
+    }
+    /// The same for the workspace made with the account.
+    pub fn with<T: Send>(
+        &self,
+        by: By,
+        work: impl FnOnce(&Syncing<'_>) -> pm_cloud_client::Result<T> + Send,
+    ) -> pm_cloud_client::Result<T> {
+        self.with_in(&self.1.workspace, by, work)
+    }
+    /// That Library as the cloud has it.
+    pub fn shelf(&self) -> Library {
+        self.cloud().library(&self.1.workspace).unwrap()
     }
     /// Another Mac of the same person's, approved at this one.
     fn another(&self, world: &World) -> MacAt {
@@ -97,14 +136,17 @@ impl MacAt {
     }
     /// Turns it on, and says what was asked.
     fn turn_on(&self) -> Question {
-        let on = |answers: &Answers| self.own().with(By::Person, |library| library.turn_on(answers)).unwrap();
+        self.turn_on_in(&self.1.workspace)
+    }
+    fn turn_on_in(&self, workspace: &Uuid) -> Question {
+        let on = |answers: &Answers| self.with_in(workspace, By::Person, |library| library.turn_on(answers)).unwrap();
         let Turned::Ask(asked) = on(&Answers::default()) else { panic!("on, and nobody asked") };
         let yes = Answers { yes: [asked.id].into(), ..Answers::default() };
         assert!(matches!(on(&yes), Turned::On));
         asked.question
     }
     fn sync_with(&self, answers: &Answers) -> Synced {
-        self.own().with(By::Person, |library| library.sync(answers)).unwrap()
+        self.with(By::Person, |library| library.sync(answers)).unwrap()
     }
     fn sync(&self) -> Synced {
         self.sync_with(&Answers::default())
@@ -163,7 +205,7 @@ fn two_libraries_become_one_and_neither_loses_anything() {
     laptop.extension("diary", &[("index.js", "// notes")]);
     // Nothing goes by itself before someone said so.
     assert_eq!(desk.sync().standing, Standing::Off);
-    assert!(desk.cloud().library().unwrap().extensions.is_empty());
+    assert!(desk.shelf().extensions.is_empty());
 
     let asked = desk.turn_on();
     assert!(matches!(asked, Question::TurnOn { ref macs, extensions: 0, .. } if macs.is_empty()), "{asked:?}");
@@ -228,7 +270,7 @@ fn what_two_macs_change_while_offline_merges_or_is_asked_about() {
     assert!(desk.synced().arrived.is_empty());
     // An agent may choose.
     let args = json!({ "extensions": { &clashed[0].1[0].id: "ours" } });
-    let agent = |args: &Value| laptop.own().with(By::Agent, |library| Ok(pm_compat_runner::shared_tools::library(library, args))).unwrap().unwrap();
+    let agent = |args: &Value| laptop.with(By::Agent, |library| Ok(pm_compat_runner::shared_tools::library(library, args))).unwrap().unwrap();
     assert_eq!(agent(&json!({}))["status"], "conflicts");
     assert_eq!(agent(&args)["status"], "synced");
     desk.synced();
@@ -248,7 +290,7 @@ fn what_two_macs_change_while_offline_merges_or_is_asked_about() {
     laptop.change("glow", "// half a li");
     let mut library = laptop.own();
     library.0.still = Duration::from_secs(60);
-    let synced = library.with(By::Person, |library| library.sync(&Answers::default())).unwrap();
+    let synced = library.with_in(&laptop.1.workspace, By::Person, |library| library.sync(&Answers::default())).unwrap();
     assert!(synced.later && synced.sent.is_empty(), "{synced:?}");
 }
 
@@ -306,7 +348,7 @@ fn one_removed_goes_everywhere_unless_it_was_changed_meanwhile() {
 
     // A Library that can't be read is no removal of all of it.
     fs::rename(&extensions, desk.profile().join("away")).unwrap();
-    assert!(desk.own().with(By::Person, |library| library.sync(&Answers::default())).is_err());
+    assert!(desk.with(By::Person, |library| library.sync(&Answers::default())).is_err());
     fs::rename(desk.profile().join("away"), &extensions).unwrap();
     desk.synced();
     laptop.synced();
@@ -331,14 +373,14 @@ fn a_plan_that_ends_stops_it_and_loses_nothing() {
     desk.change("glow", "// one, better\n\n\n\n// two\n");
     laptop.change("glow", "// one\n\n\n\n// two, better\n");
     laptop.deletes("beam");
-    let before = desk.cloud().library().unwrap().extensions;
+    let before = desk.shelf().extensions;
     for mac in [&desk, &laptop] {
         let (had, synced) = (mac.all(), mac.sync());
         assert_eq!(synced.standing, Standing::Paused);
         assert!(synced.sent.is_empty() && synced.arrived.is_empty() && synced.removed.is_empty());
         assert_eq!(mac.all(), had);
     }
-    assert_eq!(desk.cloud().library().unwrap().extensions, before);
+    assert_eq!(desk.shelf().extensions, before);
     plan(Some("aero"));
     for mac in [&desk, &laptop, &desk] {
         mac.synced();
@@ -349,7 +391,7 @@ fn a_plan_that_ends_stops_it_and_loses_nothing() {
 
     // Stopped by the person: each Mac keeps what it has, and removes nothing
     // when it is turned on again.
-    desk.own().with(By::Person, |library| library.turn_off()).unwrap();
+    desk.with(By::Person, |library| library.turn_off()).unwrap();
     assert_eq!(laptop.sync().standing, Standing::Off);
     desk.deletes("glow");
     for mac in [&desk, &laptop] {
@@ -384,8 +426,8 @@ fn a_secret_stays_on_its_mac() {
     laptop.synced();
     assert_eq!(laptop.library("glow", "index.js"), "const key = settings.key;\n");
     assert!(desk.remembers("glow", "sk_live") && !laptop.remembers("glow", "sk_live"));
-    let line = desk.cloud().library().unwrap().extensions.into_iter().find(|line| line.extension_id.as_str() == "glow");
-    let past = desk.cloud().library_history(&line.unwrap().id, None).unwrap().commits;
+    let line = desk.shelf().extensions.into_iter().find(|line| line.extension_id.as_str() == "glow");
+    let past = desk.cloud().library_history(&desk.1.workspace, &line.unwrap().id, None).unwrap().commits;
     assert_eq!(past.len(), 1, "{past:?}");
 }
 
@@ -414,7 +456,7 @@ fn a_mac_let_in_by_email_is_asked_about_once() {
         assert!(!mac.profile().join("extensions/extra").exists());
         let yes = Answers { yes: [asked.id.clone()].into(), ..Answers::default() };
         // Not an agent's to say.
-        let agent = mac.own().with(By::Agent, |library| library.sync(&yes)).unwrap();
+        let agent = mac.with(By::Agent, |library| library.sync(&yes)).unwrap();
         assert_eq!(agent.asks.len(), 1);
         assert_eq!(mac.library("glow", "index.js"), TWO);
         assert!(mac.sync_with(&yes).settled());
@@ -440,7 +482,7 @@ fn store_extensions_are_listed_and_never_sent() {
     let there = laptop.sync();
     let [item] = &there.install[..] else { panic!("{there:?}") };
     assert_eq!((item.repo_id.as_str(), item.release.as_str()), (&*id(1), &*id(2)));
-    assert!(laptop.all().is_empty() && desk.cloud().library().unwrap().extensions.is_empty());
+    assert!(laptop.all().is_empty() && desk.shelf().extensions.is_empty());
     // Installed there the Store's way, and removed here.
     install(&laptop);
     laptop.synced();
@@ -486,8 +528,8 @@ fn a_link_follows_the_person_and_ends_on_all_their_macs() {
     assert_eq!(bo.cloud().refs(&two.link()).unwrap().extensions.len(), 1);
 
     // Ended on one Mac, it has ended on the other.
-    let links = desk.cloud().library().unwrap().links;
-    laptop.own().with(By::Person, |library| library.keep_separate(&links[0].id)).unwrap();
+    let links = desk.shelf().links;
+    laptop.with(By::Person, |library| library.keep_separate(&pm_cloud_client::person::Pair::from(&links[0]))).unwrap();
     desk.synced();
     desk.change("glow", "// Sam's alone\n");
     one.edit(|project| project["name"] = json!("Show"));
@@ -517,7 +559,7 @@ fn a_blocked_version_stops_on_every_mac() {
         let registry = Registry::read(&mac.profile()).unwrap();
         registry.is_blocked(&mac.profile().join("extensions/glow"))
     };
-    let line = desk.cloud().library().unwrap().extensions.remove(0);
+    let line = desk.shelf().extensions.remove(0);
     let version = ExtensionTree::new(&line.id, Sha1(line.tree.0));
     desk.cloud().block(&desk.1.workspace, &version).unwrap();
     for mac in [&desk, &laptop] {
@@ -531,7 +573,7 @@ fn a_blocked_version_stops_on_every_mac() {
     let synced = desk.sync();
     let Kept::Blocked(repaired) = &synced.kept[&line.extension_id] else { panic!("{:?}", synced.kept) };
     assert!(blocked(&desk));
-    desk.own().with(By::Person, |library| library.allow(repaired)).unwrap();
+    desk.with(By::Person, |library| library.allow(repaired)).unwrap();
     desk.synced();
     laptop.synced();
     assert!(!blocked(&desk) && !blocked(&laptop));
@@ -552,7 +594,8 @@ fn guests_of_a_project_are_named_before_a_change_reaches_them() {
     one.push_as(Some(&desk.1.workspace), |_| None);
     one.share_with(&desk, &ada);
     let two = ada.join("show");
-    let Question::TurnOn { readers, .. } = desk.turn_on() else { panic!() };
+    let Question::TurnOn { reaches, .. } = desk.turn_on() else { panic!() };
+    let readers = reaches.readers;
     assert_eq!((&*readers[0].name, &*readers[0].guests[0].name), ("show", "Ada"));
     desk.synced();
     desk.change("glow", "// one, better\n\n\n\n// two\n");
@@ -647,10 +690,229 @@ fn a_quit_or_a_lost_answer_at_any_step_loses_nothing() {
     // The cloud did it, and its answer never came.
     for how in ["busy", "cut"] {
         laptop.change("glow", &format!("// {how}\n"));
-        world.does("spoil", json!({ "path": "/v2/library/push", "times": 1, "how": how }));
-        let _ = laptop.own().with(By::Person, |library| library.sync(&Answers::default()));
+        world.does("spoil", json!({ "path": format!("/v2/workspaces/{}/library/push", desk.1.workspace), "times": 1, "how": how }));
+        let _ = laptop.with(By::Person, |library| library.sync(&Answers::default()));
         laptop.synced();
         desk.synced();
         assert_eq!(desk.library("glow", "index.js"), format!("// {how}\n"));
     }
+}
+
+// ── Several people in one workspace ─────────────────────────────────────────
+
+impl MacAt {
+    fn sync_in(&self, workspace: &Uuid, answers: &Answers) -> Synced {
+        self.with_in(workspace, By::Person, |library| library.sync(answers)).unwrap()
+    }
+    /// Gives `workspace` the extension `id` of this Mac, and says what was
+    /// asked on the way.
+    fn bring(&self, id: &str, workspace: &Uuid, together: bool) -> Vec<Question> {
+        let own = library::homes(&self.profile()).unwrap()[&ExtensionId::new(id).unwrap()].0.clone();
+        let (mut answers, mut asked) = (Answers::default(), vec![]);
+        loop {
+            match self.with_in(workspace, By::Person, |library| library.bring(&own, together, &answers)).unwrap() {
+                Brought::Done => return asked,
+                Brought::Ask(one) => {
+                    assert!(answers.yes.insert(one.id), "asked twice");
+                    asked.push(one.question);
+                }
+            }
+        }
+    }
+    /// The newest version of `id` in `workspace`, as an answer that takes it.
+    fn taking(&self, workspace: &Uuid, id: &str) -> Answers {
+        let lines = self.cloud().library(workspace).unwrap().extensions;
+        let line = lines.into_iter().find(|line| line.extension_id.as_str() == id).unwrap();
+        Answers { take: [(line.id, line.commit)].into(), ..Answers::default() }
+    }
+    fn has(&self, id: &str) -> bool {
+        self.profile().join("extensions").join(id).exists()
+    }
+}
+/// Sam's and Bo's Macs, and the workspace both are in.
+fn studio() -> (World, MacAt, MacAt, Uuid) {
+    let world = World::start();
+    let sam = MacAt::new(&world, &world.person("Sam", Some("aero")));
+    let bo = MacAt::new(&world, &world.person("Bo", None));
+    let studio = team(&world, &sam, &[&bo]);
+    (world, sam, bo, studio)
+}
+
+#[test]
+fn what_others_change_waits_until_the_person_takes_it() {
+    let (world, sam, bo, studio) = studio();
+    sam.extension("glow", &[("index.js", TWO)]);
+    sam.sync();
+    // On this Mac only, it goes there itself, once Sam saw who can use it.
+    let asked = sam.bring("glow", &studio, true);
+    let [Question::Share { extensions, people }] = &asked[..] else { panic!("{asked:?}") };
+    assert_eq!((extensions[0].id.as_str(), &*people.people[0].name), ("glow", "Bo"));
+    assert_eq!(library::homes(&sam.profile()).unwrap()[&extensions[0].id].1.as_ref(), Some(&studio));
+
+    let (none, take) = (Answers::default(), bo.taking(&studio, "glow"));
+    let there = bo.sync_in(&studio, &none);
+    assert_eq!((there.elsewhere.len(), there.standing, bo.has("glow")), (1, Standing::Off, false));
+    // Not an agent's to take.
+    bo.with_in(&studio, By::Agent, |library| library.sync(&take)).unwrap();
+    assert!(!bo.has("glow"));
+    assert_eq!(ids(&bo.sync_in(&studio, &take).arrived), ["glow"]);
+    assert_eq!(bo.library("glow", "index.js"), TWO);
+
+    // In step on both, and still nobody's change starts to run at the other.
+    for mac in [&sam, &bo] {
+        let Question::TurnOn { workspace, reaches, .. } = mac.turn_on_in(&studio) else { panic!() };
+        assert_eq!((&*workspace, reaches.people[0].people.len()), ("Studio", 1));
+        assert!(mac.sync_in(&studio, &none).settled());
+    }
+    bo.change("glow", "// one, better\n\n\n\n// two\n");
+    assert_eq!(ids(&bo.sync_in(&studio, &none).sent), ["glow"]);
+    let waits = sam.sync_in(&studio, &none);
+    assert_eq!((waits.changed.len(), waits.settled()), (1, false));
+    assert_eq!(sam.library("glow", "index.js"), TWO);
+    // What Sam changes meanwhile isn't sent over it, and is kept.
+    sam.change("glow", "// one\n\n\n\n// two, too\n");
+    assert!(sam.sync_in(&studio, &none).sent.is_empty());
+    let took = sam.sync_in(&studio, &sam.taking(&studio, "glow"));
+    assert_eq!((ids(&took.arrived), ids(&took.sent)), (vec!["glow"], vec!["glow"]));
+    assert_eq!(sam.library("glow", "index.js"), "// one, better\n\n\n\n// two, too\n");
+
+    // Sam's own Macs take what Sam did by themselves, and no more.
+    let laptop = sam.another(&world);
+    laptop.turn_on_in(&studio);
+    laptop.sync_in(&studio, &none);
+    assert_eq!(laptop.library("glow", "index.js"), "// one, better\n\n\n\n// two, too\n");
+    bo.sync_in(&studio, &bo.taking(&studio, "glow"));
+    bo.change("glow", "// Bo's\n");
+    bo.sync_in(&studio, &none);
+    assert_eq!(laptop.sync_in(&studio, &none).changed.len(), 1);
+    assert_ne!(laptop.library("glow", "index.js"), "// Bo's\n");
+}
+
+#[test]
+fn an_extension_has_one_home_and_copies_that_go_together_or_apart() {
+    let (_world, sam, bo, studio) = studio();
+    for id in ["glow", "rig"] {
+        sam.extension(id, &[("index.js", TWO)]);
+    }
+    sam.turn_on();
+    sam.synced();
+    let asked = sam.bring("glow", &studio, true);
+    let [Question::Share { .. }, Question::Together { reaches, .. }] = &asked[..] else { panic!("{asked:?}") };
+    assert_eq!(&*reaches.people[0].people[0].name, "Bo");
+    let asked = sam.bring("rig", &studio, false);
+    assert!(matches!(&asked[..], [Question::Share { .. }]), "{asked:?}");
+    // Once more changes nothing.
+    assert!(sam.bring("glow", &studio, true).is_empty());
+
+    let homes = library::homes(&sam.profile()).unwrap();
+    assert!(homes.values().all(|(_, home)| home.as_ref() == Some(&sam.1.workspace)), "{homes:?}");
+    let there = sam.cloud().library(&studio).unwrap();
+    assert_eq!((there.extensions.len(), there.links.len()), (2, 1));
+    let own: BTreeSet<_> = sam.shelf().extensions.into_iter().map(|line| line.id).collect();
+    assert!(there.extensions.iter().all(|line| !own.contains(&line.id)));
+
+    // A change goes from the one to the other, where they are kept together.
+    let none = Answers::default();
+    sam.turn_on_in(&studio);
+    sam.sync_in(&studio, &none);
+    for id in ["glow", "rig"] {
+        bo.sync_in(&studio, &bo.taking(&studio, id));
+        sam.change(id, "// better\n");
+    }
+    sam.synced();
+    assert_eq!(ids(&sam.sync_in(&studio, &none).sent), ["glow"]);
+    for id in ["glow", "rig"] {
+        bo.sync_in(&studio, &bo.taking(&studio, id));
+    }
+    assert_eq!((bo.library("glow", "index.js"), bo.library("rig", "index.js")), ("// better\n".into(), TWO.into()));
+
+    // Another one of a name the workspace has can't go there.
+    bo.extension("beam", &[("index.js", "// Bo's")]);
+    bo.sync();
+    bo.bring("beam", &studio, false);
+    sam.extension("beam", &[("index.js", "// Sam's")]);
+    sam.synced();
+    let beam = library::homes(&sam.profile()).unwrap()[&ExtensionId::new("beam").unwrap()].0.clone();
+    let refused = sam.with_in(&studio, By::Person, |library| library.bring(&beam, false, &none));
+    assert!(refused.unwrap_err().to_string().contains("already has"));
+}
+
+#[test]
+fn one_person_deletes_it_from_their_macs_and_the_workspace_keeps_it() {
+    let (world, sam, bo, studio) = studio();
+    let none = Answers::default();
+    for id in ["glow", "rig"] {
+        sam.extension(id, &[("index.js", TWO)]);
+    }
+    sam.sync();
+    for id in ["glow", "rig"] {
+        sam.bring(id, &studio, false);
+        bo.sync_in(&studio, &bo.taking(&studio, id));
+    }
+    for mac in [&sam, &bo] {
+        mac.turn_on_in(&studio);
+        mac.sync_in(&studio, &none);
+    }
+    let left = |mac: &MacAt| {
+        let lines = mac.cloud().library(&studio).unwrap().extensions;
+        let lines = lines.into_iter().filter(|line| line.removed.is_none());
+        lines.map(|line| line.extension_id.to_string()).collect::<Vec<_>>()
+    };
+    // Deleted here, others go on using it, and it can come back.
+    bo.deletes("glow");
+    for _ in 0..2 {
+        let away = bo.sync_in(&studio, &none);
+        assert_eq!((away.elsewhere.len(), bo.has("glow")), (1, false));
+    }
+    assert_eq!(left(&sam).len(), 2);
+    bo.sync_in(&studio, &bo.taking(&studio, "glow"));
+    assert!(bo.has("glow"));
+
+    // Taken out of the workspace: who has it keeps it.
+    let laptop = sam.another(&world);
+    laptop.turn_on_in(&studio);
+    laptop.sync_in(&studio, &none);
+    let id = |id: &str| library::homes(&sam.profile()).unwrap()[&ExtensionId::new(id).unwrap()].0.clone();
+    for (name, keep) in [("glow", true), ("rig", false)] {
+        let id = id(name);
+        sam.with_in(&studio, By::Person, |library| library.take_out(&id, keep)).unwrap();
+    }
+    assert!(left(&sam).is_empty());
+    for mac in [&sam, &laptop, &bo] {
+        mac.sync_in(&studio, &none);
+    }
+    assert_eq!((sam.has("glow"), sam.has("rig")), (true, false));
+    assert_eq!((laptop.has("glow"), laptop.has("rig")), (false, false));
+    assert!(bo.has("glow") && bo.has("rig"));
+    let kept = bo.sync_in(&studio, &none).kept;
+    assert!(kept.values().all(|why| *why == Kept::TakenOut) && kept.len() == 2, "{kept:?}");
+    // Kept on this Mac, it is nobody else's from here on.
+    assert_eq!(library::homes(&sam.profile()).unwrap()[&ExtensionId::new("glow").unwrap()].1, None);
+    assert!(sam.sync_in(&studio, &none).sent.is_empty() && left(&sam).is_empty());
+}
+
+#[test]
+fn a_new_one_goes_to_the_workspace_that_is_selected() {
+    let (_world, sam, bo, studio) = studio();
+    let none = Answers::default();
+    sam.extension("old", &[("index.js", TWO)]);
+    sam.sync();
+    let history = History::new(&sam.profile());
+    {
+        let held = history.lock().unwrap();
+        Registry::change(&sam.profile(), &held, |registry| registry.select(studio.as_str())).unwrap();
+    }
+    sam.extension("new", &[("index.js", TWO)]);
+    sam.turn_on();
+    sam.synced();
+    sam.turn_on_in(&studio);
+    let asks = sam.sync_in(&studio, &none).asks;
+    let [asked] = &asks[..] else { panic!("{asks:?}") };
+    assert!(matches!(&asked.question, Question::Share { extensions, .. } if extensions.len() == 1), "{asked:?}");
+    // Nobody can use it before Sam said so.
+    assert!(bo.sync_in(&studio, &none).elsewhere.is_empty());
+    let yes = Answers { yes: [asked.id.clone()].into(), ..Answers::default() };
+    assert_eq!(ids(&sam.sync_in(&studio, &yes).sent), ["new"]);
+    assert_eq!(sam.shelf().extensions.iter().map(|x| x.extension_id.as_str()).collect::<Vec<_>>(), ["old"]);
+    assert_eq!(bo.sync_in(&studio, &none).elsewhere.len(), 1);
 }

@@ -680,6 +680,11 @@ impl ProjectLibrary {
         if scope == self.controller.query.scope {
             return;
         }
+        if let Some(Place::In(id)) = scope.as_ref().map(|scope| &scope.place)
+            && let Some(workspace) = pm_cloud_client::wire::Uuid::new(id.as_str())
+        {
+            crate::library_sync::select(&workspace, cx);
+        }
         let mut query = self.controller.query.clone();
         query.scope = scope;
         let _ = self.controller.set_query(query);

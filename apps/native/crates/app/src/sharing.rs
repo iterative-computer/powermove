@@ -76,9 +76,6 @@ pub enum Ask {
     /// Has the team's copy of an extension and the person's own, which it was
     /// made from, change together ([`Sent::apart`]).
     KeepTogether(ExtensionCloudId, Answers),
-    /// Copies a team's extension into the person's own Library; true: and
-    /// keeps the two together.
-    AddToMine(ExtensionCloudId, bool, Answers),
     /// Lets guests read what a push withheld from them.
     Expose(Exposure),
     /// Asks someone in the project to render a composition as it is here.
@@ -697,9 +694,6 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
         Ask::ReadGuestChanges => Done::GuestChanges(shared.guest_changes()?),
         Ask::AddGuestChange(id, answers) => settled(shared.add_guest_change(id, answers)?),
         Ask::UseNewest(id) => settled(shared.use_newest(id)?),
-        Ask::AddToMine(id, together, answers) => {
-            settled(shared.add_to_mine(id, *together, answers)?)
-        }
         Ask::KeepTogether(id, answers) => settled(shared.keep_together(id, answers)?),
         Ask::Expose(exposure) => {
             shared.expose(exposure)?;

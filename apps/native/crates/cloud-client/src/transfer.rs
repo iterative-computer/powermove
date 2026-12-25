@@ -179,7 +179,7 @@ impl Transfer {
     }
     /// Makes a request until it is answered: one the pause cut short is made
     /// again after it, one that may pass is after a rest.
-    pub(crate) fn ask<T>(
+    pub fn ask<T>(
         &self,
         mut request: impl FnMut(&mut dyn FnMut(Moved) -> bool) -> Result<T>,
     ) -> Result<T> {

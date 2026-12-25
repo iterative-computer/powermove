@@ -1,10 +1,13 @@
-//! The person's own Library on all their Macs, and which of its extensions
-//! they keep together with a team's: `wire/library.ts`.
-use super::{ExtensionCloudId, ExtensionId, Sha1, Time, Uuid, name, sync::{BlockedVersion, ExtensionTree, LineMove, Reader}};
+//! A workspace's Library, a person's Macs in it, and which of its extensions
+//! they keep together with another workspace's: `wire/library.ts`.
+use super::{
+    ExtensionCloudId, ExtensionId, Sha1, Time, Uuid, name,
+    sync::{BlockedVersion, ExtensionTree, LineMove, Reader, Stamp},
+};
 use serde::{Deserialize, Serialize};
 
-/// The Mac that moved something. `asks`: it was let in by email with no
-/// approved one left, so its person is asked before another Mac takes this.
+/// The person's own Mac that moved something. `asks`: it was let in by email
+/// with no approved one left, so they are asked before another takes this.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Mover {
     pub id: Uuid,
@@ -19,11 +22,22 @@ pub struct LibraryLine {
     pub extension_id: ExtensionId,
     pub commit: Sha1,
     pub tree: Sha1,
+    /// Whose change the newest version is.
+    pub by: Stamp,
+    /// The newest version this person moved it to, which their other Macs take
+    /// by themselves. Anything after it is by others and waits for them.
+    pub yours: Option<Moved>,
+    /// Taken out of the Library, and by whom. The line stays for projects that
+    /// use it.
+    pub removed: Option<Stamp>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Moved {
+    pub commit: Sha1,
+    pub tree: Sha1,
     pub at: Time,
-    /// `None`: moved while sync was off, by a project's push.
+    /// `None`: moved while they didn't sync, by a project's push.
     pub mac: Option<Mover>,
-    /// Taken out of the Library. The line stays for projects that use it.
-    pub removed: bool,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,47 +82,82 @@ pub struct LibraryReaders {
     /// This was named to the person since sync began.
     pub told: bool,
 }
-/// What a yes had in mind, as the cloud lists it.
-pub fn shown(readers: &[LibraryReaders]) -> Vec<String> {
-    let of = |x: &LibraryReaders| -> Vec<String> {
-        x.guests.iter().map(|who| format!("{} {}", x.project_id, who.id)).collect()
-    };
-    readers.iter().flat_map(of).collect()
-}
+/// Everyone else in a workspace, and whoever is invited to it: they read its
+/// whole Library.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TeamCopy {
+pub struct LibraryPeople {
+    pub workspace_id: Uuid,
+    #[serde(deserialize_with = "name")]
+    pub name: String,
+    pub people: Vec<Reader>,
+}
+/// Whom a change reaches.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Reaches {
+    pub people: Vec<LibraryPeople>,
+    pub readers: Vec<LibraryReaders>,
+}
+impl Reaches {
+    pub fn is_empty(&self) -> bool {
+        self.readers.is_empty() && self.people.iter().all(|x| x.people.is_empty())
+    }
+    /// What a yes had in mind, as the cloud lists it.
+    pub fn shown(&self) -> Vec<String> {
+        let line = |of: &Uuid, who: &[Reader]| who.iter().map(|who| format!("{of} {}", who.id)).collect::<Vec<_>>();
+        let guests = self.readers.iter().flat_map(|x| line(&x.project_id, &x.guests));
+        guests.chain(self.people.iter().flat_map(|x| line(&x.workspace_id, &x.people))).collect()
+    }
+}
+/// A copy of an extension in another workspace, with an id of its own.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtherCopy {
     pub workspace_id: Uuid,
     #[serde(deserialize_with = "name")]
     pub name: String,
     pub id: ExtensionCloudId,
 }
-/// "Keep Together": the person's own copy `id` and one team's.
+/// "Keep Together", for this person: an extension where it is at home and its
+/// copy in another workspace.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryLink {
+    pub workspace_id: Uuid,
     pub id: ExtensionCloudId,
     pub extension_id: ExtensionId,
-    pub team: TeamCopy,
+    pub other: OtherCopy,
     pub made_at: Time,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Library {
     pub workspace_id: Uuid,
-    /// Sync was turned on and not stopped.
+    /// This person turned sync on here and didn't stop it.
     pub on: bool,
     /// The plan includes it.
     pub included: bool,
+    /// Theirs that joined.
     pub macs: Vec<LibraryMac>,
     pub extensions: Vec<LibraryLine>,
     pub blocked: Vec<BlockedVersion>,
     pub cleared: Vec<ExtensionTree>,
+    /// The Store extensions this person has: one list, whichever workspace
+    /// says it.
     pub store: StoreList,
-    /// Projects of the person's own workspace whose guests read something in
-    /// the Library.
+    /// Who else reads all of it.
+    pub people: Vec<Reader>,
+    /// Projects whose guests read something in it.
     pub readers: Vec<LibraryReaders>,
+    /// The person's, with either copy here.
     pub links: Vec<LibraryLink>,
+}
+impl Library {
+    /// Whom a change to it reaches; `name`: what the workspace is called.
+    pub fn reaches(&self, name: &str) -> Reaches {
+        let all = LibraryPeople { workspace_id: self.workspace_id.clone(), name: name.into(), people: self.people.clone() };
+        Reaches { people: Some(all).filter(|x| !x.people.is_empty()).into_iter().collect(), readers: self.readers.clone() }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,7 +169,7 @@ pub struct Joined {
 pub struct LibraryVersion {
     pub commit: Sha1,
     pub tree: Sha1,
-    pub at: Time,
+    pub by: Stamp,
     pub mac: Option<Mover>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
