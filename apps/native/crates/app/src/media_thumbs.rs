@@ -996,7 +996,7 @@ mod tests {
     fn modify(path: &Path, seconds: u64) {
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
         let file = std::fs::File::options().append(true).open(path).unwrap();
-        file.set_modified(at).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(at).set_accessed(at)).unwrap();
     }
     fn image(path: &Path) -> Item {
         Item {
@@ -1017,7 +1017,7 @@ mod tests {
         modify(&object, 1_000);
         let first = make(&thumbs, &image(&object), None).unwrap();
         assert_eq!(open(&cache, &red), object);
-        let used = std::fs::metadata(&object).unwrap().modified().unwrap();
+        let used = std::fs::metadata(&object).unwrap().accessed().unwrap();
         assert!(
             used > std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
             "eviction still sees the object used"

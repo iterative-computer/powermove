@@ -2,7 +2,7 @@
 //! project keeps of its own. There is one folder of each here, whose history
 //! has every branch's, and it holds what the branch this Mac is on says.
 use super::{
-    Answers, Loaded, Put, Shared,
+    Answers, Loaded, Shared,
     ask::{Conflicts, Extension},
     lines::fetch_tree,
     lock::{EXTENSIONS, Entry, Lock},
@@ -12,7 +12,7 @@ use crate::{
     Error, Result,
     wire::{ExtensionCloudId, ExtensionId, Sha1, Uuid},
 };
-use pm_ext_history::{Author, HELD, ObjectId, Sides, registry::Registry};
+use pm_ext_history::{Choice, Choices, Clash, File, ObjectId, Sides, registry::Registry};
 use pm_project_history::BranchId;
 
 impl Shared<'_> {
@@ -22,13 +22,25 @@ impl Shared<'_> {
         let Some(head) = self.history.head()? else {
             return Ok(());
         };
+        let Some(lock) = self.copies_since(head)? else {
+            return Ok(());
+        };
         let mut files = self.history.files(head)?;
-        let before = lock_value(&files);
+        files.insert(EXTENSIONS.into(), lock.bytes());
+        match self.history.commit(Some(head), files, &self.author(), "Extensions and fonts") {
+            Err(pm_project_history::Error::Moved) => self.keep_copies(),
+            made => Ok(made.map(|_| ())?),
+        }
+    }
+    /// The list of `version`, this Mac's newest, with its copies as they are
+    /// now; `None` when it says so already.
+    pub(super) fn copies_since(&self, version: ObjectId) -> Result<Option<Lock>> {
+        let before = lock_value(&self.history.files(version)?);
         let was = Lock::of(&before)?;
         if self.registry()?.own_copies(self.id()).next().is_none()
             && was.entries.values().all(|entry| entry.hold.is_none())
         {
-            return Ok(());
+            return Ok(None);
         }
         let uses = self.mac.uses(&before).map_err(Error::Here)?;
         let mut now = Lock::of(&uses.lock)?;
@@ -47,14 +59,7 @@ impl Shared<'_> {
                 lock.entries.insert(id, entry);
             }
         }
-        if lock == was {
-            return Ok(());
-        }
-        files.insert(EXTENSIONS.into(), lock.bytes());
-        match self.history.commit(Some(head), files, &self.author(), "Extensions and fonts") {
-            Err(pm_project_history::Error::Moved) => self.keep_copies(),
-            made => Ok(made.map(|_| ())?),
-        }
+        Ok((lock != was).then_some(lock))
     }
 
     /// Brings here the versions `branch` holds that aren't, as far as the
@@ -93,6 +98,45 @@ impl Shared<'_> {
             eprintln!("[cloud] the branch's extensions aren't here yet: {error}");
         }
         Ok(())
+    }
+
+    /// What a copy `one` and `other` changed apart since `was` is for a merge
+    /// of two that both go on from the two of them. A file that is still to be
+    /// decided is neither's, so that whoever goes on from there is asked.
+    /// `None`: not every version of it is here.
+    pub(super) fn both_copies(
+        &self,
+        id: &ExtensionCloudId,
+        was: Option<&Entry>,
+        one: &Entry,
+        other: &Entry,
+    ) -> Result<Option<Entry>> {
+        let (history, key) = (self.extensions(), self.own_copy(id, &one.id)?.key);
+        let here = |tree: Sha1| Ok::<_, Error>(history.lacks(&key, &[tree.0])?.is_empty());
+        if !here(one.tree)? || !here(other.tree)? {
+            return Ok(None);
+        }
+        let was = match was {
+            Some(was) if here(was.tree)? => Some(was.tree.0),
+            _ => None,
+        };
+        let merge = |choices: &Choices| history.merge(&key, was, one.tree.0, other.tree.0, Sides::People, choices);
+        let mut merged = merge(&Choices::new())?;
+        if merged.tree.is_none() {
+            let open = |clash: Clash| {
+                // The two of them with a byte between that no text has: that
+                // is never merged by its lines.
+                let data = |file: Option<File>| file.map(|file| file.data).unwrap_or_default();
+                let data = [data(clash.ours), data(clash.theirs)].join(&0);
+                (clash.id, Choice::File(Some(File { data, executable: false })))
+            };
+            merged = merge(&merged.clashes.into_iter().map(open).collect())?;
+        }
+        Ok(merged.tree.map(|tree| {
+            let mut both = one.clone();
+            both.set_tree(Sha1(tree));
+            both
+        }))
     }
 
     /// Merges the copies both sides of `lock` changed since `was`.
@@ -159,117 +203,6 @@ impl Shared<'_> {
         Ok(())
     }
 
-    /// Has the project load the versions `to`, which `branch` is at, says,
-    /// where `from` was open before. Finds nothing to do when it was done.
-    pub(super) fn use_versions(&self, branch: &BranchId, from: ObjectId, to: ObjectId, label: &str) -> Result<()> {
-        let (left, now) = (self.lock_of(Some(from))?, self.lock_of(Some(to))?);
-        let sent = self.lock_of(self.history.sent_in(branch, to)?)?;
-        let registry = self.registry()?;
-        for (id, copy) in registry.own_copies(self.id()) {
-            let Some((id, name)) = ExtensionCloudId::new(id).zip(ExtensionId::new(copy.id.as_str())) else {
-                continue;
-            };
-            let ends = match now.entries.get(&id) {
-                Some(entry) => entry.hold.is_none() && self.in_library(&registry, &id, &name),
-                None => {
-                    left.entries.get(&id).is_some_and(|entry| entry.hold.is_some())
-                        || now.entries.values().any(|entry| entry.id == name)
-                }
-            };
-            if ends {
-                self.record_edits(&self.own_copy(&id, &name)?)?;
-                self.change_registry(|registry| Ok(registry.end_copy(self.id(), id.as_str())))?;
-            }
-        }
-        for (id, entry) in &now.entries {
-            let at = self.own_copy(id, &entry.id)?;
-            let own = registry.copy(self.id(), id.as_str()).is_some();
-            let theirs = || Ok::<_, Error>(self.line_of(&registry, &at)?.is_some());
-            let here = match entry.hold {
-                // The library's, or a guest's own copy of it.
-                None => !self.in_library(&registry, id, &entry.id) && (own || theirs()?),
-                Some(_) => own || !self.brought(&registry, id),
-            };
-            if here {
-                self.use_version(&registry, &at, id, entry, left.entries.get(id), sent.entries.get(id), label)?;
-            }
-        }
-        Ok(())
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn use_version(
-        &self,
-        registry: &Registry,
-        at: &Loaded,
-        id: &ExtensionCloudId,
-        entry: &Entry,
-        left: Option<&Entry>,
-        sent: Option<&Entry>,
-        label: &str,
-    ) -> Result<()> {
-        let history = self.extensions();
-        // Without one of its own, a guest's project follows the line.
-        let line = self.line_of(registry, at)?;
-        let files = |entry: &Entry| match line.filter(|_| entry.hold.is_none()) {
-            Some(line) => Ok::<_, Error>(history.version(&at.key, line)?.tree),
-            None => Ok(entry.tree.0),
-        };
-        let has = |tree: ObjectId| Ok::<_, Error>(history.lacks(&at.key, &[tree])?.is_empty());
-        let (wanted, left) = (files(entry)?, left.map(files).transpose()?);
-        let here = has(wanted)?;
-        // What the others change next is merged from what they have now.
-        let with = match (entry.hold, sent) {
-            (None, _) => line,
-            (Some(_), Some(sent)) if here && sent.hold.is_some() && has(sent.tree.0)? => {
-                let base = sent.hold.and_then(|hold| hold.base).map(|base| base.0);
-                Some(history.follow_tree(&history.lock()?, &at.key, HELD, &[], sent.tree.0, base)?)
-            }
-            _ => None,
-        };
-        let copy = registry.copy(self.id(), id.as_str());
-        let there = self.record_edits(at)?;
-        // Edited since it was put there, by a try that got no further.
-        let edited = copy.is_some() && there.is_some_and(|there| there != wanted && Some(there) != left) && {
-            let log = history.log(&at.key, usize::MAX)?;
-            let last = log.iter().find(|version| version.tree == wanted || Some(version.tree) == left);
-            last.is_some_and(|version| version.tree == wanted)
-        };
-        let held = entry.hold.and_then(|hold| hold.base).map(|base| base.to_string());
-        if copy.is_none_or(|copy| copy.held != held) || (there != Some(wanted) && !edited) {
-            self.change_registry(|registry| registry.put_copy(self.id(), id.as_str(), &at.id, held.as_deref()))?;
-        }
-        if there == Some(wanted) {
-            if let Some(with) = with {
-                history.join(&history.lock()?, &at.key, with)?;
-            }
-        } else if !edited && (here || there.is_some()) {
-            let root = at.folder.parent().unwrap_or(&at.folder);
-            let put = Put { root, id: &at.id, key: &at.key, tree: here.then_some(wanted), with, message: label };
-            self.mac.put(&put).map_err(Error::Here)?;
-        }
-        let Some(now) = history.head(&at.key)?.filter(|_| here) else {
-            return Ok(());
-        };
-        self.change_registry(|registry| {
-            let copy = registry.copy(self.id(), id.as_str());
-            if !copy.map_or(Ok(false), |copy| history.unaccepted(&at.key, now.tree, copy))? {
-                registry.keep_trust(self.id(), id.as_str(), now.tree)?;
-            }
-            Ok(())
-        })?;
-        self.settled(id.as_str(), wanted)
-    }
-    /// The files in the folder, with what was edited kept as a version.
-    fn record_edits(&self, at: &Loaded) -> Result<Option<ObjectId>> {
-        if !at.folder.is_dir() {
-            return Ok(None);
-        }
-        let history = self.extensions();
-        let held = history.lock()?;
-        history.record(&at.key, &at.folder, &Author::person(None), "Edited on this Mac")?;
-        drop(held);
-        Ok(history.head(&at.key)?.map(|head| head.tree))
-    }
     /// Those of `lock` the project can't load now: their version isn't here.
     pub(super) fn not_here(&self, lock: &Lock) -> Result<Vec<ExtensionId>> {
         let registry = self.registry()?;
@@ -291,12 +224,12 @@ impl Shared<'_> {
     }
 
     /// The workspace's line, for a copy that follows it: a guest's.
-    fn line_of(&self, registry: &Registry, at: &Loaded) -> Result<Option<ObjectId>> {
+    pub(super) fn line_of(&self, registry: &Registry, at: &Loaded) -> Result<Option<ObjectId>> {
         let line = registry.workspace(self.id()).map(|workspace| self.extensions().line(&at.key, workspace));
         Ok(line.transpose()?.flatten())
     }
     /// Whether this Mac has what the project's workspace calls `id`.
-    fn in_library(&self, registry: &Registry, id: &ExtensionCloudId, name: &ExtensionId) -> bool {
+    pub(super) fn in_library(&self, registry: &Registry, id: &ExtensionCloudId, name: &ExtensionId) -> bool {
         let workspace = registry.workspace(self.id());
         registry.library_folder(workspace, id.as_str()).is_some()
             || workspace.is_some_and(|workspace| {
@@ -306,7 +239,7 @@ impl Shared<'_> {
     }
     /// Whether it is one of the person's own that they brought to another's
     /// project: that loads it from their Library.
-    fn brought(&self, registry: &Registry, id: &ExtensionCloudId) -> bool {
+    pub(super) fn brought(&self, registry: &Registry, id: &ExtensionCloudId) -> bool {
         registry.copy(self.id(), id.as_str()).is_none()
             && registry.library_folder(registry.workspace(self.id()), id.as_str()).is_none()
             && registry.library_folder(None, id.as_str()).is_some()

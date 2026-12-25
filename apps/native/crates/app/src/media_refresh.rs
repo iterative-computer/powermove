@@ -407,6 +407,10 @@ impl Controller {
                 self.builtins.small = small.into();
                 self.builtins.media_observed += 1;
             }
+            if let Some(published) = &self.published {
+                let small = self.builtins.small.iter();
+                crate::media::play_small(&published.snapshot, small.filter_map(|id| media.proxies.get_key_value(id)));
+            }
             // A shared project's footage on its way here isn't offline, and
             // what plays from its small copy is here.
             if matches!(self.sync.footage, crate::collab::sync::Footage::Coming(_)) {

@@ -28,6 +28,7 @@ use pm_model::{
 };
 use pm_project_history::{
     SavedFile,
+    loads::{List, Says},
     pull::Pull as Journal,
     undone::{Brought, PULLED, PastPull, pulled},
 };
@@ -71,6 +72,8 @@ pub struct Arrived {
     /// Used, and nobody could give them.
     pub missing: Vec<ExtensionId>,
     pub files: Vec<NotHere>,
+    /// Why the rest of a branch that was never open here didn't come yet.
+    pub rest: Option<Error>,
 }
 /// A file of the project this Mac couldn't get.
 #[derive(Clone, Debug, PartialEq)]
@@ -204,7 +207,8 @@ impl Shared<'_> {
         {
             return self.finish_pull().map(drop);
         }
-        Ok(self.history.set_aside()?)
+        self.history.set_aside()?;
+        self.loads_follow()
     }
     pub(super) fn finish(&self, answers: &Answers) -> Step<Option<Arrived>> {
         let Some(pull) = self.history.pull()? else {
@@ -400,6 +404,7 @@ impl Shared<'_> {
             store: locked.store(),
             missing,
             files: not_here,
+            rest: None,
         })))
     }
 
@@ -645,7 +650,7 @@ impl Shared<'_> {
             })?;
         }
         if let Some(now) = now {
-            self.settled(cloud_id, now)?;
+            self.settled(cloud_id, Some(now))?;
         }
         Ok(())
     }
@@ -1008,7 +1013,17 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
             Some(from) => Some(history.files(from).map_err(said)?),
             None => None,
         };
+        let list = |files: &Files| Lock::read(files.get(EXTENSIONS).map(Vec::as_slice)).map_err(said);
+        let lists = from.as_ref().map(|from| Ok::<_, String>((list(from)?, list(&to)?))).transpose()?;
+        let lists = lists.filter(|(was, is)| writes.here && was != is);
         let (from, to) = (from.map(without_locks), without_locks(to));
+        if let (Some(from), true) = (pull.from, writes.here) {
+            let on = history.branch().map_err(said)?;
+            if Says::by(on, &shared.mac.open()?.project).list == pull.to.to_string() {
+                return Ok(());
+            }
+            self.copies_as(from)?;
+        }
         // The person may have gone on working: what they did since is theirs.
         for _ in 0..TRIES {
             let open = shared.mac.open()?;
@@ -1057,7 +1072,17 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
             let local = history.with_local(&live.local).map_err(said)?;
             // A branch merged here is no pull.
             let holds = if pull.brought.changes == 0 { held } else { Some(pull.to) };
-            let project = joined(shared, &files, &local, &open.project, holds, &writes.files).map_err(said)?;
+            let mut project = joined(shared, &files, &local, &open.project, holds, &writes.files).map_err(said)?;
+            if let (Some((was, is)), Some(from)) = (&lists, pull.from) {
+                let before = Says::by(history.branch().map_err(said)?, &project);
+                let after = before.say(&mut project, &pull.to.to_string());
+                history
+                    .change_loads(|loads| {
+                        loads.leave(&before, List { at: from, lock: was.value(), label: None });
+                        loads.keep(&after, List { at: pull.to, lock: is.value(), label: None });
+                    })
+                    .map_err(said)?;
+            }
             if shared.mac.replace(project, &fonts, &pull.label, open.at)? {
                 if let Some(from) = pull.from.filter(|_| pull.brought.changes > 0) {
                     shared.transfer.took(Took { went: (from, pull.to), label: pull.label.clone() });
@@ -1069,7 +1094,7 @@ impl pm_project_history::pull::Steps for Finish<'_, '_> {
     }
     fn save(&mut self, pull: &Journal, _: &Path) -> Done<SavedFile> {
         if self.writes(pull)?.here {
-            self.load(pull)?;
+            self.shared.loads_follow().map_err(said)?;
         }
         let file = self.shared.mac.save()?;
         // Nothing stops the person between the document and its file.

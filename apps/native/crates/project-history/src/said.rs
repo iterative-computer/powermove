@@ -1,11 +1,12 @@
 //! What the project said in each version of the pulls it held and of the
-//! version it was brought back to ([`PULLED`], [`RESTORED`]). What is shared
-//! doesn't have it, and it stays on this Mac: a line of `said.jsonl` for each
+//! version it was brought back to ([`PULLED`], [`RESTORED`]), and which list
+//! of extensions it loaded ([`LOADS`]). What is shared doesn't have it, and it stays on this Mac: a line of `said.jsonl` for each
 //! version made since there was something to say, the last one counting. A
 //! branch opens with what its newest version said, and one made from an old
 //! version starts with what that did.
 use crate::{
     BranchId, ObjectId, ProjectHistory, Result,
+    loads::LOADS,
     past::Past,
     pull::id,
     storage,
@@ -23,6 +24,8 @@ pub(crate) struct Said {
     pub pulled: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restored: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loads: Option<String>,
     /// The last pull there had been, undone or not...
     #[serde(with = "id::option", skip_serializing_if = "Option::is_none")]
     pub last: Option<ObjectId>,
@@ -39,10 +42,14 @@ struct Line {
 }
 impl Said {
     fn nothing(&self) -> bool {
-        self.pulled.is_none() && self.restored.is_none() && self.last.is_none()
+        self.pulled.is_none() && self.restored.is_none() && self.loads.is_none() && self.last.is_none()
     }
     pub fn of(&self, member: &str) -> Option<&String> {
-        if member == PULLED { self.pulled.as_ref() } else { self.restored.as_ref() }
+        match member {
+            PULLED => self.pulled.as_ref(),
+            RESTORED => self.restored.as_ref(),
+            _ => self.loads.as_ref(),
+        }
     }
 }
 
@@ -53,6 +60,7 @@ impl ProjectHistory {
         Ok(Said {
             pulled: of(PULLED),
             restored: of(RESTORED),
+            loads: of(LOADS),
             last: self.pulls()?.last().map(|pull| pull.to),
             branch: self.branch()?,
         })

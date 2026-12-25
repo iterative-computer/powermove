@@ -161,7 +161,7 @@ impl Controller {
     /// read yet, off the main thread.
     fn load_transcripts(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.published.clone() else { return };
-        let files = crate::captions_generate::originals(&p, &self.profile);
+        let files = crate::media::sources(&p, &self.profile).unwrap_or_default();
         self.transcript.files = files.clone().into_iter().collect();
         for path in files.into_values() {
             if self.transcript.heard.contains_key(&path) {
@@ -404,7 +404,7 @@ fn render(
     let files = v
         .published
         .as_deref()
-        .map(|p| crate::captions_generate::originals(p, &v.profile))
+        .map(|p| crate::media::sources(p, &v.profile).unwrap_or_default())
         .unwrap_or_default();
     if files.values().any(|f| !v.transcript.heard.contains_key(f))
         || files.len() != v.transcript.files.len()

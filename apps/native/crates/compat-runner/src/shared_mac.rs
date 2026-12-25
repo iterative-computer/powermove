@@ -22,7 +22,7 @@ use pm_kernel::{
 };
 use pm_mcp::extension_lock::ExtensionLock;
 use pm_model::{Document, Value, json::parse_bytes};
-use pm_project_history::{BranchId, Keeper, ProjectHistory, SavedFile};
+use pm_project_history::{BranchId, Keeper, ProjectHistory, Restore, SavedFile};
 use pm_text::project_fonts::FontsLock;
 use std::{
     os::unix::fs::MetadataExt,
@@ -206,6 +206,9 @@ impl Mac for OpenProject {
             expected_revision: cross.at.1,
             expected_document: cross.at.0,
         })
+    }
+    fn restore(&self, restore: Restore, at: (u64, u64)) -> Said<bool> {
+        self.change(at, restore.call(at.1, at.0))
     }
     fn save(&self) -> Said<SavedFile> {
         let published = self.published()?;

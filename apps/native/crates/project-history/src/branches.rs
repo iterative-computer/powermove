@@ -11,7 +11,7 @@
 //! `branches.json` keeps the names. A branch that was removed keeps its newest
 //! version (`refs/local/removed/<id>`), so nothing made on it is ever lost.
 use crate::{
-    Error, Fault, ObjectId, ProjectHistory, Result, Version, fault, new_project_id, past::Past, storage,
+    Error, Fault, ObjectId, ProjectHistory, Result, Version, fault, loads::LOADS, new_project_id, past::Past, storage,
     said::Said, undone::{PULLED, RESTORED},
     write_whole,
 };
@@ -334,7 +334,7 @@ impl ProjectHistory {
     pub fn come_back(&self, branch: &BranchId, project: &mut Value) -> Result<()> {
         let said = self.said_last(branch)?;
         let members = project.as_object_mut().ok_or_else(|| storage("no project"))?;
-        for member in [PULLED, RESTORED] {
+        for member in [PULLED, RESTORED, LOADS] {
             match said.of(member) {
                 Some(said) => members.insert(member, said.as_str().into()),
                 None => members.remove(member),

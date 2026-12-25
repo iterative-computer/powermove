@@ -28,7 +28,7 @@ impl Shared<'_> {
             base = Some(match base {
                 Some(base) => {
                     let was = self.files_or_none(self.base(base, next)?)?;
-                    let files = both(&was, &self.history.files(base)?, &self.history.files(next)?, sides)?;
+                    let files = self.both(&was, &self.history.files(base)?, &self.history.files(next)?, sides)?;
                     made(files, &[base, next])?
                 }
                 None => next,
@@ -45,7 +45,7 @@ impl Shared<'_> {
             let mut files = was.clone();
             for (version, from) in took.by {
                 let from = from.map(|from| self.history.files(from)).transpose()?;
-                files = both(from.as_ref().unwrap_or(&was), &files, &self.history.files(version)?, sides)?;
+                files = self.both(from.as_ref().unwrap_or(&was), &files, &self.history.files(version)?, sides)?;
             }
             each.push((took.only, files));
         }
@@ -59,24 +59,33 @@ impl Shared<'_> {
     fn files_or_none(&self, version: Option<ObjectId>) -> Result<Files> {
         Ok(version.map(|version| self.history.files(version)).transpose()?.unwrap_or_default())
     }
-}
-/// What `one` and `other` come to for a merge of `sides`, which both go on
-/// from the two of them. They last had `was` in common.
-fn both(was: &Files, one: &Files, other: &Files, sides: [&Files; 2]) -> Result<Files> {
-    let mut files = project_merge::common(was, one, other, sides).map_err(media::here)?;
-    let locks = [lock(was)?, lock(one)?, lock(other)?];
-    let mut locked = Lock::merge(&locks[0], &locks[1], &locks[2]);
-    locked.entries.retain(|id, _| {
-        let [was, one, other] = locks.each_ref().map(|lock| lock.entries.get(id));
-        one == other || was == one || was == other
-    });
-    let faces = [media::fonts(was)?, media::fonts(one)?, media::fonts(other)?];
-    let (mut fonts, clashes) = project_fonts::merge(&faces[0], &faces[1], &faces[2]);
-    for clash in clashes {
-        fonts.remove(&clash.family, &clash.style);
+    /// What `one` and `other` come to for a merge of `sides`, which both go on
+    /// from the two of them. They last had `was` in common.
+    fn both(&self, was: &Files, one: &Files, other: &Files, sides: [&Files; 2]) -> Result<Files> {
+        let mut files = project_merge::common(was, one, other, sides).map_err(media::here)?;
+        let locks = [lock(was)?, lock(one)?, lock(other)?];
+        let mut locked = Lock::merge(&locks[0], &locks[1], &locks[2]);
+        locked.entries.retain(|id, _| {
+            let [was, one, other] = locks.each_ref().map(|lock| lock.entries.get(id));
+            one == other || was == one || was == other
+        });
+        // The files of a copy are merged as they are in any other merge.
+        for (id, one) in &locks[1].entries {
+            if let Some(other) = locks[2].entries.get(id).filter(|other| one.hold.is_some() && other.hold.is_some())
+                && !locked.entries.contains_key(id)
+                && let Some(both) = self.both_copies(id, locks[0].entries.get(id), one, other)?
+            {
+                locked.entries.insert(id.clone(), both);
+            }
+        }
+        let faces = [media::fonts(was)?, media::fonts(one)?, media::fonts(other)?];
+        let (mut fonts, clashes) = project_fonts::merge(&faces[0], &faces[1], &faces[2]);
+        for clash in clashes {
+            fonts.remove(&clash.family, &clash.style);
+        }
+        uses(&mut files, locked, &locks, &fonts);
+        Ok(files)
     }
-    uses(&mut files, locked, &locks, &fonts);
-    Ok(files)
 }
 /// What `one` and `other` both had of what isn't here, for the same.
 fn alike(was: &Files, one: &Files, other: &Files, sides: [&Files; 2]) -> Result<Files> {
@@ -96,10 +105,12 @@ fn lock(files: &Files) -> Result<Lock> {
 }
 /// Has `files` use these extensions and fonts. An extension the last two of
 /// `locks` have apart is as if neither had changed it: whoever has another one
-/// now is asked, or has both merged.
+/// now is asked, or has both merged. Of a copy that isn't said, so that is
+/// asked wherever its files are not the same.
 fn uses(files: &mut Files, mut locked: Lock, locks: &[Lock; 3], fonts: &FontsLock) {
     for (id, was) in &locks[0].entries {
-        if locks[1..].iter().all(|lock| lock.entries.contains_key(id)) {
+        let [one, other] = [&locks[1], &locks[2]].map(|lock| lock.entries.get(id));
+        if one.zip(other).is_some_and(|(one, other)| one.hold.is_none() || other.hold.is_none()) {
             locked.entries.entry(id.clone()).or_insert_with(|| was.clone());
         }
     }

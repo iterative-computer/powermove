@@ -6,7 +6,7 @@
 //! this Mac's own history: completely or not at all
 //! (`pm_project_history::pull`).
 use super::{
-    Answers, Arrived, Behind, Link, Pull, Pulled, Shared, Step, Stop, Uses,
+    Answers, Arrived, Behind, Link, Pull, Pulled, Shared, Step, Stop,
     ask::{Conflicts, Question, Sides},
     lines::author,
     lock::{EXTENSIONS, FONTS, Lock, canonical},
@@ -23,7 +23,12 @@ use crate::{
 use pm_ext_history::ObjectId;
 use pm_kernel::project_merge;
 use pm_model::{Value, shared_tree::{self, Files}};
-use pm_project_history::{BranchId, InCloud, MERGED, pull::{CROSSED, Pull as Journal}, undone::Brought};
+use pm_project_history::{
+    BranchId, InCloud, MERGED, ProjectHistory,
+    loads::{List, Says},
+    pull::{CROSSED, Pull as Journal},
+    undone::Brought,
+};
 use pm_text::project_fonts::{self, FontsLock};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -77,7 +82,13 @@ impl Shared<'_> {
         // Its extensions may not be on this Mac yet. What it can't bring now
         // comes with the next pull.
         if new && self.signed_in() && self.link()?.is_some() {
-            match self.pull(Pull { answers: &Answers::default() }) {
+            // Of the branch that is open now, not the one this was asked on.
+            let there = Shared {
+                on: Some(to.clone()),
+                history: ProjectHistory::open(self.profile, self.id())?,
+                ..*self
+            };
+            match there.pull(Pull { answers: &Answers::default() }) {
                 Ok(Pulled::Done(more)) => {
                     arrived.extensions = more.extensions;
                     (arrived.store, arrived.missing) = (more.store, more.missing);
@@ -85,7 +96,7 @@ impl Shared<'_> {
                     arrived.files.extend(more.files);
                 }
                 Ok(_) => {}
-                Err(error) => eprintln!("[cloud] the branch isn't all here yet: {error}"),
+                Err(error) => arrived.rest = Some(error),
             }
         }
         Ok(Pulled::Done(arrived))
@@ -261,7 +272,8 @@ impl Shared<'_> {
     }
     /// The version what is open was saved as, and what is something else once
     /// that changes.
-    fn saved(&self) -> Result<(ObjectId, (u64, u64))> {
+    pub(super) fn saved(&self) -> Result<(ObjectId, (u64, u64))> {
+        self.loads_follow()?;
         self.mac.save().map_err(Error::Here)?;
         self.keep_copies()?;
         let at = self.mac.open().map_err(Error::Here)?.at;
@@ -540,22 +552,15 @@ fn taken(error: Error) -> Error {
 }
 
 impl Finish<'_, '_> {
-    /// What the project loads from here on, as the version it is at says.
-    pub(super) fn load(&self, pull: &Journal) -> Done<()> {
-        let shared = self.shared;
-        if shared.link().map_err(said)?.is_some() {
-            let lock = shared.lock_of(Some(pull.to)).map_err(said)?.value();
-            shared.note_uses(&Uses { lock, ..Uses::default() }).map_err(said)?;
+    /// Whether the copies are what was saved, which is what is merged or left:
+    /// with one edited since, nothing is changed and it starts over.
+    pub(super) fn copies_as(&mut self, from: ObjectId) -> Done<()> {
+        self.shared.loads_follow().map_err(said)?;
+        if self.shared.copies_since(from).map_err(said)?.is_none() {
+            return Ok(());
         }
-        let branch = match &pull.switch {
-            Some(branch) => branch.clone(),
-            None => shared.history.branch().map_err(said)?,
-        };
-        if let Some(from) = pull.from {
-            shared.use_versions(&branch, from, pull.to, &pull.label).map_err(said)?;
-        }
-        shared.mac.extensions_changed();
-        Ok(())
+        self.back = true;
+        Err("An extension changed in the meantime.".into())
     }
     /// Puts another branch's document in place, from exactly what was saved on
     /// this one: with anything done here since, nothing is changed and it
@@ -580,7 +585,13 @@ impl Finish<'_, '_> {
             self.back = true;
             return Err("The project changed in the meantime.".into());
         }
+        self.copies_as(from)?;
         let local = history.with_local(&live.local).map_err(said)?;
+        let list = |at| {
+            let lock = shared.lock_of(Some(at)).map_err(said)?.value();
+            Ok::<_, String>(List { at, lock, label: None })
+        };
+        let (left, onto_list, to_list) = (list(from)?, list(onto)?, list(pull.to)?);
         let project = |files: &Files| -> Done<Value> {
             let mut project = joined(shared, files, &local, &open.project, None, &writes.files).map_err(said)?;
             history.come_back(branch, &mut project).map_err(said)?;
@@ -589,11 +600,26 @@ impl Finish<'_, '_> {
             }
             Ok(project)
         };
-        let merged = (onto != pull.to).then(|| project(&to)).transpose()?;
+        let mut merged = (onto != pull.to).then(|| project(&to)).transpose()?;
+        let opened = project(&there)?;
+        let (leaves, goes) = (Says::by(history.branch().map_err(said)?, &open.project), Says::by(branch.clone(), &opened));
+        let into = merged.as_mut().filter(|_| onto_list.lock != to_list.lock).map(|merged| goes.say(merged, &pull.to.to_string()));
+        history
+            .change_loads(|loads| {
+                loads.leave(&leaves, left);
+                // As it was left, with what was edited on the way out.
+                if loads.list(&goes).is_none_or(|list| list.at != onto) {
+                    loads.keep(&goes, onto_list);
+                }
+                if let Some(into) = &into {
+                    loads.keep(into, to_list);
+                }
+            })
+            .map_err(said)?;
         let cross = Cross {
-            from: (history.branch().map_err(said)?, from),
-            to: (branch.clone(), onto),
-            project: project(&there)?,
+            from: (leaves.branch, from),
+            to: (goes.branch, onto),
+            project: opened,
             fonts: &fonts_there,
             merged: merged.map(|merged| (merged, &fonts, &*pull.label)),
             at: open.at,

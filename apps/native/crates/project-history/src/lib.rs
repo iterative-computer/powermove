@@ -48,6 +48,7 @@ mod brought;
 mod copies;
 mod fonts;
 mod keeper;
+pub mod loads;
 mod media;
 mod past;
 pub mod pull;
@@ -309,24 +310,12 @@ impl ProjectHistory {
     /// The newest version of `branch` the cloud has that `version`, one of
     /// this Mac's there, was made from ([`ProjectHistory::sent`]).
     pub fn sent_in(&self, branch: &BranchId, version: ObjectId) -> Result<Option<ObjectId>> {
-        let repo = self.existing()?;
         let mut clouds: Vec<_> = self.branches()?.into_iter().filter(|known| known.cloud.is_some()).collect();
         if clouds.iter().any(|known| known.id == *branch) {
             clouds.retain(|known| known.id == *branch);
         }
-        let mut sent: Option<ObjectId> = None;
-        for cloud in clouds.into_iter().filter_map(|known| known.cloud) {
-            let Some(shared) = repo.merge_base(version, cloud)? else {
-                continue;
-            };
-            if match sent {
-                Some(sent) => repo.contains(shared, sent)?,
-                None => true,
-            } {
-                sent = Some(shared);
-            }
-        }
-        Ok(sent)
+        let clouds = clouds.into_iter().filter_map(|known| known.cloud);
+        Ok(self.existing()?.merge_base(version, clouds)?)
     }
     /// Whether this is a shared project whose first version is still on its
     /// way here.
@@ -580,7 +569,7 @@ impl ProjectHistory {
     }
     /// The newest version both descend from.
     pub fn merge_base(&self, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
-        Ok(self.existing()?.merge_base(a, b)?)
+        Ok(self.existing()?.merge_base(a, [b])?)
     }
 
     /// What this Mac keeps beside the history. None written yet is empty.

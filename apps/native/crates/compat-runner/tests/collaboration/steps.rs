@@ -6,7 +6,7 @@ use pm_cloud_client::{
     shared::{Cross, Mac, Open, Put, Take, Taken, Uses},
 };
 use pm_compat_runner::shared_mac::OpenProject;
-use pm_project_history::SavedFile;
+use pm_project_history::{Restore, SavedFile};
 use pm_text::project_fonts::FontsLock;
 use std::{
     path::{Path, PathBuf},
@@ -86,6 +86,7 @@ watched! {
     pulled() -> Said<Option<pm_ext_history::ObjectId>>;
     replace(project: pm_model::Value, fonts: &FontsLock, label: &str, at: (u64, u64)) -> Said<bool>;
     cross(cross: Cross<'_>) -> Said<bool>;
+    restore(restore: Restore, at: (u64, u64)) -> Said<bool>;
     save() -> Said<SavedFile>;
     write() -> Said<()>;
     save_again() -> Said<()>;

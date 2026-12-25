@@ -104,6 +104,9 @@ impl<'a> Values<'a> {
         if same(o, b) {
             return t.cloned();
         }
+        if self.file == Some(File::Layer) && matches("value/locked_intent", &self.path) {
+            return Some(set_by_hand(sides));
+        }
         let shape = match shape {
             // A file both made holds nothing the base could tell apart.
             _ if self.path.is_empty() && self.file == Some(File::Layer) => {
@@ -692,4 +695,30 @@ fn mode(value: Option<&Value>) -> Option<(bool, bool)> {
 fn changes_mode(sides: Sides<'_>) -> bool {
     let [b, o, t] = sides.map(mode);
     b != o || b != t
+}
+
+/// Which channels a person set by hand, and when: a note of the app's, whose
+/// last word stands. Which of two values stays is asked of the values.
+fn set_by_hand([b, o, t]: Sides<'_>) -> Value {
+    let notes = |side: Option<&Value>| side.and_then(Value::as_object).cloned().unwrap_or_default();
+    let (b, mut out, t) = (notes(b), notes(o), notes(t));
+    let at = |note: &Value| note.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+    for (channel, theirs) in &t {
+        let (was, ours) = (b.get_key(channel), out.get_key(channel));
+        let newer = ours.is_none_or(|ours| {
+            at(theirs)
+                .total_cmp(&at(ours))
+                .then_with(|| text_of(Some(theirs)).cmp(&text_of(Some(ours))))
+                .is_gt()
+        });
+        if newer && !same(was, Some(theirs)) {
+            out.insert(channel.clone(), theirs.clone());
+        }
+    }
+    for (channel, was) in &b {
+        if t.get_key(channel).is_none() && same(Some(was), out.get_key(channel)) {
+            out.remove_key(channel);
+        }
+    }
+    Value::Object(out)
 }

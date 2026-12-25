@@ -11,12 +11,14 @@
 //! so one that stopped, for a question or because the app quit, is simply
 //! made again.
 mod ask;
+mod back;
 mod branch;
 mod check;
 mod common;
 mod copies;
 mod guest;
 mod lines;
+mod loads;
 pub mod lock;
 pub mod media;
 mod pull;
@@ -31,6 +33,7 @@ pub(crate) use together::{SHELF, from_shelf, shelve};
 pub use ask::{
     Answers, Asked, Conflicts, Extension, FromHere, Joining, OldFile, Question, Reply, Secret, Side, Sides, font_clash,
 };
+pub use back::{Earlier, GoBack, WentBack};
 pub use branch::{Cross, Removed};
 pub use check::{Behind, Presence, State};
 pub use guest::{GuestChange, Settled};
@@ -50,7 +53,7 @@ use crate::{
 use lock::{EXTENSIONS, Lock};
 use pm_ext_history::{Author, Choices, Clash, History, ObjectId, registry::Registry};
 use pm_model::shared_tree::Files;
-use pm_project_history::{BranchId, ProjectHistory, SavedFile};
+use pm_project_history::{BranchId, ProjectHistory, Restore, SavedFile};
 use pm_text::project_fonts::FontsLock;
 use std::{
     collections::BTreeSet,
@@ -145,6 +148,9 @@ pub trait Mac {
     /// Makes another branch's project the open one, unless it changed since
     /// `cross.at`. That is no undo step: each branch has its own.
     fn cross(&self, cross: Cross<'_>) -> std::result::Result<bool, String>;
+    /// Makes an earlier version the open one, as an edit of the person's,
+    /// unless it changed since `at`.
+    fn restore(&self, restore: Restore, at: (u64, u64)) -> std::result::Result<bool, String>;
     /// Saves what isn't, and waits until the file is a version in the
     /// project's history (while a pull is being finished: only saves).
     fn save(&self) -> std::result::Result<SavedFile, String>;
@@ -334,6 +340,7 @@ impl<'a> Shared<'a> {
     /// was saved with. An extension or font that changed by itself is a
     /// change of the project's too.
     fn save(&self, refs: &Refs) -> Result<Uses> {
+        self.loads_follow()?;
         self.mac.save().map_err(Error::Here)?;
         let newest = || -> Result<(ObjectId, Files)> {
             let head = self.history.head()?.ok_or_else(|| Error::Here("Save the project first.".into()))?;

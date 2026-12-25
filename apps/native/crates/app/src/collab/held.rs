@@ -1,12 +1,13 @@
 //! An extension at an earlier version in one project, which the library's
 //! changes then don't reach: "Use Here" in Project History, and the
 //! extensions a restored version was saved with. The project gets a copy of
-//! its own ([`pm_ext_history::registry`]); the library's stays as it is.
+//! its own ([`pm_ext_history::registry`]); the library's stays as it is. This
+//! says which there are; going there is
+//! [`pm_cloud_client::shared::Shared::go_back`].
 use super::history_sheet::Entry;
-use pm_compat_runner::{ext_write, workspace_line::Put};
 use pm_ext_history::{
-    Author, History, ObjectId,
-    registry::{PROJECT, Registry, STORE},
+    History, ObjectId,
+    registry::{Registry, STORE},
 };
 use pm_mcp::extension_lock::{ExtensionLock, Locked};
 use pm_project_history::ProjectHistory;
@@ -113,101 +114,11 @@ pub fn then(profile: &Path, project: &str, now: &ExtensionLock, list: &Value) ->
     Ok(then)
 }
 
-/// Has `project` load `extension` at `version` of its history, and nothing
-/// newer until somebody lets go of it. What a copy the project has already
-/// says now becomes a version first. Blocking.
-pub fn hold(profile: &Path, project: &str, workspace: Option<&str>, extension: &Locked, version: ObjectId) -> Said<()> {
-    let history = History::new(profile);
-    let held = ext_write::hold(&history).map_err(said)?;
-    let (cloud_id, id) = (extension.cloud_id.as_str(), extension.id.as_str());
-    let root = profile.join(PROJECT).join(project).join(cloud_id);
-    let folder = root.join(id);
-    let own = extension.folder == folder;
-    let key = pm_ext_history::key(&folder, id);
-    let tree = history.version(&extension.key, version).map_err(said)?.tree;
-    let whole = history.files(&extension.key, tree).ok().and_then(|mut files| files.remove("manifest.json"));
-    let whole = whole.and_then(|file| serde_json::from_slice::<Value>(&file.data).ok());
-    if !whole.is_some_and(|manifest| manifest["id"] == id) {
-        return Err("That version isn’t a whole extension.".into());
-    }
-    let there = Registry::read(profile).map_err(said)?.copy(project, cloud_id).cloned();
-    // Where the two parted, for whoever adds this copy to the library again.
-    let base = match &there {
-        Some(copy) => copy.held.clone(),
-        None => {
-            let line = workspace.map(|at| history.line(&extension.key, at)).transpose().map_err(said)?.flatten();
-            let base = match line {
-                Some(line) => history.merge_base(&extension.key, version, line).map_err(said)?,
-                None => Some(version),
-            };
-            base.map(|base| base.to_string())
-        }
-    };
-    let trusted = there.as_ref().is_none_or(|copy| copy.trusted);
-
-    let by = Author::person(None);
-    if folder.is_dir() {
-        history.record(&key, &folder, &by, "Edited on this Mac").map_err(said)?;
-    }
-    if !own {
-        history.copy_history(&held, &extension.key, version, &key, "held").map_err(said)?;
-    }
-    let from = history.head(&key).map_err(said)?.map(|head| head.id);
-    let message = "Went back to an earlier version";
-    let (commit, parents) = match from {
-        None => (version, vec![]),
-        Some(from) => {
-            let parents: Vec<_> = [from].into_iter().chain((!own).then_some(version)).collect();
-            (history.commit_aside(&key, &folder, tree, &parents, &by, message).map_err(said)?, parents)
-        }
-    };
-    let put = || {
-        Registry::change(profile, &held, |registry| {
-            registry.put_copy(project, cloud_id, id, base.as_deref()).map(|_| ())
-        })
-        .map_err(said)
-    };
-    // One the project loads already isn't trusted while its files change; a
-    // new one isn't loaded until it has them.
-    if there.is_some() {
-        put()?;
-    }
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    // History that couldn't be written is tried again at the next launch.
-    let _finished = Put { root: &root, id, key: &key, from, version: commit, tree, parents: &parents, message }
-        .write(&history, &held)
-        .map_err(|e| pm_compat_runner::store_install::said(e, "The extension stays as it was."))?;
-    if there.is_none() {
-        put()?;
-    }
-    if trusted {
-        Registry::change(profile, &held, |registry| registry.keep_trust(project, cloud_id, tree)).map_err(said)?;
-    }
-    Ok(())
-}
-/// `project`, which nobody shared, loads the Library's `cloud_id` again.
-/// Blocking.
-pub fn let_go(profile: &Path, project: &str, cloud_id: &str) -> Said<()> {
-    let history = History::new(profile);
-    let held = history.lock().map_err(said)?;
-    Registry::change(profile, &held, |registry| {
-        if registry.library_folder(None, cloud_id).is_none() {
-            return Err(pm_ext_history::Error("Your Library doesn’t have this extension any more.".into()));
-        }
-        registry.end_copy(project, cloud_id);
-        Ok(())
-    })
-    .map_err(said)?;
-    drop(held);
-    pm_compat_runner::host::rescan_all();
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_ext_history::{Author, registry::PROJECT};
     use serde_json::json;
-    use std::path::PathBuf;
 
     /// A Library with "glow" at three versions, "one" to "three".
     fn library() -> (tempfile::TempDir, Locked) {
@@ -225,84 +136,6 @@ mod tests {
         drop(held);
         let tree = history.head(&key).unwrap().unwrap().tree;
         (dir, Locked { cloud_id, id: "glow".into(), folder, key, tree })
-    }
-    fn copy(profile: &Path, glow: &Locked) -> PathBuf {
-        profile.join(PROJECT).join("p1").join(&glow.cloud_id).join("glow")
-    }
-    fn text(folder: &Path) -> String {
-        std::fs::read_to_string(folder.join("index.ts")).unwrap()
-    }
-    #[test]
-    fn one_project_goes_back_and_the_library_stays() {
-        let (dir, glow) = library();
-        let (profile, history) = (dir.path(), History::new(dir.path()));
-        let (listed, older) = versions(profile, &glow, 10).unwrap();
-        assert_eq!(listed.iter().map(|x| (x.what.as_str(), x.now)).collect::<Vec<_>>(), [("three", true), ("two", false), ("one", false)]);
-        assert!(!older);
-        let version = |n: usize| ObjectId::from_hex(listed[n].id.as_bytes()).unwrap();
-        hold(profile, "p1", None, &glow, version(2)).unwrap();
-        let folder = copy(profile, &glow);
-        assert_eq!((text(&folder), text(&glow.folder)), ("one".into(), "three".into()));
-        let registry = Registry::read(profile).unwrap();
-        let known = registry.copy("p1", &glow.cloud_id).unwrap();
-        assert_eq!((known.held.as_deref(), known.trusted), (Some(listed[2].id.as_str()), true));
-        assert_eq!(registry.outside("p1")[0].folder, folder);
-        assert!(registry.outside("p2").is_empty());
-
-        // An edit made to the copy stays in its history when it goes to
-        // another version, and what it was held from stays known.
-        std::fs::write(folder.join("index.ts"), "mine").unwrap();
-        hold(profile, "p1", None, &glow, version(1)).unwrap();
-        assert_eq!(text(&folder), "two");
-        let key = pm_ext_history::key(&folder, "glow");
-        let kept = history.log(&key, 10).unwrap();
-        assert!(kept.iter().any(|v| history.files(&key, v.tree).unwrap()["index.ts"].data == b"mine"));
-        let registry = Registry::read(profile).unwrap();
-        assert_eq!(registry.copy("p1", &glow.cloud_id).unwrap().held.as_deref(), Some(listed[2].id.as_str()));
-
-        // And back within the copy's own versions.
-        let own = Locked { folder: folder.clone(), key: key.clone(), tree: kept[0].tree, ..glow.clone() };
-        let (listed, _) = versions(profile, &own, 10).unwrap();
-        let first = listed.iter().find(|x| x.what == "one").unwrap();
-        hold(profile, "p1", None, &own, ObjectId::from_hex(first.id.as_bytes()).unwrap()).unwrap();
-        assert_eq!(text(&folder), "one");
-        let_go(profile, "p1", &glow.cloud_id).unwrap();
-        assert!(Registry::read(profile).unwrap().outside("p1").is_empty());
-    }
-    /// Going back is no way to accept what a guest changed.
-    #[test]
-    fn a_guests_version_put_back_is_still_nobodys_to_trust() {
-        use pm_ext_history::origin::{Origin, Runs};
-        let (dir, glow) = library();
-        let (profile, history) = (dir.path(), History::new(dir.path()));
-        hold(profile, "p1", None, &glow, history.head(&glow.key).unwrap().unwrap().id).unwrap();
-        let folder = copy(profile, &glow);
-        let key = pm_ext_history::key(&folder, "glow");
-        let keep = |text: &str| {
-            std::fs::write(folder.join("index.ts"), text).unwrap();
-            history.record(&key, &folder, &Author::person(None), text).unwrap();
-            let head = history.head(&key).unwrap().unwrap();
-            (head.id, head.tree)
-        };
-        let change = |f: &dyn Fn(&mut Registry) -> pm_ext_history::Result<()>| {
-            let held = history.lock().unwrap();
-            Registry::change(profile, &held, f).unwrap();
-        };
-        let (guests, tree) = keep("guest");
-        change(&|r| r.note_arrival("p1", &glow.cloud_id, tree, false));
-        let (edited, _) = keep("guest, and mine");
-        let (accepted, tree) = keep("accepted");
-        change(&|r| r.trust_copy("p1", &glow.cloud_id, tree).map(|_| ()));
-        let own = Locked { folder: folder.clone(), key: key.clone(), tree, ..glow.clone() };
-        for (version, runs) in [
-            (guests, Runs::Unaccepted),
-            (accepted, Runs::Freely),
-            (edited, Runs::Unaccepted),
-            (accepted, Runs::Freely),
-        ] {
-            hold(profile, "p1", None, &own, version).unwrap();
-            assert_eq!(Origin::of(&folder).may_run([]), Ok(runs), "{}", text(&folder));
-        }
     }
     #[test]
     fn a_version_names_what_was_different_and_what_cant_come_back() {
@@ -347,8 +180,17 @@ mod tests {
         assert!(then(dir.path(), "p1", &now, &list(&glow.tree.to_string())).unwrap().back.is_empty());
 
         // From the copy the project has, not the Library's.
-        hold(dir.path(), "p1", None, &glow, two).unwrap();
-        let folder = copy(dir.path(), &glow);
+        let history = History::new(dir.path());
+        let folder = dir.path().join(PROJECT).join("p1").join(&glow.cloud_id).join("glow");
+        let held = history.lock().unwrap();
+        Registry::change(dir.path(), &held, |r| r.put_copy("p1", &glow.cloud_id, "glow", None)).unwrap();
+        drop(held);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::copy(glow.folder.join("manifest.json"), folder.join("manifest.json")).unwrap();
+        for text in ["one", "two"] {
+            std::fs::write(folder.join("index.ts"), text).unwrap();
+            history.record(&pm_ext_history::key(&folder, "glow"), &folder, &Author::person(None), text).unwrap();
+        }
         let one = ObjectId::from_hex(listed[2].id.as_bytes()).unwrap();
         let found = then(dir.path(), "p1", &now, &list(&tree(one))).unwrap();
         assert_eq!(found.back.iter().map(|(x, _)| &x.folder).collect::<Vec<_>>(), [&folder]);

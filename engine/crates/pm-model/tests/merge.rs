@@ -294,6 +294,34 @@ fn a_value_changed_two_ways_is_a_conflict_and_blocks_nothing_else() {
 }
 
 #[test]
+fn what_was_set_by_hand_is_noted_of_both_and_never_asked_about() {
+    let note = "comps/main/layers/a/locked_intent";
+    let by_hand = |p: &mut Value, notes: &str| put(p, note, notes);
+    let (_, merged) = run(
+        |p| {
+            put(p, "comps/main/layers/a/p/position.x", "10");
+            by_hand(
+                p,
+                r#"{"position.x":{"by":"human","at":5,"t":0},"opacity":{"by":"human","at":5,"t":0}}"#,
+            );
+        },
+        |p| {
+            put(p, "comps/main/layers/a/p/position.x", "20");
+            by_hand(
+                p,
+                r#"{"position.x":{"by":"human","at":7,"t":2},"position.y":{"by":"human","at":6,"t":0}}"#,
+            );
+        },
+    );
+    let asked: Vec<_> = merged.conflicts.iter().map(|c| c.path.clone()).collect();
+    assert_eq!(asked, [path("value/p/position.x")]);
+    assert_eq!(
+        text(&project(&merged), note),
+        r#"{"opacity":{"at":5,"by":"human","t":0},"position.x":{"at":7,"by":"human","t":2},"position.y":{"at":6,"by":"human","t":0}}"#
+    );
+}
+
+#[test]
 fn null_and_absent_say_the_same() {
     let out = clean(
         |p| put(p, "comps/main/layers/a/group", "null"),

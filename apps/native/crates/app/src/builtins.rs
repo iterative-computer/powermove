@@ -831,14 +831,13 @@ impl Controller {
         let profile = self.mcp.profile.clone();
         let (environment, open) =
             agent_environment(environment, crate::cloud::aero_account(cx), switch, profile);
-        // Resolve only current assets through the same original-media catalogue as MCP.
+        // Resolve only current assets through the same media catalogue as MCP.
         let media_kernel = self.kernel.clone();
-        let cache = crate::media::cache_root(&self.mcp.profile);
+        let of = self.mcp.profile.clone();
         runtime.set_agent_original(Arc::new(move |project, asset| {
             let published = media_kernel.published(project)?;
             published.snapshot.root()?.get("assets")?.get(asset)?;
-            crate::media::for_session(&published.snapshot, &published.media, published.path.as_deref(), &cache)
-                .ok()?.catalog.originals.remove(asset)
+            crate::media::sources(&published, &of).ok()?.remove(asset)
         }));
         let profile = environment.profile.clone();
         cx.background_executor()
@@ -3864,7 +3863,13 @@ impl Controller {
             // Settings › Account shows the plan and credits as they are now:
             // an Aero turn since the last read spent some.
             cx.defer(crate::cloud::refresh_billing);
-            // And Settings › Workspaces who is in one and what it has.
+            // And Settings › Workspaces who is in one and what it has: the
+            // open project's, where Home isn't what one looks at.
+            let new = !self.builtins.windows.contains_key(id) && !self.home_shown();
+            if let Some(workspace) = new.then(|| self.cloud_link().workspace).flatten() {
+                let place = crate::library_surface::places::Place::In(workspace.to_string());
+                cx.defer(move |cx| crate::collab::settings::stand_on(&place, cx));
+            }
             cx.defer(crate::collab::settings::refresh_if_old);
             // Settings is a window of its own, one for the app (PM-375): an
             // open one comes forward on the page asked for; one another

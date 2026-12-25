@@ -6,10 +6,14 @@ use super::{
     history_sheet::{self, Back, Chosen, Entry, Listed},
     invite_sheet::refused,
 };
-use crate::{project_extensions::Inventory, see_changes::Pulled, session::Controller, versions::State};
+use crate::{project_extensions::Inventory, see_changes::Pulled, session::Controller, sharing::Ask, versions::State};
 use gpui::{AppContext as _, Context};
+use pm_cloud_client::{
+    shared::{Earlier, GoBack, Shared, WentBack},
+    wire::{ExtensionCloudId, ExtensionId},
+};
 use pm_compat_runner::shared_mac::OpenProject;
-use pm_kernel::{Call, Caller, KernelHandle, Reply, Request, Snapshot, actor::Published};
+use pm_kernel::{Snapshot, actor::Published};
 use pm_mcp::extension_lock::{ExtensionLock, Locked};
 use pm_panel_timeline::changes::Came;
 use pm_project_history::{Error, ObjectId, ProjectHistory, SAVED};
@@ -18,8 +22,9 @@ use std::{path::Path, sync::Arc};
 
 /// How many versions are read at first, and again for each "Earlier Versions".
 const PAGE: usize = 120;
-const NOT_RESTORED: &str = "The project wasn’t restored.";
+pub(super) const NOT_RESTORED: &str = "The project wasn’t restored.";
 pub(super) const NO_HISTORY: &str = "The project has no history yet.";
+pub(super) const BUSY: &str = "Wait for what is done to this project now to end. Then try again.";
 
 /// What a version was, by its message: nothing for a save.
 pub(super) fn what(message: &str) -> String {
@@ -171,75 +176,82 @@ impl Controller {
             prepare(&profile, &history, &published, version, now)
         });
         cx.spawn(async move |_, cx| match prepared.await {
-            Ok((back, call, _)) if back.inexact.is_empty() && back.extensions.is_empty() => {
-                let _ = this.update(cx, |v, cx| v.apply_restore(call, called, vec![], cx));
+            Ok((back, to)) if back.inexact.is_empty() && back.extensions.is_empty() => {
+                let _ = this.update(cx, |v, cx| v.go_back(to, Some(called), cx));
             }
-            Ok((back, call, extensions)) => cx.update(|cx| {
+            Ok((back, mut to)) => cx.update(|cx| {
                 history_sheet::ask(&back, &at, cx, move |too, cx| {
-                    let extensions = if too { extensions } else { vec![] };
-                    let _ = this.update(cx, |v, cx| v.apply_restore(call, called, extensions, cx));
+                    if !too {
+                        to.extensions.clear();
+                    }
+                    let _ = this.update(cx, |v, cx| v.go_back(to, Some(called), cx));
                 });
             }),
             Err(why) => cx.update(|_| refused(NOT_RESTORED, &why, &at.window)),
         })
         .detach();
     }
-    fn apply_restore(&mut self, call: pm_kernel::Call, called: String, extensions: Vec<(Locked, ObjectId)>, cx: &mut Context<Self>) {
+    /// `called`: the version the project goes back to.
+    fn go_back(&mut self, to: GoBack, called: Option<String>, cx: &mut Context<Self>) {
+        let was = self.session.as_ref().and_then(|session| self.kernel.published(&session.project));
+        if !self.share(Ask::GoBack(Box::new(to)), cx) {
+            return refused(NOT_RESTORED, BUSY, &self.host.borrow().window);
+        }
+        self.sync.restores = called.zip(was);
+    }
+    /// What came of it.
+    pub(super) fn went_back(&mut self, to: &GoBack, went: &WentBack, cx: &mut Context<Self>) {
+        let not = stayed(went);
+        if !not.is_empty() {
+            refused("Not every extension went back.", &not.join("\n"), &self.host.borrow().window);
+        } else if let (None, [one]) = (&to.to, &went.held[..]) {
+            let id = called(one.as_str());
+            self.say(format!("This project uses the earlier “{id}”. Your other projects don’t change."), cx);
+        }
+        let Some((called, was)) = self.sync.restores.take() else { return };
         let (Some(session), Some(versions)) = (self.session.clone(), self.versions()) else { return };
-        let (kernel, window) = (self.kernel.clone(), self.host.borrow().window.clone());
-        let done = cx.background_spawn(async move {
-            let was = versions.files(&State::Open);
-            apply(&kernel, &session.project, call)?;
-            // What is different now, to be looked through.
-            let at = kernel.published(&session.project).map(|now| (now.snapshot.doc_id, now.revision()));
-            let changes = was.and_then(|was| versions.changes(&State::Files(was), &State::Open));
-            Ok::<_, String>(at.zip(changes.ok()))
+        let kernel = self.kernel.clone();
+        // What is different now, to be looked through.
+        let read = cx.background_spawn(async move {
+            let now = kernel.published(&session.project)?;
+            let was = State::Files(versions.files_of(&was).ok()?);
+            let changes = versions.changes(&was, &State::Files(versions.files_of(&now).ok()?)).ok()?;
+            Some((changes, (now.snapshot.doc_id, now.revision())))
         });
-        cx.spawn(async move |this, cx| match done.await {
-            Ok(None) if extensions.is_empty() => {
-                let _ = this.update(cx, |v, cx| v.say(format!("Restored {called}."), cx));
-            }
-            Ok(Some((at, changes))) if extensions.is_empty() => {
-                let changes = std::sync::Arc::new(changes.into_iter().map(|change| (change, None)).collect());
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |v, cx| {
                 let said = format!("Restored {called}.");
-                let pulled = Pulled { came: Came::Restored(called), by: None, faces: vec![], changes, at };
-                let _ = this.update(cx, |v, cx| {
-                    if !v.show_pulled(pulled, cx) {
-                        v.say(said, cx);
-                    }
+                let shown = read.is_some_and(|(changes, at)| {
+                    let changes = std::sync::Arc::new(changes.into_iter().map(|change| (change, None)).collect());
+                    v.show_pulled(Pulled { came: Came::Restored(called), by: None, faces: vec![], changes, at }, cx)
                 });
-            }
-            Ok(_) => {
-                let _ = this.update(cx, |v, cx| v.hold(extensions, None, cx));
-            }
-            Err(why) => cx.update(|_| refused(NOT_RESTORED, &why, &window)),
+                if !shown {
+                    v.say(said, cx);
+                }
+            });
         })
         .detach();
     }
     /// An extension's version, for this project alone.
     fn use_here(&mut self, extension: Locked, version: &str, cx: &mut Context<Self>) {
         let Ok(version) = ObjectId::from_hex(version.as_bytes()) else { return };
-        let said = format!("This project uses the earlier “{}”. Your other projects don’t change.", called(&extension.id));
-        self.hold(vec![(extension, version)], Some(said), cx);
+        let label = format!("Use the earlier “{}”", called(&extension.id));
+        self.go_back(GoBack { to: None, label, extensions: earlier(vec![(extension, version)]) }, None, cx);
     }
-    /// Has the project load each at its version, then says `said`.
-    fn hold(&mut self, extensions: Vec<(Locked, ObjectId)>, said: Option<String>, cx: &mut Context<Self>) {
-        let Some(history) = self.published.as_ref().and_then(|p| of(&self.profile, p)) else { return };
-        let (profile, window) = (self.profile.clone(), self.host.borrow().window.clone());
-        let done = cx.background_spawn(async move { hold_all(&profile, &history, &extensions).1 });
-        cx.spawn(async move |this, cx| {
-            let not = done.await;
-            let _ = this.update(cx, |v, cx| {
-                v.sharing_changed(cx);
-                match said {
-                    _ if !not.is_empty() => refused("Not every extension went back.", &not.join("\n"), &window),
-                    Some(said) => v.say(said, cx),
-                    None => {}
-                }
-            });
-        })
-        .detach();
-    }
+}
+/// Each as a version to go back to.
+fn earlier(extensions: Vec<(Locked, ObjectId)>) -> Vec<Earlier> {
+    let ids = |x: &Locked| ExtensionCloudId::new(&x.cloud_id).zip(ExtensionId::new(&x.id));
+    let of = |(x, version): (Locked, ObjectId)| {
+        let (cloud_id, id) = ids(&x)?;
+        Some(Earlier { cloud_id, id, key: x.key, version })
+    };
+    extensions.into_iter().filter_map(of).collect()
+}
+/// Why some of them didn't, a line each.
+fn stayed(went: &WentBack) -> Vec<String> {
+    went.not.iter().map(|(id, why)| format!("“{}”: {why}", called(id.as_str()))).collect()
 }
 /// The extensions the open project loads, each at the version it is now, as
 /// `lock` reads them.
@@ -252,16 +264,15 @@ fn loaded(
     let before = head.map(|head| held::list_of(history, head)).transpose()?.unwrap_or_default();
     lock(&published.snapshot, &before)
 }
-/// What going back to `version` changes, the edit that does it, and the
-/// extensions that go back with it. `now`: those it loads.
-type Prepared = (Back, Call, Vec<(Locked, ObjectId)>);
+/// What going back to `version` changes, and what does it. `now`: the
+/// extensions it loads.
 fn prepare(
     profile: &Path,
     history: &ProjectHistory,
     published: &Published,
     version: ObjectId,
     now: Result<ExtensionLock, String>,
-) -> Result<Prepared, String> {
+) -> Result<(Back, GoBack), String> {
     let said = |e: Error| e.to_string();
     let project = published.snapshot.root().ok_or("The project is empty.")?.to_value();
     let file = published.path.clone().unwrap_or_default();
@@ -276,30 +287,9 @@ fn prepare(
         inexact: restore.inexact.iter().map(ToString::to_string).chain(then.not).collect(),
         extensions: then.back.iter().map(|(x, _)| called(&x.id)).collect(),
     };
-    Ok((back, restore.call(published.revision(), published.snapshot.doc_id), then.back))
+    let at = (published.snapshot.doc_id, published.revision());
+    Ok((back, GoBack { label: restore.label.clone(), to: Some((restore, at)), extensions: earlier(then.back) }))
 }
-fn apply(kernel: &KernelHandle, project: &str, call: Call) -> Result<(), String> {
-    match kernel.call_blocking(project, Request::new(Caller::native(), call)).map_err(|e| e.to_string())?.reply {
-        Reply::Applied { .. } => Ok(()),
-        Reply::Throw(error) => Err(error.to_string()),
-        _ => Err("The project can’t be changed now.".into()),
-    }
-}
-/// Has the project load each at its version: those it does, and why it
-/// doesn't the others.
-fn hold_all(profile: &Path, history: &ProjectHistory, extensions: &[(Locked, ObjectId)]) -> (Vec<String>, Vec<String>) {
-    let workspace = history.sidecar().ok().and_then(|kept| kept.workspace);
-    let (mut held, mut not) = (vec![], vec![]);
-    for (extension, version) in extensions {
-        match held::hold(profile, history.id(), workspace.as_deref(), extension, *version) {
-            Ok(()) => held.push(extension.id.clone()),
-            Err(why) => not.push(format!("“{}”: {why}", called(&extension.id))),
-        }
-    }
-    pm_compat_runner::host::rescan_all();
-    (held, not)
-}
-
 // ── For an agent ────────────────────────────────────────────────────────────
 
 /// The project, its history and the extensions it loads.
@@ -316,28 +306,31 @@ fn holdable(now: Result<ExtensionLock, String>, id: &str) -> Result<Locked, Stri
     can.find(|x| x.id == id).ok_or_else(|| "This project uses no such extension of its own.".into())
 }
 /// `restore_version`: as the sheets do it, at once.
-pub fn restore_now(project: &OpenProject, args: &Value) -> Result<Value, String> {
+pub fn restore_now(shared: &Shared<'_>, project: &OpenProject, args: &Value) -> Result<Value, String> {
     let (published, history, now) = open(project)?;
     let id = args["version"].as_str().unwrap_or_default();
     let version = ObjectId::from_hex(id.as_bytes()).map_err(|_| "That isn’t a version.")?;
-    let (extensions, mut inexact) = match args["extension"].as_str() {
-        Some(extension) => (vec![(holdable(now, extension)?, version)], vec![]),
+    let (mut to, mut inexact) = match args["extension"].as_str() {
+        Some(extension) => {
+            let label = format!("Use the earlier “{}”", called(extension));
+            let extensions = earlier(vec![(holdable(now, extension)?, version)]);
+            (GoBack { to: None, label, extensions }, vec![])
+        }
         None => {
-            let (back, call, extensions) = prepare(&project.profile, &history, &published, version, now)?;
-            apply(&project.kernel, &project.session.project, call)?;
-            (if args["extensions"] == false { vec![] } else { extensions }, back.inexact)
+            let (back, to) = prepare(&project.profile, &history, &published, version, now)?;
+            (to, back.inexact)
         }
     };
-    let mut held = vec![];
-    if !extensions.is_empty() {
-        let (done, not) = hold_all(&project.profile, &history, &extensions);
-        if done.is_empty() && !args["extension"].is_null() {
-            return Err(not.join(" "));
-        }
-        held = done;
-        inexact.extend(not);
+    if args["extensions"] == false && to.to.is_some() {
+        to.extensions.clear();
     }
-    Ok(json!({"restored": id, "extensions": held, "inexact": inexact}))
+    let went = shared.go_back(&to).map_err(|e| e.to_string())?;
+    let not = stayed(&went);
+    if went.held.is_empty() && to.to.is_none() {
+        return Err(not.join(" "));
+    }
+    inexact.extend(not);
+    Ok(json!({"restored": id, "extensions": went.held, "inexact": inexact}))
 }
 /// `project_history` versions of one `extension`.
 pub fn extension_versions(project: &OpenProject, args: &Value) -> Result<Value, String> {
@@ -369,6 +362,8 @@ fn extension_listed(entries: Vec<Entry>, older: bool) -> Listed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_compat_runner::shared_mac::{By, Here};
+    use pm_kernel::{Call, Caller, Reply, Request};
     #[test]
     fn a_history_that_cant_be_saved_is_said_once() {
         let mut told = None;
@@ -424,39 +419,50 @@ mod tests {
         };
         let kernel = actor.handle();
         let project = kernel.published(&session.project).unwrap().file_project.clone().unwrap();
-        let here = OpenProject { kernel, session, profile, project, keeper, window: Arc::new(Bare) };
-        let published = || here.kernel.published(&here.session.project).unwrap();
+        let here = Here::alone(OpenProject {
+            kernel: kernel.clone(),
+            session: session.clone(),
+            profile,
+            project,
+            keeper,
+            window: Arc::new(Bare),
+        });
+        let restore_now = |args: Value| {
+            here.shared(By::Agent, |shared| Ok(super::restore_now(shared, &here.mac, &args))).unwrap()
+        };
+        let published = || kernel.published(&session.project).unwrap();
         let name = || crate::node_string(published().snapshot.root().unwrap().get("name").unwrap()).unwrap().to_owned();
         let rename = |to: &str| {
             let at = published();
             let mut project: Value =
                 serde_json::from_str(&pm_model::json::to_canonical_string(&at.snapshot.root().unwrap().to_value())).unwrap();
             project["name"] = json!(to);
-            apply(&here.kernel, &here.session.project, Call::TakeShared {
-                file_project: Some(here.project.clone()),
+            let call = Call::TakeShared {
+                file_project: Some(here.mac.project.clone()),
                 project: pm_model::json::parse(&project.to_string()).unwrap(),
                 label: "Edit".into(),
                 fonts: None,
                 expected_revision: at.snapshot.revision,
                 expected_document: at.snapshot.doc_id,
-            })
-            .unwrap();
+            };
+            let done = kernel.call_blocking(&session.project, Request::new(Caller::native(), call)).unwrap();
+            assert!(matches!(done.reply, Reply::Applied { .. }));
         };
         rename("Tuesday");
-        here.save().unwrap();
-        let tuesday = ProjectHistory::open(&here.profile, &here.project).unwrap().head().unwrap().unwrap().to_string();
+        here.mac.save().unwrap();
+        let tuesday = ProjectHistory::open(&here.mac.profile, &here.mac.project).unwrap().head().unwrap().unwrap().to_string();
         rename("Wednesday");
-        here.save().unwrap();
-        let said = restore_now(&here, &json!({"version": tuesday})).unwrap();
+        here.mac.save().unwrap();
+        let said = restore_now(json!({"version": tuesday})).unwrap();
         assert_eq!((&said["restored"], &said["extensions"]), (&json!(tuesday), &json!([])));
         assert_eq!(name(), "Tuesday");
         let undo = Call::History(pm_kernel::HistoryCall::Undo);
-        here.kernel.call_blocking(&here.session.project, Request::new(Caller::native(), undo)).unwrap();
+        kernel.call_blocking(&session.project, Request::new(Caller::native(), undo)).unwrap();
         assert_eq!(name(), "Wednesday");
-        assert_eq!(restore_now(&here, &json!({"version": "yesterday"})).unwrap_err(), "That isn’t a version.");
-        assert!(restore_now(&here, &json!({"version": "0".repeat(40)})).is_err());
+        assert_eq!(restore_now(json!({"version": "yesterday"})).unwrap_err(), "That isn’t a version.");
+        assert!(restore_now(json!({"version": "0".repeat(40)})).is_err());
         let glow = json!({"version": tuesday, "extension": "glow"});
-        assert!(restore_now(&here, &glow).is_err() && extension_versions(&here, &glow).is_err());
+        assert!(restore_now(glow.clone()).is_err() && extension_versions(&here.mac, &glow).is_err());
         assert_eq!(name(), "Wednesday");
     }
     #[test]

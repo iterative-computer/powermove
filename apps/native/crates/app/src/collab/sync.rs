@@ -71,6 +71,8 @@ pub struct Sync {
     pub(super) removed: Vec<pm_cloud_client::shared::Removed>,
     /// The branch that opens, and whether its picture is there.
     pub(super) goes: Option<(String, bool)>,
+    /// The version that is being restored, and the project before.
+    pub(super) restores: Option<(String, std::sync::Arc<pm_kernel::Published>)>,
     /// The open list of branches.
     pub(super) branches: Option<super::branches::Branches>,
     /// The open history.
@@ -449,7 +451,7 @@ impl Controller {
         let running = self.sharing_status(cx).and_then(|status| status.running.as_ref());
         matches!(
             running,
-            Some((Ask::Switch(_) | Ask::NewBranch(..) | Ask::Merge { .. } | Ask::Pull(_) | Ask::Receive(..) | Ask::Finish, _))
+            Some((Ask::Switch(_) | Ask::NewBranch(..) | Ask::Merge { .. } | Ask::Pull(_) | Ask::Receive(..) | Ask::Finish | Ask::GoBack(_), _))
         )
     }
     /// The branch that opens is named with its picture, before it is saved.
@@ -740,6 +742,12 @@ impl Controller {
                 None
             }
             Ok(Done::Settled) => None,
+            Ok(Done::WentBack(went)) => {
+                if let Ask::GoBack(to) = &ask {
+                    self.went_back(to, &went, cx);
+                }
+                None
+            }
             Ok(Done::UpToDate) if matches!(ask, Ask::Switch(_)) => None,
             Ok(Done::UpToDate) if matches!(ask, Ask::Merge { .. }) => Some("There is nothing new to merge.".to_owned()),
             Ok(Done::PushFirst | Done::Asked(_)) => None,
@@ -777,6 +785,10 @@ impl Controller {
                 } else if opened {
                     text.clear();
                 }
+                if let Some(rest) = &arrived.rest {
+                    text += &format!(" What it uses isn’t all here yet. {}", super::why(rest));
+                    quiet = false;
+                }
                 if let (Some(went), Ask::Pull(_) | Ask::Merge { .. }) = (arrived.went, &ask) {
                     let merged = match &ask {
                         Ask::Merge { from, into, .. } => Some([from.clone(), into.clone()]),
@@ -810,6 +822,7 @@ impl Controller {
                 let not = match ask {
                     Ask::Push { .. } => "Nothing was pushed.",
                     Ask::Pull(_) | Ask::Receive(..) => "Nothing was pulled.",
+                    Ask::GoBack(ref to) if to.to.is_some() => super::history::NOT_RESTORED,
                     _ => "Nothing was changed.",
                 };
                 let window = match in_settings(&ask) {
@@ -1054,7 +1067,7 @@ fn no_room(error: &Error, whose: &str, owner: bool) -> Option<String> {
 /// Whether `ask` comes from an extension's page: what it asks and says does
 /// too.
 fn in_settings(ask: &Ask) -> bool {
-    matches!(ask, Ask::AddGuestChange(..) | Ask::KeepTogether(..) | Ask::UseNewest(_))
+    matches!(ask, Ask::AddGuestChange(..) | Ask::KeepTogether(..) | Ask::UseNewest(_) | Ask::LetGo(..))
 }
 /// `first`: nobody else had the branch until now.
 fn pushed(sent: &Sent, first: bool) -> String {

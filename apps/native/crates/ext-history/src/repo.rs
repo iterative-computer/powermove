@@ -309,9 +309,13 @@ impl Repo {
     pub fn contains(&self, of: ObjectId, ancestor: ObjectId) -> Result<bool> {
         Ok(ancestors(&self.0, [of])?.contains(&ancestor))
     }
-    /// The newest version both `a` and `b` descend from, if any.
-    pub fn merge_base(&self, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
-        merge_base(&self.0, a, b)
+    /// The newest version both `a` and one of `others` descend from, if any.
+    pub fn merge_base(
+        &self,
+        a: ObjectId,
+        others: impl IntoIterator<Item = ObjectId>,
+    ) -> Result<Option<ObjectId>> {
+        merge_base(&self.0, a, others)
     }
     /// Flushes the files and folders of `tree` that `known` (a version or
     /// tree flushed before) doesn't have, and `commit`, to the disk: a name
@@ -464,10 +468,10 @@ pub(crate) fn log(
 pub(crate) fn merge_base(
     repo: &gix::Repository,
     a: ObjectId,
-    b: ObjectId,
+    others: impl IntoIterator<Item = ObjectId>,
 ) -> Result<Option<ObjectId>> {
     let of_a = ancestors(repo, [a])?;
-    let common: BTreeSet<ObjectId> = ancestors(repo, [b])?
+    let common: BTreeSet<ObjectId> = ancestors(repo, others)?
         .into_iter()
         .filter(|id| of_a.contains(id))
         .collect();

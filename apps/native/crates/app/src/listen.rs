@@ -139,15 +139,8 @@ fn render(
     spans: &[(f64, f64)],
 ) -> Result<Vec<Vec<f32>>, String> {
     const MIX: u32 = 48_000;
-    let media = crate::media::for_session(
-        &published.snapshot,
-        &published.media,
-        published.path.as_deref(),
-        &crate::media::cache_root(profile),
-    )
-    .map_err(|e| e.to_string())?;
-    let originals = media.catalog.originals;
-    let resolver = move |asset_id: &str| originals.get(asset_id).cloned();
+    let sources = crate::media::sources(published, profile).map_err(|e| e.to_string())?;
+    let resolver = move |asset_id: &str| sources.get(asset_id).cloned();
     let cache = pm_audio::SourceCache::new(64 << 20, 0);
     let result = (|| -> Result<Vec<Vec<f32>>, String> {
         let graph = pm_audio::MixGraph::build(

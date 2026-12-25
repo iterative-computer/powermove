@@ -362,10 +362,9 @@ pub struct FrameReport {
     /// whoever takes a viewer's picture for the delivered one asks this.
     pub settled: bool,
 }
-/// A viewer's last settled picture, copied out of the engine's surface as
-/// it was presented (the engine's output pool keeps none of it), in
-/// extended linear Display P3 half floats, with the stamp and time it
-/// shows: a still of what the viewer shows costs no render.
+/// A viewer's last settled picture as 8-bit sRGB, copied out of the engine's
+/// surface (the engine's output pool keeps none of it) with the stamp and
+/// time it shows: a still of what the viewer shows costs no render.
 #[derive(Clone)]
 pub struct Picture {
     pub stamp: Stamp,
@@ -387,7 +386,9 @@ const PICTURE_MAX_STORED_WIDTH: usize = 1280;
 
 impl Picture {
     /// A compact 8-bit sRGB copy of `surface` (half-float RGBA; none
-    /// otherwise). Its GPU work must have completed.
+    /// otherwise), which holds display-encoded colour, premultiplied; the
+    /// present makes that linear Display P3, so it is not that here. Its GPU
+    /// work must have completed.
     fn copy(
         surface: &pm_gpu::bridge_out::surface::ExportedSurface,
         stamp: Stamp,
@@ -402,15 +403,20 @@ impl Picture {
         if width == 0 || height == 0 || row < width * 8 || bytes.len() < row * height {
             return None;
         }
+        static OPAQUE: std::sync::LazyLock<Vec<f32>> =
+            std::sync::LazyLock::new(|| (0..=u16::MAX).map(|bits| decode(half::f16::from_bits(bits).to_f32())).collect());
+        let opaque = &*OPAQUE;
         let (ow, oh, rgba) = srgb8(
             width,
             height,
             |x, y| {
                 let at = y * row + x * 8;
-                let c = |i: usize| {
-                    half::f16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]).to_f32()
-                };
-                [c(0), c(1), c(2)]
+                let c = |i: usize| half::f16::from_le_bytes([bytes[at + i * 2], bytes[at + i * 2 + 1]]);
+                match c(3).to_f32() {
+                    a if a >= 1. => [0, 1, 2].map(|i| opaque[usize::from(c(i).to_bits())]),
+                    a if a > 0. => [0, 1, 2].map(|i| decode(c(i).to_f32() / a) * a),
+                    _ => [0.; 3],
+                }
             },
             PICTURE_MAX_STORED_WIDTH,
         );
@@ -454,17 +460,17 @@ impl Picture {
         Some((ow as u32, oh as u32, out))
     }
 }
-/// Extended linear Display P3 pixels (`at(x, y)`, premultiplied, so over
-/// black as they are) as 8-bit sRGB RGBA, box-scaled to `max_width`.
+/// A straight display-encoded channel as an SDR delivery holds it, in
+/// linear light.
+fn decode(v: f32) -> f32 {
+    let v = pm_color::delivery::sdr([f64::from(v); 3])[0] as f32;
+    if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+/// Linear sRGB pixels (`at(x, y)`, premultiplied, so over black as they are)
+/// as 8-bit sRGB RGBA, box-scaled to `max_width`.
 fn srgb8(w: usize, h: usize, at: impl Fn(usize, usize) -> [f32; 3], max_width: usize) -> (u32, u32, Vec<u8>) {
     let step = w.div_ceil(max_width.max(1)).max(1);
     let (ow, oh) = ((w / step).max(1), (h / step).max(1));
-    // Display P3 to sRGB primaries (both D65), linear.
-    const M: [[f32; 3]; 3] = [
-        [1.224_940_2, -0.224_940_2, 0.],
-        [-0.042_056_955, 1.042_057, 0.],
-        [-0.019_637_555, -0.078_636_05, 1.098_273_6],
-    ];
     let encode = |v: f32| {
         let v = v.clamp(0., 1.);
         let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
@@ -483,10 +489,7 @@ fn srgb8(w: usize, h: usize, at: impl Fn(usize, usize) -> [f32; 3], max_width: u
                 }
             }
             let n = (step * step) as f32;
-            let p = sum.map(|v| v / n);
-            for m in M {
-                out.push(encode(m[0] * p[0] + m[1] * p[1] + m[2] * p[2]));
-            }
+            out.extend(sum.map(|v| encode(v / n)));
             out.push(255);
         }
     }
@@ -495,8 +498,8 @@ fn srgb8(w: usize, h: usize, at: impl Fn(usize, usize) -> [f32; 3], max_width: u
 #[cfg(test)]
 mod picture_tests {
     /// A held picture reads as sRGB: white, black and mid grey keep their
-    /// lightness, a P3-only red clips to sRGB red, and a wide picture is
-    /// box-scaled to the width asked for.
+    /// lightness, light above white clips, and a wide picture is box-scaled
+    /// to the width asked for.
     #[test]
     fn a_picture_reads_as_srgb_and_scales_down() {
         let one = |p: [f32; 3]| super::srgb8(1, 1, |_, _| p, 8).2;
@@ -7119,6 +7122,14 @@ mod worker_tests {
         let (w, h, rgba) = picture.srgb8(64).unwrap();
         assert!(w <= 64 && w > 0 && h > 0);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
+        // In the project's own colours: the middle of its #FF6B1A square.
+        let at = ((100 * h / 360) * w + 90 * w / 640) as usize * 4;
+        let want = [0xFF, 0x6B, 0x1A];
+        assert!(
+            rgba[at..].iter().zip(want).all(|(&got, want): (&u8, u8)| got.abs_diff(want) <= 1),
+            "{:?} for {want:?}",
+            &rgba[at..at + 3]
+        );
         // Not copied again while the same picture is shown.
         let again = v.status().settled_picture.unwrap();
         assert!(Arc::ptr_eq(&again.rgba, &picture.rgba));

@@ -19,7 +19,7 @@ use pm_captions::{
 use pm_kernel::Published;
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -208,20 +208,6 @@ pub enum Outcome {
     /// No speech in any clip.
     Empty,
 }
-/// Media originals by asset id, for the clips' sources.
-pub fn originals(
-    published: &Published,
-    profile: &Path,
-) -> std::collections::BTreeMap<String, PathBuf> {
-    crate::media::for_session(
-        &published.snapshot,
-        &published.media,
-        published.path.as_deref(),
-        &crate::media::cache_root(profile),
-    )
-    .map(|r| r.catalog.originals.into_iter().collect())
-    .unwrap_or_default()
-}
 /// Transcribes each target's visible source span and segments the words.
 /// Blocking: run it off main. `progress` gets 0…1 for the whole job.
 pub fn generate(
@@ -232,7 +218,7 @@ pub fn generate(
     progress: Arc<dyn Fn(f64) + Send + Sync>,
     wording: &Wording,
 ) -> Result<Outcome, Failure> {
-    let originals = originals(published, profile);
+    let sources = crate::media::sources(published, profile).unwrap_or_default();
     let transcripts = crate::transcripts::shared(profile);
     let mut heard = vec![];
     let mut language = None;
@@ -242,7 +228,7 @@ pub fn generate(
         }
         let clip = clip_timing(published, target)?;
         let [start, end] = clip.visible_source_range();
-        let path = originals.get(&target.asset).cloned().ok_or_else(|| {
+        let path = sources.get(&target.asset).cloned().ok_or_else(|| {
             Failure::Failed(format!(
                 "The media of “{}” is offline. Relink it first.",
                 target.name
@@ -353,12 +339,12 @@ pub fn from_edit(
     for t in &mut targets {
         t.comp = Some(comp_id.to_owned());
     }
-    let originals = originals(published, profile);
+    let sources = crate::media::sources(published, profile).unwrap_or_default();
     let mut heard: Vec<CaptionWord> = vec![];
     for target in &targets {
         let clip = clip_timing(published, target)?;
         let [start, end] = clip.visible_source_range();
-        let path = originals.get(&target.asset).cloned().ok_or_else(|| {
+        let path = sources.get(&target.asset).cloned().ok_or_else(|| {
             Failure::Failed(format!("The media of “{}” is offline. Relink it first.", target.name))
         })?;
         let reading = crate::dialogue::kept_reading(&path, profile).ok_or_else(|| {

@@ -716,7 +716,7 @@ impl AgentSpeech {
         let published = self.published(frozen)?;
         let asset = args["assetId"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| Error::invalid("Supply assetId."))?;
         let i = args["word"].as_u64().ok_or_else(|| Error::invalid("Supply word: an index into the dialogue read's words."))? as usize;
-        let path = captions_generate::originals(&published, &self.profile)
+        let path = crate::media::sources(&published, &self.profile).unwrap_or_default()
             .remove(asset)
             .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
         let reading = match self.heard_whole(&frozen.project_id, &path, args["language"].as_str().map(str::to_owned), args)? {
@@ -823,7 +823,7 @@ impl AgentSpeech {
                 None,
             ),
         };
-        let path = captions_generate::originals(&published, &self.profile)
+        let path = crate::media::sources(&published, &self.profile).unwrap_or_default()
             .remove(&asset)
             .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
         let language = args["language"].as_str().map(str::to_owned);
@@ -868,12 +868,12 @@ impl AgentSpeech {
             .filter(|l| crate::intent::audible(l))
             .filter_map(|l| l["id"].as_str().map(str::to_owned))
             .collect();
-        let originals = captions_generate::originals(&published, &self.profile);
+        let sources = crate::media::sources(&published, &self.profile).unwrap_or_default();
         let pieces: Vec<_> = captions_generate::targets(&comp, &ids)
             .into_iter()
             .filter_map(|t| {
                 let (trim, speed) = t.linear?;
-                let path = originals.get(&t.asset)?.clone();
+                let path = sources.get(&t.asset)?.clone();
                 let layer = &layers[t.index];
                 Some((
                     layer["id"].as_str().unwrap_or_default().to_owned(),
@@ -935,7 +935,7 @@ impl AgentSpeech {
         // joins are judged against it, not against where the edges landed.
         let intent = {
             let reads: HashMap<PathBuf, Arc<crate::dialogue::Reading>> = readings.iter().map(|(path, (r, _))| (path.clone(), r.clone())).collect();
-            crate::intent::of(&comp, &originals, &reads)
+            crate::intent::of(&comp, &sources, &reads)
         };
         // Each side hears only what its piece plays (a word cut before or
         // after the piece is not at the join).
@@ -1073,7 +1073,7 @@ impl AgentSpeech {
             trim,
             speed,
         };
-        let path = captions_generate::originals(&published, &self.profile).remove(&target.asset)?;
+        let path = crate::media::sources(&published, &self.profile).unwrap_or_default().remove(&target.asset)?;
         // [text, start, end] or [start, end], composition seconds.
         let given: Vec<Word> = args["words"]
             .as_array()
@@ -1824,7 +1824,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 "This media was relinked or removed after the project was read. Read it again before transcribing.",
             ));
         }
-        let path = captions_generate::originals(&published, &self.profile)
+        let path = crate::media::sources(&published, &self.profile).unwrap_or_default()
             .remove(&asset)
             .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
         let (start, end) = match &clip {
@@ -1871,7 +1871,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
         let mut target = captions_generate::targets(&comp, &[layer.into()]).pop()?;
         target.comp = Some(id);
         let clip = captions_generate::clip_timing(&published, &target).ok()?;
-        let path = captions_generate::originals(&published, &self.profile).remove(&target.asset)?;
+        let path = crate::media::sources(&published, &self.profile).unwrap_or_default().remove(&target.asset)?;
         let [a, b] = clip.visible_source_range();
         let heard: Vec<_> = self
             .transcripts

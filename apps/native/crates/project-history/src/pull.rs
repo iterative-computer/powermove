@@ -18,7 +18,7 @@
 //! A step may be run again after a crash in it, or after it was done, so each
 //! must come out the same when it finds its work done already.
 use crate::{
-    BranchId, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, past::Past, said::Said,
+    BranchId, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, loads::Says, past::Past, said::Said,
     storage, undone::Brought, write_whole,
 };
 use pm_ext_history::{Lock, ObjectId, repo::Repo};
@@ -329,7 +329,8 @@ impl ProjectHistory {
         Ok(pull.to)
     }
     /// Notes what the version a pull or a merge puts in place says of the
-    /// pulls it holds. One that is only gone over to said it before.
+    /// pulls it holds, and which list it loads. One that is only gone over to
+    /// said it before.
     fn said_after(&self, repo: &Repo, pull: &Pull) -> Result<()> {
         let from = match &pull.switch {
             Some(branch) => self.newest_on(branch)?,
@@ -345,6 +346,11 @@ impl ProjectHistory {
         if pull.brought.changes > 0 {
             said.pulled = Some(pull.to.to_string());
             (said.last, said.branch) = (self.pulls()?.last().map(|pull| pull.to), self.branch()?);
+        }
+        let branch = pull.switch.clone().map_or_else(|| self.branch(), Ok)?;
+        let of_its_own = Says { branch, list: pull.to.to_string() };
+        if self.loads()?.list(&of_its_own).is_some() {
+            said.loads = Some(of_its_own.list);
         }
         self.note_said(pull.to, &said)
     }

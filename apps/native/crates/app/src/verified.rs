@@ -138,7 +138,7 @@ fn r2(v: f64) -> f64 {
 }
 
 /// The pieces of `comp` that play sound: (media path, timing).
-fn pieces(comp: &Value, originals: &std::collections::BTreeMap<String, PathBuf>) -> Vec<(PathBuf, crate::dialogue::Linear)> {
+fn pieces(comp: &Value, sources: &std::collections::BTreeMap<String, PathBuf>) -> Vec<(PathBuf, crate::dialogue::Linear)> {
     let layers = comp["layers"].as_array().cloned().unwrap_or_default();
     let ids: Vec<String> = layers
         .iter()
@@ -149,7 +149,7 @@ fn pieces(comp: &Value, originals: &std::collections::BTreeMap<String, PathBuf>)
         .into_iter()
         .filter_map(|t| {
             let (trim, speed) = t.linear?;
-            Some((originals.get(&t.asset)?.clone(), crate::dialogue::Linear { from: t.from, dur: t.dur, trim, speed }))
+            Some((sources.get(&t.asset)?.clone(), crate::dialogue::Linear { from: t.from, dur: t.dur, trim, speed }))
         })
         .collect()
 }
@@ -281,8 +281,8 @@ pub fn cues_of(comp: &Value, start: f64, end: f64) -> Vec<Cue> {
 /// The plan for exporting `start..end` of `comp` from `published`, with the
 /// kept readings of its media.
 pub fn plan(published: &pm_kernel::Published, profile: &Path, comp: &Value, start: f64, end: f64) -> Plan {
-    let originals = crate::captions_generate::originals(published, profile);
-    let pieces = pieces(comp, &originals);
+    let sources = crate::media::sources(published, profile).unwrap_or_default();
+    let pieces = pieces(comp, &sources);
     let mut words = HashMap::new();
     for (path, _) in &pieces {
         if !words.contains_key(path)
@@ -291,7 +291,7 @@ pub fn plan(published: &pm_kernel::Published, profile: &Path, comp: &Value, star
             words.insert(path.clone(), r);
         }
     }
-    let intent = crate::intent::of(comp, &originals, &words);
+    let intent = crate::intent::of(comp, &sources, &words);
     plan_of(comp, &pieces, &words, &intent, start, end)
 }
 

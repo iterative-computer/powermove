@@ -109,6 +109,7 @@ fn change_branch(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
         Pulled::Done(arrived) => json!({
             "status": "done",
             "missing": arrived.missing,
+            "notHereYet": arrived.rest.map(|why| why.to_string()),
             "files": arrived.files.iter().map(|file| &file.name).collect::<Vec<_>>(),
         }),
         Pulled::Ask(asked) => ask(&asked),

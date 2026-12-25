@@ -915,7 +915,7 @@ impl History {
     /// The newest version both `a` and `b` descend from, if any.
     pub fn merge_base(&self, key: &str, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
         let repo = self.existing(key)?;
-        repo::merge_base(&repo, a, b)
+        repo::merge_base(&repo, a, [b])
     }
     /// Merges `ours` and `theirs` (versions or trees) against `base`, the
     /// version they share (`None`: nothing in common). Text files merge line

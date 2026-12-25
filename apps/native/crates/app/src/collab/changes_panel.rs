@@ -27,7 +27,10 @@ use pm_design::Tokens;
 use pm_kernel::project_changes::Change;
 use pm_model::shared_tree::encode_name;
 use pm_panel_timeline::changes::{By, Came};
-use pm_project_history::{BranchId, ObjectId, ProjectHistory};
+use pm_project_history::{
+    BranchId, ObjectId, ProjectHistory,
+    undone::{pulled_in, undone},
+};
 use pm_shell::{
     avatar::{Avatar, Person, names},
     versions::{self, Spec},
@@ -361,6 +364,7 @@ fn read(
     versions: &Versions,
     history: &ProjectHistory,
     newest: Option<ObjectId>,
+    held: Option<ObjectId>,
     whose: &Whose,
 ) -> Result<Read, String> {
     let authors = |has: Option<ObjectId>, newest| move || history.authors(has, newest).unwrap_or_default();
@@ -382,6 +386,16 @@ fn read(
         }
         Way::Pull => {
             let newest = newest()?;
+            // One that was undone comes again. What this person did since isn't
+            // taken back by it, so it is looked at as if there had been none.
+            let pulls = history.pulls().map_err(said)?;
+            if let Some(first) = undone(&pulls, held).first() {
+                let base = history.merge_base(first.from, newest).map_err(said)?;
+                let two = Two { base, ours: (open, first.from), theirs: (State::Version(newest), newest) };
+                let mut come = both(versions, history, two, None, whose)?;
+                come.items.retain(|item| !item.mine);
+                return Ok(come);
+            }
             let theirs = versions.changes(&open, &State::Version(newest))?;
             let head = history.head().map_err(said)?;
             let theirs = whose.of(theirs, authors(head, newest));
@@ -472,6 +486,11 @@ impl Controller {
             }
             return;
         }
+        self.open_changes(cx);
+        // Somebody may have pushed since this Mac last asked.
+        self.look_at_sharing(cx);
+    }
+    fn open_changes(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = &mut self.sync.panel {
             panel.open = true;
             panel.known.two.afresh();
@@ -485,10 +504,18 @@ impl Controller {
         if super::fake_project::project().is_some() {
             return;
         }
-        if self.sync.panel.as_ref().is_some_and(|panel| panel.open) {
+        let looks = self.looks(cx).map(|(key, _)| key).filter(|key| key.way != Way::Same);
+        if let Some(panel) = self.sync.panel.as_ref().filter(|panel| panel.open) {
+            // Nobody chooses or presses anything in one that has nothing to
+            // show, so it goes on to what there is now.
+            if panel.key.way == Way::Same
+                && let Some(key) = looks
+                && self.read_changes(key, cx)
+            {
+                self.open_changes(cx);
+            }
             return;
         }
-        let looks = self.looks(cx).map(|(key, _)| key).filter(|key| key.way != Way::Same);
         if self.sync.panel.as_ref().map(|panel| &panel.key) == looks.as_ref() {
             return;
         }
@@ -522,6 +549,7 @@ impl Controller {
             ..Known::default()
         };
         let (way, newest, whose) = (key.way, key.newest, key.whose.clone());
+        let held = self.published.as_ref().and_then(|published| pulled_in(&published.snapshot));
         let stop = Arc::new(AtomicBool::new(false));
         self.sync.panel = Some(Panel {
             key,
@@ -536,7 +564,7 @@ impl Controller {
             // Who gets it is said as it opens.
             self.read_people(cx);
         }
-        let work = cx.background_spawn(async move { read(way, &versions, &history, newest, &whose) });
+        let work = cx.background_spawn(async move { read(way, &versions, &history, newest, held, &whose) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
             let _ = this.update(cx, |v, cx| {
@@ -594,9 +622,11 @@ impl Controller {
             here.shared(pm_compat_runner::shared_mac::By::Person, |shared| {
                 let newest = shared.history.cloud_head()?;
                 let Some(link) = shared.link()? else { return Ok(vec![]) };
+                // One this Mac never saw may as well be newer than its own.
                 let has = |one: WhoHas| {
-                    let commit = one.has.and_then(|has| has.commit);
-                    (one.user, commit.map(|commit| Some(commit.0) == newest))
+                    let commit = one.has.and_then(|has| has.commit).map(|commit| commit.0);
+                    let known = commit.filter(|commit| shared.history.cloud_has(*commit).unwrap_or(false));
+                    (one.user, known.map(|commit| Some(commit) == newest))
                 };
                 Ok(shared.cloud.who_has(&link.project)?.into_iter().map(has).collect::<Vec<_>>())
             })
@@ -890,6 +920,7 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::{*, super::compared::{Frame, Pair, tests::change}};
+    use crate::versions::tests::{edited, opened, titles};
     use pm_shell::versions::Shown;
 
     fn item(name: &str, by: &str) -> Item {
@@ -1012,6 +1043,24 @@ mod tests {
         assert_eq!((back.sides.len(), back.people.len()), (1, 0));
         known.offline = true;
         assert_eq!(said(Way::Back, &known).button, None);
+    }
+    #[test]
+    fn a_pull_that_comes_again_doesnt_count_what_was_done_since_as_theirs() {
+        use pm_project_history::{Author, undone::Brought};
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let history = versions.history();
+        let from = history.head().unwrap().unwrap();
+        let theirs = pm_model::shared_tree::split(&pm_model::json::parse(&titles("Theirs").to_string()).unwrap()).unwrap();
+        let to = history.commit_merge(theirs.files, [from], None, &Author::person(None), "Edit").unwrap();
+        history.note_pull(from, to, &Brought { changes: 1, ..Brought::default() }).unwrap();
+        // It was undone, and a composition deleted since.
+        let mut now = titles("Hello");
+        now["comps"] = serde_json::json!({});
+        edited(&actor, &versions, &now);
+        let come = read(Way::Pull, &versions, history, Some(to), None, &Whose::default()).unwrap();
+        assert_eq!(come.items.iter().map(|item| &*item.change.line).collect::<Vec<_>>(), ["Title: new text"]);
+        actor.shutdown();
     }
     #[test]
     fn a_frame_that_cant_be_drawn_says_why_in_its_place() {
