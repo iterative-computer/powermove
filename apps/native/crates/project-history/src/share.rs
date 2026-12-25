@@ -1,5 +1,5 @@
 //! What a push sends of a history and a pull adds to it.
-use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Version, storage};
+use crate::{Author, BEFORE_SHARE, Error, Files, LIMITS, ObjectId, ProjectHistory, Result, Sidecar, Version, storage};
 use pm_ext_history::repo::Repo;
 use pm_model::shared_tree::LOCKS;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -53,6 +53,11 @@ fn made(repo: &Repo, id: ObjectId) -> Result<bool> {
         [parent] => files(id)? != files(parent)?,
         _ => false,
     })
+}
+
+fn listed(sidecar: &Sidecar) -> BTreeSet<String> {
+    let list = sidecar.other.get(NOT_OURS).and_then(serde_json::Value::as_array);
+    list.into_iter().flatten().filter_map(|v| Some(v.as_str()?.to_owned())).collect()
 }
 
 impl ProjectHistory {
@@ -297,12 +302,14 @@ impl ProjectHistory {
     /// by SHA-256. This Mac may have one for another reason: it is never
     /// used here, or the next push would hand it to whoever named it.
     pub fn not_ours(&self) -> Result<BTreeSet<String>> {
-        let sidecar = self.sidecar()?;
-        let list = sidecar.other.get(NOT_OURS).and_then(serde_json::Value::as_array);
-        Ok(list.into_iter().flatten().filter_map(|v| Some(v.as_str()?.to_owned())).collect())
+        Ok(listed(&self.sidecar()?))
     }
-    pub fn set_not_ours(&self, files: &BTreeSet<String>) -> Result<()> {
+    /// Only by what is added and what goes: two can be at it at once.
+    pub(crate) fn change_not_ours(&self, add: &BTreeSet<String>, remove: &BTreeSet<String>) -> Result<()> {
         self.update_sidecar(|sidecar| {
+            let mut files = listed(sidecar);
+            files.extend(add.iter().cloned());
+            files.retain(|sha256| !remove.contains(sha256));
             if files.is_empty() {
                 sidecar.other.remove(NOT_OURS);
             } else {

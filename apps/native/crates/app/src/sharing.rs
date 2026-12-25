@@ -778,7 +778,8 @@ pub(crate) struct ForAgents;
 static WANTED: OnceLock<async_channel::Sender<Wanted>> = OnceLock::new();
 /// An agent's call waiting to hear what is open and who is signed in.
 enum Wanted {
-    Project(String, std::sync::mpsc::SyncSender<Option<Here>>),
+    /// The open project with the account, or without one where that will do.
+    Project(String, bool, std::sync::mpsc::SyncSender<Option<(Here, InTurn)>>),
     Library(std::sync::mpsc::SyncSender<Option<pm_compat_runner::library_mac::OwnLibrary>>),
     /// The open project alone: its history needs no account.
     Open(String, std::sync::mpsc::SyncSender<Option<OpenProject>>),
@@ -786,6 +787,12 @@ enum Wanted {
     Account(String, std::sync::mpsc::SyncSender<Option<(Cloud, String, Link)>>),
     /// A sheet for the person. What they do comes back by its [`Told`].
     Sheet(String, serde_json::Value, Told),
+}
+/// An agent's push, pull or change of branch goes after the person's own of the same project,
+/// and before the files that come in the background, as theirs do.
+struct InTurn {
+    downloads: Arc<Mutex<()>>,
+    rest: Option<Transfer>,
 }
 /// Asks the main thread, for a worker.
 fn wanted<T>(of: impl FnOnce(std::sync::mpsc::SyncSender<Option<T>>) -> Wanted) -> Option<T> {
@@ -797,10 +804,11 @@ fn wanted<T>(of: impl FnOnce(std::sync::mpsc::SyncSender<Option<T>>) -> Wanted) 
 static ASKS: LazyLock<Asks> = LazyLock::new(Asks::default);
 /// How long one call waits for them; it can be made again.
 const ANSWER: Duration = Duration::from_secs(40);
+const NEEDS_FILE: &str = "This needs a project saved as a file and open in a window.";
 impl ForAgents {
     fn open(&self, project: &str) -> pm_mcp::Result<OpenProject> {
         wanted(|to| Wanted::Open(project.to_owned(), to))
-            .ok_or_else(|| pm_mcp::Error::invalid("This needs a project saved as a file and open in a window."))
+            .ok_or_else(|| pm_mcp::Error::invalid(NEEDS_FILE))
     }
 }
 impl pm_mcp::sharing::Sharing for ForAgents {
@@ -850,15 +858,20 @@ impl pm_mcp::sharing::Sharing for ForAgents {
             })?;
             return crate::library_sync::for_agent(library, args);
         }
-        let here = match wanted(|here| Wanted::Project(project.to_owned(), here)) {
-            Some(here) => here,
-            None if matches!(tool, "change_branch" | "name_version") => Here::alone(self.open(project)?),
-            None => {
-                return Err(invalid(
-                    "Sharing needs a project saved as a file, open in a window, and a signed-in account.".into(),
-                ));
+        // This Mac's own history has it all for these: they need no account.
+        let alone = matches!(tool, "change_branch" | "name_version");
+        let (here, turn) = wanted(|here| Wanted::Project(project.to_owned(), alone, here)).ok_or_else(|| {
+            invalid(match alone {
+                true => NEEDS_FILE.into(),
+                false => "Sharing needs a project saved as a file, open in a window, and a signed-in account.".into(),
+            })
+        })?;
+        let _one = matches!(tool, "push_project" | "pull_project" | "change_branch").then(|| {
+            if let Some(rest) = &turn.rest {
+                rest.cancel();
             }
-        };
+            turn.downloads.lock()
+        });
         let mut said = None;
         let done = here.shared(By::Agent, |shared| {
             said = Some(pm_compat_runner::shared_tools::call(shared, tool, args));
@@ -880,9 +893,18 @@ fn serve_agents(cx: &mut App) {
                 Wanted::Library(to) => {
                     let _ = to.send(crate::library_sync::here(cx));
                 }
-                Wanted::Project(project, to) => {
+                Wanted::Project(project, alone, to) => {
                     let editor = agent::editor(&project, cx);
-                    let _ = to.send(editor.and_then(|editor| editor.update(cx, |c, cx| c.sharing(cx))));
+                    let here = editor.and_then(|editor| {
+                        let here = editor.update(cx, |c, cx| {
+                            let open = || c.open_project().filter(|_| alone).map(Here::alone);
+                            c.sharing(cx).or_else(open)
+                        })?;
+                        let name = editor.read(cx).sharing_name()?;
+                        let shown = cx.global_mut::<Sharing>().projects.entry(name).or_default();
+                        Some((here, InTurn { downloads: shown.downloads.clone(), rest: shown.rest.clone() }))
+                    });
+                    let _ = to.send(here);
                 }
                 Wanted::Open(project, to) => {
                     let editor = agent::editor(&project, cx);

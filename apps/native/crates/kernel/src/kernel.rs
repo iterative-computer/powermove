@@ -489,13 +489,9 @@ impl Kernel {
         };
         let profile = self.library.as_ref().and_then(|x| x.store().dir().parent());
         let finds = Self::hydrate_originals(&self.config, profile, &mut store)?;
-        if let Some(profile) = self
-            .library
-            .as_ref()
-            .and_then(|writer| writer.store().dir().parent())
-            .filter(|_| finds == Finds::All)
-        {
-            store.hydrate_library_media(&profile.join(crate::library_media::DIR));
+        if let Some(profile) = profile.filter(|_| finds == Finds::All) {
+            let found = store.hydrate_library_media(&profile.join(crate::library_media::DIR));
+            Self::found(&self.config, &store, &found);
         }
         let mut project = Project::new(store);
         project.set_workspace(workspace.clone());
@@ -801,9 +797,8 @@ impl Kernel {
         profile: Option<&std::path::Path>,
         store: &mut DocumentStore,
     ) -> Result<Finds, KernelFailure> {
-        let finds = (config.project_files.as_ref().zip(store.path()))
-            .zip(store.root().and_then(|root| crate::model::str_of(root.get("id")?)))
-            .map_or(Finds::All, |((files, path), id)| files.0.finds(path, id));
+        let finds = Self::as_file(config, store)
+            .map_or(Finds::All, |(files, path, id)| files.0.finds(path, id));
         if store
             .root()
             .is_some_and(|root| root.get(crate::media_versions::FIELD).is_some())
@@ -811,9 +806,25 @@ impl Kernel {
         {
             let archive = crate::media_archive::Archive::open(profile)
                 .map_err(|e| KernelFailure::Storage(e.to_string()))?;
-            store.hydrate_originals(&archive, &finds);
+            let found = store.hydrate_originals(&archive, &finds);
+            Self::found(config, store, &found);
         }
         Ok(finds)
+    }
+    /// The project file `store` is of and its id, with whom to ask about it.
+    fn as_file<'a>(
+        config: &'a KernelConfig,
+        store: &'a DocumentStore,
+    ) -> Option<(&'a crate::project_files::SharedProjectFiles, &'a std::path::Path, &'a str)> {
+        let id = store.root().and_then(|root| crate::model::str_of(root.get("id")?))?;
+        Some((config.project_files.as_ref()?, store.path()?, id))
+    }
+    fn found(config: &KernelConfig, store: &DocumentStore, what: &[String]) {
+        if !what.is_empty()
+            && let Some((files, path, id)) = Self::as_file(config, store)
+        {
+            files.0.found(path, id, what);
+        }
     }
     /// Runs one call on a project.
     pub fn handle(&mut self, id: &str, request: Request) -> Result<Handled, KernelFailure> {
@@ -852,6 +863,7 @@ impl Kernel {
                 "The project was saved as another file meanwhile".into(),
             ));
         }
+        let brings = self.brings(id, &request);
         let slot = self
             .slots
             .get_mut(id)
@@ -882,6 +894,11 @@ impl Kernel {
             Call::Restore { .. } | Call::TakeShared { .. } | Call::TakeBranch { .. } | Call::FindOriginals
         );
         let mut handled = slot.project.handle(request);
+        if let Some(brings) = brings
+            && handled.reply.as_ref().is_some_and(|ack| matches!(ack.reply, crate::Reply::Applied { .. }))
+        {
+            brings.told();
+        }
         // What it brought back or pulled may name originals nothing here did.
         if finds {
             let profile = (self.library.as_ref()).and_then(|x| x.store().dir().parent());

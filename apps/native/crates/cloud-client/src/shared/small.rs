@@ -135,7 +135,9 @@ impl Shared<'_> {
         // One inside the project file is taken out of it for this.
         let mut taken = None;
         let source = match media {
-            Media::Sequence(_) => sequence_file(project, id, self.profile),
+            // Read only where the frames are the person's to share.
+            Media::Sequence(_) => sequence_file(project, id, self.profile)
+                .filter(|path| std::fs::read(path).is_ok_and(|says| places.sequence(&says))),
             Media::Bytes { sha256, .. } => {
                 match Sha256::new(sha256.as_str()).and_then(|sha256| places.find(&sha256)) {
                     Some((Source::File(path), _)) => Some(path),
@@ -170,14 +172,18 @@ impl Shared<'_> {
     }
 
     /// Fetches the small copies `files` names of the originals `lacks`: where
-    /// each that is here now is, by its original.
+    /// each that is here now is, by its original. Those the cloud `gave`, and
+    /// all it was asked for, are for [`ProjectHistory::came`].
+    ///
+    /// [`ProjectHistory::came`]: pm_project_history::ProjectHistory::came
     pub(super) fn bring_small(
         &self,
         link: &Link,
         files: &Files,
         places: &Places<'_>,
         lacks: &BTreeSet<Sha256>,
-        not_ours: &mut BTreeSet<String>,
+        gave: &mut BTreeSet<String>,
+        named_only: &mut BTreeSet<String>,
     ) -> Result<BTreeMap<Sha256, PathBuf>> {
         let unreadable = || Error::Here("The shared project can’t be read.".into());
         let media = shared_tree::media(files).map_err(media::here)?;
@@ -203,7 +209,7 @@ impl Shared<'_> {
             match came.then(|| places.own(&small)).flatten() {
                 Some(path) => _ = out.insert(original, path),
                 None => {
-                    not_ours.insert(small.to_string());
+                    named_only.insert(small.to_string());
                     wanted_now.push((small, original));
                 }
             }
@@ -213,7 +219,8 @@ impl Shared<'_> {
             .collect();
         let incoming = media::incoming(self.profile);
         let here = |sha256: &Sha256| places.whole(sha256);
-        let got = fetch_files(self.cloud, &link.project, &ask, &incoming, &here, self.transfer)?;
+        let got =
+            fetch_files(self.cloud, &link.project, &ask, &incoming, &here, &|_| None, self.transfer)?;
         for ((small, original), got) in wanted_now.into_iter().zip(got) {
             // Without it the whole file is waited for.
             let Fetched::Here(path) = got else {
@@ -224,7 +231,7 @@ impl Shared<'_> {
             if path.starts_with(&incoming) {
                 let _ = std::fs::remove_file(&path);
             }
-            not_ours.remove(small.as_str());
+            gave.insert(small.to_string());
             out.insert(original, to);
         }
         Ok(out)
@@ -265,9 +272,9 @@ impl Shared<'_> {
             return Ok(vec![]);
         }
         let lacks = rest.iter().map(|(sha256, _)| sha256.clone()).collect();
-        let mut not_ours = self.history.not_ours()?;
-        let small = self.bring_small(&link, &files, &places, &lacks, &mut not_ours)?;
-        self.history.set_not_ours(&not_ours)?;
+        let (mut gave, mut asked) = (BTreeSet::new(), BTreeSet::new());
+        let small = self.bring_small(&link, &files, &places, &lacks, &mut gave, &mut asked)?;
+        self.history.came(&gave, &asked)?;
         let media = shared_tree::media(&files).map_err(media::here)?;
         let first: BTreeSet<&str> = (first.iter().filter_map(|asset| match media.get(asset.as_str())? {
             Media::Bytes { sha256, .. } => Some(sha256.as_str()),
@@ -284,15 +291,21 @@ impl Shared<'_> {
         self.mac.take_small(play.collect());
         let ask: Vec<Wanted> = rest.iter().map(|(sha256, file)| wanted(sha256, file)).collect();
         let incoming = media::incoming(self.profile);
-        let here = |sha256: &Sha256| places.whole(sha256);
-        let got = fetch_files(self.cloud, &link.project, &ask, &incoming, &here, self.transfer)?;
+        let (here, own) = (|x: &Sha256| places.whole(x), |x: &Sha256| places.own(x));
+        let got = fetch_files(self.cloud, &link.project, &ask, &incoming, &here, &own, self.transfer)?;
         let versions = media::originals(&files);
-        let mut not_here = vec![];
+        let (mut not_here, mut gave) = (vec![], BTreeSet::new());
         for ((sha256, file), got) in rest.into_iter().zip(got) {
-            let Fetched::Here(path) = got else {
-                let name = file.name;
-                not_here.push(NotHere { sha256, name, why: got });
-                continue;
+            let path = match got {
+                Fetched::Here(path) => {
+                    gave.insert(sha256.to_string());
+                    path
+                }
+                Fetched::Own(path) => path,
+                why => {
+                    not_here.push(NotHere { sha256, name: file.name, why });
+                    continue;
+                }
             };
             let to = media::footage(self.profile, &sha256, &file.name);
             place(&path, &to, &file.name)?;
@@ -302,9 +315,8 @@ impl Shared<'_> {
             if path.starts_with(&incoming) {
                 let _ = std::fs::remove_file(&path);
             }
-            not_ours.remove(sha256.as_str());
         }
-        self.history.set_not_ours(&not_ours)?;
+        self.history.came(&gave, &BTreeSet::new())?;
         self.mac.files_arrived().map_err(Error::Here)?;
         Ok(not_here)
     }

@@ -1024,6 +1024,8 @@ impl Sequence {
         let width = self.padding as usize;
         format!("{}{number:0width$}{}", self.prefix, self.suffix)
     }
+    /// How the bytes of such a file begin, which is what it is known by.
+    pub const LOCAL: &[u8; 26] = b"{\"powermoveImageSequence\":";
     /// What the file of a sequence read in place says: the folder, and the
     /// sequence with no frames looked for yet. `None` when `bytes` are not
     /// such a file.

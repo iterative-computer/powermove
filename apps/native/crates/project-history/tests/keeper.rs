@@ -53,6 +53,10 @@ impl App {
 fn history(profile: &Path, project: &str) -> ProjectHistory {
     ProjectHistory::open(profile, project).unwrap()
 }
+/// As importing the file at `path` into it does.
+fn brings(profile: &Path, project: &str, path: &Path) {
+    history(profile, project).bring(|brought| _ = brought.links.insert(path.into())).unwrap();
+}
 fn kernel(
     profile: &Path,
     project_files: Option<SharedProjectFiles>,
@@ -502,6 +506,7 @@ fn a_shared_project_keeps_the_originals_its_versions_name() {
         ),
     );
     let mut app = App::start(dir.path());
+    brings(dir.path(), "p", &clip);
     let s = open(app.kernel(), "p", SessionSource::New(parse(&with).unwrap()));
     save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
     app.log("p");
@@ -587,6 +592,7 @@ fn a_push_leaves_what_a_save_in_progress_has_kept() {
         ),
     );
     let mut app = App::start(dir.path());
+    brings(dir.path(), "p", &clip);
     let s = open(app.kernel(), "p", SessionSource::New(parse(&with).unwrap()));
     save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
     app.log("p");
@@ -648,6 +654,7 @@ fn a_shared_project_keeps_a_small_copy_until_its_original_is_replaced() {
         ),
     );
     let mut app = App::start(dir.path());
+    brings(dir.path(), "p", &clip);
     let s = open(app.kernel(), "p", SessionSource::New(parse(&with).unwrap()));
     save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
     app.log("p");
@@ -932,4 +939,71 @@ fn a_kill_while_saving_leaves_the_file_and_its_history_consistent() {
         }
     }
     assert!(versions > 8, "{versions}");
+}
+
+/// Who put what in a project goes with it to a file made from it, and only
+/// with the very same file outside the app.
+#[test]
+fn a_copy_knows_what_was_put_in_its_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    save_as(app.kernel(), &s, &at("one.pmv"));
+    app.log("p");
+    brings(dir.path(), "p", &at("clip.mov"));
+    let brought = |id: &str| history(dir.path(), id).brought();
+    let theirs = brought("p");
+
+    save_as(app.kernel(), &s, &at("two.pmv"));
+    let two = app.kernel().file_project(&s.project).unwrap().to_owned();
+    assert_eq!((two == "p", brought(&two)), (false, theirs.clone()));
+
+    std::fs::copy(at("one.pmv"), at("same.pmv")).unwrap();
+    let changed = PROJECT.replace("mine", "someone's");
+    std::fs::write(at("says so.pmv"), changed).unwrap();
+    for (id, file, known) in [("q", "same.pmv", theirs), ("r", "says so.pmv", Default::default())] {
+        let s = open(app.kernel(), id, SessionSource::File(at(file)));
+        let copy = app.kernel().file_project(&s.project).unwrap().to_owned();
+        app.log(&copy);
+        assert_eq!((copy == "p", brought(&copy)), (false, known), "{file}");
+    }
+}
+
+/// An import says what it brought the moment it is in the project.
+#[test]
+fn what_is_imported_is_noted_as_the_persons() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::start(dir.path());
+    let s = open(app.kernel(), "p", SessionSource::New(parse(PROJECT).unwrap()));
+    save_as(app.kernel(), &s, &dir.path().join("one.pmv"));
+    let clip = dir.path().join("clip.mov");
+    std::fs::write(&clip, "frames").unwrap();
+    let archive = media_archive::Archive::open(dir.path()).unwrap();
+    let going = std::sync::atomic::AtomicBool::new(false);
+    let original = archive.retain_path(&clip, "video/quicktime", &going).unwrap();
+    let sha256 = original.hash().to_owned();
+    let asset = format!(
+        r#""assets":{{"a":{{"id":"a","name":"clip","kind":"video","size":6,"sourcePath":{:?},"originalVersion":{:?}}}}}"#,
+        clip.to_str().unwrap(),
+        original.version()
+    );
+    let mut with = project(app.kernel(), &s);
+    let assets = parse(&format!("{{{asset}}}")).unwrap().get("assets").unwrap().clone();
+    with.as_object_mut().unwrap().insert("assets", assets);
+    let admission = MediaAdmission {
+        expected_revision: app.kernel().project(&s.project).unwrap().store().revision(),
+        project: with,
+        label: "Import".into(),
+        bindings: vec![MediaBinding { asset: "a".into(), expected: None, original, previous: None }],
+        place: vec![],
+    };
+    let import = Request::new(Caller::native(), Call::AdmitMedia(admission));
+    let import = import.with_document(app.kernel().project(&s.project).unwrap().store().doc_id());
+    let reply = app.kernel().handle(&s.project, import).unwrap().reply.unwrap().reply;
+    assert!(!matches!(reply, Reply::Throw(_)), "{reply:?}");
+    let brought = history(dir.path(), "p").brought();
+    assert_eq!(brought.files, [sha256].into());
+    assert_eq!(brought.links, [clip].into());
+    assert!(brought.sequences.is_empty());
 }

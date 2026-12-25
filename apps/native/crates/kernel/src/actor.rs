@@ -561,6 +561,7 @@ struct Shared {
     /// [`KernelConfig::refused_workers`].
     refused_workers: Option<Arc<std::sync::atomic::AtomicUsize>>,
     fonts: Option<crate::project_fonts::SharedProjectFonts>,
+    files: Option<crate::project_files::SharedProjectFiles>,
 }
 impl Shared {
     /// Whether the next worker thread is refused ([`Self::refused_workers`]).
@@ -692,6 +693,7 @@ impl KernelActor {
         let shared = Arc::new(Shared {
             refused_workers: config.refused_workers.clone(),
             fonts: config.fonts.clone(),
+            files: config.project_files.clone(),
             ..Default::default()
         });
         *shared.state.lock().expect("state") = Arc::new(crate::state::StateSnapshot::seeded());
@@ -752,6 +754,10 @@ impl KernelHandle {
     /// The fonts the open projects carry, where the host keeps them.
     pub fn project_fonts(&self) -> Option<&crate::project_fonts::SharedProjectFonts> {
         self.shared.fonts.as_ref()
+    }
+    /// Who keeps the history of the open project files, where the host has one.
+    pub fn project_files(&self) -> Option<&crate::project_files::SharedProjectFiles> {
+        self.shared.files.as_ref()
     }
     /// Makes every journal durable without waiting for the actor, which may
     /// be busy (Quit Now). Blocking: run it off the main thread.

@@ -3,7 +3,7 @@
 //! file reads and rasterizing run on background threads.
 use crate::session::Controller;
 use gpui::{AppContext, Context, Entity, prelude::*};
-use pm_kernel::{Call, Caller, Command, Published, Request, WriteBody};
+use pm_kernel::{Call, Caller, Command, Published, Request, WriteBody, project_files::Sources};
 use pm_model::{Map, Value};
 use pm_render::scopes::{ScopeConfig, ScopeFrame, ScopeMatrix, ScopeSignal, ScopeStage};
 use pm_shell::scopes::{
@@ -670,6 +670,7 @@ impl Controller {
             let start = this.update(cx, |v, cx| match retained {
                 Ok(retained) => {
                     let p = v.published.clone()?;
+                    v.kernel.brought(&p.project, &Sources::link(&retained));
                     let asset_id = pm_kernel::new_id("lut");
                     let missing = v.offline_media();
                     match lut_commands(&p, &layer, &asset_id, &name, &retained, &missing) {

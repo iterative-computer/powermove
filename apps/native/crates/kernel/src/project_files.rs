@@ -12,7 +12,7 @@ use crate::session::Destination;
 use crate::{Kernel, KernelFailure, TransactionError};
 use pm_model::{Document, Value};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Keeps the history of project files. Called on the kernel's thread, so
@@ -32,6 +32,13 @@ pub trait ProjectFiles: Send + Sync {
     fn finds(&self, _path: &Path, _id: &str) -> Finds {
         Finds::default()
     }
+    /// That project got these because it names them: originals by SHA-256,
+    /// or an asset the library had bytes for by its id. Nobody put them in it.
+    fn found(&self, _path: &Path, _id: &str, _what: &[String]) {}
+    /// The person, or an agent for them, put `sources` in `project`.
+    fn brought(&self, _project: &str, _sources: &Sources) {}
+    /// `sources` were copied out of project `from` into `to`.
+    fn copied(&self, _from: &str, _to: &str, _sources: &Sources) {}
     /// A project that saves to a new file is a new project: its id.
     fn new_id(&self) -> String;
     /// `from` was saved to another file, as the project `to`. Called before
@@ -82,6 +89,38 @@ pub enum Finds {
     OriginalsBut(BTreeSet<String>),
 }
 
+/// Files as a project names them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sources {
+    /// Those it links to, as it says where they are.
+    pub links: Vec<PathBuf>,
+    /// Originals, by SHA-256.
+    pub originals: Vec<String>,
+    /// Those of `originals` that say where a sequence's frames are.
+    pub sequences: Vec<String>,
+}
+impl Sources {
+    pub fn link(path: &Path) -> Self {
+        Self { links: vec![path.to_owned()], ..Self::default() }
+    }
+    /// What an import binds in the project it makes.
+    fn admitted(admission: &crate::MediaAdmission) -> Self {
+        let mut out = Self::default();
+        let assets = admission.project.get("assets");
+        for binding in &admission.bindings {
+            let original = &binding.original;
+            out.originals.push(original.hash().to_owned());
+            if original.mime() == pm_model::shared_tree::SEQUENCE_MIME {
+                out.sequences.push(original.hash().to_owned());
+            }
+            let asset = assets.and_then(|assets| assets.get(&binding.asset));
+            let link = asset.and_then(|asset| asset.get("sourcePath")?.as_str());
+            out.links.extend(link.map(PathBuf::from));
+        }
+        out
+    }
+}
+
 /// A project file that was opened or saved.
 #[derive(Clone, Debug)]
 pub struct ProjectFileSeen {
@@ -109,6 +148,37 @@ pub enum Seen {
 
 /// How the undo step that brings an earlier version back starts.
 pub const RESTORE: &str = "Restore the version from ";
+
+impl crate::Published {
+    /// The project its history is kept under, or will be once it has a file.
+    pub fn kept_as(&self) -> Option<&str> {
+        let id = || crate::model::str_of(self.snapshot.root()?.get("id")?);
+        self.file_project.as_deref().or_else(id)
+    }
+}
+impl crate::KernelHandle {
+    /// The person, or an agent for them, put `sources` in the session's
+    /// project other than by [`crate::Call::AdmitMedia`], which says so itself.
+    pub fn brought(&self, session: &str, sources: &Sources) {
+        if let Some(files) = self.project_files()
+            && let Some(published) = self.published(session)
+            && let Some(project) = published.kept_as()
+        {
+            files.0.brought(project, sources);
+        }
+    }
+}
+
+pub(crate) struct Brings {
+    files: SharedProjectFiles,
+    project: String,
+    sources: Sources,
+}
+impl Brings {
+    pub(crate) fn told(self) {
+        self.files.0.brought(&self.project, &self.sources);
+    }
+}
 
 /// What a session's project was before a save gave it an id
 /// ([`Kernel::identify_for_save`]).
@@ -147,6 +217,19 @@ impl std::fmt::Debug for SharedProjectFiles {
 }
 
 impl Kernel {
+    /// What importing `request` brings the session's project, told once it is
+    /// in it.
+    pub(crate) fn brings(&self, session: &str, request: &crate::Request) -> Option<Brings> {
+        let crate::Call::AdmitMedia(admission) = &request.call else {
+            return None;
+        };
+        let project = self.file_project(session).map(str::to_owned);
+        Some(Brings {
+            files: self.project_files()?,
+            project: project.or_else(|| self.document_id(session))?,
+            sources: Sources::admitted(admission),
+        })
+    }
     /// The id the open document carries.
     fn document_id(&self, session: &str) -> Option<String> {
         let root = self.project(session)?.store().root()?;

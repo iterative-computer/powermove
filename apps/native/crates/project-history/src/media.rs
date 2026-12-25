@@ -221,7 +221,7 @@ impl PendingMedia<'_> {
 }
 
 /// False when `how` says not to wait and another holds it.
-fn flock(file: &fs::File, how: i32) -> std::io::Result<bool> {
+pub(crate) fn flock(file: &fs::File, how: i32) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     loop {
         // SAFETY: a descriptor `file` owns.

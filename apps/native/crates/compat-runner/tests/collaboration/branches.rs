@@ -1,6 +1,7 @@
 //! Branches of a project: on one Mac, at every step of a switch and a merge,
 //! and between two people.
 use super::{
+    from_here::{linked, stored},
     interrupted::{STEPS, What, copy_is_its_own, disk_for, layers_of, run},
     *,
 };
@@ -227,6 +228,7 @@ fn each_branch_keeps_its_undo_and_its_footage() {
     desk.sets("a", "One");
     desk.branch_off("Short");
     assert_eq!((desk.branch().as_str(), desk.undo_label().as_deref()), ("Short", Some("Edit")));
+    desk.brings(&[&clip], &[]);
     desk.edit(|project| {
         project["assets"] = json!({ "clip": {
             "id": "clip", "name": "clip.bin", "kind": "video", "path": clip, "size": 6, "videoColor": "electron",
@@ -302,6 +304,7 @@ fn footage_of_a_branch_is_safe_whatever_happens_on_another() {
     fs::write(&clip, "a clip").unwrap();
     let at = |desk: &Desk| PathBuf::from(desk.project()["assets"]["clip"]["sourcePath"].as_str().unwrap());
     p.two.branch_off("Short");
+    p.two.brings(&[&clip], &[]);
     p.two.edit(|project| {
         project["assets"] = json!({ "clip": {
             "id": "clip", "name": "clip.bin", "kind": "video", "path": clip, "size": 6, "videoColor": "electron",
@@ -333,6 +336,83 @@ fn footage_of_a_branch_is_safe_whatever_happens_on_another() {
     same(&p.one, &p.two);
 }
 
+/// Files a branch names that nobody put in the project here.
+#[test]
+fn files_only_a_branch_names_are_asked_about_there() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    let two = &p.two;
+    let files = [("letter", "a letter of Ada's", Reply::Withhold), ("clip", "a clip for the film", Reply::Yes)];
+    two.branch_off("Short");
+    for (id, says, reply) in files {
+        let path = p.ada.0.path().join(format!("{id}.mov"));
+        fs::write(&path, says).unwrap();
+        two.edit(|project| project["assets"][id] = linked(id, &path, says.len()));
+        // Main has nothing to ask about.
+        two.switch("Main");
+        two.sets("a", &format!("Main, with {id}"));
+        two.push();
+        two.switch("Short");
+        let mut asked = 0;
+        two.push_as(None, |question| {
+            let Question::FromHere(files) = question else { return None };
+            assert_eq!(files.iter().map(|file| &*file.name).collect::<Vec<_>>(), [format!("{id}.mov")]);
+            asked += 1;
+            Some(reply.clone())
+        });
+        assert_eq!((asked, stored(&p.ada, &two.link(), says)), (1, reply == Reply::Yes), "{id}");
+    }
+    p.one.state();
+    let not_here = p.one.switch("Short").files;
+    assert_eq!(not_here.iter().map(|file| &*file.name).collect::<Vec<_>>(), ["letter.mov"]);
+    // Merged, they are what they were.
+    let Pulled::Done(_) = two.merge("Short", "Main", &Answers::default()) else { panic!("asked") };
+    two.push();
+    for (_, says, reply) in files {
+        assert_eq!(stored(&p.ada, &two.link(), says), reply == Reply::Yes, "{says}");
+    }
+}
+
+/// Sam's originals on a branch stay on Sam's drive. Which of them Ada has for
+/// something else is nobody's business, there or once it is merged.
+#[test]
+fn footage_of_a_branch_is_matched_to_the_projects_own_only() {
+    let p = pair("rushes", &[layer("a", None)], |_| {});
+    assert!(p.sam.cloud().set_proxies_only(&p.sam.1.workspace, true).unwrap().proxies_only);
+    let (theirs, own) = ("film three", "film four");
+    let retained = p.ada.profile().join("media/retained");
+    fs::create_dir_all(&retained).unwrap();
+    for bytes in [theirs, own] {
+        fs::write(retained.join(hash(bytes.as_bytes())), bytes).unwrap();
+    }
+    // Ada put one of the two in this project, too.
+    p.two.brings(&[], &[own.as_bytes()]);
+    p.one.branch_off("Rushes");
+    for (id, bytes) in [("three", theirs), ("four", own)] {
+        let path = p.sam.0.path().join(format!("{id}.mov"));
+        fs::write(&path, bytes).unwrap();
+        p.one.brings(&[&path], &[]);
+        p.one.edit(|project| project["assets"][id] = linked(id, &path, bytes.len()));
+    }
+    p.one.push();
+    p.two.state();
+    p.two.switch("Rushes");
+    let there = |step: &str| {
+        let rest = p.two.shared(|shared| shared.fetch_rest(&BTreeSet::new())).unwrap();
+        assert!(matches!(&rest[..], [file] if file.name == "three.mov" && matches!(file.why, Fetched::Drive(_))), "{step}: {rest:?}");
+        let project = p.two.project();
+        let read = |id: &str| fs::read_to_string(project["assets"][id]["sourcePath"].as_str()?).ok();
+        assert_eq!((read("three"), read("four").as_deref()), (None, Some(own)), "{step}");
+        assert!(p.two.history().not_ours().unwrap().contains(&hash(theirs.as_bytes())), "{step}");
+    };
+    there("on the branch");
+    p.two.sets("a", "Ada's");
+    p.two.push();
+    let Pulled::Done(_) = p.two.merge("Rushes", "Main", &Answers::default()) else { panic!("asked") };
+    there("merged");
+    p.two.push();
+    assert!(!stored(&p.ada, &p.two.link(), theirs));
+}
+
 /// The whole story: Ada makes a branch and pushes it, Sam works on Main and
 /// on the branch too, Ada merges it with a clash, and Sam sees it arrive.
 #[test]
@@ -344,6 +424,7 @@ fn two_people_and_a_branch() {
     assert_eq!((state.there, state.ahead, state.behind.count(), state.removed.is_none()), (false, 0, 0, true));
     let clip = p.ada.0.path().join("clip.bin");
     fs::write(&clip, "a clip").unwrap();
+    two.brings(&[&clip], &[]);
     two.edit(|project| {
         layers_of(project, "a", "Ada's");
         project["assets"] = json!({ "clip": {
@@ -463,6 +544,7 @@ fn a_branch_from_before_the_project_was_shared_joins_it() {
     one.branch_off("Short");
     let clip = sam.0.path().join("clip.bin");
     fs::write(&clip, "a clip").unwrap();
+    one.brings(&[&clip], &[]);
     one.edit(|project| {
         project["assets"] = json!({ "clip": {
             "id": "clip", "name": "clip.bin", "kind": "video", "path": clip, "size": 6, "videoColor": "electron",

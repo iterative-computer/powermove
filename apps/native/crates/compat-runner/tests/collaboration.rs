@@ -9,6 +9,8 @@
 //! `PM_COLLAB_PROJECT`: also share a copy of this `.pmv`, back and forth.
 #[path = "collaboration/branches.rs"]
 mod branches;
+#[path = "collaboration/from_here.rs"]
+mod from_here;
 #[path = "collaboration/interrupted.rs"]
 mod interrupted;
 #[path = "collaboration/library.rs"]
@@ -37,7 +39,7 @@ use pm_ext_history::registry::{Registry, project_roots};
 use pm_kernel::{
     Call, Caller, HistoryCall, KernelActor, KernelConfig, Request, Snapshot,
     persistence::DiskFormat,
-    project_files::SharedProjectFiles,
+    project_files::{SharedProjectFiles, Sources},
     project_fonts::{Axis, CarriedFonts, FontReport, ProjectFonts, SharedProjectFonts},
     session::{SessionHandle, SessionSource, ShellCall, ShellReply},
 };
@@ -505,6 +507,18 @@ impl Desk {
         let mac = &self.here.mac;
         let request = Request::new(Caller::native(), Call::History(history));
         mac.kernel.call_blocking(&mac.session.project, request).unwrap();
+    }
+    /// What importing files of the person's into it says of them: those it
+    /// links to, and those it keeps.
+    fn brings(&self, links: &[&Path], kept: &[&[u8]]) {
+        let sequence = |bytes: &&&[u8]| bytes.starts_with(pm_model::shared_tree::Sequence::LOCAL);
+        let sources = Sources {
+            links: links.iter().map(|path| path.to_path_buf()).collect(),
+            originals: kept.iter().map(|bytes| hash(bytes)).collect(),
+            sequences: kept.iter().filter(sequence).map(|bytes| hash(bytes)).collect(),
+        };
+        let mac = &self.here.mac;
+        mac.kernel.brought(&mac.session.project, &sources);
     }
     fn undo_label(&self) -> Option<String> {
         let mac = &self.here.mac;
@@ -983,7 +997,9 @@ fn what_an_extension_needs_comes_with_it_and_nothing_else_can_be_reached() {
     let mut made = project("private", &[layer("a", Some("diary.look"))]);
     made["assets"]["clip"] = json!({ "id": "clip", "name": "clip.bin", "kind": "video", "path": clip, "size": 14 });
     let private = p.sam.open(&p.sam.file("private.pmv", &made));
-    private.push_as(Some(&p.sam.1.workspace), |_| None);
+    private.push_as(Some(&p.sam.1.workspace), |question| {
+        matches!(question, Question::FromHere(_)).then_some(Reply::Yes)
+    });
     let (private, show) = (private.link(), p.one.link());
     let refs = p.sam.cloud().refs(&private).unwrap();
     let diary = refs.extensions.iter().find(|line| line.extension_id.as_str() == "diary").unwrap();
@@ -1035,6 +1051,7 @@ fn nothing_secret_leaves() {
     let clip = p.sam.0.path().join("clip.bin");
     fs::write(&clip, [b"\0\x01clip", secret.as_bytes()].concat()).unwrap();
     let was = p.one.project();
+    p.one.brings(&[&clip], &[]);
     p.one.edit(|project| {
         let size = fs::metadata(&clip).unwrap().len();
         project["assets"]["clip"] =
@@ -1089,6 +1106,7 @@ fn a_file_goes_whole_or_not_at_all() {
     let bytes: Vec<u8> = (0..20_000_000_u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
     let clip = p.sam.0.path().join("clip.bin");
     fs::write(&clip, &bytes).unwrap();
+    p.one.brings(&[&clip], &[]);
     p.one.edit(|project| {
         project["assets"]["clip"] = json!({
             "id": "clip", "name": "clip.bin", "kind": "video", "path": clip, "size": bytes.len(),
@@ -1134,6 +1152,7 @@ fn small_copies_come_first() {
     let shot = |id: &str, bytes: &str| {
         let path = p.sam.0.path().join(format!("{id}.mov"));
         fs::write(&path, bytes).unwrap();
+        p.one.brings(&[&path], &[]);
         json!({ "id": id, "name": format!("{id}.mov"), "kind": "video", "sourcePath": path, "size": bytes.len() })
     };
     // One the app retained, as its importer does, and one linked to.
@@ -1141,6 +1160,7 @@ fn small_copies_come_first() {
     fs::create_dir_all(&retained).unwrap();
     let kept = "film two, kept by the app";
     fs::write(retained.join(hash(kept.as_bytes())), kept).unwrap();
+    p.one.brings(&[], &[kept.as_bytes()]);
     p.one.edit(|project| {
         project["assets"]["linked"] = shot("linked", "film one, all of it");
         project["assets"]["kept"] =
@@ -1210,6 +1230,7 @@ fn a_render_asked_for_is_drawn_from_what_was_asked() {
     let p = pair("reel", &[layer("a", Some("glow.look"))], glow);
     let clip = p.sam.0.path().join("clip.mov");
     fs::write(&clip, "a clip").unwrap();
+    p.one.brings(&[&clip], &[]);
     p.one.edit(|project| {
         project["assets"]["clip"] =
             json!({ "id": "clip", "name": "clip.mov", "kind": "video", "sourcePath": clip, "size": 6 });
@@ -1324,6 +1345,7 @@ fn an_image_sequence_travels_frame_by_frame() {
     fs::write(retained.join(&hash), &local).unwrap();
     let linked = p.sam.0.path().join("sequence.json");
     fs::write(&linked, &local).unwrap();
+    p.one.brings(&[&linked], &[&local]);
     let asset = |id: &str| json!({
         "id": id, "name": "shot_[001-004].png", "kind": "video",
         "imageSequence": { "fps": 24, "frames": 4, "first": 1, "last": 4 },

@@ -123,7 +123,7 @@ pub fn fetch_video(
         media::incoming(profile),
         Wanted { sha256: video.sha256.clone(), name: name.clone(), size: Some(video.size) },
     );
-    let got = fetch_files(cloud, &request.project_id, &[wanted], &folder, &|_| None, transfer)?.pop();
+    let got = fetch_files(cloud, &request.project_id, &[wanted], &folder, &|_| None, &|_| None, transfer)?.pop();
     let Some(Fetched::Here(path)) = got else {
         return Err(Error::Here("The video isn’t in the cloud any more. Ask for it again.".into()));
     };
@@ -308,8 +308,10 @@ impl Renderer<'_> {
         let ask: Vec<Wanted> = all.iter().map(|(sha256, file)| small::wanted(sha256, file)).collect();
         let incoming = media::incoming(folder);
         let here = |sha256: &Sha256| places.whole(sha256);
+        // Their own only once they said yes to it, below.
+        let own = |_: &Sha256| None;
         let got =
-            fetch_files(self.cloud, &self.project.id, &ask, &incoming, &here, self.transfer)?;
+            fetch_files(self.cloud, &self.project.id, &ask, &incoming, &here, &own, self.transfer)?;
         let (mut at, mut missing) = (BTreeMap::new(), vec![]);
         for ((sha256, file), got) in all.into_iter().zip(got) {
             let given = |sha256: &Sha256| {
@@ -323,7 +325,8 @@ impl Renderer<'_> {
                     Source::Bytes(_) => return None,
                 }
                 // It may have been changed since the version was made.
-                (digest(&to).ok()?.0 == *sha256).then_some(to)
+                let same = digest(&to).ok()?.0 == *sha256;
+                (same && !pm_project_history::is_sequence(&to)).then_some(to)
             };
             let path = match &got {
                 Fetched::Here(path) => {
