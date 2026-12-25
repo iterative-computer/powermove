@@ -50,8 +50,6 @@ objc2-video-toolbox = { version = "0.3.2", features = ["objc2-core-media", "objc
 objc2-av-foundation = { version = "0.3.2", features = ["objc2-core-media", "objc2-core-video", "objc2-core-foundation"] }
 
 [dev-dependencies]
-# Parallel test fixtures wait for a compiler slot (pm-glsl `test-admission`).
-pm-glsl = { path = "../pm-glsl", features = ["test-admission"] }
 serde_json.workspace = true
 pm-export = { path = ".", default-features = false, features = ["test-sinks"] }
 

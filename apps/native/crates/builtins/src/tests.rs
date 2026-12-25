@@ -4,23 +4,14 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-/// Two compiler slots serve the whole test process. Render tests take turns
-/// (hold the guard until the frame is drawn), and a slot another test still
-/// holds is transient, as the engine service treats it.
+/// Render tests take turns: hold the guard until the frame is drawn.
 fn install_main_effects(
     renderer: &mut pm_render::Renderer,
     document: &pm_model::Document,
 ) -> std::sync::MutexGuard<'static, ()> {
     static RENDER: Mutex<()> = Mutex::new(());
     let turn = RENDER.lock().unwrap_or_else(|e| e.into_inner());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while let Err(e) = renderer.set_main_effects_for_document(document) {
-        assert!(
-            e.contains("compiler-busy") && Instant::now() < deadline,
-            "{e}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    renderer.set_main_effects_for_document(document).unwrap();
     turn
 }
 #[track_caller]
