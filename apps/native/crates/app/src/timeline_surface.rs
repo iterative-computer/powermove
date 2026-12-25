@@ -6619,6 +6619,9 @@ impl TimelineSurface {
                     });
                 })
             });
+        } else if text.is_none() {
+            // The pointer was over something and went on before its note came.
+            self.tip_wait = None;
         }
         if hover_clip_changed {
             self.invalidate_audio();
@@ -9119,6 +9122,17 @@ mod review_tests {
         s.surface.update(&mut s.vcx, |t, cx| t.step_review(1, cx));
         s.idle(cx);
         let clip = s.at(0, 1.);
+        s.vcx.simulate_mouse_move(clip, None, gpui::Modifiers::default());
+        s.vcx.executor().advance_clock(delay);
+        s.vcx.run_until_parked();
+        // Only passed over, it says nothing.
+        s.surface.update(&mut s.vcx, |t, cx| t.unhover(cx));
+        s.vcx.simulate_mouse_move(clip, None, gpui::Modifiers::default());
+        let nothing = s.at(1, 30.);
+        s.vcx.simulate_mouse_move(nothing, None, gpui::Modifiers::default());
+        s.vcx.executor().advance_clock(delay);
+        s.vcx.run_until_parked();
+        s.surface.read_with(&s.vcx, |t, _| assert!(t.tip.is_none()));
         s.vcx.simulate_mouse_move(clip, None, gpui::Modifiers::default());
         s.vcx.executor().advance_clock(delay);
         s.vcx.run_until_parked();
