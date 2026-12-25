@@ -27,7 +27,10 @@ use pm_design::Tokens;
 use pm_kernel::project_changes::Change;
 use pm_model::shared_tree::encode_name;
 use pm_panel_timeline::changes::By;
-use pm_project_history::{BranchId, ObjectId, ProjectHistory};
+use pm_project_history::{
+    BranchId, ObjectId, ProjectHistory,
+    undone::{pulled_in, undone},
+};
 use pm_shell::{
     avatar::{Avatar, Person, names},
     versions::{Spec, Waits},
@@ -333,6 +336,7 @@ fn read(
     versions: &Versions,
     history: &ProjectHistory,
     newest: Option<ObjectId>,
+    held: Option<ObjectId>,
     whose: &Whose,
 ) -> Result<Read, String> {
     let authors = |has: Option<ObjectId>, newest| move || history.authors(has, newest).unwrap_or_default();
@@ -354,6 +358,16 @@ fn read(
         }
         Way::Pull => {
             let newest = newest()?;
+            // One that was undone comes again. What this person did since isn't
+            // taken back by it, so it is looked at as if there had been none.
+            let pulls = history.pulls().map_err(said)?;
+            if let Some(first) = undone(&pulls, held).first() {
+                let base = history.merge_base(first.from, newest).map_err(said)?;
+                let two = Two { base, ours: (open, first.from), theirs: (State::Version(newest), newest) };
+                let mut come = both(versions, history, two, None, whose)?;
+                come.items.retain(|item| !item.mine);
+                return Ok(come);
+            }
             let theirs = versions.changes(&open, &State::Version(newest))?;
             let head = history.head().map_err(said)?;
             let theirs = whose.of(theirs, authors(head, newest));
@@ -505,6 +519,7 @@ impl Controller {
             ..Known::default()
         };
         let (way, newest, whose) = (key.way, key.newest, key.whose.clone());
+        let held = self.published.as_ref().and_then(|published| pulled_in(&published.snapshot));
         let stop = Arc::new(AtomicBool::new(false));
         self.sync.panel = Some(Panel {
             key,
@@ -515,7 +530,7 @@ impl Controller {
             stop: stop.clone(),
         });
         self.read_photos(cx);
-        let work = cx.background_spawn(async move { read(way, &versions, &history, newest, &whose) });
+        let work = cx.background_spawn(async move { read(way, &versions, &history, newest, held, &whose) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
             let _ = this.update(cx, |v, cx| {
@@ -853,6 +868,7 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::{*, super::compared::{Frame, Pair, tests::change}};
+    use crate::versions::tests::{edited, opened, titles};
     use pm_shell::versions::Shown;
 
     fn item(name: &str, by: &str) -> Item {
@@ -958,6 +974,24 @@ mod tests {
         assert_eq!((same.title.as_str(), same.note.as_str()), ("You and ana have this version", "kit still has an older one."));
         known.have = known.others.clone().unwrap();
         assert_eq!(title(&known), "Everyone has this version");
+    }
+    #[test]
+    fn a_pull_that_comes_again_doesnt_count_what_was_done_since_as_theirs() {
+        use pm_project_history::{Author, undone::Brought};
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let history = versions.history();
+        let from = history.head().unwrap().unwrap();
+        let theirs = pm_model::shared_tree::split(&pm_model::json::parse(&titles("Theirs").to_string()).unwrap()).unwrap();
+        let to = history.commit_merge(theirs.files, [from], None, &Author::person(None), "Edit").unwrap();
+        history.note_pull(from, to, &Brought { changes: 1, ..Brought::default() }).unwrap();
+        // It was undone, and a composition deleted since.
+        let mut now = titles("Hello");
+        now["comps"] = serde_json::json!({});
+        edited(&actor, &versions, &now);
+        let come = read(Way::Pull, &versions, history, Some(to), None, &Whose::default()).unwrap();
+        assert_eq!(come.items.iter().map(|item| &*item.change.line).collect::<Vec<_>>(), ["Title: new text"]);
+        actor.shutdown();
     }
     #[test]
     fn a_frame_that_cant_be_drawn_says_why_in_its_place() {

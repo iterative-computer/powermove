@@ -166,6 +166,10 @@ impl Versions {
             drawing: Mutex::default(),
         }))
     }
+    #[cfg(test)]
+    pub(crate) fn history(&self) -> &ProjectHistory {
+        &self.0.history
+    }
     /// The frame if it was drawn before: no wait for a render.
     pub(crate) fn kept_frame(&self, want: &Want) -> Option<Frame> {
         let open = self.open().ok()?;
@@ -609,7 +613,7 @@ fn make_room(dir: &Path, limit: u64) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn a_picture_is_never_larger_than_what_it_shows() {
@@ -633,7 +637,7 @@ mod tests {
         assert_eq!([left(0), left(1), left(2), left(3)], [true, true, false, false]);
     }
     /// A project file open in the kernel, its history kept.
-    fn opened(dir: &Path, project: &serde_json::Value) -> (pm_kernel::KernelActor, Versions) {
+    pub(crate) fn opened(dir: &Path, project: &serde_json::Value) -> (pm_kernel::KernelActor, Versions) {
         use pm_kernel::{KernelActor, KernelConfig, session::{SessionSource, ShellCall, ShellReply}};
         let profile = dir.join("profile");
         let keeper = pm_project_history::Keeper::start(&profile);
@@ -656,7 +660,7 @@ mod tests {
         let jobs = EngineJobs::new(kernel.clone(), app, Default::default(), profile.clone(), Default::default());
         (actor, Versions::new(kernel, "p".into(), history, jobs, &profile))
     }
-    fn titles(text: &str) -> serde_json::Value {
+    pub(crate) fn titles(text: &str) -> serde_json::Value {
         serde_json::json!({"id": "p", "name": "Titles", "compId": "main", "compName": "Main",
             "w": 320, "h": 180, "fps": 30, "dur": 5, "bg": "#000000", "assets": {},
             "layers": [{"id": "t", "name": "Title", "type": "text", "from": 1, "dur": 2, "on": true,
@@ -665,14 +669,8 @@ mod tests {
                 "d": {"text": text, "font": "Helvetica", "weight": 400, "size": 60, "color": "#ffffff"}}],
             "comps": {"end": {"id": "end", "name": "End", "w": 640, "h": 360, "fps": 25, "dur": 2, "bg": "#000000", "layers": []}}})
     }
-    #[test]
-    fn a_version_is_drawn_as_it_was_and_never_opened() {
-        let dir = tempfile::tempdir().unwrap();
-        let (actor, versions) = opened(dir.path(), &titles("Hello"));
-        let first = versions.0.history.head().unwrap().unwrap();
-        // Changed since, and not saved.
-        let mut now = titles("Goodbye");
-        now["comps"] = serde_json::json!({});
+    /// Has it open as `now`, not saved.
+    pub(crate) fn edited(actor: &pm_kernel::KernelActor, versions: &Versions, now: &serde_json::Value) {
         let at = versions.open().unwrap();
         let call = pm_kernel::Call::Restore {
             project: pm_model::json::parse(&now.to_string()).unwrap(),
@@ -683,6 +681,16 @@ mod tests {
         };
         let request = pm_kernel::Request::new(pm_kernel::Caller::native(), call);
         actor.handle().call_blocking("p", request).unwrap();
+    }
+    #[test]
+    fn a_version_is_drawn_as_it_was_and_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let first = versions.0.history.head().unwrap().unwrap();
+        // Changed since, and not saved.
+        let mut now = titles("Goodbye");
+        now["comps"] = serde_json::json!({});
+        edited(&actor, &versions, &now);
         let text = |published: &Published| {
             let comp = pm_kernel::model::comp_node(published.snapshot.root().unwrap(), Some("main")).unwrap();
             let layer = pm_kernel::model::layers_of(comp).next().unwrap();
