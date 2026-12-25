@@ -23,6 +23,21 @@ use objc2_foundation::{
 use objc2_quartz_core::CAGradientLayer;
 use std::rc::Rc;
 
+/// `symbol` in the titles' own ink, light and dark: a toolbar bezel that shows
+/// tints a template with the accent.
+fn in_ink(symbol: Retained<NSImage>, name: &str) -> Retained<NSImage> {
+    let size = symbol.size();
+    let draw = block2::RcBlock::new(move |at: NSRect| -> objc2::runtime::Bool {
+        symbol.drawInRect(at);
+        NSColor::labelColor().set();
+        NSRectFillUsingOperation(at, NSCompositingOperation::SourceAtop);
+        objc2::runtime::Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw);
+    image.setAccessibilityDescription(Some(&NSString::from_str(name)));
+    image
+}
+
 /// Room round the capsule inside the slot, so the system's glass edge and
 /// shadow are never clipped by the slot's wrapper.
 pub const MARGIN: f64 = 10.;
@@ -136,8 +151,7 @@ impl Capsule {
             for (i, item) in items.iter().enumerate() {
                 let button = match *item {
                     Item::Symbol(symbol, name) => {
-                        let image = crate::native::toolbar_symbol(symbol, name, t);
-                        image.setTemplate(true);
+                        let image = in_ink(crate::native::toolbar_symbol(symbol, name, t), name);
                         let b = unsafe {
                             NSButton::buttonWithImage_target_action(
                                 &image,
@@ -164,14 +178,7 @@ impl Capsule {
                         b
                     }
                     Item::Titled(symbol, title) => {
-                        // In the title's own ink: a toolbar bezel shown at
-                        // rest tints a template symbol with the accent.
-                        let image = crate::native::toolbar_symbol(symbol, title, t);
-                        let ink = NSImageSymbolConfiguration::configurationWithHierarchicalColor(
-                            &NSColor::labelColor(),
-                        );
-                        let image = image.imageWithSymbolConfiguration(&ink).unwrap_or(image);
-                        image.setTemplate(false);
+                        let image = in_ink(crate::native::toolbar_symbol(symbol, title, t), title);
                         let b = unsafe {
                             NSButton::buttonWithTitle_image_target_action(
                                 &NSString::from_str(title),
