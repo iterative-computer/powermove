@@ -1134,7 +1134,8 @@ impl pm_mcp::extensions::ExtensionHost for Extensions {
     fn manifest(&self, raw: &Value) -> Result<Value, String> {
         Ok(raw.clone())
     }
-    fn check(&self, dir: &std::path::Path, _: &Value) -> Result<(), String> {
+    fn check(&self, draft: &pm_ext_history::origin::Origin, _: &Value) -> Result<(), String> {
+        let dir = draft.files();
         match std::fs::read_to_string(dir.join("index.ts")) {
             Ok(source) if source.contains("broken") => Err("index.ts:1:1: broken source".into()),
             _ => Ok(()),

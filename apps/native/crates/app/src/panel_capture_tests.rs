@@ -173,7 +173,7 @@ fn capture_builtin_panels() {
                         .unwrap();
                     let compiler = pm_compat_runner::CompatRunner::new(&pm_compat_runner::initial()).unwrap();
                     let graph = compiler
-                        .compile(&dir, manifest["entry"].as_str().unwrap(), 4)
+                        .compile(&pm_ext_history::origin::Origin::of(&dir), manifest["entry"].as_str().unwrap(), 4)
                         .unwrap()
                         .to_json();
                     drop(compiler);
@@ -300,7 +300,7 @@ fn capture_builtin_panels() {
                     let manifest: serde_json::Value = serde_json::from_slice(
                         &std::fs::read(folder.join("manifest.json")).unwrap()).unwrap();
                     let runner = pm_compat_runner::CompatRunner::new(&pm_compat_runner::initial()).unwrap();
-                    let graph = runner.compile(&folder, manifest["entry"].as_str().unwrap(), 4).unwrap().to_json();
+                    let graph = runner.compile(&pm_ext_history::origin::Origin::of(&folder), manifest["entry"].as_str().unwrap(), 4).unwrap().to_json();
                     drop(runner);
                     // Drop the old generation before drawing the replacement.
                     r.runtime.take_publications();

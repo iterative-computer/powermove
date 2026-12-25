@@ -41,6 +41,7 @@ fn package_verification_covers_every_file() {
         bytes: 0,
         items: vec![],
         status: Status::Included,
+        unaccepted: false,
     };
     let mut files = Files::from([
         (

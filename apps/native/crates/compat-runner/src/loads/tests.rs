@@ -112,21 +112,22 @@ fn a_teams_extension_and_yours_of_the_same_id_share_nothing() {
     glow(&app.library("glow"), "mine", &[]);
     let shelf = app.change(|r| {
         r.set_uses("studio", [(STUDIO.to_owned(), "glow".to_owned())].into())?;
-        r.put_team(STUDIO, "glow", "w1")
+        r.set_workspace("studio", "w1")?;
+        r.put_team("w1", STUDIO, "glow")
     });
     glow(&shelf, "studio", &[]);
     let (mine, studio) = (app.window("mine"), app.window("studio"));
     until("each draws its own", || {
         draws(&mine).as_deref() == Some("mine") && draws(&studio).as_deref() == Some("studio")
     });
-    let own = format!("ext.glow_{STUDIO}");
+    let own = format!("ext.glow_{STUDIO}_w1");
     until("each saves its own", || {
         app.setting("ext.glow")["who"] == "mine" && app.setting(&own)["who"] == "studio"
     });
     assert_eq!(app.setting("ext.glow")["before"], "nothing");
     assert_eq!(app.setting(&own)["before"], "nothing");
     let asked = app.asked.lock().unwrap().clone();
-    assert!(asked.contains(&"glow".into()) && asked.contains(&format!("glow_{STUDIO}")), "{asked:?}");
+    assert!(asked.contains(&"glow".into()) && asked.contains(&format!("glow_{STUDIO}_w1")), "{asked:?}");
     assert_eq!(record(&studio, "glow")["place"], json!({"team":"w1"}));
     // The app-wide list holds yours alone.
     let state = app.kernel().state();
@@ -178,7 +179,7 @@ fn a_stop_ends_with_the_run_and_turning_it_on_ends_it_sooner() {
             id: "glow".into(),
             cloud_id: STUDIO.into(),
             folder: PathBuf::new(),
-            state: format!("glow_{STUDIO}"),
+            state: format!("glow_{STUDIO}_w1"),
             place: Place::Team { workspace: "w".into() },
             sandboxed: false,
         },
@@ -198,7 +199,7 @@ fn a_stop_ends_with_the_run_and_turning_it_on_ends_it_sooner() {
     }
     assert!(loads.enabled(&state, "glow"));
     // Stopped in another run of the app.
-    let earlier = json!({ format!("glow_{STUDIO}"): {"stopped":"run_earlier"} }).to_string();
+    let earlier = json!({ format!("glow_{STUDIO}_w1"): {"stopped":"run_earlier"} }).to_string();
     let earlier = pm_model::json::parse(&earlier).unwrap();
     Arc::make_mut(&mut state.settings).insert(STATE.into(), earlier);
     assert!(loads.enabled(&state, "glow"));
@@ -279,9 +280,9 @@ fn a_blocked_version_never_runs_wherever_it_is() {
     until("it draws", || draws(&host).as_deref() == Some("mine"));
     let tree = tree_of(&pm_ext_history::read_folder(&app.library("glow")).unwrap()).unwrap();
     app.change(|r| {
+        r.set_own_workspace("mine");
         let blocked = Blocks { versions: [tree.to_string()].into(), ..Blocks::default() };
-        r.note_blocked([(cloud_id, blocked)].into());
-        Ok(())
+        Ok(r.note_blocked("mine", [(cloud_id, blocked)].into()))
     });
     until("it stops", || draws(&host).is_none());
     let health = record(&host, "glow")["health"].clone();
@@ -293,6 +294,32 @@ fn a_blocked_version_never_runs_wherever_it_is() {
     });
     glow(&app.library("glow"), "fixed", &[]);
     until("another version runs", || draws(&host).as_deref() == Some("fixed"));
+}
+
+/// A version nobody accepted, put back over the accepted one, is sandboxed
+/// again.
+#[test]
+fn an_unaccepted_version_put_back_runs_in_the_sandbox() {
+    let app = App::new();
+    let history = pm_ext_history::History::new(app.dir.path());
+    let copy = app.change(|r| r.put_copy("held", STUDIO, "glow", None));
+    let keep = |who: &str| {
+        glow(&copy, who, &[]);
+        let key = pm_ext_history::key(&copy, "glow");
+        history.record(&key, &copy, &pm_ext_history::Author::app(), "x").unwrap();
+        tree_of(&pm_ext_history::read_folder(&copy).unwrap()).unwrap()
+    };
+    let guests = keep("guest");
+    app.change(|r| r.doubt_copy("held", STUDIO, guests));
+    let accepted = keep("member");
+    app.change(|r| r.trust_copy("held", STUDIO, accepted));
+    let held = app.window("held");
+    until("the accepted one draws", || draws(&held).as_deref() == Some("member"));
+    assert_eq!(record(&held, "glow")["trust"], "local");
+    keep("guest");
+    until("the guest's draws", || draws(&held).as_deref() == Some("guest"));
+    let row = record(&held, "glow");
+    assert_eq!((&row["trust"], &row["confined"]), (&json!("store"), &json!(true)), "{row}");
 }
 
 /// A project's file brings an extension with an id the Library has: it
@@ -326,11 +353,14 @@ fn an_extension_that_arrives_while_open_never_sees_yours_values() {
     glow(&app.library("glow"), "mine", &[]);
     let host = app.window("studio");
     until("yours draws", || draws(&host).as_deref() == Some("mine"));
-    let shelf = app.change(|r| r.put_team(STUDIO, "glow", "w1"));
+    let shelf = app.change(|r| {
+        r.set_workspace("studio", "w1")?;
+        r.put_team("w1", STUDIO, "glow")
+    });
     glow(&shelf, "studio", &[]);
     app.change(|r| r.set_uses("studio", [(STUDIO.to_owned(), "glow".to_owned())].into()));
     until("the team's draws", || draws(&host).as_deref() == Some("studio"));
-    let own = format!("ext.glow_{STUDIO}");
+    let own = format!("ext.glow_{STUDIO}_w1");
     until("it saves", || app.setting(&own)["who"] == "studio");
     assert_eq!(app.setting(&own)["before"], "nothing");
     assert_eq!(app.setting("ext.glow")["who"], "mine");
@@ -397,7 +427,8 @@ fn a_real_profile_keeps_its_states_and_values() {
     let taken = rows.iter().find(|(_, on)| **on == true).unwrap().0.clone();
     let shelf = app.change(|r| {
         r.set_uses("studio", [(STUDIO.to_owned(), taken.clone())].into())?;
-        r.put_team(STUDIO, &taken, "w1")
+        r.set_workspace("studio", "w1")?;
+        r.put_team("w1", STUDIO, &taken)
     });
     glow(&shelf, "studio", &[]);
     let manifest = fs::read_to_string(shelf.join("manifest.json")).unwrap();

@@ -7122,6 +7122,7 @@ fn an_extensions_beat_grid_draws_through_the_tracks_and_leaves_with_it(cx: &mut 
         commands.register({ id: 'clear', title: 'Clear' }, () => timeline.chrome({ beatGrid: null }));
     }";
     let graph = serde_json::json!({
+        "confined": false,
         "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
         "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
     });

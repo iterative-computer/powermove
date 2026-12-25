@@ -3,7 +3,7 @@
 //! line.
 use super::*;
 use crate::{
-    lines::{LINES, line_commit, seen},
+    lines::{line_commit, seen},
     repo::Repo,
 };
 
@@ -120,50 +120,6 @@ impl History {
         let repo = self.kept(key)?;
         for id in repo.since(Some(line), None)? {
             if repo.version(id)?.tree == tree {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    /// Whether the folder's files, `tree`, were made here from a version that
-    /// is `blocked`: the last one before them that a workspace has is, and
-    /// none saved since is `cleared`. Of one a workspace has, it has said so
-    /// itself.
-    pub(crate) fn made_from(
-        &self,
-        key: &str,
-        tree: ObjectId,
-        blocked: &dyn Fn(&ObjectId) -> bool,
-        cleared: &dyn Fn(&ObjectId) -> bool,
-    ) -> Result<bool> {
-        let Some(repo) = self.open(key)? else {
-            return Ok(false);
-        };
-        let Some(head) = head_id(&repo)? else {
-            return Ok(false);
-        };
-        let mut bases = vec![];
-        for line in repo.references().map_err(fail)?.prefixed(LINES).map_err(fail)? {
-            let Some(line) = line.map_err(fail)?.target().try_id().map(ToOwned::to_owned) else {
-                continue;
-            };
-            for id in ancestors(&repo, [line])? {
-                if version(&repo, id)?.tree == tree {
-                    return Ok(false);
-                }
-            }
-            if let Some(base) = self.merge_base(key, head, line)?
-                && blocked(&version(&repo, base)?.tree)
-            {
-                bases.push(base);
-            }
-        }
-        for base in bases {
-            let mut let_go = false;
-            for id in ancestors(&repo, [head])?.difference(&ancestors(&repo, [base])?) {
-                let_go |= cleared(&version(&repo, *id)?.tree);
-            }
-            if !let_go {
                 return Ok(true);
             }
         }

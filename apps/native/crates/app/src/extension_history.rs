@@ -679,7 +679,7 @@ mod tests {
         let folders = {
             let held = history.lock().unwrap();
             Registry::change(profile.path(), &held, |r| {
-                Ok([roots[1].join("glow"), r.put_team(id, "glow", "w")?, r.put_copy("p", id, "glow", None)?])
+                Ok([roots[1].join("glow"), r.put_team("w", id, "glow")?, r.put_copy("p", id, "glow", None)?])
             })
             .unwrap()
         };
@@ -694,7 +694,7 @@ mod tests {
         pass();
         let versions = |key: &str| history.log(key, 9).unwrap().len();
         assert_eq!(versions("local~glow"), 1);
-        assert_eq!(versions(&format!("{id}~glow")), 2);
+        assert_eq!(versions(&format!("team.w.{id}~glow")), 2);
         assert_eq!(versions(&format!("p.{id}~glow")), 1);
     }
 

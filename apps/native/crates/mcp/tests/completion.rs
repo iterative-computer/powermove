@@ -231,7 +231,7 @@ impl pm_mcp::extensions::ExtensionHost for Extensions {
     fn manifest(&self, raw: &serde_json::Value) -> Result<serde_json::Value, String> {
         Ok(raw.clone())
     }
-    fn check(&self, _: &std::path::Path, _: &serde_json::Value) -> Result<(), String> {
+    fn check(&self, _: &pm_ext_history::origin::Origin, _: &serde_json::Value) -> Result<(), String> {
         Ok(())
     }
     fn reload(&self, _: &[String]) {}
@@ -585,7 +585,7 @@ impl pm_mcp::extensions::ExtensionHost for RenewalFailure {
     fn manifest(&self, raw: &serde_json::Value) -> Result<serde_json::Value, String> {
         Ok(raw.clone())
     }
-    fn check(&self, _: &std::path::Path, _: &serde_json::Value) -> Result<(), String> {
+    fn check(&self, _: &pm_ext_history::origin::Origin, _: &serde_json::Value) -> Result<(), String> {
         Ok(())
     }
     fn reload(&self, _: &[String]) {
