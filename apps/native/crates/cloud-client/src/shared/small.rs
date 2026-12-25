@@ -288,8 +288,9 @@ impl Shared<'_> {
     }
 
     /// Brings the whole files the project so far only has small copies of, or
-    /// nothing when a branch opened without them, and first has the small
-    /// copies played meanwhile. It takes as long as it takes: the
+    /// nothing when a branch opened without them, and the files of comments
+    /// that couldn't be had yet; first has the small copies played meanwhile.
+    /// It takes as long as it takes: the
     /// app has it go on beside everything else, and again when the project is
     /// next opened.
     pub fn fetch_rest(&self, first: &BTreeSet<String>) -> Result<Vec<NotHere>> {
@@ -307,6 +308,7 @@ impl Shared<'_> {
         let assets = open.project.get("assets").and_then(Value::as_object);
         let waits: BTreeSet<&str> = (assets.into_iter().flat_map(|assets| assets.iter()))
             .filter_map(|(_, asset)| asset.get("sourcePath")?.as_str())
+            .chain(media::kept_with_comments(&open.project).filter_map(|file| file.get("path")?.as_str()))
             .collect();
         let waits = |sha256: &Sha256, file: &Named| {
             waits.contains(&*media::footage(self.profile, sha256, &file.name).to_string_lossy())
@@ -352,6 +354,8 @@ impl Shared<'_> {
                     path
                 }
                 Fetched::Own(path) => path,
+                // The comment itself says that it isn't here yet.
+                _ if file.kind == Kind::Comment => continue,
                 why => {
                     not_here.push(NotHere { sha256, name: file.name, why });
                     continue;

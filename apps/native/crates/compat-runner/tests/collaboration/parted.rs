@@ -1,8 +1,12 @@
 //! Branches that came apart and meet again: after a history that was started
 //! again, after merges both ways, and after a pull that was undone. Nothing
 //! that was taken back returns, and nothing that was kept goes.
-use super::*;
+use super::{
+    interrupted::{What, run},
+    *,
+};
 use pm_cloud_client::shared::{Asked, Conflicts, Mac as _};
+use pm_ext_history::ObjectId;
 use pm_kernel::project_merge::Choice;
 use pm_project_history::BranchId;
 
@@ -212,6 +216,71 @@ fn a_branch_made_with_a_pull_undone_brings_it_along_when_merged() {
     assert_eq!(p.two.called_now(), ["a", "Ada's", "More"]);
 }
 
+/// A branch can start at any version in the history: what was undone in that
+/// one is undone on the branch, whatever is open.
+#[test]
+fn a_branch_made_from_an_old_version_starts_with_what_was_undone_in_it() {
+    let p = pair("film", &three(), |_| {});
+    let two = &p.two;
+    two.branch_off("Short");
+    two.push();
+    p.one.state();
+    p.one.switch("Short");
+    p.one.sets("a", "Sam's");
+    p.one.push();
+    two.pull();
+    let whole = two.history().head().unwrap().unwrap();
+    two.does(HistoryCall::Undo);
+    two.sets("b", "Ada's");
+    two.here.mac.save().unwrap();
+    let undone = two.history().head().unwrap().unwrap();
+    two.does(HistoryCall::Undo);
+    two.does(HistoryCall::Redo);
+    two.pull();
+    two.switch("Main");
+    p.one.merges("Short", "Main");
+    p.one.push();
+    two.pull();
+    for (name, from, now) in [("From the undo", undone, ["a", "Ada's", "c"]), ("From the pull", whole, ["Sam's", "b", "c"])] {
+        let id = two.shared(|shared| shared.make_branch(name, Some(from))).unwrap();
+        two.shared(|shared| shared.switch(&id)).unwrap();
+        assert_eq!(two.called_now(), now, "{name}");
+        two.merges(name, "Main");
+        if two.branch() != "Main" {
+            // It had nothing for Main.
+            two.switch("Main");
+        }
+        assert_eq!(two.called_now(), ["Sam's", "Ada's", "c"], "{name}");
+    }
+    two.push();
+    p.one.pull();
+    assert_eq!(p.one.called_now(), ["Sam's", "Ada's", "c"]);
+}
+
+/// The same of a version somebody brought back.
+#[test]
+fn a_branch_made_from_a_restored_version_asks_before_it_takes_out_others_work() {
+    let p = pair("film", &three(), |_| {});
+    let two = &p.two;
+    p.one.sets("a", "Sam's");
+    p.one.push();
+    let before = two.history().head().unwrap().unwrap();
+    two.pull();
+    two.branch_off("Short");
+    undone::restore(two, before);
+    two.here.mac.save().unwrap();
+    let restored = two.history().head().unwrap().unwrap();
+    two.does(HistoryCall::Undo);
+    two.sets("b", "Ada's");
+    two.switch("Main");
+    let id = two.shared(|shared| shared.make_branch("Old", Some(restored))).unwrap();
+    two.shared(|shared| shared.switch(&id)).unwrap();
+    assert_eq!(two.called_now(), ["a", "b", "c"]);
+    let asked = two.merges("Old", "Main");
+    let [Question::MergeTakesOut { branch, out, .. }] = &asked[..] else { panic!("{asked:?}") };
+    assert_eq!((&**branch, &out.names[..]), ("Old", &["Sam's".to_owned()][..]));
+}
+
 /// A branch only one Mac has that took in all of Main can go to the others.
 #[test]
 fn a_branch_from_before_the_project_was_shared_can_be_pushed_after_a_merge() {
@@ -390,6 +459,10 @@ impl Dice {
 /// What everyone should have, beside what they do.
 struct Told {
     macs: Vec<(Desk, BTreeMap<BranchId, Place>)>,
+    /// Where each of them opens.
+    homes: Vec<MacAt>,
+    /// Versions there were since everyone started, on each Mac.
+    versions: Vec<BTreeMap<ObjectId, Place>>,
     cloud: BTreeMap<BranchId, Facts>,
     /// What everyone started from, last.
     root: Facts,
@@ -439,6 +512,63 @@ impl Told {
         let desk = &self.macs[mac].0;
         desk.sets(&format!("l{layer}"), &to);
         desk.here.mac.save().unwrap();
+    }
+    /// Notes what the newest version has.
+    fn notes(&mut self, mac: usize) {
+        self.macs[mac].0.here.mac.save().unwrap();
+        let (head, place) = (self.macs[mac].0.history().head().unwrap().unwrap(), self.place(mac).clone());
+        self.versions[mac].insert(head, place);
+    }
+    /// Makes a branch and goes there.
+    fn branches(&mut self, mac: usize, name: &str, from: Option<ObjectId>) -> BranchId {
+        let place = match from {
+            Some(from) => self.versions[mac][&from].clone(),
+            None => self.place(mac).clone(),
+        };
+        self.says(mac, format!("makes a branch from {from:?}"));
+        let desk = &self.macs[mac].0;
+        let id = desk.shared(|shared| shared.make_branch(name, from)).unwrap();
+        desk.shared(|shared| shared.switch(&id)).unwrap();
+        self.macs[mac].1.insert(id.clone(), place);
+        self.check(mac);
+        id
+    }
+    /// Takes `branch` away for everyone and puts it back. The app quits at
+    /// one step of each, if it has as many.
+    fn removes(&mut self, mac: usize, branch: &BranchId, steps: [usize; 2]) {
+        self.macs[mac].0.here.mac.save().unwrap();
+        for (at, putting_back) in steps.into_iter().zip([false, true]) {
+            let desk = &mut self.macs[mac].0;
+            let gone = |desk: &Desk| desk.shared(|shared| shared.removed_branches()).unwrap().into_iter().find(|b| b.id == *branch);
+            let (file, removed) = (desk.file(), gone(desk));
+            if putting_back && removed.is_none() {
+                break;
+            }
+            let ran = run(desk, What::Quit, at, None, |_| false, |shared| match &removed {
+                Some(removed) if putting_back => shared.restore_branch(removed),
+                _ => shared.remove_branch(branch),
+            });
+            let (quit, step) = (ran.happened, ran.at().to_owned());
+            if quit {
+                let (desk, places) = self.macs.remove(mac);
+                drop(desk);
+                self.macs.insert(mac, (self.homes[mac].open(&file), places));
+            } else {
+                ran.done.unwrap().unwrap();
+            }
+            self.macs[mac].0.state();
+            let what = if putting_back { "puts back" } else { "takes away" };
+            self.says(mac, format!("{what} {}, quits: {quit} at {step}", &branch.to_string()[..4]));
+        }
+        let desk = &self.macs[mac].0;
+        if !desk.history().branches().unwrap().iter().any(|b| b.id == *branch) {
+            desk.shared(|shared| {
+                let removed = shared.removed_branches()?;
+                shared.restore_branch(removed.iter().find(|b| b.id == *branch).unwrap())
+            })
+            .unwrap();
+        }
+        self.check(mac);
     }
     fn pull(&mut self, mac: usize) -> bool {
         let on = self.on(mac);
@@ -529,31 +659,32 @@ impl Told {
 
 /// Three Macs of two people change names, take changes back, make branches,
 /// merge them either way, push, pull, undo pulls and start the history again.
-/// After each step the project is what it should be, and in the end a Mac that
-/// has only what was sent brings all of it together: everything that was kept
-/// and nothing that was taken back.
+/// Branches are taken away and put back, begin at old versions, and are at one
+/// version with others. After each step the project is what it should be, and
+/// in the end a Mac that has only what was sent brings all of it together:
+/// everything that was kept and nothing that was taken back.
 fn whatever_people_do(seed: u64) {
     let layers: Vec<_> = (0..LAYERS).map(|n| layer(&format!("l{n}"), None)).collect();
-    let p = pair("film", &layers, |_| {});
-    let sams = MacAt::new(&p.world, &p.sam.1);
-    let three = sams.fill(sams.cloud().project(&p.one.link()).unwrap());
+    let Pair { world, sam, ada, one, two, .. } = pair("film", &layers, |_| {});
+    let sams = MacAt::new(&world, &sam.1);
+    let three = sams.fill(sams.cloud().project(&one.link()).unwrap());
     let main = BranchId::default();
-    let macs = [p.one, p.two, three].map(|desk| (desk, BTreeMap::from([(main.clone(), Place::at([0; LAYERS]))])));
-    let mut told = Told { macs: macs.into(), cloud: BTreeMap::from([(main.clone(), [0; LAYERS])]), root: [0; LAYERS], asked: 0, done: vec![format!("seed {seed}")] };
+    let macs = [one, two, three].map(|desk| (desk, BTreeMap::from([(main.clone(), Place::at([0; LAYERS]))])));
+    let mut told = Told { macs: macs.into(), homes: vec![sam, ada, sams], versions: vec![BTreeMap::new(); 3], cloud: BTreeMap::from([(main.clone(), [0; LAYERS])]), root: [0; LAYERS], asked: 0, done: vec![format!("seed {seed}")] };
     let (mut dice, mut unused, mut made) = (Dice(seed), 0, 0);
-    for step in 0..36 {
+    for step in 0..44 {
         // Only the project's owner can start it again.
-        let what = if step == 22 { 20 } else { dice.below(20) };
+        let what = match step {
+            26 => 20,
+            _ => [dice.below(20), 21 + dice.below(3)][usize::from(dice.below(5) == 0)],
+        };
         let mac = if what == 20 { 0 } else { dice.below(3) };
         let there = told.look(mac);
         match what {
             // Early, for the rest to have something to merge.
             _ if made < 3 && step == 3 + made * 6 => {
                 made += 1;
-                let place = told.place(mac).clone();
-                told.says(mac, "makes a branch");
-                let id = told.macs[mac].0.branch_off(&format!("Branch {made}"));
-                told.macs[mac].1.insert(id, place);
+                told.branches(mac, &format!("Branch {made}"), None);
             }
             0..5 if unused < LAYERS => {
                 told.says(mac, format!("changes {unused}"));
@@ -599,10 +730,46 @@ fn whatever_people_do(seed: u64) {
                 told.macs[mac].0.shared(|shared| shared.start_again(&[])).unwrap();
                 told.root = told.place(mac).now;
                 told.cloud = BTreeMap::from([(main.clone(), told.root)]);
+                told.versions.iter_mut().for_each(BTreeMap::clear);
+            }
+            // What is undone where a branch is made can be redone there after
+            // a look at the branch.
+            21 if unused < LAYERS && made < 6 => {
+                made += 1;
+                told.says(mac, format!("changes {unused} and undoes it"));
+                told.macs[mac].0.sets(&format!("l{unused}"), &format!("Changed {unused}"));
+                told.macs[mac].0.does(HistoryCall::Undo);
+                let on = told.on(mac);
+                let other = told.branches(mac, &format!("Branch {made}"), None);
+                for _ in 0..dice.below(3) {
+                    told.go(mac, &on);
+                    told.go(mac, &other);
+                }
+                told.go(mac, &on);
+                told.says(mac, "redoes it");
+                told.macs[mac].0.does(HistoryCall::Redo);
+                told.macs[mac].0.here.mac.save().unwrap();
+                told.place(mac).now[unused] = 1;
+                unused += 1;
+            }
+            22 if made < 6 => {
+                let old: Vec<_> = told.versions[mac].keys().copied().collect();
+                let Some(from) = dice.of(&old) else { continue };
+                made += 1;
+                told.branches(mac, &format!("Branch {made}"), Some(from));
+            }
+            23 => {
+                let on = told.on(mac);
+                let others: Vec<_> = there.into_iter().filter(|id| *id != on && !id.is_main()).collect();
+                let Some(branch) = dice.of(&others) else { continue };
+                told.removes(mac, &branch, [1 + dice.below(9), 1 + dice.below(9)]);
             }
             _ => continue,
         }
         told.check(mac);
+        if dice.below(2) == 0 {
+            told.notes(mac);
+        }
     }
     // Everyone sends all they have.
     for mac in 0..3 {
@@ -614,7 +781,7 @@ fn whatever_people_do(seed: u64) {
         told.go(mac, &main);
     }
     let all = told.cloud.values().fold([0; LAYERS], |all, facts| both(all, *facts));
-    let new = MacAt::new(&p.world, &p.sam.1);
+    let new = MacAt::new(&world, &told.homes[0].1);
     let desk = new.fill(new.cloud().project(&told.macs[0].0.link()).unwrap());
     told.macs.push((desk, BTreeMap::from([(main.clone(), Place::at(told.cloud[&main]))])));
     for branch in told.look(3).into_iter().filter(|branch| *branch != main) {

@@ -189,14 +189,15 @@ impl Mac for OpenProject {
         })
     }
     fn cross(&self, cross: Cross<'_>) -> Said<bool> {
+        let side = |(branch, version): (BranchId, ObjectId)| pm_kernel::BranchAt {
+            branch: branch.to_string(),
+            version: version.to_string(),
+        };
         self.change(cross.at, pm_kernel::Call::TakeBranch {
             file_project: self.project.clone(),
             project: canonical_with_vectors(cross.project),
             fonts: set_in(cross.fonts),
-            crossing: pm_kernel::Crossing {
-                from: cross.from.to_string(),
-                to: cross.to.to_string(),
-            },
+            crossing: pm_kernel::Crossing { from: side(cross.from), to: side(cross.to) },
             merged: cross.merged.map(|(project, fonts, label)| pm_kernel::Merged {
                 project: canonical_with_vectors(project),
                 fonts: set_in(fonts),

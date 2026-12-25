@@ -6,7 +6,7 @@ use pm_model::canonical::{canonical_project, realize_project};
 use pm_model::json::{Map, Value, parse, to_canonical_string};
 use pm_model::shared_tree::{
     Facts, Files, Media, Sequence, Split, TreeError, assign_ids, check_format, claim_comments,
-    join, media, proxies, split, split_with, use_own_version,
+    comment_files, join, media, proxies, split, split_known, split_with, use_own_version,
 };
 
 fn fixtures() -> Vec<(String, Value)> {
@@ -386,6 +386,13 @@ fn an_asset_says_what_its_bytes_are() {
         .unwrap();
     let file = &file.as_array().unwrap()[0];
     assert_eq!(file.get("path").unwrap().as_str(), Some("/Users/ada/r.png"));
+    // The open project doesn't say it, and its versions do.
+    assert_eq!(comment_files(&project, &split.files), facts.comment_files);
+    assert_eq!(split_known(&project, &split.files).unwrap().files["comments/c2.json"], split.files["comments/c2.json"]);
+    let threads = root(&mut project).get_mut("comments").unwrap().as_array_mut().unwrap();
+    let files = root(&mut threads[0]).get_mut("files").unwrap().as_array_mut().unwrap();
+    root(&mut files[0]).insert("name", Value::from("other.png"));
+    assert!(comment_files(&project, &split.files).is_empty());
 }
 
 /// Frames rendered again in place keep the original's version: here each set

@@ -305,9 +305,9 @@ pub struct DocumentStore {
     file: ProjectFile,
     history: History,
     pending_history: Option<crate::history::PendingHistory>,
-    /// The steps of the branches this project was on, by the version each was
-    /// at, the last one left at the end.
-    parked: Vec<(String, History)>,
+    /// The steps of the branches this project was on, and where each was, the
+    /// last one left at the end.
+    parked: Vec<(crate::tx::BranchAt, History)>,
     /// Whether the history now differs from the file's `history` member.
     history_owned: bool,
     /// The compositions open in the editor, oldest first ("" the project's
@@ -2636,25 +2636,29 @@ impl DocumentStore {
     /// The document is another branch's now: `steps`, those of the one it was
     /// of, make room for its own.
     pub(crate) fn cross(&mut self, mut steps: History, crossing: crate::tx::Crossing) {
-        let mut own = steps.with_same_limits();
-        own.retired_too(steps.take_retired());
-        let place = |parked: &[(String, History)], of: &str| parked.iter().position(|(version, _)| version == of);
-        if let Some(there) = place(&self.parked, &crossing.from) {
-            own.retired_too(self.parked.remove(there).1.let_go());
+        let crate::tx::Crossing { from, to } = crossing;
+        let (mut own, mut gone) = (steps.with_same_limits(), steps.take_retired());
+        let mut parked = |branch: &str| {
+            let there = self.parked.iter().position(|(old, _)| old.branch == branch)?;
+            Some(self.parked.remove(there))
+        };
+        if let Some((_, old)) = parked(&from.branch) {
+            gone.extend(old.let_go());
         }
-        self.parked.push((crossing.from.clone(), steps));
-        if let Some(there) = place(&self.parked, &crossing.to) {
-            let waiting = own.take_retired();
-            if crossing.from == crossing.to {
-                // A branch that starts here goes on with the steps that led
-                // here, and this one still has them.
-                own = self.parked[there].1.clone();
+        match parked(&to.branch) {
+            Some((at, steps)) if at == to => own = steps,
+            // It went on without them.
+            Some((_, old)) => gone.extend(old.let_go()),
+            // A branch that starts here goes on with the steps that led here,
+            // and this one still has them.
+            None if from.version == to.version => {
+                own = steps.clone();
                 own.discard_redo();
-            } else {
-                own = self.parked.remove(there).1;
             }
-            own.retired_too(waiting);
+            None => {}
         }
+        self.parked.push((from, steps));
+        own.retired_too(gone);
         while self.parked.len() > PARKED {
             own.retired_too(self.parked.remove(0).1.let_go());
         }

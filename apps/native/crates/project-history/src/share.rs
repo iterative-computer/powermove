@@ -147,6 +147,7 @@ impl ProjectHistory {
         let tree = repo.version(head)?.tree;
         let one = commit_for(&repo, Some(head), tree, cloud.as_slice(), author, message)?;
         repo.flush(tree, Some(head), one)?;
+        self.note_said(one, &self.said_in(&repo, head)?)?;
         repo.point(&main, one, Some(head))?;
         Ok(one)
     }
@@ -237,6 +238,7 @@ impl ProjectHistory {
             return Err(Error::Moved);
         }
         stands_for(&repo, shared, head)?;
+        self.note_said(shared, &self.said_in(&repo, head)?)?;
         let before = repo.named(BEFORE_SHARE)?;
         if before != Some(head) {
             repo.point(BEFORE_SHARE, head, before)?;

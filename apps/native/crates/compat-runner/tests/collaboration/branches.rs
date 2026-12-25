@@ -258,6 +258,123 @@ fn a_switch_left_out_leaves_each_branch_its_cut() {
     panic!("more steps than that");
 }
 
+/// Two branches at one version: a second trip between them is a trip of its
+/// own, and what is edited on the way stays where it was made.
+#[test]
+fn an_edit_on_the_way_back_between_two_equal_branches_stays_on_its_branch() {
+    for quits in [false, true] {
+        let mut p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
+        for at in 1..STEPS {
+            let name = format!("Short {at}");
+            p.two.branch_off(&name);
+            let (file, late, went) = (p.two.file(), format!("Late {at}"), p.two.history().head().unwrap());
+            assert_eq!(went, p.two.history().newest_on(&BranchId::default()).unwrap());
+            let before = p.two.says("Main", "a");
+            let set = late.clone();
+            let what = if quits { What::EditQuit } else { What::Edit };
+            let ran = run(
+                &mut p.two,
+                what,
+                at,
+                None,
+                move |hand| hand.renames("a", &set),
+                |shared| shared.switch(&BranchId::default()),
+            );
+            let step = format!("{what:?} at {at}, {:?}", ran.steps);
+            assert!(matches!(ran.done, Some(Ok(Pulled::Done(_))) | None), "{step}: {:?}", ran.done);
+            // The last call before the edit says which of the two was open.
+            let on = if ran.steps.iter().take(at - 1).any(|step| step == "cross") { "Main" } else { &*name };
+            if quits {
+                drop(p.two);
+                p.two = p.ada.open(&file);
+            }
+            p.two.shared(|shared| shared.finish_pull()).unwrap();
+            p.two.here.mac.save().unwrap();
+            if ran.happened {
+                assert!(ran.edited, "{step}");
+                for branch in ["Main", &*name] {
+                    let wanted = if branch == on { &late } else { &before };
+                    assert_eq!(p.two.says(branch, "a"), *wanted, "{step}: {branch}");
+                }
+            }
+            if p.two.branch() != "Main" {
+                p.two.switch("Main");
+            }
+            if !ran.happened {
+                assert!(at > 4, "{step}");
+                break;
+            }
+        }
+    }
+}
+
+/// What was undone can be redone on the branch it was undone on, also when
+/// another was made there and nothing was changed on either.
+#[test]
+fn a_look_at_an_equal_branch_keeps_what_can_be_redone() {
+    let p = pair("film", &[layer("a", None)], |_| {});
+    let two = &p.two;
+    two.sets("a", "One");
+    two.sets("a", "Two");
+    two.does(HistoryCall::Undo);
+    let redo = |two: &Desk| two.here.mac.kernel.published(&two.here.mac.session.project).unwrap().history.redo_label.clone();
+    two.branch_off("Short");
+    for _ in 0..2 {
+        assert_eq!((two.undo_label().as_deref(), redo(two)), (Some("Edit"), None));
+        two.switch("Main");
+        assert_eq!((two.undo_label().as_deref(), redo(two).as_deref()), (Some("Edit"), Some("Edit")));
+        two.switch("Short");
+    }
+    two.does(HistoryCall::Clear);
+    two.switch("Main");
+    two.does(HistoryCall::Redo);
+    assert_eq!(names(&two.project())["a"], "Two");
+    two.switch("Short");
+    assert_eq!((names(&two.project())["a"].as_str(), two.undo_label(), redo(two)), ("One", None, None));
+}
+
+/// What a switch left behind can't be read for a while.
+#[test]
+fn a_switch_that_cannot_be_read_waits_until_it_can() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut p = pair("film", &[layer("a", None)], |_| {});
+    let short = p.two.branch_off("Short");
+    p.two.sets("a", "Short's");
+    p.two.switch("Main");
+    p.two.sets("a", "Main's");
+    let journal = p.two.history().dir().join("pull.json");
+    let mut waited = 0;
+    for at in 1..STEPS {
+        let file = p.two.file();
+        let ran = run(&mut p.two, What::Quit, at, None, |_| false, |shared| shared.switch(&short));
+        drop(p.two);
+        p.two = p.ada.open(&file);
+        if journal.exists() {
+            waited += 1;
+            let readable = |yes: bool| fs::set_permissions(&journal, fs::Permissions::from_mode(if yes { 0o644 } else { 0 })).unwrap();
+            readable(false);
+            let refused = p.two.shared(|shared| shared.set_aside()).unwrap_err();
+            assert!(refused.to_string().contains("can’t be read"), "{refused}");
+            assert!(journal.exists() && p.two.history().set_aside().is_err() && journal.exists());
+            assert!(p.two.shared(|shared| shared.finish_pull()).is_err());
+            readable(true);
+            p.two.shared(|shared| shared.set_aside()).unwrap();
+        }
+        p.two.here.mac.save().unwrap();
+        for name in ["Main", "Short"] {
+            assert_eq!(p.two.says(name, "a"), format!("{name}'s"), "at {at}, {:?}", ran.steps);
+        }
+        if p.two.branch() != "Main" {
+            p.two.switch("Main");
+        }
+        if !ran.happened {
+            assert!(waited > 2);
+            return;
+        }
+    }
+    panic!("more steps than that");
+}
+
 /// Ada, on Short, merges it into Main.
 fn merges(what: What) {
     let (disk, folder) = disk_for(what);
@@ -677,6 +794,52 @@ fn a_branch_put_back_has_what_was_not_pushed_from_it() {
     one.state();
     one.switch("Short");
     same(one, two);
+}
+
+/// The app quits at any step of taking a branch away for everyone, and of
+/// putting it back, with work on it nobody else has.
+#[test]
+fn a_quit_while_a_branch_is_taken_away_or_put_back_loses_nothing() {
+    let mut p = pair("film", &[layer("a", None), layer("b", None)], |_| {});
+    let short = p.two.branch_off("Short");
+    p.two.push();
+    for putting_back in [false, true] {
+        for at in 1..STEPS {
+            if p.two.branch() != "Short" {
+                p.two.switch("Short");
+            }
+            let mine = format!("Not pushed {putting_back} {at}");
+            p.two.sets("a", &mine);
+            p.two.switch("Main");
+            let newest = p.two.history().newest_on(&short).unwrap().unwrap();
+            let gone = |desk: &Desk| desk.shared(|shared| shared.removed_branches()).unwrap().into_iter().find(|b| b.id == short);
+            if putting_back {
+                p.two.shared(|shared| shared.remove_branch(&short)).unwrap();
+            }
+            let (file, removed) = (p.two.file(), gone(&p.two));
+            let ran = run(&mut p.two, What::Quit, at, None, |_| false, |shared| match &removed {
+                Some(removed) => shared.restore_branch(removed),
+                None => shared.remove_branch(&short),
+            });
+            let step = format!("putting back {putting_back}, at {at}, {:?}", ran.steps);
+            drop(p.two);
+            p.two = p.ada.open(&file);
+            p.two.state();
+            // It is there or it isn't, as it is for everyone.
+            let there = p.one.here.cloud.refs(&p.one.link()).unwrap().branches.unwrap().iter().any(|b| b.id.as_str() == short.as_str());
+            assert_eq!(p.two.branches().contains(&"Short".to_owned()), there, "{step}");
+            if !there {
+                p.two.shared(|shared| shared.restore_branch(&gone(&p.two).unwrap())).unwrap();
+            }
+            p.two.state();
+            assert_eq!(p.two.history().newest_on(&short).unwrap(), Some(newest), "{step}");
+            assert_eq!(p.two.says("Short", "a"), mine, "{step}");
+            if !ran.happened {
+                assert!(at > 2, "{step}");
+                break;
+            }
+        }
+    }
 }
 
 /// What a version is called was changed while the cloud was out of reach.

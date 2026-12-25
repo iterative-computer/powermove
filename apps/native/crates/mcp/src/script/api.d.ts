@@ -1422,8 +1422,8 @@ interface CommentPin {
   updatedAt: string;
   /** The person drew on the picture: files has "Annotated frame.png", the frame with the drawing. */
   drawing: boolean;
-  /** What came with it, on this Mac. A recording (video/mp4) shows the viewer while the person scrubs, draws and speaks; its note maps recording seconds → project seconds. Watch and listen to it before editing. */
-  files: { name: string; type: string; path: string; note: string | null }[];
+  /** What came with it, on this Mac; path is null while a file isn't here yet. A recording (video/mp4) shows the viewer while the person scrubs, draws and speaks; its note maps recording seconds → project seconds. Watch and listen to it before editing. */
+  files: { name: string; type: string; path: string | null; note: string | null }[];
 }
 interface CommentSummary extends CommentPin { author: "user" | "agent"; preview: string; replies: number }
 interface CommentThread extends CommentPin {

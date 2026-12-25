@@ -209,6 +209,76 @@ fn a_branch_the_others_removed_goes_unless_there_is_work_on_it_here() {
     assert!(s.history.branches().unwrap().iter().all(|b| b.id.is_main() || b.cloud.is_none()));
 }
 
+/// What was on a branch when it was taken away stays, whatever is taken away
+/// under its name later.
+#[test]
+fn a_branch_taken_away_twice_keeps_what_it_had_both_times() {
+    let s = setup();
+    let one = s.saves("one");
+    let (main, short) = (BranchId::default(), BranchId::new("00000000-0000-4000-a000-000000000001").unwrap());
+    let there = |main_at: ObjectId, short_at: Option<ObjectId>| {
+        let mut all = vec![(main.clone(), String::new(), main_at)];
+        all.extend(short_at.map(|at| (short.clone(), "Short".to_owned(), at)));
+        s.history.note_cloud_branches(&all).unwrap();
+    };
+    let first = s.theirs(&[one], "first");
+    there(one, Some(first));
+    there(one, None);
+    // The history was started again, and the branch with it.
+    let again = s.theirs(&[], "one");
+    let second = s.theirs(&[again], "second");
+    there(again, Some(second));
+    assert_eq!(s.history.newest_on(&short).unwrap(), Some(second));
+    there(again, None);
+    let mut kept: Vec<_> = s.history.removed_branches().unwrap().into_iter().map(|(_, name, newest)| (name, newest.id)).collect();
+    kept.sort();
+    let mut wanted = [("Short".to_owned(), first), ("Short".to_owned(), second)];
+    wanted.sort();
+    assert_eq!(kept, wanted);
+    // Each can be put back.
+    for (id, ..) in s.history.removed_branches().unwrap() {
+        s.history.restore_branch(&id).unwrap();
+    }
+    let mut names: Vec<_> = s.names().into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    assert_eq!(names, ["Main", "Short", "Short 2"]);
+}
+
+/// One that was being taken away goes, and what only this Mac had of it is
+/// there to be put back: also when others have the branch again by then.
+#[test]
+fn a_crash_while_a_branch_is_taken_away_keeps_what_only_this_mac_has() {
+    for at in [Fault::BeforeRefs, Fault::BetweenRefs] {
+        for back in [false, true] {
+            let s = setup();
+            let one = s.saves("one");
+            s.history.set_cloud_head(one).unwrap();
+            let (main, short) = (BranchId::default(), BranchId::new("00000000-0000-4000-a000-000000000001").unwrap());
+            let theirs = s.theirs(&[one], "theirs");
+            let (alone, both) = (
+                vec![(main.clone(), String::new(), one)],
+                vec![(main.clone(), String::new(), one), (short.clone(), "Short".to_owned(), theirs)],
+            );
+            s.history.note_cloud_branches(&both).unwrap();
+            s.go(&short);
+            let mine = s.saves("mine");
+            s.go(&main);
+            s.history.note_removing(&short, true).unwrap();
+            crash(at, || s.history.remove_branch(&short).unwrap());
+            // The next launch looks at the cloud.
+            s.history.note_cloud_branches(if back { &both } else { &alone }).unwrap();
+            if !back {
+                assert_eq!(s.names(), [("Main".to_owned(), true)], "{at:?}");
+                let kept = s.history.removed_branches().unwrap();
+                assert_eq!(kept.iter().map(|(id, _, newest)| (id, newest.id)).collect::<Vec<_>>(), [(&short, mine)]);
+                s.history.restore_branch(&short).unwrap();
+            }
+            assert_eq!(s.history.newest_on(&short).unwrap(), Some(mine), "{at:?} {back}");
+            assert!(s.history.removed_branches().unwrap().is_empty(), "{at:?} {back}");
+        }
+    }
+}
+
 #[test]
 fn a_new_branch_sends_only_what_the_cloud_lacks() {
     let s = setup();
@@ -496,7 +566,7 @@ fn a_version_another_branch_has_is_never_replaced() {
     let two = s.saves("short");
     let again = |text: &str| {
         let on = s.history.head().unwrap();
-        s.history.make(on, project(text), &me(), SAVED, None, true).unwrap().id()
+        s.history.make(on, project(text), &me(), SAVED, None, None, true).unwrap().id()
     };
     let more = again("short, said better");
     assert!(!s.history.holds(more, two).unwrap());

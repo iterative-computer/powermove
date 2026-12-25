@@ -50,7 +50,7 @@ fn setup() -> Setup {
 }
 /// A version read from `file`.
 fn noted(history: &ProjectHistory, text: &str, message: &str, file: SavedFile) -> Result<Committed> {
-    history.make(history.head()?, project(text), &me(), message, Some(file), false)
+    history.make(history.head()?, project(text), &me(), message, Some(file), None, false)
 }
 impl Setup {
     fn commit(&self, files: Files, author: &Author, message: &str) -> Result<Committed> {
@@ -654,13 +654,22 @@ fn a_pull_that_failed_twice_waits_for_the_person() {
     }
 }
 
+/// Nobody can tell what the file has then: it waits, and nothing goes on.
 #[test]
-fn a_journal_that_cannot_be_read_can_still_be_set_aside() {
+fn a_journal_that_cannot_be_read_is_never_set_aside() {
     let p = pulling();
     p.ready().unwrap();
-    fs::write(p.s.history.dir().join("pull.json"), "{").unwrap();
+    let journal = p.s.history.dir().join("pull.json");
+    let whole = fs::read(&journal).unwrap();
+    fs::write(&journal, "{").unwrap();
     let mut client = p.client.clone();
     assert!(p.s.history.recover(&mut client).is_err());
+    assert_eq!(p.s.history.set_aside().unwrap_err(), Error::PullUnreadable);
+    assert!(p.s.history.pull_waiting());
+    p.s.commit(project("saved meanwhile"), &me(), SAVED).unwrap_err();
+    assert_eq!(p.s.history.head().unwrap(), Some(p.ours));
+    // Once it can be read it is finished, or left out.
+    fs::write(&journal, whole).unwrap();
     p.s.history.set_aside().unwrap();
     p.untouched();
 }

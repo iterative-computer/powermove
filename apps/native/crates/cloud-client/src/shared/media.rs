@@ -44,10 +44,17 @@ pub enum Kind {
     Font,
     Comment,
 }
-/// Whether every asset of `files` says which bytes it is.
+/// Whether every asset of `files`, and every file kept with a comment, says
+/// which bytes it is.
 pub(super) fn all_said(files: &Files) -> Result<bool> {
     let assets = files.keys().filter(|path| path.starts_with("assets/")).count();
-    Ok(assets == shared_tree::media(files).map_err(here)?.len())
+    let said = |path: &String| {
+        let thread = value(files, path);
+        let kept = thread.as_ref().and_then(|t| Some(t.get("files")?.as_array()?.len()));
+        kept.unwrap_or(0) == comment_files(thread.as_ref()).len()
+    };
+    Ok(assets == shared_tree::media(files).map_err(here)?.len()
+        && files.keys().filter(|path| path.starts_with("comments/")).all(said))
 }
 /// Every file `files` names, by its hash: the ones the server asks for.
 pub fn named(files: &Files) -> Result<BTreeMap<Sha256, Named>> {
@@ -130,6 +137,11 @@ fn value(files: &Files, path: &str) -> Option<Value> {
 pub(super) fn asset(files: &Files, id: &str) -> Option<Value> {
     value(files, &format!("assets/{}.json", shared_tree::encode_name(&JsString::from(id))))
 }
+/// The files kept with the comments of the open `project`.
+pub(super) fn kept_with_comments(project: &Value) -> impl Iterator<Item = &Value> {
+    let threads = project.get("comments").and_then(Value::as_array).into_iter().flatten();
+    threads.filter_map(|thread| thread.get("files")?.as_array()).flatten()
+}
 struct CommentFile {
     sha256: String,
     length: u64,
@@ -207,12 +219,10 @@ impl<'a> Places<'a> {
                 }
             }
         }
-        for thread in open.get("comments").and_then(Value::as_array).into_iter().flatten() {
-            for file in thread.get("files").and_then(Value::as_array).into_iter().flatten() {
-                let text = |name| file.get(name).and_then(Value::as_str);
-                if let (Some(sha256), Some(path)) = (text("sha256"), text("path")) {
-                    out.linked.insert(sha256.to_owned(), path.into());
-                }
+        for file in kept_with_comments(open) {
+            let text = |name| file.get(name).and_then(Value::as_str);
+            if let (Some(sha256), Some(path)) = (text("sha256"), text("path")) {
+                out.linked.entry(sha256.to_owned()).or_insert_with(|| path.into());
             }
         }
         Ok(out)
@@ -428,22 +438,11 @@ pub(super) fn point(
         history.bring(|brought| brought.sequences.extend(sequences))?;
     }
     let threads = member(project, "comments").and_then(Value::as_array_mut);
-    for (n, thread) in threads.into_iter().flatten().enumerate() {
-        let folder = thread.get("id").and_then(Value::as_str).map(str::to_owned);
-        let folder = folder.filter(|id| plain_name(id)).unwrap_or_else(|| n.to_string());
+    for thread in threads.into_iter().flatten() {
         for file in member(thread, "files").and_then(Value::as_array_mut).into_iter().flatten() {
-            let text = |name| file.get(name).and_then(Value::as_str).map(str::to_owned);
-            let (Some(sha256), name) = (text("sha256"), text("name")) else {
-                continue;
-            };
-            let Some(path) = at(&sha256) else {
-                continue;
-            };
-            let name = name.filter(|name| plain_name(name)).unwrap_or(sha256);
-            let to = profile.join("comment-files").join(id).join(&folder).join(name);
-            put(&path, &to).map_err(disk)?;
-            if let Some(file) = file.as_object_mut() {
-                file.insert("path", Value::from(&*to.to_string_lossy()));
+            let path = file.get("sha256").and_then(Value::as_str).and_then(at);
+            if let (Some(file), Some(path)) = (file.as_object_mut(), path) {
+                file.insert("path", Value::from(&*path.to_string_lossy()));
             }
         }
     }
@@ -515,11 +514,4 @@ fn hash(bytes: &[u8]) -> String {
 }
 fn member<'v>(value: &'v mut Value, name: &str) -> Option<&'v mut Value> {
     value.as_object_mut()?.get_mut(name)
-}
-/// A name from someone else that can be one file's here.
-fn plain_name(name: &str) -> bool {
-    (1..=200).contains(&name.len())
-        && !name.starts_with('.')
-        && !name.contains(['/', '\\', ':'])
-        && !name.chars().any(char::is_control)
 }
