@@ -184,9 +184,13 @@ mod tests {
         let folder = dir.path().join(PROJECT).join("p1").join(&glow.cloud_id).join("glow");
         let held = history.lock().unwrap();
         Registry::change(dir.path(), &held, |r| r.put_copy("p1", &glow.cloud_id, "glow", None)).unwrap();
-        let head = history.head(&glow.key).unwrap().unwrap().id;
-        history.copy_history(&held, &glow.key, head, &pm_ext_history::key(&folder, "glow"), "glow").unwrap();
         drop(held);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::copy(glow.folder.join("manifest.json"), folder.join("manifest.json")).unwrap();
+        for text in ["one", "two"] {
+            std::fs::write(folder.join("index.ts"), text).unwrap();
+            history.record(&pm_ext_history::key(&folder, "glow"), &folder, &Author::person(None), text).unwrap();
+        }
         let one = ObjectId::from_hex(listed[2].id.as_bytes()).unwrap();
         let found = then(dir.path(), "p1", &now, &list(&tree(one))).unwrap();
         assert_eq!(found.back.iter().map(|(x, _)| &x.folder).collect::<Vec<_>>(), [&folder]);
