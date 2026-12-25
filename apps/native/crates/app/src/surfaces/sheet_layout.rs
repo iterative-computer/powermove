@@ -10,6 +10,9 @@ pub struct SheetLayout {
     pub inset: f64,
     /// A row's inset inside its card.
     pub pad: f64,
+    /// How far the text column stands in from the margin: a row's inset, for
+    /// the titles over cards to start where their rows do.
+    pub lead: f64,
     /// The widest a trailing control stands.
     pub value_column: f64,
     /// The least height of a row that carries a control.
@@ -27,6 +30,7 @@ impl SheetLayout {
             }),
             inset: t.metrics.sheet_inset.into(),
             pad: t.metrics.inset.into(),
+            lead: t.metrics.inset.into(),
             value_column: t.metrics.sheet_value_column.into(),
             row: t.metrics.form_row.into(),
             field: t.metrics.field.into(),
@@ -36,7 +40,7 @@ impl SheetLayout {
     /// The one x every line of text starts on: the sheet's title, section
     /// headings, row titles and notes.
     pub fn text_x(self) -> f64 {
-        self.inset + self.pad
+        self.inset + self.lead
     }
     /// Where a label's frame starts so that its first glyph stands on
     /// `text_x`: AppKit sets a label's text this far inside its frame.
@@ -234,8 +238,12 @@ pub mod native {
             label
         }
         /// A view of its own size in a card's place, on no card: as wide as
-        /// one, it ends where the buttons do.
+        /// one, it ends where the buttons do, and with no card beside it the
+        /// text starts there too.
         pub fn own(&mut self, view: &NSView) {
+            if !self.items.iter().any(|item| matches!(item, Item::Row(_))) {
+                self.layout.lead = 0.;
+            }
             self.items.push(Item::Own(view.into(), view.frame().size));
         }
         /// A quiet heading over the card of rows that follows it.

@@ -917,22 +917,23 @@ mod tests {
     /// other times come first.
     #[test]
     fn the_box_waits_for_the_picture_of_its_time() {
-        let at = |time| Drawing { time: Some(time), ..outline(Some(4)) };
+        let frame = |n: i64| n * pm_protocol::common::TICKS_PER_SECOND / 25;
+        let at = |n| Drawing { time: Some(frame(n)), ..outline(Some(4)) };
         let lock = Lock::default();
-        lock.retired(4, 100);
-        lock.draw(at(100));
+        lock.retired(4, frame(2));
+        lock.draw(at(2));
         assert_eq!(lock.shown().len(), 1);
-        lock.draw(at(200));
-        lock.draw(at(300));
-        lock.retired(4, 100);
+        lock.draw(at(4));
+        lock.draw(at(6));
+        lock.retired(4, frame(2));
         assert_eq!(lock.shown().len(), 1, "another time is on screen");
-        lock.presented(4, 200);
-        lock.presented(4, 250);
+        lock.presented(4, frame(4));
+        lock.presented(4, frame(5));
         assert_eq!(lock.shown().len(), 2);
-        lock.presented(4, 300);
+        lock.presented(4, frame(6));
         assert_eq!(lock.shown().len(), 3);
         // A picture that never comes keeps no box from being seen.
-        lock.draw(at(400));
+        lock.draw(at(8));
         lock.flush();
         assert_eq!(lock.shown().len(), 4);
     }
