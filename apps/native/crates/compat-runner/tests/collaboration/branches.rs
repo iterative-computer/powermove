@@ -99,8 +99,9 @@ fn switches(what: What) {
         if matches!(what, What::SaveAs | What::Quit) {
             drop(p.two);
             p.two = p.ada.open(&file);
-            p.two.shared(|shared| shared.finish_pull()).unwrap();
         }
+        // One cut short is finished once it can be.
+        p.two.shared(|shared| shared.finish_pull()).unwrap();
         // Whichever it is on now, the document is that branch's.
         let on = p.two.branch();
         let now = names(&p.two.project());
