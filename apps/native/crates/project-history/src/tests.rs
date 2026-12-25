@@ -759,6 +759,32 @@ fn only_the_newest_version_can_be_sent_and_the_rest_stay_listed() {
     assert_eq!(s.history.send_latest_only(&me(), "Saved").unwrap(), sent, "once");
 }
 
+/// Versions sent in place of several, one after another: a page is what the
+/// whole list says there, wherever it starts.
+#[test]
+fn a_page_of_the_history_is_part_of_the_whole() {
+    let s = setup();
+    let mut wanted = vec![s.save("start")];
+    s.history.set_cloud_head(wanted[0]).unwrap();
+    for push in 0..4 {
+        for save in 0..3 {
+            wanted.push(s.save(&format!("{push} {save}")));
+        }
+        wanted.push(s.history.send_latest_only(&me(), "Saved").unwrap());
+        s.history.set_cloud_head(wanted[wanted.len() - 1]).unwrap();
+    }
+    wanted.reverse();
+    let ids = |v: Vec<Version>| v.into_iter().map(|v| v.id).collect::<Vec<_>>();
+    assert_eq!(ids(s.history.log(99).unwrap()), wanted);
+    for (at, before) in wanted.iter().enumerate() {
+        let page = s.history.log_before(*before, 3).unwrap().unwrap();
+        assert_eq!(ids(page), wanted[at + 1..].iter().take(3).copied().collect::<Vec<_>>(), "after {at}");
+    }
+    let files = s.history.files(wanted[0]).unwrap();
+    let elsewhere = s.history.commit_merge(files, [wanted[3]], None, &me(), "Elsewhere").unwrap();
+    assert!(s.history.log_before(elsewhere, 3).unwrap().is_none());
+}
+
 #[test]
 fn who_changed_a_file_is_who_made_the_change_not_who_pulled_it() {
     let s = setup();

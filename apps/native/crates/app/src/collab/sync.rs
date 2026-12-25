@@ -18,7 +18,7 @@ use crate::{
 use gpui::{App, Context};
 use pm_cloud_client::{
     Error,
-    shared::{Answers, Arrived, Asked, Found, Question, Sent, State},
+    shared::{Answers, Arrived, Asked, Found, Presence, Question, Sent, State},
     transfer::{Phase, Progress, Took},
     wire::{
         avatar::Who,
@@ -180,8 +180,15 @@ pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: boo
         return shown("Push".into(), "See what you changed, and send it to everyone in the project".into(), "sync.push");
     }
     // A branch is this person's own until it is pushed, changed or not.
-    if !state.there {
-        return shown("Push".into(), "Only you have this branch. Share it with everyone in the project".into(), "sync.push");
+    match &state.presence {
+        Presence::Shared => {}
+        Presence::OnlyHere => {
+            return shown("Push".into(), "Only you have this branch. Share it with everyone in the project".into(), "sync.push");
+        }
+        Presence::Removed(removed) => {
+            let who = removed.by.as_ref().map_or("Someone", |(who, _)| who);
+            return shown("Push".into(), format!("{who} removed this branch for everyone. What you have of it stays"), "sync.push");
+        }
     }
     let waiting = if state.waiting { "There is a newer version. A member has to let guests read it first" } else { "Everyone has the same version" };
     shown("Up to Date".into(), waiting.into(), "sync.done")
@@ -682,7 +689,7 @@ impl Controller {
                 }
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
                 seen = sent.brought.is_empty() && sent.withheld.is_empty();
-                Some(pushed(&sent, state.is_some_and(|state| !state.there)))
+                Some(pushed(&sent, state.is_some_and(|state| state.presence != Presence::Shared)))
             }
             Ok(Done::Pulled(arrived)) => {
                 let state = self.sharing_status(cx).and_then(|s| s.state.as_ref());
@@ -1078,8 +1085,7 @@ mod tests {
         State {
             role: Role::Member,
             branch: Default::default(),
-            there: true,
-            removed: None,
+            presence: Presence::Shared,
             newest: None,
             arriving: false,
             ahead,
@@ -1107,7 +1113,7 @@ mod tests {
         assert_eq!(title(&state(0, 0, &[]), false, false, false), "Up to Date");
         assert_eq!(title(&state(2, 3, &["Kit"]), true, false, true), "Offline");
         // A branch made here can go before anything on it changed.
-        assert_eq!(title(&State { there: false, ..state(0, 0, &[]) }, false, false, false), "Push");
+        assert_eq!(title(&State { presence: Presence::OnlyHere, ..state(0, 0, &[]) }, false, false, false), "Push");
         assert_eq!(title(&state(0, 3, &["Kit"]), true, true, false), "Conflicts");
         assert_eq!(status(None, false, false, true), None);
         // Opened without the cloud: only a shared project needs it.

@@ -19,7 +19,7 @@ use crate::{
 };
 use gpui::{AppContext as _, Context, WeakEntity};
 use pm_cloud_client::{
-    shared::{Asked, Behind, Conflicts, Question},
+    shared::{Asked, Behind, Conflicts, Presence, Question},
     transfer::Took,
     wire::{Sha1, Uuid, avatar::Who, sync::WhoHas},
 };
@@ -399,12 +399,12 @@ impl Controller {
         let own = !state.undone() && super::sync::took(status).is_none();
         let ahead = if own { state.ahead + usize::from(self.edited()) } else { 0 };
         let way = match Way::of(state.behind.count(), ahead) {
-            Way::Same if !state.there => Way::Push,
+            Way::Same if state.presence != Presence::Shared => Way::Push,
             way => way,
         };
         let key = Key {
             way,
-            first: !state.there,
+            first: state.presence != Presence::Shared,
             newest: state.newest,
             whose: Whose::is(&state.behind),
             open: self.published.as_ref().map(|published| (published.snapshot.doc_id, published.revision())),
