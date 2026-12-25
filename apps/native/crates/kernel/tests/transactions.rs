@@ -1154,6 +1154,45 @@ fn retired_externals_ask_their_realm_for_cleanup() {
     );
 }
 
+fn cross(p: &mut Project, from: &str, to: &str) {
+    let store = p.store();
+    let crossing = Call::TakeBranch {
+        file_project: "P".into(),
+        project: store.root().unwrap().to_value(),
+        fonts: None,
+        crossing: pm_kernel::Crossing { from: from.into(), to: to.into() },
+        merged: None,
+        expected_revision: store.revision(),
+        expected_document: store.doc_id(),
+    };
+    let reply = call(p, native(), crossing).reply;
+    assert!(matches!(reply, Reply::Applied { .. }), "{reply:?}");
+}
+
+#[test]
+fn an_external_step_two_branches_have_stays_until_both_let_it_go() {
+    let mut p = project();
+    external(&mut p, page(), 3, true);
+    // Undone here, and still there for Redo.
+    external(&mut p, page(), 4, true);
+    let Reply::Continuation(c) = call(&mut p, page(), HistoryCall::Undo).reply else { panic!() };
+    call(&mut p, page(), Call::ExternalDone { ticket: c.ticket, ok: true, message: None });
+    cross(&mut p, "main", "main");
+    call(&mut p, native(), transact(opacity("layer0", 1.0)));
+    call(&mut p, native(), HistoryCall::Clear);
+    assert_eq!(p.take_outbox(), vec![]);
+    cross(&mut p, "short", "main");
+    let Reply::Continuation(c) = call(&mut p, page(), HistoryCall::Redo).reply else { panic!() };
+    assert_eq!((c.handle, c.direction), (4, Direction::Redo));
+    call(&mut p, page(), Call::ExternalDone { ticket: c.ticket, ok: true, message: None });
+    call(&mut p, native(), HistoryCall::Clear);
+    let cleaned = p.take_outbox().into_iter().map(|message| match message {
+        RealmMessage::Cleanup { handle, .. } => handle,
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(cleaned.collect::<Vec<_>>(), [3, 4]);
+}
+
 #[test]
 fn workspace_mutate_returns_or_throws_keeping_partial_writes() {
     let mut p = project();

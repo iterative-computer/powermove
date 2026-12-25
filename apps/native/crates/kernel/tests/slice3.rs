@@ -1442,7 +1442,16 @@ fn each_branch_has_its_own_steps() {
     call(&mut k, caller(5), HistoryCall::Redo);
     // The one it started from still has the steps that led to it.
     cross(&mut k, ("short 2", "a"), 33., None);
-    assert_eq!((now(&k), steps(&k)), (33., 1));
+    call(&mut k, caller(5), HistoryCall::Undo);
+    assert_eq!(now(&k), 100.);
+    call(&mut k, caller(5), HistoryCall::Redo);
+    // What was undone on it can still be redone, after a crash too.
+    k.durability_barrier().unwrap();
+    let Recovery::Recovered(found) = k.recover("p", k.base_hash("p"), None) else { panic!() };
+    assert_eq!((found.history.applied(), found.history.len()), (1, 2));
+    call(&mut k, caller(5), HistoryCall::Redo);
+    assert_eq!(now(&k), 44.);
+    call(&mut k, caller(5), HistoryCall::Undo);
     cross(&mut k, ("a", "short 2"), 50., None);
     assert_eq!((now(&k), steps(&k)), (50., 2));
     // A crash finds the branch it is on, and only that one's steps.
