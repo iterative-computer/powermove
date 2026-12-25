@@ -443,6 +443,11 @@ impl Controller {
             }
             return;
         }
+        self.open_changes(cx);
+        // Somebody may have pushed since this Mac last asked.
+        self.look_at_sharing(cx);
+    }
+    fn open_changes(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = &mut self.sync.panel {
             panel.open = true;
             panel.known.two.afresh();
@@ -457,10 +462,18 @@ impl Controller {
         if super::fake_project::project().is_some() {
             return;
         }
-        if self.sync.panel.as_ref().is_some_and(|panel| panel.open) {
+        let looks = self.looks(cx).map(|(key, _)| key).filter(|key| key.way != Way::Same);
+        if let Some(panel) = self.sync.panel.as_ref().filter(|panel| panel.open) {
+            // Nobody chooses or presses anything in one that has nothing to
+            // show, so it goes on to what there is now.
+            if panel.key.way == Way::Same
+                && let Some(key) = looks
+                && self.read_changes(key, cx)
+            {
+                self.open_changes(cx);
+            }
             return;
         }
-        let looks = self.looks(cx).map(|(key, _)| key).filter(|key| key.way != Way::Same);
         if self.sync.panel.as_ref().map(|panel| &panel.key) == looks.as_ref() {
             return;
         }
@@ -560,9 +573,11 @@ impl Controller {
             here.shared(pm_compat_runner::shared_mac::By::Person, |shared| {
                 let newest = shared.history.cloud_head()?;
                 let Some(link) = shared.link()? else { return Ok(vec![]) };
+                // One this Mac never saw may as well be newer than its own.
                 let has = |one: WhoHas| {
-                    let commit = one.has.and_then(|has| has.commit);
-                    (one.user, commit.map(|commit| Some(commit.0) == newest))
+                    let commit = one.has.and_then(|has| has.commit).map(|commit| commit.0);
+                    let known = commit.filter(|commit| shared.history.cloud_has(*commit).unwrap_or(false));
+                    (one.user, known.map(|commit| Some(commit) == newest))
                 };
                 Ok(shared.cloud.who_has(&link.project)?.into_iter().map(has).collect::<Vec<_>>())
             })
