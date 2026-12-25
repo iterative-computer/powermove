@@ -801,7 +801,7 @@ mod tests {
         }
         // Nothing was done by preparing it.
         let people = fake.answer("GET", &format!("/v2/workspaces/{}", fake::id(fake::STUDIO)), &Value::Null).unwrap();
-        assert_eq!((&people["name"], people["people"].as_array().unwrap().len()), (&json!("Studio"), 3));
+        assert_eq!((&people["workspace"]["name"], people["people"].as_array().unwrap().len()), (&json!("Studio"), 3));
     }
     #[test]
     fn what_cant_be_asked_says_why() {

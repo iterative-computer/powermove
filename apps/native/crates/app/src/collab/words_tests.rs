@@ -1,5 +1,5 @@
 //! People work in workspaces: nothing they read calls one a team. The code
-//! keeps the word for a workspace that isn't somebody's own.
+//! still has the word in places.
 use regex::Regex;
 use std::path::{Path, PathBuf};
 

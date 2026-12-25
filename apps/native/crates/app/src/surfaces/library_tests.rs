@@ -904,10 +904,11 @@ fn recents_leave_out_nothing_that_is_shared() {
     let mut rows: Vec<_> = (0..20).map(|i| row(&format!("P{i}"), "Film", false)).collect();
     rows[19].kept.cloud = Some("c1".into());
     rows[19].modified_ms = Some(1);
-    let query = Query { scope: Some(Default::default()), ..Default::default() };
+    let recents = Query { section: Section::Recents, ..Default::default() };
+    let query = Query { scope: Some(Default::default()), ..recents.clone() };
     let shown = query.apply(&Snapshot::of(rows.clone()));
     assert_eq!((shown.len(), shown[12].id.as_str()), (13, "P19"));
-    assert_eq!(Query::default().apply(&Snapshot::of(rows)).len(), 12, "signed out, as ever");
+    assert_eq!(recents.apply(&Snapshot::of(rows)).len(), 12, "signed out, as ever");
 }
 
 #[test]
