@@ -6387,6 +6387,7 @@ dependencies = [
  "png",
  "pulldown-cmark",
  "raw-window-handle",
+ "regex",
  "serde",
  "serde_json",
  "sha1",

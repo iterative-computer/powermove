@@ -150,7 +150,7 @@ impl Shared<'_> {
             team: team.clone(),
             readers: readers.to_vec(),
         };
-        let yes = self.signed(&action, "keep your extension and your team’s together")?;
+        let yes = self.signed(&action, "keep your extension and the workspace’s together")?;
         self.cloud.keep_together(own, workspace, team, readers, yes)?;
         Ok(())
     }
@@ -211,7 +211,7 @@ impl Shared<'_> {
         if together && there.is_some() {
             let links = self.transfer.ask(|_| self.cloud.library())?.links;
             if links.iter().any(|link| link.id == own && link.team.id != *team) {
-                let why = "Yours is kept together with another team’s already.";
+                let why = "Yours is kept together with another workspace’s already.";
                 return Err(Error::Here(why.into()).into());
             }
         }

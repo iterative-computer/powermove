@@ -15,6 +15,9 @@ pub(crate) fn base_tokens(editor: &pm_design::Tokens) -> pm_design::Tokens {
     pm_shell::theme::hold_still(pm_design::Tokens::new(editor.scheme, editor.accessibility))
 }
 
+/// The section of the workspace a person is in.
+const WORKSPACES: &str = "workspaces";
+
 thread_local! {
     /// The editor hosting the Settings window.
     static HOST: RefCell<Option<WeakEntity<Controller>>> = const { RefCell::new(None) };
@@ -376,6 +379,11 @@ impl Controller {
             });
         });
     }
+    /// This editor's Settings window is open on Workspaces.
+    pub(crate) fn shows_workspaces(&self) -> bool {
+        self.builtins.windows.contains_key("settings")
+            && pm_shell::settings_window::remembered_section().as_deref() == Some(WORKSPACES)
+    }
     /// This editor is to host Settings: one another editor hosts closes.
     pub(crate) fn take_settings_from_others(&mut self, cx: &mut Context<Self>) {
         self.builtins.settings_me = Some(cx.entity_id());
@@ -389,7 +397,7 @@ impl Controller {
     }
     /// The sidebar, search field and back/forward as the page now is
     /// (`settings.sidebar` from the panel).
-    pub(crate) fn settings_sidebar(&mut self, input: &Value, _cx: &mut Context<Self>) {
+    pub(crate) fn settings_sidebar(&mut self, input: &Value, cx: &mut Context<Self>) {
         let Some(chrome) = self.builtins.settings_chrome.clone() else {
             return;
         };
@@ -416,6 +424,11 @@ impl Controller {
         chrome.set_search(input["query"].as_str().unwrap_or_default());
         if !active.is_empty() {
             self.builtins.settings_history.visit(active);
+            // Come to from another page: who is in a workspace and what it
+            // has, as they are now.
+            if active == WORKSPACES && pm_shell::settings_window::remembered_section().as_deref() != Some(active) {
+                cx.defer(crate::collab::settings::refresh_if_old);
+            }
             pm_shell::settings_window::remember_section(active);
         }
     }

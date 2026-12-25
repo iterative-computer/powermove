@@ -60,6 +60,20 @@ pub fn set_team(team: Option<String>) {
 fn team() -> Option<String> {
     TEAM.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
+/// What the person's own workspace is called, once it is known.
+static OWN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub fn set_own(name: Option<String>) {
+    let mut current = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if *current != name {
+        *current = name;
+        drop(current);
+        changed();
+    }
+}
+/// The person's own workspace, as the line that says who pays names it.
+pub(crate) fn own() -> String {
+    OWN.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "This workspace".into())
+}
 /// The transcription worker reports a fallback (or clears it).
 pub fn set_note(note: Option<String>) {
     let mut current = NOTE.lock().unwrap_or_else(|e| e.into_inner());
@@ -383,7 +397,7 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
         "Download a model below to transcribe clips with speech as you import them."
     }});
     // Cloud | Local leads: it decides what the rest of the page is for.
-    source_rows(status, plan, team())
+    source_rows(status, plan, &team().unwrap_or_else(own))
         .into_iter()
         .chain([
         on_import,
@@ -420,19 +434,17 @@ pub(crate) fn local_in_use(status: &Value) -> bool {
     effective(source_of(status), plan()) == pm_transcribe::store::Source::Local
 }
 /// Cloud | Local, then Powermove Cloud's row: Recommended, its line, and
+/// `payer`, the workspace that pays for it, or
 /// Buy Aerolite on Free (Checkout, as Settings › Account's).
-fn source_rows(status: &Value, plan: Plan, team: Option<String>) -> Vec<Value> {
+fn source_rows(status: &Value, plan: Plan, payer: &str) -> Vec<Value> {
     let segment = source_of(status).segment(plan.aerolite);
     // A fallback's quiet note stays in view; otherwise the line is for
     // VoiceOver.
     let note = note_now();
-    let line = match &team {
-        Some(team) => format!("Most accurate. Uses {team} credits in this project."),
-        None => CLOUD_LINE.to_owned(),
-    };
+    let line = if plan.aerolite { "Most accurate. Uses the workspace’s credits." } else { CLOUD_LINE };
     let detail = match (&note, segment) {
         (Some(note), _) => note.clone(),
-        (None, "cloud") => line.clone(),
+        (None, "cloud") => line.to_owned(),
         (None, _) => "Runs on this Mac. Your audio is never uploaded.".to_owned(),
     };
     let mut choice = json!({"id":"speech.source","section":"transcription","group":"Source",
@@ -444,7 +456,7 @@ fn source_rows(status: &Value, plan: Plan, team: Option<String>) -> Vec<Value> {
     let name = format!("{} · Recommended", pm_transcribe::cloud::POWERMOVE_NAME);
     let offer = if plan.aerolite {
         json!({"id":"speech.powermove","section":"transcription","group":"Source",
-            "label":name,"control":"status","value":team.map_or("Included with Aerolite".into(), |team| format!("{team} pays")),
+            "label":name,"control":"status","value":format!("{payer} pays"),
             "detail":line,"reading":true})
     } else {
         json!({"id":"speech.powermove","section":"transcription","group":"Source",
@@ -598,7 +610,7 @@ mod tests {
         assert_eq!(note(&status("downloading", json!("parakeet-ultra"), Value::Null)), None);
     }
     /// Cloud | Local follows the plan until the person picks; Powermove
-    /// Cloud's row offers Buy Aerolite on Free and says it is included on
+    /// Cloud's row offers Buy Aerolite on Free and says who pays on
     /// Aerolite.
     #[test]
     fn cloud_or_local_follows_the_plan_until_picked() {
@@ -611,26 +623,26 @@ mod tests {
         assert_eq!(effective(Source::Powermove, free), Source::Powermove);
         assert_eq!(effective(Source::Byo, free), Source::Byo);
         let unset = json!({"source":null});
-        let rows = source_rows(&unset, free, None);
+        let rows = source_rows(&unset, free, "Ana’s Workspace");
         assert_eq!(rows[0]["id"], "speech.source");
         assert_eq!(rows[0]["value"], "local");
         assert_eq!(rows[0]["options"], json!([{"v":"cloud","label":"Cloud"},{"v":"local","label":"Local"}]));
         assert_eq!(rows[1]["label"], "Powermove Cloud · Recommended");
         assert_eq!(rows[1]["detail"], CLOUD_LINE);
         assert_eq!((rows[1]["action"].clone(), rows[1]["actionLabel"].clone()), (json!("speech.buy"), json!("Buy Aerolite")));
-        let rows = source_rows(&unset, aerolite, None);
+        let rows = source_rows(&unset, aerolite, "Ana’s Workspace");
         assert_eq!(rows[0]["value"], "cloud");
-        assert_eq!(rows[0]["detail"], CLOUD_LINE);
-        assert_eq!((rows[1]["control"].clone(), rows[1]["value"].clone()), (json!("status"), json!("Included with Aerolite")));
+        assert_eq!(rows[0]["detail"], "Most accurate. Uses the workspace’s credits.");
+        assert_eq!((rows[1]["control"].clone(), rows[1]["value"].clone()), (json!("status"), json!("Ana’s Workspace pays")));
         let local = json!({"source":"local"});
-        assert_eq!(source_rows(&local, aerolite, None)[0]["value"], "local");
-        // In a team's project the team pays, whatever plan they have.
-        let rows = source_rows(&unset, aerolite, Some("Harbour Films".into()));
+        assert_eq!(source_rows(&local, aerolite, "Ana’s Workspace")[0]["value"], "local");
+        // A shared project's workspace pays, said in the same words.
+        let rows = source_rows(&unset, aerolite, "Harbour Films");
         assert_eq!(rows[0]["value"], "cloud");
         assert_eq!(rows[1]["value"], "Harbour Films pays");
-        assert_eq!(rows[1]["detail"], "Most accurate. Uses Harbour Films credits in this project.");
+        assert_eq!(rows[1]["detail"], "Most accurate. Uses the workspace’s credits.");
         // The person's own key counts as Cloud.
-        assert_eq!(source_rows(&json!({"source":"elevenlabs-scribe-v3","cloud":true}), free, None)[0]["value"], "cloud");
+        assert_eq!(source_rows(&json!({"source":"elevenlabs-scribe-v3","cloud":true}), free, "Ana’s Workspace")[0]["value"], "cloud");
         assert_eq!(source_of(&json!({"source":"powermove"})), Source::Powermove);
     }
     #[test]

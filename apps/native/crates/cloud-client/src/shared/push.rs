@@ -751,7 +751,7 @@ impl Shared<'_> {
                         workspace: link.workspace.clone(),
                         extensions: extensions.clone(),
                     };
-                    yes = Some(self.signed(&action, "add extensions to your team’s library")?);
+                    yes = Some(self.signed(&action, "add extensions to the workspace’s library")?);
                 }
                 _ if refused.code == "waiting" => {
                     return Err(Error::Here(

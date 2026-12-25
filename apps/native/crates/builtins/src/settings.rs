@@ -464,14 +464,10 @@ impl Backend {
         let standing = accounts.as_ref().map(|a| a.aero());
         let payer = accounts.map(|a| a.aero_payer()).unwrap_or_default();
         let aero = match &standing {
-            // The open project's team pays, not the person.
-            Some(Standing::Ready { billing, .. }) if payer.team.is_some() => {
-                let team = payer.team.map(|team| team.name).unwrap_or_default();
-                format!("{team} pays for Aero in this project: {}.", billing.credits_left())
-            }
+            // The open project's workspace pays, whoever's it is.
             Some(Standing::Ready { billing, .. }) => {
-                let plan = billing.plan.as_ref().map_or("", |p| p.name.as_str());
-                format!("Aero runs on your {plan} plan: {}.", billing.credits_left())
+                let payer = payer.team.map_or_else(crate::speech::own, |team| team.name);
+                format!("{payer} pays for Aero: {}.", billing.credits_left())
             }
             Some(Standing::Free(_)) => pm_agents::inference::NEEDS_PLAN.into(),
             Some(Standing::Unreachable(why)) => why.clone(),

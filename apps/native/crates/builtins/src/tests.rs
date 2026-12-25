@@ -10273,6 +10273,7 @@ fn an_extension_that_runs_out_of_memory_leaves_the_apps_panels_alone() {
     let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let source = "import { jsx } from 'powermove/jsx-runtime';const rows=[];for(;;)rows.push(new Array(131072).fill(rows.length));export const view = () => jsx('text', {children:'never'});";
     let graph = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": source

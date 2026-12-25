@@ -302,7 +302,7 @@ impl Syncing<'_> {
                 workspace: link.team.workspace_id.clone(),
                 team: link.team.id.clone(),
             };
-            let yes = self.signed(&action, "keep your extension and your team’s apart")?;
+            let yes = self.signed(&action, "keep your extension and the workspace’s apart")?;
             self.cloud.keep_separate(own, yes)?;
         }
         self.heed(&self.transfer.ask(|_| self.cloud.library())?)
