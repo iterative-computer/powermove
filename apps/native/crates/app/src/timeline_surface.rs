@@ -7914,7 +7914,7 @@ impl Render for TimelineSurface {
                 if s.tool.get() == EditTool::Split && s.pointer.is_some() { cx.notify(); }
             }));
         }
-        self.arrive(window);
+        self.arrive(window, cx);
         let this = cx.entity().downgrade();
         let drops_weak = this.clone();
         let tokens = self.tokens.clone();
@@ -9394,10 +9394,9 @@ impl TimelineSurface {
         }
         self.review_overlay = overlay;
         self.schedule_mark_expiry(cx);
-        self.frame = None;
         self.rows = None;
         self.clamp_scroll();
-        cx.notify();
+        self.changed(false, cx);
     }
     fn clear_mark_tip(&mut self) {
         self.mark_tip = None;
@@ -9763,7 +9762,7 @@ impl TimelineSurface {
             .inset_0()
     }
     /// Brings the marks and the bar in as a review comes, and out as it goes.
-    fn arrive(&mut self, window: &Window) {
+    fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A frame that took long moves them little further than any other: they
         // are seen to come.
         let dt = self.arrival_clock.tick(std::time::Instant::now()).min(1. / 20.);
@@ -9775,24 +9774,30 @@ impl TimelineSurface {
             self.arrival_clock.rest();
             self.going = Default::default();
         }
-        if here {
-            self.make_room();
-        } else {
+        if !here {
             (self.bar_place, self.lift) = (None, None);
-            let was = self.view.scroll_y;
-            self.clamp_scroll();
-            if self.view.scroll_y != was {
-                (self.frame, self.rows) = (None, None);
+            let goes = |scene: &Arc<Scene>| self.scroll_for_scene(&self.model, scene, self.row_viewport_height());
+            if self.scene.as_ref().is_some_and(|scene| goes(scene) != self.view.scroll_y) {
+                self.move_rows(window, cx);
             }
         }
+    }
+    /// Before the next frame, so the names and the clips move in the same one.
+    fn move_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |s, _, cx| {
+            match s.lift {
+                Some(_) => s.make_room(),
+                None => s.clamp_scroll(),
+            }
+            s.rows = None;
+            s.changed(false, cx);
+        });
     }
     /// Moves the rows clear of the bar as it comes, where they have to.
     fn make_room(&mut self) {
         let Some([from, to]) = self.lift else { return };
         let there = if self.tokens.accessibility.reduce_motion { 1. } else { self.arrival.of(0.) as f64 };
         self.view.scroll_y = from + (to - from) * there;
-        self.frame = None;
-        self.rows = None;
         if there >= 1. {
             self.lift = None;
         }
@@ -9955,7 +9960,7 @@ impl TimelineSurface {
                 _ => self.bar_left((slot_w - 2. * margin) as f64, capsule as f64, cx),
             };
             if self.lift.is_some() {
-                window.request_animation_frame();
+                self.move_rows(window, cx);
             }
             let bottom = bottom - margin;
             // It rises to its place, and sinks from it.
