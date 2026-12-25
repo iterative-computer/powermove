@@ -129,6 +129,7 @@ fn queue_panel() -> (KernelActor, Builtins, Publication, u64, Realm) {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
@@ -2797,6 +2798,7 @@ fn a_third_party_surface_extension_mounts_its_own_realm_and_publishes_through_th
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": "import { jsx } from 'powermove/jsx-runtime';export const view = () => jsx('text', {children:'Synthetic surface'});"
@@ -2819,6 +2821,7 @@ fn a_third_party_surface_extension_mounts_its_own_realm_and_publishes_through_th
     assert_eq!(publication.panel, "synthetic-surface");
     // A view is a component: its hooks have somewhere to live.
     let hooks = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": "import { jsx } from 'powermove/jsx-runtime';import { useState } from 'powermove/hooks';export const view = () => jsx('text', {children:'Hooked '+useState(7)[0]});"
@@ -2909,6 +2912,7 @@ fn a_reloaded_extension_gets_its_hot_data_and_a_fork_takes_a_built_in_panel_and_
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": "import { jsx } from 'powermove/jsx-runtime'; let data = {};
@@ -3385,6 +3389,7 @@ fn an_extension_registers_a_command_the_window_can_run() {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
@@ -3532,6 +3537,7 @@ fn an_extension_offers_a_theme_the_window_can_apply() {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
@@ -3579,6 +3585,7 @@ fn a_theme_carries_control_recipes_and_an_invalid_one_registers_nothing() {
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = |recipe: &str| {
         json!({
+            "confined": false,
             "sources": {
                 "powermove:bundle": "export * from './index.tsx';",
                 "index.tsx": format!("import {{ jsx }} from 'powermove/jsx-runtime';
@@ -3637,6 +3644,7 @@ fn an_extension_adds_items_to_a_panel_context_menu() {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
@@ -3700,6 +3708,7 @@ fn an_extension_draws_a_viewer_overlay_that_follows_the_frame() {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
@@ -3758,6 +3767,7 @@ fn an_extension_paints_on_a_thousand_timeline_clips() {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": "import { jsx } from 'powermove/jsx-runtime';
@@ -3823,6 +3833,7 @@ fn a_closed_panel_parks_its_isolate_and_starts_again_when_opened() {
 /// A synthetic v4 extension's module graph from its `index.tsx`.
 fn graph_of(index: &str) -> Value {
     json!({
+        "confined": false,
         "sources": {
             "powermove:bundle": "export * from './index.tsx';",
             "index.tsx": format!("import {{ jsx }} from 'powermove/jsx-runtime';\n{index}"),

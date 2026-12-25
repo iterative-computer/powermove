@@ -6,6 +6,7 @@ use crate::{
 use pm_surface::host_api::{Identity, Query};
 
 const GRAPH: &str = r#"{
+    "confined": false,
     "sources": {
         "powermove:bundle": "export * from './index.tsx';",
         "index.tsx": "import { jsx } from 'powermove/jsx-runtime';export const view = () => jsx('text', {children:'Tally'});"

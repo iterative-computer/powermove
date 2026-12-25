@@ -19,6 +19,10 @@ pub const LINE_MOVED: &str = "Someone changed this extension first. Pull, then p
 /// What a push says when the folder is no longer what it was asked to send.
 pub const LINE_SAVED: &str = "This extension was saved while it was being sent. Push again.";
 
+/// The line, here alone, of the versions a project holds in place of a
+/// workspace's: the cloud has each, on no line of its own.
+pub const HELD: &str = "held";
+
 /// One change of an extension across the versions a push sends.
 #[derive(Clone, Debug)]
 pub struct LineChange {

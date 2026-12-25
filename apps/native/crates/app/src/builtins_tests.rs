@@ -237,6 +237,7 @@ fn timeline_chrome_contributions_decode_like_the_stored_workspace() {
     let runtime = Builtins::new(kernel.clone(), "chrome", || {}).unwrap();
     let source = "export function activate({ timeline }) { timeline.chrome({ rowHeight: 40.4, gutterWidth: 224, clipRadius: 9, rulerHeight: 99, surfaceOrder: 'reversed' }); }";
     let graph = json!({
+        "confined": false,
         "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
         "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}}
     });
@@ -336,6 +337,7 @@ fn extension_ui_surfaces_mount_collect_menus_and_revert_timeline_chrome() {
           .replace("MENUS", &json!(menu_locations).to_string())
           .replace("CHROME", &json!({"showTypeBadges": badge, "toolbarDensity": density}).to_string());
         json!({
+            "confined": false,
             "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
             "edges": {
                 "powermove:bundle": {"./index.tsx": "index.tsx"},

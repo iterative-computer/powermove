@@ -13,7 +13,7 @@ use pm_kernel::{
 use pm_mcp::{Automation, McpSession, Result, automation::SurfaceHook};
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
@@ -107,7 +107,7 @@ impl pm_mcp::extensions::ExtensionHost for Extensions {
     fn manifest(&self, raw: &Value) -> std::result::Result<Value, String> {
         Ok(raw.clone())
     }
-    fn check(&self, _: &Path, _: &Value) -> std::result::Result<(), String> {
+    fn check(&self, _: &pm_ext_history::origin::Origin, _: &Value) -> std::result::Result<(), String> {
         Ok(())
     }
     fn reload(&self, _: &[String]) {}

@@ -1031,6 +1031,11 @@ impl EngineJobs {
             })?;
         // Native v4 extensions have their own isolate. Windowless MCP needs
         // those isolates too: validation's temporary mounts are not providers.
+        // The same files start again once they may run another way.
+        let stamp = |surface: &Value| {
+            let graph = &surface["graph"];
+            format!("{} {}", graph["hash"].as_str().unwrap_or_default(), graph["confined"])
+        };
         let wanted = host.surfaces();
         let (runtime, mounts) = {
             let mut hosts = self.extensions.lock().unwrap();
@@ -1061,8 +1066,7 @@ impl EngineJobs {
                 .into_iter()
                 .filter(|surface| {
                     let id = surface["id"].as_str().unwrap_or_default();
-                    let hash = surface["graph"]["hash"].as_str().unwrap_or_default();
-                    entry.surfaces.get(id).is_none_or(|old| old != hash)
+                    entry.surfaces.get(id).is_none_or(|old| *old != stamp(surface))
                 })
                 .collect();
             (runtime, mounts)
@@ -1085,10 +1089,7 @@ impl EngineJobs {
                     .unwrap()
                     .get_mut(&published.snapshot.doc_id)
                 {
-                    entry.surfaces.insert(
-                        id.into(),
-                        surface["graph"]["hash"].as_str().unwrap_or_default().into(),
-                    );
+                    entry.surfaces.insert(id.into(), stamp(&surface));
                 }
             }
         }
@@ -4460,8 +4461,11 @@ impl EngineJobs {
             let host = crate::extension_authoring::AppExtensions::new(self.profile.clone());
             let manifest = pm_mcp::extensions::preview_source(&host, stage, id, scratch.path())?;
             let definitions =
-                crate::extension_authoring::effect_definitions(scratch.path(), &manifest)
-                    .map_err(Error::invalid)?;
+                crate::extension_authoring::effect_definitions(
+                    &pm_mcp::extensions::origin(stage, id, scratch.path()),
+                    &manifest,
+                )
+                .map_err(Error::invalid)?;
             return find(&definitions).ok_or_else(|| {
                 Error::invalid(format!(
                     "Staged extension {id} did not register effect {}.",

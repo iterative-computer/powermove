@@ -8,7 +8,10 @@ use crate::{
     discovery::{self, Discovered},
     host::ProjectScope,
 };
-use pm_ext_history::registry::{Outside, Place, Registry};
+use pm_ext_history::{
+    origin::Origin,
+    registry::{Outside, Place, Registry},
+};
 use pm_kernel::state::{ExtensionEntry, StateOp, StateSnapshot};
 use serde_json::{Value, json};
 use std::{
@@ -43,8 +46,8 @@ pub(crate) struct Loads {
     outside: BTreeMap<String, Outside>,
     /// The Library's extensions a shared project uses.
     needed: BTreeSet<String>,
-    /// Those whose version here was blocked.
-    blocked: BTreeSet<String>,
+    /// Where each one's files came from, taken before any are read.
+    origins: BTreeMap<String, Origin>,
     /// Those the project's file brought, true where the Library has another
     /// of that id.
     brought: BTreeMap<String, bool>,
@@ -66,11 +69,11 @@ impl Loads {
         };
         let mut roots = scope.roots(library);
         // Unreadable: what this project loads from elsewhere isn't known, so
-        // it opens with the Library's alone.
-        let registry = library
-            .last()
-            .and_then(|root| Registry::read(root.parent()?).ok())
-            .unwrap_or_default();
+        // it opens with the Library's alone (`Origin` stops those of it that
+        // came from others).
+        let profile = library.last().and_then(|root| root.parent());
+        let known = profile.and_then(|profile| Registry::read(profile).ok());
+        let registry = known.clone().unwrap_or_default();
         for found in registry.outside(project) {
             roots.extend(found.folder.parent().map(Path::to_owned));
             loads.outside.insert(found.id.clone(), found);
@@ -83,24 +86,28 @@ impl Loads {
         let mut found = discovery::scan(&roots);
         found.retain(|f| loads.outside.contains_key(&f.id) || !scope.excluded.contains(&f.id));
         for f in &mut found {
-            if registry.is_blocked(&f.directory) {
-                loads.blocked.insert(f.id.clone());
-            }
+            loads.origins.insert(f.id.clone(), Origin::known(&f.directory, known.as_ref()));
             if loads.sandboxed(&f.id) {
-                // Whatever its files say of where they came from. They run as
-                // the Store's do, though a local one's ids stay as written.
-                f.store = Some(json!({"local": f.store.is_none()}));
+                sandbox(f);
             }
         }
         (loads, found)
+    }
+    pub fn origin(&self, found: &Discovered) -> Origin {
+        self.origins.get(&found.id).cloned().unwrap_or_else(|| Origin::of(&found.directory))
+    }
+    /// Its files turned out to be a version nobody accepted, put back by
+    /// someone here.
+    pub fn sandbox(&mut self, found: &mut Discovered) {
+        if let Some(outside) = self.outside.get_mut(&found.id) {
+            outside.sandboxed = true;
+            sandbox(found);
+        }
     }
     /// It runs in the Store's sandbox with nothing granted: its files may
     /// hold a guest's change no member has accepted.
     pub fn sandboxed(&self, id: &str) -> bool {
         self.outside.get(id).is_some_and(|o| o.sandboxed)
-    }
-    pub fn blocked(&self, id: &str) -> bool {
-        self.blocked.contains(id)
     }
     /// It isn't the Library's: the app-wide list never holds it.
     pub fn outside(&self, id: &str) -> bool {
@@ -224,6 +231,11 @@ impl Loads {
     }
 }
 
+/// Whatever its files say of where they came from, they run as the Store's
+/// do, though a local one's ids stay as written.
+fn sandbox(found: &mut Discovered) {
+    found.store = Some(json!({"local": found.store.is_none()}));
+}
 /// `(turned off, stopped in this run)` of the extension kept as `name`.
 fn apart(state: &StateSnapshot, name: &str) -> (bool, bool) {
     let entry = state.settings.get(STATE).and_then(|all| all.get(name));
