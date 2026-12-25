@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { Handle, IsoDate, Uuid } from './common';
+import { Avatar, Someone } from './avatar';
+import { Handle, IsoDate, typedName, Uuid } from './common';
 import { NoContent, Empty, Req } from './req';
 import { RenderState } from './renders';
 
@@ -11,20 +12,20 @@ import { RenderState } from './renders';
 
 /** Someone, as the reader may see them. `email` is a verified address, given only to people of the same workspace and to
     whoever they invited. */
-export const Person = z.object({ id: z.string().min(1), name: z.string(), handle: Handle.nullable(), email: z.email().nullable() });
+export const Person = z.object({ id: z.string().min(1), name: z.string(), handle: Handle.nullable(), email: z.email().nullable(), avatar: Avatar.optional() });
 export type Person = z.infer<typeof Person>;
 export const Role = z.enum(['owner', 'member']);
 export type Role = z.infer<typeof Role>;
-/** A name people type: one line, no control or direction-changing characters. */
-export const Name = z.string().trim().min(1).max(120).regex(/^[^\p{Cc}\p{Zl}\p{Zp}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]*$/u);
+/** What people call a workspace or a project. */
+export const Name = typedName(120);
 
 const Named = z.object({ id: z.string(), name: z.string() });
-/** What an activity line or a notice is about, by the names it had then. */
+/** What an activity line or a notice is about, by the names it had then. People come with the avatar they have now. */
 export const Detail = z.object({
-  workspace: Named.optional(), project: Named.optional(), person: Named.optional(), mac: Named.optional(),
+  workspace: Named.optional(), project: Named.optional(), person: Someone.optional(), mac: Named.optional(),
   /** An invite's address or @handle, as it was typed. */
   to: z.string().optional(), role: Role.optional(), from: z.string().optional(),
-  extension: z.object({ id: z.string(), tree: z.string() }).optional(), /** Whose change to it was accepted. */ guests: z.array(Named).optional(), reason: z.string().optional(),
+  extension: z.object({ id: z.string(), tree: z.string() }).optional(), /** Whose change to it was accepted. */ guests: z.array(Someone).optional(), reason: z.string().optional(),
   render: z.object({ id: Uuid, /** Where the request is now, in a notice; without it, nobody knows any more. */ state: RenderState.optional() }).optional(), branch: Named.optional(),
   /** Footage that goes, or went: how much, and from when. */
   footage: z.object({ bytes: z.number().int().nonnegative().optional(), at: IsoDate }).optional(),

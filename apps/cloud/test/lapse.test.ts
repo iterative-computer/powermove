@@ -4,6 +4,7 @@ import { notices, projectMedia, projects, storageLapses, storageRemovals, worksp
 import { runGc } from '../src/gc';
 import { runLapses } from '../src/lapse';
 import { sha256Hex } from '@powermove/registry/git';
+import { giveMedia } from '../src/media/store';
 import { sweepStorage } from '../src/sweep';
 import { answer, checkout, elsewhere, invoiceOf, later, pay, state, unheard } from './billing-helpers';
 import { withData } from './db';
@@ -192,7 +193,7 @@ test('whatever is unclear keeps it: Stripe says it is paid, or nothing; mail fai
     await t.pass(10);
     expect(await t.fate(file)).toBe('stored');
     expect(error.mock.calls.some(([what]) => what === 'storage: Stripe says it is paid for')).toBe(true);
-  } finally { error.mockRestore(); }
+  } finally { error.mockRestore(); await data.db.execute(sql`drop function if exists deaf cascade`); }
 }));
 
 test('a file that went and is sent again is the workspace\'s own; the sweep alone never deletes what a lapse took', on(async (t, data) => {
@@ -208,6 +209,19 @@ test('a file that went and is sent again is the workspace\'s own; the sweep alon
   expect(await t.fate(file)).toBe('stored');
   await t.pass(3);
   expect(await t.fate(file)).toBe('stored');
+}));
+
+test('a file that went comes back with the payment though it was sent again and left, or is still waiting for a push', on(async (t, data) => {
+  removing(t);
+  const [next] = await data.db.insert(projects).values({ documentId: 'next', name: 'Next', workspaceId: t.id, createdBy: t.s.user.id }).returning();
+  const files = [await t.footage(100), await t.footage(50)], send = (file: string) => giveMedia(data.db, { projectId: next!.id, workspaceId: t.id, as: 'owner' }, t.s.user.id, [file]);
+  await leave(t); await t.pass(31);
+  expect(await fates(t, files)).toEqual(['removed', 'removed']);
+  await send(files[0]!); await t.pass(1.1, { step: 1.1 }); await send(files[1]!);
+  await pay(t.s, await checkout(t.s, t.as(t.s.user)));
+  await t.pass(3);
+  expect(await fates(t, files)).toEqual(['stored', 'stored']);
+  expect(await data.db.select().from(storageRemovals)).toEqual([]);
 }));
 
 test('what only old versions use goes before what the newest does, whichever changed last', () => withData(async (data) => {

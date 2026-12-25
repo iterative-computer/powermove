@@ -179,8 +179,8 @@ impl PendingMedia<'_> {
         }
         Ok(Some(file))
     }
-    /// Lets go of every original the cloud has: what no version since the
-    /// cloud's newest names. Call it after a push is confirmed
+    /// Lets go of every original the cloud has: what no version of any branch
+    /// since the cloud's newest names. Call it after a push is confirmed
     /// ([`ProjectHistory::set_cloud_head`]). Returns how many went: none while
     /// a save is being made into a version, which the next push makes up for.
     pub fn release_sent(&self) -> Result<usize> {
@@ -209,18 +209,19 @@ impl PendingMedia<'_> {
         }
         Ok(gone)
     }
-    /// The originals every version not in the cloud yet names, by hash: what
-    /// a push sends.
+    /// The originals every version not in the cloud yet names, by hash, on
+    /// all branches: what their pushes send.
     pub fn unsent(&self) -> Result<BTreeSet<String>> {
-        match self.0.repo()? {
-            Some(repo) => named_since(&repo, self.0.head()?, self.0.cloud_head()?),
-            None => Ok(BTreeSet::new()),
+        let (mut out, mut read) = (BTreeSet::new(), HashSet::new());
+        for (newest, sent) in self.0.made_here()? {
+            named_since(&self.0.existing()?, newest, sent, &mut read, &mut out)?;
         }
+        Ok(out)
     }
 }
 
 /// False when `how` says not to wait and another holds it.
-fn flock(file: &fs::File, how: i32) -> std::io::Result<bool> {
+pub(crate) fn flock(file: &fs::File, how: i32) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     loop {
         // SAFETY: a descriptor `file` owns.
@@ -236,22 +237,23 @@ fn flock(file: &fs::File, how: i32) -> std::io::Result<bool> {
     }
 }
 
-/// Every original named by the versions from `head` back to `sent`.
+/// Adds every original named by the versions from `head` back to `sent`, but
+/// for the files `read` already.
 fn named_since(
     repo: &Repo,
-    head: Option<ObjectId>,
+    head: ObjectId,
     sent: Option<ObjectId>,
-) -> Result<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
-    let mut read = HashSet::new();
-    for commit in repo.since(head, sent)? {
+    read: &mut HashSet<ObjectId>,
+    out: &mut BTreeSet<String>,
+) -> Result<()> {
+    for commit in repo.since(Some(head), sent)? {
         for (path, blob) in repo.entries(commit)? {
             if names_media(&path) && read.insert(blob) {
-                hashes(&repo.blob(blob)?, &mut out);
+                hashes(&repo.blob(blob)?, out);
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 /// Whether a shared file can name an original.
 fn names_media(path: &str) -> bool {

@@ -5,7 +5,7 @@ import type { Data, Db } from './db/client';
 import { list, rows, rowsOf } from './db/list';
 import { closureOf, everything } from './objects/closure';
 import { dropUpload } from './media/uploads';
-import { HOLD_DAYS } from './storage';
+import { heldObject, HOLD_DAYS } from './storage';
 import { purgeBranches } from './sync/branches';
 
 const held = sql.raw(`interval '${HOLD_DAYS} days'`);
@@ -24,14 +24,18 @@ export async function sweepStorage(data: Data, bucket: R2Bucket): Promise<void> 
 
   await batches(() => db.execute(sql`delete from project_objects where leased_until < now() and ctid = any(array(select ctid from project_objects where leased_until < now() limit ${BATCH})) returning 1`));
   // A guest reads nothing their project's workspace doesn't keep.
+  // One that was held already when it was sent again is held on, from when it was.
+  await batches(() => db.execute(sql`update workspace_objects set leased_until = null where ctid = any(array(select ctid from workspace_objects where leased_until < now() and dropped_at is not null limit ${BATCH})) and leased_until < now() returning 1`));
+  await db.execute(sql`update workspace_media set leased_until = null where leased_until < now() and removed_at is not null`);
+  const past = sql`(w.leased_until < now() or w.dropped_at < now() - ${held} and w.leased_until is null)`;
   await batches(() => db.execute(sql`with gone as (
-      delete from workspace_objects w where (leased_until < now() or dropped_at < now() - ${held})
-        and ctid = any(array(select ctid from workspace_objects where leased_until < now() or dropped_at < now() - ${held} limit ${BATCH})) returning workspace_id, sha
+      delete from workspace_objects w where ${past}
+        and ctid = any(array(select ctid from workspace_objects w where ${past} limit ${BATCH})) returning workspace_id, sha
     ), read as (delete from project_objects po using gone, projects p where p.id = po.project_id and p.workspace_id = gone.workspace_id and po.sha = gone.sha)
     select 1 from gone`));
   await db.execute(sql`delete from project_media where leased_until < now()`);
   // What a lapse took goes only when this run has just made sure that nobody paid for it (lapse.ts).
-  await db.execute(sql`delete from workspace_media w where (leased_until < now() or removed_at < now() - ${held})
+  await db.execute(sql`delete from workspace_media w where (leased_until < now() or removed_at < now() - ${held} and leased_until is null)
     and not exists (select 1 from storage_removals r where r.workspace_id = w.workspace_id and r.sha256 = w.sha256 and r.done_at is not null and (r.confirmed_at is null or r.confirmed_at < now() - interval '1 hour'))`);
   await sweepBlobs(data, bucket);
 }
@@ -92,7 +96,7 @@ export async function dropUnreached(tx: Db, workspaceId: string, at = sql`now()`
   const versions = rowsOf<{ tree: string }>(await tx.execute(sql`select distinct v.tree from project_versions v join projects p on p.id = v.project_id where p.workspace_id = ${workspaceId}::uuid`));
   const kept = [...commits.map(({ sha }) => sha), ...everything(await closureOf(tx, null, [...commits, ...versions].map(({ tree }) => tree)))];
   await tx.execute(sql`update workspace_objects set dropped_at = ${at} where workspace_id = ${workspaceId}::uuid and dropped_at is null and leased_until is null and sha not in ${list(kept)}`);
-  await tx.execute(sql`delete from project_objects po using projects p, workspace_objects w where p.id = po.project_id and p.workspace_id = ${workspaceId}::uuid and w.workspace_id = p.workspace_id and w.sha = po.sha and w.dropped_at is not null`);
+  await tx.execute(sql`delete from project_objects po using projects p, workspace_objects w where p.id = po.project_id and p.workspace_id = ${workspaceId}::uuid and w.workspace_id = p.workspace_id and w.sha = po.sha and ${heldObject('w')}`);
   await tx.execute(sql`update workspace_media w set removed_at = ${at} where workspace_id = ${workspaceId}::uuid and removed_at is null and leased_until is null
     and not exists (select 1 from project_media m join projects p on p.id = m.project_id where p.workspace_id = w.workspace_id and m.sha256 = w.sha256 and m.state = 'stored')`);
 }

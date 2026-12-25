@@ -5,17 +5,14 @@ import { sha256Hex } from '@powermove/registry/git';
 import type { RenderRequest } from '@powermove/registry/wire';
 import { user } from '../src/db/auth-schema';
 import { rowsOf } from '../src/db/list';
+import { runGc } from '../src/gc';
 import { withData } from './db';
-import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, source, studio, type Files, type Studio } from './sync-fixture';
+import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, settings, source, studio, type Files, type Studio } from './sync-fixture';
 
 type Who = Studio['owner'];
 const code = (answer: { status: number; body: any }) => [answer.status, answer.body?.error?.code];
 const [glow, rig] = [extensionId(1), extensionId(2)];
 const line = (id: string, name: string, from: string | null, to: string) => ({ id, extensionId: name, from, to });
-const settings = {
-  format: { kind: 'hevc', tenBit: true, container: 'mp4' }, alpha: 'none', quality: 'high', size: { width: 1920, height: 1080 }, frameRate: { num: 24, den: 1 }, range: { start: 0, end: 705_600_000 },
-  audio: true, motionBlur: true, color: { kind: 'rec709Broadcast' }, precision: 'float16', dither: true, draftFromProxies: false, delivery: { hideCaptions: false, withoutDolbyVision: false },
-};
 const asset = (id: string, sha256: string, length = 1): Files => ({ [`assets/${id}.json`]: JSON.stringify({ kind: 'asset', id, media: { sha256, length }, value: { name: `${id}.mov` } }) });
 const running = (id: string, extensionId: string, tree: string) => ({ id, extensionId, tree });
 const notices = async (who: Who) => (await who.ask('GET', '/v2/notices')).body.items.filter((one: any) => one.kind.startsWith('render_')).map((one: any) => one.kind);
@@ -247,6 +244,26 @@ test('a finished request tells a guest of no extension, and no version, they wer
   for (const tree of [v2.tree, secret.tree]) expect((await s.guest.request('POST', `/v2/projects/${s.film}/objects/fetch`, { objects: [tree] })).status).not.toBe(200);
 }));
 
+test('a video made of a removed branch goes from a guest’s list with it, and comes back with it', () => withData(async (data) => {
+  const { s, at, first, film, locked, ask, accept, act, read } = await scene(data), branches = `/v2/projects/${s.film}/branches`, video = bytesOf('video'), sha256 = await sha256Hex(video);
+  const cut = await commitOf({ a: 'cut', ...locked }, [film.commit]), [id, main, branch] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+  await s.owner.ask('POST', branches, { id: branch, name: 'Cut', from: film.commit }); await s.owner.send(s.film, cut.objects);
+  expect((await s.owner.ask('POST', `${branches}/${branch}/push`, { from: film.commit, to: cut.commit })).status).toBe(200);
+  await s.owner.ask('POST', `/v2/projects/${s.film}/media`, await mediaForm([video]));
+  for (const [one, commit] of [[id, cut.commit], [main, first.commit]] as const) {
+    expect((await ask(s.member, s.owner.id, { id: one, commit })).status).toBeLessThan(300);
+    expect((await accept(s.owner, one, [], [], commit)).status).toBe(200);
+    expect((await act(s.owner, one, 'finish', { sha256 })).status).toBe(200);
+  }
+  const seen = async (who: Who) => (await who.ask('GET', at)).body.items.map((one: RenderRequest) => one.id).sort(), both = [id, main].sort();
+  expect(await seen(s.guest)).toEqual(both);
+  expect((await s.owner.ask('DELETE', `${branches}/${branch}?commit=${cut.commit}`)).status).toBe(204);
+  expect([await seen(s.guest), (await read(s.guest, id)).status]).toEqual([[main], 404]);
+  expect([await seen(s.member), (await read(s.member, id)).status]).toEqual([both, 200]);
+  expect((await s.owner.ask('POST', `${branches}/${branch}/restore`, {})).status).toBe(200);
+  expect(await seen(s.guest)).toEqual(both);
+}));
+
 test('a request is one line in Notices, which moves on and says where it is', () => withData(async (data) => {
   const { s, at, mine, ask, accept, act } = await scene(data), fresh = async () => (await ask(s.member, s.owner.id)).body.id as string;
   const lines = async (who: Who) => (await who.ask('GET', '/v2/notices')).body.items.filter((one: any) => one.detail.render), of = async (who: Who, id: string) => (await lines(who)).filter((one: any) => one.detail.render.id === id);
@@ -270,4 +287,53 @@ test('a request is one line in Notices, which moves on and says where it is', ()
   // Nothing is known of one that is gone.
   await data.db.execute(sql`delete from render_requests`);
   expect((await of(s.owner, id))[0].detail.render).toEqual({ id });
+}));
+
+test('a branch whose time is over takes no video people rendered, nor what a render still under way needs', () => withData(async (data) => {
+  const { s, v1, film, ask, accept, act, read } = await scene(data), project = `/v2/projects/${s.film}`, cut = crypto.randomUUID(), at = `${project}/branches/${cut}`;
+  const reads = async (sha: string) => (await s.owner.request('POST', `${project}/objects/fetch`, { objects: [sha] })).status === 200;
+  const over = async () => {
+    await data.db.execute(sql`update project_branches set removed_at = removed_at - interval '31 days'`);
+    await data.db.execute(sql`update media_blobs set last_seen_at = now() - interval '31 days'`);
+    await runGc(data, s.env);
+  };
+  // A video of Main, brought into another cut as footage.
+  const done = (await ask(s.owner, s.member.id)).body.id, video = bytesOf('the video of Main'), sha256 = await sha256Hex(video);
+  await accept(s.member, done);
+  await s.member.ask('POST', `${project}/media`, await mediaForm([video]));
+  await act(s.member, done, 'finish', { sha256 });
+  await s.owner.ask('POST', `${project}/branches`, { id: cut, name: 'Cut', from: film.commit });
+  // The cut has a version of Glow of its own, which someone asks to have Main rendered with later. First one asks for the cut itself.
+  const v2 = await lineOf(source('glow', 'two')), own = await commitOf({ a: '3', ...asset('video', sha256, video.length), ...lock({ [glow]: { id: 'glow', tree: v2.tree, held: { base: v1.commit } } }) }, [film.commit]);
+  await s.owner.send(s.film, [...own.objects, ...v2.objects]);
+  expect((await s.owner.ask('POST', `${at}/push`, { from: film.commit, to: own.commit })).status).toBe(200);
+  expect((await s.owner.ask('DELETE', `${at}?commit=${own.commit}`)).status).toBe(204);
+  const ofCut = (await ask(s.owner, s.member.id, { commit: own.commit })).body.id;
+  expect((await accept(s.member, ofCut, [], [], own.commit)).body.state).toBe('accepted');
+  await over();
+  expect([await reads(own.commit), (await read(s.member, ofCut)).body.request.state]).toEqual([true, 'accepted']);
+  const withCuts = (await ask(s.owner, s.member.id, { extensions: [running(glow, 'glow', v2.tree)] })).body.id;
+  await act(s.owner, ofCut, 'cancel');
+  await over();
+  expect(await reads(v2.tree)).toBe(true);
+  expect((await accept(s.member, withCuts)).body.state).toBe('accepted');
+  // Over, all that was only the cut's goes. The video is the project's.
+  await act(s.owner, withCuts, 'cancel');
+  await over();
+  expect([await reads(own.commit), await reads(v2.tree), await reads(film.commit)]).toEqual([false, false, true]);
+  expect((await read(s.owner, done)).body.request).toMatchObject({ state: 'done', video: { sha256, state: 'stored' } });
+  const [file] = (await s.guest.ask('POST', `${project}/downloads`, { media: [sha256] })).body.media;
+  expect(await (await s.guest.request('GET', file.url)).text()).toBe('the video of Main');
+}));
+
+test('a guest can ask a member only once they read something that member pushed', () => withData(async (data) => {
+  const s = await studio(data), at = `/v2/projects/${s.film}/renders/people`, one = await commitOf({ a: '1' }), two = await commitOf({ a: '2' }, [one.commit]), r1 = await lineOf(source('rig', 'secret')), waits = await commitOf(lock({ [rig]: { id: 'rig', tree: r1.tree } }), [two.commit]);
+  const asked = async () => (await s.guest.ask('GET', at)).body.people.map((person: any) => person.user.id).sort();
+  await pushed(s.owner, s.film, null, one); await pushed(s.owner, s.film, one.commit, two);
+  expect((await pushed(s.member, s.film, two.commit, waits, { also: r1.objects, extensions: [line(rig, 'rig', null, r1.commit)], withhold: true })).status).toBe(200);
+  expect(await asked()).toEqual([s.owner.id]);
+  expect((await s.owner.signed('widen_guest_reading', { projectId: s.film, guests: [s.guest.id], extensions: [`${rig} ${r1.tree}`] }, 'POST', `/v2/projects/${s.film}/exposure`, { guests: [s.guest.id], extensions: [{ id: rig, tree: r1.tree }] })).status).toBe(200);
+  expect(await asked()).toEqual([s.member.id, s.owner.id].sort());
+  await data.db.execute(sql`update project_commits set retired_at = now() where by = ${s.member.id}`);
+  expect(await asked()).toEqual([s.owner.id]);
 }));

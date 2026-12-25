@@ -3,11 +3,14 @@ import { LINE_IDENTITY, PERSON_HEADER, type PersonAction, type PersonSubject } f
 import { eq } from 'drizzle-orm';
 import { createApp } from '../src/app';
 import type { Data } from '../src/db/client';
+import { user } from '../src/db/auth-schema';
 import { personKeys, projectGuests, projects, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
 import { makeEnv } from './env';
 import { seedSession } from './helpers';
 import { mac } from './people-helpers';
 
+/** The avatar an account has, as the server sends it next to the name. */
+export const avatarOf = async (data: Data, id: string) => (await data.db.select({ avatar: user.avatar }).from(user).where(eq(user.id, id)))[0]!.avatar;
 export const bytesOf = (text: string) => new TextEncoder().encode(text);
 export interface Obj { sha: string; type: GitObjectType; body: Uint8Array }
 export async function object(type: GitObjectType, body: Uint8Array): Promise<Obj> { return { sha: await hashObject(type, body), type, body }; }
@@ -99,4 +102,9 @@ export async function pushed(who: Studio['owner'], project: string, from: string
 export const source = (extensionId: string, code: string, dependsOn?: string[]): Files => ({ 'manifest.json': JSON.stringify({ id: extensionId, name: extensionId, version: '1.0.0', apiVersion: 4, ...(dependsOn && { dependsOn }) }), 'index.js': code });
 /** An `extensions.lock` of these. */
 export const lock = (entries: Record<string, { id: string; tree: string; held?: { base: string | null } }>): Files => ({ 'extensions.lock': JSON.stringify({ extensions: entries }) });
+/** What a render is asked for with. */
+export const settings = {
+  format: { kind: 'hevc', tenBit: true, container: 'mp4' }, alpha: 'none', quality: 'high', size: { width: 1920, height: 1080 }, frameRate: { num: 24, den: 1 }, range: { start: 0, end: 705_600_000 },
+  audio: true, motionBlur: true, color: { kind: 'rec709Broadcast' }, precision: 'float16', dither: true, draftFromProxies: false, delivery: { hideCaptions: false, withoutDolbyVision: false },
+};
 export type Studio = Awaited<ReturnType<typeof studio>>;

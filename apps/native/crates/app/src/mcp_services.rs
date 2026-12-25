@@ -38,7 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Resources = Arc<pm_engine_service::resources::ResourceSnapshot>;
+pub(crate) type Resources = Arc<pm_engine_service::resources::ResourceSnapshot>;
 /// Each open document's extension definitions (its window's), for the
 /// captures and exports agents start; a request copies them when it starts.
 static RESOURCES: Mutex<Option<HashMap<u64, Resources>>> = Mutex::new(None);
@@ -1894,6 +1894,8 @@ pub(crate) enum Capture {
     Sheet,
     /// Home's poster frame of a project: a look at it.
     Poster,
+    /// A version of the project ([`crate::versions`]): as the poster is.
+    Version,
 }
 impl Capture {
     /// An agent's still draws the Media Offline card; Home's poster draws
@@ -1902,10 +1904,14 @@ impl Capture {
     pub(crate) fn draws_offline_cards(self) -> bool {
         matches!(self, Capture::AgentStill)
     }
+    fn leaves_offline_out(self) -> bool {
+        matches!(self, Capture::Poster | Capture::Version)
+    }
     /// An agent's look: another often follows (a watch's sheets, an edit and
-    /// a look at it), so a job process is kept ready for it.
+    /// a look at it), as another version's frame does, so a job process is
+    /// kept ready for it.
     fn keep_ready(self, jobs: &EngineJobs) {
-        if matches!(self, Capture::AgentStill | Capture::Sheet) {
+        if matches!(self, Capture::AgentStill | Capture::Sheet | Capture::Version) {
             pm_engine_service::jobs::keep_ready(&jobs.executable);
         }
     }
@@ -1917,7 +1923,7 @@ impl Capture {
     fn studio_quality(self, published: &Published, size: Size) -> Option<serde_json::Value> {
         let (document, comp) = (&published.snapshot.document, published.snapshot.render_comp());
         let quality = match self {
-            Capture::Poster => serde_json::json!("draft"),
+            Capture::Poster | Capture::Version => serde_json::json!("draft"),
             Capture::AgentStill if size.width <= AGENT_LOOK_WIDTH => serde_json::json!("look"),
             _ => return None,
         };
@@ -1951,6 +1957,23 @@ fn frame(
         resources,
         fonts,
     )
+}
+/// A frame of a version of the project, and the offline clips it leaves out.
+pub(crate) fn version_frame(
+    jobs: &EngineJobs,
+    published: &Arc<Published>,
+    fps: f64,
+    time: f64,
+    (width, height): (u32, u32),
+    fonts: Option<&FontsFor>,
+    resources: Resources,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> AnyResult<(Vec<u8>, Option<String>)> {
+    let size = Size::new(width, height);
+    let (png, notes) = frame(
+        jobs, published, fps, time, size, MCP_LOOK, stop, Capture::Version, resources, fonts,
+    )?;
+    Ok((png, pm_engine_service::jobs::left_out(&notes).map(str::to_owned)))
 }
 /// How wide a still is still a glance: `run_script`'s frames are 640 px, and
 /// render_frames without a width 720.
@@ -2003,7 +2026,7 @@ fn frame_with(
         false,
         true,
         capture.draws_offline_cards(),
-        capture == Capture::Poster,
+        capture.leaves_offline_out(),
         studio_quality,
         None,
         None,
@@ -2025,8 +2048,7 @@ fn frame_with(
     let (directory, notes) = finished(handle)?;
     if capture == Capture::Poster {
         // What the poster left out, for Home's card to say quietly.
-        let left_out = notes.iter().any(|n| n.starts_with("Exported without"));
-        poster_left_out(&published.project, left_out);
+        poster_left_out(&published.project, pm_engine_service::jobs::left_out(&notes).is_some());
     }
     Ok((first_png(&directory)?, notes))
 }
@@ -2113,7 +2135,7 @@ fn frames(
         false,
         true,
         capture.draws_offline_cards(),
-        capture == Capture::Poster,
+        capture.leaves_offline_out(),
         capture.studio_quality(published, size),
         None,
         Some(still_ticks),
@@ -2727,6 +2749,8 @@ impl EngineJobs {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let fingerprint = fingerprint(path, size).map_err(failed)?;
+        let sources = pm_kernel::project_files::Sources::link(&retained);
+        self.kernel.brought(&request.frozen.project_id, &sources);
         let id = pm_kernel::new_id("lut");
         let asset = crate::colour::lut_asset(&name, &retained);
         let writer = pm_kernel::Caller::realm(request.writer, 1, pm_kernel::Origin::Mcp);

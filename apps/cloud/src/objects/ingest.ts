@@ -9,7 +9,7 @@ import { Sha256 } from '@powermove/registry/sha256';
 import type { Place } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
-import { admit, coming, leaseEnd } from '../storage';
+import { admit, coming, heldObject, leaseEnd } from '../storage';
 import { syncError } from '../v2-error';
 import { readable } from './closure';
 import { linksOf, UnsafeName, type Links } from './links';
@@ -119,7 +119,7 @@ export async function storeObjects(data: Data, bucket: R2Bucket, access: Place, 
   const { db } = data, length = (object: ReadObject) => object.stored instanceof Blob ? object.stored.size : object.stored.length;
   // Refused before anything is written when it can't fit; asked again, for certain, when it is recorded.
   const added = async (tx: Db, some: ReadObject[]) => {
-    const held = new Map(rowsOf<{ sha: string; dropped: boolean }>(await tx.execute(sql`select sha, dropped_at is not null as dropped from workspace_objects where workspace_id = ${access.workspaceId}::uuid and sha in ${list(some.map((o) => o.sha))}`)).map((row) => [row.sha, row.dropped]));
+    const held = new Map(rowsOf<{ sha: string; dropped: boolean }>(await tx.execute(sql`select sha, ${heldObject('o')} as dropped from workspace_objects o where workspace_id = ${access.workspaceId}::uuid and sha in ${list(some.map((o) => o.sha))}`)).map((row) => [row.sha, row.dropped]));
     return coming(some, ({ sha }) => held.get(sha), length);
   };
   await data.tx(async (tx) => { const { bytes, back } = await added(tx, unique); await admit(tx, access, userId, { bytes: bytes - (upload?.size ?? 0), back }); });
@@ -162,8 +162,7 @@ export async function storeObjects(data: Data, bucket: R2Bucket, access: Place, 
     const guest = access.as === 'guest';
     await tx.execute(sql`insert into workspace_objects (workspace_id, sha, size, added_by, by_guest, leased_until)
       select ${access.workspaceId}::uuid, r.sha, r.size, ${userId}, ${guest}, ${leaseEnd} from ${rows(kept.map((o) => ({ sha: o.sha, size: length(o) })), 'sha text, size int')} order by r.sha
-      on conflict (workspace_id, sha) do update set dropped_at = null,
-        leased_until = case when workspace_objects.leased_until is null and workspace_objects.dropped_at is null then null else excluded.leased_until end`);
+      on conflict (workspace_id, sha) do update set leased_until = case when workspace_objects.leased_until is null and workspace_objects.dropped_at is null then null else excluded.leased_until end`);
     if (guest) {
       await tx.execute(sql`insert into project_objects (project_id, sha, leased_until) select ${access.projectId}::uuid, r.sha, ${leaseEnd} from ${rows(kept.map(({ sha }) => ({ sha })), 'sha text')} order by r.sha
         on conflict (project_id, sha) do update set leased_until = case when project_objects.leased_until is null then null else excluded.leased_until end`);

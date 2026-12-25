@@ -785,6 +785,11 @@ fn left_out_note(clips: &[pm_export::render::OfflineClip]) -> String {
         ),
     }
 }
+/// The offline clips a finished job left out, by name, when its `notes` say so.
+pub fn left_out(notes: &[String]) -> Option<&str> {
+    let said = notes.iter().find_map(|note| note.strip_prefix("Exported without ")?.split_once(": "))?;
+    said.1.strip_suffix('.')
+}
 impl OfflineRefusal {
     fn error(&self, job: &JobId) -> EngineError {
         let assets = self.0.iter().map(|c| AssetId::new(&c.asset)).collect();

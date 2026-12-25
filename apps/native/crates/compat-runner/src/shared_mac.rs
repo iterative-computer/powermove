@@ -7,9 +7,9 @@ use crate::{
     workspace_line::{self, Pulled},
 };
 use pm_cloud_client::{
-    Cloud,
-    person::{Keys, Person},
-    shared::{Account, Loaded, Mac, Open, Shared, Take, Taken, Uses},
+    Cloud, Failed, Moved, Reply as Answer, Request as Asked, Transport,
+    person::{Keys, Person, Pretend},
+    shared::{Account, Cross, Loaded, Mac, Open, Shared, Take, Taken, Uses},
     transfer::Transfer,
 };
 use pm_ext_history::{History, ObjectId};
@@ -17,6 +17,7 @@ use pm_kernel::{
     Caller, KernelError, KernelHandle, Reply, Request, Snapshot,
     actor::Published,
     project_fonts::RestoredFonts,
+    project_io::canonical_with_vectors,
     session::{SessionDestination, SessionHandle, ShellReply},
 };
 use pm_mcp::extension_lock::ExtensionLock;
@@ -97,6 +98,34 @@ impl OpenProject {
             inode: stat.ino(),
         })
     }
+    /// Has the kernel do `call`, once no edit is open. False when the project
+    /// isn't at `at` any more.
+    fn change(&self, at: (u64, u64), call: pm_kernel::Call) -> Said<bool> {
+        let since = Instant::now();
+        // In between two edits, never in one.
+        loop {
+            let published = self.published()?;
+            if (published.snapshot.doc_id, published.revision()) != at {
+                return Ok(false);
+            }
+            if published.entry.is_none() {
+                break;
+            }
+            if since.elapsed() > EDIT {
+                return Err("The project is being edited. Try again in a moment.".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let request = Request::new(Caller::native(), call);
+        let done = self.kernel.call_blocking(&self.session.project, request);
+        match done.map_err(|e| e.to_string())?.reply {
+            Reply::Applied { .. } => Ok(true),
+            // Something was edited first.
+            Reply::Throw(KernelError::Guard(_)) => Ok(false),
+            Reply::Throw(error) => Err(error.to_string()),
+            _ => Err("The project can’t be changed now.".into()),
+        }
+    }
     fn written(&self) -> Said<()> {
         self.published()?;
         let closed = || "The project was closed.".to_owned();
@@ -125,6 +154,10 @@ impl OpenProject {
         }
     }
 }
+fn set_in(fonts: &FontsLock) -> Option<RestoredFonts> {
+    let lock = parse_bytes(fonts.to_value().to_string().as_bytes()).ok()?;
+    Some(RestoredFonts { lock, files: Default::default() })
+}
 impl Mac for OpenProject {
     fn open(&self) -> Said<Open> {
         let published = self.published()?;
@@ -146,42 +179,32 @@ impl Mac for OpenProject {
         label: &str,
         at: (u64, u64),
     ) -> Said<bool> {
-        let lock = parse_bytes(fonts.to_value().to_string().as_bytes());
-        let since = Instant::now();
-        // In between two edits, never in one.
-        loop {
-            let published = self.published()?;
-            if (published.snapshot.doc_id, published.revision()) != at {
-                return Ok(false);
-            }
-            if published.entry.is_none() {
-                break;
-            }
-            if since.elapsed() > EDIT {
-                return Err("The project is being edited. Try again in a moment.".into());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let call = pm_kernel::Call::TakeShared {
+        self.change(at, pm_kernel::Call::TakeShared {
             file_project: Some(self.project.clone()),
-            project: pm_kernel::project_io::canonical_with_vectors(project),
+            project: canonical_with_vectors(project),
             label: label.to_owned(),
-            fonts: lock.ok().map(|lock| RestoredFonts {
-                lock,
-                files: Default::default(),
-            }),
+            fonts: set_in(fonts),
             expected_revision: at.1,
             expected_document: at.0,
-        };
-        let request = Request::new(Caller::native(), call);
-        let done = self.kernel.call_blocking(&self.session.project, request);
-        match done.map_err(|e| e.to_string())?.reply {
-            Reply::Applied { .. } => Ok(true),
-            // Something was edited first.
-            Reply::Throw(KernelError::Guard(_)) => Ok(false),
-            Reply::Throw(error) => Err(error.to_string()),
-            _ => Err("The project can’t be changed now.".into()),
-        }
+        })
+    }
+    fn cross(&self, cross: Cross<'_>) -> Said<bool> {
+        self.change(cross.at, pm_kernel::Call::TakeBranch {
+            file_project: self.project.clone(),
+            project: canonical_with_vectors(cross.project),
+            fonts: set_in(cross.fonts),
+            crossing: pm_kernel::Crossing {
+                from: cross.from.to_string(),
+                to: cross.to.to_string(),
+            },
+            merged: cross.merged.map(|(project, fonts, label)| pm_kernel::Merged {
+                project: canonical_with_vectors(project),
+                fonts: set_in(fonts),
+                label: label.to_owned(),
+            }),
+            expected_revision: cross.at.1,
+            expected_document: cross.at.0,
+        })
     }
     fn save(&self) -> Said<SavedFile> {
         let published = self.published()?;
@@ -299,7 +322,26 @@ pub struct Here {
     pub mac: OpenProject,
     pub transfer: Transfer,
 }
+/// Nobody signed in: every call is answered so.
+struct SignedOut;
+impl Transport for SignedOut {
+    fn send(&self, _: Asked, _: &mut dyn FnMut(Moved) -> bool) -> Result<Answer, Failed> {
+        Err(Failed::SignedOut)
+    }
+}
 impl Here {
+    /// `mac` with nobody signed in: its branches and versions work alike.
+    /// There is no [`By::Person`] to ask then.
+    pub fn alone(mac: OpenProject) -> Self {
+        let key = Arc::new(Pretend::default());
+        Self {
+            cloud: Cloud::new(Arc::new(SignedOut)),
+            account: Account { id: String::new(), name: String::new() },
+            keys: Keys { person: key.clone(), sync: key },
+            mac,
+            transfer: Transfer::default(),
+        }
+    }
     /// Blocks as long as `work` does, on a thread of its own: never on the
     /// main thread.
     pub fn shared<T: Send>(

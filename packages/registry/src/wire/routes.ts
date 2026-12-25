@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { Avatar, Face } from './avatar';
 import { Category, ClientApi, Handle, IsoDate, Sha1, Slug, Uuid, Version, Visibility } from './common';
 import { Empty, NoContent, Ok, Req } from './req';
 import { CompareDto, ExtensionDetailDto, InstallDto, ListingDto, MeDto, PublisherDto, ReleaseDto, SessionDto, TreeDto } from './dto';
@@ -22,6 +23,8 @@ export const Auth = {
   WebStart: { Req: Req(Empty, z.object({ provider: z.enum(['google']), state: z.string().regex(/^[a-fA-F0-9]{16,64}$/), challenge: z.string().regex(/^[A-Za-z0-9_-]+$/) })), Res: z.string() },
   WebDone: { Req: Req(Empty, z.object({ state: z.string() })), Res: z.string() },
   WebExchange: { Req: Req(Empty, Empty, z.object({ state: z.string(), token: z.string(), verifier: z.string() })), Res: SessionDto },
+  /** The same sign-in by a code from `EmailSend`. Only sign-ins made in one of these two ways open `/v1/admin`. */
+  WebEmail: { Req: Req(Empty, Empty, z.object({ email: z.email(), otp: z.string() })), Res: SessionDto },
   EmailSend: { Req: Req(Empty, Empty, z.object({ email: z.email() })), Res: Ok },
   EmailVerify: { Req: Req(Empty, Empty, z.object({ email: z.email(), otp: z.string() })), Res: SessionDto },
   SignOut: { Req: Req(), Res: Ok }
@@ -30,6 +33,9 @@ export const Me = {
   Get: { Req: Req(), Res: MeDto },
   SetHandle: { Req: Req(Empty, Empty, z.object({ handle: Handle })), Res: z.object({ publisher: PublisherDto }) },
   Settings: { Req: Req(Empty, Empty, z.object({ rememberInstalls: z.boolean().optional() })), Res: z.object({ settings: z.object({ rememberInstalls: z.boolean() }) }) },
+  /** PUT /v1/me/avatar: a face, any other one at random, or a photo: a square PNG as base64, no larger than `PHOTO_LIMITS`.
+      Only its pixels are kept, so an app turns them to sRGB first. */
+  SetAvatar: { Req: Req(Empty, Empty, z.union([Face.strict(), z.strictObject({ shuffle: z.literal(true) }), z.strictObject({ photo: z.base64() })])), Res: z.object({ avatar: Avatar }) },
   /** DELETE /v1/me. Workspaces nobody but the person is in go with the account. `sole_owner` 409 names those they alone own
       with others in them: hand each over first, or send it in `workspaces`, and it goes too. */
   Delete: { Req: Req(Empty, Empty, z.object({ workspaces: z.array(Uuid).max(100).default([]) }).optional()), Res: NoContent },

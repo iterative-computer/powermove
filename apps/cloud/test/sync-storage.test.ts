@@ -4,9 +4,10 @@ import { encodeLoose, encodeTree, hexToBytes, sha256Hex } from '@powermove/regis
 import { runGc } from '../src/gc';
 import { rowsOf } from '../src/db/list';
 import { objects as objectRows, projectGuests, uploads, workspaceMembers } from '../src/db/schema';
+import { comingMedia } from '../src/media/store';
 import { usage } from '../src/storage';
 import { withData } from './db';
-import { bytesOf, folder, mediaForm, object, objectForm, studio, type Obj, type Studio } from './sync-fixture';
+import { bytesOf, commitOf, folder, mediaForm, object, objectForm, pushed, studio, type Obj, type Studio } from './sync-fixture';
 import type { Data } from '../src/db/client';
 import type { FakeR2 } from './r2';
 
@@ -154,4 +155,74 @@ test('what no push wanted goes after a day; what is kept stays whoever else lets
   expect(rowsOf(await data.db.execute(sql`select 1 from project_objects union all select 1 from uploads union all select 1 from media_blobs`))).toEqual([]);
   // What was cleaned up can be sent again.
   expect((await s.owner.send(s.film, objects)).body.rejected).toEqual([]);
+}));
+
+test('what is held for 30 days is held as long when it is sent again and no push wants it, and is kept once one does', () => withData(async (data) => {
+  const s = await studio(data), clip = bytesOf('clip'), sha = await sha256Hex(clip), asset = JSON.stringify({ kind: 'asset', id: 'a', media: { sha256: sha, length: 4 }, value: { name: 'a.mov' } });
+  const send = (project: string) => mediaForm([clip]).then((form) => s.owner.ask('POST', `/v2/projects/${project}/media`, form)), finish = async () => (await s.owner.ask('POST', `/v2/projects/${s.film}/finish`)).body.removed;
+  const restore = async () => (await s.owner.ask('POST', `/v2/workspaces/${s.workspace}/storage/restore`, { media: [sha] })).body.restored, used = () => usage(data.db, s.workspace);
+  const days = async (by: number) => {
+    for (const [table, columns] of Object.entries({ workspace_media: ['leased_until', 'removed_at'], project_media: ['leased_until'], media_blobs: ['last_seen_at'], workspace_objects: ['leased_until', 'dropped_at'], objects: ['last_seen_at'] })) for (const column of columns) await age(data, table, column, `${by} days`);
+    await runGc(data, s.env);
+  };
+  const stored = async (project: string) => (await s.owner.ask('POST', `/v2/projects/${project}/downloads`, { media: [sha] })).body.media?.[0]?.state;
+  const one = await commitOf({ 'assets/a.json': asset });
+  await send(s.film); await pushed(s.owner, s.film, null, one);
+  expect(await finish()).toEqual([sha]);
+  const held = await used();
+  expect(held.held).toBe(clip.length);
+  expect(await comingMedia(data.db, s.workspace, [{ sha256: sha, size: 4 }])).toEqual({ bytes: 0, back: 4 });
+  // There while the other project may still want it, and then held as it was, on the day it was going to go.
+  await days(3); await send(s.other);
+  expect([await stored(s.other), (await used()).held, (await used()).used]).toEqual(['stored', 0, held.used]);
+  expect(await comingMedia(data.db, s.workspace, [{ sha256: sha, size: 4 }])).toEqual({ bytes: 0, back: 0 });
+  await days(2);
+  expect(await used()).toEqual(held);
+  expect(await restore()).toEqual([sha]);
+  await days(3);
+  expect(await stored(s.film)).toBe('stored');
+  // Put back while the other upload waits, it doesn't go with that.
+  await finish(); await send(s.other);
+  expect(await restore()).toEqual([sha]);
+  await days(3);
+  expect(await stored(s.film)).toBe('stored');
+  // Sending it again and again holds it no longer.
+  await finish(); await days(20); await send(s.other); await days(9.5);
+  expect(await used()).toEqual(held);
+  await send(s.other); await days(0.7);
+  expect([await stored(s.other), (await used()).used]).toEqual(['stored', held.used]);
+  await days(2);
+  expect([await restore(), (await used()).held]).toEqual([[], 0]);
+  // A project that takes it keeps it.
+  await send(s.film); await finish(); await send(s.other);
+  expect((await pushed(s.owner, s.other, null, one)).status).toBe(200);
+  expect((await used()).held).toBe(0);
+  await days(40);
+  expect(await stored(s.other)).toBe('stored');
+  expect((await s.owner.request('GET', (await s.owner.ask('POST', `/v2/projects/${s.other}/downloads`, { media: [sha] })).body.media[0].url)).status).toBe(200);
+
+  // The same for what a project is made of.
+  const root = await commitOf({ a: 'anew' }), here = async () => (await missing(s.member, s.film, one.objects)).objects.length, gone = await commitOf({ b: 'gone' }, [one.commit]);
+  await pushed(s.owner, s.film, one.commit, gone);
+  await s.owner.send(s.film, root.objects);
+  expect((await s.owner.signed('start_history_again', { projectId: s.film, from: gone.commit, to: root.commit, extensions: [] }, 'POST', `/v2/projects/${s.film}/restart`, { from: gone.commit, to: root.commit })).status).toBe(200);
+  const lost = async () => (await missing(s.member, s.film, gone.objects)).objects.length, before = await used();
+  expect([await here(), await lost(), before.held > 0]).toEqual([0, gone.objects.length, true]);
+  await days(5); await s.member.send(s.film, gone.objects);
+  expect([await lost(), (await used()).held]).toEqual([0, 0]);
+  await days(2);
+  expect([await lost(), await used()]).toEqual([gone.objects.length, before]);
+  await s.member.send(s.film, gone.objects); await days(22.5);
+  expect(await used()).toEqual(before);
+  // A guest's own, too, while someone else lets go of more.
+  await s.guest.send(s.film, gone.objects); await days(0.7);
+  const more = await commitOf({ a: 'and anew' });
+  await s.owner.send(s.film, more.objects);
+  expect((await s.owner.signed('start_history_again', { projectId: s.film, from: root.commit, to: more.commit, extensions: [] }, 'POST', `/v2/projects/${s.film}/restart`, { from: root.commit, to: more.commit })).status).toBe(200);
+  expect([await lost(), (await missing(s.guest, s.film, gone.objects)).objects]).toEqual([0, []]);
+  // A file of it that a new version has again is that version's.
+  const back = await commitOf({ a: 'and anew', b: 'gone' }, [more.commit]);
+  expect((await pushed(s.owner, s.film, more.commit, back)).status).toBe(200);
+  await days(40);
+  expect([(await missing(s.member, s.film, back.objects)).objects, (await used()).held]).toEqual([[], 0]);
 }));

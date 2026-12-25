@@ -218,7 +218,7 @@ impl Author {
     pub fn agent(agent: &str) -> Self {
         Self {
             name: format!("{agent} via Powermove"),
-            email: "agent@local.powermove".into(),
+            email: AGENT.into(),
         }
     }
     /// A release installed from the Store.
@@ -236,6 +236,9 @@ impl Author {
         }
     }
 }
+
+/// The address on what an agent did.
+const AGENT: &str = "agent@local.powermove";
 
 /// One source file of an extension.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -438,6 +441,8 @@ pub struct Version {
     /// Written on this Mac (the person, an agent, the Store's install,
     /// Powermove), not by a release's publisher.
     pub local: bool,
+    /// Written by an agent, for the person whose Mac it was.
+    pub agent: bool,
     /// Seconds since 1970.
     pub time: i64,
     pub message: String,
@@ -1339,6 +1344,7 @@ fn version(repo: &gix::Repository, id: ObjectId) -> Result<Version> {
         parent: decoded.parents().next().filter(|p| repo.has_object(p)),
         author: author.name.to_string(),
         local: author.email.ends_with(b"@local.powermove"),
+        agent: author.email == AGENT,
         time: author.seconds(),
         message: decoded.message.to_str_lossy().into_owned(),
     })

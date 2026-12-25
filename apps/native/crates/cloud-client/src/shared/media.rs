@@ -16,7 +16,7 @@ use pm_model::{
     json::parse_bytes,
     shared_tree::{self, Files, Media, Sequence},
 };
-use pm_project_history::ProjectHistory;
+use pm_project_history::{Brought, ProjectHistory};
 use pm_text::project_fonts::FontsLock;
 use sha2::{Digest, Sha256 as Sha256Hasher};
 use std::{
@@ -40,6 +40,11 @@ pub enum Kind {
     Small,
     Font,
     Comment,
+}
+/// Whether every asset of `files` says which bytes it is.
+pub(super) fn all_said(files: &Files) -> Result<bool> {
+    let assets = files.keys().filter(|path| path.starts_with("assets/")).count();
+    Ok(assets == shared_tree::media(files).map_err(here)?.len())
 }
 /// Every file `files` names, by its hash: the ones the server asks for.
 pub fn named(files: &Files) -> Result<BTreeMap<Sha256, Named>> {
@@ -134,6 +139,9 @@ pub(super) struct Places<'a> {
     profile: &'a Path,
     /// Inside the project file: by hash, where and how much.
     embedded: HashMap<String, (PathBuf, u64, u64)>,
+    brought: Brought,
+    /// By hash, what the person put in the project or the cloud gave it.
+    ours: BTreeSet<String>,
     /// The asset ids whose bytes the project file has, with their hash.
     pub in_file: BTreeMap<String, String>,
     /// Footage the project links to and comment files, by hash.
@@ -143,14 +151,17 @@ pub(super) struct Places<'a> {
 }
 impl<'a> Places<'a> {
     pub fn look(profile: &'a Path, history: &'a ProjectHistory, open: &Value) -> Result<Self> {
+        let small = || history.small_copies().into_values().flatten();
         let mut out = Self {
             history,
             profile,
             embedded: HashMap::new(),
+            brought: history.brought(),
+            // Those are made here, of what is theirs.
+            ours: small().map(|copy| copy.sha256).collect(),
             in_file: BTreeMap::new(),
             linked: placed(profile, history.id())
-                .chain((history.small_copies().into_values().flatten())
-                    .map(|copy| (copy.sha256, copy.path)))
+                .chain(small().map(|copy| (copy.sha256, copy.path)))
                 .chain(history.pending_media().linked())
                 .collect(),
             not_ours: history.not_ours().map_err(here)?,
@@ -165,6 +176,9 @@ impl<'a> Places<'a> {
                 if let (Some(id), Some(sha256)) = (item.id.as_str(), &item.sha256) {
                     let at = (saved.path.clone(), item.offset, item.length);
                     out.embedded.insert(sha256.clone(), at);
+                    if out.brought.embedded(Some(id), sha256) {
+                        out.ours.insert(sha256.clone());
+                    }
                     out.in_file.insert(id.to_owned(), sha256.clone());
                 }
             }
@@ -179,22 +193,34 @@ impl<'a> Places<'a> {
         }
         Ok(out)
     }
-    /// Where `sha256` is, and its size.
+    /// Whether it may leave this Mac.
+    pub fn ours(&self, sha256: &Sha256) -> bool {
+        let hash = sha256.as_str();
+        !self.not_ours.contains(hash) && (self.ours.contains(hash) || self.brought.files.contains(hash))
+    }
+    /// Whether the frames the file with these bytes points to may.
+    pub fn sequence(&self, says: &[u8]) -> bool {
+        self.brought.sequence(says)
+    }
+    /// Whether the person said to share the project without it.
+    pub fn left(&self, sha256: &Sha256) -> bool {
+        !self.ours(sha256) && self.brought.left.contains(sha256.as_str())
+    }
+    /// Where `sha256` is, and its size, when it may leave this Mac.
     pub fn find(&self, sha256: &Sha256) -> Option<(Source, u64)> {
+        self.ours(sha256).then(|| self.somewhere(sha256))?
+    }
+    /// The same for a file that may not.
+    pub fn somewhere(&self, sha256: &Sha256) -> Option<(Source, u64)> {
         let hash = sha256.as_str();
         if self.not_ours.contains(hash) {
             return None;
         }
-        let file = |path: PathBuf| {
-            let size = fs::metadata(&path).ok().filter(|m| m.is_file())?.len();
-            Some((Source::File(path), size))
-        };
         (self.history.pending_media().path(hash).and_then(file))
             .or_else(|| {
                 let (path, offset, size) = self.embedded.get(hash)?.clone();
                 Some((Source::Within { path, offset }, size))
             })
-            .or_else(|| file(font(self.profile, sha256)))
             .or_else(|| file(self.linked.get(hash)?.clone()))
             .or_else(|| file(self.whole(sha256)?))
     }
@@ -208,13 +234,11 @@ impl<'a> Places<'a> {
     pub fn persons(&self, sha256: &Sha256, downloaded: &BTreeSet<String>) -> bool {
         !self.not_ours.contains(sha256.as_str()) && !downloaded.contains(sha256.as_str())
     }
-    /// A linked file that has the bytes.
-    pub fn linked(&self, sha256: &Sha256) -> Option<PathBuf> {
-        self.linked.get(sha256.as_str()).cloned()
-    }
-    /// The same for a file nobody asked the cloud about just now.
+    /// The same for a file nobody asked the cloud about just now, or that it
+    /// can't give: only one that is the project's own.
     pub fn own(&self, sha256: &Sha256) -> Option<PathBuf> {
-        (!self.not_ours.contains(sha256.as_str())).then(|| self.whole(sha256))?
+        let linked = || self.linked.get(sha256.as_str()).filter(|path| path.is_file()).cloned();
+        self.ours(sha256).then(|| self.whole(sha256).or_else(linked))?
     }
     /// The file to send for `sha256`.
     pub fn outgoing(&self, sha256: &Sha256, named: &Named) -> Result<Outgoing> {
@@ -224,7 +248,8 @@ impl<'a> Places<'a> {
                 problem: Problem::Missing,
             })
         };
-        let (source, size) = self.find(sha256).ok_or_else(missing)?;
+        let font = || file(font(self.profile, sha256)).filter(|_| named.kind == Kind::Font);
+        let (source, size) = font().or_else(|| self.find(sha256)).ok_or_else(missing)?;
         if named.size.is_some_and(|said| said != size) {
             return Err(missing());
         }
@@ -235,6 +260,11 @@ impl<'a> Places<'a> {
             source,
         })
     }
+}
+
+fn file(path: PathBuf) -> Option<(Source, u64)> {
+    let size = fs::metadata(&path).ok().filter(|m| m.is_file())?.len();
+    Some((Source::File(path), size))
 }
 
 /// Downloads under way: never where anything reads media.
@@ -342,6 +372,7 @@ pub(super) fn point(
     };
     // The app looks for these among its own.
     let versions = originals(files);
+    let mut sequences = vec![];
     for (hash, path) in versions.keys().filter_map(|hash| Some((hash, at(hash)?))) {
         let sha256 = Sha256::new(hash).ok_or_else(unreadable)?;
         // One still on its way is put there when it comes.
@@ -353,7 +384,9 @@ pub(super) fn point(
         let sha256 = match media {
             Media::Bytes { sha256, .. } => sha256,
             Media::Sequence(sequence) => {
-                place_sequence(project, &asset, &sequence, &at, profile, id).map_err(disk)?;
+                sequences.extend(
+                    place_sequence(project, &asset, &sequence, &at, profile, id).map_err(disk)?,
+                );
                 continue;
             }
         };
@@ -365,6 +398,10 @@ pub(super) fn point(
         if !versions.contains_key(&sha256) {
             asset.insert("sourcePath", Value::from(&*path.to_string_lossy()));
         }
+    }
+    if !sequences.is_empty() {
+        let history = ProjectHistory::open(profile, id)?;
+        history.bring(|brought| brought.sequences.extend(sequences))?;
     }
     let threads = member(project, "comments").and_then(Value::as_array_mut);
     for (n, thread) in threads.into_iter().flatten().enumerate() {
@@ -390,7 +427,7 @@ pub(super) fn point(
 }
 /// Gives sequence `asset` a folder with exactly its own frames, when any of
 /// them `arrived`, and the file that reads it from there. A folder is never
-/// changed for other frames: Undo goes back to it.
+/// changed for other frames: Undo goes back to it. Returns that file's hash.
 fn place_sequence(
     project: &mut Value,
     asset: &str,
@@ -398,7 +435,7 @@ fn place_sequence(
     arrived: &dyn Fn(&str) -> Option<PathBuf>,
     profile: &Path,
     id: &str,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<String>> {
     let mut there = BTreeMap::new();
     let mut of = asset.to_owned();
     for (number, sha256, _) in &sequence.frames {
@@ -409,7 +446,7 @@ fn place_sequence(
         }
     }
     if there.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let version = shared_tree::use_own_version(project, asset, sequence)
         .or_else(|| shared_tree::version_of(project, asset).map(str::to_owned));
@@ -447,7 +484,7 @@ fn place_sequence(
             asset.insert("sourcePath", Value::from(&*file.to_string_lossy()));
         }
     }
-    Ok(())
+    Ok(Some(sha256))
 }
 fn hash(bytes: &[u8]) -> String {
     Sha256Hasher::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()

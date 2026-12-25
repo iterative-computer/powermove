@@ -332,6 +332,8 @@ pub fn classify_tool_call(
         | "pull_project"
         | "push_project"
         | "restore_version"
+        | "change_branch"
+        | "name_version"
         | "ask_person"
         | "replace_media"
         | "rollback_changes"

@@ -82,6 +82,7 @@ pub mod model;
 pub use media_versions::{MediaAdmission, MediaBinding};
 pub mod navigation;
 pub mod pro_editing;
+pub mod project_changes;
 pub mod project_files;
 pub mod project_io;
 pub mod project_merge;
@@ -120,8 +121,8 @@ pub use journal::{JournalConfig, Recovered, Recovery};
 pub use kernel::{Kernel, KernelConfig, KernelFailure, OpenInfo, OpenSource, base_hash_of};
 pub use library::{LibraryProject, LibraryStore};
 pub use tx::{
-    Ack, ActorHistoryMark, Call, Caller, Continuation, Direction, EditCall, EditResult,
-    GestureCall, HistoryCall, KernelError, Notice, Project, RealmMessage, Reply, Request,
+    Ack, ActorHistoryMark, Call, Caller, Continuation, Crossing, Direction, EditCall, EditResult,
+    GestureCall, HistoryCall, KernelError, Merged, Notice, Project, RealmMessage, Reply, Request,
     SelectionCall, TxId, WorkspaceCall, Writer,
 };
 

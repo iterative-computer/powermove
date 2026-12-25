@@ -41,7 +41,7 @@ fn entries(sessions: &[Session], behind: bool) -> Vec<Entry> {
     sessions.iter().enumerate().map(entry).collect()
 }
 /// The history the open project's saves are kept in.
-pub(super) fn of(profile: &Path, published: &Published) -> Option<ProjectHistory> {
+pub(crate) fn of(profile: &Path, published: &Published) -> Option<ProjectHistory> {
     ProjectHistory::open(profile, published.file_project.as_ref()?).ok()
 }
 
@@ -476,6 +476,7 @@ mod tests {
             parent: None,
             author: "Kit".into(),
             local: true,
+            agent: false,
             time: 0,
             message: SAVED.into(),
         };

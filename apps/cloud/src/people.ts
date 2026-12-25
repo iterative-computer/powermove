@@ -1,7 +1,7 @@
 /* People as others see them, and what they are told: notices, a workspace's activity log, mail, and the soft limits. */
 import { and, asc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import type { Context } from 'hono';
-import type { Detail, Person } from '@powermove/registry/wire';
+import type { Avatar, Detail, Person } from '@powermove/registry/wire';
 import { consume, limitOf, type Scope } from './abuse';
 import type { Db } from './db/client';
 import { user } from './db/auth-schema';
@@ -23,24 +23,35 @@ export function within(limit: keyof typeof LIMITS, count: number): void {
 }
 
 /** A person's row for a DTO; needs `publishers` left joined on the user. */
-export const personColumns = { id: user.id, name: user.name, email: user.email, emailVerified: user.emailVerified, handle: publishers.handle, handleGone: publishers.tombstonedAt };
-type PersonRow = { id: string; name: string; email: string; emailVerified: boolean; handle: string | null; handleGone: Date | null };
+export const personColumns = { id: user.id, name: user.name, email: user.email, emailVerified: user.emailVerified, handle: publishers.handle, handleGone: publishers.tombstonedAt, avatar: user.avatar };
+type PersonRow = { id: string; name: string; email: string; emailVerified: boolean; handle: string | null; handleGone: Date | null; avatar: Avatar };
 /** What someone is called: signing in with a mailed code gives an account no name, so then it's their handle, or how their address starts. */
 const calledBy = (row: PersonRow): string => row.name.trim() || (!row.handleGone && row.handle) || row.email.split('@')[0]!;
 /** The same, in SQL, of the account `id`. */
 export const calledSql = (id: SQL): SQL => sql`(select coalesce(nullif(trim(called.name), ''), (select p.handle from publishers p where p.user_id = called.id and p.tombstoned_at is null), split_part(called.email, '@', 1)) from "user" called where called.id = ${id})`;
+/** The avatar of the account `id`, in SQL. */
+export const avatarSql = (id: SQL): SQL => sql`(select seen.avatar from "user" seen where seen.id = ${id})`;
 export const toPerson = (row: PersonRow, showEmail: boolean): Person =>
-  ({ id: row.id, name: calledBy(row), handle: row.handleGone ? null : row.handle, email: showEmail && row.emailVerified ? row.email : null });
+  ({ id: row.id, name: calledBy(row), handle: row.handleGone ? null : row.handle, email: showEmail && row.emailVerified ? row.email : null, avatar: row.avatar });
 export async function peopleById(db: Db, ids: Iterable<string | null>, showEmail: boolean): Promise<Map<string, Person>> {
   const wanted = [...new Set([...ids].filter((id) => id !== null))];
   if (!wanted.length) return new Map();
   const rows = await db.select(personColumns).from(user).leftJoin(publishers, eq(publishers.userId, user.id)).where(inArray(user.id, wanted));
   return new Map(rows.map((row) => [row.id, toPerson(row, showEmail)]));
 }
-/** Someone as a notice names them. */
+/** Someone as a notice names them. Their avatar is looked up when it is read (`withAvatars`). */
 export async function named(db: Db, userId: string): Promise<{ id: string; name: string }> {
   const [row] = await db.select(personColumns).from(user).leftJoin(publishers, eq(publishers.userId, user.id)).where(eq(user.id, userId)).limit(1);
   return { id: userId, name: row ? calledBy(row) : '' };
+}
+
+/** Lines written down earlier, each person in them with the avatar they have now. */
+export async function withAvatars(db: Db, details: Detail[]): Promise<Detail[]> {
+  const ids = new Set(details.flatMap(({ person, guests }) => [...person ? [person.id] : [], ...(guests ?? []).map(({ id }) => id)]));
+  if (!ids.size) return details;
+  const avatars = new Map((await db.select({ id: user.id, avatar: user.avatar }).from(user).where(inArray(user.id, [...ids]))).map(({ id, avatar }) => [id, avatar]));
+  const now = <T extends { id: string }>(one: T) => ({ ...one, avatar: avatars.get(one.id) });
+  return details.map((detail) => ({ ...detail, ...detail.person && { person: now(detail.person) }, ...detail.guests && { guests: detail.guests.map(now) } }));
 }
 
 export async function ownersOf(db: Db, workspaceIds: string[], showEmail = false): Promise<Map<string, Person[]>> {

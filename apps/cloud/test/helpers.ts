@@ -1,6 +1,9 @@
+import { expect } from 'bun:test';
+import { eq } from 'drizzle-orm';
+import { createApp } from '../src/app';
 import { defaultWorkspace } from '../src/access';
-import { user } from '../src/db/auth-schema';
-import { admins } from '../src/db/schema';
+import { session, user } from '../src/db/auth-schema';
+import { admins, adminSessions } from '../src/db/schema';
 import { createAuth } from '../src/auth';
 import type { Data } from '../src/db/client';
 export async function seedSession(data:Data, env:CloudflareBindings, email='jude@example.com') {
@@ -13,9 +16,29 @@ export async function seedSession(data:Data, env:CloudflareBindings, email='jude
   if(!session) throw new Error('session not created');
   return {id,workspaceId:await defaultWorkspace(data.db,id),token:session.token,headers:{Authorization:`Bearer ${session.token}`}};
 }
-/** A signed-in user with an admins row. */
+/** A browser signing in on the cloud origin: its session cookie, as a sign-in's callback sets it. */
+export async function cookieSignIn(data: Data, env: CloudflareBindings, email: string) {
+  let otp = '';
+  env.OTP_SENDER = async (_email, code) => {
+    otp = code;
+  };
+  await createApp({ data: () => data }).request('/v1/auth/email/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  }, env);
+  expect(otp).toBeTruthy();
+  const login = await createAuth(data, env).api.signInEmailOTP({ body: { email, otp }, returnHeaders: true });
+  const cookie = login.headers?.get('set-cookie')?.split(';')[0];
+  expect(cookie).toBeDefined();
+  return { headers: { Cookie: cookie! }, ...login.response as { user: { id: string }; token: string } };
+}
+/** Makes a person's sign-ins ones to the admin panel. */
+export const onPanel = (data:Data, userId:string) => data.db.insert(adminSessions).select(data.db.select({sessionId:session.id}).from(session).where(eq(session.userId,userId)));
+/** A user with an admins row, signed in to the panel. */
 export async function seedAdmin(data:Data, env:CloudflareBindings, email='admin@example.com') {
   const s=await seedSession(data,env,email);
   await data.db.insert(admins).values({userId:s.id});
+  await onPanel(data,s.id);
   return s;
 }

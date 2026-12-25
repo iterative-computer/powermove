@@ -7,7 +7,7 @@ import { runGc } from '../src/gc';
 import { versionOf } from '../src/sync/fetch';
 import { withData, withQueries } from './db';
 import type { FakeR2 } from './r2';
-import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, object, pushed, source, studio, type Files, type Made, type Studio } from './sync-fixture';
+import { avatarOf, bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, object, pushed, source, studio, type Files, type Made, type Studio } from './sync-fixture';
 
 type Who = Studio['owner'];
 const refs = (who: Who, project: string) => who.ask('GET', `/v2/projects/${project}/refs`).then((r) => r.body);
@@ -57,8 +57,9 @@ test('a project goes up, comes down whole, and goes on from there', () => withDa
   expect(code(await s.guest.ask('POST', `/v2/projects/${s.film}/push`, { from: one.commit, to: two.commit }))).toEqual([200, undefined]);
   // Someone who never gave a name is still called something.
   await data.db.update(user).set({ name: '' });
-  expect((await refs(s.owner, s.film)).project.by.user).toEqual({ id: s.guest.id, name: 'guest' });
-  expect((await s.owner.ask('GET', `/v2/projects/${s.film}/exposure`)).body.guests).toEqual([{ id: s.guest.id, name: 'guest', invited: false }]);
+  const avatar = await avatarOf(data, s.guest.id);
+  expect((await refs(s.owner, s.film)).project.by.user).toEqual({ id: s.guest.id, name: 'guest', avatar });
+  expect((await s.owner.ask('GET', `/v2/projects/${s.film}/exposure`)).body.guests).toEqual([{ id: s.guest.id, name: 'guest', avatar, invited: false }]);
   // Nobody else reads any of it.
   expect((await s.guest.ask('GET', `/v2/projects/${s.other}/refs`)).status).toBe(404);
   expect(code(await s.member.ask('POST', `/v2/projects/${s.other}/objects/list`, { want: ['a'.repeat(40)] }))).toEqual([422, 'objects_missing']);

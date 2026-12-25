@@ -69,8 +69,8 @@ export async function libraryState(db: Db, access: Place, userId: string): Promi
     workspaceId, on: await isOn(db, workspaceId, userId), included: await syncs(db, workspaceId),
     macs: await Promise.all((await approvedMacs(db, userId)).map(async (mac) => ({ id: mac.id, name: mac.name, fingerprint: await fingerprint(mac) }))),
     extensions: lines.map((row) => ({
-      id: row.id, extensionId: row.extension_id, commit: row.commit, tree: row.tree, by: stampOf(row), mac: moverOf(row),
-      yours: row.yours && { commit: row.yours.commit, tree: row.yours.tree, at: row.yours.at, mac: moverOf(row.yours) }, removed: row.removed && stampOf(row.removed),
+      id: row.id, extensionId: row.extension_id, commit: row.commit, tree: row.tree, by: stampOf(row, true), mac: moverOf(row),
+      yours: row.yours && { commit: row.yours.commit, tree: row.yours.tree, at: row.yours.at, mac: moverOf(row.yours) }, removed: row.removed && stampOf(row.removed, true),
     })),
     ...await blocksOf(db, { projectId: null, workspaceId, as: 'owner' }),
     store: { revision: store?.revision ?? 0, items: store?.items ?? [], at: store?.at ?? null, mac: store ? moverOf(store) : null },
@@ -85,7 +85,7 @@ export async function libraryHistory(db: Db, { workspaceId }: Place, userId: str
     where c.workspace_id = ${workspaceId}::uuid and c.id = ${id} and c.retired_at is null
       ${before ? sql`and c.seq < (select seq from extension_commits b where b.workspace_id = c.workspace_id and b.id = c.id and b.sha = ${before} and b.retired_at is null)` : sql``}
     order by c.seq desc limit ${PAGE + 1}`));
-  return page(rows, (row) => ({ commit: row.sha, tree: row.tree, by: stampOf(row), mac: moverOf(row) }));
+  return page(rows, (row) => ({ commit: row.sha, tree: row.tree, by: stampOf(row, true), mac: moverOf(row) }));
 }
 
 /** The Library for a transaction that changes it, or how the caller syncs it: one at a time, and no push meanwhile. */

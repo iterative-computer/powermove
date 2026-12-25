@@ -11,9 +11,9 @@ use pm_cloud_client::{
     },
 };
 use pm_ext_history::{Choice as FileChoice, diff};
-use pm_kernel::project_merge::Choice;
+use pm_kernel::{project_changes, project_merge::Choice};
 use pm_mcp::sharing::NOTE;
-use pm_project_history::{ObjectId, ProjectHistory, Version};
+use pm_project_history::{BranchId, ObjectId, ProjectHistory, Version};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -30,6 +30,8 @@ pub fn call(shared: &Shared<'_>, tool: &str, args: &Value) -> pm_mcp::Result<Val
         ("project_history", Some("guestChanges")) => guest_changes(shared),
         ("pull_project", _) => pull(shared, args),
         ("push_project", _) => push(shared),
+        ("change_branch", _) => change_branch(shared, args),
+        ("name_version", _) => name_version(shared, args),
         _ => return Err(pm_mcp::Error::invalid(format!("Unknown tool: {tool}"))),
     }
     .map_err(|e| pm_mcp::Error::invalid(e.to_string()))?;
@@ -75,6 +77,103 @@ fn status(shared: &Shared<'_>) -> Result<Value, Error> {
         "guestsChanges": state.guests_changes.iter().map(|change| &change.1).collect::<Vec<_>>(),
         "renders": renders.iter().take(RENDERS).map(render).collect::<Vec<_>>(),
     }))
+}
+
+/// Works with nobody signed in too ([`crate::shared_mac::Here::alone`]).
+fn change_branch(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
+    let known = shared.history.branches()?;
+    let named = |key: &str| -> Result<Option<BranchId>, Error> {
+        let Some(asked) = args[key].as_str() else { return Ok(None) };
+        let by_id = known.iter().find(|branch| branch.id.as_str() == asked);
+        let found = by_id.or_else(|| known.iter().find(|branch| branch.name.eq_ignore_ascii_case(asked)));
+        let found = found.ok_or_else(|| Error::Here(format!("This project has no branch “{asked}”.")))?;
+        Ok(Some(found.id.clone()))
+    };
+    let needs = |what: &str| Error::Here(format!("Say {what}."));
+    let done = match args["op"].as_str() {
+        Some("new") => {
+            let name = args["name"].as_str().ok_or_else(|| needs("what to call the branch"))?;
+            let from = args["from"].as_str().map(version).transpose()?;
+            shared.switch(&shared.make_branch(name, from)?)?
+        }
+        Some("switch") => shared.switch(&named("branch")?.ok_or_else(|| needs("which branch"))?)?,
+        _ => {
+            let from = named("branch")?.map_or_else(|| shared.history.branch(), Ok)?;
+            let into = named("into")?.unwrap_or_default();
+            if from == into {
+                return Err(needs("which two branches to merge"));
+            }
+            let answers = Answers {
+                project: sides(&args["project"], Choice::Ours, Choice::Theirs),
+                fonts: sides(&args["fonts"], Side::Ours, Side::Theirs),
+                ..Answers::default()
+            };
+            shared.merge(&from, &into, &answers)?
+        }
+    };
+    let on = || -> Result<String, Error> {
+        let on = shared.history.branches()?.into_iter().find(|branch| branch.current);
+        Ok(on.map(|branch| branch.name).unwrap_or_default())
+    };
+    Ok(match done {
+        Pulled::Nothing => json!({ "status": "nothing", "branch": on()? }),
+        Pulled::Done(arrived) => json!({
+            "status": "done",
+            "branch": on()?,
+            "files": arrived.files.iter().map(|file| &file.name).collect::<Vec<_>>(),
+        }),
+        Pulled::Ask(asked) => ask(&asked),
+    })
+}
+fn name_version(shared: &Shared<'_>, args: &Value) -> Result<Value, Error> {
+    let id = version(args["version"].as_str().unwrap_or_default())?;
+    shared.history.version(id)?;
+    let name = args["name"].as_str();
+    shared.name_version(id, name)?;
+    Ok(json!({ "named": name }))
+}
+fn version(id: &str) -> Result<ObjectId, Error> {
+    ObjectId::from_hex(id.as_bytes()).map_err(|_| Error::Here("That isn’t a version.".into()))
+}
+
+/// The project's branches, as this Mac last saw them. Asks nobody.
+pub fn branches(history: &ProjectHistory) -> pm_mcp::Result<Value> {
+    let branches = history.branches().map_err(|e| pm_mcp::Error::invalid(e.to_string()))?;
+    let shown = |branch: &pm_project_history::Branch| {
+        json!({
+            "id": branch.id.as_str(),
+            "name": branch.name,
+            "current": branch.current,
+            "newest": branch.newest.id.to_string(),
+            "author": branch.newest.author,
+            "at": pm_mcp::utc(branch.newest.time.max(0) as u64),
+            "shared": branch.cloud.is_some(),
+        })
+    };
+    Ok(json!({ "branches": branches.iter().map(shown).collect::<Vec<_>>(), "note": NOTE }))
+}
+/// What is different between two versions, in an editor's words.
+pub fn changes(history: &ProjectHistory, args: &Value) -> pm_mcp::Result<Value> {
+    let invalid = |e: String| pm_mcp::Error::invalid(e);
+    let id = |key: &str| args[key].as_str().map(version).transpose().map_err(|e| invalid(e.to_string()));
+    let from = id("from")?.ok_or_else(|| invalid("Say which version to start from.".into()))?;
+    let head = || history.head().map_err(|e| invalid(e.to_string()));
+    let to = id("to")?.map_or_else(head, |to| Ok(Some(to)))?;
+    let to = to.ok_or_else(|| invalid("The project has no version yet.".into()))?;
+    let files = |id| history.files(id).map_err(|e| invalid(e.to_string()));
+    let changes = project_changes::between(&files(from)?, &files(to)?).map_err(|e| invalid(e.to_string()))?;
+    let shown = |change: &project_changes::Change| {
+        let mut shown = json!({
+            "line": change.line,
+            "id": change.id,
+            "what": format!("{:?}", change.about).to_lowercase(),
+        });
+        if let Some(place) = &change.place {
+            shown["look"] = json!({ "composition": place.composition, "at": place.at });
+        }
+        shown
+    };
+    Ok(json!({ "changes": changes.iter().map(shown).collect::<Vec<_>>(), "note": NOTE }))
 }
 
 /// How many lines of a guest's change are read at once.
@@ -153,9 +252,13 @@ pub fn versions(history: &ProjectHistory, args: &Value) -> pm_mcp::Result<Value>
         Some(_) => (history.unsent_versions().map_err(invalid)?.iter()).map(|version| version.id).collect(),
         None => log.iter().map(|version| version.id).collect(),
     };
+    let names = history.names().map_err(invalid)?;
     let versions: Vec<Value> = (log[from..].iter().take(limit))
         .map(|version| {
             let mut shown = shown(version);
+            if let Some(name) = names.get(&version.id) {
+                shown["name"] = json!(name);
+            }
             shown["sent"] = json!(!unsent.contains(&version.id));
             shown
         })

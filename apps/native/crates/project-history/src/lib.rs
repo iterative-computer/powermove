@@ -3,12 +3,16 @@
 //!
 //! ```text
 //! history/         a bare repository: `main` is this Mac's newest version,
-//!                  `refs/remotes/cloud/main` the cloud's as last seen,
+//!                  `refs/remotes/cloud/main` the cloud's as last seen, the
+//!                  same for every other branch ([`branches`]), and
 //!                  `refs/local/before-share` what came before it was shared
+//! branches.json    what branches and versions are called
 //! sidecar.json     what belongs to this Mac: the file the newest version was
 //!                  read from, its workspace and cloud project
 //! local.json       values that never leave this Mac, such as paths
 //! small.json       the small copies of its footage made here for the others
+//! brought.json     what the person here put in it ([`Brought`]): only that may
+//!                  leave this Mac
 //! fonts/           the font files its versions name ([`KeptFonts`])
 //! pending-media/   verified copies of originals no push has confirmed yet
 //! pull.json, pull/ a pull being finished ([`pull`])
@@ -36,6 +40,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod branches;
+mod brought;
 mod copies;
 mod fonts;
 mod keeper;
@@ -49,11 +55,13 @@ mod tests;
 mod touched;
 pub mod undone;
 
+pub use branches::{Branch, BranchId, Entry, Kind, LABEL, MERGED, cut, label};
+pub use brought::{At, Brought, Unasked, is_sequence};
 pub use copies::{Placed, new_project_id, place};
 pub use fonts::KeptFonts;
 pub use keeper::{AskExtensions, Keeper};
 pub use media::{PendingMedia, Pinned};
-pub use restore::{Inexact, Restore};
+pub use restore::{Inexact, Restore, Whole};
 pub use share::Unsent;
 pub use small::{SmallCopy, known_as};
 pub use touched::Touched;
@@ -63,8 +71,6 @@ pub const FOLDER: &str = "project-history";
 /// A project's shared files by path, as `pm_model::shared_tree` writes them.
 pub type Files = BTreeMap<String, Vec<u8>>;
 
-const MAIN: &str = "refs/heads/main";
-const CLOUD: &str = "refs/remotes/cloud/main";
 const BEFORE_SHARE: &str = "refs/local/before-share";
 /// A project has a file per layer, so far more of them than an extension.
 const LIMITS: Limits = Limits {
@@ -98,6 +104,10 @@ pub enum Error {
     Arriving,
     /// An original's bytes are not the ones the project names.
     MediaChanged,
+    /// There is no such branch here.
+    NoBranch,
+    /// Not to be done to Main, or to the branch this Mac is on.
+    OnBranch,
     /// A step of a pull failed, in the words of whoever ran it.
     Step(String),
 }
@@ -110,6 +120,8 @@ impl std::fmt::Display for Error {
             Self::PullUnfinished => "A pull of this project isn’t finished yet.",
             Self::Arriving => "This project is still arriving.",
             Self::MediaChanged => "The file on disk isn’t the one this project uses any more.",
+            Self::NoBranch => "That branch isn’t in this project any more.",
+            Self::OnBranch => "Switch to another branch first.",
             Self::Step(why) => why,
         })
     }
@@ -151,6 +163,9 @@ pub struct Sidecar {
     /// that isn't a version yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<SavedFile>,
+    /// The branch the file is of.
+    #[serde(skip_serializing_if = "BranchId::is_main")]
+    pub branch: BranchId,
     /// The project whose file this one's was copied from, while the file
     /// itself still says so.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,6 +246,9 @@ impl ProjectHistory {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+    fn profile(&self) -> &Path {
+        self.dir.ancestors().nth(2).expect("a profile has the folder it is in")
+    }
     fn repo(&self) -> Result<Option<Repo>> {
         Ok(Repo::open(&self.dir.join("history"))?)
     }
@@ -242,13 +260,36 @@ impl ProjectHistory {
         Ok(Lock::take(&self.dir)?)
     }
 
-    /// This Mac's newest version.
+    /// This Mac's newest version, on the branch it is on.
     pub fn head(&self) -> Result<Option<ObjectId>> {
-        self.named(MAIN)
+        self.named(&self.main()?)
     }
-    /// The cloud's newest version, as last seen.
+    /// The cloud's newest version of that branch, as last seen.
     pub fn cloud_head(&self) -> Result<Option<ObjectId>> {
-        self.named(CLOUD)
+        self.named(&self.cloud()?)
+    }
+    /// The newest version of this branch the cloud has: its newest, or for a
+    /// branch it doesn't have yet the one where that left what it has.
+    pub fn sent(&self) -> Result<Option<ObjectId>> {
+        let (Some(repo), Some(head)) = (self.repo()?, self.head()?) else {
+            return Ok(None);
+        };
+        if let Some(cloud) = self.cloud_head()? {
+            return Ok(Some(cloud));
+        }
+        let mut sent: Option<ObjectId> = None;
+        for branch in self.branches()? {
+            let Some(shared) = branch.cloud.map(|cloud| repo.merge_base(head, cloud)).transpose()?.flatten() else {
+                continue;
+            };
+            if match sent {
+                Some(sent) => repo.contains(shared, sent)?,
+                None => true,
+            } {
+                sent = Some(shared);
+            }
+        }
+        Ok(sent)
     }
     /// Whether this is a shared project whose first version is still on its
     /// way here.
@@ -270,11 +311,12 @@ impl ProjectHistory {
         self.move_cloud(&repo, commit)
     }
     fn move_cloud(&self, repo: &Repo, commit: ObjectId) -> Result<bool> {
-        let now = repo.named(CLOUD)?;
+        let cloud = self.cloud()?;
+        let now = repo.named(&cloud)?;
         match now {
             Some(now) if now == commit => return Ok(true),
             Some(now) if !repo.contains(commit, now)? => return Ok(false),
-            _ => repo.point(CLOUD, commit, now)?,
+            _ => repo.point(&cloud, commit, now)?,
         }
         Ok(true)
     }
@@ -312,7 +354,8 @@ impl ProjectHistory {
             return Err(Error::PullUnfinished);
         }
         let repo = Repo::open_or_create(&self.dir.join("history"))?;
-        let head = repo.named(MAIN)?;
+        let main = self.main()?;
+        let head = repo.named(&main)?;
         if head != on {
             return Err(Error::Moved);
         }
@@ -333,7 +376,7 @@ impl ProjectHistory {
                 };
                 repo.flush(tree, head, commit)?;
                 fault(Fault::BeforeNamed);
-                repo.point(MAIN, commit, head)?;
+                repo.point(&main, commit, head)?;
                 Committed::New(commit)
             }
         };
@@ -347,13 +390,15 @@ impl ProjectHistory {
         }
         Ok(done)
     }
-    /// Whether nothing but `main` names `head`, a plain version of this Mac's.
+    /// Whether nothing but its branch names `head`, a plain version of this
+    /// Mac's.
     fn replaceable(&self, repo: &Repo, head: ObjectId) -> Result<bool> {
-        let sent = match repo.named(CLOUD)? {
+        let sent = match repo.named(&self.cloud()?)? {
             Some(cloud) => repo.contains(cloud, head)?,
             None => false,
         };
         Ok(!sent
+            && !self.named_elsewhere(repo, head)?
             && repo.parents(head)?.len() < 2
             && repo.named(BEFORE_SHARE)? != Some(head)
             && repo.named(&share::squashed(head))?.is_none())
@@ -387,8 +432,13 @@ impl ProjectHistory {
             return Err(Error::PullUnfinished);
         }
         let repo = self.existing()?;
+        // Everyone starts from Main.
+        if !self.branch()?.is_main() {
+            return Err(Error::Step("Switch to Main first. That is what everyone starts from.".into()));
+        }
+        let main = self.main()?;
         let head = repo
-            .named(MAIN)?
+            .named(&main)?
             .ok_or_else(|| storage("nothing to share"))?;
         let before = repo.named(BEFORE_SHARE)?;
         if let Some(before) = before
@@ -405,7 +455,7 @@ impl ProjectHistory {
             repo.point(BEFORE_SHARE, head, before)?;
         }
         fault(Fault::BetweenRefs);
-        repo.point(MAIN, root, Some(head))?;
+        repo.point(&main, root, Some(head))?;
         Ok(root)
     }
 
@@ -418,17 +468,24 @@ impl ProjectHistory {
         let Some(repo) = self.repo()? else {
             return Ok(vec![]);
         };
-        let Some(head) = repo.named(MAIN)? else {
+        let Some(head) = repo.named(&self.main()?)? else {
             return Ok(vec![]);
         };
         let mut log = share::with_squashed(&repo, repo.log(Some(head), limit)?, limit)?;
         if log.len() < limit
-            && let Some(before) = repo.named(BEFORE_SHARE)?
-            && !repo.contains(head, before)?
+            && let Some(before) = self.before_share(&repo, head)?
         {
             log.extend(repo.log(Some(before), limit - log.len())?);
         }
         Ok(log)
+    }
+    /// What this Mac had before `head`'s history was shared, when that isn't
+    /// in its past: a branch from before then has its own.
+    fn before_share(&self, repo: &Repo, head: ObjectId) -> Result<Option<ObjectId>> {
+        Ok(match repo.named(BEFORE_SHARE)? {
+            Some(before) if repo.merge_base(head, before)?.is_none() => Some(before),
+            _ => None,
+        })
     }
     /// The history as a person reads it: the newest `limit` versions, those
     /// one author saved close together as one entry. A version that says
@@ -439,7 +496,7 @@ impl ProjectHistory {
         let Some(repo) = self.repo()? else {
             return Ok(vec![]);
         };
-        let cloud = repo.named(CLOUD)?;
+        let cloud = repo.named(&self.cloud()?)?;
         let alone = |v: &Version| -> Result<bool> {
             Ok(v.message.trim() != SAVED || Some(v.id) == cloud || repo.parents(v.id)?.len() > 1)
         };
@@ -614,6 +671,7 @@ pub(crate) enum Fault {
     BeforeReady,
     BeforeRefs,
     BetweenRefs,
+    BeforeSidecar,
     BeforeCleared,
 }
 #[cfg(test)]

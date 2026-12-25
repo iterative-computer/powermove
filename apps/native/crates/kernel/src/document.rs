@@ -231,6 +231,8 @@ pub(crate) enum Tap {
     },
 }
 
+/// Most branches whose steps are kept while the project is on another.
+const PARKED: usize = 4;
 /// Most changes kept for [`DocumentStore::changes_since`].
 const CHANGE_LOG: usize = 256;
 // Incremental readers can resync from the current snapshot. A count alone
@@ -303,6 +305,9 @@ pub struct DocumentStore {
     file: ProjectFile,
     history: History,
     pending_history: Option<crate::history::PendingHistory>,
+    /// The steps of the branches this project was on, by the version each was
+    /// at, the last one left at the end.
+    parked: Vec<(String, History)>,
     /// Whether the history now differs from the file's `history` member.
     history_owned: bool,
     /// The compositions open in the editor, oldest first ("" the project's
@@ -500,6 +505,7 @@ impl DocumentStore {
             file,
             history,
             pending_history: None,
+            parked: vec![],
             history_owned,
             archive_judged: Default::default(),
             selection: Selection::default(),
@@ -1313,17 +1319,7 @@ impl DocumentStore {
         let previous = self.state_token;
         let ids = self.history.squash_segments(mark, owned, label)?;
         self.history_owned = true;
-        // Reuse the journal's existing history-only operations; no document
-        // mutation or replay of the user's edits is involved.
-        self.tap(|_| Tap::Clear);
-        let records = self.history.records().to_vec();
-        for record in records {
-            if record.external.is_some() {
-                self.tap(|_| Tap::PushExternal(record));
-            } else {
-                self.tap(|_| Tap::Push(record));
-            }
-        }
+        self.tap_all();
         self.state_token = self.history.records().last().map_or(previous, |r| r.id);
         if self.saved_token == previous {
             self.saved_token = self.state_token;
@@ -2518,8 +2514,8 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Bytes the library's media store holds for assets the file lacks.
-    pub(crate) fn hydrate_library_media(&mut self, store: &std::path::Path) {
+    /// Bytes the library's media store holds for assets the file lacks: which.
+    pub(crate) fn hydrate_library_media(&mut self, store: &std::path::Path) -> Vec<String> {
         // Migration can change the current document. Otherwise only undo
         // records naming a media key can contribute extra assets.
         if self.upgraded_on_open()
@@ -2528,16 +2524,20 @@ impl DocumentStore {
             self.ensure_history();
         }
         if let Some(root) = self.root().cloned() {
-            crate::library_media::hydrate(&root, &self.history, &mut self.file.media, store);
+            return crate::library_media::hydrate(&root, &self.history, &mut self.file.media, store);
         }
+        vec![]
     }
     pub(crate) fn hydrate_originals(
         &mut self,
         archive: &crate::media_archive::Archive,
         finds: &crate::project_files::Finds,
-    ) {
-        if let Some(root) = self.root().cloned() {
-            crate::media_versions::hydrate_archive(&root, &mut self.file.media, archive, finds);
+    ) -> Vec<String> {
+        match self.root().cloned() {
+            Some(root) => {
+                crate::media_versions::hydrate_archive(&root, &mut self.file.media, archive, finds)
+            }
+            None => vec![],
         }
     }
 
@@ -2617,6 +2617,53 @@ impl DocumentStore {
         if let Some(tap) = &mut self.tap {
             tap.push(event(&self.history));
         }
+    }
+
+    /// The whole stack anew, all of it applied. It uses the journal's own
+    /// history-only operations: nothing of the document is changed again.
+    fn tap_all(&mut self) {
+        self.tap(|_| Tap::Clear);
+        for record in self.history.records().to_vec() {
+            if record.external.is_some() {
+                self.tap(|_| Tap::PushExternal(record));
+            } else {
+                self.tap(|_| Tap::Push(record));
+            }
+        }
+    }
+
+    /// The document is another branch's now: `steps`, those of the one it was
+    /// of, make room for its own.
+    pub(crate) fn cross(&mut self, mut steps: History, crossing: crate::tx::Crossing) {
+        let mut retired = steps.leave();
+        let mut own = steps.with_same_limits();
+        // A branch that starts here goes on with the steps that led here, and
+        // this one still has them.
+        let starts = crossing.from == crossing.to;
+        self.parked.retain(|(version, _)| *version != crossing.from);
+        self.parked.push((crossing.from, steps));
+        if let Some(there) = self.parked.iter().position(|(version, _)| *version == crossing.to) {
+            own = if starts { self.parked[there].1.clone() } else { self.parked.remove(there).1 };
+        }
+        while self.parked.len() > PARKED {
+            let (_, mut oldest) = self.parked.remove(0);
+            oldest.clear();
+            let left = |x: &crate::history::ExternalRef| {
+                let has = |steps: &History| steps.records().iter().any(|r| r.external.as_ref() == Some(x));
+                has(&own) || self.parked.iter().any(|(_, steps)| has(steps))
+            };
+            retired.extend(oldest.take_retired().into_iter().filter(|x| !left(x)));
+        }
+        own.retired_too(retired);
+        self.history = own;
+        self.history_owned = true;
+        self.tap_all();
+        self.set_state_token(self.history.state_token());
+        self.emit(StoreEvent::HistoryChanged);
+    }
+    pub(crate) fn steps(&mut self) -> History {
+        self.ensure_history();
+        self.history.clone()
     }
 
     fn tap_push(&mut self) {

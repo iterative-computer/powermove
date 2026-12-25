@@ -2,12 +2,12 @@
    covers its later versions. `settle` works out, whenever a project or a line it uses moves, whether every extension has
    one: if so guests are given the newest versions, and until then they stay on the last ones they were given. */
 import { sql, type SQL } from 'drizzle-orm';
-import type { Exposure } from '@powermove/registry/wire';
+import type { Avatar, Exposure } from '@powermove/registry/wire';
 import type { Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import { closureOf, everything, mediaIn } from '../objects/closure';
 import { sentInvites } from '../invites';
-import { calledSql } from '../people';
+import { avatarSql, calledSql } from '../people';
 import { headLocks, usesOf, type Branch, type Line } from './refs';
 
 /** Brings what the project uses, and what its guests may read, up to its newest versions and the library's. Answers with
@@ -18,9 +18,11 @@ export async function settle(tx: Db, projectId: string, library: Map<string, Lin
   if (!heads.length) return null;
   const uses = await usesOf(tx, projectId, heads.map(({ lock }) => lock), library), all = new Set(uses.flatMap((ids) => [...ids])), used = [...all].flatMap((id) => library.get(id) ?? []);
   const own = new Map(heads.flatMap(({ lock }) => lock).filter(({ id }) => !library.has(id)).map((entry) => [entry.id, entry]));
-  // An extension a guest brought is theirs already, also once it has a line.
+  // An extension a guest brought is theirs already, also once it has a line. It is theirs if nobody else in the workspace
+  // ever sent a version of it: one they were only given in another project is for a member to say yes to here.
   await tx.execute(sql`insert into project_extensions (project_id, id, extension_id, used, guests)
-    select ${projectId}::uuid, r.id, r."extensionId", true, exists (select 1 from project_versions v where v.project_id = ${projectId}::uuid and v.id = r.id and v.role = 'guest' and v.held and v.base is null)
+    select ${projectId}::uuid, r.id, r."extensionId", true, exists (select 1 from project_versions v where v.project_id = ${projectId}::uuid and v.id = r.id and v.role = 'guest' and v.held and v.base is null
+      and not exists (select 1 from project_versions o join projects p on p.id = o.project_id join projects here on here.id = v.project_id and here.workspace_id = p.workspace_id where o.id = v.id and (o.role <> 'guest' or o.by is distinct from v.by)))
     from ${rows([...used, ...own.values()].map(({ id, extensionId }) => ({ id, extensionId })), 'id text, "extensionId" text')} on conflict (project_id, id) do update set used = true`);
   await tx.execute(sql`update project_extensions set used = false where project_id = ${projectId}::uuid and used and id not in ${list(all)}`);
   const allowed = new Set(rowsOf<{ id: string }>(await tx.execute(sql`select id from project_extensions where project_id = ${projectId}::uuid and guests`)).map(({ id }) => id));
@@ -76,13 +78,13 @@ async function grant(tx: Db, projectId: string, commits: string[], lines: Line[]
 
 /** Who reads what a project's guests may: its guests, and whoever is invited to be one, by their invite. */
 export async function readersOf(db: Db, projectId: string): Promise<Exposure['guests']> {
-  const guests = rowsOf<{ id: string; name: string }>(await db.execute(sql`select u.id, ${calledSql(sql`u.id`)} as name from project_guests g join "user" u on u.id = g.user_id where g.project_id = ${projectId}::uuid order by u.id`));
+  const guests = rowsOf<{ id: string; name: string; avatar: Avatar }>(await db.execute(sql`select u.id, ${calledSql(sql`u.id`)} as name, u.avatar from project_guests g join "user" u on u.id = g.user_id where g.project_id = ${projectId}::uuid order by u.id`));
   return [...guests.map((guest) => ({ ...guest, invited: false })), ...(await sentInvites(db, { projectId })).map(({ id, to }) => ({ id: `invite:${id}`, name: to, invited: true }))];
 }
 
 /** Who else reads all of a workspace: everyone in it but `userId`, and whoever is invited to it. */
 export async function othersIn(db: Db, workspaceId: string, userId: string): Promise<Exposure['guests']> {
-  const members = rowsOf<{ id: string; name: string }>(await db.execute(sql`select m.user_id as id, ${calledSql(sql`m.user_id`)} as name from workspace_members m where m.workspace_id = ${workspaceId}::uuid and m.user_id <> ${userId} order by m.user_id`));
+  const members = rowsOf<{ id: string; name: string; avatar: Avatar }>(await db.execute(sql`select m.user_id as id, ${calledSql(sql`m.user_id`)} as name, ${avatarSql(sql`m.user_id`)} as avatar from workspace_members m where m.workspace_id = ${workspaceId}::uuid and m.user_id <> ${userId} order by m.user_id`));
   return [...members.map((member) => ({ ...member, invited: false })), ...(await sentInvites(db, { workspaceId })).flatMap(({ id, to, project }) => project ? [] : [{ id: `invite:${id}`, name: to, invited: true }])];
 }
 

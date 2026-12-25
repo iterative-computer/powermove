@@ -169,7 +169,7 @@ pub(crate) const STALE: i64 = -1;
 /// What drew a poster: the app's version and build. A poster from another
 /// build may not be what this one's renderer draws (an effect fixed, a
 /// colour pipeline changed), so it is not fresh whatever its date.
-fn identity() -> String {
+pub(crate) fn identity() -> String {
     let build = objc2_foundation::NSBundle::mainBundle()
         .objectForInfoDictionaryKey(&objc2_foundation::NSString::from_str("CFBundleVersion"))
         .and_then(|v| v.downcast::<objc2_foundation::NSString>().ok())

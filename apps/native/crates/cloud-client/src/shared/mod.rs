@@ -1,5 +1,6 @@
 //! A shared project from this Mac's side: [`Shared::push`], [`Shared::pull`]
-//! and the look at who is ahead ([`Shared::check`]). It joins what each part
+//! and the look at who is ahead ([`Shared::check`]), all of them for the
+//! branch this Mac is on. It joins what each part
 //! already does: the project's local history (`pm-project-history`), the
 //! extensions' (`pm-ext-history`), the merge (`pm_kernel::project_merge`) and
 //! the cloud. What only the app can do, its open document and the folders of
@@ -10,6 +11,7 @@
 //! so one that stopped, for a question or because the app quit, is simply
 //! made again.
 mod ask;
+mod branch;
 mod check;
 mod guest;
 mod lines;
@@ -25,14 +27,15 @@ mod together;
 pub(crate) use together::{SHELF, from_shelf, shelve};
 
 pub use ask::{
-    Answers, Asked, Conflicts, Extension, Joining, OldFile, Question, Reply, Secret, Side, font_clash,
+    Answers, Asked, Conflicts, Extension, FromHere, Joining, OldFile, Question, Reply, Secret, Side, Sides, font_clash,
 };
+pub use branch::{Cross, Removed};
 pub use check::{Behind, State};
 pub use guest::{GuestChange, Settled};
 pub(crate) use lines::{author, fetch_line};
 pub(crate) use secrets::in_extension;
 pub use media::kept_files;
-pub use pull::{Arrived, NotHere, Pull, Pulled};
+pub use pull::{Arrived, NotHere, Pull, Pulled, left_here};
 pub use push::{Push, Pushed, Sent};
 pub use start::{Found, receive};
 
@@ -123,6 +126,9 @@ pub trait Mac {
         label: &str,
         at: (u64, u64),
     ) -> std::result::Result<bool, String>;
+    /// Makes another branch's project the open one, unless it changed since
+    /// `cross.at`. That is no undo step: each branch has its own.
+    fn cross(&self, cross: Cross<'_>) -> std::result::Result<bool, String>;
     /// Saves what isn't, and waits until the file is a version in the
     /// project's history (while a pull is being finished: only saves).
     fn save(&self) -> std::result::Result<SavedFile, String>;
@@ -172,7 +178,9 @@ pub struct Link {
     pub workspace: Uuid,
 }
 
-/// One project on this Mac, for one account.
+/// One project on this Mac, for one account. With nobody signed in the account
+/// has no id: then only what this Mac does alone works ([`Shared::switch`],
+/// [`Shared::merge`]...).
 pub struct Shared<'a> {
     pub cloud: &'a Cloud,
     pub profile: &'a Path,
@@ -253,9 +261,10 @@ impl<'a> Shared<'a> {
     fn author(&self) -> Author {
         Author::person(Some(&self.account.name))
     }
-    /// The refs, and what they say to refuse from now on.
+    /// The refs of the branch this Mac is on ([`Shared::stand`]), and what
+    /// they say to refuse from now on.
     fn refs(&self, link: &Link) -> Result<Refs> {
-        let refs = self.transfer.ask(|_| self.cloud.refs(&link.project))?;
+        let refs = self.stand(link)?;
         let known = self.change_registry(|registry| {
             registry.sign_in(&self.account.id);
             Ok(registry.own_workspace().is_some())
@@ -289,9 +298,17 @@ impl<'a> Shared<'a> {
     /// change of the project's too.
     fn save(&self, refs: &Refs) -> Result<Uses> {
         self.mac.save().map_err(Error::Here)?;
-        let mut head = (self.history.head()?)
-            .ok_or_else(|| Error::Here("Save the project first.".into()))?;
-        let mut files = self.history.files(head)?;
+        let newest = || -> Result<(ObjectId, Files)> {
+            let head = self.history.head()?.ok_or_else(|| Error::Here("Save the project first.".into()))?;
+            Ok((head, self.history.files(head)?))
+        };
+        let (mut head, mut files) = newest()?;
+        // A branch from before the project was shared doesn't say yet what
+        // its footage is.
+        if self.link()?.is_some() && !media::all_said(&files)? {
+            self.mac.save_again().map_err(Error::Here)?;
+            (head, files) = newest()?;
+        }
         let before = lock_value(&files);
         let mut uses = self.mac.uses(&before).map_err(Error::Here)?;
         let mut now = Lock::of(&uses.lock)?;

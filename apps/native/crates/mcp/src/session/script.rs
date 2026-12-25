@@ -2754,7 +2754,7 @@ fn outcome(
     if rolled_back {
         result["rolledBack"] = json!(true);
     }
-    let own_step = (run.trace.iter()).any(|c| c.ok && matches!(&*c.tool, "pull_project" | "restore_version"));
+    let own_step = (run.trace.iter()).any(|c| c.ok && matches!(&*c.tool, "pull_project" | "restore_version" | "change_branch"));
     let undo = match grouping {
         Grouping::One => format!("One Undo step: Agent · {label}."),
         Grouping::Under => format!("One Undo step (Agent · {label}), under a later edit."),

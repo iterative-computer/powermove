@@ -10,7 +10,7 @@ use crate::wire::{
     library::Reaches,
     sync::{Exposure, Guests, Reader},
 };
-use pm_ext_history::Clash;
+use pm_ext_history::{Clash, ObjectId};
 use pm_kernel::project_merge::Conflict;
 use pm_model::json::to_canonical_string;
 use pm_project_history::undone::TakenOut;
@@ -18,7 +18,10 @@ use pm_text::project_fonts;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::Digest as _;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 /// An extension of the project, at one version.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -58,8 +61,24 @@ pub struct OldFile {
     pub size: u64,
 }
 
+/// A file on this Mac that the project names and nobody put in it here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FromHere {
+    /// What the project calls it.
+    pub name: String,
+    /// Where it is; `None` among the app's own. A sequence's first frame.
+    pub path: Option<PathBuf>,
+    pub size: u64,
+    /// How the project names it.
+    pub names: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum Question {
+    /// Nothing of these leaves this Mac before the person says so:
+    /// [`Reply::Yes`], or [`Reply::Withhold`] to share the project without
+    /// them, which is remembered.
+    FromHere(Vec<FromHere>),
     /// Nothing is sent while the newest version holds one. If only older
     /// versions do, [`Reply::LatestOnly`] leaves those here.
     Secrets(Vec<Secret>),
@@ -115,6 +134,16 @@ pub struct Conflicts {
     pub project: Vec<Conflict>,
     pub extensions: Vec<(Extension, Vec<Clash>)>,
     pub fonts: Vec<project_fonts::Clash>,
+    /// The versions the project's own are between.
+    pub sides: Option<Sides>,
+}
+/// What a merge brings together. All are on this Mac, to be looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sides {
+    /// The last version both had.
+    pub base: Option<ObjectId>,
+    pub ours: ObjectId,
+    pub theirs: ObjectId,
 }
 impl Conflicts {
     pub fn is_empty(&self) -> bool {
@@ -160,6 +189,7 @@ impl Question {
     /// are other people's words.
     pub fn show(&self) -> Value {
         match self {
+            Self::FromHere(files) => json!({ "kind": "fromHere", "files": files }),
             Self::Secrets(found) => json!({ "kind": "secrets", "found": found }),
             Self::OldFiles(files) => json!({ "kind": "oldFiles", "files": files }),
             Self::NoSmallCopy(files) => json!({ "kind": "noSmallCopy", "files": files }),

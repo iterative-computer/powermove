@@ -3,7 +3,7 @@ import { sql } from 'drizzle-orm';
 import type { ExtensionPermission } from '@powermove/registry/manifest';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type { Detail, LibraryState, RenderFailure, RenderSettings } from '@powermove/registry/wire';
-import { user } from './auth-schema';
+import { session, user } from './auth-schema';
 import type { ObjectFacts } from '../objects/links';
 
 const time = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
@@ -31,6 +31,8 @@ export const abuseCounters = pgTable('abuse_counters', { scope: text('scope').no
 export const moderationLog = pgTable('moderation_log', { id: uuid('id').primaryKey().defaultRandom(), repoId: uuid('repo_id').references(() => repos.id), releaseId: uuid('release_id').references(() => releases.id), publisherId: uuid('publisher_id').references(() => publishers.id), userId: text('user_id').references(() => user.id, { onDelete: 'set null' }), workspaceId: uuid('workspace_id').references(() => workspaces.id, { onDelete: 'set null' }), projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }), action: text('action').notNull(), reason: text('reason').notNull(), actor: text('actor').notNull(), createdAt: time('created_at').notNull().defaultNow() }, t => [index('moderation_log_created_idx').on(t.createdAt)]);
 /* Admin is a fact about a user, granted by another admin or by scripts/grant-admin.ts. */
 export const admins = pgTable('admins', { userId: text('user_id').primaryKey().references(() => user.id, { onDelete: 'cascade' }), grantedAt: time('granted_at').notNull().defaultNow(), grantedBy: text('granted_by').references(() => user.id, { onDelete: 'set null' }) });
+/* The sign-ins made for the admin panel. Only these open what admins do: an app's sign-in never does, whoever's it is. */
+export const adminSessions = pgTable('admin_sessions', { sessionId: text('session_id').primaryKey().references(() => session.id, { onDelete: 'cascade' }) });
 export const reports = pgTable('reports', { id: uuid('id').primaryKey().defaultRandom(), repoId: uuid('repo_id').notNull().references(() => repos.id), reporterId: text('reporter_id').references(() => user.id, { onDelete: 'set null' }), reason: text('reason').notNull(), createdAt: time('created_at').notNull().defaultNow() });
 /* Billing (v2). A workspace's Stripe customer, its subscriptions as Stripe reports them, and the credit ledger:
    one grant per paid invoice (`credits` for that billing period) and one row per Aero request, keyed
@@ -136,7 +138,8 @@ export const workspaceReports = pgTable('workspace_reports', { id: uuid('id').pr
 
    `leased_until`: sent but in no pushed version yet; a push clears it, and what no push wanted goes when it passes.
    `dropped_at` (`removed_at` for media): reachable from nothing kept any more. It can't be read, still counts, and is
-   deleted after 30 days. Sizes are the bytes stored. */
+   deleted after 30 days. Sent again it has both: it is there while the lease runs, and held as before if that ends
+   (`heldObject`, `heldMedia` in storage.ts). Sizes are the bytes stored. */
 export const objectLinks = pgTable('object_links', { sha: text('sha').primaryKey().references(() => objects.sha, { onDelete: 'cascade' }), /** A commit's. */ tree: text('tree'), parents: text('parents').array().notNull().default([]), /** A tree's. */ folders: text('folders').array().notNull().default([]), files: text('files').array().notNull().default([]), /** SHA-256s a project file names. */ media: text('media').array().notNull().default([]), facts: jsonb('facts').$type<ObjectFacts>() });
 export const workspaceObjects = pgTable('workspace_objects', { workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }), sha: text('sha').notNull().references(() => objects.sha), size: integer('size').notNull(), addedBy: text('added_by').references(() => user.id, { onDelete: 'set null' }), byGuest: boolean('by_guest').notNull().default(false), leasedUntil: time('leased_until'), droppedAt: time('dropped_at') }, t => [primaryKey({ columns: [t.workspaceId, t.sha] }), index('workspace_objects_sha_idx').on(t.sha), index('workspace_objects_leased_idx').on(t.leasedUntil).where(sql`${t.leasedUntil} is not null`), index('workspace_objects_dropped_idx').on(t.droppedAt).where(sql`${t.droppedAt} is not null`)]);
 /* What a project's guests may read, and nothing about its members. */

@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { ApiError, Auth } from '@powermove/registry/wire';
 import type { Env } from '../env';
@@ -9,6 +9,25 @@ import { eq } from 'drizzle-orm';
 import { clientIp, consume, enforce, enforceVerify, limitOf, newAddressLimit, rateLimited } from '../abuse';
 import { requireHuman } from '../turnstile';
 const verifyDetail = "Couldn't verify the code. Try again.";
+/** A new session for whoever has the code sent to `email`. */
+export async function signInByCode(c: Context<Env>, email: string, otp: string) {
+  await rateAuth(c);
+  await enforceVerify(c, email.trim().toLowerCase());
+  try {
+    const result = await createAuth(c.var.data, c.env).api.signInEmailOTP({
+      body: { email, otp },
+      headers: c.req.raw.headers,
+    });
+    const [session] = await c.var.data.db.select().from(sessionTable).where(eq(sessionTable.token, result.token))
+      .limit(1);
+    if (!session) {
+      throw new Error('no session');
+    }
+    return session;
+  } catch {
+    throw new ApiError({ error: 'bad_request', detail: verifyDetail });
+  }
+}
 export const email = new Hono<Env>()
   .post(
     '/send',
@@ -73,21 +92,7 @@ export const email = new Hono<Env>()
     }),
     async (c) => {
       const { email, otp } = c.req.valid('json');
-      await rateAuth(c);
-      await enforceVerify(c, email.trim().toLowerCase());
-      try {
-        const result = await createAuth(c.var.data, c.env).api.signInEmailOTP({
-          body: { email, otp },
-          headers: c.req.raw.headers,
-        });
-        const [session] = await c.var.data.db.select().from(sessionTable).where(eq(sessionTable.token, result.token))
-          .limit(1);
-        if (!session) {
-          throw new Error('no session');
-        }
-        return c.json({ token: session.token, expiresAt: session.expiresAt.toISOString() });
-      } catch {
-        throw new ApiError({ error: 'bad_request', detail: verifyDetail });
-      }
+      const session = await signInByCode(c, email, otp);
+      return c.json({ token: session.token, expiresAt: session.expiresAt.toISOString() });
     },
   );

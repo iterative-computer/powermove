@@ -12,7 +12,7 @@ import { publishers, workspaceActivity, workspaceMembers, workspaces } from '../
 import type { Env } from '../env';
 import { closeInvitesFor, sentInvites } from '../invites';
 import { holdOwnerships, keepsOne, ownersIn } from '../ownership';
-import { goneAt, guestsIn, limited, membersOf, named, ownersOf, peopleById, personColumns, record, stillHeld, tell, toPerson, within } from '../people';
+import { goneAt, guestsIn, limited, membersOf, named, ownersOf, peopleById, personColumns, record, stillHeld, tell, toPerson, withAvatars, within } from '../people';
 import { requirePerson } from '../person';
 import { projectsIn } from '../projects';
 import { readBy } from '../sync/refs';
@@ -208,9 +208,9 @@ export const workspaceRoutes = new Hono<Env>()
     const rows = await db.select({ line: workspaceActivity, micros }).from(workspaceActivity)
       .where(and(eq(workspaceActivity.workspaceId, workspaceId), id ? sql`((extract(epoch from ${workspaceActivity.createdAt}) * 1000000)::bigint, ${workspaceActivity.id}) < (${at}::bigint, ${id}::uuid)` : undefined))
       .orderBy(desc(workspaceActivity.createdAt), desc(workspaceActivity.id)).limit(ACTIVITY_PAGE + 1);
-    const page = rows.slice(0, ACTIVITY_PAGE), last = page.at(-1), actors = await peopleById(db, page.map((row) => row.line.actorId), true);
+    const page = rows.slice(0, ACTIVITY_PAGE), last = page.at(-1), actors = await peopleById(db, page.map((row) => row.line.actorId), true), details = await withAvatars(db, page.map((row) => row.line.detail));
     return c.json({
-      items: page.map(({ line }) => ({ id: line.id, action: line.action, actor: actors.get(line.actorId!) ?? null, detail: line.detail, createdAt: line.createdAt.toISOString() })),
+      items: page.map(({ line }, i) => ({ id: line.id, action: line.action, actor: actors.get(line.actorId!) ?? null, detail: details[i]!, createdAt: line.createdAt.toISOString() })),
       before: rows.length > ACTIVITY_PAGE && last ? `${last.micros}-${last.line.id}` : null,
     });
   });

@@ -8,7 +8,7 @@
 //! "Restore This Version" isn't an undo: the person asked for the old one,
 //! and [`RESTORED`] says so. [`ProjectHistory::taken_out`] then names what of
 //! the others' work that takes out.
-use crate::{MAIN, ObjectId, ProjectHistory, Result, pull::{Pull, id}, storage, write_whole};
+use crate::{BranchId, ObjectId, ProjectHistory, Result, pull::{Pull, id}, storage, write_whole};
 use pm_model::{NodeKind, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -32,6 +32,9 @@ pub struct PastPull {
     pub to: ObjectId,
     #[serde(flatten)]
     pub brought: Brought,
+    /// The branch it was on: each has pulls of its own.
+    #[serde(default, skip_serializing_if = "BranchId::is_main")]
+    branch: BranchId,
     /// It was given up halfway: whether the project ever had it isn't known.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     aside: bool,
@@ -42,6 +45,7 @@ pub struct Brought {
     /// What [`PULLED`] said before.
     #[serde(with = "id::option", default)]
     pub before: Option<ObjectId>,
+    /// None when nobody else made them: a branch was merged here.
     pub changes: usize,
     /// Who made them, the newest first.
     pub by: Vec<String>,
@@ -93,8 +97,14 @@ fn since(pulls: &[PastPull], last: Option<ObjectId>, held: Option<ObjectId>) -> 
 }
 
 impl ProjectHistory {
-    /// The pulls that changed the open project, the oldest first.
+    /// The pulls that changed the open project on this branch, the oldest
+    /// first.
     pub fn pulls(&self) -> Result<Vec<PastPull>> {
+        let (mut pulls, branch) = (self.all_pulls()?, self.branch()?);
+        pulls.retain(|pull| pull.branch == branch);
+        Ok(pulls)
+    }
+    fn all_pulls(&self) -> Result<Vec<PastPull>> {
         match std::fs::read(self.dir.join("pulls.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(storage),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
@@ -108,18 +118,19 @@ impl ProjectHistory {
     }
     /// Notes that a pull put `to` in place of `from` in the open project.
     pub fn note_pull(&self, from: ObjectId, to: ObjectId, brought: &Brought) -> Result<()> {
-        self.note(PastPull { from, to, brought: brought.clone(), aside: false })
+        self.note(PastPull { from, to, brought: brought.clone(), branch: self.branch()?, aside: false })
     }
     /// The same for the pull that is being finished, or given up (`aside`).
     pub(crate) fn note_journal(&self, pull: &Pull, aside: bool) -> Result<()> {
-        match pull.from.filter(|from| *from != pull.to) {
-            Some(from) => self.note(PastPull { from, to: pull.to, brought: pull.brought.clone(), aside }),
+        let (to, brought) = (pull.to, pull.brought.clone());
+        match pull.from.filter(|from| *from != to && brought.changes > 0) {
+            Some(from) => self.note(PastPull { from, to, brought, branch: self.branch()?, aside }),
             None => Ok(()),
         }
     }
     fn note(&self, mut pull: PastPull) -> Result<()> {
-        let mut pulls = self.pulls()?;
-        if let Some(n) = pulls.iter().position(|old| old.to == pull.to) {
+        let mut pulls = self.all_pulls()?;
+        if let Some(n) = pulls.iter().position(|old| old.to == pull.to && old.branch == pull.branch) {
             // Given up once with its step done: that has what came before.
             let old = pulls.remove(n);
             if pull.brought.before == Some(pull.to) {
@@ -155,7 +166,7 @@ impl ProjectHistory {
             return Ok(None);
         };
         // A copy of the project says it too, and has another history.
-        let Some(head) = repo.named(MAIN)?.filter(|_| repo.has(to) && repo.has(over)) else {
+        let Some(head) = self.head()?.filter(|_| repo.has(to) && repo.has(over)) else {
             return Ok(None);
         };
         let files = |id| -> Result<HashMap<String, ObjectId>> {

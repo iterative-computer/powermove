@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { sql } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
+import { Sync } from '@powermove/registry/wire';
 import type { Data } from '../src/db/client';
 import { subscriptions } from '../src/db/schema';
 import { runGc } from '../src/gc';
@@ -100,14 +101,23 @@ test('an app that knows only Main is told of Main, and moves nothing else', () =
   expect((await s.owner.ask('POST', `/v2/projects/${s.film}/push`, { from: s.one.commit, to: cut.commit })).body).toMatchObject({ project: { commit: cut.commit } });
   expect(await history(s.owner, s.film)).toEqual([cut.commit, s.one.commit]);
   // Its owner can't end branches they weren't shown.
-  const root = await commitOf({ a: 'anew' }), restart = (branches?: string[]) => s.owner.signed('start_history_again', { projectId: s.film, from: cut.commit, to: root.commit, extensions: [], ...branches && { branches } }, 'POST', `/v2/projects/${s.film}/restart`, { from: cut.commit, to: root.commit, branches });
+  const root = await commitOf({ a: 'anew' }), restart = (at?: string, branches = at && [{ id: CUT, commit: at }]) => s.owner.signed('start_history_again', { projectId: s.film, from: cut.commit, to: root.commit, extensions: [], ...at && { branches: [`${CUT} ${at}`] } }, 'POST', `/v2/projects/${s.film}/restart`, { from: cut.commit, to: root.commit, branches });
   await s.owner.send(s.film, root.objects);
   expect(code(await restart())).toEqual([409, 'changed']);
-  expect(await reads(s.owner, s.film, with_.commit)).toBe(true);
+  // Nor what someone put on one since.
+  const newer = await commitOf({ a: 'newer' }, [with_.commit]);
+  expect((await onto(s.member, s.film, CUT, with_.commit, newer)).status).toBe(200);
+  expect(code(await restart(with_.commit))).toEqual([409, 'changed']);
+  for (const { commit } of [with_, newer]) expect(await reads(s.member, s.film, commit)).toBe(true);
   // What was signed is what is ended.
-  expect(code(await s.owner.signed('start_history_again', { projectId: s.film, from: cut.commit, to: root.commit, extensions: [] }, 'POST', `/v2/projects/${s.film}/restart`, { from: cut.commit, to: root.commit, branches: [CUT] }))).toEqual([403, 'person_required']);
-  expect((await restart([CUT])).body).toMatchObject({ project: { commit: root.commit }, branches: [] });
+  expect(code(await s.owner.signed('start_history_again', { projectId: s.film, from: cut.commit, to: root.commit, extensions: [] }, 'POST', `/v2/projects/${s.film}/restart`, { from: cut.commit, to: root.commit, branches: [{ id: CUT, commit: newer.commit }] }))).toEqual([403, 'person_required']);
+  // One that is gone by now is no longer what they were shown either.
+  await remove(s.member, s.film, CUT, newer.commit);
+  expect(code(await restart(newer.commit))).toEqual([409, 'changed']);
+  await restore(s.member, s.film, CUT);
+  expect((await restart(newer.commit)).body).toMatchObject({ project: { commit: root.commit }, branches: [] });
   expect(await reads(s.owner, s.film, with_.commit)).toBe(false);
+  expect((await restart(newer.commit)).status).toBe(200);
   expect(code(await restore(s.owner, s.film, CUT))).toEqual([404, 'not_found']);
 }));
 
@@ -313,4 +323,76 @@ test('everyone sees who has which version, as far as they may read it', () => wi
   expect(code(await has(s.member, s.one.commit, SHORT))).toEqual([404, 'not_found']);
   expect(code(await has(s.stranger, s.one.commit))).toEqual([404, 'not_found']);
   expect(code(await s.stranger.ask('GET', `/v2/projects/${s.film}/people/versions`))).toEqual([404, 'not_found']);
+}));
+
+test('a guest isn’t told which member made or removed a branch, or named a version, unless they know them', () => withData(async (data) => {
+  const s = await cutting(data), at = `/v2/projects/${s.film}`, two = await commitOf({ a: '2' }, [s.one.commit]);
+  await make(s.member, s.film, CUT, 'Cut', s.one.commit);
+  await s.member.ask('PUT', `${at}/versions/${s.one.commit}/name`, { name: 'Lock' });
+  const nobody = () => ({ user: null, as: 'member', at: null });
+  expect((await refs(s.guest, s.film)).body).toMatchObject({ project: { by: { user: { id: s.owner.id } } }, branches: [{ id: CUT, by: nobody(), madeBy: nobody() }], names: [{ name: 'Lock', by: nobody() }] });
+  expect((await refs(s.owner, s.film)).body).toMatchObject({ branches: [{ madeBy: { user: { id: s.member.id } } }], names: [{ by: { user: { id: s.member.id } } }] });
+  await make(s.guest, s.film, SHORT, 'Theirs', s.one.commit);
+  await remove(s.member, s.film, SHORT, s.one.commit);
+  expect(await removed(s.guest, s.film)).toMatchObject([{ id: SHORT, removedBy: nobody() }]);
+  expect((await refs(s.guest, s.film, SHORT)).body.error).toMatchObject({ code: 'branch_removed', branch: { removedBy: nobody() } });
+  // Once they pushed what the guest reads, they are someone.
+  await pushed(s.member, s.film, s.one.commit, two);
+  expect((await refs(s.guest, s.film)).body).toMatchObject({ branches: [{ madeBy: { user: { id: s.member.id } } }], names: [{ by: { user: { id: s.member.id } } }] });
+  expect(await removed(s.guest, s.film)).toMatchObject([{ removedBy: { user: { id: s.member.id } } }]);
+}));
+
+test('a name that is taken by a branch a guest reads nothing of says only that', () => withData(async (data) => {
+  const s = await studio(data), r1 = await lineOf(source('rig', 'secret')), old = await commitOf(lock({ [rig]: { id: 'rig', tree: r1.tree } })), open = await commitOf({ a: '1' }, [old.commit]);
+  await pushed(s.member, s.film, null, old, { also: r1.objects, extensions: [line(rig, 'rig', null, r1.commit)], withhold: true });
+  await make(s.member, s.film, CUT, 'Secret cut', old.commit);
+  expect((await pushed(s.member, s.film, old.commit, open, { withhold: true })).status).toBe(200);
+  expect((await refs(s.guest, s.film)).body).toMatchObject({ main: { commit: open.commit }, branches: [] });
+  expect((await make(s.guest, s.film, SHORT, 'secret CUT', open.commit)).body.error).toEqual({ code: 'branch_exists', branch: { id: SHORT, name: 'secret CUT' } });
+  expect((await make(s.member, s.film, SHORT, 'secret CUT', open.commit)).body.error).toEqual({ code: 'branch_exists', branch: { id: CUT, name: 'Secret cut' } });
+}));
+
+test('a branch’s name shows all it says, and looks like no other', () => withData(async (data) => {
+  const s = await cutting(data), at = `/v2/projects/${s.film}`, named = async (name: string) => code(await make(s.guest, s.film, crypto.randomUUID(), name, s.one.commit));
+  for (const name of ['Ma\u200bin', '\u202eniaM', 'Main\u200e', 'Main\nand more', 'Ma\u200din']) expect([name, await named(name)]).toEqual([name, [400, 'bad_request']]);
+  expect(code(await s.guest.ask('PUT', `${at}/versions/${s.one.commit}/name`, { name: 'Final\u202e' }))).toEqual([400, 'bad_request']);
+  for (const name of ['👨‍👩‍👧 cut', 'می‌خواهم', 'क्‍ष', 'İzmir']) expect([name, await named(name)]).toEqual([name, [200, undefined]]);
+  expect(await named('Final cut')).toEqual([200, undefined]);
+  for (const name of ['میخواهم', 'क्ष', 'i\u0307zmir', 'Final\u00a0cut', 'final  CUT']) expect([name, await named(name)]).toEqual([name, [409, 'branch_exists']]);
+  // One from before names had to be so is still read, and still taken.
+  await data.db.execute(sql`update project_branches set name = ${'Ro\u200bugh'} where name = 'क्‍ष'`);
+  const [old] = (await refs(s.guest, s.film)).body.branches.filter((one: any) => one.name === 'Ro\u200bugh');
+  expect(Sync.Refs.Res.safeParse((await refs(s.guest, s.film)).body).success).toBe(true);
+  expect(await named('rough')).toEqual([409, 'branch_exists']);
+  await remove(s.owner, s.film, old.id, s.one.commit);
+  expect((await restore(s.owner, s.film, old.id)).status).toBe(200);
+}));
+
+test('a guest is told of nothing that only a removed branch has, but what they made they can take on', () => withData(async (data) => {
+  const s = await cutting(data), at = `/v2/projects/${s.film}`, cut = await commitOf({ a: 'cut' }, [s.one.commit]), name = (commit: string, called: string) => s.owner.ask('PUT', `${at}/versions/${commit}/name`, { name: called });
+  const names = async (who: Who) => (await refs(who, s.film)).body.names.map((one: any) => one.name).sort(), has = async (who: Who) => (await who.ask('GET', `${at}/people/versions`)).body.people.find((one: any) => one.user.id === s.owner.id).has;
+  await onto(s.owner, s.film, CUT, s.one.commit, cut);
+  await name(cut.commit, 'Wrong client'); await name(s.one.commit, 'First');
+  expect(await names(s.guest)).toEqual(['First', 'Wrong client']);
+  expect(await has(s.guest)).toMatchObject({ commit: cut.commit, branch: CUT });
+  await remove(s.owner, s.film, CUT, cut.commit);
+  expect(await names(s.guest)).toEqual(['First']);
+  expect(await has(s.guest)).toMatchObject({ commit: null, branch: null });
+  expect([await names(s.member), await has(s.member)]).toMatchObject([['First', 'Wrong client'], { commit: cut.commit, branch: CUT }]);
+  await s.owner.ask('PUT', `${at}/versions/${cut.commit}/has`, { branch: null });
+  expect(await has(s.guest)).toMatchObject({ commit: null, branch: null });
+  // On a version Main has too, it is still that branch they were on.
+  await s.owner.ask('PUT', `${at}/versions/${s.one.commit}/has`, { branch: null });
+  expect(await has(s.guest)).toMatchObject({ commit: s.one.commit, branch: null });
+  await data.db.execute(sql`update project_has set branch = ${CUT}::uuid where user_id = ${s.owner.id}`);
+  expect(await has(s.guest)).toMatchObject({ commit: null, branch: null });
+  // Whoever had it brings what they made from it into Main.
+  const kept = await commitOf({ a: 'kept' }, [s.one.commit, cut.commit]);
+  expect((await pushed(s.guest, s.film, s.one.commit, kept)).status).toBe(200);
+  expect(await names(s.guest)).toEqual(['First', 'Wrong client']);
+  // Their own they may put back.
+  const own = await commitOf({ a: 'own' }, [kept.commit]);
+  await make(s.guest, s.film, SHORT, 'Theirs', kept.commit); await onto(s.guest, s.film, SHORT, kept.commit, own); await name(own.commit, 'Mine');
+  await remove(s.guest, s.film, SHORT, own.commit);
+  expect(await names(s.guest)).toEqual(['First', 'Mine', 'Wrong client']);
 }));

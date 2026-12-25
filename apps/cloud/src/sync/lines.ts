@@ -98,7 +98,7 @@ export abstract class Lines {
       looked at: cleanup deletes only what is still leased when it gets there. Answers with what was new. */
   protected async keep(commits: string[], ...closures: Closure[]): Promise<Set<string>> {
     const { tx, access } = this, { projectId, workspaceId } = access, all = list(new Set([...commits, ...closures.flatMap(everything)]));
-    const fresh = rowsOf<{ sha: string }>(await tx.execute(sql`update workspace_objects set leased_until = null where workspace_id = ${workspaceId}::uuid and dropped_at is null and leased_until is not null and sha in ${all} returning sha`));
+    const fresh = rowsOf<{ sha: string }>(await tx.execute(sql`update workspace_objects set leased_until = null, dropped_at = null where workspace_id = ${workspaceId}::uuid and leased_until is not null and sha in ${all} returning sha`));
     if (projectId !== null && this.guest) await tx.execute(sql`update project_objects set leased_until = null where project_id = ${projectId}::uuid and leased_until is not null and sha in ${all}`);
     for (const closure of [...closures, { commits, folders: [], files: [] }]) for (const sha of await missingFrom(tx, access, closure)) this.absent.objects.add(sha);
     return new Set(fresh.map(({ sha }) => sha));

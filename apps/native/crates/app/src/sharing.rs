@@ -14,8 +14,8 @@ use pm_cloud_client::{
     Cloud, Error,
     person::Keys,
     shared::{
-        Answers, Arrived, Asked, Found, GuestChange, NotHere, Pull, Pulled, Push, Pushed, Sent, Settled,
-        Shared, State,
+        Answers, Arrived, Asked, Found, GuestChange, NotHere, Pull, Pulled, Push, Pushed, Removed, Sent,
+        Settled, Shared, State,
         render::Asking,
     },
     transfer::{Progress, Transfer},
@@ -29,7 +29,7 @@ use pm_cloud_client::{
 use pm_compat_runner::shared_mac::{By, Here, OpenProject, Window};
 use pm_kernel::Snapshot;
 use pm_model::Document;
-use pm_project_history::ProjectHistory;
+use pm_project_history::{BranchId, ObjectId, ProjectHistory};
 use pm_protocol::priority::ExportSettings;
 use pm_text::project_fonts::FontsLock;
 use std::{
@@ -81,6 +81,42 @@ pub enum Ask {
     Expose(Exposure),
     /// Asks someone in the project to render a composition as it is here.
     Render(Box<AskedRender>),
+    /// Goes on with another branch; what this one has is saved on it first.
+    Switch(BranchId),
+    /// Makes a branch at a version, or at what is open now, and goes there.
+    NewBranch(String, Option<ObjectId>),
+    /// Brings what the first has into the second, where the project is then:
+    /// `into` is "ours" in the answers.
+    Merge {
+        from: BranchId,
+        into: BranchId,
+        answers: Answers,
+    },
+    RenameBranch(BranchId, String),
+    /// For everyone who has it. Its versions stay in the history.
+    RemoveBranch(BranchId),
+    /// Reads which of those can be put back.
+    ReadRemovedBranches,
+    RestoreBranch(Removed),
+    /// Names a version for everyone in the project; `None` takes its name.
+    NameVersion(ObjectId, Option<String>),
+}
+impl Ask {
+    /// Whether it needs no account: this Mac's own history has it all.
+    fn alone(&self) -> bool {
+        matches!(
+            self,
+            Self::Finish
+                | Self::Switch(_)
+                | Self::NewBranch(..)
+                | Self::Merge { .. }
+                | Self::RenameBranch(..)
+                | Self::RemoveBranch(_)
+                | Self::ReadRemovedBranches
+                | Self::RestoreBranch(_)
+                | Self::NameVersion(..)
+        )
+    }
 }
 #[derive(Clone, Debug)]
 pub struct AskedRender {
@@ -105,6 +141,7 @@ pub enum Done {
     Found(Vec<Found>),
     Reconnected,
     GuestChanges(Vec<GuestChange>),
+    RemovedBranches(Vec<Removed>),
     Settled,
     /// Asked of the person; ask again with the answers.
     Question(Asked),
@@ -302,6 +339,7 @@ impl Window for Editor {
     }
     fn files_arrived(&self) {
         self.media.originals_arrived();
+        crate::versions::files_arrived();
     }
 }
 
@@ -349,16 +387,20 @@ impl Controller {
     pub(crate) fn sharing_name(&self) -> Option<String> {
         Some(self.session.as_ref()?.project.clone())
     }
-    /// What does an [`Ask`] on a worker and looks again after, and the
-    /// transfer to follow it by.
-    fn sharing_work(&self, cx: &mut App) -> Option<(Transfer, Box<Work>)> {
+    /// What does `ask` on a worker and looks again after, and the transfer to
+    /// follow it by.
+    fn sharing_work(&self, ask: &Ask, cx: &mut App) -> Option<(Transfer, Box<Work>)> {
         #[cfg(debug_assertions)]
         if let Some(made) = crate::collab::fake_project::project() {
             let transfer = Transfer::default();
             let follow = transfer.clone();
             return Some((transfer, Box::new(move |ask| (made.run(ask, &follow), made.check()))));
         }
-        let here = self.sharing(cx)?;
+        let Some(here) = self.sharing(cx) else {
+            let here = Here::alone(self.open_project().filter(|_| ask.alone())?);
+            let work = move |ask: &Ask| (here.shared(By::Agent, |shared| run(shared, ask)), Ok(None));
+            return Some((Transfer::default(), Box::new(work)));
+        };
         let transfer = here.transfer.clone();
         let work = move |ask: &Ask| {
             let done = here.shared(By::Person, |shared| run(shared, ask));
@@ -367,7 +409,8 @@ impl Controller {
         Some((transfer, Box::new(work)))
     }
     /// Starts `ask` for the open project; [`status`] says how it goes. False
-    /// when it can't be now: signed out, no file yet, or something runs.
+    /// when it can't be now: signed out for one that needs the cloud, no file
+    /// yet, or something runs.
     pub fn share(&mut self, ask: Ask, cx: &mut Context<Self>) -> bool {
         let Some(name) = self.sharing_name() else {
             return false;
@@ -375,7 +418,7 @@ impl Controller {
         if status(&name, cx).is_some_and(|status| status.running.is_some()) {
             return false;
         }
-        let Some((transfer, work)) = self.sharing_work(cx) else {
+        let Some((transfer, work)) = self.sharing_work(&ask, cx) else {
             return false;
         };
         let shown = cx.global_mut::<Sharing>().projects.entry(name.clone()).or_default();
@@ -568,13 +611,16 @@ impl Controller {
             .and_then(|project| cx.global_mut::<Sharing>().receiving.remove(project));
         let history = project.and_then(|id| ProjectHistory::open(&self.profile, &id).ok());
         let pull = history.as_ref().and_then(|history| history.pull().ok().flatten());
-        let arriving = history.is_some_and(|history| history.arriving().unwrap_or(false));
+        let arriving = history.as_ref().is_some_and(|history| history.arriving().unwrap_or(false));
         let answers = Answers::default();
         let receive = match receiving {
             Some(project) => Some(Ask::Receive(project, answers)),
             None => arriving.then_some(Ask::Pull(answers)),
         };
         let arriving = receive.is_some();
+        // Signed out, one that needs the cloud waits.
+        let finishes = crate::cloud::shared_account(cx).is_some()
+            || history.as_ref().is_some_and(pm_cloud_client::shared::left_here);
         match (pull, self.sharing_name()) {
             // It failed before: the person says whether to try again.
             (Some(pull), Some(name)) if pull.stuck() => {
@@ -584,7 +630,7 @@ impl Controller {
                 self.show_sync(cx);
                 cx.notify();
             }
-            (Some(_), _) if self.share(Ask::Finish, cx) => {}
+            (Some(_), _) if finishes && self.share(Ask::Finish, cx) => {}
             (None, _) if receive.is_some_and(|ask| self.share(ask, cx)) => {}
             _ => self.look_at_sharing(cx),
         }
@@ -663,6 +709,11 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
         Settled::Done => Done::Settled,
         Settled::Ask(asked) => Done::Question(asked),
     };
+    let pulled = |pulled| match pulled {
+        Pulled::Nothing => Done::UpToDate,
+        Pulled::Done(arrived) => Done::Pulled(arrived),
+        Pulled::Ask(asked) => Done::Question(asked),
+    };
     Ok(match ask {
         Ask::Push { answers, workspace } => {
             let workspace = workspace.as_ref();
@@ -673,16 +724,8 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
                 Pushed::PullFirst => Done::PullFirst,
             }
         }
-        Ask::Pull(answers) => match shared.pull(Pull { answers })? {
-            Pulled::Nothing => Done::UpToDate,
-            Pulled::Done(arrived) => Done::Pulled(arrived),
-            Pulled::Ask(asked) => Done::Question(asked),
-        },
-        Ask::Receive(project, answers) => match shared.receive(project, Pull { answers })? {
-            Pulled::Nothing => Done::UpToDate,
-            Pulled::Done(arrived) => Done::Pulled(arrived),
-            Pulled::Ask(asked) => Done::Question(asked),
-        },
+        Ask::Pull(answers) => pulled(shared.pull(Pull { answers })?),
+        Ask::Receive(project, answers) => pulled(shared.receive(project, Pull { answers })?),
         Ask::Finish => settled(shared.finish_pull()?),
         Ask::SetAside => {
             shared.history.set_aside()?;
@@ -707,6 +750,26 @@ fn run(shared: &Shared<'_>, ask: &Ask) -> pm_cloud_client::Result<Done> {
                 Asking::PushFirst => Done::PushFirst,
             }
         }
+        Ask::Switch(branch) => pulled(shared.switch(branch)?),
+        Ask::NewBranch(name, from) => pulled(shared.switch(&shared.make_branch(name, *from)?)?),
+        Ask::Merge { from, into, answers } => pulled(shared.merge(from, into, answers)?),
+        Ask::RenameBranch(branch, name) => {
+            shared.rename_branch(branch, name)?;
+            Done::Settled
+        }
+        Ask::RemoveBranch(branch) => {
+            shared.remove_branch(branch)?;
+            Done::Settled
+        }
+        Ask::ReadRemovedBranches => Done::RemovedBranches(shared.removed_branches()?),
+        Ask::RestoreBranch(branch) => {
+            shared.restore_branch(branch)?;
+            Done::Settled
+        }
+        Ask::NameVersion(version, name) => {
+            shared.name_version(*version, name.as_deref())?;
+            Done::Settled
+        }
     })
 }
 
@@ -715,7 +778,8 @@ pub(crate) struct ForAgents;
 static WANTED: OnceLock<async_channel::Sender<Wanted>> = OnceLock::new();
 /// An agent's call waiting to hear what is open and who is signed in.
 enum Wanted {
-    Project(String, std::sync::mpsc::SyncSender<Option<Here>>),
+    /// The open project with the account, or without one where that will do.
+    Project(String, bool, std::sync::mpsc::SyncSender<Option<(Here, InTurn)>>),
     Library(std::sync::mpsc::SyncSender<Option<pm_compat_runner::library_mac::OwnLibrary>>),
     /// The open project alone: its history needs no account.
     Open(String, std::sync::mpsc::SyncSender<Option<OpenProject>>),
@@ -723,6 +787,12 @@ enum Wanted {
     Account(String, std::sync::mpsc::SyncSender<Option<(Cloud, String, Link)>>),
     /// A sheet for the person. What they do comes back by its [`Told`].
     Sheet(String, serde_json::Value, Told),
+}
+/// An agent's push, pull or change of branch goes after the person's own of the same project,
+/// and before the files that come in the background, as theirs do.
+struct InTurn {
+    downloads: Arc<Mutex<()>>,
+    rest: Option<Transfer>,
 }
 /// Asks the main thread, for a worker.
 fn wanted<T>(of: impl FnOnce(std::sync::mpsc::SyncSender<Option<T>>) -> Wanted) -> Option<T> {
@@ -734,10 +804,11 @@ fn wanted<T>(of: impl FnOnce(std::sync::mpsc::SyncSender<Option<T>>) -> Wanted) 
 static ASKS: LazyLock<Asks> = LazyLock::new(Asks::default);
 /// How long one call waits for them; it can be made again.
 const ANSWER: Duration = Duration::from_secs(40);
+const NEEDS_FILE: &str = "This needs a project saved as a file and open in a window.";
 impl ForAgents {
     fn open(&self, project: &str) -> pm_mcp::Result<OpenProject> {
         wanted(|to| Wanted::Open(project.to_owned(), to))
-            .ok_or_else(|| pm_mcp::Error::invalid("This needs a project saved as a file and open in a window."))
+            .ok_or_else(|| pm_mcp::Error::invalid(NEEDS_FILE))
     }
 }
 impl pm_mcp::sharing::Sharing for ForAgents {
@@ -767,13 +838,17 @@ impl pm_mcp::sharing::Sharing for ForAgents {
                 return Ok(said);
             }
             "restore_version" => return crate::collab::history::restore_now(&self.open(project)?, args).map_err(invalid),
-            "project_history" if args["op"] == "versions" => {
+            "project_history" if matches!(args["op"].as_str(), Some("versions" | "branches" | "changes")) => {
                 let open = self.open(project)?;
                 if args["extension"].is_string() {
                     return crate::collab::history::extension_versions(&open, args).map_err(invalid);
                 }
                 let history = ProjectHistory::open(&open.profile, &open.project).map_err(|e| invalid(e.to_string()))?;
-                return pm_compat_runner::shared_tools::versions(&history, args);
+                return match args["op"].as_str() {
+                    Some("branches") => pm_compat_runner::shared_tools::branches(&history),
+                    Some("changes") => pm_compat_runner::shared_tools::changes(&history, args),
+                    _ => pm_compat_runner::shared_tools::versions(&history, args),
+                };
             }
             _ => {}
         }
@@ -783,12 +858,20 @@ impl pm_mcp::sharing::Sharing for ForAgents {
             })?;
             return crate::library_sync::for_agent(library, args);
         }
-        let here = wanted(|here| Wanted::Project(project.to_owned(), here))
-            .ok_or_else(|| {
-                pm_mcp::Error::invalid(
-                    "Sharing needs a project saved as a file, open in a window, and a signed-in account.",
-                )
-            })?;
+        // This Mac's own history has it all for these: they need no account.
+        let alone = matches!(tool, "change_branch" | "name_version");
+        let (here, turn) = wanted(|here| Wanted::Project(project.to_owned(), alone, here)).ok_or_else(|| {
+            invalid(match alone {
+                true => NEEDS_FILE.into(),
+                false => "Sharing needs a project saved as a file, open in a window, and a signed-in account.".into(),
+            })
+        })?;
+        let _one = matches!(tool, "push_project" | "pull_project" | "change_branch").then(|| {
+            if let Some(rest) = &turn.rest {
+                rest.cancel();
+            }
+            turn.downloads.lock()
+        });
         let mut said = None;
         let done = here.shared(By::Agent, |shared| {
             said = Some(pm_compat_runner::shared_tools::call(shared, tool, args));
@@ -810,9 +893,18 @@ fn serve_agents(cx: &mut App) {
                 Wanted::Library(to) => {
                     let _ = to.send(crate::library_sync::here(cx));
                 }
-                Wanted::Project(project, to) => {
+                Wanted::Project(project, alone, to) => {
                     let editor = agent::editor(&project, cx);
-                    let _ = to.send(editor.and_then(|editor| editor.update(cx, |c, cx| c.sharing(cx))));
+                    let here = editor.and_then(|editor| {
+                        let here = editor.update(cx, |c, cx| {
+                            let open = || c.open_project().filter(|_| alone).map(Here::alone);
+                            c.sharing(cx).or_else(open)
+                        })?;
+                        let name = editor.read(cx).sharing_name()?;
+                        let shown = cx.global_mut::<Sharing>().projects.entry(name).or_default();
+                        Some((here, InTurn { downloads: shown.downloads.clone(), rest: shown.rest.clone() }))
+                    });
+                    let _ = to.send(here);
                 }
                 Wanted::Open(project, to) => {
                     let editor = agent::editor(&project, cx);

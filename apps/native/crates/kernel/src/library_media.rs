@@ -18,7 +18,14 @@ pub const DIR: &str = "Media Store";
 /// the project file already embeds, or one missing or the wrong size in the
 /// store, is left alone. Bytes the first launch classified as a proxy whose
 /// original is gone stay marked as such ([`MediaTable::insert_proxy_only`]).
-pub(crate) fn hydrate(root: &Node, history: &crate::History, media: &mut MediaTable, store: &Path) {
+/// Returns the ids of the assets it did that for.
+pub(crate) fn hydrate(
+    root: &Node,
+    history: &crate::History,
+    media: &mut MediaTable,
+    store: &Path,
+) -> Vec<String> {
+    let mut found = vec![];
     let mut wanted: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     if let Some(NodeKind::Object(assets)) = root.get("assets").map(Node::kind) {
         for (id, asset) in assets.iter() {
@@ -60,7 +67,9 @@ pub(crate) fn hydrate(root: &Node, history: &crate::History, media: &mut MediaTa
         } else {
             media.insert(entry);
         }
+        found.push(id);
     }
+    found
 }
 
 /// Asset records an undo step would put back: `assets.<id>` leaves, and any

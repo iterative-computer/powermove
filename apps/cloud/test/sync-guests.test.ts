@@ -6,7 +6,7 @@ import { projectGuests, projects, subscriptions } from '../src/db/schema';
 import { runGc } from '../src/gc';
 import type { Data } from '../src/db/client';
 import { withData } from './db';
-import { bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, source, studio, type Files, type Made, type Studio } from './sync-fixture';
+import { avatarOf, bytesOf, commitOf, extensionId, lineOf, lock, mediaForm, pushed, source, studio, type Files, type Made, type Studio } from './sync-fixture';
 
 type Who = Studio['owner'];
 const refs = (who: Who, project: string) => who.ask('GET', `/v2/projects/${project}/refs`).then((r) => r.body);
@@ -35,7 +35,7 @@ test('a guest reads an extension only once a person said yes to it, and then as 
   const s = await studio(data), v1 = await lineOf(source('glow', 'one')), film = await commitOf({ a: '1', ...lock({ [glow]: { id: 'glow', tree: v1.tree } }) });
   const moves = { also: v1.objects, extensions: [line(glow, 'glow', null, v1.commit)] };
   const asked = await pushed(s.member, s.film, null, film, moves);
-  expect(asked).toEqual({ status: 409, body: { error: { code: 'needs_yes', exposures: [{ projectId: s.film, name: 'film', guests: [{ id: s.guest.id, name: 'Jude', invited: false }], extensions: [{ id: glow, extensionId: 'glow', tree: v1.tree }], open: [] }] } } });
+  expect(asked).toEqual({ status: 409, body: { error: { code: 'needs_yes', exposures: [{ projectId: s.film, name: 'film', guests: [{ id: s.guest.id, name: 'Jude', avatar: await avatarOf(data, s.guest.id), invited: false }], extensions: [{ id: glow, extensionId: 'glow', tree: v1.tree }], open: [] }] } } });
   expect((await pushed(s.member, s.film, null, film, { ...moves, withhold: true })).body.project).toMatchObject({ commit: film.commit, waiting: false });
   // Until then the guest has nothing new, can't get at it, and can't push past it.
   expect(await refs(s.guest, s.film)).toMatchObject({ project: null, extensions: [] });
@@ -316,4 +316,45 @@ test('an extension’s id is the workspace’s that made it', () => withData(asy
   const bring = async (id: string) => pushed(s.stranger, s.other, null, await commitOf(lock({ [id]: { id: 'other', tree: v.tree, held: { base: null } } })), { also: v.objects.filter(({ sha }) => sha !== v.commit) });
   expect((await bring(fire)).body.error).toEqual({ code: 'bad_extension', extensions: [fire] });
   expect((await bring(extensionId(4))).status).toBe(200);
+}));
+
+test('an extension a guest was given in one project is for a member to say yes to in another; their own never is', () => withData(async (data) => {
+  const s = await studio(data), second = await s.person('second'), one = await commitOf({ a: '1' }), v1 = await lineOf(source('rig', 'one')), v2 = await lineOf(source('rig', 'two'));
+  await data.db.insert(projectGuests).values([{ projectId: s.other, userId: s.guest.id }, { projectId: s.film, userId: second.id }]);
+  const holds = (text: string, held: Record<string, { extensionId: string; tree: string }>, parent?: Made) => commitOf({ a: text, ...lock(Object.fromEntries(Object.entries(held).map(([id, { extensionId, tree }]) => [id, { id: extensionId, tree, held: { base: null } }]))) }, parent && [parent.commit]);
+  const theirs = { [rig]: { extensionId: 'rig', tree: v1.tree } }, there = await holds('1', theirs);
+  expect((await pushed(s.member, s.other, null, there, { also: v1.objects, withhold: true })).status).toBe(200);
+  await pushed(s.owner, s.film, null, one);
+  const named = await holds('2', theirs, one), next = await holds('3', { [rig]: { extensionId: 'rig', tree: v2.tree } }, named);
+  expect((await pushed(s.guest, s.film, one.commit, named, { also: v1.objects })).status).toBe(200);
+  expect((await refs(second, s.film)).project).toMatchObject({ commit: one.commit, waiting: true });
+  expect(code(await pushed(s.member, s.film, named.commit, next, { also: v2.objects }))).toEqual([409, 'needs_yes']);
+  expect((await pushed(s.member, s.film, named.commit, next, { also: v2.objects, withhold: true })).status).toBe(200);
+  expect(await reads(second, s.film, v2.tree)).toBe(false);
+
+  // What they made themselves asks nobody, here or in the next project they bring it to, until someone else's work is in it.
+  const m1 = await commitOf(source('mine', 'one')), m2 = await commitOf(source('mine', 'two')), m3 = await commitOf(source('mine', 'three')), f1 = await commitOf(source('fire', 'one')), f2 = await commitOf(source('fire', 'two')), s1 = await commitOf(source('spark', 'one')), spark = extensionId(4), sparks = { extensionId: 'spark', tree: s1.tree }, mine = { extensionId: 'mine', tree: m1.tree }, fires = { extensionId: 'fire', tree: f1.tree };
+  const first = await holds('2', { ...theirs, [glow]: mine }, there), again = await holds('3', { ...theirs, [glow]: { ...mine, tree: m2.tree }, [fire]: fires, [spark]: sparks }, first), third = await s.person('third');
+  await data.db.insert(projectGuests).values({ projectId: s.other, userId: third.id });
+  await expose(s.owner, s.other, [s.guest.id, third.id], [{ id: rig, tree: v1.tree }]);
+  expect((await pushed(s.guest, s.other, there.commit, first, { also: m1.objects })).status).toBe(200);
+  expect(await reads(third, s.other, m1.tree)).toBe(true);
+  expect((await pushed(s.guest, s.other, first.commit, again, { also: [...m2.objects, ...f1.objects, ...s1.objects] })).status).toBe(200);
+  const [project] = await data.db.insert(projects).values({ workspaceId: s.workspace, documentId: 'last', name: 'last' }).returning(), last = project!.id, start = await commitOf({ a: '1' });
+  await data.db.insert(projectGuests).values([{ projectId: last, userId: s.guest.id }, { projectId: last, userId: third.id }]);
+  await pushed(s.owner, last, null, start);
+  const brought = await holds('2', { [glow]: mine }, start), edited = await holds('3', { [glow]: { ...mine, tree: m3.tree } }, brought);
+  expect((await pushed(s.guest, last, start.commit, brought, { also: m1.objects })).status).toBe(200);
+  expect((await pushed(s.member, last, brought.commit, edited, { also: m3.objects })).status).toBe(200);
+  expect(await reads(third, last, m3.tree)).toBe(true);
+  const after = await holds('4', { ...theirs, [glow]: { ...mine, tree: m2.tree }, [fire]: { ...fires, tree: f2.tree } }, again);
+  expect((await pushed(s.member, s.other, again.commit, after, { also: f2.objects })).status).toBe(200);
+  const both = await holds('4', { [glow]: { ...mine, tree: m3.tree }, [fire]: fires }, edited);
+  expect((await pushed(s.guest, last, edited.commit, both, { also: f1.objects })).status).toBe(200);
+  expect((await s.owner.ask('GET', `/v2/projects/${last}/exposure`)).body).toMatchObject({ open: [{ id: glow }], extensions: [{ id: fire }] });
+  // Nor does a guest bring what another one made.
+  const all = await holds('5', { [glow]: { ...mine, tree: m3.tree }, [fire]: fires, [spark]: sparks }, both);
+  await expose(s.owner, last, [s.guest.id, third.id].sort(), [{ id: fire, tree: f1.tree }]);
+  expect((await pushed(third, last, both.commit, all, { also: s1.objects })).status).toBe(200);
+  expect((await s.owner.ask('GET', `/v2/projects/${last}/exposure`)).body.extensions).toMatchObject([{ id: spark }]);
 }));

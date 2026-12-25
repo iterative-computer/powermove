@@ -151,6 +151,17 @@ pub fn split(project: &Value) -> Result<Split, TreeError> {
     split_with(project, &Facts::default())
 }
 
+/// An open project as its versions hold it: `known` has what the document
+/// doesn't, the hashes of the originals it links to and their small copies.
+pub fn split_known(project: &Value, known: &Files) -> Result<Split, TreeError> {
+    let facts = Facts {
+        assets: media(known)?,
+        proxies: proxies(known)?,
+        ..Facts::default()
+    };
+    split_with(project, &facts)
+}
+
 /// [`split`], with the hashes of bytes the document only links to.
 pub fn split_with(project: &Value, facts: &Facts) -> Result<Split, TreeError> {
     let owned;
@@ -1013,6 +1024,8 @@ impl Sequence {
         let width = self.padding as usize;
         format!("{}{number:0width$}{}", self.prefix, self.suffix)
     }
+    /// How the bytes of such a file begin, which is what it is known by.
+    pub const LOCAL: &[u8; 26] = b"{\"powermoveImageSequence\":";
     /// What the file of a sequence read in place says: the folder, and the
     /// sequence with no frames looked for yet. `None` when `bytes` are not
     /// such a file.

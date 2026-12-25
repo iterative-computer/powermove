@@ -3,19 +3,19 @@
    again what the last one found, since between them people leave, extensions are blocked and files are taken out. */
 import { sql, type SQL } from 'drizzle-orm';
 import type { z } from 'zod';
-import type { RenderFailure, RenderRequest, Renders, Stamp } from '@powermove/registry/wire';
+import type { Avatar, RenderFailure, RenderRequest, Renders, Stamp } from '@powermove/registry/wire';
 import { notFound, projectAccess, requireHosting, type Caller, type ProjectAccess } from '../access';
 import type { Data, Db } from '../db/client';
 import { list, rows, rowsOf } from '../db/list';
 import type { LockedExtension, LockedRelease } from '../db/schema';
 import { keepMedia, takeMedia } from '../media/store';
 import { closureOf, mediaIn } from '../objects/closure';
-import { calledSql, named, record, tell, within, type NoticeKind } from '../people';
+import { avatarSql, calledSql, named, record, tell, within, type NoticeKind } from '../people';
 import { syncError, V2Error } from '../v2-error';
 import { assetsIn } from './proxies';
 import { blockedTrees } from './blocks';
 import { about, still } from './push';
-import { guestsOn, iso, knownTo, projectRef, stampColumns, stampOf, type Branch, type StampRow } from './refs';
+import { guestsOn, iso, knownTo, projectRef, stampColumns, stampOf, stillTold, type Branch, type KnownRow } from './refs';
 
 type Body<K extends 'Ask' | 'Accept' | 'Fail'> = z.infer<(typeof Renders)[K]['Req']>['body'];
 type Asked = Body<'Ask'>;
@@ -38,20 +38,21 @@ const guestsRead = (projectId: SQL, commit: SQL) => sql`exists (select 1 from pr
 
 interface Row {
   id: string; project_id: string; commit: string; comp: string; settings: RenderRequest['settings']; extensions: (LockedExtension | LockedRelease)[]; state: RenderRequest['state'];
-  asked_by: string | null; asked_of: string | null; from_name: string | null; to_name: string | null; from_known: boolean; to_known: boolean; drive: string[]; drawn: number; failure: { reason: RenderFailure; media: string[] } | null;
+  asked_by: string | null; asked_of: string | null; from_name: string | null; to_name: string | null; from_avatar: Avatar | null; to_avatar: Avatar | null; from_known: boolean; to_known: boolean; drive: string[]; drawn: number; failure: { reason: RenderFailure; media: string[] } | null;
   asked_at: string; expires_at: string; answered_at: string | null; ended_at: string | null; video: string | null; video_size: string | null; video_state: string | null;
 }
-/** The requests the caller may see: a member all of the project's, a guest their own and finished videos of versions they read. */
+/** The requests the caller may see: a member all of the project's, a guest their own and finished videos of versions they read
+    and are still told of. */
 async function requests(db: Db, access: ProjectAccess, userId: string, id?: string): Promise<Row[]> {
   const party = sql`${userId} in (r.asked_by, r.asked_of)`, guest = access.as === 'guest';
   const known = (user: SQL) => guest ? sql`coalesce(${party} or ${knownTo(access, user)}, false)` : sql`true`;
   return rowsOf<Row>(await db.execute(sql`select r.id, r.project_id, r.commit, r.comp, r.settings, r.extensions, r.asked_by, r.asked_of, to_jsonb(r.drive) as drive, r.drawn, r.failure, r.video,
       ${stateNow} as state,
-      ${calledSql(sql`r.asked_by`)} as from_name, ${calledSql(sql`r.asked_of`)} as to_name, ${known(sql`r.asked_by`)} as from_known, ${known(sql`r.asked_of`)} as to_known,
+      ${calledSql(sql`r.asked_by`)} as from_name, ${calledSql(sql`r.asked_of`)} as to_name, ${avatarSql(sql`r.asked_by`)} as from_avatar, ${avatarSql(sql`r.asked_of`)} as to_avatar, ${known(sql`r.asked_by`)} as from_known, ${known(sql`r.asked_of`)} as to_known,
       ${iso(sql`r.asked_at`)} as asked_at, ${iso(sql`r.expires_at`)} as expires_at, ${iso(sql`r.answered_at`)} as answered_at, ${iso(sql`r.ended_at`)} as ended_at, m.size as video_size, m.state::text as video_state
     from render_requests r left join project_media m on m.project_id = r.project_id and m.sha256 = r.video
     where r.project_id = ${access.projectId}::uuid ${id === undefined ? sql`` : sql`and r.id = ${id}::uuid`}
-      ${guest ? sql`and (${party} or r.state = 'done' and ${guestsRead(sql`r.project_id`, sql`r.commit`)})` : sql``}
+      ${guest ? sql`and (${party} or r.state = 'done' and ${guestsRead(sql`r.project_id`, sql`r.commit`)} and ${stillTold(access, userId, sql`r.commit`)})` : sql``}
     order by r.asked_at desc, r.id limit 200`));
 }
 
@@ -62,11 +63,11 @@ async function toRequests(db: Db, access: ProjectAccess, found: Row[]): Promise<
   const told = access.as !== 'guest' || !versions.length ? null : new Set(rowsOf<{ id: string; tree: string }>(await db.execute(sql`select r.id, r.tree from ${rows(versions.map(({ id, tree }) => ({ id, tree })), 'id text, tree text')}
     join project_extensions pe on pe.project_id = ${access.projectId}::uuid and pe.id = r.id and pe.guests where ${guestsRead(sql`pe.project_id`, sql`r.tree`)}`)).map(({ id, tree }) => `${id} ${tree}`));
   // Whose changes a version carries now, and carried when it was asked for: accepted since, it still runs as it was sent.
-  const now = versions.length ? await marks(db, access.projectId, versions) : new Map<string, LockedExtension['guests']>();
+  const now = versions.length ? await marks(db, access, versions) : new Map<string, LockedExtension['guests']>();
   const guests = list(new Set([...versions.flatMap((one) => one.guests), ...[...now.values()].flat()].flatMap(({ id }) => id ?? [])));
-  const names = new Map(versions.length ? rowsOf<{ id: string; name: string; known: boolean }>(await db.execute(sql`select u.id, ${calledSql(sql`u.id`)} as name, ${knownTo(access, sql`u.id`)} as known from "user" u where u.id in ${guests}`)).map((row) => [row.id, row]) : []);
-  const stamp = (guest: LockedExtension['guests'][number]): Stamp => stampOf({ user_id: guest.id, user_name: names.get(guest.id ?? '')?.name ?? null, role: 'guest', at: guest.at }, names.get(guest.id ?? '')?.known ?? false);
-  const person = (id: string | null, name: string | null, known: boolean) => id !== null && known ? { id, name: name ?? '' } : null;
+  const names = new Map(versions.length ? rowsOf<{ id: string; name: string; avatar: Avatar; known: boolean }>(await db.execute(sql`select u.id, ${calledSql(sql`u.id`)} as name, u.avatar, ${knownTo(access, sql`u.id`)} as known from "user" u where u.id in ${guests}`)).map((row) => [row.id, row]) : []);
+  const stamp = (guest: LockedExtension['guests'][number]): Stamp => stampOf({ user_id: guest.id, user_name: names.get(guest.id ?? '')?.name ?? null, user_avatar: names.get(guest.id ?? '')?.avatar ?? null, role: 'guest', at: guest.at }, names.get(guest.id ?? '')?.known ?? false);
+  const person = (id: string | null, name: string | null, avatar: Avatar | null, known: boolean) => id !== null && known ? { id, name: name ?? '', avatar: avatar ?? undefined } : null;
   return found.map((row) => ({
     id: row.id, projectId: row.project_id, commit: row.commit, comp: row.comp, settings: row.settings,
     extensions: row.extensions.filter((one) => isRelease(one) || !told || told.has(`${one.id} ${one.tree}`)).map((one) => {
@@ -74,14 +75,14 @@ async function toRequests(db: Db, access: ProjectAccess, found: Row[]): Promise<
       const carries = one.guests.length ? one.guests : now.get(`${one.id} ${one.tree}`) ?? [];
       return { id: one.id, extensionId: one.extensionId, tree: one.tree, guests: carries.map(stamp), blocked: blocked.has(one.tree) };
     }),
-    from: person(row.asked_by, row.from_name, row.from_known), to: person(row.asked_of, row.to_name, row.to_known), state: row.state,
+    from: person(row.asked_by, row.from_name, row.from_avatar, row.from_known), to: person(row.asked_of, row.to_name, row.to_avatar, row.to_known), state: row.state,
     askedAt: row.asked_at, expiresAt: row.expires_at, answeredAt: row.answered_at, endedAt: row.ended_at, drive: row.drive, drawn: row.drawn, failure: row.failure,
     video: row.video === null ? null : { sha256: row.video, size: Number(row.video_size ?? 0), state: row.video_state === 'stored' ? 'stored' : 'removed' },
   }));
 }
 /** Everyone whose unaccepted change each of these versions of the project carries. */
-const marks = async (db: Db, projectId: string, versions: { tree: string }[]): Promise<Map<string, LockedExtension['guests']>> =>
-  new Map([...await guestsOn(db, projectId, versions.map(({ tree }) => tree))].map(([name, all]) => [name, all.map(({ user_id, at }) => ({ id: user_id, at }))]));
+const marks = async (db: Db, access: ProjectAccess, versions: { tree: string }[]): Promise<Map<string, LockedExtension['guests']>> =>
+  new Map([...await guestsOn(db, access, versions.map(({ tree }) => tree))].map(([name, all]) => [name, all.map(({ user_id, at }) => ({ id: user_id, at }))]));
 
 export const listRenders = async (db: Db, access: ProjectAccess, userId: string) => toRequests(db, access, await requests(db, access, userId));
 /** One request the caller may see, or a 404. */
@@ -96,9 +97,9 @@ const dto = async (db: Db, access: ProjectAccess, userId: string, id: string) =>
 async function absentFrom(db: Db, access: ProjectAccess, userId: string, commit: string) {
   const [version] = rowsOf<{ tree: string }>(await db.execute(sql`select tree from object_links where sha = ${commit}`));
   const { files } = await closureOf(db, access, [version!.tree]), names = new Map((await assetsIn(db, files)).flatMap(({ name, originals, proxy }) => [...originals, ...(proxy ? [proxy] : [])].map((sha256) => [sha256, name] as const)));
-  return rowsOf<StampRow & { sha256: string; size: string; state: 'drive' | 'removed' }>(await db.execute(sql`select m.sha256, m.size, m.state, ${stampColumns(sql`m.by`, sql`m.role`, sql`m.at`)} from project_media m
+  return rowsOf<KnownRow & { sha256: string; size: string; state: 'drive' | 'removed' }>(await db.execute(sql`select m.sha256, m.size, m.state, ${knownTo(access, sql`m.by`)} as known, ${stampColumns(sql`m.by`, sql`m.role`, sql`m.at`)} from project_media m
     where m.project_id = ${access.projectId}::uuid and m.state <> 'stored' and m.sha256 in ${list(await mediaIn(db, access, files))} order by m.sha256`))
-    .map((row) => ({ sha256: row.sha256, size: Number(row.size), state: row.state, name: names.get(row.sha256) ?? '', by: stampOf(row), yours: row.state === 'drive' && row.user_id === userId }));
+    .map((row) => ({ sha256: row.sha256, size: Number(row.size), state: row.state, name: names.get(row.sha256) ?? '', by: stampOf(row, row.known), yours: row.state === 'drive' && row.user_id === userId }));
 }
 export async function readRender(db: Db, access: ProjectAccess, userId: string, id: string) {
   const row = await one(db, access, userId, id);
@@ -109,14 +110,14 @@ export async function readRender(db: Db, access: ProjectAccess, userId: string, 
 export async function renderPeople(db: Db, access: ProjectAccess, userId: string, branch: Branch) {
   const ref = await projectRef(db, access.projectId, branch), commit = access.as === 'guest' ? ref?.guestCommit : ref?.commit;
   if (!commit) return { commit: null, people: [], absent: [] };
-  const people = rowsOf<{ id: string; name: string; as: Stamp['as']; seen: 'now' | 'day' | 'week' | null }>(await db.execute(sql`select u.id, ${calledSql(sql`u.id`)} as name, p.as,
+  const people = rowsOf<{ id: string; name: string; avatar: Avatar; as: Stamp['as']; seen: 'now' | 'day' | 'week' | null }>(await db.execute(sql`select u.id, ${calledSql(sql`u.id`)} as name, u.avatar, p.as,
       case when s.at > now() - interval '6 minutes' then 'now' when s.at > now() - interval '1 day' then 'day' when s.at > now() - interval '7 days' then 'week' end as seen
     from (select m.user_id, m.role::text as as from workspace_members m where m.workspace_id = ${access.workspaceId}::uuid
       union all select g.user_id, 'guest' from project_guests g where g.project_id = ${access.projectId}::uuid and ${guestsRead(sql`g.project_id`, sql`${commit}`)}
         and not exists (select 1 from workspace_members m where m.workspace_id = ${access.workspaceId}::uuid and m.user_id = g.user_id)) p
     join "user" u on u.id = p.user_id left join account_seen s on s.user_id = u.id
     where u.id <> ${userId} and (p.as = 'owner' or ${knownTo(access, sql`u.id`)}) order by s.at desc nulls last, name, u.id`));
-  return { commit, people: people.map(({ id, name, as, seen }) => ({ user: { id, name }, as, seen })), absent: await absentFrom(db, access, userId, commit) };
+  return { commit, people: people.map(({ id, name, avatar, as, seen }) => ({ user: { id, name, avatar }, as, seen })), absent: await absentFrom(db, access, userId, commit) };
 }
 
 const readsVersion = async (db: Db, access: ProjectAccess, commit: string): Promise<boolean> => rowsOf(await db.execute(sql`select 1 from project_commits c where c.project_id = ${access.projectId}::uuid and c.sha = ${commit} and c.retired_at is null
@@ -161,7 +162,7 @@ export async function askRender(data: Data, caller: Caller, projectId: string, a
     if (own.length || theirs.length || version) throw syncError({ code: 'render_refused', version, extensions: [...own, ...theirs] });
     within('renders', rowsOf<{ open: number }>(await tx.execute(sql`select count(*)::int as open from render_requests r where r.asked_by = ${userId} and ${isOpen}`))[0]!.open);
 
-    const marked = await marks(tx, projectId, asked.extensions.flatMap((one) => 'tree' in one ? [one] : []));
+    const marked = await marks(tx, access, asked.extensions.flatMap((one) => 'tree' in one ? [one] : []));
     const extensions = asked.extensions.map((one) => 'tree' in one ? { ...one, guests: marked.get(`${one.id} ${one.tree}`) ?? [] } : one) satisfies (LockedExtension | LockedRelease)[];
     await tx.execute(sql`insert into render_requests (id, project_id, commit, comp, settings, extensions, asked_by, asked_of, expires_at)
       values (${asked.id}::uuid, ${projectId}::uuid, ${asked.commit}, ${asked.comp}, ${JSON.stringify(asked.settings)}::jsonb, ${JSON.stringify(extensions)}::jsonb, ${userId}, ${asked.to}, now() + ${week})`);

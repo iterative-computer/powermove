@@ -37,18 +37,25 @@ async function hashed(kind: 'support' | 'support-visit', secret: string): Promis
 }
 const siteOf = (env: CloudflareBindings) => env.SUPPORT_SITE_URL ?? SITE;
 
-/** Deletes a verification row as it is read, only while unexpired: whatever it held, once. */
-async function take(c: Context<Env>, id: string): Promise<string | null> {
+/** Whose sign-in a ticket or a visit comes from. It ends with that sign-in. */
+interface From { userId: string; sessionId: string }
+const keep = (c: Context<Env>, id: string, { userId, sessionId }: From, seconds: number) => c.var.data.db.insert(verification).values({ id, identifier: id, value: `${userId} ${sessionId}`, expiresAt: new Date(Date.now() + seconds * 1000) });
+/** Deletes what was kept as it is read, only while unexpired: whose it is, once. */
+async function take(c: Context<Env>, id: string): Promise<From | null> {
   const [row] = await c.var.data.db.delete(verification).where(and(eq(verification.id, id), gt(verification.expiresAt, new Date())))
     .returning({ value: verification.value });
-  return row?.value ?? null;
+  const [userId, sessionId] = row?.value.split(' ') ?? [];
+  if (!userId || !sessionId) return null;
+  const [there] = await c.var.data.db.select({ userId: sessionTable.userId, sessionId: sessionTable.id }).from(sessionTable)
+    .where(and(eq(sessionTable.id, sessionId), eq(sessionTable.userId, userId), gt(sessionTable.expiresAt, new Date()))).limit(1);
+  return there ?? null;
 }
 
 /** The person the site signs in: id, email and name from our own user row. */
 async function person(c: Context<Env>, userId: string) {
-  const [account] = await c.var.data.db.select({ id: user.id, name: user.name, email: user.email, image: user.image }).from(user).where(eq(user.id, userId)).limit(1);
+  const [account] = await c.var.data.db.select({ id: user.id, name: user.name, email: user.email }).from(user).where(eq(user.id, userId)).limit(1);
   if (!account) return null;
-  return { id: account.id, name: account.name, email: account.email, ...(account.image?.startsWith('https://') && { avatarUrl: account.image }) };
+  return { id: account.id, name: account.name, email: account.email };
 }
 
 function cookieOf(c: Context<Env>, name: string): string | null {
@@ -66,8 +73,8 @@ const visitCookie = (value: string, maxAge: number) => `${VISIT_COOKIE}=${value}
 async function browserUser(c: Context<Env>): Promise<{ userId: string; spent?: string } | null> {
   const visit = cookieOf(c, VISIT_COOKIE);
   if (visit && /^[A-Za-z0-9_-]{43}$/.test(visit)) {
-    const userId = await take(c, await hashed('support-visit', visit));
-    if (userId) return { userId, spent: visitCookie('', 0) };
+    const from = await take(c, await hashed('support-visit', visit));
+    if (from) return { userId: from.userId, spent: visitCookie('', 0) };
   }
   const cookie = c.req.header('Cookie');
   if (!cookie) return null;
@@ -130,7 +137,7 @@ export const support = new Hono<Env>()
     await enforce(c, 'support_ticket_user', session.userId);
     const ticket = random();
     const id = await hashed('support', ticket);
-    await c.var.data.db.insert(verification).values({ id, identifier: id, value: session.userId, expiresAt: new Date(Date.now() + TICKET_SECONDS * 1000) });
+    await keep(c, id, { userId: session.userId, sessionId: session.id }, TICKET_SECONDS);
     c.header('Cache-Control', 'no-store');
     return c.json({ ticket, expiresIn: TICKET_SECONDS });
   })
@@ -153,11 +160,11 @@ const site=${site};const match=location.hash.match(/^#ticket=([A-Za-z0-9_-]{43})
     await enforce(c, 'support_site_ip', clientIp(c));
     const body = await c.req.json().catch(() => null) as { ticket?: unknown } | null;
     const ticket = body?.ticket;
-    const userId = typeof ticket === 'string' && /^[A-Za-z0-9_-]{43}$/.test(ticket) ? await take(c, await hashed('support', ticket)) : null;
-    if (!userId) return c.json({ signedIn: false });
+    const from = typeof ticket === 'string' && /^[A-Za-z0-9_-]{43}$/.test(ticket) ? await take(c, await hashed('support', ticket)) : null;
+    if (!from) return c.json({ signedIn: false });
     const visit = random();
     const id = await hashed('support-visit', visit);
-    await c.var.data.db.insert(verification).values({ id, identifier: id, value: userId, expiresAt: new Date(Date.now() + VISIT_SECONDS * 1000) });
+    await keep(c, id, from, VISIT_SECONDS);
     c.header('Set-Cookie', visitCookie(visit, VISIT_SECONDS));
     return c.json({ signedIn: true });
   })

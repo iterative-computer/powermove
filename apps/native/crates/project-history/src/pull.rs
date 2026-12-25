@@ -18,10 +18,10 @@
 //! A step may be run again after a crash in it, or after it was done, so each
 //! must come out the same when it finds its work done already.
 use crate::{
-    CLOUD, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, share::squashed, storage,
+    BranchId, Error, Fault, ProjectHistory, Result, SavedFile, all, fault, share::squashed, storage,
     undone::Brought, write_whole,
 };
-use pm_ext_history::{Lock, ObjectId};
+use pm_ext_history::{Lock, ObjectId, repo::Repo};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -41,9 +41,13 @@ pub struct Pull {
     /// The version the project moves to: the cloud's, or the merge with it.
     #[serde(with = "id")]
     pub to: ObjectId,
-    /// The cloud's newest version.
-    #[serde(with = "id")]
-    pub cloud: ObjectId,
+    /// The cloud's newest version; `None` when nothing came from there: a
+    /// branch was merged, or switched to.
+    #[serde(default, with = "id::option")]
+    pub cloud: Option<ObjectId>,
+    /// The branch this Mac is on from then on, `to` being its newest version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<BranchId>,
     /// The undo step's name ("Pulled 3 changes from Sam").
     pub label: String,
     #[serde(flatten)]
@@ -123,12 +127,12 @@ impl Stage<'_> {
     pub fn ready(
         self,
         to: ObjectId,
-        cloud: ObjectId,
+        cloud: impl Into<Option<ObjectId>>,
         label: &str,
         brought: Brought,
         writes: serde_json::Value,
     ) -> Result<Pull> {
-        let history = self.history;
+        let (history, cloud) = (self.history, cloud.into());
         let _held = history.lock()?;
         let repo = history.existing()?;
         if history.head()? != self.from {
@@ -142,25 +146,58 @@ impl Stage<'_> {
         // The cloud's history was started again: nothing of the old one leads
         // to it, and what this Mac had goes on from it.
         let last = history.cloud_head()?;
-        let again = match last {
-            Some(last) => history.merge_base(last, cloud)?.is_none(),
-            None => false,
+        let again = match (last, cloud) {
+            (Some(last), Some(cloud)) => history.merge_base(last, cloud)?.is_none(),
+            _ => false,
         };
-        if !forward(to, Some(cloud))?
-            || !again && (!forward(to, self.from)? || !forward(cloud, last)?)
-        {
+        let on = match cloud {
+            Some(cloud) => forward(cloud, last)?,
+            None => true,
+        };
+        let goes_on = forward(to, self.from)? || self.from.is_some() && repo.named(&squashed(to))? == self.from;
+        if !forward(to, cloud)? || !again && (!goes_on || !on) {
             return Err(storage("a pull must move the history forward"));
         }
         let new = |id: ObjectId| -> Result<()> {
             Ok(repo.flush(repo.version(id)?.tree, self.from, id)?)
         };
         new(to)?;
-        new(cloud)?;
-        flush_folder(&history.staged())?;
+        cloud.map(new).transpose()?;
+        self.journal(to, cloud, None, label, brought, writes)
+    }
+    /// The same for going over to another branch: the project becomes `to`,
+    /// its newest version or one that goes on from that, and the versions made
+    /// from then on are on it. What was saved on this one stays its newest.
+    /// Refused when either moved since.
+    pub fn switch(self, branch: &BranchId, to: ObjectId, label: &str, writes: serde_json::Value) -> Result<Pull> {
+        let history = self.history;
+        let _held = history.lock()?;
+        let repo = history.existing()?;
+        let goes_on = match history.newest_on(branch)? {
+            Some(newest) => repo.contains(to, newest)?,
+            None => return Err(Error::NoBranch),
+        };
+        if history.head()? != self.from || !goes_on {
+            return Err(Error::Moved);
+        }
+        repo.flush(repo.version(to)?.tree, self.from, to)?;
+        self.journal(to, None, Some(branch.clone()), label, Brought::default(), writes)
+    }
+    fn journal(
+        &self,
+        to: ObjectId,
+        cloud: Option<ObjectId>,
+        switch: Option<BranchId>,
+        label: &str,
+        brought: Brought,
+        writes: serde_json::Value,
+    ) -> Result<Pull> {
+        flush_folder(&self.history.staged())?;
         let pull = Pull {
             from: self.from,
             to,
             cloud,
+            switch,
             label: label.to_owned(),
             brought,
             writes,
@@ -168,7 +205,7 @@ impl Stage<'_> {
             failure: None,
         };
         fault(Fault::BeforeReady);
-        history.write_pull(&pull)?;
+        self.history.write_pull(&pull)?;
         Ok(pull)
     }
 }
@@ -253,24 +290,17 @@ impl ProjectHistory {
         fault(Fault::BeforeRefs);
         let _held = self.lock()?;
         let repo = self.existing()?;
-        if !self.move_cloud(&repo, pull.cloud)?
-            && let Some(old) = repo.named(CLOUD)?
-            && !repo.contains(pull.to, old)?
-        {
-            // The cloud's history was started again. What this Mac had stays
-            // here, and the log still lists it.
-            if let Some(from) = pull.from {
-                let kept = squashed(pull.cloud);
-                repo.point(&kept, from, repo.named(&kept)?)?;
-            }
-            repo.point(CLOUD, pull.cloud, Some(old))?;
-        }
-        fault(Fault::BetweenRefs);
-        // Moved already when a crash came after this.
-        if self.head()? != Some(pull.to) {
-            repo.point(crate::MAIN, pull.to, pull.from)?;
-        }
         let mut sidecar = self.sidecar()?;
+        if let Some(branch) = &pull.switch {
+            let now = repo.named(&branch.here())?;
+            if now != Some(pull.to) {
+                repo.point(&branch.here(), pull.to, now)?;
+            }
+            sidecar.branch = branch.clone();
+        } else {
+            self.move_refs(&repo, pull)?;
+        }
+        fault(Fault::BeforeSidecar);
         sidecar.file = Some(file);
         self.write_sidecar(&sidecar)?;
         fault(Fault::BeforeCleared);
@@ -278,6 +308,29 @@ impl ProjectHistory {
         fs::File::open(self.dir())?.sync_all()?;
         let _ = remove_folder(&self.staged());
         Ok(pull.to)
+    }
+    /// The branch this Mac is on goes to what was pulled or merged.
+    fn move_refs(&self, repo: &Repo, pull: &Pull) -> Result<()> {
+        let (main, name) = (self.main()?, self.cloud()?);
+        if let Some(cloud) = pull.cloud
+            && !self.move_cloud(repo, cloud)?
+            && let Some(old) = repo.named(&name)?
+            && !repo.contains(pull.to, old)?
+        {
+            // The cloud's history was started again. What this Mac had stays
+            // here, and the log still lists it.
+            if let Some(from) = pull.from {
+                let kept = squashed(cloud);
+                repo.point(&kept, from, repo.named(&kept)?)?;
+            }
+            repo.point(&name, cloud, Some(old))?;
+        }
+        fault(Fault::BetweenRefs);
+        // Moved already when a crash came after this.
+        if self.head()? != Some(pull.to) {
+            repo.point(&main, pull.to, pull.from)?;
+        }
+        Ok(())
     }
     /// Finishes what a crash or a failure left of a pull, once per launch.
     pub fn recover(&self, steps: &mut dyn Steps) -> Result<Recovery> {
