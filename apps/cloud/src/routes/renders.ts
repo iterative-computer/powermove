@@ -4,7 +4,7 @@ import { Renders } from '@powermove/registry/wire';
 import type { Env } from '../env';
 import { limited } from '../people';
 import { requirePerson } from '../person';
-import { acceptRender, askRender, cancelRender, declineRender, driveSubject, failRender, finishRender, listRenders, mine, readRender } from '../sync/renders';
+import { acceptRender, askRender, cancelRender, declineRender, driveSubject, failRender, finishRender, listRenders, mine, readRender, renderDrawn, renderPeople } from '../sync/renders';
 import { bodyOf } from './session';
 import { enter } from './sync';
 
@@ -24,6 +24,10 @@ export const renderRoutes = new Hono<Env>()
     await limited(c, 'render_user', userId);
     return c.json(await askRender(c.var.data, caller, access.projectId, asked));
   })
+  .get('/:projectId/renders/people', async (c) => {
+    const { access, userId } = await enter(c);
+    return c.json(await renderPeople(c.var.data.db, access, userId));
+  })
   .get('/:projectId/renders/:renderId', async (c) => {
     const { access, userId, renderId } = await at(c);
     return c.json(await readRender(c.var.data.db, access, userId, renderId));
@@ -41,6 +45,11 @@ export const renderRoutes = new Hono<Env>()
   .post('/:projectId/renders/:renderId/cancel', async (c) => {
     const { caller, projectId, renderId } = await at(c);
     return c.json(await cancelRender(c.var.data, caller, projectId, renderId));
+  })
+  .post('/:projectId/renders/:renderId/progress', async (c) => {
+    const { access, userId, renderId } = await at(c), { drawn } = await bodyOf(c, Renders.Progress.Req.shape.body);
+    await renderDrawn(c.var.data.db, access, userId, renderId, drawn);
+    return c.body(null, 204);
   })
   .post('/:projectId/renders/:renderId/fail', async (c) => {
     const { caller, projectId, renderId } = await at(c);

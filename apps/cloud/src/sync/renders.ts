@@ -16,7 +16,7 @@ import { assetsIn } from './proxies';
 import { blockedTrees } from './blocks';
 import { pushLock } from './lines';
 import { about } from './push';
-import { guestsOn, iso, knownTo, stampColumns, stampOf, type StampRow } from './refs';
+import { guestsOn, iso, knownTo, projectRef, stampColumns, stampOf, type StampRow } from './refs';
 
 type Body<K extends 'Ask' | 'Accept' | 'Fail'> = z.infer<(typeof Renders)[K]['Req']>['body'];
 type Asked = Body<'Ask'>;
@@ -33,14 +33,14 @@ const guestsRead = (projectId: SQL, commit: SQL) => sql`exists (select 1 from pr
 
 interface Row {
   id: string; project_id: string; commit: string; comp: string; settings: RenderRequest['settings']; extensions: (LockedExtension | LockedRelease)[]; state: RenderRequest['state'];
-  asked_by: string | null; asked_of: string | null; from_name: string | null; to_name: string | null; from_known: boolean; to_known: boolean; drive: string[]; failure: { reason: RenderFailure; media: string[] } | null;
+  asked_by: string | null; asked_of: string | null; from_name: string | null; to_name: string | null; from_known: boolean; to_known: boolean; drive: string[]; drawn: number; failure: { reason: RenderFailure; media: string[] } | null;
   asked_at: string; expires_at: string; answered_at: string | null; ended_at: string | null; video: string | null; video_size: string | null; video_state: string | null;
 }
 /** The requests the caller may see: a member all of the project's, a guest their own and finished videos of versions they read. */
 async function requests(db: Db, access: ProjectAccess, userId: string, id?: string): Promise<Row[]> {
   const party = sql`${userId} in (r.asked_by, r.asked_of)`, guest = access.as === 'guest';
   const known = (user: SQL) => guest ? sql`coalesce(${party} or ${knownTo(access, user)}, false)` : sql`true`;
-  return rowsOf<Row>(await db.execute(sql`select r.id, r.project_id, r.commit, r.comp, r.settings, r.extensions, r.asked_by, r.asked_of, to_jsonb(r.drive) as drive, r.failure, r.video,
+  return rowsOf<Row>(await db.execute(sql`select r.id, r.project_id, r.commit, r.comp, r.settings, r.extensions, r.asked_by, r.asked_of, to_jsonb(r.drive) as drive, r.drawn, r.failure, r.video,
       case when r.state not in ('asked', 'accepted') or ${isOpen} then r.state::text when r.expires_at <= now() then 'expired' else 'cancelled' end as state,
       (select name from "user" where id = r.asked_by) as from_name, (select name from "user" where id = r.asked_of) as to_name, ${known(sql`r.asked_by`)} as from_known, ${known(sql`r.asked_of`)} as to_known,
       ${iso(sql`r.asked_at`)} as asked_at, ${iso(sql`r.expires_at`)} as expires_at, ${iso(sql`r.answered_at`)} as answered_at, ${iso(sql`r.ended_at`)} as ended_at, m.size as video_size, m.state::text as video_state
@@ -70,7 +70,7 @@ async function toRequests(db: Db, access: ProjectAccess, found: Row[]): Promise<
       return { id: one.id, extensionId: one.extensionId, tree: one.tree, guests: carries.map(stamp), blocked: blocked.has(one.tree) };
     }),
     from: person(row.asked_by, row.from_name, row.from_known), to: person(row.asked_of, row.to_name, row.to_known), state: row.state,
-    askedAt: row.asked_at, expiresAt: row.expires_at, answeredAt: row.answered_at, endedAt: row.ended_at, drive: row.drive, failure: row.failure,
+    askedAt: row.asked_at, expiresAt: row.expires_at, answeredAt: row.answered_at, endedAt: row.ended_at, drive: row.drive, drawn: row.drawn, failure: row.failure,
     video: row.video === null ? null : { sha256: row.video, size: Number(row.video_size ?? 0), state: row.video_state === 'stored' ? 'stored' : 'removed' },
   }));
 }
@@ -98,6 +98,20 @@ async function absentFrom(db: Db, access: ProjectAccess, userId: string, commit:
 export async function readRender(db: Db, access: ProjectAccess, userId: string, id: string) {
   const row = await one(db, access, userId, id);
   return { request: (await toRequests(db, access, [row]))[0]!, absent: await readsVersion(db, access, row.commit) ? await absentFrom(db, access, userId, row.commit) : [] };
+}
+
+/** Whom the caller can ask to render the newest version they read, and its files that aren't in the cloud. */
+export async function renderPeople(db: Db, access: ProjectAccess, userId: string) {
+  const ref = await projectRef(db, access.projectId), commit = access.as === 'guest' ? ref?.guestCommit : ref?.commit;
+  if (!commit) return { commit: null, people: [], absent: [] };
+  const people = rowsOf<{ id: string; name: string; as: Stamp['as']; seen: 'now' | 'day' | 'week' | null }>(await db.execute(sql`select u.id, u.name, p.as,
+      case when s.at > now() - interval '6 minutes' then 'now' when s.at > now() - interval '1 day' then 'day' when s.at > now() - interval '7 days' then 'week' end as seen
+    from (select m.user_id, m.role::text as as from workspace_members m where m.workspace_id = ${access.workspaceId}::uuid
+      union all select g.user_id, 'guest' from project_guests g where g.project_id = ${access.projectId}::uuid and ${guestsRead(sql`g.project_id`, sql`${commit}`)}
+        and not exists (select 1 from workspace_members m where m.workspace_id = ${access.workspaceId}::uuid and m.user_id = g.user_id)) p
+    join "user" u on u.id = p.user_id left join account_seen s on s.user_id = u.id
+    where u.id <> ${userId} and (p.as = 'owner' or ${knownTo(access, sql`u.id`)}) order by s.at desc nulls last, u.name, u.id`));
+  return { commit, people: people.map(({ id, name, as, seen }) => ({ user: { id, name }, as, seen })), absent: await absentFrom(db, access, userId, commit) };
 }
 
 const readsVersion = async (db: Db, access: ProjectAccess, commit: string): Promise<boolean> => rowsOf(await db.execute(sql`select 1 from project_commits c where c.project_id = ${access.projectId}::uuid and c.sha = ${commit} and c.retired_at is null
@@ -197,6 +211,11 @@ export const acceptRender = (data: Data, caller: Caller, projectId: string, id: 
 export const declineRender = (data: Data, caller: Caller, projectId: string, id: string) => step(data, caller, projectId, id, 'asked_of', ['asked'], (row) => row.state === 'declined', 'render_declined', ended('declined'));
 export const cancelRender = (data: Data, caller: Caller, projectId: string, id: string) => step(data, caller, projectId, id, 'asked_by', ['asked', 'accepted'], (row) => row.state === 'cancelled', 'render_cancelled', ended('cancelled'));
 
+/** How far the person asked is. Nobody hears of it, and one that ended meanwhile stays as it is. */
+export async function renderDrawn(db: Db, access: ProjectAccess, userId: string, id: string, drawn: number): Promise<void> {
+  if ((await mine(db, access, userId, id, 'asked_of')).state !== 'accepted') throw changed();
+  await db.execute(sql`update render_requests set drawn = ${drawn} where id = ${id}::uuid and state = 'accepted'`);
+}
 export const failRender = (data: Data, caller: Caller, projectId: string, id: string, { reason, media }: Body<'Fail'>) => step(data, caller, projectId, id, 'asked_of', ['accepted'], (row) => row.state === 'failed', 'render_failed', async (tx, access, row) => {
   const [version] = rowsOf<{ tree: string }>(await tx.execute(sql`select tree from object_links where sha = ${row.commit}`)), uses = new Set(await mediaIn(tx, access, (await closureOf(tx, access, [version!.tree])).files));
   if (media.some((sha256) => !uses.has(sha256))) throw new V2Error(400, 'bad_request');

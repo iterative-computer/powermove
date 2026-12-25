@@ -183,6 +183,13 @@
       "when": 1798133421501,
       "tag": "0025_every_guest_and_what_was_blocked",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1798135150172,
+      "tag": "0026_seen_and_render_progress",
+      "breakpoints": true
     }
   ]
 }
