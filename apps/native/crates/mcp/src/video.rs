@@ -987,9 +987,16 @@ fn pieces(
             let offset = start - from;
             let mut piece = l.clone();
             if i > 0 {
-                piece["id"] = json!(pm_kernel::new_id("L"));
+                let id = pm_kernel::new_id("L");
+                keys(&mut piece, |k| {
+                    k["i"] = json!(pm_kernel::piece_key(k["i"].as_str().unwrap_or(""), &id))
+                });
+                // Where in the clip that was cut first, as a split says it.
+                let of = l["cutFrom"].get("layer").unwrap_or(&l["id"]);
+                let into = l["cutFrom"]["at"].as_f64().unwrap_or(0.);
+                piece["cutFrom"] = json!({"layer": of, "at": into + offset});
                 piece["name"] = json!(format!("{base} {}", count + i));
-                keys(&mut piece, |k| k["i"] = json!(pm_kernel::new_id("k")));
+                piece["id"] = json!(id);
             }
             keys(&mut piece, |k| {
                 k["t"] = json!(k["t"].as_f64().unwrap_or(0.) - offset)

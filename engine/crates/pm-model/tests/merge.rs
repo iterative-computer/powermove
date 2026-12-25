@@ -79,7 +79,8 @@ fn ids(project: &Value, at: &str) -> String {
     items.iter().map(id).collect::<Vec<_>>().join(" ")
 }
 
-/// Puts a list in this order; a new id is made from `like`.
+/// Puts a list in this order; a new item is made from the last one, with its
+/// id as its name: alike, one of each side's would be one.
 fn order(project: &mut Value, at: &str, order: &str) {
     let items = get(project, at).and_then(Value::as_array).unwrap().clone();
     let key = if items[0].get("i").is_some() {
@@ -93,7 +94,11 @@ fn order(project: &mut Value, at: &str, order: &str) {
             .find(|i| i.get(key).and_then(Value::as_str) == Some(id));
         found.cloned().unwrap_or_else(|| {
             let mut new = items.last().unwrap().clone();
-            new.as_object_mut().unwrap().insert(key, Value::from(id));
+            let members = new.as_object_mut().unwrap();
+            members.insert(key, Value::from(id));
+            if members.contains_key("name") {
+                members.insert("name", Value::from(id));
+            }
             new
         })
     });
@@ -706,6 +711,70 @@ fn compositions_assets_effects_and_folders_made_twice_are_all_kept() {
         .strip_suffix(".radius")
         .unwrap();
     assert_eq!(text(&out, &format!("{A}/fx/{effect}/type")), r#""theirs""#);
+}
+
+/// What refers to one of the two refers to the one that is left, which makes
+/// more of them alike.
+#[test]
+fn what_both_sides_made_alike_is_one() {
+    let made = |side: &'static str| {
+        move |p: &mut Value| {
+            let put = |p: &mut Value, at: &str, value: String| put(p, at, &value);
+            let folder = format!(r#"{{"id":"{side}f","name":"New","parent":null}}"#);
+            put(p, &format!("assetFolders/{side}f"), folder);
+            let asset =
+                format!(r#"{{"id":"{side}a","name":"N","kind":"image","folder":"{side}f"}}"#);
+            put(p, &format!("assets/{side}a"), asset);
+            let comp = format!(
+                r#"{{"id":"{side}c","name":"N","w":1,"h":1,"fps":30,"dur":1,"markers":[],"layers":[
+                {{"id":"{side}in","type":"image","name":"In","p":{{}},"fx":[],"masks":[],"d":{{"asset":"{side}a"}}}}]}}"#
+            );
+            put(p, &format!("comps/{side}c"), comp);
+            let shown = format!(
+                r#"{{"id":"{side}l","type":"precomp","name":"L","p":{{}},"fx":[],"masks":[],"d":{{"comp":"{side}c"}}}}"#
+            );
+            put(p, &format!("comps/main/layers/{side}l"), shown);
+            let effect =
+                format!(r#"{{"id":"{side}x","type":"glow","on":true,"p":{{"radius":3}}}}"#);
+            put(p, &format!("{A}/fx/{side}x"), effect);
+            let marker = format!(r#"{{"id":"{side}m","t":7,"name":"Here"}}"#);
+            put(p, &format!("comps/main/markers/{side}m"), marker);
+        }
+    };
+    let out = clean(made("m"), made("n"));
+    assert_eq!(
+        ids(&out, LAYERS)
+            .split(' ')
+            .filter(|id| id.ends_with('l'))
+            .count(),
+        1
+    );
+    assert_eq!(text(&out, "comps/main/layers/ml/d/comp"), r#""mc""#);
+    assert_eq!(text(&out, "comps/mc/layers/min/d/asset"), r#""ma""#);
+    assert_eq!(text(&out, "assets/ma/folder"), r#""mf""#);
+    for gone in ["comps/nc", "assets/na", "assetFolders/nf"] {
+        assert!(get(&out, gone).is_none(), "{gone}");
+    }
+    assert_eq!(ids(&out, &format!("{A}/fx")), "blur glow mx");
+    assert_eq!(ids(&out, "comps/main/markers"), "k1 k2 mm");
+
+    // One side's own two stay two.
+    let two = |p: &mut Value| {
+        for id in ["m1", "m2"] {
+            put(
+                p,
+                &format!("{A}/fx/{id}"),
+                &format!(r#"{{"id":"{id}","type":"glow","on":true,"p":{{"radius":3}}}}"#),
+            );
+        }
+    };
+    assert_eq!(
+        ids(&clean(two, |_| {}), &format!("{A}/fx")),
+        "blur glow m1 m2"
+    );
+    let one = made("n");
+    let fx = ids(&clean(two, one), &format!("{A}/fx"));
+    assert_eq!(fx, "blur glow m1 m2");
 }
 
 #[test]

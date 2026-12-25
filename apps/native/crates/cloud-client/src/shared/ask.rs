@@ -271,6 +271,11 @@ impl Conflicts {
                     "id": c.id, "kind": format!("{:?}", c.kind), "file": c.file,
                     "composition": c.composition, "object": c.object, "property": c.property,
                     "base": plain(&c.base), "ours": plain(&c.ours), "theirs": plain(&c.theirs),
+                    "chosen": match &c.chosen {
+                        Some(pm_kernel::project_merge::Choice::Ours) => json!("ours"),
+                        Some(pm_kernel::project_merge::Choice::Theirs) => json!("theirs"),
+                        _ => Value::Null,
+                    },
                 })
             })
             .collect();
